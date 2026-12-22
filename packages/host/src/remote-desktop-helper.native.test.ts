@@ -72,7 +72,17 @@ describeMac("orbis-desktop-helper native macOS binary integration (ADR-0120)", (
       expect(Array.isArray(probed.displays)).toBe(true);
       expect(typeof probed.sessionLocked).toBe("boolean");
       expect(probed.capabilities).toEqual(
-        expect.arrayContaining(["ocr", "windows", "inspect", "annotate", "release_inputs"]),
+        expect.arrayContaining([
+          "ocr",
+          "windows",
+          "inspect",
+          "annotate",
+          "release_inputs",
+          "secure_field_mask",
+          "exclude_apps",
+          "background_input",
+          "occlusion_guard",
+        ]),
       );
 
       const wins = await client.windows({ action: "list" });

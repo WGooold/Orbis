@@ -325,6 +325,36 @@ export const MCP_TOOL_DEFINITIONS = [
           type: "boolean",
           description: "When true, extracts visible text blocks with [0..1000] and logical bounding boxes",
         },
+        include_elements: {
+          type: "boolean",
+          description:
+            "When true (default), automatically attaches Freefall-style compact Accessibility element_table lines (#e1..#eN @normX,normY) and snapshot_id in the same response for 1-turn #eN targeting",
+        },
+        max_elements: {
+          type: "number",
+          description: "Max inline element_table entries to return (default 60, range 1-150)",
+        },
+        target_app: {
+          type: "string",
+          description: "Optional app name or bundle ID to scope the inline Accessibility element_table",
+        },
+        window_id: {
+          type: "string",
+          description: "Optional window_id to scope the inline Accessibility element_table",
+        },
+        pid: {
+          type: "number",
+          description: "Optional process ID to scope the inline Accessibility element_table",
+        },
+        exclude_apps: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional app names or bundle IDs to hide from the screenshot (e.g. ['1Password', 'Keychain Access'])",
+        },
+        mask_secure_fields: {
+          type: "boolean",
+          description: "Black out visible password fields directly in the screenshot pixels before encoding (default true)",
+        },
         show_cursor: {
           type: "boolean",
           description: "Include live system cursor in screenshot (default true)",
@@ -335,7 +365,7 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: "desktop_mouse",
     description:
-      "Perform mouse actions on a local display (move, click, double_click, down, up, drag, scroll). Supports normalized [0..1000] coordinates (norm_x, norm_y), display-relative logical coordinates (x, y), and observation_id-scoped cropped-region [0..1000] auto-projection, plus smooth interpolated drag (duration_ms/steps) and dry_run planning.",
+      "Perform mouse actions on a local display (move, click, double_click, down, up, drag, scroll). Supports #eN element_id targeting from desktop_screenshot / desktop_inspect, Freefall-style background=true non-intrusive execution (AX / PID-targeted without moving the physical cursor or stealing focus), Z-order occlusion protection, and [0..1000] or logical coordinates.",
     annotations: {
       title: "Control Desktop Mouse",
       readOnlyHint: false,
@@ -356,6 +386,14 @@ export const MCP_TOOL_DEFINITIONS = [
           type: "string",
           description: "Optional observation_id from desktop_screenshot; auto-maps cropped-region [0..1000] coordinates",
         },
+        snapshot_id: {
+          type: "string",
+          description: "Optional snapshot_id when targeting element_id (defaults to the latest active snapshot)",
+        },
+        element_id: {
+          type: "string",
+          description: "Optional Accessibility element ID (e.g. '#e1' or 'e1') from desktop_screenshot.element_table or desktop_inspect",
+        },
         norm_x: { type: "number", description: "Normalized horizontal coordinate in [0..1000]" },
         norm_y: { type: "number", description: "Normalized vertical coordinate in [0..1000]" },
         x: { type: "number", description: "Display-relative logical horizontal coordinate in [0..width]" },
@@ -374,6 +412,22 @@ export const MCP_TOOL_DEFINITIONS = [
           items: { type: "string" },
           description: "Optional modifier keys held during mouse action (shift, ctrl, alt, meta/cmd/win)",
         },
+        background: {
+          type: "boolean",
+          description: "When true, acts via AX or PID-targeted events without moving the physical cursor or stealing focus",
+        },
+        target_pid: {
+          type: "number",
+          description: "Optional expected owner PID for background delivery or foreground occlusion verification",
+        },
+        window_id: {
+          type: "string",
+          description: "Optional expected target window_id for foreground Z-order occlusion verification",
+        },
+        check_occlusion: {
+          type: "boolean",
+          description: "Refuse foreground clicks if another app's popup/window occludes the target point (default true when target window/element is known)",
+        },
         dry_run: {
           type: "boolean",
           description: "Validate and return resolved coordinates without injecting OS input",
@@ -385,7 +439,7 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: "desktop_keyboard",
     description:
-      "Send keyboard input to the local desktop: type arbitrary Unicode text strings (including CJK/multilingual, refusing password fields by default), press a single key, or trigger hotkey combinations such as ['cmd', 'c'] or ['ctrl', 'shift', 'p'], with optional target_window focus guard and dry_run.",
+      "Send keyboard input to the local desktop: type arbitrary Unicode text strings (refusing password fields by default), press a single key, or trigger hotkey chords (refusing lock-screen/logout chords), with optional #eN element_id focus, background=true PID-targeted non-intrusive typing, target_window guard, and dry_run.",
     annotations: {
       title: "Control Desktop Keyboard",
       readOnlyHint: false,
@@ -415,7 +469,23 @@ export const MCP_TOOL_DEFINITIONS = [
         },
         target_window: {
           type: "string",
-          description: "Optional window title/app substring to focus before sending keys",
+          description: "Optional window title/app substring to focus (or target by PID in background mode) before sending keys",
+        },
+        snapshot_id: {
+          type: "string",
+          description: "Optional snapshot_id when focusing element_id before typing (defaults to latest snapshot)",
+        },
+        element_id: {
+          type: "string",
+          description: "Optional Accessibility element ID (e.g. '#e2') to focus before sending keys",
+        },
+        background: {
+          type: "boolean",
+          description: "When true, posts keystrokes directly to the target background process PID without stealing focus",
+        },
+        target_pid: {
+          type: "number",
+          description: "Optional target process PID when background=true",
         },
         allow_secure_field: {
           type: "boolean",
@@ -484,6 +554,7 @@ export const MCP_TOOL_DEFINITIONS = [
         },
         url: { type: "string", description: "HTTP or HTTPS URL to open when action='open_url'" },
         app: { type: "string", description: "Application name, bundle ID, or executable path when action='launch_app'" },
+        background: { type: "boolean", description: "Launch application in background without stealing foreground focus" },
       },
       required: ["action"],
     },
@@ -520,6 +591,10 @@ export const MCP_TOOL_DEFINITIONS = [
         fallback_click: {
           type: "boolean",
           description: "Fall back to clicking element center coordinates if native AX press is unsupported",
+        },
+        background: {
+          type: "boolean",
+          description: "Act on element without bringing its window to the foreground",
         },
       },
     },
@@ -619,7 +694,7 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: "desktop_batch",
     description:
-      "Execute a validated 1-16 step desktop action sequence (mouse, keyboard, window, inspect_action, annotate, wait) in a single round-trip. Stops immediately on the first failed step, physical human pointer takeover, or desktop_stop, and optionally waits for UI/pixel settling and returns a fresh screenshot (observe_after=true).",
+      "Execute a validated 1-24 step desktop sequence in a single round-trip via compact Freefall-style commands (e.g. ['click #e1', 'type #e2 \"hello\"', 'press Enter', 'scroll down 3', 'next tab']) and/or structured steps. Supports mode='background' (or background=true) to act via AX/PID events without moving the user's cursor or stealing focus, mode='guide' for visual annotations only, wait_after UI/pixel settling, and observe_after=true to return a fresh screenshot + element_table.",
     annotations: {
       title: "Execute Multi-Step Desktop Batch & Observe",
       readOnlyHint: false,
@@ -630,24 +705,43 @@ export const MCP_TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {
+        commands: {
+          type: "array",
+          minItems: 1,
+          maxItems: 24,
+          items: { type: "string" },
+          description:
+            "Freefall-style compact command lines or instant phrases: e.g. 'click #e1', 'type #e2 \"search\"', 'set #e2 \"val\"', 'press Enter', 'press cmd+k', 'click 480 220', 'scroll down 3', 'page down', 'next tab', 'zoom in', 'open \"Safari\"', 'point #e1 \"Click here\"', 'wait 250'",
+        },
         steps: {
           type: "array",
           minItems: 1,
-          maxItems: 16,
-          description: "Ordered steps: each object specifies type ('mouse' | 'keyboard' | 'window' | 'inspect_action' | 'annotate' | 'wait') and its corresponding fields",
+          maxItems: 24,
+          description: "Ordered structured steps: each object specifies type ('mouse' | 'keyboard' | 'window' | 'inspect_action' | 'annotate' | 'wait') and its corresponding fields",
           items: { type: "object" },
         },
+        mode: {
+          type: "string",
+          enum: ["drive", "background", "guide", "dry_run"],
+          description: "Execution mode: 'background' (no cursor hijack/focus steal), 'drive' (foreground cursor), 'guide' (overlay annotations only), or 'dry_run'",
+        },
+        background: {
+          type: "boolean",
+          description: "Shorthand for mode='background': runs via AX/PID events without moving the real pointer or stealing window focus",
+        },
+        snapshot_id: { type: "string", description: "Optional snapshot_id for #eN commands (defaults to latest active snapshot)" },
+        target_pid: { type: "number", description: "Optional default target process PID for background mode" },
         display_id: { type: "string", description: "Default display_id for steps in this batch" },
         observation_id: { type: "string", description: "Default observation_id for cropped-region coordinate projection" },
         interval_ms: { type: "number", description: "Delay between steps in ms (default 80, range 0-1000)" },
         dry_run: { type: "boolean", description: "Validate and plan all steps without sending OS input" },
         respect_human_input: {
           type: "boolean",
-          description: "Pause/abort batch immediately if physical user mouse/keyboard input is detected (default true)",
+          description: "Pause/abort foreground batch if physical user mouse/keyboard input is detected (default true in drive mode, false in background mode)",
         },
         observe_after: {
           type: "boolean",
-          description: "Capture and attach a fresh screenshot in the same response after steps finish",
+          description: "Capture and attach a fresh screenshot + element_table in the same response after steps finish",
         },
         wait_after: {
           type: "object",
@@ -662,7 +756,6 @@ export const MCP_TOOL_DEFINITIONS = [
           required: ["condition"],
         },
       },
-      required: ["steps"],
     },
   },
   {
@@ -1939,6 +2032,15 @@ export async function executeLocalMcpTool(
         ...(typeof args.since_observation_id === "string" ? { since_observation_id: args.since_observation_id } : {}),
         ...(typeof args.zoom === "boolean" ? { zoom: args.zoom } : {}),
         ...(typeof args.include_ocr === "boolean" ? { include_ocr: args.include_ocr } : {}),
+        ...(typeof args.include_elements === "boolean" ? { include_elements: args.include_elements } : {}),
+        ...(typeof args.max_elements === "number" ? { max_elements: args.max_elements } : {}),
+        ...(typeof args.target_app === "string" ? { target_app: args.target_app } : {}),
+        ...(typeof args.window_id === "string" ? { window_id: args.window_id } : {}),
+        ...(typeof args.pid === "number" ? { pid: args.pid } : {}),
+        ...(Array.isArray(args.exclude_apps)
+          ? { exclude_apps: args.exclude_apps.filter((a): a is string => typeof a === "string") }
+          : {}),
+        ...(typeof args.mask_secure_fields === "boolean" ? { mask_secure_fields: args.mask_secure_fields } : {}),
         ...(typeof args.show_cursor === "boolean" ? { show_cursor: args.show_cursor } : {}),
       };
       const shot = await desktop.mcpScreenshot(shotArgs, context.signal);
@@ -1972,6 +2074,8 @@ export async function executeLocalMcpTool(
         ...(typeof args.display_id === "string" ? { display_id: args.display_id } : {}),
         ...(typeof args.observation_id === "string" ? { observation_id: args.observation_id } : {}),
         ...(region ? { region } : {}),
+        ...(typeof args.snapshot_id === "string" ? { snapshot_id: args.snapshot_id } : {}),
+        ...(typeof args.element_id === "string" ? { element_id: args.element_id } : {}),
         ...(typeof args.norm_x === "number" ? { norm_x: args.norm_x } : {}),
         ...(typeof args.norm_y === "number" ? { norm_y: args.norm_y } : {}),
         ...(typeof args.x === "number" ? { x: args.x } : {}),
@@ -1990,6 +2094,10 @@ export async function executeLocalMcpTool(
         ...(Array.isArray(args.modifiers)
           ? { modifiers: args.modifiers.filter((m): m is string => typeof m === "string") }
           : {}),
+        ...(typeof args.background === "boolean" ? { background: args.background } : {}),
+        ...(typeof args.target_pid === "number" ? { target_pid: args.target_pid } : {}),
+        ...(typeof args.window_id === "string" ? { window_id: args.window_id } : {}),
+        ...(typeof args.check_occlusion === "boolean" ? { check_occlusion: args.check_occlusion } : {}),
         ...(typeof args.dry_run === "boolean" ? { dry_run: args.dry_run } : {}),
       };
       const result = await desktop.mcpMouse(mouseArgs, context.signal);
@@ -2015,6 +2123,10 @@ export async function executeLocalMcpTool(
           ? { modifiers: args.modifiers.filter((m): m is string => typeof m === "string") }
           : {}),
         ...(typeof args.target_window === "string" ? { target_window: args.target_window } : {}),
+        ...(typeof args.snapshot_id === "string" ? { snapshot_id: args.snapshot_id } : {}),
+        ...(typeof args.element_id === "string" ? { element_id: args.element_id } : {}),
+        ...(typeof args.background === "boolean" ? { background: args.background } : {}),
+        ...(typeof args.target_pid === "number" ? { target_pid: args.target_pid } : {}),
         ...(typeof args.allow_secure_field === "boolean" ? { allow_secure_field: args.allow_secure_field } : {}),
         ...(typeof args.dry_run === "boolean" ? { dry_run: args.dry_run } : {}),
       };

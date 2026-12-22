@@ -851,8 +851,21 @@ private func isAxElementSecure(_ elem: AXUIElement) -> Bool {
     return false
 }
 
-private func isFocusedElementSecurePasswordField() -> Bool {
+private func isFocusedElementSecurePasswordField(targetPid: pid_t? = nil) -> Bool {
     guard AXIsProcessTrusted() else { return false }
+    if let pid = targetPid, pid > 0 {
+        let appAx = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appAx, 0.04)
+        var appFocusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appAx, kAXFocusedUIElementAttribute as CFString, &appFocusedRef) == .success,
+           let focusedObj = appFocusedRef {
+            let elem = focusedObj as! AXUIElement
+            if isAxElementSecure(elem) {
+                return true
+            }
+        }
+        return false
+    }
     let sysWide = AXUIElementCreateSystemWide()
     var focusedRef: CFTypeRef?
     guard AXUIElementCopyAttributeValue(sysWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
@@ -861,6 +874,109 @@ private func isFocusedElementSecurePasswordField() -> Bool {
     }
     let elem = focusedObj as! AXUIElement
     return isAxElementSecure(elem)
+}
+
+/// Scans the focused element and frontmost window on `display` (bounded budget) for visible `AXSecureTextField` rects
+/// so password fields can be blacked out of screenshots before encoding (ported from `FreefallClient/SecureFieldMask.swift`).
+private func collectVisibleSecureFieldRects(for display: DisplayInfo) -> [CGRect] {
+    guard AXIsProcessTrusted() else { return [] }
+    let dispRect = CGRect(x: display.originX, y: display.originY, width: display.width, height: display.height)
+    var found: [CGRect] = []
+
+    let sysWide = AXUIElementCreateSystemWide()
+    var focusedRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(sysWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+       let focusedObj = focusedRef {
+        let elem = focusedObj as! AXUIElement
+        if isAxElementSecure(elem), let r = axCopyBounds(elem), r.width > 1, r.height > 1, r.intersects(dispRect) {
+            found.append(r)
+        }
+    }
+
+    let frontPid: pid_t = runOnMainSync {
+        NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+    }
+    if frontPid > 0, frontPid != getpid() {
+        let appAx = AXUIElementCreateApplication(frontPid)
+        AXUIElementSetMessagingTimeout(appAx, 0.025)
+        var visited = 0
+        func scan(_ elem: AXUIElement, depth: Int) {
+            guard visited < 96, depth <= 7 else { return }
+            visited += 1
+            if isAxElementSecure(elem), let r = axCopyBounds(elem), r.width > 1, r.height > 1, r.intersects(dispRect) {
+                if !found.contains(where: { abs($0.minX - r.minX) < 2 && abs($0.minY - r.minY) < 2 }) {
+                    found.append(r)
+                }
+            }
+            guard depth < 7 else { return }
+            for child in axCopyChildren(elem).prefix(32) {
+                if visited >= 96 { break }
+                scan(child, depth: depth + 1)
+            }
+        }
+        var focusedWinRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appAx, kAXFocusedWindowAttribute as CFString, &focusedWinRef) == .success,
+           let fw = focusedWinRef {
+            scan(fw as! AXUIElement, depth: 0)
+        }
+    }
+    return found
+}
+
+private func redactSecureFieldRectsInCGImage(
+    _ image: CGImage,
+    secureGlobalRects: [CGRect],
+    display: DisplayInfo,
+    localRect: CGRect?
+) -> (image: CGImage, maskedCount: Int) {
+    guard !secureGlobalRects.isEmpty else { return (image, 0) }
+    let srcLogical = localRect ?? CGRect(x: 0, y: 0, width: display.width, height: display.height)
+    guard srcLogical.width > 0, srcLogical.height > 0 else { return (image, 0) }
+    let imgW = CGFloat(image.width)
+    let imgH = CGFloat(image.height)
+
+    var pixelBoxes: [CGRect] = []
+    for gr in secureGlobalRects {
+        let localX = gr.origin.x - CGFloat(display.originX) - srcLogical.origin.x
+        let localY = gr.origin.y - CGFloat(display.originY) - srcLogical.origin.y
+        let localBox = CGRect(x: localX, y: localY, width: gr.width, height: gr.height)
+        let clipped = localBox.intersection(CGRect(x: 0, y: 0, width: srcLogical.width, height: srcLogical.height))
+        guard !clipped.isNull, clipped.width >= 1, clipped.height >= 1 else { continue }
+
+        let scaleX = imgW / srcLogical.width
+        let scaleY = imgH / srcLogical.height
+        let pxX = clipped.origin.x * scaleX - 2.0
+        let topDownY = clipped.origin.y * scaleY - 2.0
+        let pxW = clipped.width * scaleX + 4.0
+        let pxH = clipped.height * scaleY + 4.0
+        // CGContext origin is bottom-left
+        let cgY = imgH - topDownY - pxH
+        pixelBoxes.append(CGRect(x: max(0, pxX), y: max(0, cgY), width: min(imgW, pxW), height: min(imgH, pxH)))
+    }
+    guard !pixelBoxes.isEmpty else { return (image, 0) }
+
+    let w = image.width
+    let h = image.height
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+    guard let ctx = CGContext(
+        data: nil,
+        width: w,
+        height: h,
+        bitsPerComponent: 8,
+        bytesPerRow: w * 4,
+        space: colorSpace,
+        bitmapInfo: bitmapInfo
+    ) else {
+        return (image, 0)
+    }
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+    ctx.setFillColor(red: 0.067, green: 0.075, blue: 0.094, alpha: 1.0)
+    for box in pixelBoxes {
+        ctx.fill(box)
+    }
+    guard let masked = ctx.makeImage() else { return (image, 0) }
+    return (masked, pixelBoxes.count)
 }
 
 // MARK: - Single-Frame Screenshot Capture
@@ -890,45 +1006,117 @@ private func normalizeRegion(_ regionDict: [String: Any]?, for display: DisplayI
     return CGRect(x: clampedX, y: clampedY, width: clampedW, height: clampedH)
 }
 
+@available(macOS 12.3, *)
+private final class ShareableContentCache: @unchecked Sendable {
+    static let shared = ShareableContentCache()
+    private let lock = NSLock()
+    private var cachedContent: SCShareableContent?
+    private var cachedAtMs: UInt64 = 0
+    private let ttlMs: UInt64 = 500
+
+    func fetch(forceRefresh: Bool = false) -> SCShareableContent? {
+        let now = monotonicMillis()
+        lock.lock()
+        if !forceRefresh, let c = cachedContent, now >= cachedAtMs, (now - cachedAtMs) <= ttlMs {
+            lock.unlock()
+            return c
+        }
+        lock.unlock()
+
+        final class ContentBox: @unchecked Sendable {
+            var content: SCShareableContent?
+        }
+        let box = ContentBox()
+        let sem = DispatchSemaphore(value: 0)
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, err in
+            if err == nil {
+                box.content = content
+            }
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 3.0)
+        if let fresh = box.content {
+            lock.lock()
+            cachedContent = fresh
+            cachedAtMs = monotonicMillis()
+            lock.unlock()
+        }
+        return box.content
+    }
+}
+
 @available(macOS 14.0, *)
-private func captureWithSCScreenshotManager(display: DisplayInfo, localRect: CGRect?, maxDimension: Int) -> CGImage? {
+private func captureWithSCScreenshotManager(
+    display: DisplayInfo,
+    localRect: CGRect?,
+    maxDimension: Int,
+    showCursor: Bool,
+    excludeApps: [String]
+) -> CGImage? {
+    let loweredExcludes = excludeApps.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+    guard let content = ShareableContentCache.shared.fetch(forceRefresh: !loweredExcludes.isEmpty),
+          let scDisplay = content.displays.first(where: { $0.displayID == display.cgId }) else {
+        return nil
+    }
+    let excludedScApps: [SCRunningApplication]
+    if loweredExcludes.isEmpty {
+        excludedScApps = []
+    } else {
+        excludedScApps = content.applications.filter { app in
+            let name = app.applicationName.lowercased()
+            let bid = app.bundleIdentifier.lowercased()
+            return loweredExcludes.contains(where: { ex in
+                name == ex || bid == ex || name.contains(ex) || bid.contains(ex)
+            })
+        }
+    }
+    let filter: SCContentFilter
+    if excludedScApps.isEmpty {
+        filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+    } else {
+        filter = SCContentFilter(display: scDisplay, excludingApplications: excludedScApps, exceptingWindows: [])
+    }
+    let config = SCStreamConfiguration()
+    let srcLogicalRect = localRect ?? CGRect(x: 0, y: 0, width: display.width, height: display.height)
+    if localRect != nil {
+        config.sourceRect = srcLogicalRect
+    }
+    let srcPhysW = max(1, Int((srcLogicalRect.width * display.scaleFactor).rounded()))
+    let srcPhysH = max(1, Int((srcLogicalRect.height * display.scaleFactor).rounded()))
+    let (outW, outH) = computeScaledDimensions(srcWidth: srcPhysW, srcHeight: srcPhysH, maxDimension: maxDimension, forceEven: false)
+    config.width = outW
+    config.height = outH
+    config.pixelFormat = kCVPixelFormatType_32BGRA
+    config.showsCursor = showCursor
+
     final class Box: @unchecked Sendable {
         var image: CGImage?
     }
     let box = Box()
     let sem = DispatchSemaphore(value: 0)
-    SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, err in
-        guard err == nil,
-              let content = content,
-              let scDisplay = content.displays.first(where: { $0.displayID == display.cgId }) else {
-            sem.signal()
-            return
-        }
-        let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
-        let config = SCStreamConfiguration()
-        let srcLogicalRect = localRect ?? CGRect(x: 0, y: 0, width: display.width, height: display.height)
-        if localRect != nil {
-            config.sourceRect = srcLogicalRect
-        }
-        let srcPhysW = max(1, Int((srcLogicalRect.width * display.scaleFactor).rounded()))
-        let srcPhysH = max(1, Int((srcLogicalRect.height * display.scaleFactor).rounded()))
-        let (outW, outH) = computeScaledDimensions(srcWidth: srcPhysW, srcHeight: srcPhysH, maxDimension: maxDimension, forceEven: false)
-        config.width = outW
-        config.height = outH
-        config.pixelFormat = kCVPixelFormatType_32BGRA
-        config.showsCursor = true
-        SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { img, _ in
-            box.image = img
-            sem.signal()
-        }
+    SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { img, _ in
+        box.image = img
+        sem.signal()
     }
     _ = sem.wait(timeout: .now() + 4.0)
     return box.image
 }
 
-private func captureScreenshotImage(display: DisplayInfo, localRect: CGRect?, maxDimension: Int) -> CGImage? {
+private func captureScreenshotImage(
+    display: DisplayInfo,
+    localRect: CGRect?,
+    maxDimension: Int,
+    showCursor: Bool = true,
+    excludeApps: [String] = []
+) -> CGImage? {
     if #available(macOS 14.0, *) {
-        if let scImage = captureWithSCScreenshotManager(display: display, localRect: localRect, maxDimension: maxDimension) {
+        if let scImage = captureWithSCScreenshotManager(
+            display: display,
+            localRect: localRect,
+            maxDimension: maxDimension,
+            showCursor: showCursor,
+            excludeApps: excludeApps
+        ) {
             return scImage
         }
     }
@@ -1968,6 +2156,51 @@ private final class StreamController: @unchecked Sendable {
         lastFrameHash = nil
         display = nil
     }
+
+    /// Reuses the live `SCStream` hot frame ring when active and `<250ms` fresh (zero extra capture IPC).
+    func snapshotWarmCGImage(display target: DisplayInfo, localRect: CGRect?, maxDimension reqMaxDim: Int) -> CGImage? {
+        return queue.sync {
+            guard active,
+                  let curDisp = display,
+                  curDisp.id == target.id,
+                  let pb = lastPixelBuffer,
+                  lastEmitMs > 0 else {
+                return nil
+            }
+            let ageMs = monotonicMillis() >= lastEmitMs ? (monotonicMillis() - lastEmitMs) : 0
+            guard ageMs <= 250 else { return nil }
+            let pbW = CVPixelBufferGetWidth(pb)
+            let pbH = CVPixelBufferGetHeight(pb)
+            guard reqMaxDim <= max(pbW, pbH),
+                  let fullImg = makeCGImageFromPixelBuffer(pb) else {
+                return nil
+            }
+            var working = fullImg
+            if let rect = localRect, curDisp.width > 0, curDisp.height > 0 {
+                let sx = Double(fullImg.width) / Double(curDisp.width)
+                let sy = Double(fullImg.height) / Double(curDisp.height)
+                let crop = CGRect(
+                    x: max(0.0, rect.origin.x * sx),
+                    y: max(0.0, rect.origin.y * sy),
+                    width: max(1.0, rect.size.width * sx),
+                    height: max(1.0, rect.size.height * sy)
+                )
+                if let cropped = fullImg.cropping(to: crop) {
+                    working = cropped
+                }
+            }
+            let (outW, outH) = computeScaledDimensions(
+                srcWidth: working.width,
+                srcHeight: working.height,
+                maxDimension: reqMaxDim,
+                forceEven: false
+            )
+            if outW == working.width && outH == working.height {
+                return working
+            }
+            return resizeCGImage(working, width: outW, height: outH)
+        }
+    }
 }
 
 // MARK: - Input Injection (CGEvent)
@@ -1977,6 +2210,7 @@ private final class InputInjector: @unchecked Sendable {
     private var heldButtons: Set<String> = []
     private var heldKeys: Set<CGKeyCode> = []
     private var lastInjectedAtMs: UInt64 = 0
+    private var lastBackgroundPid: pid_t = 0
     private var leaseGeneration: UInt64 = 0
     private let leaseQueue = DispatchQueue(label: "com.orbis.desktop.helper.lease", qos: .utility)
 
@@ -2036,36 +2270,63 @@ private final class InputInjector: @unchecked Sendable {
 
         for ev in events {
             guard let kind = ev["kind"] as? String else { continue }
+            let isBackground = (ev["background"] as? Bool) ?? false
+            let explicitPid = (ev["targetPid"] as? NSNumber)?.int32Value ?? 0
             switch kind {
             case "mouse":
-                if applyMouse(ev, displays: displays, source: src) {
-                    applied += 1
-                    recordInjectionAndArmLeaseLocked()
+                switch applyMouse(ev, displays: displays, source: src) {
+                case .success(let didApply):
+                    if didApply {
+                        applied += 1
+                        if !isBackground {
+                            recordInjectionAndArmLeaseLocked()
+                        }
+                    }
+                case .failure(let err):
+                    return .failure(err)
                 }
             case "key":
+                let targetPid: pid_t? = isBackground
+                    ? (explicitPid > 0 ? pid_t(explicitPid) : (lastBackgroundPid > 0 ? lastBackgroundPid : nil))
+                    : nil
+                if isBackground && targetPid == nil {
+                    return .failure(HelperError(code: "window_not_found"))
+                }
                 if (ev["action"] as? String) == "type" {
                     if let text = ev["text"] as? String, !text.isEmpty {
                         let allowSecure = (ev["allowSecureField"] as? Bool) ?? false
-                        if !allowSecure && isFocusedElementSecurePasswordField() {
+                        if !allowSecure && isFocusedElementSecurePasswordField(targetPid: targetPid) {
                             return .failure(HelperError(code: "secure_field_refused"))
                         }
-                        applyUnicodeText(text, source: src)
+                        applyUnicodeText(text, source: src, targetPid: targetPid)
                         applied += 1
+                        if !isBackground {
+                            recordInjectionAndArmLeaseLocked()
+                        }
+                    }
+                } else if applyKey(ev, source: src, targetPid: targetPid) {
+                    applied += 1
+                    if !isBackground {
                         recordInjectionAndArmLeaseLocked()
                     }
-                } else if applyKey(ev, source: src) {
-                    applied += 1
-                    recordInjectionAndArmLeaseLocked()
                 }
             case "text":
+                let targetPid: pid_t? = isBackground
+                    ? (explicitPid > 0 ? pid_t(explicitPid) : (lastBackgroundPid > 0 ? lastBackgroundPid : nil))
+                    : nil
+                if isBackground && targetPid == nil {
+                    return .failure(HelperError(code: "window_not_found"))
+                }
                 if let text = ev["text"] as? String, !text.isEmpty {
                     let allowSecure = (ev["allowSecureField"] as? Bool) ?? false
-                    if !allowSecure && isFocusedElementSecurePasswordField() {
+                    if !allowSecure && isFocusedElementSecurePasswordField(targetPid: targetPid) {
                         return .failure(HelperError(code: "secure_field_refused"))
                     }
-                    applyUnicodeText(text, source: src)
+                    applyUnicodeText(text, source: src, targetPid: targetPid)
                     applied += 1
-                    recordInjectionAndArmLeaseLocked()
+                    if !isBackground {
+                        recordInjectionAndArmLeaseLocked()
+                    }
                 }
             default:
                 break
@@ -2140,13 +2401,82 @@ private final class InputInjector: @unchecked Sendable {
         }
     }
 
+    /// Returns the topmost visible window (front-to-back across all layers >= 0, skipping our own overlay PID)
+    /// containing `point` for Z-order `clickStack` occlusion checks & background PID resolution (`FreefallClient/Executor.swift`).
+    private func resolveTopWindowAtPoint(_ point: CGPoint) -> (pid: pid_t, ownerName: String, windowId: Int)? {
+        guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        let ownPid = getpid()
+        for entry in infoList {
+            let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            guard layer >= 0 else { continue }
+            let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            guard alpha > 0.01 else { continue }
+            let ownerPid = pid_t((entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0)
+            guard ownerPid > 0, ownerPid != ownPid else { continue }
+            let ownerName = (entry[kCGWindowOwnerName as String] as? String) ?? ""
+            if ownerName == "Window Server" && layer != 0 { continue }
+
+            var rect = CGRect.zero
+            if let bDict = entry[kCGWindowBounds as String] as? NSDictionary {
+                CGRectMakeWithDictionaryRepresentation(bDict as CFDictionary, &rect)
+            }
+            guard rect.width >= 8, rect.height >= 8, rect.contains(point) else { continue }
+            let winNum = (entry[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
+            return (ownerPid, ownerName, winNum)
+        }
+        return nil
+    }
+
+    private func resolvePidForWindowId(_ windowId: String) -> pid_t? {
+        guard let targetNum = Int(windowId), targetNum > 0,
+              let infoList = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for entry in infoList {
+            let winNum = (entry[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
+            if winNum == targetNum {
+                let p = pid_t((entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0)
+                return p > 0 ? p : nil
+            }
+        }
+        return nil
+    }
+
+    private func tryBackgroundAxClickAtPoint(pid: pid_t, point: CGPoint) -> Bool {
+        let appAx = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appAx, 0.06)
+        var hitRef: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(appAx, Float(point.x), Float(point.y), &hitRef) == .success,
+              let hit = hitRef else {
+            return false
+        }
+        let role = axCopyString(hit, kAXRoleAttribute as String) ?? ""
+        let pressRoles: Set<String> = [
+            "AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem",
+            "AXMenuButton", "AXPopUpButton", "AXLink", "AXDisclosureTriangle", "AXTab",
+        ]
+        if pressRoles.contains(role) {
+            if AXUIElementPerformAction(hit, kAXPressAction as CFString) == .success {
+                return true
+            }
+        }
+        let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
+        if textRoles.contains(role) {
+            _ = AXUIElementSetAttributeValue(hit, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        }
+        return false
+    }
+
     private func postMouseEvent(
         source: CGEventSource?,
         type: CGEventType,
         point: CGPoint,
         button: CGMouseButton,
         clickState: Int64,
-        flags: CGEventFlags
+        flags: CGEventFlags,
+        targetPid: pid_t? = nil
     ) {
         guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button) else {
             return
@@ -2158,18 +2488,55 @@ private final class InputInjector: @unchecked Sendable {
         if clickState > 0 {
             event.setIntegerValueField(.mouseEventClickState, value: clickState)
         }
-        event.post(tap: .cghidEventTap)
+        if let pid = targetPid, pid > 0 {
+            event.postToPid(pid)
+        } else {
+            event.post(tap: .cghidEventTap)
+        }
     }
 
-    private func applyMouse(_ ev: [String: Any], displays: [DisplayInfo], source: CGEventSource?) -> Bool {
-        guard let action = ev["action"] as? String else { return false }
+    private func applyMouse(_ ev: [String: Any], displays: [DisplayInfo], source: CGEventSource?) -> Result<Bool, HelperError> {
+        guard let action = ev["action"] as? String else { return .success(false) }
         let btnName = (ev["button"] as? String) ?? "left"
         let (btn, downType, upType, dragType) = buttonTypes(btnName)
         let flags = modifierFlags(from: ev["modifiers"])
         let pt = resolveMousePoint(ev, displays: displays)
+        let isBackground = (ev["background"] as? Bool) ?? false
+        let checkOcclusion = (ev["checkOcclusion"] as? Bool) ?? false
+        let explicitPid = (ev["targetPid"] as? NSNumber)?.int32Value ?? 0
+        let explicitWinId = ((ev["windowId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var bgPid: pid_t? = nil
+        if isBackground {
+            if explicitPid > 0 {
+                bgPid = pid_t(explicitPid)
+            } else if !explicitWinId.isEmpty, let byWin = resolvePidForWindowId(explicitWinId) {
+                bgPid = byWin
+            } else if let top = resolveTopWindowAtPoint(pt) {
+                bgPid = top.pid
+            } else if lastBackgroundPid > 0 {
+                bgPid = lastBackgroundPid
+            }
+            guard let validPid = bgPid, validPid > 0 else {
+                return .failure(HelperError(code: "window_not_found"))
+            }
+            lastBackgroundPid = validPid
+        } else if checkOcclusion && (action == "click" || action == "double_click" || action == "down" || action == "drag") {
+            let expectedPid: pid_t? = explicitPid > 0
+                ? pid_t(explicitPid)
+                : (!explicitWinId.isEmpty ? resolvePidForWindowId(explicitWinId) : nil)
+            if let expPid = expectedPid, let top = resolveTopWindowAtPoint(pt), top.pid != expPid {
+                let blocker = top.ownerName.isEmpty ? "PID \(top.pid)" : top.ownerName
+                return .failure(HelperError(code: "off_target_window:\(blocker)"))
+            }
+        }
 
         switch action {
         case "move":
+            if isBackground {
+                // Background mode never moves the physical pointer; remember target PID only.
+                return .success(true)
+            }
             let moveType: CGEventType
             if heldButtons.contains("left") {
                 moveType = .leftMouseDragged
@@ -2181,27 +2548,42 @@ private final class InputInjector: @unchecked Sendable {
                 moveType = .mouseMoved
             }
             postMouseEvent(source: source, type: moveType, point: pt, button: btn, clickState: 0, flags: flags)
-            return true
+            return .success(true)
         case "down":
-            heldButtons.insert(btnName.lowercased())
-            postMouseEvent(source: source, type: downType, point: pt, button: btn, clickState: 1, flags: flags)
-            return true
+            if !isBackground {
+                heldButtons.insert(btnName.lowercased())
+            }
+            postMouseEvent(source: source, type: downType, point: pt, button: btn, clickState: 1, flags: flags, targetPid: bgPid)
+            return .success(true)
         case "up":
-            heldButtons.remove(btnName.lowercased())
-            postMouseEvent(source: source, type: upType, point: pt, button: btn, clickState: 1, flags: flags)
-            return true
+            if !isBackground {
+                heldButtons.remove(btnName.lowercased())
+            }
+            postMouseEvent(source: source, type: upType, point: pt, button: btn, clickState: 1, flags: flags, targetPid: bgPid)
+            return .success(true)
         case "click":
+            if isBackground, let pid = bgPid {
+                let preferAx = (ev["preferAx"] as? Bool) ?? true
+                if preferAx && btnName.lowercased() == "left" && flags.isEmpty && tryBackgroundAxClickAtPoint(pid: pid, point: pt) {
+                    return .success(true)
+                }
+                postMouseEvent(source: source, type: downType, point: pt, button: btn, clickState: 1, flags: flags, targetPid: pid)
+                postMouseEvent(source: source, type: upType, point: pt, button: btn, clickState: 1, flags: flags, targetPid: pid)
+                return .success(true)
+            }
             postMouseEvent(source: source, type: .mouseMoved, point: pt, button: .left, clickState: 0, flags: flags)
             postMouseEvent(source: source, type: downType, point: pt, button: btn, clickState: 1, flags: flags)
             postMouseEvent(source: source, type: upType, point: pt, button: btn, clickState: 1, flags: flags)
-            return true
+            return .success(true)
         case "double_click":
-            postMouseEvent(source: source, type: .mouseMoved, point: pt, button: .left, clickState: 0, flags: flags)
-            postMouseEvent(source: source, type: downType, point: pt, button: btn, clickState: 1, flags: flags)
-            postMouseEvent(source: source, type: upType, point: pt, button: btn, clickState: 1, flags: flags)
-            postMouseEvent(source: source, type: downType, point: pt, button: btn, clickState: 2, flags: flags)
-            postMouseEvent(source: source, type: upType, point: pt, button: btn, clickState: 2, flags: flags)
-            return true
+            if !isBackground {
+                postMouseEvent(source: source, type: .mouseMoved, point: pt, button: .left, clickState: 0, flags: flags)
+            }
+            postMouseEvent(source: source, type: downType, point: pt, button: btn, clickState: 1, flags: flags, targetPid: bgPid)
+            postMouseEvent(source: source, type: upType, point: pt, button: btn, clickState: 1, flags: flags, targetPid: bgPid)
+            postMouseEvent(source: source, type: downType, point: pt, button: btn, clickState: 2, flags: flags, targetPid: bgPid)
+            postMouseEvent(source: source, type: upType, point: pt, button: btn, clickState: 2, flags: flags, targetPid: bgPid)
+            return .success(true)
         case "drag":
             var endPt = pt
             if let endNormX = (ev["endNormX"] as? NSNumber)?.doubleValue,
@@ -2221,26 +2603,32 @@ private final class InputInjector: @unchecked Sendable {
             let steps = max(4, min(48, (ev["steps"] as? NSNumber)?.intValue ?? max(6, durationMs / 16)))
             let stepSleepUs = useconds_t(max(2_000, (durationMs * 1000) / steps))
 
-            postMouseEvent(source: source, type: .mouseMoved, point: pt, button: .left, clickState: 0, flags: flags)
-            heldButtons.insert(btnName.lowercased())
-            postMouseEvent(source: source, type: downType, point: pt, button: btn, clickState: 1, flags: flags)
+            if !isBackground {
+                postMouseEvent(source: source, type: .mouseMoved, point: pt, button: .left, clickState: 0, flags: flags)
+                heldButtons.insert(btnName.lowercased())
+            }
+            postMouseEvent(source: source, type: downType, point: pt, button: btn, clickState: 1, flags: flags, targetPid: bgPid)
             usleep(12_000)
             for s in 1...steps {
                 let t = CGFloat(s) / CGFloat(steps)
                 let ix = pt.x + (endPt.x - pt.x) * t
                 let iy = pt.y + (endPt.y - pt.y) * t
-                postMouseEvent(source: source, type: dragType, point: CGPoint(x: ix, y: iy), button: btn, clickState: 1, flags: flags)
-                lastInjectedAtMs = monotonicMillis()
+                postMouseEvent(source: source, type: dragType, point: CGPoint(x: ix, y: iy), button: btn, clickState: 1, flags: flags, targetPid: bgPid)
+                if !isBackground {
+                    lastInjectedAtMs = monotonicMillis()
+                }
                 if s < steps {
                     usleep(stepSleepUs)
                 }
             }
             usleep(10_000)
-            heldButtons.remove(btnName.lowercased())
-            postMouseEvent(source: source, type: upType, point: endPt, button: btn, clickState: 1, flags: flags)
-            return true
+            if !isBackground {
+                heldButtons.remove(btnName.lowercased())
+            }
+            postMouseEvent(source: source, type: upType, point: endPt, button: btn, clickState: 1, flags: flags, targetPid: bgPid)
+            return .success(true)
         case "scroll":
-            if ev["normX"] != nil && ev["normY"] != nil {
+            if !isBackground && ev["normX"] != nil && ev["normY"] != nil {
                 postMouseEvent(source: source, type: .mouseMoved, point: pt, button: .left, clickState: 0, flags: flags)
             }
             let sy = Int32(((ev["scrollY"] as? NSNumber)?.doubleValue ?? 0.0).rounded())
@@ -2253,20 +2641,24 @@ private final class InputInjector: @unchecked Sendable {
                 wheel2: sx,
                 wheel3: 0
             ) else {
-                return false
+                return .success(false)
             }
             scrollEv.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
             if !flags.isEmpty {
                 scrollEv.flags = flags
             }
-            scrollEv.post(tap: .cghidEventTap)
-            return true
+            if let pid = bgPid, pid > 0 {
+                scrollEv.postToPid(pid)
+            } else {
+                scrollEv.post(tap: .cghidEventTap)
+            }
+            return .success(true)
         default:
-            return false
+            return .success(false)
         }
     }
 
-    private func applyKey(_ ev: [String: Any], source: CGEventSource?) -> Bool {
+    private func applyKey(_ ev: [String: Any], source: CGEventSource?, targetPid: pid_t? = nil) -> Bool {
         guard let action = ev["action"] as? String,
               let key = ev["key"] as? String,
               !key.isEmpty else {
@@ -2285,15 +2677,23 @@ private final class InputInjector: @unchecked Sendable {
                 if !flags.isEmpty {
                     kev.flags = flags
                 }
-                kev.post(tap: .cghidEventTap)
+                if let pid = targetPid, pid > 0 {
+                    kev.postToPid(pid)
+                } else {
+                    kev.post(tap: .cghidEventTap)
+                }
             }
             switch action {
             case "down":
-                heldKeys.insert(mapped.code)
+                if targetPid == nil {
+                    heldKeys.insert(mapped.code)
+                }
                 postKey(true)
                 return true
             case "up":
-                heldKeys.remove(mapped.code)
+                if targetPid == nil {
+                    heldKeys.remove(mapped.code)
+                }
                 postKey(false)
                 return true
             case "press":
@@ -2305,13 +2705,13 @@ private final class InputInjector: @unchecked Sendable {
             }
         }
         if flags.isEmpty && action == "press" {
-            applyUnicodeText(key, source: source)
+            applyUnicodeText(key, source: source, targetPid: targetPid)
             return true
         }
         return false
     }
 
-    private func applyUnicodeText(_ text: String, source: CGEventSource?) {
+    private func applyUnicodeText(_ text: String, source: CGEventSource?, targetPid: pid_t? = nil) {
         let utf16 = Array(text.utf16)
         guard !utf16.isEmpty else { return }
         var idx = 0
@@ -2330,8 +2730,13 @@ private final class InputInjector: @unchecked Sendable {
                 up.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
                 down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
                 up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
-                down.post(tap: .cghidEventTap)
-                up.post(tap: .cghidEventTap)
+                if let pid = targetPid, pid > 0 {
+                    down.postToPid(pid)
+                    up.postToPid(pid)
+                } else {
+                    down.post(tap: .cghidEventTap)
+                    up.post(tap: .cghidEventTap)
+                }
             }
             idx = end
         }
@@ -2744,34 +3149,52 @@ private func handleMacWindowsCommand(params: [String: Any]) -> Result<[String: A
               !appSpec.isEmpty else {
             return .failure(HelperError(code: "invalid_app_target"))
         }
-        let launched: Result<[String: Any], HelperError> = runOnMainSync {
-            var appUrl: URL? = nil
-            if appSpec.hasPrefix("/") {
-                appUrl = URL(fileURLWithPath: appSpec)
-            } else if let byBundle = NSWorkspace.shared.urlForApplication(withBundleIdentifier: appSpec) {
-                appUrl = byBundle
-            } else {
-                let candidates = [
-                    "/Applications/\(appSpec).app",
-                    "/System/Applications/\(appSpec).app",
-                    "/System/Applications/Utilities/\(appSpec).app",
-                    "\(NSHomeDirectory())/Applications/\(appSpec).app",
-                ]
-                for c in candidates where FileManager.default.fileExists(atPath: c) {
-                    appUrl = URL(fileURLWithPath: c)
-                    break
-                }
+        let launchInBackground = (params["background"] as? Bool) ?? false
+        var appUrl: URL? = nil
+        if appSpec.hasPrefix("/") {
+            appUrl = URL(fileURLWithPath: appSpec)
+        } else if let byBundle = runOnMainSync({ NSWorkspace.shared.urlForApplication(withBundleIdentifier: appSpec) }) {
+            appUrl = byBundle
+        } else {
+            let candidates = [
+                "/Applications/\(appSpec).app",
+                "/System/Applications/\(appSpec).app",
+                "/System/Applications/Utilities/\(appSpec).app",
+                "\(NSHomeDirectory())/Applications/\(appSpec).app",
+            ]
+            for c in candidates where FileManager.default.fileExists(atPath: c) {
+                appUrl = URL(fileURLWithPath: c)
+                break
             }
-            guard let targetUrl = appUrl else {
-                return .failure(HelperError(code: "app_not_found"))
+        }
+        guard let targetUrl = appUrl else {
+            return .failure(HelperError(code: "app_not_found"))
+        }
+        if launchInBackground {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = false
+            final class OpenBox: @unchecked Sendable {
+                var ok = false
             }
-            let ok = NSWorkspace.shared.open(targetUrl)
-            if !ok {
+            let box = OpenBox()
+            let sem = DispatchSemaphore(value: 0)
+            NSWorkspace.shared.openApplication(at: targetUrl, configuration: cfg) { app, err in
+                box.ok = (err == nil && app != nil)
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 5.0)
+            guard box.ok else {
                 return .failure(HelperError(code: "launch_app_failed"))
             }
-            return .success(["ok": true, "action": "launch_app", "app": targetUrl.path])
+            return .success(["ok": true, "action": "launch_app", "app": targetUrl.path, "background": true])
         }
-        return launched
+        let ok: Bool = runOnMainSync {
+            NSWorkspace.shared.open(targetUrl)
+        }
+        guard ok else {
+            return .failure(HelperError(code: "launch_app_failed"))
+        }
+        return .success(["ok": true, "action": "launch_app", "app": targetUrl.path])
     }
 
     let windows = listMacWindows(includeMinimized: true)
@@ -3021,8 +3444,11 @@ private func handleMacInspectCommand(params: [String: Any]) -> Result<[String: A
         guard err == .success else { return .failure(HelperError(code: "element_action_failed")) }
         return .success(["ok": true, "action": "press", "path": path, "role": currentRole, "title": currentTitle])
     case "focus":
-        _ = runOnMainSync {
-            NSRunningApplication(processIdentifier: pid_t(pid))?.activate(options: [.activateIgnoringOtherApps])
+        let isBackground = (params["background"] as? Bool) ?? false
+        if !isBackground {
+            _ = runOnMainSync {
+                NSRunningApplication(processIdentifier: pid_t(pid))?.activate(options: [.activateIgnoringOtherApps])
+            }
         }
         let err = AXUIElementSetAttributeValue(elem, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         guard err == .success else { return .failure(HelperError(code: "element_action_failed")) }
@@ -3547,7 +3973,18 @@ private final class HelperServer: @unchecked Sendable {
             "displays": displays,
             "sessionLocked": isMacSessionLocked(),
             "lastPhysicalInputAgeMs": inputInjector.physicalInputIdleMs(),
-            "capabilities": ["ocr", "windows", "inspect", "annotate", "release_inputs", "secure_field_guard"],
+            "capabilities": [
+                "ocr",
+                "windows",
+                "inspect",
+                "annotate",
+                "release_inputs",
+                "secure_field_guard",
+                "secure_field_mask",
+                "exclude_apps",
+                "background_input",
+                "occlusion_guard",
+            ],
         ]
         if let front = getFrontmostWindowSummary() {
             payload["frontmostWindow"] = front
@@ -3573,14 +4010,46 @@ private final class HelperServer: @unchecked Sendable {
         let quality = max(15, min(100, (params["quality"] as? NSNumber)?.intValue ?? 80))
         let format = ((params["format"] as? String) ?? "jpeg").lowercased()
         let wantOcr = (params["ocr"] as? Bool) ?? false
+        let showCursor = (params["showCursor"] as? Bool) ?? true
+        let maskSecureFields = (params["maskSecureFields"] as? Bool) ?? true
+        let excludeApps = (params["excludeApps"] as? [String]) ?? []
         guard format == "jpeg" || format == "png" else {
             writer.sendError(id: id, error: "unsupported_format")
             return
         }
         let localRect = normalizeRegion(params["region"] as? [String: Any], for: target)
-        guard let image = captureScreenshotImage(display: target, localRect: localRect, maxDimension: maxDim) else {
+        let rawCaptured: CGImage?
+        if excludeApps.isEmpty,
+           showCursor,
+           let warm = stream.snapshotWarmCGImage(display: target, localRect: localRect, maxDimension: maxDim) {
+            rawCaptured = warm
+        } else {
+            rawCaptured = captureScreenshotImage(
+                display: target,
+                localRect: localRect,
+                maxDimension: maxDim,
+                showCursor: showCursor,
+                excludeApps: excludeApps
+            )
+        }
+        guard let rawImage = rawCaptured else {
             writer.sendError(id: id, error: "screen_recording_denied")
             return
+        }
+        var image = rawImage
+        var maskedSecureCount = 0
+        if maskSecureFields {
+            let secureRects = collectVisibleSecureFieldRects(for: target)
+            if !secureRects.isEmpty {
+                let redacted = redactSecureFieldRectsInCGImage(
+                    image,
+                    secureGlobalRects: secureRects,
+                    display: target,
+                    localRect: localRect
+                )
+                image = redacted.image
+                maskedSecureCount = redacted.maskedCount
+            }
         }
         let frameHash = computeCGImageHash(image)
         guard let (encoded, mimeType) = encodeCGImage(image, format: format, quality: quality, maxBytes: kMaxScreenshotBytes) else {
@@ -3595,6 +4064,9 @@ private final class HelperServer: @unchecked Sendable {
             "frameHash": frameHash,
             "display": target.toDict(),
         ]
+        if maskedSecureCount > 0 {
+            res["maskedSecureFields"] = maskedSecureCount
+        }
         if wantOcr {
             res["ocrBlocks"] = recognizeOcrBlocks(in: image, display: target, localRect: localRect)
         }

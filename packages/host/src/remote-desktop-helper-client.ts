@@ -96,6 +96,8 @@ export interface DesktopHelperScreenshotParams {
   quality?: number;
   ocr?: boolean;
   showCursor?: boolean;
+  excludeApps?: string[];
+  maskSecureFields?: boolean;
 }
 
 export interface DesktopHelperScreenshotResult {
@@ -111,6 +113,7 @@ export interface DesktopHelperScreenshotResult {
   originY: number;
   frameHash?: string;
   ocrBlocks?: DesktopHelperOcrBlock[];
+  maskedSecureFields?: number;
 }
 
 export interface DesktopHelperStreamStartParams {
@@ -175,6 +178,11 @@ export type DesktopHelperEnrichedInputEvent = (RemoteDesktopInputEvent | {
   durationMs?: number;
   steps?: number;
   allowSecureField?: boolean;
+  background?: boolean;
+  targetPid?: number;
+  windowId?: string;
+  checkOcclusion?: boolean;
+  preferAx?: boolean;
 };
 
 export interface DesktopHelperReleaseInputsParams {
@@ -206,6 +214,7 @@ export interface DesktopHelperWindowsParams {
   bounds?: Partial<DesktopHelperWindowBounds>;
   url?: string;
   app?: string;
+  background?: boolean;
 }
 
 export interface DesktopHelperWindowsResult {
@@ -248,6 +257,7 @@ export interface DesktopHelperInspectParams {
   expectedRole?: string;
   expectedTitle?: string;
   value?: string;
+  background?: boolean;
 }
 
 export interface DesktopHelperInspectResult {
@@ -711,6 +721,8 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       ...(params.quality !== undefined ? { quality: params.quality } : {}),
       ...(params.ocr !== undefined ? { ocr: params.ocr } : {}),
       ...(params.showCursor !== undefined ? { showCursor: params.showCursor } : {}),
+      ...(params.excludeApps !== undefined && params.excludeApps.length > 0 ? { excludeApps: params.excludeApps } : {}),
+      ...(params.maskSecureFields !== undefined ? { maskSecureFields: params.maskSecureFields } : {}),
     });
     if (!isRecord(raw)) {
       throw new Error("Invalid screenshot response from orbis-desktop-helper");
@@ -771,6 +783,10 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
     const ocrBlocks = Array.isArray(raw.ocrBlocks)
       ? raw.ocrBlocks.map(parseHelperOcrBlock).filter((b): b is DesktopHelperOcrBlock => b !== undefined)
       : undefined;
+    const maskedSecureFields =
+      typeof raw.maskedSecureFields === "number" && Number.isFinite(raw.maskedSecureFields)
+        ? Math.max(0, Math.round(raw.maskedSecureFields))
+        : undefined;
 
     return {
       displayId,
@@ -785,6 +801,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       originY,
       ...(frameHash ? { frameHash } : {}),
       ...(ocrBlocks ? { ocrBlocks } : {}),
+      ...(maskedSecureFields !== undefined ? { maskedSecureFields } : {}),
     };
   }
 
@@ -918,6 +935,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       ...(params.bounds !== undefined ? { bounds: params.bounds } : {}),
       ...(params.url !== undefined ? { url: params.url } : {}),
       ...(params.app !== undefined ? { app: params.app } : {}),
+      ...(params.background !== undefined ? { background: params.background } : {}),
     });
     const obj = isRecord(raw) ? raw : {};
     const windows = Array.isArray(obj.windows)
@@ -950,6 +968,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       ...(params.expectedRole !== undefined ? { expectedRole: params.expectedRole } : {}),
       ...(params.expectedTitle !== undefined ? { expectedTitle: params.expectedTitle } : {}),
       ...(params.value !== undefined ? { value: params.value } : {}),
+      ...(params.background !== undefined ? { background: params.background } : {}),
     });
     const obj = isRecord(raw) ? raw : {};
     const window = isRecord(obj.window) ? parseHelperWindowInfo(obj.window) : undefined;

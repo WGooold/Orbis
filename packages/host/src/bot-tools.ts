@@ -950,7 +950,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
             name: "desktop_screenshot",
             label: "截取电脑桌面画面",
             description:
-              "截取本机指定显示器或逻辑矩形区域的屏幕画面，直接返回 MCP image 图像块以及显示器逻辑坐标与 0..1000 归一化坐标映射元数据（默认长边上限 1568px，大小 <= 2.5 MiB）。",
+              "截取本机指定显示器或逻辑矩形区域的屏幕画面，直接返回 MCP image 图像块、0..1000 归一化坐标元数据及同帧自动融合的精简无障碍控件表 element_table（#e1..#eN @normX,normY，默认自动涂黑画面内密码框）。",
             parameters: Type.Object({
               display_id: Type.Optional(Type.String({ minLength: 1, maxLength: 128, description: "可选目标显示器 ID，省略时截取主屏" })),
               region: Type.Optional(
@@ -967,6 +967,13 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
               since_observation_id: Type.Optional(Type.String({ description: "传入上一次 observation_id，若画面未变则跳过图像传输" })),
               zoom: Type.Optional(Type.Boolean({ description: "为 true 时按原始物理像素高清放大截取（最高 4096px PNG）" })),
               include_ocr: Type.Optional(Type.Boolean({ description: "为 true 时附带端侧 OCR 文本与 [0..1000] 坐标框" })),
+              include_elements: Type.Optional(Type.Boolean({ description: "是否同帧内联附带焦点窗口精简无障碍元素表 element_table（默认 true）" })),
+              max_elements: Type.Optional(Type.Integer({ minimum: 1, maximum: 150, description: "内联 element_table 条数上限（默认 60）" })),
+              target_app: Type.Optional(Type.String({ description: "可选指定提取 element_table 的目标应用名或 Bundle ID" })),
+              window_id: Type.Optional(Type.String({ description: "可选指定提取 element_table 的目标 window_id" })),
+              pid: Type.Optional(Type.Integer({ minimum: 1, description: "可选指定提取 element_table 的目标进程 PID" })),
+              exclude_apps: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { maxItems: 16, description: "截图中原位隐去的敏感应用列表（如 ['1Password']）" })),
+              mask_secure_fields: Type.Optional(Type.Boolean({ description: "编码前自动将画面内可见密码框像素涂黑（默认 true）" })),
               show_cursor: Type.Optional(Type.Boolean({ description: "是否在截图中绘制系统鼠标光标（默认 true）" })),
             }),
             replay: "safe" as const,
@@ -1006,7 +1013,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
           makeTool(
             "desktop_mouse",
             "控制电脑桌面鼠标",
-            "在本机显示器上执行鼠标操作（move / click / double_click / down / up / drag / scroll），支持 0..1000 归一化坐标、observation_id 裁剪图局部 0..1000 自动投射、平滑拖拽 duration_ms/steps 与 dry_run 预演。",
+            "在本机显示器上执行鼠标操作（move / click / double_click / down / up / drag / scroll），支持直接传 element_id（如 '#e1'）、background=true 后台不抢物理光标操控、Z-order 弹窗遮挡防误点及 0..1000 坐标。",
             Type.Object({
               action: Type.Union([
                 Type.Literal("move"),
@@ -1019,6 +1026,8 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
               ]),
               display_id: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
               observation_id: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+              snapshot_id: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+              element_id: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
               norm_x: Type.Optional(Type.Number({ minimum: 0, maximum: 1000 })),
               norm_y: Type.Optional(Type.Number({ minimum: 0, maximum: 1000 })),
               x: Type.Optional(Type.Number()),
@@ -1033,6 +1042,10 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
               scroll_x: Type.Optional(Type.Number()),
               scroll_y: Type.Optional(Type.Number()),
               modifiers: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { maxItems: 4 })),
+              background: Type.Optional(Type.Boolean()),
+              target_pid: Type.Optional(Type.Integer({ minimum: 1 })),
+              window_id: Type.Optional(Type.String()),
+              check_occlusion: Type.Optional(Type.Boolean()),
               dry_run: Type.Optional(Type.Boolean()),
             }),
             (args: DesktopMcpMouseArgs) => cb.desktopMouse!(args),
@@ -1044,7 +1057,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
           makeTool(
             "desktop_keyboard",
             "控制电脑桌面键盘",
-            "向本机桌面发送键盘输入：type 直接输入中英文 Unicode 文本（默认拒绝向密码框输入明文），press 按下单键，hotkey 发送组合快捷键，可选 target_window 前置聚焦目标窗口与 dry_run。",
+            "向本机桌面发送键盘输入：type 输入中英文 Unicode 文本（默认拒写密码框），press 按单键，hotkey 组合键（拦截锁屏/注销高危键），支持 element_id 自动聚焦目标控件与 background=true 后台定向按 PID 输入而不抢前台焦点。",
             Type.Object({
               action: Type.Union([
                 Type.Literal("type"),
@@ -1056,6 +1069,10 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
               keys: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { maxItems: 8 })),
               modifiers: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 32 }), { maxItems: 4 })),
               target_window: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+              snapshot_id: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+              element_id: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+              background: Type.Optional(Type.Boolean()),
+              target_pid: Type.Optional(Type.Integer({ minimum: 1 })),
               allow_secure_field: Type.Optional(Type.Boolean()),
               dry_run: Type.Optional(Type.Boolean()),
             }),
@@ -1109,6 +1126,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
               ),
               url: Type.Optional(Type.String()),
               app: Type.Optional(Type.String()),
+              background: Type.Optional(Type.Boolean()),
             }),
             (args: DesktopMcpWindowsArgs) => cb.desktopWindows!(args),
           ),
@@ -1140,6 +1158,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
               element_id: Type.Optional(Type.String()),
               value: Type.Optional(Type.String()),
               fallback_click: Type.Optional(Type.Boolean()),
+              background: Type.Optional(Type.Boolean()),
             }),
             (args: DesktopMcpInspectArgs) => cb.desktopInspect!(args),
           ),
@@ -1261,9 +1280,21 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
             name: "desktop_batch",
             label: "批量执行多步桌面连招并观察结果",
             description:
-              "在单次调用内顺序执行 1-16 步桌面操作（mouse / keyboard / window / inspect_action / annotate / wait），遇失败、本机用户物理动鼠标抢占或 desktop_stop 立即中止并释放按键；支持 dry_run 预演、wait_after 等待稳定及 observe_after=true 直接带回动作后新截图。",
+              "在单次调用内顺序执行 1-24 步桌面操作：支持 Freefall 精简行命令 commands（如 ['click #e1', 'type #e2 \"hello\"', 'press Enter', 'scroll down 3', 'next tab']）或结构化 steps；支持 background=true（或 mode='background'）后台不抢物理光标操控、mode='guide' 纯视觉标注引导、wait_after 等待稳定及 observe_after=true 直接带回新截图与 element_table。",
             parameters: Type.Object({
-              steps: Type.Array(Type.Record(Type.String(), Type.Any()), { minItems: 1, maxItems: 16 }),
+              commands: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1, maxItems: 24 })),
+              steps: Type.Optional(Type.Array(Type.Record(Type.String(), Type.Any()), { minItems: 1, maxItems: 24 })),
+              mode: Type.Optional(
+                Type.Union([
+                  Type.Literal("drive"),
+                  Type.Literal("background"),
+                  Type.Literal("guide"),
+                  Type.Literal("dry_run"),
+                ]),
+              ),
+              background: Type.Optional(Type.Boolean()),
+              snapshot_id: Type.Optional(Type.String()),
+              target_pid: Type.Optional(Type.Integer({ minimum: 1 })),
               display_id: Type.Optional(Type.String()),
               observation_id: Type.Optional(Type.String()),
               interval_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 1000 })),

@@ -4247,24 +4247,20 @@ const OleAccApi& getOleAccApi() {
     return kApi;
 }
 
-bool isWinFocusedPasswordField() {
-    GUITHREADINFO gti{};
-    gti.cbSize = sizeof(gti);
-    if (!GetGUIThreadInfo(0, &gti) || !gti.hwndFocus) {
-        return false;
-    }
-    const LONG style = GetWindowLongW(gti.hwndFocus, GWL_STYLE);
+bool isWinHwndPasswordField(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    const LONG style = GetWindowLongW(hwnd, GWL_STYLE);
     if ((style & ES_PASSWORD) != 0) {
         return true;
     }
     DWORD_PTR pwdChar = 0;
-    if (SendMessageTimeoutW(gti.hwndFocus, EM_GETPASSWORDCHAR, 0, 0, SMTO_ABORTIFHUNG, 40, &pwdChar) && pwdChar != 0) {
+    if (SendMessageTimeoutW(hwnd, EM_GETPASSWORDCHAR, 0, 0, SMTO_ABORTIFHUNG, 40, &pwdChar) && pwdChar != 0) {
         return true;
     }
     const auto& accApi = getOleAccApi();
     if (accApi.fromWindow) {
         ComPtr<IAccessible> acc;
-        if (SUCCEEDED(accApi.fromWindow(gti.hwndFocus, static_cast<DWORD>(OBJID_CLIENT), IID_IAccessible, reinterpret_cast<void**>(acc.put()))) && acc) {
+        if (SUCCEEDED(accApi.fromWindow(hwnd, static_cast<DWORD>(OBJID_CLIENT), IID_IAccessible, reinterpret_cast<void**>(acc.put()))) && acc) {
             VARIANT varSelf{};
             varSelf.vt = VT_I4;
             varSelf.lVal = CHILDID_SELF;
@@ -4279,6 +4275,121 @@ bool isWinFocusedPasswordField() {
         }
     }
     return false;
+}
+
+bool isWinFocusedPasswordField() {
+    GUITHREADINFO gti{};
+    gti.cbSize = sizeof(gti);
+    if (!GetGUIThreadInfo(0, &gti) || !gti.hwndFocus) {
+        return false;
+    }
+    return isWinHwndPasswordField(gti.hwndFocus);
+}
+
+int maskWinVisiblePasswordFieldsInBgra(
+    std::vector<uint8_t>& bgra,
+    int outW,
+    int outH,
+    int srcPhysX,
+    int srcPhysY,
+    int srcPhysW,
+    int srcPhysH
+) {
+    if (bgra.empty() || outW <= 0 || outH <= 0 || srcPhysW <= 0 || srcPhysH <= 0) return 0;
+    std::vector<RECT> secureRects;
+
+    auto maybeCollectHwnd = [&](HWND h) {
+        if (!h || !IsWindowVisible(h)) return;
+        if (!isWinHwndPasswordField(h)) return;
+        RECT r{};
+        if (GetWindowRect(h, &r) && (r.right - r.left) > 2 && (r.bottom - r.top) > 2) {
+            secureRects.push_back(r);
+        }
+    };
+
+    GUITHREADINFO gti{};
+    gti.cbSize = sizeof(gti);
+    if (GetGUIThreadInfo(0, &gti) && gti.hwndFocus) {
+        maybeCollectHwnd(gti.hwndFocus);
+    }
+    if (HWND fg = GetForegroundWindow()) {
+        struct EnumCtx {
+            std::vector<HWND> list;
+        } ctx;
+        EnumChildWindows(fg, [](HWND child, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<EnumCtx*>(lp);
+            if (c->list.size() >= 96) return FALSE;
+            if (IsWindowVisible(child)) c->list.push_back(child);
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ctx));
+        for (HWND child : ctx.list) {
+            maybeCollectHwnd(child);
+        }
+    }
+
+    int masked = 0;
+    const RECT capRect{srcPhysX, srcPhysY, srcPhysX + srcPhysW, srcPhysY + srcPhysH};
+    for (const auto& sr : secureRects) {
+        RECT inter{};
+        if (!IntersectRect(&inter, &sr, &capRect)) continue;
+        const double sx = static_cast<double>(outW) / static_cast<double>(srcPhysW);
+        const double sy = static_cast<double>(outH) / static_cast<double>(srcPhysH);
+        const int x0 = std::max(0, static_cast<int>(std::floor((inter.left - srcPhysX) * sx)) - 2);
+        const int y0 = std::max(0, static_cast<int>(std::floor((inter.top - srcPhysY) * sy)) - 2);
+        const int x1 = std::min(outW, static_cast<int>(std::ceil((inter.right - srcPhysX) * sx)) + 2);
+        const int y1 = std::min(outH, static_cast<int>(std::ceil((inter.bottom - srcPhysY) * sy)) + 2);
+        if (x1 <= x0 || y1 <= y0) continue;
+        for (int y = y0; y < y1; ++y) {
+            uint8_t* row = bgra.data() + static_cast<size_t>(y) * static_cast<size_t>(outW) * 4;
+            for (int x = x0; x < x1; ++x) {
+                row[x * 4 + 0] = 0x18; // B
+                row[x * 4 + 1] = 0x13; // G
+                row[x * 4 + 2] = 0x11; // R
+                row[x * 4 + 3] = 0xFF; // A
+            }
+        }
+        ++masked;
+    }
+    return masked;
+}
+
+static std::atomic<HWND> gLastWinBackgroundHwnd{nullptr};
+
+HWND resolveWinTargetChildAtPoint(DWORD targetPid, POINT screenPt) {
+    if (HWND hit = WindowFromPoint(screenPt)) {
+        DWORD hitPid = 0;
+        GetWindowThreadProcessId(hit, &hitPid);
+        if (targetPid == 0 || hitPid == targetPid) {
+            return hit;
+        }
+    }
+    if (targetPid > 0) {
+        struct FindCtx {
+            DWORD pid;
+            POINT pt;
+            HWND best = nullptr;
+            HWND anyTop = nullptr;
+        } ctx{targetPid, screenPt};
+        EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<FindCtx*>(lp);
+            if (!IsWindowVisible(h)) return TRUE;
+            DWORD p = 0;
+            GetWindowThreadProcessId(h, &p);
+            if (p != c->pid) return TRUE;
+            if (!c->anyTop) c->anyTop = h;
+            RECT r{};
+            if (GetWindowRect(h, &r) && PtInRect(&r, c->pt)) {
+                POINT clientPt = c->pt;
+                ScreenToClient(h, &clientPt);
+                HWND child = ChildWindowFromPointEx(h, clientPt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
+                c->best = (child && IsWindow(child)) ? child : h;
+                return FALSE;
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ctx));
+        return ctx.best ? ctx.best : ctx.anyTop;
+    }
+    return gLastWinBackgroundHwnd.load(std::memory_order_relaxed);
 }
 
 void appendVkInput(std::vector<INPUT>& batch, WORD vk, bool extended, bool keyUp) {
@@ -4505,6 +4616,67 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
 
             const auto [absX, absY] = toVirtualAbs(targetPhysX, targetPhysY);
             const POINT hitPt{static_cast<LONG>(std::lround(targetPhysX)), static_cast<LONG>(std::lround(targetPhysY))};
+            const bool isBackground = ev.find("background") ? ev.find("background")->asBool(false) : false;
+            const bool checkOcclusion = ev.find("checkOcclusion") ? ev.find("checkOcclusion")->asBool(false) : false;
+            const DWORD expectedPid = ev.find("targetPid") ? static_cast<DWORD>(std::max(0, ev.find("targetPid")->asInt(0))) : 0;
+
+            if (!isBackground && checkOcclusion && expectedPid > 0 &&
+                (action == "click" || action == "double_click" || action == "down" || action == "drag")) {
+                if (HWND topHit = WindowFromPoint(hitPt)) {
+                    HWND topRoot = GetAncestor(topHit, GA_ROOT);
+                    if (!topRoot) topRoot = topHit;
+                    DWORD hitPid = 0;
+                    GetWindowThreadProcessId(topRoot, &hitPid);
+                    if (hitPid != 0 && hitPid != GetCurrentProcessId() && hitPid != expectedPid) {
+                        wchar_t titleBuf[128]{};
+                        GetWindowTextW(topRoot, titleBuf, 127);
+                        const std::string blocker = wideToUtf8(titleBuf);
+                        outError = blocker.empty() ? "off_target_window" : ("off_target_window:" + blocker);
+                        return false;
+                    }
+                }
+            }
+
+            if (isBackground) {
+                HWND targetHwnd = resolveWinTargetChildAtPoint(expectedPid, hitPt);
+                if (!targetHwnd || !IsWindow(targetHwnd)) {
+                    outError = "window_not_found";
+                    return false;
+                }
+                if (isHwndBlockedByUipi(targetHwnd)) {
+                    outError = "uipi_permission_denied";
+                    return false;
+                }
+                gLastWinBackgroundHwnd.store(targetHwnd, std::memory_order_relaxed);
+                POINT clientPt = hitPt;
+                ScreenToClient(targetHwnd, &clientPt);
+                const LPARAM lParam = MAKELPARAM(clientPt.x, clientPt.y);
+                const UINT downMsg = (btn == "right") ? WM_RBUTTONDOWN : (btn == "middle" ? WM_MBUTTONDOWN : WM_LBUTTONDOWN);
+                const UINT upMsg = (btn == "right") ? WM_RBUTTONUP : (btn == "middle" ? WM_MBUTTONUP : WM_LBUTTONUP);
+                const WPARAM wBtn = (btn == "right") ? MK_RBUTTON : (btn == "middle" ? MK_MBUTTON : MK_LBUTTON);
+                if (action == "click") {
+                    PostMessageW(targetHwnd, downMsg, wBtn, lParam);
+                    PostMessageW(targetHwnd, upMsg, 0, lParam);
+                } else if (action == "double_click") {
+                    PostMessageW(targetHwnd, downMsg, wBtn, lParam);
+                    PostMessageW(targetHwnd, upMsg, 0, lParam);
+                    PostMessageW(targetHwnd, (btn == "right") ? WM_RBUTTONDBLCLK : WM_LBUTTONDBLCLK, wBtn, lParam);
+                    PostMessageW(targetHwnd, upMsg, 0, lParam);
+                } else if (action == "down") {
+                    PostMessageW(targetHwnd, downMsg, wBtn, lParam);
+                } else if (action == "up") {
+                    PostMessageW(targetHwnd, upMsg, 0, lParam);
+                } else if (action == "scroll") {
+                    const int sy = ev.find("scrollY") ? ev.find("scrollY")->asInt(0) : 0;
+                    const int sx = ev.find("scrollX") ? ev.find("scrollX")->asInt(0) : 0;
+                    const LPARAM screenLp = MAKELPARAM(hitPt.x, hitPt.y);
+                    if (sy != 0) PostMessageW(targetHwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<SHORT>(sy)), screenLp);
+                    if (sx != 0) PostMessageW(targetHwnd, WM_MOUSEHWHEEL, MAKEWPARAM(0, static_cast<SHORT>(sx)), screenLp);
+                }
+                ++outApplied;
+                continue;
+            }
+
             if (isDualUipiBlocked(&hitPt)) {
                 outError = "uipi_permission_denied";
                 return false;
@@ -4619,6 +4791,53 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
             sendInputWithDesktopRetry(batch);
             ++outApplied;
         } else if (kind == "key") {
+            const bool isBackground = ev.find("background") ? ev.find("background")->asBool(false) : false;
+            const DWORD expectedPid = ev.find("targetPid") ? static_cast<DWORD>(std::max(0, ev.find("targetPid")->asInt(0))) : 0;
+            if (isBackground) {
+                HWND targetHwnd = gLastWinBackgroundHwnd.load(std::memory_order_relaxed);
+                if (expectedPid > 0) {
+                    DWORD curPid = 0;
+                    if (targetHwnd && IsWindow(targetHwnd)) GetWindowThreadProcessId(targetHwnd, &curPid);
+                    if (curPid != expectedPid) {
+                        targetHwnd = resolveWinTargetChildAtPoint(expectedPid, POINT{-32000, -32000});
+                    }
+                }
+                if (!targetHwnd || !IsWindow(targetHwnd)) {
+                    outError = "window_not_found";
+                    return false;
+                }
+                if (isHwndBlockedByUipi(targetHwnd)) {
+                    outError = "uipi_permission_denied";
+                    return false;
+                }
+                gLastWinBackgroundHwnd.store(targetHwnd, std::memory_order_relaxed);
+                const std::string action = ev.find("action") ? ev.find("action")->asString() : "";
+                if (action == "type") {
+                    const bool allowSecure = ev.find("allowSecureField") ? ev.find("allowSecureField")->asBool(false) : false;
+                    if (!allowSecure && isWinHwndPasswordField(targetHwnd)) {
+                        outError = "secure_field_refused";
+                        return false;
+                    }
+                    const std::wstring wide = utf8ToWide(ev.find("text") ? ev.find("text")->asString() : "");
+                    for (wchar_t ch : wide) {
+                        PostMessageW(targetHwnd, WM_CHAR, static_cast<WPARAM>(ch), 1);
+                    }
+                    if (!wide.empty()) ++outApplied;
+                    continue;
+                }
+                const std::string key = ev.find("key") ? ev.find("key")->asString() : "";
+                if (!key.empty()) {
+                    if (auto mapped = mapWinVirtualKey(key)) {
+                        if (action == "down" || action == "press") PostMessageW(targetHwnd, WM_KEYDOWN, mapped->vk, 1);
+                        if (action == "up" || action == "press") PostMessageW(targetHwnd, WM_KEYUP, mapped->vk, (1u << 30) | (1u << 31) | 1u);
+                        ++outApplied;
+                    } else if (action == "press") {
+                        for (wchar_t ch : utf8ToWide(key)) PostMessageW(targetHwnd, WM_CHAR, static_cast<WPARAM>(ch), 1);
+                        ++outApplied;
+                    }
+                }
+                continue;
+            }
             if (isDualUipiBlocked(nullptr)) {
                 outError = "uipi_permission_denied";
                 return false;
@@ -4680,11 +4899,42 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                 ++outApplied;
             }
         } else if (kind == "text") {
+            const bool isBackground = ev.find("background") ? ev.find("background")->asBool(false) : false;
+            const DWORD expectedPid = ev.find("targetPid") ? static_cast<DWORD>(std::max(0, ev.find("targetPid")->asInt(0))) : 0;
+            const bool allowSecure = ev.find("allowSecureField") ? ev.find("allowSecureField")->asBool(false) : false;
+            if (isBackground) {
+                HWND targetHwnd = gLastWinBackgroundHwnd.load(std::memory_order_relaxed);
+                if (expectedPid > 0) {
+                    DWORD curPid = 0;
+                    if (targetHwnd && IsWindow(targetHwnd)) GetWindowThreadProcessId(targetHwnd, &curPid);
+                    if (curPid != expectedPid) {
+                        targetHwnd = resolveWinTargetChildAtPoint(expectedPid, POINT{-32000, -32000});
+                    }
+                }
+                if (!targetHwnd || !IsWindow(targetHwnd)) {
+                    outError = "window_not_found";
+                    return false;
+                }
+                if (isHwndBlockedByUipi(targetHwnd)) {
+                    outError = "uipi_permission_denied";
+                    return false;
+                }
+                if (!allowSecure && isWinHwndPasswordField(targetHwnd)) {
+                    outError = "secure_field_refused";
+                    return false;
+                }
+                gLastWinBackgroundHwnd.store(targetHwnd, std::memory_order_relaxed);
+                const std::wstring wide = utf8ToWide(ev.find("text") ? ev.find("text")->asString() : "");
+                for (wchar_t ch : wide) {
+                    PostMessageW(targetHwnd, WM_CHAR, static_cast<WPARAM>(ch), 1);
+                }
+                if (!wide.empty()) ++outApplied;
+                continue;
+            }
             if (isDualUipiBlocked(nullptr)) {
                 outError = "uipi_permission_denied";
                 return false;
             }
-            const bool allowSecure = ev.find("allowSecureField") ? ev.find("allowSecureField")->asBool(false) : false;
             if (!allowSecure && isWinFocusedPasswordField()) {
                 outError = "secure_field_refused";
                 return false;
@@ -6871,6 +7121,9 @@ private:
         caps.emplace_back("release_inputs");
         caps.emplace_back("uipi_probe");
         caps.emplace_back("secure_field_guard");
+        caps.emplace_back("secure_field_mask");
+        caps.emplace_back("background_input");
+        caps.emplace_back("occlusion_guard");
         const auto& selfPriv = getSelfPrivilege();
         if (selfPriv.integrityRid >= SECURITY_MANDATORY_SYSTEM_RID) {
             caps.emplace_back("system_privilege");
@@ -6991,6 +7244,11 @@ private:
         if (showCursor) {
             compositeWin32CursorIntoBgra(bgra, outW, outH, srcPhysX, srcPhysY, srcPhysW, srcPhysH);
         }
+        const bool maskSecure = params.find("maskSecureFields") ? params.find("maskSecureFields")->asBool(true) : true;
+        int maskedSecureCount = 0;
+        if (maskSecure) {
+            maskedSecureCount = maskWinVisiblePasswordFieldsInBgra(bgra, outW, outH, srcPhysX, srcPhysY, srcPhysW, srcPhysH);
+        }
         const std::string frameHash = formatHex64(computeBgraHash(bgra.data(), outW, outH, outW * 4));
         const bool wantOcr = params.find("ocr") ? params.find("ocr")->asBool(false) : false;
 
@@ -7008,6 +7266,9 @@ private:
         res["height"] = outH;
         res["frameHash"] = frameHash;
         res["display"] = disp->toJson();
+        if (maskedSecureCount > 0) {
+            res["maskedSecureFields"] = maskedSecureCount;
+        }
         if (wantOcr) {
             res["ocrBlocks"] = JsonValue(collectWinVisibleTextBlocks(*disp, srcPhysX, srcPhysY, srcPhysW, srcPhysH));
         }

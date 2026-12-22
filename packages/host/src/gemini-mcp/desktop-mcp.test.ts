@@ -90,6 +90,8 @@ class MockMcpDesktopDriver implements DesktopHelperDriver {
   lastPhysicalInputAgeMs = 15_000;
   sessionLocked = false;
   failNativePress = false;
+  simulateOcclusionBlocker: string | undefined;
+  simulatedMaskedSecureFields = 1;
   mockWindows: DesktopHelperWindowInfo[] = [
     {
       windowId: "win-101",
@@ -159,6 +161,9 @@ class MockMcpDesktopDriver implements DesktopHelperDriver {
       originX: display.originX,
       originY: display.originY,
       frameHash,
+      ...(params.maskSecureFields !== false && this.simulatedMaskedSecureFields > 0
+        ? { maskedSecureFields: this.simulatedMaskedSecureFields }
+        : {}),
       ...(params.ocr
         ? {
             ocrBlocks: [
@@ -186,6 +191,14 @@ class MockMcpDesktopDriver implements DesktopHelperDriver {
   async stopStream(): Promise<void> {}
 
   async sendInput(params: DesktopHelperInputParams): Promise<void> {
+    if (this.simulateOcclusionBlocker) {
+      const hasOccludedForegroundClick = params.events.some(
+        (ev) => ev.kind === "mouse" && !ev.background && ev.checkOcclusion,
+      );
+      if (hasOccludedForegroundClick) {
+        throw new Error(`off_target_window:${this.simulateOcclusionBlocker}`);
+      }
+    }
     this.inputCalls.push(params);
   }
 
@@ -932,5 +945,155 @@ describe("Desktop Control MCP Tools (Gemini MCP & Orbis Bot Foreman MCP)", () =>
     });
     const abortedWait = await pendingWait;
     expect(abortedWait.isError).toBe(true);
+  });
+
+  it("aligns Freefall same-turn image+element_table fusion, compact line/instant commands DSL, non-intrusive background mode, chord guards, and Z-order occlusion checks (ADR-0127)", async () => {
+    const driver = new MockMcpDesktopDriver();
+    const desktop = new RemoteDesktopManager({ helper: driver, udpOptions: false });
+    managers.push(desktop);
+
+    // 1. Same-turn desktop_screenshot automatically fuses snapshot_id + compact element_table + masked_secure_fields + exclude_apps
+    const shotRes = await executeLocalMcpTool(
+      "desktop_screenshot",
+      {
+        display_id: "main-retina",
+        exclude_apps: ["1Password"],
+      },
+      { desktopControl: desktop },
+    );
+    expect(shotRes.isError).toBeUndefined();
+    expect(driver.screenshotCalls[0]).toMatchObject({
+      excludeApps: ["1Password"],
+      maskSecureFields: true,
+    });
+    const meta = JSON.parse((shotRes.content[1] as { type: "text"; text: string }).text);
+    expect(meta.snapshot_id).toMatch(/^snap_/);
+    expect(meta.excluded_apps).toEqual(["1Password"]);
+    expect(meta.masked_secure_fields).toBe(1);
+    expect(meta.element_count).toBe(3);
+    expect(meta.element_table[0]).toContain('#e1 AXButton "Deploy Now"');
+    expect(meta.element_table[1]).toContain('#e2 AXTextField "Search Filter"');
+    expect(meta.element_table[1]).toContain("[focused]");
+    expect(meta.element_table[2]).toContain("[secure]");
+
+    // 2. Background desktop_batch with compact Freefall commands[] + instant.py phrases (WITHOUT explicit snapshot_id!)
+    //    Even while the user is actively moving their physical mouse (lastPhysicalInputAgeMs = 60ms), background mode continues!
+    driver.lastPhysicalInputAgeMs = 60;
+    driver.inputCalls.length = 0;
+    driver.inspectCalls.length = 0;
+
+    const bgBatch = await executeLocalMcpTool(
+      "desktop_batch",
+      {
+        background: true,
+        interval_ms: 0,
+        observe_after: true,
+        commands: [
+          'type #e2 "orbis-v2"',
+          "click #e1",
+          "scroll down 2",
+          "next tab",
+        ],
+      },
+      { desktopControl: desktop },
+    );
+    expect(bgBatch.isError).toBeUndefined();
+    expect(bgBatch.content[0]?.type).toBe("image");
+    const bgSummary = JSON.parse((bgBatch.content[1] as { type: "text"; text: string }).text);
+    expect(bgSummary).toMatchObject({
+      ok: true,
+      mode: "background",
+      background: true,
+      completed_steps: 4,
+      total_steps: 4,
+    });
+    // Verify background key/scroll events carried background=true and targetPid=4242 (Chrome)
+    expect(driver.inputCalls.every((c) => c.events.every((e) => e.background === true && e.targetPid === 4242))).toBe(
+      true,
+    );
+    // Verify post-batch observation refreshed inline element_table in the same round-trip
+    expect(bgSummary.observation.element_table).toHaveLength(3);
+
+    // 3. Guide mode allows visual point/circle annotations on #e1 (even in view_only) and rejects mutating commands
+    await desktop.setPolicy({ mcpMode: "view_only" });
+    const guideOk = await executeLocalMcpTool(
+      "desktop_batch",
+      {
+        mode: "guide",
+        commands: ['point #e1 "Click Deploy Now"'],
+      },
+      { desktopControl: desktop },
+    );
+    expect(guideOk.isError).toBeUndefined();
+    expect(driver.annotateCalls).toHaveLength(1);
+    expect(driver.annotateCalls[0]!.shapes?.[0]).toMatchObject({
+      kind: "circle",
+      label: "Click Deploy Now",
+    });
+
+    const guideRefused = await executeLocalMcpTool(
+      "desktop_batch",
+      {
+        mode: "guide",
+        commands: ["click #e1"],
+      },
+      { desktopControl: desktop },
+    );
+    expect(guideRefused.isError).toBe(true);
+    expect((guideRefused.content[0] as { type: "text"; text: string }).text).toContain("Guide mode");
+
+    // 4. Dangerous session chords and background global shortcuts are refused
+    await desktop.setPolicy({ mcpMode: "full_control" });
+    if (process.platform === "darwin") {
+      const lockChord = await executeLocalMcpTool(
+        "desktop_keyboard",
+        { action: "hotkey", keys: ["ctrl", "cmd", "q"] },
+        { desktopControl: desktop },
+      );
+      expect(lockChord.isError).toBe(true);
+      expect((lockChord.content[0] as { type: "text"; text: string }).text).toContain("session_chord_refused");
+
+      const bgSpotlight = await executeLocalMcpTool(
+        "desktop_keyboard",
+        { action: "hotkey", keys: ["cmd", "space"], background: true, target_pid: 4242 },
+        { desktopControl: desktop },
+      );
+      expect(bgSpotlight.isError).toBe(true);
+      expect((bgSpotlight.content[0] as { type: "text"; text: string }).text).toContain(
+        "background_system_chord_refused",
+      );
+    }
+
+    // 5. Foreground Z-order occlusion check blocks blind misclicks when a notification/popup covers #e1
+    driver.simulateOcclusionBlocker = "Slack";
+    const occludedClick = await executeLocalMcpTool(
+      "desktop_mouse",
+      {
+        action: "click",
+        element_id: "#e1",
+      },
+      { desktopControl: desktop },
+    );
+    expect(occludedClick.isError).toBe(true);
+    expect((occludedClick.content[0] as { type: "text"; text: string }).text).toContain("off_target_window");
+    expect((occludedClick.content[0] as { type: "text"; text: string }).text).toContain("Slack");
+
+    // Switching to background=true bypasses foreground occlusion and clicks #e1 cleanly via AX press!
+    const unblockedBgClick = await executeLocalMcpTool(
+      "desktop_mouse",
+      {
+        action: "click",
+        element_id: "#e1",
+        background: true,
+      },
+      { desktopControl: desktop },
+    );
+    expect(unblockedBgClick.isError).toBeUndefined();
+    expect(JSON.parse((unblockedBgClick.content[0] as { type: "text"; text: string }).text)).toMatchObject({
+      ok: true,
+      background: true,
+      via: "ax-press",
+      element_id: "e1",
+    });
   });
 });

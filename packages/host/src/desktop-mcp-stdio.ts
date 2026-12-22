@@ -59,11 +59,11 @@ const SUPPORTED_MCP_PROTOCOL_VERSIONS = new Set([
 ]);
 
 export const LOCAL_DESKTOP_MCP_INSTRUCTIONS = [
-  "Orbis Local Desktop Control MCP (Skydive-inspired Computer Use over local stdio — no domain or OAuth required):",
-  "1. Prefer desktop_windows (list/activate/open_url/launch_app) and desktop_inspect (tree -> press/focus/set_value on e1..eN) for reliable native & Electron UI interaction; password fields are redacted and protected by default.",
-  "2. For visual grounding, call desktop_screenshot (supports since_observation_id frame-hash delta skip, region + zoom=true for full Retina/HiDPI physical pixels, and include_ocr=true). Pass observation_id to desktop_mouse / desktop_annotate / desktop_batch so cropped-region [0..1000] coordinates auto-project back onto the full display.",
-  "3. Combine multi-step sequences into desktop_batch with wait_after + observe_after=true in a single round-trip; batch execution automatically halts if the physical user moves the mouse/keyboard (human_input_takeover) and can be preempted in <15ms via desktop_stop.",
-  "4. Use desktop_annotate to draw click-through, capture-excluded visual highlights (circle/box/arrow/label) on screen without polluting subsequent screenshots.",
+  "Orbis Local Desktop Control MCP (Freefall & Skydive-aligned Computer Use over local stdio — no domain or OAuth required):",
+  "1. Same-turn Image + AX Element Table fusion: desktop_screenshot automatically returns snapshot_id + compact element_table lines (#e1..#eN Role \"Title\" @normX,normY) alongside the image, with visible password fields blacked out by default (and optional exclude_apps). You do NOT need a separate desktop_inspect round-trip before acting on #eN.",
+  "2. Prefer non-intrusive Background execution + compact line commands: pass background=true (or mode='background') and commands=['click #e1', 'type #e2 \"hello\"', 'press Enter', 'scroll down 3', 'next tab'] with observe_after=true to desktop_batch so actions execute via AX / PID-targeted events without hijacking the user's physical mouse or foreground focus.",
+  "3. Foreground Drive mode & safety: when background is false, clicks verify Z-order window occlusion (refusing off_target_window misclicks when a notification/popup covers the target), multi-step batches yield immediately on physical mouse/keyboard movement (human_input_takeover), session-lock/logout chords are blocked, and desktop_stop preempts any active batch/wait in <15ms.",
+  "4. Visual Tutor / Guide mode: use desktop_annotate (or desktop_batch with mode='guide' and 'point #e1 \"Click here\"') to draw click-through, capture-excluded visual highlights on screen without touching the user's cursor.",
 ].join("\n");
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
