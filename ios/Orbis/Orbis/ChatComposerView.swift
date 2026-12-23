@@ -1251,6 +1251,14 @@ struct ChatComposerView: View, Equatable {
         if let selectedCommand, !(next == "/" + selectedCommand || next.hasPrefix("/" + selectedCommand + " ")) {
             self.selectedCommand = nil
         }
+        if selectedCommand == nil, next.hasPrefix("/") {
+            let trimmed = next.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let matched = facts.commands.first(where: {
+                $0.name != "tree" && (next.hasPrefix("/" + $0.name + " ") || (trimmed == "/" + $0.name && $0.argument == nil))
+            }) {
+                self.selectedCommand = matched.name
+            }
+        }
         if deliveryChoices && next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             deliveryChoices = false
         }
