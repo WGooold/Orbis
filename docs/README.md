@@ -6,6 +6,7 @@ This directory is organized by authority and maintenance horizon. The root `READ
 
 ## Current references
 
+- [ADR-0130](adr/0130-remote-desktop-fullscreen-lifecycle-zoom-and-session-resume.md)：远程桌面全屏前后台切换手势自愈、有限值缩放几何契约与会话恢复对齐（`RD-LIFECYCLE-01`–`05`）；Android `stepDesktopPinchZoomPan` `Offset.Unspecified`/`NaN` 有限值净化、`surfaceEpoch + foregroundResumeEpoch` 双纪元 `pointerInput` 重启、`ON_RESUME` 沉浸横屏重申与后台暂停重组快重连守卫，以及 iOS 退后台 `UIGestureRecognizer` 复位、`Coordinator` 缩放绑定同步与容器 `.accessibilityElement(children: .contain)` 子节点保留，双端已合入 `main` 并通过模拟器实机级 UI 回归。
 - [ADR-0128](adr/0128-host-package-footprint-and-self-verifying-pruning.md)：Host 发行包体积无损收敛与自检裁剪守卫（`HOST-SLIM-01`–`04`）；第三方 `node_modules` 编译期死重过滤（完整保留上游许可与 `@orbis/*` `.js.map` / `claude-mod` `.ts` / 内置 `npm`）、带 QML 源码守卫与 Mach-O `otool -L` / PE 导入表自检的 Qt 冗余样式与孤立模块裁剪、以及 QuickJS Release Sync 单变体直连，macOS Release `OrbisHost.app` 实测从 `520.13 MiB`（`23,777` 文件 / `137` Mach-O）降至 `340.03 MiB`（`9,330` 文件 / `86` Mach-O，`-34.6%`）。
 - [ADR-0127](adr/0127-freefall-aligned-desktop-control-mcp.md)：对齐 Freefall 的同轮次 AX 无障碍树融合、后台窗口 PID 模式、`line`/`instant` 轨迹 DSL、遮挡守卫与密码框像素脱敏。
 - [ADR-0126](adr/0126-multi-account-automatic-subscription-switching.md)：跨 7 类订阅 Agent 家族的 Host 多账号自动轮换引擎、分池冷却自愈、Orbis Bot 派单前预故障转移与桌面端自动切号控制。
