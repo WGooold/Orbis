@@ -2137,6 +2137,115 @@ class RemoteDesktopTest {
         }
     }
 
+    @Test
+    fun dynamicLosslessTileOverlayBudgetRetainsFull4kAndPrunesCoveredSubtilesAndAheadTileRequestsPli() {
+        val dummyImage = java.lang.reflect.Proxy.newProxyInstance(
+            androidx.compose.ui.graphics.ImageBitmap::class.java.classLoader,
+            arrayOf(androidx.compose.ui.graphics.ImageBitmap::class.java),
+        ) { _, method, _ ->
+            when (method.returnType) {
+                Int::class.javaPrimitiveType -> 1
+                Boolean::class.javaPrimitiveType -> false
+                else -> null
+            }
+        } as androidx.compose.ui.graphics.ImageBitmap
+
+        // 1. Verify full-screen 3840x2160 (12 feathered 4x4 boxes = ~33.4 MiB) retains 100% of tiles (0% top-of-screen eviction!)
+        val w = 3840
+        val h = 2160
+        assertTrue(computeMaxActiveLosslessTileBytes(w, h) >= 42 * 1024 * 1024)
+        var tiles: List<RemoteDesktopRenderedLosslessTile> = emptyList()
+        val boxCoords = listOf(
+            intArrayOf(0, 0, 1040, 1040),
+            intArrayOf(1008, 0, 1056, 1040),
+            intArrayOf(2032, 0, 1056, 1040),
+            intArrayOf(3056, 0, 784, 1040),
+            intArrayOf(0, 1008, 1040, 1056),
+            intArrayOf(1008, 1008, 1056, 1056),
+            intArrayOf(2032, 1008, 1056, 1056),
+            intArrayOf(3056, 1008, 784, 1056),
+            intArrayOf(0, 2032, 1040, 128),
+            intArrayOf(1008, 2032, 1056, 128),
+            intArrayOf(2032, 2032, 1056, 128),
+            intArrayOf(3056, 2032, 784, 128),
+        )
+        for (c in boxCoords) {
+            tiles = mergeRenderedLosslessTile(
+                existingTiles = tiles,
+                activeBaseVideoSeq = 42L,
+                incoming = RemoteDesktopRenderedLosslessTile(
+                    baseVideoSeq = 42L,
+                    canvasWidth = w,
+                    canvasHeight = h,
+                    tileX = c[0],
+                    tileY = c[1],
+                    tileW = c[2],
+                    tileH = c[3],
+                    image = dummyImage,
+                    approxBytes = c[2] * c[3] * 4,
+                ),
+            )
+        }
+        assertEquals(12, tiles.size)
+        assertEquals(0, tiles.first().tileX)
+        assertEquals(0, tiles.first().tileY)
+
+        // 2. Verify covered sub-tiles are pruned immediately when a larger merged tile covers them
+        var subList: List<RemoteDesktopRenderedLosslessTile> = emptyList()
+        subList = mergeRenderedLosslessTile(
+            subList,
+            77L,
+            RemoteDesktopRenderedLosslessTile(77L, 2560, 1440, 0, 0, 272, 272, dummyImage, 272 * 272 * 4),
+        )
+        subList = mergeRenderedLosslessTile(
+            subList,
+            77L,
+            RemoteDesktopRenderedLosslessTile(77L, 2560, 1440, 240, 0, 288, 272, dummyImage, 288 * 272 * 4),
+        )
+        assertEquals(2, subList.size)
+        subList = mergeRenderedLosslessTile(
+            subList,
+            77L,
+            RemoteDesktopRenderedLosslessTile(77L, 2560, 1440, 0, 0, 1040, 1040, dummyImage, 1040 * 1040 * 4),
+        )
+        assertEquals(1, subList.size)
+        assertEquals(1040, subList.single().tileW)
+
+        // 3. Verify ahead lossless tile (`baseVideoSeq > lastProcessedSeq` while not waitingForKeyframe) triggers PLI recovery
+        assertTrue(
+            shouldRequestKeyframeOnAheadLosslessTile(
+                waitingForKeyframe = false,
+                pendingOutputSeq = -1L,
+                lastProcessedSeq = 14L,
+                tileBaseVideoSeq = 15L,
+            ),
+        )
+        assertFalse(
+            shouldRequestKeyframeOnAheadLosslessTile(
+                waitingForKeyframe = false,
+                pendingOutputSeq = 15L,
+                lastProcessedSeq = 15L,
+                tileBaseVideoSeq = 15L,
+            ),
+        )
+        assertFalse(
+            shouldRequestKeyframeOnAheadLosslessTile(
+                waitingForKeyframe = true,
+                pendingOutputSeq = -1L,
+                lastProcessedSeq = 14L,
+                tileBaseVideoSeq = 15L,
+            ),
+        )
+        assertFalse(
+            shouldRequestKeyframeOnAheadLosslessTile(
+                waitingForKeyframe = false,
+                pendingOutputSeq = -1L,
+                lastProcessedSeq = 14L,
+                tileBaseVideoSeq = 13L,
+            ),
+        )
+    }
+
     private fun assertThrowsIllegalArg(block: () -> Unit) {
         var threw = false
         try {

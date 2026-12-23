@@ -3322,4 +3322,211 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
       udp.close();
     }
   });
+
+  it("paces multi-tile stillness bursts smoothly, preempts queued png_tile chunks on motion, ignores 1st-round tile NACKs for MTU blackhole, and self-heals lost or pre-seal-dropped tail frames before stillness", async () => {
+    let nowMs = 20_000;
+    let tailStallAlerts = 0;
+    let fallbackCount = 0;
+    const peerSock = createSocket("udp4");
+    const rxMedia: Array<{ at: number; frameSeq: number; chunkIndex: number; chunkCount: number; len: number }> = [];
+    await new Promise<void>((resolve, reject) => {
+      peerSock.once("error", reject);
+      peerSock.bind(0, "127.0.0.1", () => resolve());
+    });
+    const udp = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1",
+      bindAddress6: false,
+      includeLoopbackCandidates: true,
+      stunServers: false,
+      natPmpGateway: false,
+      peerMaxDatagramBytes: 1472,
+      now: () => nowMs,
+      onUnackedTailStall: () => {
+        tailStallAlerts += 1;
+      },
+      onFallback: () => {
+        fallbackCount += 1;
+      },
+    });
+    try {
+      const offer = udp.offer;
+      const hostCand = offer.candidates.find((c) => c.address === "127.0.0.1")!;
+      peerSock.on("message", (msg) => {
+        if (msg.length >= 28 && msg[4] === 3) {
+          const decoded = decodeUdpMediaChunk(msg, offer.sessionKey);
+          rxMedia.push({
+            at: nowMs,
+            frameSeq: decoded.frameSeq >>> 0,
+            chunkIndex: decoded.chunkIndex,
+            chunkCount: decoded.chunkCount,
+            len: msg.length,
+          });
+        }
+      });
+
+      // Activate and upgrade DPLPMTUD to 1472B (1. padded 1472B probe -> 2. verifiedMaxDatagramBytes=1472 confirmation)
+      peerSock.send(
+        encodeUdpHandshakePing(offer.sessionKey, offer.token, 1, { padToDatagramBytes: 1472 }),
+        hostCand.port,
+        hostCand.address,
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      peerSock.send(
+        encodeUdpHandshakePing(offer.sessionKey, offer.token, 2, { verifiedMaxDatagramBytes: 1472 }),
+        hostCand.port,
+        hostCand.address,
+      );
+      await vi.waitFor(() => expect(udp.effectiveMaxDatagramBytes).toBe(1472));
+
+      // Send and ACK initial video frame 10 so `#lastUdpAckedSeq >= 0`
+      expect(udp.sendMediaFrame(10, Buffer.from([0x4f, 0x52, 0x42, 0x44, 1, 1, 0, 1]), { keyframe: true })).toBe(true);
+      await vi.waitFor(() => expect(rxMedia.some((m) => m.frameSeq === 10)).toBe(true));
+      udp.noteFrameAck(10);
+      rxMedia.length = 0;
+
+      // 1. Stillness burst: 4 large png_tiles (~120KB each = ~84 chunks each on LAN threshold=48) arrive synchronously.
+      // Tile 2..4 MUST NOT synchronously flush Tile 1..3 unpaced, and a live motion P-frame arriving immediately MUST
+      // preempt unsent queued png_tile chunks instead of being blocked behind 280+ obsolete tile packets!
+      nowMs += 250; // >= 200ms stillness
+      for (let t = 1; t <= 4; t += 1) {
+        const tileBuf = Buffer.alloc(120_000, t);
+        tileBuf.set([0x4f, 0x52, 0x42, 0x44, 3, 0], 0);
+        expect(udp.sendMediaFrame((REMOTE_DESKTOP_TILE_SEQ_FLAG | t) >>> 0, tileBuf, { trackAck: false })).toBe(true);
+      }
+
+      // Now simulate live mouse motion delta P-frame (seq = 11) arriving while Tiles 2..4 (~288 chunks) are queued in pacer:
+      // seq = 11 must preempt queued tiles without flushing all ~336 tile chunks!
+      const p11 = Buffer.from([0x4f, 0x52, 0x42, 0x44, 1, 0, 0x41, 0x99]);
+      expect(udp.sendMediaFrame(11, p11, { keyframe: false })).toBe(true);
+      await vi.waitFor(() => expect(rxMedia.some((m) => m.frameSeq === 11)).toBe(true));
+      const sentTileChunksBeforeMotion = rxMedia.filter((m) => (m.frameSeq & REMOTE_DESKTOP_TILE_SEQ_FLAG) !== 0).length;
+      // Only Tile 1's initial 48-chunk LAN burst (plus at most 1 pacer tick = <= 64 chunks) went on wire; ~288 queued tile chunks were preempted!
+      expect(sentTileChunksBeforeMotion).toBeLessThanOrEqual(64);
+
+      // First-round NACK of 16 oversized tile chunks during stillness MUST NOT falsely step down DPLPMTUD 1472B -> 1200B!
+      const tile1Seq = (REMOTE_DESKTOP_TILE_SEQ_FLAG | 1) >>> 0;
+      const round1TileNacks = Array.from({ length: 16 }, (_, idx) => ({ frameSeq: tile1Seq, chunkIndex: idx }));
+      peerSock.send(encodeUdpChunkNack(offer.sessionKey, offer.token, round1TileNacks), hostCand.port, hostCand.address);
+      await new Promise((r) => setTimeout(r, 15));
+      expect(udp.effectiveMaxDatagramBytes).toBe(1472);
+
+      // 2. Suppose a 60fps 220ms settling tail (`13` delta P-frames `seq = 11..23`, `>= 4` frames!) was lost right before stillness pause:
+      // At +280ms while PINGs are alive, Host MUST keep 1472B DPLPMTUD intact (packets < 1200B!) and fire `onUnackedTailStall` to emit a recovery IDR!
+      for (let s = 12; s <= 23; s += 1) {
+        expect(udp.sendMediaFrame(s, Buffer.from([0x4f, 0x52, 0x42, 0x44, 1, 0, 0x41, s]), { keyframe: false })).toBe(true);
+      }
+      nowMs += 280;
+      peerSock.send(encodeUdpHandshakePing(offer.sessionKey, offer.token, 3, { verifiedMaxDatagramBytes: 1472 }), hostCand.port, hostCand.address);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(udp.checkLiveness()).toBe(true);
+      expect(udp.effectiveMaxDatagramBytes).toBe(1472);
+      expect(tailStallAlerts).toBe(1);
+      expect(fallbackCount).toBe(0);
+    } finally {
+      peerSock.close();
+      udp.close();
+    }
+
+    // 3. Pre-seal drop right before stillness inside the 180ms keyframe cooldown self-heals via deferred retry / png_tile wakeup!
+    let clockMs = 10_000;
+    let bulkRoom = true;
+    const helper = new MockDesktopHelperDriver();
+    const manager = new RemoteDesktopManager({
+      helper,
+      now: () => clockMs,
+      udpOptions: false,
+      sendMessage: () => {},
+      publishBinary: () => bulkRoom,
+      canSendBulk: () => bulkRoom,
+      getDevicePath: () => "relay",
+    });
+    try {
+      const sid = "orbis-desktop:stillness-preseal-heal";
+      await manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-ps-start",
+        sessionId: sid,
+        quality: "auto",
+        controlEnabled: true,
+        supportsLosslessTiles: true,
+      });
+      // Request a keyframe via PLI at t0 so `#lastKeyframeRequestedAtMs` is hot (< 180ms cooldown)
+      helper.emitFrame({
+        codec: "h264",
+        keyframe: true,
+        seq: 1,
+        timestampMs: 100,
+        data: Uint8Array.from([0, 0, 0, 1, 0x65, 1]),
+      });
+      await manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.frame.ack",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: sid,
+        lastSeq: 1,
+        requestKeyframe: true,
+      });
+      const kfReqsAfterPli = helper.configuredStreams.filter((c) => c.requestKeyframe === true).length;
+
+      // Deliver IDR seq=2 and ACK it at +40ms (still inside 180ms cooldown!)
+      clockMs += 40;
+      helper.emitFrame({
+        codec: "h264",
+        keyframe: true,
+        seq: 2,
+        timestampMs: 140,
+        data: Uint8Array.from([0, 0, 0, 1, 0x65, 2]),
+      });
+      await manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.frame.ack",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: sid,
+        lastSeq: 2,
+        decodeMs: 4,
+      });
+
+      // Block bulk lane briefly at +60ms so tail motion P-frame seq=3 is pre-seal dropped (`needsKeyframe = true`, `inFlightFrames = []`)!
+      clockMs += 20;
+      bulkRoom = false;
+      helper.emitFrame({
+        codec: "h264",
+        keyframe: false,
+        seq: 3,
+        timestampMs: 160,
+        data: Uint8Array.from([0, 0, 0, 1, 0x41, 3]),
+      });
+      bulkRoom = true;
+
+      // Helper pauses H.264 for stillness and emits a png_tile at +120ms (still inside 180ms cooldown from t0 -> schedules deferred retry!)
+      clockMs += 60;
+      const pngBytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+      helper.emitFrame({
+        codec: "png_tile",
+        keyframe: false,
+        width: 1600,
+        height: 900,
+        scalePercent: 100,
+        seq: (REMOTE_DESKTOP_TILE_SEQ_FLAG | 1) >>> 0,
+        timestampMs: 220,
+        data: encodeRemoteDesktopLosslessTilePayload({
+          baseVideoSeq: 3,
+          tileX: 0,
+          tileY: 0,
+          tileW: 64,
+          tileH: 64,
+          pngData: pngBytes,
+        }),
+      });
+
+      // Once cooldown expires, deferred retry MUST automatically request a recovery keyframe even with 0 further helper frames!
+      clockMs += 120;
+      await vi.waitFor(() =>
+        expect(helper.configuredStreams.filter((c) => c.requestKeyframe === true).length).toBeGreaterThan(
+          kfReqsAfterPli,
+        ),
+      );
+    } finally {
+      await manager.close();
+    }
+  });
 });

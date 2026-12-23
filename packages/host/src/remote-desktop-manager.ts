@@ -691,6 +691,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
   }
 
   #resetStreamTracking(): void {
+    this.#clearKeyframeRetryTimer();
     this.#helperStreamDisplayId = undefined;
     this.#activeStreamCodec = undefined;
     this.#appliedHelperConfig = undefined;
@@ -833,6 +834,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
   #startingStreamCount = 0;
   #keyframeRequestInFlight = false;
   #lastKeyframeRequestedAtMs = -Infinity;
+  #keyframeRetryTimer: ReturnType<typeof setTimeout> | undefined;
   #mcpInFlightCount = 0;
   #mcpLastActiveAt: number | null = null;
   #closed = false;
@@ -1213,6 +1215,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
 
   async close(): Promise<void> {
     this.#closed = true;
+    this.#clearKeyframeRetryTimer();
     this.#bumpGlobalGeneration();
     await this.disconnectAllSessions("disconnected");
   }
@@ -1444,6 +1447,19 @@ export class RemoteDesktopManager implements DesktopMcpController {
             ) {
               // Oversized (>1200B) H.264 frames were dropped by an MTU blackhole before step-down:
               // clear stale in-flight entries and request an immediate 1200B-sliced IDR keyframe!
+              session.inFlightFrames.length = 0;
+              session.needsKeyframe = true;
+              this.#requestHelperKeyframe(this.#now(), true);
+            }
+          },
+          onUnackedTailStall: () => {
+            if (
+              this.#sessions.get(deviceId) === session &&
+              session.transportMode === "udp_p2p" &&
+              session.codec === "h264"
+            ) {
+              // A single tail P-frame was lost right before `losslessTiles` paused idle H.264 output:
+              // self-heal via a fresh IDR keyframe so UDP P2P never falsely hits the 1,500ms blackhole ban!
               session.inFlightFrames.length = 0;
               session.needsKeyframe = true;
               this.#requestHelperKeyframe(this.#now(), true);
@@ -2399,7 +2415,17 @@ export class RemoteDesktopManager implements DesktopMcpController {
       // Progressive alpha-feathered lossless still-tile refinement (`ORBD codec=3`):
       // Strictly gated to negotiated peers (`supportsLosslessTiles === true`), best-effort without
       // perturbing H.264 flight credit, ABR statistics, or `needsKeyframe` state.
-      if (!session.supportsLosslessTiles || session.needsKeyframe) {
+      if (!session.supportsLosslessTiles) {
+        return;
+      }
+      if (session.needsKeyframe) {
+        if (
+          session.codec === "h264" &&
+          this.#hasFlightCredit(session, REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES, now) &&
+          this.#hasTransportRoom(session, REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES)
+        ) {
+          this.#requestHelperKeyframe(now);
+        }
         return;
       }
       if (session.transportMode === "udp_p2p" && session.udp?.isActive) {
@@ -2597,11 +2623,50 @@ export class RemoteDesktopManager implements DesktopMcpController {
     return this.#transport?.canSendBulk(session.deviceId, estimatedArtifactBytes) ?? false;
   }
 
+  #clearKeyframeRetryTimer(): void {
+    if (this.#keyframeRetryTimer !== undefined) {
+      clearTimeout(this.#keyframeRetryTimer);
+      this.#keyframeRetryTimer = undefined;
+    }
+  }
+
+  #anySessionNeedsKeyframe(): boolean {
+    for (const s of this.#sessions.values()) {
+      if (s.codec === "h264" && s.needsKeyframe) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #scheduleDeferredKeyframeRetry(delayMs: number): void {
+    if (this.#closed || this.#keyframeRetryTimer !== undefined || this.#sessions.size === 0) return;
+    const waitMs = Math.max(15, Math.ceil(delayMs));
+    const timer = setTimeout(() => {
+      this.#keyframeRetryTimer = undefined;
+      if (this.#closed || !this.#anySessionNeedsKeyframe()) return;
+      this.#requestHelperKeyframe(this.#now(), false);
+    }, waitMs);
+    timer.unref?.();
+    this.#keyframeRetryTimer = timer;
+  }
+
   #requestHelperKeyframe(now = this.#now(), force = false): void {
-    if (this.#keyframeRequestInFlight || this.#sessions.size === 0) return;
-    if (!force && now - this.#lastKeyframeRequestedAtMs < REMOTE_DESKTOP_KEYFRAME_MIN_INTERVAL_MS) {
+    if (this.#closed || this.#sessions.size === 0) return;
+    if (this.#keyframeRequestInFlight) {
+      if (this.#anySessionNeedsKeyframe()) {
+        this.#scheduleDeferredKeyframeRetry(40);
+      }
       return;
     }
+    const elapsed = now - this.#lastKeyframeRequestedAtMs;
+    if (!force && elapsed < REMOTE_DESKTOP_KEYFRAME_MIN_INTERVAL_MS) {
+      if (this.#anySessionNeedsKeyframe()) {
+        this.#scheduleDeferredKeyframeRetry(REMOTE_DESKTOP_KEYFRAME_MIN_INTERVAL_MS - elapsed);
+      }
+      return;
+    }
+    this.#clearKeyframeRetryTimer();
     this.#lastKeyframeRequestedAtMs = now;
     this.#keyframeRequestInFlight = true;
     void this.#helper
@@ -2609,6 +2674,11 @@ export class RemoteDesktopManager implements DesktopMcpController {
       .catch(() => {})
       .finally(() => {
         this.#keyframeRequestInFlight = false;
+        if (!this.#closed && this.#anySessionNeedsKeyframe()) {
+          const afterNow = this.#now();
+          const remain = REMOTE_DESKTOP_KEYFRAME_MIN_INTERVAL_MS - (afterNow - this.#lastKeyframeRequestedAtMs);
+          this.#scheduleDeferredKeyframeRetry(Math.max(15, remain));
+        }
       });
   }
 

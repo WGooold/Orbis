@@ -4463,8 +4463,6 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
     private var activeTileBaseVideoSeq: UInt32?
     private var activeLosslessTiles: [ActiveLosslessTileEntry] = []
     private var activeLosslessTileBytes: Int = 0
-    private static let maxActiveLosslessTiles = 16
-    private static let maxActiveLosslessTileBytes = 8 * 1024 * 1024
     private var foregroundObserver: NSObjectProtocol?
     private var onZoomChanged: ((CGFloat) -> Void)?
 
@@ -4752,12 +4750,18 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
             activeTileBaseVideoSeq = tile.baseVideoSeq
         }
 
-        // Remove any older tile occupying the exact same rectangle so repeated stillness passes never stack layers
+        // Remove any older tile covered by (or occupying the same rectangle as) the incoming tile so layers never stack
         activeLosslessTiles.removeAll { existing in
-            if existing.tileX == tile.tileX &&
-                existing.tileY == tile.tileY &&
-                existing.tileW == tile.tileW &&
-                existing.tileH == tile.tileH {
+            if isLosslessTileCoveredBy(
+                existingX: existing.tileX,
+                existingY: existing.tileY,
+                existingW: existing.tileW,
+                existingH: existing.tileH,
+                coverX: tile.tileX,
+                coverY: tile.tileY,
+                coverW: tile.tileW,
+                coverH: tile.tileH
+            ) {
                 existing.layer.removeFromSuperlayer()
                 activeLosslessTileBytes = max(0, activeLosslessTileBytes - existing.pixelBytes)
                 return true
@@ -4765,10 +4769,14 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
             return false
         }
 
+        let maxTileBytes = computeMaxActiveLosslessTileBytes(
+            canvasWidth: tile.canvasWidth,
+            canvasHeight: tile.canvasHeight
+        )
         let newBytes = max(1, tile.tileW * tile.tileH * 4)
         while !activeLosslessTiles.isEmpty &&
-            (activeLosslessTiles.count >= Self.maxActiveLosslessTiles ||
-                activeLosslessTileBytes + newBytes > Self.maxActiveLosslessTileBytes) {
+            (activeLosslessTiles.count >= remoteDesktopMaxActiveLosslessTiles ||
+                activeLosslessTileBytes + newBytes > maxTileBytes) {
             let evicted = activeLosslessTiles.removeFirst()
             evicted.layer.removeFromSuperlayer()
             activeLosslessTileBytes = max(0, activeLosslessTileBytes - evicted.pixelBytes)

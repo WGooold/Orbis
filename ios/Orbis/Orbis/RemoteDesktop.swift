@@ -21,6 +21,36 @@ let remoteDesktopTransferPrefix = "orbis-desktop:"
 let remoteDesktopMediaHeaderBytes = 20
 let remoteDesktopLosslessTileHeaderBytes = 12
 let remoteDesktopTileSeqFlag: UInt32 = 0x8000_0000
+let remoteDesktopMaxActiveLosslessTiles = 144
+let remoteDesktopMinActiveLosslessTileBytes = 16 * 1024 * 1024
+let remoteDesktopMaxActiveLosslessTileBytes = 64 * 1024 * 1024
+
+func computeMaxActiveLosslessTileBytes(canvasWidth: Int, canvasHeight: Int) -> Int {
+    let safeW = Int64(max(1, canvasWidth))
+    let safeH = Int64(max(1, canvasHeight))
+    let withCollarHeadroom = (safeW * safeH * 4 * 14) / 10
+    let clamped = min(
+        Int64(remoteDesktopMaxActiveLosslessTileBytes),
+        max(Int64(remoteDesktopMinActiveLosslessTileBytes), withCollarHeadroom)
+    )
+    return Int(clamped)
+}
+
+func isLosslessTileCoveredBy(
+    existingX: Int,
+    existingY: Int,
+    existingW: Int,
+    existingH: Int,
+    coverX: Int,
+    coverY: Int,
+    coverW: Int,
+    coverH: Int
+) -> Bool {
+    existingX >= coverX
+        && existingY >= coverY
+        && (existingX + existingW) <= (coverX + coverW)
+        && (existingY + existingH) <= (coverY + coverH)
+}
 let remoteDesktopAudioHeaderBytes = 16
 let remoteDesktopMaxFrameBytes = 960 * 1024
 let remoteDesktopMaxAudioPacketBytes = 16 * 1024
@@ -2935,9 +2965,9 @@ final class RemoteDesktopUdpClient {
             self.symmetricKey = key
             self.stopped = false
             self.pingCount = 0
+            self.resetPathOptimizationsOnQueue(notifyBaseline: true)
             self.verifiedPeer = nil
             self.verifiedSockFd = -1
-            self.resetPathOptimizationsOnQueue(notifyBaseline: false)
             self.lastInboundAtNs = 0
             self.lastMediaInboundAtNs = 0
             self.flushAllHeldFrames()
@@ -3533,9 +3563,9 @@ final class RemoteDesktopUdpClient {
             markedActive = false
             onActiveChanged?(false)
         }
+        resetPathOptimizationsOnQueue(notifyBaseline: true)
         verifiedPeer = nil
         verifiedSockFd = -1
-        resetPathOptimizationsOnQueue(notifyBaseline: true)
         pingCount = 0
         advertisedLocalSignature = nil
         bindSocketsOnQueue()
@@ -3694,8 +3724,14 @@ final class RemoteDesktopUdpClient {
     }
 
     private func resetPathOptimizationsOnQueue(notifyBaseline: Bool) {
-        if verifiedSockFd >= 0, let peer = verifiedPeer {
-            applySocketSteadyQos(fd: verifiedSockFd, isIPv6: peer.isIPv6, enableCs4: false)
+        if sock4 >= 0 {
+            applySocketSteadyQos(fd: sock4, isIPv6: false, enableCs4: false)
+        }
+        if overlaySock4 >= 0 {
+            applySocketSteadyQos(fd: overlaySock4, isIPv6: false, enableCs4: false)
+        }
+        if sock6 >= 0 {
+            applySocketSteadyQos(fd: sock6, isIPv6: true, enableCs4: false)
         }
         let hadElevatedMtu = verifiedMaxDatagramBytes > RemoteDesktopUdpPacket.maxDatagramBytes
         verifiedMaxDatagramBytes = RemoteDesktopUdpPacket.maxDatagramBytes
@@ -4456,8 +4492,19 @@ final class RemoteDesktopVideoDecoder {
         }
 
         if frame.isLosslessTile {
+            guard let tile = try? frame.losslessTilePayload() else {
+                return
+            }
+            if !awaitingKeyframe,
+               let lastSeq = lastProcessedSeq,
+               tile.baseVideoSeq != lastSeq,
+               (tile.baseVideoSeq &- lastSeq) > 0,
+               (tile.baseVideoSeq &- lastSeq) < 0x8000_0000 {
+                awaitingKeyframe = true
+                onFrameAck?(sessionId, Int(lastSeq), 0, true)
+                return
+            }
             guard !awaitingKeyframe,
-                  let tile = try? frame.losslessTilePayload(),
                   let curVideoSeq = lastDecodedSeq,
                   tile.baseVideoSeq == curVideoSeq else {
                 return

@@ -1582,6 +1582,8 @@ export interface RemoteDesktopUdpTransportOptions {
   peerMaxDatagramBytes?: number;
   /** Invoked whenever RFC 8899 DPLPMTUD verification or fast blackhole step-down updates the effective UDP datagram size. */
   onMtuUpdated?: (effectiveMaxDatagramBytes: number) => void;
+  /** Invoked when 1..3 tail frames sent onto an already-verified UDP path remain un-ACKed past stillness (e.g. single tail P-frame lost before idle pause). */
+  onUnackedTailStall?: () => void;
   /** Invoked when a valid authenticated UDP handshake ping locks onto the mobile peer. */
   onActivated?: (peer: RemoteDesktopUdpPeerEndpoint) => void;
   /** Invoked when asynchronous STUN `srflx` discovery adds new public candidates or refines NAT classification. */
@@ -1623,7 +1625,7 @@ export class RemoteDesktopUdpTransport {
   readonly #token: string;
   readonly #mediaNoncePrefix: Buffer;
   readonly #chunkCache = new Map<number, CachedUdpMediaSlice>();
-  readonly #unackedUdpFrames = new Map<number, number>();
+  readonly #unackedUdpFrames = new Map<number, { sentAt: number; maxDatagramBytes: number }>();
   readonly #seenReliableControlSeqs = new Set<number>();
   readonly #pendingStunTx = new Map<string, string>();
   readonly #srflxSamples: Array<{ serverKey: string; address: string; port: number }> = [];
@@ -1665,6 +1667,7 @@ export class RemoteDesktopUdpTransport {
   #lastMediaProgressAt = 0;
   #firstUdpFrameSeq: number | null = null;
   #lastUdpAckedSeq = -1;
+  #lastTailStallNotifiedAt = -Infinity;
   #peerMaxDatagramBytes = REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES;
   #effectiveMaxDatagramBytes = REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES;
   static readonly #MTU_BLACKHOLE_COOLDOWN_MS = 60_000;
@@ -2247,28 +2250,52 @@ export class RemoteDesktopUdpTransport {
     if (!this.isActive || !this.checkLiveness()) return false;
     if (rawOrbdPayload.byteLength < 1) return false;
 
-    const isKeyframe =
-      options?.keyframe ??
-      (rawOrbdPayload.byteLength >= 6 &&
+    const isLosslessTile =
+      (frameSeq >>> 0) >= 0x8000_0000 ||
+      (rawOrbdPayload.byteLength >= 5 &&
         rawOrbdPayload[0] === 0x4f &&
         rawOrbdPayload[1] === 0x52 &&
         rawOrbdPayload[2] === 0x42 &&
         rawOrbdPayload[3] === 0x44 &&
-        rawOrbdPayload[4] !== 3 &&
-        rawOrbdPayload[5] === 1);
+        rawOrbdPayload[4] === 3);
 
-    if (isKeyframe && this.#pendingPacedChunks.length > 0) {
-      // A fresh IDR keyframe supersedes any unsent paced chunks from older frames: drop them before the wire!
-      const droppedSeqs = new Set<number>();
-      for (const item of this.#pendingPacedChunks) {
-        if (item.frameSeq < frameSeq) droppedSeqs.add(item.frameSeq);
+    const isKeyframe =
+      !isLosslessTile &&
+      (options?.keyframe ??
+        (rawOrbdPayload.byteLength >= 6 &&
+          rawOrbdPayload[0] === 0x4f &&
+          rawOrbdPayload[1] === 0x52 &&
+          rawOrbdPayload[2] === 0x42 &&
+          rawOrbdPayload[3] === 0x44 &&
+          rawOrbdPayload[4] !== 3 &&
+          rawOrbdPayload[5] === 1));
+
+    if (!isLosslessTile && this.#pendingPacedChunks.length > 0) {
+      // Live video motion always preempts any unsent Build-to-Lossless `png_tile` overlay chunks!
+      let writeIdx = 0;
+      for (let i = 0; i < this.#pendingPacedChunks.length; i += 1) {
+        const item = this.#pendingPacedChunks[i]!;
+        if ((item.frameSeq >>> 0) < 0x8000_0000) {
+          this.#pendingPacedChunks[writeIdx] = item;
+          writeIdx += 1;
+        }
       }
-      this.#clearPendingPacer();
-      for (const staleSeq of droppedSeqs) {
-        this.#unackedUdpFrames.delete(staleSeq);
+      this.#pendingPacedChunks.length = writeIdx;
+      if (this.#pendingPacedChunks.length === 0) {
+        this.#clearPendingPacer();
+      } else if (isKeyframe) {
+        // A fresh IDR keyframe supersedes any unsent paced chunks from older frames: drop them before the wire!
+        const droppedSeqs = new Set<number>();
+        for (const item of this.#pendingPacedChunks) {
+          if (item.frameSeq < frameSeq) droppedSeqs.add(item.frameSeq);
+        }
+        this.#clearPendingPacer();
+        for (const staleSeq of droppedSeqs) {
+          this.#unackedUdpFrames.delete(staleSeq);
+        }
+      } else if (!this.#flushPendingPacedChunks()) {
+        return false;
       }
-    } else if (!this.#flushPendingPacedChunks()) {
-      return false;
     }
 
     const peer = this.#peer!;
@@ -2278,7 +2305,7 @@ export class RemoteDesktopUdpTransport {
       return false;
     }
 
-    const shouldTrackAck = options?.trackAck ?? (frameSeq < 0x8000_0000);
+    const shouldTrackAck = options?.trackAck ?? !isLosslessTile;
     if (shouldTrackAck && this.#firstUdpFrameSeq === null) {
       this.#firstUdpFrameSeq = frameSeq;
     }
@@ -2300,8 +2327,10 @@ export class RemoteDesktopUdpTransport {
       this.#paceIntervalMs = 2;
     }
 
-    const useMicroPacer = this.#options.sendHook === undefined && chunkCount > thresholdChunks;
-    const immediateLimit = useMicroPacer ? thresholdChunks : chunkCount;
+    const pacerAlreadyActive = isLosslessTile && this.#pendingPacedChunks.length > 0;
+    const useMicroPacer =
+      this.#options.sendHook === undefined && (pacerAlreadyActive || chunkCount > thresholdChunks);
+    const immediateLimit = pacerAlreadyActive ? 0 : useMicroPacer ? thresholdChunks : chunkCount;
 
     for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex += 1) {
       const sliceStart = chunkIndex * sliceLimitBytes;
@@ -2332,7 +2361,15 @@ export class RemoteDesktopUdpTransport {
     }
 
     if (shouldTrackAck) {
-      this.#unackedUdpFrames.set(frameSeq, this.#now());
+      const wireOverhead =
+        REMOTE_DESKTOP_UDP_MEDIA_HEADER_BYTES +
+        REMOTE_DESKTOP_UDP_NONCE_BYTES +
+        REMOTE_DESKTOP_UDP_TAG_BYTES;
+      const maxDatagramBytes = Math.min(
+        this.#effectiveMaxDatagramBytes,
+        rawOrbdPayload.byteLength + wireOverhead,
+      );
+      this.#unackedUdpFrames.set(frameSeq, { sentAt: this.#now(), maxDatagramBytes });
       while (this.#unackedUdpFrames.size > 128) {
         const oldestSeq = this.#unackedUdpFrames.keys().next().value;
         if (oldestSeq === undefined) break;
@@ -2592,19 +2629,39 @@ export class RemoteDesktopUdpTransport {
       return false;
     }
     if (this.#unackedUdpFrames.size >= 1) {
-      const oldestSentAt = this.#unackedUdpFrames.values().next().value;
-      if (oldestSentAt !== undefined) {
-        const oldestAge = now - oldestSentAt;
+      const oldestEntry = this.#unackedUdpFrames.values().next().value;
+      if (oldestEntry !== undefined) {
+        const oldestAge = now - oldestEntry.sentAt;
         const fastLan = this.#peer ? this.#isFastLanPeer(this.#peer.address) : false;
         const mtuStepDownMs = fastLan
           ? 220
           : Math.min(480, Math.max(220, Math.floor(this.#stallTimeoutMs * 0.45)));
+        let oversizedUnackedCount = 0;
+        for (const unacked of this.#unackedUdpFrames.values()) {
+          if (unacked.maxDatagramBytes > REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES) {
+            oversizedUnackedCount += 1;
+          }
+        }
+        const shouldStepDownMtu =
+          oversizedUnackedCount > 0 &&
+          (this.#lastUdpAckedSeq < 0 || oversizedUnackedCount >= 2 || oldestAge >= 520);
         if (
+          shouldStepDownMtu &&
           this.#effectiveMaxDatagramBytes > REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES &&
           oldestAge >= mtuStepDownMs &&
           now - this.#lastMediaProgressAt >= mtuStepDownMs
         ) {
           this.stepDownToBaselineMtu();
+        }
+        if (
+          this.#lastUdpAckedSeq >= 0 &&
+          now - this.#lastVerifiedAt < this.#stallTimeoutMs &&
+          oldestAge >= 260 &&
+          now - this.#lastMediaProgressAt >= 260 &&
+          now - this.#lastTailStallNotifiedAt >= 320
+        ) {
+          this.#lastTailStallNotifiedAt = now;
+          this.#options.onUnackedTailStall?.();
         }
         if (
           this.#unackedUdpFrames.size >= REMOTE_DESKTOP_UDP_STALL_MIN_UNACKED_FRAMES &&
@@ -3408,9 +3465,22 @@ export class RemoteDesktopUdpTransport {
           this.#recentExtendedMtuNackWindowStart = nowNack;
           this.#recentExtendedMtuNackSet.clear();
         }
+        const wireOverhead =
+          REMOTE_DESKTOP_UDP_MEDIA_HEADER_BYTES +
+          REMOTE_DESKTOP_UDP_NONCE_BYTES +
+          REMOTE_DESKTOP_UDP_TAG_BYTES;
         for (const ref of missingRefs) {
           if (this.#recentExtendedMtuNackSet.size >= 64) break;
-          this.#recentExtendedMtuNackSet.add(ref.frameSeq * 4096 + ref.chunkIndex);
+          const key = ref.frameSeq * 4096 + ref.chunkIndex;
+          const cached = this.#chunkCache.get(key);
+          const isOversizedChunk =
+            !cached || cached.slice.byteLength + wireOverhead > REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES;
+          if (!isOversizedChunk) continue;
+          const isTileSeq = (ref.frameSeq >>> 0) >= 0x8000_0000;
+          // `png_tile` overlays only run after >= 200ms of video stillness and never advance `#lastMediaProgressAt`,
+          // so only count an oversized tile chunk toward MTU blackhole step-down if its 1st retransmit also failed.
+          if (isTileSeq && (!cached || cached.retransmits < 1)) continue;
+          this.#recentExtendedMtuNackSet.add(key);
         }
         if (
           this.#recentExtendedMtuNackSet.size >= 16 &&
@@ -3651,6 +3721,7 @@ export class RemoteDesktopUdpTransport {
     this.#activePeerSocket = undefined;
     this.#firstUdpFrameSeq = null;
     this.#lastUdpAckedSeq = -1;
+    this.#lastTailStallNotifiedAt = -Infinity;
     this.#lastMediaProgressAt = 0;
     this.#setEffectiveMaxDatagramBytes(REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES);
     this.#clearPendingPacer();

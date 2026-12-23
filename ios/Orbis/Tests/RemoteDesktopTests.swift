@@ -1922,4 +1922,199 @@ struct RemoteDesktopTests {
         )
         #expect(assembled600.data == kf600)
     }
+
+    @Test("Dynamic lossless tile budget covers 4K canvases, ahead lossless tile requests PLI, and iOS UDP candidate refresh resets baseline MTU")
+    func dynamicLosslessBudgetAheadTilePliAndCandidateRefreshBaselineReset() async throws {
+        // 1. Dynamic byte budget & covered-tile geometry pruning
+        #expect(computeMaxActiveLosslessTileBytes(canvasWidth: 1920, canvasHeight: 1080) == 16 * 1024 * 1024)
+        #expect(computeMaxActiveLosslessTileBytes(canvasWidth: 3840, canvasHeight: 2160) >= 42 * 1024 * 1024)
+        #expect(isLosslessTileCoveredBy(existingX: 240, existingY: 0, existingW: 288, existingH: 272, coverX: 0, coverY: 0, coverW: 1040, coverH: 1040) == true)
+        #expect(isLosslessTileCoveredBy(existingX: 240, existingY: 0, existingW: 288, existingH: 272, coverX: 0, coverY: 0, coverW: 500, coverH: 272) == false)
+
+        // 2. Ahead lossless tile (`baseVideoSeq = 15` arriving when decoder is settled at `seq = 14`) emits immediate PLI!
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        var px: [UInt8] = [40, 80, 120, 255]
+        let cg = try #require(
+            px.withUnsafeMutableBytes { buf -> CGImage? in
+                guard let ctx = CGContext(
+                    data: buf.baseAddress,
+                    width: 1,
+                    height: 1,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 4,
+                    space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else { return nil }
+                return ctx.makeImage()
+            }
+        )
+        let jpegData = NSMutableData()
+        let jpegDest = try #require(CGImageDestinationCreateWithData(jpegData, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImage(jpegDest, cg, nil)
+        #expect(CGImageDestinationFinalize(jpegDest))
+
+        let pngData = NSMutableData()
+        let pngDest = try #require(CGImageDestinationCreateWithData(pngData, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(pngDest, cg, nil)
+        #expect(CGImageDestinationFinalize(pngDest))
+
+        final class AckBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var acks: [(Int, Bool)] = []
+            func record(_ seq: Int, _ pli: Bool) {
+                lock.withLock { acks.append((seq, pli)) }
+            }
+            func snapshot() -> [(Int, Bool)] {
+                lock.withLock { acks }
+            }
+        }
+        let ackBox = AckBox()
+        let decoder = RemoteDesktopVideoDecoder()
+        decoder.onFrameAck = { _, lastSeq, _, reqKf in
+            ackBox.record(lastSeq, reqKf)
+        }
+        decoder.enqueue(
+            RemoteDesktopMediaFrame(
+                codec: .jpeg,
+                keyframe: true,
+                width: 64,
+                height: 64,
+                scalePercent: 100,
+                seq: 14,
+                timestampMs: 1_000,
+                data: jpegData as Data
+            ),
+            sessionId: "orbis-desktop:ahead-tile-pli"
+        )
+        let aheadTilePayload = try RemoteDesktopLosslessTilePayload(
+            baseVideoSeq: 15,
+            tileX: 0,
+            tileY: 0,
+            tileW: 1,
+            tileH: 1,
+            pngData: pngData as Data
+        ).encode()
+        decoder.enqueue(
+            RemoteDesktopMediaFrame(
+                codec: .h264,
+                isLosslessTile: true,
+                keyframe: false,
+                width: 64,
+                height: 64,
+                scalePercent: 100,
+                seq: remoteDesktopTileSeqFlag | 1,
+                timestampMs: 1_220,
+                data: aheadTilePayload
+            ),
+            sessionId: "orbis-desktop:ahead-tile-pli"
+        )
+        try await Task.sleep(nanoseconds: 60_000_000)
+        let recordedAcks = ackBox.snapshot()
+        #expect(recordedAcks.count == 2)
+        #expect(recordedAcks[0].0 == 14 && recordedAcks[0].1 == false)
+        #expect(recordedAcks[1].0 == 14 && recordedAcks[1].1 == true)
+
+        // 3. Bug #4 regression: iOS `RemoteDesktopUdpClient.connect(offer:)` on candidate refresh notifies baseline 1200B MTU
+        let hostSock1 = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        let hostSock2 = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        #expect(hostSock1 >= 0 && hostSock2 >= 0)
+        defer {
+            Darwin.close(hostSock1)
+            Darwin.close(hostSock2)
+        }
+        func bindLocalPort(_ fd: Int32) -> Int {
+            var sin = sockaddr_in()
+            sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            sin.sin_family = sa_family_t(AF_INET)
+            sin.sin_port = 0
+            _ = "127.0.0.1".withCString { inet_pton(AF_INET, $0, &sin.sin_addr) }
+            _ = withUnsafePointer(to: &sin) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            var out = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            _ = withUnsafeMutablePointer(to: &out) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.getsockname(fd, $0, &len)
+                }
+            }
+            var tv = timeval(tv_sec: 1, tv_usec: 0)
+            _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            return Int(UInt16(bigEndian: out.sin_port))
+        }
+        let port1 = bindLocalPort(hostSock1)
+        let port2 = bindLocalPort(hostSock2)
+        let rawKey = Data((0..<32).map { UInt8(($0 * 11 + 5) & 0xff) })
+        let keyB64 = Base64URL.encode(rawKey)
+        let symKey = try RemoteDesktopUdpPacket.symmetricKey(fromBase64URL: keyB64)
+        let tok = "ios_cand_refresh_mtu_reset"
+
+        final class MtuBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var values: [Int] = []
+            func append(_ v: Int) { lock.withLock { values.append(v) } }
+            func snapshot() -> [Int] { lock.withLock { values } }
+        }
+        let mtuBox = MtuBox()
+        let udpClient = RemoteDesktopUdpClient()
+        defer { udpClient.stop() }
+        udpClient.onVerifiedMtuChanged = { mtuBox.append($0) }
+
+        udpClient.connect(offer: RemoteDesktopUdpOffer(
+            sessionKey: keyB64,
+            token: tok,
+            candidates: [RemoteDesktopUdpCandidate(address: "127.0.0.1", port: port1, family: "ipv4")],
+            supportsDirectControl: true,
+            maxUdpDatagramBytes: 1472
+        ))
+
+        // Answer initial probe + 1360B padded DPLPMTUD probe on hostSock1 so client upgrades MTU > 1200B
+        var rxBuf = [UInt8](repeating: 0, count: 2048)
+        for _ in 0..<4 {
+            var peerSin = sockaddr_in()
+            var peerLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let n = rxBuf.withUnsafeMutableBytes { raw -> Int in
+                withUnsafeMutablePointer(to: &peerSin) { pPtr in
+                    pPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                        Darwin.recvfrom(hostSock1, raw.baseAddress, raw.count, 0, saPtr, &peerLen)
+                    }
+                }
+            }
+            guard n > 0 else { break }
+            let pkt = Data(rxBuf[0..<n])
+            if let parsed = try? RemoteDesktopUdpPacket.decodeHandshakeWithMtu(pkt, expectedType: RemoteDesktopUdpPacket.pingType, key: symKey, expectedToken: tok) {
+                let echoPad = n > 1200 ? n : nil
+                let pong = try RemoteDesktopUdpPacket.encodePing(
+                    token: tok,
+                    key: symKey,
+                    clientSeq: parsed.clientSeq,
+                    packetType: RemoteDesktopUdpPacket.pongType,
+                    padToDatagramBytes: echoPad
+                )
+                _ = pong.withUnsafeBytes { pBuf in
+                    withUnsafePointer(to: &peerSin) { pPtr in
+                        pPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                            Darwin.sendto(hostSock1, pBuf.baseAddress, pong.count, 0, saPtr, peerLen)
+                        }
+                    }
+                }
+                if n >= 1360 { break }
+            }
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(mtuBox.snapshot().contains(where: { $0 >= 1360 }))
+
+        // Refresh candidates onto port2 (1200B path) via `connect(offer:)`: MUST immediately notify baseline `1200`!
+        udpClient.connect(offer: RemoteDesktopUdpOffer(
+            sessionKey: keyB64,
+            token: tok,
+            candidates: [RemoteDesktopUdpCandidate(address: "127.0.0.1", port: port2, family: "ipv4")],
+            supportsDirectControl: true,
+            maxUdpDatagramBytes: 1200
+        ))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(mtuBox.snapshot().last == 1200)
+    }
 }

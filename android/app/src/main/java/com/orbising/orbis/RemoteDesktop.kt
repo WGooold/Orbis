@@ -238,6 +238,86 @@ internal data class RemoteDesktopRenderedLosslessTile(
     val approxBytes: Int,
 )
 
+internal const val REMOTE_DESKTOP_MAX_ACTIVE_LOSSLESS_TILES = 144
+internal const val REMOTE_DESKTOP_MIN_ACTIVE_LOSSLESS_TILE_BYTES = 16 * 1024 * 1024
+internal const val REMOTE_DESKTOP_MAX_ACTIVE_LOSSLESS_TILE_BYTES = 64 * 1024 * 1024
+
+internal fun computeMaxActiveLosslessTileBytes(canvasWidth: Int, canvasHeight: Int): Int {
+    val safeW = canvasWidth.coerceAtLeast(1).toLong()
+    val safeH = canvasHeight.coerceAtLeast(1).toLong()
+    val rawCanvasBytes = safeW * safeH * 4L
+    val withCollarHeadroom = (rawCanvasBytes * 14L) / 10L
+    return withCollarHeadroom.coerceIn(
+        REMOTE_DESKTOP_MIN_ACTIVE_LOSSLESS_TILE_BYTES.toLong(),
+        REMOTE_DESKTOP_MAX_ACTIVE_LOSSLESS_TILE_BYTES.toLong(),
+    ).toInt()
+}
+
+internal fun isLosslessTileCoveredBy(
+    existingX: Int,
+    existingY: Int,
+    existingW: Int,
+    existingH: Int,
+    coverX: Int,
+    coverY: Int,
+    coverW: Int,
+    coverH: Int,
+): Boolean =
+    existingX >= coverX &&
+        existingY >= coverY &&
+        (existingX + existingW) <= (coverX + coverW) &&
+        (existingY + existingH) <= (coverY + coverH)
+
+internal fun shouldRequestKeyframeOnAheadLosslessTile(
+    waitingForKeyframe: Boolean,
+    pendingOutputSeq: Long,
+    lastProcessedSeq: Long,
+    tileBaseVideoSeq: Long,
+): Boolean =
+    !waitingForKeyframe &&
+        pendingOutputSeq < 0L &&
+        lastProcessedSeq >= 0L &&
+        tileBaseVideoSeq > lastProcessedSeq &&
+        (tileBaseVideoSeq - lastProcessedSeq) < 0x8000_0000L
+
+internal fun mergeRenderedLosslessTile(
+    existingTiles: List<RemoteDesktopRenderedLosslessTile>,
+    activeBaseVideoSeq: Long,
+    incoming: RemoteDesktopRenderedLosslessTile,
+): List<RemoteDesktopRenderedLosslessTile> {
+    val baseList = if (activeBaseVideoSeq == incoming.baseVideoSeq) {
+        existingTiles.filterNot { existing ->
+            isLosslessTileCoveredBy(
+                existingX = existing.tileX,
+                existingY = existing.tileY,
+                existingW = existing.tileW,
+                existingH = existing.tileH,
+                coverX = incoming.tileX,
+                coverY = incoming.tileY,
+                coverW = incoming.tileW,
+                coverH = incoming.tileH,
+            )
+        }
+    } else {
+        emptyList()
+    }
+    val maxBytes = computeMaxActiveLosslessTileBytes(incoming.canvasWidth, incoming.canvasHeight)
+    val nextList = ArrayList<RemoteDesktopRenderedLosslessTile>(
+        minOf(REMOTE_DESKTOP_MAX_ACTIVE_LOSSLESS_TILES, baseList.size + 1),
+    )
+    nextList.addAll(baseList)
+    nextList.add(incoming)
+    var totalBytes = nextList.sumOf { it.approxBytes.toLong() }
+    while (
+        nextList.size > REMOTE_DESKTOP_MAX_ACTIVE_LOSSLESS_TILES ||
+        (nextList.size > 1 && totalBytes > maxBytes.toLong())
+    ) {
+        val evicted = nextList.removeAt(0)
+        totalBytes -= evicted.approxBytes.toLong()
+    }
+    return nextList
+}
+
 internal data class RemoteDesktopCursorStateUi(
     val displayId: String,
     val normX: Float,
@@ -3597,6 +3677,17 @@ internal class RemoteDesktopDecoder(
             }.getOrNull() ?: return
             val activeVideoSeq = currentVideoSeq
             if (activeVideoSeq < 0L || tilePayload.baseVideoSeq != activeVideoSeq) {
+                if (
+                    shouldRequestKeyframeOnAheadLosslessTile(
+                        waitingForKeyframe = waitingForKeyframe,
+                        pendingOutputSeq = pendingOutputSeq,
+                        lastProcessedSeq = lastProcessedSeq,
+                        tileBaseVideoSeq = tilePayload.baseVideoSeq,
+                    )
+                ) {
+                    waitingForKeyframe = true
+                    onFrameAck(sessionId, lastProcessedSeq, 0.0, true, false)
+                }
                 return
             }
             if (appliedTileVideoSeq != activeVideoSeq) {
@@ -4935,10 +5026,12 @@ internal class RemoteDesktopController(
     }
 
     fun onSurfaceTexturePresented() {
-        val curSeq = latestVideoFrameSeq
-        val activeBase = activeTileBaseVideoSeq
-        if (activeBase >= 0L && curSeq != activeBase) {
-            clearLosslessTilesInternal()
+        synchronized(lock) {
+            val curSeq = latestVideoFrameSeq
+            val activeBase = activeTileBaseVideoSeq
+            if (activeBase >= 0L && curSeq != activeBase) {
+                clearLosslessTilesInternal()
+            }
         }
     }
 
@@ -5144,24 +5237,11 @@ internal class RemoteDesktopController(
                 if (mutableUi.value.sessionId != sid || latestVideoFrameSeq != tile.baseVideoSeq) {
                     return@synchronized
                 }
-                val baseList = if (activeTileBaseVideoSeq == tile.baseVideoSeq) {
-                    mutableLosslessTiles.value.filterNot {
-                        it.tileX == tile.tileX &&
-                            it.tileY == tile.tileY &&
-                            it.tileW == tile.tileW &&
-                            it.tileH == tile.tileH
-                    }
-                } else {
-                    emptyList()
-                }
-                val nextList = ArrayList<RemoteDesktopRenderedLosslessTile>(minOf(16, baseList.size + 1))
-                nextList.addAll(baseList)
-                nextList.add(tile)
-                var totalBytes = nextList.sumOf { it.approxBytes }
-                while (nextList.size > 16 || (nextList.size > 1 && totalBytes > 8 * 1024 * 1024)) {
-                    val evicted = nextList.removeAt(0)
-                    totalBytes -= evicted.approxBytes
-                }
+                val nextList = mergeRenderedLosslessTile(
+                    existingTiles = mutableLosslessTiles.value,
+                    activeBaseVideoSeq = activeTileBaseVideoSeq,
+                    incoming = tile,
+                )
                 activeTileBaseVideoSeq = tile.baseVideoSeq
                 mutableLosslessTiles.value = nextList
             }
