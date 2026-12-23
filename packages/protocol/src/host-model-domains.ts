@@ -28,6 +28,15 @@ export const AgyDesktopAttachSchema = z.strictObject({
 });
 export type AgyDesktopAttach = z.infer<typeof AgyDesktopAttachSchema>;
 
+export const GeminiWebAttachSchema = z.strictObject({
+  state: z.enum(["disabled", "waitingExtension", "noGeminiTab", "attached", "blocked", "error"]),
+  reason: z.string().min(1).max(256),
+  extensionPath: z.string().max(1024).optional(),
+  port: z.number().int().min(1).max(65535).optional(),
+  activeTabs: z.number().int().min(0).max(256).optional(),
+});
+export type GeminiWebAttach = z.infer<typeof GeminiWebAttachSchema>;
+
 export const HostBackendsStateSchema = z.strictObject({
   backends: z.array(z.strictObject({
     kind: AgentKindSchema, ready: z.boolean(), launchable: z.boolean().nullable(), runtimeCount: count,
@@ -40,6 +49,7 @@ export const HostBackendsStateSchema = z.strictObject({
   }).nullable().optional(),
   dshDesktop: DshDesktopAttachSchema.nullable().optional(),
   agyDesktop: AgyDesktopAttachSchema.nullable().optional(),
+  geminiWeb: GeminiWebAttachSchema.nullable().optional(),
 });
 export type HostBackendsState = z.infer<typeof HostBackendsStateSchema>;
 

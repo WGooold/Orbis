@@ -165,6 +165,16 @@ internal fun RemoteState.dialSourceStatus(kind: String, row: AgentEnablementRow?
         if (desktop?.state in listOf("failed", "error", "incompatible", "unsupported")) return AgentDialStatus("接入失败", "error")
         if (desktop?.reason?.contains("首次启用插件") == true) return AgentDialStatus("需重启桌面端", "warning")
     }
+    if (kind == GEMINI_WEB_KIND) {
+        if (!geminiWebNegotiated) return AgentDialStatus("等待接入")
+        when (geminiWeb?.state) {
+            "attached" -> return AgentDialStatus("已连接", "success")
+            "noGeminiTab" -> return AgentDialStatus("桥已就绪", "success")
+            "waitingExtension" -> return AgentDialStatus("待加载扩展", "warning")
+            "blocked" -> return AgentDialStatus("需网页验证", "warning")
+            "error" -> return AgentDialStatus("接入失败", "error")
+        }
+    }
     if (kind == "opencode" && openCodeAvailability?.canStart == false) return AgentDialStatus("等待接入", "warning")
     if (kind in supportedAgents.orEmpty()) return AgentDialStatus("已连接", "success")
     if (kind in launchableAgents.orEmpty()) return AgentDialStatus("可启动")

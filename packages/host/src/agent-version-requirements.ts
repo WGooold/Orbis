@@ -27,4 +27,5 @@ export const agentVersionRequirements = {
   openclaw: { kind: "localLaunchMinimum", version: OPENCLAW_LAUNCH_VERSION }, // Existing Gateways negotiate protocol and capabilities.
   agy: { kind: "minimum", version: AGY_VERSION }, // Reported in the ACP handshake.
   agyDesktop: { kind: "unknown" }, // ADR-0121: platform-dependent Antigravity Desktop app and Sidecar/Hooks plugin.
+  geminiWeb: { kind: "unknown" }, // ADR-0135: logged-in Chrome Gemini Web bridge; service version is not a CLI baseline.
 } as const satisfies Record<AgentKind, AgentVersionRequirement>;

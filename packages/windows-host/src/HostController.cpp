@@ -588,6 +588,7 @@ void HostController::finishBridge(int code) {
     m_settled.clear(); m_resumePending = false; m_relaySelectionPending = false; clearRunningFacts();
     m_codexDesktop.clear();
     m_agyDesktop.clear();
+    if (!m_geminiWeb.isEmpty()) { m_geminiWeb.clear(); emit geminiWebChanged(); }
     m_dshDesktopOpen = "idle";
     m_claudeInstalled = false;
     m_claudeCompatible = false;
@@ -803,7 +804,9 @@ void HostController::resumeAfterChange() {
 }
 void HostController::clearRunningFacts() {
     // Desktop connections belong to this Host run; their lifecycles report again on the next start.
-    m_backends.clear(); m_activeAgentSessions.clear(); m_runtimeCount = 0; m_codexDesktop.clear(); m_dshDesktop.clear(); m_agyDesktop.clear(); m_kimiCodeState.clear(); m_kimiCodeDesktopState.clear();
+    m_backends.clear(); m_activeAgentSessions.clear(); m_runtimeCount = 0; m_codexDesktop.clear(); m_dshDesktop.clear(); m_agyDesktop.clear();
+    if (!m_geminiWeb.isEmpty()) { m_geminiWeb.clear(); emit geminiWebChanged(); }
+    m_kimiCodeState.clear(); m_kimiCodeDesktopState.clear();
     m_openClawConnection.clear();
     if (!m_openClawNative.isEmpty()) { m_openClawNative.clear(); emit openClawNativeChanged(); }
     // 终端 Codex 与 DeepSeek 后端的准备属于这一次运行：停了就不再有“正在准备”。
@@ -1016,6 +1019,7 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
         // Codex Desktop app-server 的接入分档（ADR-0022）：分档真的变了才会到这条事件。
         else if (event == "codexDesktop") { m_codexDesktop = line.value("status").toObject().toVariantMap(); }
         else if (event == "agyDesktop") { m_agyDesktop = line.value("status").toObject().toVariantMap(); }
+        else if (event == "geminiWeb") { m_geminiWeb = line.value("status").toObject().toVariantMap(); emit geminiWebChanged(); }
         else if (event == "geminiMcp") { applyGeminiMcpStatus(line.value("status").toObject()); }
         else if (event == "desktopControl") { applyDesktopControlStatus(line.value("status").toObject()); }
         // HOST-PREP-01/04/05：Agent 后端与插件登记在后台准备（Codex 可能要下配套包，Claude 要跑插件命令，
@@ -3363,14 +3367,19 @@ void HostController::restartDshServer() {
     });
     if (m_resumePending) afterQueuedCommands([this] { resumeAfterChange(); });
 }
+void HostController::openGeminiWebExtensionFolder() {
+    const auto path = m_geminiWeb.value("extensionPath").toString().trimmed();
+    if (!path.isEmpty()) QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+}
 void HostController::openAgent(const QString &kind) {
     if (kind == "pi" || kind == "claude") { openAgentTui(kind); return; }
-    if (kind == "kimiCode" || kind == "kimiCodeDesktop" || kind == "opencode" || kind == "hermes" || kind == "openclaw" || kind == "agy") {
+    if (kind == "kimiCode" || kind == "kimiCodeDesktop" || kind == "opencode" || kind == "hermes" || kind == "openclaw" || kind == "agy" || kind == "geminiWeb") {
         if (!m_bridgeReady || busy() || !m_desiredRunning ||
             (kind == "agy" && !agentEnabled(kind)) ||
+            (kind == "geminiWeb" && !agentEnabled(kind)) ||
             (kind == "kimiCode" && (!kimiCodeAvailable() || !kimiCodeEnabled())) ||
             (kind == "kimiCodeDesktop" && (!kimiDesktopSupported() || !agentEnabled(kind)))) return;
-        const auto label = kind == "kimiCode" ? "Kimi Code Web" : kind == "kimiCodeDesktop" ? "Kimi Code Desktop" : kind == "opencode" ? "OpenCode" : kind == "hermes" ? "Hermes Agent" : kind == "agy" ? "Antigravity CLI" : "OpenClaw";
+        const auto label = kind == "kimiCode" ? "Kimi Code Web" : kind == "kimiCodeDesktop" ? "Kimi Code Desktop" : kind == "opencode" ? "OpenCode" : kind == "hermes" ? "Hermes Agent" : kind == "agy" ? "Antigravity CLI" : kind == "geminiWeb" ? "Gemini Web" : "OpenClaw";
         command("openAgent", {{"kind", kind}}, [this, label](const QJsonValue &) { setMessage(QString("%1 已接入").arg(label)); });
         return;
     }
@@ -3498,7 +3507,7 @@ QString HostController::diagnostics() const {
         for (const auto &key : {"path", "entry", "error", "installations", "copies"}) agent.remove(key);
         agents.append(agent);
     }
-    QJsonObject result{{"version", version()}, {"state", m_state}, {"activated", activated()}, {"devices", m_devices.size()}, {"agents", agents}, {"codexDesktop", QJsonObject::fromVariantMap(m_codexDesktop)}, {"dshDesktop", QJsonObject::fromVariantMap(m_dshDesktop)}, {"agyDesktop", QJsonObject::fromVariantMap(m_agyDesktop)}, {"logs", QJsonArray::fromStringList(m_logs.snapshot())}};
+    QJsonObject result{{"version", version()}, {"state", m_state}, {"activated", activated()}, {"devices", m_devices.size()}, {"agents", agents}, {"codexDesktop", QJsonObject::fromVariantMap(m_codexDesktop)}, {"dshDesktop", QJsonObject::fromVariantMap(m_dshDesktop)}, {"agyDesktop", QJsonObject::fromVariantMap(m_agyDesktop)}, {"geminiWeb", QJsonObject::fromVariantMap(m_geminiWeb)}, {"logs", QJsonArray::fromStringList(m_logs.snapshot())}};
     return QString::fromUtf8(QJsonDocument(result).toJson());
 }
 void HostController::copyDiagnostics() { QApplication::clipboard()->setText(diagnostics()); setMessage("脱敏诊断信息已复制"); }

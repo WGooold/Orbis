@@ -9,15 +9,15 @@ internal object AgentCatalog {
         val mark: String,
     )
 
-    val wireAgentKinds: List<String> = listOf("pi", "codex", "codexDesktop", "dsh", "claude", "dshDesktop", "hermes", "kimiCode", "kimiCodeDesktop", "openclaw", "opencode", "agy", "agyDesktop")
-    val enablementOrder: List<String> = listOf("codex", "codexDesktop", "claude", "dsh", "dshDesktop", "pi", "kimiCode", "kimiCodeDesktop", "opencode", "agy", "agyDesktop", "hermes", "openclaw")
+    val wireAgentKinds: List<String> = listOf("pi", "codex", "codexDesktop", "dsh", "claude", "dshDesktop", "hermes", "kimiCode", "kimiCodeDesktop", "openclaw", "opencode", "agy", "agyDesktop", "geminiWeb")
+    val enablementOrder: List<String> = listOf("codex", "codexDesktop", "claude", "dsh", "dshDesktop", "pi", "kimiCode", "kimiCodeDesktop", "opencode", "agy", "agyDesktop", "hermes", "openclaw", "geminiWeb")
     val dialProviderGroups: List<String> = listOf("codex", "claude", "dsh", "pi", "agy")
-    val draftFamilyOrder: List<String> = listOf("codex", "claude", "dsh", "pi", "kimiCode", "openclaw", "hermes", "agy", "opencode")
-    val draftFallbackOrder: List<String> = listOf("codex", "codexDesktop", "claude", "dsh", "dshDesktop", "pi", "openclaw", "kimiCode", "kimiCodeDesktop", "hermes", "opencode", "agy", "agyDesktop")
-    val draftUnadvertisedFallbackOrder: List<String> = listOf("codex", "codexDesktop", "claude", "dsh", "dshDesktop", "pi", "openclaw", "kimiCode", "kimiCodeDesktop", "hermes")
-    val drawerFilterOrder: List<String> = listOf("pi", "codex", "codexDesktop", "dsh", "dshDesktop", "claude", "openclaw", "kimiCode", "kimiCodeDesktop", "hermes", "opencode", "agy", "agyDesktop")
-    val sharedRemoteViewKinds: Set<String> = setOf("hermes", "kimiCode", "openclaw", "opencode", "agyDesktop")
-    val viewOnlyCloseKinds: Set<String> = setOf("codexDesktop", "hermes", "kimiCode", "openclaw", "opencode", "agyDesktop")
+    val draftFamilyOrder: List<String> = listOf("codex", "claude", "dsh", "pi", "kimiCode", "openclaw", "hermes", "agy", "opencode", "geminiWeb")
+    val draftFallbackOrder: List<String> = listOf("codex", "codexDesktop", "claude", "dsh", "dshDesktop", "pi", "openclaw", "kimiCode", "kimiCodeDesktop", "hermes", "opencode", "agy", "agyDesktop", "geminiWeb")
+    val draftUnadvertisedFallbackOrder: List<String> = listOf("codex", "codexDesktop", "claude", "dsh", "dshDesktop", "pi", "openclaw", "kimiCode", "kimiCodeDesktop", "hermes", "geminiWeb")
+    val drawerFilterOrder: List<String> = listOf("pi", "codex", "codexDesktop", "dsh", "dshDesktop", "claude", "openclaw", "kimiCode", "kimiCodeDesktop", "hermes", "opencode", "agy", "agyDesktop", "geminiWeb")
+    val sharedRemoteViewKinds: Set<String> = setOf("hermes", "kimiCode", "openclaw", "opencode", "agyDesktop", "geminiWeb")
+    val viewOnlyCloseKinds: Set<String> = setOf("codexDesktop", "hermes", "kimiCode", "openclaw", "opencode", "agyDesktop", "geminiWeb")
     val ownsComputerWindowKinds: Set<String> = setOf("codexDesktop", "dshDesktop", "kimiCodeDesktop", "agyDesktop")
     val liveActivityV1WireAgentKinds: Set<String> = setOf("pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop")
     val liveActivityAgentKinds: Set<String> = setOf("pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop", "opencode")
@@ -56,6 +56,7 @@ internal object AgentCatalog {
         "hermes" -> "hermes"
         "agy", "agyDesktop" -> "agy"
         "opencode" -> "opencode"
+        "geminiWeb" -> "gemini"
         else -> null
     }
 
@@ -68,6 +69,7 @@ internal object AgentCatalog {
         "hermes" -> 0xFF765519
         "agy" -> 0xFF3569BC
         "opencode" -> 0xFF5E4CAD
+        "gemini" -> 0xFF1E64D4
         else -> 0xFF8C3870
     }
 
@@ -80,6 +82,7 @@ internal object AgentCatalog {
         "hermes" -> 0xFFF1D58A
         "agy" -> 0xFF9BC3FF
         "opencode" -> 0xFFA99BFF
+        "gemini" -> 0xFF8AB4F8
         else -> 0xFFF0A9D3
     }
 
@@ -115,6 +118,7 @@ internal object AgentCatalog {
         "opencode" -> "OpenCode"
         "agy" -> "Antigravity"
         "agyDesktop" -> "Antigravity Desktop"
+        "geminiWeb" -> "Gemini Web"
         "kimi" -> "Kimi Code"
         else -> kind
     }
@@ -133,6 +137,7 @@ internal object AgentCatalog {
         "opencode" -> "OpenCode"
         "agy" -> "Antigravity CLI"
         "agyDesktop" -> "Antigravity"
+        "geminiWeb" -> "Gemini Web"
         else -> null
     }
 
@@ -150,6 +155,7 @@ internal object AgentCatalog {
         "opencode" -> "OpenCode"
         "agy" -> "Antigravity CLI"
         "agyDesktop" -> "Antigravity Desktop"
+        "geminiWeb" -> "Gemini Web"
         else -> null
     }
 
@@ -167,6 +173,7 @@ internal object AgentCatalog {
         "opencode" -> "OpenCode"
         "agy" -> "Antigravity CLI"
         "agyDesktop" -> "Antigravity Desktop"
+        "geminiWeb" -> "Gemini Web"
         else -> null
     }
 
@@ -181,7 +188,7 @@ internal object AgentCatalog {
 
     fun variantBadge(kind: String?): String? = when (kind) {
         "codex", "agy" -> "terminal"
-        "dsh", "kimiCode" -> "web"
+        "dsh", "kimiCode", "geminiWeb" -> "web"
         "codexDesktop", "dshDesktop", "kimiCodeDesktop", "agyDesktop" -> "desktop"
         else -> null
     }
@@ -219,7 +226,7 @@ internal object AgentCatalog {
     fun closeEffectKey(kind: String?): String = when (kind) {
         "pi" -> "将请求退出电脑上的 Pi 会话；不能确认所有后台任务都会停止。"
         "codex" -> "将尝试关闭电脑上的 Codex 终端；不能确认所有后台任务都会停止。"
-        "codexDesktop", "hermes", "kimiCode", "openclaw", "opencode", "agyDesktop" -> "只退出手机视图，不会停止电脑端的工作。"
+        "codexDesktop", "hermes", "kimiCode", "openclaw", "opencode", "agyDesktop", "geminiWeb" -> "只退出手机视图，不会停止电脑端的工作。"
         "dsh", "dshDesktop" -> "关闭会尝试停止当前回合；不能确认所有后台任务都会停止。"
         "claude" -> "将结束电脑上的 Claude Code 进程；不能确认所有后台任务都会停止。"
         else -> "关闭可能中断电脑端的工作；不能确认所有后台任务都会停止。"
@@ -234,6 +241,7 @@ internal object AgentCatalog {
             runtimeId.startsWith("kimi-code:desktop-") -> "kimiCodeDesktop"
             runtimeId.startsWith("agy-desktop:") -> "agyDesktop"
             runtimeId.startsWith("dsh-desktop:") -> "dshDesktop"
+            runtimeId.startsWith("gemini-web:") -> "geminiWeb"
             runtimeId.startsWith("kimi-code:") -> "kimiCode"
             runtimeId.startsWith("openclaw:") -> "openclaw"
             runtimeId.startsWith("opencode:") -> "opencode"

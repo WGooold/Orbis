@@ -111,11 +111,12 @@ internal fun SessionConfigurationValues.payload(): JsonObject = buildJsonObject 
 internal fun RemoteState.sessionSpawnMode(explicit: String?): String = explicit ?: if (prefersAutoSessionSpawn) "auto" else "tui"
 
 internal fun requiresHeadlessActivation(agentKind: String?, sessionId: String?): Boolean =
-    agentKind in setOf(KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND, AGY_DESKTOP_KIND, AGY_KIND, "openclaw") ||
+    agentKind in setOf(KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND, AGY_DESKTOP_KIND, AGY_KIND, GEMINI_WEB_KIND, "openclaw") ||
         kimiKind(agentKind, sessionId) != null ||
         sessionId?.startsWith("agy-desktop:") == true ||
         sessionId?.startsWith("$AGY_KIND:") == true ||
-        sessionId?.startsWith("openclaw:") == true
+        sessionId?.startsWith("openclaw:") == true ||
+        sessionId?.startsWith("gemini-web:") == true
 
 internal fun RemoteState.sessionActivationRequest(id: String, target: JsonObject, spawnMode: String? = null, codexLaunchMode: String? = null): JsonObject = buildJsonObject {
     val targetKind = (target["agentKind"] as? JsonPrimitive)?.contentOrNull

@@ -160,8 +160,9 @@ ApplicationWindow {
             installed: window.agyDesktopState() !== "" ? (window.agyDesktopState() !== "notInstalled" && window.agyDesktopState() !== "unsupported") : host.agySetup.desktopInstalled,
             broken: false
          }] : [])
+         .concat(window.agentEnabled("geminiWeb") ? [{kind: "geminiWeb", name: "Gemini Web", installed: true, broken: false}] : [])
          .concat((host.agentEnablement.agents || []).filter(function(agent) {
-            return agent.enabled && ["pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop", "kimiCode", "kimiCodeDesktop", "openclaw", "hermes", "agyDesktop"].indexOf(agent.kind) < 0
+            return agent.enabled && ["pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop", "kimiCode", "kimiCodeDesktop", "openclaw", "hermes", "agyDesktop", "geminiWeb"].indexOf(agent.kind) < 0
          }).map(function(agent) {
             const backend = window.backendFor(agent.kind)
             return {kind: agent.kind, name: agent.label, installed: backend?.ready === true || backend?.launchable === true, broken: false, passive: true}
@@ -332,6 +333,7 @@ ApplicationWindow {
     }
     // Unknown installation is not an install verdict: keep the action descriptive but disabled until detection settles.
     function overviewAgentActionText(agent, installable) {
+        if (agent.kind === "geminiWeb") return window.geminiWebActionText()
         if (agent.kind === "opencode" && window.openCodeTerminalAvailable(agent.kind)) return "打开终端"
         if (window.startActionVisible(agent.kind)) return window.startingAgent(agent.kind) ? "正在启动" : "启动"
         if (agent.kind === "openclaw") return "配置"
@@ -341,6 +343,7 @@ ApplicationWindow {
         return window.agentPhoneState(agent, 0)
     }
     function overviewAgentActionEnabled(agent, installable) {
+        if (agent.kind === "geminiWeb") return host.bridgeReady && host.desiredRunning && !host.busy && (window.geminiWebState() !== "waitingExtension" || !!host.geminiWeb.extensionPath)
         if (agent.kind === "opencode") return window.canEditAgent
             && (window.openCodeTerminalAvailable(agent.kind) || (window.startActionVisible(agent.kind) && !window.startingAgent(agent.kind)))
         if (window.startActionVisible(agent.kind)) return host.bridgeReady && !host.busy && !window.startingAgent(agent.kind)
@@ -376,7 +379,10 @@ ApplicationWindow {
         return host.claudeVersion ? "需升级" : "版本未确认"
     }
     function openOverviewAgent(kind) {
-        if (kind === "opencode") {
+        if (kind === "geminiWeb") {
+            if (window.geminiWebState() === "waitingExtension") host.openGeminiWebExtensionFolder()
+            else host.openAgent("geminiWeb")
+        } else if (kind === "opencode") {
             if (!window.canEditAgent || !window.agentEnabled(kind)) return
             if (window.openCodeTerminalAvailable(kind)) host.openAgentTui(kind)
             else if (window.startActionVisible(kind) && !window.startingAgent(kind)) host.openAgent(kind)
@@ -399,6 +405,11 @@ ApplicationWindow {
     function agyDesktopLabel() { return ({attached:"已接入", closed:"待唤醒", notInstalled:"未安装", unsupported:"不可用", error:"接入失败"})[window.agyDesktopState()] || (!host.bridgeReady ? "未知" : window.hostOnline ? "正在检测" : "未连接") }
     function agyDesktopColor() { return ({attached:Theme.success, closed:Theme.warning, error:Theme.danger, notInstalled:Theme.inkMuted, unsupported:Theme.inkMuted})[window.agyDesktopState()] || Theme.inkMuted }
     function agyDesktopReason() { return (host.agyDesktop && host.agyDesktop.reason) ? host.agyDesktop.reason : "" }
+    function geminiWebState() { return (host.geminiWeb && host.geminiWeb.state) ? host.geminiWeb.state : "" }
+    function geminiWebLabel() { return ({attached:"已连接", noGeminiTab:"桥已就绪", waitingExtension:"待加载 Chrome 扩展", blocked:"需网页登录/验证", error:"接入失败"})[window.geminiWebState()] || (!host.bridgeReady ? "未知" : window.hostOnline ? "正在检测" : "未连接") }
+    function geminiWebColor() { return ({attached:Theme.success, noGeminiTab:Theme.success, waitingExtension:Theme.warning, blocked:Theme.warning, error:Theme.danger})[window.geminiWebState()] || Theme.inkMuted }
+    function geminiWebReason() { return (host.geminiWeb && host.geminiWeb.reason) ? host.geminiWeb.reason : "" }
+    function geminiWebActionText() { return window.geminiWebState() === "waitingExtension" ? "扩展目录" : window.geminiWebState() === "noGeminiTab" ? "打开 Gemini" : "打开网页" }
     // DeepSeek Desktop（ADR-0076）：分档与原因都来自 Host；概览只给短状态，下一步始终是从这里打开。
     function dshDesktopState() { return (host.dshDesktop && host.dshDesktop.state) ? host.dshDesktop.state : "" }
     function dshDesktopBlocked() { return ["running", "incompatible", "error"].indexOf(window.dshDesktopState()) >= 0 }
@@ -724,6 +735,7 @@ ApplicationWindow {
         if (prep.state === "preparing" || window.hostLinking) return {text: "准备中", color: Theme.warning, sync: true}
         if (row.kind === "codexDesktop" && window.codexDesktopState() === "error") return {text: "接入失败", color: Theme.danger, detail: window.codexDesktopReason()}
         if (row.kind === "agyDesktop" && window.agyDesktopState() === "error") return {text: "接入失败", color: Theme.danger, detail: window.agyDesktopReason()}
+        if (row.kind === "geminiWeb") return {text: window.geminiWebLabel(), color: window.geminiWebColor(), detail: window.geminiWebReason(), idle: true}
         if (row.kind === "dshDesktop" && window.dshDesktopBlocked()) return {text: window.dshDesktopShortState(), color: Theme.warning}
         // A confirmed running turn outranks a local CLI detection result (the backend can be remote).
         if (window.runningSessionsFor(row.kind).total > 0) return {text: "已连接", color: Theme.success}
@@ -4419,6 +4431,7 @@ ApplicationWindow {
                                             objectName: "agentIntegrationSection"
                                             readonly property bool hasContent:
                                                 ["codex", "codexDesktop", "claude", "dsh", "dshDesktop", "opencode", "agyDesktop"].includes(window.detailKind)
+                                                || window.detailKind === "geminiWeb"
                                                 || (window.detailKind === "pi" && (Qt.platform.os === "osx" || ["installed", "available", "foreign"].includes(window.piAgent().terminalCommand)))
                                                 || (window.detailKind === "kimiCode" && host.kimiCodeAvailable)
                                                 || (window.detailKind === "kimiCodeDesktop" && host.kimiDesktopSupported)
@@ -4452,6 +4465,19 @@ ApplicationWindow {
                                                 objectName: "dshDesktopIntegrationReason"
                                                 visible: window.detailKind === "dshDesktop" && text.length > 0
                                                 text: window.dshDesktopReason()
+                                                Layout.fillWidth: true
+                                            }
+                                            RowLayout {
+                                                objectName: "geminiWebIntegrationStatusRow"
+                                                visible: window.detailKind === "geminiWeb"
+                                                Layout.fillWidth: true; spacing: 8
+                                                Label { text: "浏览器桥接"; color: Theme.inkMuted; Layout.fillWidth: true }
+                                                Label { objectName: "geminiWebIntegrationStatus"; text: window.geminiWebLabel(); color: window.geminiWebColor() }
+                                            }
+                                            Hint {
+                                                objectName: "geminiWebIntegrationReason"
+                                                visible: window.detailKind === "geminiWeb" && text.length > 0
+                                                text: window.geminiWebReason()
                                                 Layout.fillWidth: true
                                             }
                                             RowLayout {

@@ -99,12 +99,13 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
         "openclaw" -> canLaunchOpenClaw
         AGY_KIND -> state.canLaunchAgy() && supported?.contains(AGY_KIND) != false
         AGY_DESKTOP_KIND -> state.canLaunchAgyDesktop() && supported?.contains(AGY_DESKTOP_KIND) != false
+        GEMINI_WEB_KIND -> state.canLaunchGeminiWeb() && supported?.contains(GEMINI_WEB_KIND) != false
         else -> supported?.contains(variant) == true && state.supportsKimiCode(variant)
     }
     val canUseSelectedAgent = when (kind) {
         "opencode" -> canChooseOpenCode
         "openclaw" -> canLaunchOpenClaw
-        AGY_KIND, AGY_DESKTOP_KIND -> variantLaunchable(kind)
+        AGY_KIND, AGY_DESKTOP_KIND, GEMINI_WEB_KIND -> variantLaunchable(kind)
         else -> supported?.contains(kind) != false
     }
     val config = state.sessionConfiguration.takeIf { it.agentKind == kind && it.cwd == cwd }
@@ -236,7 +237,7 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                             onClick = {
                                 allowUnavailableOpenCode = agent == "opencode" && !canChooseOpenCode
                                 if (chooseCodexVersion) agentMenu = agent
-                                else kind = variants.firstOrNull { variantLaunchable(it) || (supported == null && state.supportsKimiCode(it) && it != AGY_KIND && it != AGY_DESKTOP_KIND) } ?: agent
+                                else kind = variants.firstOrNull { variantLaunchable(it) || (supported == null && state.supportsKimiCode(it) && it != AGY_KIND && it != AGY_DESKTOP_KIND && it != GEMINI_WEB_KIND) } ?: agent
                             },
                             onLongClick = if (chooseCodexVersion) ({ agentMenu = agent }) else null,
                         ).semantics {
@@ -255,7 +256,7 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                                 variants.filter { enabledAgentKinds?.contains(it) != false }.forEach { value ->
                                     NeumorphMenuItem(text = { Text(launchLabel(value)) },
                                         onClick = { allowUnavailableOpenCode = false; kind = value; agentMenu = null },
-                                        enabled = variantLaunchable(value) || (supported == null && state.supportsKimiCode(value) && value != AGY_KIND && value != AGY_DESKTOP_KIND))
+                                        enabled = variantLaunchable(value) || (supported == null && state.supportsKimiCode(value) && value != AGY_KIND && value != AGY_DESKTOP_KIND && value != GEMINI_WEB_KIND))
                                 }
                             }
                         }

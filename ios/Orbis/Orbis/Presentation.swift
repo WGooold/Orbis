@@ -578,6 +578,7 @@ func deviceAgentFeatures(_ ready: [String: Any], includeExtensions: Bool = mobil
         "agent.opencode",
         agyFeature,
         agyDesktopFeature,
+        geminiWebFeature,
         "agent.enablement.v1",
         agentDialReviewFeature,
         "state.compact-bootstrap.v1",
@@ -620,6 +621,31 @@ let agyDesktopFeature = "agent.agyDesktop"
 func readyAdmitsAgyDesktop(_ ready: [String: Any]) -> Bool {
     (ready["hostFeatures"] as? [String] ?? []).contains(agyDesktopFeature) &&
         (ready["deviceFeatures"] as? [String] ?? []).contains(agyDesktopFeature)
+}
+
+let geminiWebFeature = "agent.geminiWeb"
+func readyAdmitsGeminiWeb(_ ready: [String: Any]) -> Bool {
+    (ready["hostFeatures"] as? [String] ?? []).contains(geminiWebFeature) &&
+        (ready["deviceFeatures"] as? [String] ?? []).contains(geminiWebFeature)
+}
+
+func isGeminiWebAgent(kind: String?, runtimeId: String?) -> Bool {
+    kind == "geminiWeb" || runtimeId?.hasPrefix("gemini-web:") == true
+}
+
+func supportsGeminiWeb(kind: String?, runtimeId: String? = nil, negotiated: Bool) -> Bool {
+    !isGeminiWebAgent(kind: kind, runtimeId: runtimeId) || negotiated
+}
+
+func geminiWebDialStatus(_ state: String?) -> (label: String, tone: String)? {
+    switch state {
+    case "attached": return ("已连接", "success")
+    case "noGeminiTab": return ("桥已就绪", "success")
+    case "waitingExtension": return ("待加载 Chrome 扩展", "warning")
+    case "blocked": return ("需网页登录/验证", "warning")
+    case "error": return ("接入失败", "error")
+    default: return nil
+    }
 }
 
 let runtimeCloseFeature = "runtime.close.v1"

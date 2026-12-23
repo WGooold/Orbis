@@ -35,6 +35,7 @@ describe("unified cross-platform agent catalog (ADR-0106)", () => {
       "opencode",
       "agy",
       "agyDesktop",
+      "geminiWeb",
     ]);
     expect(AGENT_ENABLEMENT_ORDER.slice(0, 5)).toEqual([
       "codex",
@@ -56,6 +57,7 @@ describe("unified cross-platform agent catalog (ADR-0106)", () => {
     expect(agentVariantBadge("kimiCodeDesktop")).toBe("desktop");
     expect(agentVariantBadge("agy")).toBe("terminal");
     expect(agentVariantBadge("agyDesktop")).toBe("desktop");
+    expect(agentVariantBadge("geminiWeb")).toBe("web");
     expect(agentVariantBadge("claude")).toBeNull();
     expect(agentVariantBadge("pi")).toBeNull();
     expect(agentVariantBadge("unknown-agent")).toBeNull();
@@ -77,11 +79,12 @@ describe("unified cross-platform agent catalog (ADR-0106)", () => {
     expect(resolveRuntimeAgentKind("opencode:1")).toBe("opencode");
     expect(resolveRuntimeAgentKind("agy:1")).toBe("agy");
     expect(resolveRuntimeAgentKind("agy-desktop:1")).toBe("agyDesktop");
+    expect(resolveRuntimeAgentKind("gemini-web:1")).toBe("geminiWeb");
     expect(resolveRuntimeAgentKind("550e8400-e29b-41d4-a716-446655440000")).toBeNull();
   });
 
   it("exposes complete brand colors, dial groups, live activity sets, and extension targets", () => {
-    expect(Object.keys(AGENT_BRANDS)).toHaveLength(9);
+    expect(Object.keys(AGENT_BRANDS)).toHaveLength(10);
     expect(DIAL_PROVIDER_GROUPS).toEqual(["codex", "claude", "dsh", "pi", "agy"]);
     expect(LIVE_ACTIVITY_V1_WIRE_AGENT_KINDS).toEqual(["pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop"]);
     expect(LIVE_ACTIVITY_AGENT_KINDS).toEqual(["pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop", "opencode"]);

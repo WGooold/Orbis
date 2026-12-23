@@ -36,6 +36,7 @@ import { findAgy, openAgyProfile } from "./agy-client.js";
 import { agyEnvironmentKey } from "./agy-credential.js";
 import { AgyRuntime } from "./agy-runtime.js";
 import { AgyDesktopRuntime } from "./agy-desktop-runtime.js";
+import { GeminiWebRuntime } from "./gemini-web-runtime.js";
 import { agySubmissionFence } from "./agy-submission-fence.js";
 import { createOpenCodeLocalLauncher } from "./opencode-local-launch.js";
 import { OpenCodeServiceConnection } from "./opencode-service-connection.js";
@@ -220,6 +221,13 @@ async function runHostUntilShutdown(
         createAgyDesktopRuntime: () => new AgyDesktopRuntime({
           stateDir,
           hasRemoteDevice: () => service?.hasConnectedAgyDesktopDevice() ?? false,
+          log,
+        }),
+        createGeminiWebRuntime: (hostId: string) => new GeminiWebRuntime({
+          stateDir,
+          hostId,
+          autoLaunchChrome: true,
+          hasRemoteDevice: () => service?.hasConnectedGeminiWebDevice() ?? false,
           log,
         }),
       } : {}),

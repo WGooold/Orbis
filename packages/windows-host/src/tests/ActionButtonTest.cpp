@@ -38,7 +38,7 @@ private slots:
         for (const auto &mode : {QString("light"), QString("dark")}) {
             QVERIFY(preferences->setProperty("mode", mode));
             QMap<QString, QUrl> sources;
-            for (const QString kind : {"pi", "codex", "codexDesktop", "dsh", "dshDesktop", "claude", "openclaw", "hermes", "kimiCode", "kimiCodeDesktop", "opencode", "agy", "agyDesktop"}) {
+            for (const QString kind : {"pi", "codex", "codexDesktop", "dsh", "dshDesktop", "claude", "openclaw", "hermes", "kimiCode", "kimiCodeDesktop", "opencode", "agy", "agyDesktop", "geminiWeb"}) {
                 QVERIFY(mark->setProperty("kind", kind));
                 QVERIFY2(mark->property("hasMark").toBool(), qPrintable(kind));
                 QTRY_COMPARE(image->property("status").toInt(), 1);  // Image.Ready

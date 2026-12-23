@@ -82,6 +82,19 @@ data class CodexDesktopAttach(
 )
 
 @Serializable
+data class GeminiWebAttach(
+    val state: String,
+    val reason: String,
+    val extensionPath: String? = null,
+    val port: Int? = null,
+    val activeTabs: Int? = null,
+) {
+    val valid: Boolean get() = state in setOf("disabled", "waitingExtension", "noGeminiTab", "attached", "blocked", "error") &&
+        reason.isNotBlank() && reason.length <= 256 && (extensionPath?.length ?: 0) <= 1_024 &&
+        (port == null || port in 1..65_535) && (activeTabs == null || activeTabs in 0..256)
+}
+
+@Serializable
 data class RuntimeContextUsage(
     /** Estimated tokens in the active context; null while Pi cannot estimate them yet. */
     val tokens: Long? = null,
@@ -639,6 +652,7 @@ data class RemoteState(
     val openClawNegotiated: Boolean = false,
     val agyNegotiated: Boolean = false,
     val agyDesktopNegotiated: Boolean = false,
+    val geminiWebNegotiated: Boolean = false,
     val prefersAutoSessionSpawn: Boolean = false,
     val sessionConfiguration: SessionConfigurationState = SessionConfigurationState(),
     /**
@@ -647,6 +661,7 @@ data class RemoteState(
      */
     val codexDesktop: CodexDesktopAttach? = null,
     val agyDesktop: CodexDesktopAttach? = null,
+    val geminiWeb: GeminiWebAttach? = null,
     val unifiedCodexHistory: Boolean = false,
     val openCodeAvailability: OpenCodeAvailability? = null,
     val openClawBackendAdvice: String? = null,
@@ -2380,9 +2395,12 @@ class RelayReducer(
                         deviceId = message.string("deviceId"),
                     )
                 }
+                val geminiWebNegotiated = readyAdmitsGeminiWeb(message)
                 val runtimes = message["runtimes"]?.let {
                     json.decodeFromJsonElement<List<RuntimeSummary>>(it)
-                }.orEmpty().map { it.withNamespacedAgentKind().withKimiIdentity() }.associateBy(RuntimeSummary::runtimeId)
+                }.orEmpty().map { it.withNamespacedAgentKind().withKimiIdentity() }
+                    .filter { it.agentKind != GEMINI_WEB_KIND || geminiWebNegotiated }
+                    .associateBy(RuntimeSummary::runtimeId)
                 val botAdmitted = readyAdmitsHostBot(message)
                 val botSchedulesAdmitted = botAdmitted && readyAdmitsHostBotSchedules(message)
                 val managedAgentView = readyAdmitsAgentEnablement(message)
@@ -2390,18 +2408,24 @@ class RelayReducer(
                 val agyNegotiated = readyAdmitsAgy(message)
                 val agyDesktopNegotiated = readyAdmitsAgyDesktop(message)
                 val unifiedCodexHistory = readyAdmitsCodexHistory(message)
-                val projectionChanged = state.agyNegotiated != agyNegotiated || state.agyDesktopNegotiated != agyDesktopNegotiated || state.openClawNegotiated != openClawNegotiated || state.unifiedCodexHistory != unifiedCodexHistory
+                val projectionChanged = state.agyNegotiated != agyNegotiated || state.agyDesktopNegotiated != agyDesktopNegotiated ||
+                    state.geminiWebNegotiated != geminiWebNegotiated || state.openClawNegotiated != openClawNegotiated || state.unifiedCodexHistory != unifiedCodexHistory
                 // 「这台电脑支持哪些 agent」只有 Host 说得准。中继那条种子 device.ready 发的是
                 // 显式 `null`（它不知道装没装 codex）；任何一种"不知道"都保持原判（未知 = 不限制）。
-                val supportedAgents = message["agents"]
+                val supportedAgents = (message["agents"]
                     ?.takeIf { it !is JsonNull }
                     ?.let { element -> json.decodeFromJsonElement<List<String>>(element).toSet() }
-                    ?: state.supportedAgents
-                val launchableAgents = message["launchableAgents"]
+                    ?: state.supportedAgents).let { kinds -> if (geminiWebNegotiated) kinds else kinds?.minus(GEMINI_WEB_KIND) }
+                val launchableAgents = (message["launchableAgents"]
                     ?.takeIf { it !is JsonNull }
                     ?.let { element -> json.decodeFromJsonElement<List<String>>(element).toSet() }
                     ?: state.launchableAgents
-                    ?: supportedAgents
+                    ?: supportedAgents).let { kinds -> if (geminiWebNegotiated) kinds else kinds?.minus(GEMINI_WEB_KIND) }
+                val geminiWeb = if (geminiWebNegotiated) {
+                    message["geminiWeb"]?.takeUnless { it is JsonNull }
+                        ?.let { runCatching { json.decodeFromJsonElement<GeminiWebAttach>(it) }.getOrNull() }
+                        ?.takeIf { it.valid }
+                } else null
                 // 只有 Host 那条经过端到端加密的 device.ready 会走到这里（中继的明文种子在
                 // 上面直接 return 了），所以缺这项就是“不知道”，清回 null 而不是保留旧值。
                 val codexDesktop = message["codexDesktop"]
@@ -2434,7 +2458,9 @@ class RelayReducer(
                         )
                     }
                 }
-                var sessions = state.sessions
+                var sessions = state.sessions.filterValues { row ->
+                    supportsGeminiWeb(kind = row.agentKind, runtimeId = row.sessionId, negotiated = geminiWebNegotiated)
+                }
                 for (runtime in runtimes.values) {
                     sessions = mergeLiveRuntimeCatalog(sessions, runtime, unifiedCodexHistory)
                 }
@@ -2494,6 +2520,7 @@ class RelayReducer(
                     openClawNegotiated = openClawNegotiated,
                     agyNegotiated = agyNegotiated,
                     agyDesktopNegotiated = agyDesktopNegotiated,
+                    geminiWebNegotiated = geminiWebNegotiated,
                     unifiedCodexHistory = unifiedCodexHistory,
                     runtimeCloseNegotiated = readyAdmitsRuntimeClose(message),
                     prefersAutoSessionSpawn = (message["hostFeatures"] as? JsonArray)?.contains(JsonPrimitive("session.spawn.auto")) == true,
@@ -2517,6 +2544,7 @@ class RelayReducer(
                     launchableAgents = if (managedAgentView || openClawNegotiated || projectionChanged) launchableAgents else state.launchableAgents.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
                     codexDesktop = state.codexDesktop.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
                     agyDesktop = agyDesktop ?: state.agyDesktop.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
+                    geminiWeb = geminiWeb ?: state.geminiWeb.takeIf { geminiWebNegotiated && state.agentModelEpoch == message.string("modelEpoch") },
                     openCodeAvailability = state.openCodeAvailability.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
                     openClawBackendAdvice = state.openClawBackendAdvice.takeIf { !projectionChanged && state.agentModelEpoch == message.string("modelEpoch") },
                     sessionListRequests = emptySet(),
@@ -2579,6 +2607,7 @@ class RelayReducer(
                 val runtime = message["runtime"]?.let {
                     json.decodeFromJsonElement<RuntimeSummary>(it)
                 }?.withKimiIdentity()?.withNamespacedAgentKind() ?: return state
+                if (!supportsGeminiWeb(kind = runtime.agentKind, runtimeId = runtime.runtimeId, negotiated = state.geminiWebNegotiated)) return state
                 val previousRuntime = state.runtimes[runtime.runtimeId]
                 val hasPreviousRuntime = previousRuntime != null ||
                     state.knownRuntimeSessions.containsKey(runtime.runtimeId)
@@ -4210,13 +4239,19 @@ internal fun RemoteState.allowsAgentSource(kind: String): Boolean =
     agentEnablementRevision == null || agentEnablementRows.any { it.kind == kind && it.enabled }
 
 internal fun RemoteState.supportsSessionConfiguration(agentKind: String): Boolean =
-    allowsAgentSource(agentKind) && sessionConfigurationSupported && (agentKind != "openclaw" || openClawNegotiated) && (agentKind != AGY_KIND || agyNegotiated) && (agentKind != AGY_DESKTOP_KIND || agyDesktopNegotiated) && supportsKimiCode(agentKind)
+    allowsAgentSource(agentKind) && sessionConfigurationSupported && (agentKind != "openclaw" || openClawNegotiated) && (agentKind != AGY_KIND || agyNegotiated) && (agentKind != AGY_DESKTOP_KIND || agyDesktopNegotiated) && (agentKind != GEMINI_WEB_KIND || geminiWebNegotiated) && supportsKimiCode(agentKind)
 
 internal fun RemoteState.canLaunchAgy(): Boolean =
     e2eReady && supportsSessionConfiguration(AGY_KIND) && (launchableAgents ?: supportedAgents)?.contains(AGY_KIND) == true
 
 internal fun RemoteState.canLaunchAgyDesktop(): Boolean =
     e2eReady && supportsSessionConfiguration(AGY_DESKTOP_KIND) && (launchableAgents ?: supportedAgents)?.contains(AGY_DESKTOP_KIND) == true
+
+internal fun supportsGeminiWeb(kind: String?, runtimeId: String? = null, negotiated: Boolean): Boolean =
+    (kind != GEMINI_WEB_KIND && !runtimeId.orEmpty().startsWith("gemini-web:")) || negotiated
+
+internal fun RemoteState.canLaunchGeminiWeb(): Boolean =
+    e2eReady && geminiWebNegotiated && supportsSessionConfiguration(GEMINI_WEB_KIND) && (launchableAgents ?: supportedAgents)?.contains(GEMINI_WEB_KIND) == true
 
 internal fun RemoteState.canLaunchOpenClaw(): Boolean =
     supportsSessionConfiguration("openclaw") && (launchableAgents ?: supportedAgents)?.contains("openclaw") == true

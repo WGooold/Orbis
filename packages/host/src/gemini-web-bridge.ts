@@ -1,0 +1,538 @@
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { basename, extname, join } from "node:path";
+
+const execFileAsync = promisify(execFile);
+const MAX_JSON_BYTES = 1024 * 1024;
+const MAX_ARTIFACT_BYTES = 50 * 1024 * 1024;
+const GEMINI_CHAT_URL = /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]+(?:[/?#].*)?$/u;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+
+type TaskStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | "blocked";
+export type GeminiWebBridgeReference = {
+  readonly idx: number;
+  readonly name: string;
+  readonly mime: string;
+  readonly bytes: Uint8Array;
+};
+export type GeminiWebBridgeArtifact = {
+  readonly kind: "image" | "video" | "file";
+  readonly name: string;
+  readonly path: string;
+  readonly mime: string;
+  readonly size: number;
+  readonly sha256: string;
+};
+export type GeminiWebBridgeTaskInput = {
+  readonly sessionUuid: string;
+  readonly prompt: string;
+  readonly workspacePrefix?: string | undefined;
+  readonly chatUrl?: string | undefined;
+  readonly model?: string | undefined;
+  readonly thinking?: string | undefined;
+  readonly refs?: readonly GeminiWebBridgeReference[] | undefined;
+  readonly timeoutMs?: number | undefined;
+};
+export type GeminiWebBridgeTaskResult = {
+  readonly id: string;
+  readonly status: Exclude<TaskStatus, "queued" | "running">;
+  readonly text: string;
+  readonly thinkingText: string;
+  readonly chatUrl?: string | undefined;
+  readonly errorCode?: string | undefined;
+  readonly errorMessage?: string | undefined;
+  readonly artifacts: readonly GeminiWebBridgeArtifact[];
+};
+export type GeminiWebBridgeProgress = {
+  readonly taskId: string;
+  readonly stage: string;
+  readonly thinkingText: string;
+  readonly responseText: string;
+  readonly chatUrl: string;
+};
+export type GeminiWebPassiveTurn = {
+  readonly chatUrl: string;
+  readonly userText: string;
+  readonly thinkingText: string;
+  readonly responseText: string;
+};
+export type GeminiWebExtensionHeartbeat = {
+  readonly at: number;
+  readonly activeTabs: number;
+  readonly hasGeminiTab: boolean;
+  readonly activeChatUrls: readonly string[];
+  readonly blockedReason: string;
+  readonly account: string;
+  readonly extensionVersion: string;
+};
+export type GeminiWebBridgeOptions = {
+  readonly stateDir: string;
+  readonly port?: number | undefined;
+  readonly onHeartbeat?: ((heartbeat: GeminiWebExtensionHeartbeat | undefined) => void) | undefined;
+  readonly onProgress?: ((progress: GeminiWebBridgeProgress) => void) | undefined;
+  readonly onPassiveTurn?: ((turn: GeminiWebPassiveTurn) => void | Promise<void>) | undefined;
+};
+export type GeminiWebBridgeTaskHandle = {
+  readonly id: string;
+  readonly result: Promise<GeminiWebBridgeTaskResult>;
+};
+
+type MutableTask = {
+  id: string;
+  input: GeminiWebBridgeTaskInput;
+  status: TaskStatus;
+  createdAt: number;
+  cancelRequested: boolean;
+  thinkingText: string;
+  responseText: string;
+  chatUrl: string;
+  artifacts: GeminiWebBridgeArtifact[];
+  resolve: (result: GeminiWebBridgeTaskResult) => void;
+  result: Promise<GeminiWebBridgeTaskResult>;
+  resultResolved: boolean;
+  timer: NodeJS.Timeout | undefined;
+};
+type JsonRecord = Record<string, unknown>;
+
+function object(value: unknown): value is JsonRecord {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function text(value: unknown, maximum: number): string | undefined {
+  return typeof value === "string" && value.length <= maximum ? value : undefined;
+}
+function safeTokenEqual(candidate: string, expected: string): boolean {
+  const left = createHash("sha256").update(candidate, "utf8").digest();
+  const right = createHash("sha256").update(expected, "utf8").digest();
+  return timingSafeEqual(left, right);
+}
+function safeFileName(value: string): string {
+  const cleaned = Array.from(basename(value), ch => {
+    const code = ch.charCodeAt(0);
+    return code <= 0x1f || code === 0x7f || ch === "/" || ch === "\\" || ch === ":" ? "_" : ch;
+  }).join("").trim().slice(0, 120);
+  return cleaned && cleaned !== "." && cleaned !== ".." ? cleaned : "artifact";
+}
+function mimeExtension(mime: string): string {
+  const known: Readonly<Record<string, string>> = {
+    "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif", "image/avif": ".avif",
+    "video/mp4": ".mp4", "video/webm": ".webm", "video/quicktime": ".mov",
+  };
+  return known[mime.toLowerCase()] ?? "";
+}
+function allowedOrigin(origin: string | undefined): boolean {
+  if (origin === undefined) return true;
+  return /^chrome-extension:\/\/[a-p]{32}$/iu.test(origin);
+}
+function isLoopbackHost(raw: string | undefined, port: number): boolean {
+  if (!raw || raw.length > 255 || /[\s/@\\]/u.test(raw)) return false;
+  try {
+    const parsed = new URL(`http://${raw}`);
+    if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) return false;
+    if (parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost") return false;
+    return parsed.port === String(port) || port === 80 && parsed.port === "";
+  } catch { return false; }
+}
+async function readBody(req: IncomingMessage, maximum: number): Promise<Buffer> {
+  const contentLength = req.headers["content-length"];
+  if (typeof contentLength === "string" && Number(contentLength) > maximum) throw new Error("body_too_large");
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += bytes.length;
+    if (size > maximum) throw new Error("body_too_large");
+    chunks.push(bytes);
+  }
+  return Buffer.concat(chunks, size);
+}
+async function readJson(req: IncomingMessage): Promise<JsonRecord> {
+  const bytes = await readBody(req, MAX_JSON_BYTES);
+  const parsed: unknown = JSON.parse(bytes.toString("utf8"));
+  if (!object(parsed)) throw new Error("invalid_json_object");
+  return parsed;
+}
+function reply(res: ServerResponse, status: number, body: unknown, origin?: string): void {
+  if (res.destroyed || res.writableEnded) return;
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": String(Buffer.byteLength(payload)),
+    "cache-control": "no-store",
+    ...(origin ? { "access-control-allow-origin": origin, vary: "Origin" } : {}),
+  });
+  res.end(payload);
+}
+function resultFor(task: MutableTask, status: GeminiWebBridgeTaskResult["status"], fields: Partial<GeminiWebBridgeTaskResult> = {}): GeminiWebBridgeTaskResult {
+  return {
+    id: task.id,
+    status,
+    text: fields.text ?? task.responseText,
+    thinkingText: fields.thinkingText ?? task.thinkingText,
+    ...(fields.chatUrl ?? task.chatUrl ? { chatUrl: fields.chatUrl ?? task.chatUrl } : {}),
+    ...(fields.errorCode ? { errorCode: fields.errorCode } : {}),
+    ...(fields.errorMessage ? { errorMessage: fields.errorMessage } : {}),
+    artifacts: fields.artifacts ?? task.artifacts,
+  };
+}
+
+/** A narrow authenticated HTTP bridge available only on IPv4 loopback. */
+export class GeminiWebBridge {
+  readonly #options: GeminiWebBridgeOptions;
+  readonly #tasks = new Map<string, MutableTask>();
+  readonly #queue: string[] = [];
+  #server: Server | undefined;
+  #token = "";
+  #boundPort = 0;
+  #heartbeat: GeminiWebExtensionHeartbeat | undefined;
+  #stopped = false;
+
+  constructor(options: GeminiWebBridgeOptions) { this.#options = options; }
+
+  get port(): number { return this.#boundPort; }
+  get token(): string { return this.#token; }
+  get baseUrl(): string { return `http://127.0.0.1:${this.#boundPort}`; }
+  get extensionHeartbeat(): GeminiWebExtensionHeartbeat | undefined {
+    if (!this.#heartbeat || Date.now() - this.#heartbeat.at > 35_000) return undefined;
+    return this.#heartbeat;
+  }
+  get statusInfo(): { readonly port: number; readonly extensionOnline: boolean; readonly heartbeat?: GeminiWebExtensionHeartbeat | undefined } {
+    const heartbeat = this.extensionHeartbeat;
+    return { port: this.#boundPort, extensionOnline: heartbeat !== undefined, ...(heartbeat ? { heartbeat } : {}) };
+  }
+
+  async start(): Promise<void> {
+    if (this.#server) return;
+    this.#stopped = false;
+    const root = join(this.#options.stateDir, "gemini-web");
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    await chmod(root, 0o700);
+    const tokenPath = join(root, "token.txt");
+    try {
+      const stored = (await readFile(tokenPath, "utf8")).trim();
+      this.#token = /^[a-f0-9]{64}$/iu.test(stored) ? stored : randomBytes(32).toString("hex");
+    } catch {
+      this.#token = randomBytes(32).toString("hex");
+    }
+    const temporary = `${tokenPath}.${process.pid}.tmp`;
+    await writeFile(temporary, `${this.#token}\n`, { encoding: "utf8", mode: 0o600 });
+    await chmod(temporary, 0o600);
+    await rename(temporary, tokenPath);
+    const requestedPort = this.#options.port ?? (Number(process.env.ORBIS_GEMINI_WEB_PORT) || 0);
+    if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) throw new Error("invalid_gemini_web_port");
+    const server = createServer((req, res) => { void this.#handle(req, res); });
+    server.on("clientError", (_error, socket) => socket.destroy());
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(requestedPort, "127.0.0.1", () => {
+          server.off("error", reject);
+          resolve();
+        });
+      });
+    } catch (error) {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      throw error;
+    }
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      throw new Error("gemini_web_bridge_bind_failed");
+    }
+    this.#boundPort = address.port;
+    this.#server = server;
+  }
+
+  async stop(): Promise<void> {
+    this.#stopped = true;
+    for (const task of this.#tasks.values()) {
+      if (task.status === "queued" || task.status === "running") this.#settle(task, "cancelled", { errorCode: "host_stopped", errorMessage: "Gemini Web bridge stopped" });
+    }
+    const server = this.#server;
+    this.#server = undefined;
+    this.#boundPort = 0;
+    this.#heartbeat = undefined;
+    this.#options.onHeartbeat?.(undefined);
+    if (server) await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+
+  createTask(input: GeminiWebBridgeTaskInput): GeminiWebBridgeTaskHandle {
+    if (!this.#server || this.#stopped) throw new Error("gemini_web_bridge_not_started");
+    if (!UUID.test(input.sessionUuid)) throw new Error("invalid_session_uuid");
+    const id = randomUUID();
+    let resolveResult!: (result: GeminiWebBridgeTaskResult) => void;
+    const result = new Promise<GeminiWebBridgeTaskResult>(resolve => { resolveResult = resolve; });
+    const timeoutMs = Number.isSafeInteger(input.timeoutMs) ? Math.min(1_800_000, Math.max(1000, input.timeoutMs!)) : 300_000;
+    const normalizedInput = { ...input, timeoutMs };
+    const task: MutableTask = {
+      id, input: normalizedInput, status: "queued", createdAt: Date.now(), cancelRequested: false,
+      thinkingText: "", responseText: "", chatUrl: input.chatUrl ?? "", artifacts: [], resolve: resolveResult, result, resultResolved: false,
+      timer: undefined,
+    };
+    task.timer = setTimeout(() => {
+      if (task.status === "queued") {
+        this.#settle(task, "failed", { errorCode: "task_timeout", errorMessage: "Gemini Web task timed out before Chrome accepted it" });
+      } else if (task.status === "running") {
+        task.cancelRequested = true;
+        if (!task.resultResolved) {
+          task.resultResolved = true;
+          task.resolve(resultFor(task, "failed", { errorCode: "task_timeout", errorMessage: "Gemini Web task timed out" }));
+        }
+      }
+    }, timeoutMs);
+    task.timer.unref();
+    this.#tasks.set(id, task);
+    this.#queue.push(id);
+    return { id, result };
+  }
+
+  cancelTask(id: string): boolean {
+    const task = this.#tasks.get(id);
+    if (!task || task.status === "completed" || task.status === "failed" || task.status === "cancelled" || task.status === "blocked") return false;
+    task.cancelRequested = true;
+    if (task.status === "queued") {
+      this.#settle(task, "cancelled", { errorCode: "cancelled", errorMessage: "Cancelled before Chrome started" });
+    } else if (!task.resultResolved) {
+      task.resultResolved = true;
+      task.resolve(resultFor(task, "cancelled", { errorCode: "cancelled", errorMessage: "Cancellation requested" }));
+    }
+    return true;
+  }
+
+  findTask(id: string): Readonly<{ status: TaskStatus; cancelRequested: boolean }> | undefined {
+    const task = this.#tasks.get(id);
+    return task ? { status: task.status, cancelRequested: task.cancelRequested } : undefined;
+  }
+
+  #setHeartbeat(value: GeminiWebExtensionHeartbeat): void {
+    this.#heartbeat = value;
+    this.#options.onHeartbeat?.(value);
+  }
+
+  #settle(task: MutableTask, status: GeminiWebBridgeTaskResult["status"], fields: Partial<GeminiWebBridgeTaskResult> = {}): void {
+    if (task.status === "completed" || task.status === "failed" || task.status === "cancelled" || task.status === "blocked") return;
+    clearTimeout(task.timer);
+    task.status = status;
+    task.responseText = fields.text ?? task.responseText;
+    task.thinkingText = fields.thinkingText ?? task.thinkingText;
+    task.chatUrl = fields.chatUrl ?? task.chatUrl;
+    if (fields.artifacts) task.artifacts = [...fields.artifacts];
+    if (!task.resultResolved) {
+      task.resultResolved = true;
+      task.resolve(resultFor(task, status, fields));
+    }
+  }
+
+  #auth(req: IncomingMessage, res: ServerResponse): string | undefined {
+    const originValue = req.headers.origin;
+    const origin = typeof originValue === "string" ? originValue : undefined;
+    if (!isLoopbackHost(req.headers.host, this.#boundPort) || !allowedOrigin(origin)) {
+      req.socket.destroy();
+      return undefined;
+    }
+    if (req.method === "OPTIONS") {
+      const requestedMethod = req.headers["access-control-request-method"];
+      const requestedHeaders = String(req.headers["access-control-request-headers"] ?? "").toLowerCase().split(",").map(value => value.trim()).filter(Boolean);
+      const allowedHeaders = new Set(["content-type", "x-bridge-token"]);
+      if (!origin || requestedMethod !== "GET" && requestedMethod !== "POST" || requestedHeaders.some(value => !allowedHeaders.has(value))) {
+        req.socket.destroy();
+        return undefined;
+      }
+      res.writeHead(204, {
+        "access-control-allow-origin": origin,
+        "access-control-allow-methods": "GET, POST, OPTIONS",
+        "access-control-allow-headers": "Content-Type, X-Bridge-Token",
+        "access-control-max-age": "600",
+        "cache-control": "no-store",
+        vary: "Origin",
+      });
+      res.end();
+      return undefined;
+    }
+    const supplied = req.headers["x-bridge-token"];
+    if (typeof supplied !== "string" || supplied.length > 512 || !safeTokenEqual(supplied, this.#token)) {
+      req.socket.destroy();
+      return undefined;
+    }
+    return origin;
+  }
+
+  async #handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const origin = this.#auth(req, res);
+    if (req.socket.destroyed || req.method === "OPTIONS") return;
+    try {
+      const rawUrl = req.url ?? "/";
+      if (rawUrl.length > 4096) { reply(res, 414, { error: "url_too_long" }, origin); return; }
+      const url = new URL(rawUrl, this.baseUrl);
+      if (url.username || url.password || url.hostname !== "127.0.0.1") { req.socket.destroy(); return; }
+      if (req.method === "GET" && url.pathname === "/api/status") {
+        reply(res, 200, { ok: true, service: "gemini-web-bridge", port: this.#boundPort, extensionOnline: this.extensionHeartbeat !== undefined }, origin);
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/ext/poll") {
+        const body = await readJson(req);
+        const activeTabs = Number.isInteger(body.activeTabs) && Number(body.activeTabs) >= 0 && Number(body.activeTabs) <= 1000 ? Number(body.activeTabs) : 0;
+        const hasGeminiTab = body.hasGeminiTab === true;
+        const activeChatUrls = Array.isArray(body.activeChatUrls)
+          ? body.activeChatUrls.filter((item): item is string => typeof item === "string" && item.length <= 4096 && /^https:\/\/gemini\.google\.com\//u.test(item)).slice(0, 100)
+          : [];
+        const heartbeat: GeminiWebExtensionHeartbeat = {
+          at: Date.now(), activeTabs, hasGeminiTab, activeChatUrls,
+          blockedReason: text(body.blockedReason, 128) ?? "", account: text(body.account, 256) ?? "",
+          extensionVersion: text(body.extensionVersion, 64) ?? "",
+        };
+        this.#setHeartbeat(heartbeat);
+        let task: MutableTask | undefined;
+        while (this.#queue.length > 0 && !task) {
+          const id = this.#queue.shift();
+          const queued = id ? this.#tasks.get(id) : undefined;
+          if (queued?.status === "queued" && !queued.cancelRequested) task = queued;
+        }
+        if (task) task.status = "running";
+        const cancelTaskIds = [...this.#tasks.values()].filter(item => item.cancelRequested && item.status === "running").map(item => item.id).slice(0, 64);
+        reply(res, 200, {
+          task: task ? {
+            id: task.id, sessionUuid: task.input.sessionUuid, prompt: task.input.prompt,
+            workspacePrefix: task.input.workspacePrefix ?? "", chatUrl: task.input.chatUrl ?? "",
+            model: task.input.model ?? "auto", thinking: task.input.thinking ?? "auto",
+            timeoutMs: task.input.timeoutMs ?? 300_000,
+            refs: (task.input.refs ?? []).map(ref => ({ idx: ref.idx, name: ref.name, mime: ref.mime })),
+          } : null,
+          cancelTaskIds,
+        }, origin);
+        return;
+      }
+      const taskRoute = /^\/api\/ext\/tasks\/([^/]+)(?:\/(progress|finish|artifact)|\/ref\/([^/]+))?$/u.exec(url.pathname);
+      if (taskRoute && req.method === "GET" && taskRoute[3] !== undefined) {
+        const id = decodeURIComponent(taskRoute[1]!);
+        const index = Number(decodeURIComponent(taskRoute[3]!));
+        const task = this.#tasks.get(id);
+        const ref = task?.input.refs?.find(item => item.idx === index);
+        if (!task || (task.status !== "running" && task.status !== "queued") || !Number.isSafeInteger(index) || index < 0 || !ref) {
+          reply(res, 404, { error: "reference_not_found" }, origin);
+          return;
+        }
+        res.writeHead(200, {
+          "content-type": ref.mime,
+          "content-length": String(ref.bytes.byteLength),
+          "content-disposition": `attachment; filename="${safeFileName(ref.name)}"`,
+          "cache-control": "no-store",
+          ...(origin ? { "access-control-allow-origin": origin, vary: "Origin" } : {}),
+        });
+        res.end(Buffer.from(ref.bytes));
+        return;
+      }
+      if (taskRoute && req.method === "POST") {
+        const id = decodeURIComponent(taskRoute[1]!);
+        const task = this.#tasks.get(id);
+        if (!UUID.test(id) || !task) { reply(res, 404, { error: "task_not_found" }, origin); return; }
+        const action = taskRoute[2];
+        if (action === "progress") {
+          const body = await readJson(req);
+          if (task.status !== "running") { reply(res, 409, { error: "task_not_running", cancelRequested: task.cancelRequested }, origin); return; }
+          const stage = text(body.stage, 128);
+          const thinkingText = text(body.thinkingText, 500_000);
+          const responseText = text(body.responseText, 500_000);
+          const chatUrl = text(body.chatUrl, 4096);
+          if (!stage || thinkingText === undefined || responseText === undefined || chatUrl === undefined || chatUrl && !GEMINI_CHAT_URL.test(chatUrl)) {
+            reply(res, 400, { error: "invalid_progress" }, origin);
+            return;
+          }
+          task.thinkingText = thinkingText;
+          task.responseText = responseText;
+          if (chatUrl) task.chatUrl = chatUrl;
+          this.#options.onProgress?.({ taskId: task.id, stage, thinkingText, responseText, chatUrl: task.chatUrl });
+          reply(res, 200, { ok: true, cancelRequested: task.cancelRequested }, origin);
+          return;
+        }
+        if (action === "finish") {
+          const body = await readJson(req);
+          if (task.status !== "running") { reply(res, 409, { error: "task_not_running" }, origin); return; }
+          const status = body.status;
+          if (status !== "completed" && status !== "failed" && status !== "cancelled" && status !== "blocked") {
+            reply(res, 400, { error: "invalid_finish_status" }, origin);
+            return;
+          }
+          const responseText = text(body.text, 500_000);
+          const thinkingText = text(body.thinkingText, 500_000);
+          const chatUrl = text(body.chatUrl, 4096);
+          const errorCode = text(body.errorCode, 128);
+          const errorMessage = text(body.errorMessage, 2000);
+          if (responseText === undefined || thinkingText === undefined || chatUrl === undefined || chatUrl && !GEMINI_CHAT_URL.test(chatUrl) ||
+              body.artifacts !== undefined && !Array.isArray(body.artifacts)) {
+            reply(res, 400, { error: "invalid_finish" }, origin);
+            return;
+          }
+          if (chatUrl) task.chatUrl = chatUrl;
+          this.#settle(task, status, {
+            text: responseText, thinkingText, chatUrl: task.chatUrl,
+            ...(errorCode ? { errorCode } : {}), ...(errorMessage ? { errorMessage } : {}), artifacts: task.artifacts,
+          });
+          reply(res, 200, { ok: true }, origin);
+          return;
+        }
+        if (action === "artifact") {
+          if (task.status !== "running") { reply(res, 409, { error: "task_not_running" }, origin); return; }
+          const idx = Number(url.searchParams.get("idx"));
+          const kindValue = url.searchParams.get("kind");
+          const mime = url.searchParams.get("mime") ?? "application/octet-stream";
+          const fileName = safeFileName(url.searchParams.get("name") ?? "artifact");
+          if (!Number.isSafeInteger(idx) || idx < 0 || idx > 255 || (kindValue !== "image" && kindValue !== "video" && kindValue !== "file") || mime.length > 128 || /[\r\n]/u.test(mime)) {
+            reply(res, 400, { error: "invalid_artifact_metadata" }, origin);
+            return;
+          }
+          const body = await readBody(req, MAX_ARTIFACT_BYTES);
+          if (body.length === 0) { reply(res, 400, { error: "empty_artifact" }, origin); return; }
+          const sha256 = createHash("sha256").update(body).digest("hex");
+          const artifactsDir = join(this.#options.stateDir, "gemini-web", "artifacts", task.input.sessionUuid);
+          await mkdir(artifactsDir, { recursive: true, mode: 0o700 });
+          await chmod(artifactsDir, 0o700);
+          const extension = mimeExtension(mime) || extname(fileName).slice(0, 12);
+          const artifactName = `${String(idx).padStart(3, "0")}-${randomUUID()}-${fileName.slice(0, 80)}${extension && !fileName.toLowerCase().endsWith(extension) ? extension : ""}`;
+          const artifactPath = join(artifactsDir, artifactName);
+          await writeFile(artifactPath, body, { flag: "wx", mode: 0o600 });
+          await chmod(artifactPath, 0o600);
+          const artifact: GeminiWebBridgeArtifact = { kind: kindValue, name: fileName, path: artifactPath, mime, size: body.length, sha256 };
+          task.artifacts.push(artifact);
+          reply(res, 200, { ok: true, artifact }, origin);
+          return;
+        }
+      }
+      if (req.method === "POST" && url.pathname === "/api/ext/passive-turn") {
+        const body = await readJson(req);
+        const chatUrl = text(body.chatUrl, 4096), userText = text(body.userText, 100_000);
+        const thinkingText = text(body.thinkingText, 500_000), responseText = text(body.responseText, 500_000);
+        if (!chatUrl || !GEMINI_CHAT_URL.test(chatUrl) || !userText?.trim() || thinkingText === undefined || !responseText?.trim()) {
+          reply(res, 400, { error: "invalid_passive_turn" }, origin);
+          return;
+        }
+        await this.#options.onPassiveTurn?.({ chatUrl, userText, thinkingText, responseText });
+        reply(res, 200, { ok: true }, origin);
+        return;
+      }
+      reply(res, 404, { error: "not_found" }, origin);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "bridge_request_failed";
+      const status = message === "body_too_large" ? 413 : message === "invalid_json_object" ? 400 : 400;
+      reply(res, status, { error: message.slice(0, 256) }, origin);
+    }
+  }
+}
+
+/** Launches a Gemini URL in the platform browser without a shell-interpolated URL. */
+export async function openChromeTab(url: string, platform: NodeJS.Platform = process.platform): Promise<void> {
+  const parsed = new URL(url);
+  if (parsed.protocol !== "https:" || parsed.hostname !== "gemini.google.com") throw new Error("unsupported_gemini_url");
+  if (platform === "darwin") {
+    try { await execFileAsync("open", ["-a", "Google Chrome", parsed.toString()], { timeout: 5000 }); }
+    catch { await execFileAsync("open", [parsed.toString()], { timeout: 5000 }); }
+    return;
+  }
+  if (platform === "win32") {
+    await execFileAsync("cmd", ["/c", "start", "", "chrome", parsed.toString()], { windowsHide: true, timeout: 5000 });
+    return;
+  }
+  await execFileAsync("xdg-open", [parsed.toString()], { timeout: 5000 });
+}

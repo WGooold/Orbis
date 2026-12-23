@@ -48,6 +48,7 @@ const AGENT_KIND_ENUM: readonly AgentKind[] = [
   "openclaw",
   "agy",
   "agyDesktop",
+  "geminiWeb",
 ];
 
 const SUBSCRIPTION_QUOTA_AGENT_ENUM: readonly SubscriptionQuotaAgentKind[] = [
@@ -103,9 +104,10 @@ export const GEMINI_MCP_ORCHESTRATION_PLAYBOOK_LINES: readonly string[] = [
   "2. One-Shot Preflight: Call agent_radar({ repoPath, agentKind }) first to inspect active tasks, pending approvals, real-time subscription quotas, native model/permission catalogs, and root AGENTS/CLAUDE project guides in one round-trip.",
   "3. Engine & Tier Routing (when user did not specify): Frontend/UIUX prefers claude (Sonnet/Opus); backend/concurrency/protocol/sandbox review prefers codex flagship or claude Opus; scale thinking effort by complexity (L1 low -> L2 medium -> L3 high -> L4 highest) using only confirmed catalog model IDs.",
   "4. 3-Part Worker Prompts & Formations: Every worker prompt must specify (a) concrete goal, (b) allowed/forbidden file scope, and (c) exact verification commands; for high-stakes changes, launch implementer + independent cross-family reviewer in one call via agent_dispatch({ repoPath, workers: [impl, { ...review, relation: 'review', dependsOnNodes: ['impl'] }] }).",
-  "5. Zero-Polling Wait Loop: After agent_dispatch or agent_interact, ALWAYS call agent_wait (<=45s event-driven window) instead of run_command sleep; if status='still_running', call agent_wait again; if status='needs_attention', present pendingAction to the user (or answer scoped technical questions) and call agent_interact({ action: 'resolve_approval', ... }).",
-  "6. Quota Guardrail: On code='QUOTA_EXHAUSTED', never blindly retry the exhausted engine or silently switch accounts; present availableAlternatives and reset times to the user, and call agent_manage({ action: 'switch_account', ... }) only after explicit user confirmation.",
-  "7. Verify Before Claiming Done & Clean Up: Audit real code changes and test evidence via agent_inspect({ targetId: itemId, includeDiff: true }) before reporting completion, and clean up finished isolated worktrees via agent_manage({ action: 'cleanup_worktree', itemId }) once merged or discarded.",
+  "5. Gemini Web Guardrail: geminiWeb runs through the logged-in Chrome Gemini Web bridge and Gemini MCP, not a headless local code worker. Explicitly target it only when attached; independently inspect changed files and Git diff/status before accepting completion, and never rely on prose claims alone.",
+  "6. Zero-Polling Wait Loop: After agent_dispatch or agent_interact, ALWAYS call agent_wait (<=45s event-driven window) instead of run_command sleep; if status='still_running', call agent_wait again; if status='needs_attention', present pendingAction to the user (or answer scoped technical questions) and call agent_interact({ action: 'resolve_approval', ... }).",
+  "7. Quota Guardrail: On code='QUOTA_EXHAUSTED', never blindly retry the exhausted engine or silently switch accounts; present availableAlternatives and reset times to the user, and call agent_manage({ action: 'switch_account', ... }) only after explicit user confirmation.",
+  "8. Verify Before Claiming Done & Clean Up: Audit real code changes and test evidence via agent_inspect({ targetId: itemId, includeDiff: true }) before reporting completion, and clean up finished isolated worktrees via agent_manage({ action: 'cleanup_worktree', itemId }) once merged or discarded.",
 ];
 
 export const GEMINI_MCP_AGENT_ORCHESTRATION_INSTRUCTIONS = [

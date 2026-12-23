@@ -22,6 +22,7 @@ class HostController : public QObject {
     Q_PROPERTY(QVariantMap agentEntryOverrides READ agentEntryOverrides NOTIFY changed)
     Q_PROPERTY(QString claudeCliIssue READ claudeCliIssue NOTIFY changed)
     Q_PROPERTY(QVariantMap hermesCli READ hermesCli NOTIFY changed)
+    Q_PROPERTY(QVariantMap geminiWeb READ geminiWeb NOTIFY geminiWebChanged)
     Q_PROPERTY(QString state READ state NOTIFY changed)
     Q_PROPERTY(QString message READ message NOTIFY changed)
     /** 正在进行的下载：已收字节 / 总字节（-1 表示当前没有下载；总字节未知时为 0）。 */
@@ -205,6 +206,7 @@ public:
     QVariantMap agentEntryOverrides() const;
     QString claudeCliIssue() const { return m_claudeCliIssue; }
     QVariantMap hermesCli() const { return m_hermesCli; }
+    QVariantMap geminiWeb() const { return m_geminiWeb; }
     QString piEntry() const { return m_settings.value("piEntry").toString(); }
     QString codexEntry() const { return m_settings.value("codexEntry").toString(); }
     QString dshEntry() const { return m_settings.value("dshEntry").toString(); }
@@ -440,6 +442,7 @@ public:
     Q_INVOKABLE QVariantList pickBotDirectories(const QString &currentPath = {});
     Q_INVOKABLE void restartDshServer();
     Q_INVOKABLE void openAgent(const QString &kind);
+    Q_INVOKABLE void openGeminiWebExtensionFolder();
     Q_INVOKABLE void openAgentTui(const QString &kind);
     Q_INVOKABLE void setAutoStart(bool enabled);
     Q_INVOKABLE void saveSettings(const QString &relay, bool startup, bool codex, const QString &name, bool dsh, const QString &dshUrl, bool piIntegration = true, bool claudeIntegration = true, const QString &kimiSource = QString());
@@ -499,6 +502,7 @@ public:
 signals:
     void agentEntryFinished(const QString &kind, const QString &error);
     void changed();
+    void geminiWebChanged();
     void cooldownChanged();
     void pairSecondsChanged();
     void agentEnablementChanged();
@@ -704,6 +708,7 @@ private:
     QString m_openClawNativeFeedback;
     QVariantMap m_hermesRemote;
     QVariantMap m_codexDesktop, m_dshDesktop, m_agyDesktop;
+    QVariantMap m_geminiWeb;
     QString m_kimiCodeState, m_kimiCodeDefaultSource = "web";
     QString m_kimiCodeDesktopState;
     bool m_kimiDesktopSupported = false;

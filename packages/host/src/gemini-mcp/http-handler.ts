@@ -11,6 +11,7 @@ import {
   type GeminiMcpAgentOrchestrator,
 } from "./agent-orchestration-tools.js";
 import type { DesktopMcpController } from "../remote-desktop-manager.js";
+import type { GeminiMcpToolCallEvent } from "../gemini-web-types.js";
 
 export interface AuthorizedMcpClient {
   id: string;
@@ -35,6 +36,7 @@ export interface LocalMcpServerOptions {
   agentOrchestrator?: GeminiMcpAgentOrchestrator;
   isAgentOrchestrationEnabled?: () => boolean;
   onStateChange?: (state: LocalMcpAuthState) => void;
+  onToolCallEvent?: (event: GeminiMcpToolCallEvent) => void;
 }
 
 type ClientAuthMethod = "none" | "client_secret_post" | "client_secret_basic";
@@ -1455,6 +1457,35 @@ export class LocalGeminiMcpServer {
         const args = (rpc.params?.arguments && typeof rpc.params.arguments === "object"
           ? rpc.params.arguments
           : {}) as Record<string, unknown>;
+        const safeArgs = Array.isArray(args) ? {} : args;
+        const callId = `mcp-${randomBytes(8).toString("hex")}`;
+        const startedAt = Date.now();
+        const emitToolCall = (event: GeminiMcpToolCallEvent): void => {
+          try {
+            this.options.onToolCallEvent?.(event);
+          } catch {
+            // Observer failures must never affect MCP tool responses.
+          }
+        };
+        const summarizeResult = (toolResult: { isError?: boolean; content?: Array<{ type?: string; text?: string }> }): void => {
+          const texts = Array.isArray(toolResult.content)
+            ? toolResult.content.flatMap(block => (block && block.type === "text" && typeof block.text === "string" ? [block.text] : []))
+            : [];
+          const fullText = texts.join("\n");
+          const ok = toolResult.isError !== true;
+          emitToolCall({
+            callId,
+            toolName,
+            args: safeArgs,
+            phase: "finish",
+            startedAt,
+            completedAt: Date.now(),
+            ok,
+            preview: fullText.slice(0, 240),
+            fullText: fullText.slice(0, 256_000),
+            ...(ok ? {} : { error: fullText.slice(0, 512) || "mcp_tool_error" }),
+          });
+        };
         if (!Array.isArray(args) && isAgentOrchestrationMcpToolName(toolName)) {
           if (!orchestrationEnabled()) {
             replyJson(200, {
@@ -1472,6 +1503,7 @@ export class LocalGeminiMcpServer {
             });
             return;
           }
+          emitToolCall({ callId, toolName, args: safeArgs, phase: "start", startedAt });
           const reqAbort = new AbortController();
           const onClose = () => {
             if (!res.writableEnded) reqAbort.abort();
@@ -1479,16 +1511,32 @@ export class LocalGeminiMcpServer {
           res.once("close", onClose);
           try {
             const toolResult = await session.execute(toolName, args, reqAbort.signal);
+            summarizeResult(toolResult);
             replyJson(200, { jsonrpc: "2.0", id, result: toolResult });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            emitToolCall({ callId, toolName, args: safeArgs, phase: "finish", startedAt, completedAt: Date.now(), ok: false, error: msg.slice(0, 512) });
+            throw err;
           } finally {
             res.off("close", onClose);
           }
           return;
         }
-        const toolResult = MCP_TOOL_DEFINITIONS.some(tool => tool.name === toolName) && !Array.isArray(args)
-          ? await session.execute(toolName, args)
-          : { isError: true, content: [{ type: "text", text: "Unknown tool or invalid arguments" }] };
-        replyJson(200, { jsonrpc: "2.0", id, result: toolResult });
+        const known = MCP_TOOL_DEFINITIONS.some(tool => tool.name === toolName) && !Array.isArray(args);
+        if (known) emitToolCall({ callId, toolName, args: safeArgs, phase: "start", startedAt });
+        try {
+          const toolResult = known
+            ? await session.execute(toolName, args)
+            : { isError: true, content: [{ type: "text", text: "Unknown tool or invalid arguments" }] };
+          if (known) summarizeResult(toolResult);
+          replyJson(200, { jsonrpc: "2.0", id, result: toolResult });
+        } catch (err) {
+          if (known) {
+            const msg = err instanceof Error ? err.message : String(err);
+            emitToolCall({ callId, toolName, args: safeArgs, phase: "finish", startedAt, completedAt: Date.now(), ok: false, error: msg.slice(0, 512) });
+          }
+          throw err;
+        }
         return;
       }
 

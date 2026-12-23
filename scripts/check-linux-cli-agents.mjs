@@ -21,6 +21,7 @@ const lanes = {
   dshDesktop: null,
   kimiCodeDesktop: null,
   agyDesktop: null,
+  geminiWeb: null,
 };
 assert.deepEqual(Object.keys(lanes).sort(), [...AgentKindSchema.options].sort());
 for (const [kind, suites] of Object.entries(lanes)) assert.equal(Boolean(suites?.length), linuxCliEligible[kind], kind);

@@ -139,7 +139,7 @@ internal fun ProviderDialScreen(state: RemoteState, hosts: List<HostSnapshot>, o
                 color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         @Composable fun Dial(modifier: Modifier) {
-            val statuses = remember(kinds, rows, connected, state.supportedAgents, state.launchableAgents, state.codexDesktop, state.agyDesktop, state.openCodeAvailability, state.agentDial) {
+            val statuses = remember(kinds, rows, connected, state.supportedAgents, state.launchableAgents, state.codexDesktop, state.agyDesktop, state.geminiWebNegotiated, state.geminiWeb, state.openCodeAvailability, state.agentDial) {
                 kinds.associateWith { k -> state.dialSourceStatus(k, rows.firstOrNull { it.kind == k }, connected) }
             }
             val activeSessionCount = if (connected && on) state.runtimes.values.count { it.agentKind == kind } else 0
@@ -152,6 +152,7 @@ internal fun ProviderDialScreen(state: RemoteState, hosts: List<HostSnapshot>, o
             val errorReason = when {
                 kind == "codexDesktop" && on && connected && sourceStatus.tone == "error" -> state.codexDesktop?.reason
                 kind == AGY_DESKTOP_KIND && on && connected && (sourceStatus.tone == "error" || state.agyDesktop?.reason?.contains("首次启用插件") == true) -> state.agyDesktop?.reason
+                kind == GEMINI_WEB_KIND && on && connected && state.geminiWeb?.state in setOf("waitingExtension", "blocked", "error") -> state.geminiWeb?.reason
                 unauthenticatedReason != null -> unauthenticatedReason
                 else -> null
             }

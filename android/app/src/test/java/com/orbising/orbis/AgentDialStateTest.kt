@@ -119,4 +119,15 @@ class AgentDialStateTest {
         assertEquals("松手停用", agentDialPinReleaseHint(effectiveEnabled = true, activeSessions = 0))
         assertEquals("松手后确认停用", agentDialPinReleaseHint(effectiveEnabled = true, activeSessions = 1))
     }
+
+    @Test fun geminiWebAttachStatesUseShortParityLabelsAndTones() {
+        val row = AgentEnablementRow(GEMINI_WEB_KIND, "Gemini Web", enabled = true)
+        val state = RemoteState(e2eReady = true, geminiWebNegotiated = true)
+        assertEquals(AgentDialStatus("已连接", "success"), state.copy(geminiWeb = GeminiWebAttach("attached", "connected")).dialSourceStatus(GEMINI_WEB_KIND, row, online = true))
+        assertEquals(AgentDialStatus("桥已就绪", "success"), state.copy(geminiWeb = GeminiWebAttach("noGeminiTab", "no tab")).dialSourceStatus(GEMINI_WEB_KIND, row, online = true))
+        assertEquals(AgentDialStatus("待加载扩展", "warning"), state.copy(geminiWeb = GeminiWebAttach("waitingExtension", "extension missing")).dialSourceStatus(GEMINI_WEB_KIND, row, online = true))
+        assertEquals(AgentDialStatus("需网页验证", "warning"), state.copy(geminiWeb = GeminiWebAttach("blocked", "sign in")).dialSourceStatus(GEMINI_WEB_KIND, row, online = true))
+        assertEquals(AgentDialStatus("接入失败", "error"), state.copy(geminiWeb = GeminiWebAttach("error", "failed")).dialSourceStatus(GEMINI_WEB_KIND, row, online = true))
+    }
+
 }

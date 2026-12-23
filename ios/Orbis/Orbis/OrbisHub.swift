@@ -360,6 +360,7 @@ final class OrbisStore: ObservableObject {
     var openClawNegotiated: Bool { activeConnection.openClawNegotiated }
     var agyNegotiated: Bool { activeConnection.agyNegotiated }
     var agyDesktopNegotiated: Bool { activeConnection.agyDesktopNegotiated }
+    var geminiWebNegotiated: Bool { activeConnection.geminiWebNegotiated }
     func supportsSessionConfiguration(for agent: String) -> Bool { activeConnection.supportsSessionConfiguration(for: agent) }
     var sessionConfiguration: SessionConfigurationSnapshot? { activeConnection.sessionConfiguration }
     var sessionConfigurationValues: SessionConfigurationValues { activeConnection.sessionConfigurationValues }
@@ -371,6 +372,7 @@ final class OrbisStore: ObservableObject {
     var launchableAgents: [String]? { activeConnection.launchableAgents }
     var codexDesktop: CodexDesktopAttach? { activeConnection.codexDesktop }
     var agyDesktop: CodexDesktopAttach? { activeConnection.agyDesktop }
+    var geminiWeb: GeminiWebAttach? { activeConnection.geminiWeb }
     var drafts: [String: String] { activeConnection.drafts }
     var draftRevision: Int { activeConnection.draftRevision }
     var pathRTT: Double? { activeConnection.pathRTT }

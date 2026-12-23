@@ -395,8 +395,8 @@ struct SessionDrawerView: View, Equatable {
         + AgentCatalog.drawerFilterOrder.filter { kind in
             guard enabledAgentKinds?.contains(kind) != false, !unifiedCodex || kind != "codexDesktop" else { return false }
             if kind == "opencode", store.activeConnection.openCodeAvailability != nil { return true }
-            if kind == kimiCodeKind { return store.activeConnection.kimiCodeSupported }; if kind == kimiCodeDesktopKind { return store.activeConnection.kimiCodeDesktopSupported }; if kind == "openclaw", !store.openClawNegotiated { return false }; if kind == "agyDesktop", !store.agyDesktopNegotiated { return false }
-            return !["dshDesktop", "openclaw", "hermes", "opencode", "agy", "agyDesktop"].contains(kind) || store.supportedAgents?.contains(kind) == true
+            if kind == kimiCodeKind { return store.activeConnection.kimiCodeSupported }; if kind == kimiCodeDesktopKind { return store.activeConnection.kimiCodeDesktopSupported }; if kind == "openclaw", !store.openClawNegotiated { return false }; if kind == "agyDesktop", !store.agyDesktopNegotiated { return false }; if kind == "geminiWeb", !store.geminiWebNegotiated { return false }
+            return !["dshDesktop", "openclaw", "hermes", "opencode", "agy", "agyDesktop", "geminiWeb"].contains(kind) || store.supportedAgents?.contains(kind) == true
                 || store.launchableAgents?.contains(kind) == true || catalog.sessions.contains { $0.agentKind == kind }
         }.map { kind in
             let providers = kind == "codex" || kind == "codexDesktop"
@@ -672,7 +672,7 @@ struct SessionDraftView: View {
     private var allowed: [String] {
         let enabled = owner.enabledAgentKinds
         let choices = owner.launchableAgents ?? owner.supportedAgents ?? (enabled == nil ? ["pi", "codex"] : [])
-        return choices.filter { enabled?.contains($0) != false && ($0 != "agy" || owner.agyNegotiated) && ($0 != "agyDesktop" || owner.agyDesktopNegotiated) }.filter { supportsKimiCode(kind: $0, web: owner.kimiCodeSupported, desktop: owner.kimiCodeDesktopSupported) }.filter { $0 != "openclaw" || owner.openClawNegotiated }
+        return choices.filter { enabled?.contains($0) != false && ($0 != "agy" || owner.agyNegotiated) && ($0 != "agyDesktop" || owner.agyDesktopNegotiated) && supportsGeminiWeb(kind: $0, negotiated: owner.geminiWebNegotiated) }.filter { supportsKimiCode(kind: $0, web: owner.kimiCodeSupported, desktop: owner.kimiCodeDesktopSupported) }.filter { $0 != "openclaw" || owner.openClawNegotiated }
     }
     private var family: String { agentFamily(agent) }
     private func launchLabel(_ kind: String) -> String {
@@ -688,7 +688,7 @@ struct SessionDraftView: View {
             case "opencode": return showsOpenCode
             case kimiCodeKind, "agy": return agentVariants(kind).contains(where: allowed.contains)
             case "openclaw": return allowed.contains(kind) || openClawDiagnostic != nil
-            case "hermes": return allowed.contains(kind)
+            case "hermes", "geminiWeb": return allowed.contains(kind)
             default: return true
             }
         }

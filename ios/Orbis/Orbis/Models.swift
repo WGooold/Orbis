@@ -498,6 +498,22 @@ struct CodexDesktopAttach: Codable, Hashable {
     }
 }
 
+struct GeminiWebAttach: Codable, Hashable {
+    let state: String
+    let reason: String
+    let extensionPath: String?
+    let port: Int?
+    let activeTabs: Int?
+
+    var valid: Bool {
+        ["disabled", "waitingExtension", "noGeminiTab", "attached", "blocked", "error"].contains(state) &&
+            !reason.isEmpty && reason.utf16.count <= 256 &&
+            (extensionPath?.utf16.count ?? 0) <= 1_024 &&
+            (port.map { (1...65_535).contains($0) } ?? true) &&
+            (activeTabs.map { (0...256).contains($0) } ?? true)
+    }
+}
+
 struct SessionSummary: Codable, Hashable, Identifiable {
     let sessionId: String
     var name: String?

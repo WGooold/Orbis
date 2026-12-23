@@ -49,7 +49,7 @@ internal class HomeUiWorker {
             launchableAgents = source.launchableAgents,
             kimiCodeSupported = source.kimiCodeSupported, kimiCodeDesktopSupported = source.kimiCodeDesktopSupported,
             openClawNegotiated = source.openClawNegotiated, agyNegotiated = source.agyNegotiated, agyDesktopNegotiated = source.agyDesktopNegotiated,
-            codexDesktop = source.codexDesktop, agyDesktop = source.agyDesktop,
+            geminiWebNegotiated = source.geminiWebNegotiated, codexDesktop = source.codexDesktop, agyDesktop = source.agyDesktop, geminiWeb = source.geminiWeb,
             openCodeAvailability = source.openCodeAvailability, openClawBackendAdvice = source.openClawBackendAdvice,
             agentEnablementRevision = source.agentEnablementRevision, agentEnablementRows = source.agentEnablementRows,
             capabilities = source.capabilities, currentProviders = source.currentProviders,

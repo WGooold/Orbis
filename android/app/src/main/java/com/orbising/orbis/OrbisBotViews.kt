@@ -226,6 +226,7 @@ private fun dispatchPoolAgentLabel(kind: String): String = when (kind) {
     "gemini" -> "Gemini CLI"
     "agy" -> "Antigravity"
     "agyDesktop" -> "Antigravity Desktop"
+    "geminiWeb" -> "Gemini Web"
     "dsh" -> "DeepSeek"
     "dshDesktop" -> "DeepSeek Desktop"
     "pi" -> "Pi"

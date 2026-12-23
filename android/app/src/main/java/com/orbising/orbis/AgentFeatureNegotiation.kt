@@ -24,6 +24,8 @@ internal const val AGY_KIND = "agy"
 internal const val AGY_FEATURE = "agent.agy"
 internal const val AGY_DESKTOP_KIND = "agyDesktop"
 internal const val AGY_DESKTOP_FEATURE = "agent.agyDesktop"
+internal const val GEMINI_WEB_KIND = "geminiWeb"
+internal const val GEMINI_WEB_FEATURE = "agent.geminiWeb"
 private const val KIMI_CODE_FEATURE = "agent.kimiCode"
 private const val KIMI_CODE_DESKTOP_FEATURE = "agent.kimiCodeDesktop"
 internal fun readyAdmitsCodexHistory(ready: JsonObject): Boolean =
@@ -63,6 +65,9 @@ internal fun readyAdmitsAgy(ready: JsonObject): Boolean =
 internal fun readyAdmitsAgyDesktop(ready: JsonObject): Boolean =
     AGY_DESKTOP_FEATURE in ready.features("hostFeatures") && AGY_DESKTOP_FEATURE in ready.features("deviceFeatures")
 
+internal fun readyAdmitsGeminiWeb(ready: JsonObject): Boolean =
+    GEMINI_WEB_FEATURE in ready.features("hostFeatures") && GEMINI_WEB_FEATURE in ready.features("deviceFeatures")
+
 internal fun readyAdmitsOpenClaw(ready: JsonObject): Boolean =
     "agent.openclaw" in ready.features("hostFeatures") && "agent.openclaw" in ready.features("deviceFeatures")
 
@@ -80,6 +85,7 @@ internal fun requestedAgentFeatures(
         (AGENT_DIAL_REVIEW_FEATURE !in features || readyAdmitsAgentDialReview(ready)) &&
         (AGY_FEATURE !in features || readyAdmitsAgy(ready)) &&
         (AGY_DESKTOP_FEATURE !in features || readyAdmitsAgyDesktop(ready)) &&
+        (GEMINI_WEB_FEATURE !in features || readyAdmitsGeminiWeb(ready)) &&
         (KIMI_CODE_FEATURE !in features || KIMI_CODE_FEATURE in ready.features("deviceFeatures")) &&
         (KIMI_CODE_DESKTOP_FEATURE !in features || KIMI_CODE_DESKTOP_FEATURE in ready.features("deviceFeatures")) &&
         (CODEX_UNIFIED_HISTORY !in features || readyAdmitsCodexHistory(ready)) &&

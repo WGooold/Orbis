@@ -149,6 +149,7 @@ enum VoiceWorkspaceAligner {
         // 6. Canonical Orbis & developer terms
         let canonicalTerms: [(String, String)] = [
             (#"ag[gy]?[\s_\-]*desktop(?:top)?"#, "agyDesktop"),
+            (#"gemini[\s_\-]*web"#, "Gemini Web"),
             (#"orbis[\s_\-]*host"#, "OrbisHost"),
             (#"git[\s_\-]*work[\s_\-]*tree"#, "git worktree"),
             (#"git[\s_\-]*check[\s_\-]*out"#, "git checkout"),

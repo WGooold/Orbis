@@ -20,15 +20,15 @@ enum AgentCatalog {
         let mark: String
     }
 
-    static let wireAgentKinds: [String] = ["pi", "codex", "codexDesktop", "dsh", "claude", "dshDesktop", "hermes", "kimiCode", "kimiCodeDesktop", "openclaw", "opencode", "agy", "agyDesktop"]
+    static let wireAgentKinds: [String] = ["pi", "codex", "codexDesktop", "dsh", "claude", "dshDesktop", "hermes", "kimiCode", "kimiCodeDesktop", "openclaw", "opencode", "agy", "agyDesktop", "geminiWeb"]
     static let wireAgentKindSet: Set<String> = Set(wireAgentKinds)
-    static let enablementOrder: [String] = ["codex", "codexDesktop", "claude", "dsh", "dshDesktop", "pi", "kimiCode", "kimiCodeDesktop", "opencode", "agy", "agyDesktop", "hermes", "openclaw"]
+    static let enablementOrder: [String] = ["codex", "codexDesktop", "claude", "dsh", "dshDesktop", "pi", "kimiCode", "kimiCodeDesktop", "opencode", "agy", "agyDesktop", "hermes", "openclaw", "geminiWeb"]
     static let dialProviderGroups: [String] = ["codex", "claude", "dsh", "pi", "agy"]
-    static let draftFamilyOrder: [String] = ["codex", "claude", "dsh", "pi", "kimiCode", "openclaw", "hermes", "agy", "opencode"]
-    static let draftFallbackOrder: [String] = ["codex", "codexDesktop", "claude", "dsh", "dshDesktop", "pi", "openclaw", "kimiCode", "kimiCodeDesktop", "hermes", "opencode", "agy", "agyDesktop"]
-    static let drawerFilterOrder: [String] = ["pi", "codex", "codexDesktop", "dsh", "dshDesktop", "claude", "openclaw", "kimiCode", "kimiCodeDesktop", "hermes", "opencode", "agy", "agyDesktop"]
-    static let sharedRemoteViewKinds: Set<String> = ["hermes", "kimiCode", "openclaw", "opencode", "agyDesktop"]
-    static let viewOnlyCloseKinds: Set<String> = ["codexDesktop", "hermes", "kimiCode", "openclaw", "opencode", "agyDesktop"]
+    static let draftFamilyOrder: [String] = ["codex", "claude", "dsh", "pi", "kimiCode", "openclaw", "hermes", "agy", "opencode", "geminiWeb"]
+    static let draftFallbackOrder: [String] = ["codex", "codexDesktop", "claude", "dsh", "dshDesktop", "pi", "openclaw", "kimiCode", "kimiCodeDesktop", "hermes", "opencode", "agy", "agyDesktop", "geminiWeb"]
+    static let drawerFilterOrder: [String] = ["pi", "codex", "codexDesktop", "dsh", "dshDesktop", "claude", "openclaw", "kimiCode", "kimiCodeDesktop", "hermes", "opencode", "agy", "agyDesktop", "geminiWeb"]
+    static let sharedRemoteViewKinds: Set<String> = ["hermes", "kimiCode", "openclaw", "opencode", "agyDesktop", "geminiWeb"]
+    static let viewOnlyCloseKinds: Set<String> = ["codexDesktop", "hermes", "kimiCode", "openclaw", "opencode", "agyDesktop", "geminiWeb"]
     static let ownsComputerWindowKinds: Set<String> = ["codexDesktop", "dshDesktop", "kimiCodeDesktop", "agyDesktop"]
     static let liveActivityV1WireAgentKinds: Set<String> = ["pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop"]
     static let liveActivityAgentKinds: Set<String> = ["pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop", "opencode"]
@@ -42,6 +42,7 @@ enum AgentCatalog {
     static let hermesBrand = BrandSpec(id: "hermes", title: "Hermes Agent", shortTitle: "Hermes", lightHex: 0x765519, darkHex: 0xF1D58A, iosAsset: "AgentHermes", iosDarkAsset: nil, iosOriginal: false)
     static let agyBrand = BrandSpec(id: "agy", title: "Antigravity CLI", shortTitle: "Antigravity", lightHex: 0x3569BC, darkHex: 0x9BC3FF, iosAsset: "AgentAgy", iosDarkAsset: nil, iosOriginal: false)
     static let opencodeBrand = BrandSpec(id: "opencode", title: "OpenCode", shortTitle: "OpenCode", lightHex: 0x5E4CAD, darkHex: 0xA99BFF, iosAsset: "AgentOpenCode", iosDarkAsset: "AgentOpenCodeDark", iosOriginal: true)
+    static let geminiBrand = BrandSpec(id: "gemini", title: "Gemini Web", shortTitle: "Gemini", lightHex: 0x1E64D4, darkHex: 0x8AB4F8, iosAsset: "AgentGemini", iosDarkAsset: nil, iosOriginal: false)
 
     static let managedExtensionTargets: [ExtensionTargetSpec] = [
         ExtensionTargetSpec(id: "claude", label: "Claude Code", shortLabel: "Claude", mark: "claude"),
@@ -80,6 +81,7 @@ enum AgentCatalog {
         case "hermes": return hermesBrand
         case "agy", "agyDesktop": return agyBrand
         case "opencode": return opencodeBrand
+        case "geminiWeb": return geminiBrand
         default: return nil
         }
     }
@@ -126,6 +128,7 @@ enum AgentCatalog {
         case "opencode": return "OpenCode"
         case "agy": return "Antigravity"
         case "agyDesktop": return "Antigravity Desktop"
+        case "geminiWeb": return "Gemini Web"
         case "kimi": return "Kimi Code"
         default: return kind
         }
@@ -146,6 +149,7 @@ enum AgentCatalog {
         case "opencode": return "OpenCode"
         case "agy": return "Antigravity CLI"
         case "agyDesktop": return "Antigravity"
+        case "geminiWeb": return "Gemini Web"
         default: return nil
         }
     }
@@ -165,6 +169,7 @@ enum AgentCatalog {
         case "opencode": return "OpenCode"
         case "agy": return "Antigravity CLI"
         case "agyDesktop": return "Antigravity Desktop"
+        case "geminiWeb": return "Gemini Web"
         default: return nil
         }
     }
@@ -184,6 +189,7 @@ enum AgentCatalog {
         case "opencode": return "OpenCode"
         case "agy": return "Antigravity CLI"
         case "agyDesktop": return "Antigravity Desktop"
+        case "geminiWeb": return "Gemini Web"
         default: return nil
         }
     }
@@ -202,7 +208,7 @@ enum AgentCatalog {
     static func variantBadge(for kind: String?) -> String? {
         switch kind {
         case "codex", "agy": return "terminal"
-        case "dsh", "kimiCode": return "web"
+        case "dsh", "kimiCode", "geminiWeb": return "web"
         case "codexDesktop", "dshDesktop", "kimiCodeDesktop", "agyDesktop": return "desktop"
         default: return nil
         }
@@ -250,7 +256,7 @@ enum AgentCatalog {
         switch kind {
         case "pi": return "将请求退出电脑上的 Pi 会话；不能确认所有后台任务都会停止。"
         case "codex": return "将尝试关闭电脑上的 Codex 终端；不能确认所有后台任务都会停止。"
-        case "codexDesktop", "hermes", "kimiCode", "openclaw", "opencode", "agyDesktop": return "只退出手机视图，不会停止电脑端的工作。"
+        case "codexDesktop", "hermes", "kimiCode", "openclaw", "opencode", "agyDesktop", "geminiWeb": return "只退出手机视图，不会停止电脑端的工作。"
         case "dsh", "dshDesktop": return "关闭会尝试停止当前回合；不能确认所有后台任务都会停止。"
         case "claude": return "将结束电脑上的 Claude Code 进程；不能确认所有后台任务都会停止。"
         default: return "关闭可能中断电脑端的工作；不能确认所有后台任务都会停止。"
@@ -265,6 +271,7 @@ enum AgentCatalog {
         if runtimeId.hasPrefix("kimi-code:desktop-") { return "kimiCodeDesktop" }
         if runtimeId.hasPrefix("agy-desktop:") { return "agyDesktop" }
         if runtimeId.hasPrefix("dsh-desktop:") { return "dshDesktop" }
+        if runtimeId.hasPrefix("gemini-web:") { return "geminiWeb" }
         if runtimeId.hasPrefix("kimi-code:") { return "kimiCode" }
         if runtimeId.hasPrefix("openclaw:") { return "openclaw" }
         if runtimeId.hasPrefix("opencode:") { return "opencode" }

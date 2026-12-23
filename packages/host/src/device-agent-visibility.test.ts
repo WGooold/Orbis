@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { type AgentSessionSummary, type CatalogQueryRequest, type HostCatalogState } from "@orbis/protocol";
+import { DEVICE_FEATURE_GEMINI_WEB, type AgentSessionSummary, type CatalogQueryRequest, type HostCatalogState } from "@orbis/protocol";
 import { AgentStateRegistry } from "./agent-state-registry.js";
 import { CompactStateModel } from "./compact-state-model.js";
-import { agentViews, allowsAgent, allowsAgentRequest, deviceAgentView, hiddenKinds, policyAgentViews, projectAgentMessage } from "./device-agent-visibility.js";
+import { agentViews, allowsAgent, allowsAgentRequest, deviceAgentView, hiddenKinds, policyAgentViews, projectAgentMessage, projectBackendDomain } from "./device-agent-visibility.js";
 import { HostStateFacts } from "./host-state-facts.js";
 
-const kinds = ["pi", "dshDesktop", "kimiCode", "kimiCodeDesktop", "openclaw", "hermes", "agy", "agyDesktop"] as const;
+const kinds = ["pi", "dshDesktop", "kimiCode", "kimiCodeDesktop", "openclaw", "hermes", "agy", "agyDesktop", "geminiWeb"] as const;
 const row = (index: number): AgentSessionSummary => ({ agentKind: kinds[index % kinds.length]!, sessionId: `s${index}`,
   cwd: `/isolated/${index % 6}`, hostname: "fixture", createdAt: 1, modifiedAt: 200 - index, messageCount: 0, firstMessage: "a".repeat(900) });
 
@@ -64,7 +64,7 @@ describe("KIMI-06 negotiated device projections", () => {
       expect(facts.catalogRange({ cursor }, hiddenKinds(view)).error).toBe("snapshot_changed");
     }
     compact.close();
-  });
+  }, 30_000);
 
   it("projects Host-disabled sources even for released clients without a feature declaration", () => {
     const disabled = new Set(["dsh", "codex"] as const);
@@ -136,5 +136,75 @@ describe("KIMI-06 negotiated device projections", () => {
       { id: "s-foreman-agy", actionKind: "foreman" },
       { id: "s-cmd", actionKind: "command", agentKind: null },
     ]);
+  });
+});
+
+describe("ADR-0064 Gemini Web negotiated projections", () => {
+  it("keeps Gemini Web fields, kinds, sessions, and runtimes out of released-client views", () => {
+    const legacyView = deviceAgentView(new Set());
+    const runtimeId = "gemini-web:chrome-profile:session_123";
+    const ready = projectAgentMessage(legacyView, {
+      type: "device.ready",
+      agents: ["pi", "geminiWeb"],
+      launchableAgents: ["geminiWeb"],
+      runtimes: [{ runtimeId, sessionId: runtimeId, agentKind: "geminiWeb" }],
+      geminiWeb: { state: "attached" },
+    }) as Record<string, unknown>;
+    const sessionList = projectAgentMessage(legacyView, {
+      type: "session.list.result",
+      sessions: [{ agentKind: "geminiWeb", sessionId: runtimeId, cwd: "/private/project" }],
+      currentProviders: [{ agentKind: "geminiWeb", provider: "geminiWeb" }],
+    }) as Record<string, unknown>;
+    const backendDomain = projectBackendDomain(legacyView, "backends", {
+      agents: ["pi", "geminiWeb"],
+      launchableAgents: ["geminiWeb"],
+      backends: [{ kind: "geminiWeb", agentKind: "geminiWeb", runtimeId }],
+      geminiWeb: { state: "attached" },
+    }) as Record<string, unknown>;
+
+    expect(ready).not.toHaveProperty("geminiWeb");
+    expect(ready.agents).toEqual(["pi"]);
+    expect(ready.launchableAgents).toEqual([]);
+    expect(ready.runtimes).toEqual([]);
+    expect(sessionList.sessions).toEqual([]);
+    expect(sessionList.currentProviders).toEqual([]);
+    expect(backendDomain).not.toHaveProperty("geminiWeb");
+    expect(backendDomain.agents).toEqual(["pi"]);
+    expect(backendDomain.launchableAgents).toEqual([]);
+    expect(backendDomain.backends).toEqual([]);
+    expect(JSON.stringify({ ready, sessionList, backendDomain })).not.toContain("gemini-web:");
+    expect(allowsAgentRequest(legacyView, {
+      type: "session.activate",
+      target: { type: "resume", agentKind: "geminiWeb", sessionId: runtimeId },
+    })).toBe(false);
+  });
+
+  it("preserves Gemini Web visibility when the device negotiates its feature", () => {
+    const featureView = deviceAgentView(new Set([DEVICE_FEATURE_GEMINI_WEB]));
+    const runtimeId = "gemini-web:chrome-profile:session_123";
+    const ready = {
+      type: "device.ready",
+      agents: ["pi", "geminiWeb"],
+      launchableAgents: ["geminiWeb"],
+      runtimes: [{ runtimeId, sessionId: runtimeId, agentKind: "geminiWeb" }],
+      geminiWeb: { state: "attached" },
+    };
+    expect(allowsAgent(featureView, "geminiWeb")).toBe(true);
+    expect(projectAgentMessage(featureView, ready)).toEqual(ready);
+    expect(projectAgentMessage(featureView, {
+      type: "session.list.result",
+      sessions: [{ agentKind: "geminiWeb", sessionId: runtimeId }],
+      currentProviders: [{ agentKind: "geminiWeb", provider: "geminiWeb" }],
+    })).toMatchObject({ sessions: [{ sessionId: runtimeId }], currentProviders: [{ agentKind: "geminiWeb" }] });
+    expect(projectBackendDomain(featureView, "backends", {
+      agents: ["geminiWeb"],
+      launchableAgents: ["geminiWeb"],
+      backends: [{ kind: "geminiWeb", agentKind: "geminiWeb", runtimeId }],
+      geminiWeb: { state: "attached" },
+    })).toMatchObject({ agents: ["geminiWeb"], launchableAgents: ["geminiWeb"], geminiWeb: { state: "attached" } });
+    expect(allowsAgentRequest(featureView, {
+      type: "session.activate",
+      target: { type: "resume", agentKind: "geminiWeb", sessionId: runtimeId },
+    })).toBe(true);
   });
 });

@@ -97,6 +97,7 @@ import {
   DEVICE_FEATURE_OPENCODE,
   DEVICE_FEATURE_AGY,
   DEVICE_FEATURE_AGY_DESKTOP,
+  DEVICE_FEATURE_GEMINI_WEB,
   DEVICE_FEATURE_KIMI_CODE,
   DEVICE_FEATURE_KIMI_CODE_DESKTOP,
   DEVICE_FEATURE_OPENCLAW,
@@ -151,6 +152,7 @@ import {
   type CodexLaunchMode,
   type DshDesktopAttach,
   type AgyDesktopAttach,
+  type GeminiWebAttach,
   type DeviceE2ePayload,
   type EnvelopeChannel,
   type EnvelopeV2,
@@ -220,6 +222,7 @@ import { OpenCodeBackend } from "./opencode-backend.js";
 import type { DshRuntime } from "./dsh-runtime.js";
 import { AGY_DESKTOP_KIND, DSH_DESKTOP_KIND, OPENCODE_KIND, OPENCODE_RUNTIME_PREFIX, policyAgentViews, allowsAgent, allowsAgentIdentity, allowsAgentRequest, allowsRuntime, applyDeviceViewEpoch, deviceAgentView,
   hiddenKinds, negotiatedAgentFeature, projectAgentMessage, projectBackendDomain, type AgentView } from "./device-agent-visibility.js";
+import { GEMINI_WEB_KIND, isGeminiWebId, type GeminiWebRuntimeController } from "./gemini-web-types.js";
 import { OpenClawBackend } from "./openclaw-backend.js";
 import { loadOpenClawConfig, openClawUrl, type OpenClawConfig } from "./openclaw-gateway.js";
 import { localOpenClawPort, waitForOpenClawAttachment, type OpenClawLocalLauncher } from "./openclaw-local-launch.js";
@@ -273,7 +276,7 @@ const sessionLane = (sessionId: string): string => JSON.stringify(["session", se
 /** The backend a resume addresses, from its explicit kind or namespaced ID; a legacy bare ID stays undefined. */
 function resumeAgentKind(target: { sessionId: string; agentKind?: AgentKind | undefined }): AgentKind | undefined {
   const id = target.sessionId, history = isCodexHistoryId(id as unknown);
-  return (kimiKindFromId(id) ?? (isAgyDesktopId(id) ? AGY_DESKTOP_KIND : undefined) ?? (isAgyId(id) ? AGY_KIND : undefined) ?? target.agentKind) ?? (id.startsWith(OPENCLAW_PREFIX) ? OPENCLAW_KIND : id.startsWith("hermes:") ? "hermes"
+  return (kimiKindFromId(id) ?? (isAgyDesktopId(id) ? AGY_DESKTOP_KIND : undefined) ?? (isAgyId(id) ? AGY_KIND : undefined) ?? (isGeminiWebId(id) ? GEMINI_WEB_KIND : undefined) ?? target.agentKind) ?? (id.startsWith(OPENCLAW_PREFIX) ? OPENCLAW_KIND : id.startsWith("hermes:") ? "hermes"
     : history ? "codex" : id.startsWith("codex-desktop:") ? "codexDesktop"
     : id.startsWith("dsh-desktop:") ? "dshDesktop" : id.startsWith("dsh:") ? "dsh" : undefined);
 }
@@ -391,6 +394,9 @@ export type HostServiceOptions = {
   agyDesktopRuntime?: AgyDesktopRuntime;
   createAgyDesktopRuntime?: (hostId: string) => AgyDesktopRuntime;
   agyDesktopStatus?: () => AgyDesktopAttach | undefined;
+  geminiWebRuntime?: GeminiWebRuntimeController;
+  createGeminiWebRuntime?: (hostId: string) => GeminiWebRuntimeController;
+  geminiWebStatus?: () => GeminiWebAttach | undefined;
   agyCredentialConfigured?: () => boolean;
   agyCliAvailable?: () => boolean;
   agyCredentialVerified?: () => boolean;
@@ -526,6 +532,7 @@ export class HostService {
   #agy: AgyRuntime | undefined;
   #agyRetry: ReturnType<typeof setTimeout> | undefined;
   #agyDesktop: AgyDesktopRuntime | undefined;
+  #geminiWeb: GeminiWebRuntimeController | undefined;
   #openClaw: OpenClawBackend | undefined;
   #openClawSetupIssue: "configuration_invalid" | "host_state_unavailable" | "connect_unconfirmed" | undefined;
   #openClawStart: { startup: LocalAgentStart; local: boolean; localEndpoint: boolean; url: string; installed: boolean | undefined } | undefined;
@@ -573,6 +580,7 @@ export class HostService {
     },
     agy: { start: async lease => this.#startManagedAgy(lease), stop: () => this.#stopManagedAgy() },
     agyDesktop: { start: async lease => this.#startManagedAgyDesktop(lease), stop: () => this.#stopManagedAgyDesktop() },
+    geminiWeb: { start: async lease => this.#startManagedGeminiWeb(lease), stop: () => this.#stopManagedGeminiWeb() },
     opencode: { start: async lease => this.#startOpenCode(true, lease.isCurrent), stop: async () => this.#stopOpenCode() },
     openclaw: { start: async lease => this.#startOpenClaw(lease.isCurrent), stop: async () => this.#stopManagedOpenClaw() },
   } satisfies Record<AgentKind, AgentLifecycleRegistration>, (kind, phase) => this.#options.log?.(`Agent ${kind} ${phase} failed`));
@@ -893,7 +901,7 @@ export class HostService {
     }
     facts.identity({ hostId: this.#identity.hostId, hostName: this.#identity.hostName, protocolVersion: PROTOCOL_VERSION });
     const agents = this.#agentsSnapshot(); const launchableAgents = this.#launchableAgentsSnapshot();
-    const kinds: AgentKind[] = ["pi", "codex", "codexDesktop", "dsh", "claude", "dshDesktop", ...(this.#openCodeBackend ? [OPENCODE_KIND] as const : []), ...(this.#agy ? [AGY_KIND] : []), ...(this.#agyDesktop ? [AGY_DESKTOP_KIND] : []), ...KIMI_KINDS.filter(kind => this.#kimi[kind] !== undefined || this.#managedPolicy && !this.#disabledSources.has(kind) && (kind !== KIMI_DESKTOP_KIND || this.#options.kimiCodeDesktopSupported === true))];
+    const kinds: AgentKind[] = ["pi", "codex", "codexDesktop", "dsh", "claude", "dshDesktop", ...(this.#openCodeBackend ? [OPENCODE_KIND] as const : []), ...(this.#agy ? [AGY_KIND] : []), ...(this.#agyDesktop ? [AGY_DESKTOP_KIND] : []), ...(this.#geminiWeb ? [GEMINI_WEB_KIND] : []), ...KIMI_KINDS.filter(kind => this.#kimi[kind] !== undefined || this.#managedPolicy && !this.#disabledSources.has(kind) && (kind !== KIMI_DESKTOP_KIND || this.#options.kimiCodeDesktopSupported === true))];
     // A configured Gateway can fail before a backend exists. Project its diagnosis,
     // not an Agent or launch capability. Unconfigured hosts still have no row.
     if (this.#openClaw || this.#openClawSetupIssue) kinds.push(OPENCLAW_KIND);
@@ -910,10 +918,10 @@ export class HostService {
       const ready = backend?.isReady() ?? false;
       return { kind, ready, launchable: launchableAgents.includes(kind),
         runtimeCount: publicRuntimes.filter(runtime => backend?.ownsRuntime(runtime.runtimeId)).length,
-        reason: ready ? null : kind === AGY_KIND ? this.#agy?.reason ?? "backend_not_attached" : kind === AGY_DESKTOP_KIND ? this.#agyDesktopSnapshot()?.reason ?? "backend_not_attached" : kind === OPENCLAW_KIND ? openClawReason : kind === OPENCODE_KIND ? openCodeReason
+        reason: ready ? null : kind === AGY_KIND ? this.#agy?.reason ?? "backend_not_attached" : kind === AGY_DESKTOP_KIND ? this.#agyDesktopSnapshot()?.reason ?? "backend_not_attached" : kind === GEMINI_WEB_KIND ? this.#geminiWebSnapshot()?.reason ?? "backend_not_attached" : kind === OPENCLAW_KIND ? openClawReason : kind === OPENCODE_KIND ? openCodeReason
           : kind === "hermes" && this.#hermes?.starting ? "starting" : backend === undefined ? "backend_not_attached"
           : isKimiKind(kind) ? this.#kimi[kind]?.reason ?? "backend_not_ready" : "backend_not_ready" };
-    }), agents, launchableAgents, codexDesktop: this.#codexDesktopSnapshot(), dshDesktop: this.#dshDesktopSnapshot(), agyDesktop: this.#agyDesktopSnapshot() });
+    }), agents, launchableAgents, codexDesktop: this.#codexDesktopSnapshot(), dshDesktop: this.#dshDesktopSnapshot(), agyDesktop: this.#agyDesktopSnapshot(), geminiWeb: this.#geminiWebSnapshot() });
     const catalog = this.#hostStateFacts.read();
     const candidates = [...(this.#catalogCache?.sessions ?? []), ...publicRuntimes];
     const views = policyAgentViews(this.#disabledSources);
@@ -1059,6 +1067,7 @@ export class HostService {
   readonly #openCodeConfigurations: SessionConfigurationStore;
   readonly #hermesConfigurations: SessionConfigurationStore;
   readonly #agyDesktopConfigurations: SessionConfigurationStore;
+  readonly #geminiWebConfigurations: SessionConfigurationStore;
   readonly #multiAgentSubscriptions: MultiAgentSubscriptionManager;
   readonly #subscriptionAutoSwitch: SubscriptionAutoSwitchController;
   readonly #recentRuntimeErrors = new Map<string, { text: string; code?: string; at: number }>();
@@ -1073,6 +1082,7 @@ export class HostService {
     this.#options = { ...options, relayHistoryMode: relayHistoryMode(options.relayHistoryMode) };
     if (!options.createAgyRuntime) this.#disabledSources.add(AGY_KIND);
     if (!options.createAgyDesktopRuntime && !options.agyDesktopRuntime) this.#disabledSources.add(AGY_DESKTOP_KIND);
+    if (!options.createGeminiWebRuntime && !options.geminiWebRuntime) this.#disabledSources.add(GEMINI_WEB_KIND);
     this.#stateDir = stateDir;
     this.#sessionConfigurations = new SessionConfigurationStore(join(stateDir, "session-configuration.json"));
     // Released Hosts parse every launch entry strictly; never mix new kinds into their file.
@@ -1087,6 +1097,8 @@ export class HostService {
     this.#openCodeConfigurations = new SessionConfigurationStore(join(stateDir, "opencode-session-configuration.json"));
     this.#hermesConfigurations = new SessionConfigurationStore(join(stateDir, "hermes-session-configuration.json"));
     this.#agyDesktopConfigurations = new SessionConfigurationStore(join(stateDir, "agy-desktop-session-configuration.json"));
+    // Released Hosts strictly parse their launch journal; keep this new kind in its own file.
+    this.#geminiWebConfigurations = new SessionConfigurationStore(join(stateDir, "gemini-web-session-configuration.json"));
     const defaultPiDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
     const hasIsolatedProviderPaths =
       options.providers?.paths !== undefined && options.providers.paths.pi !== defaultPiDir;
@@ -1506,6 +1518,9 @@ export class HostService {
     if (!options.agentEnablement && options.agyDesktopRuntime !== undefined) {
       this.#attachAgyDesktopBackend(options.agyDesktopRuntime);
     }
+    if (!options.agentEnablement && options.geminiWebRuntime !== undefined) {
+      this.#attachGeminiWebBackend(options.geminiWebRuntime);
+    }
     if (!options.agentEnablement) this.#startOpenCode(false);
     this.refreshHostFacts();
   }
@@ -1622,7 +1637,7 @@ export class HostService {
     if (!runtime) return;
     this.#backends = this.#backends.filter(item => item !== runtime);
     const reason = this.#disabledSources.has(AGY_KIND) ? "agent_disabled" : "Antigravity CLI 已断开";
-    for (const { runtimeId } of runtime.directoryEntries()) {
+    for (const { runtimeId } of runtime.directoryEntries?.() ?? []) {
       this.#notifications.end(runtimeId);
       this.#markRuntimeOffline(runtimeId, reason);
       this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId, reason });
@@ -1659,10 +1674,29 @@ export class HostService {
       && this.#agyDesktop.canLaunch();
   }
 
+  #geminiWebConfigured(): boolean {
+    return this.#options.createGeminiWebRuntime !== undefined || this.#options.geminiWebRuntime !== undefined;
+  }
+
+  #geminiWebLaunchable(): boolean {
+    return this.#geminiWebConfigured()
+      && this.#geminiWeb !== undefined
+      && !this.#disabledSources.has(GEMINI_WEB_KIND)
+      && this.#geminiWeb.canLaunch();
+  }
+
   hasConnectedAgyDesktopDevice(): boolean {
     for (const [deviceId, link] of this.#links) {
       if (!link.active) continue;
       if (this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_AGY_DESKTOP)) return true;
+    }
+    return false;
+  }
+
+  hasConnectedGeminiWebDevice(): boolean {
+    for (const [deviceId, link] of this.#links) {
+      if (!link.active) continue;
+      if (this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_GEMINI_WEB)) return true;
     }
     return false;
   }
@@ -1693,6 +1727,37 @@ export class HostService {
     };
   }
 
+  #attachGeminiWebBackend(runtime: GeminiWebRuntimeController, isCurrent: () => boolean = () => !this.#providerFactsClosing): void {
+    this.#geminiWeb = runtime;
+    if (!this.#backends.includes(runtime)) this.#backends.push(runtime);
+    if (this.#toolContentStore) runtime.setToolContentStore(this.#toolContentStore, this.#identity.hostId);
+    runtime.setEventSink((event, id) => { if (isCurrent() && this.#geminiWeb === runtime) this.#publishRuntimeEvent(id, event); });
+    runtime.onCatalogChange = () => { if (isCurrent() && this.#geminiWeb === runtime) this.#invalidateCatalog(); };
+    runtime.onMetadataChange = metadata => {
+      if (!isCurrent() || this.#geminiWeb !== runtime) return;
+      const { runtimeId, sessionId } = metadata;
+      if (!this.#notifications.has(runtimeId) || this.#notifications.needsAttach(runtimeId)) this.#notifications.attach(runtimeId, sessionId);
+      this.#publishRuntimeEvent(runtimeId, { type: "runtime.metadata", metadata });
+      this.#broadcastDeviceMessage({ type: "runtime.online", runtime: metadata });
+    };
+    runtime.onOffline = (metadata, reason) => {
+      if (!isCurrent() || this.#geminiWeb !== runtime) return;
+      this.#notifications.end(metadata.runtimeId);
+      this.#markRuntimeOffline(metadata.runtimeId, reason);
+      this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId: metadata.runtimeId, reason });
+    };
+    runtime.onReadyChange = () => {
+      if (!isCurrent() || this.#geminiWeb !== runtime) return;
+      this.#invalidateCatalog();
+      this.#broadcastDeviceReady(GEMINI_WEB_KIND);
+    };
+    const priorStatusChange = runtime.onStatusChange;
+    runtime.onStatusChange = status => {
+      priorStatusChange?.(status);
+      if (!priorStatusChange && isCurrent() && this.#geminiWeb === runtime) this.#broadcastDeviceReady(GEMINI_WEB_KIND);
+    };
+  }
+
   async #startManagedAgyDesktop(lease: AgentLifecycleLease): Promise<void> {
     if (!this.#agyDesktopConfigured() || !lease.isCurrent() || this.#agyDesktop) return;
     const runtime = this.#options.createAgyDesktopRuntime
@@ -1705,6 +1770,20 @@ export class HostService {
       return;
     }
     this.#broadcastDeviceReady(AGY_DESKTOP_KIND);
+  }
+
+  async #startManagedGeminiWeb(lease: AgentLifecycleLease): Promise<void> {
+    if (!this.#geminiWebConfigured() || !lease.isCurrent() || this.#geminiWeb) return;
+    const runtime = this.#options.createGeminiWebRuntime
+      ? this.#options.createGeminiWebRuntime(this.#identity.hostId)
+      : this.#options.geminiWebRuntime!;
+    this.#attachGeminiWebBackend(runtime, () => lease.isCurrent() && !this.#providerFactsClosing);
+    await runtime.start();
+    if (!lease.isCurrent()) {
+      await this.#stopManagedGeminiWeb(false, true);
+      return;
+    }
+    this.#broadcastDeviceReady(GEMINI_WEB_KIND);
   }
 
   async #stopManagedAgyDesktop(broadcast = true, disablePlugin = this.#disabledSources.has(AGY_DESKTOP_KIND)): Promise<void> {
@@ -1723,6 +1802,22 @@ export class HostService {
     if (broadcast) this.#broadcastDeviceReady(AGY_DESKTOP_KIND);
   }
 
+  async #stopManagedGeminiWeb(broadcast = true, disableExtension = this.#disabledSources.has(GEMINI_WEB_KIND)): Promise<void> {
+    const runtime = this.#geminiWeb;
+    this.#geminiWeb = undefined;
+    if (!runtime) return;
+    this.#backends = this.#backends.filter(item => item !== runtime);
+    const reason = this.#disabledSources.has(GEMINI_WEB_KIND) ? "agent_disabled" : "Gemini Web 桥接已断开";
+    for (const { runtimeId } of runtime.directoryEntries?.() ?? []) {
+      this.#notifications.end(runtimeId);
+      this.#markRuntimeOffline(runtimeId, reason);
+      this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId, reason });
+    }
+    await runtime.stop({ disableExtension });
+    this.#invalidateCatalog();
+    if (broadcast) this.#broadcastDeviceReady(GEMINI_WEB_KIND);
+  }
+
   async #ensureAgyDesktopReady(current: () => boolean): Promise<void> {
     if (!current()) throw new AgentLaunchRevoked();
     const runtime = this.#agyDesktop;
@@ -1730,6 +1825,16 @@ export class HostService {
     if (!current()) throw new AgentLaunchRevoked();
     if (!runtime?.isReady() || runtime !== this.#agyDesktop) {
       throw new ActivationError("agent_unsupported", runtime?.status().reason || "Antigravity Desktop 未启用");
+    }
+  }
+
+  async #ensureGeminiWebReady(current: () => boolean): Promise<void> {
+    if (!current()) throw new AgentLaunchRevoked();
+    const runtime = this.#geminiWeb;
+    await runtime?.start();
+    if (!current()) throw new AgentLaunchRevoked();
+    if (!runtime?.isReady() || runtime !== this.#geminiWeb) {
+      throw new ActivationError("agent_unsupported", runtime?.status().reason || "Gemini Web 未连接登录态 Chrome 桥接");
     }
   }
 
@@ -2998,6 +3103,7 @@ export class HostService {
     if (this.#hermes?.installed && !agents.includes("hermes")) agents.push("hermes");
     if (this.#agyLaunchable() && !agents.includes(AGY_KIND)) agents.push(AGY_KIND);
     if (this.#agyDesktopLaunchable() && !agents.includes(AGY_DESKTOP_KIND)) agents.push(AGY_DESKTOP_KIND);
+    if (this.#geminiWebLaunchable() && !agents.includes(GEMINI_WEB_KIND)) agents.push(GEMINI_WEB_KIND);
     const desktop = this.#dshDesktopSnapshot()?.state;
     if ((this.#managedPolicy ? this.#managedDshLaunchable.has("dshDesktop") : this.#options.dshDesktopLaunchable === true) && !agents.includes("dshDesktop")
       && desktop !== "unsupported" && desktop !== "notInstalled" && desktop !== "incompatible") agents.push("dshDesktop");
@@ -3083,8 +3189,17 @@ export class HostService {
     return this.#options.agyDesktopStatus?.() ?? this.#agyDesktop?.status() ?? null;
   }
 
+  #geminiWebSnapshot(): GeminiWebAttach | null {
+    if (this.#disabledSources.has(GEMINI_WEB_KIND)) return null;
+    return this.#options.geminiWebStatus?.() ?? this.#geminiWeb?.status() ?? null;
+  }
+
   announceAgyDesktopStatus(): void {
     this.#broadcastDeviceReady(AGY_DESKTOP_KIND);
+  }
+
+  announceGeminiWebStatus(): void {
+    this.#broadcastDeviceReady(GEMINI_WEB_KIND);
   }
 
   /** Desktop attach tier changed: devices that understand it see the new tier and launchability. */
@@ -3124,6 +3239,7 @@ export class HostService {
       codexDesktop: this.#codexDesktopSnapshot(),
       dshDesktop: this.#dshDesktopSnapshot(),
       agyDesktop: this.#agyDesktopSnapshot(),
+      geminiWeb: this.#geminiWebSnapshot(),
       hostFeatures: [
         HOST_FEATURE_DEVICE_FEATURES,
         ...(this.#managedPolicy || this.#codexRuntimes().length || this.#options.ensureCodexRuntime || this.#options.ensureCodexDesktop ? [CODEX_UNIFIED_HISTORY] : []),
@@ -3148,6 +3264,7 @@ export class HostService {
         DEVICE_FEATURE_OPENCODE,
         ...(this.#options.createAgyRuntime ? [DEVICE_FEATURE_AGY] : []),
         ...(this.#agyDesktopConfigured() ? [DEVICE_FEATURE_AGY_DESKTOP] : []),
+        ...(this.#geminiWebConfigured() ? [DEVICE_FEATURE_GEMINI_WEB] : []),
         DEVICE_FEATURE_COMPACT_BOOTSTRAP,
         "session.catalog.scope.v1",
         "session.history.interest.v1",
@@ -3158,7 +3275,7 @@ export class HostService {
         ...(this.#kimi[KIMI_DESKTOP_KIND] || this.#options.createKimiCodeRuntime && this.#options.kimiCodeDesktopSupported === true ? [DEVICE_FEATURE_KIMI_CODE_DESKTOP] : []),
       ],
       sessionConfiguration: 1,
-      ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || features.has(HOST_FEATURE_DESKTOP_LOSSLESS) || features.has(HOST_FEATURE_SESSION_P2P) || features.has(HOST_FEATURE_UDP_DPLPMTUD) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && (features.has(HOST_FEATURE_BOT) || features.has(HOST_FEATURE_BOT_DISPATCH_POOL) || features.has(HOST_FEATURE_BOT_CONNECTORS) || features.has(HOST_FEATURE_BOT_SCHEDULES)))) ? { deviceFeatures: [...features] } : {}),
+      ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_GEMINI_WEB) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || features.has(HOST_FEATURE_DESKTOP_LOSSLESS) || features.has(HOST_FEATURE_SESSION_P2P) || features.has(HOST_FEATURE_UDP_DPLPMTUD) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && (features.has(HOST_FEATURE_BOT) || features.has(HOST_FEATURE_BOT_DISPATCH_POOL) || features.has(HOST_FEATURE_BOT_CONNECTORS) || features.has(HOST_FEATURE_BOT_SCHEDULES)))) ? { deviceFeatures: [...features] } : {}),
     };
   }
 
@@ -3958,6 +4075,22 @@ export class HostService {
         });
       }
     }
+    if (this.#geminiWeb && !this.#disabledSources.has(GEMINI_WEB_KIND) && !hasService("service:geminiWeb")) {
+      const attach = this.#geminiWeb.status();
+      if (attach.state === "attached" || this.#geminiWeb.pid !== null) {
+        services.push({
+          id: "service:geminiWeb",
+          agentKind: GEMINI_WEB_KIND,
+          label: "Gemini Web Chrome 桥接",
+          pid: this.#geminiWeb.pid,
+          status: attach.state === "attached" ? "attached" : "starting",
+          locality: "local",
+          ownedProcess: false,
+          canTerminate: false,
+          canRestart: true,
+        });
+      }
+    }
     return services;
   }
 
@@ -3972,6 +4105,10 @@ export class HostService {
     if (serviceId === "service:agyDesktop") {
       await this.#managedAgents.restart(AGY_DESKTOP_KIND);
       return this.#agyDesktop?.isReady() === true;
+    }
+    if (serviceId === "service:geminiWeb") {
+      await this.#managedAgents.restart(GEMINI_WEB_KIND);
+      return this.#geminiWeb?.status().state === "attached";
     }
     return false;
   }
@@ -4116,6 +4253,7 @@ export class HostService {
     this.#disabledSources = new Set(snapshot.agents.filter(row => !row.enabled).map(row => row.kind));
     if (!this.#options.createAgyRuntime) this.#disabledSources.add(AGY_KIND);
     if (!this.#agyDesktopConfigured()) this.#disabledSources.add(AGY_DESKTOP_KIND);
+    if (!this.#geminiWebConfigured()) this.#disabledSources.add(GEMINI_WEB_KIND);
   }
 
   #applyManagedPolicy(snapshot: AgentEnablementSnapshot): void {
@@ -4146,6 +4284,7 @@ export class HostService {
       const feature = negotiatedAgentFeature(row.kind);
       return (row.kind !== AGY_KIND || this.#options.createAgyRuntime !== undefined)
         && (row.kind !== AGY_DESKTOP_KIND || this.#agyDesktopConfigured())
+        && (row.kind !== GEMINI_WEB_KIND || this.#geminiWebConfigured())
         && (feature === undefined || features?.has(feature) === true);
     }) };
   }
@@ -4170,7 +4309,8 @@ export class HostService {
       if (!this.#managedPolicy.agents.some(row => row.kind === kind)) { this.#rejectAgentFeature(deviceId, { requestId }); return; }
       if (kind === AGY_KIND && !this.#options.createAgyRuntime) { this.#rejectAgentFeature(deviceId, { requestId }); return; }
       if (kind === AGY_DESKTOP_KIND && !this.#agyDesktopConfigured()) { this.#rejectAgentFeature(deviceId, { requestId }); return; }
-      const kindFeature = kind === AGY_KIND ? DEVICE_FEATURE_AGY : kind === AGY_DESKTOP_KIND ? DEVICE_FEATURE_AGY_DESKTOP : kind === KIMI_KIND ? DEVICE_FEATURE_KIMI_CODE : kind === KIMI_DESKTOP_KIND ? DEVICE_FEATURE_KIMI_CODE_DESKTOP : undefined;
+      if (kind === GEMINI_WEB_KIND && !this.#geminiWebConfigured()) { this.#rejectAgentFeature(deviceId, { requestId }); return; }
+      const kindFeature = kind === AGY_KIND ? DEVICE_FEATURE_AGY : kind === AGY_DESKTOP_KIND ? DEVICE_FEATURE_AGY_DESKTOP : kind === GEMINI_WEB_KIND ? DEVICE_FEATURE_GEMINI_WEB : kind === KIMI_KIND ? DEVICE_FEATURE_KIMI_CODE : kind === KIMI_DESKTOP_KIND ? DEVICE_FEATURE_KIMI_CODE_DESKTOP : undefined;
       if (kindFeature !== undefined && !features.has(kindFeature)) { this.#rejectAgentFeature(deviceId, { requestId }); return; }
       if (review !== undefined && !scoped) { this.#rejectAgentFeature(deviceId, { requestId }); return; }
       const permitted = () => active() && (kind !== AGY_KIND || !enabled || this.#options.agyCredentialConfigured?.() !== false);
@@ -4201,6 +4341,7 @@ export class HostService {
         const feature = negotiatedAgentFeature(kind);
         return (kind !== AGY_KIND || this.#options.createAgyRuntime !== undefined)
           && (kind !== AGY_DESKTOP_KIND || this.#agyDesktopConfigured())
+          && (kind !== GEMINI_WEB_KIND || this.#geminiWebConfigured())
           && (feature === undefined || features?.has(feature) === true);
       });
       return agentKinds.length > 0 ? [{ ...info, agentKinds }] : [];
@@ -5134,11 +5275,11 @@ export class HostService {
     manager.attachHost({
       desktopControl: this.#remoteDesktopManager,
       availableAgents: () => this.#launchableAgentsSnapshot().filter(
-        k => k !== "openclaw" && k !== "kimiCode" && k !== "kimiCodeDesktop" && k !== "agy" && k !== "agyDesktop",
+        k => k !== "openclaw" && k !== "kimiCode" && k !== "kimiCodeDesktop" && k !== "agy" && k !== "agyDesktop" && k !== GEMINI_WEB_KIND,
       ),
       dispatchableAgents: () => {
-        const agents = this.#launchableAgentsSnapshot().filter(
-          k => k !== "openclaw" && k !== "kimiCode" && k !== "kimiCodeDesktop" && k !== "agyDesktop",
+        const agents: AgentKind[] = this.#launchableAgentsSnapshot().filter(
+          k => k !== "openclaw" && k !== "kimiCode" && k !== "kimiCodeDesktop" && k !== "agyDesktop" && k !== GEMINI_WEB_KIND,
         );
         if (
           this.#options.createAgyRuntime !== undefined
@@ -5148,6 +5289,9 @@ export class HostService {
           && !agents.includes(AGY_KIND)
         ) {
           agents.push(AGY_KIND);
+        }
+        if (this.#geminiWeb?.status().state === "attached" && !agents.includes(GEMINI_WEB_KIND)) {
+          agents.push(GEMINI_WEB_KIND);
         }
         return agents;
       },
@@ -6420,6 +6564,7 @@ export class HostService {
       if (allowsAgent(after, OPENCLAW_KIND)) this.#openClaw?.announce();
       if (allowsAgent(after, AGY_KIND)) this.#agy?.announce();
       if (allowsAgent(after, AGY_DESKTOP_KIND)) this.#agyDesktop?.announce();
+      if (allowsAgent(after, GEMINI_WEB_KIND)) this.#geminiWeb?.announce();
       if (allowsAgent(after, "hermes")) this.#hermes?.backend?.announce();
       if (allowsAgent(after, OPENCODE_KIND)) this.#openCodeBackend?.announce();
       return;
@@ -7528,6 +7673,7 @@ export class HostService {
     let backend = this.#backends.find(item => item.kind === kind);
     if (kind === AGY_KIND && !backend?.isReady()) await this.#ensureAgyReady(current);
     if (kind === AGY_DESKTOP_KIND && !backend?.isReady()) await this.#ensureAgyDesktopReady(current);
+    if (kind === GEMINI_WEB_KIND && !backend?.isReady()) await this.#ensureGeminiWebReady(current);
     if (isKimiKind(kind) && !backend?.isReady()) await this.#ensureKimiReady(kind, current);
     if ((kind === "dsh" || kind === "dshDesktop") && !backend?.isReady()) await this.#ensureDshRuntime(false, kind);
     if ((kind === "codex" || kind === "codexDesktop") && !backend?.isReady()) await this.#ensureManagedCodex(kind);
@@ -7553,7 +7699,7 @@ export class HostService {
     const sourceCurrent = kind === undefined ? () => true : this.#sourceCurrent(kind);
     const current = () => sourceCurrent() && link?.active !== undefined && link === this.#links.get(deviceId) && epoch === this.#deviceViewEpochs.get(deviceId);
     if (!current() || !allowsAgentRequest(this.#agentView(deviceId), message)) { this.#rejectAgentFeature(deviceId, message); return; }
-    let ledger = isKimiKind(kind) ? this.#kimiConfigurations[kind] : kind === OPENCLAW_KIND ? this.#openClawLaunches
+    let ledger = isKimiKind(kind) ? this.#kimiConfigurations[kind] : kind === GEMINI_WEB_KIND ? this.#geminiWebConfigurations : kind === OPENCLAW_KIND ? this.#openClawLaunches
       : kind === "hermes" ? this.#hermesConfigurations : kind === OPENCODE_KIND ? this.#openCodeConfigurations
       : kind === AGY_DESKTOP_KIND ? this.#agyDesktopConfigurations : this.#sessionConfigurations;
     const sendLaunch = async (launchId: string) => {
@@ -7590,6 +7736,8 @@ export class HostService {
         if (allowsAgent(this.#agentView(deviceId), OPENCODE_KIND) && !(await ledger.result(deviceId, message.launchId, message.requestId))) ledger = this.#openCodeConfigurations;
         if (!current()) return;
         if (allowsAgent(this.#agentView(deviceId), AGY_DESKTOP_KIND) && !(await ledger.result(deviceId, message.launchId, message.requestId))) ledger = this.#agyDesktopConfigurations;
+        if (!current()) return;
+        if (allowsAgent(this.#agentView(deviceId), GEMINI_WEB_KIND) && !(await ledger.result(deviceId, message.launchId, message.requestId))) ledger = this.#geminiWebConfigurations;
         if (!current()) return;
         await this.#recoverSessionLaunch(ledger, deviceId, message.launchId, current);
         await sendLaunch(message.launchId); return;
@@ -7684,7 +7832,7 @@ export class HostService {
         const requireCurrent = () => { if (!current()) throw new AgentLaunchRevoked(); };
         requireCurrent();
         const activated = await backend.activate({ type: "new", cwd: message.cwd }, {
-          deviceId, launchId: message.launchId, requireCurrent, spawnMode: backend.kind === OPENCLAW_KIND || backend.kind === AGY_KIND || backend.kind === AGY_DESKTOP_KIND ? "headless" : message.spawnMode ?? (isKimiKind(backend.kind) ? "auto" : "tui"), configuration: message.values,
+          deviceId, launchId: message.launchId, requireCurrent, spawnMode: backend.kind === OPENCLAW_KIND || backend.kind === AGY_KIND || backend.kind === AGY_DESKTOP_KIND || backend.kind === GEMINI_WEB_KIND ? "headless" : message.spawnMode ?? (isKimiKind(backend.kind) ? "auto" : "tui"), configuration: message.values,
           legacyCodexSpawn: message.spawnMode === undefined || !this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_EXPLICIT_TUI),
           ...(begun.record.nativeLaunchMarker === undefined ? {} : { nativeLaunchMarker: begun.record.nativeLaunchMarker }),
           ...(begun.record.expectedSessionId === undefined ? {} : { expectedSessionId: begun.record.expectedSessionId }),
@@ -7795,7 +7943,7 @@ export class HostService {
         const result = await this.#sessionLanes.run([sessionLane(sessionId)], () => backend.activate({ type: "resume", sessionId }, {
           deviceId,
           requireCurrent,
-          spawnMode: backend.kind === OPENCLAW_KIND || backend.kind === AGY_KIND || backend.kind === AGY_DESKTOP_KIND
+          spawnMode: backend.kind === OPENCLAW_KIND || backend.kind === AGY_KIND || backend.kind === AGY_DESKTOP_KIND || backend.kind === GEMINI_WEB_KIND
             ? "headless"
             : record.spawnMode ?? "tui",
           legacyCodexSpawn: true,
@@ -8012,6 +8160,7 @@ export class HostService {
     const operationRuntimeId = message.type === "session.archive" ? message.sessionId : message.type === "session.activate"
       ? message.target.type === "resume" ? message.target.sessionId : message.target.agentKind === DSH_DESKTOP_KIND ? "dsh-desktop:launch"
         : message.target.agentKind === AGY_DESKTOP_KIND ? "agy-desktop:launch"
+        : message.target.agentKind === GEMINI_WEB_KIND ? "gemini-web:launch"
         : isKimiKind(message.target.agentKind) ? `kimi-code:${message.target.agentKind}:launch` : message.target.agentKind === OPENCLAW_KIND ? "openclaw:launch" : message.target.agentKind === "hermes" ? "hermes:launch"
         : message.target.agentKind === OPENCODE_KIND ? `${OPENCODE_RUNTIME_PREFIX}launch` : this.#identity.hostId
       : this.#identity.hostId;
@@ -8132,16 +8281,21 @@ export class HostService {
         throw new ActivationError("session_not_found", "Antigravity 会话身份不匹配");
       if (target.type === "resume" && target.agentKind !== undefined && isAgyDesktopId(target.sessionId) !== (target.agentKind === AGY_DESKTOP_KIND))
         throw new ActivationError("session_not_found", "Antigravity Desktop 会话身份不匹配");
+      if (target.type === "resume" && target.agentKind !== undefined && isGeminiWebId(target.sessionId) !== (target.agentKind === GEMINI_WEB_KIND))
+        throw new ActivationError("session_not_found", "Gemini Web 会话身份不匹配");
       if (target.type === "resume" && isKimiId(target.sessionId) && target.agentKind !== undefined && target.agentKind !== kimiKindFromId(target.sessionId)
         && !(legacyDesktopId && target.agentKind === KIMI_KIND))
         throw new ActivationError("session_not_found", "会话与 Agent 类型不一致");
       const isAgyDesktopTarget =
         (target.type === "new" && target.agentKind === AGY_DESKTOP_KIND) ||
         (target.type === "resume" && (target.agentKind === AGY_DESKTOP_KIND || isAgyDesktopId(target.sessionId)));
+      const isGeminiWebTarget =
+        (target.type === "new" && target.agentKind === GEMINI_WEB_KIND) ||
+        (target.type === "resume" && (target.agentKind === GEMINI_WEB_KIND || isGeminiWebId(target.sessionId)));
       const context = {
         deviceId,
         legacyCodexSpawn: message.spawnMode === undefined || !this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_EXPLICIT_TUI),
-        ...(isAgyDesktopTarget
+        ...(isAgyDesktopTarget || isGeminiWebTarget
           ? { spawnMode: "headless" as const }
           : message.spawnMode !== undefined
             ? { spawnMode: message.spawnMode }
@@ -8187,6 +8341,10 @@ export class HostService {
           await this.#ensureAgyDesktopReady(() => { try { requireCurrent(); return true; } catch { return false; } });
           backend = this.#backends.find(candidate => candidate.kind === AGY_DESKTOP_KIND);
         }
+        if ((backend === undefined || !backend.isReady()) && target.agentKind === GEMINI_WEB_KIND) {
+          await this.#ensureGeminiWebReady(() => { try { requireCurrent(); return true; } catch { return false; } });
+          backend = this.#backends.find(candidate => candidate.kind === GEMINI_WEB_KIND);
+        }
         if (backend === undefined) {
           throw new ActivationError(
             "agent_unsupported",
@@ -8197,6 +8355,7 @@ export class HostService {
               : target.agentKind === "dsh" ? "DeepSeek Harness 未安装，或 Host 无法启动并接入它"
               : target.agentKind === "dshDesktop" ? this.#options.dshDesktopStatus?.()?.reason ?? "DeepSeek Desktop 不可用"
               : target.agentKind === AGY_DESKTOP_KIND ? this.#agyDesktopSnapshot()?.reason ?? "Antigravity Desktop 不可用"
+              : target.agentKind === GEMINI_WEB_KIND ? this.#geminiWebSnapshot()?.reason ?? "Gemini Web 未连接登录态 Chrome 桥接"
               : "未知的 agent 类型",
           );
         }
@@ -8219,6 +8378,10 @@ export class HostService {
       if (resumeKind === AGY_DESKTOP_KIND && !this.#agyDesktop?.isReady()) {
         const current = requireLaunch(AGY_DESKTOP_KIND);
         await this.#ensureAgyDesktopReady(() => { try { current(); return true; } catch { return false; } });
+      }
+      if (resumeKind === GEMINI_WEB_KIND && !this.#geminiWeb?.isReady()) {
+        const current = requireLaunch(GEMINI_WEB_KIND);
+        await this.#ensureGeminiWebReady(() => { try { current(); return true; } catch { return false; } });
       }
       if (isKimiKind(resumeKind) && !this.#kimi[resumeKind]?.isReady()) {
         const current = this.#sourceCurrent(resumeKind);
@@ -8252,7 +8415,7 @@ export class HostService {
       for (const backend of this.#backends) {
         if (!backend.isReady() || !allowsAgent(this.#agentView(deviceId), backend.kind)) continue;
         if (resumeKind !== undefined && backend.kind !== resumeKind) continue;
-        if (resumeKind === undefined && (backend.kind === "codexDesktop" || backend.kind === "dshDesktop" || isKimiKind(backend.kind) || backend.kind === OPENCLAW_KIND || backend.kind === "hermes" || backend.kind === OPENCODE_KIND || backend.kind === AGY_KIND || backend.kind === AGY_DESKTOP_KIND)) continue;
+        if (resumeKind === undefined && (backend.kind === "codexDesktop" || backend.kind === "dshDesktop" || isKimiKind(backend.kind) || backend.kind === OPENCLAW_KIND || backend.kind === "hermes" || backend.kind === OPENCODE_KIND || backend.kind === AGY_KIND || backend.kind === AGY_DESKTOP_KIND || backend.kind === GEMINI_WEB_KIND)) continue;
         try {
           const requireCurrent = requireLaunch(backend.kind);
           requireCurrent();
@@ -8774,7 +8937,7 @@ export class HostService {
     if (!current() || this.#disabledSources.has(input.agentKind)) return false;
     const backend = await this.#configuredBackend(input.agentKind, current);
     const spawnMode =
-      backend.kind === OPENCLAW_KIND || backend.kind === AGY_KIND || backend.kind === AGY_DESKTOP_KIND
+      backend.kind === OPENCLAW_KIND || backend.kind === AGY_KIND || backend.kind === AGY_DESKTOP_KIND || backend.kind === GEMINI_WEB_KIND
         ? ("headless" as const)
         : ("tui" as const);
     const act = await this.#sessionLanes.run([sessionLane(sid)], () =>

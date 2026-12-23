@@ -1,5 +1,7 @@
-import { DEVICE_FEATURE_AGY, DEVICE_FEATURE_AGY_DESKTOP, DEVICE_FEATURE_DSH_DESKTOP, DEVICE_FEATURE_KIMI_CODE, DEVICE_FEATURE_KIMI_CODE_DESKTOP, DEVICE_FEATURE_OPENCLAW, DEVICE_FEATURE_HERMES, DEVICE_FEATURE_OPENCODE, AgentKindSchema, isBotRuntimeId, type AgentKind } from "@orbis/protocol";
+import { DEVICE_FEATURE_AGY, DEVICE_FEATURE_AGY_DESKTOP, DEVICE_FEATURE_DSH_DESKTOP, DEVICE_FEATURE_GEMINI_WEB, DEVICE_FEATURE_KIMI_CODE, DEVICE_FEATURE_KIMI_CODE_DESKTOP, DEVICE_FEATURE_OPENCLAW, DEVICE_FEATURE_HERMES, DEVICE_FEATURE_OPENCODE, AgentKindSchema, isBotRuntimeId, type AgentKind } from "@orbis/protocol";
 import { kimiKindFromId, KIMI_DESKTOP_KIND, KIMI_KIND } from "./kimi-sessions.js";
+import { GEMINI_WEB_KIND } from "./gemini-web-types.js";
+export { GEMINI_WEB_KIND };
 export const DSH_DESKTOP_KIND = "dshDesktop" as const satisfies AgentKind;
 export const AGY_DESKTOP_KIND = "agyDesktop" as const satisfies AgentKind;
 export const OPENCODE_KIND = "opencode" satisfies AgentKind;
@@ -10,7 +12,7 @@ const object = (value: unknown): Obj | undefined => value && typeof value === "o
 
 /** Each distinct hidden-kind set is one directory/cursor projection. */
 const negotiatedAgents = [
-  [KIMI_KIND, DEVICE_FEATURE_KIMI_CODE], [KIMI_DESKTOP_KIND, DEVICE_FEATURE_KIMI_CODE_DESKTOP], [DSH_DESKTOP_KIND, DEVICE_FEATURE_DSH_DESKTOP], ["openclaw", DEVICE_FEATURE_OPENCLAW], ["hermes", DEVICE_FEATURE_HERMES], [OPENCODE_KIND, DEVICE_FEATURE_OPENCODE], ["agy", DEVICE_FEATURE_AGY], [AGY_DESKTOP_KIND, DEVICE_FEATURE_AGY_DESKTOP],
+  [KIMI_KIND, DEVICE_FEATURE_KIMI_CODE], [KIMI_DESKTOP_KIND, DEVICE_FEATURE_KIMI_CODE_DESKTOP], [DSH_DESKTOP_KIND, DEVICE_FEATURE_DSH_DESKTOP], ["openclaw", DEVICE_FEATURE_OPENCLAW], ["hermes", DEVICE_FEATURE_HERMES], [OPENCODE_KIND, DEVICE_FEATURE_OPENCODE], ["agy", DEVICE_FEATURE_AGY], [AGY_DESKTOP_KIND, DEVICE_FEATURE_AGY_DESKTOP], [GEMINI_WEB_KIND, DEVICE_FEATURE_GEMINI_WEB],
 ] as const;
 export type AgentView = number;
 export const agentViews = Array.from({ length: 1 << negotiatedAgents.length }, (_, view) => view);
@@ -33,7 +35,7 @@ export function negotiatedAgentFeature(kind: AgentKind): string | undefined {
 export const allowsAgent = (view: AgentView, kind: unknown): boolean => !hiddenKinds(view).some(hidden => hidden === kind);
 const runtimePrefixes: Readonly<Partial<Record<AgentKind, string>>> = {
   dshDesktop: "dsh-desktop:", dsh: "dsh:", openclaw: "openclaw:", hermes: "hermes:",
-  opencode: OPENCODE_RUNTIME_PREFIX, agy: "agy:", agyDesktop: "agy-desktop:", codex: "codex:", codexDesktop: "codex-desktop:", claude: "claude:",
+  opencode: OPENCODE_RUNTIME_PREFIX, agy: "agy:", agyDesktop: "agy-desktop:", geminiWeb: "gemini-web:", codex: "codex:", codexDesktop: "codex-desktop:", claude: "claude:",
 };
 export const allowsRuntime = (view: AgentView, id: unknown): boolean => typeof id !== "string" || !hiddenKinds(view).some(kind => {
   if (kind === KIMI_KIND) return kimiKindFromId(id) === KIMI_KIND;
@@ -78,6 +80,7 @@ export function projectAgentMessage(view: AgentView, message: object): object | 
       for (const key of ["agents", "launchableAgents"]) if (Array.isArray(value[key])) next[key] = value[key].filter(kind => allowsAgent(view, kind));
       if (!allowsAgent(view, DSH_DESKTOP_KIND)) delete next.dshDesktop;
       if (!allowsAgent(view, AGY_DESKTOP_KIND)) delete next.agyDesktop;
+      if (!allowsAgent(view, GEMINI_WEB_KIND)) delete next.geminiWeb;
       if (!allowsAgent(view, "codexDesktop")) next.codexDesktop = null;
       if (!allowsAgent(view, "openclaw")) delete next.deviceFeatures;
       return next;
@@ -150,6 +153,7 @@ export function projectBackendDomain(view: AgentView, domain: string, value: unk
     for (const key of ["agents", "launchableAgents"]) if (Array.isArray(row[key])) next[key] = row[key].filter(kind => allowsAgent(view, kind));
     if (!allowsAgent(view, DSH_DESKTOP_KIND)) delete next.dshDesktop;
     if (!allowsAgent(view, AGY_DESKTOP_KIND)) delete next.agyDesktop;
+    if (!allowsAgent(view, GEMINI_WEB_KIND)) delete next.geminiWeb;
     return next;
   }
   if (domain === "providers" && Array.isArray(row.providers)) return { ...row, providers: row.providers.filter(value =>

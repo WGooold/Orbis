@@ -15,6 +15,7 @@ import { startAdminWorker, type AdminWorker, type AdminWorkerFactory } from "./a
 import { AdminError } from "./admin-launch.js";
 import { isDesktopMcpToolName, LocalMcpTools, type McpToolExecutor, type McpToolResult } from "./mcp-tools.js";
 import type { DesktopMcpController } from "../remote-desktop-manager.js";
+import type { GeminiMcpToolCallEvent } from "../gemini-web-types.js";
 import {
   decodeTunnelFrame,
   encodeTunnelFrame,
@@ -74,6 +75,8 @@ export interface GeminiMcpServiceOptions {
   initialAgentOrchestrationEnabled?: boolean;
   /** Callback invoked whenever status changes. */
   onStatusChange?: (status: GeminiMcpStatus) => void;
+  /** Optional live tool-call observer used to correlate Gemini MCP executions into active Gemini Web sessions. */
+  onToolCallEvent?: (event: GeminiMcpToolCallEvent) => void;
 }
 
 function toMcpTunnelWsUrl(relayUrl: string): string {
@@ -146,6 +149,7 @@ export class GeminiMcpService {
       stateFile: join(options.dataDir, "grants.json"),
       toolSession: this.toolSession,
       ...(options.agentOrchestrator ? { agentOrchestrator: options.agentOrchestrator } : {}),
+      ...(options.onToolCallEvent ? { onToolCallEvent: options.onToolCallEvent } : {}),
       isAgentOrchestrationEnabled: () =>
         Boolean(this.options.agentOrchestrator && this.status.agentOrchestrationEnabled),
       onStateChange: (authState) => {
