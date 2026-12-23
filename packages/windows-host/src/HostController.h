@@ -88,6 +88,7 @@ class HostController : public QObject {
     Q_PROPERTY(bool claudeIntegrationEnabled READ claudeIntegrationEnabled NOTIFY changed)
     Q_PROPERTY(bool geminiMcpEnabled READ geminiMcpEnabled NOTIFY changed)
     Q_PROPERTY(bool geminiMcpAdminEnabled READ geminiMcpAdminEnabled NOTIFY changed)
+    Q_PROPERTY(bool geminiMcpAgentOrchestrationEnabled READ geminiMcpAgentOrchestrationEnabled NOTIFY changed)
     Q_PROPERTY(QString geminiMcpAdminState READ geminiMcpAdminState NOTIFY changed)
     Q_PROPERTY(QString geminiMcpAdminError READ geminiMcpAdminError NOTIFY changed)
     Q_PROPERTY(QString geminiMcpState READ geminiMcpState NOTIFY changed)
@@ -239,6 +240,11 @@ public:
     bool geminiMcpEnabled() const { return m_settings.value("geminiMcpEnabled", false).toBool(); }
     // The latch reflects a live worker, never a saved preference.
     bool geminiMcpAdminEnabled() const { return m_geminiMcpElevated; }
+    bool geminiMcpAgentOrchestrationEnabled() const {
+        return m_geminiMcpAgentOrchestrationKnown
+            ? m_geminiMcpAgentOrchestrationEnabled
+            : m_settings.value("geminiMcpAgentOrchestrationEnabled", false).toBool();
+    }
     QString geminiMcpAdminState() const { return m_geminiMcpAdminState; }
     QString geminiMcpAdminError() const { return m_geminiMcpAdminError; }
     QString geminiMcpState() const { return m_geminiMcpState; }
@@ -442,6 +448,7 @@ public:
     Q_INVOKABLE void copyDiagnostics();
     Q_INVOKABLE void setGeminiMcpEnabled(bool enabled);
     Q_INVOKABLE void setGeminiMcpAdminEnabled(bool enabled);
+    Q_INVOKABLE void setGeminiMcpAgentOrchestrationEnabled(bool enabled);
     Q_INVOKABLE void cancelGeminiMcpAdminAuthorization();
     Q_INVOKABLE void copyGeminiMcpUrl();
     Q_INVOKABLE void copyGeminiMcpPairingCode();
@@ -744,6 +751,8 @@ private:
     QVariantMap m_desktopControl;
     bool m_geminiMcpAdminRequested = false;
     bool m_geminiMcpElevated = false;
+    bool m_geminiMcpAgentOrchestrationKnown = false;
+    bool m_geminiMcpAgentOrchestrationEnabled = false;
     QString m_geminiMcpAdminState = QStringLiteral("off"), m_geminiMcpAdminError;
     QString m_geminiMcpState = QStringLiteral("off"), m_geminiMcpUrl, m_geminiMcpError, m_geminiMcpPairingCode;
     int m_geminiMcpAuthorizedClients = 0;

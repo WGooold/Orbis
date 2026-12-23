@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -12,6 +13,15 @@ import type {
 import { clipTranscriptText, limitTranscript, type TranscriptAvailability } from "./bot-transcript.js";
 
 const execFileAsync = promisify(execFile);
+
+function canonicalHistoryCwd(p: string): string {
+  const abs = path.resolve(p);
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
 
 export interface BotHistorySessionRecord {
   sessionId: string;
@@ -189,8 +199,9 @@ export class BotHistoryService {
     options?: Omit<BotHistoryLookup, "id"> & { maxMessages?: number; maxBytes?: number; displayText?: (text: string) => string },
   ): Promise<{ session: BotHistorySessionRecord | null; messages: BotHistoryMessage[]; truncated: boolean;
     availability?: TranscriptAvailability; pendingPrompt?: string | null }> {
+    const targetCanonCwd = options?.cwd !== undefined ? canonicalHistoryCwd(options.cwd) : undefined;
     const sessions = (await this.provider.listSessions({ id: sessionId, ...options }))
-      .filter(s => (!options?.agentKind || s.agentKind === options.agentKind) && (options?.cwd === undefined || s.cwd === options.cwd));
+      .filter(s => (!options?.agentKind || s.agentKind === options.agentKind) && (targetCanonCwd === undefined || canonicalHistoryCwd(s.cwd) === targetCanonCwd));
     const exact = sessions.filter(s => s.sessionId === sessionId);
     const aliases = options?.exact ? [] : sessions.filter(s => matchesSessionId(s, sessionId));
     const live = aliases.filter(s => s.online && s.runtimeId === sessionId);

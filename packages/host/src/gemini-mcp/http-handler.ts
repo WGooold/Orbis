@@ -3,6 +3,13 @@ import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname } from "node:path";
 import { executeLocalMcpTool, MCP_TOOL_DEFINITIONS, type McpToolExecutor } from "./mcp-tools.js";
+import {
+  AGENT_ORCHESTRATION_MCP_TOOL_DEFINITIONS,
+  GEMINI_MCP_AGENT_ORCHESTRATION_INSTRUCTIONS,
+  GEMINI_MCP_ORCHESTRATION_PLAYBOOK_LINES,
+  isAgentOrchestrationMcpToolName,
+  type GeminiMcpAgentOrchestrator,
+} from "./agent-orchestration-tools.js";
 import type { DesktopMcpController } from "../remote-desktop-manager.js";
 
 export interface AuthorizedMcpClient {
@@ -25,6 +32,8 @@ export interface LocalMcpServerOptions {
   stateFile: string;
   toolSession?: () => { elevated: boolean; execute: McpToolExecutor };
   desktopControl?: DesktopMcpController;
+  agentOrchestrator?: GeminiMcpAgentOrchestrator;
+  isAgentOrchestrationEnabled?: () => boolean;
   onStateChange?: (state: LocalMcpAuthState) => void;
 }
 
@@ -1301,15 +1310,36 @@ export class LocalGeminiMcpServer {
         return;
       }
 
+      const orchestrationEnabled = () =>
+        Boolean(this.options.agentOrchestrator && this.options.isAgentOrchestrationEnabled?.() === true);
+
       // Bind the authorized request before awaiting the body. It cannot cross a privilege change.
       const session = this.options.toolSession?.() ?? {
         elevated: false,
-        execute: (name: string, args: Record<string, unknown>) =>
-          executeLocalMcpTool(
+        execute: (name: string, args: Record<string, unknown>, requestSignal?: AbortSignal) => {
+          if (isAgentOrchestrationMcpToolName(name)) {
+            if (!orchestrationEnabled() || !this.options.agentOrchestrator) {
+              return Promise.resolve({
+                isError: true,
+                content: [
+                  {
+                    type: "text" as const,
+                    text: "Agent orchestration tools are currently disabled on this computer. Enable 'Agent 编排调度' in Orbis Desktop → Gemini MCP to allow organizing and dispatching local coding agents.",
+                  },
+                ],
+              });
+            }
+            return this.options.agentOrchestrator.executeTool(name, args, requestSignal);
+          }
+          return executeLocalMcpTool(
             name,
             args,
-            this.options.desktopControl ? { desktopControl: this.options.desktopControl } : {},
-          ),
+            {
+              ...(this.options.desktopControl ? { desktopControl: this.options.desktopControl } : {}),
+              ...(requestSignal ? { signal: requestSignal } : {}),
+            },
+          );
+        },
       };
       let rpc: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
       try {
@@ -1333,20 +1363,31 @@ export class LocalGeminiMcpServer {
         const hostName = this.resolveHostName();
         const displayName = hostName ? `Orbis · ${hostName}` : "orbis-local-mcp";
         const hostLabel = hostName ? ` (${hostName})` : "";
+        const baseInstructions =
+          `Provides direct, authenticated access to the user's local computer${hostLabel} for inspecting, searching, and editing local files, directories, and source repositories, as well as running local shell, build, test, and system commands. Check system_info for the current privilege level.`;
+        const activeOrchestration = orchestrationEnabled();
+        if (activeOrchestration) {
+          this.options.agentOrchestrator?.notifyClientInitialized?.();
+        }
         replyJson(200, {
           jsonrpc: "2.0",
           id,
           result: {
             protocolVersion,
-            capabilities: { tools: {} },
+            capabilities: {
+              tools: { listChanged: true },
+              ...(this.options.agentOrchestrator ? { prompts: { listChanged: true } } : {}),
+            },
             serverInfo: {
               name: displayName,
               ...(hostName ? { title: displayName } : {}),
               version: "1.1.0",
               elevated: elevated(),
+              ...(this.options.agentOrchestrator ? { agentOrchestrationEnabled: activeOrchestration } : {}),
             },
-            instructions:
-              `Provides direct, authenticated access to the user's local computer${hostLabel} for inspecting, searching, and editing local files, directories, and source repositories, as well as running local shell, build, test, and system commands. Check system_info for the current privilege level.`,
+            instructions: activeOrchestration
+              ? `${baseInstructions}\n\n${GEMINI_MCP_AGENT_ORCHESTRATION_INSTRUCTIONS}`
+              : baseInstructions,
           },
         });
         return;
@@ -1355,8 +1396,58 @@ export class LocalGeminiMcpServer {
         replyJson(200, { jsonrpc: "2.0", id, result: {} });
         return;
       }
+      if (rpc.method === "prompts/list") {
+        const prompts = orchestrationEnabled()
+          ? [
+              {
+                name: "agent_orchestration_sop",
+                title: "Orbis Local Agent Orchestration Playbook",
+                description:
+                  "Standard workflow SOP for preflighting, dispatching isolated Git worktree coding agents, waiting zero-polling, verifying diffs, and cleaning up worktrees.",
+              },
+            ]
+          : [];
+        replyJson(200, { jsonrpc: "2.0", id, result: { prompts } });
+        return;
+      }
+      if (rpc.method === "prompts/get") {
+        const promptName = typeof rpc.params?.name === "string" ? rpc.params.name : "";
+        if (!orchestrationEnabled() || promptName !== "agent_orchestration_sop") {
+          replyJson(200, {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: `Unknown or disabled prompt: ${promptName}` },
+          });
+          return;
+        }
+        replyJson(200, {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            description: "Orbis Local Coding Agent Orchestration Playbook (ADR-0116 / ADR-0129)",
+            messages: [
+              {
+                role: "user",
+                content: {
+                  type: "text",
+                  text: [
+                    GEMINI_MCP_AGENT_ORCHESTRATION_INSTRUCTIONS,
+                    "",
+                    `Quick start: call agent_radar({ repoPath }) -> agent_dispatch(...) -> agent_wait(...) -> agent_inspect({ targetId, includeDiff: true }) -> agent_manage({ action: "cleanup_worktree", itemId }).`,
+                    `Rule count: ${GEMINI_MCP_ORCHESTRATION_PLAYBOOK_LINES.length}`,
+                  ].join("\n"),
+                },
+              },
+            ],
+          },
+        });
+        return;
+      }
       if (rpc.method === "tools/list") {
-        replyJson(200, { jsonrpc: "2.0", id, result: { tools: MCP_TOOL_DEFINITIONS } });
+        const tools = orchestrationEnabled()
+          ? [...MCP_TOOL_DEFINITIONS, ...AGENT_ORCHESTRATION_MCP_TOOL_DEFINITIONS]
+          : MCP_TOOL_DEFINITIONS;
+        replyJson(200, { jsonrpc: "2.0", id, result: { tools } });
         return;
       }
       if (rpc.method === "tools/call") {
@@ -1364,6 +1455,36 @@ export class LocalGeminiMcpServer {
         const args = (rpc.params?.arguments && typeof rpc.params.arguments === "object"
           ? rpc.params.arguments
           : {}) as Record<string, unknown>;
+        if (!Array.isArray(args) && isAgentOrchestrationMcpToolName(toolName)) {
+          if (!orchestrationEnabled()) {
+            replyJson(200, {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: "Agent orchestration tools are currently disabled on this computer. Enable 'Agent 编排调度' in Orbis Desktop → Gemini MCP to allow organizing and dispatching local coding agents.",
+                  },
+                ],
+              },
+            });
+            return;
+          }
+          const reqAbort = new AbortController();
+          const onClose = () => {
+            if (!res.writableEnded) reqAbort.abort();
+          };
+          res.once("close", onClose);
+          try {
+            const toolResult = await session.execute(toolName, args, reqAbort.signal);
+            replyJson(200, { jsonrpc: "2.0", id, result: toolResult });
+          } finally {
+            res.off("close", onClose);
+          }
+          return;
+        }
         const toolResult = MCP_TOOL_DEFINITIONS.some(tool => tool.name === toolName) && !Array.isArray(args)
           ? await session.execute(toolName, args)
           : { isError: true, content: [{ type: "text", text: "Unknown tool or invalid arguments" }] };

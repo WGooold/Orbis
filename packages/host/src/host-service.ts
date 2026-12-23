@@ -11,13 +11,15 @@ import { assertWorkerSelection, resolveWorkerCatalog, workerSelection, type Work
  *
  * 会话目录聚合、进程激活能力（`browse` / L1 / L2）见 `sessions.ts` / `spawner.ts`（spec §8）。
  */
+import { execFile } from "node:child_process";
 import { homedir, hostname } from "node:os";
 import { constants, realpathSync as nodeRealpathSync } from "node:fs";
 const realpathSync = (p: string): string => (nodeRealpathSync.native ?? nodeRealpathSync)(p);
 import { access, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { basename, isAbsolute, join, normalize, sep } from "node:path";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
-import { isDeepStrictEqual } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
+const execFileAsync = promisify(execFile);
 import { createProcessToolContentStore, type ToolContentStore } from "@orbis/runtime-bridge";
 import { TurnFileChangeService } from "./turn-file-change-service.js";
 import { TurnChangeCoordinator } from "./turn-change-coordinator.js";
@@ -4422,10 +4424,64 @@ export class HostService {
     if (!sessionId) return null;
     const key = { hostId: this.#identity.hostId, agentKind: item.agentKind, sessionId };
     if (live && (live.kind !== "agent" || agentKeyId(live.key) !== agentKeyId(key))) return null;
-    const messages = this.#conversationState.recentTranscript({ kind: "agent", key }, 20)
+    const codex = isCodexKind(item.agentKind);
+    let rawEntries = !codex ? this.#conversationState.recentTranscript({ kind: "agent", key }, 20) : [];
+    if (codex || !rawEntries.some(entry => entry.role === "assistant")) {
+      const backend = !this.#disabledSources.has(item.agentKind)
+        ? this.#backends.find(b => b.kind === item.agentKind)
+        : undefined;
+      let native = await backend?.readTranscript?.(
+        { sessionId, cwd: item.cwd },
+        20,
+      ).catch(() => undefined);
+      if ((!native || native.availability === "unavailable") && item.cwd) {
+        const realCwd = await realpath(item.cwd).catch(() => item.cwd);
+        if (realCwd !== item.cwd) {
+          native = await backend?.readTranscript?.(
+            { sessionId, cwd: realCwd },
+            20,
+          ).catch(() => undefined);
+        }
+      }
+      const liveAfter = item.runtimeId ? this.#agentFacts.scopeOf(item.runtimeId) : undefined;
+      if (liveAfter && (liveAfter.kind !== "agent" || agentKeyId(liveAfter.key) !== agentKeyId(key))) return null;
+      if (native && native.availability !== "unavailable" && native.messages.length > 0) {
+        rawEntries = native.messages;
+      }
+    }
+    const messages = rawEntries
       .filter(entry => entry.role !== "tool")
       .map(({ role, text }) => ({ role, text: text.replace(/--token\s+\S+/g, "--token ***") }));
-    const diff = await this.#fileChanges.previewLatestDiff(key);
+    let diff = await this.#fileChanges.previewLatestDiff(key);
+    if ((!diff || !diff.trim()) && item.cwd) {
+      try {
+        const { stdout: uncommitted } = await execFileAsync(
+          "git",
+          ["--no-optional-locks", "diff", "HEAD", "--"],
+          { cwd: item.cwd, timeout: 5_000, maxBuffer: 512 * 1024 },
+        );
+        if (uncommitted.trim()) {
+          diff = uncommitted.slice(0, 64 * 1024);
+        } else if (item.repoPath && item.cwd !== item.repoPath) {
+          const { stdout: baseHead } = await execFileAsync(
+            "git",
+            ["--no-optional-locks", "rev-parse", "HEAD"],
+            { cwd: item.repoPath, timeout: 3_000 },
+          ).catch(() => ({ stdout: "" }));
+          const baseSha = baseHead.trim();
+          if (baseSha) {
+            const { stdout: branchDiff } = await execFileAsync(
+              "git",
+              ["--no-optional-locks", "diff", `${baseSha}..HEAD`, "--"],
+              { cwd: item.cwd, timeout: 5_000, maxBuffer: 512 * 1024 },
+            ).catch(() => ({ stdout: "" }));
+            if (branchDiff.trim()) diff = branchDiff.slice(0, 64 * 1024);
+          }
+        }
+      } catch {
+        // Ignore non-git or transient worktree lookup errors; keep existing diff value.
+      }
+    }
     return { sessionId, messages, diff };
   }
 

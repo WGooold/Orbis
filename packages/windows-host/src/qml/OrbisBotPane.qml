@@ -10,9 +10,13 @@ Item {
     id: root
     objectName: "orbisBotPane"
     required property var controller
+    property string pendingInspectItemId: ""
+    signal inspectItemConsumed()
     signal openProvidersRequested()
     readonly property var snapshot: controller && controller.hostBot ? controller.hostBot : ({})
     readonly property var dispatchItems: workbench.visibleItems
+    onPendingInspectItemIdChanged: if (pendingInspectItemId.length > 0) Qt.callLater(root.consumePendingInspectItem)
+    onDispatchItemsChanged: if (pendingInspectItemId.length > 0) Qt.callLater(root.consumePendingInspectItem)
     property string activeCollabGroupId: ""
     // Repeater delegates are recreated on every live snapshot, even while a worker is running.
     property var expandedGroupIds: []
@@ -628,9 +632,9 @@ Item {
     }
 
     function effectiveBotStatus(enabledFlag, st, runCnt, needCnt) {
-        if (enabledFlag === false) return "offline"
         if (needCnt > 0) return "needs_you"
-        if (runCnt > 0 || st === "running") return "running"
+        if (runCnt > 0 || (enabledFlag !== false && st === "running")) return "running"
+        if (enabledFlag === false) return "offline"
         return "idle"
     }
 
@@ -675,7 +679,11 @@ Item {
     }
 
     function statusText() {
-        if (!liveEnabled) return "未启用"
+        if (!liveEnabled) {
+            if (needsYouCount > 0) return needsYouCount + (localClaudeWait || deliveryPending ? " 个等待处理 · MCP" : " 个等待审批 · MCP")
+            if (runningCount > 0) return runningCount + " 项进行中 · MCP"
+            return "未启用"
+        }
         if (needsYouCount > 0) return needsYouCount + (localClaudeWait || deliveryPending ? " 个等待处理" : " 个等待审批")
         if (runningCount > 0) return runningCount + " 项进行中"
         if (snapshot.status === "running") return "思考中"
@@ -685,7 +693,11 @@ Item {
     }
 
     function statusColor() {
-        if (!liveEnabled) return Theme.inkFaint
+        if (!liveEnabled) {
+            if (needsYouCount > 0) return Theme.warning
+            if (runningCount > 0) return Theme.success
+            return Theme.inkFaint
+        }
         if (needsYouCount > 0) return Theme.warning
         if (runningCount > 0 || snapshot.status === "running") return Theme.success
         if (isOrbisEngine && !liveModelReady) return Theme.warning
@@ -694,18 +706,21 @@ Item {
     }
 
     function headerScopeCaption() {
-        if (!liveEnabled) return "已暂停，不再接管新任务"
+        if (!liveEnabled) {
+            if (needsYouCount > 0 || runningCount > 0) return "内置总管已暂停 · 外部 MCP 编排任务运行中"
+            return "已暂停，不再接管新任务"
+        }
         if (isOrbisEngine && !liveModelReady) return "未配置模型，工作台与审批仍可正常使用"
         if (liveProjectDirs.length > 0) return "负责 " + liveProjectDirs.length + " 个项目目录"
         return "全部工作区"
     }
 
     function rosterSubtitle(bot) {
-        if (bot.enabled === false) return "已暂停"
         const need = bot.id === root.liveBotId ? root.needsYouCount : Number(bot.needsYouCount || 0)
         const run = bot.id === root.liveBotId ? root.runningCount : Number(bot.runningCount || 0)
         if (need > 0) return need + " 项待确认"
         if (run > 0) return run + " 项进行中"
+        if (bot.enabled === false) return "已暂停"
         const dirs = bot.projectDirs || []
         if (dirs.length === 1) return pathBasename(dirs[0])
         if (dirs.length === 2) return pathBasename(dirs[0]) + "、" + pathBasename(dirs[1])
@@ -755,11 +770,26 @@ Item {
         createBotPopup.open()
     }
 
+    function consumePendingInspectItem() {
+        if (!pendingInspectItemId || snapshot.revision === undefined) return
+        const targetId = pendingInspectItemId
+        const all = (snapshot.items && snapshot.items.length !== undefined) ? snapshot.items : []
+        let target = null
+        for (let i = 0; i < all.length; ++i) {
+            if (all[i] && all[i].id === targetId) { target = all[i]; break }
+        }
+        inspectItemConsumed()
+        if (target && (String(target.sessionId || "").trim().length > 0 || String(target.runtimeId || "").trim().length > 0)) {
+            itemPreview.showItem(target)
+        }
+    }
+
     Component.onCompleted: {
         if (controller && controller.bridgeReady && snapshot.revision === undefined) {
             controller.loadBot()
         }
         syncFromSnapshot()
+        if (pendingInspectItemId.length > 0) Qt.callLater(root.consumePendingInspectItem)
     }
 
     Connections {
@@ -1118,8 +1148,8 @@ Item {
                                     text: root.statusText()
                                     color: root.statusColor()
                                     dotColor: root.statusColor()
-                                    idle: !root.liveEnabled || (root.snapshot.status !== "running" && root.runningCount === 0 && root.needsYouCount === 0)
-                                    syncing: root.liveEnabled && root.needsYouCount === 0 && (root.snapshot.status === "running" || root.runningCount > 0)
+                                    idle: root.runningCount === 0 && root.needsYouCount === 0 && (!root.liveEnabled || root.snapshot.status !== "running")
+                                    syncing: root.needsYouCount === 0 && (root.runningCount > 0 || (root.liveEnabled && root.snapshot.status === "running"))
                                     font.pixelSize: Theme.label
                                     font.weight: Font.DemiBold
                                     font.features: ({ "tnum": 1 })
@@ -1467,6 +1497,14 @@ Item {
                             Label {
                                 text: root.primaryNeedsYouItem ? root.agentDisplayName(root.primaryNeedsYouItem.agentKind) : ""
                                 color: root.primaryNeedsYouItem ? Theme.agent(root.primaryNeedsYouItem.agentKind) : Theme.inkMuted
+                                font.pixelSize: Theme.caption
+                                font.weight: Font.DemiBold
+                            }
+                            Label {
+                                objectName: "botDecisionOrchestratorBadge"
+                                visible: Boolean(root.primaryNeedsYouItem && root.primaryNeedsYouItem.orchestrator === "gemini_mcp")
+                                text: "Gemini MCP"
+                                color: Theme.accent
                                 font.pixelSize: Theme.caption
                                 font.weight: Font.DemiBold
                             }
@@ -1979,6 +2017,15 @@ Item {
                                                     font.pixelSize: Theme.caption
                                                     font.weight: Font.DemiBold
                                                 }
+                                            }
+
+                                            Label {
+                                                objectName: "botGroupOrchestrator_" + (groupCard.group.groupId || "")
+                                                visible: (groupCard.modelData.members || []).some(m => m && m.orchestrator === "gemini_mcp")
+                                                text: "Gemini MCP"
+                                                color: Theme.accent
+                                                font.pixelSize: Theme.caption
+                                                font.weight: Font.DemiBold
                                             }
 
                                             Label {
@@ -2751,6 +2798,15 @@ Item {
                                             }
 
                                             Label {
+                                                objectName: "botItemOrchestrator_" + (modelData.id || "")
+                                                visible: modelData.orchestrator === "gemini_mcp"
+                                                text: "Gemini MCP"
+                                                color: Theme.accent
+                                                font.pixelSize: Theme.caption
+                                                font.weight: Font.DemiBold
+                                            }
+
+                                            Label {
                                                 visible: isWatched
                                                 text: "跟踪会话"
                                                 color: Theme.inkMuted
@@ -3308,6 +3364,7 @@ Item {
         property string itemId: ""
         property string itemTitle: ""
         property string itemAgentKind: "codex"
+        property string itemOrchestrator: ""
         property string itemCwd: ""
         property string sessionId: ""
         property string runtimeId: ""
@@ -3324,6 +3381,7 @@ Item {
             itemId = item.id
             itemTitle = item.title || item.id || ""
             itemAgentKind = item.agentKind || "codex"
+            itemOrchestrator = item.orchestrator || ""
             itemCwd = item.cwd || ""
             sessionId = item.sessionId || ""
             runtimeId = item.runtimeId || ""
@@ -3342,6 +3400,7 @@ Item {
             content = ""
             itemId = ""
             itemTitle = ""
+            itemOrchestrator = ""
             itemCwd = ""
             sessionId = ""
             runtimeId = ""
@@ -3410,7 +3469,9 @@ Item {
                     }
                     Label {
                         visible: itemPreview.sessionId.length > 0
-                        text: root.agentDisplayName(itemPreview.itemAgentKind) + "  " + itemPreview.sessionId
+                        text: root.agentDisplayName(itemPreview.itemAgentKind)
+                            + (itemPreview.itemOrchestrator === "gemini_mcp" ? " · Gemini MCP" : "")
+                            + "  " + itemPreview.sessionId
                         color: Theme.inkMuted
                         font.family: "monospace"
                         font.pixelSize: Theme.caption

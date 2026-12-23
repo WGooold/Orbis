@@ -101,6 +101,7 @@ export class BotFleetManager {
   #providers: ProviderManager | undefined;
   #extensions: ExtensionManager | undefined;
   #desktopControl: DesktopMcpController | undefined;
+  #externalOrchestrationEnabled = false;
   #loading: Promise<void> | undefined;
   #registry: PersistedBotRegistry = { version: 1, bots: [] };
   #askHandler: BotFleetAskHandler | undefined;
@@ -156,6 +157,17 @@ export class BotFleetManager {
     this.#desktopControl = desktopControl;
     for (const manager of this.#managers.values()) {
       manager.attachDesktopControl(desktopControl);
+    }
+  }
+
+  get externalOrchestrationEnabled(): boolean {
+    return this.#externalOrchestrationEnabled;
+  }
+
+  setExternalOrchestrationEnabled(enabled: boolean): void {
+    this.#externalOrchestrationEnabled = enabled;
+    for (const manager of this.#managers.values()) {
+      manager.setExternalOrchestrationEnabled(enabled);
     }
   }
 
@@ -896,6 +908,9 @@ export class BotFleetManager {
       },
       askBot: (targetBot, prompt) => this.askPeerBot(botId, targetBot, prompt),
     });
+    if (this.#externalOrchestrationEnabled) {
+      manager.setExternalOrchestrationEnabled(true);
+    }
 
     return manager;
   }

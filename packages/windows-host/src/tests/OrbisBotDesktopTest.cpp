@@ -199,9 +199,26 @@ private slots:
         auto *adminToggle = findVisualItem(window->contentItem(), "toggleGeminiMcpAdminBtn");
         auto *adminLabel = findVisualItem(window->contentItem(), "geminiMcpAdminStatus");
         auto *standardBtn = findVisualItem(window->contentItem(), "geminiMcpUseStandardBtn");
+        auto *orchestrationToggle = findVisualItem(window->contentItem(), "toggleGeminiMcpAgentOrchestrationBtn");
+        auto *orchestrationLabel = findVisualItem(window->contentItem(), "geminiMcpAgentOrchestrationStatus");
         QVERIFY(adminToggle && adminToggle->isVisible() && !adminToggle->isEnabled());
         QVERIFY(adminLabel && adminLabel->property("text").toString().contains("未开启"));
         QVERIFY(standardBtn && !standardBtn->isVisible());
+        QVERIFY2(orchestrationToggle && orchestrationToggle->isVisible() && orchestrationToggle->isEnabled(),
+                 "Gemini MCP Agent orchestration toggle must be visible and interactive even before tunnel enablement");
+        QVERIFY(!controller.geminiMcpAgentOrchestrationEnabled());
+        QVERIFY(!orchestrationToggle->property("powered").toBool());
+        QVERIFY(orchestrationLabel && orchestrationLabel->property("text").toString().contains("未开启"));
+        QVERIFY(QMetaObject::invokeMethod(orchestrationToggle, "clicked"));
+        QTRY_VERIFY(controller.geminiMcpAgentOrchestrationEnabled() && !controller.busy());
+        QVERIFY(orchestrationToggle->property("powered").toBool());
+        QVERIFY(orchestrationLabel->property("text").toString().contains("已开启"));
+        QVERIFY(controller.m_settings.value("geminiMcpAgentOrchestrationEnabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(orchestrationToggle, "clicked"));
+        QTRY_VERIFY(!controller.geminiMcpAgentOrchestrationEnabled() && !controller.busy());
+        QVERIFY(!orchestrationToggle->property("powered").toBool());
+        QVERIFY(orchestrationLabel->property("text").toString().contains("未开启"));
+        QVERIFY(!controller.m_settings.value("geminiMcpAgentOrchestrationEnabled").toBool());
         QVERIFY(!controller.geminiMcpAdminEnabled());
         QCOMPARE(controller.geminiMcpAdminState(), QString("off"));
         QCOMPARE(controller.geminiMcpEnabled(), false);
@@ -316,6 +333,314 @@ private slots:
         QVERIFY(!controller.m_settings.value("geminiMcpAdminEnabled").toBool());
         QTRY_VERIFY_WITH_TIMEOUT(controller.geminiMcpState() == QString("off") && !controller.busy(), 10000);
         QTRY_VERIFY(!geminiUrlField->isVisible());
+
+        // Exercise Gemini MCP Agent Orchestration UI surfaces (live task panel on page 9, sidebar lighting when built-in Bot is OFF,
+        // workbench "Gemini MCP" micro-badge, and one-click session preview jump to page 7)
+        controller.clearMessage();
+        window->resize(1280, 1040);
+        QTest::qWait(80);
+        const auto saveMcpShot = [&](const QString &fileName) {
+            if (shotDir.isEmpty()) return;
+            QDir().mkpath(shotDir);
+            QTest::qWait(180);
+            QVERIFY2(window->grabWindow().save(shotDir + "/" + fileName),
+                     qPrintable("Failed to save MCP UI screenshot: " + fileName));
+        };
+        auto *orchCard = findVisualItem(window->contentItem(), "geminiMcpOrchestrationCard");
+        auto *orchSummaryText = findVisualItem(window->contentItem(), "geminiMcpOrchestrationSummaryText");
+        auto *orchEmpty = findVisualItem(window->contentItem(), "geminiMcpOrchestrationEmpty");
+        QVERIFY(orchCard && !orchCard->isVisible());
+        saveMcpShot(QStringLiteral("mcp-01-page-toggle-off.png"));
+
+        QVERIFY(QMetaObject::invokeMethod(orchestrationToggle, "clicked"));
+        QTRY_VERIFY(controller.geminiMcpAgentOrchestrationEnabled() && !controller.busy());
+        QTRY_VERIFY(orchCard->isVisible() && orchEmpty && orchEmpty->isVisible());
+        QVERIFY(orchSummaryText);
+        QCOMPARE(orchSummaryText->property("text").toString(), QStringLiteral("等待派工"));
+        controller.m_settings.setValue("geminiMcpEnabled", true);
+        controller.receiveLine(QJsonObject{
+            {"event", "geminiMcp"},
+            {"status", QJsonObject{
+                {"enabled", true},
+                {"state", "ready"},
+                {"hostname", "u-8f3k2a9b10.mcp.orbis.test"},
+                {"endpointUrl", sampleEndpoint},
+                {"error", ""},
+                {"agentOrchestrationEnabled", true},
+                {"authorizedClients", 1},
+                {"clients", QJsonArray{
+                    QJsonObject{
+                        {"id", "client-gemini-web"},
+                        {"name", "Gemini Web"},
+                        {"redirectHost", "oauth-redirect.googleusercontent.com"},
+                        {"authorizedAt", nowMs - 3600000},
+                        {"lastUsedAt", nowMs - 15000}
+                    }
+                }}
+            }}
+        });
+        QTRY_VERIFY(geminiUrlField->isVisible());
+        saveMcpShot(QStringLiteral("mcp-02-page-toggle-on-empty.png"));
+
+        const QJsonObject savedBotBeforeMcpUi = QJsonObject::fromVariantMap(controller.hostBot());
+        const int savedBotRev = savedBotBeforeMcpUi.value("revision").toInt(0);
+        QJsonObject mcpDisabledBotSnap = savedBotBeforeMcpUi;
+        mcpDisabledBotSnap.insert("revision", savedBotRev + 50);
+        mcpDisabledBotSnap.insert("enabled", false);
+        mcpDisabledBotSnap.insert("status", QStringLiteral("needs_you"));
+        mcpDisabledBotSnap.insert("runningCount", 1);
+        mcpDisabledBotSnap.insert("needsYouCount", 1);
+        mcpDisabledBotSnap.insert("collabGroups", QJsonArray{
+            QJsonObject{
+                {"groupId", "cg-mcp-auth"},
+                {"title", "认证模块重构与独立安全审查"},
+                {"mode", "review_loop"},
+                {"status", "running"},
+                {"repoPath", "/repo/orbis"},
+                {"maxRounds", 2},
+                {"currentRound", 1},
+                {"createdAt", nowMs - 25000},
+                {"updatedAt", nowMs - 1000},
+                {"nodes", QJsonArray{
+                    QJsonObject{
+                        {"nodeId", "dispatch:mcp-task-1"},
+                        {"itemId", "mcp-task-1"},
+                        {"title", "隔离工作树重构认证模块"},
+                        {"role", "implementer"},
+                        {"agentKind", "codex"},
+                        {"status", "running"},
+                        {"layer", 0},
+                        {"dependsOn", QJsonArray{}},
+                        {"joinMode", "all"},
+                        {"branch", "mcp/auth-refactor"},
+                        {"round", 1},
+                        {"diffAdditions", 42},
+                        {"diffDeletions", 7},
+                        {"updatedAt", nowMs - 1000}
+                    },
+                    QJsonObject{
+                        {"nodeId", "dispatch:mcp-task-3"},
+                        {"itemId", "mcp-task-3"},
+                        {"title", "只读审查 Token 边界与权限回归"},
+                        {"role", "reviewer"},
+                        {"agentKind", "pi"},
+                        {"status", "completed"},
+                        {"layer", 1},
+                        {"dependsOn", QJsonArray{"dispatch:mcp-task-1"}},
+                        {"joinMode", "all"},
+                        {"branch", "mcp/auth-refactor"},
+                        {"round", 1},
+                        {"summary", "权限边界与 7 个 agent_* MCP Schema 审查通过"},
+                        {"diffAdditions", 18},
+                        {"diffDeletions", 2},
+                        {"updatedAt", nowMs - 500}
+                    }
+                }},
+                {"edges", QJsonArray{
+                    QJsonObject{
+                        {"fromNodeId", "dispatch:mcp-task-1"},
+                        {"toNodeId", "dispatch:mcp-task-3"},
+                        {"kind", "depends_on"},
+                        {"active", true}
+                    }
+                }}
+            }
+        });
+        mcpDisabledBotSnap.insert("items", QJsonArray{
+            QJsonObject{
+                {"id", "mcp-task-2"},
+                {"title", "迁移策略文件原子权限校验"},
+                {"repoPath", "/repo/orbis"},
+                {"cwd", "/repo/wt/mcp-task-2"},
+                {"branch", "mcp/policy-perm"},
+                {"agentKind", "claude"},
+                {"sessionId", "s-mcp-2"},
+                {"runtimeId", "claude:s-mcp-2"},
+                {"status", "needs_you"},
+                {"origin", "dispatched"},
+                {"orchestrator", "gemini_mcp"},
+                {"round", 1},
+                {"pendingPrompt", "请求在隔离工作树运行 Vitest 权限用例"},
+                {"diffAdditions", 64},
+                {"diffDeletions", 9},
+                {"pendingAction", QJsonObject{
+                    {"requestId", "req-mcp-2"},
+                    {"kind", "approval"},
+                    {"title", "允许执行 Vitest 权限回归测试"},
+                    {"prompt", "请求在隔离工作树执行单测校验 0600 策略文件原子写入"},
+                    {"commandPreview", "npx vitest run packages/host/src/gemini-mcp/agent-orchestration.test.ts"},
+                    {"options", QJsonArray{
+                        QJsonObject{{"id", "approve_once"}, {"label", "批准一次"}, {"tone", "primary"}},
+                        QJsonObject{{"id", "reject"}, {"label", "驳回"}, {"tone", "danger"}}
+                    }}
+                }},
+                {"createdAt", nowMs - 20000},
+                {"updatedAt", nowMs - 500}
+            },
+            QJsonObject{
+                {"id", "mcp-task-1"},
+                {"title", "隔离工作树重构认证模块"},
+                {"repoPath", "/repo/orbis"},
+                {"cwd", "/repo/wt/mcp-task-1"},
+                {"branch", "mcp/auth-refactor"},
+                {"agentKind", "codex"},
+                {"sessionId", "s-mcp-1"},
+                {"runtimeId", "codex:s-mcp-1"},
+                {"status", "running"},
+                {"origin", "dispatched"},
+                {"orchestrator", "gemini_mcp"},
+                {"round", 1},
+                {"activitySummary", "正在运行单元测试与类型检查"},
+                {"diffAdditions", 42},
+                {"diffDeletions", 7},
+                {"createdAt", nowMs - 15000},
+                {"updatedAt", nowMs - 1000}
+            },
+            QJsonObject{
+                {"id", "mcp-task-3"},
+                {"title", "只读审查 Token 边界与权限回归"},
+                {"repoPath", "/repo/orbis"},
+                {"cwd", "/repo/wt/mcp-task-1"},
+                {"branch", "mcp/auth-refactor"},
+                {"agentKind", "pi"},
+                {"sessionId", "s-mcp-3"},
+                {"runtimeId", "pi:s-mcp-3"},
+                {"status", "completed"},
+                {"origin", "dispatched"},
+                {"orchestrator", "gemini_mcp"},
+                {"round", 1},
+                {"summary", "权限边界与 7 个 agent_* MCP Schema 审查通过"},
+                {"diffAdditions", 18},
+                {"diffDeletions", 2},
+                {"createdAt", nowMs - 12000},
+                {"updatedAt", nowMs - 800}
+            },
+            QJsonObject{
+                {"id", "mcp-watch-4"},
+                {"title", "跟踪桌面端 CMake 构建输出"},
+                {"repoPath", "/repo/orbis"},
+                {"cwd", "/repo/orbis/packages/windows-host"},
+                {"agentKind", "codex"},
+                {"sessionId", "s-mcp-4"},
+                {"runtimeId", "codex:s-mcp-4"},
+                {"status", "completed"},
+                {"origin", "watched"},
+                {"orchestrator", "gemini_mcp"},
+                {"round", 1},
+                {"summary", "OrbisHost 与 CTest 编译完成"},
+                {"createdAt", nowMs - 9000},
+                {"updatedAt", nowMs - 600}
+            }
+        });
+        controller.receiveLine(QJsonObject{{"event", "hostBot"}, {"snapshot", mcpDisabledBotSnap}});
+
+        QTRY_COMPARE(orchSummaryText->property("text").toString(), QStringLiteral("1 项待确认"));
+        QVERIFY(!orchEmpty->isVisible());
+        auto *mcpTaskRow = findVisualItem(window->contentItem(), "geminiMcpTaskRow-mcp-task-1");
+        auto *openMcpTaskBtn = findVisualItem(window->contentItem(), "openGeminiMcpTaskBtn-mcp-task-1");
+        auto *handleMcpTaskBtn = findVisualItem(window->contentItem(), "handleGeminiMcpTaskBtn-mcp-task-2");
+        QTRY_VERIFY(mcpTaskRow && mcpTaskRow->isVisible() && openMcpTaskBtn && openMcpTaskBtn->isVisible()
+                    && handleMcpTaskBtn && handleMcpTaskBtn->isVisible());
+
+        // Sidebar Orbis Bot spotlight lights up as "needs_you" / "1 项待确认" even when built-in Bot is disabled
+        QCOMPARE(botNavBtn->property("botMascotState").toString(), QStringLiteral("needs_you"));
+        QCOMPARE(botNavBtn->property("botStatusCaption").toString(), QStringLiteral("1 项待确认"));
+        saveMcpShot(QStringLiteral("mcp-03-page-live-tasks-sidebar.png"));
+
+        if (!shotDir.isEmpty()) {
+            QMetaObject::invokeMethod(window, "applyAppearance", Q_ARG(QVariant, QStringLiteral("mist")), Q_ARG(QVariant, QStringLiteral("dark")));
+            QTest::qWait(260);
+            saveMcpShot(QStringLiteral("mcp-04-page-dark-mode.png"));
+            QMetaObject::invokeMethod(window, "applyAppearance", Q_ARG(QVariant, QStringLiteral("mist")), Q_ARG(QVariant, QStringLiteral("light")));
+            QTest::qWait(260);
+        }
+
+        // Clicking "查看会话" on the Gemini MCP page jumps to Workbench (page 7), displays external MCP status & micro-badges, and opens itemPreview
+        QVERIFY(QMetaObject::invokeMethod(openMcpTaskBtn, "clicked"));
+        QTRY_COMPARE(window->property("page").toInt(), 7);
+        QTRY_VERIFY_WITH_TIMEOUT((botPane = findVisualItem(window->contentItem(), "orbisBotPane")) != nullptr
+                                 && botPane->isVisible()
+                                 && botPane->property("loadedRevision").toInt() >= 0
+                                 && !controller.busy(), 10000);
+        // Re-apply synthetic snapshot after page 7's initial live loadBot() roundtrip settles so UI assertions & screenshots see the synthetic MCP tasks
+        controller.receiveLine(QJsonObject{{"event", "hostBot"}, {"snapshot", mcpDisabledBotSnap}});
+        window->setProperty("pendingInspectBotItemId", QStringLiteral("mcp-task-1"));
+
+        auto *mcpBotStatusLbl = findVisualItem(botPane, "botStatusLabel");
+        auto *mcpDecisionBadge = findVisualItem(botPane, "botDecisionOrchestratorBadge");
+        auto *mcpGroupBadge = findVisualItem(botPane, "botGroupOrchestrator_cg-mcp-auth");
+        auto *mcpItemBadge = findVisualItem(botPane, "botItemOrchestrator_mcp-watch-4");
+        auto *mcpItemPreview = botPane->findChild<QObject *>("botItemPreview");
+        QTRY_VERIFY(mcpBotStatusLbl && mcpDecisionBadge && mcpDecisionBadge->isVisible()
+                    && mcpGroupBadge && mcpGroupBadge->isVisible()
+                    && mcpItemBadge && mcpItemBadge->isVisible()
+                    && mcpItemPreview && mcpItemPreview->property("visible").toBool());
+        QCOMPARE(mcpBotStatusLbl->property("text").toString(), QStringLiteral("1 个等待审批 · MCP"));
+        QCOMPARE(mcpDecisionBadge->property("text").toString(), QStringLiteral("Gemini MCP"));
+        QCOMPARE(mcpGroupBadge->property("text").toString(), QStringLiteral("Gemini MCP"));
+        QCOMPARE(mcpItemBadge->property("text").toString(), QStringLiteral("Gemini MCP"));
+        QCOMPARE(mcpItemPreview->property("itemId").toString(), QStringLiteral("mcp-task-1"));
+        QCOMPARE(mcpItemPreview->property("itemOrchestrator").toString(), QStringLiteral("gemini_mcp"));
+
+        if (!shotDir.isEmpty()) {
+            QTRY_VERIFY(!mcpItemPreview->property("loadingPreview").toBool());
+            mcpItemPreview->setProperty("loadingPreview", false);
+            mcpItemPreview->setProperty("unavailable", false);
+            mcpItemPreview->setProperty("previewMessages", QVariantList{
+                QVariantMap{{"role", "user"}, {"text", "在隔离工作树重构认证模块并补齐单元测试，保持现有 OAuth 授权兼容。"}},
+                QVariantMap{{"role", "assistant"}, {"text", "已将鉴权与编排策略解耦至 policy.json（0600 原子写入），正在运行 Vitest 与类型检查。"}}
+            });
+            mcpItemPreview->setProperty("previewDiff", QStringLiteral(
+                "diff --git a/packages/host/src/gemini-mcp/service.ts b/packages/host/src/gemini-mcp/service.ts\n"
+                "@@ -274,6 +274,12 @@ export class GeminiMcpService {\n"
+                "-  return fail(\"Unknown tool\");\n"
+                "+  if (isAgentOrchestrationMcpToolName(name)) {\n"
+                "+    return this.#executeOrchestrationTool(name, args, requestSignal);\n"
+                "+  }"
+            ));
+            saveMcpShot(QStringLiteral("mcp-06-workbench-session-diff-preview.png"));
+            mcpItemPreview->setProperty("activeTab", 1);
+            saveMcpShot(QStringLiteral("mcp-07-workbench-diff-tab.png"));
+        }
+
+        QMetaObject::invokeMethod(mcpItemPreview, "close");
+        QTRY_VERIFY(!mcpItemPreview->property("visible").toBool());
+        saveMcpShot(QStringLiteral("mcp-05-workbench-external-mcp-badges.png"));
+
+        if (!shotDir.isEmpty()) {
+            auto *openMcpCanvasBtn = findVisualItem(botPane, "openCollabCanvasBtn_cg-mcp-auth");
+            QVERIFY(openMcpCanvasBtn);
+            QVERIFY(QMetaObject::invokeMethod(openMcpCanvasBtn, "clicked"));
+            auto *mcpCanvas = botPane->findChild<QObject *>("orbisBotCollabCanvasModal");
+            QVERIFY(mcpCanvas);
+            QTRY_VERIFY(mcpCanvas->property("opened").toBool());
+            saveMcpShot(QStringLiteral("mcp-08-workbench-collab-dag.png"));
+            QVERIFY(QMetaObject::invokeMethod(mcpCanvas, "close"));
+            QTRY_VERIFY(!mcpCanvas->property("visible").toBool());
+        }
+
+        // Reset orchestration toggle & restore real Bot snapshot (clearing transient higher revision first) before continuing Bot page tests
+        controller.m_settings.setValue("geminiMcpEnabled", false);
+        controller.receiveLine(QJsonObject{
+            {"event", "geminiMcp"},
+            {"status", QJsonObject{
+                {"enabled", false},
+                {"state", "off"},
+                {"hostname", ""},
+                {"endpointUrl", ""},
+                {"error", ""},
+                {"authorizedClients", 0},
+                {"clients", QJsonArray{}}
+            }}
+        });
+        window->resize(1180, 860);
+        controller.setGeminiMcpAgentOrchestrationEnabled(false);
+        QTRY_VERIFY(!controller.geminiMcpAgentOrchestrationEnabled() && !controller.busy());
+        controller.m_hostBot.clear();
+        controller.m_botSnapshots.clear();
+        controller.receiveLine(QJsonObject{{"event", "hostBot"}, {"snapshot", savedBotBeforeMcpUi}});
+        QTRY_COMPARE(controller.hostBot().value("revision", -1).toInt(), savedBotRev);
+        QTRY_COMPARE(controller.hostBot().value("enabled").toBool(), savedBotBeforeMcpUi.value("enabled").toBool());
 
         // Return to Bot page (page 7) to test per-bot Settings & per-bot SOUL.md / MEMORY.md across multiple bots
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,

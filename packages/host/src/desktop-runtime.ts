@@ -125,6 +125,7 @@ import { usageTemplate } from "./provider-usage-templates.js";
 import { agentCommandForEntry, agentInvocation, agentPowerShellScript, findExternalAgentEntries, isAgentForwarder, resolveAgentPackage } from "./agent-command.js";
 import type { DesktopQaConfiguration } from "./desktop-qa.js";
 import type { AdminWorkerFactory } from "./gemini-mcp/admin-channel.js";
+import { createBotFleetGeminiMcpOrchestrator } from "./gemini-mcp/agent-orchestration-tools.js";
 import { GeminiMcpService, type GeminiMcpStatus } from "./gemini-mcp/service.js";
 
 const execute = promisify(execFile);
@@ -162,6 +163,7 @@ export type DesktopSettings = {
   lanPort?: number;
   geminiMcpEnabled?: boolean;
   geminiMcpAdminEnabled?: boolean;
+  geminiMcpAgentOrchestrationEnabled?: boolean;
 };
 export type DesktopEvent = { event: string; [key: string]: unknown };
 type DesktopCliKind = "pi" | "codex" | "dsh" | "claude" | "hermes";
@@ -451,6 +453,7 @@ export class DesktopRuntime {
     this.#geminiMcp = new GeminiMcpService({
       dataDir: join(this.#stateDir, "gemini-mcp"),
       desktopControl: this.#remoteDesktop,
+      agentOrchestrator: createBotFleetGeminiMcpOrchestrator(this.#bot),
       ...(createAdminWorker ? { createAdminWorker } : {}),
       getHostName: () => this.#hostName || hostname(),
       getRelayAuth: () => {
@@ -490,8 +493,13 @@ export class DesktopRuntime {
     });
   }
 
-  async initialize(settings: Pick<DesktopSettings, "geminiMcpAdminEnabled" | "claudeIntegrationEnabled" | "dshEnabled" | "codexEnabled" | "piIntegrationEnabled" | "kimiCodeEnabled" | "agentEntryOverrides"> & { legacyClaudeEnabled?: boolean; agyAuth?: unknown } = {}): Promise<unknown> {
+  async initialize(settings: Pick<DesktopSettings, "geminiMcpAdminEnabled" | "geminiMcpAgentOrchestrationEnabled" | "claudeIntegrationEnabled" | "dshEnabled" | "codexEnabled" | "piIntegrationEnabled" | "kimiCodeEnabled" | "agentEntryOverrides"> & { legacyClaudeEnabled?: boolean; agyAuth?: unknown } = {}): Promise<unknown> {
     if (!this.#qa && settings.geminiMcpAdminEnabled) this.#geminiMcp.restoreAdminPreference();
+    await this.#geminiMcp.ensurePolicyLoaded(
+      typeof settings.geminiMcpAgentOrchestrationEnabled === "boolean"
+        ? settings.geminiMcpAgentOrchestrationEnabled
+        : undefined,
+    );
     this.#legacyDshEnabled ||= settings.dshEnabled === true;
     this.#legacyCodexEnabled ||= settings.codexEnabled === true;
     this.#legacyPiEnabled ||= settings.piIntegrationEnabled === true;
@@ -1446,6 +1454,11 @@ export class DesktopRuntime {
     this.#desired = settings;
     this.#attempt = 0;
     await this.#connect();
+    await this.#geminiMcp.ensurePolicyLoaded(
+      typeof settings.geminiMcpAgentOrchestrationEnabled === "boolean"
+        ? settings.geminiMcpAgentOrchestrationEnabled
+        : undefined,
+    );
     if (!this.#qa && !this.#geminiMcpShutdown && settings.geminiMcpEnabled === true && this.#desired === settings) {
       if (settings.geminiMcpAdminEnabled) this.#geminiMcp.restoreAdminPreference();
       void this.#geminiMcp.setEnabled(true).catch(error => this.log(`Gemini MCP 启动失败：${error instanceof Error ? error.message : String(error)}`));
@@ -1467,6 +1480,12 @@ export class DesktopRuntime {
     if (this.#geminiMcpShutdown || generation !== this.#lifecycleGeneration) return this.#geminiMcp.getStatus();
     if (this.#desired) this.#desired.geminiMcpEnabled = enabled;
     return await this.#geminiMcp.setEnabled(enabled);
+  }
+
+  async setGeminiMcpAgentOrchestrationEnabled(enabled: boolean): Promise<GeminiMcpStatus> {
+    if (this.#geminiMcpShutdown) return this.#geminiMcp.getStatus();
+    if (this.#desired) this.#desired.geminiMcpAgentOrchestrationEnabled = enabled;
+    return await this.#geminiMcp.setAgentOrchestrationEnabled(enabled);
   }
 
   // A native prompt can outlive a desktop command. Acknowledge "requesting" on the MCP lane;

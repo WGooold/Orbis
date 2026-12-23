@@ -1,8 +1,13 @@
+import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createSecureContext, createServer as createTlsServer, type SecureContext, type Server as TlsServer } from "node:tls";
 import WebSocket from "ws";
 import { LocalAcmeClient, type AcmeExternalBinding } from "./acme-client.js";
+import {
+  isAgentOrchestrationMcpToolName,
+  type GeminiMcpAgentOrchestrator,
+} from "./agent-orchestration-tools.js";
 import { CertificateTransparencyMonitor, type CtAlertEvent } from "./ct-monitor.js";
 import { LocalGeminiMcpServer, type AuthorizedMcpClient } from "./http-handler.js";
 export type { AuthorizedMcpClient };
@@ -25,6 +30,7 @@ export type GeminiMcpState = "off" | "connecting" | "issuing_cert" | "ready" | "
 export interface GeminiMcpStatus {
   enabled: boolean;
   elevated: boolean;
+  agentOrchestrationEnabled: boolean;
   adminState: "off" | "requesting" | "active" | "error" | "reauthorize" | "stopping";
   adminError: string;
   state: GeminiMcpState;
@@ -62,6 +68,10 @@ export interface GeminiMcpServiceOptions {
   acmeFetchFn?: typeof fetch;
   /** Shared Host desktop control manager enforcing mcpMode policy and GUI session capture/input. */
   desktopControl?: DesktopMcpController;
+  /** Optional Host coding agent orchestrator (Orbis Bot Foreman primitives exposed behind user toggle). */
+  agentOrchestrator?: GeminiMcpAgentOrchestrator;
+  /** Optional initial preference for Agent orchestration before policy.json is loaded. */
+  initialAgentOrchestrationEnabled?: boolean;
   /** Callback invoked whenever status changes. */
   onStatusChange?: (status: GeminiMcpStatus) => void;
 }
@@ -86,10 +96,13 @@ export class GeminiMcpService {
   private toolLifetime = new AbortController();
   private authorizing: Promise<void> | undefined;
   private stopping: Promise<void> | undefined;
+  private policyLoaded = false;
+  private policyPersistence = Promise.resolve();
   private generation = 0;
   private status: GeminiMcpStatus = {
     enabled: false,
     elevated: false,
+    agentOrchestrationEnabled: false,
     adminState: "off",
     adminError: "",
     state: "off",
@@ -122,12 +135,19 @@ export class GeminiMcpService {
 
   constructor(options: GeminiMcpServiceOptions) {
     this.options = options;
+    if (options.initialAgentOrchestrationEnabled === true) {
+      this.status.agentOrchestrationEnabled = true;
+      options.agentOrchestrator?.setEnabled?.(true);
+    }
     this.localTools = new LocalMcpTools(options.desktopControl);
     this.mcpServer = new LocalGeminiMcpServer({
       getOrigin: () => this.status.endpointUrl.replace(/\/mcp$/, "") || "https://localhost",
       ...(options.getHostName ? { getHostName: options.getHostName } : {}),
       stateFile: join(options.dataDir, "grants.json"),
       toolSession: this.toolSession,
+      ...(options.agentOrchestrator ? { agentOrchestrator: options.agentOrchestrator } : {}),
+      isAgentOrchestrationEnabled: () =>
+        Boolean(this.options.agentOrchestrator && this.status.agentOrchestrationEnabled),
       onStateChange: (authState) => {
         this.updateStatus({
           pairingCode: authState.pairingCode,
@@ -136,6 +156,65 @@ export class GeminiMcpService {
         });
       },
     });
+  }
+
+  private policyFilePath(): string {
+    return join(this.options.dataDir, "policy.json");
+  }
+
+  private persistPolicy(agentOrchestrationEnabled: boolean): Promise<void> {
+    const filePath = this.policyFilePath();
+    const payload = JSON.stringify({ version: 1, agentOrchestrationEnabled }, null, 2);
+    const next = this.policyPersistence.then(async () => {
+      const tmp = `${filePath}.${process.pid}.tmp`;
+      await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
+      await writeFile(tmp, `${payload}\n`, { mode: 0o600 });
+      await chmod(tmp, 0o600).catch(() => {});
+      await rename(tmp, filePath);
+    });
+    this.policyPersistence = next.catch(() => {});
+    return next;
+  }
+
+  async ensurePolicyLoaded(fallbackEnabled?: boolean): Promise<GeminiMcpStatus> {
+    if (this.policyLoaded) return this.getStatus();
+    this.policyLoaded = true;
+    let resolved = this.status.agentOrchestrationEnabled;
+    let fromDisk = false;
+    try {
+      const raw = JSON.parse(await readFile(this.policyFilePath(), "utf8")) as {
+        version?: unknown;
+        agentOrchestrationEnabled?: unknown;
+      };
+      if (typeof raw?.agentOrchestrationEnabled === "boolean") {
+        resolved = raw.agentOrchestrationEnabled;
+        fromDisk = true;
+      }
+    } catch (err) {
+      if (!(err instanceof Error && "code" in err && err.code === "ENOENT")) {
+        // Ignore malformed policy file and fall back cleanly.
+      }
+    }
+    if (!fromDisk && typeof fallbackEnabled === "boolean") {
+      resolved = fallbackEnabled;
+      if (fallbackEnabled) {
+        await this.persistPolicy(true).catch(() => {});
+      }
+    }
+    this.options.agentOrchestrator?.setEnabled?.(resolved);
+    if (resolved !== this.status.agentOrchestrationEnabled) {
+      this.updateStatus({ agentOrchestrationEnabled: resolved });
+    }
+    return this.getStatus();
+  }
+
+  async setAgentOrchestrationEnabled(enabled: boolean): Promise<GeminiMcpStatus> {
+    this.policyLoaded = true;
+    const next = Boolean(enabled);
+    this.options.agentOrchestrator?.setEnabled?.(next);
+    await this.persistPolicy(next);
+    this.updateStatus({ agentOrchestrationEnabled: next });
+    return this.getStatus();
   }
 
   getStatus(): GeminiMcpStatus {
@@ -170,14 +249,41 @@ export class GeminiMcpService {
   private readonly toolSession = () => {
     const { signal } = this.toolLifetime;
     const worker = this.worker;
-    const execute: McpToolExecutor = async (name, args) => {
+    const execute: McpToolExecutor = async (name, args, requestSignal) => {
       const fail = (text: string): McpToolResult => ({
         isError: true, content: [{ type: "text", text }],
-        _meta: { elevated: this.status.elevated, adminState: this.status.adminState },
+        _meta: {
+          elevated: this.status.elevated,
+          adminState: this.status.adminState,
+          agentOrchestrationEnabled: this.status.agentOrchestrationEnabled,
+        },
       });
       if (signal.aborted || !this.status.enabled || this.status.state === "ct_alert") return fail("MCP permission session ended");
       if (!worker && (this.status.adminState === "requesting" || this.status.adminState === "stopping")) {
         return fail("MCP tools paused while switching permissions on the desktop.");
+      }
+      if (isAgentOrchestrationMcpToolName(name)) {
+        if (!this.status.agentOrchestrationEnabled || !this.options.agentOrchestrator) {
+          return fail(
+            "Agent orchestration tools are currently disabled on this computer. Enable 'Agent 编排调度' in Orbis Desktop → Gemini MCP to allow organizing and dispatching local coding agents.",
+          );
+        }
+        try {
+          const combinedSignal = requestSignal ? AbortSignal.any([signal, requestSignal]) : signal;
+          const result = await this.options.agentOrchestrator.executeTool(name, args, combinedSignal);
+          if (signal.aborted) return fail("MCP permission session ended");
+          return {
+            ...result,
+            _meta: {
+              ...result._meta,
+              elevated: !!worker,
+              adminState: this.status.adminState,
+              agentOrchestrationEnabled: this.status.agentOrchestrationEnabled,
+            },
+          };
+        } catch {
+          return fail("MCP agent orchestrator unavailable.");
+        }
       }
       try {
         const useLocalGuiDesktop = isDesktopMcpToolName(name) && this.options.desktopControl !== undefined;
@@ -292,6 +398,7 @@ export class GeminiMcpService {
       return this.getStatus();
     }
     const generation = this.generation;
+    await this.ensurePolicyLoaded();
     await this.mcpServer.ensureLoadedAndReady();
     if (generation !== this.generation) return this.getStatus();
     if (

@@ -389,6 +389,7 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
         command("initialize", {{"claudeIntegrationEnabled", m_automaticIntegrations && claudeIntegrationEnabled()}, {"dshEnabled", dshEnabled()}, {"codexEnabled", m_settings.contains("codexEnabled") && codexEnabled()},
             {"piIntegrationEnabled", m_settings.contains("piIntegrationEnabled") && piIntegrationEnabled()},
             {"geminiMcpAdminEnabled", geminiMcpEnabled() && m_settings.value("geminiMcpAdminEnabled", false).toBool()},
+            {"geminiMcpAgentOrchestrationEnabled", m_settings.value("geminiMcpAgentOrchestrationEnabled", false).toBool()},
             {"legacyClaudeEnabled", m_settings.contains("claudeIntegrationEnabled") && claudeIntegrationEnabled()},
             {"legacyKimiEnabled", m_settings.contains("kimiCodeEnabled") ? QJsonValue(m_settings.value("kimiCodeEnabled").toBool()) : QJsonValue(QJsonValue::Null)},
             {"agentEntryOverrides", QJsonObject::fromVariantMap(agentEntryOverrides())},
@@ -1404,6 +1405,7 @@ void HostController::startHost() {
     params.insert("claudeIntegrationEnabled", claudeIntegrationEnabled());
     params.insert("geminiMcpEnabled", geminiMcpEnabled());
     params.insert("geminiMcpAdminEnabled", geminiMcpEnabled() && m_settings.value("geminiMcpAdminEnabled", false).toBool());
+    params.insert("geminiMcpAgentOrchestrationEnabled", geminiMcpAgentOrchestrationEnabled());
     if (kimiCodeAvailable() && m_settings.contains("kimiCodeSource")) params.insert("kimiCodeSource", kimiCodeSource());
     command("start", params);
 }
@@ -3501,6 +3503,14 @@ QString HostController::diagnostics() const {
 }
 void HostController::copyDiagnostics() { QApplication::clipboard()->setText(diagnostics()); setMessage("脱敏诊断信息已复制"); }
 void HostController::applyGeminiMcpStatus(const QJsonObject &status) {
+    if (!status.isEmpty() && status.value("agentOrchestrationEnabled").isBool()) {
+        m_geminiMcpAgentOrchestrationKnown = true;
+        m_geminiMcpAgentOrchestrationEnabled = status.value("agentOrchestrationEnabled").toBool();
+        if (m_settings.value("geminiMcpAgentOrchestrationEnabled", false).toBool() != m_geminiMcpAgentOrchestrationEnabled) {
+            m_settings.setValue("geminiMcpAgentOrchestrationEnabled", m_geminiMcpAgentOrchestrationEnabled);
+            m_settings.sync();
+        }
+    }
     const auto adminState = status.value("adminState").toString(QStringLiteral("off"));
     // A saved reminder is not consent. Ignore a queued grant after cancellation/disable.
     if ((adminState == "active" || adminState == "requesting") && (!m_geminiMcpAdminRequested || !geminiMcpEnabled())) return;
@@ -3545,6 +3555,18 @@ void HostController::setGeminiMcpAdminEnabled(bool enabled) {
         m_settings.sync();
     }
     command("geminiMcp.setAdminEnabled", {{"enabled", enabled}}, [this](const QJsonValue &result) {
+        if (result.isObject()) applyGeminiMcpStatus(result.toObject());
+    });
+}
+void HostController::setGeminiMcpAgentOrchestrationEnabled(bool enabled) {
+    if (m_qaMode) return;
+    m_geminiMcpAgentOrchestrationKnown = true;
+    m_geminiMcpAgentOrchestrationEnabled = enabled;
+    m_settings.setValue("geminiMcpAgentOrchestrationEnabled", enabled);
+    m_settings.sync();
+    emit changed();
+    if (!m_bridgeReady) return;
+    command("geminiMcp.setAgentOrchestrationEnabled", {{"enabled", enabled}}, [this](const QJsonValue &result) {
         if (result.isObject()) applyGeminiMcpStatus(result.toObject());
     });
 }

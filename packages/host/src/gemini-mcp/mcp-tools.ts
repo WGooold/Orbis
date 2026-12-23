@@ -1296,7 +1296,7 @@ export type McpContentBlock =
   | { type: "image"; data: string; mimeType: string };
 
 export type McpToolResult = { content: McpContentBlock[]; _meta?: Record<string, unknown>; isError?: boolean };
-export type McpToolExecutor = (name: string, args: Record<string, unknown>) => Promise<McpToolResult>;
+export type McpToolExecutor = (name: string, args: Record<string, unknown>, requestSignal?: AbortSignal) => Promise<McpToolResult>;
 
 const SUPPORTED_IMAGE_EXT_MIME: Record<string, string> = {
   ".png": "image/png",
