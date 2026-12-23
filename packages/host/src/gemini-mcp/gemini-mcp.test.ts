@@ -1012,6 +1012,7 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       "desktop_windows",
       "edit_file",
       "list_directory",
+      "read_document",
       "read_file",
       "read_image",
       "run_command",
@@ -1028,6 +1029,7 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       "desktop_screenshot",
       "desktop_wait",
       "list_directory",
+      "read_document",
       "read_file",
       "read_image",
       "search_files",
@@ -1094,6 +1096,28 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       mimeType: "image/png",
       data: tinyPng.toString("base64"),
     });
+
+    const rtfFile = join(nestedDir, "sample.rtf");
+    await writeFile(rtfFile, "{\\rtf1\\ansi\\deff0 {\\b Orbis Document Guard}\\par Ready for E2E.}", "utf8");
+    const blockedRtfRead = await callMcp("tools/call", {
+      name: "read_file",
+      arguments: { path: rtfFile },
+    });
+    expect(JSON.parse(blockedRtfRead.body).result.isError).toBe(true);
+    expect(JSON.parse(blockedRtfRead.body).result.content[0].text).toContain("read_document");
+
+    const docResp = await callMcp("tools/call", {
+      name: "read_document",
+      arguments: { path: rtfFile },
+    });
+    const docJson = JSON.parse(docResp.body).result as {
+      content: Array<{ type: string; text?: string }>;
+      isError?: boolean;
+      _meta?: { format: string };
+    };
+    expect(docJson.isError).toBeFalsy();
+    expect(docJson._meta?.format).toBe("rtf");
+    expect(docJson.content[0]?.text).toContain("Orbis Document Guard");
 
     // Surgical edit_file with SHA-256 verification and CRLF preservation
     const crlfFile = join(nestedDir, "crlf.ts");

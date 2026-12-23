@@ -7,6 +7,8 @@ import { dirname, extname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
+import { readDocumentForMcp } from "./doc-readers/read-document.js";
+import { classifyFileHeader, decodeUtf16Buffer } from "./doc-readers/types.js";
 import {
   RemoteDesktopManager,
   type DesktopMcpAnnotateArgs,
@@ -126,6 +128,68 @@ export const MCP_TOOL_DEFINITIONS = [
         start_line: { type: "number", description: "Optional 1-indexed start line for utf8 text" },
         end_line: { type: "number", description: "Optional 1-indexed inclusive end line for utf8 text" },
         include_metadata: { type: "boolean", description: "When true, wraps text in JSON including sha256, total_lines, and truncated" },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "read_document",
+    description:
+      "Read local PDF, Word (DOCX/DOC/RTF/ODT), Excel (XLSX/XLS/ODS/CSV/TSV), PowerPoint (PPTX/PPT/ODP), Apple iWork (Pages/Numbers/Keynote), EPUB, Jupyter Notebook (IPYNB), and HTML/MHTML/EML documents into structured Markdown, tables, formulas, outline metadata, and rendered visual page or embedded media images; pass mode='toc' first on long documents (>15 pages or multi-sheet workbooks) to inspect outline and sheets cheaply, then fetch specific pages, sheets, or sections.",
+    annotations: {
+      title: "Read Rich Document (PDF, Office, ODF, iWork, EPUB)",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Absolute or ~-prefixed path to the document file or iWork package bundle" },
+        mode: {
+          type: "string",
+          enum: ["auto", "toc", "text", "visual", "hybrid"],
+          description:
+            "Reading mode: 'auto' (default: structured text + tables + auto-visual fallback on scanned/image-only pages), 'toc' (fast outline, page/slide count, sheet dimensions, and media manifest only), 'text' (structured Markdown, tables, formulas, notes, and comments without images), 'visual' (rendered page/slide images), or 'hybrid' (interleaved structured text + rendered page/embedded images)",
+        },
+        pages: {
+          type: "string",
+          description:
+            "Optional 1-indexed page, slide, or chapter selector such as '1-5', '3', or '1-3,8,12-14' (applies to PDF, PPTX/PPT/ODP, EPUB, iWork, and visual Office rendering)",
+        },
+        sheets: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional sheet names or 1-indexed sheet numbers (e.g. ['Summary', '2']) for XLSX/XLS/ODS workbooks",
+        },
+        row_offset: { type: "number", description: "Optional 1-indexed starting row per selected sheet (default 1)" },
+        max_rows: { type: "number", description: "Max rows returned per sheet (default 200, range 1-2000)" },
+        include_formulas: {
+          type: "boolean",
+          description: "Include raw Excel/Calc formulas alongside cached values as 'value [=FORMULA]' (default true)",
+        },
+        include_notes_and_comments: {
+          type: "boolean",
+          description: "Include Word tracked changes/comments, PPT speaker notes, and Excel cell comments (default true)",
+        },
+        include_embedded_images: {
+          type: "boolean",
+          description:
+            "Attach key embedded images from DOCX/PPTX/XLSX/ODF/EPUB/IPYNB when in 'auto' mode (default false in 'auto', true in 'hybrid')",
+        },
+        ocr: {
+          type: "string",
+          enum: ["auto", "always", "off"],
+          description: "On-device OS OCR for scanned PDF pages (default 'auto': runs Vision/WinRT OCR when a page has sparse selectable text)",
+        },
+        char_offset: { type: "number", description: "Optional character offset for paginating long flow documents" },
+        max_chars: { type: "number", description: "Maximum Markdown text characters to return (default 48000, range 1000-200000)" },
+        max_dimension: {
+          type: "number",
+          description: "Max width/height in pixels for rendered pages or embedded images (default 1568, range 256-3072)",
+        },
+        quality: { type: "number", description: "JPEG quality 1-100 for rendered page images (default 82)" },
       },
       required: ["path"],
     },
@@ -1779,6 +1843,15 @@ export async function executeLocalMcpTool(
       const hasLineSlice = typeof args.start_line === "number" || typeof args.end_line === "number";
       const info = await stat(target);
 
+      if (info.isDirectory()) {
+        if (/\.(?:pages|numbers|key)$/i.test(target)) {
+          throw new Error(
+            `${target} is an Apple iWork package bundle. Call read_document({ path: '${target}' }) to inspect its structured text and preview pages.`,
+          );
+        }
+        throw new Error(`Path is a directory, not a regular file: ${target}. Use list_directory instead.`);
+      }
+
       if (encoding === "base64") {
         if (info.size > MAX_FULL_READ_BYTES) {
           throw new Error(`File size (${info.size} bytes) exceeds 8 MiB single-read cap`);
@@ -1789,6 +1862,79 @@ export async function executeLocalMcpTool(
           content: [{ type: "text", text: buf.toString("base64") }],
           _meta: { sha256, bytes: buf.length },
         };
+      }
+
+      // DOC-MCP-01: Sniff initial 8 KiB before UTF-8 decoding to prevent binary/rich-document mojibake
+      // and transparently decode UTF-16LE / UTF-16BE BOM text files.
+      let prefixBuf = Buffer.alloc(0);
+      if (info.size > 0) {
+        const fh = await open(target, "r");
+        try {
+          const sniffLen = Math.min(info.size, 8192);
+          prefixBuf = Buffer.allocUnsafe(sniffLen);
+          const { bytesRead } = await fh.read(prefixBuf, 0, sniffLen, 0);
+          prefixBuf = prefixBuf.subarray(0, bytesRead);
+        } finally {
+          await fh.close().catch(() => {});
+        }
+      }
+      const headerKind = classifyFileHeader(target, prefixBuf);
+      if (headerKind.kind === "rich_document") {
+        throw new Error(
+          `${target} is a ${headerKind.format.toUpperCase()} rich document (${info.size} bytes), which cannot be decoded as raw UTF-8 text. Call read_document({ path: '${target}' }) to inspect its outline, structured text, tables, formulas, or rendered page images.`,
+        );
+      }
+      if (headerKind.kind === "image") {
+        throw new Error(
+          `${target} is a raster image (${headerKind.mimeType}, ${info.size} bytes). Call read_image({ path: '${target}' }) to inspect it visually, or pass encoding='base64' for raw bytes.`,
+        );
+      }
+      if (headerKind.kind === "binary") {
+        throw new Error(
+          `${target} appears to be a binary file (${headerKind.reason}, ${info.size} bytes) and cannot be read as UTF-8 text without corruption. Pass encoding='base64' (<=8 MiB) or inspect via run_command.`,
+        );
+      }
+
+      if (headerKind.kind === "utf16_text") {
+        if (info.size > MAX_FULL_READ_BYTES) {
+          throw new Error(`UTF-16 file size (${info.size} bytes) exceeds 8 MiB single-read cap`);
+        }
+        const buf = await readFile(target);
+        const sha256 = sha256Buffer(buf);
+        const fullText = decodeUtf16Buffer(buf, headerKind.encoding, true);
+        const allLines = fullText.length === 0 ? [] : fullText.split("\n");
+        const totalLines = allLines.length;
+        if (hasLineSlice) {
+          const start = Math.max(1, Math.floor(typeof args.start_line === "number" ? args.start_line : 1));
+          const end = typeof args.end_line === "number"
+            ? Math.max(start, Math.floor(args.end_line))
+            : start + 1999;
+          const slicedText = allLines.slice(start - 1, end).join("\n");
+          const meta = {
+            path: target,
+            sha256,
+            detected_encoding: headerKind.encoding,
+            total_lines: totalLines,
+            start_line: start,
+            end_line: Math.min(end, totalLines),
+            bytes: buf.length,
+            truncated: false,
+          };
+          return includeMetadata
+            ? { content: [{ type: "text", text: JSON.stringify({ ...meta, content: slicedText }, null, 2) }], _meta: meta }
+            : { content: [{ type: "text", text: slicedText }], _meta: meta };
+        }
+        const meta = {
+          path: target,
+          sha256,
+          detected_encoding: headerKind.encoding,
+          total_lines: totalLines,
+          bytes: buf.length,
+          truncated: false,
+        };
+        return includeMetadata
+          ? { content: [{ type: "text", text: JSON.stringify({ ...meta, content: fullText }, null, 2) }], _meta: meta }
+          : { content: [{ type: "text", text: fullText }], _meta: meta };
       }
 
       if (hasLineSlice || info.size > MAX_FULL_READ_BYTES) {
@@ -1833,6 +1979,14 @@ export async function executeLocalMcpTool(
         content: [{ type: "text", text }],
         _meta: meta,
       };
+    }
+
+    if (name === "read_document") {
+      const target = resolveToolPath(paths, args.path);
+      return await readDocumentForMcp(target, args, {
+        ...(context.elevated !== undefined ? { elevated: context.elevated } : {}),
+        ...(context.signal !== undefined ? { signal: context.signal } : {}),
+      });
     }
 
     if (name === "read_image") {
