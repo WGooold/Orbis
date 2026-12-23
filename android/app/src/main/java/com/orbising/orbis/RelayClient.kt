@@ -29,10 +29,12 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.Socket
 import java.net.URI
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 
 /** Latest implemented revision. Connection wire versions are selected separately (ADR-0064). */
 internal const val PROTOCOL_VERSION = 19
@@ -146,8 +148,25 @@ private class E2eSession(val options: E2eConnectOptions) {
     val room: String get() = options.hostId
 }
 
+internal fun tcpNoDelaySocketFactory(delegate: SocketFactory = SocketFactory.getDefault()): SocketFactory =
+    object : SocketFactory() {
+        private fun configure(socket: Socket): Socket {
+            runCatching { socket.tcpNoDelay = true }
+            return socket
+        }
+
+        override fun createSocket(): Socket = configure(delegate.createSocket())
+        override fun createSocket(host: String?, port: Int): Socket = configure(delegate.createSocket(host, port))
+        override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
+            configure(delegate.createSocket(host, port, localHost, localPort))
+        override fun createSocket(host: InetAddress?, port: Int): Socket = configure(delegate.createSocket(host, port))
+        override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
+            configure(delegate.createSocket(address, port, localAddress, localPort))
+    }
+
 class RelayClient internal constructor(
     private val http: OkHttpClient = OkHttpClient.Builder()
+        .socketFactory(tcpNoDelaySocketFactory())
         .pingInterval(30, TimeUnit.SECONDS)
         .build(),
     private val json: Json = Json { ignoreUnknownKeys = true },
@@ -167,6 +186,7 @@ class RelayClient internal constructor(
     }
     private val reconnectScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var relayReconnect: Job? = null
+    private var p2pRetryJob: Job? = null
     @Volatile private var lan: LanTransport? = null
     @Volatile private var lanEndpoints: List<LanEndpoint> = emptyList()
     @Volatile private var p2p: SessionP2pTransport? = null
@@ -174,6 +194,7 @@ class RelayClient internal constructor(
     @Volatile private var foregroundActive: Boolean = true
     @Volatile private var desiredForegroundActive: Boolean = true
     @Volatile private var sessionP2pNegotiated: Boolean = false
+    @Volatile private var sessionP2pDplpmtudSupported: Boolean = false
     var onLanEndpointsChanged: ((List<LanEndpoint>) -> Unit)? = null
 
     /**
@@ -254,6 +275,8 @@ class RelayClient internal constructor(
     }
 
     private fun detachP2pTransportLocked(): SessionP2pTransport? {
+        p2pRetryJob?.cancel()
+        p2pRetryJob = null
         val old = p2p
         p2p = null
         if (activePath == "p2p") activePath = null
@@ -261,9 +284,29 @@ class RelayClient internal constructor(
     }
 
     private fun stopP2pTransportAsyncLocked(sendCloseNotice: Boolean, reason: String) {
+        p2pRetryJob?.cancel()
+        p2pRetryJob = null
         val old = detachP2pTransportLocked() ?: return
         reconnectScope.launch {
             old.close(sendCloseNotice = sendCloseNotice, reason = reason)
+        }
+    }
+
+    private fun scheduleP2pRetryLocked(delayMs: Long) {
+        p2pRetryJob?.cancel()
+        p2pRetryJob = null
+        val state = e2e
+        val relayReady = state != null && !state.disconnected && state.bootstrapReady
+        if (!foregroundActive || !sessionP2pNegotiated || !relayReady || lan?.isReady == true) {
+            return
+        }
+        p2pRetryJob = reconnectScope.launch {
+            delay(delayMs)
+            val old = synchronized(relayLock) {
+                p2pRetryJob = null
+                if (e2e === state) reconcileP2pTransportLocked() else null
+            }
+            old?.close(sendCloseNotice = true, reason = "lan_ready")
         }
     }
 
@@ -278,11 +321,15 @@ class RelayClient internal constructor(
             return null
         }
         if (p2p != null) return null
+        p2pRetryJob?.cancel()
+        p2pRetryJob = null
+        val transportRef = java.util.concurrent.atomic.AtomicReference<SessionP2pTransport?>(null)
         val transport = SessionP2pTransport(
             hostId = state!!.options.hostId,
             deviceId = state.options.deviceId,
             pskRoot = psk,
             relayUrl = currentRelayUrl,
+            supportsDplpmtud = sessionP2pDplpmtudSupported,
             bindPhysicalSocket = bindPhysicalSocket,
             resolveOnPhysicalNetwork = resolveOnPhysicalNetwork,
             sendRelaySignaling = { sig ->
@@ -294,18 +341,28 @@ class RelayClient internal constructor(
                 if (e2e === state && !handlePathControl(text)) messageSink?.invoke(text, channel)
             },
             onBinary = { bytes -> if (e2e === state) binarySink?.invoke(bytes) },
-            onReady = { if (e2e === state) notifyE2eState(true) },
+            onReady = {
+                synchronized(relayLock) {
+                    p2pRetryJob?.cancel()
+                    p2pRetryJob = null
+                }
+                if (e2e === state) notifyE2eState(true)
+            },
             onDown = {
                 synchronized(relayLock) {
-                    if (e2e === state) {
-                        if (p2p?.isReady != true) p2p = null
+                    val selfTransport = transportRef.get()
+                    if (e2e === state && selfTransport != null && p2p === selfTransport) {
+                        val wasEstablished = selfTransport.hadEstablishedSession
+                        p2p = null
                         if (activePath == "p2p") activePath = null
                         notifyE2eState(hasE2eChannel())
+                        scheduleP2pRetryLocked(if (wasEstablished) 3_000L else 12_000L)
                     }
                 }
             },
             trace = ::trace,
         )
+        transportRef.set(transport)
         p2p = transport
         transport.start()
         return null
@@ -422,6 +479,7 @@ class RelayClient internal constructor(
             e2e = connection
             currentRelayUrl = device.relayUrl
             sessionP2pNegotiated = false
+            sessionP2pDplpmtudSupported = false
             messageSink = onMessage
             binarySink = onBinaryMessage
             updateLanEndpoints(e2eOptions.lanEndpoints)
@@ -436,10 +494,15 @@ class RelayClient internal constructor(
                     connection.handshake = null
                     connection.bootstrapReady = false; connection.importChannel = null; connection.allowsFilePreview = false; connection.allowsNativeFilePreview = false; connection.allowsImageThumbnail = false
                 }
+                p2pRetryJob?.cancel()
+                p2pRetryJob = null
+                if (p2p?.isReady != true) {
+                    stopP2pTransportAsyncLocked(sendCloseNotice = false, reason = "relay_reset")
+                }
                 if (activePath != "lan" && activePath != "p2p") activePath = null
                 notifyE2eState(hasE2eChannel())
-                if (lanEndpoints.isNotEmpty() && connection.options.pskRoot != null) {
-                    // LAN has an independent lifetime: even a failed initial Relay dial must not cancel it.
+                if ((lanEndpoints.isNotEmpty() || p2p?.isReady == true) && connection.options.pskRoot != null) {
+                    // Direct paths (LAN or established Session P2P) have an independent lifetime: keep them running while Relay reconnects.
                     relayReconnect?.cancel()
                     relayReconnect = reconnectScope.launch {
                         delay(2_000)
@@ -450,10 +513,13 @@ class RelayClient internal constructor(
                         }
                     }
                 } else {
+                    stopP2pTransportAsyncLocked(sendCloseNotice = false, reason = "relay_reset")
+                    activePath = null
                     synchronized(connection.lock) { connection.disconnected = true }
                     e2e = null
                     messageSink = null
                     binarySink = null
+                    notifyE2eState(false)
                     onClosed(reason)
                 }
             }
@@ -690,9 +756,19 @@ class RelayClient internal constructor(
             "host.p2p.close" -> {
                 if (supportedProtocolVersion(message["protocolVersion"]) != null) {
                     val sid = message["sessionId"]?.jsonPrimitive?.contentOrNull
+                    val closeReason = message["reason"]?.jsonPrimitive?.contentOrNull
                     synchronized(relayLock) {
-                        if (sid == null || p2p?.sessionId == sid) {
+                        val cur = p2p
+                        if (cur != null && (sid == null || cur.sessionId == sid)) {
+                            val wasEstablished = cur.hadEstablishedSession
                             stopP2pTransportAsyncLocked(sendCloseNotice = false, reason = "remote_close")
+                            notifyE2eState(hasE2eChannel())
+                            val retryMs = when {
+                                closeReason == "timeout" && !wasEstablished -> 15_000L
+                                wasEstablished -> 3_000L
+                                else -> 12_000L
+                            }
+                            scheduleP2pRetryLocked(retryMs)
                         }
                     }
                 }
@@ -703,6 +779,7 @@ class RelayClient internal constructor(
                     ?.mapNotNull { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull }
                     .orEmpty()
                 synchronized(relayLock) {
+                    sessionP2pDplpmtudSupported = HOST_FEATURE_UDP_DPLPMTUD in hostFeatures
                     if (HOST_FEATURE_SESSION_P2P !in hostFeatures) {
                         sessionP2pNegotiated = false
                         stopP2pTransportAsyncLocked(sendCloseNotice = false, reason = "unsupported")
@@ -1002,6 +1079,8 @@ class RelayClient internal constructor(
         e2e = null
         relayReconnect?.cancel()
         relayReconnect = null
+        p2pRetryJob?.cancel()
+        p2pRetryJob = null
         val oldSocket = webSocket
         webSocket = null
         retire(oldSocket)
@@ -1011,6 +1090,7 @@ class RelayClient internal constructor(
         val oldP2p = p2p
         p2p = null
         sessionP2pNegotiated = false
+        sessionP2pDplpmtudSupported = false
         currentRelayUrl = null
         activePath = null
         messageSink = null

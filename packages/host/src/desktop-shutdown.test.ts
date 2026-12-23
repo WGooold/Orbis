@@ -211,6 +211,12 @@ describe("process identity protection", () => {
     expect(commandRunsScript('"C:\\Orbis Tools\\node.exe" "c:/Orbis Tools/desktop-bridge.js"', 'C:\\Orbis Tools\\desktop-bridge.js', "win32")).toBe(true);
     expect(commandRunsScript('node "C:/Orbis/desktop-bridge.js.extra"', 'C:\\Orbis\\desktop-bridge.js', "win32")).toBe(false);
     expect(commandRunsScript('node "C:/Other/Orbis/desktop-bridge.js"', 'C:\\Orbis\\desktop-bridge.js', "win32")).toBe(false);
+    // Win32 FILETIME (100ns) vs WMI CreationDate.Ticks (1us, trailing '0') must match the same process across fallback paths
+    const filetimeSample: ProcessIdentity = { pid: 1424, parent: 800, started: "639331694641153532", executable: "C:\\Orbis\\node.exe" };
+    const cimSample: ProcessIdentity = { pid: 1424, parent: 800, started: "639331694641153530", executable: "C:\\Orbis\\node.exe" };
+    const nextUsSample: ProcessIdentity = { pid: 1424, parent: 800, started: "639331694641153540", executable: "C:\\Orbis\\node.exe" };
+    expect(sameProcess(filetimeSample, cimSample)).toBe(true);
+    expect(sameProcess(filetimeSample, nextUsSample)).toBe(false);
   });
   // HOST-EXIT-04: PID reuse must never transfer permission to the new process or its children.
   it("does not signal a replacement PID or adopt its descendants", async () => {

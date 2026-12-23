@@ -2,6 +2,17 @@ import { z } from "zod";
 
 /** ADR-0120 capability token advertising Remote Desktop viewing and input support. */
 export const HOST_FEATURE_REMOTE_DESKTOP = "host.desktop.v1";
+/** Capability token advertising progressive alpha-feathered lossless still-tile refinement (`ORBD codec=3`). */
+export const HOST_FEATURE_DESKTOP_LOSSLESS = "host.desktop.lossless.v1";
+/** Capability token advertising RFC 8899 DPLPMTUD padded `ORBU` probing (`1200..1472 B`). */
+export const HOST_FEATURE_UDP_DPLPMTUD = "host.udp.pmtud.v1";
+
+export const REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES = 1200;
+export const REMOTE_DESKTOP_UDP_MAX_IPV6_DATAGRAM_BYTES = 1452;
+export const REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES = 1472;
+
+export const REMOTE_DESKTOP_LOSSLESS_TILE_HEADER_BYTES = 12;
+export const REMOTE_DESKTOP_TILE_SEQ_FLAG = 0x8000_0000;
 
 /** Runtime identifier embedded in ArtifactChunkFrame envelopes carrying desktop video frames. */
 export const REMOTE_DESKTOP_BINARY_RUNTIME_ID = "host:desktop";
@@ -74,6 +85,12 @@ export const RemoteDesktopUdpOfferSchema = z.strictObject({
   natKind: RemoteDesktopNatKindSchema.optional(),
   portDelta: z.number().int().min(-64).max(64).optional(),
   supportsDirectControl: z.boolean().optional(),
+  maxUdpDatagramBytes: z
+    .number()
+    .int()
+    .min(REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES)
+    .max(REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES)
+    .optional(),
 });
 export type RemoteDesktopUdpOffer = z.infer<typeof RemoteDesktopUdpOfferSchema>;
 
@@ -141,6 +158,13 @@ export const HostDesktopStartRequestSchema = z.strictObject({
   udpCandidates: z.array(RemoteDesktopUdpCandidateSchema).max(16).optional(),
   udpNatKind: RemoteDesktopNatKindSchema.optional(),
   udpPortDelta: z.number().int().min(-64).max(64).optional(),
+  supportsLosslessTiles: z.boolean().optional(),
+  maxUdpDatagramBytes: z
+    .number()
+    .int()
+    .min(REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES)
+    .max(REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES)
+    .optional(),
 });
 export type HostDesktopStartRequest = z.infer<typeof HostDesktopStartRequestSchema>;
 
@@ -159,6 +183,13 @@ export const HostDesktopConfigureRequestSchema = z.strictObject({
   udpCandidates: z.array(RemoteDesktopUdpCandidateSchema).max(16).optional(),
   udpNatKind: RemoteDesktopNatKindSchema.optional(),
   udpPortDelta: z.number().int().min(-64).max(64).optional(),
+  supportsLosslessTiles: z.boolean().optional(),
+  maxUdpDatagramBytes: z
+    .number()
+    .int()
+    .min(REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES)
+    .max(REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES)
+    .optional(),
 });
 export type HostDesktopConfigureRequest = z.infer<typeof HostDesktopConfigureRequestSchema>;
 
@@ -253,17 +284,19 @@ export type HostDesktopClipboardResultMessage = z.infer<typeof HostDesktopClipbo
 
 // ── Binary Media Frame Header ("ORBD", 20 bytes) ──
 // Byte 0..3 : "ORBD" (0x4f 0x52 0x42 0x44)
-// Byte 4    : codec (1 = h264 Annex-B, 2 = jpeg)
+// Byte 4    : codec (1 = h264 Annex-B, 2 = jpeg, 3 = png_tile alpha-feathered lossless overlay)
 // Byte 5    : flags (bit 0 = keyframe, bit 1 = end_of_gop)
-// Byte 6..7 : frame width (uint16 BE)
-// Byte 8..9 : frame height (uint16 BE)
+// Byte 6..7 : frame width (uint16 BE; full stream canvas width for png_tile)
+// Byte 8..9 : frame height (uint16 BE; full stream canvas height for png_tile)
 // Byte 10..11: display logical scale * 100 (uint16 BE, e.g. 200 = 2.0x)
-// Byte 12..15: sequence number (uint32 BE)
+// Byte 12..15: sequence number (uint32 BE; bit 31 = 1 for png_tile overlay namespace)
 // Byte 16..19: capture monotonic timestamp ms low32 (uint32 BE)
-// Byte 20..N : encoded frame bytes
+// Byte 20..N : encoded frame bytes (for codec=3: 12-byte tile subheader + RGBA PNG bytes)
+
+export type RemoteDesktopMediaFrameCodec = RemoteDesktopCodec | "png_tile";
 
 export type RemoteDesktopMediaFrame = {
-  codec: RemoteDesktopCodec;
+  codec: RemoteDesktopMediaFrameCodec;
   keyframe: boolean;
   width: number;
   height: number;
@@ -272,6 +305,94 @@ export type RemoteDesktopMediaFrame = {
   timestampMs: number;
   data: Uint8Array;
 };
+
+export interface RemoteDesktopLosslessTilePayload {
+  baseVideoSeq: number;
+  tileX: number;
+  tileY: number;
+  tileW: number;
+  tileH: number;
+  pngData: Uint8Array;
+}
+
+const PNG_MAGIC = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+export function encodeRemoteDesktopLosslessTilePayload(tile: RemoteDesktopLosslessTilePayload): Uint8Array {
+  if (
+    !Number.isInteger(tile.baseVideoSeq) ||
+    tile.baseVideoSeq < 0 ||
+    tile.baseVideoSeq > 0xffff_ffff ||
+    !Number.isInteger(tile.tileX) ||
+    tile.tileX < 0 ||
+    tile.tileX > 65_535 ||
+    !Number.isInteger(tile.tileY) ||
+    tile.tileY < 0 ||
+    tile.tileY > 65_535 ||
+    !Number.isInteger(tile.tileW) ||
+    tile.tileW < 1 ||
+    tile.tileW > 65_535 ||
+    !Number.isInteger(tile.tileH) ||
+    tile.tileH < 1 ||
+    tile.tileH > 65_535 ||
+    tile.pngData.byteLength <= PNG_MAGIC.byteLength ||
+    REMOTE_DESKTOP_MEDIA_HEADER_BYTES + REMOTE_DESKTOP_LOSSLESS_TILE_HEADER_BYTES + tile.pngData.byteLength >
+      REMOTE_DESKTOP_MAX_FRAME_BYTES
+  ) {
+    throw new Error("invalid_remote_desktop_lossless_tile");
+  }
+  for (let i = 0; i < PNG_MAGIC.byteLength; i += 1) {
+    if (tile.pngData[i] !== PNG_MAGIC[i]) {
+      throw new Error("invalid_remote_desktop_lossless_tile_png");
+    }
+  }
+  const out = new Uint8Array(REMOTE_DESKTOP_LOSSLESS_TILE_HEADER_BYTES + tile.pngData.byteLength);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, tile.baseVideoSeq >>> 0);
+  view.setUint16(4, tile.tileX);
+  view.setUint16(6, tile.tileY);
+  view.setUint16(8, tile.tileW);
+  view.setUint16(10, tile.tileH);
+  out.set(tile.pngData, REMOTE_DESKTOP_LOSSLESS_TILE_HEADER_BYTES);
+  return out;
+}
+
+export function decodeRemoteDesktopLosslessTilePayload(
+  payload: Uint8Array,
+  canvasWidth?: number,
+  canvasHeight?: number,
+): RemoteDesktopLosslessTilePayload {
+  if (payload.byteLength <= REMOTE_DESKTOP_LOSSLESS_TILE_HEADER_BYTES + PNG_MAGIC.byteLength) {
+    throw new Error("invalid_remote_desktop_lossless_tile");
+  }
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const baseVideoSeq = view.getUint32(0);
+  const tileX = view.getUint16(4);
+  const tileY = view.getUint16(6);
+  const tileW = view.getUint16(8);
+  const tileH = view.getUint16(10);
+  if (
+    tileW < 1 ||
+    tileH < 1 ||
+    (canvasWidth !== undefined && tileX + tileW > canvasWidth) ||
+    (canvasHeight !== undefined && tileY + tileH > canvasHeight)
+  ) {
+    throw new Error("invalid_remote_desktop_lossless_tile_bounds");
+  }
+  const pngData = payload.subarray(REMOTE_DESKTOP_LOSSLESS_TILE_HEADER_BYTES);
+  for (let i = 0; i < PNG_MAGIC.byteLength; i += 1) {
+    if (pngData[i] !== PNG_MAGIC[i]) {
+      throw new Error("invalid_remote_desktop_lossless_tile_png");
+    }
+  }
+  return {
+    baseVideoSeq,
+    tileX,
+    tileY,
+    tileW,
+    tileH,
+    pngData,
+  };
+}
 
 export function isRemoteDesktopTransferId(transferId: string): boolean {
   return transferId.startsWith(REMOTE_DESKTOP_TRANSFER_PREFIX);
@@ -288,11 +409,15 @@ export function encodeRemoteDesktopMediaFrame(frame: RemoteDesktopMediaFrame): U
   ) {
     throw new Error("invalid_remote_desktop_media_frame");
   }
+  if (frame.codec === "png_tile") {
+    decodeRemoteDesktopLosslessTilePayload(frame.data, frame.width, frame.height);
+  }
   const out = new Uint8Array(REMOTE_DESKTOP_MEDIA_HEADER_BYTES + frame.data.byteLength);
   out.set(REMOTE_DESKTOP_MEDIA_MAGIC, 0);
   const view = new DataView(out.buffer);
-  view.setUint8(4, frame.codec === "h264" ? 1 : 2);
-  view.setUint8(5, frame.keyframe ? 1 : 0);
+  const codecByte = frame.codec === "h264" ? 1 : frame.codec === "jpeg" ? 2 : 3;
+  view.setUint8(4, codecByte);
+  view.setUint8(5, frame.codec === "png_tile" ? 0 : frame.keyframe ? 1 : 0);
   view.setUint16(6, frame.width);
   view.setUint16(8, frame.height);
   view.setUint16(10, frame.scalePercent);
@@ -313,7 +438,7 @@ export function decodeRemoteDesktopMediaFrame(input: Uint8Array): RemoteDesktopM
   }
   const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
   const codecCode = view.getUint8(4);
-  if (codecCode !== 1 && codecCode !== 2) {
+  if (codecCode !== 1 && codecCode !== 2 && codecCode !== 3) {
     throw new Error("invalid_remote_desktop_media_frame");
   }
   const flags = view.getUint8(5);
@@ -325,15 +450,19 @@ export function decodeRemoteDesktopMediaFrame(input: Uint8Array): RemoteDesktopM
   }
   const seq = view.getUint32(12);
   const timestampMs = view.getUint32(16);
+  const data = input.subarray(REMOTE_DESKTOP_MEDIA_HEADER_BYTES);
+  if (codecCode === 3) {
+    decodeRemoteDesktopLosslessTilePayload(data, width, height);
+  }
   return {
-    codec: codecCode === 1 ? "h264" : "jpeg",
-    keyframe: (flags & 1) === 1,
+    codec: codecCode === 1 ? "h264" : codecCode === 2 ? "jpeg" : "png_tile",
+    keyframe: codecCode === 3 ? false : (flags & 1) === 1,
     width,
     height,
     scalePercent,
     seq,
     timestampMs,
-    data: input.subarray(REMOTE_DESKTOP_MEDIA_HEADER_BYTES),
+    data,
   };
 }
 

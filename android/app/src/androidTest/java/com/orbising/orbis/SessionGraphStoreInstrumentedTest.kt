@@ -822,4 +822,48 @@ class SessionGraphStoreInstrumentedTest {
         assertFalse(store.contains(device, "s", "new"))
     }
 
+    @Test
+    fun unversionedUpsertPreservesAuthoritativeSourceSeqAndBlocksStaleOverwrite() {
+        fun entryWithText(id: String, content: String) = SessionGraphEntry(
+            entryId = id,
+            parentId = null,
+            type = "message",
+            timestamp = "2026-01-01T00:00:00.000Z",
+            data = buildJsonObject {
+                put("message", buildJsonObject {
+                    put("role", "user")
+                    put("content", content)
+                })
+            },
+        )
+        val v10 = entryWithText("e1", "authoritative-v10")
+        val t10 = TurnTiming("turn-1", startedAt = 1_000L, durationMs = 200L, turnIndex = 0, messageId = "e1")
+        store.upsert(
+            device,
+            "s-seq",
+            listOf(v10),
+            leafId = "e1",
+            turnTimings = listOf(t10),
+            source = SessionSourceEpoch("ep", 10L, true),
+            activateSource = true,
+        )
+        // Unversioned catch-up / local merge touching the row with `source = null` must NOT reset `source_seq` to -1:
+        val tMerged = TurnTiming("turn-1", startedAt = 1_000L, durationMs = 200L, turnIndex = 0, messageId = "e1", outcome = "completed")
+        store.upsert(device, "s-seq", listOf(v10), leafId = "e1", turnTimings = listOf(tMerged), source = null)
+
+        // Now a stale packet from `seq = 5` must still be rejected by `source.seq < cachedSourceSeq`:
+        val staleV5 = entryWithText("e1", "stale-v5")
+        val staleT5 = TurnTiming("turn-1", startedAt = 1_000L, durationMs = 50L, turnIndex = 0, messageId = "e1")
+        store.upsert(
+            device,
+            "s-seq",
+            listOf(staleV5),
+            leafId = "e1",
+            turnTimings = listOf(staleT5),
+            source = SessionSourceEpoch("ep", 5L, true),
+        )
+        assertEquals(v10, store.readEntries(device, "s-seq", listOf("e1")).single())
+        assertEquals(200L, store.readTurnTimings(device, "s-seq").single().durationMs)
+    }
+
 }

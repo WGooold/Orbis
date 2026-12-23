@@ -285,6 +285,9 @@ private final class SessionHistoryDatabase {
                                candidates: Set<String>, excluded: Set<String>)?
     private func invalidateReadCaches() { committedPage = nil; excludedCache = nil }
     private var connection: OpaquePointer?
+    private var statementCache: [String: OpaquePointer] = [:]
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     init(root: URL) throws {
         self.root = root
@@ -292,40 +295,81 @@ private final class SessionHistoryDatabase {
         guard sqlite3_open_v2(root.appendingPathComponent("history.sqlite3").path, &connection,
             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else { throw SessionHistoryError.invalid(L10n.tr("历史数据库无法打开")) }
         sqlite3_busy_timeout(connection, 5000)
-        try execute("PRAGMA journal_mode=WAL")
-        try execute("PRAGMA synchronous=FULL")
-        try execute("PRAGMA foreign_keys=ON")
-        try execute("PRAGMA cache_size=-8192")
-        try execute("PRAGMA temp_store=FILE")
-        try execute("CREATE TABLE IF NOT EXISTS sessions(host TEXT NOT NULL,session TEXT NOT NULL,epoch TEXT,leaf TEXT,window_start TEXT,display_version INTEGER,source_seq INTEGER NOT NULL DEFAULT -1,modified_at INTEGER NOT NULL,PRIMARY KEY(host,session))")
-        try execute("CREATE TABLE IF NOT EXISTS entries(host TEXT NOT NULL,session TEXT NOT NULL,id TEXT NOT NULL,parent TEXT,body BLOB NOT NULL,seq INTEGER NOT NULL,PRIMARY KEY(host,session,id))")
-        try execute("CREATE INDEX IF NOT EXISTS entry_parents ON entries(host,session,parent)")
-        try execute("CREATE TABLE IF NOT EXISTS display(host TEXT NOT NULL,session TEXT NOT NULL,id TEXT NOT NULL,entry_id TEXT,anchor TEXT,body BLOB NOT NULL,seq INTEGER NOT NULL,PRIMARY KEY(host,session,id))")
-        try execute("CREATE INDEX IF NOT EXISTS display_entries ON display(host,session,entry_id)")
-        try execute("CREATE TABLE IF NOT EXISTS timings(host TEXT NOT NULL,session TEXT NOT NULL,id TEXT NOT NULL,message_id TEXT,body BLOB NOT NULL,seq INTEGER NOT NULL,PRIMARY KEY(host,session,id))")
-        try execute("CREATE INDEX IF NOT EXISTS timing_messages ON timings(host,session,message_id)")
-        try execute("CREATE TABLE IF NOT EXISTS history_access(host TEXT NOT NULL,session TEXT NOT NULL,PRIMARY KEY(host,session))")
-        try execute("CREATE TABLE IF NOT EXISTS retired_epochs(host TEXT NOT NULL,session TEXT NOT NULL,epoch TEXT NOT NULL,PRIMARY KEY(host,session,epoch))")
-        try execute("PRAGMA user_version=1")
+        try execute("PRAGMA journal_mode=WAL", cacheable: false)
+        try execute("PRAGMA synchronous=NORMAL", cacheable: false)
+        try execute("PRAGMA foreign_keys=ON", cacheable: false)
+        try execute("PRAGMA cache_size=-8192", cacheable: false)
+        try execute("PRAGMA temp_store=MEMORY", cacheable: false)
+        try execute("CREATE TABLE IF NOT EXISTS sessions(host TEXT NOT NULL,session TEXT NOT NULL,epoch TEXT,leaf TEXT,window_start TEXT,display_version INTEGER,source_seq INTEGER NOT NULL DEFAULT -1,modified_at INTEGER NOT NULL,PRIMARY KEY(host,session))", cacheable: false)
+        try execute("CREATE TABLE IF NOT EXISTS entries(host TEXT NOT NULL,session TEXT NOT NULL,id TEXT NOT NULL,parent TEXT,body BLOB NOT NULL,seq INTEGER NOT NULL,PRIMARY KEY(host,session,id))", cacheable: false)
+        try execute("CREATE TABLE IF NOT EXISTS entry_edges(host TEXT NOT NULL,session TEXT NOT NULL,id TEXT NOT NULL,parent TEXT,seq INTEGER NOT NULL,PRIMARY KEY(host,session,id)) WITHOUT ROWID", cacheable: false)
+        try execute("CREATE INDEX IF NOT EXISTS entry_edge_parents ON entry_edges(host,session,parent)", cacheable: false)
+        try execute("DROP INDEX IF EXISTS entry_parents", cacheable: false)
+        try execute("CREATE TABLE IF NOT EXISTS display(host TEXT NOT NULL,session TEXT NOT NULL,id TEXT NOT NULL,entry_id TEXT,anchor TEXT,body BLOB NOT NULL,seq INTEGER NOT NULL,PRIMARY KEY(host,session,id))", cacheable: false)
+        try execute("CREATE INDEX IF NOT EXISTS display_entries ON display(host,session,entry_id)", cacheable: false)
+        try execute("CREATE TABLE IF NOT EXISTS timings(host TEXT NOT NULL,session TEXT NOT NULL,id TEXT NOT NULL,message_id TEXT,body BLOB NOT NULL,seq INTEGER NOT NULL,PRIMARY KEY(host,session,id))", cacheable: false)
+        try execute("CREATE INDEX IF NOT EXISTS timing_messages ON timings(host,session,message_id)", cacheable: false)
+        try execute("CREATE TABLE IF NOT EXISTS history_access(host TEXT NOT NULL,session TEXT NOT NULL,PRIMARY KEY(host,session))", cacheable: false)
+        try execute("CREATE TABLE IF NOT EXISTS retired_epochs(host TEXT NOT NULL,session TEXT NOT NULL,epoch TEXT NOT NULL,PRIMARY KEY(host,session,epoch))", cacheable: false)
+        let currentVersion = (try? query("PRAGMA user_version", cacheable: false) { Int(sqlite3_column_int64($0, 0)) }.first) ?? 0
+        if currentVersion < 2 {
+            try execute("BEGIN IMMEDIATE", cacheable: false)
+            do {
+                try execute("INSERT OR REPLACE INTO entry_edges(host,session,id,parent,seq) SELECT host,session,id,parent,seq FROM entries", cacheable: false)
+                try execute("PRAGMA user_version=2", cacheable: false)
+                try execute("COMMIT", cacheable: false)
+            } catch {
+                try? execute("ROLLBACK", cacheable: false)
+                throw error
+            }
+        }
     }
-    deinit { sqlite3_close(connection) }
+    deinit {
+        for stmt in statementCache.values { sqlite3_finalize(stmt) }
+        statementCache.removeAll()
+        sqlite3_close(connection)
+    }
     private func error() -> Error { SessionHistoryError.invalid(L10n.tr("历史数据库操作失败：") + String(cString: sqlite3_errmsg(connection))) }
-    private func statement(_ sql: String, _ values: [HistorySQLValue]) throws -> OpaquePointer {
-        var prepared: OpaquePointer?
-        guard sqlite3_prepare_v2(connection, sql, -1, &prepared, nil) == SQLITE_OK, let prepared else { throw error() }
+    private func releaseStatement(_ stmt: OpaquePointer, cacheKey: String?, failed: Bool) {
+        if !failed, let key = cacheKey, statementCache.count < 64, statementCache[key] == nil {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+            statementCache[key] = stmt
+        } else {
+            sqlite3_finalize(stmt)
+        }
+    }
+    private func statement(_ sql: String, _ values: [HistorySQLValue], cacheable: Bool = true) throws -> (OpaquePointer, String?) {
+        let prepared: OpaquePointer
+        let cacheKey: String? = cacheable ? sql : nil
+        if cacheable, let existing = statementCache.removeValue(forKey: sql) {
+            sqlite3_reset(existing)
+            sqlite3_clear_bindings(existing)
+            prepared = existing
+        } else {
+            var raw: OpaquePointer?
+            guard sqlite3_prepare_v2(connection, sql, -1, &raw, nil) == SQLITE_OK, let raw else { throw error() }
+            prepared = raw
+        }
         do {
             for (index, value) in values.enumerated() {
                 let position = Int32(index + 1), code: Int32
                 switch value {
                 case .text(let string): code = sqlite3_bind_text(prepared, position, string, -1, transient)
                 case .integer(let integer): code = sqlite3_bind_int64(prepared, position, integer)
-                case .blob(let data): code = data.withUnsafeBytes { sqlite3_bind_blob(prepared, position, $0.baseAddress, Int32(data.count), transient) }
+                case .blob(let data):
+                    code = data.isEmpty
+                        ? sqlite3_bind_zeroblob(prepared, position, 0)
+                        : data.withUnsafeBytes { sqlite3_bind_blob(prepared, position, $0.baseAddress, Int32(data.count), transient) }
                 case .null: code = sqlite3_bind_null(prepared, position)
                 }
                 guard code == SQLITE_OK else { throw error() }
             }
-            return prepared
-        } catch { sqlite3_finalize(prepared); throw error }
+            return (prepared, cacheKey)
+        } catch {
+            releaseStatement(prepared, cacheKey: nil, failed: true)
+            throw error
+        }
     }
     private func text(_ stmt: OpaquePointer, _ index: Int32) -> String? {
         guard sqlite3_column_type(stmt, index) != SQLITE_NULL, let pointer = sqlite3_column_text(stmt, index) else { return nil }
@@ -336,18 +380,28 @@ private final class SessionHistoryDatabase {
         guard count > 0, let pointer = sqlite3_column_blob(stmt, index) else { return Data() }
         return Data(bytes: pointer, count: count)
     }
-    private func execute(_ sql: String, _ values: [HistorySQLValue] = []) throws {
-        let prepared = try statement(sql, values); defer { sqlite3_finalize(prepared) }
+    private func execute(_ sql: String, _ values: [HistorySQLValue] = [], cacheable: Bool = true) throws {
+        let (prepared, cacheKey) = try statement(sql, values, cacheable: cacheable)
+        var failed = false
+        defer { releaseStatement(prepared, cacheKey: cacheKey, failed: failed) }
         let code = sqlite3_step(prepared)
-        guard code == SQLITE_DONE || code == SQLITE_ROW else { throw error() }
+        guard code == SQLITE_DONE || code == SQLITE_ROW else {
+            failed = true
+            throw error()
+        }
     }
-    private func query<T>(_ sql: String, _ values: [HistorySQLValue] = [], row: (OpaquePointer) throws -> T) throws -> [T] {
-        let prepared = try statement(sql, values); defer { sqlite3_finalize(prepared) }
+    private func query<T>(_ sql: String, _ values: [HistorySQLValue] = [], cacheable: Bool = true, row: (OpaquePointer) throws -> T) throws -> [T] {
+        let (prepared, cacheKey) = try statement(sql, values, cacheable: cacheable)
+        var failed = false
+        defer { releaseStatement(prepared, cacheKey: cacheKey, failed: failed) }
         var result: [T] = []
         while true {
             let code = sqlite3_step(prepared)
             if code == SQLITE_DONE { return result }
-            guard code == SQLITE_ROW else { throw error() }
+            guard code == SQLITE_ROW else {
+                failed = true
+                throw error()
+            }
             result.append(try row(prepared))
         }
     }
@@ -378,30 +432,33 @@ private final class SessionHistoryDatabase {
     }
     func entry(key: String, sessionId: String, id: String) throws -> (CachedSessionGraph.Entry, Int64)? {
         try query("SELECT body,seq FROM entries WHERE host=? AND session=? AND id=?", [.text(key), .text(sessionId), .text(id)]) { row in
-            (try JSONDecoder().decode(CachedSessionGraph.Entry.self, from: blob(row, 0)), sqlite3_column_int64(row, 1))
+            (try decoder.decode(CachedSessionGraph.Entry.self, from: blob(row, 0)), sqlite3_column_int64(row, 1))
         }.first
     }
     private func display(key: String, sessionId: String, id: String) throws -> (CachedSessionGraph.Display, Int64)? {
         try query("SELECT body,seq FROM display WHERE host=? AND session=? AND id=?", [.text(key), .text(sessionId), .text(id)]) { row in
-            (try JSONDecoder().decode(CachedSessionGraph.Display.self, from: blob(row, 0)), sqlite3_column_int64(row, 1))
+            (try decoder.decode(CachedSessionGraph.Display.self, from: blob(row, 0)), sqlite3_column_int64(row, 1))
         }.first
     }
     private func storeEntry(_ value: CachedSessionGraph.Entry, seq: Int64, key: String, session: String) throws {
+        let parentVal = value.parentId.map(HistorySQLValue.text) ?? .null
         try execute("INSERT INTO entries VALUES(?,?,?,?,?,?) ON CONFLICT(host,session,id) DO UPDATE SET parent=excluded.parent,body=excluded.body,seq=excluded.seq WHERE excluded.seq>=entries.seq",
-            [.text(key), .text(session), .text(value.entryId), value.parentId.map(HistorySQLValue.text) ?? .null, .blob(try JSONEncoder().encode(value)), .integer(seq)])
+            [.text(key), .text(session), .text(value.entryId), parentVal, .blob(try encoder.encode(value)), .integer(seq)])
+        try execute("INSERT INTO entry_edges VALUES(?,?,?,?,?) ON CONFLICT(host,session,id) DO UPDATE SET parent=excluded.parent,seq=excluded.seq WHERE excluded.seq>=entry_edges.seq",
+            [.text(key), .text(session), .text(value.entryId), parentVal, .integer(seq)])
     }
     private func storeDisplay(_ value: CachedSessionGraph.Display, seq: Int64, key: String, session: String) throws {
         let id = value.entryId ?? value.displayId
         try execute("INSERT INTO display VALUES(?,?,?,?,?,?,?) ON CONFLICT(host,session,id) DO UPDATE SET entry_id=excluded.entry_id,anchor=excluded.anchor,body=excluded.body,seq=excluded.seq WHERE excluded.seq>=display.seq",
-            [.text(key), .text(session), .text(id), value.entryId.map(HistorySQLValue.text) ?? .null, value.anchor.map(HistorySQLValue.text) ?? .null, .blob(try JSONEncoder().encode(value)), .integer(seq)])
+            [.text(key), .text(session), .text(id), value.entryId.map(HistorySQLValue.text) ?? .null, value.anchor.map(HistorySQLValue.text) ?? .null, .blob(try encoder.encode(value)), .integer(seq)])
     }
     private func storeTiming(_ value: SessionTurnTiming, seq: Int64, key: String, session: String) throws {
         guard value.valid else { throw SessionHistoryError.invalid(L10n.tr("回合计时格式无效")) }
         try execute("INSERT INTO timings VALUES(?,?,?,?,?,?) ON CONFLICT(host,session,id) DO UPDATE SET message_id=excluded.message_id,body=excluded.body,seq=excluded.seq WHERE excluded.seq>=timings.seq",
-            [.text(key), .text(session), .text(value.turnId), value.messageId.map(HistorySQLValue.text) ?? .null, .blob(try JSONEncoder().encode(value)), .integer(seq)])
+            [.text(key), .text(session), .text(value.turnId), value.messageId.map(HistorySQLValue.text) ?? .null, .blob(try encoder.encode(value)), .integer(seq)])
     }
     private func isDescendant(key: String, session: String, child: String, ancestor: String) throws -> Bool {
-        let rows = try query("WITH RECURSIVE ancestry(id,parent) AS (SELECT id,parent FROM entries WHERE host=? AND session=? AND id=? UNION SELECT e.id,e.parent FROM ancestry a CROSS JOIN entries e ON e.host=? AND e.session=? AND e.id=a.parent) SELECT 1 FROM ancestry WHERE id=? LIMIT 1",
+        let rows = try query("WITH RECURSIVE ancestry(id,parent) AS (SELECT id,parent FROM entry_edges WHERE host=? AND session=? AND id=? UNION SELECT e.id,e.parent FROM ancestry a CROSS JOIN entry_edges e ON e.host=? AND e.session=? AND e.id=a.parent) SELECT 1 FROM ancestry WHERE id=? LIMIT 1",
             [.text(key), .text(session), .text(child), .text(key), .text(session), .text(ancestor)]) { _ in true }
         return !rows.isEmpty
     }
@@ -439,7 +496,7 @@ private final class SessionHistoryDatabase {
         // Parse only this bounded packet. Cached parents are checked against SQLite below.
         let incoming = try CachedSessionGraph(sessionId: sessionId).merging(object, activate: activate)
         let timings = try (object["turnTimings"] as? [[String: Any]] ?? []).map { raw -> SessionTurnTiming in
-            let value = try JSONDecoder().decode(SessionTurnTiming.self, from: JSONSerialization.data(withJSONObject: raw))
+            let value = try decoder.decode(SessionTurnTiming.self, from: JSONSerialization.data(withJSONObject: raw))
             guard value.valid else { throw SessionHistoryError.invalid(L10n.tr("回合计时格式无效")) }; return value
         }
         guard timings.count <= 500, Set(timings.map(\.turnId)).count == timings.count else { throw SessionHistoryError.invalid(L10n.tr("回合计时重复或超限")) }
@@ -478,7 +535,7 @@ private final class SessionHistoryDatabase {
             if changedEpoch {
                 guard activate else { throw SessionHistoryError.invalid(L10n.tr("历史页不能替换来源")) }
                 try execute("INSERT OR IGNORE INTO retired_epochs VALUES(?,?,?)", [.text(key), .text(sessionId), .text(previous!.epoch!)])
-                for table in ["entries", "display", "timings"] { try execute("DELETE FROM \(table) WHERE host=? AND session=?", [.text(key), .text(sessionId)]) }
+                for table in ["entries", "entry_edges", "display", "timings"] { try execute("DELETE FROM \(table) WHERE host=? AND session=?", [.text(key), .text(sessionId)]) }
             } else if !activate, previous?.epoch != epoch { throw SessionHistoryError.invalid(L10n.tr("历史页来源尚未确认")) }
             if activate, let previous, previous.epoch == epoch, seq < previous.sourceSeq { throw SessionHistoryError.invalid(L10n.tr("历史快照落后于已提交状态")) }
             var meta = changedEpoch || previous == nil ? SessionHistoryMetadata(epoch: epoch, sourceSeq: -1, modifiedAt: 0) : previous!
@@ -530,7 +587,7 @@ private final class SessionHistoryDatabase {
     }
     private func timing(key: String, session: String, id: String) throws -> (SessionTurnTiming, Int64)? {
         try query("SELECT body,seq FROM timings WHERE host=? AND session=? AND id=?", [.text(key), .text(session), .text(id)]) {
-            (try JSONDecoder().decode(SessionTurnTiming.self, from: blob($0, 0)), sqlite3_column_int64($0, 1))
+            (try decoder.decode(SessionTurnTiming.self, from: blob($0, 0)), sqlite3_column_int64($0, 1))
         }.first
     }
     func page(key: String, sessionId: String, leafId: String?, before: String?, after: String?, limit: Int) throws -> SessionHistoryPage {
@@ -545,13 +602,13 @@ private final class SessionHistoryDatabase {
                 if let stored = try display(key: key, sessionId: sessionId, id: entry.entryId) { graph.display[entry.entryId] = stored.0; graph.displayVersions[entry.entryId] = stored.1 }
             }
             let heads = try query("SELECT id,body,seq FROM display WHERE host=? AND session=? AND entry_id IS NULL AND anchor='head' LIMIT 32", [.text(key), .text(sessionId)]) { row in
-                (text(row, 0)!, try JSONDecoder().decode(CachedSessionGraph.Display.self, from: blob(row, 1)), sqlite3_column_int64(row, 2))
+                (text(row, 0)!, try decoder.decode(CachedSessionGraph.Display.self, from: blob(row, 1)), sqlite3_column_int64(row, 2))
             }
             for (id, value, seq) in heads { graph.display[id] = value; graph.displayVersions[id] = seq }
             let messageIds = Set(graph.display.values.compactMap { $0.message?.messageId })
             for id in messageIds {
                 let matching = try query("SELECT body FROM timings WHERE host=? AND session=? AND message_id=? LIMIT 8", [.text(key), .text(sessionId), .text(id)]) {
-                    try JSONDecoder().decode(SessionTurnTiming.self, from: blob($0, 0))
+                    try decoder.decode(SessionTurnTiming.self, from: blob($0, 0))
                 }
                 timings.append(contentsOf: matching)
             }
@@ -603,9 +660,9 @@ private final class SessionHistoryDatabase {
         // Every recursive step is written `<recursive set> CROSS JOIN entries` so SQLite keeps
         // that order and fetches each parent by primary key; left to the planner it scanned the
         // whole session through entry_parents on every step (quadratic in the session length).
-        let cte = "WITH RECURSIVE path(id,parent) AS (SELECT id,parent FROM entries WHERE host=? AND session=? AND id=? UNION SELECT e.id,e.parent FROM path p CROSS JOIN entries e ON e.host=? AND e.session=? AND e.id=p.parent), excluded(id,parent) AS (SELECT e.id,e.parent FROM entries e WHERE e.host=? AND e.session=? AND e.id=(SELECT parent FROM entries WHERE host=? AND session=? AND id=?) UNION SELECT e.id,e.parent FROM excluded x CROSS JOIN entries e ON e.host=? AND e.session=? AND e.id=x.parent) "
+        let cte = "WITH RECURSIVE path(id,parent) AS (SELECT id,parent FROM entry_edges WHERE host=? AND session=? AND id=? UNION SELECT e.id,e.parent FROM path p CROSS JOIN entry_edges e ON e.host=? AND e.session=? AND e.id=p.parent), excluded(id,parent) AS (SELECT e.id,e.parent FROM entry_edges e WHERE e.host=? AND e.session=? AND e.id=(SELECT parent FROM entry_edges WHERE host=? AND session=? AND id=?) UNION SELECT e.id,e.parent FROM excluded x CROSS JOIN entry_edges e ON e.host=? AND e.session=? AND e.id=x.parent) "
         let bindings: [HistorySQLValue] = [.text(key), .text(session), .text(leaf), .text(key), .text(session), .text(key), .text(session), .text(key), .text(session), window.map(HistorySQLValue.text) ?? .null, .text(key), .text(session)]
-        let missing = try query(cte + "SELECT p.parent FROM path p WHERE p.parent IS NOT NULL AND NOT EXISTS(SELECT 1 FROM entries e WHERE e.host=? AND e.session=? AND e.id=p.parent) LIMIT 1", bindings + [.text(key), .text(session)]) { text($0, 0)! }.first
+        let missing = try query(cte + "SELECT p.parent FROM path p WHERE p.parent IS NOT NULL AND NOT EXISTS(SELECT 1 FROM entry_edges e WHERE e.host=? AND e.session=? AND e.id=p.parent) LIMIT 1", bindings + [.text(key), .text(session)]) { text($0, 0)! }.first
         if let missing {
             return (false, SessionCatchupGap(knownLeafId: try continuousLeaf(key: key, session: session, window: window, requireDisplay: false), targetLeafId: missing))
         }
@@ -628,10 +685,10 @@ private final class SessionHistoryDatabase {
     private func continuousLeaf(key: String, session: String, window: String?, requireDisplay: Bool) throws -> String? {
         let sql = """
             WITH RECURSIVE excluded(id,parent) AS (
-                SELECT id,parent FROM entries WHERE host=? AND session=? AND id=(SELECT parent FROM entries WHERE host=? AND session=? AND id=?)
-                UNION SELECT e.id,e.parent FROM excluded x CROSS JOIN entries e ON e.host=? AND e.session=? AND e.id=x.parent
+                SELECT id,parent FROM entry_edges WHERE host=? AND session=? AND id=(SELECT parent FROM entry_edges WHERE host=? AND session=? AND id=?)
+                UNION SELECT e.id,e.parent FROM excluded x CROSS JOIN entry_edges e ON e.host=? AND e.session=? AND e.id=x.parent
             ), available(id,parent,seq) AS (
-                SELECT e.id,e.parent,e.seq FROM entries e WHERE e.host=? AND e.session=? AND
+                SELECT e.id,e.parent,e.seq FROM entry_edges e WHERE e.host=? AND e.session=? AND
                     (?=0 OR EXISTS(SELECT 1 FROM display d WHERE d.host=e.host AND d.session=e.session AND d.entry_id=e.id)
                         OR EXISTS(SELECT 1 FROM excluded x WHERE x.id=e.id))
             ), continuous(id,depth,seq) AS (
@@ -659,12 +716,12 @@ private final class SessionHistoryDatabase {
         for start in stride(from: 0, to: candidates.count, by: 256) {
             let batch = candidates[start..<min(start + 256, candidates.count)]
             let values = Array(repeating: "(?)", count: batch.count).joined(separator: ",")
-            try execute("INSERT INTO temp.display_filter_candidates(id) VALUES " + values, batch.map(HistorySQLValue.text))
+            try execute("INSERT INTO temp.display_filter_candidates(id) VALUES " + values, batch.map(HistorySQLValue.text), cacheable: false)
         }
         let sql = """
             WITH RECURSIVE excluded(id,parent) AS (
-                SELECT id,parent FROM entries WHERE host=? AND session=? AND id=(SELECT parent FROM entries WHERE host=? AND session=? AND id=?)
-                UNION SELECT e.id,e.parent FROM excluded x CROSS JOIN entries e ON e.host=? AND e.session=? AND e.id=x.parent
+                SELECT id,parent FROM entry_edges WHERE host=? AND session=? AND id=(SELECT parent FROM entry_edges WHERE host=? AND session=? AND id=?)
+                UNION SELECT e.id,e.parent FROM excluded x CROSS JOIN entry_edges e ON e.host=? AND e.session=? AND e.id=x.parent
             ) SELECT x.id FROM excluded x JOIN temp.display_filter_candidates c ON c.id=x.id
             """
         let excluded = Set(try query(sql, [.text(key), .text(session), .text(key), .text(session), .text(window), .text(key), .text(session)]) { text($0, 0)! })
@@ -673,15 +730,15 @@ private final class SessionHistoryDatabase {
     }
 
     func summaries(key: String) throws -> [SessionHistorySummary] {
-        try query("SELECT s.session,s.epoch,s.leaf,(SELECT count(*) FROM entries e WHERE e.host=s.host AND e.session=s.session),s.modified_at FROM sessions s WHERE s.host=? ORDER BY s.modified_at DESC", [.text(key)]) {
+        try query("SELECT s.session,s.epoch,s.leaf,(SELECT count(*) FROM entry_edges e WHERE e.host=s.host AND e.session=s.session),s.modified_at FROM sessions s WHERE s.host=? ORDER BY s.modified_at DESC", [.text(key)]) {
             SessionHistorySummary(sessionId: text($0, 0)!, epoch: text($0, 1), leafId: text($0, 2), entryCount: Int(sqlite3_column_int64($0, 3)), modifiedAt: sqlite3_column_int64($0, 4))
         }
     }
     func branches(key: String, sessionId: String, limit: Int) throws -> [SessionHistoryBranch] {
         try readTransaction {
-            let leaves = try query("SELECT e.id,e.body FROM entries e WHERE e.host=? AND e.session=? AND NOT EXISTS(SELECT 1 FROM entries child WHERE child.host=e.host AND child.session=e.session AND child.parent=e.id) ORDER BY e.seq DESC,e.id LIMIT ?",
+            let leaves = try query("SELECT e.id,e.body FROM entries e WHERE e.host=? AND e.session=? AND NOT EXISTS(SELECT 1 FROM entry_edges child WHERE child.host=e.host AND child.session=e.session AND child.parent=e.id) ORDER BY e.seq DESC,e.id LIMIT ?",
                 [.text(key), .text(sessionId), .integer(Int64(min(500, max(1, limit))))]) { row in
-                    (text(row, 0)!, try JSONDecoder().decode(CachedSessionGraph.Entry.self, from: blob(row, 1)))
+                    (text(row, 0)!, try decoder.decode(CachedSessionGraph.Entry.self, from: blob(row, 1)))
                 }
             return try leaves.map { id, entry in SessionHistoryBranch(leafId: id, message: try display(key: key, sessionId: sessionId, id: id)?.0.message, timestamp: entry.value["timestamp"].string) }
         }
@@ -690,7 +747,7 @@ private final class SessionHistoryDatabase {
     func touch(key: String, session: String) throws {
         try execute("INSERT OR REPLACE INTO history_access SELECT host,session FROM sessions WHERE host=? AND session=?", [.text(key), .text(session)])
     }
-    private static let tables = ["entries", "display", "timings", "sessions", "retired_epochs", "history_access"]
+    private static let tables = ["entries", "entry_edges", "display", "timings", "sessions", "retired_epochs", "history_access"]
     func removeSession(key: String, session: String) throws {
         invalidateReadCaches()
         for table in Self.tables {
@@ -728,7 +785,7 @@ private final class SessionHistoryDatabase {
         let folder = root.appendingPathComponent(historyStorageHash(hostKeyPrefix(host)))
         guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { return }
         for file in files where file.pathExtension == "json" {
-            guard let graph = try? JSONDecoder().decode(CachedSessionGraph.self, from: Data(contentsOf: file)), supportsDisplayProjection(graph.displayVersion) else { continue }
+            guard let graph = try? decoder.decode(CachedSessionGraph.self, from: Data(contentsOf: file)), supportsDisplayProjection(graph.displayVersion) else { continue }
             try migrateLegacy(host: host, sessionId: graph.sessionId)
         }
     }
@@ -737,7 +794,7 @@ private final class SessionHistoryDatabase {
         guard try metadata(key: key, sessionId: sessionId) == nil else { return }
         let file = root.appendingPathComponent(historyStorageHash(key)).appendingPathComponent(historyStorageHash(sessionId) + ".json")
         guard FileManager.default.fileExists(atPath: file.path) else { return }
-        let graph = try JSONDecoder().decode(CachedSessionGraph.self, from: Data(contentsOf: file))
+        let graph = try decoder.decode(CachedSessionGraph.self, from: Data(contentsOf: file))
         guard graph.sessionId == sessionId, supportsDisplayProjection(graph.displayVersion) else { return }
         invalidateReadCaches()
         try execute("BEGIN IMMEDIATE")

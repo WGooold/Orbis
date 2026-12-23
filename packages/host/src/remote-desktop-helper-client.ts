@@ -123,6 +123,7 @@ export interface DesktopHelperStreamStartParams {
   bitrateKbps: number;
   preferredCodecs?: RemoteDesktopCodec[];
   audio?: boolean;
+  losslessTiles?: boolean;
 }
 
 export interface DesktopHelperStreamStartResult {
@@ -139,6 +140,7 @@ export interface DesktopHelperStreamConfigureParams {
   bitrateKbps?: number;
   requestKeyframe?: boolean;
   audio?: boolean;
+  losslessTiles?: boolean;
 }
 
 export type DesktopHelperEnrichedInputEvent = (RemoteDesktopInputEvent | {
@@ -819,6 +821,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
           ? { codec: params.preferredCodecs[0], preferredCodecs: params.preferredCodecs }
           : {}),
         ...(params.audio !== undefined ? { audio: params.audio } : {}),
+        ...(params.losslessTiles !== undefined ? { losslessTiles: params.losslessTiles } : {}),
       });
     } catch (err) {
       this.#streamActive = false;
@@ -845,6 +848,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       ...(params.bitrateKbps !== undefined ? { bitrateKbps: params.bitrateKbps } : {}),
       ...(params.requestKeyframe !== undefined ? { requestKeyframe: params.requestKeyframe } : {}),
       ...(params.audio !== undefined ? { audio: params.audio } : {}),
+      ...(params.losslessTiles !== undefined ? { losslessTiles: params.losslessTiles } : {}),
     });
   }
 

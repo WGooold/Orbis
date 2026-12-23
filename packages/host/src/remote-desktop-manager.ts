@@ -8,7 +8,10 @@ import {
   HostDesktopInputRequestSchema,
   PROTOCOL_VERSION,
   REMOTE_DESKTOP_BINARY_RUNTIME_ID,
+  REMOTE_DESKTOP_MEDIA_HEADER_BYTES,
+  REMOTE_DESKTOP_TILE_SEQ_FLAG,
   REMOTE_DESKTOP_TRANSFER_PREFIX,
+  REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES,
   encodeArtifactChunkFrame,
   type DeviceE2ePayload,
   type HostDesktopClipboardRequest,
@@ -331,6 +334,8 @@ interface ActiveDesktopSession {
   remoteUdpCandidates?: RemoteDesktopUdpCandidate[] | undefined;
   remoteUdpNatKind?: RemoteDesktopNatKind | undefined;
   remoteUdpPortDelta?: number | undefined;
+  supportsLosslessTiles: boolean;
+  remoteMaxUdpDatagramBytes: number;
   lastUdpMoveSeq?: number | undefined;
   inFlightFrames: InFlightFrameEntry[];
   lastAckedSeq: number;
@@ -666,12 +671,14 @@ export class RemoteDesktopManager implements DesktopMcpController {
         maxFps: number;
         bitrateKbps: number;
         audio: boolean;
+        losslessTiles: boolean;
       }
     | undefined;
   #streamLifecycleChain: Promise<void> = Promise.resolve();
   #lastRawHelperSeq: number | undefined;
   #lastEmittedSeq: number | undefined;
   #seqOffset = 0;
+  #tileSeqCounter = 0;
   #pendingInitialFrame: { raw: Uint8Array; decoded: RemoteDesktopMediaFrame; atMs: number } | undefined;
 
   #withStreamLifecycleLock<T>(task: () => Promise<T>): Promise<T> {
@@ -684,6 +691,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
   }
 
   #resetStreamTracking(): void {
+    this.#clearKeyframeRetryTimer();
     this.#helperStreamDisplayId = undefined;
     this.#activeStreamCodec = undefined;
     this.#appliedHelperConfig = undefined;
@@ -691,12 +699,37 @@ export class RemoteDesktopManager implements DesktopMcpController {
     this.#lastRawHelperSeq = undefined;
     this.#lastEmittedSeq = undefined;
     this.#seqOffset = 0;
+    this.#tileSeqCounter = 0;
   }
 
   #normalizeHelperFrame(
     rawOrbdFrame: Uint8Array,
     decoded: RemoteDesktopMediaFrame,
   ): { raw: Uint8Array; decoded: RemoteDesktopMediaFrame } {
+    if (decoded.codec === "png_tile") {
+      this.#tileSeqCounter = (this.#tileSeqCounter + 1) & 0x7fff_ffff;
+      if (this.#tileSeqCounter === 0) this.#tileSeqCounter = 1;
+      const tileSeq = ((REMOTE_DESKTOP_TILE_SEQ_FLAG | this.#tileSeqCounter) >>> 0);
+      const inView = new DataView(decoded.data.buffer, decoded.data.byteOffset, decoded.data.byteLength);
+      const rawBaseVideoSeq = inView.getUint32(0);
+      const effectiveBaseVideoSeq = ((rawBaseVideoSeq + this.#seqOffset) >>> 0);
+      if (tileSeq === decoded.seq && effectiveBaseVideoSeq === rawBaseVideoSeq) {
+        return { raw: rawOrbdFrame, decoded };
+      }
+      const patched = Uint8Array.from(rawOrbdFrame);
+      const patchView = new DataView(patched.buffer, patched.byteOffset, patched.byteLength);
+      patchView.setUint32(12, tileSeq, false);
+      patchView.setUint32(REMOTE_DESKTOP_MEDIA_HEADER_BYTES, effectiveBaseVideoSeq, false);
+      return {
+        raw: patched,
+        decoded: {
+          ...decoded,
+          seq: tileSeq,
+          data: patched.subarray(REMOTE_DESKTOP_MEDIA_HEADER_BYTES),
+        },
+      };
+    }
+
     if (this.#lastRawHelperSeq !== undefined && decoded.seq <= this.#lastRawHelperSeq) {
       this.#seqOffset = (((this.#lastEmittedSeq ?? 0) + 1 - decoded.seq) >>> 0);
     }
@@ -723,6 +756,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     maxFps: number;
     bitrateKbps: number;
     audio: boolean;
+    losslessTiles: boolean;
   } {
     const list = [...sessions];
     if (list.length === 0) {
@@ -732,6 +766,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
         maxFps: 30,
         bitrateKbps: 2_500,
         audio: false,
+        losslessTiles: false,
       };
     }
     if (list.length === 1) {
@@ -742,18 +777,21 @@ export class RemoteDesktopManager implements DesktopMcpController {
         maxFps: only.currentFps,
         bitrateKbps: only.currentBitrateKbps,
         audio: only.audioEnabled,
+        losslessTiles: only.supportsLosslessTiles,
       };
     }
     let maxDimension = Infinity;
     let maxFps = Infinity;
     let bitrateKbps = Infinity;
     let anyAudio = false;
+    let anyLosslessTiles = false;
     let udpActiveCount = 0;
     for (const s of list) {
       maxDimension = Math.min(maxDimension, s.currentMaxDimension);
       maxFps = Math.min(maxFps, s.currentFps);
       bitrateKbps = Math.min(bitrateKbps, s.currentBitrateKbps);
       if (s.audioEnabled) anyAudio = true;
+      if (s.supportsLosslessTiles) anyLosslessTiles = true;
       if (s.transportMode === "udp_p2p" && s.udp?.isActive) {
         udpActiveCount += 1;
       }
@@ -770,6 +808,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       maxFps,
       bitrateKbps,
       audio: anyAudio,
+      losslessTiles: anyLosslessTiles,
     };
   }
 
@@ -795,6 +834,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
   #startingStreamCount = 0;
   #keyframeRequestInFlight = false;
   #lastKeyframeRequestedAtMs = -Infinity;
+  #keyframeRetryTimer: ReturnType<typeof setTimeout> | undefined;
   #mcpInFlightCount = 0;
   #mcpLastActiveAt: number | null = null;
   #closed = false;
@@ -1175,6 +1215,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
 
   async close(): Promise<void> {
     this.#closed = true;
+    this.#clearKeyframeRetryTimer();
     this.#bumpGlobalGeneration();
     await this.disconnectAllSessions("disconnected");
   }
@@ -1349,6 +1390,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
       remoteUdpCandidates: request.udpCandidates,
       remoteUdpNatKind: request.udpNatKind,
       remoteUdpPortDelta: request.udpPortDelta,
+      supportsLosslessTiles: Boolean(request.supportsLosslessTiles),
+      remoteMaxUdpDatagramBytes: request.maxUdpDatagramBytes ?? REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES,
       inFlightFrames: [],
       lastAckedSeq: -1,
       needsKeyframe: true,
@@ -1367,6 +1410,12 @@ export class RemoteDesktopManager implements DesktopMcpController {
       if (earlyCfg.udpNatKind !== undefined) session.remoteUdpNatKind = earlyCfg.udpNatKind;
       if (earlyCfg.udpPortDelta !== undefined) session.remoteUdpPortDelta = earlyCfg.udpPortDelta;
       if (earlyCfg.udpCandidates !== undefined) session.remoteUdpCandidates = earlyCfg.udpCandidates;
+      if (earlyCfg.supportsLosslessTiles !== undefined) {
+        session.supportsLosslessTiles = Boolean(earlyCfg.supportsLosslessTiles);
+      }
+      if (earlyCfg.maxUdpDatagramBytes !== undefined) {
+        session.remoteMaxUdpDatagramBytes = earlyCfg.maxUdpDatagramBytes;
+      }
       if (earlyCfg.audioEnabled !== undefined) session.audioEnabled = earlyCfg.audioEnabled;
       if (earlyCfg.quality !== undefined) {
         session.quality = earlyCfg.quality;
@@ -1388,6 +1437,34 @@ export class RemoteDesktopManager implements DesktopMcpController {
         session.udp = await RemoteDesktopUdpTransport.create({
           ...(activeRelayUrl ? { relayUrl: activeRelayUrl } : {}),
           ...(this.#options.udpOptions ?? {}),
+          peerMaxDatagramBytes: session.remoteMaxUdpDatagramBytes,
+          onMtuUpdated: (nextMaxDatagramBytes) => {
+            if (
+              nextMaxDatagramBytes <= REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES &&
+              session.transportMode === "udp_p2p" &&
+              session.codec === "h264" &&
+              session.inFlightFrames.length > 0
+            ) {
+              // Oversized (>1200B) H.264 frames were dropped by an MTU blackhole before step-down:
+              // clear stale in-flight entries and request an immediate 1200B-sliced IDR keyframe!
+              session.inFlightFrames.length = 0;
+              session.needsKeyframe = true;
+              this.#requestHelperKeyframe(this.#now(), true);
+            }
+          },
+          onUnackedTailStall: () => {
+            if (
+              this.#sessions.get(deviceId) === session &&
+              session.transportMode === "udp_p2p" &&
+              session.codec === "h264"
+            ) {
+              // A single tail P-frame was lost right before `losslessTiles` paused idle H.264 output:
+              // self-heal via a fresh IDR keyframe so UDP P2P never falsely hits the 1,500ms blackhole ban!
+              session.inFlightFrames.length = 0;
+              session.needsKeyframe = true;
+              this.#requestHelperKeyframe(this.#now(), true);
+            }
+          },
           ...(this.#options.now ? { now: this.#options.now } : {}),
           ...(this.#options.log ? { log: this.#options.log } : {}),
           onActivated: (peer) => {
@@ -1551,6 +1628,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
               maxFps: aggregateTarget.maxFps,
               bitrateKbps: aggregateTarget.bitrateKbps,
               audio: aggregateTarget.audio,
+              losslessTiles: aggregateTarget.losslessTiles,
               requestKeyframe: true,
             });
             session.codec = this.#activeStreamCodec!;
@@ -1560,6 +1638,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
               maxFps: aggregateTarget.maxFps,
               bitrateKbps: aggregateTarget.bitrateKbps,
               audio: aggregateTarget.audio,
+              losslessTiles: aggregateTarget.losslessTiles,
             };
             reusedExistingStream = true;
             return undefined;
@@ -1576,6 +1655,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
           bitrateKbps: aggregateTarget.bitrateKbps,
           preferredCodecs: effectivePreferredCodecs,
           audio: aggregateTarget.audio,
+          losslessTiles: aggregateTarget.losslessTiles,
         });
         if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
           if (this.#sessions.size === 0) {
@@ -1594,6 +1674,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
           maxFps: aggregateTarget.maxFps,
           bitrateKbps: aggregateTarget.bitrateKbps,
           audio: aggregateTarget.audio,
+          losslessTiles: aggregateTarget.losslessTiles,
         };
         return undefined;
       });
@@ -1673,6 +1754,13 @@ export class RemoteDesktopManager implements DesktopMcpController {
         if (starting && starting.sessionId === request.sessionId) {
           if (request.udpNatKind !== undefined) starting.remoteUdpNatKind = request.udpNatKind;
           if (request.udpPortDelta !== undefined) starting.remoteUdpPortDelta = request.udpPortDelta;
+          if (request.supportsLosslessTiles !== undefined) {
+            starting.supportsLosslessTiles = Boolean(request.supportsLosslessTiles);
+          }
+          if (request.maxUdpDatagramBytes !== undefined) {
+            starting.remoteMaxUdpDatagramBytes = request.maxUdpDatagramBytes;
+            starting.udp?.setPeerMaxDatagramBytes(request.maxUdpDatagramBytes);
+          }
           if (request.audioEnabled !== undefined) starting.audioEnabled = request.audioEnabled;
           if (request.quality !== undefined) {
             starting.quality = request.quality;
@@ -1773,7 +1861,20 @@ export class RemoteDesktopManager implements DesktopMcpController {
       session.audioEnabled = request.audioEnabled;
       audioChanged = true;
     }
+    let losslessChanged = false;
+    if (
+      request.supportsLosslessTiles !== undefined &&
+      Boolean(request.supportsLosslessTiles) !== session.supportsLosslessTiles
+    ) {
+      session.supportsLosslessTiles = Boolean(request.supportsLosslessTiles);
+      losslessChanged = true;
+    }
     let udpCandidatesUpdated = false;
+    if (request.maxUdpDatagramBytes !== undefined && request.maxUdpDatagramBytes !== session.remoteMaxUdpDatagramBytes) {
+      session.remoteMaxUdpDatagramBytes = request.maxUdpDatagramBytes;
+      session.udp?.setPeerMaxDatagramBytes(request.maxUdpDatagramBytes);
+      udpCandidatesUpdated = true;
+    }
     if (request.udpNatKind !== undefined) {
       session.remoteUdpNatKind = request.udpNatKind;
     }
@@ -1819,7 +1920,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       session.needsKeyframe = true;
     }
 
-    if (requiresHelperUpdate || forceKeyframe || audioChanged) {
+    if (requiresHelperUpdate || forceKeyframe || audioChanged || losslessChanged) {
       await this.#reconfigureHelperForActiveSessions(forceKeyframe);
     }
 
@@ -2310,6 +2411,45 @@ export class RemoteDesktopManager implements DesktopMcpController {
     decoded: RemoteDesktopMediaFrame,
     now: number,
   ): void {
+    if (decoded.codec === "png_tile") {
+      // Progressive alpha-feathered lossless still-tile refinement (`ORBD codec=3`):
+      // Strictly gated to negotiated peers (`supportsLosslessTiles === true`), best-effort without
+      // perturbing H.264 flight credit, ABR statistics, or `needsKeyframe` state.
+      if (!session.supportsLosslessTiles) {
+        return;
+      }
+      if (session.needsKeyframe) {
+        if (
+          session.codec === "h264" &&
+          this.#hasFlightCredit(session, REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES, now) &&
+          this.#hasTransportRoom(session, REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES)
+        ) {
+          this.#requestHelperKeyframe(now);
+        }
+        return;
+      }
+      if (session.transportMode === "udp_p2p" && session.udp?.isActive) {
+        session.udp.sendMediaFrame(decoded.seq, rawOrbdFrame, {
+          keyframe: false,
+          targetBitrateKbps: this.#effectiveEncoderBitrateKbpsFor(session),
+          trackAck: false,
+        });
+        return;
+      }
+      const transport = this.#transport;
+      if (!transport) return;
+      const artifactFrame = encodeArtifactChunkFrame({
+        runtimeId: REMOTE_DESKTOP_BINARY_RUNTIME_ID,
+        transferId: session.sessionId,
+        offset: decoded.seq,
+        data: rawOrbdFrame,
+      });
+      if (transport.canSendBulk(session.deviceId, artifactFrame.byteLength)) {
+        transport.publishBinary(session.deviceId, artifactFrame);
+      }
+      return;
+    }
+
     let creditAvailable = this.#hasFlightCredit(session, rawOrbdFrame.byteLength, now);
     const isH264Delta = decoded.codec === "h264" && !decoded.keyframe;
 
@@ -2483,11 +2623,50 @@ export class RemoteDesktopManager implements DesktopMcpController {
     return this.#transport?.canSendBulk(session.deviceId, estimatedArtifactBytes) ?? false;
   }
 
+  #clearKeyframeRetryTimer(): void {
+    if (this.#keyframeRetryTimer !== undefined) {
+      clearTimeout(this.#keyframeRetryTimer);
+      this.#keyframeRetryTimer = undefined;
+    }
+  }
+
+  #anySessionNeedsKeyframe(): boolean {
+    for (const s of this.#sessions.values()) {
+      if (s.codec === "h264" && s.needsKeyframe) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #scheduleDeferredKeyframeRetry(delayMs: number): void {
+    if (this.#closed || this.#keyframeRetryTimer !== undefined || this.#sessions.size === 0) return;
+    const waitMs = Math.max(15, Math.ceil(delayMs));
+    const timer = setTimeout(() => {
+      this.#keyframeRetryTimer = undefined;
+      if (this.#closed || !this.#anySessionNeedsKeyframe()) return;
+      this.#requestHelperKeyframe(this.#now(), false);
+    }, waitMs);
+    timer.unref?.();
+    this.#keyframeRetryTimer = timer;
+  }
+
   #requestHelperKeyframe(now = this.#now(), force = false): void {
-    if (this.#keyframeRequestInFlight || this.#sessions.size === 0) return;
-    if (!force && now - this.#lastKeyframeRequestedAtMs < REMOTE_DESKTOP_KEYFRAME_MIN_INTERVAL_MS) {
+    if (this.#closed || this.#sessions.size === 0) return;
+    if (this.#keyframeRequestInFlight) {
+      if (this.#anySessionNeedsKeyframe()) {
+        this.#scheduleDeferredKeyframeRetry(40);
+      }
       return;
     }
+    const elapsed = now - this.#lastKeyframeRequestedAtMs;
+    if (!force && elapsed < REMOTE_DESKTOP_KEYFRAME_MIN_INTERVAL_MS) {
+      if (this.#anySessionNeedsKeyframe()) {
+        this.#scheduleDeferredKeyframeRetry(REMOTE_DESKTOP_KEYFRAME_MIN_INTERVAL_MS - elapsed);
+      }
+      return;
+    }
+    this.#clearKeyframeRetryTimer();
     this.#lastKeyframeRequestedAtMs = now;
     this.#keyframeRequestInFlight = true;
     void this.#helper
@@ -2495,6 +2674,11 @@ export class RemoteDesktopManager implements DesktopMcpController {
       .catch(() => {})
       .finally(() => {
         this.#keyframeRequestInFlight = false;
+        if (!this.#closed && this.#anySessionNeedsKeyframe()) {
+          const afterNow = this.#now();
+          const remain = REMOTE_DESKTOP_KEYFRAME_MIN_INTERVAL_MS - (afterNow - this.#lastKeyframeRequestedAtMs);
+          this.#scheduleDeferredKeyframeRetry(Math.max(15, remain));
+        }
       });
   }
 
@@ -2509,7 +2693,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
       prev.maxDimension !== agg.maxDimension ||
       prev.maxFps !== agg.maxFps ||
       prev.bitrateKbps !== agg.bitrateKbps ||
-      prev.audio !== agg.audio;
+      prev.audio !== agg.audio ||
+      prev.losslessTiles !== agg.losslessTiles;
 
     if (!configChanged && !requestKeyframe) {
       return;
@@ -2522,6 +2707,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
         maxFps: agg.maxFps,
         bitrateKbps: agg.bitrateKbps,
         audio: agg.audio,
+        losslessTiles: agg.losslessTiles,
       };
     }
 
@@ -2531,6 +2717,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       maxFps: agg.maxFps,
       bitrateKbps: agg.bitrateKbps,
       audio: agg.audio,
+      losslessTiles: agg.losslessTiles,
       ...(requestKeyframe ? { requestKeyframe: true } : {}),
     }).catch(() => {});
   }

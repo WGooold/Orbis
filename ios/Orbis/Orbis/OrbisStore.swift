@@ -4995,6 +4995,7 @@ final class HostConnection: ObservableObject {
             supportsHostResources = readyAdmitsHostResources(message)
             let hostOffersDesktop = (message["hostFeatures"] as? [String])?.contains(hostRemoteDesktopFeature) == true
             let remoteDesktopAdmitted = readyAdmitsRemoteDesktop(message)
+            remoteDesktop.updateNegotiatedHostFeatures(Set(message["hostFeatures"] as? [String] ?? []))
             if !remoteDesktopAdmitted {
                 remoteDesktop.handleDisconnect()
             }
