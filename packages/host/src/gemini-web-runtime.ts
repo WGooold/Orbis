@@ -12,6 +12,7 @@ import {
   type GeminiWebAttach,
   type RemoteContent,
   type RemoteSessionEntry,
+  type RuntimeCapabilities,
   type RuntimeCommand,
   type RuntimeEvent,
   type RuntimeCommandStatus,
@@ -24,7 +25,14 @@ import {
 } from "@orbis/protocol";
 import { ToolContentReadError, type ToolContentReader, type ToolContentStore } from "@orbis/runtime-bridge";
 import type { AgentActivateContext, AgentActivateTarget, AgentBackend, BackendActivation, CommandDispatch } from "./agent-backend.js";
-import type { GeminiMcpToolCallEvent, GeminiWebRuntimeOptions } from "./gemini-web-types.js";
+import {
+  defaultComputerMcpHandle,
+  GEMINI_WEB_MCP_SETTING,
+  GEMINI_WEB_MODE_SETTING,
+  type GeminiMcpToolCallEvent,
+  type GeminiWebMode,
+  type GeminiWebRuntimeOptions,
+} from "./gemini-web-types.js";
 import { GeminiWebBridge, openChromeTab, type GeminiWebBridgeProgress, type GeminiWebBridgeTaskResult, type GeminiWebPassiveTurn } from "./gemini-web-bridge.js";
 import { materializeGeminiWebExtension } from "./gemini-web-extension.js";
 import { geminiChatIdFromUrl, GeminiWebSessionStore, type GeminiWebSession } from "./gemini-web-store.js";
@@ -43,6 +51,20 @@ const THINKING = [
   { value: "standard", label: "标准" },
   { value: "high", label: "深度" },
 ] as const;
+const MODES = [
+  { value: "task", label: "任务模式" },
+  { value: "chat", label: "对话模式" },
+] as const;
+
+function mcpComparisonKey(value: string): string {
+  return value.replace(/^@+/u, "").replace(/[·•\-_:]+/gu, " ").replace(/\s+/gu, " ").trim().toLowerCase();
+}
+function parseModeArg(raw: string): GeminiWebMode | undefined {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "task" || normalized === "tasks" || normalized === "agent" || normalized === "任务" || normalized === "任务模式") return "task";
+  if (normalized === "chat" || normalized === "对话" || normalized === "对话模式") return "chat";
+  return undefined;
+}
 const MAX_TURN_TEXT = 500_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 
@@ -126,6 +148,7 @@ export class GeminiWebRuntime implements AgentBackend {
   #toolStore: ToolContentStore | undefined;
   #toolHostId: string;
   #status: GeminiWebAttach = { state: "disabled", reason: "Gemini Web 未启用" };
+  #availableMcpsKey = "";
 
   onStatusChange?: ((status: GeminiWebAttach) => void) | undefined;
   onCatalogChange?: (() => void) | undefined;
@@ -199,6 +222,10 @@ export class GeminiWebRuntime implements AgentBackend {
   isReady(): boolean { return this.#started && !this.#stopping; }
   canLaunch(): boolean { return this.isReady(); }
   ownsRuntime(runtimeId: string): boolean { return this.#active.has(runtimeId); }
+  directoryEntries(): RuntimeMetadata[] {
+    if (!this.isReady()) return [];
+    return [...this.#active.values()].map(active => this.#metadata(active));
+  }
 
   status(): GeminiWebAttach {
     if (!this.isReady()) return { state: "disabled", reason: "Gemini Web 未启用" };
@@ -226,9 +253,10 @@ export class GeminiWebRuntime implements AgentBackend {
   announce(runtimeId?: string): void {
     const sessions = runtimeId === undefined ? [...this.#active.values()] : this.#active.has(runtimeId) ? [this.#active.get(runtimeId)!] : [];
     for (const active of sessions) {
-      this.onMetadataChange?.(this.#metadata(active));
-      this.#emit(active, { type: "runtime.metadata", metadata: this.#metadata(active) });
-      this.#emit(active, { type: "runtime.capabilities", capabilities: { commands: [exitViewCapability(active.viewGeneration)] } });
+      const metadata = this.#metadata(active);
+      this.onMetadataChange?.(metadata);
+      this.#emit(active, { type: "runtime.metadata", metadata });
+      this.#emit(active, { type: "runtime.capabilities", capabilities: this.#capabilities(active) });
       this.#emit(active, { type: "delivery.snapshot", items: [], complete: true });
       this.#emit(active, { type: "interaction.snapshot", requests: [] });
     }
@@ -255,14 +283,21 @@ export class GeminiWebRuntime implements AgentBackend {
     if (!isAbsolute(cwd) || cwd.length > 4096) throw new Error("cwd_missing");
     return {
       binding: "geminiWeb:defaults",
-      defaults: { model: "auto", thinking: "auto" },
+      defaults: {
+        model: "auto",
+        thinking: "auto",
+        permissions: {
+          [GEMINI_WEB_MODE_SETTING]: "task",
+          [GEMINI_WEB_MCP_SETTING]: "current",
+        },
+      },
       models: MODELS.map(model => ({
         value: model.value,
         label: model.label,
         thinking: THINKING.map(choice => ({ ...choice })),
         defaultThinking: "auto",
       })),
-      permissions: [],
+      permissions: this.#permissionSettings("task", "current"),
     };
   }
 
@@ -270,7 +305,24 @@ export class GeminiWebRuntime implements AgentBackend {
     if (!this.isReady()) throw new Error("Gemini Web runtime is not started");
     if (target.type === "resume" && !target.sessionId.startsWith("gemini-web:")) throw new Error("session_not_found");
     context?.requireCurrent?.();
-    if (context?.configuration?.permissions && Object.keys(context.configuration.permissions).length > 0) throw new Error("Gemini Web does not expose permission configuration");
+    const rawPerms = context?.configuration?.permissions;
+    let configuredMode: GeminiWebMode | undefined;
+    let configuredMcp: string | undefined;
+    if (rawPerms) {
+      for (const [key, val] of Object.entries(rawPerms)) {
+        if (key === GEMINI_WEB_MODE_SETTING) {
+          const parsedMode = parseModeArg(val);
+          if (!parsedMode) throw new Error("Unknown Gemini Web execution mode");
+          configuredMode = parsedMode;
+        } else if (key === GEMINI_WEB_MCP_SETTING) {
+          const parsedMcp = this.#normalizeMcpSetting(val);
+          if (!parsedMcp) throw new Error("Invalid Gemini Web MCP attachment setting");
+          configuredMcp = parsedMcp;
+        } else {
+          throw new Error(`Unsupported Gemini Web permission setting: ${key}`);
+        }
+      }
+    }
     let session: GeminiWebSession;
     if (target.type === "new") {
       const catalog = await this.sessionConfiguration(target.cwd);
@@ -278,7 +330,12 @@ export class GeminiWebRuntime implements AgentBackend {
       const selectedThinking = context?.configuration?.thinking ?? catalog.defaults.thinking ?? "auto";
       if (!MODELS.some(model => model.value === selectedModel)) throw new Error("Unknown Gemini Web model");
       if (!THINKING.some(level => level.value === selectedThinking)) throw new Error("Unknown Gemini Web thinking level");
-      session = await this.#store.create(target.cwd, { model: selectedModel, thinking: selectedThinking });
+      session = await this.#store.create(target.cwd, {
+        model: selectedModel,
+        thinking: selectedThinking,
+        mode: configuredMode ?? "task",
+        mcpAttachment: configuredMcp ?? "current",
+      });
       await context?.onCreated?.({ sessionId: session.sessionId, spawnMode: "headless" });
     } else {
       const found = await this.#store.get(target.sessionId);
@@ -291,15 +348,26 @@ export class GeminiWebRuntime implements AgentBackend {
     }
     const active = this.#attach(session);
     if (context?.configuration) {
+      let dirty = false;
       if (context.configuration.model !== undefined) {
         if (!MODELS.some(model => model.value === context.configuration?.model)) throw new Error("Unknown Gemini Web model");
         active.session.model = context.configuration.model;
+        dirty = true;
       }
       if (context.configuration.thinking !== undefined) {
         if (!THINKING.some(level => level.value === context.configuration?.thinking)) throw new Error("Unknown Gemini Web thinking level");
         active.session.thinking = context.configuration.thinking;
+        dirty = true;
       }
-      await this.#persistActive(active);
+      if (configuredMode !== undefined && active.session.mode !== configuredMode) {
+        active.session.mode = configuredMode;
+        dirty = true;
+      }
+      if (configuredMcp !== undefined && active.session.mcpAttachment !== configuredMcp) {
+        active.session.mcpAttachment = configuredMcp;
+        dirty = true;
+      }
+      if (dirty) await this.#persistActive(active);
     }
     this.announce(active.session.runtimeId);
     return { sessionId: session.sessionId, spawnMode: "headless" };
@@ -356,7 +424,126 @@ export class GeminiWebRuntime implements AgentBackend {
         }
         this.#commandResult(active, commandId, true, "success");
         return "handled";
-      case "slash.execute":
+      case "permissions.update": {
+        if (command.settingId === GEMINI_WEB_MODE_SETTING) {
+          const nextMode = parseModeArg(command.value);
+          if (!nextMode) {
+            this.#commandResult(active, commandId, false, "failure", "Unknown Gemini Web execution mode");
+            return "handled";
+          }
+          active.session.mode = nextMode;
+          void this.#persistActive(active)
+            .then(() => {
+              this.announce(runtimeId);
+              this.#commandResult(active, commandId, true, "success");
+            })
+            .catch(error => this.#commandResult(active, commandId, false, "failure", error instanceof Error ? error.message : "mode_update_failed"));
+          return "handled";
+        }
+        if (command.settingId === GEMINI_WEB_MCP_SETTING) {
+          const nextMcp = this.#normalizeMcpSetting(command.value);
+          if (!nextMcp) {
+            this.#commandResult(active, commandId, false, "failure", "Invalid Gemini Web MCP attachment setting");
+            return "handled";
+          }
+          active.session.mcpAttachment = nextMcp;
+          void this.#persistActive(active)
+            .then(() => {
+              this.announce(runtimeId);
+              this.#commandResult(active, commandId, true, "success");
+            })
+            .catch(error => this.#commandResult(active, commandId, false, "failure", error instanceof Error ? error.message : "mcp_update_failed"));
+          return "handled";
+        }
+        this.#commandResult(active, commandId, false, "failure", "configuration_unavailable");
+        return "handled";
+      }
+      case "slash.execute": {
+        if (command.name === "model") {
+          const rawArg = command.args.trim().toLowerCase();
+          const chosen = MODELS.find(item => item.value === rawArg || item.label.toLowerCase() === rawArg);
+          if (!chosen) {
+            this.#commandResult(active, commandId, false, "failure", `Unknown Gemini Web model: ${command.args}`);
+            return "handled";
+          }
+          active.session.model = chosen.value;
+          void this.#persistActive(active)
+            .then(() => {
+              this.announce(runtimeId);
+              this.#commandResult(active, commandId, true, "success");
+            })
+            .catch(error => this.#commandResult(active, commandId, false, "failure", error instanceof Error ? error.message : "model_update_failed"));
+          return "handled";
+        }
+        if (command.name === "thinking") {
+          const rawArg = command.args.trim().toLowerCase();
+          const chosen = THINKING.find(item => item.value === rawArg || item.label.toLowerCase() === rawArg);
+          if (!chosen) {
+            this.#commandResult(active, commandId, false, "failure", `Unknown Gemini Web thinking level: ${command.args}`);
+            return "handled";
+          }
+          active.session.thinking = chosen.value;
+          void this.#persistActive(active)
+            .then(() => {
+              this.announce(runtimeId);
+              this.#commandResult(active, commandId, true, "success");
+            })
+            .catch(error => this.#commandResult(active, commandId, false, "failure", error instanceof Error ? error.message : "thinking_update_failed"));
+          return "handled";
+        }
+        if (command.name === "mode") {
+          const rawArg = command.args.trim();
+          if (!rawArg) {
+            const label = active.session.mode === "chat" ? "对话模式 (chat)" : "任务模式 (task)";
+            void this.#appendAssistant(active, `当前 Gemini Web 模式：${label}`, "")
+              .then(() => this.#commandResult(active, commandId, true, "success"))
+              .catch(error => this.#commandResult(active, commandId, false, "failure", error instanceof Error ? error.message : "mode_status_failed"));
+            return "handled";
+          }
+          const nextMode = parseModeArg(rawArg);
+          if (!nextMode) {
+            this.#commandResult(active, commandId, false, "failure", "支持的模式：task（任务模式）或 chat（对话模式）");
+            return "handled";
+          }
+          active.session.mode = nextMode;
+          void this.#persistActive(active)
+            .then(() => {
+              this.announce(runtimeId);
+              this.#commandResult(active, commandId, true, "success");
+            })
+            .catch(error => this.#commandResult(active, commandId, false, "failure", error instanceof Error ? error.message : "mode_update_failed"));
+          return "handled";
+        }
+        if (command.name === "mcp") {
+          const rawArg = command.args.trim();
+          if (!rawArg || rawArg.toLowerCase() === "status") {
+            const resolved = this.#resolveMcpHandles(active.session.mcpAttachment);
+            const discovered = this.#bridge.extensionHeartbeat?.availableMcps ?? [];
+            const summary = [
+              `MCP 附带策略：${active.session.mcpAttachment}`,
+              `生效 MCP：${resolved.length > 0 ? resolved.map(h => `@${h}`).join(", ") : "无"}`,
+              `当前电脑默认 MCP：${this.#hostMcpHandle() ? `@${this.#hostMcpHandle()}` : "未配置"}`,
+              `网页已发现 MCP：${discovered.length > 0 ? discovered.map(h => `@${h}`).join(", ") : "暂无"}`,
+            ].join("\n");
+            void this.#appendAssistant(active, summary, "")
+              .then(() => this.#commandResult(active, commandId, true, "success"))
+              .catch(error => this.#commandResult(active, commandId, false, "failure", error instanceof Error ? error.message : "mcp_status_failed"));
+            return "handled";
+          }
+          const nextMcp = this.#normalizeMcpSetting(rawArg);
+          if (!nextMcp) {
+            this.#commandResult(active, commandId, false, "failure", "无效的 MCP 配置，支持 current、none 或指定 MCP 名称（如 @Orbis Workstation）");
+            return "handled";
+          }
+          active.session.mcpAttachment = nextMcp;
+          void this.#persistActive(active)
+            .then(() => {
+              this.announce(runtimeId);
+              this.#commandResult(active, commandId, true, "success");
+            })
+            .catch(error => this.#commandResult(active, commandId, false, "failure", error instanceof Error ? error.message : "mcp_update_failed"));
+          return "handled";
+        }
         if (command.name === "new") {
           void this.#store.bindChat(active.session.sessionId, undefined).then(() => {
             active.session.chatUrl = undefined;
@@ -370,12 +557,21 @@ export class GeminiWebRuntime implements AgentBackend {
             const message = entry.data.message;
             return object(message) && ToolSummarySchema.safeParse(message.toolSummary).success;
           }).length;
-          const diagnostic = `Gemini Web bridge: ${this.status().state}\nChat URL: ${active.session.chatUrl ?? "未绑定"}\nVerified MCP tool calls: ${toolCount}`;
+          const resolvedMcps = this.#resolveMcpHandles(active.session.mcpAttachment);
+          const diagnostic = [
+            `Gemini Web bridge: ${this.status().state}`,
+            `Mode: ${active.session.mode === "chat" ? "对话模式 (chat)" : "任务模式 (task)"}`,
+            `Model: ${active.session.model} (thinking: ${active.session.thinking})`,
+            `Attached MCP: ${resolvedMcps.length > 0 ? resolvedMcps.map(h => `@${h}`).join(", ") : "none"}`,
+            `Chat URL: ${active.session.chatUrl ?? "未绑定"}`,
+            `Verified MCP tool calls: ${toolCount}`,
+          ].join("\n");
           void this.#appendAssistant(active, diagnostic, "").then(() => this.#commandResult(active, commandId, true, "success"))
             .catch(error => this.#commandResult(active, commandId, false, "failure", error instanceof Error ? error.message : "status_failed"));
           return "handled";
         }
         return "unsupported";
+      }
       case "session.close":
         return "unsupported";
       default:
@@ -446,6 +642,181 @@ export class GeminiWebRuntime implements AgentBackend {
     return active;
   }
 
+  #hostMcpHandle(): string {
+    return defaultComputerMcpHandle(this.#options.getHostName?.() || localHostname());
+  }
+
+  #normalizeMcpSetting(raw: string): string | undefined {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 512 || /[\r\n\0]/u.test(trimmed)) return undefined;
+    const lower = trimmed.toLowerCase();
+    if (lower === "current" || lower === "default" || trimmed === "当前电脑") return "current";
+    if (lower === "none" || lower === "off" || trimmed === "不附带" || trimmed === "无") return "none";
+    const handles: string[] = [];
+    const seen = new Set<string>();
+    for (const part of trimmed.split(/[,，;]+/u)) {
+      const cleaned = part.trim().replace(/^@+/u, "").replace(/\s+/gu, " ").trim();
+      if (!cleaned) continue;
+      if (cleaned.length > 128) return undefined;
+      const key = mcpComparisonKey(cleaned);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      handles.push(cleaned);
+    }
+    return handles.length > 0 ? handles.join(", ") : undefined;
+  }
+
+  #resolveMcpHandles(mcpAttachment: string): string[] {
+    const normalized = this.#normalizeMcpSetting(mcpAttachment) ?? "current";
+    if (normalized === "none") return [];
+    if (normalized === "current") {
+      const hostHandle = this.#hostMcpHandle();
+      return hostHandle ? [hostHandle] : [];
+    }
+    return normalized.split(",").map(item => item.trim()).filter(Boolean);
+  }
+
+  #mcpOptions(currentValue = "current"): Array<{ value: string; label: string; description?: string }> {
+    const hostHandle = this.#hostMcpHandle();
+    const hostKey = hostHandle ? mcpComparisonKey(hostHandle) : "";
+    const options: Array<{ value: string; label: string; description?: string }> = [
+      {
+        value: "current",
+        label: hostHandle ? `当前电脑 (@${hostHandle})` : "当前电脑 MCP",
+      },
+    ];
+    const seenValues = new Set<string>(["current", "none"]);
+    const seenKeys = new Set<string>(hostKey ? [hostKey] : []);
+    const envKnown = (process.env.ORBIS_GEMINI_WEB_MCPS ?? "")
+      .split(/[,，;]+/u)
+      .map(item => item.trim().replace(/^@+/u, "").trim())
+      .filter(Boolean);
+    const discovered = [...(this.#bridge.extensionHeartbeat?.availableMcps ?? []), ...envKnown];
+    for (const candidate of discovered) {
+      const cleaned = candidate.replace(/^@+/u, "").trim();
+      const key = mcpComparisonKey(cleaned);
+      if (!cleaned || !key || seenKeys.has(key) || seenValues.has(cleaned)) continue;
+      seenKeys.add(key);
+      seenValues.add(cleaned);
+      options.push({ value: cleaned, label: `@${cleaned}` });
+    }
+    options.push({ value: "none", label: "不附带 MCP" });
+    const normalizedCurrent = this.#normalizeMcpSetting(currentValue) ?? "current";
+    if (!seenValues.has(normalizedCurrent)) {
+      const label = normalizedCurrent
+        .split(",")
+        .map(part => `@${part.trim().replace(/^@+/u, "")}`)
+        .join(", ");
+      options.splice(options.length - 1, 0, { value: normalizedCurrent, label });
+    }
+    return options;
+  }
+
+  #permissionSettings(mode: GeminiWebMode, mcpAttachment: string): SessionConfigurationCatalog["permissions"] {
+    const normalizedMcp = this.#normalizeMcpSetting(mcpAttachment) ?? "current";
+    return [
+      {
+        id: GEMINI_WEB_MODE_SETTING,
+        label: "执行模式",
+        currentValue: mode,
+        options: MODES.map(item => ({ value: item.value, label: item.label })),
+      },
+      {
+        id: GEMINI_WEB_MCP_SETTING,
+        label: "MCP 附带",
+        currentValue: normalizedMcp,
+        options: this.#mcpOptions(normalizedMcp),
+      },
+    ];
+  }
+
+  #permissionMetadata(active: ActiveSession): Pick<RuntimeMetadata, "permissions" | "permissionManagement"> {
+    const mode = active.session.mode === "chat" ? "chat" : "task";
+    const modeLabel = mode === "chat" ? "对话模式" : "任务模式";
+    const resolvedMcps = this.#resolveMcpHandles(active.session.mcpAttachment);
+    const mcpSummary = resolvedMcps.length > 0 ? resolvedMcps.map(item => `@${item}`).join(" ") : "无 MCP";
+    return {
+      permissions: { sandbox: "browser", approvalPolicy: mode },
+      permissionManagement: {
+        summary: `${modeLabel} · ${mcpSummary}`,
+        tone: mode === "task" ? "full" : "restricted",
+        details: "控制 Gemini Web 发送消息时默认使用的网页执行模式（默认任务模式），以及自动通过 @ 挂载的电脑端 Gemini MCP。",
+        settings: this.#permissionSettings(mode, active.session.mcpAttachment),
+      },
+    };
+  }
+
+  #capabilities(active: ActiveSession): RuntimeCapabilities {
+    const model = MODELS.find(item => item.value === active.session.model) ?? MODELS[0];
+    const thinking = THINKING.find(item => item.value === active.session.thinking) ?? THINKING[0];
+    const mode = MODES.find(item => item.value === active.session.mode) ?? MODES[0];
+    const normalizedMcp = this.#normalizeMcpSetting(active.session.mcpAttachment) ?? "current";
+    const resolvedMcps = this.#resolveMcpHandles(normalizedMcp);
+    const mcpLabel = resolvedMcps.length > 0 ? resolvedMcps.map(item => `@${item}`).join(" ") : "不附带";
+    return {
+      commands: [
+        exitViewCapability(active.viewGeneration),
+        {
+          name: "model",
+          description: `切换模型（当前 ${model.label}）`,
+          source: "builtin",
+          argument: {
+            kind: "select",
+            required: true,
+            options: MODELS.map(item => ({
+              value: item.value,
+              label: item.label,
+              ...(item.value === active.session.model ? { description: "当前设置" } : {}),
+            })),
+          },
+        },
+        {
+          name: "thinking",
+          description: `切换思考深度（当前 ${thinking.label}）`,
+          source: "builtin",
+          argument: {
+            kind: "select",
+            required: true,
+            options: THINKING.map(item => ({
+              value: item.value,
+              label: item.label,
+              ...(item.value === active.session.thinking ? { description: "当前设置" } : {}),
+            })),
+          },
+        },
+        {
+          name: "mode",
+          description: `切换执行模式（当前 ${mode.label}）`,
+          source: "builtin",
+          argument: {
+            kind: "select",
+            required: true,
+            options: MODES.map(item => ({
+              value: item.value,
+              label: item.label,
+              ...(item.value === active.session.mode ? { description: "当前设置" } : {}),
+            })),
+          },
+        },
+        {
+          name: "mcp",
+          description: `设置附带 MCP（当前 ${mcpLabel}）`,
+          source: "builtin",
+          argument: {
+            kind: "select",
+            required: false,
+            options: this.#mcpOptions(normalizedMcp).map(item => ({
+              ...item,
+              ...(item.value === normalizedMcp ? { description: "当前设置" } : {}),
+            })),
+          },
+        },
+        { name: "new", description: "解绑当前 Gemini Web 网页会话", source: "builtin" },
+        { name: "status", description: "查看 Gemini Web 桥接状态", source: "builtin" },
+      ],
+    };
+  }
+
   #metadata(active: ActiveSession): RuntimeMetadata {
     const model = MODELS.find(item => item.value === active.session.model) ?? MODELS[0];
     return {
@@ -457,7 +828,9 @@ export class GeminiWebRuntime implements AgentBackend {
       hostname: localHostname(),
       model: { provider: "Google Gemini Web", id: active.session.model, name: model.label },
       thinkingLevel: active.session.thinking,
+      modelSelection: { model: active.session.model, thinking: active.session.thinking },
       currentTurnConfigurationSupported: true,
+      ...this.#permissionMetadata(active),
     };
   }
 
@@ -471,16 +844,26 @@ export class GeminiWebRuntime implements AgentBackend {
 
   #refreshStatus(): void {
     const next = this.status();
-    if (JSON.stringify(next) === JSON.stringify(this.#status)) return;
+    const mcpsKey = (this.#bridge.extensionHeartbeat?.availableMcps ?? []).join("\u0000");
+    const statusChanged = JSON.stringify(next) !== JSON.stringify(this.#status);
+    const mcpsChanged = mcpsKey !== this.#availableMcpsKey;
+    if (!statusChanged && !mcpsChanged) return;
     this.#status = next;
-    this.onStatusChange?.(next);
-    for (const active of this.#active.values()) this.onMetadataChange?.(this.#metadata(active));
+    this.#availableMcpsKey = mcpsKey;
+    if (statusChanged) this.onStatusChange?.(next);
+    if (mcpsChanged) {
+      this.announce();
+    } else {
+      for (const active of this.#active.values()) this.onMetadataChange?.(this.#metadata(active));
+    }
   }
 
   async #persistActive(active: ActiveSession): Promise<void> {
     const stored = await this.#store.update(active.session.sessionId, session => {
       session.model = active.session.model;
       session.thinking = active.session.thinking;
+      session.mode = active.session.mode;
+      session.mcpAttachment = active.session.mcpAttachment;
       session.workspacePromptCwd = active.session.workspacePromptCwd;
       session.name = active.session.name;
     });
@@ -544,6 +927,13 @@ export class GeminiWebRuntime implements AgentBackend {
       const prompt = nonImagePaths.length > 0
         ? `${command.text}\n\n[Local file paths for reference]\n${nonImagePaths.map(path => `- ${path}`).join("\n")}`
         : command.text;
+      const promptLower = mcpComparisonKey(command.text);
+      const mcpHandles = this.#resolveMcpHandles(active.session.mcpAttachment).filter(handle => {
+        const key = mcpComparisonKey(handle);
+        if (!key) return false;
+        const explicitRegex = new RegExp(`@${handle.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&").replace(/\s+/gu, "[\\s·•\\-_]+")}(?:\\b|\\s|$)`, "iu");
+        return !explicitRegex.test(command.text) && !promptLower.startsWith(`${key} `);
+      });
       const handle = this.#bridge.createTask({
         sessionUuid: active.session.sessionId.slice("gemini-web:".length),
         prompt,
@@ -551,6 +941,8 @@ export class GeminiWebRuntime implements AgentBackend {
         ...(active.session.chatUrl ? { chatUrl: active.session.chatUrl } : {}),
         model: active.session.model,
         thinking: active.session.thinking,
+        mode: active.session.mode,
+        mcpHandles,
         refs,
         timeoutMs: this.#options.taskTimeoutMs ?? 300_000,
       });
@@ -747,10 +1139,33 @@ export class GeminiWebRuntime implements AgentBackend {
   async #onPassiveTurn(turn: GeminiWebPassiveTurn): Promise<void> {
     if (!this.isReady()) return;
     const persisted = await this.#store.findByChatUrl(turn.chatUrl);
-    const cleanedUserText = turn.userText
+    let cleanedUserText = turn.userText
       .replace(/^(?:你说|You said)\s+/iu, "")
       .replace(/^\[Orbis Workspace:[^\]]*\]\s*/iu, "")
       .trim();
+    if (persisted) {
+      const candidateHandles = [
+        ...this.#resolveMcpHandles(persisted.mcpAttachment),
+        this.#hostMcpHandle(),
+        ...(this.#bridge.extensionHeartbeat?.availableMcps ?? []),
+      ].filter(Boolean);
+      let stripped = true;
+      while (stripped && cleanedUserText) {
+        stripped = false;
+        for (const handle of candidateHandles) {
+          const escaped = handle.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&").replace(/\s+/gu, "[\\s·•\\-_]+");
+          const prefixRe = new RegExp(`^@?${escaped}\\s+`, "iu");
+          if (prefixRe.test(cleanedUserText)) {
+            cleanedUserText = cleanedUserText.replace(prefixRe, "").trim();
+            stripped = true;
+          }
+        }
+        if (/^\[Orbis Workspace:[^\]]*\]\s*/iu.test(cleanedUserText)) {
+          cleanedUserText = cleanedUserText.replace(/^\[Orbis Workspace:[^\]]*\]\s*/iu, "").trim();
+          stripped = true;
+        }
+      }
+    }
     const cleanedResponseText = turn.responseText.trim();
     if (!persisted || !cleanedUserText || !cleanedResponseText) return;
     let active = this.#active.get(persisted.runtimeId);

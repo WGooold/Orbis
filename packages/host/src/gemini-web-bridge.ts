@@ -33,6 +33,8 @@ export type GeminiWebBridgeTaskInput = {
   readonly chatUrl?: string | undefined;
   readonly model?: string | undefined;
   readonly thinking?: string | undefined;
+  readonly mode?: "task" | "chat" | undefined;
+  readonly mcpHandles?: readonly string[] | undefined;
   readonly refs?: readonly GeminiWebBridgeReference[] | undefined;
   readonly timeoutMs?: number | undefined;
 };
@@ -64,6 +66,7 @@ export type GeminiWebExtensionHeartbeat = {
   readonly activeTabs: number;
   readonly hasGeminiTab: boolean;
   readonly activeChatUrls: readonly string[];
+  readonly availableMcps?: readonly string[] | undefined;
   readonly blockedReason: string;
   readonly account: string;
   readonly extensionVersion: string;
@@ -378,8 +381,14 @@ export class GeminiWebBridge {
         const activeChatUrls = Array.isArray(body.activeChatUrls)
           ? body.activeChatUrls.filter((item): item is string => typeof item === "string" && item.length <= 4096 && /^https:\/\/gemini\.google\.com\//u.test(item)).slice(0, 100)
           : [];
+        const availableMcps = Array.isArray(body.availableMcps)
+          ? [...new Set(body.availableMcps
+              .filter((item): item is string => typeof item === "string")
+              .map(item => item.replace(/^@+/u, "").trim())
+              .filter(item => item.length > 0 && item.length <= 128 && !/[\r\n\0]/u.test(item)))].slice(0, 32)
+          : [];
         const heartbeat: GeminiWebExtensionHeartbeat = {
-          at: Date.now(), activeTabs, hasGeminiTab, activeChatUrls,
+          at: Date.now(), activeTabs, hasGeminiTab, activeChatUrls, availableMcps,
           blockedReason: text(body.blockedReason, 128) ?? "", account: text(body.account, 256) ?? "",
           extensionVersion: text(body.extensionVersion, 64) ?? "",
         };
@@ -397,6 +406,8 @@ export class GeminiWebBridge {
             id: task.id, sessionUuid: task.input.sessionUuid, prompt: task.input.prompt,
             workspacePrefix: task.input.workspacePrefix ?? "", chatUrl: task.input.chatUrl ?? "",
             model: task.input.model ?? "auto", thinking: task.input.thinking ?? "auto",
+            mode: task.input.mode === "chat" ? "chat" : "task",
+            mcpHandles: [...(task.input.mcpHandles ?? [])],
             timeoutMs: task.input.timeoutMs ?? 300_000,
             refs: (task.input.refs ?? []).map(ref => ({ idx: ref.idx, name: ref.name, mime: ref.mime })),
           } : null,

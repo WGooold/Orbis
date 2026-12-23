@@ -10,6 +10,7 @@ import { GeminiWebBridge } from "./gemini-web-bridge.js";
 import { materializeGeminiWebExtension } from "./gemini-web-extension.js";
 import { GeminiWebRuntime } from "./gemini-web-runtime.js";
 import { GeminiWebSessionStore } from "./gemini-web-store.js";
+import { defaultComputerMcpHandle, GEMINI_WEB_MCP_SETTING, GEMINI_WEB_MODE_SETTING } from "./gemini-web-types.js";
 
 const directories: string[] = [];
 const runtimes: GeminiWebRuntime[] = [];
@@ -97,10 +98,11 @@ async function finishTask(baseUrl: string, token: string, taskId: string, text: 
   });
   expect(result.status).toBe(200);
 }
-async function makeRuntime(stateDir: string, options: { autoLaunchChrome?: boolean; extensionWaitTimeoutMs?: number } = {}) {
+async function makeRuntime(stateDir: string, options: { autoLaunchChrome?: boolean; extensionWaitTimeoutMs?: number; hostName?: string } = {}) {
   const runtime = new GeminiWebRuntime({
     stateDir,
     hostId: "gemini-web-test-host",
+    getHostName: () => options.hostName ?? "MCC",
     autoLaunchChrome: options.autoLaunchChrome ?? false,
     extensionWaitTimeoutMs: options.extensionWaitTimeoutMs ?? 0,
     launchChromeTab: async () => undefined,
@@ -188,6 +190,10 @@ describe("Gemini Web extension materialization", () => {
     expect(content).toContain("await sleep(250)");
     expect(content).toContain("stable >= 3");
     expect(content).toContain("PASSIVE_TURN");
+    expect(content).toContain("selectExecutionMode");
+    expect(content).toContain("attachMcpMentions");
+    expect(content).toContain("serializeTable");
+    expect(content).toContain("data-math");
     expect(content).not.toContain("Control+a");
     expect(options).toContain("Test Connection");
     expect(options).toContain("保存并测试连接");
@@ -537,5 +543,132 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
       runtimeId,
       event: expect.objectContaining({ type: "command.result", commandId: "cancelled-command", status: "cancelled" }),
     }));
+  });
+
+  it("defaults to Task mode and current computer MCP, supports live model/mode/MCP switching, and exposes directoryEntries", async () => {
+    expect(defaultComputerMcpHandle("MCC")).toBe("Orbis MCC");
+    expect(defaultComputerMcpHandle("workstation")).toBe("Orbis Workstation");
+    expect(defaultComputerMcpHandle("WIN-9RVK58I9KJU")).toBe("Orbis WIN 9RVK58I9KJU");
+    expect(defaultComputerMcpHandle("Orbis · MCC")).toBe("Orbis MCC");
+
+    const stateDir = await temporaryDirectory();
+    const { runtime, config } = await makeRuntime(stateDir, { hostName: "MCC" });
+    const events: Array<{ runtimeId: string; event: RuntimeEvent }> = [];
+    runtime.setEventSink((event, runtimeId) => events.push({ runtimeId, event }));
+
+    const workspace = join(stateDir, "workspace");
+    const catalog = await runtime.sessionConfiguration(workspace);
+    expect(catalog.defaults.permissions).toEqual({
+      [GEMINI_WEB_MODE_SETTING]: "task",
+      [GEMINI_WEB_MCP_SETTING]: "current",
+    });
+    expect(catalog.permissions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: GEMINI_WEB_MODE_SETTING, currentValue: "task" }),
+      expect.objectContaining({
+        id: GEMINI_WEB_MCP_SETTING,
+        currentValue: "current",
+        options: expect.arrayContaining([
+          expect.objectContaining({ value: "current", label: "当前电脑 (@Orbis MCC)" }),
+          expect.objectContaining({ value: "none", label: "不附带 MCP" }),
+        ]),
+      }),
+    ]));
+
+    const activation = await runtime.activate({ type: "new", cwd: workspace });
+    const runtimeId = activation.sessionId!;
+    expect(runtime.directoryEntries()).toEqual([
+      expect.objectContaining({
+        runtimeId,
+        sessionId: runtimeId,
+        model: expect.objectContaining({ id: "auto", name: "Auto" }),
+        permissionManagement: expect.objectContaining({
+          summary: "任务模式 · @Orbis MCC",
+        }),
+      }),
+    ]);
+
+    await requestJson(config.serverUrl, config.token, "/api/ext/poll", "POST", {
+      activeTabs: 1,
+      hasGeminiTab: true,
+      activeChatUrls: [CHAT_URL],
+      availableMcps: ["Orbis MCC", "Orbis Workstation"],
+      blockedReason: "",
+      account: "orbis-test@example.com",
+      extensionVersion: "1.0.0",
+    });
+
+    // Turn 1: defaults -> mode="task", mcpHandles=["Orbis MCC"], model="auto"
+    runtime.dispatchCommand(runtimeId, "cmd-default-turn", { type: "user_message", text: "check status" });
+    const task1 = await pollUntilTask(config.serverUrl, config.token);
+    expect(task1).toMatchObject({
+      prompt: "check status",
+      mode: "task",
+      model: "auto",
+      mcpHandles: ["Orbis MCC"],
+    });
+    await finishTask(config.serverUrl, config.token, String(task1.id), "turn 1 done");
+    await eventually(() => events.find(item => item.runtimeId === runtimeId && item.event.type === "command.result" && item.event.commandId === "cmd-default-turn" && item.event.status === "success"));
+
+    // Switch model to "pro", thinking to "high", mode to "chat", and custom MCP to "@Orbis Workstation, @Orbis MCC"
+    expect(runtime.dispatchCommand(runtimeId, "cmd-model", { type: "slash.execute", name: "model", args: "pro" })).toBe("handled");
+    await eventually(() => events.find(item => item.event.type === "command.result" && item.event.commandId === "cmd-model" && item.event.status === "success"));
+    expect(runtime.dispatchCommand(runtimeId, "cmd-thinking", { type: "slash.execute", name: "thinking", args: "high" })).toBe("handled");
+    await eventually(() => events.find(item => item.event.type === "command.result" && item.event.commandId === "cmd-thinking" && item.event.status === "success"));
+    expect(runtime.dispatchCommand(runtimeId, "cmd-mode", { type: "permissions.update", settingId: GEMINI_WEB_MODE_SETTING, value: "chat" })).toBe("handled");
+    await eventually(() => events.find(item => item.event.type === "command.result" && item.event.commandId === "cmd-mode" && item.event.status === "success"));
+    expect(runtime.dispatchCommand(runtimeId, "cmd-mcp", { type: "slash.execute", name: "mcp", args: "@Orbis Workstation, @Orbis MCC" })).toBe("handled");
+    await eventually(() => events.find(item => item.event.type === "command.result" && item.event.commandId === "cmd-mcp" && item.event.status === "success"));
+
+    expect(runtime.directoryEntries()[0]).toMatchObject({
+      model: expect.objectContaining({ id: "pro", name: "Pro" }),
+      thinkingLevel: "high",
+      modelSelection: { model: "pro", thinking: "high" },
+      permissionManagement: expect.objectContaining({
+        summary: "对话模式 · @Orbis Workstation @Orbis MCC",
+      }),
+    });
+
+    // Turn 2: user explicitly mentions @Orbis MCC in prompt -> deduplicates Orbis MCC and only injects Orbis Workstation
+    runtime.dispatchCommand(runtimeId, "cmd-custom-turn", { type: "user_message", text: "compare with @Orbis MCC logs" });
+    const task2 = await pollUntilTask(config.serverUrl, config.token);
+    expect(task2).toMatchObject({
+      prompt: "compare with @Orbis MCC logs",
+      mode: "chat",
+      model: "pro",
+      thinking: "high",
+      mcpHandles: ["Orbis Workstation"],
+    });
+    await finishTask(config.serverUrl, config.token, String(task2.id), "turn 2 done");
+    await eventually(() => events.find(item => item.runtimeId === runtimeId && item.event.type === "command.result" && item.event.commandId === "cmd-custom-turn" && item.event.status === "success"));
+
+    // Turn 3: disable MCP attachment ("none") and restore Task mode via /mode task
+    expect(runtime.dispatchCommand(runtimeId, "cmd-mcp-none", { type: "permissions.update", settingId: GEMINI_WEB_MCP_SETTING, value: "none" })).toBe("handled");
+    await eventually(() => events.find(item => item.event.type === "command.result" && item.event.commandId === "cmd-mcp-none" && item.event.status === "success"));
+    expect(runtime.dispatchCommand(runtimeId, "cmd-mode-task", { type: "slash.execute", name: "mode", args: "task" })).toBe("handled");
+    await eventually(() => events.find(item => item.event.type === "command.result" && item.event.commandId === "cmd-mode-task" && item.event.status === "success"));
+
+    runtime.dispatchCommand(runtimeId, "cmd-none-turn", { type: "user_message", text: "plain prompt" });
+    const task3 = await pollUntilTask(config.serverUrl, config.token);
+    expect(task3).toMatchObject({
+      prompt: "plain prompt",
+      mode: "task",
+      mcpHandles: [],
+    });
+    await finishTask(config.serverUrl, config.token, String(task3.id), "turn 3 done");
+    await eventually(() => events.find(item => item.runtimeId === runtimeId && item.event.type === "command.result" && item.event.commandId === "cmd-none-turn" && item.event.status === "success"));
+
+    // Passive turn strips auto-injected @Orbis MCC prefix
+    const passive = await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: CHAT_URL,
+      userText: "你说 @Orbis MCC 请检查端口",
+      thinkingText: "",
+      responseText: "端口正常",
+    });
+    expect(passive.status).toBe(200);
+    const transcript = await runtime.readTranscript({ sessionId: runtimeId, cwd: workspace }, 20);
+    expect(transcript?.messages.slice(-2)).toEqual([
+      { role: "user", text: "请检查端口" },
+      { role: "assistant", text: "端口正常" },
+    ]);
   });
 });

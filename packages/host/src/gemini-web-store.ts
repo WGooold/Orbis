@@ -4,6 +4,7 @@ import { hostname } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { AgentSessionSummarySchema, ChatMessageSchema, RemoteSessionEntrySchema, type AgentSessionSummary, type ChatMessage, type RemoteContent, type RemoteSessionEntry } from "@orbis/protocol";
 import type { NativeTranscript } from "./bot-transcript.js";
+import type { GeminiWebMode } from "./gemini-web-types.js";
 
 export const GEMINI_WEB_SESSION_PREFIX = "gemini-web:";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
@@ -22,6 +23,8 @@ export type GeminiWebSession = {
   geminiChatId?: string | undefined;
   model: string;
   thinking: string;
+  mode: GeminiWebMode;
+  mcpAttachment: string;
   workspacePromptCwd?: string | undefined;
   name?: string | undefined;
 };
@@ -38,6 +41,8 @@ type StoredSession = {
   geminiChatId?: string;
   model: string;
   thinking: string;
+  mode?: GeminiWebMode;
+  mcpAttachment?: string;
   workspacePromptCwd?: string;
   name?: string;
   entries: RemoteSessionEntry[];
@@ -82,6 +87,9 @@ function parseStored(value: unknown): GeminiWebSession | undefined {
   if (chatUrl === undefined && geminiChatId !== undefined) return undefined;
   const name = stringField(value.name, 256);
   const workspacePromptCwd = stringField(value.workspacePromptCwd, 4096);
+  const mode: GeminiWebMode = value.mode === "chat" ? "chat" : "task";
+  const rawMcp = stringField(value.mcpAttachment, 512)?.trim();
+  const mcpAttachment = rawMcp && rawMcp.length > 0 ? rawMcp : "current";
   return {
     sessionId: value.sessionId,
     runtimeId: value.runtimeId,
@@ -92,6 +100,8 @@ function parseStored(value: unknown): GeminiWebSession | undefined {
     entries,
     model: value.model.slice(0, 1024),
     thinking: value.thinking.slice(0, 64),
+    mode,
+    mcpAttachment,
     ...(chatUrl === undefined ? {} : { chatUrl, geminiChatId }),
     ...(name === undefined ? {} : { name }),
     ...(workspacePromptCwd === undefined ? {} : { workspacePromptCwd }),
@@ -110,6 +120,8 @@ function toStored(session: GeminiWebSession): StoredSession {
     ...(session.geminiChatId ? { geminiChatId: session.geminiChatId } : {}),
     model: session.model,
     thinking: session.thinking,
+    mode: session.mode,
+    mcpAttachment: session.mcpAttachment,
     ...(session.workspacePromptCwd ? { workspacePromptCwd: session.workspacePromptCwd } : {}),
     ...(session.name ? { name: session.name } : {}),
     entries: session.entries,
@@ -184,7 +196,15 @@ export class GeminiWebSessionStore {
     return this.#serialize(async () => this.#readFile(this.#file(sessionId)));
   }
 
-  async create(cwd: string, configuration?: { model?: string | undefined; thinking?: string | undefined }): Promise<GeminiWebSession> {
+  async create(
+    cwd: string,
+    configuration?: {
+      model?: string | undefined;
+      thinking?: string | undefined;
+      mode?: GeminiWebMode | undefined;
+      mcpAttachment?: string | undefined;
+    },
+  ): Promise<GeminiWebSession> {
     if (!isAbsolute(cwd) || cwd.length > 4096) throw new Error("cwd_missing");
     return this.#serialize(async () => {
       const now = Date.now();
@@ -199,6 +219,8 @@ export class GeminiWebSessionStore {
         archived: false,
         model: configuration?.model ?? "auto",
         thinking: configuration?.thinking ?? "auto",
+        mode: configuration?.mode === "chat" ? "chat" : "task",
+        mcpAttachment: configuration?.mcpAttachment?.trim() || "current",
       };
       await this.#write(session);
       return session;

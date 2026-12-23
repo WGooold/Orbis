@@ -52,6 +52,7 @@ import { checkCliUpdate, performCliUpdate, readCurrentCliVersion } from "./cli-u
 import { runDesktopMcpCli } from "./desktop-mcp-stdio.js";
 import { runProvidersCli } from "./provider-cli-rpc.js";
 import { SessionSpawner } from "./spawner.js";
+import { localHostname } from "./sessions.js";
 
 const USAGE = `orbis —— 电脑侧的 Host 进程
 
@@ -226,6 +227,7 @@ async function runHostUntilShutdown(
         createGeminiWebRuntime: (hostId: string) => new GeminiWebRuntime({
           stateDir,
           hostId,
+          getHostName: () => localHostname(),
           autoLaunchChrome: true,
           hasRemoteDevice: () => service?.hasConnectedGeminiWebDevice() ?? false,
           log,

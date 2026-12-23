@@ -1724,6 +1724,7 @@ export class DesktopRuntime {
             const rt = new GeminiWebRuntime({
               stateDir: this.#stateDir,
               hostId,
+              getHostName: () => this.#hostName || hostname(),
               autoLaunchChrome: !this.#qa,
               hasRemoteDevice: () => service.hasConnectedGeminiWebDevice(),
               log: line => this.log(line),

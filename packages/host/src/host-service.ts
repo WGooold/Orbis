@@ -2491,6 +2491,7 @@ export class HostService {
       if (this.#openClaw?.ownsRuntime(runtimeId)) this.#openClaw.announce(runtimeId);
       if (this.#agy?.ownsRuntime(runtimeId)) this.#agy.announce(runtimeId);
       if (this.#agyDesktop?.ownsRuntime(runtimeId)) this.#agyDesktop.announce(runtimeId);
+      if (this.#geminiWeb?.ownsRuntime(runtimeId)) this.#geminiWeb.announce(runtimeId);
       if (this.#hermes?.backend?.ownsRuntime(runtimeId)) this.#hermes.backend.announce(runtimeId);
       if (this.#openCodeBackend?.ownsRuntime(runtimeId)) this.#openCodeBackend.announce(runtimeId);
       if (this.#botBackend?.ownsRuntime(runtimeId)) this.#botBackend.announce(runtimeId);
@@ -2952,6 +2953,7 @@ export class HostService {
       ...(ready.deviceFeatures ? { deviceFeatures: ready.deviceFeatures } : {}),
       ...(this.#disabledSources.has("dshDesktop") && this.#deviceFeatures.get(deviceId)?.has(negotiatedAgentFeature("dshDesktop")!) ? { dshDesktop: null } : {}),
       ...(this.#disabledSources.has("agyDesktop") && this.#deviceFeatures.get(deviceId)?.has(negotiatedAgentFeature("agyDesktop")!) ? { agyDesktop: null } : {}),
+      ...(this.#disabledSources.has("geminiWeb") && this.#deviceFeatures.get(deviceId)?.has(negotiatedAgentFeature("geminiWeb")!) ? { geminiWeb: null } : {}),
     } : visible;
     return applyDeviceViewEpoch(this.#unifiedCodex(deviceId) ? this.#codexMessageIdentity(projected) : projected,
       this.#deviceViewEpochs.get(deviceId));
@@ -3328,6 +3330,7 @@ export class HostService {
       this.#openClaw?.announce();
       this.#agy?.announce();
       this.#agyDesktop?.announce();
+      this.#geminiWeb?.announce();
       this.#hermes?.backend?.announce();
       this.#openCodeBackend?.announce();
       this.#botBackend?.announce();

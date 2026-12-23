@@ -39,6 +39,11 @@ Status: accepted
    - Chrome 未打开或扩展未连接时，`GeminiWebRuntime` 依然保持历史目录可浏览、可归档、可恢复，不会阻塞 Host 启动或影响 `codex`、`claude`、`pi`、`agy`、`dsh`、`hermes`、`openclaw`、`opencode` 等任何其他 Agent；发送消息若扩展离线，按需尝试拉起浏览器并在有界等待后立即返回两步加载指引与 `gemini_web_extension_offline` 错误码，不挂起长超时。
    - 在 `BotManager` 调度池中将 `geminiWeb` 排除在默认无头编码回退列表（`availableAgents`）之外，仅在 `attached` 且显式指定 `agentKind: "geminiWeb"` 时允许派发，并在编排指导词中强制要求独立核对磁盘/Git 证据。
 
+6. **默认任务模式、全链路模型切换与当前电脑 / 指定 MCP 自动 `@` 挂载（`GWEB-06`）**：
+   - `GeminiWebSession` 持久化 `mode: "task" | "chat"`（默认 `"task"` 任务模式）与 `mcpAttachment`（默认 `"current"`，自动由 Host 名称解析为 `@Orbis <Host>`，如 `@Orbis MCC`、`@Orbis Workstation`、`@Orbis WIN 9RVK58I9KJU`，亦支持 `"none"` 或指定一个/多个 `@` MCP 名称），通过 `SessionConfigurationCatalog.permissions`（`geminiWeb.mode`、`geminiWeb.mcp`）与 `RuntimeMetadata.permissionManagement` 在新建会话卡片和活跃会话底部权限胶囊（如 `任务模式 · @Orbis MCC`）统一暴露。
+   - 同时支持新建会话与活跃会话内实时切换模型（`/model`：`Auto / Fast / Thinking / Pro`）、思考深度（`/thinking`：`默认 / 标准 / 深度`）、执行模式（`permissions.update` / `/mode`）与附带 MCP（`permissions.update` / `/mcp`），并补齐 `GeminiWebRuntime.directoryEntries()` 使 `device.ready` 始终保留活跃 `gemini-web:*` 会话不丢焦点。
+   - Chrome `content.js` 发送前非致命对齐网页端任务模式开关（防反向误关）与新版模型胶囊选择器，通过 `@` 自动补全列表挂载真实 MCP 扩展芯片（无弹窗时优雅回退 `@<Handle> ` 文本前缀，且自动对用户已手写的 `@` 提及去重、对被动同步剥离注入前缀），并将网页回复严格收敛至 `message-content .markdown` 语义根节点以输出完整 GFM 表格分隔行、代码块语言标签与 LaTeX 公式。
+
 ## Code Pointers
 
 - 目录与协议：`shared/agent-catalog.json`、`packages/protocol/src/host-model-domains.ts`、`packages/protocol/src/index.ts`、`packages/host/src/device-agent-visibility.ts`

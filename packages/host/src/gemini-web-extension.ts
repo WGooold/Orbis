@@ -32,7 +32,7 @@ const ALARM = "orbis-gemini-poll";
 let activeTaskId = null;
 let activeTabId = null;
 let cancelIds = new Set();
-let lastPageState = { blockedReason: "", account: "" };
+let lastPageState = { blockedReason: "", account: "", availableMcps: [] };
 let pollBusy = false;
 let pollTimer = null;
 
@@ -113,7 +113,14 @@ async function pageTabs() {
 }
 async function statusForPoll() {
   const found = await pageTabs();
-  return { ...found, hasGeminiTab: found.tabs.length > 0, blockedReason: lastPageState.blockedReason || "", account: lastPageState.account || "", extensionVersion: chrome.runtime.getManifest().version };
+  return {
+    ...found,
+    hasGeminiTab: found.tabs.length > 0,
+    blockedReason: lastPageState.blockedReason || "",
+    account: lastPageState.account || "",
+    availableMcps: Array.isArray(lastPageState.availableMcps) ? lastPageState.availableMcps : [],
+    extensionVersion: chrome.runtime.getManifest().version,
+  };
 }
 async function getOrOpenTaskTab(task) {
   const all = await pageTabs();
@@ -215,7 +222,7 @@ async function poll() {
   pollBusy = true;
   try {
     const state = await statusForPoll();
-    const response = await bridgeRequest("/api/ext/poll", { method: "POST", body: JSON.stringify({ activeTabs: state.activeTabs, hasGeminiTab: state.hasGeminiTab, activeChatUrls: state.activeChatUrls, blockedReason: state.blockedReason, account: state.account, extensionVersion: state.extensionVersion }), timeoutMs: 35000 });
+    const response = await bridgeRequest("/api/ext/poll", { method: "POST", body: JSON.stringify({ activeTabs: state.activeTabs, hasGeminiTab: state.hasGeminiTab, activeChatUrls: state.activeChatUrls, availableMcps: state.availableMcps, blockedReason: state.blockedReason, account: state.account, extensionVersion: state.extensionVersion }), timeoutMs: 35000 });
     for (const taskId of Array.isArray(response.cancelTaskIds) ? response.cancelTaskIds : []) {
       cancelIds.add(taskId);
       if (activeTaskId === taskId && activeTabId !== null) await chrome.tabs.sendMessage(activeTabId, { type: "CANCEL_TASK", taskId }).catch(() => {});
@@ -239,7 +246,18 @@ chrome.runtime.onInstalled.addListener(schedulePoll);
 chrome.runtime.onSuspend.addListener(() => { if (pollTimer !== null) clearTimeout(pollTimer); pollTimer = null; });
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message && message.type === "PAGE_STATUS") {
-    if (sender.tab && sender.tab.id === activeTabId || !activeTaskId) lastPageState = { blockedReason: String(message.blockedReason || ""), account: String(message.account || "") };
+    const incomingMcps = Array.isArray(message.availableMcps) && message.availableMcps.length > 0
+      ? message.availableMcps.slice(0, 32)
+      : (lastPageState.availableMcps || []);
+    if (sender.tab && sender.tab.id === activeTabId || !activeTaskId) {
+      lastPageState = {
+        blockedReason: String(message.blockedReason || ""),
+        account: String(message.account || ""),
+        availableMcps: incomingMcps,
+      };
+    } else if (incomingMcps.length > 0) {
+      lastPageState = { ...lastPageState, availableMcps: incomingMcps };
+    }
     sendResponse({ ok: true });
     return false;
   }
@@ -279,6 +297,7 @@ const CONTENT_JS = String.raw`
   let passivePending = false;
   let passiveStable = 0;
   let passiveSig = "";
+  let discoveredMcps = new Set();
   const MAX_TEXT = 500000;
   function visible(node) {
     if (!node || !node.isConnected) return false;
@@ -295,6 +314,15 @@ const CONTENT_JS = String.raw`
     return result;
   }
   function text(node) { return (node && node.innerText || "").replace(/\u00a0/g, " ").trim().slice(0, MAX_TEXT); }
+  function labelOf(node) { return (((node && node.getAttribute && node.getAttribute("aria-label")) || "") + " " + text(node)).replace(/\s+/g, " ").trim(); }
+  function normalizeMcpName(value) {
+    return String(value || "").replace(/^@+/, "").replace(/[·•\-_:]+/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
+  }
+  function recordDiscoveredMcp(raw) {
+    const cleaned = String(raw || "").replace(/^@+/, "").split("\n")[0].trim();
+    if (!cleaned || cleaned.length > 96 || /^(?:google|youtube|gmail|drive|maps|flights|hotels|workspace)\b/i.test(cleaned)) return;
+    if (/^orbis\b/i.test(cleaned) || /mcp/i.test(cleaned)) discoveredMcps.add(cleaned.replace(/\s*[·•]\s*/g, " ").replace(/\s+/g, " "));
+  }
   function userQueryText(node) {
     if (!node) return "";
     const body = node.querySelector(".query-text") || node.querySelector('[data-test-id*="user-query"]') || node;
@@ -303,25 +331,86 @@ const CONTENT_JS = String.raw`
     return (clone.innerText || clone.textContent || "")
       .replace(/\u00a0/g, " ")
       .replace(/^(?:你说|You said)\s+/iu, "")
+      .replace(/^(?:@Orbis[^\n]*\s+)+/iu, "")
       .replace(/^\[Orbis Workspace:[^\]]*\]\s*/iu, "")
+      .replace(/^(?:@Orbis[^\n]*\s+)+/iu, "")
       .trim()
       .slice(0, MAX_TEXT);
   }
   function markdown(node) {
     if (!node) return "";
+    const root = node.querySelector('message-content .markdown, .markdown.markdown-main-panel, message-content') || node;
+    const bt = String.fromCharCode(96), fence = bt + bt + bt;
+    const skipSelector = [
+      '.cdk-visually-hidden',
+      '[class*="visually-hidden"]',
+      '.sr-only',
+      'button',
+      '[role="button"]',
+      '.response-footer',
+      '.follow-up-suggestions',
+      '[class*="follow-up"]',
+      '[class*="upsell"]',
+      '[data-test-id*="sign-in"]',
+      '[data-test-id*="upsell"]',
+      '[data-test-id*="suggestion"]',
+    ].join(", ");
+    const badLangRe = /^(?:copy|copy\s*code|复制|复制代码|运行|run|plaintext|plain\s*text|code)?$/i;
+    function extractLang(el, code) {
+      const decText = (el.querySelector('.code-block-decoration span, .code-block-header span, [class*="code-block-decoration"] span')?.textContent || "").trim();
+      const candidates = [
+        el.getAttribute("language"),
+        el.getAttribute("data-language"),
+        code.getAttribute("data-language"),
+        code.className && code.className.match ? code.className.match(/language-([\w+#.-]+)/)?.[1] : "",
+        decText,
+      ];
+      for (const raw of candidates) {
+        const cleaned = String(raw || "").trim().toLowerCase();
+        if (!cleaned || badLangRe.test(cleaned)) continue;
+        const token = cleaned.replace(/[^a-z0-9_+#.-]/g, "");
+        if (token && !badLangRe.test(token)) return token;
+      }
+      return "";
+    }
+    function serializeTable(table) {
+      const rows = Array.from(table.querySelectorAll("tr")).map(tr =>
+        Array.from(tr.querySelectorAll("th, td")).map(cell =>
+          walk(cell).replace(/\s*\n+\s*/g, " ").replace(/\|/g, "\\|").trim()
+        )
+      ).filter(row => row.length > 0);
+      if (!rows.length) return "";
+      const cols = Math.max(...rows.map(r => r.length));
+      const pad = row => Array.from({ length: cols }, (_, idx) => row[idx] ?? "");
+      const header = "| " + pad(rows[0]).join(" | ") + " |";
+      const sep = "| " + Array.from({ length: cols }, () => "---").join(" | ") + " |";
+      const body = rows.slice(1).map(row => "| " + pad(row).join(" | ") + " |");
+      return "\n" + [header, sep, ...body].join("\n") + "\n\n";
+    }
     function walk(el) {
       if (el.nodeType === Node.TEXT_NODE) return el.nodeValue || "";
       if (el.nodeType !== Node.ELEMENT_NODE) return "";
+      if (el.matches && el.matches(skipSelector)) return "";
       const tag = el.tagName.toLowerCase();
       if (tag === "br") return "\n";
+      const mathAttr = el.getAttribute("data-math");
+      if (mathAttr && (el.classList.contains("math-block") || tag === "math-block")) {
+        return "\n$$\n" + mathAttr.trim() + "\n$$\n";
+      }
+      if (mathAttr && (el.classList.contains("math-inline") || tag === "math-inline")) {
+        return "$" + mathAttr.trim() + "$";
+      }
+      if (el.classList.contains("katex-display") || el.classList.contains("katex")) {
+        const tex = el.querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim();
+        if (tex) return el.classList.contains("katex-display") ? "\n$$\n" + tex + "\n$$\n" : "$" + tex + "$";
+      }
       if (tag === "code-block" || el.classList.contains("code-block")) {
         const code = el.querySelector("pre code, code, pre") || el;
-        const lang = (el.getAttribute("language") || el.getAttribute("data-language") || code.getAttribute("data-language") || code.className.match(/language-([\w+-]+)/)?.[1] || "").trim();
-        const fence = String.fromCharCode(96, 96, 96);
+        const lang = extractLang(el, code);
         return "\n" + fence + lang + "\n" + (code.innerText || code.textContent || "").replace(/\n+$/, "") + "\n" + fence + "\n";
       }
+      if (tag === "table") return serializeTable(el);
       const children = Array.from(el.childNodes).map(walk).join("");
-      const bt = String.fromCharCode(96), fence = bt + bt + bt;
       if (tag === "pre") return "\n" + fence + "\n" + children.replace(/\n+$/, "") + "\n" + fence + "\n";
       if (tag === "code") return bt + children.split(bt).join("\\" + bt) + bt;
       if (tag === "strong" || tag === "b") return "**" + children + "**";
@@ -330,14 +419,17 @@ const CONTENT_JS = String.raw`
       if (tag === "blockquote") return "\n" + children.trim().split("\n").map(line => "> " + line).join("\n") + "\n";
       if (tag === "li") return "\n- " + children.trim();
       if (tag === "ul" || tag === "ol") return children + "\n";
-      if (tag === "td" || tag === "th") return " " + children.trim() + " |";
-      if (tag === "tr") return "|" + children + "\n";
-      if (tag === "table") return "\n" + children + "\n";
       if (/^h[1-6]$/.test(tag)) return "\n" + "#".repeat(Number(tag[1])) + " " + children.trim() + "\n\n";
       if (tag === "p" || tag === "div") return children.trim() ? "\n" + children.trim() + "\n" : children;
       return children;
     }
-    return walk(node).replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim().slice(0, MAX_TEXT);
+    const serialized = walk(root)
+      .replace(/\n*登录 Google 账号可保存聊天记录[\s\S]*$/u, "")
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim()
+      .slice(0, MAX_TEXT);
+    return serialized;
   }
   function responses() { return all(SELECTORS.responseContainers).filter(node => visible(node) && text(node)); }
   function thoughts() { return all(SELECTORS.thoughtContainers).filter(visible).map(text).filter(Boolean).join("\n").slice(0, MAX_TEXT); }
@@ -355,7 +447,21 @@ const CONTENT_JS = String.raw`
     const node = document.querySelector('[aria-label*="Google Account"], [aria-label*="Google 账号"], [data-email]');
     return node ? node.getAttribute("data-email") || node.getAttribute("aria-label") || "" : "";
   }
-  function postPageStatus() { const issue = blocked(); chrome.runtime.sendMessage({ type: "PAGE_STATUS", blockedReason: issue ? issue.reason : "", account: getAccount() }).catch(() => {}); }
+  function scanPassiveMcps() {
+    for (const chip of document.querySelectorAll('[data-mention], mat-chip, .mat-mdc-chip, [class*="mention"]')) {
+      if (visible(chip)) recordDiscoveredMcp(text(chip));
+    }
+  }
+  function postPageStatus() {
+    scanPassiveMcps();
+    const issue = blocked();
+    chrome.runtime.sendMessage({
+      type: "PAGE_STATUS",
+      blockedReason: issue ? issue.reason : "",
+      account: getAccount(),
+      availableMcps: Array.from(discoveredMcps),
+    }).catch(() => {});
+  }
   function queryCount(selector) { return document.querySelectorAll(selector).length; }
   function mediaUrls(root) {
     const output = [];
@@ -370,7 +476,7 @@ const CONTENT_JS = String.raw`
     }
     return output.filter((item, index) => output.findIndex(other => other.url === item.url) === index).slice(0, 24);
   }
-  function focusClearSet(node, value) {
+  function clearComposer(node) {
     node.focus();
     if (node instanceof HTMLTextAreaElement || node instanceof HTMLInputElement) {
       const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), "value")?.set;
@@ -380,42 +486,190 @@ const CONTENT_JS = String.raw`
       node.replaceChildren();
       node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
     }
-    try {
-      const transfer = new DataTransfer(); transfer.setData("text/plain", value);
-      node.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: transfer }));
-    } catch (_) {}
+  }
+  function insertTextAtEnd(node, value) {
+    if (!value) return;
+    node.focus();
     if (node instanceof HTMLTextAreaElement || node instanceof HTMLInputElement) {
-      if (node.value !== value) {
-        const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), "value")?.set;
-        if (setter) setter.call(node, value); else node.value = value;
+      const next = (node.value || "") + value;
+      const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), "value")?.set;
+      if (setter) setter.call(node, next); else node.value = next;
+      node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
+      node.dispatchEvent(new Event("change", { bubbles: true }));
+      return;
+    }
+    const sel = window.getSelection();
+    if (sel) {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+    let inserted = false;
+    try {
+      const transfer = new DataTransfer();
+      transfer.setData("text/plain", value);
+      inserted = node.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: transfer })) && (node.textContent || "").includes(value);
+    } catch (_) {}
+    if (!inserted) {
+      const ok = document.execCommand("insertText", false, value);
+      if (!ok || !(node.textContent || "").includes(value.trim())) {
+        node.appendChild(document.createTextNode(value));
       }
-    } else if (!(node.textContent || "").includes(value)) {
-      document.execCommand("insertText", false, value);
-      if (!(node.textContent || "").includes(value)) node.textContent = value;
     }
     node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
     node.dispatchEvent(new Event("change", { bubbles: true }));
   }
+  function focusClearSet(node, value) {
+    clearComposer(node);
+    insertTextAtEnd(node, value);
+  }
+  async function selectExecutionMode(mode) {
+    const target = mode === "chat" ? "chat" : "task";
+    const taskRe = /(?:^|[\s·•])(?:任务模式|任务|task\s*mode|tasks|agent\s*mode|agent)(?:$|[\s·•])/iu;
+    const chatRe = /(?:^|[\s·•])(?:对话模式|对话|chat\s*mode|chat)(?:$|[\s·•])/iu;
+    const isActive = el =>
+      el.getAttribute("aria-pressed") === "true" ||
+      el.getAttribute("aria-checked") === "true" ||
+      el.getAttribute("aria-selected") === "true" ||
+      el.getAttribute("data-selected") === "true" ||
+      el.classList.contains("selected") ||
+      el.classList.contains("active");
+    const composerRoot = first(SELECTORS.composer)?.closest("form, rich-textarea, .input-area-container, [data-test-id*='composer']") || document;
+    const activeChip = Array.from(composerRoot.querySelectorAll('button, [role="button"], mat-chip, .mat-mdc-chip'))
+      .find(el => visible(el) && taskRe.test(labelOf(el)) && (isActive(el) || !!el.querySelector('[aria-label*="Remove"], [aria-label*="移除"], [aria-label*="取消"], [aria-label*="Close"]')));
+    const candidates = Array.from(document.querySelectorAll([
+      '[data-test-id*="task"]',
+      '[data-test-id*="agent"]',
+      '[role="tab"]',
+      'button',
+      '[role="button"]',
+      '[role="menuitemcheckbox"]',
+      '[role="menuitemradio"]',
+    ].join(","))).filter(visible);
+    if (target === "task") {
+      if (activeChip) return;
+      const direct = candidates.find(el => taskRe.test(labelOf(el)));
+      if (direct) {
+        if (!isActive(direct)) { direct.click(); await sleep(180); }
+        return;
+      }
+      const toolsTrigger = Array.from(composerRoot.querySelectorAll('button, [role="button"]'))
+        .find(el => visible(el) && /(?:^|\s)(?:工具|tools)(?:\s|$)/iu.test(labelOf(el)));
+      if (toolsTrigger) {
+        toolsTrigger.click();
+        await sleep(180);
+        const item = Array.from(document.querySelectorAll('[role="menuitemcheckbox"], [role="menuitemradio"], [role="menuitem"], [role="option"], mat-menu-item, .mat-mdc-menu-item'))
+          .find(el => visible(el) && taskRe.test(labelOf(el)));
+        if (item && !isActive(item)) {
+          item.click();
+          await sleep(150);
+        } else {
+          document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        }
+      }
+      return;
+    }
+    if (activeChip) {
+      const dismissBtn = activeChip.querySelector('[aria-label*="Remove"], [aria-label*="移除"], [aria-label*="取消"], [aria-label*="Close"], button');
+      (dismissBtn || activeChip).click();
+      await sleep(150);
+      return;
+    }
+    const chatBtn = candidates.find(el => chatRe.test(labelOf(el)));
+    if (chatBtn && !isActive(chatBtn)) { chatBtn.click(); await sleep(150); return; }
+    const activeTask = candidates.find(el => taskRe.test(labelOf(el)) && isActive(el));
+    if (activeTask) { activeTask.click(); await sleep(150); }
+  }
   async function selectModel(model) {
-    if (!model || model === "auto") return;
-    const button = Array.from(document.querySelectorAll("button,[role=button]")).find(node => visible(node) && /model|模型|gemini/i.test((node.getAttribute("aria-label") || "") + " " + text(node)));
+    if (!model) return;
+    const tierPatterns = {
+      auto: [/自动|\bauto\b/i],
+      fast: [/快速|\bfast\b|\bflash\b/i],
+      thinking: [/思考|\bthinking\b|\breason/i],
+      pro: [/\bpro\b/i],
+    };
+    const variants = tierPatterns[model];
+    if (!variants) return;
+    const triggerSelectors = [
+      'bard-mode-switcher button',
+      '[data-test-id="bard-mode-menu-button"]',
+      '[data-test-id*="mode-menu"]',
+      '.input-area-switch button',
+    ];
+    let button = first(triggerSelectors);
+    if (!button) {
+      const modelLabelRe = /auto|自动|fast|快速|flash|thinking|思考|\bpro\b|2\.5|3\.0|gemini|model|模型/i;
+      const composerRoot = first(SELECTORS.composer)?.closest("form, .input-area-container, [data-test-id*='composer']") || document;
+      button = Array.from(composerRoot.querySelectorAll('[aria-haspopup="menu"], [aria-haspopup="listbox"], button, [role="button"]'))
+        .find(node => visible(node) && modelLabelRe.test(labelOf(node)))
+        || Array.from(document.querySelectorAll('[aria-haspopup="menu"], [aria-haspopup="listbox"]'))
+          .find(node => visible(node) && modelLabelRe.test(labelOf(node)));
+    }
     if (!button) return;
-    button.click(); await sleep(200);
-    const variants = model === "fast" ? [/fast|快速/i, /flash/i] : model === "thinking" ? [/thinking|思考/i, /reason/i] : model === "pro" ? [/pro/i] : [/auto/i];
+    const currentLabel = labelOf(button);
+    if (variants.some(pattern => pattern.test(currentLabel))) return;
+    if (model === "auto" && !/fast|快速|flash|thinking|思考|\bpro\b/i.test(currentLabel)) return;
+    button.click();
+    await sleep(220);
+    const menuItems = Array.from(document.querySelectorAll(
+      '[role="menuitem"], [role="menuitemradio"], [role="option"], mat-menu-item, .mat-mdc-menu-item'
+    )).filter(visible);
     for (const pattern of variants) {
-      const choice = Array.from(document.querySelectorAll('[role="menuitem"],[role="option"],button')).find(node => visible(node) && pattern.test(text(node) + " " + (node.getAttribute("aria-label") || "")));
-      if (choice) { choice.click(); return; }
+      const choice = menuItems.find(node => pattern.test(labelOf(node)));
+      if (choice) {
+        const alreadySelected = choice.getAttribute("aria-checked") === "true" || choice.getAttribute("aria-selected") === "true";
+        if (!alreadySelected) choice.click();
+        else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        await sleep(140);
+        return;
+      }
     }
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   }
   async function selectThinking(level) {
     if (!level || level === "auto") return;
-    const trigger = Array.from(document.querySelectorAll("button,[role=button]")).find(node => visible(node) && /thinking|深度|思考/i.test((node.getAttribute("aria-label") || "") + " " + text(node)));
+    const trigger = Array.from(document.querySelectorAll("button,[role=button]")).find(node =>
+      visible(node) &&
+      !node.closest("bard-mode-switcher") &&
+      /thinking\s*level|思考深度|深度思考/i.test(labelOf(node))
+    );
     if (!trigger) return;
     trigger.click(); await sleep(150);
     const pattern = level === "high" ? /high|deep|深度/i : /standard|normal|标准/i;
-    const choice = Array.from(document.querySelectorAll('[role="menuitem"],[role="option"],button')).find(node => visible(node) && pattern.test(text(node) + " " + (node.getAttribute("aria-label") || "")));
+    const choice = Array.from(document.querySelectorAll('[role="menuitem"],[role="option"],button')).find(node => visible(node) && pattern.test(labelOf(node)));
     if (choice) choice.click(); else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  }
+  async function attachMcpMentions(composer, mcpHandles) {
+    clearComposer(composer);
+    const handles = Array.isArray(mcpHandles) ? mcpHandles.map(item => String(item || "").trim()).filter(Boolean) : [];
+    if (!handles.length) return;
+    const optionSelector = '[role="listbox"] [role="option"], mat-option, .mat-mdc-option, [data-test-id*="mention"], [role="menuitem"]';
+    for (const handle of handles) {
+      const cleanHandle = handle.replace(/^@+/, "").trim();
+      if (!cleanHandle) continue;
+      const targetNorm = normalizeMcpName(cleanHandle);
+      insertTextAtEnd(composer, "@" + cleanHandle);
+      let matched = null;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        await sleep(60);
+        const options = Array.from(document.querySelectorAll(optionSelector)).filter(visible);
+        for (const opt of options) recordDiscoveredMcp(labelOf(opt));
+        matched = options.find(opt => {
+          const optNorm = normalizeMcpName(labelOf(opt));
+          return optNorm === targetNorm || optNorm.includes(targetNorm);
+        }) || null;
+        if (matched) break;
+      }
+      if (matched) {
+        matched.click();
+        await sleep(120);
+      } else {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        insertTextAtEnd(composer, " ");
+      }
+    }
   }
   async function attachReferences(refs) {
     if (!refs || refs.length === 0) return;
@@ -448,12 +702,14 @@ const CONTENT_JS = String.raw`
     const beforeResponses = responses(), beforeUsers = queryCount("user-query"), beforeMedia = new Set(beforeResponses.flatMap(mediaUrls).map(item => item.url));
     const beforeLast = beforeResponses.at(-1), beforeLastText = beforeLast ? markdown(beforeLast) : "";
     try {
+      await selectExecutionMode(task.mode || "task");
       await selectModel(task.model);
       await selectThinking(task.thinking);
       await attachReferences(task.refs || []);
       const workspace = typeof task.workspacePrefix === "string" ? task.workspacePrefix : "";
       const prompt = workspace + String(task.prompt || "");
-      focusClearSet(composer, prompt);
+      await attachMcpMentions(composer, task.mcpHandles || []);
+      insertTextAtEnd(composer, prompt);
       await sleep(100);
       const send = first(SELECTORS.sendButton);
       if (!send) throw new Error("send_button_unavailable");

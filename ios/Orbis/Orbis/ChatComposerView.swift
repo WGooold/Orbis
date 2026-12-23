@@ -305,7 +305,9 @@ struct ChatComposerView: View, Equatable {
                                 }.font(.orbisCaption()).frame(minHeight: 32)
                                     .foregroundStyle(permissions.tone == "problem" ? p.error : accent)
                                     .contentShape(Rectangle().inset(by: -6))
-                            }.buttonStyle(.plain).accessibilityLabel(L10n.tr("会话权限：{0}", L10n.hostSummary(permissions.summary)))
+                            }.buttonStyle(.plain)
+                                .accessibilityIdentifier("chat-permissions-button")
+                                .accessibilityLabel(L10n.tr("会话权限：{0}", L10n.hostSummary(permissions.summary)))
                         }
                         .padding(.horizontal, 20).padding(.top, 4)
                     }
@@ -333,7 +335,9 @@ struct ChatComposerView: View, Equatable {
                                 }.font(.orbisCaption()).frame(minHeight: 32)
                                     .foregroundStyle(permissions.tone == "problem" ? p.error : accent)
                                     .contentShape(Rectangle().inset(by: -6))
-                            }.buttonStyle(.plain).accessibilityLabel(L10n.tr("会话权限：{0}", L10n.hostSummary(permissions.summary)))
+                            }.buttonStyle(.plain)
+                                .accessibilityIdentifier("chat-permissions-button")
+                                .accessibilityLabel(L10n.tr("会话权限：{0}", L10n.hostSummary(permissions.summary)))
                         }
                     }.frame(minHeight: 32).padding(.horizontal, 20).padding(.top, 6)
                 }
