@@ -14,8 +14,16 @@ import {
   createBotFleetGeminiMcpOrchestrator,
 } from "./agent-orchestration-tools.js";
 import { LocalGeminiMcpServer } from "./http-handler.js";
-import { MCP_TOOL_DEFINITIONS } from "./mcp-tools.js";
+import { MCP_TOOL_DEFINITIONS, type McpToolResult } from "./mcp-tools.js";
 import { GeminiMcpService } from "./service.js";
+
+function expectTextContent(result: McpToolResult): string {
+  const block = result.content[0];
+  if (!block || block.type !== "text") {
+    throw new Error("Expected first MCP content block to be text");
+  }
+  return block.text;
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -56,9 +64,15 @@ function createSyntheticHostHarness(repoDir: string): SyntheticHostHarness {
     dispatchableAgents: () => ["codex", "claude", "pi"],
     listKnownDirectories: async () => [repoDir],
     listSessions: async () =>
-      [...sessions.values()].map(({ transcript: _t, ...summary }) => summary),
+      [...sessions.values()].map(({ transcript, ...summary }) => {
+        void transcript;
+        return summary;
+      }),
     listReadRuntimes: async () =>
-      [...sessions.values()].map(({ transcript: _t, ...summary }) => summary),
+      [...sessions.values()].map(({ transcript, ...summary }) => {
+        void transcript;
+        return summary;
+      }),
     runtimeStatus: (runtimeId, sessionId) => {
       const hit =
         (runtimeId ? sessions.get(runtimeId) : undefined) ??
@@ -167,7 +181,7 @@ function createSyntheticHostHarness(repoDir: string): SyntheticHostHarness {
         status: live.status === "running" ? "running" : live.status === "needs_you" ? "needs_you" : "idle",
         pendingPrompt: null,
         entries: live.transcript.map((m) => ({ role: m.role, text: m.text })),
-        availability: "ready",
+        availability: "verified",
       };
     },
     listApprovals: async ({ runtimeId }) => (runtimeId ? approvals.get(runtimeId) ?? [] : []),
@@ -231,7 +245,7 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
   });
 
   it("exposes 7 consolidated agent_* tools with period-safe deferred-catalog first sentences, clean JSON Schemas, and zero collisions", () => {
-    const baseNames = new Set(MCP_TOOL_DEFINITIONS.map((t) => t.name));
+    const baseNames = new Set<string>(MCP_TOOL_DEFINITIONS.map((t) => t.name));
     expect(AGENT_ORCHESTRATION_MCP_TOOL_DEFINITIONS.map((t) => t.name)).toEqual([
       "agent_radar",
       "agent_dispatch",
@@ -857,7 +871,7 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
       ],
     });
     expect(batchRes.isError).not.toBe(true);
-    const batch = JSON.parse(batchRes.content[0]!.text!) as {
+    const batch = JSON.parse(expectTextContent(batchRes)) as {
       ok: boolean;
       playbook?: string[];
       formationSize: number;
@@ -957,7 +971,7 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
 
     const waitedAllRes = await waitAllPromise;
     expect(waitedAllRes.isError).not.toBe(true);
-    const waitedAll = JSON.parse(waitedAllRes.content[0]!.text!) as {
+    const waitedAll = JSON.parse(expectTextContent(waitedAllRes)) as {
       status: string;
       allSettled: boolean;
       completedIds: string[];
