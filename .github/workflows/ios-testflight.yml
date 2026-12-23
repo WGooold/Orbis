@@ -39,8 +39,9 @@ concurrency:
 jobs:
   testflight:
     # Production distribution runs only from reviewed main; resume always targets the explicit build.
+    # status/resume only call the App Store Connect REST API via Node.js and do not require Xcode/macOS.
     if: github.ref == 'refs/heads/main'
-    runs-on: macos-15
+    runs-on: ${{ (inputs.operation == 'status' || inputs.operation == 'resume') && 'ubuntu-latest' || 'macos-15' }}
     timeout-minutes: 55
     env:
       IOS_VERSION: ${{ inputs.version }}
