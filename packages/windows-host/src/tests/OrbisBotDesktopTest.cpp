@@ -334,6 +334,81 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(controller.geminiMcpState() == QString("off") && !controller.busy(), 10000);
         QTRY_VERIFY(!geminiUrlField->isVisible());
 
+        // Exercise Gemini MCP Agent Orchestration UI surfaces (live task panel on page 9, sidebar lighting when built-in Bot is OFF,
+        // workbench "Gemini MCP" micro-badge, and one-click session preview jump to page 7)
+        auto *orchCard = findVisualItem(window->contentItem(), "geminiMcpOrchestrationCard");
+        auto *orchSummaryText = findVisualItem(window->contentItem(), "geminiMcpOrchestrationSummaryText");
+        auto *orchEmpty = findVisualItem(window->contentItem(), "geminiMcpOrchestrationEmpty");
+        QVERIFY(orchCard && !orchCard->isVisible());
+
+        QVERIFY(QMetaObject::invokeMethod(orchestrationToggle, "clicked"));
+        QTRY_VERIFY(controller.geminiMcpAgentOrchestrationEnabled() && !controller.busy());
+        QTRY_VERIFY(orchCard->isVisible() && orchEmpty && orchEmpty->isVisible());
+        QVERIFY(orchSummaryText);
+        QCOMPARE(orchSummaryText->property("text").toString(), QStringLiteral("等待派工"));
+
+        const QJsonObject savedBotBeforeMcpUi = QJsonObject::fromVariantMap(controller.hostBot());
+        QJsonObject mcpDisabledBotSnap = savedBotBeforeMcpUi;
+        mcpDisabledBotSnap.insert("enabled", false);
+        mcpDisabledBotSnap.insert("status", QStringLiteral("running"));
+        mcpDisabledBotSnap.insert("runningCount", 1);
+        mcpDisabledBotSnap.insert("needsYouCount", 0);
+        mcpDisabledBotSnap.insert("items", QJsonArray{
+            QJsonObject{
+                {"id", "mcp-task-1"},
+                {"title", "隔离工作树重构认证模块"},
+                {"repoPath", "/repo/orbis"},
+                {"cwd", "/repo/wt/mcp-task-1"},
+                {"branch", "mcp/auth-refactor"},
+                {"agentKind", "codex"},
+                {"sessionId", "s-mcp-1"},
+                {"runtimeId", "codex:s-mcp-1"},
+                {"status", "running"},
+                {"origin", "dispatched"},
+                {"orchestrator", "gemini_mcp"},
+                {"round", 1},
+                {"activitySummary", "正在运行单元测试"},
+                {"diffAdditions", 42},
+                {"diffDeletions", 7},
+                {"createdAt", nowMs - 15000},
+                {"updatedAt", nowMs - 1000}
+            }
+        });
+        controller.receiveLine(QJsonObject{{"event", "hostBot"}, {"snapshot", mcpDisabledBotSnap}});
+
+        QTRY_COMPARE(orchSummaryText->property("text").toString(), QStringLiteral("1 个执行中"));
+        QVERIFY(!orchEmpty->isVisible());
+        auto *mcpTaskRow = findVisualItem(window->contentItem(), "geminiMcpTaskRow-mcp-task-1");
+        auto *openMcpTaskBtn = findVisualItem(window->contentItem(), "openGeminiMcpTaskBtn-mcp-task-1");
+        QTRY_VERIFY(mcpTaskRow && mcpTaskRow->isVisible() && openMcpTaskBtn && openMcpTaskBtn->isVisible());
+
+        // Sidebar Orbis Bot spotlight lights up as "running" / "1 个运行中" even when built-in Bot is disabled
+        QCOMPARE(botNavBtn->property("botMascotState").toString(), QStringLiteral("running"));
+        QCOMPARE(botNavBtn->property("botStatusCaption").toString(), QStringLiteral("1 个运行中"));
+
+        // Clicking "查看会话" on the Gemini MCP page jumps to Workbench (page 7), displays external MCP status & micro-badge, and opens itemPreview
+        QVERIFY(QMetaObject::invokeMethod(openMcpTaskBtn, "clicked"));
+        QTRY_COMPARE(window->property("page").toInt(), 7);
+        QTRY_VERIFY_WITH_TIMEOUT((botPane = findVisualItem(window->contentItem(), "orbisBotPane")) != nullptr
+                                 && botPane->isVisible()
+                                 && botPane->property("loadedRevision").toInt() >= 0, 10000);
+        auto *mcpBotStatusLbl = findVisualItem(botPane, "botStatusLabel");
+        auto *mcpItemBadge = findVisualItem(botPane, "botItemOrchestrator_mcp-task-1");
+        auto *mcpItemPreview = botPane->findChild<QObject *>("botItemPreview");
+        QTRY_VERIFY(mcpBotStatusLbl && mcpItemBadge && mcpItemBadge->isVisible() && mcpItemPreview && mcpItemPreview->property("visible").toBool());
+        QCOMPARE(mcpBotStatusLbl->property("text").toString(), QStringLiteral("1 项进行中 · MCP"));
+        QCOMPARE(mcpItemBadge->property("text").toString(), QStringLiteral("Gemini MCP"));
+        QCOMPARE(mcpItemPreview->property("itemId").toString(), QStringLiteral("mcp-task-1"));
+        QCOMPARE(mcpItemPreview->property("itemOrchestrator").toString(), QStringLiteral("gemini_mcp"));
+        QMetaObject::invokeMethod(mcpItemPreview, "close");
+        QTRY_VERIFY(!mcpItemPreview->property("visible").toBool());
+
+        // Reset orchestration toggle & restore real Bot snapshot before continuing Bot page tests
+        controller.setGeminiMcpAgentOrchestrationEnabled(false);
+        QTRY_VERIFY(!controller.geminiMcpAgentOrchestrationEnabled() && !controller.busy());
+        controller.receiveLine(QJsonObject{{"event", "hostBot"}, {"snapshot", savedBotBeforeMcpUi}});
+        QTRY_COMPARE(controller.hostBot().value("enabled").toBool(), savedBotBeforeMcpUi.value("enabled").toBool());
+
         // Return to Bot page (page 7) to test per-bot Settings & per-bot SOUL.md / MEMORY.md across multiple bots
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
                           botNavBtn->mapToScene(botNavBtn->boundingRect().center()).toPoint());

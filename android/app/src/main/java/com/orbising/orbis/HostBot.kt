@@ -217,8 +217,10 @@ data class BotDispatchItemUi(
     val diffAdditions: Int? = null,
     val diffDeletions: Int? = null,
     val pendingAction: BotPendingActionUi? = null,
+    val orchestrator: String? = null,
 ) {
     val isWatched: Boolean get() = origin == "watched"
+    val isGeminiMcp: Boolean get() = orchestrator == "gemini_mcp"
 }
 
 data class BotCollabArtifactUi(
@@ -697,6 +699,7 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
             diffAdditions = row["diffAdditions"]?.jsonPrimitive?.intOrNull,
             diffDeletions = row["diffDeletions"]?.jsonPrimitive?.intOrNull,
             pendingAction = parseBotPendingAction(row["pendingAction"] as? JsonObject),
+            orchestrator = row["orchestrator"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
         )
     }
     val managedRuntimes = buildSet {

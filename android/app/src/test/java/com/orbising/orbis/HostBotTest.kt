@@ -552,6 +552,7 @@ class HostBotTest {
                 add(buildJsonObject {
                     put("id", "item-1")
                     put("origin", "dispatched")
+                    put("orchestrator", "gemini_mcp")
                     put("round", 2)
                     put("title", "修复登录跳转")
                     put("repoPath", "/repo/app")
@@ -597,6 +598,9 @@ class HostBotTest {
         assertNotNull(parsed)
         assertEquals(4, parsed!!.revision)
         assertEquals(listOf("已派发", "仅本次"), parsed.items.first().activityLog)
+        assertEquals("gemini_mcp", parsed.items.first().orchestrator)
+        assertTrue(parsed.items.first().isGeminiMcp)
+        assertFalse(parsed.items.last().isGeminiMcp)
         assertTrue(parsed.items.last().activityLog.isEmpty())
         assertEquals("high", parsed.thinkingLevel)
         assertEquals("Claude Sonnet 4", parsed.modelLabel)

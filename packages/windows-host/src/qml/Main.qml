@@ -1181,8 +1181,13 @@ ApplicationWindow {
         releaseResources()
     }
     property bool restoringState: false
+    property string pendingInspectBotItemId: ""
     onActiveChanged: if (active) host.checkUpdatesIfStale()
-    function selectPage(index) { if (index < 0 || index >= pageNames.length) index = 0; if (page !== index) { page = index; if (window.motionEnabled && !window.restoringState) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 2) host.checkAgentUpdatesIfStale(); else if (index === 3) settingsPane.load(); else if (index === 6) host.loadExtensions(); else if (index === 7) host.loadBot(); else if (index === 8) { if (!host.tokenUsage || !host.tokenUsage.summary) host.loadTokenUsage({ range: window.usageRange, agent: window.usageAgent, model: window.usageModel, sync: false }); host.loadTokenUsage({ range: window.usageRange, agent: window.usageAgent, model: window.usageModel, sync: true, minSyncIntervalMs: 15000 }) } }
+    function openWorkbenchItemPreview(itemId) {
+        pendingInspectBotItemId = String(itemId || "")
+        selectPage(7)
+    }
+    function selectPage(index) { if (index < 0 || index >= pageNames.length) index = 0; if (page !== index) { page = index; if (window.motionEnabled && !window.restoringState) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 2) host.checkAgentUpdatesIfStale(); else if (index === 3) settingsPane.load(); else if (index === 6) host.loadExtensions(); else if (index === 7) host.loadBot(); else if (index === 8) { if (!host.tokenUsage || !host.tokenUsage.summary) host.loadTokenUsage({ range: window.usageRange, agent: window.usageAgent, model: window.usageModel, sync: false }); host.loadTokenUsage({ range: window.usageRange, agent: window.usageAgent, model: window.usageModel, sync: true, minSyncIntervalMs: 15000 }) } else if (index === 9 && (!host.hostBot || host.hostBot.revision === undefined)) host.loadBot() }
     function closeProviderEditor() { providerDialog.close() }
     function requestCloseProviderEditor() { if (providerFormDirty) discardProviderDialog.open(); else closeProviderEditor() }
     function setProviderEditorMode(nativeMode) {
@@ -1858,17 +1863,17 @@ ApplicationWindow {
                     readonly property var board: Workbench.project(botSnap.items || [], botSnap.collabGroups || [], botSnap.allowApprovalDelegation === true)
                     readonly property int botRunning: board.running
                     readonly property int botNeedsYou: board.personal
-                    readonly property string botMascotState: !botEnabled ? "offline"
-                        : botNeedsYou > 0 ? "needs_you"
-                        : (botRunning > 0 || botSnap.status === "running") ? "running" : "idle"
-                    readonly property string botStatusCaption: !botEnabled ? "未启用"
-                        : botNeedsYou > 0 ? (botNeedsYou + " 项待确认")
+                    readonly property string botMascotState: botNeedsYou > 0 ? "needs_you"
+                        : (botRunning > 0 || (botEnabled && botSnap.status === "running")) ? "running"
+                        : !botEnabled ? "offline" : "idle"
+                    readonly property string botStatusCaption: botNeedsYou > 0 ? (botNeedsYou + " 项待确认")
                         : botRunning > 0 ? (botRunning + " 个运行中")
+                        : !botEnabled ? "未启用"
                         : botSnap.status === "running" ? "运行中"
                         : board.items.length + board.groups.length > 0 ? "工作台 " + (board.items.length + board.groups.length) + " 项" : "空闲"
-                    readonly property color botStatusColor: !botEnabled ? Theme.inkFaint
-                        : botNeedsYou > 0 ? Theme.warning
-                        : (botRunning > 0 || botSnap.status === "running") ? Theme.success : Theme.inkMuted
+                    readonly property color botStatusColor: botNeedsYou > 0 ? Theme.warning
+                        : (botRunning > 0 || (botEnabled && botSnap.status === "running")) ? Theme.success
+                        : !botEnabled ? Theme.inkFaint : Theme.inkMuted
                     property real selectionProgress: window.page === 7 || down ? 1 : 0
                     Behavior on selectionProgress { enabled: window.motionEnabled; NumberAnimation { duration: Theme.durSelection; easing.type: Easing.OutCubic } }
                     Accessible.role: Accessible.PageTab
@@ -5190,6 +5195,8 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         sourceComponent: OrbisBotPane {
                             controller: host
+                            pendingInspectItemId: window.pendingInspectBotItemId
+                            onInspectItemConsumed: window.pendingInspectBotItemId = ""
                             onOpenProvidersRequested: window.goAgent("")
                         }
                     }
@@ -5222,10 +5229,69 @@ ApplicationWindow {
                         Layout.fillWidth: true; spacing: 20
                         property bool urlCopied: false
                         property bool codeCopied: false
+                        readonly property var allMcpItems: {
+                            var raw = (host && host.hostBot && host.hostBot.items && host.hostBot.items.length !== undefined) ? host.hostBot.items : []
+                            var matched = []
+                            for (var i = 0; i < raw.length; ++i) {
+                                var it = raw[i]
+                                if (it && it.orchestrator === "gemini_mcp") matched.push(it)
+                            }
+                            matched.sort(function(a, b) {
+                                var rank = function(s) { return s === "needs_you" ? 0 : s === "running" ? 1 : s === "failed" ? 2 : 3 }
+                                var dr = rank(a.status) - rank(b.status)
+                                if (dr !== 0) return dr
+                                return Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)
+                            })
+                            return matched
+                        }
+                        readonly property var mcpDispatchedItems: allMcpItems.slice(0, 8)
+                        readonly property int mcpTotalCount: allMcpItems.length
+                        readonly property int mcpRunningCount: {
+                            var n = 0
+                            for (var i = 0; i < allMcpItems.length; ++i) if (allMcpItems[i].status === "running") ++n
+                            return n
+                        }
+                        readonly property int mcpNeedsYouCount: {
+                            var n = 0
+                            for (var i = 0; i < allMcpItems.length; ++i) if (allMcpItems[i].status === "needs_you") ++n
+                            return n
+                        }
                         function formatMcpClientTime(ms) {
                             var n = Number(ms || 0)
                             if (!isFinite(n) || n <= 0) return ""
                             return new Date(n).toLocaleString(Qt.locale(), "MM-dd hh:mm")
+                        }
+                        function mcpTaskStatusText(it) {
+                            if (!it) return ""
+                            var watched = it.origin === "watched"
+                            if (it.status === "needs_you") return "待确认"
+                            if (it.status === "running") return watched ? "跟踪中" : "执行中"
+                            if (it.status === "failed") return "异常待检"
+                            return watched ? "原会话就绪" : "已交卷"
+                        }
+                        function mcpTaskStatusColor(it) {
+                            if (!it) return Theme.inkMuted
+                            if (it.status === "needs_you") return Theme.warning
+                            if (it.status === "running") return Theme.success
+                            if (it.status === "failed") return Theme.danger
+                            return Theme.accent
+                        }
+                        function mcpShortPath(p) {
+                            var s = String(p || "").trim()
+                            if (!s) return ""
+                            var parts = s.replace(/\\/g, "/").replace(/\/+$/, "").split("/")
+                            return parts.length >= 2 ? (parts[parts.length - 2] + "/" + parts[parts.length - 1]) : parts[parts.length - 1]
+                        }
+                        function mcpTaskDetail(it) {
+                            if (!it) return ""
+                            if (it.status === "needs_you") {
+                                var p = (it.pendingAction && it.pendingAction.prompt) ? String(it.pendingAction.prompt) : String(it.pendingPrompt || "")
+                                return p.trim() || "等待你的确认"
+                            }
+                            var act = String(it.activitySummary || "").trim()
+                            if (it.status === "running" && act.length > 0) return act
+                            var sum = String(it.summary || "").trim()
+                            return sum.length > 0 ? sum : act
                         }
                         Timer { id: geminiUrlCopiedTimer; interval: 1800; onTriggered: geminiMcpPage.urlCopied = false }
                         Timer { id: geminiCodeCopiedTimer; interval: 1800; onTriggered: geminiMcpPage.codeCopied = false }
@@ -5661,6 +5727,215 @@ ApplicationWindow {
                                                             onClicked: host.revokeGeminiMcpClient(String(clientRow.modelData.id || ""))
                                                         }
                                                     }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Card {
+                            id: geminiMcpOrchestrationCard
+                            objectName: "geminiMcpOrchestrationCard"
+                            visible: host.geminiMcpAgentOrchestrationEnabled || geminiMcpPage.mcpTotalCount > 0
+                            Layout.fillWidth: true
+                            ColumnLayout {
+                                anchors.fill: parent; spacing: 14
+                                RowLayout {
+                                    Layout.fillWidth: true; spacing: 10
+                                    Heading { text: "MCP 编排任务" }
+                                    Rectangle {
+                                        objectName: "geminiMcpOrchestrationSummaryPill"
+                                        implicitHeight: 24
+                                        implicitWidth: Theme.capsuleWidth(24, mcpOrchPillRow.implicitWidth, true, false, 4, 0)
+                                        radius: 12
+                                        color: geminiMcpPage.mcpNeedsYouCount > 0
+                                            ? Qt.alpha(Theme.warning, Theme.dark ? 0.2 : 0.12)
+                                            : geminiMcpPage.mcpRunningCount > 0
+                                                ? Qt.alpha(Theme.success, Theme.dark ? 0.2 : 0.12)
+                                                : geminiMcpPage.mcpTotalCount > 0
+                                                    ? Qt.alpha(Theme.accent, Theme.dark ? 0.18 : 0.10)
+                                                    : Qt.alpha(Theme.ink, Theme.dark ? 0.1 : 0.06)
+                                        RowLayout {
+                                            id: mcpOrchPillRow
+                                            anchors.centerIn: parent; spacing: 6
+                                            StatusDot {
+                                                diameter: 7
+                                                color: geminiMcpPage.mcpNeedsYouCount > 0 ? Theme.warning
+                                                    : geminiMcpPage.mcpRunningCount > 0 ? Theme.success
+                                                    : geminiMcpPage.mcpTotalCount > 0 ? Theme.accent
+                                                    : Theme.inkFaint
+                                                syncing: geminiMcpPage.mcpNeedsYouCount === 0 && geminiMcpPage.mcpRunningCount > 0
+                                            }
+                                            Label {
+                                                objectName: "geminiMcpOrchestrationSummaryText"
+                                                font.pixelSize: 12
+                                                font.weight: Font.Medium
+                                                font.features: ({ "tnum": 1 })
+                                                color: geminiMcpPage.mcpNeedsYouCount > 0 ? Theme.warning
+                                                    : geminiMcpPage.mcpRunningCount > 0 ? Theme.success
+                                                    : geminiMcpPage.mcpTotalCount > 0 ? Theme.accent
+                                                    : Theme.inkMuted
+                                                text: geminiMcpPage.mcpNeedsYouCount > 0 ? (geminiMcpPage.mcpNeedsYouCount + " 项待确认")
+                                                    : geminiMcpPage.mcpRunningCount > 0 ? (geminiMcpPage.mcpRunningCount + " 个执行中")
+                                                    : geminiMcpPage.mcpTotalCount > 0 ? ("共 " + geminiMcpPage.mcpTotalCount + " 项")
+                                                    : "等待派工"
+                                            }
+                                        }
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                    ActionButton {
+                                        objectName: "openWorkbenchFromGeminiMcpBtn"
+                                        symbol: "open_in_new"
+                                        text: "打开工作台"
+                                        primary: geminiMcpPage.mcpNeedsYouCount > 0
+                                        implicitHeight: 34
+                                        font.pixelSize: Theme.caption
+                                        onClicked: window.selectPage(7)
+                                    }
+                                }
+
+                                Label {
+                                    objectName: "geminiMcpOrchestrationEmpty"
+                                    visible: geminiMcpPage.mcpDispatchedItems.length === 0
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.WordWrap
+                                    color: Theme.inkMuted
+                                    font.pixelSize: 12
+                                    text: "尚未收到由 Gemini MCP 派发或跟踪的编码任务。你可以在 Gemini 对话中直接让它巡检仓库、查询订阅配额，或在隔离工作树中并行拉起本机编码 Agent，实时进展与审批会在此处和工作台同步呈现。"
+                                }
+
+                                ColumnLayout {
+                                    objectName: "geminiMcpTasksList"
+                                    visible: geminiMcpPage.mcpDispatchedItems.length > 0
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    Repeater {
+                                        model: geminiMcpPage.mcpDispatchedItems
+                                        delegate: Rectangle {
+                                            id: mcpTaskRow
+                                            required property var modelData
+                                            readonly property bool hasSessionTarget: String(modelData.sessionId || "").trim().length > 0
+                                                || String(modelData.runtimeId || "").trim().length > 0
+                                            readonly property bool hasDiff: modelData.diffAdditions != null || modelData.diffDeletions != null
+                                            readonly property string detailText: geminiMcpPage.mcpTaskDetail(modelData)
+                                            objectName: "geminiMcpTaskRow-" + String(modelData.id || "")
+                                            Layout.fillWidth: true
+                                            implicitHeight: mcpTaskRowLayout.implicitHeight + 22
+                                            radius: Theme.radiusSm
+                                            color: Theme.surfaceLift
+                                            border.width: 1
+                                            border.color: modelData.status === "needs_you"
+                                                ? Qt.alpha(Theme.warning, 0.45)
+                                                : Qt.alpha(Theme.hairline, 0.75)
+
+                                            RowLayout {
+                                                id: mcpTaskRowLayout
+                                                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                                                anchors.leftMargin: 12; anchors.rightMargin: 12
+                                                anchors.topMargin: 11; anchors.bottomMargin: 11
+                                                spacing: 12
+
+                                                AgentMark {
+                                                    kind: String(mcpTaskRow.modelData.agentKind || "codex")
+                                                    Layout.preferredWidth: 22
+                                                    Layout.preferredHeight: 22
+                                                    Layout.alignment: Qt.AlignTop
+                                                    Layout.topMargin: 2
+                                                }
+
+                                                ColumnLayout {
+                                                    Layout.fillWidth: true
+                                                    Layout.minimumWidth: 0
+                                                    spacing: 4
+
+                                                    RowLayout {
+                                                        Layout.fillWidth: true
+                                                        spacing: 10
+                                                        Label {
+                                                            text: String(mcpTaskRow.modelData.title || "")
+                                                            color: Theme.ink
+                                                            font.pixelSize: Theme.label
+                                                            font.weight: Font.DemiBold
+                                                            elide: Text.ElideRight
+                                                            Layout.fillWidth: true
+                                                            Layout.minimumWidth: 0
+                                                        }
+                                                        StatusLabel {
+                                                            text: geminiMcpPage.mcpTaskStatusText(mcpTaskRow.modelData)
+                                                            color: geminiMcpPage.mcpTaskStatusColor(mcpTaskRow.modelData)
+                                                            dotColor: geminiMcpPage.mcpTaskStatusColor(mcpTaskRow.modelData)
+                                                            idle: mcpTaskRow.modelData.status === "completed" || mcpTaskRow.modelData.status === "failed"
+                                                            syncing: mcpTaskRow.modelData.status === "running"
+                                                            font.pixelSize: Theme.caption
+                                                            font.weight: Font.DemiBold
+                                                        }
+                                                    }
+
+                                                    Flow {
+                                                        Layout.fillWidth: true
+                                                        spacing: 8
+                                                        Label {
+                                                            text: AgentCatalog.botDisplayName(String(mcpTaskRow.modelData.agentKind || ""))
+                                                            color: Theme.agent(String(mcpTaskRow.modelData.agentKind || "codex"))
+                                                            font.pixelSize: Theme.caption
+                                                            font.weight: Font.DemiBold
+                                                        }
+                                                        Label {
+                                                            visible: mcpTaskRow.modelData.origin === "watched"
+                                                            text: "跟踪会话"
+                                                            color: Theme.inkMuted
+                                                            font.pixelSize: Theme.caption
+                                                        }
+                                                        Label {
+                                                            text: String(mcpTaskRow.modelData.branch || geminiMcpPage.mcpShortPath(mcpTaskRow.modelData.cwd || ""))
+                                                            visible: text.length > 0
+                                                            color: Theme.inkMuted
+                                                            font.family: "monospace"
+                                                            font.pixelSize: Theme.caption
+                                                            elide: Text.ElideMiddle
+                                                        }
+                                                        Label {
+                                                            visible: mcpTaskRow.hasDiff
+                                                            text: "+" + (mcpTaskRow.modelData.diffAdditions || 0) + " / -" + (mcpTaskRow.modelData.diffDeletions || 0)
+                                                            color: Theme.accent
+                                                            font.family: "monospace"
+                                                            font.pixelSize: Theme.caption
+                                                            font.weight: Font.DemiBold
+                                                            font.features: ({ "tnum": 1 })
+                                                        }
+                                                    }
+
+                                                    Label {
+                                                        visible: mcpTaskRow.detailText.length > 0
+                                                        Layout.fillWidth: true
+                                                        text: mcpTaskRow.detailText
+                                                        textFormat: Text.PlainText
+                                                        color: mcpTaskRow.modelData.status === "needs_you" ? Theme.warning : Theme.inkMuted
+                                                        font.pixelSize: 12
+                                                        elide: Text.ElideRight
+                                                        maximumLineCount: 1
+                                                    }
+                                                }
+
+                                                ActionButton {
+                                                    objectName: "handleGeminiMcpTaskBtn-" + String(mcpTaskRow.modelData.id || "")
+                                                    visible: mcpTaskRow.modelData.status === "needs_you"
+                                                    primary: true
+                                                    implicitHeight: 34
+                                                    font.pixelSize: Theme.caption
+                                                    text: "去确认"
+                                                    onClicked: window.selectPage(7)
+                                                }
+
+                                                ActionButton {
+                                                    objectName: "openGeminiMcpTaskBtn-" + String(mcpTaskRow.modelData.id || "")
+                                                    visible: mcpTaskRow.modelData.status !== "needs_you" && mcpTaskRow.hasSessionTarget
+                                                    implicitHeight: 34
+                                                    font.pixelSize: Theme.caption
+                                                    text: "查看会话"
+                                                    onClicked: window.openWorkbenchItemPreview(String(mcpTaskRow.modelData.id || ""))
                                                 }
                                             }
                                         }

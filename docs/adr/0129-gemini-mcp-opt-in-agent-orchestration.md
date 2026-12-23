@@ -25,12 +25,19 @@ Status: accepted
      - 当本机 Orbis Bot 同样处于开启状态时，由 Gemini MCP 派发或续派的工人标记 `orchestrator = "gemini_mcp"`：工人回合结束或触发审批时正常更新工作台与唤醒 `wait_workers`，但**不触发** `submitForemanPrompt` 后台唤醒内置 Bot 大模型，杜绝双总管争抢与意外 Token 消耗。
    - **管理员模式进程路由隔离**：即使 Gemini MCP 开启了系统管理员权限（`AdminWorker` 独立提权子进程），所有 Agent 编排工具始终在持有用户登录态、供应商凭据与手机同步链路的 Host 主进程内执行。
 
+3. **端到端 UI 来源标识、状态联动与专属实时任务面板**：
+   - **协议透传与工作台来源微标（桌面端 + Android + iOS）**：在 `BotDispatchItemSchema` 新增可选 `orchestrator: "bot" | "gemini_mcp"` 并跨重启持久化；桌面端 `OrbisBotPane`（工作台卡片、协作拓扑组、顶部待确认决策坞与原会话 Diff 预览弹窗）以及 iOS / Android 工作台卡片均对外部编排任务展示轻量的 **`Gemini MCP`** 来源标识。
+   - **内置 Bot 关闭时的全局活跃感知**：当内置 Orbis Bot 未启用（`enabled = false`），但存在由 Gemini MCP 调度的运行中或待审批（`needs_you`）工人时，`BotManager` 快照状态、桌面端左侧边栏入口与顶栏状态、以及 iOS / Android 抽屉与顶栏分身状态均如实点亮 `running` / `needs_you`（如「`1 项进行中 · MCP`」「`1 个等待审批 · MCP`」），空闲后再回到 `offline`（「未启用」），消除审批盲区。
+   - **桌面端「Gemini MCP」页实时编排任务面板（`geminiMcpOrchestrationCard`）**：开启编排或存在外部编排记录时，在「Gemini MCP」页面直接呈现「MCP 编排任务」实时卡片（汇总待确认/执行中计数、Agent 图标、分支、`+N / -M` Diff 与进度摘要），支持一键跳转工作台确认审批或直达对应工人的原会话与改动 Diff 预览。
+
 ## 代码指针
 
+- 协议模型扩展（`BotItemOrchestratorSchema` / `BotDispatchItemSchema`）：`packages/protocol/src/host-bot.ts`
 - Gemini MCP 编排工具定义、Schema、MCP `annotations` 与 `BotFleetManager` 桥接：`packages/host/src/gemini-mcp/agent-orchestration-tools.ts`
 - Gemini MCP 策略持久化、动态 `tools/list` / `initialize` 与进程内路由：`packages/host/src/gemini-mcp/service.ts`、`packages/host/src/gemini-mcp/http-handler.ts`、`packages/host/src/gemini-mcp/mcp-tools.ts`
 - 工作台外部编排生命周期解耦、`orchestrator` 归属隔离与事件驱动 `waitWorkers`：`packages/host/src/bot-manager.ts`、`packages/host/src/bot-fleet.ts`
-- Host 桌面运行时、桥接命令通道与 Qt 6.8 QML「Gemini MCP」开关界面：`packages/host/src/desktop-runtime.ts`、`packages/host/src/desktop-bridge.ts`、`packages/host/src/desktop-command-lanes.ts`、`packages/windows-host/src/HostController.h`、`packages/windows-host/src/HostController.cpp`、`packages/windows-host/src/qml/Main.qml`
+- Host 桌面运行时、桥接命令通道与 Qt 6.8 QML UI（开关、实时编排任务面板、侧边栏联动与工作台来源微标）：`packages/host/src/desktop-runtime.ts`、`packages/host/src/desktop-bridge.ts`、`packages/host/src/desktop-command-lanes.ts`、`packages/windows-host/src/HostController.h`、`packages/windows-host/src/HostController.cpp`、`packages/windows-host/src/qml/Main.qml`、`packages/windows-host/src/qml/OrbisBotPane.qml`
+- 移动端（Android / iOS）工作台来源标识与启停状态联动：`android/app/src/main/java/com/orbising/orbis/HostBot.kt`、`android/app/src/main/java/com/orbising/orbis/OrbisBotViews.kt`、`ios/Orbis/Orbis/HostBot.swift`、`ios/Orbis/Orbis/OrbisBotViews.swift`
 
 ## Verification
 

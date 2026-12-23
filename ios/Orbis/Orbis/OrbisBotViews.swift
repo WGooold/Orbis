@@ -638,9 +638,9 @@ struct OrbisBotTopBar: View {
         let personal = (board?.personalCount ?? 0) > 0
         let count = board?.hintCount ?? 0
         let effectiveStatus: String = {
-            if snap?.enabled == false { return "offline" }
             if personal { return "needs_you" }
-            if (board?.runningCount ?? 0) > 0 || snap?.status == "running" || runtime?.status == "running" { return "running" }
+            if (board?.runningCount ?? 0) > 0 || (snap?.enabled != false && (snap?.status == "running" || runtime?.status == "running")) { return "running" }
+            if snap?.enabled == false { return "offline" }
             return runtime?.status ?? (snap?.status == "needs_you" ? "idle" : snap?.status) ?? "idle"
         }()
         let canSwitchBots = snap != nil && !(snap?.bots.isEmpty ?? true)
@@ -882,11 +882,11 @@ private struct OrbisBotSwitcherSheet: View {
                         let board = selected ? snap?.workbench : nil
                         let pending = board?.needsYouCount ?? item.needsYouCount
                         let running = board?.runningCount ?? item.runningCount
-                        let itemSt = !item.enabled ? "offline" : (pending > 0 ? "needs_you" : (running > 0 || item.status == "running" ? "running" : "idle"))
+                        let itemSt = pending > 0 ? "needs_you" : (running > 0 || (item.enabled && item.status == "running") ? "running" : (!item.enabled ? "offline" : "idle"))
                         let itemSummary: String = {
-                            if !item.enabled { return L10n.tr("已停用") }
                             if pending > 0 { return L10n.tr("{0} 项待确认", pending) }
                             if running > 0 { return L10n.tr("{0} 项进行中", running) }
+                            if !item.enabled { return L10n.tr("已停用") }
                             if let scopeText = formatBotProjectScope(item.projectDirs) { return scopeText }
                             if let sp = item.specialty, !sp.isEmpty { return sp }
                             if item.status == "running" { return L10n.tr("处理中") }
@@ -2095,6 +2095,12 @@ struct OrbisBotLiveWorkbench: View {
                             .font(.orbisCaption(.semibold))
                             .foregroundStyle(palette.agent(item.agentKind))
                             .lineLimit(1)
+                        if item.isGeminiMcp {
+                            Text("Gemini MCP")
+                                .font(.orbisCaption(.medium))
+                                .foregroundStyle(palette.accent)
+                                .lineLimit(1)
+                        }
                         if item.isWatched {
                             Text(L10n.tr("跟踪"))
                                 .font(.orbisCaption(.medium))
@@ -3166,11 +3172,11 @@ struct OrbisBotDrawerView: View {
 
     @ViewBuilder
     private func drawerBotRow(item: BotSummaryUi, selected: Bool, secured: Bool, palette: OrbisPalette) -> some View {
-        let itemSt = !item.enabled ? "offline" : (item.needsYouCount > 0 ? "needs_you" : (item.runningCount > 0 || item.status == "running" ? "running" : "idle"))
+        let itemSt = item.needsYouCount > 0 ? "needs_you" : (item.runningCount > 0 || (item.enabled && item.status == "running") ? "running" : (!item.enabled ? "offline" : "idle"))
         let itemSummary: String = {
-            if !item.enabled { return L10n.tr("已停用") }
             if item.needsYouCount > 0 { return L10n.tr("{0} 项待确认", item.needsYouCount) }
             if item.runningCount > 0 { return L10n.tr("{0} 项进行中", item.runningCount) }
+            if !item.enabled { return L10n.tr("已停用") }
             if let scopeText = formatBotProjectScope(item.projectDirs) { return scopeText }
             if let sp = item.specialty, !sp.isEmpty { return sp }
             if item.status == "running" { return L10n.tr("处理中") }

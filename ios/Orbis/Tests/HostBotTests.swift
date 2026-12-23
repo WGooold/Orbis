@@ -433,6 +433,7 @@ struct HostBotTests {
                     "id": "item-1", "title": "修复界面", "repoPath": "/repo", "cwd": "/wt/fix",
                     "agentKind": "codex", "sessionId": "s-worker-1", "runtimeId": "rt-worker-1",
                     "status": "needs_you", "pendingPrompt": "确认提交", "origin": "dispatched",
+                    "orchestrator": "gemini_mcp",
                     "activityLog": ["已派发", "仅本次"], "round": 2,
                     "pendingAction": [
                         "requestId": "act-1", "kind": "approval", "title": "修改文件",
@@ -463,6 +464,9 @@ struct HostBotTests {
         #expect(BotWorkspaceOpen(hostId: "host-1").page(host: "host-1", snapshot: snap) == .chat)
         #expect(snap?.items.first?.pendingAction?.requestId == "act-1")
         #expect(snap?.items.first?.round == 2)
+        #expect(snap?.items.first?.orchestrator == "gemini_mcp")
+        #expect(snap?.items.first?.isGeminiMcp == true)
+        #expect(snap?.items.last?.isGeminiMcp == false)
         #expect(snap?.items.first?.activityLog == ["已派发", "仅本次"])
         #expect(snap?.items.last?.activityLog.isEmpty == true)
         #expect(OrbisAppMode.defaultMode == .classic)

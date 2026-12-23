@@ -269,8 +269,10 @@ struct BotDispatchItemUi: Equatable, Identifiable {
     var diffAdditions: Int? = nil
     var diffDeletions: Int? = nil
     var pendingAction: BotPendingActionUi? = nil
+    var orchestrator: String? = nil
 
     var isWatched: Bool { origin == "watched" }
+    var isGeminiMcp: Bool { orchestrator == "gemini_mcp" }
 
     // Delegation is a presentation hint only. Keep all approvals actionable on the board.
     func needsPersonalDecision(delegating: Bool) -> Bool {
@@ -1307,7 +1309,11 @@ func parseHostBotSnapshot(_ raw: [String: Any]) -> HostBotSnapshotUi? {
             changedFilesCount: asInt64Bot(row["changedFilesCount"]).map(Int.init),
             diffAdditions: asInt64Bot(row["diffAdditions"]).map(Int.init),
             diffDeletions: asInt64Bot(row["diffDeletions"]).map(Int.init),
-            pendingAction: parseBotPendingAction(row["pendingAction"] as? [String: Any])
+            pendingAction: parseBotPendingAction(row["pendingAction"] as? [String: Any]),
+            orchestrator: (row["orchestrator"] as? String).flatMap { s in
+                let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
         )
     }
     var managedRuntimes = Set((raw["managedRuntimeIds"] as? [String] ?? []).filter { !$0.isEmpty })

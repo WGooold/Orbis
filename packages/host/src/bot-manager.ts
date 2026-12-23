@@ -3219,6 +3219,7 @@ export class BotManager {
           if (v && typeof v === "object") {
             itemMeta[k] = {
               workerToken: typeof v.workerToken === "string" ? v.workerToken : "",
+              ...(v.orchestrator === "bot" || v.orchestrator === "gemini_mcp" ? { orchestrator: v.orchestrator } : {}),
               ...(v.pendingWorkerPrompt != null ? { pendingWorkerPrompt: v.pendingWorkerPrompt } : {}),
               ...(v.neverStarted === true ? { neverStarted: true } : {}),
               ...(v.readOnly === true ? { readOnly: true } : {}),
@@ -3529,12 +3530,14 @@ export class BotManager {
     return watch && watch.item === item && item.status === "running" ? watch.doing : null;
   }
 
-  #enrichVisibleItem(item: BotDispatchItem): BotDispatchItem {
+  #enrichVisibleItem(item: BotDispatchItem, meta?: PersistedItemMeta): BotDispatchItem {
     const waiting = this.#waitingHint(item);
     const doing = !waiting ? this.#doingActivity(item) : null;
+    const orchestrator = item.orchestrator ?? meta?.orchestrator;
     return {
       ...item,
       ...(waiting ? { activitySummary: WORKER_WAIT_HINT } : doing ? { activitySummary: doing } : {}),
+      ...(orchestrator ? { orchestrator } : {}),
       origin: item.origin ?? "dispatched",
       round: item.round ?? 1,
     };
@@ -3596,7 +3599,7 @@ export class BotManager {
     const proposal = this.#ownerTurn.getStore()?.proposal;
     const scopedItems = ledger.items.filter((i) => this.#canManageItem(ledger, i));
     const visibleItems = scopedItems.filter((i) => !this.#isItemHiddenOnWorkbench(ledger, i));
-    const enrichedVisibleItems = visibleItems.map((i) => this.#enrichVisibleItem(i));
+    const enrichedVisibleItems = visibleItems.map((i) => this.#enrichVisibleItem(i, internal.itemMeta[i.id]));
     const stillItemIds = new Set(visibleItems.filter((i) => this.#waitingHint(i)).map((i) => i.id));
     const collabGroups = buildBotTopologyGroups(enrichedVisibleItems, internal.itemMeta, 16);
     const hiddenItemsCount = scopedItems.length - visibleItems.length;
@@ -4497,12 +4500,14 @@ export class BotManager {
         const hidden = this.#isItemHiddenOnWorkbench(ledger, i);
         const active = !this.#isItemWorkbenchTerminal(i);
         const meta = internal.itemMeta[i.id];
+        const orchestrator = i.orchestrator ?? meta?.orchestrator;
         return {
           id: i.id,
           title: i.title,
           status: i.status,
           agentKind: i.agentKind,
           origin: i.origin ?? "dispatched",
+          ...(orchestrator ? { orchestrator } : {}),
           repoPath: i.repoPath,
           cwd: i.cwd,
           branch: i.branch,
@@ -5096,6 +5101,7 @@ export class BotManager {
         throw new BotError("同时进行中的任务已达上限，请先等待部分任务结束");
       }
       const now = Date.now();
+      const callerOrchestrator = this.#externalCaller.getStore() === "gemini_mcp" ? "gemini_mcp" as const : undefined;
       const queuedItem: BotDispatchItem = {
         id: itemId,
         title,
@@ -5111,6 +5117,7 @@ export class BotManager {
         createdAt: now,
         updatedAt: now,
         origin: "dispatched",
+        ...(callerOrchestrator ? { orchestrator: callerOrchestrator } : {}),
         round: 1,
         activitySummary: `等待前置任务 ${pendingDeps.join("、")} 完工后自动接力`,
       };
@@ -5554,8 +5561,10 @@ export class BotManager {
       (!errMsg || !/(权限|管辖范围|配置|binding|model|thinking)/i.test(errMsg));
 
     try {
+      const nextOrchestrator = this.#externalCaller.getStore() === "gemini_mcp" ? "gemini_mcp" : "bot";
+      item.orchestrator = nextOrchestrator;
       if (meta) {
-        meta.orchestrator = this.#externalCaller.getStore() === "gemini_mcp" ? "gemini_mcp" : "bot";
+        meta.orchestrator = nextOrchestrator;
       }
       if (meta && (promptCommandId || this.#externalCaller.getStore() === "gemini_mcp")) {
         if (promptCommandId) meta.claudePrompt = { commandId: promptCommandId };
@@ -6591,12 +6600,12 @@ export class BotManager {
     const runningCount = items.filter((i) => i.status === "running").length;
     const needsYouCount = items.filter((i) => i.status === "needs_you").length;
     const ownStatus = this.#foremanStatus(ledger);
-    const status: BotStatus = !ledger.enabled
-      ? "offline"
-      : needsYouCount > 0 || ownStatus === "needs_you"
-        ? "needs_you"
-        : runningCount > 0 || ownStatus === "running"
-          ? "running"
+    const status: BotStatus = needsYouCount > 0 || (ledger.enabled && ownStatus === "needs_you")
+      ? "needs_you"
+      : runningCount > 0 || (ledger.enabled && ownStatus === "running")
+        ? "running"
+        : !ledger.enabled
+          ? "offline"
           : "idle";
 
     const runtimeIds = new Set<string>([this.runtimeId]);
@@ -6662,7 +6671,7 @@ export class BotManager {
           ? "全部工作区"
           : (extractSoulSpecialty(soul) ?? "全部工作区");
     const canonicalTarget = ledger.enabled ? this.runtimeId : null;
-    const visibleItems = items.slice(0, MAX_ITEMS).map((i) => this.#enrichVisibleItem(i));
+    const visibleItems = items.slice(0, MAX_ITEMS).map((i) => this.#enrichVisibleItem(i, internal.itemMeta[i.id]));
     return {
       botId: this.#botId,
       specialty: computedSpecialty,
@@ -7524,6 +7533,7 @@ export class BotManager {
           const failed: BotDispatchItem = {
             id: spec.id, title: spec.title, repoPath: spec.repoPath, cwd: targetCwd,
             branch: null, agentKind: spec.agentKind, sessionId: error.sessionId, runtimeId: error.runtimeId,
+            ...(spec.orchestrator ? { orchestrator: spec.orchestrator } : {}),
             status: "failed", summary: error.message, pendingPrompt: null, createdAt: now, updatedAt: now,
           };
           await this.#queueLedgerWrite(() => this.#commitLedger(ledger, {}, items => this.#trimLedgerItems(ledger, [failed, ...items]).kept));
@@ -7541,6 +7551,7 @@ export class BotManager {
       const item: BotDispatchItem = {
         id: spec.id, title: spec.title, repoPath: spec.repoPath, cwd: targetCwd,
         branch: spec.branch, agentKind, sessionId, runtimeId, status: "running",
+        ...(spec.orchestrator ? { orchestrator: spec.orchestrator } : {}),
         ...(activated.workerPermissionNotice ? { activitySummary: activated.workerPermissionNotice } : {}),
         summary: null, pendingPrompt: null, createdAt: now, updatedAt: now,
       };
@@ -9021,6 +9032,7 @@ export class BotManager {
         return refreshed ? { status: "applied" } : { status: "error", message: "会话身份已变更，请刷新后重试" };
       }
       const now = Date.now();
+      const watchedOrchestrator = this.#externalCaller.getStore() === "gemini_mcp" ? "gemini_mcp" as const : undefined;
       const watchedItem: BotDispatchItem = {
         id: `watch-${randomBytes(4).toString("hex")}`,
         title: (matched.title.trim() || basename(matched.cwd) || `跟踪会话 ${input.runtimeId}`).slice(0, 256),
@@ -9036,6 +9048,7 @@ export class BotManager {
         createdAt: now,
         updatedAt: now,
         origin: "watched",
+        ...(watchedOrchestrator ? { orchestrator: watchedOrchestrator } : {}),
         round: 1,
         activitySummary: "跟踪中",
       };

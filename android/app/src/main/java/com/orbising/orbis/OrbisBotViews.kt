@@ -1205,9 +1205,9 @@ internal fun OrbisBotTopBar(
     val personal = (board?.personalCount ?: 0) > 0
     val count = board?.hintCount ?: 0
     val effectiveStatus = when {
-        snap?.enabled == false -> "offline"
         personal -> "needs_you"
-        (board?.runningCount ?: 0) > 0 || snap?.status == "running" || runtime?.status == "running" -> "running"
+        (board?.runningCount ?: 0) > 0 || (snap?.enabled != false && (snap?.status == "running" || runtime?.status == "running")) -> "running"
+        snap?.enabled == false -> "offline"
         else -> runtime?.status ?: snap?.status?.takeUnless { it == "needs_you" } ?: "idle"
     }
     val (resolvedModel, resolvedThinking) = resolveBotTopBarModelAndThinking(
@@ -1580,12 +1580,12 @@ internal fun OrbisBotTopBar(
                             val selected = item.id == snap.botId
                             val pending = if (selected && board != null) board.needsYouCount else item.needsYouCount
                             val running = if (selected && board != null) board.runningCount else item.runningCount
-                            val itemSt = if (!item.enabled) "offline" else if (pending > 0) "needs_you" else if (running > 0 || item.status == "running") "running" else "idle"
+                            val itemSt = if (pending > 0) "needs_you" else if (running > 0 || (item.enabled && item.status == "running")) "running" else if (!item.enabled) "offline" else "idle"
                             val itemScope = formatBotProjectScope(item.projectDirs)
                             val itemSummary = when {
-                                !item.enabled -> L10n.tr("已停用")
                                 pending > 0 -> L10n.tr("{0} 项待确认", pending)
                                 running > 0 -> L10n.tr("{0} 项进行中", running)
+                                !item.enabled -> L10n.tr("已停用")
                                 !itemScope.isNullOrBlank() -> itemScope
                                 !item.specialty.isNullOrBlank() -> item.specialty
                                 item.status == "running" -> L10n.tr("处理中")
@@ -2213,12 +2213,12 @@ internal fun OrbisBotDrawer(
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         bots.forEach { item ->
                             val selected = item.id == snap?.botId
-                            val itemSt = if (!item.enabled) "offline" else if (item.needsYouCount > 0) "needs_you" else if (item.runningCount > 0 || item.status == "running") "running" else "idle"
+                            val itemSt = if (item.needsYouCount > 0) "needs_you" else if (item.runningCount > 0 || (item.enabled && item.status == "running")) "running" else if (!item.enabled) "offline" else "idle"
                             val itemScope = formatBotProjectScope(item.projectDirs)
                             val itemSummary = when {
-                                !item.enabled -> L10n.tr("已停用")
                                 item.needsYouCount > 0 -> L10n.tr("{0} 项待确认", item.needsYouCount)
                                 item.runningCount > 0 -> L10n.tr("{0} 项进行中", item.runningCount)
+                                !item.enabled -> L10n.tr("已停用")
                                 !itemScope.isNullOrBlank() -> itemScope
                                 !item.specialty.isNullOrBlank() -> item.specialty
                                 item.status == "running" -> L10n.tr("处理中")
@@ -3249,7 +3249,11 @@ private fun OrbisBotWorkbenchItemRow(
     onStop: () -> Unit,
 ) {
     val canOpen = state.workbenchTarget(item.runtimeId, item.sessionId) != null
-    val originLabel = if (item.isWatched) L10n.tr("跟踪") else L10n.tr("任务")
+    val originLabel = when {
+        item.isWatched -> L10n.tr("跟踪")
+        item.isGeminiMcp -> "Gemini MCP"
+        else -> L10n.tr("任务")
+    }
     val statusLabel = when (item.status) {
         "needs_you" -> L10n.tr("待确认")
         "running" -> L10n.tr("运行中")
@@ -3291,6 +3295,13 @@ private fun OrbisBotWorkbenchItemRow(
                 color = if (item.isWatched) palette.muted else palette.accent,
                 background = if (item.isWatched) palette.muted.copy(alpha = 0.12f) else palette.accentSoft,
             )
+            if (item.isWatched && item.isGeminiMcp) {
+                BotStatusCapsuleBadge(
+                    text = "Gemini MCP",
+                    color = palette.accent,
+                    background = palette.accentSoft,
+                )
+            }
             AgentIcon(agentBrand(item.agentKind), Modifier.size(16.dp))
             Text(
                 item.title,

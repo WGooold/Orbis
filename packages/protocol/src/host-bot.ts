@@ -77,6 +77,9 @@ export type BotDispatchItemStatus = z.infer<typeof BotDispatchItemStatusSchema>;
 export const BotItemOriginSchema = z.enum(["dispatched", "watched"]);
 export type BotItemOrigin = z.infer<typeof BotItemOriginSchema>;
 
+export const BotItemOrchestratorSchema = z.enum(["bot", "gemini_mcp"]);
+export type BotItemOrchestrator = z.infer<typeof BotItemOrchestratorSchema>;
+
 export const BotThinkingLevelSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 export type BotThinkingLevel = z.infer<typeof BotThinkingLevelSchema>;
 
@@ -212,6 +215,7 @@ export const BotDispatchItemSchema = z.strictObject({
   createdAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   updatedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   origin: BotItemOriginSchema.optional(),
+  orchestrator: BotItemOrchestratorSchema.optional(),
   pipelineGroupId: z.string().min(1).max(128).nullable().optional(),
   pipelineStageIndex: z.number().int().min(0).max(32).optional(),
   pipelineStageTotal: z.number().int().min(1).max(32).optional(),

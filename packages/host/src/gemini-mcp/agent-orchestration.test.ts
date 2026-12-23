@@ -443,6 +443,12 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
     expect(waitedAttention.reason).toBe("needs_attention");
     expect(waitedAttention.attentionIds).toEqual([itemId]);
 
+    // While built-in Bot is disabled, wire snapshot surfaces `orchestrator: "gemini_mcp"` and live `"needs_you"` status for UI
+    const snapNeedsYou = await fleet.read();
+    expect(snapNeedsYou.enabled).toBe(false);
+    expect(snapNeedsYou.status).toBe("needs_you");
+    expect(snapNeedsYou.items.find((i) => i.id === itemId)?.orchestrator).toBe("gemini_mcp");
+
     const approvalsList = await callToolJson("list_approvals");
     const pendingAct = (
       approvalsList.workbenchActions as Array<{
@@ -459,6 +465,9 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
       decision: "approve_once",
     });
     expect(resolvedApproval.ok).toBe(true);
+    const snapAfterApprove = await fleet.read();
+    expect(snapAfterApprove.enabled).toBe(false);
+    expect(snapAfterApprove.status).toBe("running");
 
     // Write a real file change in the worker's isolated Git worktree, then finish the worker turn!
     await writeFile(join(worktreeCwd, "feature.ts"), "export const answer = 42;\n", "utf8");
@@ -501,6 +510,13 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
     expect(settledItem.summary).toContain("Created feature.ts");
     expect(settledItem.changedFilesCount).toBe(1);
     expect(harness.submitForemanPrompt).not.toHaveBeenCalled();
+
+    // Once all external workers settle while built-in Bot is disabled, snapshot status returns to "offline"
+    const snapSettledWhileBotOff = await fleet.read();
+    expect(snapSettledWhileBotOff.enabled).toBe(false);
+    expect(snapSettledWhileBotOff.status).toBe("offline");
+    const wbAfterSettle = await callToolJson("list_workbench");
+    expect((wbAfterSettle.items as Array<Record<string, unknown>>).find((i) => i.id === itemId)?.orchestrator).toBe("gemini_mcp");
 
     // 7. Read worker transcript, clean up isolated worktree, and verify dual-foreman isolation when Orbis Bot IS enabled
     const sessionRead = await callToolJson("read_session", { sessionId: itemId });
