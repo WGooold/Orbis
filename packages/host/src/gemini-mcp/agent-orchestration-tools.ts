@@ -1,3 +1,6 @@
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { promisify } from "node:util";
 import { ORBIS_DEFAULT_BOT_ID, type AgentKind } from "@orbis/protocol";
 import type { BotFleetManager } from "../bot-fleet.js";
 import type { SubscriptionQuotaAgentKind } from "../bot-quota-awareness.js";
@@ -5,6 +8,8 @@ import type { PermissionChoice, WorkerSettings } from "../bot-worker-controls.js
 import type { WorkerSelection } from "../bot-worker-selection.js";
 import type { BotHistorySearchQuery, BotSessionTarget } from "../bot-history.js";
 import type { McpToolResult } from "./mcp-tools.js";
+
+const execFileAsync = promisify(execFile);
 
 export interface McpToolDefinitionEntry {
   readonly name: string;
@@ -56,58 +61,126 @@ const SUBSCRIPTION_QUOTA_AGENT_ENUM: readonly SubscriptionQuotaAgentKind[] = [
 
 const OPTIONAL_BOT_ID_PROP = {
   type: "string",
-  description: "Optional target Orbis Bot workbench ID (defaults to 'default'; inspect available bots via list_bots)",
+  description: "Optional target Orbis Bot workbench ID (defaults to 'default'; inspect available bots via agent_radar)",
 } as const;
 
 const WORKER_SELECTION_PROPS = {
   model: {
     type: "string",
     description:
-      "Optional native model ID from worker_launch_options (choose explicitly by task tier L1-L4 when catalog models are listed; never guess unlisted IDs)",
+      "Optional confirmed native model ID from agent_radar launchOptions (choose explicitly by task tier L1-L4 when catalog models are listed; never guess unlisted IDs)",
   },
   thinking: {
     type: "string",
     description:
-      "Optional thinking effort level supported by the model (e.g. 'low', 'medium', 'high', or 'highest' which maps to max/xhigh)",
+      "Optional thinking effort level supported by the model ('low', 'medium', 'high', or 'highest' which maps to max/xhigh)",
   },
 } as const;
 
+const LAUNCH_PERMISSIONS_PROP = {
+  type: "array",
+  description:
+    "Optional native launch permissions from agent_radar launchOptions (omit or pass [] for readOnly=true tasks; codex readOnly automatically enables sandbox='readOnly')",
+  items: {
+    type: "object",
+    properties: {
+      settingId: { type: "string" },
+      value: { type: "string" },
+    },
+    required: ["settingId", "value"],
+  },
+} as const;
+
+/**
+ * ADR-0116 / ADR-0129 concise `When X -> Do Y` Foreman SOP.
+ * Delivered both in MCP `initialize.instructions` (for clients that read server instructions)
+ * AND once per enabled session inside the first `agent_radar` / `agent_dispatch` response
+ * (for deferred-tool MCP hosts such as Gemini App that do not inject dynamic `instructions` into the system prompt).
+ */
+export const GEMINI_MCP_ORCHESTRATION_PLAYBOOK_LINES: readonly string[] = [
+  "1. Direct vs Delegated Work: Handle quick read-only checks, single-file tweaks, or user Q&A directly; delegate multi-file edits, isolated experiments, long builds/tests, cross-model reviews, or parallel bake-offs via agent_dispatch (isolated Git worktrees synced live to Orbis Desktop & Mobile Workbench).",
+  "2. One-Shot Preflight: Call agent_radar({ repoPath, agentKind }) first to inspect active tasks, pending approvals, real-time subscription quotas, native model/permission catalogs, and root AGENTS/CLAUDE project guides in one round-trip.",
+  "3. Engine & Tier Routing (when user did not specify): Frontend/UIUX prefers claude (Sonnet/Opus); backend/concurrency/protocol/sandbox review prefers codex flagship or claude Opus; scale thinking effort by complexity (L1 low -> L2 medium -> L3 high -> L4 highest) using only confirmed catalog model IDs.",
+  "4. 3-Part Worker Prompts & Formations: Every worker prompt must specify (a) concrete goal, (b) allowed/forbidden file scope, and (c) exact verification commands; for high-stakes changes, launch implementer + independent cross-family reviewer in one call via agent_dispatch({ repoPath, workers: [impl, { ...review, relation: 'review', dependsOnNodes: ['impl'] }] }).",
+  "5. Zero-Polling Wait Loop: After agent_dispatch or agent_interact, ALWAYS call agent_wait (<=45s event-driven window) instead of run_command sleep; if status='still_running', call agent_wait again; if status='needs_attention', present pendingAction to the user (or answer scoped technical questions) and call agent_interact({ action: 'resolve_approval', ... }).",
+  "6. Quota Guardrail: On code='QUOTA_EXHAUSTED', never blindly retry the exhausted engine or silently switch accounts; present availableAlternatives and reset times to the user, and call agent_manage({ action: 'switch_account', ... }) only after explicit user confirmation.",
+  "7. Verify Before Claiming Done & Clean Up: Audit real code changes and test evidence via agent_inspect({ targetId: itemId, includeDiff: true }) before reporting completion, and clean up finished isolated worktrees via agent_manage({ action: 'cleanup_worktree', itemId }) once merged or discarded.",
+];
+
 export const GEMINI_MCP_AGENT_ORCHESTRATION_INSTRUCTIONS = [
-  "Local Coding Agent Orchestration is ENABLED on this computer (Orbis Foreman mode):",
-  "- When inspecting repositories, project conventions, running sessions, or subscription quotas -> call list_workspaces, read_project_guide, look_around, query_subscription_quota, search_history, or read_session.",
-  "- When delegating multi-file edits, isolated experiments, cross-model code reviews (readOnly=true, relation='review'), or parallel bake-offs (readOnly=true, relation='compare') to local coding agents (claude, codex, pi, dsh, opencode, agy, hermes) -> query worker_launch_options first if model/permission options are unknown, then call dispatch_worker (defaults to an isolated Git worktree; progress syncs live to the user's Orbis Desktop & Mobile Workbench).",
-  "- When waiting for one or more dispatched workers to finish or request approval/answers -> ALWAYS call wait_workers (event-driven, instant wakeup on completion or needs_you) instead of polling with run_command sleep.",
-  "- When steering, answering, or verifying a worker -> inspect real git diff / test results and transcript via read_session, follow up via send_to_worker or resolve_approval, and clean up finished isolated worktrees via cleanup_worktree.",
-  "- When dispatch_worker returns code='QUOTA_EXHAUSTED' -> do not blindly retry the exhausted engine or silently switch accounts; present availableAlternatives and reset times to the user and call switch_subscription_account only after explicit user confirmation.",
+  "Local Coding Agent Orchestration is ENABLED on this computer (Orbis Foreman mode, 7 consolidated agent_* tools):",
+  ...GEMINI_MCP_ORCHESTRATION_PLAYBOOK_LINES.map((line) => `- ${line}`),
 ].join("\n");
 
+const SINGLE_WORKER_ITEM_PROPERTIES: Record<string, unknown> = {
+  title: { type: "string", description: "Short human-readable task title shown on the Orbis Workbench" },
+  prompt: {
+    type: "string",
+    description: "Focused 3-part worker task prompt (goal + allowed/forbidden file scope + verification command/criteria)",
+  },
+  repoPath: {
+    type: "string",
+    description: "Absolute path to the target Git repository or project directory",
+  },
+  agentKind: {
+    type: "string",
+    enum: AGENT_KIND_ENUM,
+    description: "Target coding agent ('claude', 'codex', 'pi', 'dsh', 'opencode', 'agy', 'hermes', etc.)",
+  },
+  ...WORKER_SELECTION_PROPS,
+  launchPermissions: LAUNCH_PERMISSIONS_PROP,
+  worktree: {
+    type: "boolean",
+    description: "Create an isolated Git worktree (defaults to true for non-readOnly tasks in a Git repo when cwd is omitted)",
+  },
+  branch: {
+    type: "string",
+    description: "Semantic Git branch name for the isolated worktree (for example 'feat/auth-token-refresh')",
+  },
+  cwd: {
+    type: "string",
+    description:
+      "Explicit working directory ONLY when reusing an existing directory or an upstream worker's isolated worktree without creating a new worktree",
+  },
+  readOnly: {
+    type: "boolean",
+    description: "Run as a read-only investigation, architecture compare, or independent code review worker",
+  },
+  attachments: {
+    type: "array",
+    items: { type: "string" },
+    description: "Optional absolute file paths to attach as references for the worker",
+  },
+  relatedItemIds: {
+    type: "array",
+    items: { type: "string" },
+    description: "Optional existing upstream or peer itemIds (injects git diff --stat handoff and groups topology on Workbench)",
+  },
+  dependsOn: {
+    type: "array",
+    items: { type: "string" },
+    description:
+      "Optional existing upstream itemIds that must complete first; queues this worker and auto-launches it as soon as all dependencies succeed",
+  },
+  relation: {
+    type: "string",
+    enum: ["review", "followup", "compare"],
+    description: "Collaboration topology with related tasks: 'review', 'followup', or 'compare'",
+  },
+};
+
+/**
+ * 7 consolidated `agent_*` MCP tools (replacing 25 scattered micro-tools).
+ * IMPORTANT: Sentence #1 of every `description` (up to the first `.`) contains zero inner periods
+ * so deferred-tool indexers that split on the first `.` always surface a complete summary line.
+ */
 export const AGENT_ORCHESTRATION_MCP_TOOL_DEFINITIONS: readonly McpToolDefinitionEntry[] = [
   {
-    name: "list_workspaces",
+    name: "agent_radar",
     description:
-      "List Git repositories and project workspaces recently active across local coding agents on this computer, including current branch and dirty status.",
+      "Call first before orchestrating local coding agents to inspect live workbench tasks, available agents, model launch options, subscription quotas, active workspaces, pending approvals, and optional repo AGENTS or CLAUDE guides in one preflight snapshot. Automatically returns the concise Orbis orchestration playbook on the first call of a session.",
     annotations: {
-      title: "List Local Agent Workspaces",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        refreshGit: { type: "boolean", description: "Refresh live Git branch and dirty file counts" },
-        limit: { type: "number", description: "Maximum number of workspaces to return (1-32, default 16)" },
-        botId: OPTIONAL_BOT_ID_PROP,
-      },
-    },
-  },
-  {
-    name: "read_project_guide",
-    description:
-      "Read root-level project development guides (AGENTS.md, CLAUDE.md, AGENTS.override.md, CLAUDE.local.md, deduplicated across symlinks) for a target repository before planning, reviewing, or dispatching workers.",
-    annotations: {
-      title: "Read Repository AGENTS/CLAUDE Guide",
+      title: "Preflight Radar for Local Agents, Quotas & Repo Guide",
       readOnlyHint: true,
       destructiveHint: false,
       idempotentHint: true,
@@ -118,361 +191,46 @@ export const AGENT_ORCHESTRATION_MCP_TOOL_DEFINITIONS: readonly McpToolDefinitio
       properties: {
         repoPath: {
           type: "string",
-          description: "Absolute path to the target project repository (or bound directory basename)",
-        },
-        botId: OPTIONAL_BOT_ID_PROP,
-      },
-    },
-  },
-  {
-    name: "look_around",
-    description:
-      "Inspect the live local Agent workbench in one call: running/needs_you/failed dispatched workers, confirmed model/thinking bindings, untracked live external coding agent sessions, pending approvals, discovered repositories, and official subscription quota snapshots.",
-    annotations: {
-      title: "Inspect Live Agent Workbench & Quotas",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        botId: OPTIONAL_BOT_ID_PROP,
-      },
-    },
-  },
-  {
-    name: "search_history",
-    description:
-      "Search historical and active coding sessions across all local coding agents (claude, codex, pi, dsh, opencode, agy, hermes, etc.) by keyword, repository path, agentKind, and archived state.",
-    annotations: {
-      title: "Search Cross-Agent Session History",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        query: { type: "string", description: "Optional search keyword matching title, first prompt, cwd, or ID" },
-        repoPath: { type: "string", description: "Optional repository/directory path filter" },
-        agentKind: { type: "string", enum: AGENT_KIND_ENUM, description: "Optional coding agent kind filter" },
-        archived: {
-          type: "boolean",
-          description: "true = archived only, false = unarchived only, omit = all sessions",
-        },
-        offset: { type: "number", description: "Pagination offset (default 0)" },
-        limit: { type: "number", description: "Max results (1-50)" },
-        botId: OPTIONAL_BOT_ID_PROP,
-      },
-    },
-  },
-  {
-    name: "read_session",
-    description:
-      "Read recent authentic user and assistant transcript messages from a dispatched worker (itemId), active runtime (runtimeId), or saved historical coding session (sessionId).",
-    annotations: {
-      title: "Read Agent Session Transcript",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        sessionId: {
-          type: "string",
-          description: "Workbench itemId, live runtimeId, or historical sessionId",
+          description:
+            "Optional target repository path; when provided, bundles root AGENTS.md / CLAUDE.md project guides (and scopes launchOptions when agentKind is also set)",
         },
         agentKind: {
           type: "string",
           enum: AGENT_KIND_ENUM,
-          description: "Optional coding agent kind when reading by raw sessionId",
+          description:
+            "Optional target coding agent kind; when provided, bundles native models, thinking levels, launch permissions, and quota for that agent",
         },
-        maxMessages: { type: "number", description: "Maximum tail messages to return (1-50)" },
-        maxBytes: { type: "number", description: "Maximum transcript byte budget (1024-65536)" },
-        botId: OPTIONAL_BOT_ID_PROP,
-      },
-      required: ["sessionId"],
-    },
-  },
-  {
-    name: "set_sessions_archived",
-    description:
-      "Archive (archived=true) or unarchive/restore without launching (archived=false) up to 20 ordinary local coding agent sessions after verifying via search_history / read_session.",
-    annotations: {
-      title: "Archive or Restore Agent Sessions",
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        archived: { type: "boolean", description: "true to archive, false to restore from archive" },
-        sessions: {
-          type: "array",
-          minItems: 1,
-          maxItems: 20,
-          description: "Target sessions identified by exact agentKind and sessionId",
-          items: {
-            type: "object",
-            properties: {
-              agentKind: { type: "string", enum: AGENT_KIND_ENUM },
-              sessionId: { type: "string" },
-            },
-            required: ["agentKind", "sessionId"],
-          },
-        },
-        botId: OPTIONAL_BOT_ID_PROP,
-      },
-      required: ["archived", "sessions"],
-    },
-  },
-  {
-    name: "query_subscription_quota",
-    description:
-      "Query remaining 5-hour and weekly official subscription quotas, per-model pool percentages, reset timestamps, and standby accounts across local coding agents (codex, claude, agy, pi, opencode, hermes, openclaw).",
-    annotations: {
-      title: "Query Agent Subscription Quotas",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        agentKind: {
-          type: "string",
-          enum: SUBSCRIPTION_QUOTA_AGENT_ENUM,
-          description: "Optional specific agent kind; omit to query all supported subscription agents",
-        },
-        includeStandby: {
+        includeStandbyQuotas: {
           type: "boolean",
-          description: "When true, also probes real-time remaining quota across all logged-in standby accounts",
+          description: "When true, also probes real-time remaining quotas across all logged-in standby subscription accounts",
         },
-        botId: OPTIONAL_BOT_ID_PROP,
-      },
-    },
-  },
-  {
-    name: "switch_subscription_account",
-    description:
-      "Switch the active official subscription account or cross-upstream subscription slot for a local coding agent (codex, claude, agy, pi, opencode, hermes, openclaw) and refresh quota cache. Never switch accounts silently without explicit user confirmation; refuses safely if workers for that agent are currently running.",
-    annotations: {
-      title: "Switch Agent Subscription Account",
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        agentKind: {
-          type: "string",
-          enum: SUBSCRIPTION_QUOTA_AGENT_ENUM,
-          description: "Target coding agent kind",
+        includeWorkspaces: {
+          type: "boolean",
+          description: "Include active Git workspaces and configured specialist Orbis Bots (defaults to true)",
         },
-        accountId: {
-          type: "string",
-          description: "Target standby accountId from query_subscription_quota / QUOTA_EXHAUSTED standbyAccounts",
+        refreshGit: {
+          type: "boolean",
+          description: "Refresh live Git branch and dirty file counts when listing workspaces",
         },
-        defaultModel: {
-          type: "string",
-          description: "Optional default model ID when switching cross-upstream subscription slots on pi/opencode/hermes/openclaw",
-        },
-        botId: OPTIONAL_BOT_ID_PROP,
-      },
-      required: ["agentKind", "accountId"],
-    },
-  },
-  {
-    name: "list_workbench",
-    description:
-      "List active, finished, hidden, and settled worker cards on the Orbis Workbench (synced with Orbis Desktop and Mobile App).",
-    annotations: {
-      title: "List Orbis Workbench Tasks",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        includeHidden: { type: "boolean", description: "Include hidden items removed from the live board (default true)" },
-        status: {
+        workbenchStatus: {
           type: "string",
           enum: ["all", "active", "finished", "hidden"],
-          description: "Filter workbench items by lifecycle state (default 'all')",
+          description: "Optional filter to also list full Workbench task cards (including finished or hidden items)",
         },
-        botId: OPTIONAL_BOT_ID_PROP,
-      },
-    },
-  },
-  {
-    name: "manage_workbench",
-    description:
-      "Organize visible task cards on the user's Orbis Workbench: clear_finished hides all finished cards, hide hides specific itemIds, and restore / restore_all brings hidden cards back. Adjusts display only without deleting code, branches, worktrees, or session history.",
-    annotations: {
-      title: "Organize Workbench Display Cards",
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        action: {
-          type: "string",
-          enum: ["clear_finished", "hide", "restore", "restore_all"],
-          description: "Workbench visibility operation",
-        },
-        itemIds: {
-          type: "array",
-          items: { type: "string" },
-          description: "Target itemIds when action is 'hide' or 'restore'",
-        },
-        includeSettled: {
+        includePlaybook: {
           type: "boolean",
-          description: "Also hide/restore settled receipt cards (default false)",
+          description: "Force-include the orchestration SOP playbook even if already returned earlier in this session",
         },
         botId: OPTIONAL_BOT_ID_PROP,
       },
-      required: ["action"],
     },
   },
   {
-    name: "watch_session",
+    name: "agent_dispatch",
     description:
-      "Adopt a live external coding agent session running on this computer (by runtimeId from look_around.untrackedSessions) onto the Orbis Workbench for live mobile/desktop tracking and approval handling.",
+      "Launch a single local coding agent worker or a multi-worker collaboration formation (implement + cross-model review, parallel compare, or dependsOn DAG) in isolated Git worktrees synced live to the Orbis Desktop and Mobile Workbench. Returns itemIds immediately with nextStep guidance; call agent_wait next to await completion or approval requests without sleep polling.",
     annotations: {
-      title: "Watch External Agent Session",
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        runtimeId: { type: "string", description: "Live runtimeId of the external coding session" },
-        botId: OPTIONAL_BOT_ID_PROP,
-      },
-      required: ["runtimeId"],
-    },
-  },
-  {
-    name: "unwatch_session",
-    description:
-      "Remove a watched external coding session from the Orbis Workbench without stopping the underlying local agent process.",
-    annotations: {
-      title: "Unwatch External Agent Session",
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        runtimeId: { type: "string", description: "Live runtimeId to stop watching" },
-        botId: OPTIONAL_BOT_ID_PROP,
-      },
-      required: ["runtimeId"],
-    },
-  },
-  {
-    name: "resume_session",
-    description:
-      "Resume a historical local coding agent session by sessionId and agentKind, optionally adding it directly to Orbis Workbench tracking.",
-    annotations: {
-      title: "Resume Historical Agent Session",
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        sessionId: { type: "string", description: "Historical sessionId to resume" },
-        agentKind: { type: "string", enum: AGENT_KIND_ENUM, description: "Coding agent kind owning sessionId" },
-        watch: { type: "boolean", description: "Track the resumed session on the Workbench (default true)" },
-        botId: OPTIONAL_BOT_ID_PROP,
-      },
-      required: ["sessionId", "agentKind"],
-    },
-  },
-  {
-    name: "worker_launch_options",
-    description:
-      "Query available native models, thinking levels (filtered by dispatch pool), launch permission settings, and real-time subscription quota for a target coding agent and repository without launching a session.",
-    annotations: {
-      title: "Query Worker Models & Launch Options",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        agentKind: { type: "string", enum: AGENT_KIND_ENUM, description: "Target coding agent kind" },
-        repoPath: { type: "string", description: "Target repository path (required when workbench has no default bound repo)" },
-        botId: OPTIONAL_BOT_ID_PROP,
-      },
-      required: ["agentKind"],
-    },
-  },
-  {
-    name: "worker_settings",
-    description:
-      "Inspect (when only itemId is provided) or update model, thinking level, or native permission settings on a live dispatched or watched worker session.",
-    annotations: {
-      title: "Inspect or Update Live Worker Settings",
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        itemId: { type: "string", description: "Target workbench itemId" },
-        ...WORKER_SELECTION_PROPS,
-        permission: {
-          type: "object",
-          description: "Optional native permission setting { settingId, value }",
-          properties: {
-            settingId: { type: "string" },
-            value: { type: "string" },
-          },
-          required: ["settingId", "value"],
-        },
-        timing: {
-          type: "string",
-          enum: ["normal", "immediate"],
-          description: "'normal' applies on next turn; 'immediate' interrupts current turn if required",
-        },
-        botId: OPTIONAL_BOT_ID_PROP,
-      },
-      required: ["itemId"],
-    },
-  },
-  {
-    name: "dispatch_worker",
-    description:
-      "Launch a local coding agent worker (claude, codex, pi, dsh, opencode, agy, hermes, etc.) in an isolated Git worktree (or specified cwd / readOnly sandbox) and sync its live progress to the user's Orbis Desktop & Mobile Workbench. Returns itemId immediately; call wait_workers next to await completion or approval requests without sleep polling. Supports cross-family independent code review (cwd=<worker worktree>, readOnly=true, relation='review'), parallel bake-off comparison (readOnly=true, relation='compare'), and zero-token dependency chaining (dependsOn=[upstreamItemId], relation='followup'). Write concise 3-part worker prompts: (1) concrete goal, (2) allowed/forbidden file scope, and (3) exact verification commands/criteria. Model routing defaults when user has not specified an engine: frontend/UIUX prefers claude (Sonnet/Opus) or Gemini Pro; backend/concurrency/protocol/readOnly sandbox review prefers codex flagship or claude Opus; scale thinking effort by difficulty (L1 low -> L2 medium -> L3 high -> L4 highest). On code='QUOTA_EXHAUSTED', report availableAlternatives to the user instead of retrying the exhausted engine.",
-    annotations: {
-      title: "Dispatch Local Coding Agent Worker",
+      title: "Dispatch Worker or Multi-Agent Collaboration Formation",
       readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: false,
@@ -481,83 +239,46 @@ export const AGENT_ORCHESTRATION_MCP_TOOL_DEFINITIONS: readonly McpToolDefinitio
     inputSchema: {
       type: "object",
       properties: {
-        title: { type: "string", description: "Short human-readable task title shown on the Orbis Workbench" },
-        prompt: {
-          type: "string",
-          description: "Focused worker task prompt (goal + allowed/forbidden file scope + verification command/criteria)",
-        },
-        repoPath: {
-          type: "string",
-          description: "Absolute path to the target Git repository or project directory",
-        },
-        agentKind: {
-          type: "string",
-          enum: AGENT_KIND_ENUM,
-          description: "Target coding agent (e.g. 'claude', 'codex', 'pi', 'dsh', 'opencode', 'agy', 'hermes')",
-        },
-        ...WORKER_SELECTION_PROPS,
-        launchPermissions: {
+        ...SINGLE_WORKER_ITEM_PROPERTIES,
+        workers: {
           type: "array",
+          minItems: 1,
+          maxItems: 8,
           description:
-            "Optional native launch permissions from worker_launch_options (omit or pass [] for readOnly=true tasks; codex readOnly automatically enables sandbox='readOnly')",
+            "Optional multi-worker batch formation (for example implementer + readOnly reviewer with dependsOnNodes=['impl'] and relation='review', or parallel compare nodes); topologically ordered and auto-wired to upstream isolated worktrees",
           items: {
             type: "object",
             properties: {
-              settingId: { type: "string" },
-              value: { type: "string" },
+              nodeId: {
+                type: "string",
+                description: "Symbolic node ID within this batch (for example 'impl' or 'review') referenced by dependsOnNodes / relatedNodes",
+              },
+              ...SINGLE_WORKER_ITEM_PROPERTIES,
+              dependsOnNodes: {
+                type: "array",
+                items: { type: "string" },
+                description:
+                  "Symbolic nodeIds within this workers array that must complete first; automatically resolves to real itemIds and forwards upstream worktree cwd to read-only review nodes",
+              },
+              relatedNodes: {
+                type: "array",
+                items: { type: "string" },
+                description: "Symbolic peer nodeIds within this workers array (for example parallel compare peers)",
+              },
             },
-            required: ["settingId", "value"],
+            required: ["title", "prompt"],
           },
-        },
-        worktree: {
-          type: "boolean",
-          description: "Create an isolated Git worktree (defaults to true for non-readOnly tasks in a Git repo when cwd is omitted)",
-        },
-        branch: {
-          type: "string",
-          description: "Semantic Git branch name for the isolated worktree (e.g. 'feat/auth-token-refresh')",
-        },
-        cwd: {
-          type: "string",
-          description:
-            "Explicit working directory ONLY when reusing an existing directory/worktree without creating a new worktree (e.g. passing an implementation worker's worktree to a readOnly=true reviewer)",
-        },
-        readOnly: {
-          type: "boolean",
-          description: "Run as a read-only investigation, architecture compare, or code review worker",
-        },
-        attachments: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional absolute file paths to attach as references for the worker",
-        },
-        relatedItemIds: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional upstream or peer itemIds (injects git diff --stat handoff summary and groups topology on Workbench)",
-        },
-        dependsOn: {
-          type: "array",
-          items: { type: "string" },
-          description:
-            "Optional upstream itemIds that must complete first; queues this worker and auto-launches it with fresh diff handoff as soon as all dependencies succeed",
-        },
-        relation: {
-          type: "string",
-          enum: ["review", "followup", "compare"],
-          description: "Collaboration topology with relatedItemIds: 'review', 'followup', or 'compare'",
         },
         botId: OPTIONAL_BOT_ID_PROP,
       },
-      required: ["title", "prompt"],
     },
   },
   {
-    name: "wait_workers",
+    name: "agent_wait",
     description:
-      "Wait event-driven (zero polling) for one or more dispatched/watched coding agent workers to finish their turn ('completed' / 'failed') or enter 'needs_you' (pending approval or worker question). Resolves immediately on state transition and returns each worker's status, output summary, git diff stats, and pendingAction. If timedOut=true while workers are still running, call wait_workers again to continue waiting.",
+      "Block event-driven (zero polling, safe <=45s window) until dispatched or watched coding agent workers complete, fail, or enter needs_you for approval or questions, returning live output summaries, git diff stats, pending actions, and next-step guidance. If status is still_running when the window elapses, call agent_wait again with the same itemIds.",
     annotations: {
-      title: "Wait for Agent Workers",
+      title: "Wait Event-Driven for Agent Workers",
       readOnlyHint: true,
       destructiveHint: false,
       idempotentHint: true,
@@ -579,40 +300,71 @@ export const AGENT_ORCHESTRATION_MCP_TOOL_DEFINITIONS: readonly McpToolDefinitio
         },
         timeoutMs: {
           type: "number",
-          description: "Max inline wait duration in milliseconds (default 25000, range 100-45000)",
+          description: "Max inline wait duration in milliseconds (default 25000, clamped to 100..45000 for MCP gateway safety)",
         },
         botId: OPTIONAL_BOT_ID_PROP,
       },
     },
   },
   {
-    name: "retry_worker_configuration",
+    name: "agent_inspect",
     description:
-      "Recover a worker whose initial model/thinking configuration was blocked before its first prompt was sent, retrying in place or recreating a clean session in the same worktree without duplicate execution.",
+      "Read worker or historical session transcripts, inspect a worker worktree's git status and unified diff, or search coding session history across all local agents. Defaults to reading both recent transcript messages and live git diff when given a workbench worker itemId.",
     annotations: {
-      title: "Retry Blocked Worker Configuration",
-      readOnlyHint: false,
+      title: "Inspect Worker Transcript, Git Diff, or Session History",
+      readOnlyHint: true,
       destructiveHint: false,
-      idempotentHint: false,
+      idempotentHint: true,
       openWorldHint: false,
     },
     inputSchema: {
       type: "object",
       properties: {
-        itemId: { type: "string", description: "Target blocked worker itemId" },
-        agentKind: { type: "string", enum: AGENT_KIND_ENUM, description: "Optional replacement agentKind" },
-        ...WORKER_SELECTION_PROPS,
+        mode: {
+          type: "string",
+          enum: ["session", "diff", "search"],
+          description:
+            "Inspection mode: 'session' reads transcript (plus optional git diff), 'diff' reads only git status/diff for a worker, 'search' searches cross-agent session history (auto-inferred when omitted)",
+        },
+        targetId: {
+          type: "string",
+          description: "Target workbench itemId, live runtimeId, or historical sessionId (required for 'session' and 'diff' modes)",
+        },
+        sessionId: {
+          type: "string",
+          description: "Alias for targetId when reading a session by sessionId or itemId",
+        },
+        includeDiff: {
+          type: "boolean",
+          description:
+            "Include live git status and unified git diff from the worker's worktree (defaults to true when targetId resolves to a dispatched Workbench worker)",
+        },
+        agentKind: {
+          type: "string",
+          enum: AGENT_KIND_ENUM,
+          description: "Optional coding agent kind filter (for history search or raw sessionId lookup)",
+        },
+        maxMessages: { type: "number", description: "Maximum tail transcript messages to return (1-50, default 12)" },
+        maxBytes: { type: "number", description: "Maximum transcript byte budget (1024-65536, default 24576)" },
+        maxDiffBytes: { type: "number", description: "Maximum unified git diff byte budget (1024-65536, default 16384)" },
+        query: { type: "string", description: "Keyword filter matching title, first prompt, cwd, or ID in 'search' mode" },
+        repoPath: { type: "string", description: "Repository/directory path filter in 'search' mode" },
+        archived: {
+          type: "boolean",
+          description: "Archive filter in 'search' mode: true = archived only, false = unarchived only, omit = all",
+        },
+        offset: { type: "number", description: "Pagination offset in 'search' mode (default 0)" },
+        limit: { type: "number", description: "Maximum history results in 'search' mode (1-50, default 20)" },
         botId: OPTIONAL_BOT_ID_PROP,
       },
-      required: ["itemId"],
     },
   },
   {
-    name: "send_to_worker",
+    name: "agent_interact",
     description:
-      "Send follow-up instructions, answers, or targeted rework feedback (with concrete test errors or git diff observations) to an existing worker itemId. Automatically resumes or rebuilds session continuity in the same worktree if the worker went idle/offline.",
+      "Send follow-up instructions or rework feedback to an existing worker, or resolve a pending worker question or permission approval request. Automatically resumes session continuity in the same isolated worktree if an idle worker is addressed.",
     annotations: {
-      title: "Send Follow-Up Instruction to Worker",
+      title: "Send Follow-Up or Resolve Worker Approval",
       readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: false,
@@ -621,131 +373,161 @@ export const AGENT_ORCHESTRATION_MCP_TOOL_DEFINITIONS: readonly McpToolDefinitio
     inputSchema: {
       type: "object",
       properties: {
-        itemId: { type: "string", description: "Target worker itemId" },
-        message: { type: "string", description: "Follow-up instruction, answer, or rework guidance" },
+        action: {
+          type: "string",
+          enum: ["send", "resolve_approval"],
+          description:
+            "Interaction type: 'send' sends a follow-up message or rework guidance; 'resolve_approval' answers a pending approval/question (auto-inferred when omitted)",
+        },
+        itemId: { type: "string", description: "Target workbench worker itemId" },
+        message: { type: "string", description: "Follow-up instruction, answer, or rework feedback when action='send'" },
         attachments: {
           type: "array",
           items: { type: "string" },
-          description: "Optional absolute file paths to attach",
+          description: "Optional absolute file paths to attach when action='send'",
         },
-        botId: OPTIONAL_BOT_ID_PROP,
-      },
-      required: ["itemId", "message"],
-    },
-  },
-  {
-    name: "stop_worker",
-    description:
-      "Immediately interrupt and stop a running coding agent worker session while preserving its Git worktree and session transcript.",
-    annotations: {
-      title: "Stop Running Agent Worker",
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        itemId: { type: "string", description: "Target worker itemId to stop" },
+        actionRequestId: {
+          type: "string",
+          description: "Pending action requestId from agent_wait / agent_radar when action='resolve_approval'",
+        },
+        decision: {
+          type: "string",
+          enum: ["approve_once", "reject", "select"],
+          description: "Approval decision when action='resolve_approval'",
+        },
+        optionId: { type: "string", description: "Selected native optionId when decision='select'" },
+        note: { type: "string", description: "Optional freeform answer or note when action='resolve_approval'" },
         botId: OPTIONAL_BOT_ID_PROP,
       },
       required: ["itemId"],
     },
   },
   {
-    name: "cleanup_worktree",
+    name: "agent_manage",
     description:
-      "Remove a finished worker's isolated Git worktree (by itemId or worktree cwd) without touching the main repository or any active worker. Optionally hides the card from the Workbench.",
+      "Manage worker and session lifecycle: stop workers, clean up finished Git worktrees, update live model or permission settings, retry blocked config, watch or resume external sessions, archive history, organize Workbench cards, or switch confirmed subscription accounts.",
     annotations: {
-      title: "Clean Up Finished Worker Worktree",
+      title: "Manage Workers, Worktrees, Sessions & Quotas",
       readOnlyHint: false,
       destructiveHint: true,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        itemId: { type: "string", description: "Finished worker itemId" },
-        cwd: { type: "string", description: "Or explicit isolated worktree absolute path" },
-        force: { type: "boolean", description: "Force remove even if uncommitted changes remain (default false)" },
-        hideFromWorkbench: {
-          type: "boolean",
-          description: "Also hide the finished task card from the Orbis Workbench (default false)",
-        },
-        botId: OPTIONAL_BOT_ID_PROP,
-      },
-    },
-  },
-  {
-    name: "list_approvals",
-    description:
-      "List all pending permission approval requests and interactive worker questions across the Workbench.",
-    annotations: {
-      title: "List Pending Worker Approvals & Questions",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        botId: OPTIONAL_BOT_ID_PROP,
-      },
-    },
-  },
-  {
-    name: "resolve_approval",
-    description:
-      "Reply to an interactive worker question, or (when approval delegation is enabled on the target Bot workbench) approve, reject, or select an option for a pending worker permission request.",
-    annotations: {
-      title: "Resolve Worker Question or Approval",
-      readOnlyHint: false,
-      destructiveHint: false,
       idempotentHint: false,
       openWorldHint: false,
     },
     inputSchema: {
       type: "object",
       properties: {
-        itemId: { type: "string", description: "Target worker itemId" },
-        actionRequestId: { type: "string", description: "Pending action requestId from list_approvals / wait_workers" },
-        decision: {
+        action: {
           type: "string",
-          enum: ["approve_once", "reject", "select"],
-          description: "Decision action",
+          enum: [
+            "stop",
+            "cleanup_worktree",
+            "settings",
+            "retry_config",
+            "watch_session",
+            "unwatch_session",
+            "resume_session",
+            "archive_sessions",
+            "unarchive_sessions",
+            "organize_workbench",
+            "switch_account",
+          ],
+          description: "Lifecycle management operation to execute",
         },
-        optionId: { type: "string", description: "Selected native optionId when decision='select'" },
-        note: { type: "string", description: "Optional freeform answer or note for the worker" },
+        itemId: {
+          type: "string",
+          description: "Target worker itemId (for stop, cleanup_worktree, settings, retry_config)",
+        },
+        cwd: {
+          type: "string",
+          description: "Optional explicit isolated worktree path for cleanup_worktree",
+        },
+        force: {
+          type: "boolean",
+          description: "Force worktree removal even if uncommitted changes remain (default false)",
+        },
+        hideFromWorkbench: {
+          type: "boolean",
+          description: "Also hide the finished card from the Orbis Workbench during cleanup_worktree (default false)",
+        },
+        ...WORKER_SELECTION_PROPS,
+        permission: {
+          type: "object",
+          description: "Optional native permission update { settingId, value } when action='settings'",
+          properties: {
+            settingId: { type: "string" },
+            value: { type: "string" },
+          },
+          required: ["settingId", "value"],
+        },
+        timing: {
+          type: "string",
+          enum: ["normal", "immediate"],
+          description: "'normal' applies settings on next turn; 'immediate' interrupts current turn if required",
+        },
+        runtimeId: {
+          type: "string",
+          description: "Live external runtimeId when action='watch_session' or 'unwatch_session'",
+        },
+        sessionId: {
+          type: "string",
+          description: "Historical sessionId when action='resume_session'",
+        },
+        agentKind: {
+          type: "string",
+          enum: AGENT_KIND_ENUM,
+          description: "Target coding agent kind (for retry_config, resume_session, or switch_account)",
+        },
+        watch: {
+          type: "boolean",
+          description: "Track the resumed session on the Orbis Workbench when action='resume_session' (default true)",
+        },
+        sessions: {
+          type: "array",
+          minItems: 1,
+          maxItems: 20,
+          description: "Target sessions [{ agentKind, sessionId }] when action='archive_sessions' or 'unarchive_sessions'",
+          items: {
+            type: "object",
+            properties: {
+              agentKind: { type: "string", enum: AGENT_KIND_ENUM },
+              sessionId: { type: "string" },
+            },
+            required: ["agentKind", "sessionId"],
+          },
+        },
+        workbenchAction: {
+          type: "string",
+          enum: ["clear_finished", "hide", "restore", "restore_all"],
+          description: "Card visibility action when action='organize_workbench'",
+        },
+        itemIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Target itemIds when action='organize_workbench' and workbenchAction is 'hide' or 'restore'",
+        },
+        includeSettled: {
+          type: "boolean",
+          description: "Also hide/restore settled receipt cards when action='organize_workbench' (default false)",
+        },
+        accountId: {
+          type: "string",
+          description: "Confirmed standby accountId when action='switch_account' (never switch silently without user approval)",
+        },
+        defaultModel: {
+          type: "string",
+          description: "Optional default model ID when switching cross-upstream subscription slots",
+        },
         botId: OPTIONAL_BOT_ID_PROP,
       },
-      required: ["itemId", "actionRequestId", "decision"],
+      required: ["action"],
     },
   },
   {
-    name: "list_bots",
+    name: "agent_ask_bot",
     description:
-      "List all configured Orbis Bots on this computer, including their botId, name, project directory scope, specialty, enabled state, and active worker counts.",
+      "Consult or delegate a domain sub-task to an enabled specialist Orbis Bot configured on this computer (discoverable via agent_radar).",
     annotations: {
-      title: "List Local Orbis Bots",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {},
-    },
-  },
-  {
-    name: "ask_bot",
-    description:
-      "Consult or delegate a sub-task to an enabled specialist Orbis Bot on this computer by botId or name and return its response.",
-    annotations: {
-      title: "Ask or Delegate to Local Specialist Bot",
+      title: "Consult Local Specialist Orbis Bot",
       readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: false,
@@ -754,7 +536,7 @@ export const AGENT_ORCHESTRATION_MCP_TOOL_DEFINITIONS: readonly McpToolDefinitio
     inputSchema: {
       type: "object",
       properties: {
-        targetBot: { type: "string", description: "Target Bot ID or display name from list_bots" },
+        targetBot: { type: "string", description: "Target Bot ID or display name from agent_radar.bots" },
         prompt: { type: "string", description: "Question or delegated task instructions for the specialist Bot" },
       },
       required: ["targetBot", "prompt"],
@@ -791,19 +573,178 @@ function asOptionalNumber(value: unknown): number | undefined {
 
 function asStringArray(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined;
-  const out = value
+  return value
     .filter((item): item is string => typeof item === "string")
     .map((s) => s.trim())
     .filter(Boolean);
-  return out;
+}
+
+function parsePermissionList(raw: unknown): PermissionChoice[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw
+    .map((p) => {
+      const row = (p && typeof p === "object" ? p : {}) as Record<string, unknown>;
+      const settingId = asOptionalString(row.settingId);
+      const value = asOptionalString(row.value);
+      return settingId && value ? { settingId, value } : null;
+    })
+    .filter((p): p is PermissionChoice => p !== null);
+}
+
+interface BatchWorkerNodeSpec {
+  readonly nodeId: string;
+  readonly raw: Record<string, unknown>;
+  readonly dependsOnNodes: string[];
+  readonly relatedNodes: string[];
+}
+
+function orderBatchWorkerNodes(rawWorkers: unknown[]): BatchWorkerNodeSpec[] {
+  if (rawWorkers.length === 0 || rawWorkers.length > 8) {
+    throw new Error("agent_dispatch workers array must contain between 1 and 8 worker specifications");
+  }
+  const specs: BatchWorkerNodeSpec[] = [];
+  const byNodeId = new Map<string, BatchWorkerNodeSpec>();
+
+  for (let idx = 0; idx < rawWorkers.length; idx++) {
+    const raw = rawWorkers[idx];
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error(`agent_dispatch workers[${idx}] must be an object`);
+    }
+    const row = raw as Record<string, unknown>;
+    const title = asOptionalString(row.title);
+    const prompt = asOptionalString(row.prompt);
+    if (!title || !prompt) {
+      throw new Error(`agent_dispatch workers[${idx}] requires non-empty title and prompt`);
+    }
+    const nodeId = asOptionalString(row.nodeId) ?? `node-${idx}`;
+    if (byNodeId.has(nodeId)) {
+      throw new Error(`Duplicate nodeId '${nodeId}' in agent_dispatch workers`);
+    }
+    const dependsOnNodes = [...new Set(asStringArray(row.dependsOnNodes) ?? [])];
+    const relatedNodes = [...new Set(asStringArray(row.relatedNodes) ?? [])];
+    const spec: BatchWorkerNodeSpec = { nodeId, raw: row, dependsOnNodes, relatedNodes };
+    specs.push(spec);
+    byNodeId.set(nodeId, spec);
+  }
+
+  for (const spec of specs) {
+    for (const dep of spec.dependsOnNodes) {
+      if (dep === spec.nodeId) {
+        throw new Error(`Worker node '${spec.nodeId}' cannot depend on itself`);
+      }
+      if (!byNodeId.has(dep)) {
+        throw new Error(`Worker node '${spec.nodeId}' references unknown dependsOnNodes '${dep}'`);
+      }
+    }
+    for (const rel of spec.relatedNodes) {
+      if (rel !== spec.nodeId && !byNodeId.has(rel)) {
+        throw new Error(`Worker node '${spec.nodeId}' references unknown relatedNodes '${rel}'`);
+      }
+    }
+  }
+
+  // Kahn's algorithm preserving declaration order among ready nodes
+  const inDegree = new Map<string, number>();
+  const dependents = new Map<string, string[]>();
+  for (const spec of specs) {
+    inDegree.set(spec.nodeId, spec.dependsOnNodes.length);
+    for (const dep of spec.dependsOnNodes) {
+      const list = dependents.get(dep) ?? [];
+      list.push(spec.nodeId);
+      dependents.set(dep, list);
+    }
+  }
+
+  const queue: BatchWorkerNodeSpec[] = specs.filter((s) => (inDegree.get(s.nodeId) ?? 0) === 0);
+  const ordered: BatchWorkerNodeSpec[] = [];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    ordered.push(current);
+    for (const childId of dependents.get(current.nodeId) ?? []) {
+      const nextDeg = (inDegree.get(childId) ?? 1) - 1;
+      inDegree.set(childId, nextDeg);
+      if (nextDeg === 0) {
+        queue.push(byNodeId.get(childId)!);
+      }
+    }
+  }
+
+  if (ordered.length !== specs.length) {
+    throw new Error("Cyclic dependsOnNodes detected in agent_dispatch workers");
+  }
+  return ordered;
+}
+
+async function readWorktreeGitDiffSnapshot(
+  cwd: string,
+  maxDiffBytes: number,
+): Promise<{
+  cwd: string;
+  statusShort: string;
+  diff: string;
+  truncated: boolean;
+} | null> {
+  if (!cwd || !existsSync(cwd)) return null;
+  const budget = Math.min(Math.max(Math.floor(maxDiffBytes), 1024), 65_536);
+  try {
+    const statusRes = await execFileAsync("git", ["status", "--short", "--branch"], {
+      cwd,
+      timeout: 5_000,
+      maxBuffer: 512 * 1024,
+    });
+    let diffRaw = "";
+    try {
+      const diffRes = await execFileAsync("git", ["diff", "--no-color", "HEAD"], {
+        cwd,
+        timeout: 8_000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      diffRaw = diffRes.stdout;
+    } catch {
+      const fallbackRes = await execFileAsync("git", ["diff", "--no-color"], {
+        cwd,
+        timeout: 8_000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      diffRaw = fallbackRes.stdout;
+    }
+    const buf = Buffer.from(diffRaw, "utf8");
+    const truncated = buf.byteLength > budget;
+    const diff = truncated ? `${buf.subarray(0, budget).toString("utf8")}\n... [diff truncated at ${budget} bytes]` : diffRaw;
+    return {
+      cwd,
+      statusShort: statusRes.stdout.trimEnd(),
+      diff: diff.trimEnd(),
+      truncated,
+    };
+  } catch {
+    return null;
+  }
 }
 
 /**
- * Bridges a live `BotFleetManager` into Gemini MCP's optional Agent Orchestration tool surface.
+ * Bridges a live `BotFleetManager` into Gemini MCP's consolidated 7-tool `agent_*` surface
+ * with automatic first-call workflow playbook injection and response-driven state-machine hints.
  */
 export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): GeminiMcpAgentOrchestrator {
+  let playbookDelivered = false;
+
+  const consumePlaybookIfNeeded = (force?: boolean): { playbook?: readonly string[]; playbookInjected: boolean } => {
+    if (force || !playbookDelivered) {
+      playbookDelivered = true;
+      return {
+        playbook: GEMINI_MCP_ORCHESTRATION_PLAYBOOK_LINES,
+        playbookInjected: true,
+      };
+    }
+    return { playbookInjected: true };
+  };
+
   return {
     setEnabled(enabled: boolean): void {
+      if (!enabled) {
+        playbookDelivered = false;
+      }
       fleet.setExternalOrchestrationEnabled(enabled);
     },
 
@@ -822,28 +763,11 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
           };
         }
 
-        if (name === "list_bots") {
-          const summaries = await fleet.listSummaries();
-          return toJsonMcpResult({
-            bots: summaries.map((b) => ({
-              id: b.id,
-              name: b.name,
-              isDefault: b.isDefault,
-              enabled: b.enabled,
-              status: b.status,
-              specialty: b.specialty ?? null,
-              projectDirs: b.projectDirs ?? [],
-              runningCount: b.runningCount,
-              needsYouCount: b.needsYouCount,
-            })),
-          });
-        }
-
-        if (name === "ask_bot") {
+        if (name === "agent_ask_bot") {
           const targetBot = asOptionalString(args.targetBot);
           const prompt = asOptionalString(args.prompt);
           if (!targetBot || !prompt) {
-            throw new Error("ask_bot requires non-empty targetBot and prompt");
+            throw new Error("agent_ask_bot requires non-empty targetBot and prompt");
           }
           const result = await fleet.askPeerBot("gemini-mcp", targetBot, prompt);
           return toJsonMcpResult(result);
@@ -852,7 +776,7 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
         const requestedBotId = asOptionalString(args.botId) ?? ORBIS_DEFAULT_BOT_ID;
         const manager = await fleet.getManager(requestedBotId);
 
-        if (name === "wait_workers") {
+        if (name === "agent_wait") {
           const itemIds = asStringArray(args.itemIds);
           const waitMode = args.waitMode === "all" ? "all" : "any";
           const timeoutMs = asOptionalNumber(args.timeoutMs);
@@ -864,299 +788,576 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
             },
             signal,
           );
-          return toJsonMcpResult(result);
+
+          const hasBlockedConfig = result.items.some((item) => Boolean(item.blockedConfig));
+          let status: "needs_attention" | "still_running" | "settled" | "idle";
+          let nextStep: string;
+
+          if (result.reason === "needs_attention" || result.attentionIds.length > 0) {
+            status = "needs_attention";
+            nextStep =
+              "One or more workers entered needs_you (inspect items[].pendingAction). Present permission/decision choices to the user (or answer factual in-scope technical questions) and call agent_interact({ action: 'resolve_approval', itemId, actionRequestId, decision }).";
+          } else if (result.timedOut || result.reason === "timeout") {
+            status = "still_running";
+            nextStep =
+              "Workers are still actively running within the safe <=45s MCP window; call agent_wait again with the same itemIds to continue waiting.";
+          } else if (result.reason === "no_active_workers") {
+            status = "idle";
+            nextStep = "No active workers are running; call agent_dispatch to launch a task or agent_radar to inspect the board.";
+          } else if (hasBlockedConfig) {
+            status = "settled";
+            nextStep =
+              "A worker's model/thinking binding was blocked before execution (see items[].blockedConfig); call agent_manage({ action: 'retry_config', itemId, model, thinking }) with a confirmed model from agent_radar.";
+          } else if (result.failedIds.length > 0) {
+            status = "settled";
+            nextStep =
+              "One or more workers failed; call agent_inspect({ targetId: itemId, includeDiff: true }) to inspect error logs and diff, then either send targeted rework via agent_interact({ action: 'send', itemId, message }) or clean up via agent_manage({ action: 'cleanup_worktree', itemId }).";
+          } else {
+            status = "settled";
+            nextStep =
+              "Workers finished their turn. Call agent_inspect({ targetId: itemId, includeDiff: true }) to verify the unified git diff and test evidence before claiming completion, then call agent_manage({ action: 'cleanup_worktree', itemId }) once merged or discarded.";
+          }
+
+          return toJsonMcpResult({
+            ...result,
+            status,
+            nextStep,
+          });
         }
 
         const payload = await manager.runAsExternalOrchestrator(async (cb) => {
           switch (name) {
-            case "list_workspaces":
-              return cb.listWorkspaces({
-                ...(asOptionalBoolean(args.refreshGit) !== undefined
-                  ? { refreshGit: asOptionalBoolean(args.refreshGit)! }
-                  : {}),
-                ...(asOptionalNumber(args.limit) !== undefined
-                  ? { limit: Math.floor(asOptionalNumber(args.limit)!) }
-                  : {}),
-              });
+            case "agent_radar": {
+              const repoPath = asOptionalString(args.repoPath);
+              const agentKind = asOptionalString(args.agentKind) as AgentKind | undefined;
+              const includeStandbyQuotas = asOptionalBoolean(args.includeStandbyQuotas) === true;
+              const includeWorkspaces = asOptionalBoolean(args.includeWorkspaces) !== false;
+              const refreshGit = asOptionalBoolean(args.refreshGit);
+              const workbenchStatus =
+                args.workbenchStatus === "all" ||
+                args.workbenchStatus === "active" ||
+                args.workbenchStatus === "finished" ||
+                args.workbenchStatus === "hidden"
+                  ? args.workbenchStatus
+                  : undefined;
+              const forcePlaybook = asOptionalBoolean(args.includePlaybook) === true;
 
-            case "read_project_guide":
-              if (!cb.readProjectGuide) throw new Error("read_project_guide is unavailable");
-              return cb.readProjectGuide({
-                ...(asOptionalString(args.repoPath) ? { repoPath: asOptionalString(args.repoPath)! } : {}),
-              });
+              const [overview, approvals, summaries, workspaces, projectGuide, launchOptions, standbyQuotas, workbench] =
+                await Promise.all([
+                  cb.lookAround(),
+                  cb.listApprovals(),
+                  includeWorkspaces ? fleet.listSummaries() : Promise.resolve(undefined),
+                  includeWorkspaces
+                    ? cb.listWorkspaces({
+                        ...(refreshGit !== undefined ? { refreshGit } : {}),
+                      })
+                    : Promise.resolve(undefined),
+                  repoPath && cb.readProjectGuide ? cb.readProjectGuide({ repoPath }) : Promise.resolve(undefined),
+                  agentKind && cb.workerLaunchOptions
+                    ? cb.workerLaunchOptions({
+                        agentKind,
+                        ...(repoPath ? { repoPath } : {}),
+                      })
+                    : Promise.resolve(undefined),
+                  includeStandbyQuotas && cb.querySubscriptionQuota
+                    ? cb.querySubscriptionQuota({
+                        ...(agentKind && (SUBSCRIPTION_QUOTA_AGENT_ENUM as readonly string[]).includes(agentKind)
+                          ? { agentKind: agentKind as SubscriptionQuotaAgentKind }
+                          : {}),
+                        includeStandby: true,
+                      })
+                    : Promise.resolve(undefined),
+                  workbenchStatus && cb.listWorkbench
+                    ? cb.listWorkbench({
+                        status: workbenchStatus,
+                        includeHidden: workbenchStatus === "all" || workbenchStatus === "hidden",
+                      })
+                    : Promise.resolve(undefined),
+                ]);
 
-            case "look_around":
-              return cb.lookAround();
+              const playbookMeta = consumePlaybookIfNeeded(forcePlaybook);
+              const overviewObj = (overview && typeof overview === "object" ? overview : {}) as Record<string, unknown>;
+              const approvalsObj = (approvals && typeof approvals === "object" ? approvals : {}) as Record<string, unknown>;
+              const pendingActions = Array.isArray(approvalsObj.workbenchActions) ? approvalsObj.workbenchActions : [];
+              const runningItems = Array.isArray(overviewObj.runningItems) ? overviewObj.runningItems : [];
 
-            case "search_history": {
-              const query: BotHistorySearchQuery = {
-                ...(asOptionalString(args.query) ? { query: asOptionalString(args.query)! } : {}),
-                ...(asOptionalString(args.repoPath) ? { repoPath: asOptionalString(args.repoPath)! } : {}),
-                ...(asOptionalString(args.agentKind) ? { agentKind: asOptionalString(args.agentKind) as AgentKind } : {}),
-                ...(asOptionalBoolean(args.archived) !== undefined
-                  ? { archived: asOptionalBoolean(args.archived)! }
+              const nextStep =
+                pendingActions.length > 0
+                  ? "Pending worker approvals/questions exist in approvals.workbenchActions; confirm with the user and call agent_interact({ action: 'resolve_approval', ... })."
+                  : runningItems.length > 0
+                    ? "Active workers are currently running; call agent_wait to await completion or dispatch parallel isolated tasks via agent_dispatch."
+                    : "Ready to dispatch: call agent_dispatch({ title, prompt, repoPath, agentKind, branch }) for a single worker or pass workers=[...] for an implement + cross-model review formation.";
+
+              return {
+                ok: true,
+                botId: requestedBotId,
+                ...playbookMeta,
+                overview,
+                approvals,
+                ...(workspaces !== undefined ? { workspaces } : {}),
+                ...(summaries !== undefined
+                  ? {
+                      bots: summaries.map((b) => ({
+                        id: b.id,
+                        name: b.name,
+                        isDefault: b.isDefault,
+                        enabled: b.enabled,
+                        status: b.status,
+                        specialty: b.specialty ?? null,
+                        projectDirs: b.projectDirs ?? [],
+                        runningCount: b.runningCount,
+                        needsYouCount: b.needsYouCount,
+                      })),
+                    }
                   : {}),
-                ...(asOptionalNumber(args.offset) !== undefined
-                  ? { offset: Math.max(0, Math.floor(asOptionalNumber(args.offset)!)) }
-                  : {}),
-                ...(asOptionalNumber(args.limit) !== undefined
-                  ? { limit: Math.floor(asOptionalNumber(args.limit)!) }
-                  : {}),
+                ...(projectGuide !== undefined ? { projectGuide } : {}),
+                ...(launchOptions !== undefined ? { launchOptions } : {}),
+                ...(standbyQuotas !== undefined ? { standbyQuotas } : {}),
+                ...(workbench !== undefined ? { workbench } : {}),
+                nextStep,
               };
-              return cb.searchHistory(query);
             }
 
-            case "read_session": {
-              const sessionId = asOptionalString(args.sessionId);
-              if (!sessionId) throw new Error("sessionId is required");
-              return cb.readSession({
-                sessionId,
-                ...(asOptionalString(args.agentKind) ? { agentKind: asOptionalString(args.agentKind) as AgentKind } : {}),
-                ...(asOptionalNumber(args.maxMessages) !== undefined
-                  ? { maxMessages: Math.floor(asOptionalNumber(args.maxMessages)!) }
-                  : {}),
-                ...(asOptionalNumber(args.maxBytes) !== undefined
-                  ? { maxBytes: Math.floor(asOptionalNumber(args.maxBytes)!) }
-                  : {}),
-              });
-            }
-
-            case "set_sessions_archived": {
-              if (typeof args.archived !== "boolean" || !Array.isArray(args.sessions)) {
-                throw new Error("set_sessions_archived requires boolean archived and array sessions");
-              }
-              const sessions: BotSessionTarget[] = args.sessions.map((raw) => {
-                const row = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-                return {
-                  agentKind: String(row.agentKind ?? "") as AgentKind,
-                  sessionId: String(row.sessionId ?? ""),
+            case "agent_dispatch": {
+              const dispatchSingleSpec = async (
+                row: Record<string, unknown>,
+                fallbackRepoPath?: string,
+                extraDependsOn: readonly string[] = [],
+                extraRelatedIds: readonly string[] = [],
+                inferredUpstreamCwd?: string,
+              ): Promise<Record<string, unknown>> => {
+                const title = asOptionalString(row.title);
+                const prompt = asOptionalString(row.prompt);
+                if (!title || !prompt) {
+                  throw new Error("agent_dispatch requires non-empty title and prompt");
+                }
+                const launchPermissions = parsePermissionList(row.launchPermissions);
+                const selection: WorkerSelection = {
+                  ...(asOptionalString(row.model) ? { model: asOptionalString(row.model)! } : {}),
+                  ...(asOptionalString(row.thinking) ? { thinking: asOptionalString(row.thinking)! } : {}),
                 };
-              });
-              return cb.setSessionsArchived({ archived: args.archived, sessions });
-            }
+                const attachments = asStringArray(row.attachments);
+                const relation =
+                  row.relation === "review" || row.relation === "followup" || row.relation === "compare"
+                    ? row.relation
+                    : undefined;
+                const explicitReadOnly = asOptionalBoolean(row.readOnly);
+                const effectiveReadOnly =
+                  explicitReadOnly !== undefined ? explicitReadOnly : relation === "review" ? true : undefined;
+                const explicitCwd = asOptionalString(row.cwd) ?? inferredUpstreamCwd;
+                const explicitWorktree = asOptionalBoolean(row.worktree);
+                const effectiveWorktree =
+                  explicitWorktree !== undefined
+                    ? explicitWorktree
+                    : inferredUpstreamCwd
+                      ? false
+                      : undefined;
+                const dependsOn = [...new Set([...(asStringArray(row.dependsOn) ?? []), ...extraDependsOn])];
+                const relatedItemIds = [
+                  ...new Set([...(asStringArray(row.relatedItemIds) ?? []), ...extraRelatedIds, ...dependsOn]),
+                ];
+                const repoPath = asOptionalString(row.repoPath) ?? fallbackRepoPath;
 
-            case "query_subscription_quota":
-              if (!cb.querySubscriptionQuota) throw new Error("query_subscription_quota is unavailable");
-              return cb.querySubscriptionQuota({
-                ...(asOptionalString(args.agentKind)
-                  ? { agentKind: asOptionalString(args.agentKind) as SubscriptionQuotaAgentKind }
-                  : {}),
-                ...(asOptionalBoolean(args.includeStandby) !== undefined
-                  ? { includeStandby: asOptionalBoolean(args.includeStandby)! }
-                  : {}),
-              });
-
-            case "switch_subscription_account": {
-              if (!cb.switchSubscriptionAccount) throw new Error("switch_subscription_account is unavailable");
-              const agentKind = asOptionalString(args.agentKind) as SubscriptionQuotaAgentKind | undefined;
-              const accountId = asOptionalString(args.accountId);
-              if (!agentKind || !accountId) {
-                throw new Error("switch_subscription_account requires agentKind and accountId");
-              }
-              return cb.switchSubscriptionAccount({
-                agentKind,
-                accountId,
-                ...(asOptionalString(args.defaultModel)
-                  ? { defaultModel: asOptionalString(args.defaultModel)! }
-                  : {}),
-              });
-            }
-
-            case "list_workbench":
-              if (!cb.listWorkbench) throw new Error("list_workbench is unavailable");
-              return cb.listWorkbench({
-                ...(asOptionalBoolean(args.includeHidden) !== undefined
-                  ? { includeHidden: asOptionalBoolean(args.includeHidden)! }
-                  : {}),
-                ...(args.status === "all" ||
-                args.status === "active" ||
-                args.status === "finished" ||
-                args.status === "hidden"
-                  ? { status: args.status }
-                  : {}),
-              });
-
-            case "manage_workbench": {
-              if (!cb.manageWorkbench) throw new Error("manage_workbench is unavailable");
-              const action = args.action;
-              if (
-                action !== "clear_finished" &&
-                action !== "hide" &&
-                action !== "restore" &&
-                action !== "restore_all"
-              ) {
-                throw new Error("manage_workbench requires valid action");
-              }
-              const itemIds = asStringArray(args.itemIds);
-              return cb.manageWorkbench({
-                action,
-                ...(itemIds ? { itemIds } : {}),
-                ...(asOptionalBoolean(args.includeSettled) !== undefined
-                  ? { includeSettled: asOptionalBoolean(args.includeSettled)! }
-                  : {}),
-              });
-            }
-
-            case "watch_session": {
-              const runtimeId = asOptionalString(args.runtimeId);
-              if (!runtimeId) throw new Error("runtimeId is required");
-              return cb.watchSession({ runtimeId });
-            }
-
-            case "unwatch_session": {
-              const runtimeId = asOptionalString(args.runtimeId);
-              if (!runtimeId) throw new Error("runtimeId is required");
-              return cb.unwatchSession({ runtimeId });
-            }
-
-            case "resume_session": {
-              const sessionId = asOptionalString(args.sessionId);
-              const agentKind = asOptionalString(args.agentKind) as AgentKind | undefined;
-              if (!sessionId || !agentKind) throw new Error("resume_session requires sessionId and agentKind");
-              return cb.resumeSession({
-                sessionId,
-                agentKind,
-                ...(asOptionalBoolean(args.watch) !== undefined ? { watch: asOptionalBoolean(args.watch)! } : {}),
-              });
-            }
-
-            case "worker_launch_options": {
-              if (!cb.workerLaunchOptions) throw new Error("worker_launch_options is unavailable");
-              const agentKind = asOptionalString(args.agentKind) as AgentKind | undefined;
-              if (!agentKind) throw new Error("agentKind is required");
-              return cb.workerLaunchOptions({
-                agentKind,
-                ...(asOptionalString(args.repoPath) ? { repoPath: asOptionalString(args.repoPath)! } : {}),
-              });
-            }
-
-            case "worker_settings": {
-              if (!cb.workerSettings) throw new Error("worker_settings is unavailable");
-              const itemId = asOptionalString(args.itemId);
-              if (!itemId) throw new Error("itemId is required");
-              const rawPerm =
-                args.permission && typeof args.permission === "object" && !Array.isArray(args.permission)
-                  ? (args.permission as Record<string, unknown>)
-                  : undefined;
-              const permission: PermissionChoice | undefined =
-                rawPerm && asOptionalString(rawPerm.settingId) && asOptionalString(rawPerm.value)
-                  ? { settingId: asOptionalString(rawPerm.settingId)!, value: asOptionalString(rawPerm.value)! }
-                  : undefined;
-              const req: WorkerSettings = {
-                itemId,
-                ...(asOptionalString(args.model) ? { model: asOptionalString(args.model)! } : {}),
-                ...(asOptionalString(args.thinking) ? { thinking: asOptionalString(args.thinking)! } : {}),
-                ...(permission ? { permission } : {}),
-                ...(args.timing === "immediate" || args.timing === "normal" ? { timing: args.timing } : {}),
+                const res = await cb.dispatchWorker({
+                  ...selection,
+                  title,
+                  prompt,
+                  ...(repoPath ? { repoPath } : {}),
+                  ...(asOptionalString(row.agentKind) ? { agentKind: asOptionalString(row.agentKind) as AgentKind } : {}),
+                  ...(launchPermissions !== undefined ? { launchPermissions } : {}),
+                  ...(effectiveWorktree !== undefined ? { worktree: effectiveWorktree } : {}),
+                  ...(asOptionalString(row.branch) ? { branch: asOptionalString(row.branch)! } : {}),
+                  ...(explicitCwd ? { cwd: explicitCwd } : {}),
+                  ...(effectiveReadOnly !== undefined ? { readOnly: effectiveReadOnly } : {}),
+                  ...(attachments ? { attachments } : {}),
+                  ...(relatedItemIds.length > 0 ? { relatedItemIds } : {}),
+                  ...(dependsOn.length > 0 ? { dependsOn } : {}),
+                  ...(relation ? { relation } : {}),
+                });
+                return (res && typeof res === "object" ? res : { ok: true, result: res }) as Record<string, unknown>;
               };
-              return cb.workerSettings(req);
+
+              const playbookMeta = consumePlaybookIfNeeded(false);
+
+              if (Array.isArray(args.workers)) {
+                const fallbackRepoPath = asOptionalString(args.repoPath);
+                const orderedSpecs = orderBatchWorkerNodes(args.workers);
+                const launchedByNode = new Map<string, { itemId: string; cwd?: string; repoPath?: string }>();
+                const results: Array<Record<string, unknown>> = [];
+                const itemIds: string[] = [];
+
+                for (const spec of orderedSpecs) {
+                  const resolvedDeps = spec.dependsOnNodes
+                    .map((n) => launchedByNode.get(n)?.itemId)
+                    .filter((id): id is string => Boolean(id));
+                  const resolvedRelated = spec.relatedNodes
+                    .map((n) => launchedByNode.get(n)?.itemId)
+                    .filter((id): id is string => Boolean(id));
+
+                  const relation = spec.raw.relation;
+                  let inferredCwd: string | undefined;
+                  if (
+                    !asOptionalString(spec.raw.cwd) &&
+                    (relation === "review" || (relation === "followup" && spec.raw.worktree === false))
+                  ) {
+                    const upstreamNodeId = spec.dependsOnNodes[0] ?? spec.relatedNodes[0];
+                    const upstream = upstreamNodeId ? launchedByNode.get(upstreamNodeId) : undefined;
+                    if (upstream?.cwd) {
+                      inferredCwd = upstream.cwd;
+                    }
+                  }
+
+                  const res = await dispatchSingleSpec(
+                    spec.raw,
+                    fallbackRepoPath,
+                    resolvedDeps,
+                    resolvedRelated,
+                    inferredCwd,
+                  );
+                  const entry = { nodeId: spec.nodeId, ...res };
+                  results.push(entry);
+
+                  if (res.ok === false || typeof res.itemId !== "string") {
+                    return {
+                      ok: false,
+                      ...playbookMeta,
+                      failedNodeId: spec.nodeId,
+                      itemIds,
+                      workers: results,
+                      nextStep:
+                        res.code === "QUOTA_EXHAUSTED"
+                          ? "Present availableAlternatives and reset times to the user; never retry the exhausted engine blindly or switch accounts without explicit user confirmation."
+                          : "Inspect workers[last].error (and any already-launched itemIds) before retrying or cleaning up.",
+                    };
+                  }
+
+                  itemIds.push(res.itemId);
+                  launchedByNode.set(spec.nodeId, {
+                    itemId: res.itemId,
+                    ...(typeof res.cwd === "string" ? { cwd: res.cwd } : {}),
+                    ...(fallbackRepoPath ? { repoPath: fallbackRepoPath } : {}),
+                  });
+                }
+
+                return {
+                  ok: true,
+                  ...playbookMeta,
+                  formationSize: results.length,
+                  itemIds,
+                  workers: results,
+                  nextStep: `Call agent_wait({ itemIds: ${JSON.stringify(itemIds)}, waitMode: "all" }) to await the collaboration pipeline without sleep polling.`,
+                };
+              }
+
+              const single = await dispatchSingleSpec(args);
+              const singleItemId = typeof single.itemId === "string" ? single.itemId : undefined;
+              const nextStep =
+                single.ok === false
+                  ? single.code === "QUOTA_EXHAUSTED"
+                    ? "Present availableAlternatives and reset times to the user; only call agent_manage({ action: 'switch_account', ... }) if the user explicitly approves switching."
+                    : single.retry === "retry_worker_configuration" && singleItemId
+                      ? `Call agent_manage({ action: "retry_config", itemId: "${singleItemId}", model, thinking }) with a confirmed model from agent_radar.`
+                      : "Inspect error details or call agent_radar({ repoPath, agentKind }) to verify repository and model configuration."
+                  : singleItemId
+                    ? `Call agent_wait({ itemIds: ["${singleItemId}"] }) next to await completion or approval requests without sleep polling.`
+                    : "Call agent_wait next to monitor active workers.";
+
+              return {
+                ...playbookMeta,
+                ...single,
+                ...(singleItemId ? { itemIds: [singleItemId] } : {}),
+                nextStep,
+              };
             }
 
-            case "dispatch_worker": {
-              const title = asOptionalString(args.title);
-              const prompt = asOptionalString(args.prompt);
-              if (!title || !prompt) throw new Error("dispatch_worker requires non-empty title and prompt");
-              const launchPermissions: PermissionChoice[] | undefined = Array.isArray(args.launchPermissions)
-                ? args.launchPermissions
-                    .map((p) => {
-                      const row = (p && typeof p === "object" ? p : {}) as Record<string, unknown>;
-                      const settingId = asOptionalString(row.settingId);
-                      const value = asOptionalString(row.value);
-                      return settingId && value ? { settingId, value } : null;
-                    })
-                    .filter((p): p is PermissionChoice => p !== null)
+            case "agent_inspect": {
+              const targetId = asOptionalString(args.targetId) ?? asOptionalString(args.sessionId);
+              const rawMode = asOptionalString(args.mode);
+              const mode: "session" | "diff" | "search" =
+                rawMode === "session" || rawMode === "diff" || rawMode === "search"
+                  ? rawMode
+                  : targetId
+                    ? "session"
+                    : "search";
+
+              if (mode === "search") {
+                const query: BotHistorySearchQuery = {
+                  ...(asOptionalString(args.query) ? { query: asOptionalString(args.query)! } : {}),
+                  ...(asOptionalString(args.repoPath) ? { repoPath: asOptionalString(args.repoPath)! } : {}),
+                  ...(asOptionalString(args.agentKind) ? { agentKind: asOptionalString(args.agentKind) as AgentKind } : {}),
+                  ...(asOptionalBoolean(args.archived) !== undefined
+                    ? { archived: asOptionalBoolean(args.archived)! }
+                    : {}),
+                  ...(asOptionalNumber(args.offset) !== undefined
+                    ? { offset: Math.max(0, Math.floor(asOptionalNumber(args.offset)!)) }
+                    : {}),
+                  ...(asOptionalNumber(args.limit) !== undefined
+                    ? { limit: Math.floor(asOptionalNumber(args.limit)!) }
+                    : {}),
+                };
+                const searchRes = await cb.searchHistory(query);
+                return {
+                  mode: "search",
+                  ...(searchRes && typeof searchRes === "object" ? (searchRes as Record<string, unknown>) : { results: searchRes }),
+                };
+              }
+
+              if (!targetId) {
+                throw new Error(`agent_inspect mode='${mode}' requires targetId (itemId, runtimeId, or sessionId)`);
+              }
+
+              const wb = cb.listWorkbench
+                ? ((await cb.listWorkbench({ includeHidden: true, status: "all" })) as {
+                    items?: Array<Record<string, unknown>>;
+                  })
                 : undefined;
-              const selection: WorkerSelection = {
-                ...(asOptionalString(args.model) ? { model: asOptionalString(args.model)! } : {}),
-                ...(asOptionalString(args.thinking) ? { thinking: asOptionalString(args.thinking)! } : {}),
+              const matchedItem = wb?.items?.find(
+                (item) => item.id === targetId || item.runtimeId === targetId || item.sessionId === targetId,
+              );
+
+              const sessionPayload =
+                mode === "diff"
+                  ? undefined
+                  : await cb.readSession({
+                      sessionId: targetId,
+                      ...(asOptionalString(args.agentKind)
+                        ? { agentKind: asOptionalString(args.agentKind) as AgentKind }
+                        : {}),
+                      ...(asOptionalNumber(args.maxMessages) !== undefined
+                        ? { maxMessages: Math.floor(asOptionalNumber(args.maxMessages)!) }
+                        : {}),
+                      ...(asOptionalNumber(args.maxBytes) !== undefined
+                        ? { maxBytes: Math.floor(asOptionalNumber(args.maxBytes)!) }
+                        : {}),
+                    });
+
+              const explicitIncludeDiff = asOptionalBoolean(args.includeDiff);
+              const shouldIncludeDiff =
+                mode === "diff" ||
+                explicitIncludeDiff === true ||
+                (explicitIncludeDiff !== false && Boolean(matchedItem && typeof matchedItem.cwd === "string"));
+
+              const maxDiffBytes = asOptionalNumber(args.maxDiffBytes) ?? 16_384;
+              const gitDiff =
+                shouldIncludeDiff && matchedItem && typeof matchedItem.cwd === "string"
+                  ? await readWorktreeGitDiffSnapshot(matchedItem.cwd, maxDiffBytes)
+                  : null;
+
+              const itemStatus = typeof matchedItem?.status === "string" ? matchedItem.status : undefined;
+              const itemId = typeof matchedItem?.id === "string" ? matchedItem.id : undefined;
+
+              return {
+                mode,
+                targetId,
+                ...(matchedItem ? { workerItem: matchedItem } : {}),
+                ...(sessionPayload && typeof sessionPayload === "object"
+                  ? (sessionPayload as Record<string, unknown>)
+                  : {}),
+                ...(gitDiff ? { gitDiff } : {}),
+                ...(itemId && (itemStatus === "completed" || itemStatus === "failed")
+                  ? {
+                      nextStep: `If rework is needed, call agent_interact({ action: "send", itemId: "${itemId}", message: "..." }); once changes are merged or no longer needed, call agent_manage({ action: "cleanup_worktree", itemId: "${itemId}" }).`,
+                    }
+                  : {}),
               };
-              const attachments = asStringArray(args.attachments);
-              const relatedItemIds = asStringArray(args.relatedItemIds);
-              const dependsOn = asStringArray(args.dependsOn);
-              const relation =
-                args.relation === "review" || args.relation === "followup" || args.relation === "compare"
-                  ? args.relation
-                  : undefined;
-              return cb.dispatchWorker({
-                ...selection,
-                title,
-                prompt,
-                ...(asOptionalString(args.repoPath) ? { repoPath: asOptionalString(args.repoPath)! } : {}),
-                ...(asOptionalString(args.agentKind) ? { agentKind: asOptionalString(args.agentKind) as AgentKind } : {}),
-                ...(launchPermissions !== undefined ? { launchPermissions } : {}),
-                ...(asOptionalBoolean(args.worktree) !== undefined ? { worktree: asOptionalBoolean(args.worktree)! } : {}),
-                ...(asOptionalString(args.branch) ? { branch: asOptionalString(args.branch)! } : {}),
-                ...(asOptionalString(args.cwd) ? { cwd: asOptionalString(args.cwd)! } : {}),
-                ...(asOptionalBoolean(args.readOnly) !== undefined ? { readOnly: asOptionalBoolean(args.readOnly)! } : {}),
-                ...(attachments ? { attachments } : {}),
-                ...(relatedItemIds ? { relatedItemIds } : {}),
-                ...(dependsOn ? { dependsOn } : {}),
-                ...(relation ? { relation } : {}),
-              });
             }
 
-            case "retry_worker_configuration": {
-              if (!cb.retryWorkerConfiguration) throw new Error("retry_worker_configuration is unavailable");
+            case "agent_interact": {
               const itemId = asOptionalString(args.itemId);
-              if (!itemId) throw new Error("itemId is required");
-              return cb.retryWorkerConfiguration({
-                itemId,
-                ...(asOptionalString(args.agentKind) ? { agentKind: asOptionalString(args.agentKind) as AgentKind } : {}),
-                ...(asOptionalString(args.model) ? { model: asOptionalString(args.model)! } : {}),
-                ...(asOptionalString(args.thinking) ? { thinking: asOptionalString(args.thinking)! } : {}),
-              });
-            }
+              if (!itemId) throw new Error("agent_interact requires non-empty itemId");
 
-            case "send_to_worker": {
-              const itemId = asOptionalString(args.itemId);
+              const rawAction = asOptionalString(args.action);
+              const action: "send" | "resolve_approval" =
+                rawAction === "send" || rawAction === "resolve_approval"
+                  ? rawAction
+                  : asOptionalString(args.actionRequestId) || asOptionalString(args.decision)
+                    ? "resolve_approval"
+                    : "send";
+
+              if (action === "resolve_approval") {
+                const actionRequestId = asOptionalString(args.actionRequestId);
+                const decision = args.decision;
+                if (
+                  !actionRequestId ||
+                  (decision !== "approve_once" && decision !== "reject" && decision !== "select")
+                ) {
+                  throw new Error(
+                    "agent_interact action='resolve_approval' requires actionRequestId and decision ('approve_once' | 'reject' | 'select')",
+                  );
+                }
+                const res = await cb.resolveApproval({
+                  itemId,
+                  actionRequestId,
+                  decision,
+                  ...(asOptionalString(args.optionId) ? { optionId: asOptionalString(args.optionId)! } : {}),
+                  ...(asOptionalString(args.note) ? { note: asOptionalString(args.note)! } : {}),
+                });
+                return {
+                  ...(res && typeof res === "object" ? (res as Record<string, unknown>) : { result: res }),
+                  nextStep: `Call agent_wait({ itemIds: ["${itemId}"] }) to continue waiting on the worker.`,
+                };
+              }
+
               const message = asOptionalString(args.message);
-              if (!itemId || !message) throw new Error("send_to_worker requires itemId and message");
+              if (!message) {
+                throw new Error("agent_interact action='send' requires non-empty message");
+              }
               const attachments = asStringArray(args.attachments);
-              return cb.sendToWorker({
+              const res = await cb.sendToWorker({
                 itemId,
                 message,
                 ...(attachments ? { attachments } : {}),
               });
+              return {
+                ...(res && typeof res === "object" ? (res as Record<string, unknown>) : { result: res }),
+                nextStep: `Call agent_wait({ itemIds: ["${itemId}"] }) to await the worker's follow-up turn.`,
+              };
             }
 
-            case "stop_worker": {
-              const itemId = asOptionalString(args.itemId);
-              if (!itemId) throw new Error("itemId is required");
-              return cb.stopWorker({ itemId });
-            }
+            case "agent_manage": {
+              const action = asOptionalString(args.action);
+              switch (action) {
+                case "stop": {
+                  const itemId = asOptionalString(args.itemId);
+                  if (!itemId) throw new Error("agent_manage action='stop' requires itemId");
+                  return cb.stopWorker({ itemId });
+                }
 
-            case "cleanup_worktree":
-              if (!cb.cleanupWorktree) throw new Error("cleanup_worktree is unavailable");
-              return cb.cleanupWorktree({
-                ...(asOptionalString(args.itemId) ? { itemId: asOptionalString(args.itemId)! } : {}),
-                ...(asOptionalString(args.cwd) ? { cwd: asOptionalString(args.cwd)! } : {}),
-                ...(asOptionalBoolean(args.force) !== undefined ? { force: asOptionalBoolean(args.force)! } : {}),
-                ...(asOptionalBoolean(args.hideFromWorkbench) !== undefined
-                  ? { hideFromWorkbench: asOptionalBoolean(args.hideFromWorkbench)! }
-                  : {}),
-              });
+                case "cleanup_worktree": {
+                  if (!cb.cleanupWorktree) throw new Error("cleanup_worktree is unavailable");
+                  return cb.cleanupWorktree({
+                    ...(asOptionalString(args.itemId) ? { itemId: asOptionalString(args.itemId)! } : {}),
+                    ...(asOptionalString(args.cwd) ? { cwd: asOptionalString(args.cwd)! } : {}),
+                    ...(asOptionalBoolean(args.force) !== undefined ? { force: asOptionalBoolean(args.force)! } : {}),
+                    ...(asOptionalBoolean(args.hideFromWorkbench) !== undefined
+                      ? { hideFromWorkbench: asOptionalBoolean(args.hideFromWorkbench)! }
+                      : {}),
+                  });
+                }
 
-            case "list_approvals":
-              return cb.listApprovals();
+                case "settings": {
+                  if (!cb.workerSettings) throw new Error("worker_settings is unavailable");
+                  const itemId = asOptionalString(args.itemId);
+                  if (!itemId) throw new Error("agent_manage action='settings' requires itemId");
+                  const rawPerm =
+                    args.permission && typeof args.permission === "object" && !Array.isArray(args.permission)
+                      ? (args.permission as Record<string, unknown>)
+                      : undefined;
+                  const permission: PermissionChoice | undefined =
+                    rawPerm && asOptionalString(rawPerm.settingId) && asOptionalString(rawPerm.value)
+                      ? { settingId: asOptionalString(rawPerm.settingId)!, value: asOptionalString(rawPerm.value)! }
+                      : undefined;
+                  const req: WorkerSettings = {
+                    itemId,
+                    ...(asOptionalString(args.model) ? { model: asOptionalString(args.model)! } : {}),
+                    ...(asOptionalString(args.thinking) ? { thinking: asOptionalString(args.thinking)! } : {}),
+                    ...(permission ? { permission } : {}),
+                    ...(args.timing === "immediate" || args.timing === "normal" ? { timing: args.timing } : {}),
+                  };
+                  return cb.workerSettings(req);
+                }
 
-            case "resolve_approval": {
-              const itemId = asOptionalString(args.itemId);
-              const actionRequestId = asOptionalString(args.actionRequestId);
-              const decision = args.decision;
-              if (
-                !itemId ||
-                !actionRequestId ||
-                (decision !== "approve_once" && decision !== "reject" && decision !== "select")
-              ) {
-                throw new Error("resolve_approval requires itemId, actionRequestId, and valid decision");
+                case "retry_config": {
+                  if (!cb.retryWorkerConfiguration) throw new Error("retry_worker_configuration is unavailable");
+                  const itemId = asOptionalString(args.itemId);
+                  if (!itemId) throw new Error("agent_manage action='retry_config' requires itemId");
+                  const res = await cb.retryWorkerConfiguration({
+                    itemId,
+                    ...(asOptionalString(args.agentKind) ? { agentKind: asOptionalString(args.agentKind) as AgentKind } : {}),
+                    ...(asOptionalString(args.model) ? { model: asOptionalString(args.model)! } : {}),
+                    ...(asOptionalString(args.thinking) ? { thinking: asOptionalString(args.thinking)! } : {}),
+                  });
+                  return {
+                    ...(res && typeof res === "object" ? (res as Record<string, unknown>) : { result: res }),
+                    nextStep: `Call agent_wait({ itemIds: ["${itemId}"] }) to await the retried worker turn.`,
+                  };
+                }
+
+                case "watch_session": {
+                  const runtimeId = asOptionalString(args.runtimeId);
+                  if (!runtimeId) throw new Error("agent_manage action='watch_session' requires runtimeId");
+                  return cb.watchSession({ runtimeId });
+                }
+
+                case "unwatch_session": {
+                  const runtimeId = asOptionalString(args.runtimeId);
+                  if (!runtimeId) throw new Error("agent_manage action='unwatch_session' requires runtimeId");
+                  return cb.unwatchSession({ runtimeId });
+                }
+
+                case "resume_session": {
+                  const sessionId = asOptionalString(args.sessionId);
+                  const agentKind = asOptionalString(args.agentKind) as AgentKind | undefined;
+                  if (!sessionId || !agentKind) {
+                    throw new Error("agent_manage action='resume_session' requires sessionId and agentKind");
+                  }
+                  return cb.resumeSession({
+                    sessionId,
+                    agentKind,
+                    ...(asOptionalBoolean(args.watch) !== undefined ? { watch: asOptionalBoolean(args.watch)! } : {}),
+                  });
+                }
+
+                case "archive_sessions":
+                case "unarchive_sessions": {
+                  if (!Array.isArray(args.sessions) || args.sessions.length === 0) {
+                    throw new Error(`agent_manage action='${action}' requires non-empty sessions array`);
+                  }
+                  const sessions: BotSessionTarget[] = args.sessions.map((raw) => {
+                    const row = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+                    return {
+                      agentKind: String(row.agentKind ?? "") as AgentKind,
+                      sessionId: String(row.sessionId ?? ""),
+                    };
+                  });
+                  return cb.setSessionsArchived({
+                    archived: action === "archive_sessions",
+                    sessions,
+                  });
+                }
+
+                case "organize_workbench": {
+                  if (!cb.manageWorkbench) throw new Error("manage_workbench is unavailable");
+                  const wbAction = args.workbenchAction;
+                  if (
+                    wbAction !== "clear_finished" &&
+                    wbAction !== "hide" &&
+                    wbAction !== "restore" &&
+                    wbAction !== "restore_all"
+                  ) {
+                    throw new Error(
+                      "agent_manage action='organize_workbench' requires workbenchAction ('clear_finished' | 'hide' | 'restore' | 'restore_all')",
+                    );
+                  }
+                  const itemIds = asStringArray(args.itemIds);
+                  return cb.manageWorkbench({
+                    action: wbAction,
+                    ...(itemIds ? { itemIds } : {}),
+                    ...(asOptionalBoolean(args.includeSettled) !== undefined
+                      ? { includeSettled: asOptionalBoolean(args.includeSettled)! }
+                      : {}),
+                  });
+                }
+
+                case "switch_account": {
+                  if (!cb.switchSubscriptionAccount) throw new Error("switch_subscription_account is unavailable");
+                  const agentKind = asOptionalString(args.agentKind) as SubscriptionQuotaAgentKind | undefined;
+                  const accountId = asOptionalString(args.accountId);
+                  if (!agentKind || !accountId) {
+                    throw new Error("agent_manage action='switch_account' requires agentKind and accountId");
+                  }
+                  return cb.switchSubscriptionAccount({
+                    agentKind,
+                    accountId,
+                    ...(asOptionalString(args.defaultModel)
+                      ? { defaultModel: asOptionalString(args.defaultModel)! }
+                      : {}),
+                  });
+                }
+
+                default:
+                  throw new Error(`Unsupported agent_manage action: ${String(args.action ?? "")}`);
               }
-              return cb.resolveApproval({
-                itemId,
-                actionRequestId,
-                decision,
-                ...(asOptionalString(args.optionId) ? { optionId: asOptionalString(args.optionId)! } : {}),
-                ...(asOptionalString(args.note) ? { note: asOptionalString(args.note)! } : {}),
-              });
             }
 
             default:

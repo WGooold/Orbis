@@ -15,14 +15,20 @@ Status: accepted
 1. **用户可选独立开关与持久化（默认关闭，按需开启）**：
    - 在 `GeminiMcpStatus` 与桌面端「Gemini MCP」页面新增独立开关 `agentOrchestrationEnabled`（「Agent 编排调度」，默认 `false`），持久化于 `<stateDir>/gemini-mcp/policy.json`（`0o600` 原子写入）并与桌面端 `HostController` 双向同步，重启自动恢复，切换无需断开 TLS 隧道或重新配对 OAuth 客户端。
    - 关闭时：`tools/list` 仅返回原有 20 个基础文件/命令/桌面工具，`initialize.instructions` 不注入编排提示词，防止额外上下文开销；若客户端调用编排工具，明确返回未开启提示。
-   - 开启时：`tools/list` 动态追加 25 个 Agent 编排工具（完整携带 MCP `annotations` 只读/破坏性提示），`initialize.instructions` 按 [ADR-0116](0116-bot-prompt-assembly-and-targeted-memory-architecture.md) 追加精简 `When X -> Do Y` 编排指引。
+   - 开启时：`tools/list` 动态追加 **7 个高内聚 `agent_*` 编排工具**（由内置 Bot 的 25 个细粒度原语按外部请求-响应型 MCP 客户端心智收敛而成，完整携带 MCP `annotations`，且首句严禁句内 `.` 截断以兼容宿主延迟工具目录索引），并通过**双重渠道确定性注入工作流 SOP**：既写入 `initialize.instructions`（兼容读取服务端指令的客户端），又在会话首次调用 `agent_radar` / `agent_dispatch` 的返回值中自动附带一次精简 [ADR-0116](0116-bot-prompt-assembly-and-targeted-memory-architecture.md) `playbook` 准则与每步返回值 `nextStep` 状态机路标（兼容 Gemini App 等延迟展开工具但不注入动态服务端指令的宿主，同会话后续调用自动省略防重复）。
 
-2. **复用 `BotFleetManager` / `BotManager` 工作台内核并解耦内置 Bot 开关与唤醒**：
-   - 暴露 25 个正交编排原语：`list_workspaces`、`read_project_guide`、`look_around`、`search_history`、`read_session`、`set_sessions_archived`、`query_subscription_quota`、`switch_subscription_account`、`list_workbench`、`manage_workbench`、`watch_session`、`unwatch_session`、`resume_session`、`worker_launch_options`、`worker_settings`、`dispatch_worker`、`wait_workers`、`retry_worker_configuration`、`send_to_worker`、`stop_worker`、`cleanup_worktree`、`list_approvals`、`resolve_approval`、`list_bots`、`ask_bot`（可选 `botId` 默认指向 `default` 工作台，且刻意排除与客户端自身记忆/会话机制冲突的 Bot 私有 `MEMORY.md` / `propose_decision` / 定时唤醒工具）。
-   - **专为外部请求-响应型 MCP 客户端设计的零轮询等待原语 `wait_workers`**：直接订阅 `BotManager` 状态流，在目标工人进入 `completed`、`failed` 或 `needs_you`（待审批/工人提问）时毫秒级立即返回最新摘要、Git diff 统计与待处理请求，消除 `run_command("sleep ...")` 轮询。
+2. **7 个高内聚 `agent_*` 工具收敛与 `BotFleetManager` / `BotManager` 内核解耦**：
+   - 将 25 个细粒度操作零能力损失地收敛为 **7 个生命周期聚合工具**（可选 `botId` 默认指向 `default` 工作台，排除与外部客户端自身记忆/会话冲突的私有 `MEMORY.md` / `propose_decision` / 定时唤醒工具）：
+     1. `agent_radar`：**一调预检与首调 SOP 注入**——单次往返并行聚合实时工作台（`lookAround`）、待审批项、活跃 Git 仓库、本机分身列表、目标仓库 `AGENTS.md` / `CLAUDE.md` 开发规范、目标 Agent 原生模型/思考档位/权限目录与实时主备订阅配额。
+     2. `agent_dispatch`：**单工人派发与一调多 Agent 协作编队**——既支持单隔离 Git Worktree 工人派发，也支持 `workers: [...]` 数组按 `dependsOnNodes` 拓扑排序一次性拉起「实现 + 跨家族只读独立审查（自动绑定上游隔离 Worktree `cwd`）」「并行方案对比」或 DAG 流水线。
+     3. `agent_wait`：**专为请求-响应型 MCP 客户端设计的零轮询等待（`<=45s` 安全网关窗口）**——直接订阅 `BotManager` 状态流，在目标工人进入 `completed`、`failed` 或 `needs_you` 时毫秒级立即返回最新摘要、`diffStat`、待审批请求与 `nextStep` 指引；窗口到点未完时正常返回 `status: "still_running"` 心跳提示续等，杜绝网关断连与 `sleep` 轮询。
+     4. `agent_inspect`：**会话记录 + 工作树实时 Unified Git Diff 联合检视与跨 Agent 历史检索**——给定工人 `itemId` 时默认一次返回近期对话记录与工作树 `git status` / `git diff HEAD`，无需额外调用 Shell。
+     5. `agent_interact`：**追问返工与审批/提问响应**——统一承载 `send`（自动恢复同工作树会话连续性）与 `resolve_approval`。
+     6. `agent_manage`：**生命周期、工作树清理、外部会话纳管与确认后切号**——统一承载 `stop`、`cleanup_worktree`、`settings`、`retry_config`、`watch_session`、`unwatch_session`、`resume_session`、`archive_sessions` / `unarchive_sessions`、`organize_workbench` 与 `switch_account`。
+     7. `agent_ask_bot`：**咨询本机已启用的专业分身 Bot**。
    - **内置 Bot 启停解耦与双总管防串扰**：
-     - 即使本机 Orbis Bot 处于停用状态（`orbis-bot.json` `enabled = false`），只要用户开启了 Gemini MCP 的 `agentOrchestrationEnabled`，工作台派工、隔离 Git Worktree、状态流转、`dependsOn` 自动接力与手机端工作台实时同步均可独立运行（同时保持内置 Bot 定时巡检、Cron 与 IM 连接器不启动、零额外模型消耗）。
-     - 当本机 Orbis Bot 同样处于开启状态时，由 Gemini MCP 派发或续派的工人标记 `orchestrator = "gemini_mcp"`：工人回合结束或触发审批时正常更新工作台与唤醒 `wait_workers`，但**不触发** `submitForemanPrompt` 后台唤醒内置 Bot 大模型，杜绝双总管争抢与意外 Token 消耗。
+     - 即使本机 Orbis Bot 处于停用状态（`orbis-bot.json` `enabled = false`），只要用户开启了 Gemini MCP 的 `agentOrchestrationEnabled`，工作台派工、隔离 Git Worktree、状态流转、`dependsOn` 自动接力与手机端工作台实时同步均可独立运行；若中途关闭开关，已启动的在途外部工人仍安全收敛落盘。
+     - 当本机 Orbis Bot 同样处于开启状态时，由 Gemini MCP 派发或续派的工人标记 `orchestrator = "gemini_mcp"`：工人回合结束或触发审批时正常更新工作台与唤醒 `agent_wait`，但**不触发** `submitForemanPrompt` 后台唤醒内置 Bot 大模型，杜绝双总管争抢与意外 Token 消耗。
    - **管理员模式进程路由隔离**：即使 Gemini MCP 开启了系统管理员权限（`AdminWorker` 独立提权子进程），所有 Agent 编排工具始终在持有用户登录态、供应商凭据与手机同步链路的 Host 主进程内执行。
 
 3. **端到端 UI 来源标识、状态联动与专属实时任务面板**：

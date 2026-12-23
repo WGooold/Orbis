@@ -230,14 +230,27 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
     }
   });
 
-  it("exposes clean JSON Schemas and full MCP annotations across all agent orchestration tools without colliding with base tools", () => {
+  it("exposes 7 consolidated agent_* tools with period-safe deferred-catalog first sentences, clean JSON Schemas, and zero collisions", () => {
     const baseNames = new Set(MCP_TOOL_DEFINITIONS.map((t) => t.name));
-    expect(AGENT_ORCHESTRATION_MCP_TOOL_DEFINITIONS.length).toBeGreaterThanOrEqual(21);
+    expect(AGENT_ORCHESTRATION_MCP_TOOL_DEFINITIONS.map((t) => t.name)).toEqual([
+      "agent_radar",
+      "agent_dispatch",
+      "agent_wait",
+      "agent_inspect",
+      "agent_interact",
+      "agent_manage",
+      "agent_ask_bot",
+    ]);
 
     for (const tool of AGENT_ORCHESTRATION_MCP_TOOL_DEFINITIONS) {
+      expect(tool.name.startsWith("agent_")).toBe(true);
       expect(baseNames.has(tool.name), `Tool name collision: ${tool.name}`).toBe(false);
       expect(AGENT_ORCHESTRATION_TOOL_NAMES.has(tool.name)).toBe(true);
-      expect(tool.description.length).toBeGreaterThan(20);
+      const firstPeriodIdx = tool.description.indexOf(".");
+      expect(firstPeriodIdx, `${tool.name} description should end sentence 1 with a period`).toBeGreaterThan(80);
+      const firstSentence = tool.description.slice(0, firstPeriodIdx);
+      expect(firstSentence).not.toContain(".md");
+      expect(firstSentence).not.toContain("e.g.");
       expect(tool.inputSchema.type).toBe("object");
       expect(typeof tool.inputSchema.properties).toBe("object");
       expect(typeof tool.annotations.title).toBe("string");
@@ -309,10 +322,10 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
     const listOff = await rpc("tools/list");
     const toolsOff = (listOff.result.tools as Array<{ name: string }>).map((t) => t.name);
     expect(toolsOff.length).toBe(MCP_TOOL_DEFINITIONS.length);
-    expect(toolsOff).not.toContain("dispatch_worker");
-    expect(toolsOff).not.toContain("wait_workers");
+    expect(toolsOff).not.toContain("agent_dispatch");
+    expect(toolsOff).not.toContain("agent_wait");
 
-    const blockedCall = await rpc("tools/call", { name: "look_around", arguments: {} });
+    const blockedCall = await rpc("tools/call", { name: "agent_radar", arguments: {} });
     expect(blockedCall.result.isError).toBe(true);
     expect(JSON.stringify(blockedCall.result.content)).toContain("Agent 编排调度");
 
@@ -353,8 +366,9 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
     const listOn = await rpc("tools/list");
     const toolsOn = (listOn.result.tools as Array<{ name: string }>).map((t) => t.name);
     expect(toolsOn.length).toBe(MCP_TOOL_DEFINITIONS.length + AGENT_ORCHESTRATION_MCP_TOOL_DEFINITIONS.length);
-    expect(toolsOn).toContain("dispatch_worker");
-    expect(toolsOn).toContain("wait_workers");
+    expect(toolsOn).toContain("agent_radar");
+    expect(toolsOn).toContain("agent_dispatch");
+    expect(toolsOn).toContain("agent_wait");
 
     const callToolJson = async (name: string, args: Record<string, unknown> = {}) => {
       const out = await rpc("tools/call", { name, arguments: args });
@@ -363,21 +377,32 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
       return JSON.parse(blocks[0]!.text) as Record<string, unknown>;
     };
 
-    // 4. Inspect workspaces, project guides, launch options, quotas, and account switch
-    const guide = await callToolJson("read_project_guide", { repoPath: repoDir });
-    expect(guide.found).toBe(true);
-    expect(JSON.stringify(guide.files)).toContain("Run unit tests before committing");
-
-    const launchOpts = await callToolJson("worker_launch_options", {
-      agentKind: "codex",
+    // 4. One-shot preflight radar: projectGuide + launchOptions + standbyQuotas + bots + deterministic first-call playbook injection!
+    const radar1 = await callToolJson("agent_radar", {
       repoPath: repoDir,
+      agentKind: "codex",
+      includeStandbyQuotas: true,
     });
-    expect((launchOpts.models as Array<{ value: string }>).map((m) => m.value)).toContain("codex-flagship");
+    expect(radar1.ok).toBe(true);
+    expect(radar1.playbookInjected).toBe(true);
+    expect(Array.isArray(radar1.playbook)).toBe(true);
+    expect((radar1.playbook as string[]).length).toBeGreaterThanOrEqual(6);
+    expect((radar1.projectGuide as Record<string, unknown>).found).toBe(true);
+    expect(JSON.stringify(radar1.projectGuide)).toContain("Run unit tests before committing");
+    expect(
+      ((radar1.launchOptions as Record<string, unknown>).models as Array<{ value: string }>).map((m) => m.value),
+    ).toContain("codex-flagship");
+    expect(JSON.stringify(radar1.standbyQuotas)).toContain("codex-alt-2");
+    expect((radar1.bots as Array<{ id: string }>).map((b) => b.id)).toContain("default");
+    expect(typeof radar1.nextStep).toBe("string");
 
-    const quota = await callToolJson("query_subscription_quota", { agentKind: "codex", includeStandby: true });
-    expect(JSON.stringify(quota)).toContain("codex-alt-2");
+    // Second radar call omits duplicate playbook lines to save context tokens unless includePlaybook=true
+    const radar2 = await callToolJson("agent_radar", {});
+    expect(radar2.playbookInjected).toBe(true);
+    expect(radar2.playbook).toBeUndefined();
 
-    const switched = await callToolJson("switch_subscription_account", {
+    const switched = await callToolJson("agent_manage", {
+      action: "switch_account",
       agentKind: "codex",
       accountId: "codex-alt-2",
     });
@@ -385,7 +410,7 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
     expect(harness.switchedAccounts).toEqual([{ agentKind: "codex", accountId: "codex-alt-2" }]);
 
     // 5. Dispatch an isolated Git worktree worker even though Orbis Bot (`ledger.enabled`) is FALSE!
-    const dispatched = await callToolJson("dispatch_worker", {
+    const dispatched = await callToolJson("agent_dispatch", {
       title: "Add feature module",
       prompt: "Create feature.ts exporting answer = 42 and verify.",
       repoPath: repoDir,
@@ -395,6 +420,7 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
       branch: "feat/mcp-dispatched-worker",
     });
     expect(dispatched.ok).toBe(true);
+    expect(String(dispatched.nextStep)).toContain("agent_wait");
     const itemId = String(dispatched.itemId);
     const runtimeId = String(dispatched.runtimeId);
     const sessionId = String(dispatched.sessionId);
@@ -407,8 +433,8 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
     expect(snapRunning.enabled).toBe(false);
     expect(snapRunning.items.some((i) => i.id === itemId && i.status === "running")).toBe(true);
 
-    // 6. Start wait_workers concurrently, then simulate worker asking an interactive question -> instant needs_attention wakeup!
-    const waitApprovalPromise = callToolJson("wait_workers", {
+    // 6. Start agent_wait concurrently, then simulate worker asking an interactive question -> instant needs_attention wakeup!
+    const waitApprovalPromise = callToolJson("agent_wait", {
       itemIds: [itemId],
       waitMode: "all",
       timeoutMs: 15_000,
@@ -440,8 +466,10 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
 
     const waitedAttention = await waitApprovalPromise;
     expect(waitedAttention.timedOut).toBe(false);
+    expect(waitedAttention.status).toBe("needs_attention");
     expect(waitedAttention.reason).toBe("needs_attention");
     expect(waitedAttention.attentionIds).toEqual([itemId]);
+    expect(String(waitedAttention.nextStep)).toContain("agent_interact");
 
     // While built-in Bot is disabled, wire snapshot surfaces `orchestrator: "gemini_mcp"` and live `"needs_you"` status for UI
     const snapNeedsYou = await fleet.read();
@@ -449,22 +477,23 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
     expect(snapNeedsYou.status).toBe("needs_you");
     expect(snapNeedsYou.items.find((i) => i.id === itemId)?.orchestrator).toBe("gemini_mcp");
 
-    const approvalsList = await callToolJson("list_approvals");
-    const pendingAct = (
-      approvalsList.workbenchActions as Array<{
+    const attentionItem = (
+      waitedAttention.items as Array<{
         itemId: string;
         pendingAction: { requestId: string } | null;
       }>
     ).find((a) => a.itemId === itemId);
-    expect(pendingAct?.pendingAction?.requestId).toBeTruthy();
+    expect(attentionItem?.pendingAction?.requestId).toBeTruthy();
 
-    // Resolve the approval over Gemini MCP via resolve_approval!
-    const resolvedApproval = await callToolJson("resolve_approval", {
+    // Resolve the approval over Gemini MCP via agent_interact!
+    const resolvedApproval = await callToolJson("agent_interact", {
+      action: "resolve_approval",
       itemId,
-      actionRequestId: pendingAct!.pendingAction!.requestId,
+      actionRequestId: attentionItem!.pendingAction!.requestId,
       decision: "approve_once",
     });
     expect(resolvedApproval.ok).toBe(true);
+    expect(String(resolvedApproval.nextStep)).toContain("agent_wait");
     const snapAfterApprove = await fleet.read();
     expect(snapAfterApprove.enabled).toBe(false);
     expect(snapAfterApprove.status).toBe("running");
@@ -473,7 +502,7 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
     await writeFile(join(worktreeCwd, "feature.ts"), "export const answer = 42;\n", "utf8");
     await execFileAsync("git", ["add", "feature.ts"], { cwd: worktreeCwd });
 
-    const waitSettledPromise = callToolJson("wait_workers", {
+    const waitSettledPromise = callToolJson("agent_wait", {
       itemIds: [itemId],
       waitMode: "all",
       timeoutMs: 15_000,
@@ -503,9 +532,11 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
 
     const waitedSettled = await waitSettledPromise;
     expect(waitedSettled.timedOut).toBe(false);
+    expect(waitedSettled.status).toBe("settled");
     expect(waitedSettled.reason).toBe("settled");
     expect(waitedSettled.allSettled).toBe(true);
     expect(waitedSettled.completedIds).toEqual([itemId]);
+    expect(String(waitedSettled.nextStep)).toContain("agent_inspect");
     const settledItem = (waitedSettled.items as Array<Record<string, unknown>>)[0]!;
     expect(settledItem.summary).toContain("Created feature.ts");
     expect(settledItem.changedFilesCount).toBe(1);
@@ -515,24 +546,31 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
     const snapSettledWhileBotOff = await fleet.read();
     expect(snapSettledWhileBotOff.enabled).toBe(false);
     expect(snapSettledWhileBotOff.status).toBe("offline");
-    const wbAfterSettle = await callToolJson("list_workbench");
-    expect((wbAfterSettle.items as Array<Record<string, unknown>>).find((i) => i.id === itemId)?.orchestrator).toBe("gemini_mcp");
+    const radarWb = await callToolJson("agent_radar", { workbenchStatus: "all" });
+    expect(
+      ((radarWb.workbench as { items: Array<Record<string, unknown>> }).items).find((i) => i.id === itemId)
+        ?.orchestrator,
+    ).toBe("gemini_mcp");
 
-    // 7. Read worker transcript, clean up isolated worktree, and verify dual-foreman isolation when Orbis Bot IS enabled
-    const sessionRead = await callToolJson("read_session", { sessionId: itemId });
-    expect(JSON.stringify(sessionRead)).toContain("Created feature.ts");
+    // 7. Inspect worker transcript AND unified worktree git diff in ONE call via agent_inspect!
+    const inspected = await callToolJson("agent_inspect", { targetId: itemId });
+    expect(JSON.stringify(inspected)).toContain("Created feature.ts");
+    const gitDiff = inspected.gitDiff as { statusShort: string; diff: string; truncated: boolean };
+    expect(gitDiff).toBeTruthy();
+    expect(gitDiff.statusShort).toContain("feature.ts");
+    expect(gitDiff.diff).toContain("+export const answer = 42;");
 
-    // Enable Orbis Bot (`ledger.enabled = true`) and send a follow-up via Gemini MCP -> Bot LLM must NOT be woken on completion!
+    // Enable Orbis Bot (`ledger.enabled = true`) and send a follow-up via agent_interact -> Bot LLM must NOT be woken on completion!
     await fleet.configure({ enabled: true });
     expect((await fleet.read()).enabled).toBe(true);
 
-    const followUp = await callToolJson("send_to_worker", {
+    const followUp = await callToolJson("agent_interact", {
       itemId,
       message: "Also export greeting = 'hi'.",
     });
     expect(followUp.ok).toBe(true);
 
-    const waitRound2 = callToolJson("wait_workers", { itemIds: [itemId], timeoutMs: 15_000 });
+    const waitRound2 = callToolJson("agent_wait", { itemIds: [itemId], timeoutMs: 15_000 });
     setTimeout(() => {
       const live = harness.sessions.get(runtimeId)!;
       live.transcript.push({ role: "assistant", text: "Added greeting export." });
@@ -560,22 +598,21 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
     expect(round2Result.completedIds).toEqual([itemId]);
     expect(harness.submitForemanPrompt).not.toHaveBeenCalled();
 
-    // Peer specialist Bot consultation (`list_bots` + `ask_bot`)
+    // Peer specialist Bot consultation (`agent_ask_bot`)
     fleet.setAskHandler(async ({ fromBotId, targetBotName, prompt }) => ({
       ok: true,
       reply: `Echo from ${targetBotName} to ${fromBotId}: ${prompt}`,
     }));
-    const botsRoster = await callToolJson("list_bots");
-    expect((botsRoster.bots as Array<{ id: string }>).map((b) => b.id)).toContain("default");
-    const botReply = await callToolJson("ask_bot", {
+    const botReply = await callToolJson("agent_ask_bot", {
       targetBot: "default",
       prompt: "Summarize architectural constraints",
     });
     expect(botReply.ok).toBe(true);
     expect(String(botReply.reply)).toContain("Echo from Orbis Bot to gemini-mcp");
 
-    // Clean up worktree & hide card
-    const cleaned = await callToolJson("cleanup_worktree", {
+    // Clean up worktree & hide card via agent_manage
+    const cleaned = await callToolJson("agent_manage", {
+      action: "cleanup_worktree",
       itemId,
       force: true,
       hideFromWorkbench: true,
@@ -588,7 +625,10 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
     expect(fleet.externalOrchestrationEnabled).toBe(false);
     const listAfterOff = await rpc("tools/list");
     expect((listAfterOff.result.tools as Array<{ name: string }>).length).toBe(MCP_TOOL_DEFINITIONS.length);
-    const blockedAfterOff = await rpc("tools/call", { name: "dispatch_worker", arguments: { title: "x", prompt: "y" } });
+    const blockedAfterOff = await rpc("tools/call", {
+      name: "agent_dispatch",
+      arguments: { title: "x", prompt: "y" },
+    });
     expect(blockedAfterOff.result.isError).toBe(true);
   }, 25_000);
 
@@ -644,7 +684,7 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
     const session = sessionFactory();
     expect(session.elevated).toBe(true);
 
-    const lookRes = await session.execute("look_around", {});
+    const lookRes = await session.execute("agent_radar", {});
     expect(lookRes.isError).not.toBe(true);
     expect(adminWorkerExecute).not.toHaveBeenCalled();
     expect(lookRes._meta).toMatchObject({
@@ -652,7 +692,9 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
       adminState: "active",
       agentOrchestrationEnabled: true,
     });
-    expect(JSON.parse(lookRes.content[0]!.text!)).toHaveProperty("subscriptionQuotas");
+    const parsedRadar = JSON.parse(lookRes.content[0]!.text!) as Record<string, unknown>;
+    expect(parsedRadar.playbookInjected).toBe(true);
+    expect(parsedRadar.overview).toHaveProperty("subscriptionQuotas");
   });
 
   it("settles an already-running external MCP worker cleanly even if the user turns agentOrchestrationEnabled OFF mid-flight while built-in Bot is disabled", async () => {
@@ -690,7 +732,7 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
       };
     }).toolSession;
 
-    const dispatchRes = await sessionFactory().execute("dispatch_worker", {
+    const dispatchRes = await sessionFactory().execute("agent_dispatch", {
       title: "Mid-flight task",
       repoPath: repoDir,
       cwd: repoDir,
@@ -712,7 +754,7 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
     expect(fleet.externalOrchestrationEnabled).toBe(false);
 
     // New dispatches are immediately blocked
-    const blocked = await sessionFactory().execute("dispatch_worker", {
+    const blocked = await sessionFactory().execute("agent_dispatch", {
       title: "Blocked second task",
       repoPath: repoDir,
       agentKind: "codex",
@@ -753,4 +795,156 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
       { timeout: 5_000 },
     );
   });
+
+  it("dispatches a multi-worker [implement + cross-model review] formation in one agent_dispatch call and auto-wires worktree cwd + dependsOn handoff", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-gemini-mcp-formation-"));
+    tempDirs.push(root);
+    const repoDir = join(root, "repo");
+    const stateDir = join(root, "state");
+    await execFileAsync("mkdir", ["-p", repoDir]);
+    await initGitRepo(repoDir);
+
+    const harness = createSyntheticHostHarness(repoDir);
+    const fleet = new BotFleetManager(stateDir, { autoReleaseMs: 0 });
+    fleets.push(fleet);
+    fleet.attachHost(harness.callbacks);
+    await fleet.warmup();
+    await fleet.configure({ enabled: false });
+
+    const orchestrator = createBotFleetGeminiMcpOrchestrator(fleet);
+    orchestrator.setEnabled?.(true);
+
+    // Pass reviewer BEFORE implementer in array to verify Kahn topological ordering too!
+    const batchRes = await orchestrator.executeTool("agent_dispatch", {
+      repoPath: repoDir,
+      workers: [
+        {
+          nodeId: "review",
+          title: "Independent security review",
+          agentKind: "pi",
+          relation: "review",
+          dependsOnNodes: ["impl"],
+          prompt: "Audit auth.ts changes in the isolated worktree and report any edge cases.",
+        },
+        {
+          nodeId: "impl",
+          title: "Implement auth token guard",
+          agentKind: "codex",
+          branch: "feat/auth-guard",
+          prompt: "Add auth.ts and run tests.",
+        },
+      ],
+    });
+    expect(batchRes.isError).not.toBe(true);
+    const batch = JSON.parse(batchRes.content[0]!.text!) as {
+      ok: boolean;
+      playbook?: string[];
+      formationSize: number;
+      itemIds: string[];
+      workers: Array<{
+        nodeId: string;
+        itemId: string;
+        status: string;
+        cwd: string;
+        runtimeId: string | null;
+        sessionId: string | null;
+      }>;
+      nextStep: string;
+    };
+
+    expect(batch.ok).toBe(true);
+    expect(Array.isArray(batch.playbook)).toBe(true); // First call auto-injected playbook even without agent_radar!
+    expect(batch.formationSize).toBe(2);
+    expect(batch.workers.map((w) => w.nodeId)).toEqual(["impl", "review"]);
+
+    const implNode = batch.workers[0]!;
+    const reviewNode = batch.workers[1]!;
+    expect(implNode.status).toBe("running");
+    expect(implNode.cwd).not.toBe(repoDir);
+    expect(reviewNode.status).toBe("queued");
+    // Reviewer automatically bound to implementer's isolated Git worktree!
+    expect(reviewNode.cwd).toBe(implNode.cwd);
+
+    // Workbench snapshot builds a collabGroups topology tagged with gemini_mcp items!
+    const snapMid = await fleet.read();
+    expect(snapMid.collabGroups?.length).toBe(1);
+
+    // Wait on the whole 2-worker formation (`waitMode: "all"`) while completing impl -> auto-launching review -> completing review!
+    const waitAllPromise = orchestrator.executeTool("agent_wait", {
+      itemIds: batch.itemIds,
+      waitMode: "all",
+      timeoutMs: 15_000,
+    });
+
+    setTimeout(async () => {
+      await writeFile(join(implNode.cwd, "auth.ts"), "export const verifyToken = Boolean;\n", "utf8");
+      await execFileAsync("git", ["add", "auth.ts"], { cwd: implNode.cwd });
+      const implLive = harness.sessions.get(implNode.runtimeId!)!;
+      implLive.transcript.push({ role: "assistant", text: "Implemented auth.ts." });
+      implLive.status = "idle";
+      await fleet.observeRuntimeUpdate({
+        runtimeId: implNode.runtimeId!,
+        sessionId: implNode.sessionId!,
+        agentKind: "codex",
+        turnId: "turn-impl-1",
+        turnStarted: true,
+        status: "running",
+      });
+      await fleet.observeRuntimeUpdate({
+        runtimeId: implNode.runtimeId!,
+        sessionId: implNode.sessionId!,
+        agentKind: "codex",
+        turnId: "turn-impl-1",
+        turnCompleted: true,
+        status: "idle",
+        lastAssistantSummary: "Implemented auth.ts.",
+      });
+
+      // Wait for BotManager.#cascadeDependentItems to auto-launch the queued Claude reviewer in implNode.cwd!
+      await vi.waitFor(
+        async () => {
+          const s = await fleet.read();
+          const rev = s.items.find((i) => i.id === reviewNode.itemId);
+          expect(rev?.runtimeId).toBeTruthy();
+          expect(rev?.cwd).toBe(implNode.cwd);
+        },
+        { timeout: 6_000 },
+      );
+
+      const revItem = (await fleet.read()).items.find((i) => i.id === reviewNode.itemId)!;
+      const revLive = harness.sessions.get(revItem.runtimeId!)!;
+      revLive.transcript.push({ role: "assistant", text: "LGTM: auth.ts verified clean." });
+      revLive.status = "idle";
+      await fleet.observeRuntimeUpdate({
+        runtimeId: revItem.runtimeId!,
+        sessionId: revItem.sessionId!,
+        agentKind: "pi",
+        turnId: "turn-rev-1",
+        turnStarted: true,
+        status: "running",
+      });
+      await fleet.observeRuntimeUpdate({
+        runtimeId: revItem.runtimeId!,
+        sessionId: revItem.sessionId!,
+        agentKind: "pi",
+        turnId: "turn-rev-1",
+        turnCompleted: true,
+        status: "idle",
+        lastAssistantSummary: "LGTM: auth.ts verified clean.",
+      });
+    }, 60);
+
+    const waitedAllRes = await waitAllPromise;
+    expect(waitedAllRes.isError).not.toBe(true);
+    const waitedAll = JSON.parse(waitedAllRes.content[0]!.text!) as {
+      status: string;
+      allSettled: boolean;
+      completedIds: string[];
+      nextStep: string;
+    };
+    expect(waitedAll.status).toBe("settled");
+    expect(waitedAll.allSettled).toBe(true);
+    expect(waitedAll.completedIds).toEqual([implNode.itemId, reviewNode.itemId]);
+    expect(waitedAll.nextStep).toContain("agent_inspect");
+  }, 20_000);
 });
