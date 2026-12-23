@@ -637,4 +637,37 @@ struct SessionP2PTransportTests {
         Darwin.close(hostFd)
         await workerTask.value
     }
+
+    @Test("Wire close reasons strictly conform to Host SessionP2pCloseReasonSchema and pre-ready failures emit state(false)")
+    @MainActor
+    func wireCloseReasonNormalizationAndPreReadyFailureState() {
+        for valid in ["background", "lan_ready", "disconnect", "replaced", "timeout"] {
+            #expect(normalizeSessionP2PWireCloseReason(valid) == valid)
+        }
+        for internalFailure in ["udp_inactive", "kcp_dead_link", "corrupt_stream", "decode_failed", "encode_failed", "queue_overflow", "hs1_failed", "closed"] {
+            #expect(normalizeSessionP2PWireCloseReason(internalFailure) == "timeout")
+        }
+
+        let transport = P2PSessionTransport(
+            hostId: "host-wire-reason",
+            deviceId: "dev-wire-reason",
+            root: Data(repeating: 0x33, count: 32),
+            relayUrl: nil,
+            supportsDplpmtud: true
+        )
+        var emittedReason: String?
+        var notifiedDown = false
+        transport.sendRelaySignaling = { msg in
+            if msg["type"] as? String == "host.p2p.close" {
+                emittedReason = msg["reason"] as? String
+            }
+        }
+        transport.state = { ready in
+            if !ready { notifiedDown = true }
+        }
+        // Simulate UDP liveness loss (`udp_inactive`) or handshake failure (`hs1_failed`) before channel establishment:
+        transport.close(sendCloseNotice: true, reason: "udp_inactive")
+        #expect(emittedReason == "timeout")
+        #expect(notifiedDown)
+    }
 }

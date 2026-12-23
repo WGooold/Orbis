@@ -579,6 +579,12 @@ private fun encodeP2pCandidatesArray(candidates: List<RemoteDesktopUdpCandidate>
         }
     }
 
+internal fun normalizeSessionP2pWireCloseReason(reason: String): String =
+    when (reason) {
+        "background", "lan_ready", "disconnect", "replaced", "timeout" -> reason
+        else -> "timeout"
+    }
+
 private fun decodeP2pCandidatesArray(arr: JsonArray?): List<RemoteDesktopUdpCandidate> {
     if (arr == null) return emptyList()
     return arr.mapNotNull { elem ->
@@ -734,6 +740,10 @@ internal class SessionP2pTransport(
 
     @Volatile
     var isReady: Boolean = false
+        private set
+
+    @Volatile
+    var hadEstablishedSession: Boolean = false
         private set
     private var allowsFilePreview = false
     private var allowsNativeFilePreview = false
@@ -986,6 +996,9 @@ internal class SessionP2pTransport(
                                 check(sendEnvelopeLocked(PlaintextEnvelope.build("hs", hostId, deviceId, hostId, confirm)))
                                 channel = E2eChannel(handshake.sessionKeys(), E2eChannel.ROLE_DEVICE)
                                 isReady = !closed
+                                if (!closed) {
+                                    hadEstablishedSession = true
+                                }
                                 becameReady = true
                             }
                             "data", "bin", "ping" -> {
@@ -1107,11 +1120,10 @@ internal class SessionP2pTransport(
     }
 
     private fun fail(reason: String) {
-        var wasReady = false
         var shouldSendClose = false
         synchronized(lock) {
             if (closed) return
-            wasReady = failLocked(reason)
+            failLocked(reason)
             shouldSendClose = true
         }
         udpClient.close()
@@ -1122,11 +1134,11 @@ internal class SessionP2pTransport(
                     put("type", "host.p2p.close")
                     put("protocolVersion", PROTOCOL_VERSION)
                     put("sessionId", sessionId)
-                    put("reason", "timeout")
+                    put("reason", normalizeSessionP2pWireCloseReason(reason))
                 },
             )
+            onDown()
         }
-        if (wasReady) onDown()
     }
 
     private fun failLocked(reason: String): Boolean {
@@ -1160,10 +1172,10 @@ internal class SessionP2pTransport(
                     put("type", "host.p2p.close")
                     put("protocolVersion", PROTOCOL_VERSION)
                     put("sessionId", sessionId)
-                    put("reason", reason)
+                    put("reason", normalizeSessionP2pWireCloseReason(reason))
                 },
             )
         }
-        if (wasReady) onDown()
+        if (wasReady || sendCloseNotice) onDown()
     }
 }

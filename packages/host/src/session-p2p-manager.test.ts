@@ -1031,4 +1031,130 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
       manager.closeAll();
     }
   });
+
+  it("enters symmetric 60s anti-flapping Relay cooldown after 2 device-reported uplink timeout closes without penalizing background closes", async () => {
+    let nowMs = 10_000;
+    const psk = randomBytes(32);
+    const signaling: Array<Record<string, unknown>> = [];
+    const manager = new SessionP2pManager({
+      now: () => nowMs,
+      udpOptions: {
+        bindAddress: "127.0.0.1",
+        bindAddress6: false,
+        includeLoopbackCandidates: true,
+        stunServers: false,
+        natPmpGateway: false,
+      },
+      resolveDevice: () => true,
+      sendSignaling: (_did, msg) => signaling.push(msg as unknown as Record<string, unknown>),
+      onEnvelope: () => {},
+      onDeviceOffline: () => {},
+    });
+
+    const clientUdp = createSocket("udp4");
+    udpSockets.push(clientUdp);
+    await new Promise<void>((res, rej) => {
+      clientUdp.once("error", rej);
+      clientUdp.bind(0, "127.0.0.1", () => res());
+    });
+    const clientPort = (clientUdp.address() as { port: number }).port;
+
+    async function openAndEstablishHs1(sessionId: string): Promise<void> {
+      signaling.length = 0;
+      await manager.handleOpen("phone-1", {
+        type: "host.p2p.open",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: `req-${sessionId}`,
+        sessionId,
+        candidates: [{ address: "127.0.0.1", port: clientPort, family: "ipv4" }],
+      });
+      const offer = signaling.find((m) => m.type === "host.p2p.offer") as
+        | { conv: number; sessionKey: string; token: string; candidates: Array<{ address: string; port: number }> }
+        | undefined;
+      expect(offer).toBeDefined();
+      const hostCand = offer!.candidates.find((c) => c.address === "127.0.0.1")!;
+      clientUdp.send(
+        encodeUdpHandshakePing(offer!.sessionKey, offer!.token, 1),
+        hostCand.port,
+        hostCand.address,
+      );
+      const clientKcp = new KcpSession({
+        conv: offer!.conv,
+        onOutput: (compound) => {
+          clientUdp.send(encodeUdpKcpDatagram(offer!.sessionKey, compound), hostCand.port, hostCand.address);
+        },
+      });
+      const hs1Frame = JSON.stringify({
+        type: "v2.frame",
+        protocolVersion: PROTOCOL_VERSION,
+        envelope: buildHandshakeEnvelope({
+          room: "room-1",
+          from: "phone-1",
+          to: "host-1",
+          body: new DeviceHandshake(psk).start(),
+        }),
+      });
+      clientKcp.send(encodeLengthPrefixedFrame(hs1Frame), nowMs);
+      clientKcp.flush(nowMs);
+      await vi.waitFor(() => expect(manager.hasSession("phone-1")).toBe(true));
+      await new Promise((r) => setTimeout(r, 30));
+    }
+
+    try {
+      // 1. Multiple normal background closes NEVER trigger cooldown!
+      for (let bgIdx = 0; bgIdx < 3; bgIdx += 1) {
+        const sid = `orbis-p2p:bg-close-${bgIdx}`;
+        await openAndEstablishHs1(sid);
+        manager.handleClose("phone-1", {
+          type: "host.p2p.close",
+          sessionId: sid,
+          reason: "background",
+        });
+        expect(manager.hasSession("phone-1")).toBe(false);
+        nowMs += 500;
+      }
+
+      // 2. Two consecutive mobile-reported uplink blackhole `reason: "timeout"` closes within 45s MUST activate 60s cooldown!
+      const sid1 = "orbis-p2p:uplink-stall-1";
+      await openAndEstablishHs1(sid1);
+      manager.handleClose("phone-1", {
+        type: "host.p2p.close",
+        sessionId: sid1,
+        reason: "timeout",
+      });
+      nowMs += 3_000;
+
+      const sid2 = "orbis-p2p:uplink-stall-2";
+      await openAndEstablishHs1(sid2);
+      manager.handleClose("phone-1", {
+        type: "host.p2p.close",
+        sessionId: sid2,
+        reason: "timeout",
+      });
+      nowMs += 3_000;
+
+      // 3. 3rd attempt during 60s cooldown is immediately declined with `host.p2p.close(reason="timeout")` (zero flapping!)
+      signaling.length = 0;
+      const sid3 = "orbis-p2p:uplink-stall-3";
+      await manager.handleOpen("phone-1", {
+        type: "host.p2p.open",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-uplink-3",
+        sessionId: sid3,
+        candidates: [{ address: "127.0.0.1", port: clientPort, family: "ipv4" }],
+      });
+      expect(manager.hasSession("phone-1")).toBe(false);
+      expect(signaling.some((m) => m.type === "host.p2p.offer")).toBe(false);
+      expect(
+        signaling.some((m) => m.type === "host.p2p.close" && m.sessionId === sid3 && m.reason === "timeout"),
+      ).toBe(true);
+
+      // 4. Once the 120s cooldown expires (`DEFAULT_SESSION_P2P_STALL_COOLDOWN_MS + 1_000`), P2P resumes normally!
+      nowMs += 121_000;
+      await openAndEstablishHs1("orbis-p2p:uplink-recovered");
+      expect(manager.hasSession("phone-1")).toBe(true);
+    } finally {
+      manager.closeAll();
+    }
+  });
 });

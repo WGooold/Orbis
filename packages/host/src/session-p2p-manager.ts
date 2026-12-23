@@ -350,7 +350,11 @@ export class SessionP2pManager {
     this.#pendingCandidates.delete(message.sessionId);
     const entry = this.#sessions.get(deviceId);
     if (!entry || entry.sessionId !== message.sessionId) return;
-    this.#destroyEntry(deviceId, entry, true);
+    const recordActiveStall =
+      message.reason === "timeout" &&
+      entry.firstHandshakeSeen &&
+      entry.kcp.fullMssAckedBytes < SESSION_P2P_SUSTAINED_ACK_BYTES;
+    this.#destroyEntry(deviceId, entry, true, undefined, recordActiveStall);
   }
 
   handleDeviceDisconnected(deviceId: string): void {

@@ -833,4 +833,39 @@ class SessionP2pTransportTest {
             hostWorker.join(1_000)
         }
     }
+
+    @Test
+    fun wireCloseReasonNormalizationAndPreReadyFailureNotifiesOnDown() {
+        for (valid in listOf("background", "lan_ready", "disconnect", "replaced", "timeout")) {
+            assertEquals(valid, normalizeSessionP2pWireCloseReason(valid))
+        }
+        for (internalReason in listOf("udp_liveness_timeout", "mtu_blackhole", "kcp_active_stall", "kcp_dead_link", "hs1_send_failed", "corrupt_kcp_stream")) {
+            assertEquals("timeout", normalizeSessionP2pWireCloseReason(internalReason))
+        }
+
+        val closeReasons = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val downLatch = java.util.concurrent.CountDownLatch(1)
+        val transport = SessionP2pTransport(
+            hostId = "host-pre-ready-down",
+            deviceId = "dev-pre-ready-down",
+            pskRoot = ByteArray(32) { 5 },
+            relayUrl = null,
+            supportsDplpmtud = true,
+            sendRelaySignaling = { msg ->
+                if ((msg["type"] as? JsonPrimitive)?.content == "host.p2p.close") {
+                    closeReasons.add((msg["reason"] as? JsonPrimitive)?.content.orEmpty())
+                }
+            },
+            onPlaintext = { _, _ -> },
+            onBinary = {},
+            onReady = {},
+            onDown = { downLatch.countDown() },
+            trace = {},
+        )
+        // Close with `sendCloseNotice = true` before HS2/HS3 ready (simulating 6s handshake timeout):
+        // MUST emit schema-valid `"timeout"` AND fire `onDown()` so RelayClient never retains a dead zombie `p2p`!
+        transport.close(sendCloseNotice = true, reason = "hs1_send_failed")
+        assertEquals(listOf("timeout"), closeReasons.toList())
+        assertTrue("Expected onDown() to fire on pre-ready closeNotice failure", downLatch.await(1, java.util.concurrent.TimeUnit.SECONDS))
+    }
 }

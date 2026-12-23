@@ -615,6 +615,15 @@ private func encodeSessionP2PCandidates(_ candidates: [RemoteDesktopUdpCandidate
     }
 }
 
+func normalizeSessionP2PWireCloseReason(_ reason: String) -> String {
+    switch reason {
+    case "background", "lan_ready", "disconnect", "replaced", "timeout":
+        return reason
+    default:
+        return "timeout"
+    }
+}
+
 private func decodeSessionP2PCandidates(_ raw: Any?) -> [RemoteDesktopUdpCandidate] {
     guard let list = raw as? [[String: Any]] else { return [] }
     return list.compactMap { item in
@@ -945,10 +954,10 @@ final class P2PSessionTransport {
                 "type": "host.p2p.close",
                 "protocolVersion": orbisProtocolVersion,
                 "sessionId": sessionId,
-                "reason": reason,
+                "reason": normalizeSessionP2PWireCloseReason(reason),
             ])
         }
-        if wasReady || reason == "timeout" || reason == "udp_inactive" || reason == "kcp_dead_link" {
+        if wasReady || sendCloseNotice {
             state?(false)
         }
     }

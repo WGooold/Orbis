@@ -841,7 +841,15 @@ final class RelayTransport: NSObject, OrbisTransport {
             guard message["protocolVersion"] as? Int == orbisProtocolVersion else { return true }
             let sid = message["sessionId"] as? String
             if sid == nil || p2p?.sessionId == sid {
+                let hadActiveP2P = p2p != nil
+                let wasEstablished = p2p?.hadEstablishedSession == true
+                let closeReason = message["reason"] as? String
                 stopP2PTransport(sendCloseNotice: false, reason: "remote_close")
+                if hadActiveP2P {
+                    stateHandler?(hasDirectPath || channel != nil ? .secured : .offline, nil)
+                    let retrySeconds: UInt64 = (closeReason == "timeout" && !wasEstablished) ? 15 : (wasEstablished ? 3 : 12)
+                    scheduleP2PRetry(afterSeconds: retrySeconds)
+                }
             }
             return true
         case "device.ready":
