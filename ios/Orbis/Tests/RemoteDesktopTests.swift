@@ -1769,41 +1769,65 @@ struct RemoteDesktopTests {
         let decodedTile = try decodedOrbd.losslessTilePayload()
         #expect(decodedTile == tilePayload)
 
-        // 2. High-bit tile sequence in UDP reassembler NEVER blocks older/newer H.264 video frames
+        // 2. High-bit tile sequence in UDP reassembler NEVER blocks older/newer H.264 video frames,
+        // NEVER suppresses/triggers IDR watchdog, and purges cleanly when a new H.264 keyframe arrives
         let reassembler = RemoteDesktopUdpReassembler()
-        #expect(reassembler.ingest(.init(frameSeq: remoteDesktopTileSeqFlag | 1, chunkIndex: 0, chunkCount: 2, payload: Data([1])), nowNs: 1_000_000) == nil)
+        #expect(reassembler.ingest(.init(frameSeq: remoteDesktopTileSeqFlag | 1, chunkIndex: 1, chunkCount: 4, payload: Data([1, 2])), nowNs: 1_000_000) == nil)
         #expect(!reassembler.hasOlderInFlightFrame(before: 10))
+        #expect(!reassembler.hasOlderInFlightFrame(before: remoteDesktopTileSeqFlag | 5))
+        #expect(!reassembler.hasActiveKeyframeInProgress(nowNs: 10_000_000))
+        #expect(!reassembler.hasStuckIncompleteFrame(thresholdNs: 180_000_000, nowNs: 250_000_000))
+        reassembler.dropOlderThan(10)
+        #expect(reassembler.activeFrameCount == 0)
 
-        // 3. Padded 1472B DPLPMTUD ORBU PING/PONG with 'M','T' trailer
+        // 3. Padded 1472B DPLPMTUD ORBU PING/PONG and Host blackhole step-down PONG trailer
         let key = SymmetricKey(data: Data(repeating: 0x5a, count: 32))
         let paddedPing = try RemoteDesktopUdpPacket.encodePing(
             token: "tok-dplpmtud-2026",
             key: key,
             clientSeq: 19,
-            verifiedMaxDatagramBytes: 1472,
+            verifiedMaxDatagramBytes: nil,
             padToDatagramBytes: 1472
         )
         #expect(paddedPing.count == 1472)
-        let openedPing = try RemoteDesktopUdpPacket.decodeHandshakeWithSeq(
+        let openedPing = try RemoteDesktopUdpPacket.decodeHandshakeWithMtu(
             paddedPing,
             expectedType: RemoteDesktopUdpPacket.pingType,
             key: key,
             expectedToken: "tok-dplpmtud-2026"
         )
         #expect(openedPing.clientSeq == 19)
+        #expect(openedPing.verifiedMaxDatagramBytes == nil)
 
-        // 4. Dynamic KCP MTU step-up (1436B) and step-down (1164B) without losing queued segments
+        let stepDownPong = try RemoteDesktopUdpPacket.encodePing(
+            token: "tok-dplpmtud-2026",
+            key: key,
+            clientSeq: 20,
+            packetType: RemoteDesktopUdpPacket.pongType,
+            verifiedMaxDatagramBytes: 1200
+        )
+        let openedPong = try RemoteDesktopUdpPacket.decodeHandshakeWithMtu(
+            stepDownPong,
+            expectedType: RemoteDesktopUdpPacket.pongType,
+            key: key,
+            expectedToken: "tok-dplpmtud-2026"
+        )
+        #expect(openedPong.clientSeq == 20)
+        #expect(openedPong.verifiedMaxDatagramBytes == 1200)
+
+        // 4. Dynamic KCP MTU step-up (1436B) and step-down (1164B) re-slices sndQueue to <= 1164B
         var sentPackets: [Data] = []
         let kcpTx = SessionP2PKcp(conv: 0x99887766) { pkt in sentPackets.append(pkt) }
         let kcpRx = SessionP2PKcp(conv: 0x99887766) { _ in }
         kcpTx.setMtu(1436)
         kcpRx.setMtu(1436)
-        let payload = Data((0..<2600).map { UInt8(($0 * 13) & 0xff) })
+        let payload = Data((0..<8000).map { UInt8(($0 * 13) & 0xff) })
         kcpTx.send(payload)
         kcpTx.setMtu(1164)
+        #expect(!kcpTx.hasOversizedInFlightSegments)
         kcpTx.flush(nowMs: 100)
         for pkt in sentPackets {
-            #expect(pkt.count <= 1436)
+            #expect(pkt.count <= 1164)
             _ = kcpRx.input(pkt, nowMs: 100)
         }
         #expect(kcpRx.recv() == payload)

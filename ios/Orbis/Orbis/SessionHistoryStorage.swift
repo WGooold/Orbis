@@ -302,9 +302,9 @@ private final class SessionHistoryDatabase {
         try execute("PRAGMA temp_store=MEMORY", cacheable: false)
         try execute("CREATE TABLE IF NOT EXISTS sessions(host TEXT NOT NULL,session TEXT NOT NULL,epoch TEXT,leaf TEXT,window_start TEXT,display_version INTEGER,source_seq INTEGER NOT NULL DEFAULT -1,modified_at INTEGER NOT NULL,PRIMARY KEY(host,session))", cacheable: false)
         try execute("CREATE TABLE IF NOT EXISTS entries(host TEXT NOT NULL,session TEXT NOT NULL,id TEXT NOT NULL,parent TEXT,body BLOB NOT NULL,seq INTEGER NOT NULL,PRIMARY KEY(host,session,id))", cacheable: false)
-        try execute("CREATE INDEX IF NOT EXISTS entry_parents ON entries(host,session,parent)", cacheable: false)
         try execute("CREATE TABLE IF NOT EXISTS entry_edges(host TEXT NOT NULL,session TEXT NOT NULL,id TEXT NOT NULL,parent TEXT,seq INTEGER NOT NULL,PRIMARY KEY(host,session,id)) WITHOUT ROWID", cacheable: false)
         try execute("CREATE INDEX IF NOT EXISTS entry_edge_parents ON entry_edges(host,session,parent)", cacheable: false)
+        try execute("DROP INDEX IF EXISTS entry_parents", cacheable: false)
         try execute("CREATE TABLE IF NOT EXISTS display(host TEXT NOT NULL,session TEXT NOT NULL,id TEXT NOT NULL,entry_id TEXT,anchor TEXT,body BLOB NOT NULL,seq INTEGER NOT NULL,PRIMARY KEY(host,session,id))", cacheable: false)
         try execute("CREATE INDEX IF NOT EXISTS display_entries ON display(host,session,entry_id)", cacheable: false)
         try execute("CREATE TABLE IF NOT EXISTS timings(host TEXT NOT NULL,session TEXT NOT NULL,id TEXT NOT NULL,message_id TEXT,body BLOB NOT NULL,seq INTEGER NOT NULL,PRIMARY KEY(host,session,id))", cacheable: false)
@@ -313,8 +313,15 @@ private final class SessionHistoryDatabase {
         try execute("CREATE TABLE IF NOT EXISTS retired_epochs(host TEXT NOT NULL,session TEXT NOT NULL,epoch TEXT NOT NULL,PRIMARY KEY(host,session,epoch))", cacheable: false)
         let currentVersion = (try? query("PRAGMA user_version", cacheable: false) { Int(sqlite3_column_int64($0, 0)) }.first) ?? 0
         if currentVersion < 2 {
-            try execute("INSERT OR IGNORE INTO entry_edges(host,session,id,parent,seq) SELECT host,session,id,parent,seq FROM entries", cacheable: false)
-            try execute("PRAGMA user_version=2", cacheable: false)
+            try execute("BEGIN IMMEDIATE", cacheable: false)
+            do {
+                try execute("INSERT OR REPLACE INTO entry_edges(host,session,id,parent,seq) SELECT host,session,id,parent,seq FROM entries", cacheable: false)
+                try execute("PRAGMA user_version=2", cacheable: false)
+                try execute("COMMIT", cacheable: false)
+            } catch {
+                try? execute("ROLLBACK", cacheable: false)
+                throw error
+            }
         }
     }
     deinit {
@@ -323,31 +330,25 @@ private final class SessionHistoryDatabase {
         sqlite3_close(connection)
     }
     private func error() -> Error { SessionHistoryError.invalid(L10n.tr("历史数据库操作失败：") + String(cString: sqlite3_errmsg(connection))) }
-    private func releaseStatement(_ stmt: OpaquePointer, cached: Bool) {
-        if cached {
+    private func releaseStatement(_ stmt: OpaquePointer, cacheKey: String?, failed: Bool) {
+        if !failed, let key = cacheKey, statementCache.count < 64, statementCache[key] == nil {
             sqlite3_reset(stmt)
             sqlite3_clear_bindings(stmt)
+            statementCache[key] = stmt
         } else {
             sqlite3_finalize(stmt)
         }
     }
-    private func statement(_ sql: String, _ values: [HistorySQLValue], cacheable: Bool = true) throws -> (OpaquePointer, Bool) {
+    private func statement(_ sql: String, _ values: [HistorySQLValue], cacheable: Bool = true) throws -> (OpaquePointer, String?) {
         let prepared: OpaquePointer
-        let isCached: Bool
-        if cacheable, let existing = statementCache[sql] {
+        let cacheKey: String? = cacheable ? sql : nil
+        if cacheable, let existing = statementCache.removeValue(forKey: sql) {
             sqlite3_reset(existing)
             sqlite3_clear_bindings(existing)
             prepared = existing
-            isCached = true
         } else {
             var raw: OpaquePointer?
             guard sqlite3_prepare_v2(connection, sql, -1, &raw, nil) == SQLITE_OK, let raw else { throw error() }
-            if cacheable && statementCache.count < 64 {
-                statementCache[sql] = raw
-                isCached = true
-            } else {
-                isCached = false
-            }
             prepared = raw
         }
         do {
@@ -356,14 +357,17 @@ private final class SessionHistoryDatabase {
                 switch value {
                 case .text(let string): code = sqlite3_bind_text(prepared, position, string, -1, transient)
                 case .integer(let integer): code = sqlite3_bind_int64(prepared, position, integer)
-                case .blob(let data): code = data.withUnsafeBytes { sqlite3_bind_blob(prepared, position, $0.baseAddress, Int32(data.count), transient) }
+                case .blob(let data):
+                    code = data.isEmpty
+                        ? sqlite3_bind_zeroblob(prepared, position, 0)
+                        : data.withUnsafeBytes { sqlite3_bind_blob(prepared, position, $0.baseAddress, Int32(data.count), transient) }
                 case .null: code = sqlite3_bind_null(prepared, position)
                 }
                 guard code == SQLITE_OK else { throw error() }
             }
-            return (prepared, isCached)
+            return (prepared, cacheKey)
         } catch {
-            releaseStatement(prepared, cached: isCached)
+            releaseStatement(prepared, cacheKey: nil, failed: true)
             throw error
         }
     }
@@ -377,19 +381,27 @@ private final class SessionHistoryDatabase {
         return Data(bytes: pointer, count: count)
     }
     private func execute(_ sql: String, _ values: [HistorySQLValue] = [], cacheable: Bool = true) throws {
-        let (prepared, isCached) = try statement(sql, values, cacheable: cacheable)
-        defer { releaseStatement(prepared, cached: isCached) }
+        let (prepared, cacheKey) = try statement(sql, values, cacheable: cacheable)
+        var failed = false
+        defer { releaseStatement(prepared, cacheKey: cacheKey, failed: failed) }
         let code = sqlite3_step(prepared)
-        guard code == SQLITE_DONE || code == SQLITE_ROW else { throw error() }
+        guard code == SQLITE_DONE || code == SQLITE_ROW else {
+            failed = true
+            throw error()
+        }
     }
     private func query<T>(_ sql: String, _ values: [HistorySQLValue] = [], cacheable: Bool = true, row: (OpaquePointer) throws -> T) throws -> [T] {
-        let (prepared, isCached) = try statement(sql, values, cacheable: cacheable)
-        defer { releaseStatement(prepared, cached: isCached) }
+        let (prepared, cacheKey) = try statement(sql, values, cacheable: cacheable)
+        var failed = false
+        defer { releaseStatement(prepared, cacheKey: cacheKey, failed: failed) }
         var result: [T] = []
         while true {
             let code = sqlite3_step(prepared)
             if code == SQLITE_DONE { return result }
-            guard code == SQLITE_ROW else { throw error() }
+            guard code == SQLITE_ROW else {
+                failed = true
+                throw error()
+            }
             result.append(try row(prepared))
         }
     }
@@ -724,7 +736,7 @@ private final class SessionHistoryDatabase {
     }
     func branches(key: String, sessionId: String, limit: Int) throws -> [SessionHistoryBranch] {
         try readTransaction {
-            let leaves = try query("SELECT e.id,e.body FROM entries e WHERE e.host=? AND e.session=? AND NOT EXISTS(SELECT 1 FROM entries child WHERE child.host=e.host AND child.session=e.session AND child.parent=e.id) ORDER BY e.seq DESC,e.id LIMIT ?",
+            let leaves = try query("SELECT e.id,e.body FROM entries e WHERE e.host=? AND e.session=? AND NOT EXISTS(SELECT 1 FROM entry_edges child WHERE child.host=e.host AND child.session=e.session AND child.parent=e.id) ORDER BY e.seq DESC,e.id LIMIT ?",
                 [.text(key), .text(sessionId), .integer(Int64(min(500, max(1, limit))))]) { row in
                     (text(row, 0)!, try decoder.decode(CachedSessionGraph.Entry.self, from: blob(row, 1)))
                 }

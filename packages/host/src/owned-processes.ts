@@ -68,8 +68,17 @@ export async function processCommand(pid: number): Promise<string> {
   catch (error) { if ((error as { code?: unknown }).code === 1) return ""; throw error; }
 }
 
+function sameStartedTimestamp(a: string, b: string): boolean {
+  if (a === b) return true;
+  // Windows CIM WMI CreationDate.Ticks has 1us resolution (always ends in '0'), while raw Win32 FILETIME has 100ns ticks.
+  if (/^\d{18,}$/u.test(a) && /^\d{18,}$/u.test(b) && (a.endsWith("0") || b.endsWith("0"))) {
+    return BigInt(a) / 10n === BigInt(b) / 10n;
+  }
+  return false;
+}
+
 export function sameProcess(a: ProcessIdentity, b: ProcessIdentity): boolean {
-  return a.pid === b.pid && a.started === b.started && a.executable === b.executable;
+  return a.pid === b.pid && sameStartedTimestamp(a.started, b.started) && a.executable === b.executable;
 }
 
 export function isProcessChild(parent: ProcessIdentity, child: ProcessIdentity): boolean {

@@ -1942,43 +1942,57 @@ class RemoteDesktopTest {
                 OrbuDecodedPacket.MediaChunk(
                     frameSeq = REMOTE_DESKTOP_TILE_SEQ_FLAG or 1L,
                     chunkIdx = 0,
-                    chunkCount = 2,
+                    chunkCount = 4,
                     payload = byteArrayOf(1, 2, 3),
                 ),
                 nowMs = 1_000L,
             ),
         )
         assertFalse(reassembler.hasOlderIncompleteFrame(12L))
+        assertFalse(reassembler.hasActiveKeyframeInProgress(nowMs = 1_010L))
+        assertFalse(reassembler.hasStuckIncompleteFrame(thresholdMs = 180L, nowMs = 1_300L))
+        reassembler.dropOlderThan(12L)
+        assertEquals(0, reassembler.activeFrameCount)
 
-        // 4. Padded 1472B DPLPMTUD ORBU probe + 1436B KCP datagram + dynamic SessionP2pKcp.setMtu step-up/step-down
+        // 4. Padded 1472B DPLPMTUD ORBU probe (without premature 'M','T' trailer) + steady 'M','T' announcement + KCP setMtu shrink
         val key = ByteArray(32) { (it * 5 + 1).toByte() }
         val tok = "tok-android-pmtud".toByteArray(Charsets.UTF_8)
         val paddedProbe = encodeOrbuProbePacket(
             sessionKey = key,
             tokenBytes = tok,
             clientSeq = 23L,
-            verifiedMaxDatagramBytes = 1472,
+            verifiedMaxDatagramBytes = null,
             padToDatagramBytes = 1472,
         )
         assertEquals(1472, paddedProbe.size)
         val openedProbe = decodeOrbuPacket(key, paddedProbe) as OrbuDecodedPacket.Control
         assertTrue(openedProbe.plaintext.size >= tok.size + 8)
-        assertEquals(0x4D.toByte(), openedProbe.plaintext[tok.size + 4])
-        assertEquals(0x54.toByte(), openedProbe.plaintext[tok.size + 5])
+        assertEquals(0.toByte(), openedProbe.plaintext[tok.size + 4])
+
+        val steadyKeepalive = encodeOrbuProbePacket(
+            sessionKey = key,
+            tokenBytes = tok,
+            clientSeq = 24L,
+            verifiedMaxDatagramBytes = 1440,
+        )
+        val openedKeepalive = decodeOrbuPacket(key, steadyKeepalive) as OrbuDecodedPacket.Control
+        assertEquals(0x4D.toByte(), openedKeepalive.plaintext[tok.size + 4])
+        assertEquals(0x54.toByte(), openedKeepalive.plaintext[tok.size + 5])
 
         val kcpOut = ArrayList<ByteArray>()
         val kcpTx = SessionP2pKcp(conv = 0x55667788) { pkt -> kcpOut.add(pkt) }
         val kcpRx = SessionP2pKcp(conv = 0x55667788) { }
         kcpTx.setMtu(1436)
         kcpRx.setMtu(1436)
-        val largeMsg = ByteArray(2650) { (it * 11).toByte() }
+        val largeMsg = ByteArray(8200) { (it * 11).toByte() }
         kcpTx.send(largeMsg)
         kcpTx.setMtu(1164)
+        assertFalse(kcpTx.hasOversizedInFlightSegments())
         kcpTx.flush(100L)
         for (kcpPkt in kcpOut) {
-            assertTrue(kcpPkt.size <= 1436)
+            assertTrue(kcpPkt.size <= 1164)
             val wrapped = encodeOrbuKcpPacket(key, kcpPkt)
-            assertTrue(wrapped.size <= ORBU_MAX_EXTENDED_DATAGRAM_BYTES)
+            assertTrue(wrapped.size <= ORBU_MAX_DATAGRAM_BYTES)
             val unwrapped = decodeOrbuPacket(key, wrapped) as OrbuDecodedPacket.Kcp
             kcpRx.input(unwrapped.compoundKcp, 100L)
         }

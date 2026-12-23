@@ -1014,7 +1014,7 @@ class SessionGraphStore(
         fun upsertEdgeStatement(database: SQLiteDatabase): SQLiteStatement {
             ensureStatementsFor(database)
             return cachedUpsertEdgeStmt ?: database.compileStatement(
-                "INSERT INTO session_entry_edges(session_id, entry_id, parent_id, verified_depth, source_seq) VALUES (?, ?, ?, NULL, ?) ON CONFLICT(session_id, entry_id) DO UPDATE SET parent_id = excluded.parent_id, source_seq = excluded.source_seq",
+                "INSERT INTO session_entry_edges(session_id, entry_id, parent_id, verified_depth, source_seq) VALUES (?, ?, ?, NULL, ?) ON CONFLICT(session_id, entry_id) DO UPDATE SET parent_id = excluded.parent_id, verified_depth = NULL, source_seq = MAX(session_entry_edges.source_seq, excluded.source_seq)",
             ).also { cachedUpsertEdgeStmt = it }
         }
 
@@ -1065,9 +1065,6 @@ class SessionGraphStore(
                     PRIMARY KEY(session_id, entry_id)
                 )
                 """.trimIndent(),
-            )
-            database.execSQL(
-                "CREATE INDEX idx_session_entries_parent ON session_entries(session_id, parent_id)",
             )
             database.execSQL(
                 """
@@ -1198,6 +1195,7 @@ class SessionGraphStore(
             database.execSQL(
                 "CREATE INDEX IF NOT EXISTS idx_session_entry_edges_parent ON session_entry_edges(session_id, parent_id)",
             )
+            database.execSQL("DROP INDEX IF EXISTS idx_session_entries_parent")
         }
 
         private fun createCacheEpochTable(database: SQLiteDatabase) {

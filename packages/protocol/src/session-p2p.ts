@@ -246,9 +246,37 @@ export class KcpSession {
       throw new Error(`Invalid KCP MTU: ${nextMtu}`);
     }
     if (clamped === this.#mtu) return;
+    const nextMss = clamped - KCP_HEADER_BYTES;
+    if (nextMss < this.#mss && this.#sndQueue.length > 0) {
+      const resliced: Uint8Array[] = [];
+      for (const chunk of this.#sndQueue) {
+        if (chunk.byteLength <= nextMss) {
+          resliced.push(chunk);
+        } else {
+          let offset = 0;
+          while (offset < chunk.byteLength) {
+            const size = Math.min(nextMss, chunk.byteLength - offset);
+            const slice = new Uint8Array(size);
+            slice.set(chunk.subarray(offset, offset + size), 0);
+            resliced.push(slice);
+            offset += size;
+          }
+        }
+      }
+      this.#sndQueue.length = 0;
+      for (const s of resliced) this.#sndQueue.push(s);
+    }
     this.#mtu = clamped;
-    this.#mss = clamped - KCP_HEADER_BYTES;
+    this.#mss = nextMss;
     this.#incr = this.#cwnd * this.#mss;
+  }
+
+  /**
+   * Returns `true` if `sndBuf` already contains an assigned-`sn` in-flight segment larger than the
+   * current `mss` (which cannot be split in-place after an MTU shrink without shifting KCP sequence numbers).
+   */
+  get hasOversizedInFlightSegments(): boolean {
+    return this.#sndBuf.some((seg) => seg.data.byteLength > this.#mss);
   }
 
   /** Unacknowledged + unsent payload bytes currently buffered in KCP (`PathSink.backlog()`). */

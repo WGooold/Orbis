@@ -132,10 +132,31 @@ internal class SessionP2pKcp(
     fun setMtu(nextMtu: Int) {
         require(nextMtu in (SESSION_P2P_KCP_HEADER_BYTES + 64)..SESSION_P2P_KCP_MAX_MTU) { "Invalid KCP MTU: $nextMtu" }
         if (nextMtu == mtu) return
+        val nextMss = nextMtu - SESSION_P2P_KCP_HEADER_BYTES
+        if (nextMss < mss && sndQueue.isNotEmpty()) {
+            val resliced = ArrayDeque<ByteArray>(sndQueue.size * 2)
+            while (sndQueue.isNotEmpty()) {
+                val chunk = sndQueue.removeFirst()
+                if (chunk.size <= nextMss) {
+                    resliced.addLast(chunk)
+                } else {
+                    var offset = 0
+                    while (offset < chunk.size) {
+                        val size = min(nextMss, chunk.size - offset)
+                        resliced.addLast(chunk.copyOfRange(offset, offset + size))
+                        offset += size
+                    }
+                }
+            }
+            sndQueue.addAll(resliced)
+        }
         mtu = nextMtu
-        mss = nextMtu - SESSION_P2P_KCP_HEADER_BYTES
+        mss = nextMss
         incr = cwnd * mss
     }
+
+    fun hasOversizedInFlightSegments(): Boolean =
+        sndBuf.any { it.data.size > mss }
 
     fun hasPendingWork(): Boolean =
         !isDeadLink && (
@@ -625,11 +646,17 @@ internal class SessionP2pTransport(
         onAudioPacket = {},
         onKcpPacket = { pkt -> handleInboundKcp(pkt) },
         onVerifiedMtuChanged = { verifiedBytes ->
-            synchronized(lock) {
+            val shouldFail = synchronized(lock) {
                 if (!closed) {
                     val nextMtu = (verifiedBytes - 36).coerceIn(SESSION_P2P_KCP_DEFAULT_MTU, SESSION_P2P_KCP_MAX_MTU)
                     kcp?.setMtu(nextMtu)
+                    kcp?.hasOversizedInFlightSegments() == true
+                } else {
+                    false
                 }
+            }
+            if (shouldFail) {
+                fail("mtu_blackhole")
             }
         },
         onUdpInactive = { fail("udp_liveness_timeout") },

@@ -383,15 +383,31 @@ describe("remote-desktop protocol contract (ADR-0120)", () => {
     const kcpB = new KcpSession({ conv: 0x11223344, onOutput: (d) => sentB.push(Uint8Array.from(d)) });
     kcpA.setMtu(1436);
     kcpB.setMtu(1436);
-    const bigPayload = new Uint8Array(2800).map((_, i) => (i * 17) & 0xff);
+    const bigPayload = new Uint8Array(60_000).map((_, i) => (i * 17) & 0xff);
     kcpA.send(bigPayload);
-    // Step down BEFORE retransmission completes: already-queued 1412B MSS segments must still flush intact!
+    // Step down BEFORE flush: already-queued segments in sndQueue must be re-sliced to <= 1164B!
     kcpA.setMtu(1164);
-    kcpA.flush(100);
-    for (const pkt of sentA.splice(0)) {
-      expect(pkt.byteLength).toBeLessThanOrEqual(1436);
-      kcpB.input(pkt, 100);
+    expect(kcpA.hasOversizedInFlightSegments).toBe(false);
+    let nowMs = 100;
+    for (let tick = 0; tick < 20; tick += 1) {
+      kcpA.flush(nowMs);
+      for (const pkt of sentA.splice(0)) {
+        expect(pkt.byteLength).toBeLessThanOrEqual(1164);
+        kcpB.input(pkt, nowMs);
+      }
+      kcpB.flush(nowMs);
+      for (const ackPkt of sentB.splice(0)) {
+        kcpA.input(ackPkt, nowMs);
+      }
+      nowMs += 20;
     }
     expect(Uint8Array.from(kcpB.recv()!)).toEqual(bigPayload);
+
+    // If a 1436B segment was already in sndBuf before MTU shrink, hasOversizedInFlightSegments flags immediate Relay fallback
+    const kcpInflight = new KcpSession({ conv: 0x22334455, onOutput: () => {} });
+    kcpInflight.setMtu(1436);
+    kcpInflight.send(new Uint8Array(2000), 100);
+    kcpInflight.setMtu(1164);
+    expect(kcpInflight.hasOversizedInFlightSegments).toBe(true);
   });
 });

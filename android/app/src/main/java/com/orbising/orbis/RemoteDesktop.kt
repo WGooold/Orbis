@@ -1525,7 +1525,8 @@ internal class OrbuFrameReassembler(
         val iter = active.entries.iterator()
         while (iter.hasNext()) {
             val key = iter.next().key
-            if ((key and REMOTE_DESKTOP_TILE_SEQ_FLAG) == 0L && key < frameSeq) {
+            val isTile = (key and REMOTE_DESKTOP_TILE_SEQ_FLAG) != 0L
+            if (isTile || key < frameSeq) {
                 iter.remove()
             }
         }
@@ -1682,7 +1683,8 @@ internal class OrbuFrameReassembler(
 
     fun hasActiveKeyframeInProgress(nowMs: Long = System.nanoTime() / 1_000_000L): Boolean = synchronized(lock) {
         evictExpiredLocked(nowMs)
-        active.values.any { partial ->
+        active.entries.any { (seq, partial) ->
+            if ((seq and REMOTE_DESKTOP_TILE_SEQ_FLAG) != 0L) return@any false
             val maybeKey = partial.keyHint == true || (partial.keyHint == null && partial.chunkCount >= 4)
             maybeKey && (nowMs - partial.lastChunkAtMs) < 110L && (nowMs - partial.createdAtMs) < 850L
         }
@@ -1693,7 +1695,9 @@ internal class OrbuFrameReassembler(
         nowMs: Long = System.nanoTime() / 1_000_000L,
     ): Boolean = synchronized(lock) {
         evictExpiredLocked(nowMs)
-        active.values.any { partial -> (nowMs - partial.createdAtMs) >= thresholdMs }
+        active.entries.any { (seq, partial) ->
+            (seq and REMOTE_DESKTOP_TILE_SEQ_FLAG) == 0L && (nowMs - partial.createdAtMs) >= thresholdMs
+        }
     }
 }
 
@@ -2248,15 +2252,30 @@ internal class RemoteDesktopUdpClient(
     private fun isPeerIpv6(peer: SocketAddress?): Boolean =
         (peer as? InetSocketAddress)?.address is Inet6Address
 
+    private fun setFdDscpPreservingEcn(sock: DatagramSocket, fd: java.io.FileDescriptor, dscpTos: Int) {
+        val ecnBits = runCatching { sock.trafficClass and 0x03 }.getOrDefault(0)
+        val merged = (dscpTos and 0xFC) or ecnBits
+        runCatching { Os.setsockoptInt(fd, OsConstants.IPPROTO_IP, LINUX_IP_TOS, merged) }
+        runCatching { Os.setsockoptInt(fd, OsConstants.IPPROTO_IPV6, LINUX_IPV6_TCLASS, merged) }
+    }
+
     private fun applySocketSteadyQos(sock: DatagramSocket?, enableCs4: Boolean) {
         if (sock == null || sock.isClosed) return
         val tos = if (enableCs4) DSCP_CS4_TOS else 0
-        runCatching { sock.trafficClass = tos }
-        runCatching {
-            ParcelFileDescriptor.fromDatagramSocket(sock)?.use { pfd ->
-                val fd = pfd.fileDescriptor
-                runCatching { Os.setsockoptInt(fd, OsConstants.IPPROTO_IP, LINUX_IP_TOS, tos) }
-                runCatching { Os.setsockoptInt(fd, OsConstants.IPPROTO_IPV6, LINUX_IPV6_TCLASS, tos) }
+        synchronized(dfSendLock) {
+            if (sock.isClosed) return
+            runCatching {
+                val prevTc = runCatching { sock.trafficClass }.getOrDefault(0)
+                sock.trafficClass = (tos and 0xFC) or (prevTc and 0x03)
+            }
+            // Pre-API-29 AOSP ParcelFileDescriptor.fromDatagramSocket did not dup() the underlying fd;
+            // closing the PFD on API 26..28 would close the live DatagramSocket!
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                runCatching {
+                    ParcelFileDescriptor.fromDatagramSocket(sock)?.use { pfd ->
+                        setFdDscpPreservingEcn(sock, pfd.fileDescriptor, tos)
+                    }
+                }
             }
         }
     }
@@ -2269,32 +2288,42 @@ internal class RemoteDesktopUdpClient(
         overrideTos: Int? = null,
     ): Boolean {
         if (closed.get() || sock.isClosed) return false
-        if (!forceDontFragment && overrideTos == null) {
-            return runCatching {
-                sock.send(DatagramPacket(pktBytes, pktBytes.size, target))
-                true
-            }.getOrDefault(false)
-        }
         return synchronized(dfSendLock) {
             if (closed.get() || sock.isClosed) return@synchronized false
+            if (!forceDontFragment && overrideTos == null) {
+                return@synchronized runCatching {
+                    sock.send(DatagramPacket(pktBytes, pktBytes.size, target))
+                    true
+                }.getOrDefault(false)
+            }
+            if (forceDontFragment && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                return@synchronized false
+            }
             var pfdUsed = false
             try {
                 if (overrideTos != null) {
-                    runCatching { sock.trafficClass = overrideTos }
+                    runCatching {
+                        val prevTc = runCatching { sock.trafficClass }.getOrDefault(0)
+                        sock.trafficClass = (overrideTos and 0xFC) or (prevTc and 0x03)
+                    }
                 }
-                runCatching {
-                    ParcelFileDescriptor.fromDatagramSocket(sock)?.use { pfd ->
-                        pfdUsed = true
-                        val fd = pfd.fileDescriptor
-                        if (forceDontFragment) {
-                            runCatching { Os.setsockoptInt(fd, OsConstants.IPPROTO_IP, LINUX_IP_MTU_DISCOVER, LINUX_IP_PMTUDISC_DO) }
-                            runCatching { Os.setsockoptInt(fd, OsConstants.IPPROTO_IPV6, LINUX_IPV6_MTU_DISCOVER, LINUX_IP_PMTUDISC_DO) }
-                        }
-                        if (overrideTos != null) {
-                            runCatching { Os.setsockoptInt(fd, OsConstants.IPPROTO_IP, LINUX_IP_TOS, overrideTos) }
-                            runCatching { Os.setsockoptInt(fd, OsConstants.IPPROTO_IPV6, LINUX_IPV6_TCLASS, overrideTos) }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    runCatching {
+                        ParcelFileDescriptor.fromDatagramSocket(sock)?.use { pfd ->
+                            pfdUsed = true
+                            val fd = pfd.fileDescriptor
+                            if (forceDontFragment) {
+                                runCatching { Os.setsockoptInt(fd, OsConstants.IPPROTO_IP, LINUX_IP_MTU_DISCOVER, LINUX_IP_PMTUDISC_DO) }
+                                runCatching { Os.setsockoptInt(fd, OsConstants.IPPROTO_IPV6, LINUX_IPV6_MTU_DISCOVER, LINUX_IP_PMTUDISC_DO) }
+                            }
+                            if (overrideTos != null) {
+                                setFdDscpPreservingEcn(sock, fd, overrideTos)
+                            }
                         }
                     }
+                }
+                if (forceDontFragment && !pfdUsed) {
+                    return@synchronized false
                 }
                 runCatching {
                     sock.send(DatagramPacket(pktBytes, pktBytes.size, target))
@@ -2303,9 +2332,12 @@ internal class RemoteDesktopUdpClient(
             } finally {
                 val restoreTos = if (qosCs4Verified) DSCP_CS4_TOS else 0
                 if (overrideTos != null) {
-                    runCatching { sock.trafficClass = restoreTos }
+                    runCatching {
+                        val prevTc = runCatching { sock.trafficClass }.getOrDefault(0)
+                        sock.trafficClass = (restoreTos and 0xFC) or (prevTc and 0x03)
+                    }
                 }
-                if (pfdUsed) {
+                if (pfdUsed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     runCatching {
                         ParcelFileDescriptor.fromDatagramSocket(sock)?.use { pfd ->
                             val fd = pfd.fileDescriptor
@@ -2314,8 +2346,7 @@ internal class RemoteDesktopUdpClient(
                                 runCatching { Os.setsockoptInt(fd, OsConstants.IPPROTO_IPV6, LINUX_IPV6_MTU_DISCOVER, LINUX_IP_PMTUDISC_WANT) }
                             }
                             if (overrideTos != null) {
-                                runCatching { Os.setsockoptInt(fd, OsConstants.IPPROTO_IP, LINUX_IP_TOS, restoreTos) }
-                                runCatching { Os.setsockoptInt(fd, OsConstants.IPPROTO_IPV6, LINUX_IPV6_TCLASS, restoreTos) }
+                                setFdDscpPreservingEcn(sock, fd, restoreTos)
                             }
                         }
                     }
@@ -2342,6 +2373,7 @@ internal class RemoteDesktopUdpClient(
     }
 
     private fun mtuStepsForPeer(peer: SocketAddress?): List<Int> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return emptyList()
         val offerMax = currentOffer?.maxUdpDatagramBytes ?: return emptyList()
         if (offerMax <= ORBU_MAX_DATAGRAM_BYTES) return emptyList()
         val ipv6 = isPeerIpv6(peer)
@@ -2369,7 +2401,7 @@ internal class RemoteDesktopUdpClient(
                 sessionKey = activeKey,
                 tokenBytes = activeToken,
                 clientSeq = seq,
-                verifiedMaxDatagramBytes = verifiedMaxDatagramBytes,
+                verifiedMaxDatagramBytes = null,
                 padToDatagramBytes = targetBytes,
             )
         }.getOrNull() ?: run {
@@ -2857,9 +2889,7 @@ internal class RemoteDesktopUdpClient(
                 val activeSock = verifiedSocket?.takeIf { !it.isClosed }
                     ?: socketsForProbingTarget(peer, fallbackSock).firstOrNull()
                     ?: fallbackSock
-                runCatching {
-                    activeSock.send(DatagramPacket(pktBytes, pktBytes.size, peer))
-                }
+                sendDatagramWithPathOpts(activeSock, pktBytes, peer)
             }
         }
     }
@@ -2937,9 +2967,7 @@ internal class RemoteDesktopUdpClient(
             )
         }.getOrNull() ?: return
         probeSentAtMs[seq] = monoMs()
-        runCatching {
-            sock.send(DatagramPacket(probeBytes, probeBytes.size, peerAddress))
-        }
+        sendDatagramWithPathOpts(sock, probeBytes, peerAddress)
     }
 
     private fun isPeerPenalized(ip: String?, nowMs: Long): Boolean {
@@ -3003,9 +3031,7 @@ internal class RemoteDesktopUdpClient(
         if (missing.isEmpty()) return
         val pktBytes = runCatching { encodeOrbuNackPacket(key, tok, missing) }.getOrNull() ?: return
         val dest = verifiedPeer ?: peerAddress
-        runCatching {
-            sock.send(DatagramPacket(pktBytes, pktBytes.size, dest))
-        }
+        sendDatagramWithPathOpts(sock, pktBytes, dest)
     }
 
     private fun deliverOrderedMediaFrame(frame: RemoteDesktopMediaFrame, nowMs: Long) {
@@ -3166,6 +3192,24 @@ internal class RemoteDesktopUdpClient(
                                 echoedSeq = ByteBuffer.wrap(decoded.plaintext, expected.size, 4)
                                     .order(ByteOrder.BIG_ENDIAN)
                                     .int.toLong() and 0xFFFFFFFFL
+                                if (decoded.kind == ORBU_KIND_PONG) {
+                                    if (
+                                        packet.length <= ORBU_MAX_DATAGRAM_BYTES &&
+                                        decoded.plaintext.size >= expected.size + 8 &&
+                                        decoded.plaintext[expected.size + 4] == ORBU_DPLPMTUD_MAGIC_0 &&
+                                        decoded.plaintext[expected.size + 5] == ORBU_DPLPMTUD_MAGIC_1
+                                    ) {
+                                        val hostEffectiveMtu = ByteBuffer.wrap(decoded.plaintext, expected.size + 6, 2)
+                                            .order(ByteOrder.BIG_ENDIAN)
+                                            .short.toInt() and 0xFFFF
+                                        if (hostEffectiveMtu in ORBU_MAX_DATAGRAM_BYTES until verifiedMaxDatagramBytes) {
+                                            pendingMtuProbe = null
+                                            mtuProbingComplete = true
+                                            verifiedMaxDatagramBytes = hostEffectiveMtu
+                                            onVerifiedMtuChanged(verifiedMaxDatagramBytes)
+                                        }
+                                    }
+                                }
                                 if (decoded.kind == ORBU_KIND_PONG && echoedSeq > 0L) {
                                     val sentAt = probeSentAtMs.remove(echoedSeq)
                                     if (sentAt != null) {
@@ -3382,7 +3426,8 @@ internal class RemoteDesktopDecoder(
     private var consecutiveUnrenderedKeyframes = 0
     private var consecutiveUnrenderedFrames = 0
     private var lastProcessedSeq = -1L
-    private var lastProcessedTileSeq = -1L
+    private var appliedTileVideoSeq = -1L
+    private val appliedTileSeqs = HashSet<Long>()
     private var lastDecodedH264Seq = -1L
     private var hadJpegBitmap = false
     private val bufferInfo = MediaCodec.BufferInfo()
@@ -3403,7 +3448,8 @@ internal class RemoteDesktopDecoder(
             consecutiveUnrenderedKeyframes = 0
             consecutiveUnrenderedFrames = 0
             lastProcessedSeq = -1L
-            lastProcessedTileSeq = -1L
+            appliedTileVideoSeq = -1L
+            appliedTileSeqs.clear()
             lastDecodedH264Seq = -1L
             currentVideoSeq = -1L
             if (hadJpegBitmap) {
@@ -3520,15 +3566,18 @@ internal class RemoteDesktopDecoder(
         if (activeSessionId == null) activeSessionId = sessionId
 
         if (frame.codec == "png_tile") {
-            val tileSeq = frame.seq and 0x7FFFFFFFL
-            if (tileSeq <= lastProcessedTileSeq) {
-                return
-            }
-            lastProcessedTileSeq = tileSeq
             val tilePayload = runCatching {
                 decodeRemoteDesktopLosslessTilePayload(frame.data, canvasWidth = frame.width, canvasHeight = frame.height)
             }.getOrNull() ?: return
-            if (currentVideoSeq < 0L || tilePayload.baseVideoSeq != currentVideoSeq) {
+            val activeVideoSeq = currentVideoSeq
+            if (activeVideoSeq < 0L || tilePayload.baseVideoSeq != activeVideoSeq) {
+                return
+            }
+            if (appliedTileVideoSeq != activeVideoSeq) {
+                appliedTileVideoSeq = activeVideoSeq
+                appliedTileSeqs.clear()
+            }
+            if (!appliedTileSeqs.add(frame.seq)) {
                 return
             }
             val bitmap = runCatching {

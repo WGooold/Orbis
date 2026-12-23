@@ -1717,43 +1717,18 @@ public:
     HRESULT lastDuplicateHr() const { return lastDuplicateHr_; }
     DXGI_MODE_ROTATION rotation() const { return rotation_; }
 
-    static RECT transformDxgiRectToDesktop(
-        const RECT& r,
-        DXGI_MODE_ROTATION rot,
-        int desktopW,
-        int desktopH) {
-        RECT out{};
-        switch (rot) {
-            case DXGI_MODE_ROTATION_ROTATE90:
-                out.left = r.top;
-                out.top = desktopH - r.right;
-                out.right = r.bottom;
-                out.bottom = desktopH - r.left;
-                break;
-            case DXGI_MODE_ROTATION_ROTATE180:
-                out.left = desktopW - r.right;
-                out.top = desktopH - r.bottom;
-                out.right = desktopW - r.left;
-                out.bottom = desktopH - r.top;
-                break;
-            case DXGI_MODE_ROTATION_ROTATE270:
-                out.left = desktopW - r.bottom;
-                out.top = r.left;
-                out.right = desktopW - r.top;
-                out.bottom = r.right;
-                break;
-            case DXGI_MODE_ROTATION_IDENTITY:
-            case DXGI_MODE_ROTATION_UNSPECIFIED:
-            default:
-                out = r;
-                break;
-        }
+    // Per Microsoft DXGI Desktop Duplication spec (and DisplayManager::SetDirtyVert / WebRTC DxgiOutputDuplicator),
+    // AcquireNextFrame's ID3D11Texture2D, GetFrameDirtyRects, and GetFrameMoveRects ALL share the exact same
+    // unrotated surface coordinate space (`0..surfaceW x 0..surfaceH`). Since both D3d11VramVideoProcessor and
+    // readbackScaledBgra scale directly from that unrotated surface to `(outW, outH)`, clamp directly in surface space.
+    static RECT clampDxgiSurfaceRect(const RECT& r, int surfaceW, int surfaceH) {
+        RECT out = r;
         if (out.left > out.right) std::swap(out.left, out.right);
         if (out.top > out.bottom) std::swap(out.top, out.bottom);
-        out.left = std::clamp<LONG>(out.left, 0, desktopW);
-        out.top = std::clamp<LONG>(out.top, 0, desktopH);
-        out.right = std::clamp<LONG>(out.right, out.left, desktopW);
-        out.bottom = std::clamp<LONG>(out.bottom, out.top, desktopH);
+        out.left = std::clamp<LONG>(out.left, 0, surfaceW);
+        out.top = std::clamp<LONG>(out.top, 0, surfaceH);
+        out.right = std::clamp<LONG>(out.right, out.left, surfaceW);
+        out.bottom = std::clamp<LONG>(out.bottom, out.top, surfaceH);
         return out;
     }
 
@@ -1875,7 +1850,7 @@ public:
                     const auto* moves = reinterpret_cast<const DXGI_OUTDUPL_MOVE_RECT*>(moveMetaBuf_.data());
                     for (size_t i = 0; i < moveCount; ++i) {
                         const RECT& rawDst = moves[i].DestinationRect;
-                        const RECT dstR = transformDxgiRectToDesktop(rawDst, rotation_, outSrcW, outSrcH);
+                        const RECT dstR = clampDxgiSurfaceRect(rawDst, outSrcW, outSrcH);
                         if (dstR.right > dstR.left && dstR.bottom > dstR.top) {
                             outDirtyRects->push_back(dstR);
                         }
@@ -1885,7 +1860,7 @@ public:
                             moves[i].SourcePoint.x + (rawDst.right - rawDst.left),
                             moves[i].SourcePoint.y + (rawDst.bottom - rawDst.top),
                         };
-                        const RECT srcR = transformDxgiRectToDesktop(rawSrc, rotation_, outSrcW, outSrcH);
+                        const RECT srcR = clampDxgiSurfaceRect(rawSrc, outSrcW, outSrcH);
                         if (srcR.right > srcR.left && srcR.bottom > srcR.top) {
                             outDirtyRects->push_back(srcR);
                         }
@@ -1912,7 +1887,7 @@ public:
                     const size_t rectCount = dirtyBytesReq / sizeof(RECT);
                     const auto* rects = reinterpret_cast<const RECT*>(dirtyMetaBuf_.data());
                     for (size_t i = 0; i < rectCount; ++i) {
-                        const RECT tr = transformDxgiRectToDesktop(rects[i], rotation_, outSrcW, outSrcH);
+                        const RECT tr = clampDxgiSurfaceRect(rects[i], outSrcW, outSrcH);
                         if (tr.right > tr.left && tr.bottom > tr.top) {
                             outDirtyRects->push_back(tr);
                         }
@@ -3793,6 +3768,7 @@ private:
         int gridCols = 0;
         int gridRows = 0;
         bool losslessPending = false;
+        bool prevLosslessTiles = false;
         uint64_t lastMotionMs = 0;
         std::optional<uint32_t> lastEmittedVideoSeq;
         uint32_t tileSeqCounter = 0;
@@ -3869,10 +3845,14 @@ private:
                 ensureDirtyGrid(outW, outH, true);
                 losslessPending = true;
                 lastEmittedVideoSeq.reset();
-            } else if (forceKeyframe) {
+            } else if (forceKeyframe || (losslessTiles && !prevLosslessTiles)) {
                 ensureDirtyGrid(outW, outH, true);
                 losslessPending = true;
+                if (lastMotionMs == 0) {
+                    lastMotionMs = monotonicMillis();
+                }
             }
+            prevLosslessTiles = losslessTiles;
 
             if (needRebuild) {
                 h264.reset();
@@ -4068,36 +4048,54 @@ private:
                                 }
                                 ++emittedBoxes;
 
-                                const int rx0 = cx * kLosslessCellPx;
-                                const int ry0 = cy * kLosslessCellPx;
-                                const int rx1 = std::min(outW, (endCx + 1) * kLosslessCellPx);
-                                const int ry1 = std::min(outH, (endCy + 1) * kLosslessCellPx);
-                                const int tileX = std::max(0, rx0 - kLosslessCollarPx);
-                                const int tileY = std::max(0, ry0 - kLosslessCollarPx);
-                                const int tileW = std::min(outW, rx1 + kLosslessCollarPx) - tileX;
-                                const int tileH = std::min(outH, ry1 + kLosslessCollarPx) - tileY;
-                                if (tileW < 8 || tileH < 8) continue;
+                                auto computeTileAndEncode = [&](int boxEndCx, int boxEndCy, int& outTileX, int& outTileY, int& outTileW, int& outTileH) -> bool {
+                                    const int rx0 = cx * kLosslessCellPx;
+                                    const int ry0 = cy * kLosslessCellPx;
+                                    const int rx1 = std::min(outW, (boxEndCx + 1) * kLosslessCellPx);
+                                    const int ry1 = std::min(outH, (boxEndCy + 1) * kLosslessCellPx);
+                                    outTileX = std::max(0, rx0 - kLosslessCollarPx);
+                                    outTileY = std::max(0, ry0 - kLosslessCollarPx);
+                                    outTileW = std::min(outW, rx1 + kLosslessCollarPx) - outTileX;
+                                    outTileH = std::min(outH, ry1 + kLosslessCollarPx) - outTileY;
+                                    if (outTileW < 8 || outTileH < 8) return false;
+                                    const double areaCells = std::max(
+                                        1.0,
+                                        (static_cast<double>(outTileW) * static_cast<double>(outTileH)) /
+                                            static_cast<double>(kLosslessCellPx * kLosslessCellPx));
+                                    const size_t maxAllowedPng = std::min<size_t>(
+                                        kMaxMediaFrameBytes - kOrbdHeaderBytes - kLosslessTileHeaderBytes,
+                                        static_cast<size_t>(std::ceil(areaCells * static_cast<double>(kLosslessMaxBytesPerCell))));
+                                    return encodeFeatheredTilePngWin(
+                                               losslessBgra.data(),
+                                               outW,
+                                               outH,
+                                               outTileX,
+                                               outTileY,
+                                               outTileW,
+                                               outTileH,
+                                               pngClsid,
+                                               tilePngBytes) &&
+                                        tilePngBytes.size() <= maxAllowedPng;
+                                };
 
-                                const double areaCells = std::max(
-                                    1.0,
-                                    (static_cast<double>(tileW) * static_cast<double>(tileH)) /
-                                        static_cast<double>(kLosslessCellPx * kLosslessCellPx));
-                                const size_t maxAllowedPng = std::min<size_t>(
-                                    kMaxMediaFrameBytes - kOrbdHeaderBytes - kLosslessTileHeaderBytes,
-                                    static_cast<size_t>(std::ceil(areaCells * static_cast<double>(kLosslessMaxBytesPerCell))));
-                                if (!encodeFeatheredTilePngWin(
-                                        losslessBgra.data(),
-                                        outW,
-                                        outH,
-                                        tileX,
-                                        tileY,
-                                        tileW,
-                                        tileH,
-                                        pngClsid,
-                                        tilePngBytes) ||
-                                    tilePngBytes.size() > maxAllowedPng) {
-                                    // High-entropy photo circuit-breaker: skip oversized photographic region cleanly.
-                                    continue;
+                                int tileX = 0, tileY = 0, tileW = 0, tileH = 0;
+                                if (!computeTileAndEncode(endCx, endCy, tileX, tileY, tileW, tileH)) {
+                                    if (endCx > cx || endCy > cy) {
+                                        // Multi-cell box mixed high-entropy photo with text: re-queue sibling sub-cells
+                                        // and retry `(cx, cy)` individually so adjacent text still sharpens to lossless!
+                                        for (int ty = cy; ty <= endCy; ++ty) {
+                                            for (int tx = cx; tx <= endCx; ++tx) {
+                                                if (ty != cy || tx != cx) {
+                                                    dirtyCells[static_cast<size_t>(ty * gridCols + tx)] = 1;
+                                                }
+                                            }
+                                        }
+                                        if (!computeTileAndEncode(cx, cy, tileX, tileY, tileW, tileH)) {
+                                            continue;
+                                        }
+                                    } else {
+                                        continue;
+                                    }
                                 }
 
                                 tilePayloadBuf.resize(kLosslessTileHeaderBytes + tilePngBytes.size());
@@ -9463,12 +9461,15 @@ int printSampleProcessesJson() {
             CloseHandle(hProc);
             continue;
         }
-        const uint64_t dotNetTicks = createTicks + kFileTimeToDotNetTicksOffset;
+        // Align to 1-microsecond (10 x 100ns ticks) so native GetProcessTimes matches CIM WMI CreationDate.Ticks identically.
+        const uint64_t dotNetTicks = ((createTicks + kFileTimeToDotNetTicksOffset) / 10ULL) * 10ULL;
         const uint64_t kernelTicks =
             (static_cast<uint64_t>(ftKernel.dwHighDateTime) << 32) | static_cast<uint64_t>(ftKernel.dwLowDateTime);
         const uint64_t userTicks =
             (static_cast<uint64_t>(ftUser.dwHighDateTime) << 32) | static_cast<uint64_t>(ftUser.dwLowDateTime);
-        const double cpuMs = static_cast<double>(kernelTicks + userTicks) / 10000.0;
+        const uint64_t totalCpuTicks = kernelTicks + userTicks;
+        const uint64_t cpuWholeMs = totalCpuTicks / 10000ULL;
+        const uint64_t cpuFracMilli = (totalCpuTicks % 10000ULL) / 10ULL;
 
         wchar_t pathBuf[4096]{};
         DWORD pathLen = static_cast<DWORD>(std::size(pathBuf) - 1);
@@ -9516,10 +9517,11 @@ int printSampleProcessesJson() {
         std::snprintf(
             numBuf,
             sizeof(numBuf),
-            "\",\"workingSet\":%llu,\"privateBytes\":%llu,\"cpuMs\":%.3f}",
+            "\",\"workingSet\":%llu,\"privateBytes\":%llu,\"cpuMs\":%llu.%03llu}",
             static_cast<unsigned long long>(workingSet),
             static_cast<unsigned long long>(privateBytes),
-            cpuMs);
+            static_cast<unsigned long long>(cpuWholeMs),
+            static_cast<unsigned long long>(cpuFracMilli));
         out.append(numBuf);
     } while (Process32NextW(snap, &pe));
 

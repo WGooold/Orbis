@@ -158,9 +158,31 @@ final class SessionP2PKcp {
     func setMtu(_ nextMtu: Int) {
         precondition((sessionP2PKcpHeaderBytes + 64...sessionP2PKcpMaxMtu).contains(nextMtu), "Invalid KCP MTU")
         guard nextMtu != mtu else { return }
+        let nextMss = nextMtu - sessionP2PKcpHeaderBytes
+        if nextMss < mss && !sndQueue.isEmpty {
+            var resliced: [Data] = []
+            resliced.reserveCapacity(sndQueue.count * 2)
+            for chunk in sndQueue {
+                if chunk.count <= nextMss {
+                    resliced.append(chunk)
+                } else {
+                    var offset = chunk.startIndex
+                    while offset < chunk.endIndex {
+                        let size = min(nextMss, chunk.endIndex - offset)
+                        resliced.append(Data(chunk[offset..<(offset + size)]))
+                        offset += size
+                    }
+                }
+            }
+            sndQueue = resliced
+        }
         mtu = nextMtu
-        mss = nextMtu - sessionP2PKcpHeaderBytes
+        mss = nextMss
         incr = Int(cwnd) * mss
+    }
+
+    var hasOversizedInFlightSegments: Bool {
+        sndBuf.contains { $0.data.count > mss }
     }
 
     var hasPendingWork: Bool {
@@ -663,6 +685,9 @@ final class P2PSessionTransport {
                 guard let self, !self.closed else { return }
                 let nextKcpMtu = min(sessionP2PKcpMaxMtu, max(sessionP2PKcpDefaultMtu, verifiedBytes - 36))
                 self.kcp?.setMtu(nextKcpMtu)
+                if self.kcp?.hasOversizedInFlightSegments == true {
+                    self.close(sendCloseNotice: true, reason: "timeout")
+                }
             }
         }
         udpClient.onLocalCandidatesRefreshed = { [weak self] candidates, natKind, portDelta in

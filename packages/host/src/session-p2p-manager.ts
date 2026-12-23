@@ -185,6 +185,9 @@ export class SessionP2pManager {
             Math.max(KCP_DEFAULT_MTU, effectiveDatagramBytes - 36),
           );
           entryRef.kcp.setMtu(nextKcpMtu);
+          if (entryRef.kcp.hasOversizedInFlightSegments) {
+            this.#destroyEntry(deviceId, entryRef, true, "timeout", false);
+          }
         },
         onActivated: () => {
           if (entryRef && !entryRef.closed) {

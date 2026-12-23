@@ -1645,8 +1645,32 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       await vi.waitFor(() => expect(modernMediaDatagrams.length).toBeGreaterThanOrEqual(6));
       expect(decodeUdpMediaChunk(modernMediaDatagrams[0]!, modernOffer!.sessionKey).frameSeq).toBe(2);
 
-      // Recovery IDR frame after >220ms un-ACKed window MUST automatically step back down to <= 1200B baseline datagrams!
+      // Recovery IDR frame after >220ms un-ACKed window MUST automatically step back down to <= 1200B baseline datagrams,
+      // stay latched at <= 1200B even if a stale keepalive PING still advertises verifiedMaxDatagramBytes=1472,
+      // AND return verifiedMaxDatagramBytes=1200 in PONG so mobile peers step down cleanly without oscillation!
       expect(h.helper.configuredStreams.some((c) => c.requestKeyframe === true)).toBe(true);
+      modernPongs.length = 0;
+      mobileModernSock.send(
+        encodeUdpHandshakePing(modernOffer!.sessionKey, modernOffer!.token, 77, {
+          verifiedMaxDatagramBytes: 1472,
+        }),
+        hostPort,
+        "127.0.0.1",
+      );
+      await vi.waitFor(() =>
+        expect(
+          modernPongs.some(
+            (p) => decodeUdpHandshakePong(p, modernOffer!.sessionKey, modernOffer!.token).clientSeq === 77,
+          ),
+        ).toBe(true),
+      );
+      const stepDownPong = decodeUdpHandshakePong(
+        modernPongs.find((p) => decodeUdpHandshakePong(p, modernOffer!.sessionKey, modernOffer!.token).clientSeq === 77)!,
+        modernOffer!.sessionKey,
+        modernOffer!.token,
+      );
+      expect(stepDownPong.verifiedMaxDatagramBytes).toBe(1200);
+
       modernMediaDatagrams.length = 0;
       h.helper.emitFrame({
         codec: "h264",

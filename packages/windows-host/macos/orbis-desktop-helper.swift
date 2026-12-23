@@ -1749,7 +1749,11 @@ private final class StreamController: @unchecked Sendable {
                 return
             }
             let nowMs = monotonicMillis()
-            if self.losslessTilesEnabled && !self.forceKeyframePending && self.lastMotionMs > 0 && nowMs >= self.lastMotionMs + kLosslessStillnessMs {
+            if self.losslessTilesEnabled
+                && self.minFrameIntervalMs < kLosslessStillnessMs
+                && !self.forceKeyframePending
+                && self.lastMotionMs > 0
+                && nowMs >= self.lastMotionMs + kLosslessStillnessMs {
                 return
             }
             let jitterSlackMs = max(UInt64(4), self.minFrameIntervalMs / 5)
@@ -2280,6 +2284,12 @@ private final class StreamController: @unchecked Sendable {
                     }
                     endCy += 1
                 }
+                let prevHashes = (cy...endCy).flatMap { ty in
+                    (cx...endCx).map { tx -> (Int, UInt64) in
+                        let idx = ty * grid.cols + tx
+                        return (idx, refinedCellHashes[idx])
+                    }
+                }
                 for ty in cy...endCy {
                     for tx in cx...endCx {
                         let idx = ty * grid.cols + tx
@@ -2290,34 +2300,59 @@ private final class StreamController: @unchecked Sendable {
                 }
                 emittedBoxes += 1
 
-                let rx0 = cx * kLosslessCellPx
-                let ry0 = cy * kLosslessCellPx
-                let rx1 = min(pbW, (endCx + 1) * kLosslessCellPx)
-                let ry1 = min(pbH, (endCy + 1) * kLosslessCellPx)
-                let tileX = max(0, rx0 - kLosslessCollarPx)
-                let tileY = max(0, ry0 - kLosslessCollarPx)
-                let tileW = min(pbW, rx1 + kLosslessCollarPx) - tileX
-                let tileH = min(pbH, ry1 + kLosslessCollarPx) - tileY
-                guard tileW >= 8, tileH >= 8 else { continue }
+                func encodeBox(boxEndCx: Int, boxEndCy: Int) -> (tileX: Int, tileY: Int, tileW: Int, tileH: Int, png: Data)? {
+                    let rx0 = cx * kLosslessCellPx
+                    let ry0 = cy * kLosslessCellPx
+                    let rx1 = min(pbW, (boxEndCx + 1) * kLosslessCellPx)
+                    let ry1 = min(pbH, (boxEndCy + 1) * kLosslessCellPx)
+                    let tx0 = max(0, rx0 - kLosslessCollarPx)
+                    let ty0 = max(0, ry0 - kLosslessCollarPx)
+                    let tw = min(pbW, rx1 + kLosslessCollarPx) - tx0
+                    let th = min(pbH, ry1 + kLosslessCollarPx) - ty0
+                    guard tw >= 8, th >= 8 else { return nil }
+                    let areaCells = max(1.0, (Double(tw) * Double(th)) / Double(kLosslessCellPx * kLosslessCellPx))
+                    let maxAllowedBytes = min(
+                        kMaxMediaFrameBytes - kOrbdHeaderBytes - kLosslessTileHeaderBytes,
+                        Int(ceil(areaCells * Double(kLosslessMaxBytesPerCell)))
+                    )
+                    guard let data = buildFeatheredPngTileLocked(
+                        pb: pb,
+                        tileX: tx0,
+                        tileY: ty0,
+                        tileW: tw,
+                        tileH: th,
+                        canvasW: pbW,
+                        canvasH: pbH
+                    ), data.count <= maxAllowedBytes else {
+                        return nil
+                    }
+                    return (tx0, ty0, tw, th, data)
+                }
 
-                let areaCells = max(1.0, (Double(tileW) * Double(tileH)) / Double(kLosslessCellPx * kLosslessCellPx))
-                let maxAllowedBytes = min(
-                    kMaxMediaFrameBytes - kOrbdHeaderBytes - kLosslessTileHeaderBytes,
-                    Int(ceil(areaCells * Double(kLosslessMaxBytesPerCell)))
-                )
-                guard let pngData = buildFeatheredPngTileLocked(
-                    pb: pb,
-                    tileX: tileX,
-                    tileY: tileY,
-                    tileW: tileW,
-                    tileH: tileH,
-                    canvasW: pbW,
-                    canvasH: pbH
-                ),
-                pngData.count <= maxAllowedBytes else {
-                    // Photo / high-entropy circuit-breaker tripped: leave H.264 pixels untouched with zero bandwidth spike!
+                let encodedBox: (tileX: Int, tileY: Int, tileW: Int, tileH: Int, png: Data)
+                if let merged = encodeBox(boxEndCx: endCx, boxEndCy: endCy) {
+                    encodedBox = merged
+                } else if endCx > cx || endCy > cy {
+                    // Multi-cell box mixed high-entropy photo with text: restore sibling sub-cells to dirty
+                    // and retry `(cx, cy)` alone so adjacent text cells still sharpen to lossless!
+                    let originIdx = cy * grid.cols + cx
+                    for (idx, prevHash) in prevHashes where idx != originIdx {
+                        dirty[idx] = true
+                        refinedCellHashes[idx] = prevHash
+                        remainingDirty += 1
+                    }
+                    guard let single = encodeBox(boxEndCx: cx, boxEndCy: cy) else {
+                        continue
+                    }
+                    encodedBox = single
+                } else {
                     continue
                 }
+                let tileX = encodedBox.tileX
+                let tileY = encodedBox.tileY
+                let tileW = encodedBox.tileW
+                let tileH = encodedBox.tileH
+                let pngData = encodedBox.png
 
                 var payload = Data(capacity: kLosslessTileHeaderBytes + pngData.count)
                 payload.append(UInt8((baseVideoSeq >> 24) & 0xFF))
@@ -4697,13 +4732,21 @@ private final class HelperServer: @unchecked Sendable {
 private func runSampleFootprintsCli() -> Int32 {
     let estimatedBytes = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
     guard estimatedBytes > 0 else { return 1 }
-    let capacity = Int(estimatedBytes) / MemoryLayout<pid_t>.stride + 128
-    var pids = [pid_t](repeating: 0, count: capacity)
-    let actualBytes = pids.withUnsafeMutableBytes { rawBuf -> Int32 in
-        guard let base = rawBuf.baseAddress else { return -1 }
-        return proc_listpids(UInt32(PROC_ALL_PIDS), 0, base, Int32(rawBuf.count))
+    var capacity = max(256, Int(estimatedBytes) / MemoryLayout<pid_t>.stride + 128)
+    var pids: [pid_t] = []
+    var actualBytes: Int32 = 0
+    for _ in 0..<4 {
+        pids = [pid_t](repeating: 0, count: capacity)
+        actualBytes = pids.withUnsafeMutableBytes { rawBuf -> Int32 in
+            guard let base = rawBuf.baseAddress else { return -1 }
+            return proc_listpids(UInt32(PROC_ALL_PIDS), 0, base, Int32(rawBuf.count))
+        }
+        guard actualBytes > 0 else { return 1 }
+        if Int(actualBytes) < pids.count * MemoryLayout<pid_t>.stride {
+            break
+        }
+        capacity *= 2
     }
-    guard actualBytes > 0 else { return 1 }
     let count = min(pids.count, Int(actualBytes) / MemoryLayout<pid_t>.stride)
     let callerUid = Darwin.getuid()
     var out = "PID MEM\n"

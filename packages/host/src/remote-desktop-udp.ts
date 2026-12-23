@@ -873,8 +873,7 @@ export function encodeUdpHandshakePing(
 
   const nonce = randomBytes(REMOTE_DESKTOP_UDP_NONCE_BYTES);
   const tokenBytes = Buffer.from(token, "utf8");
-  const hasVerifiedMtu =
-    options?.verifiedMaxDatagramBytes !== undefined || options?.padToDatagramBytes !== undefined;
+  const hasVerifiedMtu = options?.verifiedMaxDatagramBytes !== undefined;
   const verifiedMtu = Math.min(
     REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES,
     Math.max(
@@ -1668,6 +1667,9 @@ export class RemoteDesktopUdpTransport {
   #lastUdpAckedSeq = -1;
   #peerMaxDatagramBytes = REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES;
   #effectiveMaxDatagramBytes = REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES;
+  readonly #mtuBlackholedPeers = new Set<string>();
+  #recentExtendedMtuNackChunks = 0;
+  #recentExtendedMtuNackWindowStart = 0;
   readonly #penalizedPeers = new Map<string, { untilMs: number; strikes: number }>();
   #watchdogTimer: ReturnType<typeof setInterval> | undefined;
 
@@ -1789,7 +1791,7 @@ export class RemoteDesktopUdpTransport {
       ...(this.#portDelta !== undefined ? { portDelta: this.#portDelta } : {}),
       supportsDirectControl: true,
       ...(this.#peerMaxDatagramBytes > REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES
-        ? { maxUdpDatagramBytes: REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES }
+        ? { maxUdpDatagramBytes: this.#peerMaxDatagramBytes }
         : {}),
     };
   }
@@ -2555,6 +2557,10 @@ export class RemoteDesktopUdpTransport {
    * (RFC 8899 blackhole recovery) without tearing down the active P2P session.
    */
   stepDownToBaselineMtu(): void {
+    if (this.#peer) {
+      this.#mtuBlackholedPeers.add(`${this.#peer.address}:${this.#peer.port}`);
+    }
+    this.#recentExtendedMtuNackChunks = 0;
     this.#setEffectiveMaxDatagramBytes(REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES);
   }
 
@@ -2625,6 +2631,7 @@ export class RemoteDesktopUdpTransport {
     this.#clearPendingPacer();
     this.#chunkCache.clear();
     this.#unackedUdpFrames.clear();
+    this.#mtuBlackholedPeers.clear();
     this.#pendingStunTx.clear();
     for (const wake of this.#stunWaiters.splice(0)) wake();
     if (this.#watchdogTimer !== undefined) {
@@ -3378,6 +3385,23 @@ export class RemoteDesktopUdpTransport {
       }
       this.#active = true;
 
+      if (
+        this.#effectiveMaxDatagramBytes > REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES &&
+        !peerChanged
+      ) {
+        if (nowNack - this.#recentExtendedMtuNackWindowStart > 1_200) {
+          this.#recentExtendedMtuNackWindowStart = nowNack;
+          this.#recentExtendedMtuNackChunks = 0;
+        }
+        this.#recentExtendedMtuNackChunks += missingRefs.length;
+        if (
+          this.#recentExtendedMtuNackChunks >= 14 ||
+          (this.#recentExtendedMtuNackChunks >= 8 && nowNack - this.#lastMediaProgressAt >= 180)
+        ) {
+          this.stepDownToBaselineMtu();
+        }
+      }
+
       for (const ref of missingRefs) {
         const entry = this.#chunkCache.get(ref.frameSeq * 4096 + ref.chunkIndex);
         if (!entry || entry.retransmits >= REMOTE_DESKTOP_UDP_MAX_CHUNK_RETRANSMITS) continue;
@@ -3470,6 +3494,31 @@ export class RemoteDesktopUdpTransport {
         now - this.#lastVerifiedAt >= 1_200 ||
         candidatePathPriorityRank(cleanAddr) <= candidatePathPriorityRank(this.#peer.address));
 
+    const peerKey = `${cleanAddr}:${rinfo.port}`;
+    let peerChanged = false;
+    if (shouldNominate) {
+      peerChanged = !this.#peer || this.#peer.address !== cleanAddr || this.#peer.port !== rinfo.port;
+      this.#peer = { address: cleanAddr, port: rinfo.port, family };
+      if (rxSocket) this.#activePeerSocket = rxSocket;
+      this.#lastVerifiedAt = now;
+      if (!wasActive || peerChanged) {
+        this.#lastMediaProgressAt = now;
+        if (peerChanged) {
+          this.#recentExtendedMtuNackChunks = 0;
+          this.#setEffectiveMaxDatagramBytes(REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES);
+        }
+      }
+      if (
+        verified.verifiedMaxDatagramBytes !== undefined &&
+        msg.length <= REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES &&
+        !this.#mtuBlackholedPeers.has(peerKey)
+      ) {
+        this.#setEffectiveMaxDatagramBytes(verified.verifiedMaxDatagramBytes);
+      }
+      this.#active = true;
+      this.#clearPunchBurstTimers();
+    }
+
     if (kind === REMOTE_DESKTOP_UDP_KIND_PING) {
       const echoBytes =
         msg.length > REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES
@@ -3480,31 +3529,18 @@ export class RemoteDesktopUdpTransport {
               msg.length,
             )
           : undefined;
-      this.#sendPong(cleanAddr, rinfo.port, verified.clientSeq, rxSocket, echoBytes);
+      const reportedEffectiveMtu =
+        echoBytes === undefined && this.#peerMaxDatagramBytes > REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES
+          ? this.#mtuBlackholedPeers.has(peerKey)
+            ? REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES
+            : this.#effectiveMaxDatagramBytes
+          : undefined;
+      this.#sendPong(cleanAddr, rinfo.port, verified.clientSeq, rxSocket, echoBytes, reportedEffectiveMtu);
     }
 
     if (!shouldNominate) {
       return;
     }
-
-    const peerChanged = !this.#peer || this.#peer.address !== cleanAddr || this.#peer.port !== rinfo.port;
-    this.#peer = { address: cleanAddr, port: rinfo.port, family };
-    if (rxSocket) this.#activePeerSocket = rxSocket;
-    this.#lastVerifiedAt = now;
-    if (!wasActive || peerChanged) {
-      this.#lastMediaProgressAt = now;
-      if (peerChanged) {
-        this.#setEffectiveMaxDatagramBytes(REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES);
-      }
-    }
-    if (
-      verified.verifiedMaxDatagramBytes !== undefined &&
-      msg.length <= REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES
-    ) {
-      this.#setEffectiveMaxDatagramBytes(verified.verifiedMaxDatagramBytes);
-    }
-    this.#active = true;
-    this.#clearPunchBurstTimers();
 
     if (!wasActive || peerChanged) {
       this.#options.onActivated?.({ address: cleanAddr, port: rinfo.port, family });
@@ -3517,8 +3553,17 @@ export class RemoteDesktopUdpTransport {
     clientSeq: number,
     preferredSocket?: DgramSocket,
     padToDatagramBytes?: number,
+    reportedMaxDatagramBytes?: number,
   ): void {
-    this.#sendSeqReply(REMOTE_DESKTOP_UDP_KIND_PONG, address, port, clientSeq, preferredSocket, padToDatagramBytes);
+    this.#sendSeqReply(
+      REMOTE_DESKTOP_UDP_KIND_PONG,
+      address,
+      port,
+      clientSeq,
+      preferredSocket,
+      padToDatagramBytes,
+      reportedMaxDatagramBytes,
+    );
   }
 
   #sendControlAck(address: string, port: number, controlSeq: number, preferredSocket?: DgramSocket): void {
@@ -3532,6 +3577,7 @@ export class RemoteDesktopUdpTransport {
     seq: number,
     preferredSocket?: DgramSocket,
     padToDatagramBytes?: number,
+    reportedMaxDatagramBytes?: number,
   ): void {
     const socket = preferredSocket ?? this.#socketForAddress(address);
     if (this.#closed || !socket) return;
@@ -3541,7 +3587,11 @@ export class RemoteDesktopUdpTransport {
 
     const nonce = randomBytes(REMOTE_DESKTOP_UDP_NONCE_BYTES);
     const tokenBytes = Buffer.from(this.#token, "utf8");
-    const minPlaintextLen = tokenBytes.length + 4;
+    const hasReportedMtu =
+      kind === REMOTE_DESKTOP_UDP_KIND_PONG &&
+      padToDatagramBytes === undefined &&
+      reportedMaxDatagramBytes !== undefined;
+    const minPlaintextLen = tokenBytes.length + 4 + (hasReportedMtu ? 4 : 0);
     const overhead =
       REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES +
       REMOTE_DESKTOP_UDP_NONCE_BYTES +
@@ -3553,6 +3603,15 @@ export class RemoteDesktopUdpTransport {
     const plaintext = Buffer.alloc(targetPlaintextLen, 0);
     tokenBytes.copy(plaintext, 0);
     plaintext.writeUInt32BE(seq >>> 0, tokenBytes.length);
+    if (hasReportedMtu) {
+      const clampedMtu = Math.min(
+        REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES,
+        Math.max(REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES, Math.trunc(reportedMaxDatagramBytes)),
+      );
+      plaintext[tokenBytes.length + 4] = REMOTE_DESKTOP_UDP_DPLPMTUD_MAGIC_0;
+      plaintext[tokenBytes.length + 5] = REMOTE_DESKTOP_UDP_DPLPMTUD_MAGIC_1;
+      plaintext.writeUInt16BE(clampedMtu, tokenBytes.length + 6);
+    }
 
     const cipher = createCipheriv("aes-256-gcm", this.#key, nonce);
     cipher.setAAD(header);
