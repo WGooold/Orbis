@@ -34,13 +34,12 @@ export interface XmlNode {
 }
 
 const MAX_XML_NODES = 350_000;
+const MAX_XML_DEPTH = 512;
 const MAX_ENTITY_DECLS_ALLOWED = 0;
 
 export function assertSafeXmlDoctype(xml: string): void {
-  const doctypeIdx = xml.indexOf("<!DOCTYPE");
-  if (doctypeIdx === -1 && xml.indexOf("<!ENTITY") === -1) return;
-  if (/<!ENTITY\s+/i.test(xml)) {
-    const matches = xml.match(/<!ENTITY\s+/gi);
+  if (/<!ENTITY\b/i.test(xml)) {
+    const matches = xml.match(/<!ENTITY\b/gi);
     if ((matches?.length ?? 0) > MAX_ENTITY_DECLS_ALLOWED) {
       throw new Error("Security guard: XML DTD <!ENTITY> declarations are prohibited (XXE / entity-expansion defense)");
     }
@@ -169,6 +168,9 @@ export function parseXmlDocument(xml: string, options: { htmlMode?: boolean } = 
       const endCdata = xml.indexOf("]]>", lt + 9);
       const cdataBody = endCdata === -1 ? xml.slice(lt + 9) : xml.slice(lt + 9, endCdata);
       if (cdataBody) {
+        if (++nodeCount > MAX_XML_NODES) {
+          throw new Error(`XML node count exceeded ${MAX_XML_NODES} safety budget`);
+        }
         stack[stack.length - 1]!.children.push({
           kind: "text",
           tag: "#text",
@@ -265,6 +267,9 @@ export function parseXmlDocument(xml: string, options: { htmlMode?: boolean } = 
 
     const isVoid = selfClosing || (htmlMode && voidHtmlTags.has(localName));
     if (!isVoid) {
+      if (stack.length >= MAX_XML_DEPTH) {
+        throw new Error(`XML/HTML nesting depth exceeds ${MAX_XML_DEPTH} safety limit`);
+      }
       stack.push(elem);
     }
   }
@@ -294,34 +299,40 @@ export function findChildren(node: XmlNode, localName: string): XmlNode[] {
 }
 
 export function findFirstDescendant(node: XmlNode, localName: string): XmlNode | undefined {
-  const stack: XmlNode[] = [...node.children];
+  const stack: XmlNode[] = [];
+  for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]!);
   while (stack.length > 0) {
-    const cur = stack.shift()!;
+    const cur = stack.pop()!;
     if (cur.kind !== "element") continue;
     if (cur.localName === localName) return cur;
-    if (cur.children.length > 0) stack.unshift(...cur.children);
+    for (let i = cur.children.length - 1; i >= 0; i--) stack.push(cur.children[i]!);
   }
   return undefined;
 }
 
 export function findAllDescendants(node: XmlNode, localName: string): XmlNode[] {
   const out: XmlNode[] = [];
-  const visit = (cur: XmlNode) => {
-    for (const child of cur.children) {
-      if (child.kind !== "element") continue;
-      if (child.localName === localName) out.push(child);
-      visit(child);
-    }
-  };
-  visit(node);
+  const stack: XmlNode[] = [];
+  for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]!);
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (cur.kind !== "element") continue;
+    if (cur.localName === localName) out.push(cur);
+    for (let i = cur.children.length - 1; i >= 0; i--) stack.push(cur.children[i]!);
+  }
   return out;
 }
 
 export function collectText(node: XmlNode): string {
-  if (node.kind === "text") return node.text;
   let out = "";
-  for (const child of node.children) {
-    out += collectText(child);
+  const stack: XmlNode[] = [node];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (cur.kind === "text") {
+      out += cur.text;
+      continue;
+    }
+    for (let i = cur.children.length - 1; i >= 0; i--) stack.push(cur.children[i]!);
   }
   return out;
 }
@@ -491,7 +502,7 @@ export function htmlToMarkdown(
     const hasBlockChild = node.children.some(
       (c) =>
         c.kind === "element" &&
-        /^(?:div|section|article|main|header|footer|nav|aside|p|h[1-6]|ul|ol|table|pre|blockquote|dl|figure)$/i.test(
+        /^(?:html|body|div|section|article|main|header|footer|nav|aside|p|h[1-6]|ul|ol|table|pre|blockquote|dl|figure)$/i.test(
           c.localName,
         ),
     );

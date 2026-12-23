@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { readFile, readdir, stat } from "node:fs/promises";
-import { basename, extname, join } from "node:path";
+import { lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
+import { basename, extname, join, sep } from "node:path";
 import {
   HARD_MAX_VISUAL_IMAGES,
   MAX_DOC_SOURCE_BYTES,
@@ -15,7 +15,7 @@ import {
   type ParsedDocumentOutput,
 } from "./types.js";
 import { ZipArchiveReader } from "./zip-reader.js";
-import { decodeXmlEntities, formatMarkdownTable, htmlToMarkdown } from "./xml-utils.js";
+import { assertSafeXmlDoctype, decodeXmlEntities, formatMarkdownTable, htmlToMarkdown } from "./xml-utils.js";
 
 export type PdfBufferDelegate = (
   options: NormalizedReadDocumentOptions,
@@ -137,6 +137,9 @@ function decodeHtmlBuffer(buf: Buffer): string {
   if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
     return decodeUtf16Buffer(buf, "utf-16be");
   }
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return new TextDecoder("utf-8").decode(buf);
+  }
   const sample = buf.subarray(0, Math.min(buf.length, 8192)).toString("latin1");
   const sniffed = sniffMetaCharset(sample);
   if (sniffed && normalizeCharsetLabel(sniffed) !== "utf-8") {
@@ -149,6 +152,7 @@ function renderHtmlContent(
   html: string,
   onImageSrc?: (src: string, alt: string) => string | undefined,
 ): { title: string; markdown: string } {
+  assertSafeXmlDoctype(html);
   const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title\s*>/i.exec(html);
   const extractedTitle = titleMatch?.[1]
     ? decodeXmlEntities(titleMatch[1].replace(/<[^>]*>/g, "")).replace(/\s+/g, " ").trim()
@@ -544,22 +548,39 @@ class Ole2CompoundFile {
 
 function prepareWordRawText(raw: string): string {
   let out = "";
-  let skipInstr = 0;
+  const MAX_FIELD_STACK = 256;
+  const fieldStack: Array<"instr" | "result"> = [];
+  let instrDepth = 0;
+  let overflowFieldDepth = 0;
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i]!;
     const code = ch.charCodeAt(0);
     if (ch === "\x13") {
-      skipInstr++;
+      if (fieldStack.length < MAX_FIELD_STACK) {
+        fieldStack.push("instr");
+        instrDepth += 1;
+      } else {
+        overflowFieldDepth += 1;
+      }
       continue;
     }
     if (ch === "\x14") {
-      if (skipInstr > 0) skipInstr--;
+      if (overflowFieldDepth === 0 && fieldStack.length > 0 && fieldStack[fieldStack.length - 1] === "instr") {
+        fieldStack[fieldStack.length - 1] = "result";
+        instrDepth -= 1;
+      }
       continue;
     }
     if (ch === "\x15") {
+      if (overflowFieldDepth > 0) {
+        overflowFieldDepth -= 1;
+      } else if (fieldStack.length > 0) {
+        const popped = fieldStack.pop();
+        if (popped === "instr") instrDepth -= 1;
+      }
       continue;
     }
-    if (skipInstr > 0) continue;
+    if (instrDepth > 0 || overflowFieldDepth > 0) continue;
     if (ch === "\x0b") {
       out += "\n";
       continue;
@@ -1053,7 +1074,7 @@ function decodeRkValue(rk: number): number {
   } else {
     const buf = Buffer.alloc(8);
     buf.writeUInt32LE(0, 0);
-    buf.writeUInt32LE(rk & 0xfffffffc, 4);
+    buf.writeUInt32LE((rk & 0xfffffffc) >>> 0, 4);
     val = buf.readDoubleLE(0);
   }
   return div100 ? val / 100 : val;
@@ -1621,6 +1642,7 @@ function extractPptSlideTexts(buf: Buffer): string[][] {
       const recType = buf.readUInt16LE(pos + 2);
       const recLen = buf.readUInt32LE(pos + 4);
       const ver = verInst & 0x0f;
+      const instance = verInst >>> 4;
       const dataStart = pos + 8;
       const dataEnd = dataStart + recLen;
       if (dataEnd < dataStart || dataEnd > end) break;
@@ -1635,7 +1657,7 @@ function extractPptSlideTexts(buf: Buffer): string[][] {
         slideContainerDepth++;
         enteredSlide = true;
       }
-      if (isContainer && recType === 0x0ff0) {
+      if (isContainer && recType === 0x0ff0 && instance === 0) {
         listStack.push(currentSlideListGroup);
         currentSlideListGroup = undefined;
         slideListDepth++;
@@ -1668,12 +1690,12 @@ function extractPptSlideTexts(buf: Buffer): string[][] {
 
   const cleanGroups = (groups: string[][]): string[][] =>
     groups.map((group) => group.filter((text) => text.trim().length > 0));
-  if (slideGroups.length > 0) {
-    const cleaned = cleanGroups(slideGroups);
-    if (cleaned.some((g) => g.length > 0)) return cleaned;
-  }
   if (slideListGroups.length > 0) {
     const cleaned = cleanGroups(slideListGroups);
+    if (cleaned.some((g) => g.length > 0)) return cleaned;
+  }
+  if (slideGroups.length > 0) {
+    const cleaned = cleanGroups(slideGroups);
     if (cleaned.some((g) => g.length > 0)) return cleaned;
   }
   const orphan = cleanGroups(orphanGroups);
@@ -1825,7 +1847,7 @@ function renderRtfBlocks(raw: string): string {
     const cleaned = normal
       .replace(/[ \t]+\n/g, "\n")
       .replace(/\n{3,}/g, "\n\n")
-      .trim();
+      .replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
     if (cleaned) blocks.push(cleaned);
     normal = "";
   };
@@ -2154,20 +2176,31 @@ function parseRtfToRawOutput(rawInput: string): string {
       }
       if (next === "~") {
         if (!currentState().ignorable) {
-          flushAll();
-          out += "\u00a0";
+          if (skipFallback > 0) {
+            skipFallback--;
+          } else {
+            flushAll();
+            out += "\u00a0";
+          }
         }
         i++;
         continue;
       }
       if (next === "-") {
+        if (!currentState().ignorable && skipFallback > 0) {
+          skipFallback--;
+        }
         i++;
         continue;
       }
       if (next === "_") {
         if (!currentState().ignorable) {
-          flushAll();
-          out += "-";
+          if (skipFallback > 0) {
+            skipFallback--;
+          } else {
+            flushAll();
+            out += "-";
+          }
         }
         i++;
         continue;
@@ -2291,6 +2324,20 @@ const IWORK_THUMB_SUFFIXES = [
 
 async function listDirectoryFiles(root: string, maxEntries = 500, signal?: AbortSignal): Promise<string[]> {
   const out: string[] = [];
+  const rootReal = await realpath(root);
+  const rejectIfExternalSymlink = async (fullPath: string, relPath: string): Promise<void> => {
+    let targetReal: string;
+    try {
+      targetReal = await realpath(fullPath);
+    } catch {
+      return;
+    }
+    if (!targetReal.startsWith(rootReal + sep)) {
+      throw new Error(
+        `Refusing to read iWork bundle symlink outside bundle root: ${relPath}`,
+      );
+    }
+  };
   const visit = async (dir: string, rel: string, depth: number): Promise<void> => {
     signal?.throwIfAborted();
     if (depth > 4 || out.length >= maxEntries) return;
@@ -2305,9 +2352,21 @@ async function listDirectoryFiles(root: string, maxEntries = 500, signal?: Abort
       signal?.throwIfAborted();
       if (out.length >= maxEntries) break;
       const relPath = rel ? `${rel}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) {
-        await visit(join(dir, entry.name), relPath, depth + 1);
-      } else {
+      const fullPath = join(dir, entry.name);
+      let info;
+      try {
+        info = await lstat(fullPath);
+      } catch {
+        signal?.throwIfAborted();
+        continue;
+      }
+      if (entry.isSymbolicLink() || info.isSymbolicLink()) {
+        await rejectIfExternalSymlink(fullPath, relPath);
+        continue;
+      }
+      if (info.isDirectory()) {
+        await visit(fullPath, relPath, depth + 1);
+      } else if (info.isFile()) {
         out.push(relPath);
       }
     }
@@ -2391,10 +2450,21 @@ async function readIworkDirectory(
   options.signal?.throwIfAborted();
   const files = await listDirectoryFiles(options.path, 500, options.signal);
   options.signal?.throwIfAborted();
+  const rootReal = await realpath(options.path);
+  const resolveContainedBundleEntry = async (relPath: string): Promise<string> => {
+    const candidatePath = join(options.path, relPath);
+    const targetReal = await realpath(candidatePath);
+    if (!targetReal.startsWith(rootReal + sep)) {
+      throw new Error(
+        `Refusing to read iWork bundle entry outside bundle root: ${relPath}`,
+      );
+    }
+    return targetReal;
+  };
   const iwaFiles = files.filter((f) => f.toLowerCase().endsWith(".iwa"));
   const previewRel = pickEntryName(files, IWORK_PREVIEW_PREFERRED, IWORK_PREVIEW_SUFFIXES);
   if (previewRel && delegatePdf) {
-    const pdfPath = join(options.path, previewRel);
+    const pdfPath = await resolveContainedBundleEntry(previewRel);
     const delegated = await delegatePdf({ ...options, path: pdfPath });
     return {
       ...delegated,
@@ -2406,7 +2476,8 @@ async function readIworkDirectory(
   const thumbRel = pickEntryName(files, IWORK_THUMB_PREFERRED, IWORK_THUMB_SUFFIXES);
   let thumb: { name: string; data: Buffer } | undefined;
   if (thumbRel) {
-    const data = await readSourceFile(join(options.path, thumbRel), options.signal);
+    const thumbPath = await resolveContainedBundleEntry(thumbRel);
+    const data = await readSourceFile(thumbPath, options.signal);
     thumb = { name: thumbRel, data };
   }
   return buildIworkFallbackOutput(format, options, iwaFiles, thumb, previewRel !== undefined);
@@ -2470,6 +2541,24 @@ function joinTextValue(value: unknown): string {
   }
   if (value === undefined || value === null) return "";
   return String(value);
+}
+
+function longestBacktickRun(text: string): number {
+  let max = 0;
+  let cur = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "`") {
+      cur += 1;
+      if (cur > max) max = cur;
+    } else {
+      cur = 0;
+    }
+  }
+  return max;
+}
+
+function markdownFenceFor(content: string): string {
+  return "`".repeat(Math.max(3, longestBacktickRun(content) + 1));
 }
 
 function stripAnsiSequences(text: string): string {
@@ -2638,7 +2727,7 @@ async function readIpynbDocument(
       if (source.trim()) parts.push(source.trim());
     } else if (cellType === "code") {
       const normalizedSource = source.replace(/\r\n?/g, "\n").trimEnd();
-      const fence = normalizedSource.includes("```") ? "````" : "```";
+      const fence = markdownFenceFor(normalizedSource);
       parts.push(`${fence}${sanitizeFenceLanguage(language)}\n${normalizedSource}\n${fence}`);
       const outputs = Array.isArray(cell["outputs"]) ? cell["outputs"] : [];
       let outputImageIdx = 0;
@@ -2652,7 +2741,8 @@ async function readIpynbDocument(
             joinTextValue(out["text"]).replace(/\r\n?/g, "\n"),
           ).trimEnd();
           if (text) {
-            parts.push(`**${streamName}:**\n\n\`\`\`text\n${text}\n\`\`\``);
+            const fence = markdownFenceFor(text);
+            parts.push(`**${streamName}:**\n\n${fence}text\n${text}\n${fence}`);
           }
         } else if (outType === "execute_result" || outType === "display_data") {
           const dataRaw = out["data"];
@@ -2709,7 +2799,8 @@ async function readIpynbDocument(
             : "";
           const stripped = stripAnsiSequences(traceback).trim();
           if (stripped) {
-            parts.push(`**Error:**\n\n\`\`\`text\n${stripped}\n\`\`\``);
+            const fence = markdownFenceFor(stripped);
+            parts.push(`**Error:**\n\n${fence}text\n${stripped}\n${fence}`);
           } else {
             const ename = typeof out["ename"] === "string" ? out["ename"] : "";
             const evalue = typeof out["evalue"] === "string" ? out["evalue"] : "";
@@ -3129,6 +3220,9 @@ function decodeHtmlBytesWithCharset(bytes: Buffer, charsetRaw: string | undefine
   if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
     return decodeUtf16Buffer(bytes, "utf-16be");
   }
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return new TextDecoder("utf-8").decode(bytes);
+  }
   const rawLower = (charsetRaw ?? "").trim().replace(/^["']|["']$/g, "").toLowerCase();
   if (rawLower && rawLower !== "us-ascii" && rawLower !== "ascii") {
     return decodeBytesWithCharset(bytes, charsetRaw);
@@ -3202,47 +3296,104 @@ async function readMimeDocument(
   const isAttachment = (part: ParsedMimePart): boolean =>
     getLeafMeta(part).disposition === "attachment";
 
+  const attachedLeaves = new Set<ParsedMimePart>();
+  const collectDescendantLeaves = (part: ParsedMimePart, out: ParsedMimePart[]): void => {
+    if (part.children.length === 0) {
+      out.push(part);
+      return;
+    }
+    for (const child of part.children) collectDescendantLeaves(child, out);
+  };
+  const markAttachmentSubtrees = (part: ParsedMimePart): void => {
+    if (isAttachment(part)) {
+      const attached: ParsedMimePart[] = [];
+      collectDescendantLeaves(part, attached);
+      for (const leaf of attached) attachedLeaves.add(leaf);
+      return;
+    }
+    for (const child of part.children) markAttachmentSubtrees(child);
+  };
+  markAttachmentSubtrees(root);
+
   const cidMap = new Map<string, ParsedMimePart>();
   for (const leaf of leaves) {
     const cid = getContentId(leaf.headers);
     if (cid) cidMap.set(cid.toLowerCase(), leaf);
   }
 
-  let bodyLeaf: ParsedMimePart | undefined;
-  for (const leaf of leaves) {
-    if (
-      (leaf.contentType === "text/html" || leaf.contentType === "application/xhtml+xml") &&
-      !isAttachment(leaf)
-    ) {
-      bodyLeaf = leaf;
-      break;
+  const mimeBodyRichness = (part: ParsedMimePart): number => {
+    const ct = part.contentType;
+    if (ct === "text/html" || ct === "application/xhtml+xml") return 3;
+    if (ct === "text/plain" || ct === "") return 2;
+    if (ct.startsWith("text/")) return 1;
+    return 0;
+  };
+  const findPartByCid = (part: ParsedMimePart, cidLower: string): ParsedMimePart | undefined => {
+    const own = getContentId(part.headers).toLowerCase();
+    if (own && own === cidLower) return part;
+    for (const child of part.children) {
+      if (isAttachment(child)) continue;
+      const found = findPartByCid(child, cidLower);
+      if (found) return found;
     }
-  }
-  if (!bodyLeaf) {
-    for (const leaf of leaves) {
-      if (leaf.contentType === "text/plain" && !isAttachment(leaf)) {
-        bodyLeaf = leaf;
-        break;
+    return undefined;
+  };
+  const selectBodyPart = (
+    part: ParsedMimePart,
+    allowEmpty: boolean,
+    allowFilenameInline = false,
+  ): ParsedMimePart | undefined => {
+    if (isAttachment(part)) return undefined;
+    if (part.children.length === 0) {
+      if (mimeBodyRichness(part) === 0) return undefined;
+      if (!allowFilenameInline && part !== root && getLeafMeta(part).filename) return undefined;
+      if (!allowEmpty && part.body.trim().length === 0) return undefined;
+      return part;
+    }
+    const pickFirst = (): ParsedMimePart | undefined => {
+      for (const child of part.children) {
+        const selected = selectBodyPart(child, allowEmpty, allowFilenameInline);
+        if (selected) return selected;
       }
-    }
-  }
-  if (!bodyLeaf) {
-    for (const leaf of leaves) {
-      if (leaf.contentType.startsWith("text/") && !isAttachment(leaf)) {
-        bodyLeaf = leaf;
-        break;
+      return undefined;
+    };
+    const pickRichest = (): ParsedMimePart | undefined => {
+      let best: ParsedMimePart | undefined;
+      let bestRank = -1;
+      for (const child of part.children) {
+        const selected = selectBodyPart(child, allowEmpty, allowFilenameInline);
+        if (!selected) continue;
+        const rank = mimeBodyRichness(selected);
+        if (rank > bestRank) {
+          bestRank = rank;
+          best = selected;
+        }
       }
-    }
-  }
-  if (!bodyLeaf) {
-    for (const leaf of leaves) {
-      if (!isAttachment(leaf)) {
-        bodyLeaf = leaf;
-        break;
+      return best;
+    };
+    const ct = part.contentType;
+    if (ct === "multipart/alternative") return pickRichest();
+    if (ct === "multipart/related") {
+      const startRaw = part.params["start"];
+      if (startRaw) {
+        const startCid = normalizeCid(startRaw).toLowerCase();
+        if (startCid) {
+          const startPart = findPartByCid(part, startCid);
+          if (startPart && startPart !== part) {
+            const selected = selectBodyPart(startPart, allowEmpty, allowFilenameInline);
+            if (selected) return selected;
+          }
+        }
       }
+      return pickRichest();
     }
-  }
-  if (!bodyLeaf) bodyLeaf = leaves[0];
+    return pickFirst();
+  };
+  const bodyLeaf =
+    selectBodyPart(root, false, false) ??
+    selectBodyPart(root, false, true) ??
+    selectBodyPart(root, true, false) ??
+    selectBodyPart(root, true, true);
 
   const wantsImages =
     options.includeEmbeddedImages || options.mode === "hybrid" || options.mode === "visual";
@@ -3378,7 +3529,11 @@ async function readMimeDocument(
     if (leaf === bodyLeaf && !leaf.contentType.startsWith("image/")) continue;
     const meta = getLeafMeta(leaf);
     const isImage = leaf.contentType.startsWith("image/");
-    const isAttach = meta.disposition === "attachment" || meta.filename.length > 0 || isImage;
+    const isAttach =
+      attachedLeaves.has(leaf) ||
+      meta.disposition === "attachment" ||
+      meta.filename.length > 0 ||
+      isImage;
     if (!isAttach) continue;
     const cid = getContentId(leaf.headers);
     const name = meta.filename || (cid ? `cid:${cid}` : leaf.contentType || "part");
@@ -3446,37 +3601,84 @@ function decodeCsvBuffer(buf: Buffer): string {
   }
 }
 
+function delimiterColumnCounts(
+  text: string,
+  delimiter: string,
+  maxRecords = 25,
+): number[] {
+  const counts: number[] = [];
+  let cols = 1;
+  let inQuotes = false;
+  let recordHasContent = false;
+  const limit = Math.min(text.length, 65536);
+  for (let i = 0; i < limit && counts.length < maxRecords; i++) {
+    const ch = text[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') i++;
+        else inQuotes = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+      recordHasContent = true;
+      continue;
+    }
+    if (ch === delimiter) {
+      cols += 1;
+      recordHasContent = true;
+      continue;
+    }
+    if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && text[i + 1] === "\n") i++;
+      if (recordHasContent || cols > 1) counts.push(cols);
+      cols = 1;
+      recordHasContent = false;
+      continue;
+    }
+    if (ch !== " " && ch !== "\t") recordHasContent = true;
+  }
+  if (counts.length < maxRecords && (recordHasContent || cols > 1)) counts.push(cols);
+  return counts;
+}
+
 function sniffCsvDelimiter(text: string, format: "csv" | "tsv"): string {
   if (format === "tsv") return "\t";
   const candidates = [",", "\t", ";", "|"];
-  const counts = new Map<string, number>(candidates.map((c) => [c, 0]));
-  const sample = text.slice(0, 8192);
-  let inQuotes = false;
-  let lineCount = 0;
-  for (let i = 0; i < sample.length && lineCount < 20; i++) {
-    const ch = sample[i]!;
-    if (ch === '"') {
-      inQuotes = !inQuotes;
-      continue;
-    }
-    if (!inQuotes) {
-      if (ch === "\n") {
-        lineCount++;
-        continue;
-      }
-      if (counts.has(ch)) counts.set(ch, (counts.get(ch) ?? 0) + 1);
-    }
-  }
   let best = ",";
-  let bestCount = -1;
+  let bestScore = 0;
   for (const candidate of candidates) {
-    const count = counts.get(candidate) ?? 0;
-    if (count > bestCount) {
-      bestCount = count;
+    const counts = delimiterColumnCounts(text, candidate);
+    if (counts.length === 0) continue;
+    let maxCount = 1;
+    const freq = new Map<number, number>();
+    for (const count of counts) {
+      freq.set(count, (freq.get(count) ?? 0) + 1);
+      if (count > maxCount) maxCount = count;
+    }
+    if (maxCount < 2) continue;
+    let modeCount = 1;
+    let modeFreq = 0;
+    for (const [count, f] of freq) {
+      if (count >= 2 && (f > modeFreq || (f === modeFreq && count > modeCount))) {
+        modeFreq = f;
+        modeCount = count;
+      }
+    }
+    if (modeFreq === 0) continue;
+    const header = counts[0] ?? 1;
+    const headerMatches = header >= 2 ? (freq.get(header) ?? 0) : 0;
+    const multiRows = counts.filter((count) => count >= 2).length;
+    const ratio = modeFreq / counts.length;
+    const score =
+      (headerMatches >= 2 ? headerMatches * 10 : 0) + modeFreq * 5 + multiRows + ratio * 2;
+    if (score > bestScore) {
+      bestScore = score;
       best = candidate;
     }
   }
-  return bestCount > 0 ? best : ",";
+  return best;
 }
 
 function parseDelimitedRows(text: string, delimiter: string): string[][] {

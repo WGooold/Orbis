@@ -1,7 +1,6 @@
 import { execFile } from "node:child_process";
 import { accessSync, constants as fsConstants, existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -14,6 +13,7 @@ import {
   MAX_DOC_TOTAL_IMAGE_BYTES,
   formatPageRangesCompact,
   formatToMimeType,
+  getSafeTempRoot,
   parsePageSelector,
   type DocumentOutlineItem,
   type DocumentReadMode,
@@ -33,6 +33,9 @@ const DEFAULT_EXTERNAL_TIMEOUT_MS = 20_000;
 const HELPER_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const MAX_PDF_SINGLE_STREAM_BYTES = 32 * 1024 * 1024;
 const MAX_PDF_TOTAL_DECODED_STREAM_BYTES = 96 * 1024 * 1024;
+const MAX_PDF_NESTING_DEPTH = 128;
+const MAX_PDF_GRAPHICS_STACK_DEPTH = 128;
+const MAX_PDF_OBJECT_RESOLVE_DEPTH = 64;
 
 class PdfStreamBudgetError extends Error {
   constructor(message: string) {
@@ -110,9 +113,12 @@ function computeSelection(options: NormalizedReadDocumentOptions, totalPages: nu
     }
   }
 
-  if ((options.mode === "visual" || options.mode === "hybrid") && selectedPages.length > HARD_MAX_VISUAL_IMAGES) {
-    visualTruncatedPages.push(...selectedPages.slice(HARD_MAX_VISUAL_IMAGES));
-    selectedPages = selectedPages.slice(0, HARD_MAX_VISUAL_IMAGES);
+  if (options.mode === "visual" || options.mode === "hybrid") {
+    const cap = options.pagesRaw === undefined ? DEFAULT_MAX_VISUAL_IMAGES : HARD_MAX_VISUAL_IMAGES;
+    if (selectedPages.length > cap) {
+      visualTruncatedPages.push(...selectedPages.slice(cap));
+      selectedPages = selectedPages.slice(0, cap);
+    }
   }
 
   return { selectedPages, defaultNextPages, visualTruncatedPages };
@@ -382,8 +388,9 @@ function errorMessage(err: unknown): string {
 
 async function materializePdfInput(
   buffer: Buffer,
+  elevated = false,
 ): Promise<{ readonly path: string; readonly cleanup: () => Promise<void> }> {
-  const dir = await mkdtemp(join(tmpdir(), "orbis-mcp-pdf-"));
+  const dir = await mkdtemp(join(getSafeTempRoot(elevated), "orbis-mcp-pdf-"));
   const path = join(dir, "input.pdf");
   try {
     await writeFile(path, buffer, { mode: 0o600 });
@@ -498,7 +505,7 @@ async function callMacHelper(
   elevated: boolean,
   signal?: AbortSignal,
 ): Promise<RawHelperResponse> {
-  const dir = await mkdtemp(join(tmpdir(), "orbis-mcp-pdf-req-"));
+  const dir = await mkdtemp(join(getSafeTempRoot(elevated), "orbis-mcp-pdf-req-"));
   try {
     const requestPath = join(dir, "request.json");
     await writeFile(requestPath, JSON.stringify(request), { mode: 0o600 });
@@ -617,7 +624,7 @@ async function readPdfOnMac(
   if (helperPath) {
     let materialized: { readonly path: string; readonly cleanup: () => Promise<void> } | undefined;
     try {
-      const inputPath = buffer ? (materialized = await materializePdfInput(buffer)).path : options.path;
+      const inputPath = buffer ? (materialized = await materializePdfInput(buffer, options.elevated)).path : options.path;
       const output = await readPdfWithMacHelper(helperPath, options, inputPath, warnings);
       if (output) return output;
     } catch (err) {
@@ -637,7 +644,7 @@ async function readPdfOnMac(
     );
   }
 
-  const pure = parsePdfPureTs(buffer);
+  const pure = parsePdfPureTs(buffer, options.signal);
   return finalizePurePdfOnMac(options, pure, buffer, warnings);
 }
 
@@ -878,9 +885,9 @@ async function finalizePurePdfOnMac(
       );
     } else {
       let materialized: { readonly path: string; readonly cleanup: () => Promise<void> } | undefined;
-      const outDir = await mkdtemp(join(tmpdir(), "orbis-mcp-pdf-sips-"));
+      const outDir = await mkdtemp(join(getSafeTempRoot(options.elevated), "orbis-mcp-pdf-sips-"));
       try {
-        const inputPath = buffer ? (materialized = await materializePdfInput(buffer)).path : options.path;
+        const inputPath = buffer ? (materialized = await materializePdfInput(buffer, options.elevated)).path : options.path;
         const outPath = join(outDir, "page-1.jpg");
         await execFileAsync(
           "/usr/bin/sips",
@@ -1024,71 +1031,111 @@ if ($needOcr) {
 }
 
 $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($path)) ([Windows.Storage.StorageFile])
-$doc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
-$outPages = @()
-foreach ($pageNumber in $pages) {
-  if ($pageNumber -lt 1 -or $pageNumber -gt $doc.PageCount) { continue }
-  $pdfPage = $doc.GetPage([uint32]($pageNumber - 1))
-  $size = $pdfPage.Size
-  $scale = [Math]::Min($maxDim / $size.Width, $maxDim / $size.Height)
-  $destW = [uint32][Math]::Max(1, [Math]::Round($size.Width * $scale))
-  $destH = [uint32][Math]::Max(1, [Math]::Round($size.Height * $scale))
-  $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
-  $opts.DestinationWidth = $destW
-  $opts.DestinationHeight = $destH
-  $opts.BackgroundColor = [Windows.UI.Color]::FromArgb(255, 255, 255, 255)
-  $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
-  AwaitAction ($pdfPage.RenderToStreamAsync($stream, $opts))
-  $stream.Seek(0)
-  $sizeBytes = [uint32]$stream.Size
-  $reader = New-Object Windows.Storage.Streams.DataReader($stream.GetInputStreamAt([uint64]0))
-  Await ($reader.LoadAsync($sizeBytes)) ([uint32]) | Out-Null
-  $raw = [byte[]]::new([int]$sizeBytes)
-  $reader.ReadBytes($raw)
-  $reader.Dispose()
-  $ms = New-Object System.IO.MemoryStream(,$raw)
-  $img = [System.Drawing.Image]::FromStream($ms)
-  $width = $img.Width
-  $height = $img.Height
-  $jpegMs = New-Object System.IO.MemoryStream
-  $jpegCodec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
-  $encParams = New-Object System.Drawing.Imaging.EncoderParameters(1)
-  $encParams.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]$quality)
-  $img.Save($jpegMs, $jpegCodec, $encParams)
-  $jpegBytes = $jpegMs.ToArray()
-  $entry = [ordered]@{
-    page = $pageNumber
-    mimeType = 'image/jpeg'
-    width = $width
-    height = $height
-    imageBase64 = [Convert]::ToBase64String($jpegBytes)
-  }
-  if (($ocrPages -contains $pageNumber) -and ($ocrEngine -ne $null)) {
+$doc = $null
+try {
+  $doc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
+  $outPages = @()
+  foreach ($pageNumber in $pages) {
+    if ($pageNumber -lt 1 -or $pageNumber -gt $doc.PageCount) { continue }
+    $pdfPage = $doc.GetPage([uint32]($pageNumber - 1))
     try {
-      $ras = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
-      $writer = New-Object Windows.Storage.Streams.DataWriter($ras.GetOutputStreamAt([uint64]0))
-      $writer.WriteBytes($jpegBytes)
-      Await ($writer.StoreAsync()) ([uint32]) | Out-Null
-      $ras.Seek(0)
-      $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
-      $sbmp = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-      $ocrResult = Await ($ocrEngine.RecognizeAsync($sbmp)) ([Windows.Media.Ocr.OcrResult])
-      $lines = @()
-      foreach ($line in $ocrResult.Lines) { $lines += $line.Text }
-      $entry['ocrText'] = ($lines -join [string][char]10)
-    } catch {
-      $entry['ocrText'] = ''
+      $size = $pdfPage.Size
+      $scale = [Math]::Min($maxDim / $size.Width, $maxDim / $size.Height)
+      $destW = [uint32][Math]::Max(1, [Math]::Round($size.Width * $scale))
+      $destH = [uint32][Math]::Max(1, [Math]::Round($size.Height * $scale))
+      $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+      $opts.DestinationWidth = $destW
+      $opts.DestinationHeight = $destH
+      $opts.BackgroundColor = [Windows.UI.Color]::FromArgb(255, 255, 255, 255)
+      $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+      try {
+        AwaitAction ($pdfPage.RenderToStreamAsync($stream, $opts))
+        $stream.Seek(0)
+        $sizeBytes = [uint32]$stream.Size
+        $reader = New-Object Windows.Storage.Streams.DataReader($stream.GetInputStreamAt([uint64]0))
+        try {
+          Await ($reader.LoadAsync($sizeBytes)) ([uint32]) | Out-Null
+          $raw = [byte[]]::new([int]$sizeBytes)
+          $reader.ReadBytes($raw)
+        } finally {
+          if ($null -ne $reader) { $reader.Dispose() }
+        }
+        $ms = New-Object System.IO.MemoryStream(,$raw)
+        try {
+          $img = [System.Drawing.Image]::FromStream($ms)
+          try {
+            $width = $img.Width
+            $height = $img.Height
+            $jpegMs = New-Object System.IO.MemoryStream
+            try {
+              $jpegCodec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
+              $encParams = New-Object System.Drawing.Imaging.EncoderParameters(1)
+              try {
+                $encParams.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]$quality)
+                $img.Save($jpegMs, $jpegCodec, $encParams)
+              } finally {
+                if ($null -ne $encParams.Param[0]) { $encParams.Param[0].Dispose() }
+                if ($null -ne $encParams) { $encParams.Dispose() }
+              }
+              $jpegBytes = $jpegMs.ToArray()
+            } finally {
+              if ($null -ne $jpegMs) { $jpegMs.Dispose() }
+            }
+            $entry = [ordered]@{
+              page = $pageNumber
+              mimeType = 'image/jpeg'
+              width = $width
+              height = $height
+              imageBase64 = [Convert]::ToBase64String($jpegBytes)
+            }
+            if (($ocrPages -contains $pageNumber) -and ($ocrEngine -ne $null)) {
+              try {
+                $ras = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+                try {
+                  $writer = New-Object Windows.Storage.Streams.DataWriter($ras.GetOutputStreamAt([uint64]0))
+                  try {
+                    $writer.WriteBytes($jpegBytes)
+                    Await ($writer.StoreAsync()) ([uint32]) | Out-Null
+                  } finally {
+                    if ($null -ne $writer) { $writer.Dispose() }
+                  }
+                  $ras.Seek(0)
+                  $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
+                  $sbmp = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+                  try {
+                    $ocrResult = Await ($ocrEngine.RecognizeAsync($sbmp)) ([Windows.Media.Ocr.OcrResult])
+                    $lines = @()
+                    foreach ($line in $ocrResult.Lines) { $lines += $line.Text }
+                    $entry['ocrText'] = ($lines -join [string][char]10)
+                  } finally {
+                    if ($null -ne $sbmp) { $sbmp.Dispose() }
+                  }
+                } finally {
+                  if ($null -ne $ras) { $ras.Dispose() }
+                }
+              } catch {
+                $entry['ocrText'] = ''
+              }
+            }
+            $outPages += $entry
+          } finally {
+            if ($null -ne $img) { $img.Dispose() }
+          }
+        } finally {
+          if ($null -ne $ms) { $ms.Dispose() }
+        }
+      } finally {
+        if ($null -ne $stream) { $stream.Dispose() }
+      }
+    } finally {
+      if ($null -ne $pdfPage) { $pdfPage.Dispose() }
     }
   }
-  $img.Dispose()
-  $ms.Dispose()
-  $jpegMs.Dispose()
-  $stream.Dispose()
-  $outPages += $entry
-  $pdfPage.Dispose()
+  $result = [ordered]@{ ok = $true; pageCount = $doc.PageCount; pages = $outPages }
+  $result | ConvertTo-Json -Depth 6 -Compress
+} finally {
+  if ($null -ne $doc) { $doc.Dispose() }
 }
-$result = [ordered]@{ ok = $true; pageCount = $doc.PageCount; pages = $outPages }
-$result | ConvertTo-Json -Depth 6 -Compress
 `;
 
 interface RawWindowsRenderResponse {
@@ -1111,8 +1158,8 @@ async function runWindowsPdfRender(params: {
         SystemRoot: "C:\\Windows",
         WINDIR: "C:\\Windows",
         PATH: "C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\WindowsPowerShell\\v1.0",
-        TEMP: tmpdir(),
-        TMP: tmpdir(),
+        TEMP: getSafeTempRoot(params.options.elevated),
+        TMP: getSafeTempRoot(params.options.elevated),
       }
     : { ...process.env };
   const env: NodeJS.ProcessEnv = {
@@ -1149,7 +1196,7 @@ async function readPdfOnWindows(
   buffer: Buffer,
   warnings: string[],
 ): Promise<ParsedDocumentOutput> {
-  const pure = parsePdfPureTs(buffer);
+  const pure = parsePdfPureTs(buffer, options.signal);
   const selection = computeSelection(options, pure.pageCount);
   const nextCandidates = [...selection.defaultNextPages, ...selection.visualTruncatedPages];
 
@@ -1203,7 +1250,7 @@ async function readPdfOnWindows(
     }
     let materialized: { readonly path: string; readonly cleanup: () => Promise<void> } | undefined;
     try {
-      const inputPath = buffer ? (materialized = await materializePdfInput(buffer)).path : options.path;
+      const inputPath = buffer ? (materialized = await materializePdfInput(buffer, options.elevated)).path : options.path;
       const response = await runWindowsPdfRender({ inputPath, renderPages, ocrPages, options });
       if (response.ok !== true) {
         const msg = typeof response.error === "string" ? response.error : "WinRT PDF rendering failed";
@@ -1277,7 +1324,7 @@ async function readPdfOnLinux(
   buffer: Buffer,
   warnings: string[],
 ): Promise<ParsedDocumentOutput> {
-  const pure = parsePdfPureTs(buffer);
+  const pure = parsePdfPureTs(buffer, options.signal);
   const selection = computeSelection(options, pure.pageCount);
   const nextCandidates = [...selection.defaultNextPages, ...selection.visualTruncatedPages];
 
@@ -1339,9 +1386,9 @@ async function readPdfOnLinux(
       const pdftoppm = isExecutableFile("/usr/bin/pdftoppm") ? "/usr/bin/pdftoppm" : undefined;
       const mutool = !pdftoppm && isExecutableFile("/usr/bin/mutool") ? "/usr/bin/mutool" : undefined;
       let materialized: { readonly path: string; readonly cleanup: () => Promise<void> } | undefined;
-      const outDir = await mkdtemp(join(tmpdir(), "orbis-mcp-pdf-linux-"));
+      const outDir = await mkdtemp(join(getSafeTempRoot(options.elevated), "orbis-mcp-pdf-linux-"));
       try {
-        const inputPath = buffer ? (materialized = await materializePdfInput(buffer)).path : options.path;
+        const inputPath = buffer ? (materialized = await materializePdfInput(buffer, options.elevated)).path : options.path;
         let anyImage = false;
         for (const page of renderPages) {
           throwIfAborted(options.signal);
@@ -1696,7 +1743,10 @@ class PdfValueParser {
     return value;
   }
 
-  parseValue(): PdfValue | undefined {
+  parseValue(depth = 0): PdfValue | undefined {
+    if (depth > MAX_PDF_NESTING_DEPTH) {
+      throw new PdfStreamBudgetError("PDF object nesting depth exceeds 128 safety limit");
+    }
     this.skipWhitespace();
     if (this.pos >= this.end) return undefined;
     const b = this.buf[this.pos]!;
@@ -1704,10 +1754,10 @@ class PdfValueParser {
     if (b === 0x28) return this.parseLiteralString();
     if (b === 0x3c) {
       const next = this.pos + 1 < this.end ? this.buf[this.pos + 1] : undefined;
-      if (next === 0x3c) return this.parseDict();
+      if (next === 0x3c) return this.parseDict(depth);
       return this.parseHexString();
     }
-    if (b === 0x5b) return this.parseArray();
+    if (b === 0x5b) return this.parseArray(depth);
     if (b === 0x2b || b === 0x2d || b === 0x2e || (b >= 0x30 && b <= 0x39)) {
       const start = this.pos;
       const first = this.parseNumber();
@@ -1898,7 +1948,7 @@ class PdfValueParser {
     return { type: "string", bytes: Buffer.from(hex, "hex"), hex: true };
   }
 
-  private parseArray(): PdfArray {
+  private parseArray(depth: number): PdfArray {
     this.pos++; // '['
     const items: PdfValue[] = [];
     while (this.pos < this.end) {
@@ -1909,7 +1959,7 @@ class PdfValueParser {
         break;
       }
       const before = this.pos;
-      const value = this.parseValue();
+      const value = this.parseValue(depth + 1);
       if (value === undefined) {
         this.pos = before + 1;
         continue;
@@ -1919,7 +1969,7 @@ class PdfValueParser {
     return { type: "array", items };
   }
 
-  private parseDict(): PdfDict {
+  private parseDict(depth: number): PdfDict {
     this.pos += 2; // '<<'
     const map = new Map<string, PdfValue>();
     while (this.pos < this.end) {
@@ -1934,7 +1984,7 @@ class PdfValueParser {
         continue;
       }
       const key = this.parseName();
-      const value = this.parseValue();
+      const value = this.parseValue(depth + 1);
       map.set(key.name, value === undefined ? null : value);
     }
     return { type: "dict", map };
@@ -2170,17 +2220,21 @@ class PdfDocumentParser {
   private readonly parsing = new Set<number>();
   private readonly loadedObjectStreams = new Set<number>();
   private scanOffsets: Map<number, number> | undefined;
+  readonly signal: AbortSignal | undefined;
   private initialized = false;
   private didTrailerFallback = false;
   private totalDecodedStreamBytes = 0;
+  private objectDepth = 0;
 
-  constructor(buf: Buffer) {
+  constructor(buf: Buffer, signal?: AbortSignal) {
     this.buf = buf;
     this.latin1 = buf.toString("latin1");
+    this.signal = signal;
   }
 
   initialize(): void {
     if (this.initialized) return;
+    throwIfAborted(this.signal);
     this.initialized = true;
     try {
       this.parseXrefChain();
@@ -2207,6 +2261,7 @@ class PdfDocumentParser {
     const visited = new Set<number>();
     let guard = 0;
     while (offset !== undefined && Number.isFinite(offset) && offset > 0 && offset < len && !visited.has(offset) && guard < 64) {
+      throwIfAborted(this.signal);
       visited.add(offset);
       guard++;
       let prev: number | undefined;
@@ -2221,6 +2276,7 @@ class PdfDocumentParser {
   }
 
   private parseXrefSection(offset: number, visited: Set<number>, depth: number): number | undefined {
+    throwIfAborted(this.signal);
     if (depth >= 32) return undefined;
     const p = new PdfValueParser(this.buf, offset);
     p.skipWhitespace();
@@ -2358,11 +2414,13 @@ class PdfDocumentParser {
   private scanFallbackTrailers(): void {
     if (this.didTrailerFallback) return;
     this.didTrailerFallback = true;
+    throwIfAborted(this.signal);
 
     // Classic trailer dictionaries.
     const trailerRegex = /\btrailer\b/g;
     let match: RegExpExecArray | null;
     while ((match = trailerRegex.exec(this.latin1)) !== null) {
+      throwIfAborted(this.signal);
       const p = new PdfValueParser(this.buf, match.index);
       if (!p.consumeKeyword("trailer")) continue;
       const dictVal = p.parseValue();
@@ -2547,37 +2605,49 @@ class PdfDocumentParser {
   }
 
   parseObject(num: number): PdfValue | undefined {
-    if (this.cache.has(num)) return this.cache.get(num);
-    if (this.parsing.has(num)) return undefined;
-    this.parsing.add(num);
+    throwIfAborted(this.signal);
+    this.objectDepth += 1;
     try {
-      const entry = this.entries.get(num);
-      let value: PdfValue | undefined;
-      if (entry?.type === 1) {
-        const parsed = this.parseIndirectObjectAt(entry.offset);
-        if (parsed) value = parsed.value;
-      } else if (entry?.type === 2) {
-        this.loadObjectStream(entry.stm);
-        value = this.cache.get(num);
+      if (this.objectDepth > MAX_PDF_OBJECT_RESOLVE_DEPTH) {
+        throw new PdfStreamBudgetError(
+          `PDF object resolution / object-stream nesting depth exceeds ${MAX_PDF_OBJECT_RESOLVE_DEPTH} safety limit`,
+        );
       }
-      if (value === undefined) {
-        const scanOffset = this.getScanOffsets().get(num);
-        if (scanOffset !== undefined) {
-          const parsed = this.parseIndirectObjectAt(scanOffset);
+      if (this.cache.has(num)) return this.cache.get(num);
+      if (this.parsing.has(num)) return undefined;
+      this.parsing.add(num);
+      try {
+        const entry = this.entries.get(num);
+        let value: PdfValue | undefined;
+        if (entry?.type === 1) {
+          const parsed = this.parseIndirectObjectAt(entry.offset);
           if (parsed) value = parsed.value;
+        } else if (entry?.type === 2) {
+          this.loadObjectStream(entry.stm);
+          value = this.cache.get(num);
         }
+        if (value === undefined) {
+          const scanOffset = this.getScanOffsets().get(num);
+          if (scanOffset !== undefined) {
+            const parsed = this.parseIndirectObjectAt(scanOffset);
+            if (parsed) value = parsed.value;
+          }
+        }
+        if (value !== undefined) this.cache.set(num, value);
+        return value;
+      } catch (err) {
+        if (err instanceof PdfStreamBudgetError) throw err;
+        return undefined;
+      } finally {
+        this.parsing.delete(num);
       }
-      if (value !== undefined) this.cache.set(num, value);
-      return value;
-    } catch (err) {
-      if (err instanceof PdfStreamBudgetError) throw err;
-      return undefined;
     } finally {
-      this.parsing.delete(num);
+      this.objectDepth -= 1;
     }
   }
 
   private loadObjectStream(stmNum: number): void {
+    throwIfAborted(this.signal);
     if (this.loadedObjectStreams.has(stmNum)) return;
     this.loadedObjectStreams.add(stmNum);
     const stmObj = this.parseObject(stmNum);
@@ -2790,22 +2860,19 @@ function parseToUnicodeCMap(text: string): ParsedCMap {
   const maxLen = text.length;
 
   while (cursor < maxLen) {
-    const bfCharStart = text.indexOf("beginbfchar", cursor);
-    const bfRangeStart = text.indexOf("beginbfrange", cursor);
-    let kind: "char" | "range" | undefined;
-    let start = -1;
-    if (bfCharStart !== -1 && (bfRangeStart === -1 || bfCharStart < bfRangeStart)) {
-      kind = "char";
-      start = bfCharStart;
-    } else if (bfRangeStart !== -1) {
-      kind = "range";
-      start = bfRangeStart;
-    }
-    if (kind === undefined || start === -1) break;
+    const rest = text.slice(cursor);
+    const startMatch = /begin(bfchar|bfrange)/i.exec(rest);
+    if (!startMatch) break;
+    const start = cursor + startMatch.index;
+    const kind = startMatch[1]!.toLowerCase() === "bfchar" ? "char" : "range";
+    const keywordLen = startMatch[0].length;
+    const endToken = kind === "char" ? "endbfchar" : "endbfrange";
+    const afterStart = start + keywordLen;
+    const endRel = new RegExp(endToken, "i").exec(text.slice(afterStart));
+    const end = endRel ? afterStart + endRel.index : -1;
+    const block = text.slice(afterStart, end === -1 ? maxLen : end);
 
     if (kind === "char") {
-      const end = text.indexOf("endbfchar", start + "beginbfchar".length);
-      const block = text.slice(start + "beginbfchar".length, end === -1 ? maxLen : end);
       const pairRegex = /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>/g;
       let m: RegExpExecArray | null;
       while ((m = pairRegex.exec(block)) !== null) {
@@ -2816,16 +2883,13 @@ function parseToUnicodeCMap(text: string): ParsedCMap {
           lengths.add(src.length / 2);
         }
       }
-      cursor = end === -1 ? maxLen : end + "endbfchar".length;
     } else {
-      const end = text.indexOf("endbfrange", start + "beginbfrange".length);
-      const block = text.slice(start + "beginbfrange".length, end === -1 ? maxLen : end);
       const rangeRegex = /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>\s*(?:<([0-9A-Fa-f\s]+)>|\[([^\]]*)\])/g;
       let m: RegExpExecArray | null;
       while ((m = rangeRegex.exec(block)) !== null) {
         const srcStartHex = cleanHexString(m[1] ?? "").toUpperCase();
         const srcEndHex = cleanHexString(m[2] ?? "").toUpperCase();
-        if (srcStartHex.length === 0 || srcStartHex.length % 2 !== 0) continue;
+        if (srcStartHex.length === 0 || srcStartHex.length % 2 !== 0 || srcStartHex.length > 8) continue;
         const width = srcStartHex.length;
         const startCode = parseInt(srcStartHex, 16);
         const endCode = parseInt(srcEndHex, 16);
@@ -2846,18 +2910,30 @@ function parseToUnicodeCMap(text: string): ParsedCMap {
             map.set(codeHex, decodeUtf16Hex(dests[i]!));
           }
         } else if (singleDest !== undefined) {
-          const destStartHex = cleanHexString(singleDest);
-          const destStartCode = parseInt(destStartHex, 16);
-          if (!Number.isFinite(destStartCode)) continue;
-          for (let i = 0; i < count; i++) {
-            const codeHex = (startCode + i).toString(16).toUpperCase().padStart(width, "0");
-            const destHex = (destStartCode + i).toString(16).padStart(destStartHex.length, "0");
-            map.set(codeHex, decodeUtf16Hex(destHex));
+          const destStartHex = cleanHexString(singleDest).toUpperCase();
+          if (destStartHex.length === 0) continue;
+          if (destStartHex.length > 4) {
+            const prefixPart = destStartHex.slice(0, destStartHex.length - 4);
+            const tailStart = parseInt(destStartHex.slice(-4), 16);
+            if (!Number.isFinite(tailStart)) continue;
+            for (let i = 0; i < count; i++) {
+              const codeHex = (startCode + i).toString(16).toUpperCase().padStart(width, "0");
+              const tailHex = (tailStart + i).toString(16).toUpperCase().padStart(4, "0");
+              map.set(codeHex, decodeUtf16Hex(prefixPart + tailHex));
+            }
+          } else {
+            const destStartCode = parseInt(destStartHex, 16);
+            if (!Number.isFinite(destStartCode)) continue;
+            for (let i = 0; i < count; i++) {
+              const codeHex = (startCode + i).toString(16).toUpperCase().padStart(width, "0");
+              const destHex = (destStartCode + i).toString(16).padStart(destStartHex.length, "0");
+              map.set(codeHex, decodeUtf16Hex(destHex));
+            }
           }
         }
       }
-      cursor = end === -1 ? maxLen : end + "endbfrange".length;
     }
+    cursor = end === -1 ? maxLen : end + endToken.length;
   }
 
   const sortedLengths = [...lengths].filter((n) => n >= 1 && n <= 8).sort((a, b) => a - b);
@@ -3201,7 +3277,17 @@ function interpretContentStream(content: Buffer, fonts: Map<string, FontInfo>): 
   const operands: PdfValue[] = [];
 
   let ctm: Matrix6 = identityMatrix();
-  const ctmStack: Matrix6[] = [];
+  interface GraphicsTextState {
+    ctm: Matrix6;
+    currentFont: FontInfo | undefined;
+    fontSize: number;
+    leading: number;
+    charSpacing: number;
+    wordSpacing: number;
+    hScale: number;
+    rise: number;
+  }
+  const stateStack: GraphicsTextState[] = [];
   let textMatrix: Matrix6 = identityMatrix();
   let lineMatrix: Matrix6 = identityMatrix();
   let leading = 0;
@@ -3285,11 +3371,36 @@ function interpretContentStream(content: Buffer, fonts: Map<string, FontInfo>): 
 
       switch (op) {
         case "q":
-          ctmStack.push(cloneMatrix(ctm));
+          if (stateStack.length >= MAX_PDF_GRAPHICS_STACK_DEPTH) {
+            throw new PdfStreamBudgetError(
+              `PDF graphics state stack depth exceeds ${MAX_PDF_GRAPHICS_STACK_DEPTH} safety limit`,
+            );
+          }
+          stateStack.push({
+            ctm: cloneMatrix(ctm),
+            currentFont,
+            fontSize,
+            leading,
+            charSpacing,
+            wordSpacing,
+            hScale,
+            rise,
+          });
           break;
-        case "Q":
-          if (ctmStack.length > 0) ctm = ctmStack.pop()!;
+        case "Q": {
+          const previous = stateStack.pop();
+          if (previous) {
+            ctm = previous.ctm;
+            currentFont = previous.currentFont;
+            fontSize = previous.fontSize;
+            leading = previous.leading;
+            charSpacing = previous.charSpacing;
+            wordSpacing = previous.wordSpacing;
+            hScale = previous.hScale;
+            rise = previous.rise;
+          }
           break;
+        }
         case "cm": {
           const a = numAt(0);
           const bb = numAt(1);
@@ -3496,6 +3607,7 @@ interface PurePageInfo {
 function collectPagesTree(
   parser: PdfDocumentParser,
   catalog: PdfDict,
+  signal?: AbortSignal,
 ): { readonly pages: PurePageInfo[]; readonly pageByRef: Map<number, number>; readonly pageByDict: Map<PdfDict, number> } {
   const pages: PurePageInfo[] = [];
   const pageByRef = new Map<number, number>();
@@ -3503,6 +3615,7 @@ function collectPagesTree(
   const visited = new Set<PdfDict>();
 
   const walk = (nodeVal: PdfValue | undefined, inheritedResources: PdfDict | undefined, depth: number): void => {
+    throwIfAborted(signal);
     if (depth > 64) return;
     const nodeResolved = parser.resolve(nodeVal);
     if (!isPdfDict(nodeResolved)) return;
@@ -3520,6 +3633,7 @@ function collectPagesTree(
     const isPagesNode = typeName === "Pages" || (isPdfArray(kidsVal) && typeName !== "Page");
     if (isPagesNode && isPdfArray(kidsVal)) {
       for (const kid of kidsVal.items) {
+        throwIfAborted(signal);
         walk(kid, resources, depth + 1);
       }
       return;
@@ -3663,12 +3777,14 @@ function extractPageText(parser: PdfDocumentParser, pageInfo: PurePageInfo): str
   return interpretContentStream(content, fonts);
 }
 
-export function parsePdfPureTs(buf: Buffer): PurePdfDocument {
+export function parsePdfPureTs(buf: Buffer, signal?: AbortSignal): PurePdfDocument {
+  throwIfAborted(signal);
   if (buf.length === 0 || buf.subarray(0, Math.min(1024, buf.length)).indexOf("%PDF-") === -1) {
     throw new Error("Invalid PDF document: missing %PDF- header");
   }
-  const parser = new PdfDocumentParser(buf);
+  const parser = new PdfDocumentParser(buf, signal);
   parser.initialize();
+  throwIfAborted(signal);
 
   if (parser.hasEncryptDictionary()) {
     throw new Error(ENCRYPTED_MESSAGE);
@@ -3692,10 +3808,13 @@ export function parsePdfPureTs(buf: Buffer): PurePdfDocument {
     if (rawSubject) subject = rawSubject;
   }
 
-  const { pages, pageByRef, pageByDict } = collectPagesTree(parser, catalog);
+  const { pages, pageByRef, pageByDict } = collectPagesTree(parser, catalog, signal);
+  throwIfAborted(signal);
   const outline = extractOutline(parser, catalog, pageByRef, pageByDict, pages.length);
+  throwIfAborted(signal);
   const extractedPages: PurePdfPage[] = [];
   for (const pageInfo of pages) {
+    throwIfAborted(signal);
     let text = "";
     try {
       text = extractPageText(parser, pageInfo);

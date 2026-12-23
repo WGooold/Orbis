@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os";
 import { extname } from "node:path";
 
 export const MAX_DOC_SOURCE_BYTES = 64 * 1024 * 1024;
@@ -192,11 +193,69 @@ const RICH_BINARY_EXTS: ReadonlySet<string> = new Set([
   ".ppt",
   ".pps",
   ".pot",
-  ".rtf",
   ".pages",
   ".numbers",
   ".key",
   ".epub",
+]);
+
+const KNOWN_PLAIN_TEXT_EXTS: ReadonlySet<string> = new Set([
+  ".md",
+  ".markdown",
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".json",
+  ".jsonl",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".py",
+  ".sh",
+  ".rb",
+  ".go",
+  ".rs",
+  ".c",
+  ".cpp",
+  ".h",
+  ".hpp",
+  ".swift",
+  ".kt",
+  ".java",
+  ".cs",
+  ".sql",
+  ".css",
+  ".scss",
+  ".xml",
+  ".svg",
+  ".ipynb",
+  ".html",
+  ".htm",
+  ".xhtml",
+  ".mhtml",
+  ".eml",
+  ".csv",
+  ".tsv",
+  ".log",
+]);
+
+const NON_DOCUMENT_ARCHIVE_EXTS: ReadonlySet<string> = new Set([
+  ".zip",
+  ".jar",
+  ".war",
+  ".ear",
+  ".apk",
+  ".aab",
+  ".ipa",
+  ".whl",
+  ".egg",
+  ".nupkg",
+  ".crx",
+  ".vsix",
+  ".xpi",
 ]);
 
 export function formatToMimeType(format: RichDocumentFormat): string {
@@ -291,9 +350,6 @@ export function detectRasterImageMime(target: string, buf: Buffer): string | und
       return brand === "mif1" && extname(target).toLowerCase() === ".heif" ? "image/heif" : "image/heic";
     }
   }
-  if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4d && extname(target).toLowerCase() === ".bmp") {
-    return "image/bmp";
-  }
   return undefined;
 }
 
@@ -314,13 +370,17 @@ function sniffZipFormatFromPrefix(ext: string, prefix: Buffer): RichDocumentForm
     return mapped;
   }
   const ascii = prefix.toString("latin1");
-  if (ascii.includes("application/epub+zip")) return "epub";
-  if (ascii.includes("application/vnd.oasis.opendocument.text")) return "odt";
-  if (ascii.includes("application/vnd.oasis.opendocument.spreadsheet")) return "ods";
-  if (ascii.includes("application/vnd.oasis.opendocument.presentation")) return "odp";
-  if (ascii.includes("word/document.xml") || ascii.includes("word/")) return "docx";
-  if (ascii.includes("xl/workbook.xml") || ascii.includes("xl/")) return "xlsx";
-  if (ascii.includes("ppt/presentation.xml") || ascii.includes("ppt/")) return "pptx";
+  if (ascii.includes("mimetype") && ascii.includes("application/epub+zip")) return "epub";
+  if (ascii.includes("mimetype") && ascii.includes("application/vnd.oasis.opendocument.text")) return "odt";
+  if (ascii.includes("mimetype") && ascii.includes("application/vnd.oasis.opendocument.spreadsheet")) return "ods";
+  if (ascii.includes("mimetype") && ascii.includes("application/vnd.oasis.opendocument.presentation")) return "odp";
+  const hasOoxmlPackageMarkers =
+    ascii.includes("[Content_Types].xml") || ascii.includes("_rels/.rels");
+  if (hasOoxmlPackageMarkers) {
+    if (ascii.includes("word/document.xml") || ascii.includes("word/")) return "docx";
+    if (ascii.includes("xl/workbook.xml") || ascii.includes("xl/")) return "xlsx";
+    if (ascii.includes("ppt/presentation.xml") || ascii.includes("ppt/")) return "pptx";
+  }
   if (ascii.includes("Index/Document.iwa") || ascii.includes("QuickLook/Preview.pdf")) {
     if (ext === ".numbers") return "numbers";
     if (ext === ".key") return "key";
@@ -333,6 +393,38 @@ function sniffZipFormatFromPrefix(ext: string, prefix: Buffer): RichDocumentForm
  * Classifies the initial bytes of a file (up to 8 KiB) for `read_file` binary/mojibake guard
  * and `read_document` format routing.
  */
+function hasUtf8Bom(prefix: Buffer): boolean {
+  return prefix.length >= 3 && prefix[0] === 0xef && prefix[1] === 0xbb && prefix[2] === 0xbf;
+}
+
+function startsWithPdfHeader(prefix: Buffer): boolean {
+  const start = hasUtf8Bom(prefix) ? 3 : 0;
+  const head = prefix.subarray(start, Math.min(prefix.length, start + 16)).toString("latin1");
+  return /^%PDF-\d\.\d[\r\n]/.test(head);
+}
+
+function utf8ValidationWindow(prefix: Buffer): Buffer {
+  const window = prefix.length > 8192 ? prefix.subarray(0, 8192) : prefix;
+  if (window.length !== 8192) return window;
+  let i = window.length - 1;
+  let continuation = 0;
+  while (i >= 0 && (window[i]! & 0xc0) === 0x80 && continuation < 3) {
+    i--;
+    continuation++;
+  }
+  if (i < 0) return window;
+  const lead = window[i]!;
+  let expected = 1;
+  if ((lead & 0x80) === 0) expected = 1;
+  else if ((lead & 0xe0) === 0xc0) expected = 2;
+  else if ((lead & 0xf0) === 0xe0) expected = 3;
+  else if ((lead & 0xf8) === 0xf0) expected = 4;
+  else expected = 1;
+  const available = window.length - i;
+  if (expected > 1 && available < expected) return window.subarray(0, i);
+  return window;
+}
+
 export function classifyFileHeader(target: string, prefix: Buffer): FileHeaderClassification {
   const ext = extname(target).toLowerCase();
   if (prefix.length === 0) return { kind: "utf8_text" };
@@ -341,9 +433,10 @@ export function classifyFileHeader(target: string, prefix: Buffer): FileHeaderCl
   const imgMime = detectRasterImageMime(target, prefix);
   if (imgMime) return { kind: "image", mimeType: imgMime };
 
-  // 3. RTF signature ({\rtf)
-  const trimmedAscii = prefix.subarray(0, Math.min(prefix.length, 64)).toString("latin1").trimStart();
-  if (trimmedAscii.startsWith("{\\rtf")) {
+  // 3. RTF signature ({\rtf1) must start the file (after optional UTF-8 BOM)
+  const rtfStart = prefix.subarray(hasUtf8Bom(prefix) ? 3 : 0, Math.min(prefix.length, 64)).toString("latin1");
+  const rtfCandidate = ext === ".rtf" ? rtfStart.trimStart() : rtfStart;
+  if (/^\{\\rtf1(?:\\[a-zA-Z]+|\s|\{)/.test(rtfCandidate)) {
     return { kind: "rich_document", format: "rtf" };
   }
 
@@ -356,6 +449,9 @@ export function classifyFileHeader(target: string, prefix: Buffer): FileHeaderCl
       (prefix[2] === 0x05 && prefix[3] === 0x06) ||
       (prefix[2] === 0x07 && prefix[3] === 0x08))
   ) {
+    if (NON_DOCUMENT_ARCHIVE_EXTS.has(ext)) {
+      return { kind: "binary", reason: `ZIP archive (${ext})` };
+    }
     const zipDocFmt = sniffZipFormatFromPrefix(ext, prefix);
     if (zipDocFmt) return { kind: "rich_document", format: zipDocFmt };
     return { kind: "binary", reason: "ZIP archive" };
@@ -383,11 +479,15 @@ export function classifyFileHeader(target: string, prefix: Buffer): FileHeaderCl
     return { kind: "rich_document", format: "doc" };
   }
 
-  // 5b. PDF signature (%PDF- within first 1024 bytes per PDF spec).
+  // 5b. PDF signature (%PDF- within first 1024 bytes per PDF spec for .pdf, or at byte 0
+  // for trusted non-plaintext extensions only so source/docs mentioning %PDF- stay UTF-8 text).
   // Checked after ZIP/OLE2/RTF containers so a stored %PDF- entry inside a
   // ZIP-packaged iWork/Office file cannot misclassify the container itself.
   const pdfIdx = prefix.subarray(0, Math.min(prefix.length, 1024)).indexOf("%PDF-");
-  if (pdfIdx !== -1) {
+  if (
+    (ext === ".pdf" && pdfIdx !== -1) ||
+    (startsWithPdfHeader(prefix) && (!KNOWN_PLAIN_TEXT_EXTS.has(ext) || ext === ".txt" || ext === ""))
+  ) {
     return { kind: "rich_document", format: "pdf" };
   }
 
@@ -401,6 +501,85 @@ export function classifyFileHeader(target: string, prefix: Buffer): FileHeaderCl
   }
   if (prefix.length >= 2 && prefix[0] === 0xfe && prefix[1] === 0xff) {
     return { kind: "utf16_text", encoding: "utf-16be", bomBytes: 2 };
+  }
+
+  // 6b. Known binary archive / executable / image headers
+  if (prefix.length >= 2 && prefix[0] === 0x1f && prefix[1] === 0x8b) {
+    return { kind: "binary", reason: "GZIP archive" };
+  }
+  if (prefix.length >= 3 && prefix[0] === 0x42 && prefix[1] === 0x5a && prefix[2] === 0x68) {
+    return { kind: "binary", reason: "BZIP2 archive" };
+  }
+  if (
+    prefix.length >= 6 &&
+    prefix[0] === 0xfd &&
+    prefix[1] === 0x37 &&
+    prefix[2] === 0x7a &&
+    prefix[3] === 0x58 &&
+    prefix[4] === 0x5a &&
+    prefix[5] === 0x00
+  ) {
+    return { kind: "binary", reason: "XZ archive" };
+  }
+  if (
+    prefix.length >= 4 &&
+    prefix[0] === 0x28 &&
+    prefix[1] === 0xb5 &&
+    prefix[2] === 0x2f &&
+    prefix[3] === 0xfd
+  ) {
+    return { kind: "binary", reason: "Zstandard archive" };
+  }
+  if (
+    prefix.length >= 6 &&
+    prefix[0] === 0x37 &&
+    prefix[1] === 0x7a &&
+    prefix[2] === 0xbc &&
+    prefix[3] === 0xaf &&
+    prefix[4] === 0x27 &&
+    prefix[5] === 0x1c
+  ) {
+    return { kind: "binary", reason: "7z archive" };
+  }
+  if (
+    prefix.length >= 7 &&
+    prefix[0] === 0x52 &&
+    prefix[1] === 0x61 &&
+    prefix[2] === 0x72 &&
+    prefix[3] === 0x21 &&
+    prefix[4] === 0x1a &&
+    prefix[5] === 0x07
+  ) {
+    return { kind: "binary", reason: "RAR archive" };
+  }
+  if (
+    prefix.length >= 4 &&
+    ((prefix[0] === 0xfe && prefix[1] === 0xed && prefix[2] === 0xfa && prefix[3] === 0xce) ||
+      (prefix[0] === 0xce && prefix[1] === 0xfa && prefix[2] === 0xed && prefix[3] === 0xfe) ||
+      (prefix[0] === 0xfe && prefix[1] === 0xed && prefix[2] === 0xfa && prefix[3] === 0xcf) ||
+      (prefix[0] === 0xcf && prefix[1] === 0xfa && prefix[2] === 0xed && prefix[3] === 0xfe))
+  ) {
+    return { kind: "binary", reason: "Mach-O executable/library" };
+  }
+  if (prefix.length >= 2 && prefix[0] === 0x4d && prefix[1] === 0x5a) {
+    let isPe = ext === ".exe" || ext === ".dll" || ext === ".sys" || ext === ".bin";
+    if (!isPe && prefix.length >= 0x40) {
+      const peOffset = prefix.readUInt32LE(0x3c);
+      if (
+        peOffset >= 0 &&
+        peOffset + 4 <= prefix.length &&
+        prefix.subarray(peOffset, peOffset + 4).toString("latin1") === "PE\0\0"
+      ) {
+        isPe = true;
+      }
+    }
+    if (isPe) return { kind: "binary", reason: "Windows PE executable/library" };
+  }
+  if (prefix.length >= 262 && prefix.subarray(257, 262).toString("latin1") === "ustar") {
+    return { kind: "binary", reason: "TAR archive" };
+  }
+  if (prefix.length >= 2 && prefix[0] === 0x42 && prefix[1] === 0x4d && ext === ".bmp") {
+    return { kind: "binary", reason: "BMP bitmap" };
   }
 
   // 7. Known binary executable / archive / database headers or NUL bytes
@@ -426,6 +605,13 @@ export function classifyFileHeader(target: string, prefix: Buffer): FileHeaderCl
     return { kind: "rich_document", format: EXT_TO_DOC_FORMAT[ext]! };
   }
 
+  // 9. Reject invalid UTF-8 bytes deterministically instead of leaking U+FFFD mojibake.
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(utf8ValidationWindow(prefix));
+  } catch {
+    return { kind: "binary", reason: "invalid UTF-8 byte sequence" };
+  }
+
   return { kind: "utf8_text" };
 }
 
@@ -441,9 +627,11 @@ export function detectDocumentFormatForReader(
     if (ext === ".key") return "key";
     return undefined;
   }
+  if (NON_DOCUMENT_ARCHIVE_EXTS.has(ext)) return undefined;
   const header = classifyFileHeader(target, prefix);
   if (header.kind === "rich_document") return header.format;
   const mapped = EXT_TO_DOC_FORMAT[ext];
+  if (mapped === "rtf") return undefined;
   if (mapped) return mapped;
   // Sniff extensionless JSON ipynb / HTML / MIME email
   const sample = prefix.toString("utf8").trimStart();
@@ -462,13 +650,25 @@ export function detectDocumentFormatForReader(
   return undefined;
 }
 
-export function decodeUtf16Buffer(buf: Buffer, encoding: "utf-16le" | "utf-16be", skipBom = true): string {
+export function decodeUtf16Buffer(
+  buf: Buffer,
+  encoding: "utf-16le" | "utf-16be",
+  skipBom = true,
+  fatal = false,
+): string {
   const start = skipBom && buf.length >= 2 ? 2 : 0;
   const slice = buf.subarray(start);
   if (encoding === "utf-16le") {
-    return new TextDecoder("utf-16le").decode(slice);
+    return new TextDecoder("utf-16le", { fatal }).decode(slice);
   }
-  return new TextDecoder("utf-16be").decode(slice);
+  return new TextDecoder("utf-16be", { fatal }).decode(slice);
+}
+
+export function getSafeTempRoot(elevated: boolean): string {
+  if (!elevated) return tmpdir();
+  if (process.platform === "darwin") return "/private/tmp";
+  if (process.platform === "win32") return "C:\\Windows\\Temp";
+  return "/tmp";
 }
 
 /**
@@ -519,6 +719,9 @@ export function parsePageSelector(raw: string | undefined, totalPages?: number):
       continue;
     }
     throw new Error(`Invalid pages selector '${raw}'. Expected 1-indexed numbers or ranges like '1-5' or '1-3,8'`);
+  }
+  if (selected.length === 0 && totalPages !== undefined && totalPages > 0) {
+    throw new Error(`Requested pages '${raw}' exceed document page count (${totalPages})`);
   }
   return selected;
 }
