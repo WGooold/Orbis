@@ -369,6 +369,55 @@ import XCTest
         try await until("delta frame seq=22 clears lossless tile layers") {
             controller.latestDecodedFrame?.seq == 22 && immersiveCanvas.activeLosslessTileLayerFrames.isEmpty
         }
+        XCTAssertEqual(immersiveCanvas.renderedVideoSeq, 22)
+
+        // 4. Attach lossless tile on delta P-frame `seq = 22`, then simulate foreground display-layer flush recovery:
+        //    both delta `CVPixelBuffer` (`renderedVideoSeq == 22`) AND its lossless tile must be atomically restored!
+        let tile22Payload = try RemoteDesktopLosslessTilePayload(baseVideoSeq: 22, tileX: 0, tileY: 0, tileW: 64, tileH: 36, pngData: pngData).encode()
+        let tile22Media = try RemoteDesktopMediaFrame(codec: .h264, isLosslessTile: true, keyframe: false, width: 128, height: 72, scalePercent: 100, seq: remoteDesktopTileSeqFlag | 9, timestampMs: 360, data: tile22Payload).encode()
+        controller.consumeArtifactChunk(ArtifactChunk(runtimeId: remoteDesktopBinaryRuntimeId, transferId: sid, offset: Int64(remoteDesktopTileSeqFlag | 9), bytes: tile22Media))
+        try await until("lossless tile attached on delta seq=22") {
+            immersiveCanvas.activeLosslessTileLayerFrames.count == 1
+        }
+
+        immersiveCanvas.simulateDisplayLayerFlushRecoveryForTesting()
+        XCTAssertEqual(immersiveCanvas.renderedVideoSeq, 22)
+        XCTAssertEqual(immersiveCanvas.activeLosslessTileLayerFrames.count, 1)
+
+        // 5. Unenqueued H.264 frame (`displaySampleBuffer == nil`) MUST reset `renderedVideoSeq = nil`,
+        //    clear stale tiles, and reject follow-up `png_tile` overlays for `seq = 23` so tiles never tear over an older video frame!
+        let unenqueuedFrame = RemoteDesktopVideoDecoder.DecodedDesktopFrame(
+            sessionId: sid,
+            seq: 23,
+            codec: .h264,
+            keyframe: false,
+            width: 128,
+            height: 72,
+            scalePercent: 100,
+            decodeMs: 0.5,
+            cgImage: nil,
+            displaySampleBuffer: nil
+        )
+        immersiveCanvas.renderDecodedFrameForTesting(unenqueuedFrame)
+        XCTAssertNil(immersiveCanvas.renderedVideoSeq)
+        XCTAssertTrue(immersiveCanvas.activeLosslessTileLayerFrames.isEmpty)
+
+        let cgImg = try XCTUnwrap(UIImage(data: pngData)?.cgImage)
+        immersiveCanvas.renderLosslessTileForTesting(
+            RemoteDesktopVideoDecoder.DecodedLosslessTile(
+                sessionId: sid,
+                tileSeq: remoteDesktopTileSeqFlag | 10,
+                baseVideoSeq: 23,
+                canvasWidth: 128,
+                canvasHeight: 72,
+                tileX: 0,
+                tileY: 0,
+                tileW: 64,
+                tileH: 36,
+                cgImage: cgImg
+            )
+        )
+        XCTAssertTrue(immersiveCanvas.activeLosslessTileLayerFrames.isEmpty)
         immersiveCanvas.unbind()
     }
 }

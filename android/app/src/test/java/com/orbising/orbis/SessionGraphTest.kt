@@ -711,4 +711,63 @@ class SessionGraphTest {
             assertTrue(socket.tcpNoDelay)
         }
     }
+
+    @Test
+    fun `session graph upsert SQL avoids SQLite 3_24 ON CONFLICT DO UPDATE for API 26 compatibility and preserves monotonic source_seq`() {
+        val statements = listOf(
+            SESSION_GRAPH_UPSERT_ENTRY_SQL,
+            SESSION_GRAPH_UPSERT_EDGE_SQL,
+            SESSION_GRAPH_UPSERT_TIMING_SQL,
+            SESSION_GRAPH_UPSERT_DISPLAY_SQL,
+        )
+        for (sql in statements) {
+            val upper = sql.uppercase()
+            assertFalse("API 26..29 ships SQLite 3.18..3.22 without ON CONFLICT DO UPDATE: $sql", "ON CONFLICT" in upper)
+            assertFalse("API 26..29 ships SQLite 3.18..3.22 without DO UPDATE: $sql", "DO UPDATE" in upper)
+            assertFalse("API 26..29 ships SQLite 3.18..3.22 without RETURNING: $sql", "RETURNING" in upper)
+            assertTrue(upper.startsWith("INSERT OR REPLACE INTO "))
+        }
+
+        // Verify monotonic source_seq across versioned -> unversioned (source == null) -> stale versioned updates:
+        val initialSeq = monotonicSessionSourceSeq(-1L, SessionSourceEpoch("ep1", 10L, true))
+        assertEquals(10L, initialSeq)
+        val afterUnversionedWrite = monotonicSessionSourceSeq(initialSeq, null)
+        assertEquals("Unversioned write must preserve prior authoritative source_seq=10 instead of resetting to -1", 10L, afterUnversionedWrite)
+        assertTrue("Stale source.seq=5 must still be recognized as < preserved source_seq=10", 5L < afterUnversionedWrite)
+        assertEquals(12L, monotonicSessionSourceSeq(afterUnversionedWrite, SessionSourceEpoch("ep1", 12L, true)))
+
+        // Execute the exact DDL + UPSERT SQL against sqlite3 CLI if present on the test runner:
+        val sqlite3 = java.io.File("/usr/bin/sqlite3")
+        if (sqlite3.canExecute()) {
+            val script = """
+                CREATE TABLE session_entries(
+                    session_id TEXT NOT NULL, entry_id TEXT NOT NULL, parent_id TEXT,
+                    type TEXT NOT NULL, timestamp TEXT NOT NULL, payload TEXT NOT NULL,
+                    verified_depth INTEGER, legacy_format INTEGER NOT NULL DEFAULT 0,
+                    source_seq INTEGER NOT NULL DEFAULT -1, PRIMARY KEY(session_id, entry_id)
+                );
+                CREATE TABLE session_entry_edges(
+                    session_id TEXT NOT NULL, entry_id TEXT NOT NULL, parent_id TEXT,
+                    verified_depth INTEGER, source_seq INTEGER NOT NULL DEFAULT -1,
+                    PRIMARY KEY(session_id, entry_id)
+                ) WITHOUT ROWID;
+                CREATE TABLE session_turn_timings(
+                    session_id TEXT NOT NULL, turn_id TEXT NOT NULL, payload TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL, source_seq INTEGER NOT NULL DEFAULT -1,
+                    PRIMARY KEY(session_id, turn_id)
+                );
+                ${SESSION_GRAPH_UPSERT_ENTRY_SQL.replace("?", "'10'")};
+                ${SESSION_GRAPH_UPSERT_EDGE_SQL.replace("?", "'10'")};
+                ${SESSION_GRAPH_UPSERT_TIMING_SQL.replace("?", "'10'")};
+                SELECT source_seq FROM session_entries;
+                SELECT source_seq FROM session_entry_edges;
+                SELECT source_seq FROM session_turn_timings;
+            """.trimIndent()
+            val proc = ProcessBuilder(sqlite3.absolutePath, ":memory:").redirectErrorStream(true).start()
+            proc.outputStream.use { it.write(script.toByteArray(Charsets.UTF_8)) }
+            val out = proc.inputStream.bufferedReader().readText().trim()
+            assertEquals("sqlite3 execution failed: $out", 0, proc.waitFor())
+            assertEquals(listOf("10", "10", "10"), out.lines())
+        }
+    }
 }

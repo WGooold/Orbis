@@ -238,6 +238,7 @@ export class SessionP2pManager {
     if (
       this.#closed ||
       this.#generations.get(deviceId) !== gen ||
+      !this.#pendingCandidates.has(request.sessionId) ||
       !this.#options.resolveDevice(deviceId)
     ) {
       this.#pendingCandidates.delete(request.sessionId);

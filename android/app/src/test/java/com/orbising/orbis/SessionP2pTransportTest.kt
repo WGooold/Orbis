@@ -868,4 +868,306 @@ class SessionP2pTransportTest {
         assertEquals(listOf("timeout"), closeReasons.toList())
         assertTrue("Expected onDown() to fire on pre-ready closeNotice failure", downLatch.await(1, java.util.concurrent.TimeUnit.SECONDS))
     }
+
+    @Test
+    fun relayClientKeepsEstablishedWanP2pAliveAcrossRelayOutageWithoutLanEndpointsAndCleansUpTerminalClose() {
+        val psk = ByteArray(32) { (it + 11).toByte() }
+        val hostId = "host-wan-p2p"
+        val deviceId = "phone-wan-p2p"
+        val conv = 0x51A2_B3C4
+        val udpKeyBytes = Crypto.randomBytes(32)
+        val udpKeyB64 = Crypto.toBase64Url(udpKeyBytes)
+        val udpToken = "wan_p2p_token_round5_0001"
+        val tokenBytes = udpToken.toByteArray(Charsets.UTF_8)
+
+        val hostUdp = java.net.DatagramSocket(0, java.net.InetAddress.getByName("127.0.0.1")).apply { soTimeout = 60 }
+        val hostPort = hostUdp.localPort
+        val hostRunning = java.util.concurrent.atomic.AtomicBoolean(true)
+        val clientEndpoint = java.util.concurrent.atomic.AtomicReference<java.net.SocketAddress?>(null)
+        val hostKcpLock = Any()
+        val hostFrameDec = SessionP2pFrameDecoder()
+        val hostPieces = EnvelopeReassembler()
+        val hostP2pChanRef = java.util.concurrent.atomic.AtomicReference<E2eChannel?>(null)
+        val p2pReceived = java.util.concurrent.LinkedBlockingQueue<String>()
+        val p2pPathAnnounced = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        lateinit var hostKcp: SessionP2pKcp
+        hostKcp = SessionP2pKcp(conv = conv) { compound ->
+            val dst = clientEndpoint.get() ?: return@SessionP2pKcp
+            val dgram = encodeOrbuKcpPacket(udpKeyBytes, compound)
+            runCatching { hostUdp.send(java.net.DatagramPacket(dgram, dgram.size, dst)) }
+        }
+
+        val hostUdpWorker = Thread {
+            val buf = ByteArray(2048)
+            var devPubSaved: ByteArray? = null
+            var hostPubSaved: ByteArray? = null
+            var keysSaved: SessionKeys? = null
+            while (hostRunning.get()) {
+                val now = System.currentTimeMillis()
+                synchronized(hostKcpLock) {
+                    if (hostKcp.hasPendingWork()) hostKcp.flush(now)
+                }
+                val pkt = java.net.DatagramPacket(buf, buf.size)
+                val got = try {
+                    hostUdp.receive(pkt)
+                    true
+                } catch (_: java.net.SocketTimeoutException) {
+                    false
+                } catch (_: Exception) {
+                    break
+                }
+                if (!got) continue
+                clientEndpoint.set(pkt.socketAddress)
+                when (val dec = decodeOrbuPacket(udpKeyBytes, pkt.data, pkt.length)) {
+                    is OrbuDecodedPacket.Control -> {
+                        if (dec.kind == ORBU_KIND_PROBE && dec.plaintext.size >= tokenBytes.size + 4) {
+                            val seqEcho = dec.plaintext.copyOfRange(0, tokenBytes.size + 4)
+                            val pong = encodeOrbuControlPacket(ORBU_KIND_PONG, udpKeyBytes, seqEcho)
+                            runCatching { hostUdp.send(java.net.DatagramPacket(pong, pong.size, pkt.socketAddress)) }
+                        }
+                    }
+                    is OrbuDecodedPacket.Kcp -> {
+                        synchronized(hostKcpLock) {
+                            if (hostKcp.input(dec.compoundKcp, now)) {
+                                val ordered = hostKcp.recv()
+                                val frames: List<String> = if (ordered != null) hostFrameDec.push(ordered) else emptyList()
+                                for (rf in frames) {
+                                    val v2 = E2eJson.decode<V2Frame>(rf, "v2.frame") ?: continue
+                                    val env = hostPieces.accept(v2.envelope) ?: continue
+                                    if (env.hdr.k == "hs") {
+                                        if (keysSaved == null) {
+                                            val hello = PlaintextEnvelope.read<HandshakeHello>(env, "hs")
+                                            if (hello.type == "hs1") {
+                                                val devPub = Crypto.fromBase64UrlFixed(hello.ePubD, Crypto.X25519_KEY_BYTES, "ePubD")
+                                                val hostKp = X25519KeyPair.generate()
+                                                val shared = Crypto.deriveSharedSecret(hostKp.privateRaw, devPub)
+                                                val keys = HandshakeE2e.deriveSessionKeys(shared, psk, hostKp.publicRaw, devPub)
+                                                devPubSaved = devPub
+                                                hostPubSaved = hostKp.publicRaw
+                                                keysSaved = keys
+                                                val macH = HandshakeE2e.handshakeMacFromHost(keys, hostKp.publicRaw, devPub)
+                                                val hs2Env = PlaintextEnvelope.build(
+                                                    "hs",
+                                                    room = hostId,
+                                                    from = hostId,
+                                                    to = deviceId,
+                                                    body = HandshakeAcceptBody("hs2", Crypto.toBase64Url(hostKp.publicRaw), Crypto.toBase64Url(macH)),
+                                                )
+                                                for (p in EnvelopePieces.fragment(hs2Env)) {
+                                                    val txt = E2eJson.json.encodeToString(V2Frame.serializer(), V2Frame("v2.frame", PROTOCOL_VERSION, p))
+                                                    hostKcp.send(encodeSessionP2pLengthPrefixedFrame(txt), now)
+                                                }
+                                            }
+                                        } else if (hostP2pChanRef.get() == null) {
+                                            val confirm = PlaintextEnvelope.read<HandshakeConfirmBody>(env, "hs")
+                                            val expectedMac = HandshakeE2e.handshakeMacFromDevice(keysSaved!!, hostPubSaved!!, devPubSaved!!)
+                                            if (Crypto.constantTimeEqual(Crypto.fromBase64Url(confirm.macD, "macD"), expectedMac)) {
+                                                val chan = E2eChannel(keysSaved!!, E2eChannel.ROLE_HOST)
+                                                hostP2pChanRef.set(chan)
+                                                for (msgJson in listOf(
+                                                    """{"type":"device.ready","protocolVersion":$PROTOCOL_VERSION,"deviceId":"$deviceId","runtimes":[],"hostFeatures":["device.features","host.p2p.v1"],"deviceFeatures":["host.p2p.v1"]}""",
+                                                    """{"type":"device.path","protocolVersion":$PROTOCOL_VERSION,"path":"p2p","rttMs":9}""",
+                                                )) {
+                                                    val sealed = chan.seal("data", hostId, hostId, deviceId, msgJson.toByteArray(Charsets.UTF_8), "ctl")
+                                                    for (p in EnvelopePieces.fragment(sealed)) {
+                                                        val txt = E2eJson.json.encodeToString(V2Frame.serializer(), V2Frame("v2.frame", PROTOCOL_VERSION, p))
+                                                        hostKcp.send(encodeSessionP2pLengthPrefixedFrame(txt), now)
+                                                    }
+                                                }
+                                                p2pPathAnnounced.set(true)
+                                            }
+                                        }
+                                    } else if (env.hdr.k == "data") {
+                                        val chan = hostP2pChanRef.get() ?: continue
+                                        val opened = chan.open(env) ?: continue
+                                        p2pReceived.add(opened.toString(Charsets.UTF_8))
+                                    }
+                                }
+                                hostKcp.flush(now)
+                            }
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        class WanRelayPeer(private val sendOfferOnOpen: Boolean) : okhttp3.WebSocketListener() {
+            val ready = java.util.concurrent.CountDownLatch(1)
+            @Volatile var socket: okhttp3.WebSocket? = null
+            private val kp = X25519KeyPair.generate()
+            private var keys: SessionKeys? = null
+            private var devPub: ByteArray? = null
+            private var chan: E2eChannel? = null
+            private val pieces = EnvelopeReassembler()
+
+            override fun onOpen(webSocket: okhttp3.WebSocket, response: okhttp3.Response) {
+                socket = webSocket
+            }
+
+            override fun onClosing(webSocket: okhttp3.WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
+            }
+
+            override fun onMessage(webSocket: okhttp3.WebSocket, text: String) {
+                if (text.contains("device.authenticate")) return
+                val envelope = pieces.accept(E2eJson.decode<V2Frame>(text, "v2.frame").envelope) ?: return
+                if (envelope.hdr.k == "hs") {
+                    if (keys == null) {
+                        val hello = PlaintextEnvelope.read<HandshakeHello>(envelope, "hs")
+                        devPub = Crypto.fromBase64Url(hello.ePubD, "ePubD")
+                        val derived = HandshakeE2e.deriveSessionKeys(
+                            Crypto.deriveSharedSecret(kp.privateRaw, devPub!!),
+                            psk,
+                            kp.publicRaw,
+                            devPub!!,
+                        )
+                        keys = derived
+                        sendEnv(
+                            PlaintextEnvelope.build(
+                                "hs",
+                                hostId,
+                                hostId,
+                                deviceId,
+                                HandshakeAcceptBody(
+                                    "hs2",
+                                    Crypto.toBase64Url(kp.publicRaw),
+                                    Crypto.toBase64Url(HandshakeE2e.handshakeMacFromHost(derived, kp.publicRaw, devPub!!)),
+                                ),
+                            ),
+                        )
+                    } else {
+                        val confirm = PlaintextEnvelope.read<HandshakeConfirmBody>(envelope, "hs")
+                        check(
+                            Crypto.constantTimeEqual(
+                                Crypto.fromBase64Url(confirm.macD, "macD"),
+                                HandshakeE2e.handshakeMacFromDevice(keys!!, kp.publicRaw, devPub!!),
+                            ),
+                        )
+                        chan = E2eChannel(keys!!, E2eChannel.ROLE_HOST)
+                        sendText(
+                            """{"type":"device.ready","protocolVersion":$PROTOCOL_VERSION,"deviceId":"$deviceId","runtimes":[],"hostFeatures":["device.features","host.p2p.v1"],"deviceFeatures":["host.p2p.v1"]}""",
+                        )
+                        ready.countDown()
+                    }
+                } else if (envelope.hdr.k == "data") {
+                    val raw = chan!!.open(envelope) ?: return
+                    val msgObj = runCatching { E2eJson.json.parseToJsonElement(raw.toString(Charsets.UTF_8)).jsonObject }.getOrNull() ?: return
+                    val t = (msgObj["type"] as? JsonPrimitive)?.content
+                    if (t == "host.p2p.open" && sendOfferOnOpen) {
+                        val sid = (msgObj["sessionId"] as? JsonPrimitive)?.content ?: return
+                        val reqId = (msgObj["requestId"] as? JsonPrimitive)?.content
+                        val offer = buildJsonObject {
+                            put("type", "host.p2p.offer")
+                            put("protocolVersion", PROTOCOL_VERSION)
+                            if (reqId != null) put("requestId", reqId)
+                            put("sessionId", sid)
+                            put("conv", conv)
+                            put("sessionKey", udpKeyB64)
+                            put("token", udpToken)
+                            put(
+                                "candidates",
+                                buildJsonArray {
+                                    add(
+                                        buildJsonObject {
+                                            put("address", "127.0.0.1")
+                                            put("port", hostPort)
+                                            put("family", "ipv4")
+                                        },
+                                    )
+                                },
+                            )
+                        }
+                        sendText(offer.toString())
+                    }
+                }
+            }
+
+            fun sendText(payload: String) {
+                sendEnv(chan!!.seal("data", hostId, hostId, deviceId, payload.toByteArray(Charsets.UTF_8), "ctl"))
+            }
+
+            private fun sendEnv(env: EnvelopeV2) {
+                for (piece in EnvelopePieces.fragment(env)) {
+                    socket?.send(E2eJson.json.encodeToString(V2Frame.serializer(), V2Frame("v2.frame", PROTOCOL_VERSION, piece)))
+                }
+            }
+        }
+
+        val relayServer = okhttp3.mockwebserver.MockWebServer()
+        val relay1 = WanRelayPeer(sendOfferOnOpen = true)
+        val relay2 = WanRelayPeer(sendOfferOnOpen = false)
+        relayServer.enqueue(okhttp3.mockwebserver.MockResponse().withWebSocketUpgrade(relay1))
+        relayServer.enqueue(okhttp3.mockwebserver.MockResponse().withWebSocketUpgrade(relay2))
+        relayServer.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(503))
+        relayServer.start()
+
+        val http = okhttp3.OkHttpClient()
+        val client = RelayClient(http)
+        val p2pSelected = java.util.concurrent.CountDownLatch(1)
+        val terminalClosed = java.util.concurrent.CountDownLatch(1)
+        val closedCount = java.util.concurrent.atomic.AtomicInteger(0)
+        client.onPathChanged = { path, _ ->
+            if (path == "p2p") p2pSelected.countDown()
+        }
+
+        try {
+            // Note: lanEndpoints is EMPTY (WAN / Cellular device with zero cached LAN endpoints)!
+            client.connect(
+                DeviceCredential("ws://127.0.0.1:${relayServer.port}", deviceId, "wan-secret"),
+                onMessage = { _, _ -> },
+                onOpen = {},
+                onClosed = {
+                    closedCount.incrementAndGet()
+                    terminalClosed.countDown()
+                },
+                e2eOptions = E2eConnectOptions(
+                    hostId,
+                    deviceId,
+                    X25519KeyPair.generate(),
+                    pskRoot = psk,
+                    lanEndpoints = emptyList(),
+                ),
+            )
+            assertTrue("Initial Relay WS ready", relay1.ready.await(4, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue("WAN P2P path selected", p2pSelected.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals("p2p", client.activePath)
+
+            // 1. Relay WebSocket drops while WAN P2P is active and lanEndpoints is empty!
+            relay1.socket!!.close(1000, "wan relay transient drop")
+            Thread.sleep(250L)
+
+            // Established WAN P2P MUST stay alive (0 onClosed callbacks, E2E still ready, messages still route over P2P)!
+            assertEquals(0, closedCount.get())
+            assertTrue(client.hasE2eChannel())
+            assertEquals("p2p", client.activePath)
+            assertTrue(client.sendDeviceMessage(buildJsonObject { put("type", "wan-p2p-survives-relay-drop") }))
+            val overP2p = p2pReceived.poll(3, java.util.concurrent.TimeUnit.SECONDS)
+            assertNotNull("Expected outbound message to deliver over surviving WAN P2P", overP2p)
+            assertTrue(overP2p!!.contains("wan-p2p-survives-relay-drop"))
+
+            // 2. Relay automatically reconnects in the background without disrupting the active WAN P2P path!
+            assertTrue("Expected background Relay reconnect while WAN P2P stayed active", relay2.ready.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals("p2p", client.activePath)
+            assertEquals(0, closedCount.get())
+
+            // 3. When P2P is torn down (e.g. backgrounded) AND Relay then drops unrecoverably (503), terminal close fires cleanly!
+            client.setForegroundActive(false)
+            Thread.sleep(150L)
+            relay2.socket!!.close(1000, "terminal outage")
+            assertTrue("Expected terminal onClosed when both P2P and Relay are down", terminalClosed.await(4, java.util.concurrent.TimeUnit.SECONDS))
+            assertFalse(client.hasE2eChannel())
+        } finally {
+            hostRunning.set(false)
+            client.disconnect()
+            relay1.socket?.close(1000, "done")
+            relay2.socket?.close(1000, "done")
+            runCatching { relayServer.close() }
+            runCatching { hostUdp.close() }
+            hostUdpWorker.join(1_000)
+            http.dispatcher.executorService.shutdownNow()
+            http.connectionPool.evictAll()
+        }
+    }
 }

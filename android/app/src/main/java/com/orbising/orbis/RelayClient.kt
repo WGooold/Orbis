@@ -501,8 +501,8 @@ class RelayClient internal constructor(
                 }
                 if (activePath != "lan" && activePath != "p2p") activePath = null
                 notifyE2eState(hasE2eChannel())
-                if (lanEndpoints.isNotEmpty() && connection.options.pskRoot != null) {
-                    // LAN has an independent lifetime: even a failed initial Relay dial must not cancel it.
+                if ((lanEndpoints.isNotEmpty() || p2p?.isReady == true) && connection.options.pskRoot != null) {
+                    // Direct paths (LAN or established Session P2P) have an independent lifetime: keep them running while Relay reconnects.
                     relayReconnect?.cancel()
                     relayReconnect = reconnectScope.launch {
                         delay(2_000)
@@ -513,10 +513,13 @@ class RelayClient internal constructor(
                         }
                     }
                 } else {
+                    stopP2pTransportAsyncLocked(sendCloseNotice = false, reason = "relay_reset")
+                    activePath = null
                     synchronized(connection.lock) { connection.disconnected = true }
                     e2e = null
                     messageSink = null
                     binarySink = null
+                    notifyE2eState(false)
                     onClosed(reason)
                 }
             }

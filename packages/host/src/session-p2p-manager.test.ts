@@ -33,6 +33,8 @@ import {
   encodeUdpKcpDatagram,
 } from "./index.js";
 import { SessionP2pManager } from "./session-p2p-manager.js";
+import type { PathSink } from "./device-link.js";
+import { RemoteDesktopUdpTransport } from "./remote-desktop-udp.js";
 
 /**
  * Verifies ADR-0122 end-to-end foreground P2P session transport over real OS UDP sockets:
@@ -866,7 +868,7 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
     let nowMs = 5_000;
     const psk = randomBytes(32);
     const signaling: Array<Record<string, unknown>> = [];
-    let activeSink: ((rawFrame: string) => void) & { backlog?: () => number } | undefined;
+    let activeSink: PathSink | undefined;
     const hostInbox: Array<Record<string, unknown>> = [];
     let hostP2pChannel: E2eChannel | undefined;
     const hostReassembler = new EnvelopeReassembler();
@@ -880,7 +882,7 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
         stunServers: false,
         natPmpGateway: false,
       },
-      resolveDevice: () => true,
+      resolveDevice: () => ({ deviceId: "phone-1" }),
       sendSignaling: (_did, msg) => signaling.push(msg as unknown as Record<string, unknown>),
       onEnvelope: (_did, env, sink) => {
         activeSink = sink;
@@ -913,7 +915,6 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
     try {
       await manager.handleOpen("phone-1", {
         type: "host.p2p.open",
-        protocolVersion: PROTOCOL_VERSION,
         requestId: "req-grace-1",
         sessionId: "orbis-p2p:grace-test-1",
         maxUdpDatagramBytes: 1472,
@@ -986,32 +987,21 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
       // 2. Hold client ACKs, send a 6 KB frame so Host flushes oversized (>1200B UDP / >1164B KCP) segments into sndBuf!
       holdClientAcks = true;
       inboundToClient.length = 0;
-      const bigPayload = JSON.stringify({
-        type: "v2.frame",
-        protocolVersion: PROTOCOL_VERSION,
-        envelope: {
-          v: 2,
-          hdr: { k: "data", room: "room-1", from: "host-1", to: "phone-1", n: 1, ch: "msg" },
-          ct: "A".repeat(6_000),
-        },
+      activeSink!({
+        v: 2,
+        hdr: { k: "data", room: "room-1", from: "host-1", to: "phone-1", n: 1, ch: "msg" },
+        ct: "A".repeat(6_000),
       });
-      activeSink!(bigPayload);
       await vi.waitFor(() => expect(inboundToClient.some((p) => p.length > 1200)).toBe(true));
 
       // 3. Advance simulated clock by 1,100ms (>= 45% of 2,400ms active stall) so Host calls stepDownToBaselineMtu()
       // while oversized segments are STILL in-flight! Session MUST stay alive inside the 650ms grace window!
       nowMs += 1_100;
-      activeSink!(
-        JSON.stringify({
-          type: "v2.frame",
-          protocolVersion: PROTOCOL_VERSION,
-          envelope: {
-            v: 2,
-            hdr: { k: "data", room: "room-1", from: "host-1", to: "phone-1", n: 2, ch: "ctl" },
-            ct: "B".repeat(64),
-          },
-        }),
-      );
+      activeSink!({
+        v: 2,
+        hdr: { k: "data", room: "room-1", from: "host-1", to: "phone-1", n: 2, ch: "ctl" },
+        ct: "B".repeat(64),
+      });
       expect(manager.hasSession("phone-1")).toBe(true);
       expect(signaling.some((m) => m.type === "host.p2p.close")).toBe(false);
 
@@ -1045,7 +1035,7 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
         stunServers: false,
         natPmpGateway: false,
       },
-      resolveDevice: () => true,
+      resolveDevice: () => ({ deviceId: "phone-1" }),
       sendSignaling: (_did, msg) => signaling.push(msg as unknown as Record<string, unknown>),
       onEnvelope: () => {},
       onDeviceOffline: () => {},
@@ -1063,7 +1053,6 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
       signaling.length = 0;
       await manager.handleOpen("phone-1", {
         type: "host.p2p.open",
-        protocolVersion: PROTOCOL_VERSION,
         requestId: `req-${sessionId}`,
         sessionId,
         candidates: [{ address: "127.0.0.1", port: clientPort, family: "ipv4" }],
@@ -1138,7 +1127,6 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
       const sid3 = "orbis-p2p:uplink-stall-3";
       await manager.handleOpen("phone-1", {
         type: "host.p2p.open",
-        protocolVersion: PROTOCOL_VERSION,
         requestId: "req-uplink-3",
         sessionId: sid3,
         candidates: [{ address: "127.0.0.1", port: clientPort, family: "ipv4" }],
@@ -1154,6 +1142,72 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
       await openAndEstablishHs1("orbis-p2p:uplink-recovered");
       expect(manager.hasSession("phone-1")).toBe(true);
     } finally {
+      manager.closeAll();
+    }
+  });
+
+  it("cancels in-flight handleOpen cleanly without emitting ghost host.p2p.offer when host.p2p.close arrives during async UDP creation", async () => {
+    const signaling: Array<Record<string, unknown>> = [];
+    const manager = new SessionP2pManager({
+      udpOptions: {
+        bindAddress: "127.0.0.1",
+        bindAddress6: false,
+        includeLoopbackCandidates: true,
+        stunServers: false,
+        natPmpGateway: false,
+      },
+      resolveDevice: () => ({ deviceId: "phone-1" }),
+      sendSignaling: (_did, msg) => signaling.push(msg as unknown as Record<string, unknown>),
+      onEnvelope: () => {},
+      onDeviceOffline: () => {},
+    });
+
+    const origCreate = RemoteDesktopUdpTransport.create.bind(RemoteDesktopUdpTransport);
+    let notifyCreateEntered!: () => void;
+    const createEntered = new Promise<void>((res) => {
+      notifyCreateEntered = res;
+    });
+    let releaseCreate!: () => void;
+    const createGate = new Promise<void>((res) => {
+      releaseCreate = res;
+    });
+    let createdUdpCloseSpy: ReturnType<typeof vi.spyOn> | undefined;
+
+    const createSpy = vi
+      .spyOn(RemoteDesktopUdpTransport, "create")
+      .mockImplementation(async (opts) => {
+        notifyCreateEntered();
+        await createGate;
+        const transport = await origCreate(opts);
+        createdUdpCloseSpy = vi.spyOn(transport, "close");
+        return transport;
+      });
+
+    try {
+      const sid = "orbis-p2p:cancelled-inflight-01";
+      const openTask = manager.handleOpen("phone-1", {
+        type: "host.p2p.open",
+        requestId: "req-cancel-inflight",
+        sessionId: sid,
+        candidates: [{ address: "127.0.0.1", port: 54321, family: "ipv4" }],
+      });
+
+      await createEntered;
+      // Device backgrounds / cancels the exact session while Host is still awaiting initial STUN/UDP creation!
+      manager.handleClose("phone-1", {
+        type: "host.p2p.close",
+        sessionId: sid,
+        reason: "background",
+      });
+
+      releaseCreate();
+      await openTask;
+
+      expect(createdUdpCloseSpy).toHaveBeenCalledTimes(1);
+      expect(signaling.some((m) => m.type === "host.p2p.offer")).toBe(false);
+      expect(manager.hasSession("phone-1")).toBe(false);
+    } finally {
+      createSpy.mockRestore();
       manager.closeAll();
     }
   });

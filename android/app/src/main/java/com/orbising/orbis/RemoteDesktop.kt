@@ -3519,6 +3519,13 @@ internal class RemoteDesktopDecoder(
     private val onLosslessTilesInvalidated: (sessionId: String) -> Unit = {},
     private val onLosslessTile: (sessionId: String, tile: RemoteDesktopRenderedLosslessTile) -> Unit = { _, _ -> },
     private val onSurfaceBroken: () -> Unit = {},
+    private val decodePngTileImage: (pngBytes: ByteArray, tileW: Int, tileH: Int) -> Pair<ImageBitmap, Int>? = { pngBytes, tileW, tileH ->
+        runCatching {
+            BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
+        }.getOrNull()?.let { bmp ->
+            bmp.asImageBitmap() to bmp.allocationByteCount.coerceAtLeast(tileW * tileH * 4)
+        }
+    },
 ) {
     private val executor = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "orbis-remote-desktop-decoder").apply { isDaemon = true }
@@ -3552,7 +3559,11 @@ internal class RemoteDesktopDecoder(
     private var consecutiveUnrenderedKeyframes = 0
     private var consecutiveUnrenderedFrames = 0
     private var lastProcessedSeq = -1L
-    @Volatile private var pendingOutputSeq = -1L
+    private var pendingOutputSeq = -1L
+    private var deferredDrainGeneration = 0L
+    private val pendingDeferredTiles = ArrayList<RemoteDesktopMediaFrame>(8)
+    private val shedInvalidationPending = AtomicBoolean(false)
+    private val latestShedSeq = java.util.concurrent.atomic.AtomicLong(-1L)
     private var appliedTileVideoSeq = -1L
     private val appliedTileSeqs = HashSet<Long>()
     private var lastDecodedH264Seq = -1L
@@ -3561,8 +3572,7 @@ internal class RemoteDesktopDecoder(
 
     fun resetForSession(sessionId: String?, clearSurface: Boolean = false) {
         if (closed.get()) return
-        currentVideoSeq = -1L
-        pendingOutputSeq = -1L
+        latestShedSeq.set(-1L)
         executor.execute {
             releaseCodecInternal()
             if (clearSurface) {
@@ -3577,6 +3587,8 @@ internal class RemoteDesktopDecoder(
             consecutiveUnrenderedFrames = 0
             lastProcessedSeq = -1L
             pendingOutputSeq = -1L
+            deferredDrainGeneration += 1L
+            pendingDeferredTiles.clear()
             appliedTileVideoSeq = -1L
             appliedTileSeqs.clear()
             lastDecodedH264Seq = -1L
@@ -3597,6 +3609,9 @@ internal class RemoteDesktopDecoder(
             releaseCodecInternal()
             surface = nextSurface
             waitingForKeyframe = true
+            pendingOutputSeq = -1L
+            deferredDrainGeneration += 1L
+            pendingDeferredTiles.clear()
             lastDecodedH264Seq = -1L
             val sid = activeSessionId
             if (nextSurface != null && nextSurface.isValid && sid != null) {
@@ -3629,6 +3644,9 @@ internal class RemoteDesktopDecoder(
             releaseCodecInternal()
             surface = candidate
             waitingForKeyframe = true
+            pendingOutputSeq = -1L
+            deferredDrainGeneration += 1L
+            pendingDeferredTiles.clear()
             lastDecodedH264Seq = -1L
             val sid = activeSessionId
             if (sid != null) {
@@ -3661,6 +3679,9 @@ internal class RemoteDesktopDecoder(
             releaseCodecInternal()
             surface = null
             waitingForKeyframe = true
+            pendingOutputSeq = -1L
+            deferredDrainGeneration += 1L
+            pendingDeferredTiles.clear()
             lastDecodedH264Seq = -1L
         }
     }
@@ -3676,9 +3697,28 @@ internal class RemoteDesktopDecoder(
             // Absorb normal 60fps Wi-Fi frame bursts; only shed when queue exceeds ~530ms of backlog.
             queuedTasks.decrementAndGet()
             if (shedVideoFrame) {
-                currentVideoSeq = -1L
-                pendingOutputSeq = -1L
-                onLosslessTilesInvalidated(sessionId)
+                latestShedSeq.accumulateAndGet(frame.seq, ::maxOf)
+                if (shedInvalidationPending.compareAndSet(false, true)) {
+                    runCatching {
+                        executor.execute {
+                            shedInvalidationPending.set(false)
+                            if (closed.get() || (activeSessionId != null && activeSessionId != sessionId)) return@execute
+                            val droppedSeq = latestShedSeq.getAndSet(-1L)
+                            if (droppedSeq > lastProcessedSeq) {
+                                lastProcessedSeq = droppedSeq
+                                currentVideoSeq = -1L
+                                pendingOutputSeq = -1L
+                                deferredDrainGeneration += 1L
+                                pendingDeferredTiles.clear()
+                                waitingForKeyframe = true
+                                onLosslessTilesInvalidated(sessionId)
+                                onFrameAck(sessionId, droppedSeq, 0.0, true, false)
+                            }
+                        }
+                    }.onFailure {
+                        shedInvalidationPending.set(false)
+                    }
+                }
             }
             return
         }
@@ -3707,6 +3747,15 @@ internal class RemoteDesktopDecoder(
             val activeVideoSeq = currentVideoSeq
             if (activeVideoSeq < 0L || tilePayload.baseVideoSeq != activeVideoSeq) {
                 if (
+                    activeVideoSeq < 0L &&
+                    pendingOutputSeq >= 0L &&
+                    tilePayload.baseVideoSeq == pendingOutputSeq &&
+                    pendingDeferredTiles.size < 32
+                ) {
+                    pendingDeferredTiles.add(frame)
+                    return
+                }
+                if (
                     shouldRequestKeyframeOnAheadLosslessTile(
                         waitingForKeyframe = waitingForKeyframe,
                         pendingOutputSeq = pendingOutputSeq,
@@ -3726,9 +3775,7 @@ internal class RemoteDesktopDecoder(
             if (!appliedTileSeqs.add(frame.seq)) {
                 return
             }
-            val bitmap = runCatching {
-                BitmapFactory.decodeByteArray(tilePayload.pngBytes, 0, tilePayload.pngBytes.size)
-            }.getOrNull() ?: return
+            val (tileImage, approxBytes) = decodePngTileImage(tilePayload.pngBytes, tilePayload.tileW, tilePayload.tileH) ?: return
             if (currentVideoSeq != tilePayload.baseVideoSeq) {
                 return
             }
@@ -3742,8 +3789,8 @@ internal class RemoteDesktopDecoder(
                     tileY = tilePayload.tileY,
                     tileW = tilePayload.tileW,
                     tileH = tilePayload.tileH,
-                    image = bitmap.asImageBitmap(),
-                    approxBytes = bitmap.allocationByteCount.coerceAtLeast(tilePayload.tileW * tilePayload.tileH * 4),
+                    image = tileImage,
+                    approxBytes = approxBytes,
                 ),
             )
             return
@@ -3758,6 +3805,8 @@ internal class RemoteDesktopDecoder(
         // Invalidate stale base seq and lossless tiles until the new frame is actually rendered.
         currentVideoSeq = -1L
         pendingOutputSeq = -1L
+        deferredDrainGeneration += 1L
+        pendingDeferredTiles.clear()
         onLosslessTilesInvalidated(sessionId)
 
         if (frame.codec == "jpeg") {
@@ -3859,7 +3908,13 @@ internal class RemoteDesktopDecoder(
                     return
                 }
                 pendingOutputSeq = frame.seq
-                scheduleDeferredOutputDrain(sessionId, codec, frame.width, frame.height)
+                scheduleDeferredOutputDrain(
+                    sessionId = sessionId,
+                    expectedCodec = codec,
+                    width = frame.width,
+                    height = frame.height,
+                    expectedGen = deferredDrainGeneration,
+                )
             } else {
                 consecutiveUnrenderedKeyframes = 0
                 consecutiveUnrenderedFrames = 0
@@ -3905,19 +3960,68 @@ internal class RemoteDesktopDecoder(
         codec.queueInputBuffer(inputIndex, 0, frame.data.size, frame.timestampMs * 1_000L, flags)
     }
 
-    private fun scheduleDeferredOutputDrain(
+    internal fun runOnDecoderExecutorForTesting(block: () -> Unit) {
+        executor.execute(block)
+    }
+
+    internal fun simulateDeferredVideoFrameForTesting(
         sessionId: String,
-        expectedCodec: MediaCodec,
+        seq: Long,
         width: Int,
         height: Int,
+        drainAttemptFn: (attempt: Int) -> Boolean,
+    ) {
+        executor.execute {
+            activeSessionId = sessionId
+            waitingForKeyframe = false
+            lastProcessedSeq = seq
+            lastDecodedH264Seq = seq
+            currentVideoSeq = -1L
+            pendingOutputSeq = seq
+            deferredDrainGeneration += 1L
+            pendingDeferredTiles.clear()
+            onLosslessTilesInvalidated(sessionId)
+            scheduleDeferredOutputDrain(
+                sessionId = sessionId,
+                expectedCodec = null,
+                width = width,
+                height = height,
+                expectedGen = deferredDrainGeneration,
+                drainOverride = drainAttemptFn,
+            )
+        }
+    }
+
+    private fun scheduleDeferredOutputDrain(
+        sessionId: String,
+        expectedCodec: MediaCodec?,
+        width: Int,
+        height: Int,
+        expectedGen: Long,
         attempt: Int = 1,
+        drainOverride: ((attempt: Int) -> Boolean)? = null,
     ) {
         if (closed.get() || attempt > 3) return
         runCatching {
             executor.schedule(
                 {
-                    if (closed.get() || activeSessionId != sessionId || mediaCodec !== expectedCodec) return@schedule
-                    val drained = runCatching { drainOutputBuffers(expectedCodec, firstTimeoutUs = 8_000L) }.getOrDefault(false)
+                    if (
+                        closed.get() ||
+                        activeSessionId != sessionId ||
+                        (expectedCodec != null && mediaCodec !== expectedCodec) ||
+                        deferredDrainGeneration != expectedGen
+                    ) {
+                        return@schedule
+                    }
+                    val drained = runCatching {
+                        if (drainOverride != null) {
+                            drainOverride(attempt)
+                        } else if (expectedCodec != null) {
+                            drainOutputBuffers(expectedCodec, firstTimeoutUs = 8_000L)
+                        } else {
+                            false
+                        }
+                    }.getOrDefault(false)
                     if (drained) {
                         consecutiveUnrenderedKeyframes = 0
                         consecutiveUnrenderedFrames = 0
@@ -3932,8 +4036,32 @@ internal class RemoteDesktopDecoder(
                             onVideoFramePresented(sessionId, presentedSeq)
                         }
                         onVideoGeometry(width, height, "h264")
+                        if (presentedSeq >= 0L && pendingDeferredTiles.isNotEmpty()) {
+                            val replay = ArrayList(pendingDeferredTiles)
+                            pendingDeferredTiles.clear()
+                            for (tileFrame in replay) {
+                                decodeInternal(sessionId, tileFrame)
+                            }
+                        }
                     } else if (attempt < 3) {
-                        scheduleDeferredOutputDrain(sessionId, expectedCodec, width, height, attempt + 1)
+                        scheduleDeferredOutputDrain(
+                            sessionId = sessionId,
+                            expectedCodec = expectedCodec,
+                            width = width,
+                            height = height,
+                            expectedGen = expectedGen,
+                            attempt = attempt + 1,
+                            drainOverride = drainOverride,
+                        )
+                    } else {
+                        val stalledSeq = pendingOutputSeq
+                        pendingOutputSeq = -1L
+                        pendingDeferredTiles.clear()
+                        waitingForKeyframe = true
+                        lastDecodedH264Seq = -1L
+                        if (stalledSeq >= 0L) {
+                            onFrameAck(sessionId, maxOf(lastProcessedSeq, stalledSeq), 0.0, true, false)
+                        }
                     }
                 },
                 15L,

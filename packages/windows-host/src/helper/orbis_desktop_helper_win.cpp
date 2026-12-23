@@ -1892,6 +1892,42 @@ public:
 
     ID3D11Device* device() const { return device_.get(); }
     ID3D11DeviceContext* context() const { return context_.get(); }
+
+    bool initDeviceOnlyForSelfTest() {
+        shutdown();
+        static constexpr D3D_FEATURE_LEVEL kLevels[] = {
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_10_0,
+        };
+        D3D_FEATURE_LEVEL levelOut{};
+        HRESULT hr = D3D11CreateDevice(
+            nullptr,
+            D3D_DRIVER_TYPE_HARDWARE,
+            nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            kLevels,
+            static_cast<UINT>(std::size(kLevels)),
+            D3D11_SDK_VERSION,
+            device_.put(),
+            &levelOut,
+            context_.put());
+        if (FAILED(hr) || !device_ || !context_) {
+            hr = D3D11CreateDevice(
+                nullptr,
+                D3D_DRIVER_TYPE_WARP,
+                nullptr,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                kLevels,
+                static_cast<UINT>(std::size(kLevels)),
+                D3D11_SDK_VERSION,
+                device_.put(),
+                &levelOut,
+                context_.put());
+        }
+        return SUCCEEDED(hr) && static_cast<bool>(device_) && static_cast<bool>(context_);
+    }
     LUID adapterLuid() const { return adapterLuid_; }
     UINT vendorId() const { return vendorId_; }
     HRESULT lastDuplicateHr() const { return lastDuplicateHr_; }
@@ -3675,6 +3711,35 @@ private:
 
 // ── Stream Controller ──
 
+bool isLosslessBgraCacheHit(
+    const std::optional<uint32_t>& cachedSeq,
+    uint32_t baseVideoSeq,
+    int cachedW,
+    int cachedH,
+    size_t cachedByteLen,
+    int validX0,
+    int validY0,
+    int validX1,
+    int validY1,
+    int outW,
+    int outH,
+    int reqX0,
+    int reqY0,
+    int reqX1,
+    int reqY1) {
+    if (outW <= 0 || outH <= 0 || reqX1 <= reqX0 || reqY1 <= reqY0) return false;
+    const size_t fullBytes = static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4;
+    return cachedSeq.has_value() &&
+        *cachedSeq == baseVideoSeq &&
+        cachedW == outW &&
+        cachedH == outH &&
+        cachedByteLen == fullBytes &&
+        reqX0 >= validX0 &&
+        reqY0 >= validY0 &&
+        reqX1 <= validX1 &&
+        reqY1 <= validY1;
+}
+
 class StreamController {
 public:
     explicit StreamController(PacketWriter& writer) : writer_(writer), audioCapturer_(writer) {}
@@ -4040,6 +4105,10 @@ private:
         std::optional<uint32_t> losslessBgraSeq;
         int losslessBgraW = 0;
         int losslessBgraH = 0;
+        int losslessBgraValidX0 = 0;
+        int losslessBgraValidY0 = 0;
+        int losslessBgraValidX1 = 0;
+        int losslessBgraValidY1 = 0;
         std::vector<uint8_t> tilePngBytes;
         std::vector<uint8_t> tilePayloadBuf;
         int gridCols = 0;
@@ -4132,10 +4201,13 @@ private:
                 losslessBgraSeq.reset();
                 losslessBgraW = 0;
                 losslessBgraH = 0;
+                losslessBgraValidX0 = losslessBgraValidY0 = losslessBgraValidX1 = losslessBgraValidY1 = 0;
             } else if (forceKeyframe || (losslessTiles && !prevLosslessTiles)) {
                 ensureDirtyGrid(outW, outH, true);
                 losslessPending = true;
                 nextLosslessPassMs = 0;
+                losslessBgraSeq.reset();
+                losslessBgraValidX0 = losslessBgraValidY0 = losslessBgraValidX1 = losslessBgraValidY1 = 0;
                 if (lastMotionMs == 0) {
                     lastMotionMs = monotonicMillis();
                 }
@@ -4314,36 +4386,51 @@ private:
                     const uint32_t baseVideoSeq = *lastEmittedVideoSeq;
                     const bool havePixels = [&]() -> bool {
                         if (maxCx < minCx || maxCy < minCy) return false;
-                        const size_t fullBytes = static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4;
-                        if (losslessBgraSeq.has_value() &&
-                            *losslessBgraSeq == baseVideoSeq &&
-                            losslessBgraW == outW &&
-                            losslessBgraH == outH &&
-                            losslessBgra.size() == fullBytes) {
+                        const int reqX0 = std::max(0, minCx * kLosslessCellPx - kLosslessCollarPx);
+                        const int reqY0 = std::max(0, minCy * kLosslessCellPx - kLosslessCollarPx);
+                        const int reqX1 = std::min(outW, (maxCx + 1) * kLosslessCellPx + kLosslessCollarPx);
+                        const int reqY1 = std::min(outH, (maxCy + 1) * kLosslessCellPx + kLosslessCollarPx);
+                        if (isLosslessBgraCacheHit(
+                                losslessBgraSeq,
+                                baseVideoSeq,
+                                losslessBgraW,
+                                losslessBgraH,
+                                losslessBgra.size(),
+                                losslessBgraValidX0,
+                                losslessBgraValidY0,
+                                losslessBgraValidX1,
+                                losslessBgraValidY1,
+                                outW,
+                                outH,
+                                reqX0,
+                                reqY0,
+                                reqX1,
+                                reqY1)) {
                             return true;
                         }
                         if (ID3D11Texture2D* lastGpu = dxgi.lastGpuTexture()) {
-                            const int subX0 = std::max(0, minCx * kLosslessCellPx - kLosslessCollarPx);
-                            const int subY0 = std::max(0, minCy * kLosslessCellPx - kLosslessCollarPx);
-                            const int subX1 = std::min(outW, (maxCx + 1) * kLosslessCellPx + kLosslessCollarPx);
-                            const int subY1 = std::min(outH, (maxCy + 1) * kLosslessCellPx + kLosslessCollarPx);
-                            const int64_t subArea = static_cast<int64_t>(subX1 - subX0) * static_cast<int64_t>(subY1 - subY0);
+                            const int64_t subArea = static_cast<int64_t>(reqX1 - reqX0) * static_cast<int64_t>(reqY1 - reqY0);
                             const int64_t fullArea = static_cast<int64_t>(outW) * static_cast<int64_t>(outH);
-                            const bool ok = (subArea * 2 < fullArea)
+                            const bool useSubrect = (subArea * 2 < fullArea);
+                            const bool ok = useSubrect
                                 ? dxgi.readbackScaledSubrectBgra(
                                       lastGpu,
                                       outW,
                                       outH,
-                                      subX0,
-                                      subY0,
-                                      subX1 - subX0,
-                                      subY1 - subY0,
+                                      reqX0,
+                                      reqY0,
+                                      reqX1 - reqX0,
+                                      reqY1 - reqY0,
                                       losslessBgra)
                                 : dxgi.readbackScaledBgra(lastGpu, outW, outH, losslessBgra);
                             if (ok) {
                                 losslessBgraSeq = baseVideoSeq;
                                 losslessBgraW = outW;
                                 losslessBgraH = outH;
+                                losslessBgraValidX0 = useSubrect ? reqX0 : 0;
+                                losslessBgraValidY0 = useSubrect ? reqY0 : 0;
+                                losslessBgraValidX1 = useSubrect ? reqX1 : outW;
+                                losslessBgraValidY1 = useSubrect ? reqY1 : outH;
                             }
                             return ok;
                         }
@@ -4352,6 +4439,10 @@ private:
                             losslessBgraSeq = baseVideoSeq;
                             losslessBgraW = outW;
                             losslessBgraH = outH;
+                            losslessBgraValidX0 = 0;
+                            losslessBgraValidY0 = 0;
+                            losslessBgraValidX1 = outW;
+                            losslessBgraValidY1 = outH;
                             return true;
                         }
                         return false;
@@ -6256,8 +6347,84 @@ int runSelfTestEncode() {
         return 8;
     }
 
+    // Verify 4K (3840x2160) D3D11 GPU partial subrect readback -> full-grid cache miss upgrade (zero black-tile corruption)
+    DxgiDuplicator selfDxgi;
+    if (!selfDxgi.initDeviceOnlyForSelfTest()) {
+        std::fprintf(stderr, "Failed to initialize D3D11 device for subrect readback self-test\n");
+        return 9;
+    }
+    constexpr int k4kW = 3840;
+    constexpr int k4kH = 2160;
+    std::vector<uint8_t> init4k(static_cast<size_t>(k4kW) * static_cast<size_t>(k4kH) * 4);
+    for (int y = 0; y < k4kH; ++y) {
+        uint8_t* row = init4k.data() + static_cast<size_t>(y) * static_cast<size_t>(k4kW) * 4;
+        for (int x = 0; x < k4kW; ++x) {
+            row[x * 4 + 0] = static_cast<uint8_t>(40 + ((x + y) % 180)); // B
+            row[x * 4 + 1] = static_cast<uint8_t>(50 + ((x * 3) % 170)); // G
+            row[x * 4 + 2] = static_cast<uint8_t>(60 + ((y * 5) % 160)); // R
+            row[x * 4 + 3] = 255;                                        // A
+        }
+    }
+    D3D11_TEXTURE2D_DESC texDesc{};
+    texDesc.Width = k4kW;
+    texDesc.Height = k4kH;
+    texDesc.MipLevels = 1;
+    texDesc.ArraySize = 1;
+    texDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    texDesc.SampleDesc.Count = 1;
+    texDesc.Usage = D3D11_USAGE_DEFAULT;
+    texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA subData{};
+    subData.pSysMem = init4k.data();
+    subData.SysMemPitch = static_cast<UINT>(k4kW * 4);
+    ComPtr<ID3D11Texture2D> gpuTex4k;
+    if (FAILED(selfDxgi.device()->CreateTexture2D(&texDesc, &subData, gpuTex4k.put())) || !gpuTex4k) {
+        std::fprintf(stderr, "Failed to create 3840x2160 D3D11 texture\n");
+        return 10;
+    }
+
+    std::vector<uint8_t> losslessBgra(static_cast<size_t>(k4kW) * static_cast<size_t>(k4kH) * 4, 0);
+    if (!selfDxgi.readbackScaledSubrectBgra(gpuTex4k.get(), k4kW, k4kH, 0, 0, 288, 288, losslessBgra)) {
+        std::fprintf(stderr, "4K D3D11 readbackScaledSubrectBgra failed\n");
+        return 11;
+    }
+    std::optional<uint32_t> cachedSeq = 42U;
+    int validX0 = 0, validY0 = 0, validX1 = 288, validY1 = 288;
+    // Subrect inside (0,0,288,288) MUST hit cache; full-frame (0,0,3840,2160) MUST miss so black pixels outside subrect are never served!
+    if (!isLosslessBgraCacheHit(cachedSeq, 42U, k4kW, k4kH, losslessBgra.size(), validX0, validY0, validX1, validY1, k4kW, k4kH, 0, 0, 272, 272)) {
+        std::fprintf(stderr, "Expected cache hit for contained subrect (0,0,272,272)\n");
+        return 12;
+    }
+    if (isLosslessBgraCacheHit(cachedSeq, 42U, k4kW, k4kH, losslessBgra.size(), validX0, validY0, validX1, validY1, k4kW, k4kH, 0, 0, k4kW, k4kH)) {
+        std::fprintf(stderr, "Expected cache miss when full 4K grid exceeds partial subrect valid box!\n");
+        return 13;
+    }
+    // Verify far bottom-right pixel WAS still 0x00 before full readback upgrade, then matches exact GPU pixel after upgrade:
+    const size_t farOff = (static_cast<size_t>(2000) * static_cast<size_t>(k4kW) + 3600) * 4;
+    if (losslessBgra[farOff] != 0 || losslessBgra[farOff + 1] != 0 || losslessBgra[farOff + 2] != 0) {
+        std::fprintf(stderr, "Unexpected pre-upgrade pixel state outside subrect\n");
+        return 14;
+    }
+    if (!selfDxgi.readbackScaledBgra(gpuTex4k.get(), k4kW, k4kH, losslessBgra)) {
+        std::fprintf(stderr, "4K D3D11 readbackScaledBgra upgrade failed\n");
+        return 15;
+    }
+    validX0 = 0; validY0 = 0; validX1 = k4kW; validY1 = k4kH;
+    if (!isLosslessBgraCacheHit(cachedSeq, 42U, k4kW, k4kH, losslessBgra.size(), validX0, validY0, validX1, validY1, k4kW, k4kH, 0, 0, k4kW, k4kH)) {
+        std::fprintf(stderr, "Expected cache hit after full 4K readback upgrade\n");
+        return 16;
+    }
+    if (losslessBgra[farOff] != init4k[farOff] ||
+        losslessBgra[farOff + 1] != init4k[farOff + 1] ||
+        losslessBgra[farOff + 2] != init4k[farOff + 2]) {
+        std::fprintf(stderr, "4K bottom-right quadrant pixel mismatch after upgrade!\n");
+        return 17;
+    }
+    selfDxgi.shutdown();
+
     JsonValue::Object report;
     report["ok"] = true;
+    report["d3d11SubrectUpgrade4kVerified"] = true;
     report["platform"] = "win32";
     report["codec"] = "h264";
     report["audioOrbaBytes"] = orba.size();

@@ -2246,6 +2246,139 @@ class RemoteDesktopTest {
         )
     }
 
+    @Test
+    fun deferredOutputDrainReplaysEarlyLosslessTilesRecoversOnTimeoutAndCoalescesShedVideoFrames() {
+        val dummyImage = java.lang.reflect.Proxy.newProxyInstance(
+            androidx.compose.ui.graphics.ImageBitmap::class.java.classLoader,
+            arrayOf(androidx.compose.ui.graphics.ImageBitmap::class.java),
+        ) { _, method, _ ->
+            when (method.returnType) {
+                Int::class.javaPrimitiveType -> 1
+                Boolean::class.javaPrimitiveType -> false
+                else -> null
+            }
+        } as androidx.compose.ui.graphics.ImageBitmap
+
+        val presentedSeqs = java.util.concurrent.CopyOnWriteArrayList<Long>()
+        val appliedTiles = java.util.concurrent.CopyOnWriteArrayList<RemoteDesktopRenderedLosslessTile>()
+        val keyframeRequests = java.util.concurrent.CopyOnWriteArrayList<Long>()
+        val invalidatedCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val tileAppliedLatch = CountDownLatch(1)
+        val timeoutPliLatch = CountDownLatch(1)
+        val shedPliLatch = CountDownLatch(1)
+        val phase = AtomicReference("replay")
+
+        val decoder = RemoteDesktopDecoder(
+            onFrameAck = { _, lastSeq, _, requestKeyframe, _ ->
+                if (requestKeyframe) {
+                    keyframeRequests.add(lastSeq)
+                    when (phase.get()) {
+                        "timeout" -> timeoutPliLatch.countDown()
+                        "shed" -> shedPliLatch.countDown()
+                    }
+                }
+            },
+            onVideoGeometry = { _, _, _ -> },
+            onJpegFrame = {},
+            onVideoFramePresented = { _, seq -> presentedSeqs.add(seq) },
+            onLosslessTilesInvalidated = { invalidatedCount.incrementAndGet() },
+            onLosslessTile = { _, tile ->
+                appliedTiles.add(tile)
+                tileAppliedLatch.countDown()
+            },
+            decodePngTileImage = { _, w, h -> dummyImage to (w * h * 4) },
+        )
+
+        try {
+            val sid = "orbis-desktop:round5-deferred-drain"
+            val pngMagic = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+
+            // 1. Early `png_tile(baseVideoSeq=55)` arriving while `pendingOutputSeq=55` is buffered & replayed on attempt 2!
+            decoder.simulateDeferredVideoFrameForTesting(
+                sessionId = sid,
+                seq = 55L,
+                width = 1920,
+                height = 1080,
+            ) { attempt -> attempt >= 2 }
+
+            val tile55 = encodeRemoteDesktopLosslessTilePayload(
+                RemoteDesktopLosslessTilePayload(55L, 64, 128, 256, 256, pngMagic),
+                canvasWidth = 1920,
+                canvasHeight = 1080,
+            )
+            decoder.submitFrame(
+                sid,
+                RemoteDesktopMediaFrame(
+                    codec = "png_tile",
+                    keyframe = false,
+                    width = 1920,
+                    height = 1080,
+                    scalePercent = 100,
+                    seq = REMOTE_DESKTOP_TILE_SEQ_FLAG or 10L,
+                    timestampMs = 5_000L,
+                    data = tile55,
+                ),
+            )
+
+            assertTrue("Expected buffered early png_tile to replay once deferred drain completes", tileAppliedLatch.await(2, TimeUnit.SECONDS))
+            assertEquals(55L, decoder.currentVideoSeq)
+            assertEquals(listOf(55L), presentedSeqs.toList())
+            assertEquals(1, appliedTiles.size)
+            assertEquals(55L, appliedTiles.single().baseVideoSeq)
+            assertTrue("Zero spurious PLI requests during normal deferred drain", keyframeRequests.isEmpty())
+
+            // 2. Exhausting all 3 deferred drain attempts on a still desktop MUST clear `pendingOutputSeq` and request an IDR keyframe!
+            phase.set("timeout")
+            decoder.simulateDeferredVideoFrameForTesting(
+                sessionId = sid,
+                seq = 66L,
+                width = 1920,
+                height = 1080,
+            ) { false }
+
+            assertTrue("Expected PLI recovery after 3 failed deferred output drain attempts", timeoutPliLatch.await(2, TimeUnit.SECONDS))
+            assertEquals(-1L, decoder.currentVideoSeq)
+            assertTrue(decoder.isAwaitingKeyframe)
+            assertTrue(66L in keyframeRequests)
+
+            // 3. Queue overflow (`> 32` queued video frames) coalesces `shedVideoFrame` onto decoder executor without race and requests PLI!
+            phase.set("shed")
+            val unblockExecutor = CountDownLatch(1)
+            val executorBlocked = CountDownLatch(1)
+            decoder.runOnDecoderExecutorForTesting {
+                executorBlocked.countDown()
+                unblockExecutor.await(2, TimeUnit.SECONDS)
+            }
+            assertTrue(executorBlocked.await(2, TimeUnit.SECONDS))
+
+            for (seq in 70L..110L) {
+                decoder.submitFrame(
+                    sid,
+                    RemoteDesktopMediaFrame(
+                        codec = "h264",
+                        keyframe = false,
+                        width = 1920,
+                        height = 1080,
+                        scalePercent = 100,
+                        seq = seq,
+                        timestampMs = 6_000L + seq,
+                        data = byteArrayOf(0, 0, 0, 1, 0x41, 0x9A.toByte()),
+                    ),
+                )
+            }
+            unblockExecutor.countDown()
+            val queueDrained = CountDownLatch(1)
+            decoder.runOnDecoderExecutorForTesting { queueDrained.countDown() }
+            assertTrue(queueDrained.await(2, TimeUnit.SECONDS))
+            assertTrue("Expected coalesced executor PLI after queue-shedding video frames", shedPliLatch.await(2, TimeUnit.SECONDS))
+            assertEquals(-1L, decoder.currentVideoSeq)
+            assertTrue(decoder.isAwaitingKeyframe)
+            assertTrue("Expected coalesced droppedSeq=110 PLI in $keyframeRequests", 110L in keyframeRequests)
+        } finally {
+            decoder.close()
+        }
+    }
+
     private fun assertThrowsIllegalArg(block: () -> Unit) {
         var threw = false
         try {

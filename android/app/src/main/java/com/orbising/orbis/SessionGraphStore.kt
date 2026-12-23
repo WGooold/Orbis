@@ -50,6 +50,21 @@ internal fun isSessionGraphConflict(error: Throwable?): Boolean =
 
 private const val STALE_SESSION_GRAPH_WRITE = "stale_snapshot"
 
+internal const val SESSION_GRAPH_UPSERT_ENTRY_SQL =
+    "INSERT OR REPLACE INTO session_entries(session_id, entry_id, parent_id, type, timestamp, payload, legacy_format, source_seq) VALUES (?, ?, ?, ?, ?, ?, 0, ?)"
+
+internal const val SESSION_GRAPH_UPSERT_EDGE_SQL =
+    "INSERT OR REPLACE INTO session_entry_edges(session_id, entry_id, parent_id, verified_depth, source_seq) VALUES (?, ?, ?, NULL, ?)"
+
+internal const val SESSION_GRAPH_UPSERT_TIMING_SQL =
+    "INSERT OR REPLACE INTO session_turn_timings(session_id, turn_id, payload, updated_at, source_seq) VALUES (?, ?, ?, ?, ?)"
+
+internal const val SESSION_GRAPH_UPSERT_DISPLAY_SQL =
+    "INSERT OR REPLACE INTO session_display_entries(session_id, display_id, entry_id, payload) VALUES (?, ?, ?, ?)"
+
+internal fun monotonicSessionSourceSeq(previousSeq: Long, incomingSource: SessionSourceEpoch?): Long =
+    maxOf(previousSeq, incomingSource?.seq ?: -1L)
+
 /**
  * Canonical, session-scoped Entry storage. A branch is a query from a leaf through parent IDs;
  * it is never copied into a separate branch or page record.
@@ -186,7 +201,7 @@ class SessionGraphStore(
                     }
                     continue
                 }
-                val seqVal = source?.seq ?: -1L
+                val effectiveSeq = monotonicSessionSourceSeq(cachedSourceSeq(entry.entryId), source)
                 upsertEntryStmt.clearBindings()
                 upsertEntryStmt.bindString(1, sessionId)
                 upsertEntryStmt.bindString(2, entry.entryId)
@@ -194,36 +209,38 @@ class SessionGraphStore(
                 upsertEntryStmt.bindString(4, entry.type)
                 upsertEntryStmt.bindString(5, entry.timestamp)
                 upsertEntryStmt.bindString(6, json.encodeToString(entry.data))
-                upsertEntryStmt.bindLong(7, seqVal)
+                upsertEntryStmt.bindLong(7, effectiveSeq)
                 upsertEntryStmt.executeInsert()
 
                 upsertEdgeStmt.clearBindings()
                 upsertEdgeStmt.bindString(1, sessionId)
                 upsertEdgeStmt.bindString(2, entry.entryId)
                 if (entry.parentId == null) upsertEdgeStmt.bindNull(3) else upsertEdgeStmt.bindString(3, entry.parentId)
-                upsertEdgeStmt.bindLong(4, seqVal)
+                upsertEdgeStmt.bindLong(4, effectiveSeq)
                 upsertEdgeStmt.executeInsert()
 
                 entryLookupCache[entry.entryId] = OptionalEntry(entry)
-                sourceSeqCache[entry.entryId] = seqVal
+                sourceSeqCache[entry.entryId] = effectiveSeq
             }
             val upsertTimingStmt = graphDb.upsertTimingStatement(database)
             for (timing in turnTimings) {
                 val existing = findStoredTiming(database, sessionId, timing.turnId)
-                if (source != null && source.seq < storedTimingSourceSeq(database, sessionId, timing.turnId)) continue
+                val prevTimingSeq = storedTimingSourceSeq(database, sessionId, timing.turnId)
+                if (source != null && source.seq < prevTimingSeq) continue
                 val merged = mergeCanonicalTiming(existing.takeIf { source == null }, timing)
                 if (existing == merged) {
                     if (source != null) database.execSQL(
                         "UPDATE session_turn_timings SET source_seq = MAX(source_seq, ?) WHERE session_id = ? AND turn_id = ?",
-                        arrayOf(source.seq, sessionId, timing.turnId))
+                        arrayOf<Any>(source.seq, sessionId, timing.turnId))
                     continue
                 }
+                val effectiveTimingSeq = monotonicSessionSourceSeq(prevTimingSeq, source)
                 upsertTimingStmt.clearBindings()
                 upsertTimingStmt.bindString(1, sessionId)
                 upsertTimingStmt.bindString(2, timing.turnId)
                 upsertTimingStmt.bindString(3, json.encodeToString(merged))
                 upsertTimingStmt.bindLong(4, System.currentTimeMillis())
-                upsertTimingStmt.bindLong(5, source?.seq ?: -1L)
+                upsertTimingStmt.bindLong(5, effectiveTimingSeq)
                 upsertTimingStmt.executeInsert()
             }
             // 被盘上更新版本顶掉的线上条目不能带走它那一行显示结果：条目与解释必须始终同源。
@@ -1007,28 +1024,28 @@ class SessionGraphStore(
         fun upsertEntryStatement(database: SQLiteDatabase): SQLiteStatement {
             ensureStatementsFor(database)
             return cachedUpsertEntryStmt ?: database.compileStatement(
-                "INSERT OR REPLACE INTO session_entries(session_id, entry_id, parent_id, type, timestamp, payload, legacy_format, source_seq) VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
+                SESSION_GRAPH_UPSERT_ENTRY_SQL,
             ).also { cachedUpsertEntryStmt = it }
         }
 
         fun upsertEdgeStatement(database: SQLiteDatabase): SQLiteStatement {
             ensureStatementsFor(database)
             return cachedUpsertEdgeStmt ?: database.compileStatement(
-                "INSERT INTO session_entry_edges(session_id, entry_id, parent_id, verified_depth, source_seq) VALUES (?, ?, ?, NULL, ?) ON CONFLICT(session_id, entry_id) DO UPDATE SET parent_id = excluded.parent_id, verified_depth = NULL, source_seq = MAX(session_entry_edges.source_seq, excluded.source_seq)",
+                SESSION_GRAPH_UPSERT_EDGE_SQL,
             ).also { cachedUpsertEdgeStmt = it }
         }
 
         fun upsertTimingStatement(database: SQLiteDatabase): SQLiteStatement {
             ensureStatementsFor(database)
             return cachedUpsertTimingStmt ?: database.compileStatement(
-                "INSERT OR REPLACE INTO session_turn_timings(session_id, turn_id, payload, updated_at, source_seq) VALUES (?, ?, ?, ?, ?)",
+                SESSION_GRAPH_UPSERT_TIMING_SQL,
             ).also { cachedUpsertTimingStmt = it }
         }
 
         fun upsertDisplayStatement(database: SQLiteDatabase): SQLiteStatement {
             ensureStatementsFor(database)
             return cachedUpsertDisplayStmt ?: database.compileStatement(
-                "INSERT OR REPLACE INTO session_display_entries(session_id, display_id, entry_id, payload) VALUES (?, ?, ?, ?)",
+                SESSION_GRAPH_UPSERT_DISPLAY_SQL,
             ).also { cachedUpsertDisplayStmt = it }
         }
 

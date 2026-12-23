@@ -4463,7 +4463,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     private var frameObserverToken: UUID?
     private var tileObserverToken: UUID?
     private var renderedSessionId: String?
-    private var renderedVideoSeq: UInt32?
+    private(set) var renderedVideoSeq: UInt32?
     private var activeTileBaseVideoSeq: UInt32?
     private var activeLosslessTiles: [ActiveLosslessTileEntry] = []
     private var activeLosslessTileBytes: Int = 0
@@ -4576,9 +4576,40 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         fatalError("init(coder:) has not been implemented")
     }
 
-    private func recoverDisplayLayerIfNeeded() {
-        if videoLayer.status == .failed || videoLayer.requiresFlushToResumeDecoding {
+    func simulateDisplayLayerFlushRecoveryForTesting() {
+        recoverDisplayLayerIfNeeded(forceFlush: true)
+    }
+
+    func renderDecodedFrameForTesting(_ decoded: RemoteDesktopVideoDecoder.DecodedDesktopFrame) {
+        renderDecodedFrame(decoded)
+    }
+
+    func renderLosslessTileForTesting(_ tile: RemoteDesktopVideoDecoder.DecodedLosslessTile) {
+        renderLosslessTile(tile)
+    }
+
+    private func recoverDisplayLayerIfNeeded(forceFlush: Bool = false) {
+        if forceFlush || videoLayer.status == .failed || videoLayer.requiresFlushToResumeDecoding {
+            renderedVideoSeq = nil
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            clearLosslessTilesInTransaction()
             videoLayer.flush()
+            CATransaction.commit()
+            if let ctrl = controller,
+               let activeSid = ctrl.activeSessionId,
+               let latest = ctrl.latestDecodedFrame,
+               latest.sessionId == activeSid {
+                renderDecodedFrame(latest)
+                if latest.codec == .h264,
+                   renderedVideoSeq == latest.seq,
+                   ctrl.activeLosslessTileBaseVideoSeq == latest.seq {
+                    for cachedTile in ctrl.activeLosslessTiles
+                    where cachedTile.sessionId == activeSid && cachedTile.baseVideoSeq == latest.seq {
+                        renderLosslessTile(cachedTile)
+                    }
+                }
+            }
         }
     }
 
@@ -4837,7 +4868,6 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
 
         let sessionChanged = renderedSessionId != decoded.sessionId
         renderedSessionId = decoded.sessionId
-        renderedVideoSeq = decoded.seq
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -4845,23 +4875,38 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         if sessionChanged || activeTileBaseVideoSeq != decoded.seq {
             clearLosslessTilesInTransaction()
         }
-        if decoded.codec == .h264, let sampleBuffer = decoded.displaySampleBuffer {
+        if decoded.codec == .h264 {
             imageLayer.contents = nil
-            if sessionChanged
-                || videoLayer.status == .failed
-                || videoLayer.requiresFlushToResumeDecoding
-                || !videoLayer.isReadyForMoreMediaData {
-                videoLayer.flush()
-            }
-            if videoLayer.isReadyForMoreMediaData {
-                videoLayer.enqueue(sampleBuffer)
-                videoLayer.isHidden = false
+            if let sampleBuffer = decoded.displaySampleBuffer {
+                if sessionChanged
+                    || videoLayer.status == .failed
+                    || videoLayer.requiresFlushToResumeDecoding
+                    || !videoLayer.isReadyForMoreMediaData {
+                    videoLayer.flush()
+                }
+                if videoLayer.isReadyForMoreMediaData {
+                    videoLayer.enqueue(sampleBuffer)
+                    videoLayer.isHidden = false
+                    renderedVideoSeq = decoded.seq
+                } else {
+                    renderedVideoSeq = nil
+                    clearLosslessTilesInTransaction()
+                }
+            } else {
+                renderedVideoSeq = nil
+                clearLosslessTilesInTransaction()
             }
         } else {
             imageLayer.contents = decoded.cgImage
             if !videoLayer.isHidden {
                 videoLayer.flushAndRemoveImage()
                 videoLayer.isHidden = true
+            }
+            if decoded.cgImage != nil {
+                renderedVideoSeq = decoded.seq
+            } else {
+                renderedVideoSeq = nil
+                clearLosslessTilesInTransaction()
             }
         }
         CATransaction.commit()
