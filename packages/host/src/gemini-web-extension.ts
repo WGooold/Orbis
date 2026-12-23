@@ -424,7 +424,8 @@ const CONTENT_JS = String.raw`
       return children;
     }
     const serialized = walk(root)
-      .replace(/\n*登录 Google 账号可保存聊天记录[\s\S]*$/u, "")
+      .replace(/\n*(?:登录(?:后使用)?\s*Google\s*账号[^\n]*保存聊天记录[\s\S]*|Sign in to save your chats[\s\S]*)$/iu, "")
+      .replace(/\n*下一步可以深入或扩展这些方向[：:]\s*$/u, "")
       .replace(/[ \t]+\n/g, "\n")
       .replace(/\n{3,}/g, "\n\n")
       .trim()

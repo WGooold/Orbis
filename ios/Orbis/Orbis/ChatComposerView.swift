@@ -1217,7 +1217,10 @@ struct ChatComposerView: View, Equatable {
                                              programmaticRevision: draftStorage.programmaticRevision,
                                              measuredHeight: height, text: text)
         if draftPresentation != next { draftPresentation = next }
-        if actions.connection.connection == .secured,
+        let isSlashDraft = text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
+        if !isSlashDraft,
+           kind != "geminiWeb",
+           actions.connection.connection == .secured,
            let range = ComputerPathMention.triggerRange(previous: previous, current: text,
                                                         caretUTF16: selectionUTF16, markedText: marked) {
             pendingPathTriggerRange = range

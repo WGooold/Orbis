@@ -902,9 +902,21 @@ export class GeminiWebRuntime implements AgentBackend {
       active.entries = [...storedAfterUser.entries];
       active.session.entries = active.entries;
       active.preparer.invalidate();
-      active.source.reconcile(active.entries, active.entries.at(-1)?.entryId ?? null);
-      active.source.observe({ type: "turn.started", turnId: turn.turnId, startedAt: turn.startedAt });
-      active.source.observe({ type: "message.started", message: { messageId: turn.assistantMessageId, role: "assistant", content: [], timestamp: turn.startedAt } });
+      active.source.transaction(() => {
+        active.source.reconcile(active.entries, active.entries.at(-1)?.entryId ?? null);
+        active.source.observe({ type: "turn.started", turnId: turn.turnId, startedAt: turn.startedAt });
+        active.source.observe({ type: "message.started", message: { messageId: turn.assistantMessageId, role: "assistant", content: [], timestamp: turn.startedAt } });
+        active.source.replaceLive({
+          complete: true,
+          turn: { turnId: turn.turnId, startedAt: turn.startedAt },
+          messages: [{
+            message: { messageId: turn.assistantMessageId, role: "assistant", content: [], timestamp: turn.startedAt },
+            finished: false,
+            contentComplete: true,
+          }],
+          tools: [],
+        });
+      });
       this.onCatalogChange?.();
       this.#emit(active, { type: "runtime.status", status: "running" });
       this.onMetadataChange?.(this.#metadata(active));
@@ -1012,15 +1024,16 @@ export class GeminiWebRuntime implements AgentBackend {
     const content: RemoteContent[] = [];
     if (turn.thinkingText) content.push({ type: "thinking", text: turn.thinkingText });
     if (turn.responseText) content.push({ type: "text", text: turn.responseText });
+    const tools = [...active.toolSummaries.values()].slice(-256).map(summary => ({ toolCallId: summary.tool.toolCallId, toolName: summary.toolName, state: summary.phase === "finished" ? "finished" as const : "started" as const, summary }));
     active.source.replaceLive({
-      complete: false,
+      complete: active.toolSummaries.size <= 256,
       turn: { turnId: turn.turnId, startedAt: turn.startedAt },
       messages: [{
         message: { messageId: turn.assistantMessageId, role: "assistant", content, timestamp: turn.startedAt },
         finished: false,
-        contentComplete: false,
+        contentComplete: true,
       }],
-      tools: [...active.toolSummaries.values()].map(summary => ({ toolCallId: summary.tool.toolCallId, toolName: summary.toolName, state: summary.phase === "finished" ? "finished" : "started", summary })),
+      tools,
     });
   }
 
@@ -1109,15 +1122,18 @@ export class GeminiWebRuntime implements AgentBackend {
     turn.settled = true;
     turn.settling = false;
     if (turn.taskId) this.#taskSessions.delete(turn.taskId);
-    active.source.observe({
-      type: "turn.finished",
-      turnId: turn.turnId,
-      startedAt: turn.startedAt,
-      durationMs: Math.max(0, Date.now() - turn.startedAt),
-      outcome: status === "success" ? "completed" : status === "cancelled" ? "cancelled" : "failed",
-      messageId: turn.assistantMessageId,
+    active.source.transaction(() => {
+      active.source.observe({
+        type: "turn.finished",
+        turnId: turn.turnId,
+        startedAt: turn.startedAt,
+        durationMs: Math.max(0, Date.now() - turn.startedAt),
+        outcome: status === "success" ? "completed" : status === "cancelled" ? "cancelled" : "failed",
+        messageId: turn.assistantMessageId,
+      });
+      active.source.replaceLive({ complete: true, turn: null, messages: [], tools: [] });
     });
-    active.source.replaceLive({ complete: true, turn: null, messages: [], tools: [] });
+    active.toolSummaries.clear();
     active.turn = undefined;
     this.#emit(active, { type: "runtime.status", status: "idle" });
     this.onMetadataChange?.(this.#metadata(active));
@@ -1322,14 +1338,14 @@ export class GeminiWebRuntime implements AgentBackend {
 
   #replaceLiveTools(active: ActiveSession): void {
     const current = active.source.snapshot().live;
-    const tools = [...active.toolSummaries.values()].map(summary => ({
+    const tools = [...active.toolSummaries.values()].slice(-256).map(summary => ({
       toolCallId: summary.tool.toolCallId,
       toolName: summary.toolName,
       state: summary.phase === "finished" ? "finished" as const : "started" as const,
       summary,
       ...(summary.isError === undefined ? {} : { isError: summary.isError }),
     }));
-    active.source.replaceLive({ ...current, tools });
+    active.source.replaceLive({ ...current, complete: active.toolSummaries.size <= 256, tools });
   }
 
   async #appendToolContent(store: ToolContentStore, locator: ToolContentLocator, epoch: string, value: string): Promise<void> {
