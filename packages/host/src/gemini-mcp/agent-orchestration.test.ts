@@ -654,4 +654,103 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
     });
     expect(JSON.parse(lookRes.content[0]!.text!)).toHaveProperty("subscriptionQuotas");
   });
+
+  it("settles an already-running external MCP worker cleanly even if the user turns agentOrchestrationEnabled OFF mid-flight while built-in Bot is disabled", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-gemini-mcp-midflight-off-"));
+    tempDirs.push(root);
+    const repoDir = join(root, "repo");
+    const stateDir = join(root, "state");
+    const mcpDataDir = join(stateDir, "gemini-mcp");
+    await execFileAsync("mkdir", ["-p", repoDir]);
+    await initGitRepo(repoDir);
+
+    const harness = createSyntheticHostHarness(repoDir);
+    const fleet = new BotFleetManager(stateDir, { autoReleaseMs: 0 });
+    fleets.push(fleet);
+    fleet.attachHost(harness.callbacks);
+    await fleet.warmup();
+    await fleet.configure({ enabled: false });
+
+    const svc = new GeminiMcpService({
+      dataDir: mcpDataDir,
+      agentOrchestrator: createBotFleetGeminiMcpOrchestrator(fleet),
+      getRelayAuth: () => null,
+    });
+    services.push(svc);
+
+    await svc.setAgentOrchestrationEnabled(true);
+    (svc as unknown as { status: Record<string, unknown> }).status.enabled = true;
+    (svc as unknown as { status: Record<string, unknown> }).status.state = "ready";
+    const sessionFactory = (svc as unknown as {
+      toolSession: () => {
+        execute: (name: string, args: Record<string, unknown>) => Promise<{
+          isError?: boolean;
+          content: Array<{ type: string; text?: string }>;
+        }>;
+      };
+    }).toolSession;
+
+    const dispatchRes = await sessionFactory().execute("dispatch_worker", {
+      title: "Mid-flight task",
+      repoPath: repoDir,
+      cwd: repoDir,
+      agentKind: "codex",
+      prompt: "Finish cleanly even if toggle turns off.",
+    });
+    expect(dispatchRes.isError).not.toBe(true);
+    const dispatched = JSON.parse(dispatchRes.content[0]!.text!) as {
+      ok: boolean;
+      itemId: string;
+      runtimeId: string;
+      sessionId: string;
+    };
+    expect(dispatched.ok).toBe(true);
+    expect((await fleet.read()).status).toBe("running");
+
+    // User flips Agent Orchestration OFF while worker is still running!
+    await svc.setAgentOrchestrationEnabled(false);
+    expect(fleet.externalOrchestrationEnabled).toBe(false);
+
+    // New dispatches are immediately blocked
+    const blocked = await sessionFactory().execute("dispatch_worker", {
+      title: "Blocked second task",
+      repoPath: repoDir,
+      agentKind: "codex",
+      prompt: "Should not launch",
+    });
+    expect(blocked.isError).toBe(true);
+
+    // Existing worker finishes its turn -> must settle to "completed" and reset disabled Bot status to "offline"
+    const live = harness.sessions.get(dispatched.runtimeId)!;
+    live.transcript.push({ role: "assistant", text: "Mid-flight work completed." });
+    live.status = "idle";
+    await fleet.observeRuntimeUpdate({
+      runtimeId: dispatched.runtimeId,
+      sessionId: dispatched.sessionId,
+      agentKind: "codex",
+      turnId: "turn-midflight-1",
+      turnStarted: true,
+      status: "running",
+    });
+    await fleet.observeRuntimeUpdate({
+      runtimeId: dispatched.runtimeId,
+      sessionId: dispatched.sessionId,
+      agentKind: "codex",
+      turnId: "turn-midflight-1",
+      turnCompleted: true,
+      status: "idle",
+      lastAssistantSummary: "Mid-flight work completed.",
+    });
+
+    await vi.waitFor(
+      async () => {
+        const snap = await fleet.read();
+        const item = snap.items.find((i) => i.id === dispatched.itemId);
+        expect(item?.status).toBe("completed");
+        expect(item?.orchestrator).toBe("gemini_mcp");
+        expect(snap.status).toBe("offline");
+      },
+      { timeout: 5_000 },
+    );
+  });
 });

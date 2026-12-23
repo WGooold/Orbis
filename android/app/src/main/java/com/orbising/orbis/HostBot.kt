@@ -1405,8 +1405,34 @@ internal fun isAnyBotMainRuntime(runtime: RuntimeSummary, snap: HostBotSnapshotU
     return false
 }
 
+private fun isExposedExternalMcpWorker(runtime: RuntimeSummary, snap: HostBotSnapshotUi?): Boolean {
+    if (snap == null || snap.enabled) return false
+    val sid = runtime.sessionId
+    val dirSid = runtime.directorySessionId
+    return snap.items.any { item ->
+        item.isGeminiMcp && !item.isWatched && (
+            item.runtimeId == runtime.runtimeId ||
+                (!sid.isNullOrBlank() && item.sessionId == sid) ||
+                (!dirSid.isNullOrBlank() && item.sessionId == dirSid)
+        )
+    }
+}
+
+private fun isExposedExternalMcpSession(sessionId: String?, snap: HostBotSnapshotUi?): Boolean {
+    if (snap == null || snap.enabled || sessionId.isNullOrBlank()) return false
+    val rawTail = sessionId.substringAfter("codex-history:", sessionId)
+    return snap.items.any { item ->
+        item.isGeminiMcp && !item.isWatched && (
+            item.sessionId == sessionId ||
+                (rawTail != sessionId && item.sessionId == rawTail)
+        )
+    }
+}
+
 internal fun isBotOwnedRuntime(runtime: RuntimeSummary, snap: HostBotSnapshotUi?): Boolean {
-    if (runtime.botRole == "foreman" || runtime.botRole == "worker") return true
+    if (runtime.botRole == "foreman") return true
+    if (isExposedExternalMcpWorker(runtime, snap)) return false
+    if (runtime.botRole == "worker") return true
     if (runtime.botRole == "user") return false
     if (isAnyBotMainRuntime(runtime, snap)) return true
     if (snap == null) return false
@@ -1435,6 +1461,7 @@ internal fun isBotOwnedRuntime(runtime: RuntimeSummary, snap: HostBotSnapshotUi?
 internal fun isBotOwnedSession(sessionId: String?, cwd: String?, snap: HostBotSnapshotUi?): Boolean {
     @Suppress("UNUSED_PARAMETER") val ignoredCwd = cwd
     if (!sessionId.isNullOrBlank() && (sessionId == "orbis-bot" || sessionId.startsWith("orbis-bot:"))) return true
+    if (isExposedExternalMcpSession(sessionId, snap)) return false
     if (snap == null) return false
     if (!sessionId.isNullOrBlank()) {
         if (sessionId == snap.sessionId || sessionId in snap.managedSessionIds) return true

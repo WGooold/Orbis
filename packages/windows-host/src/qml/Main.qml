@@ -5816,6 +5816,7 @@ ApplicationWindow {
                                         delegate: Rectangle {
                                             id: mcpTaskRow
                                             required property var modelData
+                                            readonly property int orbisSurfaceLevel: 1
                                             readonly property bool hasSessionTarget: String(modelData.sessionId || "").trim().length > 0
                                                 || String(modelData.runtimeId || "").trim().length > 0
                                             readonly property bool hasDiff: modelData.diffAdditions != null || modelData.diffDeletions != null
@@ -5833,7 +5834,7 @@ ApplicationWindow {
                                             RowLayout {
                                                 id: mcpTaskRowLayout
                                                 anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                                                anchors.leftMargin: 12; anchors.rightMargin: 12
+                                                anchors.leftMargin: 14; anchors.rightMargin: 14
                                                 anchors.topMargin: 11; anchors.bottomMargin: 11
                                                 spacing: 12
 
@@ -5859,8 +5860,7 @@ ApplicationWindow {
                                                             font.pixelSize: Theme.label
                                                             font.weight: Font.DemiBold
                                                             elide: Text.ElideRight
-                                                            Layout.fillWidth: true
-                                                            Layout.minimumWidth: 0
+                                                            Layout.maximumWidth: 420
                                                         }
                                                         StatusLabel {
                                                             text: geminiMcpPage.mcpTaskStatusText(mcpTaskRow.modelData)
@@ -5871,6 +5871,7 @@ ApplicationWindow {
                                                             font.pixelSize: Theme.caption
                                                             font.weight: Font.DemiBold
                                                         }
+                                                        Item { Layout.fillWidth: true }
                                                     }
 
                                                     Flow {
@@ -5923,6 +5924,8 @@ ApplicationWindow {
                                                     objectName: "handleGeminiMcpTaskBtn-" + String(mcpTaskRow.modelData.id || "")
                                                     visible: mcpTaskRow.modelData.status === "needs_you"
                                                     primary: true
+                                                    compact: true
+                                                    pill: true
                                                     implicitHeight: 34
                                                     font.pixelSize: Theme.caption
                                                     text: "去确认"
@@ -5932,6 +5935,8 @@ ApplicationWindow {
                                                 ActionButton {
                                                     objectName: "openGeminiMcpTaskBtn-" + String(mcpTaskRow.modelData.id || "")
                                                     visible: mcpTaskRow.modelData.status !== "needs_you" && mcpTaskRow.hasSessionTarget
+                                                    compact: true
+                                                    pill: true
                                                     implicitHeight: 34
                                                     font.pixelSize: Theme.caption
                                                     text: "查看会话"

@@ -1747,8 +1747,35 @@ func isAnyBotMainRuntime(_ runtime: RuntimeSummary, snapshot: HostBotSnapshotUi?
     return false
 }
 
+private func isExposedExternalMcpWorker(_ runtime: RuntimeSummary, snapshot: HostBotSnapshotUi?) -> Bool {
+    guard let snapshot, !snapshot.enabled else { return false }
+    let sid = runtime.sessionId
+    let dirSid = runtime.directorySessionId
+    return snapshot.items.contains { item in
+        item.isGeminiMcp && !item.isWatched && (
+            item.runtimeId == runtime.runtimeId ||
+            (sid != nil && !sid!.isEmpty && item.sessionId == sid) ||
+            (dirSid != nil && !dirSid!.isEmpty && item.sessionId == dirSid)
+        )
+    }
+}
+
+private func isExposedExternalMcpSession(_ sessionId: String?, snapshot: HostBotSnapshotUi?) -> Bool {
+    guard let snapshot, !snapshot.enabled, let sessionId, !sessionId.isEmpty else { return false }
+    let prefix = "codex-history:"
+    let tail = sessionId.hasPrefix(prefix) ? String(sessionId.dropFirst(prefix.count)) : nil
+    return snapshot.items.contains { item in
+        item.isGeminiMcp && !item.isWatched && (
+            item.sessionId == sessionId ||
+            (tail != nil && item.sessionId == tail)
+        )
+    }
+}
+
 func isBotOwnedRuntime(_ runtime: RuntimeSummary, snapshot: HostBotSnapshotUi?) -> Bool {
-    if runtime.botRole == "foreman" || runtime.botRole == "worker" { return true }
+    if runtime.botRole == "foreman" { return true }
+    if isExposedExternalMcpWorker(runtime, snapshot: snapshot) { return false }
+    if runtime.botRole == "worker" { return true }
     if runtime.botRole == "user" { return false }
     if isAnyBotMainRuntime(runtime, snapshot: snapshot) { return true }
     guard let snapshot else { return false }
@@ -1775,6 +1802,7 @@ func isBotOwnedRuntime(_ runtime: RuntimeSummary, snapshot: HostBotSnapshotUi?) 
 func isBotOwnedSession(sessionId: String?, cwd: String?, snapshot: HostBotSnapshotUi?) -> Bool {
     _ = cwd
     if let sessionId, !sessionId.isEmpty, (sessionId == "orbis-bot" || sessionId.hasPrefix("orbis-bot:")) { return true }
+    if isExposedExternalMcpSession(sessionId, snapshot: snapshot) { return false }
     guard let snapshot else { return false }
     if let sessionId, !sessionId.isEmpty {
         if sessionId == snapshot.sessionId || snapshot.managedSessionIds.contains(sessionId) { return true }

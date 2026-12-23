@@ -670,6 +670,12 @@ class HostBotTest {
         assertFalse(isBotOwnedSession("s-watched", "/repo/app", parsed))
         assertFalse(isBotOwnedSession("s-user", "/repo/app", parsed))
 
+        val disabledSnap = parsed.copy(enabled = false)
+        val taggedMcpWorker = rtWorker.copy(botRole = "worker")
+        assertFalse(isBotOwnedRuntime(taggedMcpWorker, disabledSnap))
+        assertFalse(isBotOwnedSession("codex-history:s-worker-1", "/repo/wt/item-1", disabledSnap))
+        assertTrue(isBotOwnedRuntime(rtBot, disabledSnap))
+
         val state = RemoteState(
             deviceId = "dev-1",
             connection = RelayConnection.ONLINE,

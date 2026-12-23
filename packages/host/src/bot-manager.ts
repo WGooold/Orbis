@@ -1182,8 +1182,18 @@ export class BotManager {
       : runWithConnector();
   }
 
+  #hasActiveExternalWorkers(ledger: PersistedBotLedger | undefined): boolean {
+    if (!ledger) return false;
+    return ledger.items.some(
+      (i) =>
+        Boolean(i.runtimeId || i.sessionId) &&
+        (i.orchestrator === "gemini_mcp" || this.#internalCache?.itemMeta[i.id]?.orchestrator === "gemini_mcp") &&
+        !this.#isItemWorkbenchTerminal(i),
+    );
+  }
+
   #isWorkbenchActive(ledger: PersistedBotLedger | undefined): boolean {
-    return Boolean(ledger && (ledger.enabled || this.#externalOrchestrationEnabled));
+    return Boolean(ledger && (ledger.enabled || this.#externalOrchestrationEnabled || this.#hasActiveExternalWorkers(ledger)));
   }
 
   get externalOrchestrationEnabled(): boolean {
@@ -1197,7 +1207,7 @@ export class BotManager {
     if (enabled && this.#callbacks) {
       void this.#recoverEvents().catch(() => undefined);
       void this.#reconcileQueuedDependents().catch(() => undefined);
-    } else if (!enabled && !this.#ledgerCache?.enabled) {
+    } else if (!enabled && !this.#ledgerCache?.enabled && !this.#hasActiveExternalWorkers(this.#ledgerCache)) {
       this.#clearEdges();
     }
   }
@@ -2522,7 +2532,7 @@ export class BotManager {
   async #reconcileQueuedDependents(): Promise<void> {
     if (!this.#callbacks || this.#disposed) return;
     const [ledger, internal] = await Promise.all([this.#loadLedgerWithWatches(), this.#loadInternalState()]);
-    if (!this.#isWorkbenchActive(ledger)) return;
+    if (!ledger.enabled && !this.#externalOrchestrationEnabled) return;
     let dirty = false;
     let changed = false;
     for (const candidate of [...ledger.items]) {
@@ -8593,7 +8603,9 @@ export class BotManager {
       );
       const requireCurrent = () => {
         checkPermission?.();
-        if (this.#disposed || this.#callbacks !== cb || !this.#isWorkbenchActive(ledger)) throw new BotError("Bot 已停用");
+        if (this.#disposed || this.#callbacks !== cb || (!ledger.enabled && !this.#externalOrchestrationEnabled)) {
+          throw new BotError("Bot 已停用");
+        }
         if (!ledger.items.includes(item) || internal.itemMeta[item.id] !== meta || meta.stopped) {
           throw new BotError("排队任务已取消或状态已变更");
         }

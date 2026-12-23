@@ -517,6 +517,19 @@ struct HostBotTests {
         #expect(isBotOwnedRuntime(workerRt, snapshot: snap) == true)
         // Non-invasive watched external session remains owned by user in Classic mode
         #expect(isBotOwnedRuntime(watchedExtRt, snapshot: snap) == false)
+        let disabledSnap = HostBotSnapshotUi(
+            revision: 2, enabled: false, name: "电脑总管", availableAgents: ["codex"],
+            homeDir: "/Users/test/.orbis/bot/home", worktreeRoot: nil,
+            sessionId: "s-bot-active", runtimeId: "rt-bot-active", status: "running",
+            soul: "", memory: "", runningCount: 1, needsYouCount: 1,
+            items: snap?.items ?? [],
+            managedRuntimeIds: ["rt-bot-active", "rt-worker-1"],
+            managedSessionIds: ["s-bot-active", "s-worker-1"]
+        )
+        let taggedMcpWorker = RuntimeSummary(runtimeId: "rt-worker-1", name: "Worker", cwd: "/wt/fix", status: "running", sessionId: "s-worker-1", agentKind: "codex", botRole: "worker")
+        #expect(isBotOwnedRuntime(taggedMcpWorker, snapshot: disabledSnap) == false)
+        #expect(isBotOwnedSession(sessionId: "codex-history:s-worker-1", cwd: "/wt/fix", snapshot: disabledSnap) == false)
+        #expect(isBotOwnedRuntime(botMain, snapshot: disabledSnap) == true)
 
         let watchMsg = buildHostBotWatchMessage(protocolVersion: orbisProtocolVersion, requestId: "w1", runtimeId: "rt-ext-1", watch: true)
         #expect(watchMsg["type"] as? String == "host.bot.watch")

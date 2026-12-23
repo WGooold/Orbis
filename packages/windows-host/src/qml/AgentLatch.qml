@@ -24,7 +24,7 @@ AbstractButton {
     Accessible.checkable: true
     Accessible.checked: powered
     Accessible.description: change ? (change.queued ? "已排队" : "待确认") : powered ? "已启用" : "未启用"
-    ToolTip.visible: hovered
+    ToolTip.visible: hovered && enabled
     ToolTip.delay: 300
     ToolTip.text: change ? (change.withdrawable ? "撤回排队" : change.queued ? "已排队" : "待确认") : powered ? "停用" : "启用"
     background: Surface {
