@@ -310,6 +310,11 @@ internal class HostConnection(
         if (!state.supportsKimiCode(kind) || kind in setOf(KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND) && !state.sessionConfigurationSupported) return null
         val admission = config.admitConfiguredLaunch(kind, cwd, configuredLaunchJournal.isLoaded)
         if (!admission.allowed) {
+            if (config.requestId == null && config.error == null && (snapshot == null || snapshot.agentKind != kind || snapshot.cwd != cwd) &&
+                state.e2eReady && state.supportsSessionConfiguration(kind) && cwd.isNotBlank()) {
+                loadSessionConfiguration(kind, cwd)
+                return null
+            }
             updateState { it.copy(sessionConfiguration = it.sessionConfiguration.copy(error = admission.configuration.error,
                 launchError = admission.configuration.launchError, waitingForLaunchJournal = admission.configuration.waitingForLaunchJournal)) }; return null
         }

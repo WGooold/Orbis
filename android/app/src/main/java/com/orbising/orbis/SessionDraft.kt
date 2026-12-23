@@ -108,8 +108,9 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
         else -> supported?.contains(kind) != false
     }
     val config = state.sessionConfiguration.takeIf { it.agentKind == kind && it.cwd == cwd }
-    LaunchedEffect(open, kind, cwd, state.e2eReady, state.supportsSessionConfiguration(kind), canUseSelectedAgent) {
-        if (open && state.e2eReady && state.supportsSessionConfiguration(kind) && cwd.isNotBlank() && canUseSelectedAgent) onLoadConfiguration(kind, cwd)
+    val requiresConfirmedConfiguration = state.supportsSessionConfiguration(kind)
+    LaunchedEffect(open, state.hostId, state.deviceId, kind, cwd, state.e2eReady, requiresConfirmedConfiguration, canUseSelectedAgent) {
+        if (open && state.e2eReady && requiresConfirmedConfiguration && cwd.isNotBlank() && canUseSelectedAgent) onLoadConfiguration(kind, cwd)
     }
     val kinds = AgentCatalog.draftFamilyOrder.filter {
         (enabledAgentKinds == null || agentVariants(it).any(enabledAgentKinds::contains)) && when (it) {
@@ -126,6 +127,7 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
         codexModeTitle(if (kind == "codexDesktop") "desktop" else "terminal")
     } else agentVariantTitle(kind)
     val canStart = canUseSelectedAgent && cwd.isNotBlank() && state.canCreateSessionOn(state.hostId) &&
+        (!requiresConfirmedConfiguration || config?.snapshot != null && config.requestId == null && config.error == null) &&
         (kind != "openclaw" || config?.snapshot != null && config.error == null) &&
         (agentFamily(kind) != KIMI_CODE_KIND || state.supportsKimiCode(kind) && config?.snapshot != null) &&
         (!importMode || config?.snapshot != null && config.requestId == null && config.error == null)
@@ -319,7 +321,9 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                         }
                     }
                     config?.error?.let { StatusWithInfo(L10n.tr("设置未确认"), L10n.hostText(it), error = true) }
-                    if (config?.requestId != null) Text(L10n.tr("正在确认配置…"), style = MaterialTheme.typography.labelMedium)
+                    val waitingForConfiguration = config?.requestId != null ||
+                        (config == null && state.e2eReady && cwd.isNotBlank() && canUseSelectedAgent)
+                    if (waitingForConfiguration) Text(L10n.tr("正在确认配置…"), style = MaterialTheme.typography.labelMedium)
                     if (config?.error != null) NeumorphTextButton(L10n.tr("刷新"), onClick = { onLoadConfiguration(kind, cwd) })
                 } else StatusWithInfo(L10n.tr("电脑端默认"), L10n.tr("升级电脑端后可在此选择模型、思考深度和权限"))
                 config?.launchError?.let { error ->

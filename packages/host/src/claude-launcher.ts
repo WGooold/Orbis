@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { access, chmod, mkdir, unlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { access, chmod, mkdir, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -61,8 +62,50 @@ export function defaultClaudePluginDir(): string {
   return fileURLToPath(new URL("../../claude-mod/", import.meta.url));
 }
 
+const CLAUDE_CONFIGURATION_CACHE_TTL_MS = 30_000;
+const CLAUDE_CONFIGURATION_CACHE_LIMIT = 32;
+
+async function fileStamp(path: string): Promise<string> {
+  try {
+    const info = await stat(path, { bigint: true });
+    return `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  } catch {
+    return "absent";
+  }
+}
+
+async function claudeConfigurationCacheKey(
+  cli: string,
+  cwd: string,
+  configDir: string | undefined,
+  managedSettingsPath: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string> {
+  const stamps = await Promise.all([
+    fileStamp(cli),
+    configDir ? fileStamp(join(configDir, "settings.json")) : Promise.resolve("default"),
+    fileStamp(managedSettingsPath),
+    fileStamp(join(cwd, ".claude", "settings.json")),
+    fileStamp(join(cwd, ".claude", "settings.local.json")),
+  ]);
+  const envDigest = createHash("sha256").update(JSON.stringify([
+    env.CLAUDE_CONFIG_DIR ?? null,
+    env.ANTHROPIC_BASE_URL ?? null,
+    env.ANTHROPIC_MODEL ?? null,
+    env.ANTHROPIC_DEFAULT_OPUS_MODEL ?? null,
+    env.ANTHROPIC_DEFAULT_SONNET_MODEL ?? null,
+    env.ANTHROPIC_DEFAULT_HAIKU_MODEL ?? null,
+    env.CLAUDE_CODE_SUBAGENT_MODEL ?? null,
+    env.ANTHROPIC_API_KEY ?? null,
+    env.ANTHROPIC_AUTH_TOKEN ?? null,
+  ])).digest("hex");
+  return JSON.stringify([cli, cwd, configDir ?? null, stamps, envDigest]);
+}
+
 export class TerminalClaudeLauncher implements ClaudeLauncher {
   readonly #options: ClaudeLauncherOptions;
+  readonly #configurationCache = new Map<string, { expiresAt: number; catalog: import("@orbis/protocol").SessionConfigurationCatalog }>();
+  readonly #configurationInFlight = new Map<string, Promise<import("@orbis/protocol").SessionConfigurationCatalog>>();
 
   constructor(options: ClaudeLauncherOptions) { this.#options = options; }
 
@@ -74,12 +117,49 @@ export class TerminalClaudeLauncher implements ClaudeLauncher {
     const cli = await this.#claude();
     if (cli === undefined) throw new Error("找不到 Claude Code");
     const { claudeSessionConfiguration } = await import("./session-configuration-probe.js");
+    const platform = this.#options.platform ?? process.platform;
     const env = { ...(this.#options.env ?? process.env) };
     const resolvedConfigDir = await this.#resolveConfigDir();
     const config = claudeLaunchConfig(resolvedConfigDir, env, this.#options.home);
     if (config.directory === undefined) delete env.CLAUDE_CONFIG_DIR; else env.CLAUDE_CONFIG_DIR = config.directory;
-    await requireClaudeModsVersion(cli, env, cwd);
-    return claudeSessionConfiguration(cli, cwd, env);
+    const key = await claudeConfigurationCacheKey(
+      cli,
+      cwd,
+      config.directory ?? resolvedConfigDir,
+      claudeManagedSettingsPath(platform, env),
+      env,
+    );
+    const now = Date.now();
+    const cached = this.#configurationCache.get(key);
+    if (cached && cached.expiresAt > now) {
+      return structuredClone(cached.catalog);
+    }
+    const existing = this.#configurationInFlight.get(key);
+    if (existing) {
+      return structuredClone(await existing);
+    }
+    const task = (async () => {
+      await requireClaudeModsVersion(cli, env, cwd);
+      const catalog = await claudeSessionConfiguration(cli, cwd, env);
+      while (this.#configurationCache.size >= CLAUDE_CONFIGURATION_CACHE_LIMIT) {
+        const oldest = this.#configurationCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.#configurationCache.delete(oldest);
+      }
+      this.#configurationCache.set(key, {
+        expiresAt: Date.now() + CLAUDE_CONFIGURATION_CACHE_TTL_MS,
+        catalog: structuredClone(catalog),
+      });
+      return catalog;
+    })();
+    this.#configurationInFlight.set(key, task);
+    try {
+      return structuredClone(await task);
+    } finally {
+      if (this.#configurationInFlight.get(key) === task) {
+        this.#configurationInFlight.delete(key);
+      }
+    }
   }
 
   async unavailable(): Promise<string | undefined> {
@@ -105,6 +185,9 @@ export class TerminalClaudeLauncher implements ClaudeLauncher {
     if (config.directory === undefined) delete launchEnv.CLAUDE_CONFIG_DIR;
     else launchEnv.CLAUDE_CONFIG_DIR = config.directory;
     await requireClaudeModsVersion(claude, launchEnv, request.cwd);
+    if (!await stat(request.cwd).then(info => info.isDirectory(), () => false)) {
+      throw new ClaudeStartupBlocked("请选择电脑上存在的绝对工作目录");
+    }
     const startup = await claudeStartupSettings({ cwd: request.cwd, configDir: resolvedConfigDir, env, platform,
       managedSettingsPath: claudeManagedSettingsPath(platform, env) });
     const args = [...(request.resume !== undefined ? ["--resume", request.resume]

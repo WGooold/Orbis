@@ -50,12 +50,18 @@ class LaunchFeedbackRegressionTest {
 
     // The retry fix must continue to require native confirmation after a real configuration failure or target change.
     @Test fun `configuration failures and mismatched targets still block launch`() {
-        val blocked = listOf(confirmed().copy(error = "configuration save rejected"), confirmed().copy(snapshot = null))
-        blocked.forEach {
-            val result = it.admitConfiguredLaunch("codex", "/repo/app", journalLoaded = true)
-            assertFalse(result.allowed)
-            assertEquals(ConfiguredLaunchBlock.CONFIGURATION_UNCONFIRMED, result.block)
-        }
+        val rejected = confirmed().copy(error = "configuration save rejected")
+        val rejectedResult = rejected.admitConfiguredLaunch("codex", "/repo/app", journalLoaded = true)
+        assertFalse(rejectedResult.allowed)
+        assertEquals(ConfiguredLaunchBlock.CONFIGURATION_UNCONFIRMED, rejectedResult.block)
+        assertEquals("Existing Host diagnostic must not be clobbered by generic launch fallback",
+            "configuration save rejected", rejectedResult.configuration.error)
+
+        val unconfirmedResult = confirmed().copy(snapshot = null).admitConfiguredLaunch("codex", "/repo/app", journalLoaded = true)
+        assertFalse(unconfirmedResult.allowed)
+        assertEquals(ConfiguredLaunchBlock.CONFIGURATION_UNCONFIRMED, unconfirmedResult.block)
+        assertEquals(L10n.tr("请先读取并确认启动配置"), unconfirmedResult.configuration.error)
+
         assertFalse(confirmed().admitConfiguredLaunch("claude", "/repo/app", journalLoaded = true).allowed)
         assertFalse(confirmed().admitConfiguredLaunch("codex", "/repo/other", journalLoaded = true).allowed)
         assertTrue(confirmed().admitConfiguredLaunch("codex", "/repo/app", journalLoaded = true).allowed)

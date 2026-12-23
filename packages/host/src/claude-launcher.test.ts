@@ -268,4 +268,35 @@ describe("TerminalClaudeLauncher", () => {
     });
     expect(windowsClaudeConsole(script, "D:\\repo", {}).file).toBe("cmd.exe");
   });
+
+  it("caches verified Claude configuration reads and invalidates when settings change", async () => {
+    const { root, config, env, pluginDir } = await setup();
+    vi.mocked(claudeSessionConfiguration).mockClear();
+    vi.mocked(claudeSessionConfiguration).mockResolvedValue({
+      binding: "cached-binding",
+      defaults: { permissions: { mode: "default" } },
+      models: [{ value: "default", label: "Default", thinking: [] }],
+      permissions: [],
+    });
+    const launcher = new TerminalClaudeLauncher({ stateDir: join(root, "state"), configDir: config, env, platform: "darwin", pluginDir });
+    const [first, second] = await Promise.all([launcher.sessionConfiguration(root), launcher.sessionConfiguration(root)]);
+    expect(first).toEqual(second);
+    expect(claudeSessionConfiguration).toHaveBeenCalledTimes(1);
+    const third = await launcher.sessionConfiguration(root);
+    expect(third).toEqual(first);
+    expect(claudeSessionConfiguration).toHaveBeenCalledTimes(1);
+
+    await writeFile(join(config, "settings.json"), JSON.stringify({ model: "opus" }));
+    await launcher.sessionConfiguration(root);
+    expect(claudeSessionConfiguration).toHaveBeenCalledTimes(2);
+  });
+
+  it("blocks launching into a deleted working directory before opening a terminal", async () => {
+    const { root, config, env, pluginDir } = await setup();
+    const run = vi.fn(async () => undefined);
+    const launcher = new TerminalClaudeLauncher({ stateDir: join(root, "state"), configDir: config, env, platform: "darwin", pluginDir, run });
+    const missing = join(root, "deleted-worktree");
+    await expect(launcher.launch({ cwd: missing, launchId: "missing-cwd" })).rejects.toThrow("请选择电脑上存在的绝对工作目录");
+    expect(run).not.toHaveBeenCalled();
+  });
 });

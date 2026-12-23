@@ -731,9 +731,14 @@ struct SessionDraftView: View {
         return labels.isEmpty ? L10n.tr("电脑端默认") : labels.map { L10n.hostText($0) }.joined(separator: " · ")
     }
 
+    private var requiresConfirmedConfiguration: Bool {
+        owner.supportsSessionConfiguration(for: agent)
+    }
+
     private var canStart: Bool {
         currentPath?.isEmpty == false &&
             owner.connection == .secured && owner.activatingSessionId == nil && allowed.contains(agent) && canChoose(family) &&
+            (!requiresConfirmedConfiguration || configuration != nil && owner.sessionConfigurationRequest == nil && owner.sessionConfigurationError == nil) &&
             (agentFamily(agent) != kimiCodeKind || configuration != nil) && (agent != "openclaw" || configuration != nil && owner.sessionConfigurationError == nil) &&
             (onImportSubmit == nil || owner.canLaunchExternalImport && configuration != nil && owner.sessionConfigurationRequest == nil && owner.sessionConfigurationError == nil)
     }
@@ -799,7 +804,7 @@ struct SessionDraftView: View {
                 if let error = owner.sessionConfigurationError {
                     OrbisStatusWithInfo(title: L10n.tr("设置未确认"), message: L10n.hostText(error), error: true)
                     OrbisMotionButton { loadConfiguration() } label: { Text(L10n.tr("刷新")) }.buttonStyle(.plain)
-                } else if owner.sessionConfigurationRequest != nil {
+                } else if owner.sessionConfigurationRequest != nil || (configuration == nil && owner.connection == .secured && currentPath?.isEmpty == false && canUseSelectedAgent) {
                     Text(L10n.tr("正在确认配置…")).font(.orbisCaption()).foregroundStyle(p.secondary)
                 }
             } else {
@@ -878,7 +883,7 @@ struct SessionDraftView: View {
             .onChange(of: closeRequest) { _, _ in cancel() }
             .onChange(of: visible) { _, active in if !active { focused = false } }
             .onChange(of: scenePhase) { _, phase in if phase != .active { focused = false } }
-            .task(id: "\(agent)|\(currentPath ?? "")|\(owner.connection == .secured)|\(owner.supportsSessionConfiguration(for: agent))|\(canChoose(family))") { loadConfiguration() }
+            .task(id: "\(owner.selectedHostId ?? "")|\(agent)|\(currentPath ?? "")|\(owner.connection == .secured)|\(owner.supportsSessionConfiguration(for: agent))|\(canChoose(family))") { loadConfiguration() }
             .onKeyPress(.escape) { cancel(); return .handled }
             .orbisBottomSheet(isPresented: $choosingDirectory) { directorySheet.orbisSheet([.large]) }
             .orbisBottomSheet(isPresented: $choosingConfiguration) { configurationSheet.orbisSheet(configurationPanel == "permissions" ? [.large] : [.medium, .large]) }

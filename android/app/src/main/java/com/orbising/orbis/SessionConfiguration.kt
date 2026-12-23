@@ -84,7 +84,8 @@ internal fun SessionConfigurationState.admitConfiguredLaunch(
         else -> null
     }
     val failure = when (block) {
-        ConfiguredLaunchBlock.CONFIGURATION_UNCONFIRMED -> L10n.tr("请先读取并确认启动配置")
+        ConfiguredLaunchBlock.CONFIGURATION_UNCONFIRMED ->
+            error?.takeIf { agentKind == kind && this.cwd == cwd && it.isNotBlank() } ?: L10n.tr("请先读取并确认启动配置")
         ConfiguredLaunchBlock.JOURNAL_LOADING -> L10n.tr("正在确认配置…")
         null -> return ConfiguredLaunchAdmission(copy(launchError = null, waitingForLaunchJournal = false), null)
     }

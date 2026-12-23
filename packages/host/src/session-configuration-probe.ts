@@ -1,5 +1,8 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { resolve } from "node:path";
 import type { SessionConfigurationCatalog, SessionConfigurationValues } from "@orbis/protocol";
 import type { PiCommand } from "./spawner.js";
 import { PI_WORKSPACE_APPROVAL_ARGS } from "./agent-startup.js";
@@ -9,23 +12,43 @@ type Obj = Record<string, unknown>;
 const object = (value: unknown): Obj => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Obj : {};
 const objects = (value: unknown): Obj[] => Array.isArray(value) ? value.map(object) : [];
 
+async function existingDirectory(path: string | undefined): Promise<string | undefined> {
+  if (!path) return undefined;
+  return await stat(path).then(info => info.isDirectory() ? path : undefined, () => undefined);
+}
+
 /** A short native read, without a prompt or persistent session. No credential values leave this process. */
 async function probe(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv,
-  requests: Obj[], response: (value: Obj) => boolean): Promise<Obj[]> {
+  requests: Obj[], response: (value: Obj) => boolean, allowFallbackCwd = true): Promise<Obj[]> {
   const invocation = agentInvocation({ command, prefixArgs: [] }, args, env);
   const child = spawn(invocation.command, invocation.args, { cwd, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
     detached: process.platform !== "win32",
     ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) });
   const results: Obj[] = [];
+  let retryFallbackCwd: string | undefined;
   try {
-    return await new Promise<Obj[]>((resolve, reject) => {
+    return await new Promise<Obj[]>((resolvePromise, reject) => {
       let input = ""; let settled = false;
       const finish = (error?: Error) => {
         if (settled) return; settled = true; clearTimeout(timer);
-        if (error) reject(error); else resolve(results);
+        if (error) reject(error); else resolvePromise(results);
       };
       const timer = setTimeout(() => finish(new Error("原生配置读取超时，请重试")), 15_000);
-      child.on("error", () => finish(new Error("无法读取原生配置，请检查 Agent 安装")));
+      child.on("error", (err: NodeJS.ErrnoException) => {
+        if (allowFallbackCwd && err?.code === "ENOENT") {
+          void (async () => {
+            if (!await existingDirectory(cwd)) {
+              const fallback = await existingDirectory(env.HOME || env.USERPROFILE || homedir());
+              if (fallback && resolve(fallback) !== resolve(cwd)) {
+                retryFallbackCwd = fallback;
+              }
+            }
+            finish(new Error("无法读取原生配置，请检查 Agent 安装"));
+          })();
+          return;
+        }
+        finish(new Error("无法读取原生配置，请检查 Agent 安装"));
+      });
       child.on("exit", () => { if (results.length < requests.length) finish(new Error("原生配置读取未完成")); });
       child.stdin.on("error", () => finish(new Error("原生配置读取连接已关闭")));
       child.stdout.on("data", (bytes: Buffer) => {
@@ -45,6 +68,11 @@ async function probe(command: string, args: string[], cwd: string, env: NodeJS.P
       child.stderr.resume();
       for (const request of requests) child.stdin.write(`${JSON.stringify(request)}\n`);
     });
+  } catch (error) {
+    if (retryFallbackCwd) {
+      return probe(command, args, retryFallbackCwd, env, requests, response, false);
+    }
+    throw error;
   } finally {
     child.stdin.destroy();
     if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) await new Promise<void>(resolve => {
@@ -80,6 +108,7 @@ export async function piSessionConfiguration(pi: PiCommand, cwd: string, env: No
 export async function claudeSessionConfiguration(command: string, cwd: string, env: NodeJS.ProcessEnv, selected?: SessionConfigurationValues): Promise<SessionConfigurationCatalog> {
   const cli = await claudeCommandForEntry(command, env);
   const results = await probe(cli.command, [...cli.prefixArgs, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+    "--settings", '{"disableAllHooks":true}',
     ...(selected?.model === undefined ? [] : ["--model", selected.model]),
     ...(selected?.thinking === undefined ? [] : ["--effort", selected.thinking]),
     ...(selected?.permissions?.mode === undefined ? [] : ["--permission-mode", selected.permissions.mode === "default" ? "manual" : selected.permissions.mode])], cwd,
