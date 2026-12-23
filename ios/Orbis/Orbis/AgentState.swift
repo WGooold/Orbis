@@ -289,7 +289,8 @@ final class AgentState: ObservableObject {
     }
 
     func subscribe(runtime: RuntimeSummary, force: Bool = false, recheck: Bool = false) {
-        guard connected, let session = runtime.sessionId, !session.isEmpty else { return }
+        guard connected, !runtime.runtimeId.hasPrefix("launch:"),
+              let session = runtime.sessionId, !session.isEmpty, !session.hasPrefix("launch:") else { return }
         let pageDomains = pageInterests.reduce(into: Set<String>()) { result, entry in
             if entry.key.runtimeId == runtime.runtimeId && entry.key.sessionId == session { result.formUnion(entry.value) }
         }
@@ -341,7 +342,7 @@ final class AgentState: ObservableObject {
         guard connected, let type = message["type"] as? String else { return false }
         if let id = message["requestId"] as? String, let read = reads[id], read.stateFormat != nil,
            type == "protocol.error" && ["invalid_request", "unsupported_request"].contains(message["code"] as? String ?? "") ||
-           type == "agent.state.snapshot" && message["stateFormat"] == nil {
+           type == "agent.state.snapshot" && message["stateFormat"] == nil && message["error"] == nil {
             preferredFormat = read.stateFormat == "compact-v2" ? "compact-v1" : nil
             subscribe(runtime: read.runtime, force: true)
             return true
@@ -353,8 +354,11 @@ final class AgentState: ObservableObject {
         guard let id = message["requestId"] as? String, let read = reads[id],
               message["runtimeId"] as? String == read.runtimeId, message["sessionId"] as? String == read.sessionId,
               read.agentKind == nil || message["agentKind"] as? String == read.agentKind else { return true }
+        if let error = message["error"] as? String {
+            guard message["stateFormat"] == nil || message["stateFormat"] as? String == read.stateFormat else { reject(read); return true }
+            reject(read, error); return true
+        }
         guard message["stateFormat"] as? String == read.stateFormat else { reject(read); return true }
-        if let error = message["error"] as? String { reject(read, error); return true }
         guard let newEpoch = message["modelEpoch"] as? String, !newEpoch.isEmpty else { reject(read); return true }
         if retiredEpochs.contains(newEpoch) || epoch.map({ $0 != newEpoch }) == true { return true }
         guard let rawDomains = message["domains"] as? [[String: Any]], rawDomains.count <= 64,

@@ -18,7 +18,7 @@ internal fun AgentStateRead.needsLegacyRetry(message: JsonObject): Boolean {
     if (stateFormat !in setOf("compact-v1", "compact-v2")) return false
     val type = message["type"]?.jsonPrimitive?.contentOrNull
     return type == "protocol.error" && message["code"]?.jsonPrimitive?.contentOrNull in setOf("invalid_request", "unsupported_request") ||
-        type == "agent.state.snapshot" && message["stateFormat"] == null
+        type == "agent.state.snapshot" && message["stateFormat"] == null && message["error"] == null
 }
 
 internal data class ModelInterests(private val values: Map<String, Map<String, Set<String>>> = emptyMap()) {

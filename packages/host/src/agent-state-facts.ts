@@ -642,10 +642,10 @@ export class AgentStateFacts {
  */
 const permissionsValue = (metadata: RuntimeMetadata | null): AgentPermissionsState | null => {
   const permissions = metadata?.permissions;
-  if (permissions === undefined) return null;
   const management = metadata?.permissionManagement;
+  if (permissions === undefined && management === undefined) return null;
   return {
-    ...permissions,
+    ...(permissions ?? { sandbox: "unknown", approvalPolicy: management?.settings[0]?.currentValue ?? "unknown" }),
     management: management === undefined ? null : {
       summary: management.summary,
       details: management.details,

@@ -46,6 +46,8 @@ export function setup(on: On, options: { home?: string } = {}) {
     questionRefused: false,
     denyPrompt: true,
     abortError: "",
+    onAbort: undefined as ((turnId: string) => Promise<{ value: undefined } | { deny: string }> | { value: undefined } | { deny: string }) | undefined,
+    hookReplies: [] as unknown[],
     submitError: "",
     completionDelay: 0,
     aborts: [] as string[],
@@ -80,7 +82,8 @@ export function setup(on: On, options: { home?: string } = {}) {
   on("turn.start", (_$, event) => ({ turnId: event.turnId }));
   on("classic.Stop", () => ({}));
   on("turn.complete", (_$, event) => ({ text: event.answer }));
-  on("turn.abort", (_$, event) => {
+  on("turn.abort", async (_$, event) => {
+    if (world.onAbort) return await world.onAbort(event.turnId);
     if (world.abortError) return { deny: world.abortError };
     world.aborts.push(event.turnId);
     return { value: undefined };
@@ -113,6 +116,9 @@ export function setup(on: On, options: { home?: string } = {}) {
     if (event.url.endsWith("/hello")) return world.rejection
       ? reply(409, { ok: false, error: world.rejection })
       : reply(200, { ok: true, runtimeId: `claude:${body.sessionId}`, generation: world.generation, ...(world.resumed ? { resumed: true } : {}) });
+    if (event.url.endsWith("/v1/claude/hook")) {
+      return reply(200, world.hookReplies.shift() ?? {});
+    }
     if (event.url.endsWith("/poll")) return world.pollError
       ? reply(world.pollError === "unauthorized" ? 401 : 409, { ok: false, error: world.pollError })
       : reply(200, { ok: true, commands: world.commands, ...(world.questionAnswers.length > 0 ? { questionAnswers: world.questionAnswers } : {}) });

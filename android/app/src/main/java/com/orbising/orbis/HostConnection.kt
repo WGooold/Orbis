@@ -5109,7 +5109,7 @@ internal class HostConnection(
                     else incomingRead.runtimeId?.let { refreshAgentModel(it, force = true) }
                     continue
                 }
-                if (incomingRead?.stateFormat == "compact-v2" && incomingMessage?.get("type")?.jsonPrimitive?.contentOrNull == "agent.state.snapshot") {
+                if (incomingRead?.stateFormat == "compact-v2" && incomingMessage?.get("type")?.jsonPrimitive?.contentOrNull == "agent.state.snapshot" && incomingMessage["error"] == null) {
                     val expanded = StateDeltas.expand(incomingMessage, mutableState.value.agentStateSnapshots[incomingRead.key])
                     if (expanded == null) {
                         if (incomingRead.scope == "host") refreshHostModel(force = true)

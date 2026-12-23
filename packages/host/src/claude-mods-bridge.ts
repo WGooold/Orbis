@@ -795,7 +795,8 @@ export class ClaudeModsBridge {
     const { state, facts } = session;
     const model = state.model ?? facts.model;
     const context = state.context;
-    const permissions = claudePermissionManagement(state.permissionMode ?? facts.permissionMode);
+    const permissionMode = state.permissionMode ?? facts.permissionMode;
+    const permissions = claudePermissionManagement(permissionMode);
     return {
       runtimeId: session.runtime.runtimeId, name: "Claude Code", cwd: session.runtime.cwd, status: session.runtime.status,
       sessionGraphSync: true,
@@ -814,7 +815,10 @@ export class ClaudeModsBridge {
         contextWindow: Math.round(context.window),
         percent: context.percent === undefined ? null : Math.min(100, Math.max(0, context.percent)),
       } }),
-      ...(permissions === undefined ? {} : { permissionManagement: permissions }),
+      ...(permissionMode === undefined || permissions === undefined ? {} : {
+        permissions: { sandbox: "unknown", approvalPolicy: permissionMode },
+        permissionManagement: permissions,
+      }),
       ...(session.capabilities.has("prompt.sendNow") ? { steerSupported: true } : {}),
     };
   }

@@ -106,13 +106,13 @@ test("continues submitting when abort throws only because the turn already finis
   const { clock, world } = setup(on);
   world.denyPrompt = false;
   let completedDuringAbort = false;
-  on("turn.abort", async () => {
+  world.onAbort = async () => {
     if (!completedDuringAbort) {
       completedDuringAbort = true;
       await $.turn.complete({ turnId: "turn-racing", answer: "done", durationMs: 100, reason: "answer", isAborted: false });
     }
     return { deny: "turn already ended" };
-  });
+  };
 
   await $.session.start({ cwd: "/workspace", surface: "terminal", isInteractive: true });
   await clock.settle();

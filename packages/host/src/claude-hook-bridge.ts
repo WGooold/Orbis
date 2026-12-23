@@ -13,6 +13,7 @@ export type ClaudeHookDecision = "allow" | "deny";
 type RuntimeStatus = "idle" | "running" | "waiting_local_interaction";
 
 export type ClaudeHookOutput = {
+  orbisPendingRequestId?: string;
   hookSpecificOutput?: {
     hookEventName: "PermissionRequest";
     decision: { behavior: "deny"; message: string } | {
@@ -52,6 +53,9 @@ type Pending = {
   rawQuestions?: readonly unknown[];
   modeUpdateGeneration?: string;
   abortCleanup: () => void;
+  clientPollId?: string;
+  pollGapTimer?: ReturnType<typeof setTimeout>;
+  detachActivePoll?: (output: ClaudeHookOutput) => void;
   /** Registered by the Mods plugin, which keeps the native dialog open; it never blocks Claude Code. */
   raced?: true;
 };
@@ -60,11 +64,15 @@ type ClaudeSession = { runtimeId: string; sessionId: string; cwd: string };
 
 const FINISHED_LIMIT = 256;
 const RACED_LIMIT = 256;
+const MAX_POLL_WINDOW_MS = 25_000;
+const POLL_GAP_GRACE_MS = 10_000;
 
 export type ClaudeHookBridgeOptions = {
   timeoutMs?: number;
-  /** Without a connected device nobody can answer remotely; the Hook then defers to the native TUI dialog. */
+  /** Without a connected device nobody can answer a blocking Hook remotely; it then defers to the native TUI dialog. */
   hasRemoteDevice?: () => boolean;
+  /** Whether a paired device exists and can receive a non-blocking interaction upon reconnecting. */
+  canAwaitRemoteDevice?: () => boolean;
   /** Status owned by the Mods bridge, restored once no Hook interaction is pending. */
   baseStatus?: (runtimeId: string) => RuntimeStatus | undefined;
   /** Explicit child Hooks can only use an already identified parent Session. */
@@ -123,6 +131,19 @@ export class ClaudeHookBridge {
   }
 
   async accept(input: unknown, signal?: AbortSignal): Promise<ClaudeHookOutput> {
+    if (isRecord(input) && typeof input._orbis_abort_client_id === "string") {
+      if (!boundedText(input._orbis_abort_client_id, 128)) throw new ClaudeHookInputError("invalid Claude Hook abort id");
+      for (const pending of [...this.#pending.values()]) {
+        if (pending.clientPollId === input._orbis_abort_client_id) pending.settle(passthrough(), undefined, "disconnected");
+      }
+      return passthrough();
+    }
+    if (isRecord(input) && typeof input._orbis_resume_id === "string") {
+      if (!boundedText(input._orbis_resume_id, 256)) throw new ClaudeHookInputError("invalid Claude Hook resume id");
+      const pending = this.#pending.get(input._orbis_resume_id);
+      if (pending === undefined) return this.#finished.get(input._orbis_resume_id)?.output ?? passthrough();
+      return await this.#awaitPollWindow(pending, clampPollMs(input._orbis_poll_ms), signal);
+    }
     // The plugin already put this exact call on the phone and keeps the native dialog open.
     if (isRecord(input) && (input.hook_event_name ?? input.event_name) === "PreToolUse" && typeof input.tool_use_id === "string" &&
         this.#raced.get(input.tool_use_id)?.runtimeId === `claude:${String(input.session_id)}`) return passthrough();
@@ -172,7 +193,11 @@ export class ClaudeHookBridge {
   async #accept(input: unknown, signal?: AbortSignal, raced = false): Promise<ClaudeHookOutput> {
     const parsed = parseHookInput(input);
     if (parsed === undefined) throw new ClaudeHookInputError("invalid Claude Hook input");
-    if (this.#options.hasRemoteDevice?.() === false) return passthrough();
+    const nonBlocking = parsed.hook === "PermissionRequest" || raced;
+    const deviceReachable = nonBlocking
+      ? (this.#options.canAwaitRemoteDevice?.() ?? this.#options.hasRemoteDevice?.())
+      : this.#options.hasRemoteDevice?.();
+    if (deviceReachable === false) return passthrough();
     // The question dialog is AskUserQuestion's own permission prompt. A phone allow/deny has no answers
     // to give it; the question itself reaches the phone through PreToolUse or the Mods race.
     if (parsed.hook === "PermissionRequest" && parsed.toolName === "AskUserQuestion") return passthrough();
@@ -194,6 +219,45 @@ export class ClaudeHookBridge {
       ? this.#options.acceptEditsApprovalGeneration?.(runtimeId) : undefined;
     const request = makeInteraction(parsed, runtimeId, requestId, expiresAt, modeUpdateGeneration !== undefined);
     const fingerprint = JSON.stringify({ hook: parsed.hook, sessionId: parsed.sessionId, request: parsed.request });
+    const pollMs = !raced && parsed.hook === "PermissionRequest" && isRecord(input) && typeof input._orbis_poll_ms === "number"
+      ? clampPollMs(input._orbis_poll_ms) : undefined;
+    const clientPollId = !raced && isRecord(input) && typeof input._orbis_client_id === "string" && boundedText(input._orbis_client_id, 128)
+      ? input._orbis_client_id : undefined;
+    if (pollMs !== undefined) {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const pending: Pending = {
+        request, hook: parsed.hook, sessionId: parsed.sessionId, toolName: parsed.toolName,
+        ...(parsed.agentId === undefined ? {} : { agentId: parsed.agentId }),
+        ...(parsed.toolCallId === undefined ? {} : { toolCallId: parsed.toolCallId }),
+        ...(clientPollId === undefined ? {} : { clientPollId }),
+        generation: this.#generation,
+        settle: (output, responseFingerprint, reason) => {
+          if (settled) return;
+          settled = true;
+          if (timer !== undefined) clearTimeout(timer);
+          if (pending.pollGapTimer !== undefined) { clearTimeout(pending.pollGapTimer); delete pending.pollGapTimer; }
+          this.#pending.delete(requestId);
+          this.#finished.set(requestId, { generation: this.#generation, target: { runtimeId, extensionId: request.extensionId },
+            ...(responseFingerprint === undefined ? {} : { fingerprint: responseFingerprint }), output });
+          while (this.#finished.size > FINISHED_LIMIT) this.#finished.delete(this.#finished.keys().next().value!);
+          if (reason !== undefined) this.#options.onEvent?.(runtimeId, { type: "interaction.cancelled", requestId, reason });
+          if (!this.#pendingForRuntime(runtimeId)) this.#release(runtimeId, reason ?? "interaction_settled");
+          pending.detachActivePoll?.(output);
+        },
+        timer: undefined as unknown as ReturnType<typeof setTimeout>,
+        fingerprint, rawToolInput: parsed.toolInput,
+        ...(modeUpdateGeneration === undefined ? {} : { modeUpdateGeneration }),
+        ...(parsed.rawQuestions === undefined ? {} : { rawQuestions: parsed.rawQuestions }),
+        abortCleanup: () => undefined,
+      };
+      timer = setTimeout(() => pending.settle(passthrough(), undefined, "timeout"), timeoutMs);
+      pending.timer = timer;
+      this.#pending.set(requestId, pending);
+      this.#options.onEvent?.(runtimeId, { type: "interaction.requested", request });
+      this.#options.onEvent?.(runtimeId, { type: "runtime.status", status: "waiting_local_interaction" });
+      return await this.#awaitPollWindow(pending, pollMs, signal);
+    }
     return await new Promise<ClaudeHookOutput>((resolve) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -336,6 +400,53 @@ export class ClaudeHookBridge {
       ? Math.max(1, Math.floor(value))
       : 570_000;
   }
+
+  async #awaitPollWindow(pending: Pending, pollMs: number, signal?: AbortSignal): Promise<ClaudeHookOutput> {
+    if (pending.pollGapTimer !== undefined) {
+      clearTimeout(pending.pollGapTimer);
+      delete pending.pollGapTimer;
+    }
+    pending.detachActivePoll?.({ orbisPendingRequestId: pending.request.requestId });
+    return await new Promise<ClaudeHookOutput>((resolve) => {
+      let done = false;
+      let windowTimer: ReturnType<typeof setTimeout> | undefined;
+      const onAbort = (): void => {
+        if (done) return;
+        pending.settle(passthrough(), undefined, "disconnected");
+      };
+      const finishWindow = (output: ClaudeHookOutput, keepPending: boolean): void => {
+        if (done) return;
+        done = true;
+        if (windowTimer !== undefined) clearTimeout(windowTimer);
+        signal?.removeEventListener("abort", onAbort);
+        if (pending.detachActivePoll === settleWindow) delete pending.detachActivePoll;
+        if (keepPending && this.#pending.get(pending.request.requestId) === pending) {
+          pending.pollGapTimer = setTimeout(() => {
+            pending.settle(passthrough(), undefined, "disconnected");
+          }, POLL_GAP_GRACE_MS);
+        }
+        resolve(output);
+      };
+      const settleWindow = (output: ClaudeHookOutput): void => finishWindow(output, false);
+      pending.detachActivePoll = settleWindow;
+      if (this.#pending.get(pending.request.requestId) !== pending) {
+        finishWindow(this.#finished.get(pending.request.requestId)?.output ?? passthrough(), false);
+        return;
+      }
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+      windowTimer = setTimeout(() => finishWindow({ orbisPendingRequestId: pending.request.requestId }, true), pollMs);
+    });
+  }
+}
+
+function clampPollMs(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.min(MAX_POLL_WINDOW_MS, Math.max(50, Math.floor(value)))
+    : 20_000;
 }
 
 export class ClaudeHookInputError extends Error {

@@ -1300,6 +1300,7 @@ export class HostService {
     // 它只是 #backends 里多了一个 AgentBackend。
     this.#claudeBridge = new ClaudeHookBridge({
       hasRemoteDevice: () => [...this.#links.values()].some(link => link.active !== undefined),
+      canAwaitRemoteDevice: () => this.#store.devices.some(device => !device.revoked),
       baseStatus: runtimeId => this.#claudeModsBridge.statusOf(runtimeId),
       hasSession: runtimeId => this.#claudeModsBridge.isOnline(runtimeId),
       acceptEditsApprovalGeneration: runtimeId => this.#claudeModsBridge.acceptEditsApprovalGeneration(runtimeId),
@@ -2362,7 +2363,9 @@ export class HostService {
     if (scope === undefined) {
       this.#sendJsonToDevice(deviceId, {
         type: "agent.state.snapshot", protocolVersion: PROTOCOL_VERSION, requestId: request.requestId,
-        scope: request.scope ?? "agent", ...identity, modelEpoch: null, domains: [], missing: [], truncated: false,
+        scope: request.scope ?? "agent", ...identity,
+        ...(request.stateFormat === undefined ? {} : { stateFormat: request.stateFormat }),
+        modelEpoch: null, domains: [], missing: [], truncated: false,
         error: "这台电脑没有该会话的状态：它可能不在线，或这个后端还没有接入统一模型。",
       }, "ctl");
       return;

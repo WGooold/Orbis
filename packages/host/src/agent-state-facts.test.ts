@@ -359,6 +359,37 @@ describe("AgentStateFacts 重新接入与隔离", () => {
     const offline = read<AgentPermissionsState>(registry, "permissions");
     expect(offline?.availability).toBe("unknown");
     expect(offline?.value?.sandbox).toBe("read-only");
+
+    // Claude / read-only management adapters without raw sandbox permissions still project ready management.
+    facts.observe("claude:r1", {
+      type: "runtime.metadata",
+      metadata: {
+        runtimeId: "claude:r1",
+        sessionId: "s-claude",
+        name: "Claude Code",
+        cwd: "/work",
+        status: "idle",
+        permissionManagement: {
+          summary: "默认（需要时询问）",
+          details: "编辑文件和运行命令前会请求权限",
+          tone: "restricted",
+          settings: [{
+            id: "mode",
+            label: "权限模式",
+            currentValue: "default",
+            disabledReason: "只能在电脑上按 Shift+Tab 切换",
+            options: [{ value: "default", label: "默认（需要时询问）" }],
+          }],
+        },
+      },
+    });
+    const claudePerms = registry.read(
+      { kind: "agent", key: { hostId: HOST, agentKind: "claude", sessionId: "s-claude" } },
+      "permissions",
+    ) as { availability: string; value: AgentPermissionsState | null } | undefined;
+    expect(claudePerms?.availability).toBe("ready");
+    expect(claudePerms?.value?.approvalPolicy).toBe("default");
+    expect(claudePerms?.value?.management?.summary).toBe("默认（需要时询问）");
   });
 
   it("通知只以引用摘要进入模型，写者是 Host 通知投影而不是适配器", () => {

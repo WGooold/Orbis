@@ -155,6 +155,12 @@ struct RuntimeSummary: Codable, Hashable, Identifiable {
     func claudeLocalWait(hasRequests: Bool) -> Bool {
         agentKind == "claude" && status == "waiting_local_interaction" && !hasRequests
     }
+    var claudeLocalWaitMessage: String {
+        if permissionManagement?.settings.first(where: { $0.id == "mode" })?.currentValue == "auto" {
+            return L10n.tr("自动模式需在电脑终端确认，按 Shift+Tab 可切回手机审批")
+        }
+        return L10n.tr("等待电脑端处理，请检查 Claude Code 终端")
+    }
 
     var presentationStatus: String {
         if compactionPhase == "running" && ["idle", "running"].contains(status) { return "compacting" }

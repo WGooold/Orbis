@@ -299,4 +299,24 @@ describe("TerminalClaudeLauncher", () => {
     await expect(launcher.launch({ cwd: missing, launchId: "missing-cwd" })).rejects.toThrow("请选择电脑上存在的绝对工作目录");
     expect(run).not.toHaveBeenCalled();
   });
+
+  it("passes --permission-mode manual for third-party gateway launches when no defaultMode is configured", async () => {
+    const { root, config, env, pluginDir } = await setup();
+    await writeFile(join(config, "settings.json"), JSON.stringify({
+      env: { ANTHROPIC_BASE_URL: "https://open.bigmodel.cn/api/anthropic", ANTHROPIC_AUTH_TOKEN: "fixture" },
+    }));
+    const run = vi.fn(async (_command: string, args: readonly string[]) => { await writeFile(`${args[2]!}.started`, ""); });
+    const launcher = new TerminalClaudeLauncher({ stateDir: join(root, "state"), configDir: config, env, platform: "darwin", pluginDir, run });
+    await launcher.launch({ cwd: root, launchId: "third-party-default" });
+    const script = await readFile(join(root, "state/tmp/claude-third-party-default.command"), "utf8");
+    expect(script).toContain("'--permission-mode' 'manual'");
+
+    await writeFile(join(config, "settings.json"), JSON.stringify({
+      env: { ANTHROPIC_BASE_URL: "https://open.bigmodel.cn/api/anthropic", ANTHROPIC_AUTH_TOKEN: "fixture" },
+      permissions: { defaultMode: "acceptEdits" },
+    }));
+    await launcher.launch({ cwd: root, launchId: "third-party-explicit-default" });
+    const explicitScript = await readFile(join(root, "state/tmp/claude-third-party-explicit-default.command"), "utf8");
+    expect(explicitScript).not.toContain("'--permission-mode'");
+  });
 });

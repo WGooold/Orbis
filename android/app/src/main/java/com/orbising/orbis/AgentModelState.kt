@@ -100,13 +100,13 @@ internal fun RemoteState.withAgentStateSnapshot(
     val scope = message.string("scope") ?: "host"
     if (read != null && (read.scope != scope || read.sessionId != message.string("sessionId") ||
             read.runtimeId != message.string("runtimeId") || read.agentKind != null && read.agentKind != message.string("agentKind"))) return this
-    if (read != null && read.stateFormat != message.string("stateFormat")) return this
+    val failure = message.string("error")
+    if (read != null && read.stateFormat != message.string("stateFormat") && !(failure != null && message.string("stateFormat") == null)) return this
     // 应答到达即销账：无论是成功、失败还是坏消息，都不该继续挂在「已发出」里。
     val cleared = copy(agentStateRequests = agentStateRequests - requestId,
         agentStateReads = if (read?.subscribe == true) agentStateReads else agentStateReads - requestId)
-    val failure = message.string("error")
     if (failure != null) return cleared.storeSnapshot(key, AgentStateSnapshotView(
-        key = key, scope = scope, requestId = requestId, error = failure,
+        key = key, scope = scope, requestId = requestId, error = failure, stateFormat = message.string("stateFormat") ?: read?.stateFormat,
     ))
     val epoch = message.string("modelEpoch") ?: return cleared.rejectedSnapshot(key, scope, requestId, L10n.tr("模型快照缺少代次"))
     if (agentModelEpoch != null && epoch != agentModelEpoch || epoch in retiredAgentModelEpochs) return cleared

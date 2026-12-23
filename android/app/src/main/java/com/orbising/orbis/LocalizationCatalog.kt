@@ -2715,6 +2715,7 @@ internal object LocalizationCatalog {
         "自动检查未读邮件" to "Automatically check unread emails",
         "自动模式" to "Automatic mode",
         "自动模式使用 WS" to "Automatic mode uses WS.",
+        "自动模式需在电脑终端确认，按 Shift+Tab 可切回手机审批" to "Auto mode prompts stay on your computer. Press Shift+Tab there for phone approvals.",
         "自定义" to "Custom",
         "自定义 Cron" to "Custom Cron",
         "自定义 IMAP/SMTP" to "Custom IMAP/SMTP",
@@ -2760,9 +2761,9 @@ internal object LocalizationCatalog {
         "计划模式" to "Plan mode",
         "认证" to "Authentication",
         "让 Bot 盯着" to "Watch with Bot",
-        "让 {0} 做什么？" to "What should {0} do?",
     )
     private fun part18(): Map<String, String> = mapOf(
+        "让 {0} 做什么？" to "What should {0} do?",
         "记录" to "Record",
         "记录不完整" to "Incomplete capture",
         "记录不是对象" to "Record is not an object",
@@ -2912,9 +2913,9 @@ internal object LocalizationCatalog {
         "轻点切换选择" to "Tap to toggle selection",
         "轻点刷新查询" to "Tap to refresh",
         "轻点卡片选择，完成后点击右上角移除" to "Tap cards to select, then tap Remove at the top right",
-        "轻点完成发送到「{0}」" to "Tap to finish sending to “{0}”",
     )
     private fun part19(): Map<String, String> = mapOf(
+        "轻点完成发送到「{0}」" to "Tap to finish sending to “{0}”",
         "轻点暂停" to "Tap to pause",
         "轻点查询当前订阅剩余配额" to "Tap to check remaining subscription quota",
         "轻点继续" to "Tap to resume",
@@ -3064,9 +3065,9 @@ internal object LocalizationCatalog {
         "退格" to "Backspace",
         "选一个会话" to "Choose a session",
         "选中 runtime {0}    传输路径 {1}" to "Selected runtime {0}    Transfer path {1}",
-        "选定当前目录" to "Include current folder",
     )
     private fun part20(): Map<String, String> = mapOf(
+        "选定当前目录" to "Include current folder",
         "选手" to "Contestant",
         "选择" to "Select",
         "选择 Codex 终端版或桌面版" to "Choose Codex terminal or desktop",
@@ -3216,9 +3217,9 @@ internal object LocalizationCatalog {
         "预览" to "Preview",
         "预览 {0}" to "Preview {0}",
         "预览不可用" to "Preview unavailable",
-        "预览已中断" to "Preview interrupted",
     )
     private fun part21(): Map<String, String> = mapOf(
+        "预览已中断" to "Preview interrupted",
         "预览请求未送达。" to "Preview request was not delivered.",
         "预览读取超时，请重试。" to "Preview read timed out. Try again.",
         "频道仅 @Bot 触发" to "Require @Bot mention in channels",

@@ -2422,6 +2422,7 @@
   "等待电脑端交互": "Waiting for computer interaction",
   "等待电脑端处理": "Action needed on computer",
   "等待电脑端处理，请检查 Claude Code 终端": "Action needed on your computer. Check the Claude Code terminal.",
+  "自动模式需在电脑终端确认，按 Shift+Tab 可切回手机审批": "Auto mode prompts stay on your computer. Press Shift+Tab there for phone approvals.",
   "等待电脑连接": "Waiting for the computer to connect",
   "等待电脑连接 · 上次同步 {0}": "Waiting for computer · Last synced {0}",
   "等待确认": "Awaiting confirmation",

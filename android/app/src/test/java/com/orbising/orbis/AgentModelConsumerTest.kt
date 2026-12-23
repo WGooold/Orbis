@@ -11,7 +11,15 @@ class AgentModelConsumerTest {
     @Test fun claudeLocalWaitYieldsToApprovalsAndClearsOnResume() {
         val runtime = initial().runtimes.getValue("runtime").copy(agentKind = "claude", status = "waiting_local_interaction")
         val state = initial().copy(runtimes = mapOf("runtime" to runtime))
-        assertNotNull(state.interactionStatus("runtime"))
+        assertEquals("等待电脑端处理，请检查 Claude Code 终端", state.interactionStatus("runtime")?.text)
+        val autoRuntime = runtime.copy(permissionManagement = RuntimePermissionManagement(
+            summary = "自动模式", details = "由分类器批准或拒绝权限请求", tone = "restricted",
+            settings = listOf(RuntimePermissionSetting(id = "mode", label = "权限模式", currentValue = "auto", options = emptyList())),
+        ))
+        assertEquals(
+            "自动模式需在电脑终端确认，按 Shift+Tab 可切回手机审批",
+            state.copy(runtimes = mapOf("runtime" to autoRuntime)).interactionStatus("runtime")?.text,
+        )
         assertFalse(runtime.claudeLocalWait(hasRequests = true))
         assertFalse(runtime.copy(status = "running").claudeLocalWait(hasRequests = false))
         assertFalse(runtime.copy(status = "idle").claudeLocalWait(hasRequests = false))

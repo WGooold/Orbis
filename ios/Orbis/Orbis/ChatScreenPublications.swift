@@ -97,7 +97,7 @@ struct ChatScreenSnapshot {
         interactionErrors = source.interactionErrors[id] ?? [:]
         let status = source.interactionStatus(id)
         let localWait = source.connection == .secured && runtime?.claudeLocalWait(hasRequests: !requests.isEmpty) == true
-        interactionText = status?.text ?? (localWait ? L10n.tr("等待电脑端处理，请检查 Claude Code 终端") : nil)
+        interactionText = status?.text ?? (localWait ? runtime?.claudeLocalWaitMessage : nil)
         interactionPending = status?.pending ?? false
         queue = source.queuePanelItems(id); queueCancellations = source.unconfirmedQueueCancellations(id)
         let agent = source.agentState.snapshots[id]

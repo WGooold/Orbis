@@ -292,6 +292,24 @@ struct AgentStateTests {
         let h = Harness(agentKind: "claude")
         h.receive([domain("execution", ["phase": "waiting_local_interaction", "waitingFor": []])])
         #expect(h.runtime.claudeLocalWait(hasRequests: false))
+        #expect(h.runtime.claudeLocalWaitMessage == "等待电脑端处理，请检查 Claude Code 终端")
+        h.receive([domain("permissions", [
+            "sandbox": "unknown",
+            "approvalPolicy": "auto",
+            "management": [
+                "summary": "自动模式",
+                "details": "由分类器批准或拒绝权限请求",
+                "tone": "restricted",
+                "settings": [[
+                    "id": "mode",
+                    "label": "权限模式",
+                    "currentValue": "auto",
+                    "options": [["value": "auto", "label": "自动模式"]],
+                ]],
+            ],
+        ])])
+        #expect(h.runtime.permissionManagement?.summary == "自动模式")
+        #expect(h.runtime.claudeLocalWaitMessage == "自动模式需在电脑终端确认，按 Shift+Tab 可切回手机审批")
         #expect(!h.runtime.claudeLocalWait(hasRequests: true))
         h.receive([domain("execution", ["phase": "running"], revision: 2)])
         #expect(!h.runtime.claudeLocalWait(hasRequests: false))
@@ -512,5 +530,45 @@ struct AgentStateTests {
         #expect(h.runtime.contextUsage?.tokens == 60_000)
         #expect(h.runtime.contextUsage?.contextWindow == 200_000)
         #expect(contextUsagePercent(h.runtime.contextUsage) == 30.0)
+    }
+
+    @Test func launchPlaceholdersAndUnknownScopeErrorsPreserveCompactV2Format() {
+        let h = Harness(agentKind: "claude")
+        let initialCount = h.sent.count
+        let placeholder = RuntimeSummary(
+            runtimeId: "launch:draft-1",
+            name: "Claude Code",
+            cwd: "/repo",
+            status: "starting",
+            sessionId: "launch:draft-1",
+            agentKind: "claude"
+        )
+        _ = h.state.retainInterest(runtime: placeholder, domains: AgentState.chatDomains)
+        #expect(h.sent.count == initialCount, "Client-side launch placeholders must not query Host agent state")
+
+        // Even if an unknown/offline runtime error snapshot omits stateFormat (older Host),
+        // AgentState must record the error without downgrading preferredFormat from compact-v2.
+        let missingReq = h.request
+        #expect(missingReq["stateFormat"] as? String == "compact-v2")
+        let sentBeforeError = h.sent.count
+        h.state.consume([
+            "type": "agent.state.snapshot",
+            "scope": "agent",
+            "requestId": missingReq["requestId"]!,
+            "runtimeId": "runtime",
+            "sessionId": "session",
+            "agentKind": "claude",
+            "modelEpoch": NSNull(),
+            "domains": [],
+            "missing": [],
+            "truncated": false,
+            "error": "这台电脑没有该会话的状态：它可能不在线，或这个后端还没有接入统一模型。",
+        ])
+        #expect(h.sent.count == sentBeforeError, "Operational error snapshot must not trigger format downgrade retry")
+        #expect(h.state.snapshots["runtime"]?.error?.contains("没有该会话的状态") == true)
+
+        let nextRuntime = RuntimeSummary(runtimeId: "claude:live-2", name: "Claude Code", cwd: "/repo", status: "idle", sessionId: "live-2", agentKind: "claude")
+        h.state.subscribe(runtime: nextRuntime)
+        #expect(h.request["stateFormat"] as? String == "compact-v2")
     }
 }

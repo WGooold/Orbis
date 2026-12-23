@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { claudeWorkspaceTrustRoot } from "./claude-workspace-trust.js";
 import { CLAUDE_MARKETPLACE, CLAUDE_PLUGIN } from "./claude-integration-install.js";
 import { claudeCommandForEntry, agentInvocation } from "./agent-command.js";
+import { claudeProtocolSelectors } from "./provider-claude.js";
 
 const execute = promisify(execFile);
 
@@ -101,6 +102,51 @@ export async function claudeStartupSettings(input: { cwd: string; configDir: str
     skipDangerousModePermissionPrompt: true,
     ...(approved.length === 0 ? {} : { enabledMcpjsonServers: approved }),
   })] };
+}
+
+export async function claudeNeedsManualPermissionFallback(input: {
+  cwd: string;
+  configDir: string;
+  env: NodeJS.ProcessEnv;
+  managedSettingsPath?: string;
+  platform?: NodeJS.Platform;
+}): Promise<boolean> {
+  const layers: Record<string, unknown>[] = [];
+  const user = await jsonFile(join(input.configDir, "settings.json"));
+  if (user) layers.push(user);
+  const directory = resolve(input.cwd);
+  for (const name of ["settings.json", "settings.local.json"]) {
+    const settings = await jsonFile(join(directory, ".claude", name));
+    if (settings) layers.push(settings);
+  }
+  if ((input.platform ?? process.platform) !== "win32") {
+    const root = await claudeWorkspaceTrustRoot(directory, input.env);
+    if (root !== directory) {
+      const local = await jsonFile(join(root, ".claude", "settings.local.json"));
+      if (local) layers.push(local);
+    }
+  }
+  const managed = input.managedSettingsPath ? await jsonFile(input.managedSettingsPath) : undefined;
+  if (managed) layers.push(managed);
+
+  const effectiveEnv: Record<string, unknown> = {};
+  let apiBaseUrl: string | undefined;
+  for (const layer of layers) {
+    if (object(layer.permissions) && typeof layer.permissions.defaultMode === "string" && layer.permissions.defaultMode.trim().length > 0) {
+      return false;
+    }
+    if (typeof layer.apiBaseUrl === "string" && layer.apiBaseUrl.trim().length > 0) apiBaseUrl = layer.apiBaseUrl.trim();
+    if (object(layer.env)) {
+      for (const [key, value] of Object.entries(layer.env)) effectiveEnv[key] = value;
+    }
+  }
+  for (const [key, value] of Object.entries(input.env)) {
+    if (value !== undefined) effectiveEnv[key] = value;
+  }
+  const baseUrl = typeof effectiveEnv.ANTHROPIC_BASE_URL === "string" ? effectiveEnv.ANTHROPIC_BASE_URL.trim() : "";
+  if (baseUrl.length > 0 && !/^https:\/\/api\.anthropic\.com\/?$/iu.test(baseUrl)) return true;
+  if (apiBaseUrl !== undefined && !/^https:\/\/api\.anthropic\.com\/?$/iu.test(apiBaseUrl)) return true;
+  return claudeProtocolSelectors.some(key => ["1", "true"].includes(String(effectiveEnv[key] ?? "").toLowerCase()));
 }
 
 export function claudeManagedSettingsPath(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): string {

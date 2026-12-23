@@ -45,6 +45,7 @@ let reporting = false;
 let rejected: { error: string; until: number; descriptor: Descriptor } | undefined;
 let status: string | undefined;
 let interactiveSession = false;
+let nativeWaitingDialog = false;
 let readingTasks = false;
 let reportedTasks: { connection: Connection; encoded: string; at: number } | undefined;
 type TaskStatus = "pending" | "running" | "waiting" | "idle" | "completed" | "failed" | "killed" | "unknown";
@@ -67,6 +68,43 @@ let turnSelection: { turnId: string; model?: string; selectedModel?: string; eff
 let currentTurnConfiguration: { turnId: string; requestIndex?: number; model?: { provider: string; id: string }; thinkingLevel?: string | null } | null = null;
 
 export const register: Register = on => {
+  on("classic.PermissionRequest", async ($, event, next) => {
+    if (!interactiveSession) return await next(event);
+    const descriptor = connection?.descriptor ?? await readDescriptor($);
+    if (descriptor === undefined) return await next(event);
+    const clientPollId = crypto.randomUUID();
+    let pendingRequestId: string | undefined;
+    const onAbort = (): void => {
+      void request($, "/v1/claude/hook", { _orbis_abort_client_id: clientPollId }, descriptor).catch(() => undefined);
+    };
+    next.signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      while (!next.signal.aborted) {
+        const payload = pendingRequestId === undefined
+          ? { ...event, _orbis_client_id: clientPollId, _orbis_poll_ms: 20_000 }
+          : { _orbis_resume_id: pendingRequestId, _orbis_poll_ms: 20_000 };
+        const response = await request<{
+          orbisPendingRequestId?: string;
+          hookSpecificOutput?: { decision?: { behavior?: string } };
+        }>($, "/v1/claude/hook", payload, descriptor);
+        if (!response.ok || response.body === undefined) break;
+        if (typeof response.body.orbisPendingRequestId === "string" && response.body.orbisPendingRequestId.length > 0) {
+          pendingRequestId = response.body.orbisPendingRequestId;
+          continue;
+        }
+        const decision = response.body.hookSpecificOutput?.decision;
+        if (isRecord(decision) && (decision.behavior === "allow" || decision.behavior === "deny")) {
+          return { decision: decision as import("claude-code").PermissionRequestDecision };
+        }
+        break;
+      }
+    } catch {
+      // Without a usable Host answer, make no decision: the native TUI dialog stays in charge.
+    } finally {
+      next.signal.removeEventListener("abort", onAbort);
+    }
+    return await next(event);
+  });
   // Native classic events include the effective mode even before the first prompt.
   on("classic.*", async ($, event, next) => {
     if ("permission_mode" in event && typeof event.permission_mode === "string" && typeof event.session_id === "string"
@@ -314,7 +352,13 @@ async function poll($: Api): Promise<void> {
       return;
     }
     const pending = body.pendingInteractions ?? 0;
-    showStatus($, pending > 0 ? `Orbis：${pending} 个请求已发到手机等待回答；要在电脑上回答，输入 /orbis-local` : undefined);
+    const autoLocalDialog = pending === 0 && nativeWaitingDialog &&
+      permissionMode?.sessionId === current.sessionId && permissionMode.mode === "auto";
+    showStatus($, pending > 0
+      ? `Orbis：${pending} 个请求已发到手机等待回答；要在电脑上回答，输入 /orbis-local`
+      : autoLocalDialog
+        ? "Orbis：自动模式的本地确认不会发往手机；按 Shift+Tab 切换权限模式即可在手机审批"
+        : undefined);
     // Never awaited here: a submit or command can wait for the turn, and polling must go on
     // or the Host lease lapses. The command cache keeps a repeated poll from running it twice.
     for (const item of body.commands) void runCommand($, current, item.commandId, item.command);
@@ -493,6 +537,7 @@ async function reportActivity($: Api, target: Connection): Promise<void> {
   try {
     const state = (await $.session.info()).state;
     if (!state || connection !== target) return;
+    nativeWaitingDialog = state.status === "waiting";
     const activity = { type: "session.activity", status: state.status,
       ...(state.status === "waiting" ? { waitingFor: state.waitingFor } : {}) };
     const encoded = JSON.stringify(activity);

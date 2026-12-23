@@ -8201,4 +8201,290 @@ final class OrbisUITests: XCTestCase {
         XCTAssertTrue(zoomResetBtn.waitForExistence(timeout: 4), "重置缩放后再次双指放大应正常生效")
     }
 
+    func testClaudeRemoteControlLiveManualRegression() throws {
+        guard let qrB64 = ProcessInfo.processInfo.environment["ORBIS_CLAUDE_LIVE_PAIRING_QR_B64"], !qrB64.isEmpty,
+              let coordBase = ProcessInfo.processInfo.environment["ORBIS_CLAUDE_LIVE_COORD_URL"], !coordBase.isEmpty else {
+            throw XCTSkip("Requires ORBIS_CLAUDE_LIVE_PAIRING_QR_B64 and ORBIS_CLAUDE_LIVE_COORD_URL live Claude harness")
+        }
+        let shotsDir = ProcessInfo.processInfo.environment["ORBIS_CLAUDE_LIVE_SHOTS_DIR"] ?? "/tmp/orbis-claude-live-shots"
+        try? FileManager.default.createDirectory(atPath: shotsDir, withIntermediateDirectories: true)
+
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+
+        func saveShot(_ name: String, app: XCUIApplication) {
+            settle()
+            Thread.sleep(forTimeInterval: 0.45)
+            capture(name, app: app)
+            let data = XCUIScreen.main.screenshot().pngRepresentation
+            try? data.write(to: URL(fileURLWithPath: "\(shotsDir)/\(name).png"))
+        }
+
+        @discardableResult
+        func coordPost(_ path: String, timeout: TimeInterval = 40) -> [String: Any] {
+            guard let url = URL(string: coordBase + path) else {
+                XCTFail("Invalid coordinator URL: \(coordBase + path)")
+                return [:]
+            }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = timeout
+            var result: [String: Any] = [:]
+            var errText: String?
+            let sem = DispatchSemaphore(value: 0)
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = timeout
+            cfg.timeoutIntervalForResource = timeout
+            let session = URLSession(configuration: cfg)
+            session.dataTask(with: req) { data, resp, err in
+                defer { sem.signal() }
+                if let err {
+                    errText = err.localizedDescription
+                    return
+                }
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let raw = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                guard code == 200,
+                      let data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    errText = "HTTP \(code): \(raw)"
+                    return
+                }
+                result = obj
+                if (obj["ok"] as? Bool) == false {
+                    errText = "Coordinator error on \(path): \(raw)"
+                }
+            }.resume()
+            if sem.wait(timeout: .now() + timeout + 5) == .timedOut {
+                XCTFail("Coordinator timeout on \(path)")
+            }
+            if let errText {
+                XCTFail(errText)
+            }
+            return result
+        }
+
+        let app = XCUIApplication()
+        app.launchArguments = ["--preview-reset-design", "--preview-reduce-motion"]
+        app.launchEnvironment["ORBIS_DEBUG_AUTOPAIR_QR_B64"] = qrB64
+        app.launch()
+        defer { app.terminate() }
+
+        // 1. Live E2EE pairing & LAN upgrade on Home
+        let newSession = app.buttons["home-new-session"]
+        XCTAssertTrue(newSession.waitForExistence(timeout: 30), "配对后应进入经典远控首页")
+        let lanDeadline = Date().addingTimeInterval(15)
+        while Date() < lanDeadline {
+            if app.staticTexts["局域网"].exists || app.buttons["home-connection-pill"].label.contains("局域网") {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+        saveShot("01-home-paired-lan", app: app)
+
+        // 2. Tap + -> Select Claude Code -> Launch real Claude Code v2.1.352 against third-party gateway (Fix 3a + Fix 4)
+        newSession.tap()
+        let draftClaude = app.buttons["draft-agent-claude"]
+        XCTAssertTrue(draftClaude.waitForExistence(timeout: 15), "新建会话面板应包含 Claude Code")
+        XCTAssertTrue(waitUntilEnabled(draftClaude, timeout: 15), "Claude Code 启动能力确认后应可点击")
+        let selectClaudeDeadline = Date().addingTimeInterval(10)
+        while !draftClaude.isSelected && Date() < selectClaudeDeadline {
+            draftClaude.tap()
+            Thread.sleep(forTimeInterval: 0.35)
+        }
+        XCTAssertTrue(draftClaude.isSelected, "应选中 Claude Code 而非默认 Pi")
+        let draftDir = app.buttons["draft-directory"]
+        XCTAssertTrue(draftDir.waitForExistence(timeout: 6))
+        let expectedWorkDir = ProcessInfo.processInfo.environment["ORBIS_CLAUDE_LIVE_WORK_DIR"] ?? ""
+        if (!expectedWorkDir.isEmpty && !draftDir.label.contains(expectedWorkDir)) || draftDir.label.contains("选择工作目录") {
+            draftDir.tap()
+            let pickDir = app.buttons["选择这个目录"]
+            XCTAssertTrue(pickDir.waitForExistence(timeout: 8), "应打开远程工作目录选择器")
+            if !expectedWorkDir.isEmpty {
+                let pathField = app.textFields["session-directory-path"]
+                if pathField.waitForExistence(timeout: 5) {
+                    let currentVal = (pathField.value as? String) ?? ""
+                    if currentVal != expectedWorkDir {
+                        pathField.tap()
+                        Thread.sleep(forTimeInterval: 0.35)
+                        if (pathField.value(forKey: "hasKeyboardFocus") as? Bool) != true {
+                            pathField.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.5)).tap()
+                            Thread.sleep(forTimeInterval: 0.35)
+                        }
+                        if !currentVal.isEmpty && currentVal != "电脑路径" && currentVal != "电脑根目录" {
+                            pathField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: currentVal.count + 8))
+                        }
+                        pathField.typeText(expectedWorkDir)
+                        Thread.sleep(forTimeInterval: 0.25)
+                        let jumpBtn = app.buttons["session-directory-jump"]
+                        if jumpBtn.waitForExistence(timeout: 4) && jumpBtn.isEnabled {
+                            jumpBtn.tap()
+                        } else {
+                            pathField.typeText("\n")
+                        }
+                    }
+                }
+            }
+            XCTAssertTrue(waitUntilEnabled(pickDir, timeout: 12), "远程工作目录读取完成后应允许选择")
+            pickDir.tap()
+            XCTAssertTrue(pickDir.waitForNonExistence(timeout: 6))
+        }
+        let draftSend = app.buttons["draft-send"]
+        XCTAssertTrue(draftSend.waitForExistence(timeout: 10))
+        if !waitUntilEnabled(draftSend, timeout: 30) {
+            saveShot("02-debug-draft-send-disabled", app: app)
+            XCTFail("Claude Code 会话配置确认后应允许启动; labels=\(app.staticTexts.allElementsBoundByIndex.map(\.label))")
+        }
+        saveShot("02-new-session-claude-draft", app: app)
+        draftSend.tap()
+
+        let composer = app.descendants(matching: .any)["chat-composer"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 40), "启动真实 Claude Code TUI 后应进入会话聊天页")
+        let attachBtn = app.buttons["添加附件"].firstMatch
+        XCTAssertTrue(attachBtn.waitForExistence(timeout: 20))
+        XCTAssertTrue(waitUntilEnabled(attachBtn, timeout: 35), "真实 Claude Code TUI 完成握手后输入区应可发送")
+
+        // Send initial warm-up message so Claude Code emits UserPromptSubmit with its effective permission_mode ("default" via --permission-mode manual fallback)
+        composer.tap()
+        composer.typeText("你好")
+        Thread.sleep(forTimeInterval: 0.25)
+        let warmupSend = app.buttons["发送消息"].firstMatch
+        XCTAssertTrue(waitUntilEnabled(warmupSend, timeout: 5))
+        warmupSend.tap()
+
+        let defaultPermPill = app.buttons["会话权限：默认（需要时询问）"].firstMatch
+        XCTAssertTrue(defaultPermPill.waitForExistence(timeout: 20), "第三方网关新建会话应自动回退为默认询问权限且正确投影权限胶囊")
+        XCTAssertFalse(app.buttons["会话权限：电脑端管理"].exists, "权限胶囊不应回退为电脑端管理")
+        XCTAssertFalse(app.staticTexts["电脑端管理"].exists, "聊天页不应出现电脑端管理文案")
+        Thread.sleep(forTimeInterval: 0.8)
+        saveShot("03-chat-permission-pill-default", app: app)
+
+        defaultPermPill.tap()
+        let permApply = app.buttons["permissions-apply"]
+        XCTAssertTrue(permApply.waitForExistence(timeout: 6), "点击权限胶囊应打开当前会话权限面板")
+        XCTAssertTrue(app.staticTexts["当前会话权限"].exists)
+        XCTAssertFalse(app.staticTexts["电脑端管理"].exists)
+        saveShot("04-chat-permissions-sheet", app: app)
+        app.buttons["关闭"].firstMatch.tap()
+        XCTAssertTrue(permApply.waitForNonExistence(timeout: 6))
+
+        // 3. Send prompt -> Background app while PermissionRequest arrives on zero-node PTY (Fix 1 + Fix 2) -> Resume & Approve
+        composer.tap()
+        composer.typeText("运行审批探针并写入确认文件")
+        Thread.sleep(forTimeInterval: 0.25)
+        let sendBtn = app.buttons["发送消息"].firstMatch
+        XCTAssertTrue(waitUntilEnabled(sendBtn, timeout: 5))
+        sendBtn.tap()
+
+        // Background Orbis immediately so PermissionRequest arrives while mobile app is backgrounded
+        XCUIDevice.shared.press(.home)
+        _ = coordPost("/wait-permission-while-backgrounded", timeout: 35)
+        app.activate()
+        Thread.sleep(forTimeInterval: 0.8)
+
+        let bashTitle = app.staticTexts["允许 Claude 使用 Bash？"]
+        if !bashTitle.waitForExistence(timeout: 6) {
+            let openBtn = app.buttons["interaction-open"]
+            if openBtn.waitForExistence(timeout: 4) && openBtn.isHittable {
+                openBtn.tap()
+            }
+        }
+        XCTAssertTrue(bashTitle.waitForExistence(timeout: 10), "从后台切回 Orbis 后应弹出 Bash 权限审批面板")
+        let acceptEditsOpt = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "允许并自动接受本会话的后续编辑")).firstMatch
+        XCTAssertTrue(acceptEditsOpt.waitForExistence(timeout: 6), "default 模式下应展示三选一审批项")
+        saveShot("05-permission-sheet-after-bg-resume", app: app)
+
+        acceptEditsOpt.tap()
+        Thread.sleep(forTimeInterval: 0.25)
+        let submitApproval = app.buttons["提交"].firstMatch
+        XCTAssertTrue(waitUntilEnabled(submitApproval, timeout: 5))
+        submitApproval.tap()
+
+        _ = coordPost("/wait-turn1-complete", timeout: 35)
+        let acceptEditsPill = app.buttons["会话权限：自动接受编辑"].firstMatch
+        XCTAssertTrue(acceptEditsPill.waitForExistence(timeout: 15), "审批选择自动接受后续编辑后，底部权限胶囊应实时切换为自动接受编辑")
+        saveShot("06-permission-approved-pill-accept-edits", app: app)
+
+        // 4. AskUserQuestion non-blocking questionnaire -> Select answer on phone & submit
+        composer.tap()
+        composer.typeText("发起部署环境问卷")
+        Thread.sleep(forTimeInterval: 0.25)
+        XCTAssertTrue(waitUntilEnabled(app.buttons["发送消息"].firstMatch, timeout: 5))
+        app.buttons["发送消息"].firstMatch.tap()
+
+        let qSubmit = app.buttons["questionnaire-submit"]
+        if !qSubmit.waitForExistence(timeout: 12) {
+            let openBtn = app.buttons["interaction-open"]
+            if openBtn.waitForExistence(timeout: 4) && openBtn.isHittable {
+                openBtn.tap()
+            }
+        }
+        XCTAssertTrue(qSubmit.waitForExistence(timeout: 12), "AskUserQuestion 应自动弹出远程问卷面板")
+        XCTAssertTrue(app.staticTexts["请选择目标部署环境？"].waitForExistence(timeout: 6))
+        saveShot("07-ask-user-question-sheet", app: app)
+
+        let prodOpt = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "questionnaire-option-", "生产环境")).firstMatch
+        XCTAssertTrue(prodOpt.waitForExistence(timeout: 5), "应展示生产环境问卷选项")
+        prodOpt.tap()
+        Thread.sleep(forTimeInterval: 0.25)
+        XCTAssertTrue(waitUntilEnabled(qSubmit, timeout: 5))
+        qSubmit.tap()
+        XCTAssertTrue(qSubmit.waitForNonExistence(timeout: 10), "提交答案后面板应自动收起")
+
+        _ = coordPost("/wait-turn2-complete", timeout: 35)
+        Thread.sleep(forTimeInterval: 0.8)
+        saveShot("08-ask-user-question-completed", app: app)
+
+        // 5. Return Home -> Spawn hand-started terminal `claude` in `auto` mode on 3rd-party gateway (Fix 3b)
+        app.buttons["返回"].firstMatch.tap()
+        XCTAssertTrue(newSession.waitForExistence(timeout: 10), "点击返回应回到首页会话列表")
+        if app.buttons["重新加载会话"].exists && app.buttons["重新加载会话"].isHittable {
+            app.buttons["重新加载会话"].tap()
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+
+        let manualInfo = coordPost("/spawn-manual-auto-session", timeout: 45)
+        guard let manualRuntimeId = manualInfo["runtimeId"] as? String, !manualRuntimeId.isEmpty else {
+            XCTFail("Missing runtimeId from /spawn-manual-auto-session: \(manualInfo)")
+            return
+        }
+        let manualCard = app.buttons["home-runtime-\(manualRuntimeId)"].firstMatch
+        let cardDeadline = Date().addingTimeInterval(18)
+        var refreshedForCard = false
+        while !manualCard.exists && Date() < cardDeadline {
+            if !refreshedForCard, app.buttons["重新加载会话"].exists, app.buttons["重新加载会话"].isHittable {
+                app.buttons["重新加载会话"].tap()
+                refreshedForCard = true
+            }
+            Thread.sleep(forTimeInterval: 0.35)
+        }
+        XCTAssertTrue(manualCard.exists, "首页应出现终端手启的 Claude Code 会话卡片")
+        let badgeDeadline = Date().addingTimeInterval(12)
+        while Date() < badgeDeadline {
+            if manualCard.label.contains("等待交互") || manualCard.label.contains("待确认") ||
+                app.staticTexts["等待交互"].exists || app.staticTexts["待确认"].exists {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+        XCTAssertTrue(
+            manualCard.label.contains("等待交互") || manualCard.label.contains("待确认") ||
+                app.staticTexts["等待交互"].exists || app.staticTexts["待确认"].exists,
+            "首页手启自动模式会话卡片应显示等待交互/待确认状态: \(manualCard.label)"
+        )
+        saveShot("09-home-manual-auto-waiting-badge", app: app)
+
+        manualCard.tap()
+        XCTAssertTrue(composer.waitForExistence(timeout: 15), "应进入手启自动模式会话聊天页")
+        let autoPermPill = app.buttons["会话权限：自动模式"].firstMatch
+        XCTAssertTrue(autoPermPill.waitForExistence(timeout: 12), "自动模式会话底部胶囊应显示自动模式而非电脑端管理")
+        let statusBanner = app.descendants(matching: .any)["interaction-status"].firstMatch
+        XCTAssertTrue(statusBanner.waitForExistence(timeout: 12), "无远程 Hook 的自动模式本地确认应展示明确指引横幅")
+        XCTAssertTrue(
+            statusBanner.label.contains("自动模式需在电脑终端确认，按 Shift+Tab 可切回手机审批"),
+            "实际横幅文案不符: \(statusBanner.label)"
+        )
+        saveShot("10-chat-manual-auto-local-wait-hint", app: app)
+    }
+
 }

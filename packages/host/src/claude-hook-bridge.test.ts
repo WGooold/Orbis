@@ -368,4 +368,63 @@ describe("ClaudeHookBridge", () => {
     expect(bridge.questionAnswers("claude:session-1")).toEqual([]);
     expect(bridge.raceQuestion({ ...base, toolCallId: "toolu_bad", questions: [{ question: "?", options: [], allowNotes: true }] })).toBe(false);
   });
+
+  it("retains non-blocking approvals and raced questions while a paired phone is temporarily offline, without blocking legacy PreToolUse", async () => {
+    const events: RuntimeEvent[] = [];
+    const bridge = new ClaudeHookBridge({
+      hasRemoteDevice: () => false,
+      canAwaitRemoteDevice: () => true,
+      onEvent: (_runtimeId, event) => events.push(event),
+    });
+    // Legacy non-raced PreToolUse blocks the TUI and still passes through immediately when offline.
+    await expect(bridge.accept(ask("session-legacy"))).resolves.toEqual({});
+    expect(bridge.pendingRequests("claude:session-legacy")).toEqual([]);
+
+    // Non-blocking PermissionRequest stays pending so a reconnecting phone sees it immediately.
+    const approval = bridge.accept(permission("session-reconnect"));
+    await Promise.resolve();
+    const pendingApproval = bridge.pendingRequests("claude:session-reconnect");
+    expect(pendingApproval).toHaveLength(1);
+
+    // Non-blocking raced AskUserQuestion also stays pending across phone reconnects.
+    expect(bridge.raceQuestion({ sessionId: "session-reconnect", cwd: "/work", toolCallId: "toolu_offline_q", questions })).toBe(true);
+    expect(bridge.pendingRequests("claude:session-reconnect")).toHaveLength(2);
+
+    expect(bridge.respond(pendingApproval[0]!.requestId, bridge.generation, { kind: "confirm", value: true },
+      { runtimeId: "claude:session-reconnect", extensionId: "claude-code" })).toBe("accepted");
+    await expect(approval).resolves.toMatchObject({ hookSpecificOutput: { decision: { behavior: "allow" } } });
+    bridge.cancelRuntime("claude:session-reconnect");
+  });
+
+  it("supports chunked 20s poll windows, client-id abort, and poll-gap cleanup for in-process Mods PermissionRequest", async () => {
+    vi.useFakeTimers();
+    try {
+      const events: RuntimeEvent[] = [];
+      const bridge = new ClaudeHookBridge({ onEvent: (_runtimeId, event) => events.push(event) });
+      const firstWindow = bridge.accept({ ...permission("session-poll"), _orbis_client_id: "poll-1", _orbis_poll_ms: 20_000 });
+      await vi.advanceTimersByTimeAsync(20_000);
+      const parked = await firstWindow;
+      expect(typeof parked.orbisPendingRequestId).toBe("string");
+      expect(bridge.pendingRequests("claude:session-poll")).toHaveLength(1);
+
+      const secondWindow = bridge.accept({ _orbis_resume_id: parked.orbisPendingRequestId, _orbis_poll_ms: 20_000 });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(bridge.respond(parked.orbisPendingRequestId!, bridge.generation, { kind: "confirm", value: true },
+        { runtimeId: "claude:session-poll", extensionId: "claude-code" })).toBe("accepted");
+      await expect(secondWindow).resolves.toMatchObject({
+        hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } },
+      });
+
+      // Client abort closes an in-flight polled PermissionRequest immediately (e.g. Esc / No in TUI).
+      const abortedWindow = bridge.accept({ ...permission("session-abort"), _orbis_client_id: "poll-abort", _orbis_poll_ms: 20_000 });
+      await Promise.resolve();
+      expect(bridge.pendingRequests("claude:session-abort")).toHaveLength(1);
+      await expect(bridge.accept({ _orbis_abort_client_id: "poll-abort" })).resolves.toEqual({});
+      await expect(abortedWindow).resolves.toEqual({});
+      expect(bridge.pendingRequests("claude:session-abort")).toEqual([]);
+      expect(events).toContainEqual(expect.objectContaining({ type: "interaction.cancelled", reason: "disconnected" }));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

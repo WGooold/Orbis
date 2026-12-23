@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { checkClaudeAuthentication, claudeStartupSettings } from "./claude-startup.js";
+import { checkClaudeAuthentication, claudeNeedsManualPermissionFallback, claudeStartupSettings } from "./claude-startup.js";
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 async function fixture() {
@@ -104,5 +104,25 @@ describe("Claude startup prerequisites", () => {
     await writeFile(join(input.cwd, ".claude", name), "private-malformed-value");
     await expect(claudeStartupSettings(input)).rejects.toThrow("格式无效");
     await expect(claudeStartupSettings(input)).rejects.not.toThrow("private-malformed-value");
+  });
+
+  it("falls back to manual permission mode only for third-party endpoints without an explicit defaultMode", async () => {
+    const input = await fixture();
+    expect(await claudeNeedsManualPermissionFallback(input)).toBe(false);
+    expect(await claudeNeedsManualPermissionFallback({
+      ...input,
+      env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" },
+    })).toBe(false);
+
+    await writeFile(join(input.configDir, "settings.json"), JSON.stringify({
+      env: { ANTHROPIC_BASE_URL: "https://open.bigmodel.cn/api/anthropic", ANTHROPIC_AUTH_TOKEN: "tok" },
+    }));
+    expect(await claudeNeedsManualPermissionFallback(input)).toBe(true);
+
+    // Explicit user/project defaultMode is respected without override.
+    await writeFile(join(input.cwd, ".claude/settings.local.json"), JSON.stringify({
+      permissions: { defaultMode: "acceptEdits" },
+    }));
+    expect(await claudeNeedsManualPermissionFallback(input)).toBe(false);
   });
 });

@@ -2655,6 +2655,7 @@ enum LocalizationCatalog {
         "自动检查未读邮件": "Automatically check unread emails",
         "自动模式": "Automatic mode",
         "自动模式使用 WS": "Automatic mode uses WS.",
+        "自动模式需在电脑终端确认，按 Shift+Tab 可切回手机审批": "Auto mode prompts stay on your computer. Press Shift+Tab there for phone approvals.",
         "自定义": "Custom",
         "自定义 Cron": "Custom Cron",
         "自定义 IMAP/SMTP": "Custom IMAP/SMTP",

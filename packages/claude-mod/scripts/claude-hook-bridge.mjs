@@ -56,15 +56,24 @@ async function readStdin() {
 
 async function readDescriptor() {
   const stateDir = process.env.ORBIS_STATE_DIR;
-  const path = stateDir === undefined || stateDir.length === 0
-    ? join(homedir(), ".orbis", "loopback.json")
-    : join(stateDir, "loopback.json");
-  const descriptor = JSON.parse(await readFile(path, "utf8"));
-  if (typeof descriptor.url !== "string" || !/^ws:\/\/127\.0\.0\.1:\d+$/u.test(descriptor.url) ||
-      typeof descriptor.token !== "string" || descriptor.token.length < 16) {
-    throw new Error("Host loopback descriptor is invalid");
+  const home = homedir();
+  const candidates = stateDir !== undefined && stateDir.length > 0
+    ? [join(stateDir, "loopback.json")]
+    : [join(home, ".orbis", "loopback.json"), join(home, ".pi-remote", "loopback.json")];
+  let lastError;
+  for (const path of candidates) {
+    try {
+      const descriptor = JSON.parse(await readFile(path, "utf8"));
+      if (typeof descriptor.url !== "string" || !/^ws:\/\/127\.0\.0\.1:\d+$/u.test(descriptor.url) ||
+          typeof descriptor.token !== "string" || descriptor.token.length < 16) {
+        throw new Error("Host loopback descriptor is invalid");
+      }
+      return { url: descriptor.url.replace(/^ws:/u, "http:"), token: descriptor.token };
+    } catch (error) {
+      lastError = error;
+    }
   }
-  return { url: descriptor.url.replace(/^ws:/u, "http:"), token: descriptor.token };
+  throw lastError ?? new Error("Host loopback descriptor not found");
 }
 
 function write(value) {

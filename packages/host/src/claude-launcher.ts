@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { findClaudeExecutable } from "./claude-integration-install.js";
-import { checkClaudeAuthentication, ClaudeStartupBlocked, claudeStartupSettings, claudeManagedSettingsPath } from "./claude-startup.js";
+import { checkClaudeAuthentication, ClaudeStartupBlocked, claudeStartupSettings, claudeNeedsManualPermissionFallback, claudeManagedSettingsPath } from "./claude-startup.js";
 import { hasDesktopSession } from "./spawner.js";
 import { claudeLaunchConfig, trustClaudeWorkspace } from "./claude-workspace-trust.js";
 import { waitForMacTerminalScriptStart } from "./macos-agent-terminal.js";
@@ -194,7 +194,14 @@ export class TerminalClaudeLauncher implements ClaudeLauncher {
       : request.sessionId === undefined ? [] : ["--session-id", request.sessionId]), ...startup.args];
     if (request.configuration?.model !== undefined) args.push("--model", request.configuration.model);
     if (request.configuration?.thinking !== undefined) args.push("--effort", request.configuration.thinking);
-    if (request.configuration?.permissions?.mode !== undefined) args.push("--permission-mode", request.configuration.permissions.mode === "default" ? "manual" : request.configuration.permissions.mode);
+    if (request.configuration?.permissions?.mode !== undefined) {
+      args.push("--permission-mode", request.configuration.permissions.mode === "default" ? "manual" : request.configuration.permissions.mode);
+    } else if (!request.setup && await claudeNeedsManualPermissionFallback({
+      cwd: request.cwd, configDir: resolvedConfigDir, env: launchEnv, platform,
+      managedSettingsPath: claudeManagedSettingsPath(platform, env),
+    })) {
+      args.push("--permission-mode", "manual");
+    }
     // Without the installed plugin, load it for this TUI only; never both, or one process
     // would run two bridges for the same Session.
     if (!startup.installed) {
