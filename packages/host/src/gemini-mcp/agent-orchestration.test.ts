@@ -325,6 +325,9 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
     expect(toolsOff).not.toContain("agent_dispatch");
     expect(toolsOff).not.toContain("agent_wait");
 
+    const promptsOff = await rpc("prompts/list");
+    expect(promptsOff.result.prompts).toEqual([]);
+
     const blockedCall = await rpc("tools/call", { name: "agent_radar", arguments: {} });
     expect(blockedCall.result.isError).toBe(true);
     expect(JSON.stringify(blockedCall.result.content)).toContain("Agent 编排调度");
@@ -370,6 +373,12 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
     expect(toolsOn).toContain("agent_dispatch");
     expect(toolsOn).toContain("agent_wait");
 
+    // Standard MCP prompts/list & prompts/get SOP exposure
+    const promptsOn = await rpc("prompts/list");
+    expect((promptsOn.result.prompts as Array<{ name: string }>).map((p) => p.name)).toEqual(["agent_orchestration_sop"]);
+    const promptGet = await rpc("prompts/get", { name: "agent_orchestration_sop" });
+    expect(JSON.stringify(promptGet.result)).toContain("One-Shot Preflight");
+
     const callToolJson = async (name: string, args: Record<string, unknown> = {}) => {
       const out = await rpc("tools/call", { name, arguments: args });
       expect(out.result.isError, `Tool ${name} errored: ${JSON.stringify(out.result)}`).not.toBe(true);
@@ -396,10 +405,13 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
     expect((radar1.bots as Array<{ id: string }>).map((b) => b.id)).toContain("default");
     expect(typeof radar1.nextStep).toBe("string");
 
-    // Second radar call omits duplicate playbook lines to save context tokens unless includePlaybook=true
-    const radar2 = await callToolJson("agent_radar", {});
-    expect(radar2.playbookInjected).toBe(true);
-    expect(radar2.playbook).toBeUndefined();
+    // Subsequent agent_radar in a brand-new stateless chat STILL delivers playbook by default on a long-running Host daemon,
+    // while mid-task refreshes can pass includePlaybook=false and downstream non-radar calls omit duplicate playbook lines!
+    const radarNewChat = await callToolJson("agent_radar", {});
+    expect(Array.isArray(radarNewChat.playbook)).toBe(true);
+    const radarQuiet = await callToolJson("agent_radar", { includePlaybook: false });
+    expect(radarQuiet.playbookInjected).toBe(true);
+    expect(radarQuiet.playbook).toBeUndefined();
 
     const switched = await callToolJson("agent_manage", {
       action: "switch_account",
@@ -407,7 +419,13 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
       accountId: "codex-alt-2",
     });
     expect(switched.ok).toBe(true);
+    expect(switched.playbook).toBeUndefined();
     expect(harness.switchedAccounts).toEqual([{ agentKind: "codex", accountId: "codex-alt-2" }]);
+
+    // New MCP session handshake (`initialize`) resets fallback latch so even if a chat skips agent_radar and calls agent_inspect first, it gets playbook!
+    await rpc("initialize", { protocolVersion: "2025-11-25" });
+    const searchFirst = await callToolJson("agent_inspect", { mode: "search", query: "nonexistent" });
+    expect(Array.isArray(searchFirst.playbook)).toBe(true);
 
     // 5. Dispatch an isolated Git worktree worker even though Orbis Bot (`ledger.enabled`) is FALSE!
     const dispatched = await callToolJson("agent_dispatch", {
@@ -498,9 +516,10 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
     expect(snapAfterApprove.enabled).toBe(false);
     expect(snapAfterApprove.status).toBe("running");
 
-    // Write a real file change in the worker's isolated Git worktree, then finish the worker turn!
+    // Write BOTH a tracked change AND an untracked new file (no `git add` on untracked-helper.ts!) in the worker's worktree
     await writeFile(join(worktreeCwd, "feature.ts"), "export const answer = 42;\n", "utf8");
     await execFileAsync("git", ["add", "feature.ts"], { cwd: worktreeCwd });
+    await writeFile(join(worktreeCwd, "untracked-helper.ts"), "export const helper = true;\n", "utf8");
 
     const waitSettledPromise = callToolJson("agent_wait", {
       itemIds: [itemId],
@@ -539,7 +558,7 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
     expect(String(waitedSettled.nextStep)).toContain("agent_inspect");
     const settledItem = (waitedSettled.items as Array<Record<string, unknown>>)[0]!;
     expect(settledItem.summary).toContain("Created feature.ts");
-    expect(settledItem.changedFilesCount).toBe(1);
+    expect(settledItem.changedFilesCount).toBe(2);
     expect(harness.submitForemanPrompt).not.toHaveBeenCalled();
 
     // Once all external workers settle while built-in Bot is disabled, snapshot status returns to "offline"
@@ -552,13 +571,15 @@ describe("Gemini MCP Opt-In Agent Orchestration", () => {
         ?.orchestrator,
     ).toBe("gemini_mcp");
 
-    // 7. Inspect worker transcript AND unified worktree git diff in ONE call via agent_inspect!
+    // 7. Inspect worker transcript AND unified worktree git diff (including untracked new files!) in ONE call via agent_inspect!
     const inspected = await callToolJson("agent_inspect", { targetId: itemId });
     expect(JSON.stringify(inspected)).toContain("Created feature.ts");
     const gitDiff = inspected.gitDiff as { statusShort: string; diff: string; truncated: boolean };
     expect(gitDiff).toBeTruthy();
     expect(gitDiff.statusShort).toContain("feature.ts");
+    expect(gitDiff.statusShort).toContain("?? untracked-helper.ts");
     expect(gitDiff.diff).toContain("+export const answer = 42;");
+    expect(gitDiff.diff).toContain("+export const helper = true;");
 
     // Enable Orbis Bot (`ledger.enabled = true`) and send a follow-up via agent_interact -> Bot LLM must NOT be woken on completion!
     await fleet.configure({ enabled: true });

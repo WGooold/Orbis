@@ -30,6 +30,7 @@ export interface McpToolDefinitionEntry {
 
 export interface GeminiMcpAgentOrchestrator {
   setEnabled?(enabled: boolean): void;
+  notifyClientInitialized?(): void;
   executeTool(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpToolResult>;
 }
 
@@ -219,7 +220,8 @@ export const AGENT_ORCHESTRATION_MCP_TOOL_DEFINITIONS: readonly McpToolDefinitio
         },
         includePlaybook: {
           type: "boolean",
-          description: "Force-include the orchestration SOP playbook even if already returned earlier in this session",
+          description:
+            "Include the concise Orbis orchestration SOP playbook (defaults to true on agent_radar so every new conversation gets the SOP; pass false on mid-task radar refreshes to omit)",
         },
         botId: OPTIONAL_BOT_ID_PROP,
       },
@@ -675,12 +677,29 @@ function orderBatchWorkerNodes(rawWorkers: unknown[]): BatchWorkerNodeSpec[] {
   return ordered;
 }
 
+async function readUntrackedFilePatch(cwd: string, relPath: string): Promise<string> {
+  try {
+    const res = await execFileAsync("git", ["diff", "--no-color", "--no-index", "--", "/dev/null", relPath], {
+      cwd,
+      timeout: 3_000,
+      maxBuffer: 512 * 1024,
+    });
+    return res.stdout;
+  } catch (err) {
+    // `git diff --no-index` exits with code 1 whenever differences exist
+    const out = (err as { stdout?: unknown })?.stdout;
+    return typeof out === "string" ? out : "";
+  }
+}
+
 async function readWorktreeGitDiffSnapshot(
   cwd: string,
   maxDiffBytes: number,
+  repoPath?: string,
 ): Promise<{
   cwd: string;
   statusShort: string;
+  committedLog?: string;
   diff: string;
   truncated: boolean;
 } | null> {
@@ -692,28 +711,88 @@ async function readWorktreeGitDiffSnapshot(
       timeout: 5_000,
       maxBuffer: 512 * 1024,
     });
-    let diffRaw = "";
+    const sections: string[] = [];
+    let trackedDiff = "";
     try {
       const diffRes = await execFileAsync("git", ["diff", "--no-color", "HEAD"], {
         cwd,
         timeout: 8_000,
         maxBuffer: 4 * 1024 * 1024,
       });
-      diffRaw = diffRes.stdout;
+      trackedDiff = diffRes.stdout.trimEnd();
     } catch {
       const fallbackRes = await execFileAsync("git", ["diff", "--no-color"], {
         cwd,
         timeout: 8_000,
         maxBuffer: 4 * 1024 * 1024,
       });
-      diffRaw = fallbackRes.stdout;
+      trackedDiff = fallbackRes.stdout.trimEnd();
     }
+    if (trackedDiff) sections.push(trackedDiff);
+
+    // Pure read-only unified patches for untracked new files (coding agents rarely run `git add` unless committing)
+    try {
+      const untrackedRes = await execFileAsync("git", ["ls-files", "--others", "--exclude-standard"], {
+        cwd,
+        timeout: 4_000,
+        maxBuffer: 256 * 1024,
+      });
+      const untrackedFiles = untrackedRes.stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 8);
+      for (const rel of untrackedFiles) {
+        const patch = (await readUntrackedFilePatch(cwd, rel)).trimEnd();
+        if (patch) sections.push(patch);
+      }
+    } catch {
+      // Ignore untracked probe failures
+    }
+
+    // If working tree is clean because the worker committed on its isolated branch, diff against main repo HEAD
+    let committedLog: string | undefined;
+    if (repoPath && repoPath !== cwd && existsSync(repoPath)) {
+      try {
+        const [baseRev, wtRev] = await Promise.all([
+          execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repoPath, timeout: 3_000 }),
+          execFileAsync("git", ["rev-parse", "HEAD"], { cwd, timeout: 3_000 }),
+        ]);
+        const baseHead = baseRev.stdout.trim();
+        const wtHead = wtRev.stdout.trim();
+        if (baseHead && wtHead && baseHead !== wtHead) {
+          const logRes = await execFileAsync("git", ["log", "--oneline", `${baseHead}..${wtHead}`], {
+            cwd,
+            timeout: 4_000,
+            maxBuffer: 128 * 1024,
+          });
+          if (logRes.stdout.trim()) {
+            committedLog = logRes.stdout.trim();
+          }
+          if (sections.length === 0) {
+            const branchDiff = await execFileAsync("git", ["diff", "--no-color", `${baseHead}...${wtHead}`], {
+              cwd,
+              timeout: 8_000,
+              maxBuffer: 4 * 1024 * 1024,
+            });
+            if (branchDiff.stdout.trim()) {
+              sections.push(branchDiff.stdout.trimEnd());
+            }
+          }
+        }
+      } catch {
+        // Ignore base-vs-worktree commit comparison errors
+      }
+    }
+
+    const diffRaw = sections.join("\n\n");
     const buf = Buffer.from(diffRaw, "utf8");
     const truncated = buf.byteLength > budget;
     const diff = truncated ? `${buf.subarray(0, budget).toString("utf8")}\n... [diff truncated at ${budget} bytes]` : diffRaw;
     return {
       cwd,
       statusShort: statusRes.stdout.trimEnd(),
+      ...(committedLog ? { committedLog } : {}),
       diff: diff.trimEnd(),
       truncated,
     };
@@ -722,16 +801,29 @@ async function readWorktreeGitDiffSnapshot(
   }
 }
 
+const PLAYBOOK_IDLE_RESET_MS = 10 * 60_000;
+
 /**
  * Bridges a live `BotFleetManager` into Gemini MCP's consolidated 7-tool `agent_*` surface
- * with automatic first-call workflow playbook injection and response-driven state-machine hints.
+ * with multi-conversation SOP playbook injection and response-driven state-machine hints.
  */
 export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): GeminiMcpAgentOrchestrator {
-  let playbookDelivered = false;
+  let lastPlaybookDeliveredAt = 0;
 
-  const consumePlaybookIfNeeded = (force?: boolean): { playbook?: readonly string[]; playbookInjected: boolean } => {
-    if (force || !playbookDelivered) {
-      playbookDelivered = true;
+  const resolvePlaybookInjection = (options: {
+    isRadar?: boolean;
+    explicitFlag?: boolean;
+  }): { playbook?: readonly string[]; playbookInjected: boolean } => {
+    const now = Date.now();
+    const idleExpired = lastPlaybookDeliveredAt === 0 || now - lastPlaybookDeliveredAt >= PLAYBOOK_IDLE_RESET_MS;
+    const shouldInclude =
+      options.explicitFlag !== undefined
+        ? options.explicitFlag
+        : options.isRadar
+          ? true
+          : idleExpired;
+    lastPlaybookDeliveredAt = now;
+    if (shouldInclude) {
       return {
         playbook: GEMINI_MCP_ORCHESTRATION_PLAYBOOK_LINES,
         playbookInjected: true,
@@ -743,9 +835,13 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
   return {
     setEnabled(enabled: boolean): void {
       if (!enabled) {
-        playbookDelivered = false;
+        lastPlaybookDeliveredAt = 0;
       }
       fleet.setExternalOrchestrationEnabled(enabled);
+    },
+
+    notifyClientInitialized(): void {
+      lastPlaybookDeliveredAt = 0;
     },
 
     async executeTool(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpToolResult> {
@@ -769,14 +865,19 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
           if (!targetBot || !prompt) {
             throw new Error("agent_ask_bot requires non-empty targetBot and prompt");
           }
+          const playbookMeta = resolvePlaybookInjection({ isRadar: false });
           const result = await fleet.askPeerBot("gemini-mcp", targetBot, prompt);
-          return toJsonMcpResult(result);
+          return toJsonMcpResult({
+            ...playbookMeta,
+            ...(result && typeof result === "object" ? (result as Record<string, unknown>) : { result }),
+          });
         }
 
         const requestedBotId = asOptionalString(args.botId) ?? ORBIS_DEFAULT_BOT_ID;
         const manager = await fleet.getManager(requestedBotId);
 
         if (name === "agent_wait") {
+          const playbookMeta = resolvePlaybookInjection({ isRadar: false });
           const itemIds = asStringArray(args.itemIds);
           const waitMode = args.waitMode === "all" ? "all" : "any";
           const timeoutMs = asOptionalNumber(args.timeoutMs);
@@ -818,7 +919,38 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
               "Workers finished their turn. Call agent_inspect({ targetId: itemId, includeDiff: true }) to verify the unified git diff and test evidence before claiming completion, then call agent_manage({ action: 'cleanup_worktree', itemId }) once merged or discarded.";
           }
 
+          // Backfill final assistant reply for any completed/failed worker whose backend didn't populate turnId-scoped summary
+          const missingSummaryItems = result.items.filter(
+            (item) =>
+              (item.status === "completed" || item.status === "failed") &&
+              !item.summary &&
+              !item.lastTurnOutput &&
+              typeof item.itemId === "string",
+          );
+          if (missingSummaryItems.length > 0 && fleet.externalOrchestrationEnabled) {
+            await manager
+              .runAsExternalOrchestrator(async (cb) => {
+                await Promise.all(
+                  missingSummaryItems.map(async (item) => {
+                    const snap = (await cb
+                      .readSession({ sessionId: String(item.itemId), maxMessages: 4, maxBytes: 4096 })
+                      .catch(() => null)) as { messages?: Array<{ role?: string; text?: string }> } | null;
+                    const tailAssistant = (snap?.messages ?? [])
+                      .filter((m) => m.role === "assistant" && typeof m.text === "string" && m.text.trim().length > 0)
+                      .slice(-1)[0];
+                    if (tailAssistant?.text) {
+                      const trimmed = tailAssistant.text.trim();
+                      item.summary = trimmed.slice(0, 1024);
+                      item.lastTurnOutput = trimmed.slice(0, 4096);
+                    }
+                  }),
+                );
+              })
+              .catch(() => undefined);
+          }
+
           return toJsonMcpResult({
+            ...playbookMeta,
             ...result,
             status,
             nextStep,
@@ -840,42 +972,76 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
                 args.workbenchStatus === "hidden"
                   ? args.workbenchStatus
                   : undefined;
-              const forcePlaybook = asOptionalBoolean(args.includePlaybook) === true;
+              const explicitIncludePlaybook = asOptionalBoolean(args.includePlaybook);
 
-              const [overview, approvals, summaries, workspaces, projectGuide, launchOptions, standbyQuotas, workbench] =
-                await Promise.all([
-                  cb.lookAround(),
-                  cb.listApprovals(),
-                  includeWorkspaces ? fleet.listSummaries() : Promise.resolve(undefined),
-                  includeWorkspaces
-                    ? cb.listWorkspaces({
+              const safeProbe = async <T>(fn: () => Promise<T>): Promise<T | { ok: false; error: string }> => {
+                try {
+                  return await fn();
+                } catch (probeErr) {
+                  return {
+                    ok: false,
+                    error: probeErr instanceof Error ? probeErr.message : String(probeErr),
+                  };
+                }
+              };
+
+              const [
+                boardSnap,
+                overview,
+                approvals,
+                summaries,
+                workspaces,
+                projectGuide,
+                launchOptions,
+                standbyQuotas,
+                workbench,
+              ] = await Promise.all([
+                fleet.read(requestedBotId),
+                cb.lookAround(),
+                cb.listApprovals(),
+                includeWorkspaces ? fleet.listSummaries() : Promise.resolve(undefined),
+                includeWorkspaces
+                  ? safeProbe(() =>
+                      cb.listWorkspaces({
                         ...(refreshGit !== undefined ? { refreshGit } : {}),
-                      })
-                    : Promise.resolve(undefined),
-                  repoPath && cb.readProjectGuide ? cb.readProjectGuide({ repoPath }) : Promise.resolve(undefined),
-                  agentKind && cb.workerLaunchOptions
-                    ? cb.workerLaunchOptions({
+                      }),
+                    )
+                  : Promise.resolve(undefined),
+                repoPath && cb.readProjectGuide
+                  ? safeProbe(() => cb.readProjectGuide!({ repoPath }))
+                  : Promise.resolve(undefined),
+                agentKind && cb.workerLaunchOptions
+                  ? safeProbe(() =>
+                      cb.workerLaunchOptions!({
                         agentKind,
                         ...(repoPath ? { repoPath } : {}),
-                      })
-                    : Promise.resolve(undefined),
-                  includeStandbyQuotas && cb.querySubscriptionQuota
-                    ? cb.querySubscriptionQuota({
+                      }),
+                    )
+                  : Promise.resolve(undefined),
+                includeStandbyQuotas && cb.querySubscriptionQuota
+                  ? safeProbe(() =>
+                      cb.querySubscriptionQuota!({
                         ...(agentKind && (SUBSCRIPTION_QUOTA_AGENT_ENUM as readonly string[]).includes(agentKind)
                           ? { agentKind: agentKind as SubscriptionQuotaAgentKind }
                           : {}),
                         includeStandby: true,
-                      })
-                    : Promise.resolve(undefined),
-                  workbenchStatus && cb.listWorkbench
-                    ? cb.listWorkbench({
+                      }),
+                    )
+                  : Promise.resolve(undefined),
+                workbenchStatus && cb.listWorkbench
+                  ? safeProbe(() =>
+                      cb.listWorkbench!({
                         status: workbenchStatus,
                         includeHidden: workbenchStatus === "all" || workbenchStatus === "hidden",
-                      })
-                    : Promise.resolve(undefined),
-                ]);
+                      }),
+                    )
+                  : Promise.resolve(undefined),
+              ]);
 
-              const playbookMeta = consumePlaybookIfNeeded(forcePlaybook);
+              const playbookMeta = resolvePlaybookInjection({
+                isRadar: true,
+                ...(explicitIncludePlaybook !== undefined ? { explicitFlag: explicitIncludePlaybook } : {}),
+              });
               const overviewObj = (overview && typeof overview === "object" ? overview : {}) as Record<string, unknown>;
               const approvalsObj = (approvals && typeof approvals === "object" ? approvals : {}) as Record<string, unknown>;
               const pendingActions = Array.isArray(approvalsObj.workbenchActions) ? approvalsObj.workbenchActions : [];
@@ -886,11 +1052,12 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
                   ? "Pending worker approvals/questions exist in approvals.workbenchActions; confirm with the user and call agent_interact({ action: 'resolve_approval', ... })."
                   : runningItems.length > 0
                     ? "Active workers are currently running; call agent_wait to await completion or dispatch parallel isolated tasks via agent_dispatch."
-                    : "Ready to dispatch: call agent_dispatch({ title, prompt, repoPath, agentKind, branch }) for a single worker or pass workers=[...] for an implement + cross-model review formation.";
+                    : `Ready to dispatch (availableAgents: ${JSON.stringify(boardSnap.availableAgents)}): call agent_dispatch({ title, prompt, repoPath, agentKind, branch }) for a single worker or pass workers=[...] for an implement + cross-model review formation.`;
 
               return {
                 ok: true,
                 botId: requestedBotId,
+                availableAgents: boardSnap.availableAgents,
                 ...playbookMeta,
                 overview,
                 approvals,
@@ -977,12 +1144,12 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
                 return (res && typeof res === "object" ? res : { ok: true, result: res }) as Record<string, unknown>;
               };
 
-              const playbookMeta = consumePlaybookIfNeeded(false);
+              const playbookMeta = resolvePlaybookInjection({ isRadar: false });
 
               if (Array.isArray(args.workers)) {
                 const fallbackRepoPath = asOptionalString(args.repoPath);
                 const orderedSpecs = orderBatchWorkerNodes(args.workers);
-                const launchedByNode = new Map<string, { itemId: string; cwd?: string; repoPath?: string }>();
+                const launchedByNode = new Map<string, { itemId: string; cwd?: string; repoPath?: string; status?: string }>();
                 const results: Array<Record<string, unknown>> = [];
                 const itemIds: string[] = [];
 
@@ -995,6 +1162,7 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
                     .filter((id): id is string => Boolean(id));
 
                   const relation = spec.raw.relation;
+                  const nodeRepoPath = asOptionalString(spec.raw.repoPath) ?? fallbackRepoPath;
                   let inferredCwd: string | undefined;
                   if (
                     !asOptionalString(spec.raw.cwd) &&
@@ -1002,7 +1170,7 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
                   ) {
                     const upstreamNodeId = spec.dependsOnNodes[0] ?? spec.relatedNodes[0];
                     const upstream = upstreamNodeId ? launchedByNode.get(upstreamNodeId) : undefined;
-                    if (upstream?.cwd) {
+                    if (upstream?.cwd && upstream.status !== "queued" && upstream.cwd !== nodeRepoPath) {
                       inferredCwd = upstream.cwd;
                     }
                   }
@@ -1035,7 +1203,8 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
                   launchedByNode.set(spec.nodeId, {
                     itemId: res.itemId,
                     ...(typeof res.cwd === "string" ? { cwd: res.cwd } : {}),
-                    ...(fallbackRepoPath ? { repoPath: fallbackRepoPath } : {}),
+                    ...(typeof res.status === "string" ? { status: res.status } : {}),
+                    ...(nodeRepoPath ? { repoPath: nodeRepoPath } : {}),
                   });
                 }
 
@@ -1071,6 +1240,7 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
             }
 
             case "agent_inspect": {
+              const playbookMeta = resolvePlaybookInjection({ isRadar: false });
               const targetId = asOptionalString(args.targetId) ?? asOptionalString(args.sessionId);
               const rawMode = asOptionalString(args.mode);
               const mode: "session" | "diff" | "search" =
@@ -1097,6 +1267,7 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
                 };
                 const searchRes = await cb.searchHistory(query);
                 return {
+                  ...playbookMeta,
                   mode: "search",
                   ...(searchRes && typeof searchRes === "object" ? (searchRes as Record<string, unknown>) : { results: searchRes }),
                 };
@@ -1138,15 +1309,17 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
                 (explicitIncludeDiff !== false && Boolean(matchedItem && typeof matchedItem.cwd === "string"));
 
               const maxDiffBytes = asOptionalNumber(args.maxDiffBytes) ?? 16_384;
+              const matchedRepoPath = typeof matchedItem?.repoPath === "string" ? matchedItem.repoPath : undefined;
               const gitDiff =
                 shouldIncludeDiff && matchedItem && typeof matchedItem.cwd === "string"
-                  ? await readWorktreeGitDiffSnapshot(matchedItem.cwd, maxDiffBytes)
+                  ? await readWorktreeGitDiffSnapshot(matchedItem.cwd, maxDiffBytes, matchedRepoPath)
                   : null;
 
               const itemStatus = typeof matchedItem?.status === "string" ? matchedItem.status : undefined;
               const itemId = typeof matchedItem?.id === "string" ? matchedItem.id : undefined;
 
               return {
+                ...playbookMeta,
                 mode,
                 targetId,
                 ...(matchedItem ? { workerItem: matchedItem } : {}),
@@ -1163,6 +1336,7 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
             }
 
             case "agent_interact": {
+              const playbookMeta = resolvePlaybookInjection({ isRadar: false });
               const itemId = asOptionalString(args.itemId);
               if (!itemId) throw new Error("agent_interact requires non-empty itemId");
 
@@ -1193,6 +1367,7 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
                   ...(asOptionalString(args.note) ? { note: asOptionalString(args.note)! } : {}),
                 });
                 return {
+                  ...playbookMeta,
                   ...(res && typeof res === "object" ? (res as Record<string, unknown>) : { result: res }),
                   nextStep: `Call agent_wait({ itemIds: ["${itemId}"] }) to continue waiting on the worker.`,
                 };
@@ -1209,30 +1384,38 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
                 ...(attachments ? { attachments } : {}),
               });
               return {
+                ...playbookMeta,
                 ...(res && typeof res === "object" ? (res as Record<string, unknown>) : { result: res }),
                 nextStep: `Call agent_wait({ itemIds: ["${itemId}"] }) to await the worker's follow-up turn.`,
               };
             }
 
             case "agent_manage": {
+              const playbookMeta = resolvePlaybookInjection({ isRadar: false });
+              const withPlaybook = (res: unknown) => ({
+                ...playbookMeta,
+                ...(res && typeof res === "object" ? (res as Record<string, unknown>) : { result: res }),
+              });
               const action = asOptionalString(args.action);
               switch (action) {
                 case "stop": {
                   const itemId = asOptionalString(args.itemId);
                   if (!itemId) throw new Error("agent_manage action='stop' requires itemId");
-                  return cb.stopWorker({ itemId });
+                  return withPlaybook(await cb.stopWorker({ itemId }));
                 }
 
                 case "cleanup_worktree": {
                   if (!cb.cleanupWorktree) throw new Error("cleanup_worktree is unavailable");
-                  return cb.cleanupWorktree({
-                    ...(asOptionalString(args.itemId) ? { itemId: asOptionalString(args.itemId)! } : {}),
-                    ...(asOptionalString(args.cwd) ? { cwd: asOptionalString(args.cwd)! } : {}),
-                    ...(asOptionalBoolean(args.force) !== undefined ? { force: asOptionalBoolean(args.force)! } : {}),
-                    ...(asOptionalBoolean(args.hideFromWorkbench) !== undefined
-                      ? { hideFromWorkbench: asOptionalBoolean(args.hideFromWorkbench)! }
-                      : {}),
-                  });
+                  return withPlaybook(
+                    await cb.cleanupWorktree({
+                      ...(asOptionalString(args.itemId) ? { itemId: asOptionalString(args.itemId)! } : {}),
+                      ...(asOptionalString(args.cwd) ? { cwd: asOptionalString(args.cwd)! } : {}),
+                      ...(asOptionalBoolean(args.force) !== undefined ? { force: asOptionalBoolean(args.force)! } : {}),
+                      ...(asOptionalBoolean(args.hideFromWorkbench) !== undefined
+                        ? { hideFromWorkbench: asOptionalBoolean(args.hideFromWorkbench)! }
+                        : {}),
+                    }),
+                  );
                 }
 
                 case "settings": {
@@ -1254,7 +1437,7 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
                     ...(permission ? { permission } : {}),
                     ...(args.timing === "immediate" || args.timing === "normal" ? { timing: args.timing } : {}),
                   };
-                  return cb.workerSettings(req);
+                  return withPlaybook(await cb.workerSettings(req));
                 }
 
                 case "retry_config": {
@@ -1268,6 +1451,7 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
                     ...(asOptionalString(args.thinking) ? { thinking: asOptionalString(args.thinking)! } : {}),
                   });
                   return {
+                    ...playbookMeta,
                     ...(res && typeof res === "object" ? (res as Record<string, unknown>) : { result: res }),
                     nextStep: `Call agent_wait({ itemIds: ["${itemId}"] }) to await the retried worker turn.`,
                   };
@@ -1276,13 +1460,13 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
                 case "watch_session": {
                   const runtimeId = asOptionalString(args.runtimeId);
                   if (!runtimeId) throw new Error("agent_manage action='watch_session' requires runtimeId");
-                  return cb.watchSession({ runtimeId });
+                  return withPlaybook(await cb.watchSession({ runtimeId }));
                 }
 
                 case "unwatch_session": {
                   const runtimeId = asOptionalString(args.runtimeId);
                   if (!runtimeId) throw new Error("agent_manage action='unwatch_session' requires runtimeId");
-                  return cb.unwatchSession({ runtimeId });
+                  return withPlaybook(await cb.unwatchSession({ runtimeId }));
                 }
 
                 case "resume_session": {
@@ -1291,11 +1475,13 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
                   if (!sessionId || !agentKind) {
                     throw new Error("agent_manage action='resume_session' requires sessionId and agentKind");
                   }
-                  return cb.resumeSession({
-                    sessionId,
-                    agentKind,
-                    ...(asOptionalBoolean(args.watch) !== undefined ? { watch: asOptionalBoolean(args.watch)! } : {}),
-                  });
+                  return withPlaybook(
+                    await cb.resumeSession({
+                      sessionId,
+                      agentKind,
+                      ...(asOptionalBoolean(args.watch) !== undefined ? { watch: asOptionalBoolean(args.watch)! } : {}),
+                    }),
+                  );
                 }
 
                 case "archive_sessions":
@@ -1310,10 +1496,12 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
                       sessionId: String(row.sessionId ?? ""),
                     };
                   });
-                  return cb.setSessionsArchived({
-                    archived: action === "archive_sessions",
-                    sessions,
-                  });
+                  return withPlaybook(
+                    await cb.setSessionsArchived({
+                      archived: action === "archive_sessions",
+                      sessions,
+                    }),
+                  );
                 }
 
                 case "organize_workbench": {
@@ -1330,13 +1518,15 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
                     );
                   }
                   const itemIds = asStringArray(args.itemIds);
-                  return cb.manageWorkbench({
-                    action: wbAction,
-                    ...(itemIds ? { itemIds } : {}),
-                    ...(asOptionalBoolean(args.includeSettled) !== undefined
-                      ? { includeSettled: asOptionalBoolean(args.includeSettled)! }
-                      : {}),
-                  });
+                  return withPlaybook(
+                    await cb.manageWorkbench({
+                      action: wbAction,
+                      ...(itemIds ? { itemIds } : {}),
+                      ...(asOptionalBoolean(args.includeSettled) !== undefined
+                        ? { includeSettled: asOptionalBoolean(args.includeSettled)! }
+                        : {}),
+                    }),
+                  );
                 }
 
                 case "switch_account": {
@@ -1346,13 +1536,15 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
                   if (!agentKind || !accountId) {
                     throw new Error("agent_manage action='switch_account' requires agentKind and accountId");
                   }
-                  return cb.switchSubscriptionAccount({
-                    agentKind,
-                    accountId,
-                    ...(asOptionalString(args.defaultModel)
-                      ? { defaultModel: asOptionalString(args.defaultModel)! }
-                      : {}),
-                  });
+                  return withPlaybook(
+                    await cb.switchSubscriptionAccount({
+                      agentKind,
+                      accountId,
+                      ...(asOptionalString(args.defaultModel)
+                        ? { defaultModel: asOptionalString(args.defaultModel)! }
+                        : {}),
+                    }),
+                  );
                 }
 
                 default:

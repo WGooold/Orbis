@@ -6,6 +6,7 @@ import { executeLocalMcpTool, MCP_TOOL_DEFINITIONS, type McpToolExecutor } from 
 import {
   AGENT_ORCHESTRATION_MCP_TOOL_DEFINITIONS,
   GEMINI_MCP_AGENT_ORCHESTRATION_INSTRUCTIONS,
+  GEMINI_MCP_ORCHESTRATION_PLAYBOOK_LINES,
   isAgentOrchestrationMcpToolName,
   type GeminiMcpAgentOrchestrator,
 } from "./agent-orchestration-tools.js";
@@ -1365,12 +1366,18 @@ export class LocalGeminiMcpServer {
         const baseInstructions =
           `Provides direct, authenticated access to the user's local computer${hostLabel} for inspecting, searching, and editing local files, directories, and source repositories, as well as running local shell, build, test, and system commands. Check system_info for the current privilege level.`;
         const activeOrchestration = orchestrationEnabled();
+        if (activeOrchestration) {
+          this.options.agentOrchestrator?.notifyClientInitialized?.();
+        }
         replyJson(200, {
           jsonrpc: "2.0",
           id,
           result: {
             protocolVersion,
-            capabilities: { tools: { listChanged: true } },
+            capabilities: {
+              tools: { listChanged: true },
+              ...(this.options.agentOrchestrator ? { prompts: { listChanged: true } } : {}),
+            },
             serverInfo: {
               name: displayName,
               ...(hostName ? { title: displayName } : {}),
@@ -1387,6 +1394,53 @@ export class LocalGeminiMcpServer {
       }
       if (rpc.method === "ping") {
         replyJson(200, { jsonrpc: "2.0", id, result: {} });
+        return;
+      }
+      if (rpc.method === "prompts/list") {
+        const prompts = orchestrationEnabled()
+          ? [
+              {
+                name: "agent_orchestration_sop",
+                title: "Orbis Local Agent Orchestration Playbook",
+                description:
+                  "Standard workflow SOP for preflighting, dispatching isolated Git worktree coding agents, waiting zero-polling, verifying diffs, and cleaning up worktrees.",
+              },
+            ]
+          : [];
+        replyJson(200, { jsonrpc: "2.0", id, result: { prompts } });
+        return;
+      }
+      if (rpc.method === "prompts/get") {
+        const promptName = typeof rpc.params?.name === "string" ? rpc.params.name : "";
+        if (!orchestrationEnabled() || promptName !== "agent_orchestration_sop") {
+          replyJson(200, {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: `Unknown or disabled prompt: ${promptName}` },
+          });
+          return;
+        }
+        replyJson(200, {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            description: "Orbis Local Coding Agent Orchestration Playbook (ADR-0116 / ADR-0129)",
+            messages: [
+              {
+                role: "user",
+                content: {
+                  type: "text",
+                  text: [
+                    GEMINI_MCP_AGENT_ORCHESTRATION_INSTRUCTIONS,
+                    "",
+                    `Quick start: call agent_radar({ repoPath }) -> agent_dispatch(...) -> agent_wait(...) -> agent_inspect({ targetId, includeDiff: true }) -> agent_manage({ action: "cleanup_worktree", itemId }).`,
+                    `Rule count: ${GEMINI_MCP_ORCHESTRATION_PLAYBOOK_LINES.length}`,
+                  ].join("\n"),
+                },
+              },
+            ],
+          },
+        });
         return;
       }
       if (rpc.method === "tools/list") {

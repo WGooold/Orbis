@@ -1305,10 +1305,13 @@ export class BotManager {
         };
       };
 
+      const isFinalizingSummary = (i: BotDispatchItem) =>
+        i.status === "completed" && !i.summary && Boolean(internal.itemMeta[i.id]?.pendingTurnSummary);
+
       const effectiveIds =
         targetIds.length > 0
           ? targetIds
-          : scoped.filter((i) => i.status === "running" || i.status === "needs_you").map((i) => i.id);
+          : scoped.filter((i) => i.status === "running" || i.status === "needs_you" || isFinalizingSummary(i)).map((i) => i.id);
 
       if (effectiveIds.length === 0) {
         return {
@@ -1329,11 +1332,14 @@ export class BotManager {
       for (const id of effectiveIds) {
         const live = byId.get(id);
         if (live) {
-          if (live.status === "running") runningIds.push(id);
+          const finalizing = isFinalizingSummary(live);
+          if (live.status === "running" || finalizing) runningIds.push(id);
           else if (live.status === "needs_you") attentionIds.push(id);
           else if (live.status === "completed") completedIds.push(id);
           else if (live.status === "failed") failedIds.push(id);
-          items.push(formatItem(live));
+          const formatted = formatItem(live);
+          if (finalizing) formatted.status = "running";
+          items.push(formatted);
           continue;
         }
         const settled = settledById.get(id);
@@ -3737,17 +3743,18 @@ export class BotManager {
       }
     }
     // Never let a stale catalog/item alias stand in for the same session at a different cwd.
-    if (!pinnedRuntime && target?.exact && target.cwd !== undefined) {
-      const { id, agentKind, cwd } = target;
+    const targetCanonCwd = target?.cwd !== undefined ? this.#canonicalPrimaryPath(target.cwd) : undefined;
+    if (!pinnedRuntime && target?.exact && targetCanonCwd !== undefined) {
+      const { id, agentKind } = target;
       const native = liveSessions.filter(s => s.agentKind === agentKind && s.sessionId === id);
       const candidates = native.length ? native : catalogSessions.filter(s => s.agentKind === agentKind && s.sessionId === id);
-      if (candidates.length && (candidates.some(s => s.cwd !== cwd) || native.some(s => s.foreman))) return [];
+      if (candidates.length && (candidates.some(s => this.#canonicalPrimaryPath(s.cwd) !== targetCanonCwd) || native.some(s => s.foreman))) return [];
     }
     const byKey = new Map<string, BotHistorySessionRecord>();
     const includes = (s: Pick<BotReadTarget, "agentKind" | "sessionId" | "runtimeId" | "cwd">) => !target || (
-      (!target.agentKind || s.agentKind === target.agentKind) && (target.cwd === undefined || s.cwd === target.cwd) &&
+      (!target.agentKind || s.agentKind === target.agentKind) && (targetCanonCwd === undefined || this.#canonicalPrimaryPath(s.cwd) === targetCanonCwd) &&
       (target.exact ? s.sessionId === target.id : matchesSessionId(s, target.id)));
-    const keyFor = (s: Pick<BotReadTarget, "agentKind" | "sessionId" | "cwd">) => JSON.stringify([s.agentKind, s.sessionId, s.cwd]);
+    const keyFor = (s: Pick<BotReadTarget, "agentKind" | "sessionId" | "cwd">) => JSON.stringify([s.agentKind, s.sessionId, this.#canonicalPrimaryPath(s.cwd)]);
     const items = ledger.items.filter(i => includes(i) && this.#canManageItem(ledger, i));
     const itemKeys = new Set(items.map(keyFor));
     const visible = (s: Pick<BotReadTarget, "agentKind" | "sessionId" | "runtimeId" | "cwd">) => this.#canReadHistorySession(ledger, internal, s);
@@ -3936,7 +3943,7 @@ export class BotManager {
         if (!await this.#canReadHistorySession(await this.#loadLedger(), internal, session)) return unavailable;
         if (!explicitItem && session.runtimeId === sessionId && !await this.#runtimeStillResolves(session)) return unavailable;
         const matchedItem = explicitItem ?? ledger.items.find(i => i.sessionId === session.sessionId && i.agentKind === session.agentKind &&
-          i.cwd === session.cwd && (!session.online || !i.runtimeId || i.runtimeId === session.runtimeId) && this.#canManageItem(ledger, i));
+          this.#canonicalPrimaryPath(i.cwd) === this.#canonicalPrimaryPath(session.cwd) && (!session.online || !i.runtimeId || i.runtimeId === session.runtimeId) && this.#canManageItem(ledger, i));
         return {
           ...historical,
           ...(session.online ? { sessionId: session.sessionId, runtimeId: session.runtimeId, agentKind: session.agentKind,
