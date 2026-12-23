@@ -93,12 +93,13 @@ function findChildrenByLower(node: XmlNode, lowerName: string): XmlNode[] {
 
 function findFirstDescendantByLower(node: XmlNode, lowerName: string): XmlNode | undefined {
   const target = lowerName.toLowerCase();
-  const stack: XmlNode[] = [...node.children];
+  const stack: XmlNode[] = [];
+  for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]!);
   while (stack.length > 0) {
-    const cur = stack.shift()!;
+    const cur = stack.pop()!;
     if (cur.kind !== "element") continue;
     if (cur.localName.toLowerCase() === target) return cur;
-    if (cur.children.length > 0) stack.unshift(...cur.children);
+    for (let i = cur.children.length - 1; i >= 0; i--) stack.push(cur.children[i]!);
   }
   return undefined;
 }
@@ -106,14 +107,14 @@ function findFirstDescendantByLower(node: XmlNode, lowerName: string): XmlNode |
 function findAllDescendantsByLower(node: XmlNode, lowerName: string): XmlNode[] {
   const target = lowerName.toLowerCase();
   const out: XmlNode[] = [];
-  const visit = (cur: XmlNode): void => {
-    for (const child of cur.children) {
-      if (child.kind !== "element") continue;
-      if (child.localName.toLowerCase() === target) out.push(child);
-      visit(child);
-    }
-  };
-  visit(node);
+  const stack: XmlNode[] = [];
+  for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]!);
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (cur.kind !== "element") continue;
+    if (cur.localName.toLowerCase() === target) out.push(cur);
+    for (let i = cur.children.length - 1; i >= 0; i--) stack.push(cur.children[i]!);
+  }
   return out;
 }
 
@@ -322,6 +323,7 @@ function createOdfInlineRenderer(ctx: OdfRenderContext): (node: XmlNode) => stri
       return resolveOdfImageAnchor(ctx.zip, ctx.collector, href, ctx.page) ?? "";
     }
     if (ln === "note") {
+      if (!ctx.includeNotes) return "";
       const body = findFirstDescendantByLower(node, "note-body") ?? node;
       const text = odfPlainText(body, { skipAnnotations: true, skipPlaceholders: true })
         .replace(/\s+/g, " ")
@@ -399,9 +401,36 @@ function renderOdfListLines(
   return lines;
 }
 
-const MAX_ODF_INTERNAL_COLS = 64;
+const MAX_ODF_INTERNAL_COLS = 512;
 const MAX_ODF_ROW_COPY = 64;
 const MAX_SHEET_OUTPUT_COLS = 32;
+
+function collectOdfParagraphsOutsideAnnotations(root: XmlNode): XmlNode[] {
+  const out: XmlNode[] = [];
+  const visit = (node: XmlNode): void => {
+    for (const child of node.children) {
+      if (child.kind !== "element") continue;
+      if (child.localName.toLowerCase() === "annotation") continue;
+      if (child.localName.toLowerCase() === "p") out.push(child);
+      visit(child);
+    }
+  };
+  visit(root);
+  return out;
+}
+
+function extractOdfAnnotationComment(annotationNode: XmlNode): string {
+  const creatorNode = findFirstDescendantByLower(annotationNode, "creator");
+  const creator = creatorNode ? collectText(creatorNode).trim() : "";
+  const paragraphs = findAllDescendantsByLower(annotationNode, "p");
+  const text = paragraphs
+    .map((p) => odfPlainText(p, { skipAnnotations: true }).replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .join(" ");
+  const authorPart = creator ? ` (${creator})` : "";
+  const textPart = text ? `: ${text}` : "";
+  return text || creator ? `[Comment${authorPart}${textPart}]` : "";
+}
 
 function collectOdfTableRowNodes(tableNode: XmlNode): XmlNode[] {
   const rows: XmlNode[] = [];
@@ -436,12 +465,15 @@ function parseOdfRowCells(trNode: XmlNode, renderInline: (node: XmlNode) => stri
       pendingEmpty = Math.min(MAX_ODF_INTERNAL_COLS, pendingEmpty + repeat);
       continue;
     }
-    const pNodes = findAllDescendantsByLower(cell, "p");
-    const text = pNodes
+    const pNodes = collectOdfParagraphsOutsideAnnotations(cell);
+    const textParts = pNodes
       .map((p) => p.children.map(renderInline).join("").replace(/\s+/g, " ").trim())
-      .filter(Boolean)
-      .join(" ")
-      .trim();
+      .filter(Boolean);
+    for (const annotation of findAllDescendantsByLower(cell, "annotation")) {
+      const rendered = renderInline(annotation);
+      if (rendered) textParts.push(rendered);
+    }
+    const text = textParts.join(" ").trim();
     if (!text) {
       pendingEmpty = Math.min(MAX_ODF_INTERNAL_COLS, pendingEmpty + repeat);
       continue;
@@ -661,13 +693,18 @@ function selectSheetDefs<T extends { readonly index: number; readonly name: stri
   return { selected, warnings };
 }
 
-function extractOdsCellDisplay(cell: XmlNode, includeFormulas: boolean): string {
-  const pNodes = findAllDescendantsByLower(cell, "p");
-  const text = pNodes
+function extractOdsCellDisplay(cell: XmlNode, includeFormulas: boolean, includeNotes = false): string {
+  const pNodes = collectOdfParagraphsOutsideAnnotations(cell);
+  const textParts = pNodes
     .map((p) => odfPlainText(p, { skipAnnotations: true }).replace(/\s+/g, " ").trim())
-    .filter(Boolean)
-    .join(" ")
-    .trim();
+    .filter(Boolean);
+  if (includeNotes) {
+    for (const annotation of findAllDescendantsByLower(cell, "annotation")) {
+      const comment = extractOdfAnnotationComment(annotation);
+      if (comment) textParts.push(comment);
+    }
+  }
+  const text = textParts.join(" ").trim();
   let value = text;
   if (!value) {
     const vt = (getAttr(cell, "office:value-type", "value-type") ?? "").toLowerCase();
@@ -694,7 +731,7 @@ function extractOdsCellDisplay(cell: XmlNode, includeFormulas: boolean): string 
   return display;
 }
 
-function parseOdsRowCells(trNode: XmlNode, includeFormulas: boolean): Map<number, string> {
+function parseOdsRowCells(trNode: XmlNode, includeFormulas: boolean, includeNotes = false): Map<number, string> {
   const cells = new Map<number, string>();
   let col = 0;
   const cellNodes = trNode.children.filter(
@@ -711,7 +748,7 @@ function parseOdsRowCells(trNode: XmlNode, includeFormulas: boolean): Map<number
       if (col >= MAX_ODF_INTERNAL_COLS) break;
       continue;
     }
-    const display = extractOdsCellDisplay(cell, includeFormulas);
+    const display = extractOdsCellDisplay(cell, includeFormulas, includeNotes);
     if (!display) {
       col = Math.min(MAX_ODF_INTERNAL_COLS, col + Math.min(repeat, MAX_ODF_INTERNAL_COLS));
       if (col >= MAX_ODF_INTERNAL_COLS) break;
@@ -729,7 +766,13 @@ function parseOdsRowCells(trNode: XmlNode, includeFormulas: boolean): Map<number
   return cells;
 }
 
-function parseOdsSheet(sheetNode: XmlNode, includeFormulas: boolean): OdsParsedSheet {
+function parseOdsSheet(
+  sheetNode: XmlNode,
+  sheetName: string,
+  includeFormulas: boolean,
+  warnings?: string[],
+  includeNotes = false,
+): OdsParsedSheet {
   const rows: OdsParsedRow[] = [];
   let rowNumber = 0;
   let minCol = Number.POSITIVE_INFINITY;
@@ -752,7 +795,7 @@ function parseOdsSheet(sheetNode: XmlNode, includeFormulas: boolean): OdsParsedS
     const repeatRaw = getAttr(tr, "table:number-rows-repeated", "number-rows-repeated");
     const parsedRepeat = repeatRaw ? Number.parseInt(repeatRaw, 10) : 1;
     const repeat = Number.isFinite(parsedRepeat) && parsedRepeat > 0 ? parsedRepeat : 1;
-    const cells = parseOdsRowCells(tr, includeFormulas);
+    const cells = parseOdsRowCells(tr, includeFormulas, includeNotes);
     if (cells.size === 0) {
       rowNumber += repeat;
       continue;
@@ -761,7 +804,12 @@ function parseOdsSheet(sheetNode: XmlNode, includeFormulas: boolean): OdsParsedS
       if (c < minCol) minCol = c;
       if (c > maxCol) maxCol = c;
     }
-    const copies = Math.min(repeat, MAX_ODF_ROW_COPY);
+    if (repeat > HARD_SHEET_MAX_ROWS) {
+      warnings?.push(
+        `Collapsed ${repeat} identical repeated rows in sheet '${sheetName}' to ${HARD_SHEET_MAX_ROWS} preview rows`,
+      );
+    }
+    const copies = Math.min(repeat, HARD_SHEET_MAX_ROWS);
     for (let k = 0; k < copies; k++) {
       rowNumber += 1;
       rows.push({ rowNumber, cells: new Map(cells) });
@@ -801,15 +849,33 @@ function renderOdsSheetMarkdown(
     return lines.join("\n");
   }
   const span = maxCol - sheet.minCol + 1;
-  const cappedSpan = Math.min(span, MAX_SHEET_OUTPUT_COLS);
-  if (span > MAX_SHEET_OUTPUT_COLS) {
-    warnings.push(`Sheet table truncated to first ${MAX_SHEET_OUTPUT_COLS} columns (${span} columns present)`);
-  }
   const headerCols: string[] = [];
   const colIndices: number[] = [];
-  for (let i = 0; i < cappedSpan; i++) {
-    const colIdx = sheet.minCol + i;
-    colIndices.push(colIdx);
+  let truncatedCols = false;
+  if (span <= MAX_SHEET_OUTPUT_COLS) {
+    for (let i = 0; i < span; i++) colIndices.push(sheet.minCol + i);
+  } else {
+    const populated = new Set<number>();
+    for (const row of sheet.rows) {
+      for (const c of row.cells.keys()) {
+        if (c >= sheet.minCol && c <= maxCol) populated.add(c);
+      }
+    }
+    const sortedPopulated = [...populated].sort((a, b) => a - b);
+    if (sortedPopulated.length > MAX_SHEET_OUTPUT_COLS) {
+      colIndices.push(...sortedPopulated.slice(0, MAX_SHEET_OUTPUT_COLS));
+      truncatedCols = true;
+    } else if (sortedPopulated.length > 0) {
+      colIndices.push(...sortedPopulated);
+    } else {
+      for (let i = 0; i < MAX_SHEET_OUTPUT_COLS; i++) colIndices.push(sheet.minCol + i);
+      truncatedCols = true;
+    }
+  }
+  if (truncatedCols) {
+    warnings.push(`Sheet table truncated to first ${MAX_SHEET_OUTPUT_COLS} columns (${span} columns present)`);
+  }
+  for (const colIdx of colIndices) {
     headerCols.push(columnIndexToLetters(colIdx));
   }
   const tableRows: string[][] = [headerCols];
@@ -848,7 +914,7 @@ async function readOdsDocument(zip: ZipArchiveReader, options: NormalizedReadDoc
   for (const def of selection.selected) {
     let sheet: OdsParsedSheet = { rows: [], minCol: 0, maxCol: -1 };
     try {
-      sheet = parseOdsSheet(def.node, options.includeFormulas);
+      sheet = parseOdsSheet(def.node, def.name, options.includeFormulas, warnings, options.includeNotesAndComments);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       warnings.push(`Failed to read sheet '${def.name}': ${msg}`);

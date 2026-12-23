@@ -4900,6 +4900,7 @@ private func buildPdfOutlineItems(doc: PDFDocument) -> [[String: Any]] {
     }
 
     func walk(_ parent: PDFOutline, _ level: Int) {
+        if level > 32 { return }
         let count = parent.numberOfChildren
         if count <= 0 { return }
         for i in 0..<count {

@@ -1,9 +1,8 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, open, readdir, readFile, rm, stat } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { lstat, mkdtemp, open, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
+import { basename, join, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import type { McpContentBlock, McpToolResult } from "../mcp-tools.js";
@@ -15,6 +14,7 @@ import {
   DEFAULT_DOC_IMAGE_MAX_DIMENSION,
   DEFAULT_DOC_IMAGE_QUALITY,
   DEFAULT_DOC_MAX_CHARS,
+  DEFAULT_MAX_VISUAL_IMAGES,
   DEFAULT_SHEET_MAX_ROWS,
   HARD_DOC_MAX_CHARS,
   HARD_MAX_VISUAL_IMAGES,
@@ -26,6 +26,8 @@ import {
   detectDocumentFormatForReader,
   detectRasterImageMime,
   formatPageRangesCompact,
+  getSafeTempRoot,
+  parsePageSelector,
   type DocumentOcrMode,
   type DocumentReadMode,
   type ExtractedVisualImage,
@@ -78,12 +80,9 @@ async function computeFilePrefixAndSha256(
 ): Promise<{ prefix: Buffer; sha256: string }> {
   const fh = await open(filePath, "r");
   try {
-    const prefixLen = Math.min(fileSize, 8192);
-    const prefix = Buffer.allocUnsafe(prefixLen);
-    if (prefixLen > 0) {
-      await fh.read(prefix, 0, prefixLen, 0);
-    }
     const hash = createHash("sha256");
+    const prefixParts: Buffer[] = [];
+    let prefixCollected = 0;
     const chunk = Buffer.allocUnsafe(64 * 1024);
     let offset = 0;
     while (offset < fileSize) {
@@ -91,9 +90,16 @@ async function computeFilePrefixAndSha256(
       const toRead = Math.min(chunk.length, fileSize - offset);
       const { bytesRead } = await fh.read(chunk, 0, toRead, offset);
       if (bytesRead === 0) break;
-      hash.update(chunk.subarray(0, bytesRead));
+      const sub = chunk.subarray(0, bytesRead);
+      hash.update(sub);
+      if (prefixCollected < 8192) {
+        const take = Math.min(8192 - prefixCollected, bytesRead);
+        prefixParts.push(Buffer.from(sub.subarray(0, take)));
+        prefixCollected += take;
+      }
       offset += bytesRead;
     }
+    const prefix = Buffer.concat(prefixParts);
     return { prefix, sha256: hash.digest("hex") };
   } finally {
     await fh.close().catch(() => {});
@@ -103,18 +109,35 @@ async function computeFilePrefixAndSha256(
 async function measureDirectoryBytesBounded(dirPath: string, cap: number, signal?: AbortSignal): Promise<number> {
   let total = 0;
   const queue = [dirPath];
+  const rootReal = await realpath(dirPath);
+  const isContained = (candidateReal: string): boolean =>
+    candidateReal === rootReal || candidateReal.startsWith(rootReal + sep);
   while (queue.length > 0) {
     signal?.throwIfAborted();
     const cur = queue.shift()!;
     const entries = await readdir(cur, { withFileTypes: true });
     for (const entry of entries) {
       signal?.throwIfAborted();
+      if (entry.isSymbolicLink()) continue;
       const full = join(cur, entry.name);
-      if (entry.isDirectory()) {
+      let linkInfo;
+      try {
+        linkInfo = await lstat(full);
+      } catch {
+        continue;
+      }
+      if (linkInfo.isSymbolicLink()) continue;
+      let realFull: string;
+      try {
+        realFull = await realpath(full);
+      } catch {
+        continue;
+      }
+      if (!isContained(realFull)) continue;
+      if (linkInfo.isDirectory()) {
         queue.push(full);
-      } else if (entry.isFile()) {
-        const info = await stat(full);
-        total += info.size;
+      } else if (linkInfo.isFile()) {
+        total += linkInfo.size;
         if (total > cap) return total;
       }
     }
@@ -212,7 +235,7 @@ async function tryRenderOfficeVisualLayout(
   if (!opts.elevated) {
     const soffice = FIXED_LIBREOFFICE_PATHS.find((candidate) => existsSync(candidate));
     if (soffice) {
-      const workDir = await mkdtemp(join(tmpdir(), "orbis-mcp-soffice-"));
+      const workDir = await mkdtemp(join(getSafeTempRoot(opts.elevated), "orbis-mcp-soffice-"));
       try {
         const profileDir = join(workDir, "profile");
         const outDir = join(workDir, "out");
@@ -250,9 +273,11 @@ async function tryRenderOfficeVisualLayout(
     }
   }
 
-  // macOS zero-install QuickLook thumbnail fallback (fixed system binary /usr/bin/qlmanage)
-  if (process.platform === "darwin" && !opts.elevated && existsSync("/usr/bin/qlmanage")) {
-    const workDir = await mkdtemp(join(tmpdir(), "orbis-mcp-ql-"));
+  // macOS zero-install QuickLook thumbnail fallback (fixed system binary /usr/bin/qlmanage, page 1 only)
+  const wantsPageOne =
+    opts.pagesRaw === undefined || (parsePageSelector(opts.pagesRaw) ?? []).includes(1);
+  if (process.platform === "darwin" && !opts.elevated && wantsPageOne && existsSync("/usr/bin/qlmanage")) {
+    const workDir = await mkdtemp(join(getSafeTempRoot(opts.elevated), "orbis-mcp-ql-"));
     try {
       await execFileAsync(
         "/usr/bin/qlmanage",
@@ -293,7 +318,7 @@ async function compressSingleImageBuffer(
   signal?: AbortSignal,
 ): Promise<ExtractedVisualImage> {
   if (process.platform !== "darwin" && process.platform !== "win32") return img;
-  const workDir = await mkdtemp(join(tmpdir(), "orbis-mcp-docimg-"));
+  const workDir = await mkdtemp(join(getSafeTempRoot(elevated), "orbis-mcp-docimg-"));
   try {
     const ext = img.mimeType === "image/png" ? ".png" : img.mimeType === "image/gif" ? ".gif" : ".jpg";
     const inPath = join(workDir, `in${ext}`);
@@ -375,12 +400,14 @@ async function enforceTotalImagePayloadBudget(
 ): Promise<{
   kept: ExtractedVisualImage[];
   droppedPages: number[];
+  droppedCount: number;
   totalBytes: number;
 }> {
-  if (rawImages.length === 0) return { kept: [], droppedPages: [], totalBytes: 0 };
-  let working = rawImages.slice(0, HARD_MAX_VISUAL_IMAGES);
+  if (rawImages.length === 0) return { kept: [], droppedPages: [], droppedCount: 0, totalBytes: 0 };
+  const maxImages = opts.pagesRaw === undefined ? DEFAULT_MAX_VISUAL_IMAGES : HARD_MAX_VISUAL_IMAGES;
+  let working = rawImages.slice(0, maxImages);
   const overflowFromCap = rawImages
-    .slice(HARD_MAX_VISUAL_IMAGES)
+    .slice(maxImages)
     .map((i) => i.page)
     .filter((p): p is number => typeof p === "number");
 
@@ -422,6 +449,7 @@ async function enforceTotalImagePayloadBudget(
   return {
     kept: working,
     droppedPages: [...droppedForBudget, ...overflowFromCap],
+    droppedCount: Math.max(0, rawImages.length - working.length),
     totalBytes: sumBytes(working),
   };
 }
@@ -550,6 +578,7 @@ export async function readDocumentForMcp(
     }
   }
 
+  const priorityWarnings: string[] = [];
   const budgeted = await enforceTotalImagePayloadBudget(candidateImages, opts);
   if (budgeted.droppedPages.length > 0) {
     const mergedRemaining = [
@@ -559,8 +588,12 @@ export async function readDocumentForMcp(
     if (compactDropped) {
       nextPages = nextPages ? `${compactDropped},${nextPages}` : compactDropped;
     }
-    warnings.push(
+    priorityWarnings.push(
       `Capped visual images in this response to stay within Relay 2.4 MiB transport budget; pass pages='${nextPages ?? compactDropped}' to inspect remaining pages.`,
+    );
+  } else if (budgeted.droppedCount > 0) {
+    priorityWarnings.push(
+      `Capped embedded media images to ${budgeted.kept.length} of ${candidateImages.length} in this response to stay within the visual image budget.`,
     );
   }
 
@@ -595,13 +628,16 @@ export async function readDocumentForMcp(
     const slicedMarkdown = fullText.slice(startChar, endChar);
     const charTruncated = endChar < totalChars;
     const nextCharOffset = charTruncated ? endChar : undefined;
-    const safeWarnings = warnings.slice(0, 32).map((w) => clampMetaText(w, 512) ?? w.slice(0, 512));
+    const mergedWarnings = [...priorityWarnings, ...warnings];
+    const safeWarnings = mergedWarnings.slice(0, 32).map((w) => clampMetaText(w, 512) ?? w.slice(0, 512));
 
     const truncated =
       charTruncated ||
       nextPages !== undefined ||
       parsed.nextRowOffset !== undefined ||
-      budgeted.droppedPages.length > 0;
+      budgeted.droppedPages.length > 0 ||
+      budgeted.droppedCount > 0 ||
+      keptImages.length < budgeted.kept.length;
 
     const headerLines: string[] = [
       `[Document Summary] file="${basename(targetPath)}" | format=${parsed.format} | bytes=${sourceBytes} | mode=${opts.mode}`,
@@ -688,8 +724,8 @@ export async function readDocumentForMcp(
         const range = String(dropped.page);
         nextPages = nextPages ? `${range},${nextPages}` : range;
       }
-      if (!warnings.some((w) => w.includes("serialized frame budget"))) {
-        warnings.push("Trimmed trailing response payload to fit within Relay 4 MiB serialized frame budget.");
+      if (!priorityWarnings.some((w) => w.includes("serialized frame budget"))) {
+        priorityWarnings.push("Trimmed trailing response payload to fit within Relay 4 MiB serialized frame budget.");
       }
       payload = buildPayload();
       continue;
@@ -697,8 +733,8 @@ export async function readDocumentForMcp(
     const span = endChar - startChar;
     if (span > 4_000) {
       endChar = startChar + Math.max(4_000, Math.floor(span * 0.6));
-      if (!warnings.some((w) => w.includes("serialized frame budget"))) {
-        warnings.push("Trimmed text slice to fit within Relay 4 MiB serialized frame budget; use next_char_offset to continue.");
+      if (!priorityWarnings.some((w) => w.includes("serialized frame budget"))) {
+        priorityWarnings.push("Trimmed text slice to fit within Relay 4 MiB serialized frame budget; use next_char_offset to continue.");
       }
       payload = buildPayload();
       continue;

@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,8 +9,10 @@ import { promisify } from "node:util";
 import { deflateRawSync, deflateSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { BOT_FOREMAN_TOOL_NAMES } from "../bot-engine.js";
+import { parseOoxmlChartMarkdown } from "./doc-readers/ooxml-reader.js";
 import { parsePdfPureTs } from "./doc-readers/pdf-reader.js";
-import { MAX_DOC_TOTAL_IMAGE_BYTES } from "./doc-readers/types.js";
+import { MAX_DOC_TOTAL_IMAGE_BYTES, getSafeTempRoot } from "./doc-readers/types.js";
+import { ZipArchiveReader } from "./doc-readers/zip-reader.js";
 import { executeLocalMcpTool, MCP_TOOL_DEFINITIONS, type McpToolResult } from "./mcp-tools.js";
 
 const execFileAsync = promisify(execFile);
@@ -678,6 +680,11 @@ function buildXlsFixture(): Buffer {
     return biffRecord(0x0006, data);
   };
 
+  const rkFloatBits = (value: number): number => {
+    const b = Buffer.alloc(8);
+    b.writeDoubleLE(value, 0);
+    return b.readUInt32LE(4) & 0xfffffffc;
+  };
   const dataSheet = sheetRecords([
     labelSst(0, 0, 0, 0),
     labelSst(0, 1, 0, 1),
@@ -689,6 +696,8 @@ function buildXlsFixture(): Buffer {
     formulaNumericCell(2, 0, 0, 99),
     formulaStringCell(2, 1, 0),
     biffRecord(0x0207, xlUnicode("Formula Result")),
+    rkCell(3, 0, 0, rkFloatBits(-1.5)),
+    rkCell(3, 1, 0, rkFloatBits(-42.25)),
   ]);
   const notesSheet = sheetRecords([labelSst(0, 0, 0, 0)]);
 
@@ -755,6 +764,31 @@ function buildDocFixture(): Buffer {
   wordDoc.writeUInt32LE(0, 0x01a2);
   wordDoc.writeUInt32LE(clx.length, 0x01a6);
 
+  return buildOle2Cfb([
+    { name: "WordDocument", data: wordDoc },
+    { name: "1Table", data: tableStream },
+  ]);
+}
+
+function buildDocWithCompressedText(text: string): Buffer {
+  const wordDoc = Buffer.alloc(4096, 0);
+  wordDoc.writeUInt16LE(0xa5ec, 0);
+  wordDoc.writeUInt16LE(0x0200, 0x0a);
+  const compressedBytes = Buffer.from(text, "latin1");
+  const compressedFc = 0x400;
+  compressedBytes.copy(wordDoc, compressedFc);
+  const pcdt = Buffer.alloc(4 * 2 + 8);
+  pcdt.writeUInt32LE(0, 0);
+  pcdt.writeUInt32LE(text.length, 4);
+  pcdt.writeUInt32LE(((compressedFc * 2) | 0x40000000) >>> 0, 8 + 2);
+  const clx = Buffer.alloc(5 + pcdt.length);
+  clx[0] = 0x02;
+  clx.writeUInt32LE(pcdt.length, 1);
+  pcdt.copy(clx, 5);
+  const tableStream = Buffer.alloc(4096, 0);
+  clx.copy(tableStream, 0);
+  wordDoc.writeUInt32LE(0, 0x01a2);
+  wordDoc.writeUInt32LE(clx.length, 0x01a6);
   return buildOle2Cfb([
     { name: "WordDocument", data: wordDoc },
     { name: "1Table", data: tableStream },
@@ -1904,6 +1938,43 @@ describe("Gemini MCP read_document & binary guards", () => {
     expect(text).toContain("2026-12-23");
   });
 
+  it("prefers PPT SlideListWithText logical order over physical Slide container order", async () => {
+    const record = (recType: number, data: Buffer, container = false, instance = 0): Buffer => {
+      const header = Buffer.alloc(8);
+      header.writeUInt16LE((instance << 4) | (container ? 0x0f : 0), 0);
+      header.writeUInt16LE(recType, 2);
+      header.writeUInt32LE(data.length, 4);
+      return Buffer.concat([header, data]);
+    };
+    const physical = Buffer.concat([
+      record(0x03ee, record(0x0fa8, Buffer.from("Physical First", "latin1")), true),
+      record(0x03ee, record(0x0fa8, Buffer.from("Physical Second", "latin1")), true),
+    ]);
+    const slideList = record(
+      0x0ff0,
+      Buffer.concat([
+        record(0x03f3, Buffer.alloc(0)),
+        record(0x0fa0, Buffer.from("Logical Slide A", "utf16le")),
+        record(0x03f3, Buffer.alloc(0)),
+        record(0x0fa8, Buffer.from("Logical Slide B", "latin1")),
+      ]),
+      true,
+      0,
+    );
+    const pptPath = join(workDir, "slide-list-order.ppt");
+    await writeFile(
+      pptPath,
+      buildOle2Cfb([{ name: "PowerPoint Document", data: Buffer.concat([physical, slideList]) }]),
+    );
+    const res = await callReadDocument(pptPath);
+    expect(res.isError).toBeFalsy();
+    const text = firstText(res);
+    expect(text).toContain("Logical Slide A");
+    expect(text).toContain("Logical Slide B");
+    expect(text.indexOf("Logical Slide A")).toBeLessThan(text.indexOf("Logical Slide B"));
+    expect(text).not.toContain("Physical First");
+  });
+
   it("parses legacy PPT Slide containers with TextCharsAtom and TextBytesAtom", async () => {
     const res = await callReadDocument(fx["legacy.ppt"]!);
     expect(res.isError).toBeFalsy();
@@ -2280,5 +2351,996 @@ describe("Gemini MCP read_document & binary guards", () => {
         else process.env.ORBIS_DESKTOP_HELPER_PATH = prev;
       }
     }
+  });
+
+  // -------------------------------------------------------------------------
+  // ADR-0134 audit regression hardening tests
+  // -------------------------------------------------------------------------
+
+  it.skipIf(process.platform === "win32")(
+    "read_file rejects FIFO special files immediately without blocking",
+    async () => {
+      const fifoPath = join(workDir, "guard-special.fifo");
+      await rm(fifoPath, { force: true }).catch(() => {});
+      await execFileAsync("mkfifo", [fifoPath], { timeout: 5_000 });
+      const started = Date.now();
+      const res = await executeLocalMcpTool("read_file", { path: fifoPath });
+      expect(res.isError).toBe(true);
+      expect(firstText(res)).toContain("not a regular file");
+      expect(Date.now() - started).toBeLessThan(5_000);
+    },
+    15_000,
+  );
+
+  it("treats prose/source files mentioning PDF or RTF markers as normal UTF-8 text", async () => {
+    const mdPath = join(workDir, "readme-pdf-mention.md");
+    const md = "# Guide\n\nThis guide explains %PDF-1.7 headers and %PDF-1.4 offsets.\n";
+    await writeFile(mdPath, md, "utf8");
+    const mdRes = await executeLocalMcpTool("read_file", { path: mdPath });
+    expect(mdRes.isError).toBeFalsy();
+    expect(firstText(mdRes)).toBe(md);
+
+    const tsPath = join(workDir, "notes-rtf-comment.ts");
+    const ts = "// {\\rtf1 comment\nexport const x = 1;\n";
+    await writeFile(tsPath, ts, "utf8");
+    const tsRes = await executeLocalMcpTool("read_file", { path: tsPath });
+    expect(tsRes.isError).toBeFalsy();
+    expect(firstText(tsRes)).toBe(ts);
+  });
+
+  it("rejects document-like ZIP archives such as .jar as binary instead of rich documents", async () => {
+    const jarPath = join(workDir, "bundle.jar");
+    await writeFile(
+      jarPath,
+      buildZip([
+        {
+          name: "word/document.xml",
+          data: '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Jar payload</w:t></w:r></w:p></w:body></w:document>',
+        },
+        { name: "xl/workbook.xml", data: "<workbook/>" },
+      ]),
+    );
+    const fileRes = await executeLocalMcpTool("read_file", { path: jarPath });
+    expect(fileRes.isError).toBe(true);
+    const fileText = firstText(fileRes);
+    expect(fileText).toMatch(/binary/i);
+    expect(fileText).toContain("ZIP archive (.jar)");
+    expect(fileText).toContain("encoding='base64'");
+    expect(fileText).not.toContain("DOCX rich document");
+
+    const docRes = await callReadDocument(jarPath);
+    expect(docRes.isError).toBe(true);
+    expect(firstText(docRes)).toMatch(/Unsupported document format/i);
+  });
+
+  it("rejects NUL-free invalid UTF-8, gzip magic, odd/invalid UTF-16, and BMP as binary", async () => {
+    const cases: Array<{ name: string; bytes: Buffer; pattern: RegExp }> = [
+      {
+        name: "invalid-utf8.txt",
+        bytes: Buffer.from([0xc0, 0xaf, 0xff, 0xfe, 0xf5, 0x80]),
+        pattern: /invalid UTF-8/i,
+      },
+      {
+        name: "gzip-magic.txt",
+        bytes: Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]),
+        pattern: /GZIP/i,
+      },
+      {
+        name: "odd-utf16.txt",
+        bytes: Buffer.from([0xff, 0xfe, 0x41]),
+        pattern: /Malformed UTF-16|odd byte length/i,
+      },
+      {
+        name: "unpaired-surrogate-utf16.txt",
+        bytes: Buffer.from([0xff, 0xfe, 0x00, 0xd8]),
+        pattern: /Malformed UTF-16/i,
+      },
+      {
+        name: "image.bmp",
+        bytes: Buffer.concat([Buffer.from([0x42, 0x4d]), Buffer.alloc(30, 0x20)]),
+        pattern: /BMP bitmap/i,
+      },
+    ];
+    for (const fixture of cases) {
+      const target = join(workDir, fixture.name);
+      await writeFile(target, fixture.bytes);
+      const res = await executeLocalMcpTool("read_file", { path: target });
+      expect(res.isError, fixture.name).toBe(true);
+      const text = firstText(res);
+      expect(text, fixture.name).not.toContain("\uFFFD");
+      expect(text, fixture.name).toContain("encoding='base64'");
+      expect(text, fixture.name).toMatch(fixture.pattern);
+    }
+
+    const bmpRes = await callReadDocument(join(workDir, "image.bmp"));
+    expect(bmpRes.isError).toBe(true);
+    expect(firstText(bmpRes)).toMatch(/Unsupported document format/i);
+    expect(firstText(bmpRes)).not.toContain("read_image");
+  });
+
+  it("rejects spoofed ZIP metadata and truncated or mismatched ZIP local headers", async () => {
+    const minimalDocx = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Integrity</w:t></w:r></w:p></w:body></w:document>';
+    const baseZip = buildZip([{ name: "word/document.xml", data: minimalDocx }]);
+    const eocdOffset = baseZip.length - 22;
+    const cdOffset = baseZip.readUInt32LE(eocdOffset + 16);
+
+    const spoofed = Buffer.from(baseZip);
+    spoofed.writeUInt32LE(Buffer.byteLength(minimalDocx) + 10, cdOffset + 24);
+    const spoofedPath = join(workDir, "spoofed-size.docx");
+    await writeFile(spoofedPath, spoofed);
+    const spoofedReader = await ZipArchiveReader.fromBuffer(spoofed);
+    try {
+      await expect(spoofedReader.readEntryBuffer("word/document.xml")).rejects.toThrow(/size mismatch/i);
+    } finally {
+      await spoofedReader.close();
+    }
+    const spoofedRes = await callReadDocument(spoofedPath);
+    expect(spoofedRes.isError).toBe(true);
+    expect(firstText(spoofedRes)).toMatch(/size mismatch/i);
+
+    const truncatedCd = Buffer.from(baseZip);
+    const originalCount = truncatedCd.readUInt16LE(eocdOffset + 10);
+    truncatedCd.writeUInt16LE(originalCount + 1, eocdOffset + 10);
+    await expect(ZipArchiveReader.fromBuffer(truncatedCd)).rejects.toThrow(
+      /Truncated or inconsistent ZIP Central Directory/i,
+    );
+    const truncatedPath = join(workDir, "truncated-cd.docx");
+    await writeFile(truncatedPath, truncatedCd);
+    const truncatedRes = await callReadDocument(truncatedPath);
+    expect(truncatedRes.isError).toBe(true);
+    expect(firstText(truncatedRes)).toMatch(/Truncated or inconsistent ZIP Central Directory/i);
+
+    const spoofedLocalName = Buffer.from(baseZip);
+    const originalName = "word/document.xml";
+    const replacement = Buffer.from("word/document.xmX", "utf8");
+    expect(replacement.length).toBe(originalName.length);
+    replacement.copy(spoofedLocalName, 30);
+    const localMismatchPath = join(workDir, "local-header-mismatch.docx");
+    await writeFile(localMismatchPath, spoofedLocalName);
+    const localReader = await ZipArchiveReader.fromBuffer(spoofedLocalName);
+    try {
+      await expect(localReader.readEntryBuffer("word/document.xml")).rejects.toThrow(
+        /local file header name mismatch/i,
+      );
+    } finally {
+      await localReader.close();
+    }
+    const localMismatchRes = await callReadDocument(localMismatchPath);
+    expect(localMismatchRes.isError).toBe(true);
+    expect(firstText(localMismatchRes)).toMatch(/local file header name mismatch/i);
+  });
+
+  it("rejects lowercase XML entities and deeply nested HTML/XML with controlled errors", async () => {
+    const lowerXxePath = join(workDir, "lower-xxe.html");
+    await writeFile(
+      lowerXxePath,
+      '<!doctype foo [<!entity xxe "boom">]><html><body>&xxe;</body></html>',
+      "utf8",
+    );
+    const xxeRes = await callReadDocument(lowerXxePath);
+    expect(xxeRes.isError).toBe(true);
+    expect(firstText(xxeRes)).toMatch(/ENTITY|XXE|Security guard/i);
+
+    const deepHtmlPath = join(workDir, "deep-nesting.html");
+    await writeFile(deepHtmlPath, `${'<div>'.repeat(1000)}x${'</div>'.repeat(1000)}`, "utf8");
+    const htmlRes = await callReadDocument(deepHtmlPath);
+    expect(htmlRes.isError).toBe(true);
+    const htmlText = firstText(htmlRes);
+    expect(htmlText).not.toMatch(/RangeError|Maximum call stack/i);
+    expect(htmlText).toMatch(/nesting depth|safety limit/i);
+
+    const deepDocxPath = join(workDir, "deep-nesting.docx");
+    const deepXml = `<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${'<w:p><w:r>'.repeat(600)}${'</w:r></w:p>'.repeat(600)}</w:body></w:document>`;
+    await writeFile(deepDocxPath, buildZip([{ name: "word/document.xml", data: deepXml }]));
+    const xmlRes = await callReadDocument(deepDocxPath);
+    expect(xmlRes.isError).toBe(true);
+    const xmlText = firstText(xmlRes);
+    expect(xmlText).not.toMatch(/RangeError|Maximum call stack/i);
+    expect(xmlText).toMatch(/nesting depth|safety limit/i);
+  });
+
+  it("limits PDF object nesting, restores q/Q graphics+text state, and rejects out-of-range pages", async () => {
+    const nestedPath = join(workDir, "deep-nested.pdf");
+    const nestedTitle = `${'['.repeat(500)}0${']'.repeat(500)}`;
+    const nestedPdf = buildClassicPdf(
+      new Map<number, string | Buffer>([
+        [1, "<< /Type /Catalog /Pages 2 0 R >>"],
+        [2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"],
+        [3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>"],
+        [4, pdfStream("", Buffer.from("BT /F1 12 Tf 72 720 Td (Deep) Tj ET", "latin1"))],
+        [5, `<< /Title ${nestedTitle} >>`],
+      ]),
+      { root: 1, info: 5 },
+    );
+    await writeFile(nestedPath, nestedPdf);
+    let nestedError: unknown;
+    try {
+      parsePdfPureTs(nestedPdf);
+    } catch (err) {
+      nestedError = err;
+    }
+    expect(nestedError).toBeInstanceOf(Error);
+    expect(nestedError).not.toBeInstanceOf(RangeError);
+    expect((nestedError as Error).message).toMatch(/nesting depth exceeds 128 safety limit/i);
+    const nestedRes = await callReadDocument(nestedPath, { mode: "text" }, { elevated: true });
+    expect(nestedRes.isError).toBe(true);
+    const nestedResText = firstText(nestedRes);
+    expect(nestedResText).not.toMatch(/RangeError|Maximum call stack/i);
+    expect(nestedResText).toMatch(/nesting depth|safety limit/i);
+
+    const cmap = [
+      "/CIDInit /ProcSet findresource begin",
+      "12 dict begin",
+      "begincmap",
+      "1 begincodespacerange",
+      "<0000> <FFFF>",
+      "endcodespacerange",
+      "1 beginbfchar",
+      "<0001> <4E2D>",
+      "endbfchar",
+      "endcmap",
+      "end",
+      "end",
+    ].join("\n");
+    const qContent = [
+      "BT /F1 12 Tf ET",
+      "q",
+      "BT /F2 10 Tf 72 700 Td <0001> Tj ET",
+      "Q",
+      "BT 72 680 Td (outer font text) Tj ET",
+    ].join("\n");
+    const qPdf = buildClassicPdf(
+      new Map<number, string | Buffer>([
+        [1, "<< /Type /Catalog /Pages 2 0 R >>"],
+        [2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"],
+        [
+          3,
+          "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 6 0 R /F2 7 0 R >> >> /Contents 4 0 R >>",
+        ],
+        [4, pdfStream("/Filter /FlateDecode", deflateSync(Buffer.from(qContent, "latin1")))],
+        [6, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"],
+        [7, "<< /Type /Font /Subtype /Type0 /BaseFont /TestCJK /Encoding /Identity-H /ToUnicode 13 0 R >>"],
+        [13, pdfStream("", Buffer.from(cmap, "latin1"))],
+      ]),
+      { root: 1 },
+    );
+    const qDoc = parsePdfPureTs(qPdf);
+    expect(qDoc.pages[0]!.text).toContain("中");
+    expect(qDoc.pages[0]!.text).toContain("outer font text");
+
+    const outOfRange = await callReadDocument(fx["classic.pdf"]!, { mode: "text", pages: "999" });
+    expect(outOfRange.isError).toBe(true);
+    const outText = firstText(outOfRange);
+    expect(outText).toContain("999");
+    expect(outText).toContain("3");
+    expect(outText).toMatch(/exceed document page count/i);
+  });
+
+  it("parses case-insensitive ToUnicode CMaps and surrogate-pair range destinations without precision loss", async () => {
+    const cmap = [
+      "/CIDInit /ProcSet findresource begin",
+      "12 dict begin",
+      "begincmap",
+      "1 begincodespacerange",
+      "<0000> <FFFF>",
+      "endcodespacerange",
+      "1 beginbfchar",
+      "<0001> <4E2D>",
+      "endbfchar",
+      "1 beginbfrange",
+      "<0010> <0011> <D83DDE00>",
+      "endbfrange",
+      "endcmap",
+      "end",
+      "end",
+    ].join("\n");
+    const content = "BT /F2 12 Tf 72 720 Td <000100100011> Tj ET";
+    const pdf = buildClassicPdf(
+      new Map<number, string | Buffer>([
+        [1, "<< /Type /Catalog /Pages 2 0 R >>"],
+        [2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"],
+        [
+          3,
+          "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F2 7 0 R >> >> /Contents 4 0 R >>",
+        ],
+        [4, pdfStream("/Filter /FlateDecode", deflateSync(Buffer.from(content, "latin1")))],
+        [7, "<< /Type /Font /Subtype /Type0 /BaseFont /TestUnicode /Encoding /Identity-H /ToUnicode 13 0 R >>"],
+        [13, pdfStream("", Buffer.from(cmap, "latin1"))],
+      ]),
+      { root: 1 },
+    );
+    const doc = parsePdfPureTs(pdf);
+    expect(doc.pages[0]!.text).toContain("中😀😁");
+  });
+
+  it.skipIf(process.platform !== "darwin")(
+    "caps default visual PDF rendering to DEFAULT_MAX_VISUAL_IMAGES=6 and allows explicit pages up to 9",
+    async () => {
+      const defaultRes = await callReadDocument(fx["multipage.pdf"]!, {
+        mode: "visual",
+        max_dimension: 512,
+        quality: 50,
+      });
+      expect(defaultRes.isError).toBeFalsy();
+      const defaultMeta = metaOf(defaultRes);
+      expect(defaultMeta.returned_pages).toEqual([1, 2, 3, 4, 5, 6]);
+      expect(defaultMeta.image_count).toBeLessThanOrEqual(6);
+      expect(imageBlocks(defaultRes).length).toBeLessThanOrEqual(6);
+      expect(String(defaultMeta.next_pages)).toContain("7");
+
+      const explicitRes = await callReadDocument(fx["multipage.pdf"]!, {
+        mode: "visual",
+        pages: "1-9",
+        max_dimension: 512,
+        quality: 50,
+      });
+      expect(explicitRes.isError).toBeFalsy();
+      const explicitMeta = metaOf(explicitRes);
+      expect(explicitMeta.returned_pages).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+      expect(explicitMeta.image_count).toBeLessThanOrEqual(9);
+      expect(explicitMeta.image_count).toBeGreaterThan(defaultMeta.image_count);
+      expect(imageBlocks(explicitRes).length).toBeLessThanOrEqual(9);
+    },
+    60_000,
+  );
+
+  it("uses fixed trusted temp roots when elevated even with poisoned TMPDIR/TEMP/TMP", async () => {
+    const poison = join(workDir, "poisoned-tmp-root", "nested");
+    const prevTmpdir = process.env.TMPDIR;
+    const prevTemp = process.env.TEMP;
+    const prevTmp = process.env.TMP;
+    process.env.TMPDIR = poison;
+    process.env.TEMP = poison;
+    process.env.TMP = poison;
+    try {
+      const expectedSafeRoot =
+        process.platform === "darwin" ? "/private/tmp" : process.platform === "win32" ? "C:\\Windows\\Temp" : "/tmp";
+      expect(getSafeTempRoot(true)).toBe(expectedSafeRoot);
+
+      const pdfRes = await callReadDocument(
+        fx["classic.pdf"]!,
+        { mode: "visual", pages: "1", max_dimension: 512, quality: 50 },
+        { elevated: true },
+      );
+      expect(pdfRes.isError).toBeFalsy();
+      expect(metaOf(pdfRes).format).toBe("pdf");
+
+      const bigPng = Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        randomBytes(Math.ceil(MAX_DOC_TOTAL_IMAGE_BYTES * 1.05)),
+      ]);
+      const docXml = `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body><w:p><w:r><w:drawing><wp:inline><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdBig"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>`;
+      const relsXml =
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdBig" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/big.png"/></Relationships>';
+      const bigDocxPath = join(workDir, "poisoned-tmp-big-image.docx");
+      await writeFile(
+        bigDocxPath,
+        buildZip([
+          { name: "word/document.xml", data: docXml },
+          { name: "word/_rels/document.xml.rels", data: relsXml },
+          { name: "word/media/big.png", data: bigPng, store: true },
+        ]),
+      );
+      const imgRes = await callReadDocument(bigDocxPath, { mode: "hybrid" }, { elevated: true });
+      expect(imgRes.isError).toBeFalsy();
+    } finally {
+      if (prevTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = prevTmpdir;
+      if (prevTemp === undefined) delete process.env.TEMP;
+      else process.env.TEMP = prevTemp;
+      if (prevTmp === undefined) delete process.env.TMP;
+      else process.env.TMP = prevTmp;
+    }
+  }, 60_000);
+
+  it("unwraps mc:AlternateContent Choice only in DOCX/PPTX and shifts XLSX shared formulas", async () => {
+    const altDocxPath = join(workDir, "alternate-content.docx");
+    const altDocXml = `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+  <w:body>
+    <w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:t>ChoiceRunText</w:t></mc:Choice><mc:Fallback><w:t>FallbackRunText</w:t></mc:Fallback></mc:AlternateContent></w:r></w:p>
+    <mc:AlternateContent><mc:Choice Requires="wps"><w:p><w:r><w:t>ChoiceBodyText</w:t></w:r></w:p></mc:Choice><mc:Fallback><w:p><w:r><w:t>FallbackBodyText</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent>
+  </w:body>
+</w:document>`;
+    await writeFile(altDocxPath, buildZip([{ name: "word/document.xml", data: altDocXml }]));
+    const docRes = await callReadDocument(altDocxPath);
+    expect(docRes.isError).toBeFalsy();
+    const docText = firstText(docRes);
+    expect(docText.split("ChoiceRunText").length - 1).toBe(1);
+    expect(docText.split("ChoiceBodyText").length - 1).toBe(1);
+    expect(docText).not.toContain("FallbackRunText");
+    expect(docText).not.toContain("FallbackBodyText");
+
+    const altPptxPath = join(workDir, "alternate-content.pptx");
+    const titleShape = (text: string): string => `<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="100" cy="100"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:t>${text}</a:t></a:r></a:p></p:txBody></p:sp>`;
+    const bodyShape = (text: string): string => `<p:sp><p:nvSpPr><p:cNvPr id="3" name="Body"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="100"/><a:ext cx="100" cy="100"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:pPr lvl="0"/><a:r><a:t>${text}</a:t></a:r></a:p></p:txBody></p:sp>`;
+    const altSlideXml = `<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><p:cSld><p:spTree><mc:AlternateContent><mc:Choice Requires="p14">${titleShape("ChoiceSlideTitle")}${bodyShape("ChoicePptxText")}</mc:Choice><mc:Fallback>${titleShape("FallbackSlideTitle")}${bodyShape("FallbackPptxText")}</mc:Fallback></mc:AlternateContent></p:spTree></p:cSld></p:sld>`;
+    await writeFile(
+      altPptxPath,
+      buildZip([
+        {
+          name: "ppt/presentation.xml",
+          data: '<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>',
+        },
+        {
+          name: "ppt/_rels/presentation.xml.rels",
+          data: '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>',
+        },
+        { name: "ppt/slides/slide1.xml", data: altSlideXml },
+      ]),
+    );
+    const pptxRes = await callReadDocument(altPptxPath);
+    expect(pptxRes.isError).toBeFalsy();
+    const pptxText = firstText(pptxRes);
+    expect(pptxText.split("ChoicePptxText").length - 1).toBe(1);
+    expect(pptxText).not.toContain("FallbackPptxText");
+    expect(metaOf(pptxRes).outline[0].title).toBe("ChoiceSlideTitle");
+    const pptxTocRes = await callReadDocument(altPptxPath, { mode: "toc" });
+    expect(pptxTocRes.isError).toBeFalsy();
+    expect(metaOf(pptxTocRes).outline[0].title).toBe("ChoiceSlideTitle");
+    expect(firstText(pptxTocRes)).not.toContain("FallbackSlideTitle");
+
+    const sharedXlsxPath = join(workDir, "shared-formula.xlsx");
+    const sharedSheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+      <row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c><c r="C1"><f t="shared" ref="C1:C2" si="0">SUM(A1:B1)</f><v>3</v></c></row>
+      <row r="2"><c r="A2"><v>10</v></c><c r="B2"><v>20</v></c><c r="C2"><f t="shared" si="0"/><v>30</v></c></row>
+    </sheetData></worksheet>`;
+    await writeFile(
+      sharedXlsxPath,
+      buildZip([
+        {
+          name: "xl/workbook.xml",
+          data: '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        },
+        {
+          name: "xl/_rels/workbook.xml.rels",
+          data: '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+        },
+        { name: "xl/worksheets/sheet1.xml", data: sharedSheet },
+      ]),
+    );
+    const xlsxRes = await callReadDocument(sharedXlsxPath);
+    expect(xlsxRes.isError).toBeFalsy();
+    const xlsxText = firstText(xlsxRes);
+    expect(xlsxText).toContain("3 [=SUM(A1:B1)]");
+    expect(xlsxText).toContain("30 [=SUM(A2:B2)]");
+  });
+
+  it("warns when non-empty repeated ODS rows exceed the sheet safety limit and paginates within 2000 rows", async () => {
+    const repeatedPath = join(workDir, "repeated-nonempty-rows.ods");
+    const contentXml = `<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="RepeatedSheet"><table:table-row table:number-rows-repeated="2500"><table:table-cell office:value-type="string"><text:p>Repeated</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>`;
+    await writeFile(
+      repeatedPath,
+      buildZip([
+        { name: "mimetype", data: "application/vnd.oasis.opendocument.spreadsheet", store: true },
+        { name: "content.xml", data: contentXml },
+      ]),
+    );
+    const res = await callReadDocument(repeatedPath);
+    expect(res.isError).toBeFalsy();
+    const warnings = metaOf(res).warnings as string[];
+    expect(Array.isArray(warnings)).toBe(true);
+    expect(warnings.join(" ")).toContain(
+      "Collapsed 2500 identical repeated rows in sheet 'RepeatedSheet' to 2000 preview rows",
+    );
+
+    const paginatedPath = join(workDir, "repeated-paginated.ods");
+    const paginatedXml = contentXml
+      .replace('table:number-rows-repeated="2500"', 'table:number-rows-repeated="120"')
+      .replace('table:name="RepeatedSheet"', 'table:name="PagedSheet"');
+    await writeFile(
+      paginatedPath,
+      buildZip([
+        { name: "mimetype", data: "application/vnd.oasis.opendocument.spreadsheet", store: true },
+        { name: "content.xml", data: paginatedXml },
+      ]),
+    );
+    const pagedRes = await callReadDocument(paginatedPath, { row_offset: 100, max_rows: 5 });
+    expect(pagedRes.isError).toBeFalsy();
+    const pagedSummary = (metaOf(pagedRes).sheets as Array<{ returnedRows: string }>)[0];
+    expect(pagedSummary?.returnedRows).toBe("100-104 of 120");
+    expect(firstText(pagedRes).split("Repeated").length - 1).toBeGreaterThanOrEqual(5);
+  });
+
+  it("rejects invalid UTF-8 bytes beyond the 8 KiB sniff window in full and streamed read_file", async () => {
+    const invalidPath = join(workDir, "late-invalid-utf8.txt");
+    const validPrefix = `${'A'.repeat(9000)}\nline two\n`;
+    await writeFile(
+      invalidPath,
+      Buffer.concat([Buffer.from(validPrefix, "utf8"), Buffer.from([0xff])]),
+    );
+
+    const fullRes = await executeLocalMcpTool("read_file", { path: invalidPath });
+    expect(fullRes.isError).toBe(true);
+    const fullText = firstText(fullRes);
+    expect(fullText).not.toContain("\uFFFD");
+    expect(fullText).toMatch(/invalid UTF-8|UTF-8 byte sequences/i);
+
+    const streamedRes = await executeLocalMcpTool("read_file", {
+      path: invalidPath,
+      start_line: 1,
+      end_line: 2,
+    });
+    expect(streamedRes.isError).toBe(true);
+    const streamedText = firstText(streamedRes);
+    expect(streamedText).not.toContain("\uFFFD");
+    expect(streamedText).toMatch(/invalid UTF-8|UTF-8 byte sequences/i);
+  });
+
+  it("bounds PDF ObjStm-in-ObjStm resolution chains at depth 64 without RangeError", async () => {
+    const total = 73;
+    const entrySize = 7;
+    const xrefData = Buffer.alloc(total * entrySize);
+    const writeXrefEntry = (index: number, type: number, field1: number, field2: number) => {
+      const off = index * entrySize;
+      xrefData.writeUInt8(type, off);
+      xrefData.writeUInt32BE(field1 >>> 0, off + 1);
+      xrefData.writeUInt16BE(field2 & 0xffff, off + 5);
+    };
+    writeXrefEntry(0, 0, 0, 0);
+    for (let i = 1; i <= 70; i++) writeXrefEntry(i, 2, i + 1, 0);
+    const chunks: Buffer[] = [Buffer.from("%PDF-1.5\n", "latin1")];
+    let cursor = chunks[0]!.length;
+    const append = (buf: Buffer) => {
+      chunks.push(buf);
+      cursor += buf.length;
+    };
+    const offset71 = cursor;
+    append(Buffer.from("71 0 obj\n<< /Dummy true >>\nendobj\n", "latin1"));
+    const xrefOffset = cursor;
+    writeXrefEntry(71, 1, offset71, 0);
+    writeXrefEntry(72, 1, xrefOffset, 0);
+    const xrefStream = pdfStream(
+      `/Type /XRef /Size ${total} /Root 1 0 R /W [1 4 2] /Index [0 ${total}] /Filter /FlateDecode`,
+      deflateSync(xrefData),
+    );
+    append(Buffer.concat([Buffer.from("72 0 obj\n", "latin1"), xrefStream, Buffer.from("\nendobj\n", "latin1")]));
+    append(Buffer.from(`startxref\n${xrefOffset}\n%%EOF\n`, "latin1"));
+    const chainPdf = Buffer.concat(chunks);
+
+    let chainError: unknown;
+    try {
+      parsePdfPureTs(chainPdf);
+    } catch (err) {
+      chainError = err;
+    }
+    expect(chainError).toBeInstanceOf(Error);
+    expect(chainError).not.toBeInstanceOf(RangeError);
+    expect((chainError as Error).message).toMatch(/nesting depth exceeds 64 safety limit/i);
+
+    const chainPath = join(workDir, "objstm-chain.pdf");
+    await writeFile(chainPath, chainPdf);
+    const res = await callReadDocument(chainPath, { mode: "text" }, { elevated: true });
+    expect(res.isError).toBe(true);
+    const text = firstText(res);
+    expect(text).not.toMatch(/RangeError|Maximum call stack/i);
+    expect(text).toMatch(/nesting depth exceeds 64 safety limit/i);
+  });
+
+  it("guards malformed XLSX coordinates, sparse chart indices, and complex shared formulas", async () => {
+    const sheetXml = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+      <row r="1"><c r="ZZZZZZ1"><v>HugeCoord</v></c></row>
+      <row r="2"><c r="A2"><v>AfterHuge</v></c></row>
+    </sheetData></worksheet>`;
+    const malformedPath = join(workDir, "malformed-coordinate.xlsx");
+    await writeFile(
+      malformedPath,
+      buildZip([
+        {
+          name: "xl/workbook.xml",
+          data: '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        },
+        {
+          name: "xl/_rels/workbook.xml.rels",
+          data: '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+        },
+        { name: "xl/worksheets/sheet1.xml", data: sheetXml },
+      ]),
+    );
+    const malformedRes = await callReadDocument(malformedPath);
+    expect(malformedRes.isError).toBeFalsy();
+    expect(firstText(malformedRes)).toContain("AfterHuge");
+
+    const sparseChart = `<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:title><a:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:r><a:t>Sparse Chart</a:t></a:r></a:p></c:title><c:plotArea><c:barChart><c:ser><c:tx><c:strRef><c:strCache><c:pt idx="0"><c:v>Series A</c:v></c:pt></c:strCache></c:strRef></c:tx><c:cat><c:strRef><c:strCache><c:pt idx="5000000"><c:v>Cat5M</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:pt idx="5000000"><c:v>123</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>`;
+    const sparseMd = parseOoxmlChartMarkdown(sparseChart);
+    expect(sparseMd).toContain("Sparse Chart");
+    expect(sparseMd).toContain("Series A");
+    expect(sparseMd).toContain("Cat5M");
+    expect(sparseMd).toContain("123");
+    expect(sparseMd.length).toBeLessThan(5000);
+
+    const densePoints = Array.from(
+      { length: 300 },
+      (_, i) => `<c:pt idx="${i}"><c:v>V${i}</c:v></c:pt>`,
+    ).join("");
+    const truncatedChart = `<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart><c:ser><c:tx><c:strRef><c:strCache><c:pt idx="0"><c:v>SeriesT</c:v></c:pt></c:strCache></c:strRef></c:tx><c:cat><c:strRef><c:strCache>${densePoints}</c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache>${densePoints}</c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>`;
+    const truncatedMd = parseOoxmlChartMarkdown(truncatedChart);
+    expect(truncatedMd).toContain("chart points truncated");
+    expect(truncatedMd.split("V299").length - 1).toBe(0);
+
+    const formulaSheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+      <row r="1"><c r="C1"><f t="shared" ref="C1:C2" si="0">="B2"&amp;'Q1'!A1&amp;SUM(A1:B1)</f><v>0</v></c><c r="E1"><f t="shared" ref="E1:F1" si="1">XFD1</f><v>0</v></c><c r="F1"><f t="shared" si="1"/><v>0</v></c></row>
+      <row r="2"><c r="C2"><f t="shared" si="0"/><v>0</v></c></row>
+    </sheetData></worksheet>`;
+    const formulaPath = join(workDir, "shared-formula-complex.xlsx");
+    await writeFile(
+      formulaPath,
+      buildZip([
+        {
+          name: "xl/workbook.xml",
+          data: '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        },
+        {
+          name: "xl/_rels/workbook.xml.rels",
+          data: '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+        },
+        { name: "xl/worksheets/sheet1.xml", data: formulaSheet },
+      ]),
+    );
+    const formulaRes = await callReadDocument(formulaPath);
+    expect(formulaRes.isError).toBeFalsy();
+    const formulaText = firstText(formulaRes);
+    expect(formulaText).toContain('[="B2"&\'Q1\'!A2&SUM(A2:B2)]');
+    expect(formulaText).toContain("[=#REF!]");
+  });
+
+  it("unwraps DOCX mc:AlternateContent inside table rows, cells, and cell bodies", async () => {
+    const docXml = `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body>
+  <w:tbl>
+    <mc:AlternateContent><mc:Choice Requires="wps"><w:tr><w:tc><w:p><w:r><w:t>ChoiceRow</w:t></w:r></w:p></w:tc></w:tr></mc:Choice><mc:Fallback><w:tr><w:tc><w:p><w:r><w:t>FallbackRow</w:t></w:r></w:p></w:tc></w:tr></mc:Fallback></mc:AlternateContent>
+    <w:tr><mc:AlternateContent><mc:Choice Requires="wps"><w:tc><w:p><w:r><w:t>ChoiceCell</w:t></w:r></w:p></w:tc></mc:Choice><mc:Fallback><w:tc><w:p><w:r><w:t>FallbackCell</w:t></w:r></w:p></w:tc></mc:Fallback></mc:AlternateContent></w:tr>
+    <w:tr><w:tc><mc:AlternateContent><mc:Choice Requires="wps"><w:p><w:r><w:t>ChoiceBody</w:t></w:r></w:p></mc:Choice><mc:Fallback><w:p><w:r><w:t>FallbackBody</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:tc></w:tr>
+  </w:tbl>
+</w:body></w:document>`;
+    const docxPath = join(workDir, "table-alternate.docx");
+    await writeFile(docxPath, buildZip([{ name: "word/document.xml", data: docXml }]));
+    const res = await callReadDocument(docxPath);
+    expect(res.isError).toBeFalsy();
+    const text = firstText(res);
+    expect(text.split("ChoiceRow").length - 1).toBe(1);
+    expect(text.split("ChoiceCell").length - 1).toBe(1);
+    expect(text.split("ChoiceBody").length - 1).toBe(1);
+    expect(text).not.toContain("FallbackRow");
+    expect(text).not.toContain("FallbackCell");
+    expect(text).not.toContain("FallbackBody");
+  });
+
+  it("resolves PPTX speaker notes strictly through each slide's own relationships after reordering", async () => {
+    const slideXml = (text: string): string => `<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="100" cy="100"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:t>${text}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`;
+    const notesXml = `<p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>Notes for Slide One</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>`;
+    const pptxPath = join(workDir, "reordered-notes.pptx");
+    await writeFile(
+      pptxPath,
+      buildZip([
+        {
+          name: "ppt/presentation.xml",
+          data: '<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:sldIdLst><p:sldId id="257" r:id="rId2"/><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>',
+        },
+        {
+          name: "ppt/_rels/presentation.xml.rels",
+          data: '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/></Relationships>',
+        },
+        { name: "ppt/slides/slide1.xml", data: slideXml("Physical Slide One") },
+        { name: "ppt/slides/slide2.xml", data: slideXml("Physical Slide Two") },
+        {
+          name: "ppt/slides/_rels/slide1.xml.rels",
+          data: '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/></Relationships>',
+        },
+        { name: "ppt/notesSlides/notesSlide1.xml", data: notesXml },
+      ]),
+    );
+    const page1 = await callReadDocument(pptxPath, { pages: "1" });
+    expect(page1.isError).toBeFalsy();
+    const page1Text = firstText(page1);
+    expect(page1Text).toContain("Physical Slide Two");
+    expect(page1Text).not.toContain("Notes for Slide One");
+    const page2 = await callReadDocument(pptxPath, { pages: "2" });
+    expect(page2.isError).toBeFalsy();
+    const page2Text = firstText(page2);
+    expect(page2Text).toContain("Physical Slide One");
+    expect(page2Text).toContain("Notes for Slide One");
+  });
+
+  it("reads sparse ODS BM1 cells and isolates ODS/ODT annotations and notes", async () => {
+    const odsXml = `<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><office:body><office:spreadsheet><table:table table:name="Sparse"><table:table-row><table:table-cell table:number-columns-repeated="64"/><table:table-cell office:value-type="string"><text:p>BMValue</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="string"><text:p>CellValue</text:p><office:annotation><dc:creator>Alice</dc:creator><text:p>HiddenAnnotation</text:p></office:annotation></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>`;
+    const odsPath = join(workDir, "sparse-annotation.ods");
+    await writeFile(
+      odsPath,
+      buildZip([
+        { name: "mimetype", data: "application/vnd.oasis.opendocument.spreadsheet", store: true },
+        { name: "content.xml", data: odsXml },
+      ]),
+    );
+    const odsFalse = await callReadDocument(odsPath, { include_notes_and_comments: false });
+    expect(odsFalse.isError).toBeFalsy();
+    const odsFalseText = firstText(odsFalse);
+    expect(odsFalseText).toContain("BMValue");
+    expect(odsFalseText).toContain("CellValue");
+    expect(odsFalseText).toContain("BM");
+    expect(odsFalseText).not.toContain("HiddenAnnotation");
+    const odsTrue = await callReadDocument(odsPath, { include_notes_and_comments: true });
+    expect(odsTrue.isError).toBeFalsy();
+    expect(firstText(odsTrue)).toContain("HiddenAnnotation");
+
+    const odtXml = `<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text><text:p>MainText<text:note><text:note-citation>1</text:note-citation><text:note-body><text:p>NoteBodySecret</text:p></text:note-body></text:note></text:p></office:text></office:body></office:document-content>`;
+    const odtPath = join(workDir, "note-gating.odt");
+    await writeFile(
+      odtPath,
+      buildZip([
+        { name: "mimetype", data: "application/vnd.oasis.opendocument.text", store: true },
+        { name: "content.xml", data: odtXml },
+      ]),
+    );
+    const odtFalse = await callReadDocument(odtPath, { include_notes_and_comments: false });
+    expect(odtFalse.isError).toBeFalsy();
+    expect(firstText(odtFalse)).toContain("MainText");
+    expect(firstText(odtFalse)).not.toContain("NoteBodySecret");
+    const odtTrue = await callReadDocument(odtPath, { include_notes_and_comments: true });
+    expect(odtTrue.isError).toBeFalsy();
+    expect(firstText(odtTrue)).toContain("NoteBodySecret");
+  });
+
+  it("decodes negative BIFF8 RK floats and rejects external symlinks in iWork directory bundles", async () => {
+    const xlsRes = await callReadDocument(fx["legacy.xls"]!);
+    expect(xlsRes.isError).toBeFalsy();
+    const xlsText = firstText(xlsRes);
+    expect(xlsText).toContain("-1.5");
+    expect(xlsText).toContain("-42.25");
+
+    const outsideDir = join(workDir, "outside-iwork-secret");
+    await mkdir(outsideDir, { recursive: true });
+    await writeFile(join(outsideDir, "Preview.pdf"), "%PDF-1.4\nSecretExternalPreview\n%%EOF\n", "latin1");
+    const bundleDir = join(workDir, "SymlinkBundle.pages");
+    await mkdir(bundleDir, { recursive: true });
+    await writeFile(join(bundleDir, "Index.iwa"), Buffer.from("fake-iwa", "latin1"));
+    await symlink(outsideDir, join(bundleDir, "QuickLook"), "dir");
+    const iworkRes = await callReadDocument(bundleDir);
+    expect(iworkRes.isError).toBe(true);
+    const iworkText = firstText(iworkRes);
+    expect(iworkText).toMatch(/outside bundle root|symlink/i);
+    expect(iworkText).not.toContain("SecretExternalPreview");
+  });
+
+  it("fixes DOC field stack, RTF uc fallback symbols, ipynb fencing, HTML BOM, MIME ancestry, and CSV delimiter scoring", async () => {
+    const docPath = join(workDir, "field-no-separator.doc");
+    await writeFile(docPath, buildDocWithCompressedText("\x13 DATE \x15 Visible Text After Field\r"));
+    const docRes = await callReadDocument(docPath);
+    expect(docRes.isError).toBeFalsy();
+    const docText = firstText(docRes);
+    expect(docText).toContain("Visible Text After Field");
+    expect(docText).not.toContain("DATE");
+
+    const rtfPath = join(workDir, "uc-fallback-symbol.rtf");
+    await writeFile(rtfPath, "{\\rtf1\\ansi\\uc1\\u160\\~X}", "latin1");
+    const rtfRes = await callReadDocument(rtfPath);
+    expect(rtfRes.isError).toBeFalsy();
+    const rtfText = firstText(rtfRes);
+    expect(rtfText).toContain("\u00a0X");
+    expect(rtfText).not.toContain("\u00a0\u00a0X");
+
+    const ipynbPath = join(workDir, "backtick-fence.ipynb");
+    await writeFile(
+      ipynbPath,
+      JSON.stringify({
+        cells: [
+          {
+            cell_type: "code",
+            metadata: {},
+            source: ['print("```")\n', "```"],
+            outputs: [
+              { output_type: "stream", name: "stdout", text: ["```\n"] },
+            ],
+            execution_count: 1,
+          },
+        ],
+        metadata: {},
+        nbformat: 4,
+        nbformat_minor: 5,
+      }),
+      "utf8",
+    );
+    const ipynbRes = await callReadDocument(ipynbPath);
+    expect(ipynbRes.isError).toBeFalsy();
+    const ipynbText = firstText(ipynbRes);
+    expect(ipynbText).toContain("````python");
+    expect(ipynbText).toContain("````text");
+
+    const htmlPath = join(workDir, "utf8-bom-stale-meta.html");
+    const htmlBody = Buffer.from(
+      '<html><head><meta charset="windows-1252"><title>BOM Title</title></head><body>中文 café</body></html>',
+      "utf8",
+    );
+    await writeFile(htmlPath, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), htmlBody]));
+    const htmlRes = await callReadDocument(htmlPath);
+    expect(htmlRes.isError).toBeFalsy();
+    const htmlText = firstText(htmlRes);
+    expect(htmlText).toContain("中文 café");
+    expect(htmlText).not.toContain("ä¸");
+
+    const emlPath = join(workDir, "attached-alternative.eml");
+    await writeFile(
+      emlPath,
+      [
+        "MIME-Version: 1.0",
+        'Content-Type: multipart/mixed; boundary="mix"',
+        "Subject: Attached Alt Test",
+        "",
+        "--mix",
+        'Content-Type: text/plain; charset="utf-8"',
+        "",
+        "Main plain body",
+        "--mix",
+        'Content-Type: multipart/alternative; boundary="alt"',
+        'Content-Disposition: attachment; filename="attached.eml"',
+        "",
+        "--alt",
+        'Content-Type: text/plain; charset="utf-8"',
+        "",
+        "Attached alt plain",
+        "--alt",
+        'Content-Type: text/html; charset="utf-8"',
+        "",
+        "<p>Attached alt HTML</p>",
+        "--alt--",
+        "--mix--",
+      ].join("\r\n"),
+      "utf8",
+    );
+    const emlRes = await callReadDocument(emlPath);
+    expect(emlRes.isError).toBeFalsy();
+    const emlText = firstText(emlRes);
+    expect(emlText).toContain("Main plain body");
+    expect(emlText).not.toContain("Attached alt HTML");
+    expect(emlText).not.toContain("Attached alt plain");
+
+    const relatedPath = join(workDir, "related-start.eml");
+    await writeFile(
+      relatedPath,
+      [
+        "MIME-Version: 1.0",
+        'Content-Type: multipart/related; boundary="rel"; type="text/html"; start="<root-part>"',
+        "Subject: Related Start Test",
+        "",
+        "--rel",
+        'Content-Type: text/plain; charset="utf-8"',
+        "",
+        "Wrong root body",
+        "--rel",
+        'Content-Type: text/html; charset="utf-8"',
+        "Content-ID: <root-part>",
+        "",
+        "<p>StartHtmlBody</p>",
+        "--rel--",
+      ].join("\r\n"),
+      "utf8",
+    );
+    const relatedRes = await callReadDocument(relatedPath);
+    expect(relatedRes.isError).toBeFalsy();
+    const relatedText = firstText(relatedRes);
+    expect(relatedText).toContain("StartHtmlBody");
+    expect(relatedText).not.toContain("Wrong root body");
+
+    const csvPath = join(workDir, "delimiter-score.csv");
+    await writeFile(
+      csvPath,
+      "id,description\n1,red;green;blue\n2,x;y;z\n",
+      "utf8",
+    );
+    const csvRes = await callReadDocument(csvPath);
+    expect(csvRes.isError).toBeFalsy();
+    const csvText = firstText(csvRes);
+    expect(csvText).toContain("| id | description |");
+    expect(csvText).toContain("| 1 | red;green;blue |");
+
+    // Round 3 regressions:
+    // 1. ZIP with ./word/document.xml in both local and central directory headers
+    const dotSlashDocx = join(workDir, "dotslash.docx");
+    await writeFile(
+      dotSlashDocx,
+      buildZip([
+        {
+          name: "./word/document.xml",
+          data: "<w:document><w:body><w:p><w:r><w:t>DotSlashDocxOk</w:t></w:r></w:p></w:body></w:document>",
+        },
+      ]),
+    );
+    const dotSlashRes = await callReadDocument(dotSlashDocx);
+    expect(dotSlashRes.isError).toBeFalsy();
+    expect(firstText(dotSlashRes)).toContain("DotSlashDocxOk");
+
+    // 2. HTML with 7 distinct inline data-URI images -> capped to 6 with truncated: true & warning
+    const sevenImgsHtml = join(workDir, "seven-images.html");
+    const imgTags = Array.from(
+      { length: 7 },
+      (_, idx) =>
+        `<img alt="img-${idx + 1}" src="data:image/png;base64,${makeSolidPng(2, 2, idx * 30, 100, 150).toString("base64")}">`,
+    ).join("");
+    await writeFile(sevenImgsHtml, `<html><body><p>Gallery</p>${imgTags}</body></html>`, "utf8");
+    const sevenRes = await callReadDocument(sevenImgsHtml, { mode: "hybrid" });
+    expect(sevenRes.isError).toBeFalsy();
+    expect(imageBlocks(sevenRes)).toHaveLength(6);
+    expect(metaOf(sevenRes).truncated).toBe(true);
+    expect((metaOf(sevenRes).warnings as string[]).join(" ")).toMatch(/Capped embedded media images to 6 of 7/);
+
+    // 3. read_file EOF total_lines parity between full read and streamed line-slice read (empty file & trailing newline)
+    const emptyTxt = join(workDir, "empty-lines.txt");
+    await writeFile(emptyTxt, "", "utf8");
+    const emptyFull = await executeLocalMcpTool("read_file", { path: emptyTxt });
+    const emptySliced = await executeLocalMcpTool("read_file", { path: emptyTxt, start_line: 1, end_line: 5 });
+    expect(metaOf(emptyFull).total_lines).toBe(0);
+    expect(metaOf(emptySliced).total_lines).toBe(0);
+
+    const trailingNlTxt = join(workDir, "trailing-nl.txt");
+    await writeFile(trailingNlTxt, "a\n", "utf8");
+    const nlFull = await executeLocalMcpTool("read_file", { path: trailingNlTxt });
+    const nlSliced = await executeLocalMcpTool("read_file", { path: trailingNlTxt, start_line: 1, end_line: 5 });
+    expect(metaOf(nlFull).total_lines).toBe(2);
+    expect(metaOf(nlSliced).total_lines).toBe(2);
+
+    // 4. EML multipart/mixed with leading inline image BEFORE text/plain body preserves text body
+    const inlineImgFirstEml = join(workDir, "inline-image-first.eml");
+    await writeFile(
+      inlineImgFirstEml,
+      [
+        "MIME-Version: 1.0",
+        'Content-Type: multipart/mixed; boundary="m2"',
+        "Subject: Leading Image EML",
+        "",
+        "--m2",
+        "Content-Type: image/png",
+        "Content-Transfer-Encoding: base64",
+        "Content-Disposition: inline; filename=\"logo.png\"",
+        "",
+        pngBase64,
+        "--m2",
+        'Content-Type: text/plain; charset="utf-8"',
+        "",
+        "ActualTrailingMessageBody",
+        "--m2--",
+      ].join("\r\n"),
+      "utf8",
+    );
+    const imgFirstRes = await callReadDocument(inlineImgFirstEml, { mode: "hybrid" });
+    expect(imgFirstRes.isError).toBeFalsy();
+    expect(firstText(imgFirstRes)).toContain("ActualTrailingMessageBody");
+    expect(imageBlocks(imgFirstRes)).toHaveLength(1);
+
+    // 5. XLSX sparse sheet with A1 and BM1 (col 65) preserves both populated columns
+    const sparseXlsx = join(workDir, "sparse-bm1.xlsx");
+    await writeFile(
+      sparseXlsx,
+      buildZip([
+        {
+          name: "xl/workbook.xml",
+          data: '<workbook><sheets><sheet name="Wide" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        },
+        {
+          name: "xl/_rels/workbook.xml.rels",
+          data: '<Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+        },
+        {
+          name: "xl/worksheets/sheet1.xml",
+          data: '<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>LeftVal</t></is></c><c r="BM1" t="inlineStr"><is><t>FarRightBM1</t></is></c></row></sheetData></worksheet>',
+        },
+      ]),
+    );
+    const sparseXlsxRes = await callReadDocument(sparseXlsx);
+    expect(sparseXlsxRes.isError).toBeFalsy();
+    expect(firstText(sparseXlsxRes)).toContain("LeftVal");
+    expect(firstText(sparseXlsxRes)).toContain("FarRightBM1");
+
+    // 6. BOM-only UTF-8 total_lines parity (0 lines in both full and streamed read)
+    const bomOnlyTxt = join(workDir, "bom-only.txt");
+    await writeFile(bomOnlyTxt, Buffer.from([0xef, 0xbb, 0xbf]));
+    const bomFull = await executeLocalMcpTool("read_file", { path: bomOnlyTxt });
+    const bomSliced = await executeLocalMcpTool("read_file", { path: bomOnlyTxt, start_line: 1, end_line: 5 });
+    expect(metaOf(bomFull).total_lines).toBe(0);
+    expect(metaOf(bomSliced).total_lines).toBe(0);
+
+    // 7. htmlToMarkdown direct full-document structure preservation (<html><body><h1>...</h1><p>...</p></body></html>)
+    const { htmlToMarkdown } = await import("./doc-readers/xml-utils.js");
+    const fullDocMd = htmlToMarkdown("<html><body><h1>DocHeading</h1><p>FirstPara</p><p>SecondPara</p></body></html>");
+    expect(fullDocMd.markdown).toContain("# DocHeading\n\nFirstPara\n\nSecondPara");
   });
 });
