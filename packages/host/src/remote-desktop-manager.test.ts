@@ -3188,4 +3188,138 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
       mobileSock.close();
     }
   });
+
+  it("omits baseline MT=1200 on unpadded CS4 PONGs during concurrent DPLPMTUD probing, deduplicates multi-round NACKs, and expires MTU blackhole cooldown", async () => {
+    let nowMs = 10_000;
+    const sentPongs: Buffer[] = [];
+    const mtuUpdates: number[] = [];
+    const peerSock = createSocket("udp4");
+    peerSock.on("message", (msg) => {
+      if (msg.length >= 8 && msg[4] === 2) {
+        sentPongs.push(Buffer.from(msg));
+      }
+    });
+    await new Promise<void>((resolve, reject) => {
+      peerSock.once("error", reject);
+      peerSock.bind(0, "127.0.0.1", () => resolve());
+    });
+
+    const udp = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1",
+      bindAddress6: false,
+      includeLoopbackCandidates: true,
+      stunServers: false,
+      natPmpGateway: false,
+      peerMaxDatagramBytes: 1472,
+      now: () => nowMs,
+      onMtuUpdated: (mtu) => mtuUpdates.push(mtu),
+    });
+
+    try {
+      const offer = udp.offer;
+      const hostCand = offer.candidates.find((c) => c.address === "127.0.0.1")!;
+
+      // 1. Bug #1 regression: Client fires 1360B padded DPLPMTUD probe (seq=1) AND 3 concurrent unpadded CS4 QoS PINGs (seq=2,3,4)
+      // BEFORE client's MT=1360 confirmation PING arrives (simulating RTT >= 30ms).
+      const probe1360 = encodeUdpHandshakePing(offer.sessionKey, offer.token, 1, {
+        padToDatagramBytes: 1360,
+      });
+      peerSock.send(probe1360, hostCand.port, hostCand.address);
+      for (const cs4Seq of [2, 3, 4]) {
+        nowMs += 12;
+        const cs4Ping = encodeUdpHandshakePing(offer.sessionKey, offer.token, cs4Seq);
+        peerSock.send(cs4Ping, hostCand.port, hostCand.address);
+      }
+
+      await vi.waitFor(() => expect(sentPongs).toHaveLength(4));
+      const pong1 = sentPongs.find((p) => decodeUdpHandshakePong(p, offer.sessionKey, offer.token).clientSeq === 1)!;
+      expect(pong1.byteLength).toBe(1360);
+      // Unpadded CS4 PONGs MUST NOT carry verifiedMaxDatagramBytes=1200 (which would lock down client probing & split-brain!)
+      for (const cs4Seq of [2, 3, 4]) {
+        const cs4Pong = sentPongs.find(
+          (p) => decodeUdpHandshakePong(p, offer.sessionKey, offer.token).clientSeq === cs4Seq,
+        )!;
+        expect(decodeUdpHandshakePong(cs4Pong, offer.sessionKey, offer.token).verifiedMaxDatagramBytes).toBeUndefined();
+      }
+
+      // Client receives 1360B PONG and confirms MT=1360 -> both sides synchronize at 1360B cleanly!
+      peerSock.send(
+        encodeUdpHandshakePing(offer.sessionKey, offer.token, 5, { verifiedMaxDatagramBytes: 1360 }),
+        hostCand.port,
+        hostCand.address,
+      );
+      await vi.waitFor(() => expect(udp.effectiveMaxDatagramBytes).toBe(1360));
+
+      // 2. Bug #2 regression: 4 repeated NACK retransmit rounds (30ms apart) for the SAME 4 lost Wi-Fi packets (16 total refs, 4 unique)
+      // while frames keep advancing via noteFrameAck -> MUST NOT falsely step down to 1200B!
+      const fourMissing = [
+        { frameSeq: 100, chunkIndex: 2 },
+        { frameSeq: 100, chunkIndex: 5 },
+        { frameSeq: 100, chunkIndex: 8 },
+        { frameSeq: 100, chunkIndex: 11 },
+      ];
+      for (let round = 0; round < 4; round += 1) {
+        nowMs += 30;
+        peerSock.send(encodeUdpChunkNack(offer.sessionKey, offer.token, fourMissing), hostCand.port, hostCand.address);
+        await new Promise((r) => setTimeout(r, 8));
+      }
+      expect(udp.effectiveMaxDatagramBytes).toBe(1360);
+
+      // Frame progress clears the deduplicated NACK set
+      udp.sendMediaFrame(100, Buffer.from([0x4f, 0x52, 0x42, 0x44, 0, 1, 0, 0]), { keyframe: true });
+      nowMs += 15;
+      udp.noteFrameAck(100);
+      expect(udp.effectiveMaxDatagramBytes).toBe(1360);
+
+      // Genuine blackhole: 18 unique missing chunks with >= 200ms of zero media progress -> steps down to 1200B & notifies via PONG!
+      nowMs += 220;
+      const blackholeMissing = Array.from({ length: 18 }, (_, idx) => ({ frameSeq: 101, chunkIndex: idx }));
+      peerSock.send(
+        encodeUdpChunkNack(offer.sessionKey, offer.token, blackholeMissing),
+        hostCand.port,
+        hostCand.address,
+      );
+      await vi.waitFor(() => expect(udp.effectiveMaxDatagramBytes).toBe(1200));
+
+      sentPongs.length = 0;
+      peerSock.send(
+        encodeUdpHandshakePing(offer.sessionKey, offer.token, 6, { verifiedMaxDatagramBytes: 1360 }),
+        hostCand.port,
+        hostCand.address,
+      );
+      await vi.waitFor(() =>
+        expect(
+          sentPongs.some((p) => decodeUdpHandshakePong(p, offer.sessionKey, offer.token).clientSeq === 6),
+        ).toBe(true),
+      );
+      expect(udp.effectiveMaxDatagramBytes).toBe(1200);
+      const stepDownPong = sentPongs.find(
+        (p) => decodeUdpHandshakePong(p, offer.sessionKey, offer.token).clientSeq === 6,
+      )!;
+      expect(decodeUdpHandshakePong(stepDownPong, offer.sessionKey, offer.token).verifiedMaxDatagramBytes).toBe(1200);
+
+      // After 60s blackhole cooldown expires, endpoint is allowed to re-verify extended MTU!
+      nowMs += 61_000;
+      sentPongs.length = 0;
+      peerSock.send(
+        encodeUdpHandshakePing(offer.sessionKey, offer.token, 7, { verifiedMaxDatagramBytes: 1360 }),
+        hostCand.port,
+        hostCand.address,
+      );
+      await vi.waitFor(() => expect(udp.effectiveMaxDatagramBytes).toBe(1360));
+      await vi.waitFor(() =>
+        expect(
+          sentPongs.some((p) => decodeUdpHandshakePong(p, offer.sessionKey, offer.token).clientSeq === 7),
+        ).toBe(true),
+      );
+      const recoveredPong = sentPongs.find(
+        (p) => decodeUdpHandshakePong(p, offer.sessionKey, offer.token).clientSeq === 7,
+      )!;
+      expect(decodeUdpHandshakePong(recoveredPong, offer.sessionKey, offer.token).verifiedMaxDatagramBytes).toBeUndefined();
+      expect(mtuUpdates).toEqual([1360, 1200, 1360]);
+    } finally {
+      peerSock.close();
+      udp.close();
+    }
+  });
 });

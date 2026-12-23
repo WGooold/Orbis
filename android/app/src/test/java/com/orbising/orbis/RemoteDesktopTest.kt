@@ -1999,6 +1999,144 @@ class RemoteDesktopTest {
         assertArrayEquals(largeMsg, kcpRx.recv())
     }
 
+    @Test
+    fun reassemblerProtectsKeyframesFromLosslessTileFloodAndDecoderGatesVideoSeqUntilRendered() {
+        // 1. Bug #5 regression: 60-chunk 4K IDR keyframe missing tail chunk 59 survives a 20-tile png_tile burst!
+        val reasm = OrbuFrameReassembler(maxActiveFrames = 16)
+        val idrOrbd = encodeRemoteDesktopMediaFrame(
+            RemoteDesktopMediaFrame(
+                codec = "h264",
+                keyframe = true,
+                width = 3840,
+                height = 2160,
+                scalePercent = 200,
+                seq = 500L,
+                timestampMs = 1_000L,
+                data = ByteArray(60 * 100 - 20) { ((it * 13 + 7) and 0xFF).toByte() },
+            ),
+        )
+        assertEquals(6_000, idrOrbd.size)
+        for (idx in 0 until 59) {
+            val slice = idrOrbd.copyOfRange(idx * 100, (idx + 1) * 100)
+            assertNull(reasm.offer(OrbuDecodedPacket.MediaChunk(500L, idx, 60, slice), nowMs = 1_000L + idx))
+        }
+        // Flood 20 incomplete multi-chunk png_tile frames (seq flagged with REMOTE_DESKTOP_TILE_SEQ_FLAG)
+        for (t in 1L..20L) {
+            assertNull(
+                reasm.offer(
+                    OrbuDecodedPacket.MediaChunk(
+                        frameSeq = REMOTE_DESKTOP_TILE_SEQ_FLAG or t,
+                        chunkIdx = 0,
+                        chunkCount = 3,
+                        payload = byteArrayOf(1, 2, 3, 4),
+                    ),
+                    nowMs = 1_100L + t,
+                ),
+            )
+        }
+        // Tail chunk 59 of IDR arrives via NACK -> IDR completes 100% intact!
+        val completedIdr = reasm.offer(
+            OrbuDecodedPacket.MediaChunk(500L, 59, 60, idrOrbd.copyOfRange(5900, 6000)),
+            nowMs = 1_150L,
+        )
+        assertNotNull("In-flight IDR keyframe must not be evicted by png_tile burst", completedIdr)
+        assertArrayEquals(idrOrbd, completedIdr)
+
+        // Admission guard & video priority: fill all 16 slots with 1 IDR (seq 600) + 15 P-frames (seq 601..615)
+        val reasmFull = OrbuFrameReassembler(maxActiveFrames = 16)
+        val kf600 = encodeRemoteDesktopMediaFrame(
+            RemoteDesktopMediaFrame("h264", true, 1920, 1080, 100, 600L, 2_000L, ByteArray(180) { 0x65 }),
+        )
+        assertNull(reasmFull.offer(OrbuDecodedPacket.MediaChunk(600L, 0, 2, kf600.copyOfRange(0, 100)), nowMs = 2_000L))
+        for (pSeq in 601L..615L) {
+            val pf = encodeRemoteDesktopMediaFrame(
+                RemoteDesktopMediaFrame("h264", false, 1920, 1080, 100, pSeq, 2_010L, ByteArray(180) { 0x41 }),
+            )
+            assertNull(reasmFull.offer(OrbuDecodedPacket.MediaChunk(pSeq, 0, 2, pf.copyOfRange(0, 100)), nowMs = 2_000L + (pSeq - 600L)))
+        }
+        // Incoming optional png_tile must be dropped rather than evicting any active video frame!
+        assertNull(
+            reasmFull.offer(
+                OrbuDecodedPacket.MediaChunk(REMOTE_DESKTOP_TILE_SEQ_FLAG or 99L, 0, 2, byteArrayOf(9, 9)),
+                nowMs = 2_020L,
+            ),
+        )
+        // Incoming 17th video frame (seq 616) evicts oldest P-frame (601), keeping IDR (600) alive!
+        val pf616 = encodeRemoteDesktopMediaFrame(
+            RemoteDesktopMediaFrame("h264", false, 1920, 1080, 100, 616L, 2_020L, ByteArray(180) { 0x41 }),
+        )
+        assertNull(reasmFull.offer(OrbuDecodedPacket.MediaChunk(616L, 0, 2, pf616.copyOfRange(0, 100)), nowMs = 2_025L))
+        assertNotNull(
+            reasmFull.offer(OrbuDecodedPacket.MediaChunk(600L, 1, 2, kf600.copyOfRange(100, kf600.size)), nowMs = 2_030L),
+        )
+
+        // 2. Bug #4 regression: Undecoded/dropped H.264 P-frame must invalidate stale overlays and NEVER advance currentVideoSeq!
+        val presentedSeqs = java.util.Collections.synchronizedList(ArrayList<Long>())
+        val invalidatedCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val appliedTiles = java.util.Collections.synchronizedList(ArrayList<RemoteDesktopRenderedLosslessTile>())
+        val ackLatch = CountDownLatch(1)
+        val decoder = RemoteDesktopDecoder(
+            onFrameAck = { _, _, _, _, _ -> ackLatch.countDown() },
+            onVideoGeometry = { _, _, _ -> },
+            onJpegFrame = {},
+            onVideoFramePresented = { _, seq -> presentedSeqs.add(seq) },
+            onLosslessTilesInvalidated = { _ -> invalidatedCount.incrementAndGet() },
+            onLosslessTile = { _, tile -> appliedTiles.add(tile) },
+        )
+        try {
+            val sid = "orbis-desktop:decoder-seq-gate"
+            // Submit undecodable H.264 P-frame seq=101 (no Surface / SPS / PPS attached -> dropped requesting keyframe)
+            decoder.submitFrame(
+                sid,
+                RemoteDesktopMediaFrame(
+                    codec = "h264",
+                    keyframe = false,
+                    width = 1920,
+                    height = 1080,
+                    scalePercent = 100,
+                    seq = 101L,
+                    timestampMs = 3_000L,
+                    data = byteArrayOf(0, 0, 0, 1, 0x41, 0x9a.toByte()),
+                ),
+            )
+            assertTrue(ackLatch.await(2, TimeUnit.SECONDS))
+            assertEquals(-1L, decoder.currentVideoSeq)
+            assertTrue(presentedSeqs.isEmpty())
+            assertEquals(1, invalidatedCount.get())
+
+            // Follow-up png_tile targeting baseVideoSeq=101 MUST be rejected so it never tears over an older frame!
+            val tile101 = encodeRemoteDesktopLosslessTilePayload(
+                RemoteDesktopLosslessTilePayload(
+                    baseVideoSeq = 101L,
+                    tileX = 0,
+                    tileY = 0,
+                    tileW = 64,
+                    tileH = 64,
+                    pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A),
+                ),
+                canvasWidth = 1920,
+                canvasHeight = 1080,
+            )
+            decoder.submitFrame(
+                sid,
+                RemoteDesktopMediaFrame(
+                    codec = "png_tile",
+                    keyframe = false,
+                    width = 1920,
+                    height = 1080,
+                    scalePercent = 100,
+                    seq = REMOTE_DESKTOP_TILE_SEQ_FLAG or 1L,
+                    timestampMs = 3_250L,
+                    data = tile101,
+                ),
+            )
+            Thread.sleep(40L)
+            assertTrue(appliedTiles.isEmpty())
+        } finally {
+            decoder.resetForSession(null, clearSurface = true)
+        }
+    }
+
     private fun assertThrowsIllegalArg(block: () -> Unit) {
         var threw = false
         try {

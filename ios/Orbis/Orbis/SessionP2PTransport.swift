@@ -669,6 +669,8 @@ final class P2PSessionTransport {
     private var openTimeoutTask: Task<Void, Never>?
     private var tickTask: Task<Void, Never>?
     private var lastKcpInboundNs: UInt64 = 0
+    private var oversizedInFlightSinceNs: UInt64?
+    private static let oversizedInFlightGraceNs: UInt64 = 650_000_000
 
     init(hostId: String, deviceId: String, root: Data, relayUrl: String?, supportsDplpmtud: Bool = false) {
         self.hostId = hostId
@@ -686,7 +688,12 @@ final class P2PSessionTransport {
                 let nextKcpMtu = min(sessionP2PKcpMaxMtu, max(sessionP2PKcpDefaultMtu, verifiedBytes - 36))
                 self.kcp?.setMtu(nextKcpMtu)
                 if self.kcp?.hasOversizedInFlightSegments == true {
-                    self.close(sendCloseNotice: true, reason: "timeout")
+                    if self.oversizedInFlightSinceNs == nil {
+                        self.oversizedInFlightSinceNs = DispatchTime.now().uptimeNanoseconds
+                    }
+                    self.ensureTickLoop()
+                } else {
+                    self.oversizedInFlightSinceNs = nil
                 }
             }
         }
@@ -824,6 +831,7 @@ final class P2PSessionTransport {
         outboundGeneration = UUID()
         openTimeoutTask?.cancel(); openTimeoutTask = nil
         tickTask?.cancel(); tickTask = nil
+        oversizedInFlightSinceNs = nil
         udpClient.stop()
         channel = nil
         handshake = nil
@@ -956,6 +964,9 @@ final class P2PSessionTransport {
         let nowMs = Self.monoMs32()
         guard kcp.input(compound, nowMs: nowMs) else { return }
         lastKcpInboundNs = DispatchTime.now().uptimeNanoseconds
+        if !kcp.hasOversizedInFlightSegments {
+            oversizedInFlightSinceNs = nil
+        }
 
         let frames: [String]
         do {
@@ -1061,11 +1072,20 @@ final class P2PSessionTransport {
             while let self, !self.closed, let kcp = self.kcp, !Task.isCancelled {
                 self.drainOutbound()
                 kcp.flush(nowMs: Self.monoMs32())
+                if let sinceNs = self.oversizedInFlightSinceNs {
+                    if !kcp.hasOversizedInFlightSegments {
+                        self.oversizedInFlightSinceNs = nil
+                    } else if DispatchTime.now().uptimeNanoseconds - sinceNs >= Self.oversizedInFlightGraceNs {
+                        self.oversizedInFlightSinceNs = nil
+                        self.close(sendCloseNotice: true, reason: "timeout")
+                        return
+                    }
+                }
                 if kcp.isDeadLink {
                     self.close(sendCloseNotice: true, reason: "kcp_dead_link")
                     return
                 }
-                if !kcp.hasPendingWork && self.outboundQueue.isEmpty {
+                if !kcp.hasPendingWork && self.outboundQueue.isEmpty && self.oversizedInFlightSinceNs == nil {
                     return
                 }
                 do {

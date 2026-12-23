@@ -1239,6 +1239,186 @@ void resizeBgraBilinear(
     }
 }
 
+struct BgraAxisSpan {
+    int i0;
+    int i1;
+    uint32_t w0;
+    uint32_t w1;
+};
+
+static inline BgraAxisSpan computeBgraAxisSpan(int d, int srcLen, int dstLen) {
+    const int64_t f0 = (static_cast<int64_t>(d) * srcLen * 256) / dstLen;
+    const int64_t f1 = (static_cast<int64_t>(d + 1) * srcLen * 256) / dstLen;
+    const int i0 = std::clamp(static_cast<int>(f0 >> 8), 0, srcLen - 1);
+    int i1 = static_cast<int>((f1 - 1) >> 8);
+    i1 = std::clamp(i1, i0, srcLen - 1);
+    if (i0 == i1) {
+        return BgraAxisSpan{i0, i0, static_cast<uint32_t>(std::max<int64_t>(1, f1 - f0)), 0};
+    }
+    const uint32_t w0 = static_cast<uint32_t>(((static_cast<int64_t>(i0) + 1) << 8) - f0);
+    const uint32_t w1 = static_cast<uint32_t>(f1 - (static_cast<int64_t>(i1) << 8));
+    return BgraAxisSpan{i0, i1, w0, w1};
+}
+
+void computeBgraResizeSourceBox(
+    int srcW,
+    int srcH,
+    int dstW,
+    int dstH,
+    int dstX0,
+    int dstY0,
+    int dstX1,
+    int dstY1,
+    int& outSrcX0,
+    int& outSrcY0,
+    int& outSrcX1,
+    int& outSrcY1) {
+    dstX0 = std::clamp(dstX0, 0, dstW - 1);
+    dstY0 = std::clamp(dstY0, 0, dstH - 1);
+    dstX1 = std::clamp(dstX1, dstX0 + 1, dstW);
+    dstY1 = std::clamp(dstY1, dstY0 + 1, dstH);
+
+    if (srcW == dstW && srcH == dstH) {
+        outSrcX0 = dstX0;
+        outSrcY0 = dstY0;
+        outSrcX1 = dstX1;
+        outSrcY1 = dstY1;
+        return;
+    }
+
+    if (dstW <= srcW && dstH <= srcH) {
+        outSrcX0 = computeBgraAxisSpan(dstX0, srcW, dstW).i0;
+        outSrcX1 = std::clamp(computeBgraAxisSpan(dstX1 - 1, srcW, dstW).i1 + 1, outSrcX0 + 1, srcW);
+        outSrcY0 = computeBgraAxisSpan(dstY0, srcH, dstH).i0;
+        outSrcY1 = std::clamp(computeBgraAxisSpan(dstY1 - 1, srcH, dstH).i1 + 1, outSrcY0 + 1, srcH);
+        return;
+    }
+
+    auto bilBounds = [](int d0, int d1, int sLen, int dLen, int& s0, int& s1) {
+        const double f0 = std::clamp(((d0 + 0.5) * sLen) / dLen - 0.5, 0.0, static_cast<double>(sLen - 1));
+        const double f1 = std::clamp((((d1 - 1) + 0.5) * sLen) / dLen - 0.5, 0.0, static_cast<double>(sLen - 1));
+        s0 = std::clamp(static_cast<int>(f0), 0, sLen - 1);
+        const int i1 = std::min(sLen - 1, static_cast<int>(f1) + 1);
+        s1 = std::clamp(i1 + 1, s0 + 1, sLen);
+    };
+    bilBounds(dstX0, dstX1, srcW, dstW, outSrcX0, outSrcX1);
+    bilBounds(dstY0, dstY1, srcH, dstH, outSrcY0, outSrcY1);
+}
+
+void resizeBgraBilinearSubrect(
+    const uint8_t* subSrc,
+    int subSrcX0,
+    int subSrcY0,
+    int subSrcStride,
+    int fullSrcW,
+    int fullSrcH,
+    uint8_t* dst,
+    int dstW,
+    int dstH,
+    int dstX0,
+    int dstY0,
+    int dstX1,
+    int dstY1) {
+    if (fullSrcW <= 0 || fullSrcH <= 0 || dstW <= 0 || dstH <= 0) return;
+    dstX0 = std::clamp(dstX0, 0, dstW);
+    dstY0 = std::clamp(dstY0, 0, dstH);
+    dstX1 = std::clamp(dstX1, dstX0, dstW);
+    dstY1 = std::clamp(dstY1, dstY0, dstH);
+    if (dstX1 <= dstX0 || dstY1 <= dstY0) return;
+
+    if (fullSrcW == dstW && fullSrcH == dstH) {
+        const size_t copyBytes = static_cast<size_t>(dstX1 - dstX0) * 4;
+        for (int y = dstY0; y < dstY1; ++y) {
+            std::memcpy(
+                dst + (static_cast<size_t>(y) * static_cast<size_t>(dstW) + static_cast<size_t>(dstX0)) * 4,
+                subSrc + static_cast<size_t>(y - subSrcY0) * static_cast<size_t>(subSrcStride) +
+                    static_cast<size_t>(dstX0 - subSrcX0) * 4,
+                copyBytes);
+        }
+        return;
+    }
+
+    if (dstW <= fullSrcW && dstH <= fullSrcH) {
+        const int subDstW = dstX1 - dstX0;
+        const int subDstH = dstY1 - dstY0;
+        std::vector<BgraAxisSpan> xSpans(static_cast<size_t>(subDstW));
+        std::vector<BgraAxisSpan> ySpans(static_cast<size_t>(subDstH));
+        for (int i = 0; i < subDstW; ++i) xSpans[static_cast<size_t>(i)] = computeBgraAxisSpan(dstX0 + i, fullSrcW, dstW);
+        for (int i = 0; i < subDstH; ++i) ySpans[static_cast<size_t>(i)] = computeBgraAxisSpan(dstY0 + i, fullSrcH, dstH);
+
+        for (int yi = 0; yi < subDstH; ++yi) {
+            const int y = dstY0 + yi;
+            const BgraAxisSpan& ys = ySpans[static_cast<size_t>(yi)];
+            uint8_t* outRow = dst + static_cast<size_t>(y) * static_cast<size_t>(dstW) * 4;
+            for (int xi = 0; xi < subDstW; ++xi) {
+                const int x = dstX0 + xi;
+                const BgraAxisSpan& xs = xSpans[static_cast<size_t>(xi)];
+                uint64_t sumB = 0, sumG = 0, sumR = 0, totalW = 0;
+                for (int sy = ys.i0; sy <= ys.i1; ++sy) {
+                    const uint32_t wy = (sy == ys.i0) ? ys.w0 : ((sy == ys.i1) ? ys.w1 : 256u);
+                    if (wy == 0) continue;
+                    const uint8_t* sRow = subSrc + static_cast<size_t>(sy - subSrcY0) * static_cast<size_t>(subSrcStride);
+                    for (int sx = xs.i0; sx <= xs.i1; ++sx) {
+                        const uint32_t wx = (sx == xs.i0) ? xs.w0 : ((sx == xs.i1) ? xs.w1 : 256u);
+                        const uint64_t w = static_cast<uint64_t>(wx) * static_cast<uint64_t>(wy);
+                        if (w == 0) continue;
+                        const uint8_t* p = sRow + static_cast<size_t>(sx - subSrcX0) * 4;
+                        sumB += static_cast<uint64_t>(p[0]) * w;
+                        sumG += static_cast<uint64_t>(p[1]) * w;
+                        sumR += static_cast<uint64_t>(p[2]) * w;
+                        totalW += w;
+                    }
+                }
+                uint8_t* d = outRow + static_cast<size_t>(x) * 4;
+                if (totalW > 0) {
+                    const uint64_t half = totalW >> 1;
+                    d[0] = static_cast<uint8_t>((sumB + half) / totalW);
+                    d[1] = static_cast<uint8_t>((sumG + half) / totalW);
+                    d[2] = static_cast<uint8_t>((sumR + half) / totalW);
+                } else {
+                    const uint8_t* p = subSrc +
+                        static_cast<size_t>(ys.i0 - subSrcY0) * static_cast<size_t>(subSrcStride) +
+                        static_cast<size_t>(xs.i0 - subSrcX0) * 4;
+                    d[0] = p[0];
+                    d[1] = p[1];
+                    d[2] = p[2];
+                }
+                d[3] = 0xFF;
+            }
+        }
+        return;
+    }
+
+    for (int y = dstY0; y < dstY1; ++y) {
+        const double fy = std::clamp(((y + 0.5) * fullSrcH) / dstH - 0.5, 0.0, static_cast<double>(fullSrcH - 1));
+        const int sy0 = static_cast<int>(fy);
+        const int sy1 = std::min(fullSrcH - 1, sy0 + 1);
+        const int wy1 = static_cast<int>((fy - sy0) * 256.0 + 0.5);
+        const int wy0 = 256 - wy1;
+        const uint8_t* row0 = subSrc + static_cast<size_t>(sy0 - subSrcY0) * static_cast<size_t>(subSrcStride);
+        const uint8_t* row1 = subSrc + static_cast<size_t>(sy1 - subSrcY0) * static_cast<size_t>(subSrcStride);
+        uint8_t* outRow = dst + static_cast<size_t>(y) * static_cast<size_t>(dstW) * 4;
+        for (int x = dstX0; x < dstX1; ++x) {
+            const double fx = std::clamp(((x + 0.5) * fullSrcW) / dstW - 0.5, 0.0, static_cast<double>(fullSrcW - 1));
+            const int sx0 = static_cast<int>(fx);
+            const int sx1 = std::min(fullSrcW - 1, sx0 + 1);
+            const int wx1 = static_cast<int>((fx - sx0) * 256.0 + 0.5);
+            const int wx0 = 256 - wx1;
+            const uint8_t* p00 = row0 + (sx0 - subSrcX0) * 4;
+            const uint8_t* p10 = row0 + (sx1 - subSrcX0) * 4;
+            const uint8_t* p01 = row1 + (sx0 - subSrcX0) * 4;
+            const uint8_t* p11 = row1 + (sx1 - subSrcX0) * 4;
+            uint8_t* d = outRow + x * 4;
+            for (int c = 0; c < 3; ++c) {
+                const int top = p00[c] * wx0 + p10[c] * wx1;
+                const int bot = p01[c] * wx0 + p11[c] * wx1;
+                d[c] = static_cast<uint8_t>((top * wy0 + bot * wy1 + 32768) >> 16);
+            }
+            d[3] = 0xFF;
+        }
+    }
+}
+
 void convertBgraToNv12(const uint8_t* bgra, int width, int height, std::vector<uint8_t>& nv12) {
     const size_t ySize = static_cast<size_t>(width) * static_cast<size_t>(height);
     const size_t uvSize = ySize / 2;
@@ -1969,6 +2149,70 @@ public:
         return true;
     }
 
+    bool readbackScaledSubrectBgra(
+        ID3D11Texture2D* srcGpuTex,
+        int dstW,
+        int dstH,
+        int subX0,
+        int subY0,
+        int subW,
+        int subH,
+        std::vector<uint8_t>& outBgra) {
+        if (!srcGpuTex || !device_ || !context_ || dstW <= 0 || dstH <= 0 || subW <= 0 || subH <= 0) {
+            return false;
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        srcGpuTex->GetDesc(&desc);
+        const int srcW = static_cast<int>(desc.Width);
+        const int srcH = static_cast<int>(desc.Height);
+        if (srcW <= 0 || srcH <= 0) return false;
+
+        const int dstX0 = std::clamp(subX0, 0, dstW - 1);
+        const int dstY0 = std::clamp(subY0, 0, dstH - 1);
+        const int dstX1 = std::clamp(subX0 + subW, dstX0 + 1, dstW);
+        const int dstY1 = std::clamp(subY0 + subH, dstY0 + 1, dstH);
+
+        int srcX0 = 0, srcY0 = 0, srcX1 = 0, srcY1 = 0;
+        computeBgraResizeSourceBox(srcW, srcH, dstW, dstH, dstX0, dstY0, dstX1, dstY1, srcX0, srcY0, srcX1, srcY1);
+        const UINT copyW = static_cast<UINT>(srcX1 - srcX0);
+        const UINT copyH = static_cast<UINT>(srcY1 - srcY0);
+        if (!ensureSubStaging(desc, copyW, copyH)) return false;
+
+        D3D11_BOX srcBox{};
+        srcBox.left = static_cast<UINT>(srcX0);
+        srcBox.top = static_cast<UINT>(srcY0);
+        srcBox.front = 0;
+        srcBox.right = static_cast<UINT>(srcX1);
+        srcBox.bottom = static_cast<UINT>(srcY1);
+        srcBox.back = 1;
+        context_->CopySubresourceRegion(subStaging_.get(), 0, 0, 0, 0, srcGpuTex, 0, &srcBox);
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context_->Map(subStaging_.get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
+            return false;
+        }
+        const size_t fullBytes = static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4;
+        if (outBgra.size() != fullBytes) {
+            outBgra.resize(fullBytes);
+        }
+        resizeBgraBilinearSubrect(
+            static_cast<const uint8_t*>(mapped.pData),
+            srcX0,
+            srcY0,
+            static_cast<int>(mapped.RowPitch),
+            srcW,
+            srcH,
+            outBgra.data(),
+            dstW,
+            dstH,
+            dstX0,
+            dstY0,
+            dstX1,
+            dstY1);
+        context_->Unmap(subStaging_.get(), 0);
+        return true;
+    }
+
     CaptureStatus captureScaled(
         DWORD timeoutMs,
         int dstW,
@@ -1992,11 +2236,13 @@ public:
     void shutdown() {
         gpuCopyTex_.reset();
         staging_.reset();
+        subStaging_.reset();
         duplication_.reset();
         context_.reset();
         device_.reset();
         gpuCopyW_ = gpuCopyH_ = 0;
         stagingW_ = stagingH_ = 0;
+        subStagingW_ = subStagingH_ = 0;
         adapterLuid_ = LUID{};
         vendorId_ = 0;
     }
@@ -2018,13 +2264,40 @@ private:
         return true;
     }
 
+    bool ensureSubStaging(const D3D11_TEXTURE2D_DESC& srcDesc, UINT minW, UINT minH) {
+        if (subStaging_ && subStagingW_ >= minW && subStagingH_ >= minH && subStagingFormat_ == srcDesc.Format) {
+            return true;
+        }
+        const UINT targetW = std::min(srcDesc.Width, ((std::max(subStagingW_, minW) + 255u) & ~255u));
+        const UINT targetH = std::min(srcDesc.Height, ((std::max(subStagingH_, minH) + 255u) & ~255u));
+        subStaging_.reset();
+        D3D11_TEXTURE2D_DESC sdesc = srcDesc;
+        sdesc.Width = std::max(1u, targetW);
+        sdesc.Height = std::max(1u, targetH);
+        sdesc.Usage = D3D11_USAGE_STAGING;
+        sdesc.BindFlags = 0;
+        sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        sdesc.MiscFlags = 0;
+        if (FAILED(device_->CreateTexture2D(&sdesc, nullptr, subStaging_.put())) || !subStaging_) {
+            subStagingW_ = subStagingH_ = 0;
+            return false;
+        }
+        subStagingW_ = sdesc.Width;
+        subStagingH_ = sdesc.Height;
+        subStagingFormat_ = srcDesc.Format;
+        return true;
+    }
+
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;
     ComPtr<IDXGIOutputDuplication> duplication_;
     ComPtr<ID3D11Texture2D> gpuCopyTex_;
     ComPtr<ID3D11Texture2D> staging_;
+    ComPtr<ID3D11Texture2D> subStaging_;
     UINT gpuCopyW_ = 0, gpuCopyH_ = 0;
     UINT stagingW_ = 0, stagingH_ = 0;
+    UINT subStagingW_ = 0, subStagingH_ = 0;
+    DXGI_FORMAT subStagingFormat_ = DXGI_FORMAT_UNKNOWN;
     LUID adapterLuid_{};
     UINT vendorId_ = 0;
     HRESULT lastDuplicateHr_ = S_OK;
@@ -3762,7 +4035,11 @@ private:
         const bool hasPngEncoder = findGdiplusEncoderClsid(L"image/png", pngClsid);
         std::vector<RECT> dxgiDirtyRects;
         std::vector<uint8_t> dirtyCells;
+        std::vector<uint8_t> noMergeCells;
         std::vector<uint8_t> losslessBgra;
+        std::optional<uint32_t> losslessBgraSeq;
+        int losslessBgraW = 0;
+        int losslessBgraH = 0;
         std::vector<uint8_t> tilePngBytes;
         std::vector<uint8_t> tilePayloadBuf;
         int gridCols = 0;
@@ -3770,6 +4047,7 @@ private:
         bool losslessPending = false;
         bool prevLosslessTiles = false;
         uint64_t lastMotionMs = 0;
+        uint64_t nextLosslessPassMs = 0;
         std::optional<uint32_t> lastEmittedVideoSeq;
         uint32_t tileSeqCounter = 0;
 
@@ -3777,12 +4055,14 @@ private:
             const int cols = (w + kLosslessCellPx - 1) / kLosslessCellPx;
             const int rows = (h + kLosslessCellPx - 1) / kLosslessCellPx;
             const size_t count = static_cast<size_t>(std::max(1, cols * rows));
-            if (cols != gridCols || rows != gridRows || dirtyCells.size() != count) {
+            if (cols != gridCols || rows != gridRows || dirtyCells.size() != count || noMergeCells.size() != count) {
                 gridCols = cols;
                 gridRows = rows;
                 dirtyCells.assign(count, markAllDirty ? 1 : 0);
+                noMergeCells.assign(count, 0);
             } else if (markAllDirty) {
                 std::fill(dirtyCells.begin(), dirtyCells.end(), 1);
+                std::fill(noMergeCells.begin(), noMergeCells.end(), 0);
             }
         };
 
@@ -3790,6 +4070,7 @@ private:
             ensureDirtyGrid(dstW, dstH, false);
             if (rects.empty() || srcW <= 0 || srcH <= 0) {
                 std::fill(dirtyCells.begin(), dirtyCells.end(), 1);
+                std::fill(noMergeCells.begin(), noMergeCells.end(), 0);
                 return;
             }
             const double sx = static_cast<double>(dstW) / static_cast<double>(srcW);
@@ -3806,7 +4087,9 @@ private:
                 const int cy1 = std::clamp((py1 - 1) / kLosslessCellPx, cy0, gridRows - 1);
                 for (int cy = cy0; cy <= cy1; ++cy) {
                     for (int cx = cx0; cx <= cx1; ++cx) {
-                        dirtyCells[static_cast<size_t>(cy * gridCols + cx)] = 1;
+                        const size_t idx = static_cast<size_t>(cy * gridCols + cx);
+                        dirtyCells[idx] = 1;
+                        noMergeCells[idx] = 0;
                     }
                 }
             }
@@ -3844,10 +4127,15 @@ private:
             if (needRebuild) {
                 ensureDirtyGrid(outW, outH, true);
                 losslessPending = true;
+                nextLosslessPassMs = 0;
                 lastEmittedVideoSeq.reset();
+                losslessBgraSeq.reset();
+                losslessBgraW = 0;
+                losslessBgraH = 0;
             } else if (forceKeyframe || (losslessTiles && !prevLosslessTiles)) {
                 ensureDirtyGrid(outW, outH, true);
                 losslessPending = true;
+                nextLosslessPassMs = 0;
                 if (lastMotionMs == 0) {
                     lastMotionMs = monotonicMillis();
                 }
@@ -3964,6 +4252,8 @@ private:
                 bool attemptedEncode = false;
                 if (st == CaptureStatus::FrameReady && gpuTex) {
                     hasEverCaptured = true;
+                    losslessBgraSeq.reset();
+                    nextLosslessPassMs = 0;
                     stillRefinementRemaining = forceKeyframe ? 3 : 6;
                     lastRefinementMs = monotonicMillis();
                     lastMotionMs = lastRefinementMs;
@@ -3977,6 +4267,8 @@ private:
                     // Completely motionless desktop on frame 0: grab 1 initial GDI snapshot to seed IDR immediately
                     if (captureGdiBitBlt(disp.physLeft, disp.physTop, disp.physicalWidth, disp.physicalHeight, outW, outH, cachedBgra)) {
                         hasEverCaptured = true;
+                        losslessBgraSeq.reset();
+                        nextLosslessPassMs = 0;
                         stillRefinementRemaining = 2;
                         lastRefinementMs = monotonicMillis();
                         lastMotionMs = lastRefinementMs;
@@ -3988,6 +4280,7 @@ private:
                         encoded = h264->encodeBgra(cachedBgra.data(), true);
                     }
                 } else if (forceKeyframe) {
+                    nextLosslessPassMs = 0;
                     stillRefinementRemaining = 2;
                     lastRefinementMs = monotonicMillis();
                     lastMotionMs = lastRefinementMs;
@@ -4004,51 +4297,108 @@ private:
                     losslessPending &&
                     stillRefinementRemaining == 0 &&
                     lastEmittedVideoSeq.has_value() &&
-                    (monotonicMillis() - lastMotionMs >= kLosslessStillnessMs)) {
+                    (monotonicMillis() - lastMotionMs >= kLosslessStillnessMs) &&
+                    (monotonicMillis() >= nextLosslessPassMs)) {
                     ensureDirtyGrid(outW, outH, false);
+                    int minCx = gridCols, minCy = gridRows, maxCx = -1, maxCy = -1;
+                    for (int cy = 0; cy < gridRows; ++cy) {
+                        for (int cx = 0; cx < gridCols; ++cx) {
+                            if (dirtyCells[static_cast<size_t>(cy * gridCols + cx)]) {
+                                minCx = std::min(minCx, cx);
+                                minCy = std::min(minCy, cy);
+                                maxCx = std::max(maxCx, cx);
+                                maxCy = std::max(maxCy, cy);
+                            }
+                        }
+                    }
+                    const uint32_t baseVideoSeq = *lastEmittedVideoSeq;
                     const bool havePixels = [&]() -> bool {
+                        if (maxCx < minCx || maxCy < minCy) return false;
+                        const size_t fullBytes = static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4;
+                        if (losslessBgraSeq.has_value() &&
+                            *losslessBgraSeq == baseVideoSeq &&
+                            losslessBgraW == outW &&
+                            losslessBgraH == outH &&
+                            losslessBgra.size() == fullBytes) {
+                            return true;
+                        }
                         if (ID3D11Texture2D* lastGpu = dxgi.lastGpuTexture()) {
-                            return dxgi.readbackScaledBgra(lastGpu, outW, outH, losslessBgra);
+                            const int subX0 = std::max(0, minCx * kLosslessCellPx - kLosslessCollarPx);
+                            const int subY0 = std::max(0, minCy * kLosslessCellPx - kLosslessCollarPx);
+                            const int subX1 = std::min(outW, (maxCx + 1) * kLosslessCellPx + kLosslessCollarPx);
+                            const int subY1 = std::min(outH, (maxCy + 1) * kLosslessCellPx + kLosslessCollarPx);
+                            const int64_t subArea = static_cast<int64_t>(subX1 - subX0) * static_cast<int64_t>(subY1 - subY0);
+                            const int64_t fullArea = static_cast<int64_t>(outW) * static_cast<int64_t>(outH);
+                            const bool ok = (subArea * 2 < fullArea)
+                                ? dxgi.readbackScaledSubrectBgra(
+                                      lastGpu,
+                                      outW,
+                                      outH,
+                                      subX0,
+                                      subY0,
+                                      subX1 - subX0,
+                                      subY1 - subY0,
+                                      losslessBgra)
+                                : dxgi.readbackScaledBgra(lastGpu, outW, outH, losslessBgra);
+                            if (ok) {
+                                losslessBgraSeq = baseVideoSeq;
+                                losslessBgraW = outW;
+                                losslessBgraH = outH;
+                            }
+                            return ok;
                         }
                         if (static_cast<int>(cachedBgra.size()) == outW * outH * 4) {
                             losslessBgra = cachedBgra;
+                            losslessBgraSeq = baseVideoSeq;
+                            losslessBgraW = outW;
+                            losslessBgraH = outH;
                             return true;
                         }
                         return false;
                     }();
                     if (havePixels) {
-                        const uint32_t baseVideoSeq = *lastEmittedVideoSeq;
+                        static constexpr int kMaxEncodeAttemptsPerPass = 4;
                         int emittedBoxes = 0;
+                        int encodeAttempts = 0;
                         bool anyRemainingDirty = false;
-                        for (int cy = 0; cy < gridRows && emittedBoxes < 4; ++cy) {
-                            for (int cx = 0; cx < gridCols && emittedBoxes < 4; ++cx) {
-                                if (!dirtyCells[static_cast<size_t>(cy * gridCols + cx)]) continue;
+                        bool stopTilePass = false;
+                        for (int cy = 0; cy < gridRows && emittedBoxes < 4 && encodeAttempts < kMaxEncodeAttemptsPerPass && !stopTilePass; ++cy) {
+                            for (int cx = 0; cx < gridCols && emittedBoxes < 4 && encodeAttempts < kMaxEncodeAttemptsPerPass && !stopTilePass; ++cx) {
+                                const size_t originIdx = static_cast<size_t>(cy * gridCols + cx);
+                                if (!dirtyCells[originIdx]) continue;
+                                const bool canMergeOrigin = (noMergeCells[originIdx] == 0);
                                 int endCx = cx;
-                                while ((endCx + 1) < gridCols &&
-                                       (endCx + 1 - cx) < 4 &&
-                                       dirtyCells[static_cast<size_t>(cy * gridCols + (endCx + 1))]) {
-                                    ++endCx;
+                                if (canMergeOrigin) {
+                                    while ((endCx + 1) < gridCols &&
+                                           (endCx + 1 - cx) < 4 &&
+                                           dirtyCells[static_cast<size_t>(cy * gridCols + (endCx + 1))] &&
+                                           noMergeCells[static_cast<size_t>(cy * gridCols + (endCx + 1))] == 0) {
+                                        ++endCx;
+                                    }
                                 }
                                 int endCy = cy;
-                                while ((endCy + 1) < gridRows && (endCy + 1 - cy) < 4) {
-                                    bool rowAllDirty = true;
-                                    for (int tx = cx; tx <= endCx; ++tx) {
-                                        if (!dirtyCells[static_cast<size_t>((endCy + 1) * gridCols + tx)]) {
-                                            rowAllDirty = false;
-                                            break;
+                                if (canMergeOrigin) {
+                                    while ((endCy + 1) < gridRows && (endCy + 1 - cy) < 4) {
+                                        bool rowAllDirty = true;
+                                        for (int tx = cx; tx <= endCx; ++tx) {
+                                            const size_t nextIdx = static_cast<size_t>((endCy + 1) * gridCols + tx);
+                                            if (!dirtyCells[nextIdx] || noMergeCells[nextIdx] != 0) {
+                                                rowAllDirty = false;
+                                                break;
+                                            }
                                         }
+                                        if (!rowAllDirty) break;
+                                        ++endCy;
                                     }
-                                    if (!rowAllDirty) break;
-                                    ++endCy;
                                 }
                                 for (int ty = cy; ty <= endCy; ++ty) {
                                     for (int tx = cx; tx <= endCx; ++tx) {
                                         dirtyCells[static_cast<size_t>(ty * gridCols + tx)] = 0;
                                     }
                                 }
-                                ++emittedBoxes;
 
                                 auto computeTileAndEncode = [&](int boxEndCx, int boxEndCy, int& outTileX, int& outTileY, int& outTileW, int& outTileH) -> bool {
+                                    ++encodeAttempts;
                                     const int rx0 = cx * kLosslessCellPx;
                                     const int ry0 = cy * kLosslessCellPx;
                                     const int rx1 = std::min(outW, (boxEndCx + 1) * kLosslessCellPx);
@@ -4081,14 +4431,21 @@ private:
                                 int tileX = 0, tileY = 0, tileW = 0, tileH = 0;
                                 if (!computeTileAndEncode(endCx, endCy, tileX, tileY, tileW, tileH)) {
                                     if (endCx > cx || endCy > cy) {
-                                        // Multi-cell box mixed high-entropy photo with text: re-queue sibling sub-cells
-                                        // and retry `(cx, cy)` individually so adjacent text still sharpens to lossless!
+                                        // Multi-cell box mixed high-entropy photo with text: mark sub-cells as no-merge,
+                                        // re-queue sibling sub-cells, and retry `(cx, cy)` individually so adjacent text still sharpens!
                                         for (int ty = cy; ty <= endCy; ++ty) {
                                             for (int tx = cx; tx <= endCx; ++tx) {
+                                                const size_t idx = static_cast<size_t>(ty * gridCols + tx);
+                                                noMergeCells[idx] = 1;
                                                 if (ty != cy || tx != cx) {
-                                                    dirtyCells[static_cast<size_t>(ty * gridCols + tx)] = 1;
+                                                    dirtyCells[idx] = 1;
                                                 }
                                             }
+                                        }
+                                        if (encodeAttempts >= kMaxEncodeAttemptsPerPass) {
+                                            dirtyCells[originIdx] = 1;
+                                            stopTilePass = true;
+                                            break;
                                         }
                                         if (!computeTileAndEncode(cx, cy, tileX, tileY, tileW, tileH)) {
                                             continue;
@@ -4097,6 +4454,7 @@ private:
                                         continue;
                                     }
                                 }
+                                ++emittedBoxes;
 
                                 tilePayloadBuf.resize(kLosslessTileHeaderBytes + tilePngBytes.size());
                                 tilePayloadBuf[0] = static_cast<uint8_t>((baseVideoSeq >> 24) & 0xFF);
@@ -4139,11 +4497,10 @@ private:
                             }
                         }
                         losslessPending = anyRemainingDirty;
-                        if (anyRemainingDirty) {
-                            lastMotionMs = monotonicMillis() - (kLosslessStillnessMs - 45);
-                        }
+                        nextLosslessPassMs = anyRemainingDirty ? (monotonicMillis() + 45) : 0;
                     } else {
                         losslessPending = false;
+                        nextLosslessPassMs = 0;
                     }
                     nextFrameDue = std::chrono::steady_clock::now() + std::chrono::milliseconds(losslessPending ? 16 : 8);
                     continue;

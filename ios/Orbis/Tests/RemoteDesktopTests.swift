@@ -1832,4 +1832,94 @@ struct RemoteDesktopTests {
         }
         #expect(kcpRx.recv() == payload)
     }
+
+    @Test("Tile-first reassembler eviction & admission guard protects 4K IDR keyframes under lossless tile bursts")
+    func reassemblerProtectsIdrKeyframeFromLosslessTileFlood() throws {
+        let reassembler = RemoteDesktopUdpReassembler(maxInFlightFrames: 16, ttlNs: 500_000_000)
+        let idrPayload = Data(repeating: 0x65, count: 5_980)
+        let idrFrame = RemoteDesktopMediaFrame(
+            codec: .h264,
+            keyframe: true,
+            width: 3840,
+            height: 2160,
+            scalePercent: 200,
+            seq: 500,
+            timestampMs: 1_000,
+            data: idrPayload
+        )
+        let idrOrbd = try idrFrame.encode()
+        #expect(idrOrbd.count == 6_000)
+
+        for idx in 0..<59 {
+            let slice = idrOrbd.subdata(in: (idx * 100)..<((idx + 1) * 100))
+            #expect(
+                reassembler.ingest(
+                    .init(frameSeq: 500, chunkIndex: idx, chunkCount: 60, payload: slice),
+                    nowNs: UInt64(1_000_000 + idx * 1_000)
+                ) == nil
+            )
+        }
+        // Flood 20 incomplete multi-chunk png_tile frames -> must evict older png_tiles, NEVER the IDR!
+        for t in UInt32(1)...UInt32(20) {
+            #expect(
+                reassembler.ingest(
+                    .init(frameSeq: remoteDesktopTileSeqFlag | t, chunkIndex: 0, chunkCount: 3, payload: Data([1, 2, 3, 4])),
+                    nowNs: UInt64(2_000_000 + Int(t) * 1_000)
+                ) == nil
+            )
+        }
+        let completedIdr = try #require(
+            reassembler.ingest(
+                .init(frameSeq: 500, chunkIndex: 59, chunkCount: 60, payload: idrOrbd.subdata(in: 5900..<6000)),
+                nowNs: 3_000_000
+            )
+        )
+        #expect(completedIdr.data == idrOrbd)
+
+        // When all 16 slots hold active video frames (1 IDR + 15 P-frames), incoming png_tile is dropped at admission,
+        // and a 17th incoming P-frame evicts the oldest P-frame rather than the IDR keyframe.
+        let fullReasm = RemoteDesktopUdpReassembler(maxInFlightFrames: 16, ttlNs: 500_000_000)
+        let kf600 = try RemoteDesktopMediaFrame(
+            codec: .h264,
+            keyframe: true,
+            width: 1920,
+            height: 1080,
+            scalePercent: 100,
+            seq: 600,
+            timestampMs: 2_000,
+            data: Data(repeating: 0x65, count: 180)
+        ).encode()
+        #expect(fullReasm.ingest(.init(frameSeq: 600, chunkIndex: 0, chunkCount: 2, payload: kf600.subdata(in: 0..<100)), nowNs: 10_000_000) == nil)
+        for pSeq in UInt32(601)...UInt32(615) {
+            let pf = try RemoteDesktopMediaFrame(
+                codec: .h264,
+                keyframe: false,
+                width: 1920,
+                height: 1080,
+                scalePercent: 100,
+                seq: pSeq,
+                timestampMs: 2_010,
+                data: Data(repeating: 0x41, count: 180)
+            ).encode()
+            #expect(fullReasm.ingest(.init(frameSeq: pSeq, chunkIndex: 0, chunkCount: 2, payload: pf.subdata(in: 0..<100)), nowNs: 10_000_000 + UInt64(pSeq) * 1_000) == nil)
+        }
+        // Admission guard drops optional png_tile
+        #expect(fullReasm.ingest(.init(frameSeq: remoteDesktopTileSeqFlag | 99, chunkIndex: 0, chunkCount: 2, payload: Data([9, 9])), nowNs: 12_000_000) == nil)
+        // 17th video frame evicts P-frame 601, keeping IDR 600 alive
+        let pf616 = try RemoteDesktopMediaFrame(
+            codec: .h264,
+            keyframe: false,
+            width: 1920,
+            height: 1080,
+            scalePercent: 100,
+            seq: 616,
+            timestampMs: 2_020,
+            data: Data(repeating: 0x41, count: 180)
+        ).encode()
+        #expect(fullReasm.ingest(.init(frameSeq: 616, chunkIndex: 0, chunkCount: 2, payload: pf616.subdata(in: 0..<100)), nowNs: 13_000_000) == nil)
+        let assembled600 = try #require(
+            fullReasm.ingest(.init(frameSeq: 600, chunkIndex: 1, chunkCount: 2, payload: kf600.subdata(in: 100..<kf600.count)), nowNs: 14_000_000)
+        )
+        #expect(assembled600.data == kf600)
+    }
 }

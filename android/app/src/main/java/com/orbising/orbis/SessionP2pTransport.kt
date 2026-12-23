@@ -622,6 +622,7 @@ internal class SessionP2pTransport(
     private var currentOffer: RemoteDesktopUdpOffer? = null
     private var channel: E2eChannel? = null
     private var lastKcpInboundAtMs: Long = 0L
+    private var oversizedInFlightSinceMs: Long? = null
     private var tickJob: Job? = null
 
     @Volatile
@@ -646,17 +647,19 @@ internal class SessionP2pTransport(
         onAudioPacket = {},
         onKcpPacket = { pkt -> handleInboundKcp(pkt) },
         onVerifiedMtuChanged = { verifiedBytes ->
-            val shouldFail = synchronized(lock) {
+            synchronized(lock) {
                 if (!closed) {
                     val nextMtu = (verifiedBytes - 36).coerceIn(SESSION_P2P_KCP_DEFAULT_MTU, SESSION_P2P_KCP_MAX_MTU)
                     kcp?.setMtu(nextMtu)
-                    kcp?.hasOversizedInFlightSegments() == true
-                } else {
-                    false
+                    if (kcp?.hasOversizedInFlightSegments() == true) {
+                        if (oversizedInFlightSinceMs == null) {
+                            oversizedInFlightSinceMs = monoMs()
+                        }
+                        ensureTickLoopLocked()
+                    } else {
+                        oversizedInFlightSinceMs = null
+                    }
                 }
-            }
-            if (shouldFail) {
-                fail("mtu_blackhole")
             }
         },
         onUdpInactive = { fail("udp_liveness_timeout") },
@@ -846,6 +849,9 @@ internal class SessionP2pTransport(
             val now = monoMs()
             if (!activeKcp.input(compound, now)) return
             lastKcpInboundAtMs = now
+            if (!activeKcp.hasOversizedInFlightSegments()) {
+                oversizedInFlightSinceMs = null
+            }
 
             val frames = runCatching {
                 val ordered = activeKcp.recv()
@@ -937,19 +943,27 @@ internal class SessionP2pTransport(
 
     private fun ensureTickLoopLocked() {
         val activeKcp = kcp ?: return
-        if (closed || !activeKcp.hasPendingWork() || tickJob?.isActive == true) return
+        if (closed || (!activeKcp.hasPendingWork() && oversizedInFlightSinceMs == null) || tickJob?.isActive == true) return
         tickJob = scope.launch {
             while (isActive) {
                 delay(10L)
                 var stallFailure: String? = null
                 val keepRunning = synchronized(lock) {
                     val cur = kcp
-                    if (closed || cur == null || !cur.hasPendingWork()) {
+                    if (closed || cur == null || (!cur.hasPendingWork() && oversizedInFlightSinceMs == null)) {
                         tickJob = null
                         false
                     } else {
                         val now = monoMs()
-                        if (cur.pendingBytes > 0 && lastKcpInboundAtMs > 0L && now - lastKcpInboundAtMs >= 2_400L) {
+                        if (oversizedInFlightSinceMs != null && !cur.hasOversizedInFlightSegments()) {
+                            oversizedInFlightSinceMs = null
+                        }
+                        val activeOversizedSince = oversizedInFlightSinceMs
+                        if (activeOversizedSince != null && now - activeOversizedSince >= 650L) {
+                            oversizedInFlightSinceMs = null
+                            stallFailure = "mtu_blackhole"
+                            false
+                        } else if (cur.pendingBytes > 0 && lastKcpInboundAtMs > 0L && now - lastKcpInboundAtMs >= 2_400L) {
                             stallFailure = "kcp_active_stall"
                             false
                         } else {
@@ -957,7 +971,7 @@ internal class SessionP2pTransport(
                             if (cur.isDeadLink) {
                                 stallFailure = "kcp_dead_link"
                                 false
-                            } else if (!cur.hasPendingWork()) {
+                            } else if (!cur.hasPendingWork() && oversizedInFlightSinceMs == null) {
                                 tickJob = null
                                 false
                             } else {
@@ -1005,6 +1019,7 @@ internal class SessionP2pTransport(
         channel = null
         importChannel = null
         kcp = null
+        oversizedInFlightSinceMs = null
         tickJob?.cancel()
         tickJob = null
         frameDecoder.reset()

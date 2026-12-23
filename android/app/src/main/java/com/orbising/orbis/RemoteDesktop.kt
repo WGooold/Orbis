@@ -1579,10 +1579,26 @@ internal class OrbuFrameReassembler(
             active.remove(chunk.frameSeq)
             partial = null
         }
+        val incomingIsTile = (chunk.frameSeq and REMOTE_DESKTOP_TILE_SEQ_FLAG) != 0L
         if (partial == null) {
             while (active.size >= maxActiveFrames) {
-                val oldestKey = active.keys.firstOrNull() ?: break
-                active.remove(oldestKey)
+                // Priority 1: evict oldest in-flight png_tile entry first.
+                var evictKey = active.entries.firstOrNull {
+                    (it.key and REMOTE_DESKTOP_TILE_SEQ_FLAG) != 0L
+                }?.key
+                if (evictKey == null) {
+                    // Admission guard: never let optional png_tile evict any video frame.
+                    if (incomingIsTile) {
+                        return null
+                    }
+                    // Priority 2: incoming video frame evicts oldest non-keyframe first.
+                    evictKey = active.entries.firstOrNull { it.value.keyHint != true }?.key
+                }
+                if (evictKey == null) {
+                    // Priority 3: all slots are incomplete keyframes; evict the oldest.
+                    evictKey = active.keys.firstOrNull() ?: break
+                }
+                active.remove(evictKey)
             }
             partial = PartialFrame(chunk.chunkCount, nowMs)
             active[chunk.frameSeq] = partial
@@ -3391,6 +3407,7 @@ internal class RemoteDesktopDecoder(
     private val onVideoGeometry: (width: Int, height: Int, codec: String) -> Unit,
     private val onJpegFrame: (ImageBitmap?) -> Unit,
     private val onVideoFramePresented: (sessionId: String, seq: Long) -> Unit = { _, _ -> },
+    private val onLosslessTilesInvalidated: (sessionId: String) -> Unit = {},
     private val onLosslessTile: (sessionId: String, tile: RemoteDesktopRenderedLosslessTile) -> Unit = { _, _ -> },
     private val onSurfaceBroken: () -> Unit = {},
 ) {
@@ -3426,6 +3443,7 @@ internal class RemoteDesktopDecoder(
     private var consecutiveUnrenderedKeyframes = 0
     private var consecutiveUnrenderedFrames = 0
     private var lastProcessedSeq = -1L
+    @Volatile private var pendingOutputSeq = -1L
     private var appliedTileVideoSeq = -1L
     private val appliedTileSeqs = HashSet<Long>()
     private var lastDecodedH264Seq = -1L
@@ -3435,6 +3453,7 @@ internal class RemoteDesktopDecoder(
     fun resetForSession(sessionId: String?, clearSurface: Boolean = false) {
         if (closed.get()) return
         currentVideoSeq = -1L
+        pendingOutputSeq = -1L
         executor.execute {
             releaseCodecInternal()
             if (clearSurface) {
@@ -3448,6 +3467,7 @@ internal class RemoteDesktopDecoder(
             consecutiveUnrenderedKeyframes = 0
             consecutiveUnrenderedFrames = 0
             lastProcessedSeq = -1L
+            pendingOutputSeq = -1L
             appliedTileVideoSeq = -1L
             appliedTileSeqs.clear()
             lastDecodedH264Seq = -1L
@@ -3539,12 +3559,18 @@ internal class RemoteDesktopDecoder(
     fun submitFrame(sessionId: String, frame: RemoteDesktopMediaFrame) {
         if (closed.get()) return
         val pending = queuedTasks.incrementAndGet()
+        val shedVideoFrame = pending > REMOTE_DESKTOP_DECODER_MAX_PENDING_FRAMES && !frame.keyframe && frame.codec == "h264"
         if (
-            (pending > REMOTE_DESKTOP_DECODER_MAX_PENDING_FRAMES && !frame.keyframe && frame.codec == "h264") ||
+            shedVideoFrame ||
             (pending > REMOTE_DESKTOP_DECODER_MAX_PENDING_FRAMES * 2 && frame.codec == "png_tile")
         ) {
             // Absorb normal 60fps Wi-Fi frame bursts; only shed when queue exceeds ~530ms of backlog.
             queuedTasks.decrementAndGet()
+            if (shedVideoFrame) {
+                currentVideoSeq = -1L
+                pendingOutputSeq = -1L
+                onLosslessTilesInvalidated(sessionId)
+            }
             return
         }
         try {
@@ -3609,8 +3635,10 @@ internal class RemoteDesktopDecoder(
         }
         val prevSeq = lastProcessedSeq
         lastProcessedSeq = frame.seq
-        currentVideoSeq = frame.seq
-        onVideoFramePresented(sessionId, frame.seq)
+        // Invalidate stale base seq and lossless tiles until the new frame is actually rendered.
+        currentVideoSeq = -1L
+        pendingOutputSeq = -1L
+        onLosslessTilesInvalidated(sessionId)
 
         if (frame.codec == "jpeg") {
             val t0 = SystemClock.elapsedRealtimeNanos()
@@ -3621,6 +3649,8 @@ internal class RemoteDesktopDecoder(
             if (bitmap != null) {
                 waitingForKeyframe = false
                 hadJpegBitmap = true
+                currentVideoSeq = frame.seq
+                onVideoFramePresented(sessionId, frame.seq)
                 onVideoGeometry(bitmap.width, bitmap.height, "jpeg")
                 onJpegFrame(bitmap.asImageBitmap())
             }
@@ -3701,16 +3731,19 @@ internal class RemoteDesktopDecoder(
                     // Hardware VPU accepted 2 consecutive IDRs or 6 consecutive frames with 0 output buffers: force clean codec rebuild!
                     consecutiveUnrenderedKeyframes = 0
                     consecutiveUnrenderedFrames = 0
+                    pendingOutputSeq = -1L
                     releaseCodecInternal()
                     waitingForKeyframe = true
                     lastDecodedH264Seq = -1L
                     onFrameAck(sessionId, frame.seq, 0.0, true, false)
                     return
                 }
+                pendingOutputSeq = frame.seq
                 scheduleDeferredOutputDrain(sessionId, codec, frame.width, frame.height)
             } else {
                 consecutiveUnrenderedKeyframes = 0
                 consecutiveUnrenderedFrames = 0
+                pendingOutputSeq = -1L
             }
             waitingForKeyframe = false
             lastDecodedH264Seq = frame.seq
@@ -3719,12 +3752,15 @@ internal class RemoteDesktopDecoder(
                     hadJpegBitmap = false
                     onJpegFrame(null)
                 }
+                currentVideoSeq = frame.seq
+                onVideoFramePresented(sessionId, frame.seq)
                 onVideoGeometry(frame.width, frame.height, "h264")
             }
             val decodeMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
             onFrameAck(sessionId, frame.seq, decodeMs, false, rendered)
         } catch (_: Throwable) {
             val hadCodecAlready = mediaCodec != null
+            pendingOutputSeq = -1L
             releaseCodecInternal()
             if (frame.keyframe && sps != null && pps != null) {
                 pendingSurfaceKeyframe = frame
@@ -3768,6 +3804,12 @@ internal class RemoteDesktopDecoder(
                         if (hadJpegBitmap) {
                             hadJpegBitmap = false
                             onJpegFrame(null)
+                        }
+                        val presentedSeq = pendingOutputSeq
+                        if (presentedSeq >= 0L) {
+                            pendingOutputSeq = -1L
+                            currentVideoSeq = presentedSeq
+                            onVideoFramePresented(sessionId, presentedSeq)
                         }
                         onVideoGeometry(width, height, "h264")
                     } else if (attempt < 3) {
@@ -5081,10 +5123,19 @@ internal class RemoteDesktopController(
             mutableJpegFrame.value = bmp
         },
         onVideoFramePresented = { sid, videoSeq ->
-            if (mutableUi.value.sessionId == sid) {
-                latestVideoFrameSeq = videoSeq
-                if (activeTileBaseVideoSeq != videoSeq) {
-                    clearLosslessTilesInternal()
+            synchronized(lock) {
+                if (mutableUi.value.sessionId == sid) {
+                    latestVideoFrameSeq = videoSeq
+                    if (activeTileBaseVideoSeq != videoSeq) {
+                        clearLosslessTilesInternal()
+                    }
+                }
+            }
+        },
+        onLosslessTilesInvalidated = { sid ->
+            synchronized(lock) {
+                if (mutableUi.value.sessionId == sid) {
+                    clearLosslessTilesInternal(resetVideoSeq = true)
                 }
             }
         },

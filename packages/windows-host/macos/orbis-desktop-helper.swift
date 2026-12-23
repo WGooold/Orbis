@@ -1452,6 +1452,7 @@ private final class StreamController: @unchecked Sendable {
     private var losslessTilesEnabled: Bool = false
     private var lastMotionMs: UInt64 = 0
     private var refinedCellHashes: [UInt64] = []
+    private var noMergeCellHashes: [UInt64] = []
     private var refinedGridCols: Int = 0
     private var refinedGridRows: Int = 0
     private var losslessGen: UInt64 = 0
@@ -1639,6 +1640,7 @@ private final class StreamController: @unchecked Sendable {
             if reqKeyframe {
                 forceKeyframePending = true
                 refinedCellHashes.removeAll()
+                noMergeCellHashes.removeAll()
             }
 
             if needsRestartCapture {
@@ -1658,6 +1660,7 @@ private final class StreamController: @unchecked Sendable {
                 self.lastPixelBuffer = nil
                 self.lastEmittedVideoSeq = nil
                 self.refinedCellHashes.removeAll()
+                self.noMergeCellHashes.removeAll()
                 self.refinedGridCols = 0
                 self.refinedGridRows = 0
                 self.losslessGen &+= 1
@@ -2252,10 +2255,11 @@ private final class StreamController: @unchecked Sendable {
             return
         }
         let totalCells = grid.cols * grid.rows
-        if refinedGridCols != grid.cols || refinedGridRows != grid.rows || refinedCellHashes.count != totalCells {
+        if refinedGridCols != grid.cols || refinedGridRows != grid.rows || refinedCellHashes.count != totalCells || noMergeCellHashes.count != totalCells {
             refinedGridCols = grid.cols
             refinedGridRows = grid.rows
             refinedCellHashes = [UInt64](repeating: 0, count: totalCells)
+            noMergeCellHashes = [UInt64](repeating: 0, count: totalCells)
         }
 
         var dirty = [Bool](repeating: false, count: totalCells)
@@ -2266,23 +2270,39 @@ private final class StreamController: @unchecked Sendable {
         }
         guard dirtyCount > 0 else { return }
 
+        let maxEncodeAttemptsPerPass = 4
         var emittedBoxes = 0
+        var encodeAttempts = 0
         var remainingDirty = dirtyCount
-        for cy in 0..<grid.rows {
-            if emittedBoxes >= 4 { break }
+        outerRows: for cy in 0..<grid.rows {
+            if emittedBoxes >= 4 || encodeAttempts >= maxEncodeAttemptsPerPass { break }
             for cx in 0..<grid.cols {
-                if emittedBoxes >= 4 { break }
-                if !dirty[cy * grid.cols + cx] { continue }
+                if emittedBoxes >= 4 || encodeAttempts >= maxEncodeAttemptsPerPass { break outerRows }
+                let originIdx = cy * grid.cols + cx
+                if !dirty[originIdx] { continue }
+                let canMergeOrigin = (noMergeCellHashes[originIdx] == 0 || noMergeCellHashes[originIdx] != grid.hashes[originIdx])
                 var endCx = cx
-                while (endCx + 1) < grid.cols && (endCx + 1 - cx) < 4 && dirty[cy * grid.cols + (endCx + 1)] {
-                    endCx += 1
+                if canMergeOrigin {
+                    while (endCx + 1) < grid.cols && (endCx + 1 - cx) < 4 {
+                        let nextIdx = cy * grid.cols + (endCx + 1)
+                        guard dirty[nextIdx],
+                              (noMergeCellHashes[nextIdx] == 0 || noMergeCellHashes[nextIdx] != grid.hashes[nextIdx]) else {
+                            break
+                        }
+                        endCx += 1
+                    }
                 }
                 var endCy = cy
-                outerGrow: while (endCy + 1) < grid.rows && (endCy + 1 - cy) < 4 {
-                    for tx in cx...endCx where !dirty[(endCy + 1) * grid.cols + tx] {
-                        break outerGrow
+                if canMergeOrigin {
+                    outerGrow: while (endCy + 1) < grid.rows && (endCy + 1 - cy) < 4 {
+                        for tx in cx...endCx {
+                            let nextIdx = (endCy + 1) * grid.cols + tx
+                            if !dirty[nextIdx] || (noMergeCellHashes[nextIdx] != 0 && noMergeCellHashes[nextIdx] == grid.hashes[nextIdx]) {
+                                break outerGrow
+                            }
+                        }
+                        endCy += 1
                     }
-                    endCy += 1
                 }
                 let prevHashes = (cy...endCy).flatMap { ty in
                     (cx...endCx).map { tx -> (Int, UInt64) in
@@ -2298,9 +2318,9 @@ private final class StreamController: @unchecked Sendable {
                         remainingDirty -= 1
                     }
                 }
-                emittedBoxes += 1
 
                 func encodeBox(boxEndCx: Int, boxEndCy: Int) -> (tileX: Int, tileY: Int, tileW: Int, tileH: Int, png: Data)? {
+                    encodeAttempts += 1
                     let rx0 = cx * kLosslessCellPx
                     let ry0 = cy * kLosslessCellPx
                     let rx1 = min(pbW, (boxEndCx + 1) * kLosslessCellPx)
@@ -2333,13 +2353,23 @@ private final class StreamController: @unchecked Sendable {
                 if let merged = encodeBox(boxEndCx: endCx, boxEndCy: endCy) {
                     encodedBox = merged
                 } else if endCx > cx || endCy > cy {
-                    // Multi-cell box mixed high-entropy photo with text: restore sibling sub-cells to dirty
-                    // and retry `(cx, cy)` alone so adjacent text cells still sharpen to lossless!
-                    let originIdx = cy * grid.cols + cx
+                    // Multi-cell box mixed high-entropy photo with text: mark sub-cells as no-merge for their current content,
+                    // restore sibling sub-cells to dirty, and retry `(cx, cy)` alone so adjacent text cells still sharpen!
+                    for (idx, _) in prevHashes {
+                        noMergeCellHashes[idx] = grid.hashes[idx]
+                    }
                     for (idx, prevHash) in prevHashes where idx != originIdx {
                         dirty[idx] = true
                         refinedCellHashes[idx] = prevHash
                         remainingDirty += 1
+                    }
+                    if encodeAttempts >= maxEncodeAttemptsPerPass {
+                        if let originPrev = prevHashes.first(where: { $0.0 == originIdx })?.1 {
+                            dirty[originIdx] = true
+                            refinedCellHashes[originIdx] = originPrev
+                            remainingDirty += 1
+                        }
+                        break outerRows
                     }
                     guard let single = encodeBox(boxEndCx: cx, boxEndCy: cy) else {
                         continue
@@ -2348,6 +2378,7 @@ private final class StreamController: @unchecked Sendable {
                 } else {
                     continue
                 }
+                emittedBoxes += 1
                 let tileX = encodedBox.tileX
                 let tileY = encodedBox.tileY
                 let tileW = encodedBox.tileW

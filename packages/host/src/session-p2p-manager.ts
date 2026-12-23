@@ -109,6 +109,8 @@ export class SessionP2pManager {
   readonly #generations = new Map<string, number>();
   readonly #pendingCandidates = new Map<string, HostP2pCandidatesMessage[]>();
   readonly #stallState = new Map<string, DeviceP2pStallState>();
+  readonly #oversizedStepDownSince = new WeakMap<ActiveSessionP2pEntry, number>();
+  static readonly #OVERSIZED_IN_FLIGHT_GRACE_MS = 650;
   #closed = false;
 
   constructor(options: SessionP2pManagerOptions) {
@@ -186,7 +188,12 @@ export class SessionP2pManager {
           );
           entryRef.kcp.setMtu(nextKcpMtu);
           if (entryRef.kcp.hasOversizedInFlightSegments) {
-            this.#destroyEntry(deviceId, entryRef, true, "timeout", false);
+            if (!this.#oversizedStepDownSince.has(entryRef)) {
+              this.#oversizedStepDownSince.set(entryRef, this.#now());
+            }
+            this.#syncTimer(entryRef);
+          } else {
+            this.#oversizedStepDownSince.delete(entryRef);
           }
         },
         onActivated: () => {
@@ -373,6 +380,9 @@ export class SessionP2pManager {
       return;
     }
     entry.lastKcpInboundAt = now;
+    if (!entry.kcp.hasOversizedInFlightSegments) {
+      this.#oversizedStepDownSince.delete(entry);
+    }
 
     // Drain ordered stream bytes and parse length-prefixed `v2.frame` envelopes
     let frames: string[] = [];
@@ -460,6 +470,16 @@ export class SessionP2pManager {
   #flushAndSyncTimer(entry: ActiveSessionP2pEntry): void {
     if (entry.closed) return;
     const now = this.#now();
+    const oversizedSince = this.#oversizedStepDownSince.get(entry);
+    if (oversizedSince !== undefined) {
+      if (!entry.kcp.hasOversizedInFlightSegments) {
+        this.#oversizedStepDownSince.delete(entry);
+      } else if (now - oversizedSince >= SessionP2pManager.#OVERSIZED_IN_FLIGHT_GRACE_MS) {
+        this.#oversizedStepDownSince.delete(entry);
+        this.#destroyEntry(entry.deviceId, entry, true, "timeout", true);
+        return;
+      }
+    }
     if (entry.kcp.pendingBytes > 0) {
       entry.outboundStallSince ??= now;
       if (now - entry.outboundStallSince >= Math.floor(DEFAULT_SESSION_P2P_ACTIVE_STALL_MS * 0.45)) {
@@ -485,7 +505,7 @@ export class SessionP2pManager {
   }
 
   #syncTimer(entry: ActiveSessionP2pEntry): void {
-    if (entry.closed || !entry.kcp.hasPendingWork()) {
+    if (entry.closed || (!entry.kcp.hasPendingWork() && !this.#oversizedStepDownSince.has(entry))) {
       if (entry.tickTimer !== undefined) {
         clearInterval(entry.tickTimer);
         entry.tickTimer = undefined;
@@ -515,6 +535,7 @@ export class SessionP2pManager {
     }
     if (current.closed) return;
     current.closed = true;
+    this.#oversizedStepDownSince.delete(current);
     current.drainListener = undefined;
     if (current.tickTimer !== undefined) {
       clearInterval(current.tickTimer);

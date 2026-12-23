@@ -2397,8 +2397,27 @@ final class RemoteDesktopUdpReassembler {
         }
 
         if partials[chunk.frameSeq] == nil && partials.count >= maxInFlightFrames {
-            if let oldestKey = partials.min(by: { $0.value.createdAtNs < $1.value.createdAtNs })?.key {
-                partials.removeValue(forKey: oldestKey)
+            let incomingIsTile = (chunk.frameSeq & remoteDesktopTileSeqFlag) != 0
+            // Priority 1: evict oldest in-flight png_tile entry first.
+            var evictKey = partials
+                .filter { ($0.key & remoteDesktopTileSeqFlag) != 0 }
+                .min(by: { $0.value.createdAtNs < $1.value.createdAtNs })?.key
+            if evictKey == nil {
+                // Admission guard: never let optional png_tile evict any video frame.
+                if incomingIsTile {
+                    return nil
+                }
+                // Priority 2: incoming video frame evicts oldest non-keyframe first.
+                evictKey = partials
+                    .filter { $0.value.keyHint != true }
+                    .min(by: { $0.value.createdAtNs < $1.value.createdAtNs })?.key
+            }
+            if evictKey == nil {
+                // Priority 3: all slots are incomplete keyframes; evict the oldest.
+                evictKey = partials.min(by: { $0.value.createdAtNs < $1.value.createdAtNs })?.key
+            }
+            if let evictKey {
+                partials.removeValue(forKey: evictKey)
             }
         }
         partials[chunk.frameSeq] = entry

@@ -1667,8 +1667,9 @@ export class RemoteDesktopUdpTransport {
   #lastUdpAckedSeq = -1;
   #peerMaxDatagramBytes = REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES;
   #effectiveMaxDatagramBytes = REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES;
-  readonly #mtuBlackholedPeers = new Set<string>();
-  #recentExtendedMtuNackChunks = 0;
+  static readonly #MTU_BLACKHOLE_COOLDOWN_MS = 60_000;
+  readonly #mtuBlackholedPeers = new Map<string, number>();
+  readonly #recentExtendedMtuNackSet = new Set<number>();
   #recentExtendedMtuNackWindowStart = 0;
   readonly #penalizedPeers = new Map<string, { untilMs: number; strikes: number }>();
   #watchdogTimer: ReturnType<typeof setInterval> | undefined;
@@ -2072,6 +2073,7 @@ export class RemoteDesktopUdpTransport {
       const now = this.#now();
       this.#lastVerifiedAt = now;
       this.#lastMediaProgressAt = now;
+      this.#recentExtendedMtuNackSet.clear();
       if (this.#peer) {
         this.#penalizedPeers.delete(this.#peer.address.trim().toLowerCase());
       }
@@ -2556,11 +2558,24 @@ export class RemoteDesktopUdpTransport {
    * Immediately steps effective outbound UDP datagram size back down to `1200 B` baseline
    * (RFC 8899 blackhole recovery) without tearing down the active P2P session.
    */
+  #isPeerMtuBlackholed(peerKey: string, now: number): boolean {
+    const expiresAt = this.#mtuBlackholedPeers.get(peerKey);
+    if (expiresAt === undefined) return false;
+    if (now >= expiresAt) {
+      this.#mtuBlackholedPeers.delete(peerKey);
+      return false;
+    }
+    return true;
+  }
+
   stepDownToBaselineMtu(): void {
     if (this.#peer) {
-      this.#mtuBlackholedPeers.add(`${this.#peer.address}:${this.#peer.port}`);
+      this.#mtuBlackholedPeers.set(
+        `${this.#peer.address}:${this.#peer.port}`,
+        this.#now() + RemoteDesktopUdpTransport.#MTU_BLACKHOLE_COOLDOWN_MS,
+      );
     }
-    this.#recentExtendedMtuNackChunks = 0;
+    this.#recentExtendedMtuNackSet.clear();
     this.#setEffectiveMaxDatagramBytes(REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES);
   }
 
@@ -3391,12 +3406,15 @@ export class RemoteDesktopUdpTransport {
       ) {
         if (nowNack - this.#recentExtendedMtuNackWindowStart > 1_200) {
           this.#recentExtendedMtuNackWindowStart = nowNack;
-          this.#recentExtendedMtuNackChunks = 0;
+          this.#recentExtendedMtuNackSet.clear();
         }
-        this.#recentExtendedMtuNackChunks += missingRefs.length;
+        for (const ref of missingRefs) {
+          if (this.#recentExtendedMtuNackSet.size >= 64) break;
+          this.#recentExtendedMtuNackSet.add(ref.frameSeq * 4096 + ref.chunkIndex);
+        }
         if (
-          this.#recentExtendedMtuNackChunks >= 14 ||
-          (this.#recentExtendedMtuNackChunks >= 8 && nowNack - this.#lastMediaProgressAt >= 180)
+          this.#recentExtendedMtuNackSet.size >= 16 &&
+          nowNack - this.#lastMediaProgressAt >= 200
         ) {
           this.stepDownToBaselineMtu();
         }
@@ -3504,14 +3522,14 @@ export class RemoteDesktopUdpTransport {
       if (!wasActive || peerChanged) {
         this.#lastMediaProgressAt = now;
         if (peerChanged) {
-          this.#recentExtendedMtuNackChunks = 0;
+          this.#recentExtendedMtuNackSet.clear();
           this.#setEffectiveMaxDatagramBytes(REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES);
         }
       }
       if (
         verified.verifiedMaxDatagramBytes !== undefined &&
         msg.length <= REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES &&
-        !this.#mtuBlackholedPeers.has(peerKey)
+        !this.#isPeerMtuBlackholed(peerKey, now)
       ) {
         this.#setEffectiveMaxDatagramBytes(verified.verifiedMaxDatagramBytes);
       }
@@ -3530,10 +3548,10 @@ export class RemoteDesktopUdpTransport {
             )
           : undefined;
       const reportedEffectiveMtu =
-        echoBytes === undefined && this.#peerMaxDatagramBytes > REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES
-          ? this.#mtuBlackholedPeers.has(peerKey)
-            ? REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES
-            : this.#effectiveMaxDatagramBytes
+        echoBytes === undefined &&
+        this.#peerMaxDatagramBytes > REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES &&
+        this.#isPeerMtuBlackholed(peerKey, now)
+          ? REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES
           : undefined;
       this.#sendPong(cleanAddr, rinfo.port, verified.clientSeq, rxSocket, echoBytes, reportedEffectiveMtu);
     }
