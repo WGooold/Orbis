@@ -447,6 +447,22 @@ const CONTENT_JS = String.raw`
     const node = document.querySelector('[aria-label*="Google Account"], [aria-label*="Google 账号"], [data-email]');
     return node ? node.getAttribute("data-email") || node.getAttribute("aria-label") || "" : "";
   }
+  function isGuestPage() {
+    if (getAccount()) return false;
+    return Array.from(document.querySelectorAll('a, button, [role="button"]')).some(node =>
+      visible(node) && /^(?:登录|Sign\s*in)$/iu.test(text(node))
+    );
+  }
+  async function dismissOverlays() {
+    const active = document.activeElement || document.body || document;
+    active.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true }));
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true }));
+    const backdrops = Array.from(document.querySelectorAll('.cdk-overlay-backdrop.cdk-overlay-backdrop-showing, .cdk-overlay-backdrop')).filter(visible);
+    for (const backdrop of backdrops) {
+      backdrop.click();
+      await sleep(80);
+    }
+  }
   function scanPassiveMcps() {
     for (const chip of document.querySelectorAll('[data-mention], mat-chip, .mat-mdc-chip, [class*="mention"]')) {
       if (visible(chip)) recordDiscoveredMcp(text(chip));
@@ -526,6 +542,7 @@ const CONTENT_JS = String.raw`
     insertTextAtEnd(node, value);
   }
   async function selectExecutionMode(mode) {
+    if (isGuestPage()) return;
     const target = mode === "chat" ? "chat" : "task";
     const taskRe = /(?:^|[\s·•])(?:任务模式|任务|task\s*mode|tasks|agent\s*mode|agent)(?:$|[\s·•])/iu;
     const chatRe = /(?:^|[\s·•])(?:对话模式|对话|chat\s*mode|chat)(?:$|[\s·•])/iu;
@@ -566,7 +583,7 @@ const CONTENT_JS = String.raw`
           item.click();
           await sleep(150);
         } else {
-          document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+          await dismissOverlays();
         }
       }
       return;
@@ -583,9 +600,8 @@ const CONTENT_JS = String.raw`
     if (activeTask) { activeTask.click(); await sleep(150); }
   }
   async function selectModel(model) {
-    if (!model) return;
+    if (!model || model === "auto") return;
     const tierPatterns = {
-      auto: [/自动|\bauto\b/i],
       fast: [/快速|\bfast\b|\bflash\b/i],
       thinking: [/思考|\bthinking\b|\breason/i],
       pro: [/\bpro\b/i],
@@ -600,7 +616,7 @@ const CONTENT_JS = String.raw`
     ];
     let button = first(triggerSelectors);
     if (!button) {
-      const modelLabelRe = /auto|自动|fast|快速|flash|thinking|思考|\bpro\b|2\.5|3\.0|gemini|model|模型/i;
+      const modelLabelRe = /fast|快速|flash|thinking|思考|\bpro\b|2\.5|3\.0|gemini|model|模型/i;
       const composerRoot = first(SELECTORS.composer)?.closest("form, .input-area-container, [data-test-id*='composer']") || document;
       button = Array.from(composerRoot.querySelectorAll('[aria-haspopup="menu"], [aria-haspopup="listbox"], button, [role="button"]'))
         .find(node => visible(node) && modelLabelRe.test(labelOf(node)))
@@ -610,7 +626,6 @@ const CONTENT_JS = String.raw`
     if (!button) return;
     const currentLabel = labelOf(button);
     if (variants.some(pattern => pattern.test(currentLabel))) return;
-    if (model === "auto" && !/fast|快速|flash|thinking|思考|\bpro\b/i.test(currentLabel)) return;
     button.click();
     await sleep(220);
     const menuItems = Array.from(document.querySelectorAll(
@@ -620,13 +635,16 @@ const CONTENT_JS = String.raw`
       const choice = menuItems.find(node => pattern.test(labelOf(node)));
       if (choice) {
         const alreadySelected = choice.getAttribute("aria-checked") === "true" || choice.getAttribute("aria-selected") === "true";
-        if (!alreadySelected) choice.click();
-        else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-        await sleep(140);
+        if (!alreadySelected) {
+          choice.click();
+          await sleep(140);
+        } else {
+          await dismissOverlays();
+        }
         return;
       }
     }
-    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await dismissOverlays();
   }
   async function selectThinking(level) {
     if (!level || level === "auto") return;
@@ -639,13 +657,15 @@ const CONTENT_JS = String.raw`
     trigger.click(); await sleep(150);
     const pattern = level === "high" ? /high|deep|深度/i : /standard|normal|标准/i;
     const choice = Array.from(document.querySelectorAll('[role="menuitem"],[role="option"],button')).find(node => visible(node) && pattern.test(labelOf(node)));
-    if (choice) choice.click(); else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    if (choice) choice.click(); else await dismissOverlays();
   }
   async function attachMcpMentions(composer, mcpHandles) {
+    await dismissOverlays();
     clearComposer(composer);
+    if (isGuestPage()) return;
     const handles = Array.isArray(mcpHandles) ? mcpHandles.map(item => String(item || "").trim()).filter(Boolean) : [];
     if (!handles.length) return;
-    const optionSelector = '[role="listbox"] [role="option"], mat-option, .mat-mdc-option, [data-test-id*="mention"], [role="menuitem"]';
+    const optionSelector = '[role="listbox"] [role="option"], mat-option, .mat-mdc-option, [data-test-id*="mention"]';
     for (const handle of handles) {
       const cleanHandle = handle.replace(/^@+/, "").trim();
       if (!cleanHandle) continue;
@@ -666,7 +686,7 @@ const CONTENT_JS = String.raw`
         matched.click();
         await sleep(120);
       } else {
-        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        await dismissOverlays();
         insertTextAtEnd(composer, " ");
       }
     }
@@ -710,11 +730,25 @@ const CONTENT_JS = String.raw`
       const prompt = workspace + String(task.prompt || "");
       await attachMcpMentions(composer, task.mcpHandles || []);
       insertTextAtEnd(composer, prompt);
-      await sleep(100);
-      const send = first(SELECTORS.sendButton);
+      await dismissOverlays();
+      await sleep(120);
+      let send = first(SELECTORS.sendButton);
+      if (!send) {
+        focusClearSet(composer, prompt);
+        await sleep(120);
+        send = first(SELECTORS.sendButton);
+      }
       if (!send) throw new Error("send_button_unavailable");
       const attemptedAt = Date.now();
       send.click();
+      await sleep(900);
+      if (!isGenerating() && queryCount("user-query") < beforeUsers + 1) {
+        await dismissOverlays();
+        composer.focus();
+        const retrySend = first(SELECTORS.sendButton);
+        if (retrySend) retrySend.click();
+        else composer.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
+      }
       let previous = "", stable = 0, responseText = "", thinkingText = "", settled = false;
       let latestMedia = [];
       while (Date.now() - attemptedAt < Math.max(30000, Number(task.timeoutMs) || 300000)) {
