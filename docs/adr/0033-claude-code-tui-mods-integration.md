@@ -69,7 +69,7 @@ Claude Code 已公开 Mods：通过插件加载 JavaScript/TypeScript 函数，�
 
 审批和问题通过官方 Hook 的结构化请求与响应作用于当前原生调用，回答由原生生命周期裁决。手机缺席或结果未知时保留原生处理和核对路径。
 
-PermissionRequest 按 hook 进程关联请求；PreToolUse 处理 AskUserQuestion。当前 notes 类问题交由原生界面回答，远程 Hook 的真实 TUI 兼容性仍待验收。配置超时依次为 Host 570 秒、插件脚本 590 秒、Hook 600 秒。新版插件与 Host 之间的 AskUserQuestion 改为两端竞答，见 §21。
+PermissionRequest 按 hook 进程关联请求；PreToolUse 处理 AskUserQuestion。当前 notes 类问题交由原生界面回答，远程 Hook 的真实 TUI 兼容性仍待验收。配置超时依次为 Host 570 秒、插件脚本 590 秒、Hook 600 秒。新版插件与 Host 之间的 AskUserQuestion 改为两端竞答，见 §21；`0.1.15` 起 `PermissionRequest` 进一步迁入插件进程内 20 秒分片长轮询并清空 `classic-hooks.json` 外部 Node 命令依赖，见 §23 与 [ADR-0132](0132-claude-code-remote-interactions-and-compact-v2-hardening.md)。
 
 ### 5. 通道、安全与恢复边界
 
@@ -143,7 +143,7 @@ Claude 通过来源适配、Registry、版本化同步与 App 镜像接入统一
 ### 14. 从 App 启动时登记所选项目的信任（2026-11-01）
 
 - 从 App 启动 Claude 时，所选项目的启动准备包含目录级信任。两个真实 TUI 均停在 workspace trust 对话框，尚未执行插件 `session.start`；Host loopback 正常监听。App 启动操作授权所选项目，启动准备据此登记目录级信任。
-- 采用官方 [Permissions / workspace trust](https://code.claude.com/docs/en/permissions.md#what-runs-before-you-trust-a-folder) 公开的 `projects["<path>"].hasTrustDialogAccepted=true`；默认文件为 `~/.claude.json`，显式 `CLAUDE_CONFIG_DIR` 下为该目录的 `.claude.json`，位置依据 [Claude directory](https://code.claude.com/docs/en/claude-directory.md)。这是项目内容信任，不修改工具权限模式、工具 allowlist、MCP 审批或 Mods 策略，不传 `--dangerously-skip-permissions`，不模拟按键。
+- 采用官方 [Permissions / workspace trust](https://code.claude.com/docs/en/permissions.md#what-runs-before-you-trust-a-folder) 公开的 `projects["<path>"].hasTrustDialogAccepted=true`；默认文件为 `~/.claude.json`，显式 `CLAUDE_CONFIG_DIR` 下为该目录的 `.claude.json`，位置依据 [Claude directory](https://code.claude.com/docs/en/claude-directory.md)。这是项目内容信任，不修改工具 allowlist、MCP 审批或 Mods 策略，不传 `--dangerously-skip-permissions`，不模拟按键（第三方网关且未显式配置 `permissions.defaultMode` 时启动器补充 `--permission-mode manual` 的后续规则见 §23 与 [ADR-0132](0132-claude-code-remote-interactions-and-compact-v2-hardening.md)）。
 - 路径先 realpath；仓库子目录使用 Git 根，linked worktree 使用主 checkout，嵌套仓库保留独立身份；清理继承的 `GIT_*`，Git 解析失败时停止启动。非仓库使用所选目录，不持久授权主目录或磁盘根目录。自定义配置目录同时传入一次性脚本，避免记录和 TUI 实际读取的配置不一致。
 - 只合并目标项目的信任字段，保留未知字段、账号、MCP 与其他项目；已信任时不重写。Orbis 并发写入串行化，原子替换前复读检测原生进程修改并有限重试；损坏 JSON、错误结构或占用时报错且不开终端。此检测不宣称对不遵循 Orbis 锁的外部写入提供跨进程 CAS。现有配置符号链接保留。
 - 关联 ADR-0051 V12、V17–V18：信任记录和终端启动均不冒充连接成功，仍等待真实 hello 才完成 App 的会话操作。未改手机画面、动画或状态投影。
@@ -227,6 +227,15 @@ Claude Code 2.1.326 起，已识别的 Manual 主会话收到 `PermissionRequest
 请求按 runtime、extension、请求 ID、有效期与会话连接代次校验；断线、超时与电脑接管沿用原生处理路径。子 Agent、计划切换提示、模式未知或较旧版本继续显示原二选一。手机复用已发布的 `select` 事件和响应，不增协议字段；经典 Hook 原样透传，旧 Host 保留二选一。
 
 验证见 [Hook 单测](../../packages/host/src/claude-hook-bridge.test.ts)、[加密设备链路](../../packages/host/src/host-service.test.ts) 和 `.artifacts/claude-permission-approval-20261122/`。真实 Claude 2.1.326 隔离会话用新 Host 搭配同版及 Host 0.1.24 内置插件均确认模式变化与下一次免审批写入；回退到 Host 0.1.24 或配 Claude 2.1.325 时仍只允许当前工具。未部署，手机真机操作待用户验证。
+
+### 23. 零 Node 进程内长轮询审批、离线挂起保留与 compact-v2 权限硬化（2026-12-23）
+
+完整根因、契约（`CLAUDE-REMOTE-01`–`05`）与 `Claude Code v2.1.352` 实机级回归见 [ADR-0132](0132-claude-code-remote-interactions-and-compact-v2-hardening.md)（合入 `main` @ `083a96f4`）：
+
+- **零 Node 进程内分片长轮询（`claude-mod@0.1.15`）**：清空 `hooks/classic-hooks.json` 的外部 `node` 子进程命令 Hook，改由 `register.ts` 直接监听 `classic.PermissionRequest`，以 20 秒分片长轮询（`_orbis_client_id` / `_orbis_poll_ms` / `orbisPendingRequestId` / `_orbis_resume_id`）、Host 10 秒换窗宽限期及 `next.signal` 中止联动 `_orbis_abort_client_id` 完成审批与即时撤卡，支持无 `node` `PATH` 的官方独立二进制 Claude Code。
+- **配对手机短暂离线挂起保留**：`ClaudeHookBridge` 区分 `canAwaitRemoteDevice`（存在未吊销配对设备）与 `hasRemoteDevice`（当前有活跃连接），锁屏或切后台期间保留非阻塞的 `PermissionRequest` 与竞答 `AskUserQuestion`，重连即见；阻塞式旧 `PreToolUse` 在离线时仍立即放行。
+- **第三方网关默认 `--permission-mode manual` 与 `auto` 模式 `Shift+Tab` 指引**：生效端点为非官方网关且各层配置均未指定 `permissions.defaultMode` 时，`TerminalClaudeLauncher` 自动传 `--permission-mode manual`；电脑手开 `auto` 会话卡在本地确认时，TUI 状态栏与 iOS/Android 会话页同步提示按 `Shift+Tab` 切回手机审批。
+- **`compact-v2` 权限胶囊与防误降级**：`ClaudeModsBridge` 与 `AgentStateFacts` 为只读 `permissionManagement` 同步投影 `ready` 态 `permissions` 领域；`HostService` 在未知作用域错误快照回显 `stateFormat`，iOS 拦截 `launch:` 占位订阅，且 iOS/Android 均不再因携带 `error` 的快照误降级 `compact-v2`。
 
 ## Alternatives not selected
 
