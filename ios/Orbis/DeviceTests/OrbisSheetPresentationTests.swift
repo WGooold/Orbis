@@ -1,5 +1,7 @@
+import CoreMedia
 import SwiftUI
 import UIKit
+import VideoToolbox
 import XCTest
 @testable import Orbis
 
@@ -235,5 +237,138 @@ import XCTest
         try await until("dismissing first cascades cleanup to second") {
             root.presentedViewController == nil && state.firstDismissed && state.secondDismissed
         }
+    }
+
+    func testRemoteDesktopCanvasUIViewPreservesLosslessTilesAcrossPreLayoutAndImmersiveFullscreenRemount() async throws {
+        // Encode a real 128x72 H.264 IDR + P-frame via VideoToolbox so UIKit AVSampleBufferDisplayLayer + CALayer tiles run end-to-end!
+        var sessionOpt: VTCompressionSession?
+        XCTAssertEqual(
+            VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                width: 128,
+                height: 72,
+                codecType: kCMVideoCodecType_H264,
+                encoderSpecification: nil,
+                imageBufferAttributes: nil,
+                compressedDataAllocator: nil,
+                outputCallback: nil,
+                refcon: nil,
+                compressionSessionOut: &sessionOpt
+            ),
+            noErr
+        )
+        let vt = try XCTUnwrap(sessionOpt)
+        defer { VTCompressionSessionInvalidate(vt) }
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTCompressionSessionPrepareToEncodeFrames(vt)
+
+        var annexBFrames: [Data] = []
+        for idx in 0..<2 {
+            var pbOpt: CVPixelBuffer?
+            CVPixelBufferCreate(kCFAllocatorDefault, 128, 72, kCVPixelFormatType_32BGRA, nil, &pbOpt)
+            let pb = try XCTUnwrap(pbOpt)
+            CVPixelBufferLockBaseAddress(pb, [])
+            if let base = CVPixelBufferGetBaseAddress(pb) {
+                memset(base, Int32(32 + idx * 80), CVPixelBufferGetBytesPerRow(pb) * 72)
+            }
+            CVPixelBufferUnlockBaseAddress(pb, [])
+            let props: [CFString: Any]? = idx == 0 ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] : nil
+            let pts = CMTime(value: Int64(idx), timescale: 30)
+            VTCompressionSessionEncodeFrame(vt, imageBuffer: pb, presentationTimeStamp: pts, duration: .invalid, frameProperties: props as CFDictionary?, infoFlagsOut: nil) { st, _, sb in
+                guard st == noErr, let sb, CMSampleBufferDataIsReady(sb) else { return }
+                var out = Data()
+                let sc: [UInt8] = [0, 0, 0, 1]
+                if let fmt = CMSampleBufferGetFormatDescription(sb) {
+                    var sps: UnsafePointer<UInt8>?; var spsLen = 0
+                    if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: &sps, parameterSetSizeOut: &spsLen, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr, let sps {
+                        out.append(contentsOf: sc); out.append(sps, count: spsLen)
+                    }
+                    var pps: UnsafePointer<UInt8>?; var ppsLen = 0
+                    if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: 1, parameterSetPointerOut: &pps, parameterSetSizeOut: &ppsLen, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr, let pps {
+                        out.append(contentsOf: sc); out.append(pps, count: ppsLen)
+                    }
+                }
+                if let bb = CMSampleBufferGetDataBuffer(sb) {
+                    var total = 0; var rawPtr: UnsafeMutablePointer<Int8>?
+                    if CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &total, dataPointerOut: &rawPtr) == kCMBlockBufferNoErr, let rawPtr {
+                        let bytes = UnsafeRawPointer(rawPtr).assumingMemoryBound(to: UInt8.self)
+                        var off = 0
+                        while off + 4 <= total {
+                            let len = (Int(bytes[off]) << 24) | (Int(bytes[off + 1]) << 16) | (Int(bytes[off + 2]) << 8) | Int(bytes[off + 3])
+                            off += 4
+                            guard len > 0, off + len <= total else { break }
+                            out.append(contentsOf: sc); out.append(bytes.advanced(by: off), count: len)
+                            off += len
+                        }
+                    }
+                }
+                if !out.isEmpty { annexBFrames.append(out) }
+            }
+            VTCompressionSessionCompleteFrames(vt, untilPresentationTimeStamp: pts)
+        }
+        XCTAssertEqual(annexBFrames.count, 2)
+
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16))
+        let pngData = try XCTUnwrap(renderer.image { ctx in
+            UIColor.systemGreen.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+        }.pngData())
+
+        let controller = RemoteDesktopController()
+        controller.updateNegotiatedHostFeatures([hostRemoteDesktopFeature, hostRemoteDesktopLosslessFeature, hostUdpDplpmtudFeature])
+        controller.isReady = { true }
+        controller.send = { _ in true }
+        XCTAssertTrue(controller.startSession(displayId: "disp-sim"))
+        let sid = try XCTUnwrap(controller.activeSessionId)
+        defer { controller.stopSession(sendStop: false) }
+
+        // 1. Mount Portrait RemoteDesktopCanvasUIView BEFORE layout (`frame == .zero`, `bounds == .zero`)!
+        let portraitCanvas = RemoteDesktopCanvasUIView(frame: .zero)
+        portraitCanvas.bind(controller: controller) { _ in }
+
+        let idrBytes = try RemoteDesktopMediaFrame(codec: .h264, keyframe: true, width: 128, height: 72, scalePercent: 100, seq: 21, timestampMs: 100, data: annexBFrames[0]).encode()
+        controller.consumeArtifactChunk(ArtifactChunk(runtimeId: remoteDesktopBinaryRuntimeId, transferId: sid, offset: 21, bytes: idrBytes))
+        try await until("decoded H.264 IDR seq=21") { controller.latestDecodedFrame?.seq == 21 }
+
+        for (idx, xOff) in [0, 64].enumerated() {
+            let tileSeq = UInt32(idx + 1)
+            let tilePayload = try RemoteDesktopLosslessTilePayload(baseVideoSeq: 21, tileX: xOff, tileY: 0, tileW: 64, tileH: 36, pngData: pngData).encode()
+            let tileMedia = try RemoteDesktopMediaFrame(codec: .h264, isLosslessTile: true, keyframe: false, width: 128, height: 72, scalePercent: 100, seq: remoteDesktopTileSeqFlag | tileSeq, timestampMs: 280, data: tilePayload).encode()
+            controller.consumeArtifactChunk(ArtifactChunk(runtimeId: remoteDesktopBinaryRuntimeId, transferId: sid, offset: Int64(remoteDesktopTileSeqFlag | tileSeq), bytes: tileMedia))
+        }
+        try await until("2 lossless tiles retained even while portraitCanvas.bounds == .zero") {
+            portraitCanvas.activeLosslessTileLayerFrames.count == 2
+        }
+
+        // Now complete Portrait UIKit layout (384x216 -> 3x scale of 128x72) and verify non-zero positioned CALayers!
+        portraitCanvas.frame = CGRect(x: 0, y: 0, width: 384, height: 216)
+        portraitCanvas.layoutIfNeeded()
+        let portraitFrames = portraitCanvas.activeLosslessTileLayerFrames
+        XCTAssertEqual(portraitFrames.count, 2)
+        XCTAssertEqual(portraitFrames[0], CGRect(x: 0, y: 0, width: 192, height: 108))
+        XCTAssertEqual(portraitFrames[1], CGRect(x: 192, y: 0, width: 192, height: 108))
+
+        // 2. Simulate Fullscreen (`isImmersive = true`) SwiftUI branch switch: dismantle portrait UIView -> mount fresh immersive UIView!
+        portraitCanvas.unbind()
+        XCTAssertTrue(portraitCanvas.activeLosslessTileLayerFrames.isEmpty)
+
+        let immersiveCanvas = RemoteDesktopCanvasUIView(frame: .zero)
+        immersiveCanvas.bind(controller: controller) { _ in }
+        XCTAssertEqual(immersiveCanvas.activeLosslessTileLayerFrames.count, 2)
+        immersiveCanvas.frame = CGRect(x: 0, y: 0, width: 768, height: 432) // 6x scale of 128x72 in Fullscreen landscape!
+        immersiveCanvas.layoutIfNeeded()
+        let immersiveFrames = immersiveCanvas.activeLosslessTileLayerFrames
+        XCTAssertEqual(immersiveFrames.count, 2)
+        XCTAssertEqual(immersiveFrames[0], CGRect(x: 0, y: 0, width: 384, height: 216))
+        XCTAssertEqual(immersiveFrames[1], CGRect(x: 384, y: 0, width: 384, height: 216))
+
+        // 3. Deliver next H.264 delta P-frame `seq = 22` -> immersiveCanvas & controller clear stale lossless tiles atomically!
+        let deltaBytes = try RemoteDesktopMediaFrame(codec: .h264, keyframe: false, width: 128, height: 72, scalePercent: 100, seq: 22, timestampMs: 320, data: annexBFrames[1]).encode()
+        controller.consumeArtifactChunk(ArtifactChunk(runtimeId: remoteDesktopBinaryRuntimeId, transferId: sid, offset: 22, bytes: deltaBytes))
+        try await until("delta frame seq=22 clears lossless tile layers") {
+            controller.latestDecodedFrame?.seq == 22 && immersiveCanvas.activeLosslessTileLayerFrames.isEmpty
+        }
+        immersiveCanvas.unbind()
     }
 }

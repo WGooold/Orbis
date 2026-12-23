@@ -2468,6 +2468,35 @@ internal class RemoteDesktopUdpClient(
         }
     }
 
+    val verifiedMtuBytes: Int
+        get() = verifiedMaxDatagramBytes
+
+    internal fun setVerifiedMtuForTesting(mtuBytes: Int) {
+        verifiedMaxDatagramBytes = mtuBytes.coerceIn(ORBU_MAX_DATAGRAM_BYTES, ORBU_MAX_EXTENDED_DATAGRAM_BYTES)
+        onVerifiedMtuChanged(verifiedMaxDatagramBytes)
+    }
+
+    fun stepDownToBaselineMtu() {
+        val hadElevatedMtu = verifiedMaxDatagramBytes > ORBU_MAX_DATAGRAM_BYTES
+        verifiedMaxDatagramBytes = ORBU_MAX_DATAGRAM_BYTES
+        pendingMtuProbe = null
+        mtuProbingComplete = true
+        if (hadElevatedMtu) {
+            onVerifiedMtuChanged(ORBU_MAX_DATAGRAM_BYTES)
+            val activeSock = verifiedSocket?.takeIf { !it.isClosed } ?: socket?.takeIf { !it.isClosed }
+            val peer = verifiedPeer
+            if (activeSock != null && peer != null && signaledActive.get() && !closed.get()) {
+                runCatching {
+                    txExecutor.execute {
+                        if (!closed.get() && !activeSock.isClosed && signaledActive.get()) {
+                            sendImmediateProbeTo(activeSock, peer)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun mtuStepsForPeer(peer: SocketAddress?): List<Int> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return emptyList()
         val offerMax = currentOffer?.maxUdpDatagramBytes ?: return emptyList()

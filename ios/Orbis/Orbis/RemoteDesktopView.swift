@@ -4436,12 +4436,16 @@ private struct RemoteDesktopCanvasRepresentable: UIViewRepresentable {
     }
 }
 
-private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
+final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     private let contentContainer = UIView()
     private let imageLayer = CALayer()
     private let videoLayer = AVSampleBufferDisplayLayer()
     private let tileOverlayLayer = CALayer()
     private let cursorView = RemoteDesktopCursorOverlayUIView()
+
+    var activeLosslessTileLayerFrames: [CGRect] {
+        activeLosslessTiles.map { $0.layer.frame }
+    }
 
     private struct ActiveLosslessTileEntry {
         let baseVideoSeq: UInt32
@@ -4607,6 +4611,14 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
            let latest = controller.latestDecodedFrame,
            latest.sessionId == activeSid {
             renderDecodedFrame(latest)
+            if latest.codec == .h264,
+               controller.activeLosslessTileBaseVideoSeq == latest.seq,
+               !controller.activeLosslessTiles.isEmpty {
+                for cachedTile in controller.activeLosslessTiles
+                where cachedTile.sessionId == activeSid && cachedTile.baseVideoSeq == latest.seq {
+                    renderLosslessTile(cachedTile)
+                }
+            }
         } else if let existingImage = controller.latestFrameImage {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -4741,7 +4753,6 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
             return
         }
         let fitted = fittedRect
-        guard fitted.width > 0, fitted.height > 0 else { return }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -4787,14 +4798,19 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
         sub.magnificationFilter = .trilinear
         sub.minificationFilter = .trilinear
         sub.contents = tile.cgImage
-        let sx = fitted.width / CGFloat(tile.canvasWidth)
-        let sy = fitted.height / CGFloat(tile.canvasHeight)
-        sub.frame = CGRect(
-            x: CGFloat(tile.tileX) * sx,
-            y: CGFloat(tile.tileY) * sy,
-            width: CGFloat(tile.tileW) * sx,
-            height: CGFloat(tile.tileH) * sy
-        )
+        if fitted.width > 0, fitted.height > 0 {
+            let sx = fitted.width / CGFloat(tile.canvasWidth)
+            let sy = fitted.height / CGFloat(tile.canvasHeight)
+            sub.frame = CGRect(
+                x: CGFloat(tile.tileX) * sx,
+                y: CGFloat(tile.tileY) * sy,
+                width: CGFloat(tile.tileW) * sx,
+                height: CGFloat(tile.tileH) * sy
+            )
+        } else {
+            sub.frame = .zero
+            setNeedsLayout()
+        }
         tileOverlayLayer.addSublayer(sub)
         activeLosslessTiles.append(ActiveLosslessTileEntry(
             baseVideoSeq: tile.baseVideoSeq,

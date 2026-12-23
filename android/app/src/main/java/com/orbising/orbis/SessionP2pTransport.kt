@@ -104,7 +104,8 @@ internal class SessionP2pKcp(
     private val ackList = ArrayDeque<AckEntry>()
     private val outBuf = ByteArray(SESSION_P2P_KCP_MAX_MTU)
 
-    private var sndUna = 0
+    var sndUna: Int = 0
+        private set
     private var sndNxt = 0
     private var rcvNxt = 0
     private var ssthresh = max(KCP_THRESH_MIN, sndWnd / 2)
@@ -590,6 +591,105 @@ private fun decodeP2pCandidatesArray(arr: JsonArray?): List<RemoteDesktopUdpCand
     }
 }
 
+internal const val SESSION_P2P_ACTIVE_STALL_MS = 2_400L
+internal const val SESSION_P2P_MTU_STEPDOWN_STALL_MS = 1_080L
+internal const val SESSION_P2P_OVERSIZED_IN_FLIGHT_GRACE_MS = 650L
+
+internal enum class SessionP2pStallAction {
+    NONE,
+    STEP_DOWN_MTU,
+    FAIL_MTU_BLACKHOLE,
+    FAIL_ACTIVE_STALL,
+}
+
+/**
+ * Tracks KCP `sndUna` uplink ACK forward-progress and post-step-down oversized in-flight escape,
+ * mirroring Host `SessionP2pManager` so asymmetric / mid-session `>1200 B` uplink MTU blackholes
+ * step down to `1200 B` at `1,080 ms` and fail over cleanly even while Host is streaming inbound packets.
+ */
+internal class SessionP2pOutboundStallTracker {
+    var outboundStallSinceMs: Long? = null
+        private set
+    var trackedSndUna: Int = 0
+        private set
+    var oversizedInFlightSinceMs: Long? = null
+        private set
+
+    fun reset() {
+        outboundStallSinceMs = null
+        trackedSndUna = 0
+        oversizedInFlightSinceMs = null
+    }
+
+    fun onVerifiedMtuUpdated(hasOversizedInFlight: Boolean, nowMs: Long) {
+        if (hasOversizedInFlight) {
+            if (oversizedInFlightSinceMs == null) {
+                oversizedInFlightSinceMs = nowMs
+            }
+        } else {
+            oversizedInFlightSinceMs = null
+        }
+    }
+
+    fun noteInboundProgress(
+        pendingBytes: Int,
+        sndUna: Int,
+        hasOversizedInFlight: Boolean,
+        nowMs: Long,
+    ) {
+        if (!hasOversizedInFlight) {
+            oversizedInFlightSinceMs = null
+        }
+        if (pendingBytes <= 0) {
+            outboundStallSinceMs = null
+            trackedSndUna = sndUna
+        } else if (outboundStallSinceMs == null || sndUna != trackedSndUna) {
+            trackedSndUna = sndUna
+            outboundStallSinceMs = nowMs
+        }
+    }
+
+    fun evaluate(
+        pendingBytes: Int,
+        sndUna: Int,
+        hasOversizedInFlight: Boolean,
+        verifiedMtuBytes: Int,
+        nowMs: Long,
+    ): SessionP2pStallAction {
+        val oversizedSince = oversizedInFlightSinceMs
+        if (oversizedSince != null) {
+            if (!hasOversizedInFlight) {
+                oversizedInFlightSinceMs = null
+            } else if (nowMs - oversizedSince >= SESSION_P2P_OVERSIZED_IN_FLIGHT_GRACE_MS) {
+                oversizedInFlightSinceMs = null
+                return SessionP2pStallAction.FAIL_MTU_BLACKHOLE
+            }
+        }
+
+        if (pendingBytes <= 0) {
+            outboundStallSinceMs = null
+            trackedSndUna = sndUna
+            return SessionP2pStallAction.NONE
+        }
+
+        val stallSince = outboundStallSinceMs
+        if (stallSince == null || sndUna != trackedSndUna) {
+            trackedSndUna = sndUna
+            outboundStallSinceMs = nowMs
+            return SessionP2pStallAction.NONE
+        }
+
+        val elapsed = nowMs - stallSince
+        if (elapsed >= SESSION_P2P_ACTIVE_STALL_MS) {
+            return SessionP2pStallAction.FAIL_ACTIVE_STALL
+        }
+        if (elapsed >= SESSION_P2P_MTU_STEPDOWN_STALL_MS && verifiedMtuBytes > ORBU_MAX_DATAGRAM_BYTES) {
+            return SessionP2pStallAction.STEP_DOWN_MTU
+        }
+        return SessionP2pStallAction.NONE
+    }
+}
+
 /**
  * Foreground-on-demand Session P2P Direct Transport (`ORBU` AES-256-GCM `kind=8` + `SessionP2pKcp`, ADR-0122).
  * Maintains its own independent `HS1..HS3` E2EE session keys, sequence counters, and `EnvelopeReassembler`.
@@ -621,8 +721,7 @@ internal class SessionP2pTransport(
     private var kcp: SessionP2pKcp? = null
     private var currentOffer: RemoteDesktopUdpOffer? = null
     private var channel: E2eChannel? = null
-    private var lastKcpInboundAtMs: Long = 0L
-    private var oversizedInFlightSinceMs: Long? = null
+    private val stallTracker = SessionP2pOutboundStallTracker()
     private var tickJob: Job? = null
 
     @Volatile
@@ -651,13 +750,10 @@ internal class SessionP2pTransport(
                 if (!closed) {
                     val nextMtu = (verifiedBytes - 36).coerceIn(SESSION_P2P_KCP_DEFAULT_MTU, SESSION_P2P_KCP_MAX_MTU)
                     kcp?.setMtu(nextMtu)
-                    if (kcp?.hasOversizedInFlightSegments() == true) {
-                        if (oversizedInFlightSinceMs == null) {
-                            oversizedInFlightSinceMs = monoMs()
-                        }
+                    val hasOversized = kcp?.hasOversizedInFlightSegments() == true
+                    stallTracker.onVerifiedMtuUpdated(hasOversized, monoMs())
+                    if (hasOversized) {
                         ensureTickLoopLocked()
-                    } else {
-                        oversizedInFlightSinceMs = null
                     }
                 }
             }
@@ -688,6 +784,10 @@ internal class SessionP2pTransport(
     )
 
     private fun monoMs(): Long = System.nanoTime() / 1_000_000L
+
+    internal fun setVerifiedMtuForTesting(mtuBytes: Int) {
+        udpClient.setVerifiedMtuForTesting(mtuBytes)
+    }
 
     fun start() {
         scope.launch {
@@ -748,7 +848,6 @@ internal class SessionP2pTransport(
                     },
                 )
             }
-            lastKcpInboundAtMs = monoMs()
         }
         trace("p2p.offer conv=$convLong hostCandidates=${candidates.size}")
         udpClient.applyOffer(offer)
@@ -825,7 +924,6 @@ internal class SessionP2pTransport(
             if (closed || handshakeStarted) return
             val activeKcp = kcp ?: return
             handshakeStarted = true
-            lastKcpInboundAtMs = monoMs()
             trace("p2p.udp.active -> starting HS1 over KCP")
             val hs1 = PlaintextEnvelope.build("hs", hostId, deviceId, hostId, handshake.start())
             if (!sendEnvelopeLocked(hs1)) {
@@ -848,10 +946,12 @@ internal class SessionP2pTransport(
             val activeKcp = kcp ?: return
             val now = monoMs()
             if (!activeKcp.input(compound, now)) return
-            lastKcpInboundAtMs = now
-            if (!activeKcp.hasOversizedInFlightSegments()) {
-                oversizedInFlightSinceMs = null
-            }
+            stallTracker.noteInboundProgress(
+                pendingBytes = activeKcp.pendingBytes,
+                sndUna = activeKcp.sndUna,
+                hasOversizedInFlight = activeKcp.hasOversizedInFlightSegments(),
+                nowMs = now,
+            )
 
             val frames = runCatching {
                 val ordered = activeKcp.recv()
@@ -943,39 +1043,56 @@ internal class SessionP2pTransport(
 
     private fun ensureTickLoopLocked() {
         val activeKcp = kcp ?: return
-        if (closed || (!activeKcp.hasPendingWork() && oversizedInFlightSinceMs == null) || tickJob?.isActive == true) return
+        if (closed || (!activeKcp.hasPendingWork() && stallTracker.oversizedInFlightSinceMs == null) || tickJob?.isActive == true) return
         tickJob = scope.launch {
             while (isActive) {
                 delay(10L)
                 var stallFailure: String? = null
                 val keepRunning = synchronized(lock) {
                     val cur = kcp
-                    if (closed || cur == null || (!cur.hasPendingWork() && oversizedInFlightSinceMs == null)) {
+                    if (closed || cur == null || (!cur.hasPendingWork() && stallTracker.oversizedInFlightSinceMs == null)) {
                         tickJob = null
                         false
                     } else {
                         val now = monoMs()
-                        if (oversizedInFlightSinceMs != null && !cur.hasOversizedInFlightSegments()) {
-                            oversizedInFlightSinceMs = null
-                        }
-                        val activeOversizedSince = oversizedInFlightSinceMs
-                        if (activeOversizedSince != null && now - activeOversizedSince >= 650L) {
-                            oversizedInFlightSinceMs = null
-                            stallFailure = "mtu_blackhole"
-                            false
-                        } else if (cur.pendingBytes > 0 && lastKcpInboundAtMs > 0L && now - lastKcpInboundAtMs >= 2_400L) {
-                            stallFailure = "kcp_active_stall"
-                            false
-                        } else {
-                            cur.flush(now)
-                            if (cur.isDeadLink) {
-                                stallFailure = "kcp_dead_link"
+                        when (
+                            stallTracker.evaluate(
+                                pendingBytes = cur.pendingBytes,
+                                sndUna = cur.sndUna,
+                                hasOversizedInFlight = cur.hasOversizedInFlightSegments(),
+                                verifiedMtuBytes = udpClient.verifiedMtuBytes,
+                                nowMs = now,
+                            )
+                        ) {
+                            SessionP2pStallAction.FAIL_MTU_BLACKHOLE -> {
+                                stallFailure = "mtu_blackhole"
                                 false
-                            } else if (!cur.hasPendingWork() && oversizedInFlightSinceMs == null) {
-                                tickJob = null
+                            }
+                            SessionP2pStallAction.FAIL_ACTIVE_STALL -> {
+                                stallFailure = "kcp_active_stall"
                                 false
-                            } else {
-                                true
+                            }
+                            SessionP2pStallAction.STEP_DOWN_MTU -> {
+                                udpClient.stepDownToBaselineMtu()
+                                cur.flush(now)
+                                if (cur.isDeadLink) {
+                                    stallFailure = "kcp_dead_link"
+                                    false
+                                } else {
+                                    true
+                                }
+                            }
+                            SessionP2pStallAction.NONE -> {
+                                cur.flush(now)
+                                if (cur.isDeadLink) {
+                                    stallFailure = "kcp_dead_link"
+                                    false
+                                } else if (!cur.hasPendingWork() && stallTracker.oversizedInFlightSinceMs == null) {
+                                    tickJob = null
+                                    false
+                                } else {
+                                    true
+                                }
                             }
                         }
                     }
@@ -1019,7 +1136,7 @@ internal class SessionP2pTransport(
         channel = null
         importChannel = null
         kcp = null
-        oversizedInFlightSinceMs = null
+        stallTracker.reset()
         tickJob?.cancel()
         tickJob = null
         frameDecoder.reset()

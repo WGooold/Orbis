@@ -51,6 +51,46 @@ func isLosslessTileCoveredBy(
         && (existingX + existingW) <= (coverX + coverW)
         && (existingY + existingH) <= (coverY + coverH)
 }
+
+func mergeActiveLosslessTile(
+    existingTiles: [RemoteDesktopVideoDecoder.DecodedLosslessTile],
+    activeBaseVideoSeq: UInt32?,
+    incoming: RemoteDesktopVideoDecoder.DecodedLosslessTile
+) -> [RemoteDesktopVideoDecoder.DecodedLosslessTile] {
+    guard incoming.canvasWidth > 0, incoming.canvasHeight > 0 else {
+        return []
+    }
+    var next: [RemoteDesktopVideoDecoder.DecodedLosslessTile]
+    if activeBaseVideoSeq == incoming.baseVideoSeq {
+        next = existingTiles.filter { existing in
+            !isLosslessTileCoveredBy(
+                existingX: existing.tileX,
+                existingY: existing.tileY,
+                existingW: existing.tileW,
+                existingH: existing.tileH,
+                coverX: incoming.tileX,
+                coverY: incoming.tileY,
+                coverW: incoming.tileW,
+                coverH: incoming.tileH
+            )
+        }
+    } else {
+        next = []
+    }
+    let maxBytes = computeMaxActiveLosslessTileBytes(
+        canvasWidth: incoming.canvasWidth,
+        canvasHeight: incoming.canvasHeight
+    )
+    let incomingBytes = max(1, incoming.tileW * incoming.tileH * 4)
+    var totalBytes = next.reduce(0) { $0 + max(1, $1.tileW * $1.tileH * 4) }
+    while !next.isEmpty &&
+        (next.count >= remoteDesktopMaxActiveLosslessTiles || totalBytes + incomingBytes > maxBytes) {
+        let evicted = next.removeFirst()
+        totalBytes = max(0, totalBytes - max(1, evicted.tileW * evicted.tileH * 4))
+    }
+    next.append(incoming)
+    return next
+}
 let remoteDesktopAudioHeaderBytes = 16
 let remoteDesktopMaxFrameBytes = 960 * 1024
 let remoteDesktopMaxAudioPacketBytes = 16 * 1024
@@ -2905,7 +2945,21 @@ final class RemoteDesktopUdpClient {
         let sentAtNs: UInt64
     }
 
-    private var verifiedMaxDatagramBytes: Int = RemoteDesktopUdpPacket.maxDatagramBytes
+    private let verifiedMtuLock = NSLock()
+    private var _verifiedMaxDatagramBytes: Int = RemoteDesktopUdpPacket.maxDatagramBytes
+    private var verifiedMaxDatagramBytes: Int {
+        get {
+            verifiedMtuLock.lock()
+            defer { verifiedMtuLock.unlock() }
+            return _verifiedMaxDatagramBytes
+        }
+        set {
+            verifiedMtuLock.lock()
+            _verifiedMaxDatagramBytes = newValue
+            verifiedMtuLock.unlock()
+        }
+    }
+    var verifiedMtuBytes: Int { verifiedMaxDatagramBytes }
     private var pendingMtuProbe: PendingMtuProbe?
     private var mtuProbingComplete = false
     private var baselineBeRttMs: Int?
@@ -3745,6 +3799,22 @@ final class RemoteDesktopUdpClient {
         qosProbeDeadlineNs = 0
         if notifyBaseline && hadElevatedMtu {
             onVerifiedMtuChanged?(RemoteDesktopUdpPacket.maxDatagramBytes)
+        }
+    }
+
+    func stepDownToBaselineMtu() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let hadElevatedMtu = self.verifiedMaxDatagramBytes > RemoteDesktopUdpPacket.maxDatagramBytes
+            self.verifiedMaxDatagramBytes = RemoteDesktopUdpPacket.maxDatagramBytes
+            self.pendingMtuProbe = nil
+            self.mtuProbingComplete = true
+            if hadElevatedMtu {
+                self.onVerifiedMtuChanged?(RemoteDesktopUdpPacket.maxDatagramBytes)
+                if !self.stopped, self.markedActive, let peer = self.verifiedPeer {
+                    self.sendPing(to: [peer])
+                }
+            }
         }
     }
 
@@ -5279,10 +5349,13 @@ final class RemoteDesktopController: ObservableObject {
     @Published private(set) var fileInputLabel: String?
     @Published private(set) var fileInputProgress: Double?
 
-    /// Non-published latest decoded frame so 24fps frames bypass SwiftUI view-tree diffing.
+    /// Non-published latest decoded frame & active still-refinement lossless tiles so 24-60fps frames bypass SwiftUI view-tree diffing,
+    /// while preserving full 1:1 lossless sharpness across Portrait <-> Fullscreen (`isImmersive`) and Mini-Window `UIView` remounts.
     private(set) var latestFrameImage: CGImage?
     private(set) var latestDisplaySampleBuffer: CMSampleBuffer?
     private(set) var latestDecodedFrame: RemoteDesktopVideoDecoder.DecodedDesktopFrame?
+    private(set) var activeLosslessTiles: [RemoteDesktopVideoDecoder.DecodedLosslessTile] = []
+    private(set) var activeLosslessTileBaseVideoSeq: UInt32?
     private(set) var decodedFrameCount: Int = 0
     private(set) var decodedLosslessTileCount: Int = 0
     private(set) var decodedAudioPacketCount: Int = 0
@@ -5292,6 +5365,13 @@ final class RemoteDesktopController: ObservableObject {
     private var hostSupportsLosslessTiles = false
     private var hostSupportsUdpDplpmtud = false
     var onAudioPacketReceived: ((RemoteDesktopAudioPacket) -> Void)?
+
+    private func clearActiveLosslessTiles() {
+        if !activeLosslessTiles.isEmpty {
+            activeLosslessTiles.removeAll(keepingCapacity: true)
+        }
+        activeLosslessTileBaseVideoSeq = nil
+    }
 
     func updateNegotiatedHostFeatures(_ features: Set<String>) {
         hostSupportsLosslessTiles = features.contains(hostRemoteDesktopLosslessFeature)
@@ -5460,6 +5540,9 @@ final class RemoteDesktopController: ObservableObject {
         decoder.onDecodedFrame = { [weak self] decoded in
             DispatchQueue.main.async {
                 guard let self, self.activeSessionId == decoded.sessionId else { return }
+                if decoded.codec != .h264 || self.activeLosslessTileBaseVideoSeq != decoded.seq {
+                    self.clearActiveLosslessTiles()
+                }
                 if let cgImage = decoded.cgImage {
                     self.latestFrameImage = cgImage
                 } else if decoded.codec == .h264 {
@@ -5494,9 +5577,16 @@ final class RemoteDesktopController: ObservableObject {
             DispatchQueue.main.async {
                 guard let self,
                       self.activeSessionId == tile.sessionId,
+                      self.latestDecodedFrame?.codec == .h264,
                       self.latestDecodedFrame?.seq == tile.baseVideoSeq else {
                     return
                 }
+                self.activeLosslessTiles = mergeActiveLosslessTile(
+                    existingTiles: self.activeLosslessTiles,
+                    activeBaseVideoSeq: self.activeLosslessTileBaseVideoSeq,
+                    incoming: tile
+                )
+                self.activeLosslessTileBaseVideoSeq = tile.baseVideoSeq
                 self.decodedLosslessTileCount += 1
                 for observer in self.losslessTileObservers.values {
                     observer(tile)
@@ -5753,6 +5843,7 @@ final class RemoteDesktopController: ObservableObject {
         latestFrameImage = nil
         latestDisplaySampleBuffer = nil
         latestDecodedFrame = nil
+        clearActiveLosslessTiles()
         decodedAudioPacketCount = 0
         audioPlayer.setEnabled(audioEnabled)
         ackCoalescer.reset()
@@ -5842,6 +5933,7 @@ final class RemoteDesktopController: ObservableObject {
         latestFrameImage = nil
         latestDisplaySampleBuffer = nil
         latestDecodedFrame = nil
+        clearActiveLosslessTiles()
         if let sessionId = activeSessionId {
             locallyStoppedSessionId = sessionId
             activeSessionId = nil
@@ -5874,12 +5966,14 @@ final class RemoteDesktopController: ObservableObject {
         latestFrameImage = nil
         latestDisplaySampleBuffer = nil
         latestDecodedFrame = nil
+        clearActiveLosslessTiles()
         statusError = nil
         endedReason = nil
     }
 
     func selectDisplay(_ displayId: String) {
         guard !displayId.isEmpty else { return }
+        clearActiveLosslessTiles()
         selectedDisplayId = displayId
         guard let sessionId = activeSessionId else {
             _ = startSession(displayId: displayId)
@@ -5896,6 +5990,7 @@ final class RemoteDesktopController: ObservableObject {
 
     func setQuality(_ preset: RemoteDesktopQualityPreset) {
         guard quality != preset || selectedMaxDimension != nil || selectedMaxFps != nil else { return }
+        clearActiveLosslessTiles()
         quality = preset
         selectedMaxDimension = nil
         selectedMaxFps = nil
@@ -6780,6 +6875,7 @@ final class RemoteDesktopController: ObservableObject {
         latestFrameImage = nil
         latestDisplaySampleBuffer = nil
         latestDecodedFrame = nil
+        clearActiveLosslessTiles()
         controlEnabled = desiredControlEnabled
         dragLocked = false
         stickyModifiers.clear()

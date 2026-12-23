@@ -103,7 +103,7 @@ final class SessionP2PKcp {
     private var ackList: [AckEntry] = []
     private var outBuf: [UInt8]
 
-    private var sndUna: UInt32 = 0
+    private(set) var sndUna: UInt32 = 0
     private var sndNxt: UInt32 = 0
     private var rcvNxt: UInt32 = 0
     private var ssthresh: UInt32
@@ -628,6 +628,98 @@ private func decodeSessionP2PCandidates(_ raw: Any?) -> [RemoteDesktopUdpCandida
     }
 }
 
+let sessionP2PActiveStallNs: UInt64 = 2_400_000_000
+let sessionP2PMtuStepDownStallNs: UInt64 = 1_080_000_000
+let sessionP2POversizedInFlightGraceNs: UInt64 = 650_000_000
+
+enum SessionP2PStallAction: Equatable {
+    case none
+    case stepDownMtu
+    case failMtuBlackhole
+    case failActiveStall
+}
+
+/// Tracks KCP `sndUna` uplink ACK forward-progress and post-step-down oversized in-flight escape,
+/// mirroring Host `SessionP2pManager` so asymmetric / mid-session `>1200 B` uplink MTU blackholes
+/// step down to `1200 B` at `1,080 ms` and fail over cleanly even while Host is streaming inbound packets.
+final class SessionP2POutboundStallTracker {
+    private(set) var outboundStallSinceNs: UInt64?
+    private(set) var trackedSndUna: UInt32 = 0
+    private(set) var oversizedInFlightSinceNs: UInt64?
+
+    func reset() {
+        outboundStallSinceNs = nil
+        trackedSndUna = 0
+        oversizedInFlightSinceNs = nil
+    }
+
+    func onVerifiedMtuUpdated(hasOversizedInFlight: Bool, nowNs: UInt64) {
+        if hasOversizedInFlight {
+            if oversizedInFlightSinceNs == nil {
+                oversizedInFlightSinceNs = nowNs
+            }
+        } else {
+            oversizedInFlightSinceNs = nil
+        }
+    }
+
+    func noteInboundProgress(
+        pendingBytes: Int,
+        sndUna: UInt32,
+        hasOversizedInFlight: Bool,
+        nowNs: UInt64
+    ) {
+        if !hasOversizedInFlight {
+            oversizedInFlightSinceNs = nil
+        }
+        if pendingBytes <= 0 {
+            outboundStallSinceNs = nil
+            trackedSndUna = sndUna
+        } else if outboundStallSinceNs == nil || sndUna != trackedSndUna {
+            trackedSndUna = sndUna
+            outboundStallSinceNs = nowNs
+        }
+    }
+
+    func evaluate(
+        pendingBytes: Int,
+        sndUna: UInt32,
+        hasOversizedInFlight: Bool,
+        verifiedMtuBytes: Int,
+        nowNs: UInt64
+    ) -> SessionP2PStallAction {
+        if let oversizedSince = oversizedInFlightSinceNs {
+            if !hasOversizedInFlight {
+                oversizedInFlightSinceNs = nil
+            } else if nowNs >= oversizedSince && (nowNs - oversizedSince) >= sessionP2POversizedInFlightGraceNs {
+                oversizedInFlightSinceNs = nil
+                return .failMtuBlackhole
+            }
+        }
+
+        if pendingBytes <= 0 {
+            outboundStallSinceNs = nil
+            trackedSndUna = sndUna
+            return .none
+        }
+
+        guard let stallSince = outboundStallSinceNs, sndUna == trackedSndUna else {
+            trackedSndUna = sndUna
+            outboundStallSinceNs = nowNs
+            return .none
+        }
+
+        let elapsedNs = nowNs >= stallSince ? (nowNs - stallSince) : 0
+        if elapsedNs >= sessionP2PActiveStallNs {
+            return .failActiveStall
+        }
+        if elapsedNs >= sessionP2PMtuStepDownStallNs && verifiedMtuBytes > RemoteDesktopUdpPacket.maxDatagramBytes {
+            return .stepDownMtu
+        }
+        return .none
+    }
+}
+
 /// Foreground-on-demand Session P2P Direct Transport (`ORBU` AES-256-GCM `kind=8` + `SessionP2PKcp`, ADR-0122).
 /// Maintains its own independent `HS1..HS3` E2EE session keys, sequence counters, and `InboundFrameDecoder`.
 @MainActor
@@ -668,9 +760,8 @@ final class P2PSessionTransport {
     private var drainingInbound = false
     private var openTimeoutTask: Task<Void, Never>?
     private var tickTask: Task<Void, Never>?
-    private var lastKcpInboundNs: UInt64 = 0
-    private var oversizedInFlightSinceNs: UInt64?
-    private static let oversizedInFlightGraceNs: UInt64 = 650_000_000
+    private let stallTracker = SessionP2POutboundStallTracker()
+    private var localVerifiedMtuBytes: Int = RemoteDesktopUdpPacket.maxDatagramBytes
 
     init(hostId: String, deviceId: String, root: Data, relayUrl: String?, supportsDplpmtud: Bool = false) {
         self.hostId = hostId
@@ -684,17 +775,7 @@ final class P2PSessionTransport {
         udpClient.relayUrlProvider = { [relayUrl] in relayUrl }
         udpClient.onVerifiedMtuChanged = { [weak self] verifiedBytes in
             Task { @MainActor [weak self] in
-                guard let self, !self.closed else { return }
-                let nextKcpMtu = min(sessionP2PKcpMaxMtu, max(sessionP2PKcpDefaultMtu, verifiedBytes - 36))
-                self.kcp?.setMtu(nextKcpMtu)
-                if self.kcp?.hasOversizedInFlightSegments == true {
-                    if self.oversizedInFlightSinceNs == nil {
-                        self.oversizedInFlightSinceNs = DispatchTime.now().uptimeNanoseconds
-                    }
-                    self.ensureTickLoop()
-                } else {
-                    self.oversizedInFlightSinceNs = nil
-                }
+                self?.applyVerifiedMtu(verifiedBytes)
             }
         }
         udpClient.onLocalCandidatesRefreshed = { [weak self] candidates, natKind, portDelta in
@@ -728,6 +809,21 @@ final class P2PSessionTransport {
 
     private static func monoMs32() -> UInt32 {
         UInt32(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds / 1_000_000)
+    }
+
+    private func applyVerifiedMtu(_ verifiedBytes: Int) {
+        guard !closed else { return }
+        localVerifiedMtuBytes = max(RemoteDesktopUdpPacket.maxDatagramBytes, verifiedBytes)
+        let nextKcpMtu = min(sessionP2PKcpMaxMtu, max(sessionP2PKcpDefaultMtu, localVerifiedMtuBytes - 36))
+        kcp?.setMtu(nextKcpMtu)
+        let hasOversized = kcp?.hasOversizedInFlightSegments == true
+        stallTracker.onVerifiedMtuUpdated(
+            hasOversizedInFlight: hasOversized,
+            nowNs: DispatchTime.now().uptimeNanoseconds
+        )
+        if hasOversized {
+            ensureTickLoop()
+        }
     }
 
     func start() {
@@ -787,7 +883,6 @@ final class P2PSessionTransport {
                 self?.udpClient.sendKcpDatagram(compound)
             }
         }
-        lastKcpInboundNs = DispatchTime.now().uptimeNanoseconds
         udpClient.connect(offer: offer)
     }
 
@@ -831,7 +926,8 @@ final class P2PSessionTransport {
         outboundGeneration = UUID()
         openTimeoutTask?.cancel(); openTimeoutTask = nil
         tickTask?.cancel(); tickTask = nil
-        oversizedInFlightSinceNs = nil
+        stallTracker.reset()
+        localVerifiedMtuBytes = RemoteDesktopUdpPacket.maxDatagramBytes
         udpClient.stop()
         channel = nil
         handshake = nil
@@ -948,7 +1044,6 @@ final class P2PSessionTransport {
         }
         guard !handshakeStarted, kcp != nil else { return }
         handshakeStarted = true
-        lastKcpInboundNs = DispatchTime.now().uptimeNanoseconds
         let hs = DeviceHandshake(pskRoot: root)
         handshake = hs
         do {
@@ -963,10 +1058,12 @@ final class P2PSessionTransport {
         guard !closed, let kcp else { return }
         let nowMs = Self.monoMs32()
         guard kcp.input(compound, nowMs: nowMs) else { return }
-        lastKcpInboundNs = DispatchTime.now().uptimeNanoseconds
-        if !kcp.hasOversizedInFlightSegments {
-            oversizedInFlightSinceNs = nil
-        }
+        stallTracker.noteInboundProgress(
+            pendingBytes: kcp.pendingBytes + queuedBytes,
+            sndUna: kcp.sndUna,
+            hasOversizedInFlight: kcp.hasOversizedInFlightSegments,
+            nowNs: DispatchTime.now().uptimeNanoseconds
+        )
 
         let frames: [String]
         do {
@@ -1071,21 +1168,30 @@ final class P2PSessionTransport {
             defer { self?.tickTask = nil }
             while let self, !self.closed, let kcp = self.kcp, !Task.isCancelled {
                 self.drainOutbound()
-                kcp.flush(nowMs: Self.monoMs32())
-                if let sinceNs = self.oversizedInFlightSinceNs {
-                    if !kcp.hasOversizedInFlightSegments {
-                        self.oversizedInFlightSinceNs = nil
-                    } else if DispatchTime.now().uptimeNanoseconds - sinceNs >= Self.oversizedInFlightGraceNs {
-                        self.oversizedInFlightSinceNs = nil
-                        self.close(sendCloseNotice: true, reason: "timeout")
-                        return
-                    }
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                let action = self.stallTracker.evaluate(
+                    pendingBytes: kcp.pendingBytes + self.queuedBytes,
+                    sndUna: kcp.sndUna,
+                    hasOversizedInFlight: kcp.hasOversizedInFlightSegments,
+                    verifiedMtuBytes: self.localVerifiedMtuBytes,
+                    nowNs: nowNs
+                )
+                switch action {
+                case .failMtuBlackhole, .failActiveStall:
+                    self.close(sendCloseNotice: true, reason: "timeout")
+                    return
+                case .stepDownMtu:
+                    self.applyVerifiedMtu(RemoteDesktopUdpPacket.maxDatagramBytes)
+                    self.udpClient.stepDownToBaselineMtu()
+                case .none:
+                    break
                 }
+                kcp.flush(nowMs: Self.monoMs32())
                 if kcp.isDeadLink {
                     self.close(sendCloseNotice: true, reason: "kcp_dead_link")
                     return
                 }
-                if !kcp.hasPendingWork && self.outboundQueue.isEmpty && self.oversizedInFlightSinceNs == nil {
+                if !kcp.hasPendingWork && self.outboundQueue.isEmpty && self.stallTracker.oversizedInFlightSinceNs == nil {
                     return
                 }
                 do {

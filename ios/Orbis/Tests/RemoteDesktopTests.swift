@@ -2117,4 +2117,217 @@ struct RemoteDesktopTests {
         try await Task.sleep(nanoseconds: 50_000_000)
         #expect(mtuBox.snapshot().last == 1200)
     }
+
+    @Test("iOS RemoteDesktopController retains active Build-to-Lossless tiles across Fullscreen/Mini-Window remounts and invalidates on new video frame or config switch")
+    @MainActor
+    func controllerRetainsActiveLosslessTilesAcrossRemountsAndInvalidatesCleanly() async throws {
+        // Encode a real 64x64 H.264 Annex-B IDR + P-frame via VideoToolbox so RemoteDesktopController decodes real H.264 frames!
+        func encodeTwoH264Frames(width: Int, height: Int) throws -> (idr: Data, delta: Data) {
+            var sessionOpt: VTCompressionSession?
+            let status = VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                width: Int32(width),
+                height: Int32(height),
+                codecType: kCMVideoCodecType_H264,
+                encoderSpecification: nil,
+                imageBufferAttributes: nil,
+                compressedDataAllocator: nil,
+                outputCallback: nil,
+                refcon: nil,
+                compressionSessionOut: &sessionOpt
+            )
+            #expect(status == noErr)
+            let session = try #require(sessionOpt)
+            defer { VTCompressionSessionInvalidate(session) }
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+            VTCompressionSessionPrepareToEncodeFrames(session)
+
+            final class OutBox: @unchecked Sendable {
+                private let lock = NSLock()
+                var annexBFrames: [Data] = []
+                func push(_ d: Data) { lock.withLock { annexBFrames.append(d) } }
+                func all() -> [Data] { lock.withLock { annexBFrames } }
+            }
+            let box = OutBox()
+
+            for idx in 0..<2 {
+                var pbOpt: CVPixelBuffer?
+                CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, nil, &pbOpt)
+                let pb = try #require(pbOpt)
+                CVPixelBufferLockBaseAddress(pb, [])
+                if let base = CVPixelBufferGetBaseAddress(pb) {
+                    memset(base, Int32(40 + idx * 60), CVPixelBufferGetBytesPerRow(pb) * height)
+                }
+                CVPixelBufferUnlockBaseAddress(pb, [])
+                let props: [CFString: Any]? = idx == 0 ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] : nil
+                let pts = CMTime(value: Int64(idx), timescale: 30)
+                VTCompressionSessionEncodeFrame(
+                    session,
+                    imageBuffer: pb,
+                    presentationTimeStamp: pts,
+                    duration: .invalid,
+                    frameProperties: props as CFDictionary?,
+                    infoFlagsOut: nil
+                ) { st, _, sb in
+                    guard st == noErr, let sb, CMSampleBufferDataIsReady(sb) else { return }
+                    var out = Data()
+                    let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+                    if let fmt = CMSampleBufferGetFormatDescription(sb) {
+                        var spsPtr: UnsafePointer<UInt8>?
+                        var spsLen = 0
+                        if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: &spsPtr, parameterSetSizeOut: &spsLen, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr,
+                           let spsPtr {
+                            out.append(contentsOf: startCode)
+                            out.append(spsPtr, count: spsLen)
+                        }
+                        var ppsPtr: UnsafePointer<UInt8>?
+                        var ppsLen = 0
+                        if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: 1, parameterSetPointerOut: &ppsPtr, parameterSetSizeOut: &ppsLen, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr,
+                           let ppsPtr {
+                            out.append(contentsOf: startCode)
+                            out.append(ppsPtr, count: ppsLen)
+                        }
+                    }
+                    if let bb = CMSampleBufferGetDataBuffer(sb) {
+                        var total = 0
+                        var rawPtr: UnsafeMutablePointer<Int8>?
+                        if CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &total, dataPointerOut: &rawPtr) == kCMBlockBufferNoErr,
+                           let rawPtr {
+                            let bytes = UnsafeRawPointer(rawPtr).assumingMemoryBound(to: UInt8.self)
+                            var offset = 0
+                            while offset + 4 <= total {
+                                let nalLen = (Int(bytes[offset]) << 24) | (Int(bytes[offset + 1]) << 16) | (Int(bytes[offset + 2]) << 8) | Int(bytes[offset + 3])
+                                offset += 4
+                                guard nalLen > 0, offset + nalLen <= total else { break }
+                                out.append(contentsOf: startCode)
+                                out.append(bytes.advanced(by: offset), count: nalLen)
+                                offset += nalLen
+                            }
+                        }
+                    }
+                    if !out.isEmpty {
+                        box.push(out)
+                    }
+                }
+                VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: pts)
+            }
+            let frames = box.all()
+            #expect(frames.count == 2)
+            return (frames[0], frames[1])
+        }
+
+        let (idrAnnexB, deltaAnnexB) = try encodeTwoH264Frames(width: 64, height: 64)
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        var px: [UInt8] = [10, 200, 90, 255]
+        let cg = try #require(
+            px.withUnsafeMutableBytes { buf -> CGImage? in
+                guard let ctx = CGContext(
+                    data: buf.baseAddress,
+                    width: 8,
+                    height: 8,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 32,
+                    space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else { return nil }
+                return ctx.makeImage()
+            }
+        )
+        let pngData = NSMutableData()
+        let pngDest = try #require(CGImageDestinationCreateWithData(pngData, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(pngDest, cg, nil)
+        #expect(CGImageDestinationFinalize(pngDest))
+
+        let controller = RemoteDesktopController()
+        controller.updateNegotiatedHostFeatures([hostRemoteDesktopFeature, hostRemoteDesktopLosslessFeature, hostUdpDplpmtudFeature])
+        controller.isReady = { true }
+        controller.send = { _ in true }
+        #expect(controller.startSession(displayId: "disp-1"))
+        let sid = try #require(controller.activeSessionId)
+        defer { controller.stopSession(sendStop: false) }
+
+        // 1. Deliver H.264 IDR frame `seq = 10`
+        let idrMedia = try RemoteDesktopMediaFrame(
+            codec: .h264,
+            keyframe: true,
+            width: 64,
+            height: 64,
+            scalePercent: 100,
+            seq: 10,
+            timestampMs: 500,
+            data: idrAnnexB
+        ).encode()
+        controller.consumeArtifactChunk(ArtifactChunk(runtimeId: remoteDesktopBinaryRuntimeId, transferId: sid, offset: 10, bytes: idrMedia))
+
+        let frameDeadline = ContinuousClock.now + .seconds(2)
+        while controller.latestDecodedFrame?.seq != 10 && ContinuousClock.now < frameDeadline {
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        #expect(controller.latestDecodedFrame?.seq == 10)
+
+        // 2. Deliver 3 lossless tiles for `baseVideoSeq = 10` (tile #1 at 0..16, tile #2 at 32..48, tile #3 covering 0..32 -> prunes tile #1!)
+        func makeTileChunk(tileSeq: UInt32, x: Int, y: Int, w: Int, h: Int) throws -> ArtifactChunk {
+            let tilePayload = try RemoteDesktopLosslessTilePayload(
+                baseVideoSeq: 10,
+                tileX: x,
+                tileY: y,
+                tileW: w,
+                tileH: h,
+                pngData: pngData as Data
+            ).encode()
+            let media = try RemoteDesktopMediaFrame(
+                codec: .h264,
+                isLosslessTile: true,
+                keyframe: false,
+                width: 64,
+                height: 64,
+                scalePercent: 100,
+                seq: remoteDesktopTileSeqFlag | tileSeq,
+                timestampMs: 700,
+                data: tilePayload
+            ).encode()
+            return ArtifactChunk(runtimeId: remoteDesktopBinaryRuntimeId, transferId: sid, offset: Int64(remoteDesktopTileSeqFlag | tileSeq), bytes: media)
+        }
+
+        var portraitObservedTiles = 0
+        let portraitTok = controller.addLosslessTileObserver { _ in portraitObservedTiles += 1 }
+        controller.consumeArtifactChunk(try makeTileChunk(tileSeq: 1, x: 0, y: 0, w: 16, h: 16))
+        controller.consumeArtifactChunk(try makeTileChunk(tileSeq: 2, x: 32, y: 0, w: 16, h: 16))
+        controller.consumeArtifactChunk(try makeTileChunk(tileSeq: 3, x: 0, y: 0, w: 32, h: 32))
+
+        let tileDeadline = ContinuousClock.now + .seconds(2)
+        while controller.decodedLosslessTileCount < 3 && ContinuousClock.now < tileDeadline {
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        #expect(portraitObservedTiles == 3)
+
+        // 3. Simulate Portrait -> Fullscreen (`isImmersive`) unmount (`removeLosslessTileObserver`) & remount:
+        // `controller.activeLosslessTiles` MUST retain the 2 uncovered tiles (`(32,0,16,16)` and `(0,0,32,32)`) anchored to `seq = 10`!
+        controller.removeLosslessTileObserver(portraitTok)
+        #expect(controller.activeLosslessTileBaseVideoSeq == 10)
+        #expect(controller.activeLosslessTiles.count == 2)
+        #expect(controller.activeLosslessTiles[0].tileX == 32 && controller.activeLosslessTiles[0].tileW == 16)
+        #expect(controller.activeLosslessTiles[1].tileX == 0 && controller.activeLosslessTiles[1].tileW == 32)
+
+        // 4. Advancing to H.264 delta P-frame `seq = 11` immediately clears stale lossless tiles!
+        let deltaMedia = try RemoteDesktopMediaFrame(
+            codec: .h264,
+            keyframe: false,
+            width: 64,
+            height: 64,
+            scalePercent: 100,
+            seq: 11,
+            timestampMs: 750,
+            data: deltaAnnexB
+        ).encode()
+        controller.consumeArtifactChunk(ArtifactChunk(runtimeId: remoteDesktopBinaryRuntimeId, transferId: sid, offset: 11, bytes: deltaMedia))
+        let deltaDeadline = ContinuousClock.now + .seconds(2)
+        while controller.latestDecodedFrame?.seq != 11 && ContinuousClock.now < deltaDeadline {
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        #expect(controller.activeLosslessTiles.isEmpty)
+        #expect(controller.activeLosslessTileBaseVideoSeq == nil)
+    }
 }
