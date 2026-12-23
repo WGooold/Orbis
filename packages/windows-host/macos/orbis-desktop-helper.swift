@@ -7,6 +7,7 @@ import CoreVideo
 import Darwin
 import Foundation
 import ImageIO
+import PDFKit
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 import VideoToolbox
@@ -4758,6 +4759,293 @@ private final class HelperServer: @unchecked Sendable {
     }
 }
 
+// MARK: - Headless PDF Render / OCR CLI (`--pdf-op`)
+
+private func writePdfOpJson(_ payload: [String: Any]) {
+    guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+        return
+    }
+    FileHandle.standardOutput.write(data)
+    FileHandle.standardOutput.write(Data([0x0A]))
+}
+
+/// Composites an image onto an opaque white 32-bit RGB surface so transparent PDF pages
+/// never turn black when encoded as JPEG.
+private func compositePdfOnWhite(_ image: CGImage, width: Int, height: Int) -> CGImage? {
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+    guard let ctx = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: colorSpace,
+        bitmapInfo: bitmapInfo
+    ) else {
+        return nil
+    }
+    ctx.interpolationQuality = .high
+    ctx.setFillColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    return ctx.makeImage()
+}
+
+private func renderPdfPageToCGImage(_ page: PDFPage, maxDimension: Int) -> CGImage? {
+    let box: PDFDisplayBox = .mediaBox
+    let bounds = page.bounds(for: box)
+    guard bounds.width > 0.5, bounds.height > 0.5 else { return nil }
+    let rotation = ((page.rotation % 360) + 360) % 360
+    let isRotated = rotation == 90 || rotation == 270
+    let displayWidth = isRotated ? bounds.height : bounds.width
+    let displayHeight = isRotated ? bounds.width : bounds.height
+    let maxDim = CGFloat(max(256, min(3072, maxDimension)))
+    let scale = maxDim / max(displayWidth, displayHeight)
+    let targetWidth = max(1, Int((displayWidth * scale).rounded()))
+    let targetHeight = max(1, Int((displayHeight * scale).rounded()))
+
+    let thumb = page.thumbnail(of: NSSize(width: targetWidth, height: targetHeight), for: box)
+    var proposedRect = NSRect(x: 0, y: 0, width: targetWidth, height: targetHeight)
+    guard let cgImage = thumb.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil) else {
+        return nil
+    }
+    return compositePdfOnWhite(cgImage, width: targetWidth, height: targetHeight)
+}
+
+private func recognizePdfOcrText(cgImage: CGImage) -> String {
+    let req = VNRecognizeTextRequest()
+    req.recognitionLevel = .accurate
+    req.usesLanguageCorrection = true
+    if #available(macOS 13.0, *) {
+        req.automaticallyDetectsLanguage = true
+    } else {
+        req.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
+    }
+    let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+    do {
+        try handler.perform([req])
+    } catch {
+        return ""
+    }
+    guard let observations = req.results else { return "" }
+
+    struct OcrLine {
+        let top: Double
+        let left: Double
+        let midY: Double
+        let text: String
+    }
+
+    var lines: [OcrLine] = []
+    lines.reserveCapacity(observations.count)
+    for obs in observations {
+        guard let candidate = obs.topCandidates(1).first else { continue }
+        let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { continue }
+        let bb = obs.boundingBox
+        let top = 1.0 - Double(bb.origin.y + bb.size.height)
+        let left = Double(bb.origin.x)
+        let midY = 1.0 - Double(bb.midY)
+        lines.append(OcrLine(top: top, left: left, midY: midY, text: text))
+    }
+    lines.sort { lhs, rhs in
+        if abs(lhs.midY - rhs.midY) > 0.012 { return lhs.midY < rhs.midY }
+        return lhs.left < rhs.left
+    }
+    // Group observations that share a visual baseline into one tab-separated row.
+    var rows: [String] = []
+    var currentRow: [OcrLine] = []
+    var currentMidY: Double = .nan
+    func flushRow() {
+        guard !currentRow.isEmpty else { return }
+        let sortedRow = currentRow.sorted { $0.left < $1.left }
+        rows.append(sortedRow.map(\.text).joined(separator: "\t"))
+        currentRow.removeAll(keepingCapacity: true)
+    }
+    for line in lines {
+        if currentRow.isEmpty || abs(line.midY - currentMidY) <= 0.012 {
+            if currentRow.isEmpty { currentMidY = line.midY }
+            currentRow.append(line)
+        } else {
+            flushRow()
+            currentMidY = line.midY
+            currentRow.append(line)
+        }
+    }
+    flushRow()
+    return rows.joined(separator: "\n")
+}
+
+private func pdfStringAttribute(_ attrs: [AnyHashable: Any], _ key: PDFDocumentAttribute) -> String? {
+    guard let raw = attrs[key] as? String else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
+}
+
+private func buildPdfOutlineItems(doc: PDFDocument) -> [[String: Any]] {
+    guard let root = doc.outlineRoot else { return [] }
+    var items: [[String: Any]] = []
+    let maxItems = 500
+
+    func pageNumber(for outline: PDFOutline) -> Int? {
+        var dest: PDFDestination? = outline.destination
+        if dest == nil, let goTo = outline.action as? PDFActionGoTo {
+            dest = goTo.destination
+        }
+        guard let targetPage = dest?.page else { return nil }
+        let idx = doc.index(for: targetPage)
+        guard idx != NSNotFound, idx >= 0 else { return nil }
+        return idx + 1
+    }
+
+    func walk(_ parent: PDFOutline, _ level: Int) {
+        let count = parent.numberOfChildren
+        if count <= 0 { return }
+        for i in 0..<count {
+            if items.count >= maxItems { return }
+            guard let child = parent.child(at: i) else { continue }
+            let label = (child.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var entry: [String: Any] = [
+                "title": label.isEmpty ? "(untitled)" : label,
+                "level": level,
+            ]
+            if let pageNum = pageNumber(for: child) {
+                entry["page"] = pageNum
+            }
+            items.append(entry)
+            walk(child, level + 1)
+        }
+    }
+
+    walk(root, 1)
+    return items
+}
+
+private func runPdfOpCli(requestPath: String) -> Int32 {
+    let requestData: Data
+    do {
+        requestData = try Data(contentsOf: URL(fileURLWithPath: requestPath))
+    } catch {
+        writePdfOpJson(["ok": false, "error": "Failed to read PDF request JSON"])
+        return 1
+    }
+    guard let request = (try? JSONSerialization.jsonObject(with: requestData)) as? [String: Any],
+          let pdfPath = request["path"] as? String,
+          !pdfPath.isEmpty else {
+        writePdfOpJson(["ok": false, "error": "Invalid PDF request JSON"])
+        return 1
+    }
+
+    let renderImages = (request["renderImages"] as? Bool) ?? false
+    let autoVisualOnSparse = (request["autoVisualOnSparse"] as? Bool) ?? false
+    let maxDimension = max(256, min(3072, (request["maxDimension"] as? Int) ?? 1568))
+    let format = ((request["format"] as? String) ?? "jpeg").lowercased() == "png" ? "png" : "jpeg"
+    let quality = max(1, min(100, (request["quality"] as? Int) ?? 82))
+    let ocrMode = ((request["ocr"] as? String) ?? "auto").lowercased()
+
+    let pagesProvided = request["pages"] != nil
+    let requestedPages: [Int] = {
+        if let raw = request["pages"] as? [Int] {
+            return raw
+        }
+        if let raw = request["pages"] as? [NSNumber] {
+            return raw.map { $0.intValue }
+        }
+        if let raw = request["pages"] as? [Any] {
+            return raw.compactMap { ($0 as? NSNumber)?.intValue }
+        }
+        return []
+    }()
+
+    guard let doc = PDFDocument(url: URL(fileURLWithPath: pdfPath)) else {
+        writePdfOpJson(["ok": false, "error": "Failed to open PDF document"])
+        return 0
+    }
+
+    if doc.isLocked || (doc.isEncrypted && !doc.unlock(withPassword: "")) {
+        writePdfOpJson([
+            "ok": false,
+            "encrypted": true,
+            "error": "Document is password-protected / encrypted",
+        ])
+        return 0
+    }
+
+    let pageCount = doc.pageCount
+    var output: [String: Any] = [
+        "ok": true,
+        "pageCount": pageCount,
+        "outline": buildPdfOutlineItems(doc: doc),
+    ]
+    if let attrs = doc.documentAttributes {
+        if let title = pdfStringAttribute(attrs, .titleAttribute) {
+            output["title"] = title
+        }
+        if let author = pdfStringAttribute(attrs, .authorAttribute) {
+            output["author"] = author
+        }
+        if let subject = pdfStringAttribute(attrs, .subjectAttribute) {
+            output["subject"] = subject
+        }
+    }
+
+    var pageResults: [[String: Any]] = []
+    var seenPages = Set<Int>()
+    let pagesToProcess: [Int]
+    if !pagesProvided {
+        if pageCount > 0 {
+            pagesToProcess = Array(1...pageCount)
+        } else {
+            pagesToProcess = []
+        }
+    } else {
+        pagesToProcess = requestedPages
+    }
+
+    for rawPage in pagesToProcess {
+        guard pageCount > 0 else { continue }
+        let pageNumber = max(1, min(pageCount, rawPage))
+        if seenPages.contains(pageNumber) { continue }
+        seenPages.insert(pageNumber)
+        guard let page = doc.page(at: pageNumber - 1) else { continue }
+
+        let selectableText = page.string ?? ""
+        let sparse = selectableText.trimmingCharacters(in: .whitespacesAndNewlines).count < 20
+        let shouldRender = renderImages || (autoVisualOnSparse && sparse)
+        let shouldOcr = ocrMode == "always" || (ocrMode == "auto" && sparse)
+
+        var pageEntry: [String: Any] = [
+            "page": pageNumber,
+            "text": selectableText,
+            "sparse": sparse,
+        ]
+
+        if shouldRender {
+            if let cgImage = renderPdfPageToCGImage(page, maxDimension: maxDimension) {
+                pageEntry["width"] = cgImage.width
+                pageEntry["height"] = cgImage.height
+                if let encoded = encodeCGImage(cgImage, format: format, quality: quality, maxBytes: Int.max) {
+                    pageEntry["imageBase64"] = encoded.data.base64EncodedString()
+                    pageEntry["mimeType"] = encoded.mimeType
+                }
+                if shouldOcr {
+                    let ocrText = recognizePdfOcrText(cgImage: cgImage)
+                    pageEntry["ocrText"] = ocrText
+                }
+            } else if shouldOcr && sparse {
+                pageEntry["ocrText"] = ""
+            }
+        }
+
+        pageResults.append(pageEntry)
+    }
+    output["pages"] = pageResults
+
+    writePdfOpJson(output)
+    return 0
+}
+
 // MARK: - Entry Point
 
 private func runSampleFootprintsCli() -> Int32 {
@@ -4814,6 +5102,11 @@ if CommandLine.arguments.contains("--sample-footprints") {
 
 if CommandLine.arguments.contains("--self-test-encode") {
     exit(runSelfTestEncode())
+}
+
+if let pdfOpIndex = CommandLine.arguments.firstIndex(of: "--pdf-op"),
+   pdfOpIndex + 1 < CommandLine.arguments.count {
+    exit(runPdfOpCli(requestPath: CommandLine.arguments[pdfOpIndex + 1]))
 }
 
 Darwin.signal(SIGPIPE, SIG_IGN)
