@@ -487,12 +487,20 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
 
     const passive = await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
       chatUrl: CHAT_URL,
-      userText: "question asked directly in Chrome",
+      userText: "你说 [Orbis Workspace: D:\\demo]\n\nquestion asked directly in Chrome",
       thinkingText: "passive thought",
       responseText: "passive browser answer",
     });
     expect(passive.status).toBe(200);
+    const duplicateEcho = await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: CHAT_URL,
+      userText: "你说 question asked directly in Chrome",
+      thinkingText: "passive thought",
+      responseText: "passive browser answer",
+    });
+    expect(duplicateEcho.status).toBe(200);
     const afterPassive = await runtime.readTranscript({ sessionId: runtimeId, cwd: join(stateDir, "workspace") }, 10);
+    expect(afterPassive?.messages.filter(item => item.text === "passive browser answer")).toHaveLength(1);
     expect(afterPassive?.messages.slice(-2)).toEqual([
       { role: "user", text: "question asked directly in Chrome" },
       { role: "assistant", text: "passive browser answer" },

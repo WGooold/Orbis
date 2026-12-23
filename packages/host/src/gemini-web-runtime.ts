@@ -747,14 +747,29 @@ export class GeminiWebRuntime implements AgentBackend {
   async #onPassiveTurn(turn: GeminiWebPassiveTurn): Promise<void> {
     if (!this.isReady()) return;
     const persisted = await this.#store.findByChatUrl(turn.chatUrl);
-    if (!persisted || !turn.userText.trim() || !turn.responseText.trim()) return;
+    const cleanedUserText = turn.userText
+      .replace(/^(?:你说|You said)\s+/iu, "")
+      .replace(/^\[Orbis Workspace:[^\]]*\]\s*/iu, "")
+      .trim();
+    const cleanedResponseText = turn.responseText.trim();
+    if (!persisted || !cleanedUserText || !cleanedResponseText) return;
     let active = this.#active.get(persisted.runtimeId);
     if (!active) active = this.#attach(persisted);
     if (active.turn && !active.turn.settled) return;
-    const userMessage: ChatMessage = { messageId: randomUUID(), role: "user", content: [{ type: "text", text: turn.userText }], timestamp: Date.now() };
+    const lastAssistantText = [...active.entries].reverse().flatMap(entry => {
+      const message = entry.data.message;
+      if (!object(message) || message.role !== "assistant" || !Array.isArray(message.content)) return [];
+      const text = message.content
+        .flatMap(part => (object(part) && part.type === "text" && typeof part.text === "string" ? [part.text.trim()] : []))
+        .join("\n")
+        .trim();
+      return text ? [text] : [];
+    })[0];
+    if (lastAssistantText && lastAssistantText === cleanedResponseText) return;
+    const userMessage: ChatMessage = { messageId: randomUUID(), role: "user", content: [{ type: "text", text: cleanedUserText }], timestamp: Date.now() };
     const assistantContent: RemoteContent[] = [];
     if (turn.thinkingText) assistantContent.push({ type: "thinking", text: turn.thinkingText });
-    assistantContent.push({ type: "text", text: turn.responseText });
+    assistantContent.push({ type: "text", text: cleanedResponseText });
     const assistantMessage: ChatMessage = { messageId: randomUUID(), role: "assistant", content: assistantContent, timestamp: Date.now() };
     const userEntry = await this.#store.addMessage(active.session.sessionId, userMessage);
     const assistantEntry = await this.#store.addMessage(active.session.sessionId, assistantMessage);

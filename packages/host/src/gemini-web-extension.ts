@@ -277,6 +277,8 @@ const CONTENT_JS = String.raw`
   let priorUserCount = 0;
   let priorResponseCount = 0;
   let passivePending = false;
+  let passiveStable = 0;
+  let passiveSig = "";
   const MAX_TEXT = 500000;
   function visible(node) {
     if (!node || !node.isConnected) return false;
@@ -293,6 +295,18 @@ const CONTENT_JS = String.raw`
     return result;
   }
   function text(node) { return (node && node.innerText || "").replace(/\u00a0/g, " ").trim().slice(0, MAX_TEXT); }
+  function userQueryText(node) {
+    if (!node) return "";
+    const body = node.querySelector(".query-text") || node.querySelector('[data-test-id*="user-query"]') || node;
+    const clone = body.cloneNode(true);
+    for (const hidden of clone.querySelectorAll('.cdk-visually-hidden, [class*="visually-hidden"], [aria-hidden="true"], .sr-only, button')) hidden.remove();
+    return (clone.innerText || clone.textContent || "")
+      .replace(/\u00a0/g, " ")
+      .replace(/^(?:你说|You said)\s+/iu, "")
+      .replace(/^\[Orbis Workspace:[^\]]*\]\s*/iu, "")
+      .trim()
+      .slice(0, MAX_TEXT);
+  }
   function markdown(node) {
     if (!node) return "";
     function walk(el) {
@@ -470,29 +484,40 @@ const CONTENT_JS = String.raw`
         await sleep(250);
       }
       if (!settled) throw new Error("generation_timeout");
-      activeTask = null;
       return { ok: true, responseText, thinkingText, chatUrl: currentChatUrl(), artifacts: latestMedia };
     } catch (error) {
-      activeTask = null;
       return { ok: false, blocked: !!error.blockedReason, reason: error.blockedReason || (String(error.message) === "cancelled" ? "cancelled" : "generation_failed"), message: String(error.message || error), chatUrl: currentChatUrl() };
+    } finally {
+      priorUserCount = queryCount("user-query");
+      priorResponseCount = responses().length;
+      passiveStable = 0;
+      passiveSig = "";
+      activeTask = null;
     }
   }
   function observePassive() {
     postPageStatus();
     if (activeTask || passivePending) return;
     const chatUrl = currentChatUrl();
-    if (!chatUrl) { priorUserCount = queryCount("user-query"); priorResponseCount = responses().length; return; }
+    if (!chatUrl) { priorUserCount = queryCount("user-query"); priorResponseCount = responses().length; passiveStable = 0; passiveSig = ""; return; }
     const users = Array.from(document.querySelectorAll("user-query")), count = users.length;
     const nodes = responses(), responseCount = nodes.length;
-    if (count > priorUserCount && responseCount > priorResponseCount) {
-      const userText = text(users.at(-1)), responseNode = nodes.at(-1);
-      if (userText && responseNode && !isGenerating()) {
-        passivePending = true;
-        const payload = { chatUrl, userText, thinkingText: thoughts(), responseText: markdown(responseNode) };
-        chrome.runtime.sendMessage({ type: "PASSIVE_TURN", turn: payload }).catch(() => {}).finally(() => { passivePending = false; });
-      }
+    if (count < priorUserCount || responseCount < priorResponseCount) {
+      priorUserCount = count; priorResponseCount = responseCount; passiveStable = 0; passiveSig = "";
+      return;
     }
-    priorUserCount = count; priorResponseCount = responseCount;
+    if (count > priorUserCount) {
+      if (responseCount <= priorResponseCount || isGenerating()) { passiveStable = 0; passiveSig = ""; return; }
+      const userText = userQueryText(users.at(-1)), responseNode = nodes.at(-1), responseText = markdown(responseNode), thinkingText = thoughts();
+      if (!userText || !responseText) return;
+      const sig = chatUrl + "\u0000" + count + "\u0000" + responseText + "\u0000" + thinkingText;
+      if (sig === passiveSig) passiveStable++; else { passiveSig = sig; passiveStable = 1; }
+      if (passiveStable < 2) return;
+      priorUserCount = count; priorResponseCount = responseCount; passiveStable = 0; passiveSig = "";
+      passivePending = true;
+      const payload = { chatUrl, userText, thinkingText, responseText };
+      chrome.runtime.sendMessage({ type: "PASSIVE_TURN", turn: payload }).catch(() => {}).finally(() => { passivePending = false; });
+    }
   }
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message && message.type === "RUN_TASK") { void run(message.task).then(sendResponse); return true; }
