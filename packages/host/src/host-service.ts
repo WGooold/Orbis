@@ -44,6 +44,7 @@ import { LiveActivityPublisher } from "./live-activity.js";
 import { AgyRuntime, AGY_KIND, isAgyId } from "./agy-runtime.js";
 import { AgyDesktopRuntime } from "./agy-desktop-runtime.js";
 import { isAgyDesktopId } from "./agy-desktop-catalog.js";
+import { isWorkspaceSubpathOrSame, normalizeWorkspaceCwd, pickPreferredWorkspaceCwd, workspacePathKey } from "./workspace-path.js";
 import type { AgyAccountQuotaTarget } from "./agy-accounts.js";
 import { agyUsesGoogle } from "./agy-auth.js";
 import {
@@ -2446,23 +2447,25 @@ export class HostService {
   }
 
   #stampRuntimeBotRole(runtime: RuntimeMetadata): RuntimeMetadata {
-    if (runtime.botRole === "foreman") return runtime;
+    const normalizedCwd = runtime.cwd ? normalizeWorkspaceCwd(runtime.cwd) : runtime.cwd;
+    const base = normalizedCwd === runtime.cwd ? runtime : { ...runtime, cwd: normalizedCwd };
+    if (base.botRole === "foreman") return base;
     if (
-      isBotRuntimeId(runtime.runtimeId)
-      || (runtime.sessionId !== undefined && isBotRuntimeId(runtime.sessionId))
-      || this.#isBotEngineRuntime(runtime.runtimeId, runtime.sessionId)
+      isBotRuntimeId(base.runtimeId)
+      || (base.sessionId !== undefined && isBotRuntimeId(base.sessionId))
+      || this.#isBotEngineRuntime(base.runtimeId, base.sessionId)
     ) {
-      return { ...runtime, botRole: "foreman" };
+      return { ...base, botRole: "foreman" };
     }
-    if (this.#isBotWorkerRuntime(runtime.runtimeId, runtime.sessionId)) {
-      return { ...runtime, botRole: "worker" };
+    if (this.#isBotWorkerRuntime(base.runtimeId, base.sessionId)) {
+      return { ...base, botRole: "worker" };
     }
-    if (runtime.botRole === "worker") {
-      const next = { ...runtime };
+    if (base.botRole === "worker") {
+      const next = { ...base };
       delete next.botRole;
       return next;
     }
-    return runtime;
+    return base;
   }
 
   #applyActiveBotWorkers(nextRuntimes: ReadonlySet<string>, nextSessions: ReadonlySet<string>): void {
@@ -7360,22 +7363,41 @@ export class HostService {
     const desktopIds = this.#desktopOwnedIds;
     const botOwned = await this.#seedBotOwnedTargets();
     const isInsideBotHome = (cwd: string | undefined): boolean =>
-      Boolean(
-        cwd &&
-          botOwned.homeDirs.some((dir) => {
-            const d = dir.replace(/[\\/]+$/, "");
-            return Boolean(d) && (cwd === d || cwd.startsWith(d + "/") || cwd.startsWith(d + "\\"));
-          }),
-      );
+      Boolean(cwd && botOwned.homeDirs.some((dir) => isWorkspaceSubpathOrSame(cwd, dir)));
     const isHiddenBotSession = (entry: { sessionId: string; cwd?: string }): boolean =>
       isBotRuntimeId(entry.sessionId) ||
       botOwned.sessionIds.has(entry.sessionId) ||
       botOwned.runtimeIds.has(entry.sessionId) ||
       isInsideBotHome(entry.cwd);
-    const visible = sessions.filter(entry =>
+    const rawVisible = sessions.filter(entry =>
       (entry.agentKind !== "codex" || !desktopIds.has(entry.sessionId)) &&
       !isHiddenBotSession(entry)
     );
+    const cwdVariantsByGroup = new Map<string, string[]>();
+    const addVariant = (rawCwd: string): void => {
+      const normalizedCwd = normalizeWorkspaceCwd(rawCwd);
+      if (!normalizedCwd) return;
+      const key = workspacePathKey(normalizedCwd);
+      const list = cwdVariantsByGroup.get(key);
+      if (list) list.push(normalizedCwd);
+      else cwdVariantsByGroup.set(key, [normalizedCwd]);
+    };
+    for (const entry of rawVisible) addVariant(entry.cwd);
+    for (const result of results) {
+      for (const s of result.history?.active?.sessions ?? []) if (!isHiddenBotSession(s)) addVariant(s.cwd);
+      for (const s of result.history?.archived?.sessions ?? []) if (!isHiddenBotSession(s)) addVariant(s.cwd);
+    }
+    const canonicalCwdByGroup = new Map<string, string>();
+    for (const [key, variants] of cwdVariantsByGroup) {
+      const preferred = pickPreferredWorkspaceCwd(variants);
+      if (preferred) canonicalCwdByGroup.set(key, preferred);
+    }
+    const canonicalizeCwd = <T extends { cwd: string }>(entry: T): T => {
+      const normalizedCwd = normalizeWorkspaceCwd(entry.cwd);
+      const cwd = normalizedCwd ? (canonicalCwdByGroup.get(workspacePathKey(normalizedCwd)) ?? normalizedCwd) : normalizedCwd;
+      return cwd === entry.cwd ? entry : { ...entry, cwd };
+    };
+    const visible = rawVisible.map(canonicalizeCwd);
 
     if (epoch === this.#catalogEpoch && !this.#serviceClosed) {
       const enabled = new Set(this.#launchableAgentsSnapshot().filter(isCodexKind));
@@ -7384,8 +7406,8 @@ export class HostService {
         const h = result.history;
         return [{
           ...h,
-          ...(h.active ? { active: { ...h.active, sessions: h.active.sessions.filter(s => !isHiddenBotSession(s)) } } : {}),
-          ...(h.archived ? { archived: { ...h.archived, sessions: h.archived.sessions.filter(s => !isHiddenBotSession(s)) } } : {}),
+          ...(h.active ? { active: { ...h.active, sessions: h.active.sessions.filter(s => !isHiddenBotSession(s)).map(canonicalizeCwd) } } : {}),
+          ...(h.archived ? { archived: { ...h.archived, sessions: h.archived.sessions.filter(s => !isHiddenBotSession(s)).map(canonicalizeCwd) } } : {}),
         }];
       });
       for (const row of backends) if (isCodexKind(row.kind)) enabled.add(row.kind);

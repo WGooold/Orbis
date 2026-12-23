@@ -389,7 +389,7 @@ internal fun SessionDrawer(
     var expandedKey by rememberSaveable(activeHostId, searchTerm, agentFilterKey, providerKey, currentProvider) {
         mutableStateOf(
             sections.firstOrNull()?.let { section ->
-                section.directories.firstOrNull()?.let { section.hostId + '\u0000' + it.cwd }
+                section.directories.firstOrNull()?.let { section.hostId + '\u0000' + workspaceDirectoryGroupKey(it.cwd) }
             },
         )
     }
@@ -397,7 +397,7 @@ internal fun SessionDrawer(
         mutableStateOf(true)
     }
     val firstDirectoryKey = sections.firstOrNull()?.let { section ->
-        section.directories.firstOrNull()?.let { section.hostId + '\u0000' + it.cwd }
+        section.directories.firstOrNull()?.let { section.hostId + '\u0000' + workspaceDirectoryGroupKey(it.cwd) }
     }
     LaunchedEffect(firstDirectoryKey, needsDefaultExpansion) {
         if (needsDefaultExpansion && firstDirectoryKey != null) {
@@ -405,11 +405,26 @@ internal fun SessionDrawer(
             needsDefaultExpansion = false
         }
     }
-    var showAllSessions by rememberSaveable(activeHostId, searchTerm, agentFilterKey, providerKey, currentProvider, expandedKey) { mutableStateOf(false) }
+    val normalizedExpandedKey = remember(expandedKey) {
+        expandedKey?.let { key ->
+            key.substringBefore('\u0000') + '\u0000' + workspaceDirectoryGroupKey(key.substringAfter('\u0000', ""))
+        }
+    }
+    val expandedDirectoryCwd = remember(sections, normalizedExpandedKey) {
+        normalizedExpandedKey?.let { key ->
+            val hostPart = key.substringBefore('\u0000')
+            val groupPart = key.substringAfter('\u0000', "")
+            sections.firstOrNull { it.hostId == hostPart }
+                ?.directories
+                ?.firstOrNull { workspaceDirectoryGroupKey(it.cwd) == groupPart }
+                ?.cwd
+        }
+    }
+    var showAllSessions by rememberSaveable(activeHostId, searchTerm, agentFilterKey, providerKey, currentProvider, normalizedExpandedKey) { mutableStateOf(false) }
     var showAllDirectories by rememberSaveable(viewportIdentity) { mutableStateOf(false) }
     val networkQuery = CatalogQuery(searchTerm.take(256), agentFilterKey.takeUnless { it == "all" }, showArchived,
         requestedProviderKey.takeIf { agentFilter.hasProviderFilter } ?: "all",
-        directory = expandedKey?.substringAfter('\u0000')?.takeIf { showAllSessions }?.let(::catalogDirectoryId))
+        directory = expandedDirectoryCwd?.takeIf { showAllSessions }?.let(::catalogDirectoryId))
     val queryResult = state.catalogQuery?.takeIf { it.query == networkQuery }
     LaunchedEffect(activeHostId, isOpen, pageActive, networkQuery, currentProvider) {
         if (isOpen && pageActive) {
@@ -427,11 +442,11 @@ internal fun SessionDrawer(
             if (wanted && total > 0 && last >= total - 3) onNextCatalogPage(activeHostId)
         }
     }
-    val branchFractions = drawerBranchFractions(expandedKey)
-    val allDirectoryItems = remember(sections, expandedKey, branchFractions, showAllSessions, searchTerm, queryResult) {
+    val branchFractions = drawerBranchFractions(normalizedExpandedKey)
+    val allDirectoryItems = remember(sections, normalizedExpandedKey, branchFractions, showAllSessions, searchTerm, queryResult) {
         sections.flatMap { section -> section.directories.map { directory ->
-            val branchKey = section.hostId + '\u0000' + directory.cwd
-            val expanded = branchKey == expandedKey
+            val branchKey = section.hostId + '\u0000' + workspaceDirectoryGroupKey(directory.cwd)
+            val expanded = branchKey == normalizedExpandedKey
             val fraction = branchFractions[branchKey]
             DrawerDirectoryItems(section.hostId, directory, branchKey, expanded, fraction,
                 when {
@@ -439,7 +454,7 @@ internal fun SessionDrawer(
                     expanded && (showAllSessions || searchTerm.isNotEmpty()) -> directory.sessions
                     else -> directory.sessions.take(3)
                 },
-                maxOf(directory.sessions.size, queryResult?.directoryTotals?.get(directory.cwd) ?: 0) > 3 && searchTerm.isEmpty())
+                maxOf(directory.sessions.size, directoryTotalForPath(queryResult?.directoryTotals, directory.cwd)) > 3 && searchTerm.isEmpty())
         } }
     }
     val directoryItems = if (showAllDirectories || searchTerm.isNotEmpty()) allDirectoryItems else allDirectoryItems.take(3)
@@ -598,7 +613,7 @@ internal fun SessionDrawer(
                     )
                 })
             }
-            maintainListViewport(listState, viewportKeys, listOf(viewportIdentity, expandedKey, showAllSessions), preserveStationaryItems = true)
+            maintainListViewport(listState, viewportKeys, listOf(viewportIdentity, normalizedExpandedKey, showAllSessions), preserveStationaryItems = true)
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxWidth().weight(1f).testTag("drawer-session-list"),
@@ -700,7 +715,7 @@ internal fun SessionDrawer(
                                             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
                                                 .orbisKeyboardFocus().clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { showAllSessions = !showAllSessions },
                                                 verticalAlignment = Alignment.CenterVertically) {
-                                                Text(if (showAllSessions) L10n.tr("收起较早会话") else L10n.tr("查看全部 {0} 条", maxOf(directory.sessions.size, queryResult?.directoryTotals?.get(directory.cwd) ?: 0)),
+                                                Text(if (showAllSessions) L10n.tr("收起较早会话") else L10n.tr("查看全部 {0} 条", maxOf(directory.sessions.size, directoryTotalForPath(queryResult?.directoryTotals, directory.cwd))),
                                                     modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
                                                     color = MaterialTheme.colorScheme.primary)
                                                 Icon(if (showAllSessions) Icons.Rounded.ExpandLess else OrbisSymbols.ChevronRight,

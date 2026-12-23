@@ -219,7 +219,7 @@ struct SessionDrawerView: View, Equatable {
         let incoming = self.projection
         let shown = displayedProjection
         let directories = shown?.directories ?? []
-        let _ = viewport.scrolling ? () : viewport.remember(incoming, identity: "\(store.selectedHostId ?? "")|\(state.query)|\(state.kind ?? "")|\(state.archived)|\(state.providerKey)|\(state.expandedPath ?? "")|\(state.showAllSessions)|\(state.showAllDirectories)")
+        let _ = viewport.scrolling ? () : viewport.remember(incoming, identity: "\(store.selectedHostId ?? "")|\(state.query)|\(state.kind ?? "")|\(state.archived)|\(state.providerKey)|\(state.expandedPath.map(workspaceDirectoryGroupKey) ?? "")|\(state.showAllSessions)|\(state.showAllDirectories)")
         let selectedSessions = (shown?.sessions ?? []).filter { selectedSessionIds.contains($0.sessionId) }
         let selectedIds = selectedSessionIds
         let visibleDirectories = state.showAllDirectories || searching ? directories : Array(directories.prefix(3))
@@ -424,9 +424,14 @@ struct SessionDrawerView: View, Equatable {
             state.expandedPath = current.first?.path
             state.needsDefaultExpansion = false
             state.showAllSessions = false
-        } else if let path = state.expandedPath, !current.contains(where: { $0.path == path }) {
-            state.expandedPath = current.first?.path
-            state.showAllSessions = false
+        } else if let path = state.expandedPath {
+            let key = workspaceDirectoryGroupKey(path)
+            if let matched = current.first(where: { workspaceDirectoryGroupKey($0.path) == key }) {
+                if matched.path != path { state.expandedPath = matched.path }
+            } else {
+                state.expandedPath = current.first?.path
+                state.showAllSessions = false
+            }
         }
     }
 
@@ -438,7 +443,8 @@ struct SessionDrawerView: View, Equatable {
     }
 
     private func toggle(_ path: String) {
-        state.expandedPath = state.expandedPath == path ? nil : path
+        let same = state.expandedPath.map { workspaceDirectoryGroupKey($0) == workspaceDirectoryGroupKey(path) } ?? false
+        state.expandedPath = same ? nil : path
         state.showAllSessions = false
         searchFocused = false
     }
@@ -452,9 +458,9 @@ struct SessionDrawerView: View, Equatable {
     }
 
     private func directoryGroup(_ directory: SessionDirectory, selectedIds: Set<String>) -> some View {
-        let expanded = state.expandedPath == directory.path
+        let expanded = state.expandedPath.map { workspaceDirectoryGroupKey($0) == workspaceDirectoryGroupKey(directory.path) } ?? false
         let facts = store.hostState.catalogQuery.flatMap { $0.query == state.networkQuery ? $0 : nil }
-        let total = max(directory.sessions.count, facts?.directoryTotals[directory.path] ?? 0)
+        let total = max(directory.sessions.count, directoryTotalForPath(facts?.directoryTotals, cwd: directory.path))
         let hidden = total - directorySessionPreviewLimit
         let visible = expanded && (state.showAllSessions || searching || hidden <= 0) ? directory.sessions : Array(directory.sessions.prefix(directorySessionPreviewLimit))
         return VStack(spacing: 0) {
@@ -471,7 +477,7 @@ struct SessionDrawerView: View, Equatable {
             }.buttonStyle(DirectoryRowStyle())
                 .accessibilityLabel(L10n.tr("{0}目录 {1}，{2} 个会话", expanded ? L10n.tr("收起") : L10n.tr("展开"), directory.path, total))
                 .accessibilityIdentifier("drawer-directory-" + directory.path)
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("directory-viewport-content")) } action: { viewport.record("directory:" + directory.path, frame: $0) }
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("directory-viewport-content")) } action: { viewport.record("directory:" + directory.id, frame: $0) }
             OrbisCollapse(expanded: expanded) {
                 VStack(spacing: 0) {
                     ForEach(visible) { session in

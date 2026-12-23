@@ -15,6 +15,7 @@ import {
 
 import { AgentStateRegistry, type CommitResult, type StateScope } from "./agent-state-registry.js";
 import { isCodexKind } from "./codex-history-catalog.js";
+import { isWindowsWorkspacePath, normalizeWorkspaceCwd, pickPreferredWorkspaceCwd, workspacePathKey } from "./workspace-path.js";
 
 /**
  * Host 级共享领域的写入器（ADR-0032 的 HostState）。
@@ -39,8 +40,17 @@ const CATALOG_PAGE_VALUE_BYTES = 28 * 1024;
 const CATALOG_INVENTORY_BYTES = 8 * 1024 * 1024;
 const CATALOG_INVENTORY_ENTRIES = 20_000;
 type CatalogInput = Omit<HostCatalogState, "checkedAt">;
-type CatalogInventory = { snapshotId: string; modelEpoch: string; fingerprint: string; state: CatalogInput; sessions: AgentSessionSummary[] };
+type CatalogInventory = {
+  snapshotId: string;
+  modelEpoch: string;
+  fingerprint: string;
+  state: CatalogInput;
+  sessions: AgentSessionSummary[];
+  directoryHashes?: ReadonlyMap<string, ReadonlySet<string>>;
+};
 type UnifiedCodexRows = { sessions: AgentSessionSummary[]; complete: boolean; ready: boolean };
+
+const sha256Hex = (value: string): string => createHash("sha256").update(value).digest("hex");
 
 /** Binary search keeps truncation work logarithmic even for thousands of long catalog entries. */
 function boundedArray<T>(items: readonly T[], bytes: number, wrap: (items: T[]) => unknown): T[] {
@@ -171,6 +181,65 @@ export class HostStateFacts {
       const retained = previous?.sessions.filter(session => incompleteKinds.has(session.agentKind)) ?? [];
       const previousByIdentity = new Map((previous?.sessions ?? []).map(session =>
         [JSON.stringify([session.agentKind, session.sessionId]), session] as const));
+      const cwdVariantsByGroup = new Map<string, string[]>();
+      const rawVariantsByGroup = new Map<string, Set<string>>();
+      const recordCwdVariant = (rawCwd: string): string => {
+        const normalizedCwd = normalizeWorkspaceCwd(rawCwd);
+        if (!normalizedCwd) return normalizedCwd;
+        const key = workspacePathKey(normalizedCwd);
+        const list = cwdVariantsByGroup.get(key);
+        if (list) list.push(normalizedCwd);
+        else cwdVariantsByGroup.set(key, [normalizedCwd]);
+        const rawSet = rawVariantsByGroup.get(key) ?? new Set<string>();
+        rawSet.add(rawCwd);
+        rawSet.add(normalizedCwd);
+        rawVariantsByGroup.set(key, rawSet);
+        return normalizedCwd;
+      };
+      for (const row of retained) recordCwdVariant(row.cwd);
+      for (const row of state.sessions) recordCwdVariant(row.cwd);
+      for (const row of nextUnified?.sessions ?? []) recordCwdVariant(row.cwd);
+      const canonicalCwdByGroup = new Map<string, string>();
+      const directoryHashes = new Map<string, ReadonlySet<string>>();
+      for (const [key, variants] of cwdVariantsByGroup) {
+        const preferred = pickPreferredWorkspaceCwd(variants);
+        if (!preferred) continue;
+        canonicalCwdByGroup.set(key, preferred);
+        const hashes = new Set<string>([sha256Hex(preferred)]);
+        if (isWindowsWorkspacePath(preferred)) {
+          hashes.add(sha256Hex(key));
+          for (const rawVariant of rawVariantsByGroup.get(key) ?? []) {
+            hashes.add(sha256Hex(rawVariant));
+          }
+          if (/^[a-zA-Z]:/u.test(preferred)) {
+            const lowerDrive = `${preferred[0]!.toLowerCase()}${preferred.slice(1)}`;
+            const upperDrive = `${preferred[0]!.toUpperCase()}${preferred.slice(1)}`;
+            for (const candidate of [
+              lowerDrive,
+              upperDrive,
+              lowerDrive.replace(/\\/gu, "/"),
+              upperDrive.replace(/\\/gu, "/"),
+              key.replace(/\\/gu, "/"),
+            ]) {
+              hashes.add(sha256Hex(candidate));
+            }
+          }
+        }
+        directoryHashes.set(preferred, hashes);
+      }
+      const canonicalizeCwd = (rawCwd: string): string => {
+        const normalizedCwd = normalizeWorkspaceCwd(rawCwd);
+        return normalizedCwd ? (canonicalCwdByGroup.get(workspacePathKey(normalizedCwd)) ?? normalizedCwd) : normalizedCwd;
+      };
+      const normalizedNextUnified = nextUnified
+        ? {
+            ...nextUnified,
+            sessions: nextUnified.sessions.map(session => {
+              const cwd = canonicalizeCwd(session.cwd);
+              return cwd === session.cwd ? session : { ...session, cwd };
+            }),
+          }
+        : undefined;
       const sessions = [...new Map([...retained, ...state.sessions].map(session => {
         // Sparse native metadata preserves the previous value. Empty name is a
         // reserved explicit-clear marker from a source that supports clearing.
@@ -178,6 +247,7 @@ export class HostStateFacts {
         const normalizedName = session.name === "" ? "" : rawName || undefined;
         const normalized = AgentSessionSummarySchema.parse({
           ...session,
+          cwd: canonicalizeCwd(session.cwd),
           ...(normalizedName === undefined ? { name: undefined } : { name: normalizedName }),
         });
         const prior = previousByIdentity.get(JSON.stringify([normalized.agentKind, normalized.sessionId]));
@@ -202,7 +272,7 @@ export class HostStateFacts {
       });
       const full: CatalogInput = { ...input, backends, sessions: inventory, totalSessions: Math.max(state.totalSessions, sessions.length),
         truncated: state.truncated || inventory.length < sessions.length };
-      const fingerprint = JSON.stringify([full, nextUnified]);
+      const fingerprint = JSON.stringify([full, normalizedNextUnified]);
       const modelEpoch = this.#registry.currentModelEpoch();
       const snapshotId = previous?.fingerprint === fingerprint && previous.modelEpoch === modelEpoch ? previous.snapshotId : randomUUID();
       const projected = boundedArray(inventory.slice(0, 2_000), CATALOG_PAGE_VALUE_BYTES, items => ({ ...full, sessions: items, snapshotId }));
@@ -211,10 +281,10 @@ export class HostStateFacts {
         // The committed domain is a bounded first page. More pages are not a lost
         // source inventory; nextCursor expresses their availability independently.
         truncated: full.truncated };
-      const candidate = { snapshotId, modelEpoch, fingerprint, state: full, sessions: inventory };
+      const candidate = { snapshotId, modelEpoch, fingerprint, state: full, sessions: inventory, directoryHashes };
       const validated = HostCatalogStateSchema.parse(this.#withCheckedAt("catalog", value));
       this.#catalogInventory = candidate;
-      this.#unifiedCodex = nextUnified;
+      this.#unifiedCodex = normalizedNextUnified;
       staged = true;
       const complete = full.backends.every(backend => backend.complete) && !value.truncated && projected.length === inventory.length;
       const committed = this.#commit("catalog", validated, "ready", complete ? "complete" : "partial");
@@ -389,9 +459,14 @@ export class HostStateFacts {
   #catalogMatches(query: CatalogQuery, inventory: CatalogInventory | undefined = this.#catalogInventory): AgentSessionSummary[] {
     const current = inventory?.state.currentProviders?.find(row => row.agentKind === query.agentKind)?.provider;
     const text = searchKey(query.text.trim());
+    const matchesDirectory = (cwd: string): boolean => {
+      if (!query.directory) return true;
+      const accepted = inventory?.directoryHashes?.get(cwd);
+      return accepted ? accepted.has(query.directory) : sha256Hex(cwd) === query.directory;
+    };
     const matched = inventory?.sessions.filter(session =>
       (query.agentKind === null || session.agentKind === query.agentKind) && (session.archived === true) === query.archived &&
-      (!query.directory || createHash("sha256").update(session.cwd).digest("hex") === query.directory) &&
+      matchesDirectory(session.cwd) &&
       (!text || [session.cwd, session.name ?? "", session.firstMessage ?? "", session.sessionId].some(value => searchKey(value).includes(text))) &&
       (query.agentKind !== "codex" && query.agentKind !== "codexDesktop" || query.provider === "all" ||
         query.provider === "current" && current !== undefined && session.modelProvider === current ||

@@ -716,9 +716,9 @@ if (args[0] === "new-conversation") {
     await mkdir(dataDir, { recursive: true });
     await mkdir(projectWorkspace, { recursive: true });
 
-    expect(decodeAgyWorkspaceUri("file:///c%3A/Users/demo/my%20repo")).toMatch(/^[cC]:[\\/]Users[\\/]demo[\\/]my repo$/u);
-    expect(decodeAgyWorkspaceUri("file:///D%3a/Projects/%E8%A8%AD%E7%BD%AE%E9%96%8B%E6%A9%9F")).toMatch(
-      /^[dD]:[\\/]Projects[\\/]設置開機$/u,
+    expect(decodeAgyWorkspaceUri("file:///c%3A/Users/demo/my%20repo")).toMatch(/^C:[\\/]Users[\\/]demo[\\/]my repo$/u);
+    expect(decodeAgyWorkspaceUri("file:///d%3a/Projects/%E8%A8%AD%E7%BD%AE%E9%96%8B%E6%A9%9F")).toMatch(
+      /^D:[\\/]Projects[\\/]設置開機$/u,
     );
 
     await writeFile(

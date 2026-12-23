@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { AgentSessionSummary } from "@orbis/protocol";
 import { isAgyConversationId } from "./agy-agent-tasks.js";
 import { localHostname } from "./sessions.js";
+import { normalizeWorkspaceCwd, uppercaseWindowsDriveLetter } from "./workspace-path.js";
 
 export const AGY_DESKTOP_KIND = "agyDesktop" as const;
 export const AGY_DESKTOP_PREFIX = "agy-desktop:" as const;
@@ -86,16 +87,16 @@ export function decodeAgyWorkspaceUri(uriOrPath: string): string | undefined {
     try {
       const converted = fileURLToPath(normalizedUri);
       const winDriveMatch = /^\/([a-zA-Z]:(?:\/.*)?)$/u.exec(converted);
-      if (winDriveMatch?.[1]) return winDriveMatch[1];
-      if (isAbsolute(converted)) return resolve(converted);
+      if (winDriveMatch?.[1]) return normalizeWorkspaceCwd(uppercaseWindowsDriveLetter(winDriveMatch[1]));
+      if (isAbsolute(converted)) return normalizeWorkspaceCwd(resolve(converted));
     } catch {
       try {
         const parsedUrl = new URL(normalizedUri);
         if (parsedUrl.protocol === "file:" && parsedUrl.pathname.startsWith("/")) {
           const decoded = decodeURIComponent(parsedUrl.pathname);
           const winDriveMatch = /^\/([a-zA-Z]:(?:\/.*)?)$/u.exec(decoded);
-          if (winDriveMatch?.[1]) return winDriveMatch[1];
-          return decoded;
+          if (winDriveMatch?.[1]) return normalizeWorkspaceCwd(uppercaseWindowsDriveLetter(winDriveMatch[1]));
+          return normalizeWorkspaceCwd(decoded);
         }
       } catch {
         return undefined;
@@ -103,8 +104,8 @@ export function decodeAgyWorkspaceUri(uriOrPath: string): string | undefined {
       return undefined;
     }
   }
-  if (/^[a-zA-Z]:[\\/]/u.test(trimmed)) return trimmed;
-  if (isAbsolute(trimmed)) return resolve(trimmed);
+  if (/^[a-zA-Z]:[\\/]/u.test(trimmed)) return normalizeWorkspaceCwd(uppercaseWindowsDriveLetter(trimmed));
+  if (isAbsolute(trimmed)) return normalizeWorkspaceCwd(resolve(trimmed));
   return undefined;
 }
 
@@ -238,9 +239,11 @@ export function findAgyDesktopCatalogRecordFromDb(options: {
   if (!existsSync(dbPath)) {
     return { dbReadable: true };
   }
-  const fallbackCwd = options.fallbackCwd && isAbsolute(options.fallbackCwd)
-    ? resolve(options.fallbackCwd)
-    : homedir();
+  const fallbackCwd = normalizeWorkspaceCwd(
+    options.fallbackCwd && isAbsolute(options.fallbackCwd)
+      ? resolve(options.fallbackCwd)
+      : homedir(),
+  );
   const hostname = options.hostname ?? localHostname();
   const projectWorkspaces = readProjectWorkspaceMap(options.geminiConfigDir);
 
@@ -293,9 +296,11 @@ export function readAgyDesktopCatalogFromDb(options: {
   if (!existsSync(dbPath)) {
     return { records: [], complete: true };
   }
-  const fallbackCwd = options.fallbackCwd && isAbsolute(options.fallbackCwd)
-    ? resolve(options.fallbackCwd)
-    : homedir();
+  const fallbackCwd = normalizeWorkspaceCwd(
+    options.fallbackCwd && isAbsolute(options.fallbackCwd)
+      ? resolve(options.fallbackCwd)
+      : homedir(),
+  );
   const hostname = options.hostname ?? localHostname();
   const limit = Math.max(1, Math.min(5_000, options.limit ?? 2_000));
   const projectWorkspaces = readProjectWorkspaceMap(options.geminiConfigDir);

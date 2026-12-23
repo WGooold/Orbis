@@ -1194,6 +1194,12 @@ internal fun isBotHomePath(path: String?, homeDir: String?): Boolean {
     if (normHome.isEmpty()) return false
     val normPath = path?.trim()?.trimEnd('/', '\\').orEmpty()
     if (normPath.isEmpty()) return false
+    if (isWindowsWorkspacePath(normHome) && isWindowsWorkspacePath(normPath)) {
+        val homeKey = workspaceDirectoryGroupKey(normHome)
+        val pathKey = workspaceDirectoryGroupKey(normPath)
+        val prefix = if (homeKey.endsWith("\\")) homeKey else "$homeKey\\"
+        return pathKey == homeKey || pathKey.startsWith(prefix)
+    }
     return normPath == normHome || normPath.startsWith("$normHome/") || normPath.startsWith("$normHome\\")
 }
 

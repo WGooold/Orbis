@@ -41,7 +41,7 @@ func buildUnifiedCodexShadowIndex(_ sessions: any Collection<SessionSummary>) ->
     for entry in sessions {
         guard entry.sessionId.hasPrefix("codex-history:"),
               !entry.cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-        index[entry.cwd, default: []].insert(entry.resolvedCatalogTitle)
+        index[workspaceDirectoryGroupKey(entry.cwd), default: []].insert(entry.resolvedCatalogTitle)
     }
     return index
 }
@@ -50,7 +50,7 @@ func isPhantomCodexStub(_ entry: SessionSummary, shadowIndex: [String: Set<Strin
                         onlineDirectoryIds: Set<String> = []) -> Bool {
     guard !shadowIndex.isEmpty, entry.isUnverifiedRuntimeStub, !onlineDirectoryIds.contains(entry.sessionId) else { return false }
     let cwd = entry.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cwd.isEmpty, let titles = shadowIndex[entry.cwd] else { return false }
+    guard !cwd.isEmpty, let titles = shadowIndex[workspaceDirectoryGroupKey(cwd)] else { return false }
     return titles.contains(entry.resolvedCatalogTitle)
 }
 

@@ -5999,6 +5999,23 @@ final class OrbisUITests: XCTestCase {
         capture("drawer-three-session-preview", app: app)
     }
 
+    func testDrawerWindowsDriveCaseVariantsMergeIntoSingleCanonicalDirectory() {
+        let app = launch("drawer", arguments: ["--preview-windows-drive-case"])
+        let canonical = app.buttons["drawer-directory-D:\\Projects\\OrbisApp"]
+        XCTAssertTrue(canonical.waitForExistence(timeout: 8))
+        let allDirectories = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "drawer-directory-"))
+            .allElementsBoundByIndex
+            .filter { $0.identifier != "drawer-directory-preview-more" }
+        XCTAssertEqual(allDirectories.count, 1)
+        XCTAssertTrue(app.staticTexts["1 个目录"].exists)
+        let more = app.buttons["drawer-session-preview-more"]
+        XCTAssertTrue(more.waitForExistence(timeout: 3))
+        XCTAssertTrue(more.label.contains("查看全部 7 条"))
+        more.tap()
+        XCTAssertTrue(app.buttons["drawer-session-session-7"].waitForExistence(timeout: 3))
+        capture("drawer-windows-drive-case-merged", app: app)
+    }
+
     func testDrawerSelectionToolbarKeepsGeometryThroughArchiveAndRestore() {
         for (dark, appearance, reduced) in [(false, "mist", false), (true, "sage", true)] {
             let app = launch("drawer", dark: dark, arguments: ["--preview-drawer-layout", "-orbis.appearance", appearance]

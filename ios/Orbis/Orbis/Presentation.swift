@@ -165,13 +165,86 @@ func hostKeyPrefix(_ host: HostPairing) -> String {
 struct SessionDirectory: Identifiable {
     let path: String
     let sessions: [SessionSummary]
-    var id: String { path }
+    var id: String { workspaceDirectoryGroupKey(path) }
     /// 目录的「最近使用」时间 = 其中最新会话的修改时间（与 Android `CachedDirectoryGroup.modifiedAt` 一致）。
     var modifiedAt: Int64 { sessions.map(\.modifiedAt).max() ?? 0 }
 }
 
 /// 展开的目录默认只列出最近的几条会话，其余由「再显示 N 个会话」展开（与 Android 侧栏一致）。
 let directorySessionPreviewLimit = 3
+
+func isWindowsWorkspacePath(_ path: String) -> Bool {
+    let utf8 = Array(path.utf8)
+    if utf8.count >= 3 {
+        let first = utf8[0]
+        let isAsciiAlpha = (first >= 65 && first <= 90) || (first >= 97 && first <= 122)
+        if isAsciiAlpha && utf8[1] == 58 && (utf8[2] == 92 || utf8[2] == 47) { return true }
+    }
+    if utf8.count >= 5 && utf8[0] == 92 && utf8[1] == 92 && utf8[2] != 92 && utf8[2] != 47 {
+        return path.dropFirst(2).contains(where: { $0 == "\\" || $0 == "/" })
+    }
+    return false
+}
+
+func workspaceDirectoryGroupKey(_ path: String) -> String {
+    let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "" }
+    if isWindowsWorkspacePath(trimmed) {
+        let unified = trimmed.replacingOccurrences(of: "/", with: "\\")
+        if unified.count == 3, unified.dropFirst().hasPrefix(":\\") {
+            return unified.lowercased()
+        }
+        var stripped = unified
+        while stripped.count > 1 && stripped.hasSuffix("\\") { stripped.removeLast() }
+        if stripped.count == 2 && stripped.hasSuffix(":") { stripped += "\\" }
+        return stripped.lowercased()
+    }
+    if trimmed.count > 1 && trimmed.hasSuffix("/") {
+        var stripped = trimmed
+        while stripped.count > 1 && stripped.hasSuffix("/") { stripped.removeLast() }
+        return stripped
+    }
+    return trimmed
+}
+
+func preferredWorkspaceDirectoryPath<S: Sequence>(_ paths: S) -> String where S.Element == String {
+    var best: String?
+    var bestScore = -1
+    for candidate in paths {
+        if candidate.isEmpty {
+            if best == nil { best = "" }
+            continue
+        }
+        if !isWindowsWorkspacePath(candidate) {
+            return best ?? candidate
+        }
+        let utf8 = Array(candidate.utf8)
+        var score = 0
+        if utf8.count >= 3 && utf8[0] >= 65 && utf8[0] <= 90 && utf8[1] == 58 && utf8[2] == 92 { score += 8 }
+        else if utf8.count >= 3 && utf8[0] >= 65 && utf8[0] <= 90 && utf8[1] == 58 && utf8[2] == 47 { score += 4 }
+        else if candidate.contains("\\") { score += 2 }
+        let body = candidate.dropFirst(min(3, candidate.count))
+        let hasUpper = body.utf8.contains { $0 >= 65 && $0 <= 90 }
+        let hasLower = body.utf8.contains { $0 >= 97 && $0 <= 122 }
+        if hasUpper && hasLower { score += 2 }
+        else if hasUpper { score += 1 }
+        if best == nil || score > bestScore {
+            best = candidate
+            bestScore = score
+        }
+    }
+    return best ?? ""
+}
+
+func directoryTotalForPath(_ directoryTotals: [String: Int]?, cwd: String) -> Int {
+    guard let directoryTotals, !directoryTotals.isEmpty else { return 0 }
+    let key = workspaceDirectoryGroupKey(cwd)
+    var sum = 0
+    for (rawPath, count) in directoryTotals where workspaceDirectoryGroupKey(rawPath) == key {
+        sum += count
+    }
+    return sum
+}
 
 /// 目录按最近使用排序：最新会话越新越靠前，同一时间再按路径；目录内会话按修改时间倒序。
 func sessionDirectories(_ sessions: [SessionSummary], query: String, kind: String?, archived: Bool,
@@ -182,8 +255,9 @@ func sessionDirectories(_ sessions: [SessionSummary], query: String, kind: Strin
         return (session.archived == true) == archived && (kind == nil || effectiveKind == kind) &&
             (term.isEmpty || session.cwd.localizedCaseInsensitiveContains(term) || title(session).localizedCaseInsensitiveContains(term))
     }
-    return Dictionary(grouping: visible, by: \.cwd).map { path, sessions in
-        SessionDirectory(path: path, sessions: sessions.sorted { lhs, rhs in
+    return Dictionary(grouping: visible, by: { workspaceDirectoryGroupKey($0.cwd) }).values.map { sessions in
+        let canonicalPath = preferredWorkspaceDirectoryPath(sessions.map(\.cwd))
+        return SessionDirectory(path: canonicalPath, sessions: sessions.sorted { lhs, rhs in
             lhs.modifiedAt != rhs.modifiedAt ? lhs.modifiedAt > rhs.modifiedAt : lhs.sessionId < rhs.sessionId
         })
     }.sorted { lhs, rhs in
@@ -194,7 +268,10 @@ func sessionDirectories(_ sessions: [SessionSummary], query: String, kind: Strin
 
 /// 侧栏一次只展开一个目录：优先当前会话所在目录，否则展开最近使用的目录。
 func defaultExpandedDirectory(_ directories: [SessionDirectory], preferred: String?) -> String? {
-    if let preferred, directories.contains(where: { $0.path == preferred }) { return preferred }
+    if let preferred {
+        let key = workspaceDirectoryGroupKey(preferred)
+        if let matched = directories.first(where: { workspaceDirectoryGroupKey($0.path) == key }) { return matched.path }
+    }
     return directories.first?.path
 }
 

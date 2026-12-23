@@ -77,6 +77,7 @@ import { localHostname } from "./sessions.js";
 import { exitViewCapability, matchesViewExit } from "./shared-session-view.js";
 import { ActivationError } from "./spawner.js";
 import { withUserAttachments } from "./user-attachment-references.js";
+import { normalizeWorkspaceCwd, sameWorkspaceCwd } from "./workspace-path.js";
 
 const EXTENSION_ID = "orbis.agy.desktop";
 const DEFAULT_APPROVAL_TIMEOUT_MS = 120_000;
@@ -956,9 +957,11 @@ export class AgyDesktopRuntime implements AgentBackend {
         );
       }
 
-      const cwd = matchedRecord?.summary.cwd && existsSync(matchedRecord.summary.cwd)
-        ? matchedRecord.summary.cwd
-        : homedir();
+      const cwd = normalizeWorkspaceCwd(
+        matchedRecord?.summary.cwd && existsSync(matchedRecord.summary.cwd)
+          ? matchedRecord.summary.cwd
+          : homedir(),
+      );
       const row: AgentSessionSummary = matchedRecord
         ? { ...matchedRecord.summary, sessionId: target.sessionId, cwd }
         : {
@@ -1000,6 +1003,7 @@ export class AgyDesktopRuntime implements AgentBackend {
     } catch {
       // Keep resolved path when realpath is unavailable.
     }
+    canonicalCwd = normalizeWorkspaceCwd(canonicalCwd);
 
     const publicId = publicAgyDesktopId(`new-${randomUUID()}`);
     const now = Date.now();
@@ -1584,7 +1588,7 @@ export class AgyDesktopRuntime implements AgentBackend {
         if (
           !rec.summary.name ||
           normalizeUserMatchText(rec.summary.name).startsWith(normalizedTarget.slice(0, 32)) ||
-          rec.summary.cwd === session.row.cwd
+          sameWorkspaceCwd(rec.summary.cwd, session.row.cwd)
         ) {
           this.#bindNativeConversation(session, rec.nativeId);
           return;
@@ -1901,7 +1905,7 @@ export class AgyDesktopRuntime implements AgentBackend {
     if (eventName === "Stop") return undefined;
 
     const workspaces = parseAgyWorkspaceUris(input.workspacePaths);
-    const cwd = workspaces[0] ?? (validCwd(input.cwd) ? resolve(input.cwd) : homedir());
+    const cwd = normalizeWorkspaceCwd(workspaces[0] ?? (validCwd(input.cwd) ? resolve(input.cwd) : homedir()));
     const publicId = publicAgyDesktopId(rootConvId);
     const title = inputPromptNorm ? inputPromptNorm.replace(/\s+/gu, " ").slice(0, 120) : undefined;
     const now = Date.now();

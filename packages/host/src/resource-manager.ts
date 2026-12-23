@@ -31,6 +31,7 @@ import {
   type SampledProcess,
 } from "./resource-collector.js";
 import type { SessionSpawner } from "./spawner.js";
+import { normalizeWorkspaceCwd, pickPreferredWorkspaceCwd, workspacePathKey } from "./workspace-path.js";
 
 const UNATTRIBUTED_WORKSPACE_ID = "__unattributed__";
 const TERMINAL_AGENT_GROUP_ID = "__terminals__";
@@ -129,7 +130,7 @@ export function buildProcessTargetId(identity: Pick<ProcessIdentity, "pid" | "st
 function normalizeWorkspacePath(cwd: string | null | undefined): string | null {
   const trimmed = cwd?.trim();
   if (!trimmed) return null;
-  const unified = trimmed.replace(/[\\/]+$/u, "");
+  const unified = normalizeWorkspaceCwd(trimmed);
   return unified || trimmed;
 }
 
@@ -875,15 +876,31 @@ export class HostResourceManager {
     });
 
     // 5. Assemble WorkspaceResourceGroup[] with deduplicated metrics and Sparkline history.
-    const workspaceKeys = new Set<string>([
-      ...sessionsByWorkspace.keys(),
-      ...processesByWorkspace.keys(),
-    ]);
+    const rawKeysByGroup = new Map<string, string[]>();
+    for (const rawKey of [...sessionsByWorkspace.keys(), ...processesByWorkspace.keys()]) {
+      const groupKey = rawKey === UNATTRIBUTED_WORKSPACE_ID ? rawKey : workspacePathKey(rawKey);
+      const list = rawKeysByGroup.get(groupKey);
+      if (list) {
+        if (!list.includes(rawKey)) list.push(rawKey);
+      } else {
+        rawKeysByGroup.set(groupKey, [rawKey]);
+      }
+    }
     const workspaces: WorkspaceResourceGroup[] = [];
 
-    for (const wsKey of workspaceKeys) {
-      const sessions = (sessionsByWorkspace.get(wsKey) ?? []).sort((a, b) => b.memoryBytes - a.memoryBytes);
-      const processes = (processesByWorkspace.get(wsKey) ?? []).sort((a, b) => b.memoryBytes - a.memoryBytes);
+    for (const [groupKey, rawKeys] of rawKeysByGroup) {
+      const wsKey =
+        groupKey === UNATTRIBUTED_WORKSPACE_ID
+          ? UNATTRIBUTED_WORKSPACE_ID
+          : (pickPreferredWorkspaceCwd(rawKeys) ?? rawKeys[0]!);
+      const sessions = rawKeys
+        .flatMap(k => sessionsByWorkspace.get(k) ?? [])
+        .slice(0, MAX_SESSIONS_PER_WORKSPACE)
+        .sort((a, b) => b.memoryBytes - a.memoryBytes);
+      const processes = rawKeys
+        .flatMap(k => processesByWorkspace.get(k) ?? [])
+        .slice(0, MAX_PROCESSES_PER_WORKSPACE)
+        .sort((a, b) => b.memoryBytes - a.memoryBytes);
       if (sessions.length === 0 && processes.length === 0) continue;
 
       let cpuPercent = 0;
@@ -916,7 +933,7 @@ export class HostResourceManager {
       }
 
       const isUnattributed = wsKey === UNATTRIBUTED_WORKSPACE_ID;
-      const history = pushHistory(this.#workspaceHistory, wsKey, memoryBytes);
+      const history = pushHistory(this.#workspaceHistory, groupKey, memoryBytes);
       workspaces.push({
         id: wsKey,
         cwd: isUnattributed ? "" : wsKey,
@@ -939,7 +956,7 @@ export class HostResourceManager {
 
     // Prune stale workspace history keys so memory stays strictly bounded.
     for (const key of this.#workspaceHistory.keys()) {
-      if (!workspaceKeys.has(key)) this.#workspaceHistory.delete(key);
+      if (!rawKeysByGroup.has(key)) this.#workspaceHistory.delete(key);
     }
 
     // 5b. Assemble AgentResourceGroup[] (per-Agent breakdown combining shared services + sessions + terminal group).

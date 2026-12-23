@@ -213,6 +213,23 @@ struct PresentationTests {
         #expect(directorySessionPreviewLimit == 3)
     }
 
+    @Test func windowsDriveLetterCaseVariantsMergeIntoOneCanonicalDirectory() {
+        var agy = session("agy:1", cwd: "d:\\Projects\\OrbisApp", kind: "agy", name: "AGY CLI")
+        agy.modifiedAt = 200
+        var agyDesktop = session("agy-desktop:1", cwd: "d:/projects/orbisapp/", kind: "agyDesktop", name: "AGY Desktop")
+        agyDesktop.modifiedAt = 150
+        var codex = session("codex:1", cwd: "D:\\Projects\\OrbisApp", kind: "codex", name: "Codex")
+        codex.modifiedAt = 100
+        let directories = sessionDirectories([agy, agyDesktop, codex], query: "", kind: nil, archived: false, title: { $0.name ?? "" })
+        #expect(directories.count == 1)
+        #expect(directories.first?.path == "D:\\Projects\\OrbisApp")
+        #expect(directories.first?.id == "d:\\projects\\orbisapp")
+        #expect(directories.first?.sessions.map(\.sessionId) == ["agy:1", "agy-desktop:1", "codex:1"])
+        #expect(defaultExpandedDirectory(directories, preferred: "d:\\Projects\\OrbisApp") == "D:\\Projects\\OrbisApp")
+        #expect(directoryTotalForPath(["D:\\Projects\\OrbisApp": 6, "d:\\Projects\\OrbisApp": 7], cwd: "D:\\Projects\\OrbisApp") == 13)
+        #expect(directoryTotalForPath(["D:\\Projects\\OrbisApp": 7], cwd: "D:\\Projects\\OrbisApp") == 7)
+    }
+
     /// Host 的 runtime 元数据不带 agentKind：Codex 不能因为缺字段被显示成 Pi。
     @Test func runtimeAgentKindComesFromCatalogThenHostRuntimeIds() {
         #expect(resolvedAgentKind(runtimeId: "codex:thread-1", declared: nil, catalogKind: nil) == "codex")

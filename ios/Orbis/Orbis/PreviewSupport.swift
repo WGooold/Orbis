@@ -2152,12 +2152,23 @@ private final class PreviewTransport: OrbisTransport {
             let longDirectory = ProcessInfo.processInfo.arguments.contains("--preview-long-directory") || ProcessInfo.processInfo.arguments.contains("--preview-home-long-list")
             let drawerLayout = ProcessInfo.processInfo.arguments.contains("--preview-drawer-layout")
             let manyDirectories = ProcessInfo.processInfo.arguments.contains("--preview-many-directories")
+            let windowsDriveCase = ProcessInfo.processInfo.arguments.contains("--preview-windows-drive-case")
             var sessions: [[String: Any]] = (1...(longDirectory ? 25 : 7)).map { index -> [String: Any] in
-                let agent = index == 2 ? "pi" : index == 3 ? "dsh" : "codex"
+                let agent = windowsDriveCase
+                    ? (index % 3 == 1 ? "agy" : index % 3 == 2 ? "agyDesktop" : "codex")
+                    : (index == 2 ? "pi" : index == 3 ? "dsh" : "codex")
                 let layoutTitle = index == 4 ? "这是一个需要换行并且超过两行后显示省略号的很长会话标题，用来检查侧边栏卡片是否始终等高" : "短标题"
                 let layoutRow = drawerLayout && (index == 4 || index == 5)
+                let rowCwd: String
+                if windowsDriveCase {
+                    rowCwd = index % 3 == 1 ? "d:\\Projects\\OrbisApp" : index % 3 == 2 ? "d:/projects/orbisapp/" : "D:\\Projects\\OrbisApp"
+                } else if manyDirectories {
+                    rowCwd = "/Projects/test-\(index)"
+                } else {
+                    rowCwd = index == 2 ? "/Projects/website" : "/Projects/orbis"
+                }
                 return ["sessionId": "session-\(index)", "name": layoutRow ? layoutTitle : index <= names.count ? names[index - 1] : "较早会话 \(index)",
-                 "cwd": manyDirectories ? "/Projects/test-\(index)" : index == 2 ? "/Projects/website" : "/Projects/orbis", "createdAt": 1793145600000, "modifiedAt": 1793232000000 - index * 100000 + (layoutRow ? 1000000 : 0) + (listMutation == "promote" && index == 15 ? 10000000 : 0),
+                 "cwd": rowCwd, "createdAt": 1793145600000, "modifiedAt": 1793232000000 - index * 100000 + (layoutRow ? 1000000 : 0) + (listMutation == "promote" && index == 15 ? 10000000 : 0),
                  "messageCount": 12, "agentKind": agent, "archived": archivedSessionIds.contains("session-\(index)"), "modelProvider": index == 4 ? "team" : "openai"]
             }
             if listMutation == "insert" {

@@ -1681,6 +1681,12 @@ func isBotHomePath(_ path: String?, homeDir: String?) -> Bool {
     guard !normHome.isEmpty else { return false }
     let normPath = (path ?? "").trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: separators)
     guard !normPath.isEmpty else { return false }
+    if isWindowsWorkspacePath(normHome) && isWindowsWorkspacePath(normPath) {
+        let homeKey = workspaceDirectoryGroupKey(normHome)
+        let pathKey = workspaceDirectoryGroupKey(normPath)
+        let prefix = homeKey.hasSuffix("\\") ? homeKey : homeKey + "\\"
+        return pathKey == homeKey || pathKey.hasPrefix(prefix)
+    }
     return normPath == normHome || normPath.hasPrefix(normHome + "/") || normPath.hasPrefix(normHome + "\\")
 }
 

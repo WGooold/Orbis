@@ -63,7 +63,7 @@ internal fun buildUnifiedCodexShadowIndex(sessions: Collection<SessionCatalogEnt
     for (entry in sessions) {
         if (!isCodexCatalogId(entry.sessionId) || entry.cwd.isBlank()) continue
         if (index == null) index = HashMap()
-        index.getOrPut(entry.cwd, ::HashSet).add(entry.resolvedCatalogTitle())
+        index.getOrPut(workspaceDirectoryGroupKey(entry.cwd), ::HashSet).add(entry.resolvedCatalogTitle())
     }
     return index ?: emptyMap()
 }
@@ -75,7 +75,7 @@ internal fun isPhantomCodexStub(
 ): Boolean {
     if (codexTitlesByCwd.isEmpty() || !entry.isUnverifiedRuntimeStub || entry.sessionId in onlineDirectoryIds) return false
     if (entry.cwd.isBlank()) return false
-    val titles = codexTitlesByCwd[entry.cwd] ?: return false
+    val titles = codexTitlesByCwd[workspaceDirectoryGroupKey(entry.cwd)] ?: return false
     return entry.resolvedCatalogTitle() in titles
 }
 

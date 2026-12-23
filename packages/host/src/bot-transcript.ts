@@ -1,6 +1,7 @@
 import type { Stats } from "node:fs";
 import { open, realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, sep } from "node:path";
+import { sameWorkspaceCwd } from "./workspace-path.js";
 
 export type TranscriptMessage = { role: "user" | "assistant"; text: string };
 export type TranscriptAvailability = "verified" | "partial" | "unavailable";
@@ -120,5 +121,5 @@ export function parseTranscriptRow(line: string): Record<string, unknown> | unde
 /** Old transcripts may omit embedded identity. An explicit conflicting identity is never ignored. */
 export function matchesTranscriptRow(row: Record<string, unknown>, target: { sessionId: string; cwd: string }): boolean {
   return [row.sessionId, row.session_id].every(id => id === undefined || id === target.sessionId) &&
-    (row.cwd === undefined || row.cwd === target.cwd);
+    (row.cwd === undefined || sameWorkspaceCwd(row.cwd, target.cwd));
 }

@@ -1650,13 +1650,68 @@ internal fun cachedHistoryRows(
     return rows.values.toList()
 }
 
+private val WINDOWS_WORKSPACE_PATH_REGEX = Regex("^(?:[a-zA-Z]:[\\\\/]|\\\\\\\\[^\\\\/]+[\\\\/][^\\\\/]+).*")
+
+internal fun isWindowsWorkspacePath(path: String): Boolean =
+    WINDOWS_WORKSPACE_PATH_REGEX.matches(path)
+
+internal fun workspaceDirectoryGroupKey(path: String): String {
+    val trimmed = path.trim()
+    if (trimmed.isEmpty()) return ""
+    if (isWindowsWorkspacePath(trimmed)) {
+        val unified = trimmed.replace('/', '\\')
+        val stripped = if (unified.length == 3 && unified[1] == ':' && unified[2] == '\\') {
+            unified
+        } else {
+            unified.trimEnd('\\').let { if (it.length == 2 && it[1] == ':') "$it\\" else it }
+        }
+        return stripped.lowercase(java.util.Locale.ROOT)
+    }
+    return if (trimmed.length > 1) trimmed.trimEnd('/').ifEmpty { "/" } else trimmed
+}
+
+internal fun preferredWorkspaceDirectoryPath(paths: Iterable<String>): String {
+    var best: String? = null
+    var bestScore = -1
+    for (candidate in paths) {
+        if (candidate.isEmpty()) {
+            if (best == null) best = ""
+            continue
+        }
+        if (!isWindowsWorkspacePath(candidate)) return best ?: candidate
+        var score = 0
+        if (candidate.length >= 3 && candidate[0] in 'A'..'Z' && candidate[1] == ':' && candidate[2] == '\\') score += 8
+        else if (candidate.length >= 3 && candidate[0] in 'A'..'Z' && candidate[1] == ':' && candidate[2] == '/') score += 4
+        else if ('\\' in candidate) score += 2
+        val body = candidate.drop(3)
+        if (body.any { it in 'A'..'Z' } && body.any { it in 'a'..'z' }) score += 2
+        else if (body.any { it in 'A'..'Z' }) score += 1
+        if (best == null || score > bestScore) {
+            best = candidate
+            bestScore = score
+        }
+    }
+    return best.orEmpty()
+}
+
+internal fun directoryTotalForPath(directoryTotals: Map<String, Int>?, cwd: String): Int {
+    if (directoryTotals.isNullOrEmpty()) return 0
+    val key = workspaceDirectoryGroupKey(cwd)
+    var sum = 0
+    for ((rawPath, count) in directoryTotals) {
+        if (workspaceDirectoryGroupKey(rawPath) == key) sum += count
+    }
+    return sum
+}
+
 internal fun groupCachedHistoryRows(hostId: String, hostName: String, rows: List<CachedSessionRow>): List<CachedHostGroup> {
     val directories = rows
-        .groupBy { it.cwd }
+        .groupBy { workspaceDirectoryGroupKey(it.cwd) }
         .values
         .map { directoryRows ->
+            val canonicalCwd = preferredWorkspaceDirectoryPath(directoryRows.map { it.cwd })
             CachedDirectoryGroup(
-                cwd = directoryRows.first().cwd,
+                cwd = canonicalCwd,
                 sessions = directoryRows.sortedWith(
                     compareByDescending<CachedSessionRow> { it.sortKey() }
                         .thenBy { it.sessionId },

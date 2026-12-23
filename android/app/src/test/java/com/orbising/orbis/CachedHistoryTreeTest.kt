@@ -290,4 +290,30 @@ class CachedHistoryTreeTest {
         // to name a Session the same must not collapse into one sidebar row.
         assertEquals(2, tree.sumOf { host -> host.directories.sumOf { it.sessions.size } })
     }
+
+    @Test
+    fun `Windows sessions with lowercase and uppercase drive letters merge into one canonical directory`() {
+        val state = RemoteState(
+            hostId = "win-host",
+            hostName = "WIN-9RVK58I9KJU",
+            sessions = mapOf(
+                "agy:1" to session("agy:1", "d:\\Projects\\OrbisApp", modifiedAt = 200, hostname = "WIN-9RVK58I9KJU").copy(agentKind = "agy"),
+                "codex:1" to session("codex:1", "D:\\Projects\\OrbisApp", modifiedAt = 100, hostname = "WIN-9RVK58I9KJU").copy(agentKind = "codex"),
+                "agy-desktop:1" to session("agy-desktop:1", "d:/projects/orbisapp/", modifiedAt = 150, hostname = "WIN-9RVK58I9KJU").copy(agentKind = "agyDesktop"),
+            ),
+        )
+
+        val directories = cachedHistoryTree(state).single().directories
+        assertEquals(1, directories.size)
+        assertEquals("D:\\Projects\\OrbisApp", directories.single().cwd)
+        assertEquals(listOf("agy:1", "agy-desktop:1", "codex:1"), directories.single().sessions.map { it.sessionId })
+
+        // Pre-upgrade v0.1.36 Hosts emit separate directoryTotal counts per raw casing; both must sum cleanly.
+        val legacyTotals = mapOf(
+            "D:\\Projects\\OrbisApp" to 6,
+            "d:\\Projects\\OrbisApp" to 7,
+        )
+        assertEquals(13, directoryTotalForPath(legacyTotals, "D:\\Projects\\OrbisApp"))
+        assertEquals(7, directoryTotalForPath(mapOf("D:\\Projects\\OrbisApp" to 7), "D:\\Projects\\OrbisApp"))
+    }
 }

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 
 import type { HostCatalogBackend, HostCatalogState } from "@orbis/protocol";
@@ -116,6 +117,109 @@ describe("HostStateFacts 目录完整性", () => {
     expect(facts.catalogView([], true).sessions?.map(row => row.sessionId).sort())
       .toEqual([unified.sessionId, "pi-session"].sort());
   });
+  it("Windows 下 agy 小写盘符与 codex 大写盘符工作区归一为同一目录与分页哈希", () => {
+    const { registry, facts } = setup();
+    const agyRow = {
+      sessionId: "agy:sess-1",
+      cwd: "d:\\Users\\Demo\\MyProject",
+      createdAt: 10,
+      modifiedAt: 20,
+      messageCount: 2,
+      agentKind: "agy" as const,
+      hostname: "win-box",
+    };
+    const agyDesktopRow = {
+      sessionId: "agy-desktop:55555555-6666-4777-8888-999999999999",
+      cwd: "d:/users/demo/myproject/",
+      createdAt: 12,
+      modifiedAt: 25,
+      messageCount: 3,
+      agentKind: "agyDesktop" as const,
+      hostname: "win-box",
+    };
+    const codexRow = {
+      sessionId: "th-codex-1",
+      cwd: "D:\\Users\\Demo\\MyProject",
+      createdAt: 15,
+      modifiedAt: 30,
+      messageCount: 4,
+      agentKind: "codex" as const,
+      hostname: "win-box",
+    };
+    const unifiedCodexRow = {
+      ...codexRow,
+      sessionId: `codex-history:${"b".repeat(64)}`,
+      codexLaunchModes: ["desktop" as const, "terminal" as const],
+    };
+
+    facts.catalog(
+      {
+        totalSessions: 3,
+        truncated: false,
+        backends: [
+          backend({ kind: "agy", sessions: 1 }),
+          backend({ kind: "agyDesktop", sessions: 1 }),
+          backend({ kind: "codex", sessions: 1 }),
+        ],
+        sessions: [agyRow, agyDesktopRow, codexRow],
+      },
+      { sessions: [unifiedCodexRow], complete: true, ready: true },
+    );
+
+    const committed = state(registry)?.value?.sessions ?? [];
+    expect(committed.map(s => s.cwd)).toEqual([
+      "D:\\Users\\Demo\\MyProject",
+      "D:\\Users\\Demo\\MyProject",
+      "D:\\Users\\Demo\\MyProject",
+    ]);
+
+    const queried = facts.catalogQuery(
+      {
+        type: "session.catalog.query",
+        requestId: "q-win-case",
+        format: "v1",
+        query: { text: "", agentKind: null, archived: false, provider: "all" },
+        cursor: null,
+        limit: 20,
+      },
+      undefined,
+      true,
+    );
+    expect(queried.directoryCount).toBe(1);
+    expect(queried.page.sessions.every(s => s.cwd === "D:\\Users\\Demo\\MyProject" && s.directoryTotal === 3)).toBe(true);
+
+    const directoryHash = createHash("sha256").update("D:\\Users\\Demo\\MyProject").digest("hex");
+    const expanded = facts.catalogQuery(
+      {
+        type: "session.catalog.query",
+        requestId: "q-win-expand",
+        format: "v1",
+        query: { text: "", agentKind: null, archived: false, provider: "all", directory: directoryHash },
+        cursor: null,
+        limit: 20,
+      },
+      undefined,
+      true,
+    );
+    expect(expanded.page.sessions).toHaveLength(3);
+
+    // A released v0.1.36 client expanding a pre-upgrade cached lowercase-drive path hash still resolves all rows.
+    const legacyLowerDriveHash = createHash("sha256").update("d:\\Users\\Demo\\MyProject").digest("hex");
+    const expandedFromLegacyHash = facts.catalogQuery(
+      {
+        type: "session.catalog.query",
+        requestId: "q-win-expand-legacy",
+        format: "v1",
+        query: { text: "", agentKind: null, archived: false, provider: "all", directory: legacyLowerDriveHash },
+        cursor: null,
+        limit: 20,
+      },
+      undefined,
+      true,
+    );
+    expect(expandedFromLegacyHash.page.sessions).toHaveLength(3);
+  });
+
   it("还没有聚合过时目录领域不存在，读取返回 undefined", () => {
     const { facts } = setup();
     expect(facts.read()).toBeUndefined();

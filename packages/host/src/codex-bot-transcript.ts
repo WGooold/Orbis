@@ -1,6 +1,7 @@
 import { readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { parseTranscriptRow, readBotJsonl, record, transcriptText, type TranscriptMessage } from "./bot-transcript.js";
+import { sameWorkspaceCwd } from "./workspace-path.js";
 
 export function codexTranscriptItem(value: unknown): TranscriptMessage | undefined {
   const item = record(value);
@@ -135,7 +136,7 @@ export async function readCodexRolloutTranscript(root: string, target: { session
       const header = parseTranscriptRow(file.head.split("\n", 1)[0]!);
       const meta = record(header?.payload);
       if (header?.type !== "session_meta" || meta.id !== target.sessionId ||
-          (meta.session_id !== undefined && meta.session_id !== target.sessionId) || meta.cwd !== target.cwd ||
+          (meta.session_id !== undefined && meta.session_id !== target.sessionId) || !sameWorkspaceCwd(meta.cwd, target.cwd) ||
           isCodexSubagentSource(meta.source, meta.parent_thread_id)) continue;
       matches.push(file);
       if (matches.length > 1) return;

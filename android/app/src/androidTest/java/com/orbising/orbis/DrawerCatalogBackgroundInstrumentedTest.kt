@@ -1,8 +1,12 @@
 package com.orbising.orbis
 
+import android.graphics.Bitmap
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -129,5 +133,105 @@ class DrawerCatalogBackgroundInstrumentedTest {
         awaitRow("two")
         compose.onNodeWithTag("drawer-session-one").assertDoesNotExist()
         compose.onNodeWithText("Target second").assertIsDisplayed()
+    }
+
+    @Test fun windowsDriveCaseUpgradePreservesExpandedDrawerAndSumsLegacyDirectoryTotals() {
+        val agySessions = (1..4).associate { idx ->
+            val id = "agy:win-$idx"
+            id to SessionCatalogEntry(
+                sessionId = id,
+                name = "Antigravity 会话 $idx",
+                cwd = if (idx == 2) "d:/projects/orbisapp/" else "d:\\Projects\\OrbisApp",
+                agentKind = if (idx == 2) "agyDesktop" else "agy",
+                modifiedAt = 1_000L + idx,
+            )
+        }
+        val queries = mutableListOf<CatalogQuery>()
+        val state = mutableStateOf(
+            RemoteState(
+                hostId = "win-host",
+                hostName = "WIN-9RVK58I9KJU",
+                e2eReady = true,
+                agyDesktopNegotiated = true,
+                sessions = agySessions,
+            ),
+        )
+        compose.setContent {
+            OrbisTheme(darkTheme = false) {
+                SessionDrawer(
+                    state = state.value,
+                    hosts = listOf(host(state.value)),
+                    onSelectHost = {},
+                    onUnpairHost = {},
+                    onAddHost = {},
+                    onOpenSession = { _, _ -> },
+                    onOpenHistory = { _, _ -> },
+                    onNewSession = { _, _ -> },
+                    onSetArchived = { _, _, _ -> },
+                    onCatalogQuery = { _, q -> queries += q },
+                )
+            }
+        }
+        awaitRow("agy:win-4")
+        compose.onNodeWithText("1 个目录").assertIsDisplayed()
+        // Expand beyond 3-row preview while path is still lowercase `d:\Projects\OrbisApp`.
+        compose.onNodeWithText("查看全部 4 条").performClick()
+        awaitRow("agy:win-1")
+
+        // Now a Codex session arrives with uppercase `D:\Projects\OrbisApp`, along with legacy mixed-case directoryTotals.
+        val codexEntry = SessionCatalogEntry(
+            sessionId = "codex:win-1",
+            name = "Codex Windows 会话",
+            cwd = "D:\\Projects\\OrbisApp",
+            agentKind = "codex",
+            modifiedAt = 2_000L,
+        )
+        val expectedExpandedQuery = CatalogQuery(
+            text = "",
+            agentKind = null,
+            archived = false,
+            provider = "all",
+            directory = catalogDirectoryId("D:\\Projects\\OrbisApp"),
+        )
+        compose.runOnIdle {
+            state.value = state.value.copy(
+                sessions = state.value.sessions + (codexEntry.sessionId to codexEntry),
+                catalogQuery = CatalogQueryResult(
+                    query = expectedExpandedQuery,
+                    modelEpoch = "e1",
+                    revision = 1,
+                    snapshotId = "snap-1",
+                    sessions = emptyList(),
+                    totalSessions = 7,
+                    directoryCount = 1,
+                    nextCursor = null,
+                    complete = true,
+                    truncated = false,
+                    providers = emptyList(),
+                    unknownProvider = true,
+                    providersTruncated = false,
+                    previewsComplete = true,
+                    directoryTotals = mapOf(
+                        "D:\\Projects\\OrbisApp" to 3,
+                        "d:\\Projects\\OrbisApp" to 4,
+                    ),
+                ),
+            )
+        }
+        awaitRow("codex:win-1")
+        // Still 1 unified directory (`D:\Projects\OrbisApp`), AND showAllSessions stayed open without collapsing!
+        compose.onNodeWithText("1 个目录").assertIsDisplayed()
+        compose.onNodeWithTag("drawer-directory-D:\\Projects\\OrbisApp").assertIsDisplayed()
+        compose.onNodeWithTag("drawer-session-agy:win-1").assertIsDisplayed()
+        compose.waitUntil(5_000) { queries.any { it.directory == catalogDirectoryId("D:\\Projects\\OrbisApp") } }
+
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        File(context.getExternalFilesDir(null), "windows-merged-drawer-expanded.png")
+            .outputStream().use { compose.onRoot().captureToImage().asAndroidBitmap().compress(Bitmap.CompressFormat.PNG, 100, it) }
+
+        // Collapsing older sessions shows the summed legacy total (3 + 4 = 7), not just 3.
+        compose.onNodeWithText("收起较早会话").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("查看全部 7 条").assertIsDisplayed()
     }
 }

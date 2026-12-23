@@ -24,6 +24,7 @@ import { ToolContentReadError, type ToolContentReader, type ToolContentStore } f
 import { ActivationError, type SessionSpawner } from "./spawner.js";
 import { readFileExchange } from "./bot-session-exchange.js";
 import { matchesTranscriptRow, parseTranscriptRow, readBotJsonl, transcriptMessage, type NativeTranscript } from "./bot-transcript.js";
+import { sameWorkspaceCwd } from "./workspace-path.js";
 import { ClaudeTranscriptProjection } from "./claude-transcript.js";
 import { defaultPiSessionsRoot, listPiSessions, localHostname, readPiSessionEntry } from "./sessions.js";
 import { piArchiveRoot, SessionArchiveError, setPiSessionArchived } from "./session-archive.js";
@@ -194,11 +195,11 @@ export class PiBackend implements AgentBackend {
       if (sessions.length > 1) return;
       const path = scan.files.get(target.sessionId);
       const version = scan.fileVersions.get(target.sessionId);
-      if (sessions[0]?.cwd !== target.cwd || !path || !version) continue;
+      if (!sameWorkspaceCwd(sessions[0]?.cwd, target.cwd) || !path || !version) continue;
       const file = await readBotJsonl(path, parent, version).catch(() => undefined);
       if (!file) continue;
       const header = parseTranscriptRow(file.head.split("\n", 1)[0]!);
-      if (header?.type === "session" && header.id === target.sessionId && header.cwd === target.cwd && matchesTranscriptRow(header, target)) matches.push(file);
+      if (header?.type === "session" && header.id === target.sessionId && sameWorkspaceCwd(header.cwd, target.cwd) && matchesTranscriptRow(header, target)) matches.push(file);
     }
     if (matches.length !== 1) return;
     const file = matches[0]!;
@@ -391,7 +392,7 @@ export class ClaudeBackend implements AgentBackend {
   async readTranscript(target: { sessionId: string; cwd: string }, limit: number): Promise<NativeTranscript | undefined> {
     const roots = this.#configDirs();
     const [file] = await this.#options.catalog?.scan(roots, target.sessionId) ?? [];
-    if (!file || file.cwd !== target.cwd) return;
+    if (!file || !sameWorkspaceCwd(file.cwd, target.cwd)) return;
     let saved;
     for (const root of roots) {
       saved = await readBotJsonl(file.path, join(root, "projects"), file.version).catch(() => undefined);
@@ -413,7 +414,7 @@ export class ClaudeBackend implements AgentBackend {
       if (!matchesTranscriptRow(row, target)) return;
       projection.push(row);
     }
-    if (projection.facts.cwd && projection.facts.cwd !== target.cwd) return;
+    if (projection.facts.cwd && !sameWorkspaceCwd(projection.facts.cwd, target.cwd)) return;
     const entries = new Map(projection.entries.map(entry => [entry.entryId, entry]));
     const rows = [];
     for (let id = projection.leafId; id !== null;) {
@@ -430,7 +431,7 @@ export class ClaudeBackend implements AgentBackend {
   async lastExchange(sessionId: string, cwd: string, modifiedAt: number) {
     const roots = this.#configDirs();
     const [file] = await this.#options.catalog?.scan(roots, sessionId) ?? [];
-    if (file && file.cwd === cwd && file.modifiedAt === modifiedAt) {
+    if (file && sameWorkspaceCwd(file.cwd, cwd) && file.modifiedAt === modifiedAt) {
       return readFileExchange(file.path, roots.map(root => join(root, "projects")), modifiedAt);
     }
   }
@@ -456,7 +457,7 @@ export class ClaudeBackend implements AgentBackend {
       // The archive index serializes writes and may have waited behind another
       // session. Check the native file again at the rename, not before queuing.
       const [current] = await this.#options.catalog!.scan(this.#configDirs(), sessionId);
-      if (!current || current.cwd !== file.cwd || this.#options.runtimeIds().includes(`claude:${sessionId}`)) {
+      if (!current || !sameWorkspaceCwd(current.cwd, file.cwd) || this.#options.runtimeIds().includes(`claude:${sessionId}`)) {
         throw new SessionArchiveError("session_conflict", "Claude Code 会话归属或状态变化");
       }
       requireCurrent(current.cwd, current.modifiedAt);

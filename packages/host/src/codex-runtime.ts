@@ -80,6 +80,7 @@ import type {
 } from "./agent-backend.js";
 import { clipTranscriptText, transcriptMessage, type NativeTranscript, type TranscriptMessage } from "./bot-transcript.js";
 import { codexTranscriptItem, isCodexSubagentSource, projectCodexRollout, readCodexRolloutTranscript } from "./codex-bot-transcript.js";
+import { sameWorkspaceCwd } from "./workspace-path.js";
 import { CODEX_DESKTOP_RUNTIME_ID, CODEX_RUNTIME_ID, CodexAppServer, CodexRequestError, isDesktopAppServer, type CodexCommand, type CodexServerRequest } from "./codex-daemon.js";
 import { describeError } from "./describe-error.js";
 import { openWindowsConsole, type WindowsConsoleRequest } from "./windows-console.js";
@@ -2048,7 +2049,7 @@ export class CodexRuntime implements AgentBackend {
         (this.kind === "codex" && this.#desktopKnown.has(threadId))) return unavailable;
     const server = this.#server, store = this.historyStore;
     const live = this.#threads.get(threadId);
-    if (live && (live.cwd !== target.cwd || live.closing || live.sessionChanging || live.reconcilePromise || live.nativeMutationPromise)) return unavailable;
+    if (live && (!sameWorkspaceCwd(live.cwd, target.cwd) || live.closing || live.sessionChanging || live.reconcilePromise || live.nativeMutationPromise)) return unavailable;
     const epoch = live?.sourceEpoch, generation = live?.reconcileGeneration;
     const revision = live?.botHistoryRevision, seq = live?.sourceSeq;
     // Order by request start, not RPC response order. A verified later read (even
@@ -2063,7 +2064,7 @@ export class CodexRuntime implements AgentBackend {
       truncated = false): NativeTranscript => !current() ? unavailable : ({ messages: messages.slice(-limit), availability, firstMessage,
       ...(truncated || messages.length > limit ? { truncated: true } : {}) });
     const ready = live?.sourceReady && !live.nativeSourceDirty && !live.tuiAttachPending;
-    const matches = (thread: Record<string, unknown>) => thread.id === threadId && thread.cwd === target.cwd &&
+    const matches = (thread: Record<string, unknown>) => thread.id === threadId && sameWorkspaceCwd(thread.cwd, target.cwd) &&
       thread.ephemeral !== true && !isCodexSubagentSource(thread.source, thread.parentThreadId);
     const readThread = async (includeTurns: boolean) => object(object(await server.request("thread/read", { threadId, includeTurns },
       1_500, { maxResponseBytes: 4 * 1024 * 1024 })).thread);
@@ -2227,7 +2228,7 @@ export class CodexRuntime implements AgentBackend {
     const tasks = await new CodexAgentTasks(threadId).reconcile(() => this.#taskRegistry(server).read(threadId));
     if (tasks?.availability !== "ready" || hasActiveAgentTasks(tasks) || server !== this.#server) return;
     const thread = object(object(await server.request("thread/read", { threadId })).thread);
-    if (thread.id !== threadId || thread.cwd !== cwd || toMillis(thread.updatedAt) !== modifiedAt ||
+    if (thread.id !== threadId || !sameWorkspaceCwd(thread.cwd, cwd) || toMillis(thread.updatedAt) !== modifiedAt ||
         object(thread.status).type !== "notLoaded" || thread.ephemeral === true ||
         isCodexSubagentSource(thread.source, thread.parentThreadId)) return;
     const page = object(await server.request("thread/turns/list", {

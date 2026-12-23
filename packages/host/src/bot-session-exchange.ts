@@ -1,6 +1,7 @@
 import { open, realpath } from "node:fs/promises";
 import { sep } from "node:path";
 import type { SessionExchange } from "./bot-suggestions.js";
+import { sameWorkspaceCwd } from "./workspace-path.js";
 
 // Only read the native file selected by a catalog, never a path from chat.
 // Do not export thinking, tools, images, or an earlier success over a new turn.
@@ -18,7 +19,7 @@ export async function readFileExchange(
       const buf = Buffer.alloc(Math.min(8192, info.size));
       const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
       const header = JSON.parse(buf.toString("utf8", 0, bytesRead).split("\n")[0]!);
-      if (header.type !== "session" || header.id !== pi.sessionId || header.cwd !== pi.cwd) return;
+      if (header.type !== "session" || header.id !== pi.sessionId || !sameWorkspaceCwd(header.cwd, pi.cwd)) return;
     }
     const bytes = Buffer.alloc(Math.min(64 * 1024, info.size));
     const { bytesRead } = await handle.read(bytes, 0, bytes.length, info.size - bytes.length);

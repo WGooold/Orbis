@@ -30,6 +30,7 @@ import {
 import { withUserAttachments } from "./user-attachment-references.js";
 import { localHostname } from "./sessions.js";
 import { ActivationError } from "./spawner.js";
+import { normalizeWorkspaceCwd, sameWorkspaceCwd } from "./workspace-path.js";
 
 export const AGY_KIND = "agy" as const;
 export const isAgyId = (id: unknown): boolean => typeof id === "string" && id.startsWith("agy:");
@@ -444,9 +445,10 @@ export class AgyRuntime implements AgentBackend {
       },
     });
 
+    const canonicalCwd = normalizeWorkspaceCwd(options.cwd);
     const row: AgentSessionSummary = {
       sessionId: id,
-      cwd: options.cwd,
+      cwd: canonicalCwd,
       agentKind: AGY_KIND,
       hostname: localHostname(),
       ...(replay.title === undefined ? {} : { name: replay.title }),
@@ -625,9 +627,10 @@ export class AgyRuntime implements AgentBackend {
           if (!validId(row.sessionId) || !validCwd(row.cwd)) { complete = false; continue; }
           if (this.#isHidden(row.sessionId)) continue;
           const sessionId = publicId(row.sessionId);
-          if (sessions.has(sessionId) && sessions.get(sessionId)?.cwd !== row.cwd) { complete = false; continue; }
+          const cwd = normalizeWorkspaceCwd(row.cwd);
+          if (sessions.has(sessionId) && !sameWorkspaceCwd(sessions.get(sessionId)?.cwd, cwd)) { complete = false; continue; }
           const name = clippedTitle(row.title);
-          sessions.set(sessionId, { sessionId, cwd: row.cwd, agentKind: AGY_KIND, hostname: localHostname(),
+          sessions.set(sessionId, { sessionId, cwd, agentKind: AGY_KIND, hostname: localHostname(),
             ...(name ? { name } : {}), createdAt: 0, modifiedAt: epochTime(row.updatedAt), messageCount: 0 });
         }
         if (page.nextCursor != null && typeof page.nextCursor !== "string") complete = false;
@@ -749,7 +752,7 @@ export class AgyRuntime implements AgentBackend {
         throw new ActivationError("spawn_failed", "Antigravity 会话历史超过接入上限");
       }
     } else {
-      const cwd = target.cwd;
+      const cwd = normalizeWorkspaceCwd(target.cwd);
       await this.#checkDirectory(cwd);
       requireCurrent();
       const result = record(await client.request("session/new", { cwd, mcpServers: [] }).catch(() => {

@@ -15,6 +15,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, stat, utimes, writeFile } from 
 import { createServer, connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { inflateRawSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -44,6 +45,7 @@ import {
   LOOPBACK_PATH,
   DEVICE_FEATURE_MESSAGE_RENDER,
   DEVICE_FEATURE_AGY,
+  DEVICE_FEATURE_AGY_DESKTOP,
   DEVICE_FEATURE_COMPACT_BOOTSTRAP,
   DEVICE_FEATURE_CLAUDE_SEND_NOW,
   DEVICE_FEATURE_EXPLICIT_TUI,
@@ -81,6 +83,8 @@ import { CodexAppServer } from "./codex-daemon.js";
 import { CodexRuntime } from "./codex-runtime.js";
 import { codexHistoryId } from "./codex-history-catalog.js";
 import { AgyProfileLockedError } from "./agy-client.js";
+import { resolveAgyDesktopPaths } from "./agy-desktop-plugin.js";
+import { AgyDesktopRuntime } from "./agy-desktop-runtime.js";
 import { AgyRuntime } from "./agy-runtime.js";
 import type { AcpConnection } from "./acp-client.js";
 import { KimiRuntime } from "./kimi-runtime.js";
@@ -7946,5 +7950,229 @@ describe("APNS-L18/L19 per-phone push routing", () => {
     await until(paired.device, message => message.type === "device.ready");
     await vi.waitFor(() => expect(host.activePathOf(paired.device.deviceId)).toBe("relay"));
     expect(resetModes).toEqual(["active", "reactive"]);
+  });
+});
+
+describe("Windows 混合盘符工作区归一 (E2EE Relay + HostService)", () => {
+  let relay: RelayServer | undefined;
+  let host: HostService | undefined;
+  let agyDesktop: AgyDesktopRuntime | undefined;
+  let runtime: TestRuntime | undefined;
+  let phone: TestDevice | undefined;
+  let rootDir: string | undefined;
+
+  afterEach(async () => {
+    runtime?.close();
+    phone?.close();
+    await host?.stop();
+    await agyDesktop?.stop();
+    await relay?.close();
+    await stopRelayBusinessTransports();
+    if (rootDir) await rm(rootDir, { recursive: true, force: true });
+    runtime = undefined;
+    phone = undefined;
+    host = undefined;
+    agyDesktop = undefined;
+    relay = undefined;
+    rootDir = undefined;
+  });
+
+  it("AgyDesktop (file:///d%3A/...), Codex (D:\\...) 与在线 Runtime (d:/...) 经 E2EE Relay 归一为单一目录并兼容旧盘符哈希展开", async () => {
+    rootDir = await mkdtemp(join(tmpdir(), "orbis-win-cwd-e2e-"));
+    const stateDir = join(rootDir, "host");
+    const sessionsRoot = join(rootDir, "pi");
+    const homeDir = join(rootDir, "home");
+    const agyDataDir = join(homeDir, ".gemini", "antigravity");
+    const geminiConfigDir = join(homeDir, ".gemini", "config");
+    await mkdir(stateDir, { recursive: true });
+    await mkdir(sessionsRoot, { recursive: true });
+    await mkdir(agyDataDir, { recursive: true });
+    await mkdir(geminiConfigDir, { recursive: true });
+
+    const db = new DatabaseSync(join(agyDataDir, "conversation_summaries.db"));
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        step_count INTEGER,
+        last_modified_time INTEGER,
+        workspace_uris TEXT,
+        status TEXT,
+        source TEXT,
+        project_id TEXT,
+        parent_conversation_id TEXT,
+        nesting_depth INTEGER,
+        not_fully_idle INTEGER,
+        killed INTEGER,
+        last_user_input_time INTEGER
+      );
+    `);
+    db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+      "11111111-2222-4333-8444-555555555555",
+      "Antigravity 桌面会话",
+      "preview",
+      6,
+      1793232000,
+      JSON.stringify(["file:///d%3A/Projects/OrbisApp"]),
+      "CASCADE_RUN_STATUS_IDLE",
+      "CORTEX_TRAJECTORY_SOURCE_IDE",
+      "proj-1",
+      "",
+      0,
+      0,
+      0,
+      1793231900,
+    );
+    db.close();
+
+    agyDesktop = new AgyDesktopRuntime({
+      stateDir,
+      paths: resolveAgyDesktopPaths({ geminiConfigDir, antigravityDataDir: agyDataDir }),
+    });
+    await agyDesktop.start();
+    const codexServer = {
+      request: async (method: string, params?: Record<string, unknown>) => {
+        if (method === "config/read") return { config: { model_provider: "openai" } };
+        if (method === "thread/list") {
+          return {
+            data: params?.archived
+              ? []
+              : [
+                  {
+                    id: "codex-win-thread-1",
+                    name: "Codex Windows 会话",
+                    cwd: "D:\\Projects\\OrbisApp",
+                    preview: "codex preview",
+                    createdAt: 1793231000,
+                    updatedAt: 1793232100,
+                    modelProvider: "openai",
+                    turns: [],
+                  },
+                ],
+          };
+        }
+        if (method === "thread/loaded/list" || method === "model/list") return { data: [] };
+        throw new Error(`unexpected codex rpc: ${method}`);
+      },
+      notify: () => {},
+      stop: async () => {},
+    } as unknown as CodexAppServer;
+    const codexRuntime = new CodexRuntime({
+      server: codexServer,
+      onEvent: () => {},
+      rolloutRoot: join(rootDir, "rollouts"),
+    });
+
+    relay = await createRelayServer({
+      port: 0,
+      runtimeCredentials: ["runtime-secret"],
+      adminToken: "owner-secret",
+    });
+    host = await HostService.create({
+      relayUrl: relay.url,
+      ...(await relayBusinessHostOptions(relay.url)),
+      credential: "runtime-secret",
+      adminToken: "owner-secret",
+      stateDir,
+      sessionsRoot,
+      codexRuntime,
+      agyDesktopRuntime: agyDesktop,
+      openClaw: false,
+      lan: false,
+      reconnect: false,
+    });
+    await host.start();
+
+    const opened = await host.openPairingWindow();
+    const connected = await TestDevice.connect({
+      relayUrl: await relayBusinessDeviceURL(relay.url),
+      relayHttpBase: relay.url.replace(/^ws/u, "http"),
+      qrText: encodePairingQrText(opened.payload),
+      deviceName: "WinCasePhone",
+    });
+    phone = connected.device;
+    const pskRoot = await phone.pair(connected.payload);
+    await phone.openChannel("relay", pskRoot, opened.payload.hostId, opened.payload.hostId);
+
+    const until = async (predicate: (message: any) => boolean): Promise<any> => {
+      for (let i = 0; i < 150; i++) {
+        const message = await phone!.receiveMessage();
+        if (predicate(message)) return message;
+      }
+      throw new Error("Timed out waiting for E2EE message");
+    };
+
+    const ready = await until(m => m.type === "device.ready");
+    const hostFeatures: string[] = Array.isArray(ready.hostFeatures) ? ready.hostFeatures : [];
+    phone.sendData(
+      JSON.stringify({
+        type: "device.features",
+        protocolVersion: PROTOCOL_VERSION,
+        features: [
+          DEVICE_FEATURE_AGY_DESKTOP,
+          CODEX_UNIFIED_HISTORY,
+        ].filter(f => hostFeatures.includes(f)),
+      }),
+    );
+
+    // 1. Live online runtime reporting lowercase drive `d:\Projects\OrbisApp\` is stamped with uppercase `D:\Projects\OrbisApp`
+    const descriptor = host.loopback!.descriptor!;
+    runtime = await TestRuntime.connect({
+      url: descriptor.url,
+      token: descriptor.token,
+      metadata: {
+        runtimeId: "pi-win-live",
+        sessionId: "pi-win-session",
+        name: "Pi Windows",
+        cwd: "d:\\Projects\\OrbisApp\\",
+        status: "idle",
+      },
+    });
+    const online = await until(m => m.type === "runtime.online" && m.runtime?.runtimeId === "pi-win-live");
+    expect(online.runtime.cwd).toBe("D:\\Projects\\OrbisApp");
+
+    // 2. Legacy `session.list` unifies `agyDesktop` (`file:///d%3A/...`) and `codex` (`D:\...`) into `D:\Projects\OrbisApp`
+    phone.sendData(JSON.stringify({ type: "session.list", protocolVersion: PROTOCOL_VERSION, requestId: "req-win-list" }));
+    const listReply = await until(m => m.requestId === "req-win-list");
+    expect(listReply.type).toBe("session.list.result");
+    expect(listReply.sessions).toHaveLength(2);
+    expect([...new Set(listReply.sessions.map((s: any) => s.cwd))]).toEqual(["D:\\Projects\\OrbisApp"]);
+
+    // 3. Negotiate `session.catalog.capabilities` then query `session.catalog.query` (`v1`)
+    phone.sendData(JSON.stringify({ type: "session.catalog.capabilities.request", protocolVersion: PROTOCOL_VERSION, requestId: "req-win-cap" }));
+    expect(await until(m => m.requestId === "req-win-cap")).toMatchObject({ type: "session.catalog.capabilities", format: "v1" });
+    phone.sendData(
+      JSON.stringify({
+        type: "session.catalog.query",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-win-q1",
+        format: "v1",
+        query: { text: "", agentKind: null, archived: false, provider: "all" },
+        cursor: null,
+        limit: 20,
+      }),
+    );
+    const q1 = await until(m => m.requestId === "req-win-q1");
+    expect(q1.type).toBe("session.catalog.page");
+    expect(q1.directoryCount).toBe(1);
+    expect(q1.page.sessions).toHaveLength(2);
+    expect(q1.page.sessions.every((s: any) => s.cwd === "D:\\Projects\\OrbisApp" && s.directoryTotal === 2)).toBe(true);
+
+    // 4. Released v0.1.36 mobile client expanding a pre-upgrade cached lowercase-drive hash still receives all sessions
+    const legacyLowerHash = createHash("sha256").update("d:\\Projects\\OrbisApp").digest("hex");
+    phone.sendData(
+      JSON.stringify({
+        type: "session.catalog.query",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-win-q2",
+        format: "v1",
+        query: { text: "", agentKind: null, archived: false, provider: "all", directory: legacyLowerHash },
+        cursor: null,
+        limit: 20,
+      }),
+    );
+    const q2 = await until(m => m.requestId === "req-win-q2");
+    expect(q2.page.sessions).toHaveLength(2);
   });
 });
