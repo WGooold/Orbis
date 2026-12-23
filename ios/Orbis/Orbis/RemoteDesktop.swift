@@ -651,15 +651,20 @@ enum RemoteDesktopInputGeometry {
         videoRect: CGRect,
         scale: CGFloat
     ) -> CGPoint {
-        let s = min(5.0, max(1.0, scale))
-        guard s > 1.001, containerSize.width > 0, containerSize.height > 0 else {
+        let finiteScale = scale.isFinite ? scale : 1.0
+        let s = min(5.0, max(1.0, finiteScale))
+        guard s > 1.001,
+              containerSize.width.isFinite, containerSize.height.isFinite,
+              containerSize.width > 0, containerSize.height > 0 else {
             return .zero
         }
         let maxOffsetX = max(0, max((videoRect.width * s - containerSize.width) * 0.5, videoRect.width * (s - 1.0) * 0.5))
         let maxOffsetY = max(0, max((videoRect.height * s - containerSize.height) * 0.5, videoRect.height * (s - 1.0) * 0.5))
+        let tx = translation.x.isFinite ? translation.x : 0
+        let ty = translation.y.isFinite ? translation.y : 0
         return CGPoint(
-            x: min(maxOffsetX, max(-maxOffsetX, translation.x)),
-            y: min(maxOffsetY, max(-maxOffsetY, translation.y))
+            x: min(maxOffsetX, max(-maxOffsetX, tx)),
+            y: min(maxOffsetY, max(-maxOffsetY, ty))
         )
     }
 

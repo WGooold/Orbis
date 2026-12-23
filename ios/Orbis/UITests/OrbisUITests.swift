@@ -8085,4 +8085,103 @@ final class OrbisUITests: XCTestCase {
         }
     }
 
+    func testRemoteDesktopFullscreenBackgroundResumeZoomAndControls() throws {
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+
+        func countRedPixels(_ image: UIImage) -> Int {
+            guard let cg = image.cgImage else { return 0 }
+            let w = cg.width, h = cg.height
+            var buf = [UInt8](repeating: 0, count: w * h * 4)
+            guard let ctx = CGContext(
+                data: &buf, width: w, height: h, bitsPerComponent: 8,
+                bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return 0 }
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            var red = 0
+            for i in stride(from: 0, to: buf.count, by: 16) {
+                let r = Int(buf[i]), b = Int(buf[i + 2])
+                if r > 170 && r > b + 80 { red += 1 }
+            }
+            return red
+        }
+
+        let app = launch("home", arguments: ["--preview-reset-design", "--preview-reduce-motion", "--preview-remote-desktop", "--preview-rd-live-frames"])
+        defer { app.terminate() }
+
+        // Open Chat first, then enter Remote Desktop from Chat so the floating mini-window path is also covered
+        let sessionCard = app.buttons["home-runtime-preview-codex"]
+        XCTAssertTrue(sessionCard.waitForExistence(timeout: 8))
+        sessionCard.tap()
+        let chatRd = app.buttons["chat-remote-desktop"].exists ? app.buttons["chat-remote-desktop"] : app.buttons["远程桌面"].firstMatch
+        if chatRd.waitForExistence(timeout: 5) && chatRd.isHittable {
+            chatRd.tap()
+        } else {
+            app.buttons["返回"].firstMatch.tap()
+            let homeRd = app.buttons["home-remote-desktop"]
+            XCTAssertTrue(homeRd.waitForExistence(timeout: 6))
+            homeRd.tap()
+        }
+
+        let rdView = app.descendants(matching: .any)["remote-desktop-view"].firstMatch
+        XCTAssertTrue(rdView.waitForExistence(timeout: 10), "应进入远程桌面全屏页")
+        Thread.sleep(forTimeInterval: 0.8)
+
+        // If floating Chat mini-window opened, verify it exists and close it to expose full canvas
+        let miniWin = app.descendants(matching: .any)["remote-desktop-floating-mini-window"].firstMatch
+        if miniWin.exists {
+            let closeMini = miniWin.buttons["关闭"].firstMatch
+            if closeMini.exists && closeMini.isHittable {
+                closeMini.tap()
+                XCTAssertTrue(miniWin.waitForNonExistence(timeout: 4))
+            }
+        }
+
+        XCUIDevice.shared.orientation = .landscapeLeft
+        Thread.sleep(forTimeInterval: 0.6)
+        let baselineRed = countRedPixels(XCUIScreen.main.screenshot().image)
+        XCTAssertGreaterThan(baselineRed, 100, "首帧桌面画面应正常渲染")
+
+        // 1. Pinch-to-zoom BEFORE backgrounding (keep zoomed state > 1.0x across background transition)
+        rdView.pinch(withScale: 2.3, velocity: 2.0)
+        Thread.sleep(forTimeInterval: 0.5)
+        let zoomResetBtn = app.buttons["remote-desktop-zoom-reset"]
+        XCTAssertTrue(zoomResetBtn.waitForExistence(timeout: 4), "全屏双指放大后应暴露 remote-desktop-zoom-reset 胶囊")
+        let preBgRed = countRedPixels(XCUIScreen.main.screenshot().image)
+        XCTAssertGreaterThan(preBgRed, baselineRed * 2, "切后台前双指捏合应实际放大画面")
+
+        // 2. Switch to Portrait Home Screen (background) and return to Orbis
+        XCUIDevice.shared.press(.home)
+        Thread.sleep(forTimeInterval: 0.4)
+        XCUIDevice.shared.orientation = .portrait
+        Thread.sleep(forTimeInterval: 1.0)
+        app.activate()
+        Thread.sleep(forTimeInterval: 1.2)
+
+        let winAfter = app.windows.firstMatch.frame
+        XCTAssertGreaterThan(winAfter.width, winAfter.height, "切后台再切回前台后全屏远程桌面应保持横屏窗口几何")
+
+        // 3. Continue pinching to zoom FURTHER without toggling portrait/landscape
+        XCUIDevice.shared.orientation = .landscapeLeft
+        Thread.sleep(forTimeInterval: 0.5)
+        rdView.pinch(withScale: 1.9, velocity: 1.8)
+        Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertTrue(zoomResetBtn.exists, "切回前台后继续双指放大应保持缩放胶囊可用")
+        let postBgFurtherRed = countRedPixels(XCUIScreen.main.screenshot().image)
+        XCTAssertGreaterThan(postBgFurtherRed, preBgRed, "切后台再切回前台后应无需切换竖屏即可继续放大画面")
+        capture("remote-desktop-zoom-after-bg-resume", app: app)
+
+        // 4. Reset zoom -> 1.0x and pinch-to-zoom again from 1.0x
+        zoomResetBtn.tap()
+        XCTAssertTrue(zoomResetBtn.waitForNonExistence(timeout: 4), "点击重置缩放胶囊应恢复 1.0x")
+        Thread.sleep(forTimeInterval: 0.35)
+        let resetRed = countRedPixels(XCUIScreen.main.screenshot().image)
+        XCTAssertLessThan(resetRed, preBgRed, "重置缩放后画面应恢复原始比例")
+
+        rdView.pinch(withScale: 2.2, velocity: 2.0)
+        Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertTrue(zoomResetBtn.waitForExistence(timeout: 4), "重置缩放后再次双指放大应正常生效")
+    }
+
 }

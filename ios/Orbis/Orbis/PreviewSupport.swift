@@ -2551,6 +2551,27 @@ private final class PreviewTransport: OrbisTransport {
                 state["requestId"] = reqId
             }
             receive?(state, "ctl")
+            if (object["type"] as? String) == "host.desktop.start",
+               ProcessInfo.processInfo.arguments.contains("--preview-rd-live-frames") {
+                let fmt = UIGraphicsImageRendererFormat.default()
+                fmt.scale = 1
+                let img = UIGraphicsImageRenderer(size: CGSize(width: 640, height: 360), format: fmt).image { ctx in
+                    UIColor(red: 0.04, green: 0.11, blue: 0.28, alpha: 1).setFill()
+                    ctx.fill(CGRect(x: 0, y: 0, width: 640, height: 360))
+                    UIColor(red: 0.96, green: 0.14, blue: 0.16, alpha: 1).setFill()
+                    ctx.fill(CGRect(x: 280, y: 140, width: 80, height: 80))
+                }
+                if let jpeg = img.jpegData(compressionQuality: 0.92),
+                   let media = try? RemoteDesktopMediaFrame(
+                       codec: .jpeg, keyframe: true, width: 640, height: 360,
+                       scalePercent: 100, seq: 1, timestampMs: 16, data: jpeg
+                   ).encode(),
+                   let chunk = try? ArtifactChunk(
+                       runtimeId: remoteDesktopBinaryRuntimeId, transferId: sid, offset: 0, bytes: media
+                   ).encoded() {
+                    receive?(["type": "_artifact.chunk", "data": chunk], "bulk")
+                }
+            }
         } else if object["type"] as? String == "host.desktop.stop" {
             if let sid = object["sessionId"] as? String {
                 receive?(["type": "host.desktop.ended", "sessionId": sid, "reason": "stopped"], "ctl")

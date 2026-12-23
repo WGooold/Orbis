@@ -1866,6 +1866,72 @@ class RemoteDesktopTest {
         }
     }
 
+    @Test
+    fun pinchZoomPanGuardsUnspecifiedCentroidAndIncrementsSurfaceEpochAcrossBackgroundResume() {
+        val fit = computeFittedDesktopRect(2400f, 1080f, 1920, 1080)
+        assertEquals(1.0f, clampDesktopZoom(Float.NaN), 0.0001f)
+        val sanitizedPan = clampDesktopPan(Float.NaN, Float.POSITIVE_INFINITY, 2400f, 1080f, fit, 2.4f)
+        assertTrue(sanitizedPan.first.isFinite() && sanitizedPan.second.isFinite())
+        assertEquals(0f, sanitizedPan.first, 0.0001f)
+        assertEquals(0f, sanitizedPan.second, 0.0001f)
+
+        // Simulate Compose Offset.Unspecified (Float.NaN, Float.NaN) centroid on multi-touch transition while zoomed
+        val afterUnspecified = stepDesktopPinchZoomPan(
+            prevScale = 2.0f,
+            prevPanX = 120f,
+            prevPanY = -45f,
+            zoomChange = 1.25f,
+            panChangeX = Float.NaN,
+            panChangeY = Float.NaN,
+            centroidX = Float.NaN,
+            centroidY = Float.NaN,
+            viewportWidth = 2400f,
+            viewportHeight = 1080f,
+            fitRect = fit,
+        )
+        assertEquals(2.5f, afterUnspecified.first, 0.001f)
+        assertTrue(afterUnspecified.second.isFinite())
+        assertTrue(afterUnspecified.third.isFinite())
+
+        // Subsequent pinch continues magnifying cleanly even if previous pan was corrupted
+        val recovered = stepDesktopPinchZoomPan(
+            prevScale = afterUnspecified.first,
+            prevPanX = Float.NaN,
+            prevPanY = Float.NaN,
+            zoomChange = 1.4f,
+            panChangeX = 18f,
+            panChangeY = -12f,
+            centroidX = 1320f,
+            centroidY = 500f,
+            viewportWidth = 2400f,
+            viewportHeight = 1080f,
+            fitRect = fit,
+        )
+        assertEquals(3.5f, recovered.first, 0.001f)
+        assertTrue(recovered.second.isFinite() && recovered.third.isFinite())
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-bg-zoom",
+            sendControl = { true },
+            isReady = { true },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+        )
+        try {
+            controller.onScreenStarted()
+            val epochBeforeBg = controller.uiState.value.surfaceEpoch
+            controller.onScreenStopped()
+            controller.onScreenStarted()
+            val epochAfterBg = controller.uiState.value.surfaceEpoch
+            assertTrue("Expected surfaceEpoch to advance after background -> foreground resume", epochAfterBg > epochBeforeBg)
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
     private fun assertThrowsIllegalArg(block: () -> Unit) {
         var threw = false
         try {

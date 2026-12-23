@@ -448,6 +448,7 @@ private struct RemoteDesktopSessionContent: View {
                 }
             }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("remote-desktop-view")
         .orbisBottomSheet(isPresented: $settingsSheetOpen) {
             settingsSheet(palette: palette)
@@ -492,6 +493,14 @@ private struct RemoteDesktopSessionContent: View {
         .onChange(of: scenePhase) { _, nextPhase in
             if nextPhase != .active {
                 hudAutoHideTask?.cancel()
+            }
+            if nextPhase == .active, immersiveRequested, !previewMode, !isPadDevice {
+                requestOrientation(.landscape)
+                DispatchQueue.main.async {
+                    if immersiveRequested && !previewMode && !isPadDevice {
+                        requestOrientation(.landscape)
+                    }
+                }
             }
             guard !previewMode else { return }
             if nextPhase == .background {
@@ -2598,6 +2607,7 @@ private struct RemoteDesktopSessionContent: View {
                         let zoomText = String(format: "%.1fx", locale: Locale(identifier: "en_US_POSIX"), Double(zoomScale))
                         Button {
                             OrbisHaptics.selectionChanged()
+                            zoomScale = 1.0
                             resetZoomToken += 1
                         } label: {
                             Text(zoomText)
@@ -2707,6 +2717,7 @@ private struct RemoteDesktopSessionContent: View {
             }
         }
         .orbisContentOwnsHorizontalDrag(true)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("remote-desktop-canvas")
     }
 
@@ -4058,6 +4069,7 @@ private struct OrbisIosFloatingMiniWindow: View {
                 }
                 .scaleEffect(gestureScale, anchor: gestureAnchor)
                 .offset(x: liveLeft + followX, y: liveTop + followY)
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("remote-desktop-floating-mini-window")
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -4522,12 +4534,26 @@ private struct RemoteDesktopCanvasRepresentable: UIViewRepresentable {
     @Binding var zoomScale: CGFloat
     let resetZoomToken: Int
 
+    final class Coordinator {
+        var parent: RemoteDesktopCanvasRepresentable
+        init(_ parent: RemoteDesktopCanvasRepresentable) {
+            self.parent = parent
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
     func makeUIView(context: Context) -> RemoteDesktopCanvasUIView {
+        let coordinator = context.coordinator
         let view = RemoteDesktopCanvasUIView()
-        view.bind(controller: desktop, onZoomChanged: { nextZoom in
-            if abs(zoomScale - nextZoom) > 0.01 {
-                DispatchQueue.main.async {
-                    zoomScale = nextZoom
+        view.seedInitialZoomState(initialScale: zoomScale, resetZoomToken: resetZoomToken)
+        view.bind(controller: desktop, onZoomChanged: { [weak coordinator] nextZoom in
+            DispatchQueue.main.async {
+                guard let coordinator else { return }
+                if abs(coordinator.parent.zoomScale - nextZoom) > 0.005 {
+                    coordinator.parent.zoomScale = nextZoom
                 }
             }
         })
@@ -4535,6 +4561,7 @@ private struct RemoteDesktopCanvasRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: RemoteDesktopCanvasUIView, context: Context) {
+        context.coordinator.parent = self
         uiView.syncState(
             controller: desktop,
             controlEnabled: desktop.controlEnabled,
@@ -4565,7 +4592,7 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
     private weak var controller: RemoteDesktopController?
     private var frameObserverToken: UUID?
     private var renderedSessionId: String?
-    private var foregroundObserver: NSObjectProtocol?
+    private var lifecycleObservers: [NSObjectProtocol] = []
     private var onZoomChanged: ((CGFloat) -> Void)?
 
     private var controlEnabled = false
@@ -4627,21 +4654,30 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
         cursorView.isUserInteractionEnabled = false
         contentContainer.addSubview(cursorView)
 
-        foregroundObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.willEnterForegroundNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            self?.recoverDisplayLayerIfNeeded()
-        }
+        let nc = NotificationCenter.default
+        lifecycleObservers = [
+            nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.cancelInFlightGesturesOnDeactivate()
+            },
+            nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.cancelInFlightGesturesOnDeactivate()
+            },
+            nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.recoverAfterForegroundResume()
+            },
+            nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.recoverAfterForegroundResume()
+            },
+        ]
 
         installGestures()
     }
 
     deinit {
-        if let foregroundObserver {
-            NotificationCenter.default.removeObserver(foregroundObserver)
+        for obs in lifecycleObservers {
+            NotificationCenter.default.removeObserver(obs)
         }
+        lifecycleObservers.removeAll()
         if let token = frameObserverToken, let ctrl = controller {
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
@@ -4662,6 +4698,58 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
     private func recoverDisplayLayerIfNeeded() {
         if videoLayer.status == .failed || videoLayer.requiresFlushToResumeDecoding {
             videoLayer.flush()
+        }
+    }
+
+    private func cancelInFlightGesturesOnDeactivate() {
+        scrollFlingTask?.cancel()
+        scrollFlingTask = nil
+        stopDirectEdgeAutoPan()
+        isPinching = false
+        isDragging = false
+        dragMode = nil
+        longPressDragging = false
+        pendingScrollX = 0
+        pendingScrollY = 0
+        cursorView.dragging = dragLocked
+        for recognizer in gestureRecognizers ?? [] {
+            if recognizer.state == .began || recognizer.state == .changed {
+                recognizer.isEnabled = false
+                recognizer.isEnabled = true
+            }
+        }
+    }
+
+    private func recoverAfterForegroundResume() {
+        cancelInFlightGesturesOnDeactivate()
+        isMultipleTouchEnabled = true
+        isUserInteractionEnabled = true
+        for recognizer in gestureRecognizers ?? [] where !recognizer.isEnabled {
+            recognizer.isEnabled = true
+        }
+        if !scale.isFinite || scale < 1.0 {
+            scale = 1.0
+            translation = .zero
+        } else {
+            scale = min(5.0, max(1.0, scale))
+        }
+        if !translation.x.isFinite || !translation.y.isFinite {
+            translation = .zero
+        }
+        recoverDisplayLayerIfNeeded()
+        clampTranslation()
+        applyViewportTransform()
+        updateCursorOverlayPosition()
+        setNeedsLayout()
+        onZoomChanged?(scale)
+    }
+
+    func seedInitialZoomState(initialScale: CGFloat, resetZoomToken: Int) {
+        appliedResetToken = resetZoomToken
+        let clamped = initialScale.isFinite ? min(5.0, max(1.0, initialScale)) : 1.0
+        scale = clamped
+        if clamped <= 1.001 {
+            translation = .zero
         }
     }
 
@@ -5046,22 +5134,26 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
             let centroid = recognizer.location(in: self)
             pinchAnchorInContent = viewPointToContentPoint(centroid)
         case .changed:
-            let nextScale = min(5.0, max(1.0, scale * recognizer.scale))
+            let recScale = (recognizer.scale.isFinite && recognizer.scale > 0) ? recognizer.scale : 1.0
+            let baseScale = scale.isFinite ? scale : 1.0
+            let nextScale = min(5.0, max(1.0, baseScale * recScale))
             recognizer.scale = 1.0
             let centroid = recognizer.location(in: self)
             let center = CGPoint(x: bounds.midX, y: bounds.midY)
             scale = nextScale
-            translation = CGPoint(
-                x: centroid.x - center.x - (pinchAnchorInContent.x - center.x) * scale,
-                y: centroid.y - center.y - (pinchAnchorInContent.y - center.y) * scale
-            )
+            if centroid.x.isFinite && centroid.y.isFinite && pinchAnchorInContent.x.isFinite && pinchAnchorInContent.y.isFinite {
+                translation = CGPoint(
+                    x: centroid.x - center.x - (pinchAnchorInContent.x - center.x) * scale,
+                    y: centroid.y - center.y - (pinchAnchorInContent.y - center.y) * scale
+                )
+            }
             clampTranslation()
             applyViewportTransform()
             updateCursorOverlayPosition()
             onZoomChanged?(scale)
         case .ended, .cancelled, .failed:
             isPinching = false
-            if scale < 1.01 {
+            if !scale.isFinite || scale < 1.01 {
                 resetZoom(animated: true)
             }
         default:

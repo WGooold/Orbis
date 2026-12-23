@@ -1734,4 +1734,29 @@ struct RemoteDesktopTests {
         #expect(batch1.first?["modifiers"] == nil)
         desktop.exitScreen()
     }
+
+    @Test("clampViewportTranslation sanitizes non-finite scale and translation across background resume")
+    func clampViewportTranslationSanitizesNonFiniteValues() {
+        let container = CGSize(width: 844, height: 390)
+        let fitted = RemoteDesktopInputGeometry.fittedVideoRect(
+            containerSize: container,
+            videoSize: CGSize(width: 1920, height: 1080)
+        )
+        let poisoned = RemoteDesktopInputGeometry.clampViewportTranslation(
+            CGPoint(x: CGFloat.nan, y: CGFloat.infinity),
+            containerSize: container,
+            videoRect: fitted,
+            scale: 2.5
+        )
+        #expect(poisoned.x.isFinite && poisoned.y.isFinite)
+        #expect(poisoned == .zero)
+
+        let nanScale = RemoteDesktopInputGeometry.clampViewportTranslation(
+            CGPoint(x: 120, y: -60),
+            containerSize: container,
+            videoRect: fitted,
+            scale: CGFloat.nan
+        )
+        #expect(nanScale == .zero)
+    }
 }

@@ -1041,6 +1041,7 @@ internal fun RemoteDesktopScreen(
     var miniEditBarOpen by rememberSaveable { mutableStateOf(false) }
     var miniEditBarOffsetXDp by rememberSaveable { mutableFloatStateOf(0f) }
     var miniEditBarOffsetYDp by rememberSaveable { mutableFloatStateOf(0f) }
+    var foregroundResumeEpoch by remember { mutableIntStateOf(0) }
 
     DisposableEffect(voiceController) {
         onDispose {
@@ -1711,16 +1712,63 @@ internal fun RemoteDesktopScreen(
     val currentConnected by rememberUpdatedState(connected)
     val currentSupported by rememberUpdatedState(supported)
 
-    // Lifecycle safety: immediately stop stream on background / screen lock, resume cleanly on foreground.
+    val hostView = LocalView.current
+    val applyImmersiveWindowState: () -> Unit = {
+        val window = hostActivity?.window
+        val defaultDecorFits = Build.VERSION.SDK_INT < 35
+        if (window != null) {
+            val insetsController = WindowCompat.getInsetsController(window, hostView)
+            if (isImmersive) {
+                WindowCompat.setDecorFitsSystemWindows(window, false)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val lp = window.attributes
+                    if (lp.layoutInDisplayCutoutMode != WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES) {
+                        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                        window.attributes = lp
+                    }
+                }
+                insetsController.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                insetsController.hide(WindowInsetsCompat.Type.systemBars())
+            } else {
+                WindowCompat.setDecorFitsSystemWindows(window, defaultDecorFits)
+                insetsController.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
+    val currentApplyImmersiveWindowState by rememberUpdatedState(applyImmersiveWindowState)
+    val currentIsImmersive by rememberUpdatedState(isImmersive)
+    val currentIsLargeScreenDevice by rememberUpdatedState(isLargeScreenDevice)
+    val currentIsSquareFoldable by rememberUpdatedState(isSquareFoldable)
+
+    // Lifecycle safety: immediately stop stream on background / screen lock, resume cleanly on foreground,
+    // and reset pointer/immersive state so fullscreen pinch-to-zoom never wedges after background -> foreground.
     DisposableEffect(lifecycleOwner, controller, hostActivity) {
         val activeController = controller
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> {
+                    foregroundResumeEpoch += 1
                     activeController?.onScreenStarted()
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    if (currentIsImmersive) {
+                        hostActivity?.requestedOrientation = if (currentIsSquareFoldable) {
+                            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                        } else {
+                            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        }
+                    } else {
+                        hostActivity?.requestedOrientation = if (currentIsLargeScreenDevice) {
+                            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                        } else {
+                            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                        }
+                    }
+                    currentApplyImmersiveWindowState()
                 }
                 Lifecycle.Event.ON_STOP -> {
                     if (hostActivity?.isChangingConfigurations != true) {
+                        wheelModeLocked = false
                         voiceController.cancel()
                         activeController?.setVoiceCaptureDucking(false)
                         activeController?.onScreenStopped()
@@ -1745,7 +1793,7 @@ internal fun RemoteDesktopScreen(
         onDispose { view.keepScreenOn = prevKeepScreenOn }
     }
 
-    LaunchedEffect(connected, supported, controller) {
+    LaunchedEffect(connected, supported, controller, foregroundResumeEpoch, ui.sessionId, ui.endedReason) {
         if (connected && supported && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
             if (ui.sessionId == null && ui.endedReason == null) {
                 controller?.onConnectionReady()
@@ -1769,7 +1817,6 @@ internal fun RemoteDesktopScreen(
         pathLabel
     }
 
-    val hostView = LocalView.current
     DisposableEffect(hostActivity, hostView, isImmersive) {
         val window = hostActivity?.window
         val defaultDecorFits = Build.VERSION.SDK_INT < 35
@@ -1778,24 +1825,7 @@ internal fun RemoteDesktopScreen(
         } else {
             0
         }
-        if (window != null) {
-            val insetsController = WindowCompat.getInsetsController(window, hostView)
-            if (isImmersive) {
-                WindowCompat.setDecorFitsSystemWindows(window, false)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    val lp = window.attributes
-                    if (lp.layoutInDisplayCutoutMode != WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES) {
-                        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                        window.attributes = lp
-                    }
-                }
-                insetsController.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                insetsController.hide(WindowInsetsCompat.Type.systemBars())
-            } else {
-                WindowCompat.setDecorFitsSystemWindows(window, defaultDecorFits)
-                insetsController.show(WindowInsetsCompat.Type.systemBars())
-            }
-        }
+        applyImmersiveWindowState()
         onDispose {
             if (hostActivity != null && !hostActivity.isChangingConfigurations) {
                 hostActivity.window?.let { win ->
@@ -1905,6 +1935,7 @@ internal fun RemoteDesktopScreen(
                         transientToast = transientModeToast,
                         gestureGuideOpen = gestureGuideOpen,
                         onToggleGestureGuide = { gestureGuideOpen = !gestureGuideOpen },
+                        gestureResetEpoch = foregroundResumeEpoch,
                     )
                 }
 
@@ -2516,6 +2547,7 @@ internal fun RemoteDesktopScreen(
                             transientToast = transientModeToast,
                             gestureGuideOpen = gestureGuideOpen,
                             onToggleGestureGuide = { gestureGuideOpen = !gestureGuideOpen },
+                            gestureResetEpoch = foregroundResumeEpoch,
                         )
                     }
 
@@ -3850,6 +3882,7 @@ private fun RemoteDesktopViewport(
     transientToast: String? = null,
     gestureGuideOpen: Boolean,
     onToggleGestureGuide: () -> Unit,
+    gestureResetEpoch: Int = 0,
 ) {
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
@@ -3913,6 +3946,30 @@ private fun RemoteDesktopViewport(
     val edgeDragZonePx = with(density) { 42.dp.toPx() }
     val edgeDragMaxStepPx = with(density) { 11.dp.toPx() }
     var directDragTouchPos by remember { mutableStateOf<Offset?>(null) }
+
+    LaunchedEffect(ui.surfaceEpoch, gestureResetEpoch) {
+        scrollFlingJob?.cancel()
+        scrollFlingJob = null
+        isGestureDragging = false
+        directDragTouchPos = null
+        zoomScale = clampDesktopZoom(zoomScale)
+        val sz = currentViewportSize
+        if (sz.width > 0 && sz.height > 0) {
+            val clamped = clampDesktopPan(
+                panX = panX,
+                panY = panY,
+                viewportWidth = sz.width.toFloat(),
+                viewportHeight = sz.height.toFloat(),
+                fitRect = currentFitRect,
+                scale = zoomScale,
+            )
+            panX = clamped.first
+            panY = clamped.second
+        } else {
+            if (!panX.isFinite()) panX = 0f
+            if (!panY.isFinite()) panY = 0f
+        }
+    }
 
     val followCursorIfZoomed: (Float, Float) -> Unit = { nx, ny ->
         val sz = currentViewportSize
@@ -4075,7 +4132,7 @@ private fun RemoteDesktopViewport(
                     panY = clamped.second
                 }
             }
-            .pointerInput(Unit) {
+            .pointerInput(ui.surfaceEpoch, gestureResetEpoch) {
                 var lastSingleTapUpMs = 0L
                 var lastSingleTapPos = Offset.Zero
 
@@ -4123,17 +4180,22 @@ private fun RemoteDesktopViewport(
                                 val zoomChange = event.calculateZoom()
                                 val panChange = event.calculatePan()
                                 val centroid = event.calculateCentroid(useCurrent = true)
-                                val prevScale = zoomScale
-                                val nextScale = clampDesktopZoom(prevScale * zoomChange)
-                                val ratio = nextScale / prevScale
-                                val cx = vw / 2f
-                                val cy = vh / 2f
-                                val nextPanX = (panX - (centroid.x - cx)) * ratio + (centroid.x - cx) + panChange.x
-                                val nextPanY = (panY - (centroid.y - cy)) * ratio + (centroid.y - cy) + panChange.y
-                                val clamped = clampDesktopPan(nextPanX, nextPanY, vw, vh, currentFitRect, nextScale)
-                                zoomScale = nextScale
-                                panX = clamped.first
-                                panY = clamped.second
+                                val stepped = stepDesktopPinchZoomPan(
+                                    prevScale = zoomScale,
+                                    prevPanX = panX,
+                                    prevPanY = panY,
+                                    zoomChange = zoomChange,
+                                    panChangeX = panChange.x,
+                                    panChangeY = panChange.y,
+                                    centroidX = centroid.x,
+                                    centroidY = centroid.y,
+                                    viewportWidth = vw,
+                                    viewportHeight = vh,
+                                    fitRect = currentFitRect,
+                                )
+                                zoomScale = stepped.first
+                                panX = stepped.second
+                                panY = stepped.third
                                 event.changes.forEach { it.consume() }
                                 continue
                             }
@@ -4411,8 +4473,10 @@ private fun RemoteDesktopViewport(
                                 if (initialSpanPx < 0f) {
                                     initialSpanPx = spanPx
                                     val c0 = event.calculateCentroid(useCurrent = true)
+                                    val c0x = if (c0.x.isFinite()) c0.x else (p0.x + p1.x) * 0.5f
+                                    val c0y = if (c0.y.isFinite()) c0.y else (p0.y + p1.y) * 0.5f
                                     if (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch) {
-                                        val mapped = mapViewportPointToNormalized(c0.x, c0.y, vw, vh, currentFitRect, zoomScale, panX, panY)
+                                        val mapped = mapViewportPointToNormalized(c0x, c0y, vw, vh, currentFitRect, zoomScale, panX, panY)
                                         anchorNormX = mapped.first
                                         anchorNormY = mapped.second
                                     } else {
@@ -4424,7 +4488,11 @@ private fun RemoteDesktopViewport(
                                 val zoomChange = event.calculateZoom()
                                 val panChange = event.calculatePan()
                                 val centroid = event.calculateCentroid(useCurrent = true)
-                                cumulativePanDist += hypot(panChange.x, panChange.y)
+                                val centroidX = if (centroid.x.isFinite()) centroid.x else (p0.x + p1.x) * 0.5f
+                                val centroidY = if (centroid.y.isFinite()) centroid.y else (p0.y + p1.y) * 0.5f
+                                val safePanDx = if (panChange.x.isFinite()) panChange.x else 0f
+                                val safePanDy = if (panChange.y.isFinite()) panChange.y else 0f
+                                cumulativePanDist += hypot(safePanDx, safePanDy)
 
                                 if (!pinchLatched && !scrollLatched) {
                                     if (spanDeltaPx > pinchSlopPx && spanDeltaPx > cumulativePanDist * 0.85f) {
@@ -4440,28 +4508,33 @@ private fun RemoteDesktopViewport(
                                 }
 
                                 if (pinchLatched) {
-                                    val prevScale = zoomScale
-                                    val nextScale = clampDesktopZoom(prevScale * zoomChange)
-                                    val ratio = nextScale / prevScale
-                                    val cx = vw / 2f
-                                    val cy = vh / 2f
-                                    val nextPanX = (panX - (centroid.x - cx)) * ratio + (centroid.x - cx) + panChange.x
-                                    val nextPanY = (panY - (centroid.y - cy)) * ratio + (centroid.y - cy) + panChange.y
-                                    val clamped = clampDesktopPan(nextPanX, nextPanY, vw, vh, currentFitRect, nextScale)
-                                    zoomScale = nextScale
-                                    panX = clamped.first
-                                    panY = clamped.second
+                                    val stepped = stepDesktopPinchZoomPan(
+                                        prevScale = zoomScale,
+                                        prevPanX = panX,
+                                        prevPanY = panY,
+                                        zoomChange = zoomChange,
+                                        panChangeX = safePanDx,
+                                        panChangeY = safePanDy,
+                                        centroidX = centroidX,
+                                        centroidY = centroidY,
+                                        viewportWidth = vw,
+                                        viewportHeight = vh,
+                                        fitRect = currentFitRect,
+                                    )
+                                    zoomScale = stepped.first
+                                    panX = stepped.second
+                                    panY = stepped.third
                                 } else if (scrollLatched && snapshotUi.controlEnabled && activeCtrl != null) {
                                     val now = SystemClock.uptimeMillis()
                                     val dt = (now - lastSampleMs).coerceIn(1L, 80L).toFloat()
                                     lastSampleMs = now
-                                    val instVx = panChange.x / dt
-                                    val instVy = panChange.y / dt
+                                    val instVx = safePanDx / dt
+                                    val instVy = safePanDy / dt
                                     velX = if (velX == 0f) instVx else (velX * 0.45f + instVx * 0.55f)
                                     velY = if (velY == 0f) instVy else (velY * 0.45f + instVy * 0.55f)
 
                                     if (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch) {
-                                        val mapped = mapViewportPointToNormalized(centroid.x, centroid.y, vw, vh, currentFitRect, zoomScale, panX, panY)
+                                        val mapped = mapViewportPointToNormalized(centroidX, centroidY, vw, vh, currentFitRect, zoomScale, panX, panY)
                                         anchorNormX = mapped.first
                                         anchorNormY = mapped.second
                                     } else {
@@ -4469,8 +4542,8 @@ private fun RemoteDesktopViewport(
                                         anchorNormY = localNormY
                                     }
 
-                                    pendingScrollX += panChange.x * wheelGainX
-                                    pendingScrollY += panChange.y * wheelGainY
+                                    pendingScrollX += safePanDx * wheelGainX
+                                    pendingScrollY += safePanDy * wheelGainY
                                     if (now - lastScrollSentMs >= 16L) {
                                         val sendX = pendingScrollX.roundToInt()
                                         val sendY = pendingScrollY.roundToInt()
@@ -4630,17 +4703,24 @@ private fun RemoteDesktopViewport(
                                 val zoomChange = event.calculateZoom()
                                 val panChange = event.calculatePan()
                                 val centroid = event.calculateCentroid(useCurrent = true)
-                                val prevScale = zoomScale
-                                val nextScale = clampDesktopZoom(prevScale * zoomChange)
-                                val ratio = nextScale / prevScale
-                                val cx = vw / 2f
-                                val cy = vh / 2f
-                                val nextPanX = (panX - (centroid.x - cx)) * ratio + (centroid.x - cx) + panChange.x
-                                val nextPanY = (panY - (centroid.y - cy)) * ratio + (centroid.y - cy) + panChange.y
-                                val clamped = clampDesktopPan(nextPanX, nextPanY, vw, vh, currentFitRect, nextScale)
-                                zoomScale = nextScale
-                                panX = clamped.first
-                                panY = clamped.second
+                                val p0 = pressed[0].position
+                                val p1 = pressed[1].position
+                                val stepped = stepDesktopPinchZoomPan(
+                                    prevScale = zoomScale,
+                                    prevPanX = panX,
+                                    prevPanY = panY,
+                                    zoomChange = zoomChange,
+                                    panChangeX = panChange.x,
+                                    panChangeY = panChange.y,
+                                    centroidX = if (centroid.x.isFinite()) centroid.x else (p0.x + p1.x) * 0.5f,
+                                    centroidY = if (centroid.y.isFinite()) centroid.y else (p0.y + p1.y) * 0.5f,
+                                    viewportWidth = vw,
+                                    viewportHeight = vh,
+                                    fitRect = currentFitRect,
+                                )
+                                zoomScale = stepped.first
+                                panX = stepped.second
+                                panY = stepped.third
                                 event.changes.forEach { it.consume() }
                                 continue
                             }
@@ -4729,10 +4809,11 @@ private fun RemoteDesktopViewport(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    scaleX = zoomScale
-                    scaleY = zoomScale
-                    translationX = panX
-                    translationY = panY
+                    val safeScale = clampDesktopZoom(zoomScale)
+                    scaleX = safeScale
+                    scaleY = safeScale
+                    translationX = if (panX.isFinite()) panX else 0f
+                    translationY = if (panY.isFinite()) panY else 0f
                 },
         ) {
             if (viewportSize.width > 0 && viewportSize.height > 0) {

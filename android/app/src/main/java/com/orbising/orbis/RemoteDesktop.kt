@@ -3437,7 +3437,10 @@ internal fun computeFittedDesktopRect(
     }
 }
 
-internal fun clampDesktopZoom(scale: Float): Float = scale.coerceIn(1.0f, 5.0f)
+internal fun clampDesktopZoom(scale: Float): Float {
+    if (!scale.isFinite()) return 1.0f
+    return scale.coerceIn(1.0f, 5.0f)
+}
 
 internal fun clampDesktopPan(
     panX: Float,
@@ -3449,9 +3452,46 @@ internal fun clampDesktopPan(
 ): Pair<Float, Float> {
     val s = clampDesktopZoom(scale)
     if (s <= 1.001f) return 0f to 0f
-    val maxX = maxOf((fitRect.width * s - viewportWidth) / 2f, fitRect.width * (s - 1f) / 2f).coerceAtLeast(0f)
-    val maxY = maxOf((fitRect.height * s - viewportHeight) / 2f, fitRect.height * (s - 1f) / 2f).coerceAtLeast(0f)
-    return panX.coerceIn(-maxX, maxX) to panY.coerceIn(-maxY, maxY)
+    val vw = if (viewportWidth.isFinite()) viewportWidth.coerceAtLeast(1f) else 1f
+    val vh = if (viewportHeight.isFinite()) viewportHeight.coerceAtLeast(1f) else 1f
+    val maxX = maxOf((fitRect.width * s - vw) / 2f, fitRect.width * (s - 1f) / 2f).coerceAtLeast(0f)
+    val maxY = maxOf((fitRect.height * s - vh) / 2f, fitRect.height * (s - 1f) / 2f).coerceAtLeast(0f)
+    val safePanX = if (panX.isFinite()) panX else 0f
+    val safePanY = if (panY.isFinite()) panY else 0f
+    return safePanX.coerceIn(-maxX, maxX) to safePanY.coerceIn(-maxY, maxY)
+}
+
+internal fun stepDesktopPinchZoomPan(
+    prevScale: Float,
+    prevPanX: Float,
+    prevPanY: Float,
+    zoomChange: Float,
+    panChangeX: Float,
+    panChangeY: Float,
+    centroidX: Float,
+    centroidY: Float,
+    viewportWidth: Float,
+    viewportHeight: Float,
+    fitRect: DesktopFitRect,
+): Triple<Float, Float, Float> {
+    val baseScale = clampDesktopZoom(prevScale)
+    val safeZoom = if (zoomChange.isFinite() && zoomChange > 0f) zoomChange else 1f
+    val nextScale = clampDesktopZoom(baseScale * safeZoom)
+    val ratio = nextScale / baseScale.coerceAtLeast(1f)
+    val vw = if (viewportWidth.isFinite()) viewportWidth.coerceAtLeast(1f) else 1f
+    val vh = if (viewportHeight.isFinite()) viewportHeight.coerceAtLeast(1f) else 1f
+    val cx = vw / 2f
+    val cy = vh / 2f
+    val ax = if (centroidX.isFinite()) centroidX else cx
+    val ay = if (centroidY.isFinite()) centroidY else cy
+    val basePanX = if (prevPanX.isFinite()) prevPanX else 0f
+    val basePanY = if (prevPanY.isFinite()) prevPanY else 0f
+    val dx = if (panChangeX.isFinite()) panChangeX else 0f
+    val dy = if (panChangeY.isFinite()) panChangeY else 0f
+    val rawPanX = (basePanX - (ax - cx)) * ratio + (ax - cx) + dx
+    val rawPanY = (basePanY - (ay - cy)) * ratio + (ay - cy) + dy
+    val clamped = clampDesktopPan(rawPanX, rawPanY, vw, vh, fitRect, nextScale)
+    return Triple(nextScale, clamped.first, clamped.second)
 }
 
 /**
