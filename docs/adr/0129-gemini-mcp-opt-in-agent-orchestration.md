@@ -15,7 +15,7 @@ Status: accepted
 1. **用户可选独立开关与持久化（默认关闭，按需开启）**：
    - 在 `GeminiMcpStatus` 与桌面端「Gemini MCP」页面新增独立开关 `agentOrchestrationEnabled`（「Agent 编排调度」，默认 `false`），持久化于 `<stateDir>/gemini-mcp/policy.json`（`0o600` 原子写入）并与桌面端 `HostController` 双向同步，重启自动恢复，切换无需断开 TLS 隧道或重新配对 OAuth 客户端。
    - 关闭时：`tools/list` 仅返回原有 20 个基础文件/命令/桌面工具，`initialize.instructions` 不注入编排提示词，防止额外上下文开销；若客户端调用编排工具，明确返回未开启提示。
-   - 开启时：`tools/list` 动态追加 **7 个高内聚 `agent_*` 编排工具**（由内置 Bot 的 25 个细粒度原语按外部请求-响应型 MCP 客户端心智收敛而成，完整携带 MCP `annotations`，且首句严禁句内 `.` 截断以兼容宿主延迟工具目录索引），并通过**双重渠道确定性注入工作流 SOP**：既写入 `initialize.instructions`（兼容读取服务端指令的客户端），又在会话首次调用 `agent_radar` / `agent_dispatch` 的返回值中自动附带一次精简 [ADR-0116](0116-bot-prompt-assembly-and-targeted-memory-architecture.md) `playbook` 准则与每步返回值 `nextStep` 状态机路标（兼容 Gemini App 等延迟展开工具但不注入动态服务端指令的宿主，同会话后续调用自动省略防重复）。
+   - 开启时：`tools/list` 动态追加 **7 个高内聚 `agent_*` 编排工具**（由内置 Bot 的 25 个细粒度原语按外部请求-响应型 MCP 客户端心智收敛而成，完整携带 MCP `annotations`，且首句严禁句内 `.` 截断以兼容宿主延迟工具目录索引），并通过**三重渠道确定性注入工作流 SOP**：（1）写入 `initialize.instructions`（兼容读取服务端指令的客户端），（2）暴露标准 MCP `prompts/list` + `prompts/get`（`agent_orchestration_sop`），（3）在每次 `agent_radar` 调用及 `initialize` / 10 分钟空闲后的首次非 `radar` 工具返回值中自动附带精简 [ADR-0116](0116-bot-prompt-assembly-and-targeted-memory-architecture.md) `playbook` 准则与每步返回值 `nextStep` 状态机路标（兼容多会话共享单一 `/mcp` 隧道及 Gemini App 等延迟展开工具的宿主）。
 
 2. **7 个高内聚 `agent_*` 工具收敛与 `BotFleetManager` / `BotManager` 内核解耦**：
    - 将 25 个细粒度操作零能力损失地收敛为 **7 个生命周期聚合工具**（可选 `botId` 默认指向 `default` 工作台，排除与外部客户端自身记忆/会话冲突的私有 `MEMORY.md` / `propose_decision` / 定时唤醒工具）：
@@ -41,7 +41,7 @@ Status: accepted
 - 协议模型扩展（`BotItemOrchestratorSchema` / `BotDispatchItemSchema`）：`packages/protocol/src/host-bot.ts`
 - Gemini MCP 编排工具定义、Schema、MCP `annotations` 与 `BotFleetManager` 桥接：`packages/host/src/gemini-mcp/agent-orchestration-tools.ts`
 - Gemini MCP 策略持久化、动态 `tools/list` / `initialize` 与进程内路由：`packages/host/src/gemini-mcp/service.ts`、`packages/host/src/gemini-mcp/http-handler.ts`、`packages/host/src/gemini-mcp/mcp-tools.ts`
-- 工作台外部编排生命周期解耦、`orchestrator` 归属隔离与事件驱动 `waitWorkers`：`packages/host/src/bot-manager.ts`、`packages/host/src/bot-fleet.ts`
+- 工作台外部编排生命周期解耦、`orchestrator` 归属隔离、事件驱动 `waitWorkers` 与跨符号链接会话/Diff 预览：`packages/host/src/bot-manager.ts`、`packages/host/src/bot-fleet.ts`、`packages/host/src/bot-history.ts`、`packages/host/src/host-service.ts`
 - Host 桌面运行时、桥接命令通道与 Qt 6.8 QML UI（开关、实时编排任务面板、侧边栏联动与工作台来源微标）：`packages/host/src/desktop-runtime.ts`、`packages/host/src/desktop-bridge.ts`、`packages/host/src/desktop-command-lanes.ts`、`packages/windows-host/src/HostController.h`、`packages/windows-host/src/HostController.cpp`、`packages/windows-host/src/qml/Main.qml`、`packages/windows-host/src/qml/OrbisBotPane.qml`
 - 移动端（Android / iOS）工作台来源标识与启停状态联动：`android/app/src/main/java/com/orbising/orbis/HostBot.kt`、`android/app/src/main/java/com/orbising/orbis/OrbisBotViews.kt`、`ios/Orbis/Orbis/HostBot.swift`、`ios/Orbis/Orbis/OrbisBotViews.swift`
 
