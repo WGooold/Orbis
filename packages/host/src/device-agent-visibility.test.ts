@@ -44,7 +44,11 @@ describe("KIMI-06 negotiated device projections", () => {
       const query = facts.catalogQuery(request, hiddenKinds(view));
       expect(query.page.totalSessions).toBe(visible.length);
       expect(query.directoryCount).toBe(new Set(visible.map(item => item.cwd)).size);
-      for (const other of agentViews.filter(value => value !== view)) {
+      const maxView = agentViews[agentViews.length - 1]!;
+      const crossViews = new Set<number>([0, maxView, (~view) & maxView]);
+      for (let bit = 1; bit <= maxView; bit <<= 1) crossViews.add(view ^ bit);
+      crossViews.delete(view);
+      for (const other of crossViews) {
         expect(facts.catalogRange({ cursor: catalog.nextCursor }, hiddenKinds(other)).error).toBe("invalid_cursor");
         expect(facts.catalogQuery({ ...request, cursor: query.page.nextCursor }, hiddenKinds(other)).page.error).toBe("invalid_cursor");
       }

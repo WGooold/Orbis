@@ -170,6 +170,7 @@ internal fun visibleDrawerAgentFilters(
     enabledAgentKinds: Set<String>? = null,
     unifiedCodex: Boolean = false,
     geminiWeb: Boolean = false,
+    geminiWebNegotiated: Boolean = geminiWeb,
 ): List<DrawerAgentFilter> = DrawerAgentFilter.orderedEntries.filter { filter ->
     if (filter != DrawerAgentFilter.All && enabledAgentKinds?.contains(filter.key) == false) return@filter false
     if (unifiedCodex && filter == DrawerAgentFilter.CodexDesktop) return@filter false
@@ -179,7 +180,7 @@ internal fun visibleDrawerAgentFilters(
         DrawerAgentFilter.KimiDesktop -> desktopKimi || filter == selected
         DrawerAgentFilter.Agy -> agy || filter == selected
         DrawerAgentFilter.AgyDesktop -> agyDesktop || (agyDesktopNegotiated && filter == selected)
-        DrawerAgentFilter.GeminiWeb -> geminiWeb
+        DrawerAgentFilter.GeminiWeb -> geminiWeb || (geminiWebNegotiated && filter == selected)
         DrawerAgentFilter.Hermes -> hermes || filter == selected
         DrawerAgentFilter.OpenClaw -> openClaw || (openClawNegotiated && filter == selected)
         DrawerAgentFilter.OpenCode -> openCode || filter == selected
@@ -208,6 +209,7 @@ internal fun visibleDrawerAgentFilters(
         agyDesktop = state.agyDesktopNegotiated && hasAgentOrSession(AGY_DESKTOP_KIND),
         agyDesktopNegotiated = state.agyDesktopNegotiated,
         geminiWeb = state.geminiWebNegotiated && hasAgentOrSession(GEMINI_WEB_KIND),
+        geminiWebNegotiated = state.geminiWebNegotiated,
         openCode = state.openCodeAvailability != null || hasAgentOrSession("opencode"),
         enabledAgentKinds = enabledAgentKinds,
         unifiedCodex = state.unifiedCodexHistory,

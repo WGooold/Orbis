@@ -464,7 +464,7 @@ def render_kotlin(data: dict[str, Any]) -> str:
     shared_view = [k for k in orders["wireAgentKinds"] if agents[k]["usesSharedRemoteView"]]
     view_only = [k for k in orders["wireAgentKinds"] if agents[k]["viewOnlyClose"]]
     owns_win = [k for k in orders["wireAgentKinds"] if agents[k]["ownsComputerWindow"]]
-    unadvertised_fallback = [k for k in orders["draftFallbackOrder"] if k not in ("opencode", "agy", "agyDesktop")]
+    unadvertised_fallback = [k for k in orders["draftFallbackOrder"] if k not in ("opencode", "agy", "agyDesktop", "geminiWeb")]
 
     def kt_list(items: list[str]) -> str:
         return "listOf(" + ", ".join(kt_str(x) for x in items) + ")"

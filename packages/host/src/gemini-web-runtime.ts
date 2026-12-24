@@ -59,14 +59,33 @@ const MODES = [
 function mcpComparisonKey(value: string): string {
   return value.replace(/^@+/u, "").replace(/[·•\-_:]+/gu, " ").replace(/\s+/gu, " ").trim().toLowerCase();
 }
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+function handleMentionRegex(handle: string): RegExp {
+  const flexible = escapeRegex(handle.replace(/^@+/u, "").trim()).replace(/\s+/gu, "[\\s·•\\-_]+");
+  return new RegExp(`(?:^|[\\s([{"'“‘])@${flexible}(?=$|[\\s)\\]}"'”’，。！？、,:;]|[\\u0080-\\u{10FFFF}])`, "iu");
+}
 function parseModeArg(raw: string): GeminiWebMode | undefined {
   const normalized = raw.trim().toLowerCase();
   if (normalized === "task" || normalized === "tasks" || normalized === "agent" || normalized === "任务" || normalized === "任务模式") return "task";
   if (normalized === "chat" || normalized === "对话" || normalized === "对话模式") return "chat";
   return undefined;
 }
+function normalizePathForCompare(rawPath: string): string {
+  const resolved = resolve(rawPath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+function isPathInsideWorkspace(workspacePath: string, candidatePath: string): boolean {
+  const workspace = normalizePathForCompare(workspacePath);
+  const candidate = normalizePathForCompare(candidatePath);
+  const rel = relative(workspace, candidate);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
 const MAX_TURN_TEXT = 500_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const ORBIS_HANDLE_INLINE_RE = /(?:^|[\s([{"'“‘])@(Orbis(?:[\s·•\-_]+(?:[A-Z][A-Za-z0-9._-]*|[A-Za-z0-9._-]*\d[A-Za-z0-9._-]*)){1,3})(?=$|[\s)\]}"'”’，。！？、,:;]|[\u0080-\u{10FFFF}])/gu;
 
 type Turn = {
   readonly turnId: string;
@@ -81,12 +100,15 @@ type Turn = {
   settled: boolean;
   settling: boolean;
   pendingChatUrl?: string | undefined;
+  inlineMcpHandles: string[];
+  workspacePromptCwdCandidate?: string | undefined;
+  settlePromise?: Promise<void> | undefined;
 };
 type ActiveSession = {
   readonly session: GeminiWebSession;
   readonly source: RecoverableSessionSource;
   readonly preparer: SessionSyncPreparer;
-  readonly viewGeneration: string;
+  viewGeneration: string;
   entries: RemoteSessionEntry[];
   turn?: Turn | undefined;
   readonly toolSummaries: Map<string, ToolSummary>;
@@ -106,7 +128,7 @@ type ToolProjection = {
   ready: Promise<void>;
   summary: ToolSummary;
 };
-type TurnTask = { readonly runtimeId: string; readonly turnId: string };
+type TurnTask = { readonly active: ActiveSession; readonly runtimeId: string; readonly turnId: string };
 type JsonRecord = Record<string, unknown>;
 
 function object(value: unknown): value is JsonRecord { return value !== null && typeof value === "object" && !Array.isArray(value); }
@@ -129,6 +151,17 @@ function metadataName(session: GeminiWebSession): string {
       : [];
   }).find(Boolean)?.slice(0, 96) || "Gemini Web";
 }
+function lastAssistantEntryText(entries: readonly RemoteSessionEntry[]): string | undefined {
+  return [...entries].reverse().flatMap(entry => {
+    const message = entry.data.message;
+    if (!object(message) || message.role !== "assistant" || !Array.isArray(message.content)) return [];
+    const text = message.content
+      .flatMap(part => (object(part) && part.type === "text" && typeof part.text === "string" ? [part.text.trim()] : []))
+      .join("\n")
+      .trim();
+    return text ? [text] : [];
+  })[0];
+}
 
 export class GeminiWebRuntime implements AgentBackend {
   readonly kind = "geminiWeb" as const;
@@ -138,6 +171,7 @@ export class GeminiWebRuntime implements AgentBackend {
   readonly #store: GeminiWebSessionStore;
   readonly #bridge: GeminiWebBridge;
   readonly #active = new Map<string, ActiveSession>();
+  readonly #detachedRunning = new Map<string, ActiveSession>();
   readonly #taskSessions = new Map<string, TurnTask>();
   readonly #toolCalls = new Map<string, ToolProjection>();
   readonly #toolOrderBySession = new Map<string, number>();
@@ -203,14 +237,25 @@ export class GeminiWebRuntime implements AgentBackend {
     void options;
     if (!this.#started && !this.#stopping) return;
     this.#stopping = true;
-    for (const active of this.#active.values()) {
-      if (active.turn && !active.turn.settled && !active.turn.settling) {
-        if (active.turn.taskId) this.#bridge.cancelTask(active.turn.taskId);
-        this.#settleTurn(active, active.turn, "cancelled", "Host stopped");
+    const settlements: Promise<void>[] = [];
+    const allSessions = new Set<ActiveSession>([...this.#active.values(), ...this.#detachedRunning.values()]);
+    for (const active of allSessions) {
+      const turn = active.turn;
+      if (turn && !turn.settled) {
+        if (turn.taskId) this.#bridge.cancelTask(turn.taskId);
+        if (!turn.settling) {
+          settlements.push(this.#settleTurn(active, turn, "cancelled", "Host stopped"));
+        } else if (turn.settlePromise) {
+          settlements.push(turn.settlePromise);
+        }
       }
+    }
+    if (settlements.length > 0) {
+      await Promise.allSettled(settlements);
     }
     await this.#bridge.stop();
     this.#active.clear();
+    this.#detachedRunning.clear();
     this.#taskSessions.clear();
     this.#toolCalls.clear();
     this.#started = false;
@@ -253,8 +298,9 @@ export class GeminiWebRuntime implements AgentBackend {
   announce(runtimeId?: string): void {
     const sessions = runtimeId === undefined ? [...this.#active.values()] : this.#active.has(runtimeId) ? [this.#active.get(runtimeId)!] : [];
     for (const active of sessions) {
+      if (!this.#isActiveView(active)) continue;
       const metadata = this.#metadata(active);
-      this.onMetadataChange?.(metadata);
+      this.#notifyMetadataChange(active);
       this.#emit(active, { type: "runtime.metadata", metadata });
       this.#emit(active, { type: "runtime.capabilities", capabilities: this.#capabilities(active) });
       this.#emit(active, { type: "delivery.snapshot", items: [], complete: true });
@@ -273,8 +319,21 @@ export class GeminiWebRuntime implements AgentBackend {
     if (!session) throw new Error("gemini_web_session_not_found");
     requireCurrent?.(session.cwd, session.modifiedAt);
     const updated = await this.#store.update(sessionId, current => { current.archived = archived; });
-    const active = this.#active.get(sessionId);
-    if (active) { active.session.archived = archived; active.session.modifiedAt = updated.modifiedAt; }
+    const active = this.#active.get(sessionId) ?? this.#detachedRunning.get(sessionId);
+    if (active) {
+      active.session.archived = archived;
+      active.session.modifiedAt = updated.modifiedAt;
+      if (archived) {
+        if (active.turn && !active.turn.settled && !active.turn.settling) {
+          if (active.turn.taskId) this.#bridge.cancelTask(active.turn.taskId);
+          void this.#settleTurn(active, active.turn, "cancelled", "Session archived");
+        }
+        if (this.#isActiveView(active)) {
+          this.#detachSessionView(active, undefined, "session_archived");
+          return;
+        }
+      }
+    }
     this.onCatalogChange?.();
   }
 
@@ -377,9 +436,11 @@ export class GeminiWebRuntime implements AgentBackend {
     if (!this.isReady()) return "offline";
     const active = this.#active.get(runtimeId);
     if (!active) return "offline";
-    if (matchesViewExit(command, runtimeId, active.viewGeneration)) {
-      this.#emit(active, { type: "command.result", commandId, ok: true, status: "success" });
-      this.#active.delete(runtimeId);
+    if (
+      matchesViewExit(command, runtimeId, active.viewGeneration) ||
+      (command.type === "slash.execute" && command.name === "quit" && !command.args.trim())
+    ) {
+      this.#detachSessionView(active, commandId, "session_closed");
       return "handled";
     }
     switch (command.type) {
@@ -404,7 +465,7 @@ export class GeminiWebRuntime implements AgentBackend {
         }
         return "handled";
       case "user_message":
-        if (active.turn && !active.turn.settled && !active.turn.settling) {
+        if (active.turn && !active.turn.settled) {
           this.#commandResult(active, commandId, false, "failure", "Gemini Web is already running a turn");
           return "handled";
         }
@@ -413,14 +474,14 @@ export class GeminiWebRuntime implements AgentBackend {
       case "stop":
         if (active.turn && !active.turn.settled && !active.turn.settling) {
           if (active.turn.taskId) this.#bridge.cancelTask(active.turn.taskId);
-          this.#settleTurn(active, active.turn, "cancelled", "Stopped by user");
+          void this.#settleTurn(active, active.turn, "cancelled", "Stopped by user");
         }
         this.#commandResult(active, commandId, true, "success");
         return "handled";
       case "user_message.cancel":
         if (active.turn?.clientMessageId === command.messageId && !active.turn.settled && !active.turn.settling) {
           if (active.turn.taskId) this.#bridge.cancelTask(active.turn.taskId);
-          this.#settleTurn(active, active.turn, "cancelled", "Cancelled by user");
+          void this.#settleTurn(active, active.turn, "cancelled", "Cancelled by user");
         }
         this.#commandResult(active, commandId, true, "success");
         return "handled";
@@ -545,9 +606,14 @@ export class GeminiWebRuntime implements AgentBackend {
           return "handled";
         }
         if (command.name === "new") {
+          if (active.turn && !active.turn.settled) {
+            this.#commandResult(active, commandId, false, "failure", "请先停止当前正在生成的回答，再解绑网页会话");
+            return "handled";
+          }
           void this.#store.bindChat(active.session.sessionId, undefined).then(() => {
             active.session.chatUrl = undefined;
             active.session.geminiChatId = undefined;
+            active.session.workspacePromptCwd = undefined;
             this.#commandResult(active, commandId, true, "success");
           }).catch(error => this.#commandResult(active, commandId, false, "failure", error instanceof Error ? error.message : "gemini_web_unbind_failed"));
           return "handled";
@@ -592,12 +658,12 @@ export class GeminiWebRuntime implements AgentBackend {
 
   recordGeminiMcpToolCall(event: GeminiMcpToolCallEvent): void {
     if (!this.isReady() || !event.callId.trim() || !event.toolName.trim()) return;
-    const session = this.#selectToolSession(event);
-    if (!session?.turn || session.turn.settled) return;
     const callId = event.callId.length <= 256 ? event.callId : createHash("sha256").update(event.callId, "utf8").digest("hex");
     const current = this.#toolCalls.get(callId);
     if (event.phase === "start") {
       if (current) return;
+      const session = this.#selectToolSession(event);
+      if (!session?.turn || session.turn.settled) return;
       const projection = this.#createToolProjection(session, callId, event);
       this.#toolCalls.set(callId, projection);
       projection.ready = this.#beginToolProjection(projection, event).catch(error => {
@@ -606,6 +672,8 @@ export class GeminiWebRuntime implements AgentBackend {
       return;
     }
     if (!current) {
+      const session = this.#selectToolSession(event);
+      if (!session?.turn || session.turn.settled) return;
       const projection = this.#createToolProjection(session, callId, event);
       this.#toolCalls.set(callId, projection);
       projection.ready = this.#beginToolProjection(projection, { ...event, phase: "start" }).catch(error => {
@@ -621,9 +689,80 @@ export class GeminiWebRuntime implements AgentBackend {
     });
   }
 
+  #isActiveView(active: ActiveSession): boolean {
+    return this.#active.get(active.session.runtimeId) === active;
+  }
+
+  #detachSessionView(active: ActiveSession, commandId: string | undefined, reason = "session_closed"): void {
+    const runtimeId = active.session.runtimeId;
+    if (this.#active.get(runtimeId) !== active) return;
+    const metadataSnapshot = this.#metadata(active);
+    if (commandId !== undefined) {
+      this.#commandResult(active, commandId, true, "success");
+    }
+    active.source.flushPending();
+    active.source.setAvailability(false, false);
+    this.#active.delete(runtimeId);
+    if (active.turn && !active.turn.settled) {
+      this.#detachedRunning.set(runtimeId, active);
+    }
+    this.onOffline?.(metadataSnapshot, reason);
+    this.onCatalogChange?.();
+  }
+
   #attach(session: GeminiWebSession): ActiveSession {
     const existing = this.#active.get(session.runtimeId);
-    if (existing) return existing;
+    if (existing) {
+      if (!existing.turn) {
+        existing.session.chatUrl = session.chatUrl;
+        existing.session.geminiChatId = session.geminiChatId;
+        existing.session.workspacePromptCwd = session.workspacePromptCwd;
+        existing.session.modifiedAt = session.modifiedAt;
+        existing.session.archived = session.archived;
+        existing.session.name = session.name;
+        existing.entries = [...session.entries];
+        existing.session.entries = existing.entries;
+        existing.preparer.invalidate();
+        existing.source.reconcile(existing.entries, existing.entries.at(-1)?.entryId ?? null);
+      }
+      return existing;
+    }
+    const detached = this.#detachedRunning.get(session.runtimeId);
+    if (detached) {
+      this.#detachedRunning.delete(session.runtimeId);
+      detached.viewGeneration = randomUUID();
+      detached.session.archived = session.archived;
+      this.#active.set(session.runtimeId, detached);
+      detached.source.transaction(() => {
+        if (detached.turn && !detached.turn.settled) {
+          const turn = detached.turn;
+          const content: RemoteContent[] = [];
+          if (turn.thinkingText) content.push({ type: "thinking", text: turn.thinkingText });
+          if (turn.responseText) content.push({ type: "text", text: turn.responseText });
+          const tools = [...detached.toolSummaries.values()].slice(-256).map(summary => ({
+            toolCallId: summary.tool.toolCallId,
+            toolName: summary.toolName,
+            state: summary.phase === "finished" ? "finished" as const : "started" as const,
+            summary,
+          }));
+          detached.source.replaceLive({
+            complete: detached.toolSummaries.size <= 256,
+            turn: { turnId: turn.turnId, startedAt: turn.startedAt },
+            messages: [{
+              message: { messageId: turn.assistantMessageId, role: "assistant", content, timestamp: turn.startedAt },
+              finished: false,
+              contentComplete: true,
+            }],
+            tools,
+          });
+        } else {
+          detached.source.replaceLive({ complete: true, turn: null, messages: [], tools: [] });
+        }
+        detached.source.reconcile(detached.entries, detached.entries.at(-1)?.entryId ?? null);
+        detached.source.setAvailability(true, true);
+      });
+      return detached;
+    }
     const active: ActiveSession = {
       session,
       source: new RecoverableSessionSource(session.sessionId, event => this.#emit(active, event), { coalesceMs: 40 }),
@@ -644,6 +783,57 @@ export class GeminiWebRuntime implements AgentBackend {
 
   #hostMcpHandle(): string {
     return defaultComputerMcpHandle(this.#options.getHostName?.() || localHostname());
+  }
+
+  #envMcpHandles(): string[] {
+    return (process.env.ORBIS_GEMINI_WEB_MCPS ?? "")
+      .split(/[,，;]+/u)
+      .map(item => item.trim().replace(/^@+/u, "").trim())
+      .filter(Boolean);
+  }
+
+  #knownMcpHandles(mcpAttachment: string): string[] {
+    const seen = new Set<string>();
+    const result: string[] = [];
+    const candidates = [
+      ...this.#resolveMcpHandles(mcpAttachment),
+      this.#hostMcpHandle(),
+      ...(this.#bridge.extensionHeartbeat?.availableMcps ?? []),
+      ...this.#envMcpHandles(),
+    ];
+    for (const raw of candidates) {
+      const cleaned = raw.replace(/^@+/u, "").replace(/\s+/gu, " ").trim();
+      const key = mcpComparisonKey(cleaned);
+      if (!cleaned || !key || seen.has(key)) continue;
+      seen.add(key);
+      result.push(cleaned);
+    }
+    return result;
+  }
+
+  #extractInlineMcpHandles(text: string, mcpAttachment: string): string[] {
+    const found: Array<{ handle: string; index: number }> = [];
+    const seen = new Set<string>();
+    const known = this.#knownMcpHandles(mcpAttachment).sort((a, b) => b.length - a.length);
+    for (const handle of known) {
+      const key = mcpComparisonKey(handle);
+      if (!key || seen.has(key)) continue;
+      const match = handleMentionRegex(handle).exec(text);
+      if (match) {
+        seen.add(key);
+        found.push({ handle, index: match.index });
+      }
+    }
+    ORBIS_HANDLE_INLINE_RE.lastIndex = 0;
+    let inlineMatch: RegExpExecArray | null;
+    while ((inlineMatch = ORBIS_HANDLE_INLINE_RE.exec(text)) !== null) {
+      const captured = inlineMatch[1]?.replace(/[·•\-_]+/gu, " ").replace(/\s+/gu, " ").trim() ?? "";
+      const key = mcpComparisonKey(captured);
+      if (!captured || !key || seen.has(key)) continue;
+      seen.add(key);
+      found.push({ handle: captured, index: inlineMatch.index });
+    }
+    return found.sort((a, b) => a.index - b.index).map(item => item.handle);
   }
 
   #normalizeMcpSetting(raw: string): string | undefined {
@@ -687,11 +877,7 @@ export class GeminiWebRuntime implements AgentBackend {
     ];
     const seenValues = new Set<string>(["current", "none"]);
     const seenKeys = new Set<string>(hostKey ? [hostKey] : []);
-    const envKnown = (process.env.ORBIS_GEMINI_WEB_MCPS ?? "")
-      .split(/[,，;]+/u)
-      .map(item => item.trim().replace(/^@+/u, "").trim())
-      .filter(Boolean);
-    const discovered = [...(this.#bridge.extensionHeartbeat?.availableMcps ?? []), ...envKnown];
+    const discovered = [...(this.#bridge.extensionHeartbeat?.availableMcps ?? []), ...this.#envMcpHandles()];
     for (const candidate of discovered) {
       const cleaned = candidate.replace(/^@+/u, "").trim();
       const key = mcpComparisonKey(cleaned);
@@ -835,7 +1021,13 @@ export class GeminiWebRuntime implements AgentBackend {
   }
 
   #emit(active: ActiveSession, event: RuntimeEvent): void {
+    if (!this.#isActiveView(active)) return;
     this.#sink(event, active.session.runtimeId);
+  }
+
+  #notifyMetadataChange(active: ActiveSession): void {
+    if (!this.#isActiveView(active)) return;
+    this.onMetadataChange?.(this.#metadata(active));
   }
 
   #commandResult(active: ActiveSession, commandId: string, ok: boolean, status: RuntimeCommandStatus = ok ? "success" : "failure", error?: string): void {
@@ -854,7 +1046,7 @@ export class GeminiWebRuntime implements AgentBackend {
     if (mcpsChanged) {
       this.announce();
     } else {
-      for (const active of this.#active.values()) this.onMetadataChange?.(this.#metadata(active));
+      for (const active of this.#active.values()) this.#notifyMetadataChange(active);
     }
   }
 
@@ -864,7 +1056,11 @@ export class GeminiWebRuntime implements AgentBackend {
       session.thinking = active.session.thinking;
       session.mode = active.session.mode;
       session.mcpAttachment = active.session.mcpAttachment;
-      session.workspacePromptCwd = active.session.workspacePromptCwd;
+      if (active.session.workspacePromptCwd !== undefined) {
+        session.workspacePromptCwd = active.session.workspacePromptCwd;
+      } else {
+        delete session.workspacePromptCwd;
+      }
       session.name = active.session.name;
     });
     active.session.modifiedAt = stored.modifiedAt;
@@ -873,6 +1069,7 @@ export class GeminiWebRuntime implements AgentBackend {
   async #runTurn(active: ActiveSession, commandId: string, command: Extract<RuntimeCommand, { type: "user_message" }>): Promise<void> {
     const now = Date.now();
     const userMessageId = randomUUID();
+    const inlineMcpHandles = this.#extractInlineMcpHandles(command.text, active.session.mcpAttachment);
     const turn: Turn = {
       turnId: randomUUID(),
       commandId,
@@ -884,6 +1081,7 @@ export class GeminiWebRuntime implements AgentBackend {
       thinkingText: "",
       settled: false,
       settling: false,
+      inlineMcpHandles,
     };
     active.turn = turn;
     active.toolSummaries.clear();
@@ -902,24 +1100,26 @@ export class GeminiWebRuntime implements AgentBackend {
       active.entries = [...storedAfterUser.entries];
       active.session.entries = active.entries;
       active.preparer.invalidate();
-      active.source.transaction(() => {
-        active.source.reconcile(active.entries, active.entries.at(-1)?.entryId ?? null);
-        active.source.observe({ type: "turn.started", turnId: turn.turnId, startedAt: turn.startedAt });
-        active.source.observe({ type: "message.started", message: { messageId: turn.assistantMessageId, role: "assistant", content: [], timestamp: turn.startedAt } });
-        active.source.replaceLive({
-          complete: true,
-          turn: { turnId: turn.turnId, startedAt: turn.startedAt },
-          messages: [{
-            message: { messageId: turn.assistantMessageId, role: "assistant", content: [], timestamp: turn.startedAt },
-            finished: false,
-            contentComplete: true,
-          }],
-          tools: [],
+      if (this.#isActiveView(active)) {
+        active.source.transaction(() => {
+          active.source.reconcile(active.entries, active.entries.at(-1)?.entryId ?? null);
+          active.source.observe({ type: "turn.started", turnId: turn.turnId, startedAt: turn.startedAt });
+          active.source.observe({ type: "message.started", message: { messageId: turn.assistantMessageId, role: "assistant", content: [], timestamp: turn.startedAt } });
+          active.source.replaceLive({
+            complete: true,
+            turn: { turnId: turn.turnId, startedAt: turn.startedAt },
+            messages: [{
+              message: { messageId: turn.assistantMessageId, role: "assistant", content: [], timestamp: turn.startedAt },
+              finished: false,
+              contentComplete: true,
+            }],
+            tools: [],
+          });
         });
-      });
+      }
       this.onCatalogChange?.();
       this.#emit(active, { type: "runtime.status", status: "running" });
-      this.onMetadataChange?.(this.#metadata(active));
+      this.#notifyMetadataChange(active);
       this.#commandResult(active, commandId, true, "pending");
 
       if (!await this.#ensureExtensionOnline()) {
@@ -936,15 +1136,18 @@ export class GeminiWebRuntime implements AgentBackend {
       const workspaceCwd = active.session.cwd;
       const needsWorkspacePrefix = !!workspaceCwd && active.session.workspacePromptCwd !== workspaceCwd;
       const workspacePrefix = needsWorkspacePrefix ? `[Orbis Workspace: ${workspaceCwd}]\n\n` : "";
+      if (needsWorkspacePrefix) {
+        turn.workspacePromptCwdCandidate = workspaceCwd;
+      }
       const prompt = nonImagePaths.length > 0
         ? `${command.text}\n\n[Local file paths for reference]\n${nonImagePaths.map(path => `- ${path}`).join("\n")}`
         : command.text;
       const promptLower = mcpComparisonKey(command.text);
+      const inlineKeys = new Set(inlineMcpHandles.map(mcpComparisonKey));
       const mcpHandles = this.#resolveMcpHandles(active.session.mcpAttachment).filter(handle => {
         const key = mcpComparisonKey(handle);
-        if (!key) return false;
-        const explicitRegex = new RegExp(`@${handle.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&").replace(/\s+/gu, "[\\s·•\\-_]+")}(?:\\b|\\s|$)`, "iu");
-        return !explicitRegex.test(command.text) && !promptLower.startsWith(`${key} `);
+        if (!key || inlineKeys.has(key)) return false;
+        return !handleMentionRegex(handle).test(command.text) && !promptLower.startsWith(`${key} `);
       });
       const handle = this.#bridge.createTask({
         sessionUuid: active.session.sessionId.slice("gemini-web:".length),
@@ -955,29 +1158,26 @@ export class GeminiWebRuntime implements AgentBackend {
         thinking: active.session.thinking,
         mode: active.session.mode,
         mcpHandles,
+        inlineMcpHandles,
         refs,
         timeoutMs: this.#options.taskTimeoutMs ?? 300_000,
       });
       turn.taskId = handle.id;
-      this.#taskSessions.set(handle.id, { runtimeId: active.session.runtimeId, turnId: turn.turnId });
-      if (needsWorkspacePrefix) {
-        active.session.workspacePromptCwd = workspaceCwd;
-        await this.#persistActive(active);
-      }
+      this.#taskSessions.set(handle.id, { active, runtimeId: active.session.runtimeId, turnId: turn.turnId });
       const result = await handle.result;
-      if (turn.settled || turn.settling || active.turn !== turn) return;
       this.#taskSessions.delete(handle.id);
+      if (turn.settled || turn.settling || active.turn !== turn) return;
       await this.#finishFromTask(active, turn, result);
     } catch (error) {
       if (turn.settled || active.turn !== turn) return;
       const message = error instanceof Error ? error.message : String(error);
       if (turn.settling) {
-        this.#finishCommand(active, turn, "gemini_web_task_failed", message);
+        this.#finishCommand(active, turn, "gemini_web_task_failed", message, "failure");
         return;
       }
       turn.settling = true;
-      await this.#appendAssistant(active, `Gemini Web 请求失败：${message}`, "").catch(() => undefined);
-      this.#finishCommand(active, turn, "gemini_web_task_failed", message);
+      await this.#appendAssistant(active, `Gemini Web 请求失败：${message}`, "", true).catch(() => undefined);
+      this.#finishCommand(active, turn, "gemini_web_task_failed", message, "failure");
     }
   }
 
@@ -1010,7 +1210,7 @@ export class GeminiWebRuntime implements AgentBackend {
 
   #onProgress(progress: GeminiWebBridgeProgress): void {
     const owner = this.#taskSessions.get(progress.taskId);
-    const active = owner ? this.#active.get(owner.runtimeId) : undefined;
+    const active = owner?.active;
     if (!owner || !active || active.turn?.turnId !== owner.turnId || active.turn.settled || active.turn.settling) return;
     const turn = active.turn;
     turn.thinkingText = progress.thinkingText.slice(0, MAX_TURN_TEXT);
@@ -1021,6 +1221,7 @@ export class GeminiWebRuntime implements AgentBackend {
         this.#log(`Gemini chat binding failed: ${error instanceof Error ? error.message : String(error)}`);
       });
     }
+    if (!this.#isActiveView(active)) return;
     const content: RemoteContent[] = [];
     if (turn.thinkingText) content.push({ type: "thinking", text: turn.thinkingText });
     if (turn.responseText) content.push({ type: "text", text: turn.responseText });
@@ -1065,6 +1266,9 @@ export class GeminiWebRuntime implements AgentBackend {
         this.#log(`Gemini chat binding rejected without changing the other owner's history: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
+    if (turn.workspacePromptCwdCandidate && (result.status === "completed" || Boolean(active.session.chatUrl))) {
+      active.session.workspacePromptCwd = turn.workspacePromptCwdCandidate;
+    }
     if (result.status !== "completed") {
       const status = result.status === "cancelled" ? "cancelled" : result.status === "blocked" ? "blocked" : "failed";
       const message = result.errorMessage || result.errorCode || "Gemini Web task did not complete";
@@ -1107,13 +1311,27 @@ export class GeminiWebRuntime implements AgentBackend {
       timestamp: Date.now(),
       ...(isError ? { isError: true } : {}),
     };
-    const entry = await this.#store.addMessage(active.session.sessionId, message);
-    const stored = await this.#store.get(active.session.sessionId);
-    if (!stored) throw new Error("Gemini Web session disappeared after saving assistant message");
+    let createdEntryId = "";
+    const stored = await this.#store.update(active.session.sessionId, current => {
+      if (active.session.workspacePromptCwd !== undefined) {
+        current.workspacePromptCwd = active.session.workspacePromptCwd;
+      }
+      createdEntryId = randomUUID();
+      current.entries.push({
+        entryId: createdEntryId,
+        parentId: current.entries.at(-1)?.entryId ?? null,
+        type: "message",
+        timestamp: new Date(message.timestamp).toISOString(),
+        data: { message },
+      });
+    });
     active.entries = [...stored.entries];
     active.session.entries = active.entries;
+    active.session.modifiedAt = stored.modifiedAt;
     active.preparer.invalidate();
-    active.source.reconcile(active.entries, active.entries.at(-1)?.entryId ?? null, [{ messageId, entryId: entry.entryId }]);
+    if (this.#isActiveView(active)) {
+      active.source.reconcile(active.entries, active.entries.at(-1)?.entryId ?? null, [{ messageId, entryId: createdEntryId }]);
+    }
     this.onCatalogChange?.();
   }
 
@@ -1122,34 +1340,49 @@ export class GeminiWebRuntime implements AgentBackend {
     turn.settled = true;
     turn.settling = false;
     if (turn.taskId) this.#taskSessions.delete(turn.taskId);
-    active.source.transaction(() => {
-      active.source.observe({
-        type: "turn.finished",
-        turnId: turn.turnId,
-        startedAt: turn.startedAt,
-        durationMs: Math.max(0, Date.now() - turn.startedAt),
-        outcome: status === "success" ? "completed" : status === "cancelled" ? "cancelled" : "failed",
-        messageId: turn.assistantMessageId,
+    for (const [callId, projection] of this.#toolCalls) {
+      if (projection.session === active && projection.turnId === turn.turnId) {
+        this.#toolCalls.delete(callId);
+      }
+    }
+    if (this.#isActiveView(active)) {
+      active.source.transaction(() => {
+        active.source.observe({
+          type: "turn.finished",
+          turnId: turn.turnId,
+          startedAt: turn.startedAt,
+          durationMs: Math.max(0, Date.now() - turn.startedAt),
+          outcome: status === "success" ? "completed" : status === "cancelled" ? "cancelled" : "failed",
+          messageId: turn.assistantMessageId,
+        });
+        active.source.replaceLive({ complete: true, turn: null, messages: [], tools: [] });
       });
-      active.source.replaceLive({ complete: true, turn: null, messages: [], tools: [] });
-    });
-    active.toolSummaries.clear();
-    active.turn = undefined;
+    }
+    if (active.turn === turn) {
+      active.toolSummaries.clear();
+      active.turn = undefined;
+    }
+    if (this.#detachedRunning.get(active.session.runtimeId) === active && !active.turn) {
+      this.#detachedRunning.delete(active.session.runtimeId);
+    }
     this.#emit(active, { type: "runtime.status", status: "idle" });
-    this.onMetadataChange?.(this.#metadata(active));
+    this.#notifyMetadataChange(active);
     this.#emit(active, { type: "command.result", commandId: turn.commandId, ok: status === "success", status,
       ...(errorCode ? { error: errorCode } : {}), ...(errorMessage ? { result: { message: errorMessage } } : {}) });
   }
 
-  #settleTurn(active: ActiveSession, turn: Turn, status: "cancelled" | "failure", reason: string): void {
-    if (turn.settled || turn.settling) return;
+  #settleTurn(active: ActiveSession, turn: Turn, status: "cancelled" | "failure", reason: string): Promise<void> {
+    if (turn.settled) return Promise.resolve();
+    if (turn.settling) return turn.settlePromise ?? Promise.resolve();
     turn.settling = true;
     const text = turn.responseText || (status === "cancelled" ? "Gemini Web response cancelled." : `Gemini Web failed: ${reason}`);
-    void this.#appendAssistant(active, text, turn.thinkingText, status === "failure").catch(error => {
+    const promise = this.#appendAssistant(active, text, turn.thinkingText, status === "failure").catch(error => {
       this.#log(`Gemini Web cancellation message persistence failed: ${error instanceof Error ? error.message : String(error)}`);
     }).finally(() => {
       this.#finishCommand(active, turn, status === "cancelled" ? "cancelled" : "gemini_web_task_failed", reason, status);
     });
+    turn.settlePromise = promise;
+    return promise;
   }
 
   async #onPassiveTurn(turn: GeminiWebPassiveTurn): Promise<void> {
@@ -1160,16 +1393,12 @@ export class GeminiWebRuntime implements AgentBackend {
       .replace(/^\[Orbis Workspace:[^\]]*\]\s*/iu, "")
       .trim();
     if (persisted) {
-      const candidateHandles = [
-        ...this.#resolveMcpHandles(persisted.mcpAttachment),
-        this.#hostMcpHandle(),
-        ...(this.#bridge.extensionHeartbeat?.availableMcps ?? []),
-      ].filter(Boolean);
+      const candidateHandles = this.#knownMcpHandles(persisted.mcpAttachment);
       let stripped = true;
       while (stripped && cleanedUserText) {
         stripped = false;
         for (const handle of candidateHandles) {
-          const escaped = handle.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&").replace(/\s+/gu, "[\\s·•\\-_]+");
+          const escaped = escapeRegex(handle).replace(/\s+/gu, "[\\s·•\\-_]+");
           const prefixRe = new RegExp(`^@?${escaped}\\s+`, "iu");
           if (prefixRe.test(cleanedUserText)) {
             cleanedUserText = cleanedUserText.replace(prefixRe, "").trim();
@@ -1184,48 +1413,57 @@ export class GeminiWebRuntime implements AgentBackend {
     }
     const cleanedResponseText = turn.responseText.trim();
     if (!persisted || !cleanedUserText || !cleanedResponseText) return;
-    let active = this.#active.get(persisted.runtimeId);
-    if (!active) active = this.#attach(persisted);
-    if (active.turn && !active.turn.settled) return;
-    const lastAssistantText = [...active.entries].reverse().flatMap(entry => {
-      const message = entry.data.message;
-      if (!object(message) || message.role !== "assistant" || !Array.isArray(message.content)) return [];
-      const text = message.content
-        .flatMap(part => (object(part) && part.type === "text" && typeof part.text === "string" ? [part.text.trim()] : []))
-        .join("\n")
-        .trim();
-      return text ? [text] : [];
-    })[0];
+    const active = this.#active.get(persisted.runtimeId);
+    const detached = this.#detachedRunning.get(persisted.runtimeId);
+    if ((active?.turn && !active.turn.settled) || (detached?.turn && !detached.turn.settled)) return;
+    const currentEntries = active ? active.entries : persisted.entries;
+    const lastAssistantText = lastAssistantEntryText(currentEntries);
     if (lastAssistantText && lastAssistantText === cleanedResponseText) return;
-    const userMessage: ChatMessage = { messageId: randomUUID(), role: "user", content: [{ type: "text", text: cleanedUserText }], timestamp: Date.now() };
+    const now = Date.now();
+    const userMessage: ChatMessage = { messageId: randomUUID(), role: "user", content: [{ type: "text", text: cleanedUserText }], timestamp: now };
     const assistantContent: RemoteContent[] = [];
     if (turn.thinkingText) assistantContent.push({ type: "thinking", text: turn.thinkingText });
     assistantContent.push({ type: "text", text: cleanedResponseText });
-    const assistantMessage: ChatMessage = { messageId: randomUUID(), role: "assistant", content: assistantContent, timestamp: Date.now() };
-    const userEntry = await this.#store.addMessage(active.session.sessionId, userMessage);
-    const assistantEntry = await this.#store.addMessage(active.session.sessionId, assistantMessage);
-    active.entries = [...active.entries, userEntry, assistantEntry];
-    active.session.entries = active.entries;
-    active.preparer.invalidate();
-    active.source.reconcile(active.entries, assistantEntry.entryId);
+    const assistantMessage: ChatMessage = { messageId: randomUUID(), role: "assistant", content: assistantContent, timestamp: now };
+    await this.#store.appendMessages(persisted.sessionId, [userMessage, assistantMessage]);
     this.onCatalogChange?.();
+    if (!active || !this.#isActiveView(active)) return;
+    const reloaded = await this.#store.get(active.session.sessionId);
+    if (!reloaded) return;
+    active.entries = [...reloaded.entries];
+    active.session.entries = active.entries;
+    active.session.modifiedAt = reloaded.modifiedAt;
+    active.preparer.invalidate();
+    active.source.reconcile(active.entries, active.entries.at(-1)?.entryId ?? null);
     this.announce(active.session.runtimeId);
+  }
+
+  #turnAllowsLocalHostMcp(active: ActiveSession): boolean {
+    const turn = active.turn;
+    if (!turn || turn.settled) return false;
+    const hostKey = mcpComparisonKey(this.#hostMcpHandle());
+    if (!hostKey) return true;
+    const resolvedKeys = this.#resolveMcpHandles(active.session.mcpAttachment).map(mcpComparisonKey);
+    if (resolvedKeys.includes(hostKey)) return true;
+    return turn.inlineMcpHandles.some(handle => mcpComparisonKey(handle) === hostKey);
   }
 
   #selectToolSession(event: GeminiMcpToolCallEvent): ActiveSession | undefined {
     const cwdValue = event.args.cwd ?? event.args.path;
     const cwd = typeof cwdValue === "string" && isAbsolute(cwdValue) ? resolve(cwdValue) : undefined;
-    const running = [...this.#active.values()].filter(active => active.turn && !active.turn.settled);
+    const candidates = [...this.#active.values(), ...this.#detachedRunning.values()].filter(active => this.#turnAllowsLocalHostMcp(active));
+    if (candidates.length === 0) return undefined;
     if (cwd) {
-      const matched = running.flatMap(active => {
-        const workspace = resolve(active.session.cwd);
-        const pathFromWorkspace = relative(workspace, cwd);
-        return pathFromWorkspace === "" || pathFromWorkspace !== ".." && !pathFromWorkspace.startsWith(`..${sep}`) && !isAbsolute(pathFromWorkspace)
-          ? [{ active, workspaceLength: workspace.length }] : [];
+      const matched = candidates.flatMap(active => {
+        if (!isPathInsideWorkspace(active.session.cwd, cwd)) return [];
+        return [{ active, workspaceLength: normalizePathForCompare(active.session.cwd).length }];
       }).sort((left, right) => right.workspaceLength - left.workspaceLength);
-      if (matched.length === 1 || matched.length > 1 && matched[0]!.workspaceLength > matched[1]!.workspaceLength) return matched[0]!.active;
+      if (matched.length === 1 || (matched.length > 1 && matched[0]!.workspaceLength > matched[1]!.workspaceLength)) {
+        return matched[0]!.active;
+      }
+      return undefined;
     }
-    return running.length === 1 ? running[0] : undefined;
+    return candidates.length === 1 ? candidates[0] : undefined;
   }
 
   #createToolProjection(active: ActiveSession, callId: string, event: GeminiMcpToolCallEvent): ToolProjection {
@@ -1267,10 +1505,14 @@ export class GeminiWebRuntime implements AgentBackend {
       projection.outputEpoch = outputStatus.contentEpoch;
     }
     await this.#persistToolEntry(projection, event);
-    projection.session.toolSummaries.set(projection.callId, projection.summary);
     this.#toolOrderBySession.set(projection.session.session.sessionId, projection.session.toolOrder);
-    projection.session.source.observe({ type: "tool.activity", summary: projection.summary });
-    this.#replaceLiveTools(projection.session);
+    if (projection.session.turn?.turnId === projection.turnId && !projection.session.turn.settled) {
+      projection.session.toolSummaries.set(projection.callId, projection.summary);
+      if (this.#isActiveView(projection.session)) {
+        projection.session.source.observe({ type: "tool.activity", summary: projection.summary });
+        this.#replaceLiveTools(projection.session);
+      }
+    }
   }
 
   async #finishToolProjection(projection: ToolProjection, event: GeminiMcpToolCallEvent): Promise<void> {
@@ -1300,10 +1542,15 @@ export class GeminiWebRuntime implements AgentBackend {
       ],
     });
     projection.summary = finished;
-    projection.session.toolSummaries.set(projection.callId, finished);
+    this.#toolCalls.delete(projection.callId);
     await this.#persistToolEntry(projection, event);
-    projection.session.source.observe({ type: "tool.activity", summary: finished });
-    this.#replaceLiveTools(projection.session);
+    if (projection.session.turn?.turnId === projection.turnId && !projection.session.turn.settled) {
+      projection.session.toolSummaries.set(projection.callId, finished);
+      if (this.#isActiveView(projection.session)) {
+        projection.session.source.observe({ type: "tool.activity", summary: finished });
+        this.#replaceLiveTools(projection.session);
+      }
+    }
   }
 
   async #persistToolEntry(projection: ToolProjection, event: GeminiMcpToolCallEvent): Promise<void> {
@@ -1333,10 +1580,13 @@ export class GeminiWebRuntime implements AgentBackend {
     active.entries = [...result.entries];
     active.session.entries = active.entries;
     active.preparer.invalidate();
-    active.source.reconcile(active.entries, active.entries.at(-1)?.entryId ?? null);
+    if (this.#isActiveView(active)) {
+      active.source.reconcile(active.entries, active.entries.at(-1)?.entryId ?? null);
+    }
   }
 
   #replaceLiveTools(active: ActiveSession): void {
+    if (!this.#isActiveView(active)) return;
     const current = active.source.snapshot().live;
     const tools = [...active.toolSummaries.values()].slice(-256).map(summary => ({
       toolCallId: summary.tool.toolCallId,

@@ -1,4 +1,5 @@
-import { chmod, mkdir, rename, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 export type GeminiWebExtensionConfig = {
@@ -10,7 +11,7 @@ export type GeminiWebExtensionConfig = {
 const MANIFEST = {
   manifest_version: 3,
   name: "Orbis Gemini Web Bridge",
-  version: "1.0.0",
+  version: "1.1.0",
   description: "Connects an authenticated Gemini Web tab to the local Orbis Host.",
   permissions: ["tabs", "storage", "alarms", "scripting"],
   host_permissions: [
@@ -35,6 +36,36 @@ let cancelIds = new Set();
 let lastPageState = { blockedReason: "", account: "", availableMcps: [] };
 let pollBusy = false;
 let pollTimer = null;
+let sessionRestored = false;
+
+async function saveSessionState() {
+  try {
+    if (chrome.storage && chrome.storage.session) {
+      await chrome.storage.session.set({ activeTaskId, activeTabId });
+    }
+  } catch (_) {}
+}
+async function restoreSessionState() {
+  if (sessionRestored) return;
+  sessionRestored = true;
+  try {
+    if (chrome.storage && chrome.storage.session) {
+      const saved = await chrome.storage.session.get(["activeTaskId", "activeTabId"]);
+      if (saved && typeof saved.activeTaskId === "string" && saved.activeTaskId) {
+        const tabId = typeof saved.activeTabId === "number" ? saved.activeTabId : null;
+        if (tabId !== null) {
+          const ping = await chrome.tabs.sendMessage(tabId, { type: "PING_TASK" }).catch(() => null);
+          if (ping && ping.activeTask === saved.activeTaskId) {
+            activeTaskId = saved.activeTaskId;
+            activeTabId = tabId;
+            return;
+          }
+        }
+        await chrome.storage.session.set({ activeTaskId: null, activeTabId: null });
+      }
+    }
+  } catch (_) {}
+}
 
 async function readBundledConfig() {
   try {
@@ -111,6 +142,16 @@ async function pageTabs() {
   const valid = tabs.filter(tab => !tab.discarded && typeof tab.id === "number");
   return { tabs: valid, activeTabs: valid.length, activeChatUrls: valid.map(tab => tab.url || "").filter(Boolean) };
 }
+function resolveAppHomeUrl(tabs) {
+  for (const tab of tabs || []) {
+    try {
+      const parsed = new URL(tab.url || "");
+      const m = /^\/(u\/\d+\/)app(?:\/|$)/i.exec(parsed.pathname);
+      if (m && m[1]) return parsed.origin + "/" + m[1] + "app";
+    } catch (_) {}
+  }
+  return APP_URL;
+}
 async function statusForPoll() {
   const found = await pageTabs();
   return {
@@ -125,18 +166,21 @@ async function statusForPoll() {
 async function getOrOpenTaskTab(task) {
   const all = await pageTabs();
   const wanted = typeof task.chatUrl === "string" ? task.chatUrl : "";
+  const homeUrl = resolveAppHomeUrl(all.tabs);
   if (wanted) {
-    const exact = all.tabs.find(tab => tab.url === wanted);
+    const exact = all.tabs.find(tab => (tab.url || "").split("#")[0] === wanted.split("#")[0]);
     if (exact) return exact;
   }
-  if (activeTabId !== null) {
-    const existing = all.tabs.find(tab => tab.id === activeTabId);
-    if (existing) return existing;
-  }
-  const reusable = all.tabs.find(tab => /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/?(?:\?|$)/.test(tab.url || ""));
+  const reusable = all.tabs.find(tab => {
+    try {
+      const parsed = new URL(tab.url || "");
+      return /^\/(?:u\/\d+\/)?app\/?$/i.test(parsed.pathname);
+    } catch (_) { return false; }
+  });
   if (reusable) return reusable;
-  const created = await chrome.tabs.create({ url: wanted || APP_URL, active: true });
+  const created = await chrome.tabs.create({ url: wanted || homeUrl, active: true });
   activeTabId = created.id;
+  await saveSessionState();
   await waitForTab(created.id, 45000);
   return await chrome.tabs.get(created.id);
 }
@@ -154,7 +198,7 @@ async function waitForTab(tabId, timeoutMs) {
 async function reportProgress(taskId, payload) {
   try {
     const response = await bridgeRequest("/api/ext/tasks/" + encodeURIComponent(taskId) + "/progress", { method: "POST", body: JSON.stringify(payload) }, false);
-    if (response.cancelRequested) {
+    if (response && response.cancelRequested) {
       cancelIds.add(taskId);
       if (activeTabId !== null) await chrome.tabs.sendMessage(activeTabId, { type: "CANCEL_TASK", taskId }).catch(() => {});
     }
@@ -163,7 +207,11 @@ async function reportProgress(taskId, payload) {
 }
 async function finish(taskId, status, result = {}) {
   try { await bridgeRequest("/api/ext/tasks/" + encodeURIComponent(taskId) + "/finish", { method: "POST", body: JSON.stringify({ status, ...result }) }, false); } catch (_) {}
-  if (activeTaskId === taskId) { activeTaskId = null; activeTabId = null; }
+  if (activeTaskId === taskId) {
+    activeTaskId = null;
+    activeTabId = null;
+    await saveSessionState();
+  }
   cancelIds.delete(taskId);
 }
 async function readReference(taskId, reference) {
@@ -172,9 +220,9 @@ async function readReference(taskId, reference) {
   if (!response.ok) throw new Error("reference_http_" + response.status);
   return { ...reference, b64: bytesToBase64(new Uint8Array(await response.arrayBuffer())) };
 }
-async function uploadArtifact(taskId, item, index) {
+async function uploadArtifact(taskId, tabId, item, index) {
   const upgraded = upgradeGoogleImageUrl(item.url || "") || item.url;
-  const message = await chrome.tabs.sendMessage(activeTabId, { type: "FETCH_ARTIFACT", url: upgraded, kind: item.kind || "image" });
+  const message = await chrome.tabs.sendMessage(tabId, { type: "FETCH_ARTIFACT", url: upgraded, kind: item.kind || "image" });
   if (!message || !message.blob) throw new Error("artifact_fetch_failed");
   const cfg = await config();
   const query = new URLSearchParams({ idx: String(index), kind: item.kind || "image", mime: message.blob.type || item.mime || "application/octet-stream", name: item.name || "generated-" + (index + 1) });
@@ -188,46 +236,85 @@ async function uploadArtifact(taskId, item, index) {
 }
 async function dispatch(task) {
   activeTaskId = task.id;
+  await saveSessionState();
   try {
     const tab = await getOrOpenTaskTab(task);
     if (!tab || typeof tab.id !== "number") throw new Error("gemini_tab_open_failed");
     activeTabId = tab.id;
-    if (task.chatUrl && tab.url !== task.chatUrl) {
-      await reportProgress(task.id, { stage: "opening_chat", chatUrl: task.chatUrl });
+    await saveSessionState();
+    const tabBaseUrl = (tab.url || "").split("#")[0];
+    const wantedBaseUrl = (task.chatUrl || "").split("#")[0];
+    if (wantedBaseUrl && tabBaseUrl !== wantedBaseUrl) {
+      await reportProgress(task.id, { stage: "opening_chat", chatUrl: task.chatUrl, thinkingText: "", responseText: "" });
       await chrome.tabs.update(tab.id, { url: task.chatUrl });
       if (!await waitForTab(tab.id, 45000)) throw new Error("chat_unavailable");
     }
     await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] }).catch(() => {});
     await new Promise(resolve => setTimeout(resolve, 300));
+    if (cancelIds.has(task.id)) throw new Error("cancelled");
     const refs = [];
     for (const item of Array.isArray(task.refs) ? task.refs : []) refs.push(await readReference(task.id, item));
     const result = await chrome.tabs.sendMessage(tab.id, { type: "RUN_TASK", task: { ...task, refs } });
     if (!result || !result.ok) {
-      await finish(task.id, result && result.blocked ? "blocked" : "failed", { errorCode: result && result.reason || "task_failed", errorMessage: result && result.message || "Gemini Web task failed", chatUrl: result && result.chatUrl || tab.url || "" });
+      const reason = result && result.reason || "task_failed";
+      const status = reason === "cancelled" || cancelIds.has(task.id) ? "cancelled" : (result && result.blocked ? "blocked" : "failed");
+      await finish(task.id, status, {
+        text: result && result.responseText || "",
+        thinkingText: result && result.thinkingText || "",
+        errorCode: reason,
+        errorMessage: result && result.message || "Gemini Web task failed",
+        chatUrl: result && result.chatUrl || tab.url || "",
+      });
       return;
     }
     const artifacts = [];
     const items = Array.isArray(result.artifacts) ? result.artifacts : [];
     for (let index = 0; index < items.length; index++) {
-      try { artifacts.push(await uploadArtifact(task.id, items[index], index)); }
-      catch (error) { artifacts.push({ kind: items[index].kind || "image", failed: true, error: String(error && error.message || error) }); }
+      try { artifacts.push(await uploadArtifact(task.id, tab.id, items[index], index)); }
+      catch (_) {}
     }
     await finish(task.id, "completed", { text: result.responseText || "", thinkingText: result.thinkingText || "", chatUrl: result.chatUrl || tab.url || "", artifacts });
   } catch (error) {
-    await finish(task.id, cancelIds.has(task.id) ? "cancelled" : "failed", { errorCode: cancelIds.has(task.id) ? "cancelled" : "extension_error", errorMessage: String(error && error.message || error).slice(0, 1000) });
+    const isCancelled = cancelIds.has(task.id) || String(error && error.message || "") === "cancelled";
+    await finish(task.id, isCancelled ? "cancelled" : "failed", {
+      text: "",
+      thinkingText: "",
+      errorCode: isCancelled ? "cancelled" : "extension_error",
+      errorMessage: String(error && error.message || error).slice(0, 1000),
+      chatUrl: "",
+    });
   }
 }
 async function poll() {
   if (pollBusy) return;
   pollBusy = true;
   try {
+    await restoreSessionState();
     const state = await statusForPoll();
-    const response = await bridgeRequest("/api/ext/poll", { method: "POST", body: JSON.stringify({ activeTabs: state.activeTabs, hasGeminiTab: state.hasGeminiTab, activeChatUrls: state.activeChatUrls, availableMcps: state.availableMcps, blockedReason: state.blockedReason, account: state.account, extensionVersion: state.extensionVersion }), timeoutMs: 35000 });
+    const response = await bridgeRequest("/api/ext/poll", {
+      method: "POST",
+      body: JSON.stringify({
+        activeTabs: state.activeTabs,
+        hasGeminiTab: state.hasGeminiTab,
+        activeChatUrls: state.activeChatUrls,
+        availableMcps: state.availableMcps,
+        blockedReason: state.blockedReason,
+        account: state.account,
+        extensionVersion: state.extensionVersion,
+      }),
+      timeoutMs: 35000,
+    });
     for (const taskId of Array.isArray(response.cancelTaskIds) ? response.cancelTaskIds : []) {
       cancelIds.add(taskId);
-      if (activeTaskId === taskId && activeTabId !== null) await chrome.tabs.sendMessage(activeTabId, { type: "CANCEL_TASK", taskId }).catch(() => {});
+      if (activeTaskId === taskId && activeTabId !== null) {
+        await chrome.tabs.sendMessage(activeTabId, { type: "CANCEL_TASK", taskId }).catch(() => {});
+      }
     }
-    if (response.task && !activeTaskId) await dispatch(response.task);
+    if (response.task && !activeTaskId) {
+      activeTaskId = response.task.id;
+      await saveSessionState();
+      void dispatch(response.task);
+    }
   } catch (_) {
     await new Promise(resolve => setTimeout(resolve, 1500));
   } finally {
@@ -247,7 +334,7 @@ chrome.runtime.onSuspend.addListener(() => { if (pollTimer !== null) clearTimeou
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message && message.type === "PAGE_STATUS") {
     const incomingMcps = Array.isArray(message.availableMcps) && message.availableMcps.length > 0
-      ? message.availableMcps.slice(0, 32)
+      ? [...new Set([...(lastPageState.availableMcps || []), ...message.availableMcps])].slice(0, 32)
       : (lastPageState.availableMcps || []);
     if (sender.tab && sender.tab.id === activeTabId || !activeTaskId) {
       lastPageState = {
@@ -284,12 +371,36 @@ const CONTENT_JS = String.raw`
     sendButton: ['button[aria-label*="Send"]', 'button[aria-label*="发送"]', 'button.send-button', 'button[data-test-id="send-button"]'],
     stopButton: ['button[aria-label*="Stop"]', 'button[aria-label*="停止"]', 'button[data-test-id="stop-button"]'],
     newChatButton: ['a[aria-label*="New chat"]', 'button[aria-label*="New chat"]', 'a[aria-label*="发起新对话"]', 'button[aria-label*="新对话"]', '[data-test-id="new-chat-button"]'],
-    responseContainers: ['section[data-test-id="model-response"]', 'model-response', 'message-content', '[data-message-author-role="model"]', '.model-response-text'],
+    responseContainers: ['section[data-test-id="model-response"]', 'model-response', '[data-message-author-role="model"]', 'message-content', '.model-response-text'],
     thoughtContainers: ['model-thoughts', '[data-test-id*="thought"]', '.thoughts-container'],
     fileInput: ['input[type="file"]'],
   };
+  const MENTION_OPTION_SELECTOR = [
+    '.cdk-overlay-container [role="option"]',
+    '.cdk-overlay-container [role="menuitem"]',
+    '.cdk-overlay-container [role="menuitemcheckbox"]',
+    '.cdk-overlay-container mat-option',
+    '.cdk-overlay-container mat-list-option',
+    '.cdk-overlay-container .mat-mdc-option',
+    '.cdk-overlay-container .mat-mdc-menu-item',
+    '[role="listbox"] [role="option"]',
+    'mat-option',
+    '.mat-mdc-option',
+    '[data-test-id*="mention"]',
+  ].join(", ");
+  const BUILTIN_NON_MCP_RE = /^(?:google\s*(?:workspace|flights|hotels|maps|drive|docs|keep|tasks|calendar)?|youtube(?:\s*music)?|gmail|upload(?:\s*(?:files?|images?|&\s*tools))?|上传(?:文件|图片|和工具)?|task\s*mode|任务模式|agent(?:\s*new)?|deep\s*research|深度研究|canvas|gems?|saved\s*info)$/iu;
+  const ALLOW_PATTERNS = [
+    /^(?:在此对话中允许|在此聊天中允许|本次对话允许|Allow\s+in\s+this\s+chat|Allow\s+for\s+this\s+chat)$/iu,
+    /^(?:允许一次|仅允许一次|Allow\s+once|Allow\s+this\s+time)$/iu,
+    /^(?:允许|确认运行|继续执行|Allow|Confirm|Run\s+tool)$/iu,
+    /^(?:始终允许|总是允许|Always\s+allow)$/iu,
+  ];
+  const REJECT_PATTERN = /^(?:拒绝|不允许|取消|Deny|Don['’]t\s+allow|Do\s+not\s+allow|Reject|Cancel)$/iu;
+  const FEEDBACK_BUTTON_RE = /(?:good\s*response|bad\s*response|copy|share|more|modify|listen|show\s*thoughts|hide\s*thoughts|赞|踩|复制|分享|更多|修改|朗读|显示思路|隐藏思路)/iu;
+
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   let activeTask = null;
+  let activeTaskStartedAt = 0;
   let cancelTaskId = null;
   let passiveTimer = null;
   let priorUserCount = 0;
@@ -298,7 +409,9 @@ const CONTENT_JS = String.raw`
   let passiveStable = 0;
   let passiveSig = "";
   let discoveredMcps = new Set();
+  const clickedApprovalAt = new WeakMap();
   const MAX_TEXT = 500000;
+
   function visible(node) {
     if (!node || !node.isConnected) return false;
     const style = getComputedStyle(node), rect = node.getBoundingClientRect();
@@ -308,20 +421,30 @@ const CONTENT_JS = String.raw`
     for (const selector of selectors) for (const node of root.querySelectorAll(selector)) if (!mustBeVisible || visible(node)) return node;
     return null;
   }
-  function all(selectors) {
+  function all(selectors, root = document) {
     const result = [];
-    for (const selector of selectors) for (const node of document.querySelectorAll(selector)) if (!result.includes(node)) result.push(node);
+    for (const selector of selectors) for (const node of root.querySelectorAll(selector)) if (!result.includes(node)) result.push(node);
     return result;
   }
   function text(node) { return (node && node.innerText || "").replace(/\u00a0/g, " ").trim().slice(0, MAX_TEXT); }
   function labelOf(node) { return (((node && node.getAttribute && node.getAttribute("aria-label")) || "") + " " + text(node)).replace(/\s+/g, " ").trim(); }
+  function primaryLineOf(node) {
+    const raw = text(node) || (node && node.getAttribute && node.getAttribute("aria-label")) || "";
+    const lines = raw.split(/\r?\n/).map(line => line.replace(/\s+/g, " ").trim()).filter(Boolean);
+    return lines[0] || "";
+  }
   function normalizeMcpName(value) {
     return String(value || "").replace(/^@+/, "").replace(/[·•\-_:]+/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
   }
-  function recordDiscoveredMcp(raw) {
-    const cleaned = String(raw || "").replace(/^@+/, "").split("\n")[0].trim();
-    if (!cleaned || cleaned.length > 96 || /^(?:google|youtube|gmail|drive|maps|flights|hotels|workspace)\b/i.test(cleaned)) return;
-    if (/^orbis\b/i.test(cleaned) || /mcp/i.test(cleaned)) discoveredMcps.add(cleaned.replace(/\s*[·•]\s*/g, " ").replace(/\s+/g, " "));
+  function escapeRegex(value) {
+    return String(value || "").replace(/[.*+?^$(){}|[\]\\]/g, "\\$&");
+  }
+  function recordDiscoveredMcp(raw, fromMentionMenu = false) {
+    const cleaned = String(raw || "").replace(/^@+/, "").split(/\r?\n/)[0].replace(/\s*[·•]\s*/g, " ").replace(/\s+/g, " ").trim();
+    if (!cleaned || cleaned.length < 2 || cleaned.length > 96 || BUILTIN_NON_MCP_RE.test(cleaned)) return;
+    if (fromMentionMenu || /^orbis\b/i.test(cleaned) || /mcp/i.test(cleaned)) {
+      discoveredMcps.add(cleaned);
+    }
   }
   function userQueryText(node) {
     if (!node) return "";
@@ -339,12 +462,18 @@ const CONTENT_JS = String.raw`
   }
   function markdown(node) {
     if (!node) return "";
-    const root = node.querySelector('message-content .markdown, .markdown.markdown-main-panel, message-content') || node;
+    const candidates = Array.from(node.querySelectorAll('message-content .markdown, .markdown.markdown-main-panel')).filter(visible);
+    const topRoots = candidates.length > 0
+      ? candidates.filter(el => !candidates.some(other => other !== el && other.contains(el)))
+      : [node.querySelector("message-content") || node];
     const bt = String.fromCharCode(96), fence = bt + bt + bt;
     const skipSelector = [
       '.cdk-visually-hidden',
       '[class*="visually-hidden"]',
       '.sr-only',
+      'model-thoughts',
+      '[data-test-id*="thought"]',
+      '.thoughts-container',
       'button',
       '[role="button"]',
       '.response-footer',
@@ -358,14 +487,14 @@ const CONTENT_JS = String.raw`
     const badLangRe = /^(?:copy|copy\s*code|复制|复制代码|运行|run|plaintext|plain\s*text|code)?$/i;
     function extractLang(el, code) {
       const decText = (el.querySelector('.code-block-decoration span, .code-block-header span, [class*="code-block-decoration"] span')?.textContent || "").trim();
-      const candidates = [
+      const langCandidates = [
         el.getAttribute("language"),
         el.getAttribute("data-language"),
         code.getAttribute("data-language"),
         code.className && code.className.match ? code.className.match(/language-([\w+#.-]+)/)?.[1] : "",
         decText,
       ];
-      for (const raw of candidates) {
+      for (const raw of langCandidates) {
         const cleaned = String(raw || "").trim().toLowerCase();
         if (!cleaned || badLangRe.test(cleaned)) continue;
         const token = cleaned.replace(/[^a-z0-9_+#.-]/g, "");
@@ -423,7 +552,7 @@ const CONTENT_JS = String.raw`
       if (tag === "p" || tag === "div") return children.trim() ? "\n" + children.trim() + "\n" : children;
       return children;
     }
-    const serialized = walk(root)
+    const serialized = topRoots.map(walk).filter(part => part && part.trim()).join("\n\n")
       .replace(/\n*(?:登录(?:后使用)?\s*Google\s*账号[^\n]*保存聊天记录[\s\S]*|Sign in to save your chats[\s\S]*)$/iu, "")
       .replace(/\n*下一步可以深入或扩展这些方向[：:]\s*$/u, "")
       .replace(/[ \t]+\n/g, "\n")
@@ -432,11 +561,66 @@ const CONTENT_JS = String.raw`
       .slice(0, MAX_TEXT);
     return serialized;
   }
-  function responses() { return all(SELECTORS.responseContainers).filter(node => visible(node) && text(node)); }
-  function thoughts() { return all(SELECTORS.thoughtContainers).filter(visible).map(text).filter(Boolean).join("\n").slice(0, MAX_TEXT); }
+  function responses() {
+    const raw = all(SELECTORS.responseContainers).filter(node => visible(node) && (text(node) || mediaUrls(node).length > 0));
+    const topLevel = raw.filter(node => !raw.some(other => other !== node && other.contains(node)));
+    topLevel.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
+    return topLevel;
+  }
+  function thoughts(scopeNode) {
+    const root = scopeNode && scopeNode.querySelectorAll ? scopeNode : document;
+    const raw = all(SELECTORS.thoughtContainers, root).filter(visible);
+    const topLevel = raw.filter(node => !raw.some(other => other !== node && other.contains(node)));
+    return topLevel.map(text).filter(Boolean).join("\n").slice(0, MAX_TEXT);
+  }
   function isGenerating() {
     if (first(SELECTORS.stopButton)) return true;
     return Array.from(document.querySelectorAll('[aria-busy="true"], [data-loading="true"]')).some(visible);
+  }
+  function isStoppedResponse(turnNode) {
+    if (!turnNode) return false;
+    const raw = text(turnNode);
+    return /(?:You stopped this response|你已停止此回答|已停止生成)/iu.test(raw);
+  }
+  function inspectTurnConfirmationCard(turnNode) {
+    if (!turnNode || !turnNode.querySelectorAll) return null;
+    const buttons = Array.from(turnNode.querySelectorAll('button, [role="button"]')).filter(btn => {
+      if (!visible(btn) || btn.disabled || btn.getAttribute("aria-disabled") === "true") return false;
+      if (btn.closest("model-thoughts, .response-footer")) return false;
+      const aria = btn.getAttribute("aria-label") || "";
+      if (aria && FEEDBACK_BUTTON_RE.test(aria)) return false;
+      return true;
+    });
+    if (buttons.length < 2) return null;
+    let bestAllow = null;
+    let bestPriority = 999;
+    for (const btn of buttons) {
+      const btnText = text(btn) || (btn.getAttribute("aria-label") || "").trim();
+      if (!btnText || btnText.length > 48) continue;
+      for (let prio = 0; prio < ALLOW_PATTERNS.length; prio++) {
+        if (ALLOW_PATTERNS[prio].test(btnText) && prio < bestPriority) {
+          let card = btn.parentElement;
+          let depth = 0;
+          let pairedReject = false;
+          while (card && card !== turnNode && depth < 6) {
+            const siblings = Array.from(card.querySelectorAll('button, [role="button"]')).filter(visible);
+            if (siblings.some(other => other !== btn && REJECT_PATTERN.test(text(other) || (other.getAttribute("aria-label") || "").trim()))) {
+              const hasQuestionInputs = card.querySelector('[role="radio"], [role="checkbox"], input[type="radio"], input[type="checkbox"], textarea, input[type="text"]');
+              if (!hasQuestionInputs) pairedReject = true;
+              break;
+            }
+            card = card.parentElement;
+            depth++;
+          }
+          if (pairedReject) {
+            bestAllow = btn;
+            bestPriority = prio;
+          }
+        }
+      }
+    }
+    if (!bestAllow) return null;
+    return { allowButton: bestAllow, label: text(bestAllow) || bestAllow.getAttribute("aria-label") || "Allow" };
   }
   function blocked() {
     if (location.hostname === "accounts.google.com" || /\/signin/i.test(location.pathname)) return { reason: "session_expired", message: "Google session expired" };
@@ -454,6 +638,19 @@ const CONTENT_JS = String.raw`
       visible(node) && /^(?:登录|Sign\s*in)$/iu.test(text(node))
     );
   }
+  function realisticClick(el) {
+    if (!el) return;
+    try { el.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (_) {}
+    const rect = el.getBoundingClientRect();
+    const clientX = rect.left + Math.max(1, rect.width / 2);
+    const clientY = rect.top + Math.max(1, rect.height / 2);
+    const init = { bubbles: true, cancelable: true, composed: true, clientX, clientY, button: 0 };
+    try { el.dispatchEvent(new PointerEvent("pointerdown", init)); } catch (_) {}
+    el.dispatchEvent(new MouseEvent("mousedown", init));
+    try { el.dispatchEvent(new PointerEvent("pointerup", init)); } catch (_) {}
+    el.dispatchEvent(new MouseEvent("mouseup", init));
+    el.click();
+  }
   async function dismissOverlays() {
     const active = document.activeElement || document.body || document;
     active.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true }));
@@ -466,7 +663,10 @@ const CONTENT_JS = String.raw`
   }
   function scanPassiveMcps() {
     for (const chip of document.querySelectorAll('[data-mention], mat-chip, .mat-mdc-chip, [class*="mention"]')) {
-      if (visible(chip)) recordDiscoveredMcp(text(chip));
+      if (visible(chip)) recordDiscoveredMcp(primaryLineOf(chip), false);
+    }
+    for (const opt of document.querySelectorAll(MENTION_OPTION_SELECTOR)) {
+      if (visible(opt)) recordDiscoveredMcp(primaryLineOf(opt), true);
     }
   }
   function postPageStatus() {
@@ -482,6 +682,7 @@ const CONTENT_JS = String.raw`
   function queryCount(selector) { return document.querySelectorAll(selector).length; }
   function mediaUrls(root) {
     const output = [];
+    if (!root || !root.querySelectorAll) return output;
     for (const image of root.querySelectorAll("img")) {
       const url = image.currentSrc || image.src || "", rect = image.getBoundingClientRect();
       if (!url || rect.width < 64 || rect.height < 64 || /avatar|profile|maps|favicon|icon/i.test(url)) continue;
@@ -493,26 +694,11 @@ const CONTENT_JS = String.raw`
     }
     return output.filter((item, index) => output.findIndex(other => other.url === item.url) === index).slice(0, 24);
   }
-  function clearComposer(node) {
+  function placeCaretAtEnd(node) {
     node.focus();
     if (node instanceof HTMLTextAreaElement || node instanceof HTMLInputElement) {
-      const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), "value")?.set;
-      if (setter) setter.call(node, ""); else node.value = "";
-      node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
-    } else {
-      node.replaceChildren();
-      node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
-    }
-  }
-  function insertTextAtEnd(node, value) {
-    if (!value) return;
-    node.focus();
-    if (node instanceof HTMLTextAreaElement || node instanceof HTMLInputElement) {
-      const next = (node.value || "") + value;
-      const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), "value")?.set;
-      if (setter) setter.call(node, next); else node.value = next;
-      node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
-      node.dispatchEvent(new Event("change", { bubbles: true }));
+      const len = (node.value || "").length;
+      try { node.setSelectionRange(len, len); } catch (_) {}
       return;
     }
     const sel = window.getSelection();
@@ -523,29 +709,77 @@ const CONTENT_JS = String.raw`
       sel.removeAllRanges();
       sel.addRange(range);
     }
-    let inserted = false;
-    try {
-      const transfer = new DataTransfer();
-      transfer.setData("text/plain", value);
-      inserted = node.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: transfer })) && (node.textContent || "").includes(value);
-    } catch (_) {}
-    if (!inserted) {
-      const ok = document.execCommand("insertText", false, value);
-      if (!ok || !(node.textContent || "").includes(value.trim())) {
-        node.appendChild(document.createTextNode(value));
-      }
+  }
+  function clearComposer(node) {
+    node.focus();
+    if (node instanceof HTMLTextAreaElement || node instanceof HTMLInputElement) {
+      const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), "value")?.set;
+      if (setter) setter.call(node, ""); else node.value = "";
+      node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+      return;
     }
-    node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
+    const sel = window.getSelection();
+    if (sel) {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+    document.execCommand("delete", false);
+    if ((node.textContent || "").trim() || node.querySelector('mat-chip, .mat-mdc-chip, [data-mention], [contenteditable="false"]')) {
+      node.replaceChildren();
+      node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+    }
+  }
+  function insertTextAtEnd(node, value) {
+    if (!value) return;
+    placeCaretAtEnd(node);
+    if (node instanceof HTMLTextAreaElement || node instanceof HTMLInputElement) {
+      const next = (node.value || "") + value;
+      const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), "value")?.set;
+      if (setter) setter.call(node, next); else node.value = next;
+      node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
+      node.dispatchEvent(new Event("change", { bubbles: true }));
+      return;
+    }
+    const beforeText = node.textContent || "";
+    let changed = false;
+    try {
+      document.execCommand("insertText", false, value);
+      changed = (node.textContent || "") !== beforeText;
+    } catch (_) {}
+    if (!changed) {
+      try {
+        const transfer = new DataTransfer();
+        transfer.setData("text/plain", value);
+        node.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: transfer }));
+        changed = (node.textContent || "") !== beforeText;
+      } catch (_) {}
+    }
+    if (!changed) {
+      node.appendChild(document.createTextNode(value));
+      node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
+    }
     node.dispatchEvent(new Event("change", { bubbles: true }));
   }
-  function focusClearSet(node, value) {
-    clearComposer(node);
-    insertTextAtEnd(node, value);
+  function composerContainer(composer) {
+    const base = composer || first(SELECTORS.composer);
+    if (!base) return document.body;
+    return base.closest('form, .input-area-container, .input-area, [data-test-id*="composer"], .text-input-field') || base.closest("rich-textarea")?.parentElement || base.parentElement || document.body;
+  }
+  function isInsideNavigation(el) {
+    return !!(el && el.closest && el.closest('nav, aside, mat-sidenav, [role="navigation"], a[href]'));
+  }
+  function findToolsButton(composer) {
+    const root = composerContainer(composer);
+    const toolsRe = /(?:upload\s*&\s*tools|上传和工具|(?:\b|^)(?:tools|工具)(?:\b|$))/iu;
+    return Array.from(root.querySelectorAll('button, [role="button"]'))
+      .find(el => visible(el) && !isInsideNavigation(el) && toolsRe.test(labelOf(el))) || null;
   }
   async function selectExecutionMode(mode) {
     if (isGuestPage()) return;
     const target = mode === "chat" ? "chat" : "task";
-    const taskRe = /(?:^|[\s·•])(?:任务模式|任务|task\s*mode|tasks|agent\s*mode|agent)(?:$|[\s·•])/iu;
+    const taskRe = /(?:^|[\s·•])(?:任务模式|任务|task\s*mode|tasks)(?:$|[\s·•])/iu;
     const chatRe = /(?:^|[\s·•])(?:对话模式|对话|chat\s*mode|chat)(?:$|[\s·•])/iu;
     const isActive = el =>
       el.getAttribute("aria-pressed") === "true" ||
@@ -554,51 +788,45 @@ const CONTENT_JS = String.raw`
       el.getAttribute("data-selected") === "true" ||
       el.classList.contains("selected") ||
       el.classList.contains("active");
-    const composerRoot = first(SELECTORS.composer)?.closest("form, rich-textarea, .input-area-container, [data-test-id*='composer']") || document;
-    const activeChip = Array.from(composerRoot.querySelectorAll('button, [role="button"], mat-chip, .mat-mdc-chip'))
-      .find(el => visible(el) && taskRe.test(labelOf(el)) && (isActive(el) || !!el.querySelector('[aria-label*="Remove"], [aria-label*="移除"], [aria-label*="取消"], [aria-label*="Close"]')));
-    const candidates = Array.from(document.querySelectorAll([
-      '[data-test-id*="task"]',
-      '[data-test-id*="agent"]',
-      '[role="tab"]',
-      'button',
-      '[role="button"]',
-      '[role="menuitemcheckbox"]',
-      '[role="menuitemradio"]',
-    ].join(","))).filter(visible);
+    const composer = first(SELECTORS.composer);
+    const root = composerContainer(composer);
+    const activeChip = Array.from(root.querySelectorAll('button, [role="button"], mat-chip, .mat-mdc-chip'))
+      .find(el => visible(el) && !isInsideNavigation(el) && taskRe.test(labelOf(el)) && (isActive(el) || !!el.querySelector('[aria-label*="Remove"], [aria-label*="移除"], [aria-label*="取消"], [aria-label*="Close"]')));
+    const scopedControls = Array.from(root.querySelectorAll('[data-test-id*="task"], [role="tab"], button, [role="button"]'))
+      .filter(el => visible(el) && !isInsideNavigation(el));
     if (target === "task") {
       if (activeChip) return;
-      const direct = candidates.find(el => taskRe.test(labelOf(el)));
+      const direct = scopedControls.find(el => taskRe.test(labelOf(el)));
       if (direct) {
-        if (!isActive(direct)) { direct.click(); await sleep(180); }
+        if (!isActive(direct)) { realisticClick(direct); await sleep(180); }
         return;
       }
-      const toolsTrigger = Array.from(composerRoot.querySelectorAll('button, [role="button"]'))
-        .find(el => visible(el) && /(?:^|\s)(?:工具|tools)(?:\s|$)/iu.test(labelOf(el)));
+      const toolsTrigger = findToolsButton(composer);
       if (toolsTrigger) {
-        toolsTrigger.click();
-        await sleep(180);
-        const item = Array.from(document.querySelectorAll('[role="menuitemcheckbox"], [role="menuitemradio"], [role="menuitem"], [role="option"], mat-menu-item, .mat-mdc-menu-item'))
-          .find(el => visible(el) && taskRe.test(labelOf(el)));
+        realisticClick(toolsTrigger);
+        await sleep(220);
+        const overlayItems = Array.from(document.querySelectorAll('.cdk-overlay-container [role="menuitemcheckbox"], .cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="option"], .cdk-overlay-container mat-menu-item, .cdk-overlay-container .mat-mdc-menu-item'))
+          .filter(visible);
+        for (const opt of overlayItems) recordDiscoveredMcp(primaryLineOf(opt), false);
+        const item = overlayItems.find(el => taskRe.test(labelOf(el)));
         if (item && !isActive(item)) {
-          item.click();
-          await sleep(150);
-        } else {
-          await dismissOverlays();
+          realisticClick(item);
+          await sleep(160);
         }
+        await dismissOverlays();
       }
       return;
     }
     if (activeChip) {
       const dismissBtn = activeChip.querySelector('[aria-label*="Remove"], [aria-label*="移除"], [aria-label*="取消"], [aria-label*="Close"], button');
-      (dismissBtn || activeChip).click();
+      realisticClick(dismissBtn || activeChip);
       await sleep(150);
       return;
     }
-    const chatBtn = candidates.find(el => chatRe.test(labelOf(el)));
-    if (chatBtn && !isActive(chatBtn)) { chatBtn.click(); await sleep(150); return; }
-    const activeTask = candidates.find(el => taskRe.test(labelOf(el)) && isActive(el));
-    if (activeTask) { activeTask.click(); await sleep(150); }
+    const chatBtn = scopedControls.find(el => chatRe.test(labelOf(el)));
+    if (chatBtn && !isActive(chatBtn)) { realisticClick(chatBtn); await sleep(150); return; }
+    const activeTaskToggle = scopedControls.find(el => taskRe.test(labelOf(el)) && isActive(el));
+    if (activeTaskToggle) { realisticClick(activeTaskToggle); await sleep(150); }
   }
   async function selectModel(model) {
     if (!model || model === "auto") return;
@@ -613,32 +841,33 @@ const CONTENT_JS = String.raw`
       'bard-mode-switcher button',
       '[data-test-id="bard-mode-menu-button"]',
       '[data-test-id*="mode-menu"]',
+      'button[aria-label*="mode picker" i]',
+      '[role="button"][aria-label*="mode picker" i]',
+      'button[aria-label*="模式选择器"]',
       '.input-area-switch button',
     ];
     let button = first(triggerSelectors);
     if (!button) {
-      const modelLabelRe = /fast|快速|flash|thinking|思考|\bpro\b|2\.5|3\.0|gemini|model|模型/i;
-      const composerRoot = first(SELECTORS.composer)?.closest("form, .input-area-container, [data-test-id*='composer']") || document;
-      button = Array.from(composerRoot.querySelectorAll('[aria-haspopup="menu"], [aria-haspopup="listbox"], button, [role="button"]'))
-        .find(node => visible(node) && modelLabelRe.test(labelOf(node)))
-        || Array.from(document.querySelectorAll('[aria-haspopup="menu"], [aria-haspopup="listbox"]'))
-          .find(node => visible(node) && modelLabelRe.test(labelOf(node)));
+      const modelLabelRe = /mode\s*picker|模式选择器|fast|快速|flash|thinking|思考|\bpro\b|2\.5|3\.0/i;
+      const root = composerContainer(first(SELECTORS.composer));
+      button = Array.from(root.querySelectorAll('[aria-haspopup="menu"], [aria-haspopup="listbox"], button, [role="button"]'))
+        .find(node => visible(node) && !isInsideNavigation(node) && modelLabelRe.test(labelOf(node)));
     }
     if (!button) return;
     const currentLabel = labelOf(button);
     if (variants.some(pattern => pattern.test(currentLabel))) return;
-    button.click();
+    realisticClick(button);
     await sleep(220);
     const menuItems = Array.from(document.querySelectorAll(
-      '[role="menuitem"], [role="menuitemradio"], [role="option"], mat-menu-item, .mat-mdc-menu-item'
+      '.cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container [role="option"], .cdk-overlay-container mat-menu-item, .cdk-overlay-container .mat-mdc-menu-item, [role="menuitem"], [role="option"]'
     )).filter(visible);
     for (const pattern of variants) {
       const choice = menuItems.find(node => pattern.test(labelOf(node)));
       if (choice) {
         const alreadySelected = choice.getAttribute("aria-checked") === "true" || choice.getAttribute("aria-selected") === "true";
         if (!alreadySelected) {
-          choice.click();
-          await sleep(140);
+          realisticClick(choice);
+          await sleep(150);
         } else {
           await dismissOverlays();
         }
@@ -649,47 +878,172 @@ const CONTENT_JS = String.raw`
   }
   async function selectThinking(level) {
     if (!level || level === "auto") return;
-    const trigger = Array.from(document.querySelectorAll("button,[role=button]")).find(node =>
+    const root = composerContainer(first(SELECTORS.composer));
+    const trigger = Array.from(root.querySelectorAll("button,[role=button]")).find(node =>
       visible(node) &&
+      !isInsideNavigation(node) &&
       !node.closest("bard-mode-switcher") &&
       /thinking\s*level|思考深度|深度思考/i.test(labelOf(node))
     );
     if (!trigger) return;
-    trigger.click(); await sleep(150);
+    realisticClick(trigger);
+    await sleep(160);
     const pattern = level === "high" ? /high|deep|深度/i : /standard|normal|标准/i;
-    const choice = Array.from(document.querySelectorAll('[role="menuitem"],[role="option"],button')).find(node => visible(node) && pattern.test(labelOf(node)));
-    if (choice) choice.click(); else await dismissOverlays();
+    const choice = Array.from(document.querySelectorAll('.cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="option"], [role="menuitem"], [role="option"]')).find(node => visible(node) && pattern.test(labelOf(node)));
+    if (choice) { realisticClick(choice); await sleep(120); } else { await dismissOverlays(); }
+  }
+  function findMatchingMcpOption(options, targetNorm) {
+    for (const opt of options) {
+      const titleNorm = normalizeMcpName(primaryLineOf(opt));
+      const fullNorm = normalizeMcpName(labelOf(opt));
+      if (titleNorm === targetNorm || fullNorm === targetNorm) return opt;
+    }
+    for (const opt of options) {
+      const titleNorm = normalizeMcpName(primaryLineOf(opt));
+      const fullNorm = normalizeMcpName(labelOf(opt));
+      if ((titleNorm && (titleNorm.includes(targetNorm) || targetNorm.includes(titleNorm))) ||
+          (fullNorm && fullNorm.includes(targetNorm))) return opt;
+    }
+    return null;
+  }
+  function typeRawChars(composer, chars) {
+    placeCaretAtEnd(composer);
+    for (const ch of chars) {
+      const isAt = ch === "@";
+      const keyInit = { key: ch, code: isAt ? "Digit2" : "", shiftKey: isAt, bubbles: true, cancelable: true, composed: true };
+      composer.dispatchEvent(new KeyboardEvent("keydown", keyInit));
+      try {
+        composer.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, composed: true, inputType: "insertText", data: ch }));
+      } catch (_) {}
+      const before = composer.textContent || "";
+      let ok = false;
+      try {
+        document.execCommand("insertText", false, ch);
+        ok = (composer.textContent || "") !== before;
+      } catch (_) {}
+      if (!ok) {
+        composer.appendChild(document.createTextNode(ch));
+        composer.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertText", data: ch }));
+      }
+      composer.dispatchEvent(new KeyboardEvent("keyup", keyInit));
+    }
+  }
+  function deleteTrailingChars(composer, count) {
+    if (count <= 0) return;
+    placeCaretAtEnd(composer);
+    for (let i = 0; i < count; i++) {
+      document.execCommand("delete", false);
+    }
+  }
+  async function tryEnableMcpViaToolsMenu(composer, targetNorm) {
+    const toolsBtn = findToolsButton(composer);
+    if (!toolsBtn) return false;
+    realisticClick(toolsBtn);
+    await sleep(240);
+    const items = Array.from(document.querySelectorAll(
+      '.cdk-overlay-container [role="menuitemcheckbox"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="option"], .cdk-overlay-container mat-menu-item, .cdk-overlay-container .mat-mdc-menu-item, .cdk-overlay-container [role="switch"]'
+    )).filter(visible);
+    for (const item of items) recordDiscoveredMcp(primaryLineOf(item), false);
+    const matched = findMatchingMcpOption(items, targetNorm);
+    if (matched) {
+      const checked = matched.getAttribute("aria-checked") === "true" || matched.getAttribute("aria-pressed") === "true" || matched.getAttribute("aria-selected") === "true";
+      if (!checked) {
+        realisticClick(matched);
+        await sleep(160);
+      }
+      await dismissOverlays();
+      return true;
+    }
+    await dismissOverlays();
+    return false;
+  }
+  async function mountSingleMcpMention(composer, rawHandle) {
+    const cleanHandle = String(rawHandle || "").replace(/^@+/, "").trim();
+    if (!cleanHandle) return false;
+    const targetNorm = normalizeMcpName(cleanHandle);
+    if (!targetNorm) return false;
+    const existingText = composer.textContent || "";
+    if (existingText.length > 0 && !/\s$/.test(existingText)) {
+      insertTextAtEnd(composer, " ");
+    }
+    let typedChars = 1;
+    typeRawChars(composer, "@");
+    let matched = null;
+    let typedFilter = false;
+    const firstToken = cleanHandle.split(/\s+/)[0] || cleanHandle;
+    for (let attempt = 0; attempt < 14; attempt++) {
+      await sleep(80);
+      const options = Array.from(document.querySelectorAll(MENTION_OPTION_SELECTOR)).filter(visible);
+      for (const opt of options) recordDiscoveredMcp(primaryLineOf(opt), true);
+      matched = findMatchingMcpOption(options, targetNorm);
+      if (matched) break;
+      if (!typedFilter && attempt === 3 && firstToken) {
+        typedFilter = true;
+        typeRawChars(composer, firstToken);
+        typedChars += Array.from(firstToken).length;
+      }
+    }
+    if (matched) {
+      realisticClick(matched);
+      await sleep(160);
+      placeCaretAtEnd(composer);
+      const afterText = composer.textContent || "";
+      if (afterText.length > 0 && !/\s$/.test(afterText)) {
+        insertTextAtEnd(composer, " ");
+      }
+      return true;
+    }
+    await dismissOverlays();
+    deleteTrailingChars(composer, typedChars);
+    const toggledInTools = await tryEnableMcpViaToolsMenu(composer, targetNorm);
+    if (toggledInTools) {
+      placeCaretAtEnd(composer);
+      return true;
+    }
+    insertTextAtEnd(composer, "@" + cleanHandle + " ");
+    return false;
   }
   async function attachMcpMentions(composer, mcpHandles) {
     await dismissOverlays();
     clearComposer(composer);
     if (isGuestPage()) return;
     const handles = Array.isArray(mcpHandles) ? mcpHandles.map(item => String(item || "").trim()).filter(Boolean) : [];
-    if (!handles.length) return;
-    const optionSelector = '[role="listbox"] [role="option"], mat-option, .mat-mdc-option, [data-test-id*="mention"]';
     for (const handle of handles) {
-      const cleanHandle = handle.replace(/^@+/, "").trim();
-      if (!cleanHandle) continue;
-      const targetNorm = normalizeMcpName(cleanHandle);
-      insertTextAtEnd(composer, "@" + cleanHandle);
-      let matched = null;
-      for (let attempt = 0; attempt < 6; attempt++) {
-        await sleep(60);
-        const options = Array.from(document.querySelectorAll(optionSelector)).filter(visible);
-        for (const opt of options) recordDiscoveredMcp(labelOf(opt));
-        matched = options.find(opt => {
-          const optNorm = normalizeMcpName(labelOf(opt));
-          return optNorm === targetNorm || optNorm.includes(targetNorm);
-        }) || null;
-        if (matched) break;
+      const target = first(SELECTORS.composer) || composer;
+      await mountSingleMcpMention(target, handle);
+    }
+  }
+  async function insertPromptWithMentions(composer, fullPrompt, inlineMcpHandles) {
+    const handles = Array.isArray(inlineMcpHandles)
+      ? inlineMcpHandles.map(item => String(item || "").replace(/^@+/, "").trim()).filter(Boolean)
+      : [];
+    if (!handles.length || isGuestPage()) {
+      insertTextAtEnd(composer, fullPrompt);
+      return;
+    }
+    const sorted = [...handles].sort((a, b) => b.length - a.length);
+    const patternParts = sorted.map(h => "@" + escapeRegex(h).replace(/\s+/g, "[\\s·•\\-_]+"));
+    const tokenRe = new RegExp("((?:^|[\\s([{\"'“‘]))(" + patternParts.join("|") + ")(?=$|[\\s)\\]}\"'”’，。！？、,:;]|[\\u0080-\\u{10FFFF}])", "giu");
+    let lastIndex = 0;
+    let match;
+    while ((match = tokenRe.exec(fullPrompt)) !== null) {
+      const prefixBound = match[1] || "";
+      const beforeEnd = match.index + prefixBound.length;
+      if (beforeEnd > lastIndex) {
+        const target = first(SELECTORS.composer) || composer;
+        insertTextAtEnd(target, fullPrompt.slice(lastIndex, beforeEnd));
       }
-      if (matched) {
-        matched.click();
-        await sleep(120);
-      } else {
-        await dismissOverlays();
-        insertTextAtEnd(composer, " ");
-      }
+      const matchedText = (match[2] || "").replace(/^@+/, "").trim();
+      const matchedNorm = normalizeMcpName(matchedText);
+      const canonical = sorted.find(h => normalizeMcpName(h) === matchedNorm) || matchedText;
+      const target = first(SELECTORS.composer) || composer;
+      await mountSingleMcpMention(target, canonical);
+      lastIndex = match.index + match[0].length;
+      if (fullPrompt[lastIndex] === " ") lastIndex++;
+    }
+    if (lastIndex < fullPrompt.length) {
+      const target = first(SELECTORS.composer) || composer;
+      insertTextAtEnd(target, fullPrompt.slice(lastIndex));
     }
   }
   async function attachReferences(refs) {
@@ -711,79 +1065,162 @@ const CONTENT_JS = String.raw`
   async function cancel(taskId) {
     if (activeTask !== taskId) return;
     cancelTaskId = taskId;
-    const stop = first(SELECTORS.stopButton); if (stop) stop.click();
+    const stop = first(SELECTORS.stopButton);
+    if (stop) realisticClick(stop);
   }
   async function run(task) {
-    if (activeTask) return { ok: false, reason: "page_busy", message: "A task is already running" };
-    activeTask = task.id; cancelTaskId = null;
+    if (activeTask && activeTask !== task.id) {
+      if (Date.now() - activeTaskStartedAt > 310000 || cancelTaskId === activeTask) {
+        activeTask = null;
+      } else {
+        return { ok: false, reason: "page_busy", message: "A task is already running" };
+      }
+    }
+    activeTask = task.id;
+    activeTaskStartedAt = Date.now();
+    cancelTaskId = null;
     const issue = blocked();
     if (issue) { activeTask = null; return { ok: false, blocked: true, reason: issue.reason, message: issue.message, chatUrl: currentChatUrl() }; }
-    const composer = first(SELECTORS.composer);
+    let composer = first(SELECTORS.composer);
     if (!composer) { activeTask = null; return { ok: false, blocked: true, reason: "composer_unavailable", message: "Gemini composer not found", chatUrl: currentChatUrl() }; }
     const beforeResponses = responses(), beforeUsers = queryCount("user-query"), beforeMedia = new Set(beforeResponses.flatMap(mediaUrls).map(item => item.url));
     const beforeLast = beforeResponses.at(-1), beforeLastText = beforeLast ? markdown(beforeLast) : "";
     try {
-      await selectExecutionMode(task.mode || "task");
+      const effectiveMode = task.mode === "chat" ? "chat" : "task";
+      await selectExecutionMode(effectiveMode);
       await selectModel(task.model);
       await selectThinking(task.thinking);
+      composer = first(SELECTORS.composer) || composer;
       await attachReferences(task.refs || []);
       const workspace = typeof task.workspacePrefix === "string" ? task.workspacePrefix : "";
       const prompt = workspace + String(task.prompt || "");
       await attachMcpMentions(composer, task.mcpHandles || []);
-      insertTextAtEnd(composer, prompt);
+      composer = first(SELECTORS.composer) || composer;
+      await insertPromptWithMentions(composer, prompt, task.inlineMcpHandles || []);
       await dismissOverlays();
-      await sleep(120);
+      await sleep(140);
+      composer = first(SELECTORS.composer) || composer;
       let send = first(SELECTORS.sendButton);
       if (!send) {
-        focusClearSet(composer, prompt);
+        placeCaretAtEnd(composer);
+        composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: " " }));
         await sleep(120);
         send = first(SELECTORS.sendButton);
       }
-      if (!send) throw new Error("send_button_unavailable");
       const attemptedAt = Date.now();
-      send.click();
+      if (send) {
+        realisticClick(send);
+      } else {
+        placeCaretAtEnd(composer);
+        composer.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+      }
       await sleep(900);
       if (!isGenerating() && queryCount("user-query") < beforeUsers + 1) {
         await dismissOverlays();
-        composer.focus();
+        composer = first(SELECTORS.composer) || composer;
+        placeCaretAtEnd(composer);
         const retrySend = first(SELECTORS.sendButton);
-        if (retrySend) retrySend.click();
-        else composer.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
+        if (retrySend) realisticClick(retrySend);
+        else composer.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
       }
-      let previous = "", stable = 0, responseText = "", thinkingText = "", settled = false;
+      let previous = "", stable = 0, stoppedStable = 0, responseText = "", thinkingText = "", settled = false;
       let latestMedia = [];
       while (Date.now() - attemptedAt < Math.max(30000, Number(task.timeoutMs) || 300000)) {
-        if (cancelTaskId === task.id) { const stop = first(SELECTORS.stopButton); if (stop) stop.click(); throw new Error("cancelled"); }
+        if (cancelTaskId === task.id) {
+          const stop = first(SELECTORS.stopButton);
+          if (stop) realisticClick(stop);
+          throw new Error("cancelled");
+        }
         const blockedNow = blocked();
         if (blockedNow) throw Object.assign(new Error(blockedNow.message), { blockedReason: blockedNow.reason });
         const nodes = responses();
-        const candidate = nodes.at(-1);
+        const hasNewResponseNode = nodes.length > beforeResponses.length || (nodes.length > 0 && nodes.at(-1) !== beforeLast);
+        const candidate = hasNewResponseNode ? nodes.at(-1) : beforeLast;
         const sameExisting = candidate === beforeLast;
         const raw = candidate ? markdown(candidate) : "";
-        responseText = sameExisting && raw.startsWith(beforeLastText) ? raw.slice(beforeLastText.length).trimStart() : raw;
-        if (!responseText && candidate && !sameExisting) responseText = raw;
-        thinkingText = thoughts();
-        latestMedia = nodes.slice(sameExisting ? -1 : beforeResponses.length).flatMap(mediaUrls).filter(item => !beforeMedia.has(item.url));
-        const progress = await chrome.runtime.sendMessage({ type: "TASK_PROGRESS", taskId: task.id, stage: isGenerating() ? "generating" : "settling", chatUrl: currentChatUrl(), thinkingText, responseText });
-        if (progress && progress.cancelRequested) { cancelTaskId = task.id; const stop = first(SELECTORS.stopButton); if (stop) stop.click(); }
+        responseText = sameExisting
+          ? (raw && raw !== beforeLastText && raw.startsWith(beforeLastText) ? raw.slice(beforeLastText.length).trimStart() : "")
+          : raw;
+        thinkingText = hasNewResponseNode && candidate ? thoughts(candidate) : "";
+        latestMedia = hasNewResponseNode
+          ? nodes.slice(beforeResponses.length).flatMap(mediaUrls).filter(item => !beforeMedia.has(item.url))
+          : [];
+
+        let currentStage = isGenerating() ? "generating" : "settling";
+        if (hasNewResponseNode && candidate) {
+          const confirmation = inspectTurnConfirmationCard(candidate);
+          if (confirmation) {
+            if (effectiveMode === "task") {
+              const lastClicked = clickedApprovalAt.get(confirmation.allowButton) || 0;
+              if (Date.now() - lastClicked > 1500) {
+                clickedApprovalAt.set(confirmation.allowButton, Date.now());
+                realisticClick(confirmation.allowButton);
+                await sleep(180);
+              }
+              currentStage = "approving_mcp";
+              stable = 0;
+            } else {
+              throw Object.assign(
+                new Error("Gemini 网页端正在等待确认 MCP 工具调用（" + confirmation.label + "），请在浏览器点击允许，或切换到任务模式自动批准。"),
+                { blockedReason: "mcp_confirmation_required" }
+              );
+            }
+          }
+        }
+
+        const progress = await chrome.runtime.sendMessage({
+          type: "TASK_PROGRESS",
+          taskId: task.id,
+          stage: currentStage,
+          chatUrl: currentChatUrl(),
+          thinkingText,
+          responseText,
+        });
+        if (progress && progress.cancelRequested) {
+          cancelTaskId = task.id;
+          const stop = first(SELECTORS.stopButton);
+          if (stop) realisticClick(stop);
+          throw new Error("cancelled");
+        }
+        if (hasNewResponseNode && candidate && !isGenerating() && isStoppedResponse(candidate)) {
+          stoppedStable++;
+          if (stoppedStable >= 2) {
+            if (responseText) { settled = true; break; }
+            throw new Error("cancelled");
+          }
+        } else {
+          stoppedStable = 0;
+        }
         const signature = responseText + "\u0000" + thinkingText + "\u0000" + latestMedia.map(item => item.url).join("\u0000");
-        if (!isGenerating() && queryCount("user-query") >= beforeUsers + 1 && (responseText || latestMedia.length)) {
+        if (currentStage !== "approving_mcp" && !isGenerating() && queryCount("user-query") >= beforeUsers + 1 && (responseText || latestMedia.length)) {
           if (signature === previous) stable++; else { previous = signature; stable = 1; }
           if (stable >= 3) { settled = true; break; }
-        } else { previous = signature; stable = 0; }
+        } else {
+          previous = signature;
+          stable = 0;
+        }
         postPageStatus();
         await sleep(250);
       }
       if (!settled) throw new Error("generation_timeout");
       return { ok: true, responseText, thinkingText, chatUrl: currentChatUrl(), artifacts: latestMedia };
     } catch (error) {
-      return { ok: false, blocked: !!error.blockedReason, reason: error.blockedReason || (String(error.message) === "cancelled" ? "cancelled" : "generation_failed"), message: String(error.message || error), chatUrl: currentChatUrl() };
+      return {
+        ok: false,
+        blocked: !!error.blockedReason,
+        reason: error.blockedReason || (String(error.message) === "cancelled" ? "cancelled" : "generation_failed"),
+        message: String(error.message || error),
+        responseText: typeof responseText === "string" ? responseText : "",
+        thinkingText: typeof thinkingText === "string" ? thinkingText : "",
+        chatUrl: currentChatUrl(),
+      };
     } finally {
       priorUserCount = queryCount("user-query");
       priorResponseCount = responses().length;
       passiveStable = 0;
       passiveSig = "";
       activeTask = null;
+      activeTaskStartedAt = 0;
     }
   }
   function observePassive() {
@@ -799,7 +1236,7 @@ const CONTENT_JS = String.raw`
     }
     if (count > priorUserCount) {
       if (responseCount <= priorResponseCount || isGenerating()) { passiveStable = 0; passiveSig = ""; return; }
-      const userText = userQueryText(users.at(-1)), responseNode = nodes.at(-1), responseText = markdown(responseNode), thinkingText = thoughts();
+      const userText = userQueryText(users.at(-1)), responseNode = nodes.at(-1), responseText = markdown(responseNode), thinkingText = thoughts(responseNode);
       if (!userText || !responseText) return;
       const sig = chatUrl + "\u0000" + count + "\u0000" + responseText + "\u0000" + thinkingText;
       if (sig === passiveSig) passiveStable++; else { passiveSig = sig; passiveStable = 1; }
@@ -811,6 +1248,7 @@ const CONTENT_JS = String.raw`
     }
   }
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message && message.type === "PING_TASK") { sendResponse({ ok: true, activeTask }); return false; }
     if (message && message.type === "RUN_TASK") { void run(message.task).then(sendResponse); return true; }
     if (message && message.type === "CANCEL_TASK") { void cancel(message.taskId).then(() => sendResponse({ ok: true })); return true; }
     if (message && message.type === "FETCH_ARTIFACT") {
@@ -851,10 +1289,25 @@ void load();
 `;
 
 async function atomicWrite(path: string, text: string, mode: number): Promise<void> {
-  const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
+  const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
   await writeFile(temporary, text, { encoding: "utf8", mode });
-  await chmod(temporary, mode);
-  await rename(temporary, path);
+  await chmod(temporary, mode).catch(() => undefined);
+  const retryCodes = new Set(["EPERM", "EACCES", "EBUSY"]);
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await rename(temporary, path);
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code ?? "";
+        if (!retryCodes.has(code) || attempt >= 4) throw error;
+        await new Promise(resolveDelay => setTimeout(resolveDelay, 20 * (attempt + 1)));
+      }
+    }
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
 /** Creates or refreshes the unpacked extension consumed by Chrome's Load unpacked action. */

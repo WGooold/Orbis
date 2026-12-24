@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { AgentSessionSummarySchema, ChatMessageSchema, RemoteSessionEntrySchema, type AgentSessionSummary, type ChatMessage, type RemoteContent, type RemoteSessionEntry } from "@orbis/protocol";
@@ -131,6 +131,33 @@ function messageText(message: ChatMessage): string {
   return message.content.filter((item): item is Extract<RemoteContent, { type: "text" }> => item.type === "text").map(item => item.text).join("\n");
 }
 
+function sameWorkspacePath(left: string, right: string): boolean {
+  const resolvedLeft = resolve(left);
+  const resolvedRight = resolve(right);
+  return process.platform === "win32"
+    ? resolvedLeft.toLowerCase() === resolvedRight.toLowerCase()
+    : resolvedLeft === resolvedRight;
+}
+
+async function renameAtomically(temporary: string, target: string): Promise<void> {
+  const retryCodes = new Set(["EPERM", "EACCES", "EBUSY"]);
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await rename(temporary, target);
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code ?? "";
+        if (!retryCodes.has(code) || attempt >= 4) throw error;
+        await new Promise(resolveDelay => setTimeout(resolveDelay, 20 * (attempt + 1)));
+      }
+    }
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
 /** Atomic, permission-restricted local authority for Gemini Web session identity and history. */
 export class GeminiWebSessionStore {
   readonly #directory: string;
@@ -184,8 +211,8 @@ export class GeminiWebSessionStore {
     const path = this.#file(session.sessionId);
     const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
     await writeFile(temporary, `${JSON.stringify(toStored(session))}\n`, { encoding: "utf8", mode: 0o600 });
-    await chmod(temporary, 0o600);
-    await rename(temporary, path);
+    await chmod(temporary, 0o600).catch(() => undefined);
+    await renameAtomically(temporary, path);
   }
 
   async list(archived?: boolean): Promise<GeminiWebSession[]> {
@@ -249,6 +276,7 @@ export class GeminiWebSessionStore {
       if (chatUrl === undefined || chatUrl === "") {
         delete session.chatUrl;
         delete session.geminiChatId;
+        delete session.workspacePromptCwd;
       } else {
         const chatId = geminiChatIdFromUrl(chatUrl);
         if (!chatId || !GEMINI_URL.test(chatUrl)) throw new Error("invalid_gemini_chat_url");
@@ -328,7 +356,7 @@ export class GeminiWebSessionStore {
   async readTranscript(sessionId: string, cwd: string, limit: number): Promise<NativeTranscript | undefined> {
     if (!Number.isInteger(limit) || limit < 1) return undefined;
     const session = await this.get(sessionId);
-    if (!session || resolve(cwd) !== session.cwd) return undefined;
+    if (!session || !sameWorkspacePath(cwd, session.cwd)) return undefined;
     const messages = session.entries.flatMap(entry => {
       const raw = entry.data.message;
       if (!isRecord(raw) || (raw.role !== "user" && raw.role !== "assistant")) return [];

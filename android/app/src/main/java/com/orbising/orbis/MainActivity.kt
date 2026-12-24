@@ -2614,16 +2614,26 @@ internal fun ChatScreen(
     }
     var computerPathPickerOpen by remember(runtimeId, sessionId) { mutableStateOf(false) }
     var pendingPathTriggerIndex by remember(runtimeId, sessionId) { mutableStateOf<Int?>(null) }
+    var mcpMentionPickerOpen by remember(runtimeId, sessionId) { mutableStateOf(false) }
+    var pendingMcpTriggerIndex by remember(runtimeId, sessionId) { mutableStateOf<Int?>(null) }
     var restoreComposerFocus by remember(runtimeId, sessionId) { mutableStateOf(false) }
     var voiceBarMode by remember(runtimeId, sessionId) { mutableStateOf(false) }
     val composerFocusRequester = remember(runtimeId, sessionId) { FocusRequester() }
-    LaunchedEffect(computerPathPickerOpen, voiceBarMode) {
-        if (!computerPathPickerOpen && !voiceBarMode && restoreComposerFocus) {
+    LaunchedEffect(computerPathPickerOpen, mcpMentionPickerOpen, voiceBarMode) {
+        if (!computerPathPickerOpen && !mcpMentionPickerOpen && !voiceBarMode && restoreComposerFocus) {
             restoreComposerFocus = false
             runCatching { composerFocusRequester.requestFocus() }
         }
     }
     val openClawComposer = (runtime?.agentKind ?: state.launchPage?.agentKind) == "openclaw"
+    val geminiWebComposer = (runtime?.agentKind ?: state.launchPage?.agentKind) == GEMINI_WEB_KIND || runtimeId.startsWith("gemini-web:")
+    val pairedHosts by model.hosts.collectAsStateWithLifecycle()
+    val pairedHostNames = remember(pairedHosts) {
+        pairedHosts.mapNotNull { host ->
+            host.pairing.hostName?.trim()?.takeIf(String::isNotEmpty)
+                ?: host.state.hostName?.trim()?.takeIf(String::isNotEmpty)
+        }
+    }
     var selectedSlashCommandName by remember(runtimeId) { mutableStateOf<String?>(null) }
     var modelConfigurationOpen by remember(runtimeId) { mutableStateOf(false) }
     var modelConfigurationSetting by remember(runtimeId) { mutableStateOf<String?>(null) }
@@ -2794,10 +2804,11 @@ internal fun ChatScreen(
     // 基础协议支持附件路径，不使用 `messageAttachments` 能力位（ADR-0012）。
     val canAttachFiles = ownsComposer && !kimiCode && !openClawComposer && runtime != null && state.hostId != null
     val hasComposerAttachments = canAttachFiles && attachedTaskIds.isNotEmpty()
+    val geminiWebSlashDraft = geminiWebComposer && input.trimStart().startsWith("/")
     val composerMode = composerAction(
         isWorking = runtime?.status == "running",
-        input = if (openClawComposer || kimiCode) "" else input,
-        hasAttachments = hasComposerAttachments,
+        input = if (openClawComposer || kimiCode || (geminiWebComposer && !geminiWebSlashDraft)) "" else input,
+        hasAttachments = if (geminiWebComposer && !geminiWebSlashDraft && runtime?.status == "running") false else hasComposerAttachments,
     )
     var attachmentMenuExpanded by remember(runtimeId, sessionId) { mutableStateOf(false) }
     LaunchedEffect(canAttachFiles) {
@@ -3418,7 +3429,7 @@ internal fun ChatScreen(
                         allowCancel = !kimiCode,
                         onCancel = model::cancelQueuedMessage,
                     )
-                    OrbisCollapse(expanded = !kimiCode && !openClawComposer && deliveryChoicesVisible(showDeliveryChoices, runtime?.status)) {
+                    OrbisCollapse(expanded = !kimiCode && !openClawComposer && !geminiWebComposer && deliveryChoicesVisible(showDeliveryChoices, runtime?.status)) {
                         Row(
                             Modifier.fillMaxWidth().padding(horizontal = RemoteUi.PagePadding, vertical = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -3739,6 +3750,7 @@ internal fun ChatScreen(
 
                                             val canDirectSendNow = ownsComposer && (runtime != null || launchOpen) &&
                                                 (!openClawComposer || runtime?.status != "running") &&
+                                                (!geminiWebComposer || runtime?.status != "running") &&
                                                 pendingMessageCommandId == null
                                             if (canDirectSendNow) {
                                                 Row(
@@ -3993,12 +4005,28 @@ internal fun ChatScreen(
                                 selectedSlashCommandName = matched.name
                             }
                         }
-                        val geminiWebComposer = (runtime?.agentKind ?: state.launchPage?.agentKind) == GEMINI_WEB_KIND
-                        if (triggerIndex != null && !value.text.trimStart().startsWith("/") && !geminiWebComposer && !computerPathPickerOpen && state.e2eReady) {
-                            pendingPathTriggerIndex = triggerIndex
-                            restoreComposerFocus = true
-                            computerPathPickerOpen = true
-                            focusManager.clearFocus()
+                        val mcpCandidates = if (geminiWebComposer) {
+                            geminiWebMcpCandidates(
+                                currentHostName = state.hostName,
+                                pairedHostNames = pairedHostNames,
+                                slashCommands = slashCommands,
+                                permissionManagement = runtime?.permissionManagement,
+                            )
+                        } else emptyList()
+                        if (triggerIndex != null && !value.text.trimStart().startsWith("/") && state.e2eReady) {
+                            if (geminiWebComposer) {
+                                if (!mcpMentionPickerOpen && mcpCandidates.isNotEmpty()) {
+                                    pendingMcpTriggerIndex = triggerIndex
+                                    restoreComposerFocus = true
+                                    mcpMentionPickerOpen = true
+                                    focusManager.clearFocus()
+                                }
+                            } else if (!computerPathPickerOpen) {
+                                pendingPathTriggerIndex = triggerIndex
+                                restoreComposerFocus = true
+                                computerPathPickerOpen = true
+                                focusManager.clearFocus()
+                            }
                         }
                     }
                     val sendEnabled = ownsComposer && when (composerMode) {
@@ -4047,6 +4075,8 @@ internal fun ChatScreen(
                                     } else trackSubmission(
                                         executeSlash(selectedCommand.name, slash.second),
                                     )
+                                } else if (geminiWebComposer && runtime?.status == "running") {
+                                    submitComposerMessage()
                                 } else if (runtime?.status == "running" && runtime.agentKind == "claude" && runtime.steerSupported != true) {
                                     submitComposerMessage("followUp")
                                 } else if (runtime?.status == "running") {
@@ -4080,6 +4110,26 @@ internal fun ChatScreen(
                                 onDismissRequest = { attachmentMenuExpanded = false },
                                 preferAbove = true,
                             ) {
+                                if (geminiWebComposer) {
+                                    val menuMcpCandidates = geminiWebMcpCandidates(
+                                        currentHostName = state.hostName,
+                                        pairedHostNames = pairedHostNames,
+                                        slashCommands = slashCommands,
+                                        permissionManagement = runtime?.permissionManagement,
+                                    )
+                                    if (menuMcpCandidates.isNotEmpty()) {
+                                        DropdownMenuItem(
+                                            text = { Text(L10n.tr("提及 @MCP")) },
+                                            onClick = {
+                                                attachmentMenuExpanded = false
+                                                pendingMcpTriggerIndex = null
+                                                restoreComposerFocus = true
+                                                mcpMentionPickerOpen = true
+                                                focusManager.clearFocus()
+                                            },
+                                        )
+                                    }
+                                }
                                 DropdownMenuItem(
                                     text = { Text(L10n.tr("照片")) },
                                     onClick = {
@@ -5002,6 +5052,97 @@ internal fun ChatScreen(
                 }
             },
         )
+    }
+    if (mcpMentionPickerOpen && geminiWebComposer) {
+        val mcpCandidates = remember(state.hostName, pairedHostNames, slashCommands, runtime?.permissionManagement) {
+            geminiWebMcpCandidates(
+                currentHostName = state.hostName,
+                pairedHostNames = pairedHostNames,
+                slashCommands = slashCommands,
+                permissionManagement = runtime?.permissionManagement,
+            )
+        }
+        ModalBottomSheet(
+            onDismissRequest = {
+                mcpMentionPickerOpen = false
+                pendingMcpTriggerIndex = null
+            },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            maxHeightFraction = 0.68f,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 12.dp)
+                    .navigationBarsPadding(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = L10n.tr("选择 @MCP"),
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = L10n.tr("点选要挂载到本条 Gemini Web 消息的电脑 MCP 工具"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                for (candidate in mcpCandidates) {
+                    NeumorphSurface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(role = Role.Button) {
+                                val triggerIdx = pendingMcpTriggerIndex
+                                val insertion = if (triggerIdx != null) {
+                                    insertGeminiWebMcpMention(composerValue.text, triggerIdx, candidate.handle)
+                                        ?: appendGeminiWebMcpMention(composerValue.text, candidate.handle)
+                                } else {
+                                    appendGeminiWebMcpMention(composerValue.text, candidate.handle)
+                                }
+                                setComposerInput(insertion.text, insertion.caretUtf16)
+                                model.saveDraft(runtimeId, insertion.text)
+                                selectedSlashCommandName = null
+                                showDeliveryChoices = false
+                                pendingMcpTriggerIndex = null
+                                mcpMentionPickerOpen = false
+                            }
+                            .testTag("gemini-web-mcp-option-${candidate.handle}"),
+                        shape = RoundedCornerShape(16.dp),
+                        contentPadding = 14.dp,
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "@${candidate.handle}",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                candidate.subtitle?.takeIf(String::isNotBlank)?.let { sub ->
+                                    Text(
+                                        text = sub,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Text(
+                                text = L10n.tr("插入"),
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
     }
 

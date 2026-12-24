@@ -2181,3 +2181,148 @@ enum ComputerPathMention {
         return "@" + path
     }
 }
+
+/// GEMINI-WEB-MCP-01: vendor-neutral @MCP mention candidate resolver & unquoted @<Handle> insertion for Gemini Web.
+enum GeminiWebMcpMention {
+    struct Candidate: Identifiable, Equatable {
+        let handle: String
+        let subtitle: String?
+        var id: String { handle }
+    }
+
+    static func comparisonKey(_ raw: String) -> String {
+        let stripped = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "^@+", with: "", options: .regularExpression)
+        let separated = stripped.replacingOccurrences(of: "[·•\\-_:]+", with: " ", options: .regularExpression)
+        return separated.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
+
+    static func defaultComputerHandle(_ hostName: String?) -> String? {
+        let cleaned = (hostName ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "^@+", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        let rawBody: String
+        if let match = cleaned.range(of: "^Orbis\\s*[·•]\\s*", options: [.regularExpression, .caseInsensitive]) {
+            rawBody = String(cleaned[match.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            rawBody = cleaned
+        }
+        if rawBody.range(of: "^Orbis(?:\\s+|$)", options: [.regularExpression, .caseInsensitive]) != nil {
+            let collapsed = rawBody.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return collapsed.isEmpty ? nil : collapsed
+        }
+        let tokens = rawBody
+            .replacingOccurrences(of: "[-_]+", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: " ")
+            .map(String.init)
+            .filter { !$0.isEmpty }
+            .map { token -> String in
+                if token.range(of: "^[a-z]+$", options: .regularExpression) != nil, let first = token.first {
+                    return String(first).uppercased() + token.dropFirst()
+                }
+                return token
+            }
+        return tokens.isEmpty ? nil : "Orbis " + tokens.joined(separator: " ")
+    }
+
+    static func extractHandleFromCurrentLabel(_ label: String) -> String? {
+        if let parenRange = label.range(of: "@(.+)\\)\\s*$", options: .regularExpression) {
+            let matched = String(label[parenRange])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let withoutOuterParen = matched.hasSuffix(")") ? String(matched.dropLast()) : matched
+            let inner = withoutOuterParen
+                .replacingOccurrences(of: "^@+", with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return inner.isEmpty ? nil : inner
+        }
+        guard let range = label.range(of: "@([^)]+)", options: .regularExpression) else { return nil }
+        let inner = String(label[range]).replacingOccurrences(of: "^@+", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return inner.isEmpty ? nil : inner
+    }
+
+    static func candidates(
+        currentHostName: String?,
+        pairedHostNames: [String],
+        commands: [SlashCommand],
+        permissionManagement: PermissionManagement?
+    ) -> [Candidate] {
+        var result: [Candidate] = []
+        var seen = Set<String>()
+        func add(_ raw: String?, subtitle: String?) {
+            guard let raw else { return }
+            let cleaned = raw
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "^@+", with: "", options: .regularExpression)
+                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = comparisonKey(cleaned)
+            guard !cleaned.isEmpty, !key.isEmpty, key != "current", key != "none", !seen.contains(key) else { return }
+            seen.insert(key)
+            result.append(Candidate(handle: cleaned, subtitle: subtitle))
+        }
+
+        let mcpCmdOptions = commands.first(where: { $0.name == "mcp" })?.argument?.options ?? []
+        let permOptions = permissionManagement?.settings.first(where: { $0.id == "geminiWeb.mcp" })?.options ?? []
+        let allOptions = mcpCmdOptions + permOptions
+
+        if let currentOpt = allOptions.first(where: { $0.value == "current" }),
+           let extracted = extractHandleFromCurrentLabel(currentOpt.label) {
+            add(extracted, subtitle: L10n.tr("当前电脑 MCP"))
+        } else {
+            add(defaultComputerHandle(currentHostName), subtitle: L10n.tr("当前电脑 MCP"))
+        }
+
+        for option in allOptions where option.value != "current" && option.value != "none" {
+            for part in option.value.split(whereSeparator: { $0 == "," || $0 == "，" || $0 == ";" }) {
+                add(String(part), subtitle: L10n.tr("网页已发现 MCP"))
+            }
+        }
+
+        for hostName in pairedHostNames {
+            add(defaultComputerHandle(hostName), subtitle: L10n.tr("已配对电脑 MCP"))
+        }
+
+        return result
+    }
+
+    static func insertion(handle: String, into text: String, replacing range: NSRange) -> ComputerPathMention.Insertion? {
+        let source = text as NSString
+        guard range.location >= 0, NSMaxRange(range) <= source.length,
+              source.substring(with: range) == "@" else { return nil }
+        let cleanHandle = handle
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "^@+", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHandle.isEmpty else { return nil }
+        let prefix = source.substring(to: range.location)
+        let suffix = source.substring(from: NSMaxRange(range))
+        let mention = "@" + cleanHandle
+        let leading = prefix.last.map { $0.isWhitespace ? "" : " " } ?? ""
+        let trailing = suffix.first.map { $0.isWhitespace ? "" : " " } ?? " "
+        let inserted = leading + mention + trailing
+        let result = prefix + inserted + suffix
+        return ComputerPathMention.Insertion(text: result, caretUTF16: range.location + inserted.utf16.count)
+    }
+
+    static func appendingMention(_ handle: String, to draft: String) -> ComputerPathMention.Insertion {
+        let cleanHandle = handle
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "^@+", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHandle.isEmpty else {
+            return ComputerPathMention.Insertion(text: draft, caretUTF16: draft.utf16.count)
+        }
+        let separator = draft.last?.isWhitespace == false ? " " : ""
+        let result = draft + separator + "@" + cleanHandle + " "
+        return ComputerPathMention.Insertion(text: result, caretUTF16: result.utf16.count)
+    }
+}

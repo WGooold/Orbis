@@ -42,6 +42,10 @@ final class AgentIdentityTests: XCTestCase {
         XCTAssertEqual(geminiWebDialStatus("blocked")?.label, "需网页登录/验证")
         XCTAssertEqual(geminiWebDialStatus("error")?.tone, "error")
         XCTAssertNil(geminiWebDialStatus("disabled"))
+
+        let viewCloseOffer: [String: Any] = ["hostFeatures": ["device.features", runtimeCloseFeature, runtimeViewCloseFeature]]
+        XCTAssertTrue(deviceAgentFeatures(viewCloseOffer).contains(runtimeViewCloseFeature))
+        XCTAssertEqual(SlashCommand.viewCloseCapability, "orbis-exit-view")
     }
 
 }

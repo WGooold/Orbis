@@ -735,7 +735,7 @@ ApplicationWindow {
         if (prep.state === "preparing" || window.hostLinking) return {text: "准备中", color: Theme.warning, sync: true}
         if (row.kind === "codexDesktop" && window.codexDesktopState() === "error") return {text: "接入失败", color: Theme.danger, detail: window.codexDesktopReason()}
         if (row.kind === "agyDesktop" && window.agyDesktopState() === "error") return {text: "接入失败", color: Theme.danger, detail: window.agyDesktopReason()}
-        if (row.kind === "geminiWeb") return {text: window.geminiWebLabel(), color: window.geminiWebColor(), detail: window.geminiWebReason(), idle: true}
+        if (row.kind === "geminiWeb") return {text: window.geminiWebLabel(), color: window.geminiWebColor(), detail: window.geminiWebReason(), idle: window.runningSessionsFor("geminiWeb").total === 0}
         if (row.kind === "dshDesktop" && window.dshDesktopBlocked()) return {text: window.dshDesktopShortState(), color: Theme.warning}
         // A confirmed running turn outranks a local CLI detection result (the backend can be remote).
         if (window.runningSessionsFor(row.kind).total > 0) return {text: "已连接", color: Theme.success}

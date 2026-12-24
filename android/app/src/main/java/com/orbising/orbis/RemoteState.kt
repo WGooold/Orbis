@@ -162,8 +162,13 @@ data class RuntimeSummary(
             if (presentationStatus == "background_commands") return L10n.tr("空闲 · {0}", summary)
             return summary
         }
-    fun allowsRemoteClose(commands: List<RuntimeSlashCommand>, negotiated: Boolean = false): Boolean =
-        (negotiated || backgroundTasks?.takeIf { it.visible }?.allowsQuit != false) && remoteCloseCommand(commands, negotiated) != null
+    fun allowsRemoteClose(
+        commands: List<RuntimeSlashCommand>,
+        negotiated: Boolean = false,
+        viewCloseNegotiated: Boolean = negotiated,
+    ): Boolean =
+        (negotiated || backgroundTasks?.takeIf { it.visible }?.allowsQuit != false) &&
+            remoteCloseCommand(commands, negotiated = negotiated, viewCloseNegotiated = viewCloseNegotiated) != null
 
     /**
      * 这条 Runtime 是不是 Codex 会话。codex 的对外 runtimeId 形如 `codex:<threadId>`
@@ -253,7 +258,11 @@ data class BackgroundTaskInventory(val availability: String, val items: List<Bac
 }
 
 internal fun RemoteState.canCloseRuntime(id: String): Boolean =
-    runtimes[id]?.allowsRemoteClose(capabilities[id]?.commands.orEmpty(), runtimeCloseNegotiated) == true
+    runtimes[id]?.allowsRemoteClose(
+        capabilities[id]?.commands.orEmpty(),
+        negotiated = runtimeCloseNegotiated,
+        viewCloseNegotiated = runtimeViewCloseNegotiated || !runtimeCloseNegotiated,
+    ) == true
 
 @Serializable
 data class RemoteArtifact(
@@ -561,6 +570,7 @@ data class AgentEnablementRow(val kind: String, val label: String, val enabled: 
 
 data class RemoteState(
     val runtimeCloseNegotiated: Boolean = false,
+    val runtimeViewCloseNegotiated: Boolean = false,
     internal val homeCloseImpacts: Map<String, RuntimeCloseImpact>? = null,
     val agentEnablementAvailable: Boolean = false,
     val agentEnablementRows: List<AgentEnablementRow> = emptyList(),
@@ -2523,6 +2533,7 @@ class RelayReducer(
                     geminiWebNegotiated = geminiWebNegotiated,
                     unifiedCodexHistory = unifiedCodexHistory,
                     runtimeCloseNegotiated = readyAdmitsRuntimeClose(message),
+                    runtimeViewCloseNegotiated = readyAdmitsRuntimeViewClose(message),
                     prefersAutoSessionSpawn = (message["hostFeatures"] as? JsonArray)?.contains(JsonPrimitive("session.spawn.auto")) == true,
                     sessions = sessions,
                     sessionGraphs = state.sessionGraphs,
@@ -2540,11 +2551,11 @@ class RelayReducer(
                     agentCatalogRange = state.agentCatalogRange?.takeIf { !projectionChanged && state.agentModelEpoch == message.string("modelEpoch") },
                     agentCatalogRangeRequest = null,
                     catalogQuery = state.catalogQuery.takeUnless { projectionChanged },
-                    supportedAgents = if (managedAgentView || openClawNegotiated || projectionChanged) supportedAgents else state.supportedAgents.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
-                    launchableAgents = if (managedAgentView || openClawNegotiated || projectionChanged) launchableAgents else state.launchableAgents.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
+                    supportedAgents = if (managedAgentView || openClawNegotiated || geminiWebNegotiated || projectionChanged || "agents" in message) supportedAgents else state.supportedAgents.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
+                    launchableAgents = if (managedAgentView || openClawNegotiated || geminiWebNegotiated || projectionChanged || "launchableAgents" in message) launchableAgents else state.launchableAgents.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
                     codexDesktop = state.codexDesktop.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
                     agyDesktop = agyDesktop ?: state.agyDesktop.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
-                    geminiWeb = geminiWeb ?: state.geminiWeb.takeIf { geminiWebNegotiated && state.agentModelEpoch == message.string("modelEpoch") },
+                    geminiWeb = if ("geminiWeb" in message || !geminiWebNegotiated) geminiWeb else state.geminiWeb.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
                     openCodeAvailability = state.openCodeAvailability.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
                     openClawBackendAdvice = state.openClawBackendAdvice.takeIf { !projectionChanged && state.agentModelEpoch == message.string("modelEpoch") },
                     sessionListRequests = emptySet(),

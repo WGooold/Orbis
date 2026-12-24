@@ -53,6 +53,10 @@ internal fun readyAdmitsHostBotSchedules(ready: JsonObject): Boolean =
     HOST_FEATURE_BOT_SCHEDULES in ready.features("hostFeatures") && HOST_FEATURE_BOT_SCHEDULES in ready.features("deviceFeatures")
 internal fun readyAdmitsRuntimeClose(ready: JsonObject): Boolean =
     RUNTIME_CLOSE_FEATURE in ready.features("hostFeatures") && RUNTIME_CLOSE_FEATURE in ready.features("deviceFeatures")
+internal fun readyAdmitsRuntimeViewClose(ready: JsonObject): Boolean =
+    readyAdmitsRuntimeClose(ready) &&
+        RUNTIME_VIEW_CLOSE_FEATURE in ready.features("hostFeatures") &&
+        RUNTIME_VIEW_CLOSE_FEATURE in ready.features("deviceFeatures")
 
 private fun JsonObject.features(key: String): List<String> = (get(key) as? JsonArray).orEmpty()
     .mapNotNull { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull }
@@ -88,7 +92,7 @@ internal fun requestedAgentFeatures(
         (KIMI_CODE_DESKTOP_FEATURE !in features || KIMI_CODE_DESKTOP_FEATURE in ready.features("deviceFeatures")) &&
         (CODEX_UNIFIED_HISTORY !in features || readyAdmitsCodexHistory(ready)) &&
         (RUNTIME_CLOSE_FEATURE !in features || readyAdmitsRuntimeClose(ready)) &&
-        (RUNTIME_VIEW_CLOSE_FEATURE !in features || RUNTIME_VIEW_CLOSE_FEATURE in ready.features("deviceFeatures")) &&
+        (RUNTIME_VIEW_CLOSE_FEATURE !in features || readyAdmitsRuntimeViewClose(ready)) &&
         (HOST_FEATURE_RESOURCES !in features || HOST_FEATURE_RESOURCES in ready.features("deviceFeatures")) &&
         (HOST_FEATURE_SHARED_WORKSPACE !in features || HOST_FEATURE_SHARED_WORKSPACE in ready.features("deviceFeatures")) &&
         (HOST_FEATURE_REMOTE_DESKTOP !in features || readyAdmitsRemoteDesktop(ready)) &&

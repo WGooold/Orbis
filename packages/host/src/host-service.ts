@@ -4108,7 +4108,7 @@ export class HostService {
     }
     if (serviceId === "service:geminiWeb") {
       await this.#managedAgents.restart(GEMINI_WEB_KIND);
-      return this.#geminiWeb?.status().state === "attached";
+      return this.#geminiWeb?.isReady() === true;
     }
     return false;
   }

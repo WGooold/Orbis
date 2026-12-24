@@ -66,6 +66,7 @@ import { agyEnvironmentKey } from "./agy-credential.js";
 import { queryAgySubscriptionQuota, queryAgySubscriptionQuotaFromTokenSource } from "./agy-usage.js";
 import { AgyRuntime } from "./agy-runtime.js";
 import { AgyDesktopRuntime } from "./agy-desktop-runtime.js";
+import { openChromeTab } from "./gemini-web-bridge.js";
 import { GeminiWebRuntime } from "./gemini-web-runtime.js";
 import type { GeminiWebRuntimeController } from "./gemini-web-types.js";
 import { detectAgyDesktopInstall, disableAgyDesktopPlugin, launchAgyDesktopApp, resolveAgyDesktopPaths } from "./agy-desktop-plugin.js";
@@ -371,8 +372,10 @@ export class DesktopRuntime {
         if (!this.#qa) void disableAgyDesktopPlugin(resolveAgyDesktopPaths()).catch(() => {});
       }
       if (!snapshot.agents.some(row => row.kind === "geminiWeb" && row.enabled)) {
+        const geminiWeb = this.#geminiWebRuntime;
         this.#geminiWebRuntime = undefined;
         this.#emit({ event: "geminiWeb", status: null });
+        void geminiWeb?.stop().catch(() => {});
       }
       if (!this.#agentEnablement.allows("claude")) this.#claudeIntegrationAbort?.abort();
       if (this.#poll) this.#prepareClaudeIntegration();
@@ -3281,7 +3284,11 @@ export class DesktopRuntime {
     if (kind === "geminiWeb") {
       if (mode !== "setup") throw new Error("未知打开方式");
       requireCurrent();
-      await this.#geminiWebRuntime?.openGeminiWebTab();
+      if (this.#geminiWebRuntime) {
+        await this.#geminiWebRuntime.openGeminiWebTab();
+      } else {
+        await openChromeTab("https://gemini.google.com/app");
+      }
       return;
     }
     if (kind === "claude") {
@@ -3348,8 +3355,10 @@ export class DesktopRuntime {
     const codexRuntime = this.#codexRuntime; this.#codexRuntime = undefined;
     const dsh = this.#dshRuntime; this.#dshRuntime = undefined;
     const dshDesktop = this.#dshDesktopRuntime; this.#dshDesktopRuntime = undefined;
+    const agyDesktop = this.#agyDesktopRuntime;
     this.#agyDesktopRuntime = undefined;
     this.#emit({ event: "agyDesktop", status: null });
+    const geminiWeb = this.#geminiWebRuntime;
     this.#geminiWebRuntime = undefined;
     this.#emit({ event: "geminiWeb", status: null });
     const desktopStopped = desktopLifecycle?.stop().catch(error => this.log(String(error)));
@@ -3357,6 +3366,8 @@ export class DesktopRuntime {
     this.#lastCodexDesktopRecovery = undefined;
     const drain = (async () => {
       await service?.stop().catch(error => this.log(String(error)));
+      await agyDesktop?.stop().catch(error => this.log(String(error)));
+      await geminiWeb?.stop().catch(error => this.log(String(error)));
       await codexRuntime?.stop().catch(error => this.log(String(error)));
       await codex?.stop().catch(error => this.log(String(error)));
       await desktopStopped;

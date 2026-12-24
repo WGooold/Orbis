@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -35,6 +35,7 @@ export type GeminiWebBridgeTaskInput = {
   readonly thinking?: string | undefined;
   readonly mode?: "task" | "chat" | undefined;
   readonly mcpHandles?: readonly string[] | undefined;
+  readonly inlineMcpHandles?: readonly string[] | undefined;
   readonly refs?: readonly GeminiWebBridgeReference[] | undefined;
   readonly timeoutMs?: number | undefined;
 };
@@ -88,6 +89,7 @@ type MutableTask = {
   input: GeminiWebBridgeTaskInput;
   status: TaskStatus;
   createdAt: number;
+  settledAt?: number | undefined;
   cancelRequested: boolean;
   thinkingText: string;
   responseText: string;
@@ -186,6 +188,7 @@ export class GeminiWebBridge {
   readonly #options: GeminiWebBridgeOptions;
   readonly #tasks = new Map<string, MutableTask>();
   readonly #queue: string[] = [];
+  readonly #pendingCancels = new Map<string, number>();
   #server: Server | undefined;
   #token = "";
   #boundPort = 0;
@@ -219,10 +222,25 @@ export class GeminiWebBridge {
     } catch {
       this.#token = randomBytes(32).toString("hex");
     }
-    const temporary = `${tokenPath}.${process.pid}.tmp`;
+    const temporary = `${tokenPath}.${process.pid}.${randomUUID()}.tmp`;
     await writeFile(temporary, `${this.#token}\n`, { encoding: "utf8", mode: 0o600 });
-    await chmod(temporary, 0o600);
-    await rename(temporary, tokenPath);
+    await chmod(temporary, 0o600).catch(() => undefined);
+    const retryCodes = new Set(["EPERM", "EACCES", "EBUSY"]);
+    try {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await rename(temporary, tokenPath);
+          break;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException | undefined)?.code ?? "";
+          if (!retryCodes.has(code) || attempt >= 4) throw error;
+          await new Promise(resolveDelay => setTimeout(resolveDelay, 20 * (attempt + 1)));
+        }
+      }
+    } catch (error) {
+      await rm(temporary, { force: true }).catch(() => undefined);
+      throw error;
+    }
     const requestedPort = this.#options.port ?? (Number(process.env.ORBIS_GEMINI_WEB_PORT) || 0);
     if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) throw new Error("invalid_gemini_web_port");
     const server = createServer((req, res) => { void this.#handle(req, res); });
@@ -253,6 +271,7 @@ export class GeminiWebBridge {
     for (const task of this.#tasks.values()) {
       if (task.status === "queued" || task.status === "running") this.#settle(task, "cancelled", { errorCode: "host_stopped", errorMessage: "Gemini Web bridge stopped" });
     }
+    this.#pendingCancels.clear();
     const server = this.#server;
     this.#server = undefined;
     this.#boundPort = 0;
@@ -279,15 +298,14 @@ export class GeminiWebBridge {
         this.#settle(task, "failed", { errorCode: "task_timeout", errorMessage: "Gemini Web task timed out before Chrome accepted it" });
       } else if (task.status === "running") {
         task.cancelRequested = true;
-        if (!task.resultResolved) {
-          task.resultResolved = true;
-          task.resolve(resultFor(task, "failed", { errorCode: "task_timeout", errorMessage: "Gemini Web task timed out" }));
-        }
+        this.#pendingCancels.set(task.id, Date.now() + 15_000);
+        this.#settle(task, "failed", { errorCode: "task_timeout", errorMessage: "Gemini Web task timed out" });
       }
     }, timeoutMs);
     task.timer.unref();
     this.#tasks.set(id, task);
     this.#queue.push(id);
+    this.#pruneTasks();
     return { id, result };
   }
 
@@ -297,9 +315,9 @@ export class GeminiWebBridge {
     task.cancelRequested = true;
     if (task.status === "queued") {
       this.#settle(task, "cancelled", { errorCode: "cancelled", errorMessage: "Cancelled before Chrome started" });
-    } else if (!task.resultResolved) {
-      task.resultResolved = true;
-      task.resolve(resultFor(task, "cancelled", { errorCode: "cancelled", errorMessage: "Cancellation requested" }));
+    } else {
+      this.#pendingCancels.set(task.id, Date.now() + 15_000);
+      this.#settle(task, "cancelled", { errorCode: "cancelled", errorMessage: "Cancellation requested" });
     }
     return true;
   }
@@ -317,7 +335,12 @@ export class GeminiWebBridge {
   #settle(task: MutableTask, status: GeminiWebBridgeTaskResult["status"], fields: Partial<GeminiWebBridgeTaskResult> = {}): void {
     if (task.status === "completed" || task.status === "failed" || task.status === "cancelled" || task.status === "blocked") return;
     clearTimeout(task.timer);
+    task.timer = undefined;
     task.status = status;
+    task.settledAt = Date.now();
+    if (task.input.refs?.length) {
+      task.input = { ...task.input, refs: [] };
+    }
     task.responseText = fields.text ?? task.responseText;
     task.thinkingText = fields.thinkingText ?? task.thinkingText;
     task.chatUrl = fields.chatUrl ?? task.chatUrl;
@@ -325,6 +348,28 @@ export class GeminiWebBridge {
     if (!task.resultResolved) {
       task.resultResolved = true;
       task.resolve(resultFor(task, status, fields));
+    }
+    this.#pruneTasks();
+  }
+
+  #pruneTasks(now = Date.now()): void {
+    for (const [cancelId, expiresAt] of this.#pendingCancels) {
+      if (expiresAt <= now) this.#pendingCancels.delete(cancelId);
+    }
+    const settled: MutableTask[] = [];
+    for (const [id, item] of this.#tasks) {
+      if (item.status === "queued" || item.status === "running") continue;
+      if (item.settledAt !== undefined && now - item.settledAt > 5 * 60_000 && !this.#pendingCancels.has(id)) {
+        this.#tasks.delete(id);
+      } else {
+        settled.push(item);
+      }
+    }
+    if (settled.length > 128) {
+      settled.sort((a, b) => (a.settledAt ?? a.createdAt) - (b.settledAt ?? b.createdAt));
+      for (const stale of settled.slice(0, settled.length - 128)) {
+        if (!this.#pendingCancels.has(stale.id)) this.#tasks.delete(stale.id);
+      }
     }
   }
 
@@ -400,7 +445,11 @@ export class GeminiWebBridge {
           if (queued?.status === "queued" && !queued.cancelRequested) task = queued;
         }
         if (task) task.status = "running";
-        const cancelTaskIds = [...this.#tasks.values()].filter(item => item.cancelRequested && item.status === "running").map(item => item.id).slice(0, 64);
+        this.#pruneTasks();
+        const cancelTaskIds = [...new Set([
+          ...[...this.#tasks.values()].filter(item => item.cancelRequested && item.status === "running").map(item => item.id),
+          ...this.#pendingCancels.keys(),
+        ])].slice(0, 64);
         reply(res, 200, {
           task: task ? {
             id: task.id, sessionUuid: task.input.sessionUuid, prompt: task.input.prompt,
@@ -408,6 +457,7 @@ export class GeminiWebBridge {
             model: task.input.model ?? "auto", thinking: task.input.thinking ?? "auto",
             mode: task.input.mode === "chat" ? "chat" : "task",
             mcpHandles: [...(task.input.mcpHandles ?? [])],
+            inlineMcpHandles: [...(task.input.inlineMcpHandles ?? [])],
             timeoutMs: task.input.timeoutMs ?? 300_000,
             refs: (task.input.refs ?? []).map(ref => ({ idx: ref.idx, name: ref.name, mime: ref.mime })),
           } : null,
@@ -442,7 +492,11 @@ export class GeminiWebBridge {
         const action = taskRoute[2];
         if (action === "progress") {
           const body = await readJson(req);
-          if (task.status !== "running") { reply(res, 409, { error: "task_not_running", cancelRequested: task.cancelRequested }, origin); return; }
+          if (this.#heartbeat) this.#heartbeat = { ...this.#heartbeat, at: Date.now() };
+          if (task.status !== "running") {
+            reply(res, 200, { ok: false, error: "task_not_running", cancelRequested: task.cancelRequested }, origin);
+            return;
+          }
           const stage = text(body.stage, 128);
           const thinkingText = text(body.thinkingText, 500_000);
           const responseText = text(body.responseText, 500_000);
@@ -460,7 +514,8 @@ export class GeminiWebBridge {
         }
         if (action === "finish") {
           const body = await readJson(req);
-          if (task.status !== "running") { reply(res, 409, { error: "task_not_running" }, origin); return; }
+          this.#pendingCancels.delete(task.id);
+          if (task.status !== "running") { reply(res, 200, { ok: true, alreadySettled: true }, origin); return; }
           const status = body.status;
           if (status !== "completed" && status !== "failed" && status !== "cancelled" && status !== "blocked") {
             reply(res, 400, { error: "invalid_finish_status" }, origin);

@@ -14,7 +14,7 @@ internal object AgentCatalog {
     val dialProviderGroups: List<String> = listOf("codex", "claude", "dsh", "pi", "agy")
     val draftFamilyOrder: List<String> = listOf("codex", "claude", "dsh", "pi", "kimiCode", "openclaw", "hermes", "agy", "opencode", "geminiWeb")
     val draftFallbackOrder: List<String> = listOf("codex", "codexDesktop", "claude", "dsh", "dshDesktop", "pi", "openclaw", "kimiCode", "kimiCodeDesktop", "hermes", "opencode", "agy", "agyDesktop", "geminiWeb")
-    val draftUnadvertisedFallbackOrder: List<String> = listOf("codex", "codexDesktop", "claude", "dsh", "dshDesktop", "pi", "openclaw", "kimiCode", "kimiCodeDesktop", "hermes", "geminiWeb")
+    val draftUnadvertisedFallbackOrder: List<String> = listOf("codex", "codexDesktop", "claude", "dsh", "dshDesktop", "pi", "openclaw", "kimiCode", "kimiCodeDesktop", "hermes")
     val drawerFilterOrder: List<String> = listOf("pi", "codex", "codexDesktop", "dsh", "dshDesktop", "claude", "openclaw", "kimiCode", "kimiCodeDesktop", "hermes", "opencode", "agy", "agyDesktop", "geminiWeb")
     val sharedRemoteViewKinds: Set<String> = setOf("hermes", "kimiCode", "openclaw", "opencode", "agyDesktop", "geminiWeb")
     val viewOnlyCloseKinds: Set<String> = setOf("codexDesktop", "hermes", "kimiCode", "openclaw", "opencode", "agyDesktop", "geminiWeb")

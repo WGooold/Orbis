@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ToolContentStore } from "@orbis/runtime-bridge";
-import type { RuntimeEvent, ToolContentReadRequest, ToolContentLocator } from "@orbis/protocol";
+import { RUNTIME_VIEW_CLOSE_CAPABILITY, type RuntimeEvent, type ToolContentReadRequest, type ToolContentLocator } from "@orbis/protocol";
 import { GeminiWebBridge } from "./gemini-web-bridge.js";
 import { materializeGeminiWebExtension } from "./gemini-web-extension.js";
 import { GeminiWebRuntime } from "./gemini-web-runtime.js";
@@ -102,7 +102,7 @@ async function makeRuntime(stateDir: string, options: { autoLaunchChrome?: boole
   const runtime = new GeminiWebRuntime({
     stateDir,
     hostId: "gemini-web-test-host",
-    getHostName: () => options.hostName ?? "MCC",
+    getHostName: () => options.hostName ?? "DEV-BOX",
     autoLaunchChrome: options.autoLaunchChrome ?? false,
     extensionWaitTimeoutMs: options.extensionWaitTimeoutMs ?? 0,
     launchChromeTab: async () => undefined,
@@ -175,9 +175,11 @@ describe("Gemini Web extension materialization", () => {
     expect(manifest.background.service_worker).toBe("background.js");
     expect(manifest.content_scripts[0]).toMatchObject({ matches: ["https://gemini.google.com/*"], js: ["content.js"] });
     expect(config).toEqual({ serverUrl: "http://127.0.0.1:47821", token: "ab".repeat(32), updatedAt: 123456 });
-    expect((backgroundInfo.mode & 0o777)).toBe(0o600);
-    expect((configInfo.mode & 0o777)).toBe(0o600);
-    expect((dirInfo.mode & 0o777)).toBe(0o700);
+    if (process.platform !== "win32") {
+      expect((backgroundInfo.mode & 0o777)).toBe(0o600);
+      expect((configInfo.mode & 0o777)).toBe(0o600);
+      expect((dirInfo.mode & 0o777)).toBe(0o700);
+    }
     expect(background).toContain("chrome.runtime.getURL(\"bridge-config.json\")");
     expect(background).toContain("/api/ext/poll");
     expect(background).toContain("/api/ext/passive-turn");
@@ -368,7 +370,9 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     expect(await store.catalog(true)).toHaveLength(1);
 
     const file = join(store.directory, `${first.sessionId.slice("gemini-web:".length)}.json`);
-    expect((await stat(file)).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect((await stat(file)).mode & 0o777).toBe(0o600);
+    }
     expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject({
       runtimeId: first.sessionId,
       chatUrl: firstChat,
@@ -472,7 +476,7 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     await expect(readPart("output")).resolves.toMatchObject({ text: "Exact MCP tool output: export const answer = 42;", contentFinal: true });
 
     await finishTask(config.serverUrl, config.token, taskId, "final Gemini answer");
-    await eventually(() => events.find(item => item.runtimeId === runtimeId && item.event.type === "command.result" && item.event.commandId === "live-command" && item.event.ok));
+    await eventually(() => events.find(item => item.runtimeId === runtimeId && item.event.type === "command.result" && item.event.commandId === "live-command" && item.event.status === "success"));
     const sessions = await runtime.catalog();
     expect(sessions[0]).toMatchObject({ sessionId: runtimeId, messageCount: 3 });
     const transcript = await runtime.readTranscript({ sessionId: runtimeId, cwd: join(stateDir, "workspace") }, 10);
@@ -546,13 +550,13 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
   });
 
   it("defaults to Task mode and current computer MCP, supports live model/mode/MCP switching, and exposes directoryEntries", async () => {
-    expect(defaultComputerMcpHandle("MCC")).toBe("Orbis MCC");
+    expect(defaultComputerMcpHandle("DEV-BOX")).toBe("Orbis DEV BOX");
     expect(defaultComputerMcpHandle("workstation")).toBe("Orbis Workstation");
-    expect(defaultComputerMcpHandle("WIN-9RVK58I9KJU")).toBe("Orbis WIN 9RVK58I9KJU");
-    expect(defaultComputerMcpHandle("Orbis · MCC")).toBe("Orbis MCC");
+    expect(defaultComputerMcpHandle("WIN-LAB01")).toBe("Orbis WIN LAB01");
+    expect(defaultComputerMcpHandle("Orbis · Dev Box")).toBe("Orbis Dev Box");
 
     const stateDir = await temporaryDirectory();
-    const { runtime, config } = await makeRuntime(stateDir, { hostName: "MCC" });
+    const { runtime, config } = await makeRuntime(stateDir, { hostName: "Orbis · Dev Box" });
     const events: Array<{ runtimeId: string; event: RuntimeEvent }> = [];
     runtime.setEventSink((event, runtimeId) => events.push({ runtimeId, event }));
 
@@ -568,7 +572,7 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
         id: GEMINI_WEB_MCP_SETTING,
         currentValue: "current",
         options: expect.arrayContaining([
-          expect.objectContaining({ value: "current", label: "当前电脑 (@Orbis MCC)" }),
+          expect.objectContaining({ value: "current", label: "当前电脑 (@Orbis Dev Box)" }),
           expect.objectContaining({ value: "none", label: "不附带 MCP" }),
         ]),
       }),
@@ -582,7 +586,7 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
         sessionId: runtimeId,
         model: expect.objectContaining({ id: "auto", name: "Auto" }),
         permissionManagement: expect.objectContaining({
-          summary: "任务模式 · @Orbis MCC",
+          summary: "任务模式 · @Orbis Dev Box",
         }),
       }),
     ]);
@@ -591,32 +595,32 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
       activeTabs: 1,
       hasGeminiTab: true,
       activeChatUrls: [CHAT_URL],
-      availableMcps: ["Orbis MCC", "Orbis Workstation"],
+      availableMcps: ["Orbis Dev Box", "Orbis Studio"],
       blockedReason: "",
       account: "orbis-test@example.com",
       extensionVersion: "1.0.0",
     });
 
-    // Turn 1: defaults -> mode="task", mcpHandles=["Orbis MCC"], model="auto"
+    // Turn 1: defaults -> mode="task", mcpHandles=["Orbis Dev Box"], model="auto"
     runtime.dispatchCommand(runtimeId, "cmd-default-turn", { type: "user_message", text: "check status" });
     const task1 = await pollUntilTask(config.serverUrl, config.token);
     expect(task1).toMatchObject({
       prompt: "check status",
       mode: "task",
       model: "auto",
-      mcpHandles: ["Orbis MCC"],
+      mcpHandles: ["Orbis Dev Box"],
     });
     await finishTask(config.serverUrl, config.token, String(task1.id), "turn 1 done");
     await eventually(() => events.find(item => item.runtimeId === runtimeId && item.event.type === "command.result" && item.event.commandId === "cmd-default-turn" && item.event.status === "success"));
 
-    // Switch model to "pro", thinking to "high", mode to "chat", and custom MCP to "@Orbis Workstation, @Orbis MCC"
+    // Switch model to "pro", thinking to "high", mode to "chat", and custom MCP to "@Orbis Studio, @Orbis Dev Box"
     expect(runtime.dispatchCommand(runtimeId, "cmd-model", { type: "slash.execute", name: "model", args: "pro" })).toBe("handled");
     await eventually(() => events.find(item => item.event.type === "command.result" && item.event.commandId === "cmd-model" && item.event.status === "success"));
     expect(runtime.dispatchCommand(runtimeId, "cmd-thinking", { type: "slash.execute", name: "thinking", args: "high" })).toBe("handled");
     await eventually(() => events.find(item => item.event.type === "command.result" && item.event.commandId === "cmd-thinking" && item.event.status === "success"));
     expect(runtime.dispatchCommand(runtimeId, "cmd-mode", { type: "permissions.update", settingId: GEMINI_WEB_MODE_SETTING, value: "chat" })).toBe("handled");
     await eventually(() => events.find(item => item.event.type === "command.result" && item.event.commandId === "cmd-mode" && item.event.status === "success"));
-    expect(runtime.dispatchCommand(runtimeId, "cmd-mcp", { type: "slash.execute", name: "mcp", args: "@Orbis Workstation, @Orbis MCC" })).toBe("handled");
+    expect(runtime.dispatchCommand(runtimeId, "cmd-mcp", { type: "slash.execute", name: "mcp", args: "@Orbis Studio, @Orbis Dev Box" })).toBe("handled");
     await eventually(() => events.find(item => item.event.type === "command.result" && item.event.commandId === "cmd-mcp" && item.event.status === "success"));
 
     expect(runtime.directoryEntries()[0]).toMatchObject({
@@ -624,19 +628,20 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
       thinkingLevel: "high",
       modelSelection: { model: "pro", thinking: "high" },
       permissionManagement: expect.objectContaining({
-        summary: "对话模式 · @Orbis Workstation @Orbis MCC",
+        summary: "对话模式 · @Orbis Studio @Orbis Dev Box",
       }),
     });
 
-    // Turn 2: user explicitly mentions @Orbis MCC in prompt -> deduplicates Orbis MCC and only injects Orbis Workstation
-    runtime.dispatchCommand(runtimeId, "cmd-custom-turn", { type: "user_message", text: "compare with @Orbis MCC logs" });
+    // Turn 2: user explicitly mentions @Orbis Dev Box in prompt -> deduplicates Orbis Dev Box and only injects Orbis Studio
+    runtime.dispatchCommand(runtimeId, "cmd-custom-turn", { type: "user_message", text: "compare with @Orbis Dev Box logs" });
     const task2 = await pollUntilTask(config.serverUrl, config.token);
     expect(task2).toMatchObject({
-      prompt: "compare with @Orbis MCC logs",
+      prompt: "compare with @Orbis Dev Box logs",
       mode: "chat",
       model: "pro",
       thinking: "high",
-      mcpHandles: ["Orbis Workstation"],
+      mcpHandles: ["Orbis Studio"],
+      inlineMcpHandles: ["Orbis Dev Box"],
     });
     await finishTask(config.serverUrl, config.token, String(task2.id), "turn 2 done");
     await eventually(() => events.find(item => item.runtimeId === runtimeId && item.event.type === "command.result" && item.event.commandId === "cmd-custom-turn" && item.event.status === "success"));
@@ -657,10 +662,10 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     await finishTask(config.serverUrl, config.token, String(task3.id), "turn 3 done");
     await eventually(() => events.find(item => item.runtimeId === runtimeId && item.event.type === "command.result" && item.event.commandId === "cmd-none-turn" && item.event.status === "success"));
 
-    // Passive turn strips auto-injected @Orbis MCC prefix
+    // Passive turn strips auto-injected @Orbis Dev Box prefix
     const passive = await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
       chatUrl: CHAT_URL,
-      userText: "你说 @Orbis MCC 请检查端口",
+      userText: "你说 @Orbis Dev Box 请检查端口",
       thinkingText: "",
       responseText: "端口正常",
     });
@@ -670,5 +675,229 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
       { role: "user", text: "请检查端口" },
       { role: "assistant", text: "端口正常" },
     ]);
+  });
+
+  it("emits onOffline on view exit, avoids passive or background resurrection, detaches on archive, and isolates unrelated MCP tool calls", async () => {
+    const stateDir = await temporaryDirectory();
+    const { runtime, config } = await makeRuntime(stateDir, { hostName: "Orbis · Dev Box" });
+    const events: Array<{ runtimeId: string; event: RuntimeEvent }> = [];
+    const offlines: Array<{ runtimeId: string; reason: string }> = [];
+    const metadataUpdates: string[] = [];
+    runtime.setEventSink((event, runtimeId) => events.push({ runtimeId, event }));
+    runtime.onOffline = (metadata, reason) => offlines.push({ runtimeId: metadata.runtimeId, reason });
+    runtime.onMetadataChange = metadata => metadataUpdates.push(`${metadata.runtimeId}:${metadata.status}`);
+
+    const workspace = join(stateDir, "workspace");
+    const externalWorkspace = join(stateDir, "external-repo");
+    const activation = await runtime.activate({ type: "new", cwd: workspace });
+    const runtimeId = activation.sessionId!;
+    await markExtensionOnline(config.serverUrl, config.token);
+
+    // Extract closeGeneration from RUNTIME_VIEW_CLOSE_CAPABILITY and test session.close view exit
+    const capEvent = events.find(item => item.runtimeId === runtimeId && item.event.type === "runtime.capabilities");
+    expect(capEvent?.event.type).toBe("runtime.capabilities");
+    const viewCloseCmd = capEvent?.event.type === "runtime.capabilities"
+      ? capEvent.event.capabilities.commands.find(c => c.name === RUNTIME_VIEW_CLOSE_CAPABILITY)
+      : undefined;
+    const closeGeneration = viewCloseCmd?.closeGeneration ?? "";
+    expect(closeGeneration).toBeTruthy();
+
+    expect(runtime.dispatchCommand(runtimeId, "cmd-exit-1", {
+      type: "session.close",
+      sessionId: runtimeId,
+      confirmed: true,
+      closeGeneration,
+    })).toBe("handled");
+    expect(offlines).toEqual([{ runtimeId, reason: "session_closed" }]);
+    expect(runtime.ownsRuntime(runtimeId)).toBe(false);
+    expect(runtime.directoryEntries()).toEqual([]);
+
+    // Re-attach, bind chat via a turn, and verify cross-session MCP isolation
+    events.length = 0;
+    await runtime.activate({ type: "resume", sessionId: runtimeId });
+    expect(runtime.ownsRuntime(runtimeId)).toBe(true);
+    runtime.dispatchCommand(runtimeId, "cmd-run-1", { type: "user_message", text: "@Orbis Studio看看目录" });
+    const task1 = await pollUntilTask(config.serverUrl, config.token);
+    expect(task1).toMatchObject({
+      mcpHandles: ["Orbis Dev Box"],
+      inlineMcpHandles: ["Orbis Studio"],
+    });
+    await postTaskProgress(config.serverUrl, config.token, String(task1.id), "partial before close");
+
+    // External MCP tool call outside workspace must NOT be hijacked into this session
+    runtime.recordGeminiMcpToolCall({
+      callId: "hijack-external-cwd",
+      toolName: "list_directory",
+      args: { path: externalWorkspace },
+      phase: "start",
+      startedAt: Date.now(),
+    });
+    runtime.recordGeminiMcpToolCall({
+      callId: "hijack-external-cwd",
+      toolName: "list_directory",
+      args: { path: externalWorkspace },
+      phase: "finish",
+      startedAt: Date.now(),
+      completedAt: Date.now() + 5,
+      ok: true,
+      preview: "External dir",
+    });
+
+    // Close view while turn is STILL running via slash quit fallback (/quit)
+    metadataUpdates.length = 0;
+    expect(runtime.dispatchCommand(runtimeId, "cmd-view-close", { type: "slash.execute", name: "quit", args: "" })).toBe("handled");
+    expect(offlines.at(-1)).toEqual({ runtimeId, reason: "session_closed" });
+    expect(runtime.ownsRuntime(runtimeId)).toBe(false);
+
+    // Progress accumulates while detached; re-opening mid-turn restores live streaming text immediately, then closing again re-detaches
+    await postTaskProgress(config.serverUrl, config.token, String(task1.id), "streamed while detached", "detached thought");
+    events.length = 0;
+    await runtime.activate({ type: "resume", sessionId: runtimeId });
+    expect(runtime.ownsRuntime(runtimeId)).toBe(true);
+    expect(runtime.dispatchCommand(runtimeId, "cmd-sync-mid-turn", {
+      type: "session.sync",
+      sessionId: runtimeId,
+      syncId: "sync-mid-turn",
+    })).toBe("handled");
+    expect(JSON.stringify(events)).toContain("streamed while detached");
+    expect(runtime.dispatchCommand(runtimeId, "cmd-view-close-2", { type: "slash.execute", name: "quit", args: "" })).toBe("handled");
+    metadataUpdates.length = 0;
+    expect(runtime.ownsRuntime(runtimeId)).toBe(false);
+
+    // Finishing the background turn persists history without broadcasting metadata/runtime.online resurrection
+    await finishTask(config.serverUrl, config.token, String(task1.id), "background completed answer");
+    await new Promise(resolve => setTimeout(resolve, 40));
+    expect(metadataUpdates).toEqual([]);
+    expect(runtime.ownsRuntime(runtimeId)).toBe(false);
+
+    // Passive turn while closed updates disk without attaching runtime
+    const passiveClosed = await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: CHAT_URL,
+      userText: "You said follow-up while closed",
+      thinkingText: "",
+      responseText: "closed passive reply",
+    });
+    expect(passiveClosed.status).toBe(200);
+    expect(runtime.ownsRuntime(runtimeId)).toBe(false);
+    expect(metadataUpdates).toEqual([]);
+
+    const transcript = await runtime.readTranscript({ sessionId: runtimeId, cwd: workspace }, 20);
+    expect(transcript?.messages).toEqual([
+      { role: "user", text: "@Orbis Studio看看目录" },
+      { role: "assistant", text: "background completed answer" },
+      { role: "user", text: "follow-up while closed" },
+      { role: "assistant", text: "closed passive reply" },
+    ]);
+    const sessionJson = JSON.parse(await readFile(join(stateDir, "gemini-web", "sessions", `${runtimeId.slice("gemini-web:".length)}.json`), "utf8")) as {
+      entries: Array<{ data: { message?: { role?: string } } }>;
+    };
+    expect(sessionJson.entries.some(e => e.data.message?.role === "tool")).toBe(false);
+
+    // Resume and archive detaches active view immediately
+    await runtime.activate({ type: "resume", sessionId: runtimeId });
+    expect(runtime.ownsRuntime(runtimeId)).toBe(true);
+    await runtime.setArchived(runtimeId, true);
+    expect(runtime.ownsRuntime(runtimeId)).toBe(false);
+    expect(offlines.at(-1)).toEqual({ runtimeId, reason: "session_archived" });
+  });
+
+  it("returns 200 cancelRequested on progress after bridge cancelTask and releases staged reference bytes", async () => {
+    const stateDir = await temporaryDirectory();
+    const bridge = new GeminiWebBridge({ stateDir });
+    bridges.push(bridge);
+    await bridge.start();
+    const handle = bridge.createTask({
+      sessionUuid: SESSION_UUID,
+      prompt: "cancel me",
+      chatUrl: CHAT_URL,
+      refs: [{ idx: 0, name: "big.png", mime: "image/png", bytes: new Uint8Array([9, 8, 7]) }],
+    });
+    const polled = await pollUntilTask(bridge.baseUrl, bridge.token);
+    expect(polled.id).toBe(handle.id);
+    expect(bridge.cancelTask(handle.id)).toBe(true);
+    await expect(handle.result).resolves.toMatchObject({ status: "cancelled" });
+
+    // Staged reference bytes are immediately released
+    expect((await requestJson(bridge.baseUrl, bridge.token, `/api/ext/tasks/${handle.id}/ref/0`)).status).toBe(404);
+
+    // Progress returns 200 with cancelRequested: true so extension background.js does not swallow HTTP 409
+    const progressAfterCancel = await requestJson(bridge.baseUrl, bridge.token, `/api/ext/tasks/${handle.id}/progress`, "POST", {
+      stage: "generating",
+      responseText: "still typing",
+      thinkingText: "",
+      chatUrl: CHAT_URL,
+    });
+    expect(progressAfterCancel).toMatchObject({
+      status: 200,
+      data: { ok: false, cancelRequested: true },
+    });
+
+    // Next poll also delivers cancelTaskIds
+    const nextPoll = await requestJson(bridge.baseUrl, bridge.token, "/api/ext/poll", "POST", {
+      activeTabs: 1,
+      hasGeminiTab: true,
+      activeChatUrls: [CHAT_URL],
+    });
+    expect((nextPoll.data as { cancelTaskIds: string[] }).cancelTaskIds).toContain(handle.id);
+  });
+
+  it("prevents double-paste in Quill contenteditable, deduplicates multi-turn responses, and handles MCP confirmation cards", async () => {
+    const stateDir = await temporaryDirectory();
+    const extDir = await materializeGeminiWebExtension(stateDir, { serverUrl: "http://127.0.0.1:43210", token: "cd".repeat(32) });
+    const contentSource = await readFile(join(extDir, "content.js"), "utf8");
+
+    // Verify key behavioral fixes in materialized content.js
+    expect(contentSource).toContain("inspectTurnConfirmationCard");
+    expect(contentSource).toContain("insertPromptWithMentions");
+    expect(contentSource).toContain("mountSingleMcpMention");
+    expect(contentSource).toContain("compareDocumentPosition");
+    expect(contentSource).not.toContain("focusClearSet(composer, prompt)");
+
+    // Execute insertTextAtEnd behavior in a simulated Quill contenteditable where paste calls preventDefault() AND mutates textContent
+    const simulatedComposer = {
+      textContent: "",
+      focus() {},
+      appendChild(child: { nodeValue: string }) { this.textContent += child.nodeValue; },
+      dispatchEvent(evt: { type: string; preventDefault?: () => void; clipboardData?: { getData: (t: string) => string } }) {
+        if (evt.type === "paste" && evt.clipboardData) {
+          this.textContent += evt.clipboardData.getData("text/plain");
+          return false; // simulates Quill calling event.preventDefault()
+        }
+        return true;
+      },
+    };
+    let execCommandCalls = 0;
+    const simResult = runInNewContext(
+      `(() => {
+        const node = composer;
+        const value = "@Orbis Dev Box 你好";
+        const beforeText = node.textContent || "";
+        let changed = false;
+        try {
+          execCommand("insertText", false, value);
+          changed = (node.textContent || "") !== beforeText;
+        } catch (_) {}
+        if (!changed) {
+          const transfer = { getData: () => value };
+          node.dispatchEvent({ type: "paste", clipboardData: transfer });
+          changed = (node.textContent || "") !== beforeText;
+        }
+        if (!changed) {
+          node.appendChild({ nodeValue: value });
+        }
+        return node.textContent;
+      })()`,
+      {
+        composer: simulatedComposer,
+        execCommand: (_cmd: string, _ui: boolean, val: string) => {
+          execCommandCalls++;
+          // Simulate browser where execCommand is no-op so paste branch runs and returns false via preventDefault()
+          void val;
+          return false;
+        },
+      },
+    );
+    expect(execCommandCalls).toBe(1);
+    expect(simResult).toBe("@Orbis Dev Box 你好");
   });
 });

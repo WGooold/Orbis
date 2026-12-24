@@ -3462,7 +3462,8 @@ final class HostConnection: ObservableObject {
         let headlessRetry = [kimiCodeKind, kimiCodeDesktopKind, "agyDesktop", "agy", "openclaw", "geminiWeb"].contains(kind ?? "") ||
             launch.resumed?.hasPrefix("agy-desktop:") == true ||
             launch.resumed?.hasPrefix("agy:") == true ||
-            launch.resumed?.hasPrefix("openclaw:") == true
+            launch.resumed?.hasPrefix("openclaw:") == true ||
+            launch.resumed?.hasPrefix("gemini-web:") == true
         activateTarget(target, sessionId: launch.resumed ?? "new", spawnMode: headlessRetry ? "headless" : launch.spawnModeOverride,
                        displayTitle: launch.title, codexLaunchMode: launch.codexLaunchMode)
     }
@@ -3706,7 +3707,9 @@ final class HostConnection: ObservableObject {
     @discardableResult
     func executeSlash(_ name: String, args: String = "", composerDraft: String? = nil) -> Bool {
         if name == "quit", args.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let runtime = selectedRuntime {
-            return closeRuntimes([runtime.runtimeId], cardOnly: false).contains(runtime.runtimeId)
+            let plan = closePlan([runtime.runtimeId])
+            guard !plan.requiresConfirmation else { return false }
+            return closeRuntimes([runtime.runtimeId], plan: plan, confirmed: false, cardOnly: false).contains(runtime.runtimeId)
         }
         guard name != SlashCommand.closeCapability, name != SlashCommand.viewCloseCapability else { return false }
         guard canSend, let runtime = selectedRuntime,

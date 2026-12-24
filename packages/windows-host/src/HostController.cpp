@@ -3380,7 +3380,13 @@ void HostController::openAgent(const QString &kind) {
             (kind == "kimiCode" && (!kimiCodeAvailable() || !kimiCodeEnabled())) ||
             (kind == "kimiCodeDesktop" && (!kimiDesktopSupported() || !agentEnabled(kind)))) return;
         const auto label = kind == "kimiCode" ? "Kimi Code Web" : kind == "kimiCodeDesktop" ? "Kimi Code Desktop" : kind == "opencode" ? "OpenCode" : kind == "hermes" ? "Hermes Agent" : kind == "agy" ? "Antigravity CLI" : kind == "geminiWeb" ? "Gemini Web" : "OpenClaw";
-        command("openAgent", {{"kind", kind}}, [this, label](const QJsonValue &) { setMessage(QString("%1 已接入").arg(label)); });
+        command("openAgent", {{"kind", kind}}, [this, kind, label](const QJsonValue &) {
+            if (kind == "geminiWeb" && m_geminiWeb.value("state").toString() != "attached") {
+                setMessage("已打开 Gemini 网页");
+                return;
+            }
+            setMessage(QString("%1 已接入").arg(label));
+        });
         return;
     }
     command("openAgent", {{"kind", kind}});
