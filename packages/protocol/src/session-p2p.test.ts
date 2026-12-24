@@ -309,4 +309,29 @@ describe("ADR-0122 Session P2P KCP & signaling contracts", () => {
     }
     expect(kcp.isDeadLink).toBe(true);
   });
+
+  it("accepts >32 negotiated hostFeatures/deviceFeatures in device.ready and device.features without rejecting host.p2p.v1", () => {
+    const fortyFeatures = Array.from({ length: 38 }, (_, i) => `feature.cap${i}.v1`).concat([
+      "host.p2p.v1",
+      "agent.dshDesktop",
+    ]);
+    const devFeaturesParsed = DeviceE2ePayloadSchema.safeParse({
+      type: "device.features",
+      protocolVersion: PROTOCOL_VERSION,
+      features: fortyFeatures,
+    });
+    expect(devFeaturesParsed.success).toBe(true);
+
+    const readyParsed = RelayToDeviceMessageSchema.safeParse({
+      type: "device.ready",
+      protocolVersion: PROTOCOL_VERSION,
+      deviceId: "dev-1",
+      notificationEpoch: null,
+      runtimes: [],
+      agents: ["pi", "codex"],
+      hostFeatures: fortyFeatures,
+      deviceFeatures: fortyFeatures,
+    });
+    expect(readyParsed.success).toBe(true);
+  });
 });

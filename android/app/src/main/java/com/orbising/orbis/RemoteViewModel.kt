@@ -182,6 +182,7 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
                 }
             },
         )
+        connection.setAppForeground(feedbackForeground)
         synchronized(lock) { connections[pairing.hostId] = connection }
         hostStates.update { it + (pairing.hostId to connection.state.value.withoutShareTransfers()) }
         pairingOrder.value = pairings.hosts()
@@ -244,10 +245,10 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
             active()?.remoteDesktop?.stopSession(sendStop = true, preservePreferences = true)
             active()?.dismissBrowse(forDownload = true)
             active()?.clearFeedbackScope()
-            active()?.setFeedbackVisible(false)
+            active()?.setFeedbackVisible(false, appForeground = feedbackForeground)
         }
         activeHostId.value = resolved
-        active()?.setFeedbackVisible(feedbackForeground)
+        active()?.setFeedbackVisible(feedbackForeground, appForeground = feedbackForeground)
         pairings.setActiveHostId(resolved)
     }
 
@@ -811,8 +812,16 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun setTransferFeedbackScope(downloads: Boolean, uploadIds: Set<String> = emptySet()) = active()?.setTransferFeedbackScope(downloads, uploadIds)
     fun setFeedbackVisible(visible: Boolean) {
         feedbackForeground = visible
-        active()?.setFeedbackVisible(visible)
-        if (!visible) active()?.browserPreview?.close()
+        val allConnections = synchronized(lock) { connections.values.toList() }
+        val currentActive = active()
+        for (conn in allConnections) {
+            if (conn === currentActive) {
+                conn.setFeedbackVisible(visible, appForeground = visible)
+            } else {
+                conn.setAppForeground(visible)
+            }
+        }
+        if (!visible) currentActive?.browserPreview?.close()
     }
     fun dismissToast(key: String) = active()?.dismissToast(key)
     fun showShortFeedback(message: String, key: String, action: FeedbackAction? = null) = active()?.showShortFeedback(message, key, action)

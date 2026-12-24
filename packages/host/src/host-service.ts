@@ -121,9 +121,7 @@ import {
   HOST_FEATURE_RESOURCES,
   HOST_FEATURE_SHARED_WORKSPACE,
   HOST_FEATURE_REMOTE_DESKTOP,
-  HOST_FEATURE_DESKTOP_LOSSLESS,
   HOST_FEATURE_SESSION_P2P,
-  HOST_FEATURE_UDP_DPLPMTUD,
   REMOTE_DESKTOP_BINARY_RUNTIME_ID,
   MESSAGE_FILE_PREFIX,
   DEVICE_FEATURE_EXPLICIT_TUI,
@@ -3137,9 +3135,7 @@ export class HostService {
         HOST_FEATURE_RESOURCES,
         HOST_FEATURE_SHARED_WORKSPACE,
         HOST_FEATURE_REMOTE_DESKTOP,
-        HOST_FEATURE_DESKTOP_LOSSLESS,
         HOST_FEATURE_SESSION_P2P,
-        HOST_FEATURE_UDP_DPLPMTUD,
         ...(this.#options.preferAutoSessionSpawn === true ? [HOST_FEATURE_SESSION_SPAWN_AUTO] : []),
         DEVICE_FEATURE_EXPLICIT_TUI,
         DEVICE_FEATURE_MESSAGE_RENDER,
@@ -3158,7 +3154,7 @@ export class HostService {
         ...(this.#kimi[KIMI_DESKTOP_KIND] || this.#options.createKimiCodeRuntime && this.#options.kimiCodeDesktopSupported === true ? [DEVICE_FEATURE_KIMI_CODE_DESKTOP] : []),
       ],
       sessionConfiguration: 1,
-      ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || features.has(HOST_FEATURE_DESKTOP_LOSSLESS) || features.has(HOST_FEATURE_SESSION_P2P) || features.has(HOST_FEATURE_UDP_DPLPMTUD) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && (features.has(HOST_FEATURE_BOT) || features.has(HOST_FEATURE_BOT_DISPATCH_POOL) || features.has(HOST_FEATURE_BOT_CONNECTORS) || features.has(HOST_FEATURE_BOT_SCHEDULES)))) ? { deviceFeatures: [...features] } : {}),
+      ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || features.has(HOST_FEATURE_SESSION_P2P) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && (features.has(HOST_FEATURE_BOT) || features.has(HOST_FEATURE_BOT_DISPATCH_POOL) || features.has(HOST_FEATURE_BOT_CONNECTORS) || features.has(HOST_FEATURE_BOT_SCHEDULES)))) ? { deviceFeatures: [...features] } : {}),
     };
   }
 
@@ -3300,6 +3296,7 @@ export class HostService {
           // 只标记对端缺席：停掉这条路的 RTT 探针（否则每两秒换回一条回绝），
           // 日志每段离线只报一次；手机在中继上重新发来任何帧即解除。
           const freshAbsence = this.#links.get(targetDeviceId)?.markPeerAbsent("relay") ?? false;
+          this.#sessionP2pManager.handleRelayPeerAbsent(targetDeviceId);
           if (failed > 0 || freshAbsence) {
             this.#options.log?.(`设备 ${targetDeviceId} 不在中继上${failed > 0 ? `：终止 ${failed} 条下载` : ""}`);
           }

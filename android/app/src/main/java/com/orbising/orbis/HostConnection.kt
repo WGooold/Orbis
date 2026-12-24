@@ -170,6 +170,7 @@ internal class HostConnection(
     val hostId: String get() = pairing.hostId
     private val relay = RelayClient(
         bindPhysicalSocket = { sock -> bindUdpSocketToPhysicalNetwork(application, sock) },
+        bindPhysicalIpv6Socket = { sock -> bindSecondaryPhysicalIpv6UdpSocket(application, sock) },
         resolveOnPhysicalNetwork = { host ->
             runCatching { findBestPhysicalNetwork(application)?.getByName(host) }.getOrNull()
         },
@@ -211,6 +212,7 @@ internal class HostConnection(
         },
         relayUrlProvider = { pairing.relayUrl },
         bindPhysicalSocket = { sock -> bindUdpSocketToPhysicalNetwork(application, sock) },
+        bindPhysicalIpv6Socket = { sock -> bindSecondaryPhysicalIpv6UdpSocket(application, sock) },
         resolveOnPhysicalNetwork = { host ->
             runCatching { findBestPhysicalNetwork(application)?.getByName(host) }.getOrNull()
         },
@@ -4431,8 +4433,11 @@ internal class HostConnection(
     }
 
     internal fun setTransferFeedbackScope(downloads: Boolean, uploadIds: Set<String>) { transferFeedbackScope = TransferFeedbackScope(downloads, uploadIds) }
-    fun setFeedbackVisible(visible: Boolean) {
-        relay.setForegroundActive(visible)
+    fun setAppForeground(foreground: Boolean) {
+        relay.setForegroundActive(foreground)
+    }
+    fun setFeedbackVisible(visible: Boolean, appForeground: Boolean = visible) {
+        relay.setForegroundActive(appForeground)
         if (!visible) {
             browserPreview.close()
             if (remoteDesktop.hasActiveOrPendingSession()) {
@@ -4924,12 +4929,7 @@ internal class HostConnection(
                     supportsCatalogScope = (incomingMessage["hostFeatures"] as? JsonArray)?.contains(JsonPrimitive("session.catalog.scope.v1")) == true
                     val supportsResources = readyAdmitsHostResources(incomingMessage)
                     val supportsWorkspace = readyAdmitsSharedWorkspace(incomingMessage)
-                    val hostFeatureSet = (incomingMessage["hostFeatures"] as? JsonArray)
-                        ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
-                        ?.toSet()
-                        .orEmpty()
-                    val hostOffersDesktop = HOST_FEATURE_REMOTE_DESKTOP in hostFeatureSet
-                    remoteDesktop.updateNegotiatedHostFeatures(hostFeatureSet)
+                    val hostOffersDesktop = (incomingMessage["hostFeatures"] as? JsonArray)?.contains(JsonPrimitive(HOST_FEATURE_REMOTE_DESKTOP)) == true
                     val supportsDesktop = readyAdmitsRemoteDesktop(incomingMessage)
                     val desktopConfirmed = supportsDesktop || !hostOffersDesktop
                     if (supportsDesktop) {
@@ -5352,8 +5352,9 @@ internal class HostConnection(
                     ) {
                         refreshSessions()
                         // 诊断目录只在连接建立时读一次：它是目录，不是需要跟帧的东西。
-                        refreshHostModel()
-                        mutableState.value.runtimes.keys.forEach { refreshAgentModel(it) }
+                        // 强制重读（force = true）：避免 onE2eStateChanged(true) 在协商前抢先注册的读订阅把协商后新 modelEpoch / supportsCatalogScope 的重读挡掉。
+                        refreshHostModel(force = true)
+                        mutableState.value.runtimes.keys.forEach { refreshAgentModel(it, force = true) }
                         autoResumeDownloads()
                     }
                     if (sessionEvent?.get("type")?.jsonPrimitive?.contentOrNull == "session.patch") forgetEvictedHistory()

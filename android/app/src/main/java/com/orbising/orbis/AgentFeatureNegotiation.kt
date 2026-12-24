@@ -9,9 +9,7 @@ internal const val AGENT_ENABLEMENT_FEATURE = "agent.enablement.v1"
 internal const val HOST_FEATURE_RESOURCES = "host.resources.v1"
 internal const val HOST_FEATURE_SHARED_WORKSPACE = "host.workspace.v1"
 internal const val HOST_FEATURE_REMOTE_DESKTOP = "host.desktop.v1"
-internal const val HOST_FEATURE_DESKTOP_LOSSLESS = "host.desktop.lossless.v1"
 internal const val HOST_FEATURE_SESSION_P2P = "host.p2p.v1"
-internal const val HOST_FEATURE_UDP_DPLPMTUD = "host.udp.pmtud.v1"
 internal const val HOST_FEATURE_BOT = "host.bot.v2"
 internal const val HOST_FEATURE_BOT_DISPATCH_POOL = "host.bot.dispatch-pool.v1"
 internal const val HOST_FEATURE_BOT_CONNECTORS = "host.bot.connectors.v1"
@@ -88,9 +86,7 @@ internal fun requestedAgentFeatures(
         (HOST_FEATURE_RESOURCES !in features || HOST_FEATURE_RESOURCES in ready.features("deviceFeatures")) &&
         (HOST_FEATURE_SHARED_WORKSPACE !in features || HOST_FEATURE_SHARED_WORKSPACE in ready.features("deviceFeatures")) &&
         (HOST_FEATURE_REMOTE_DESKTOP !in features || readyAdmitsRemoteDesktop(ready)) &&
-        (HOST_FEATURE_DESKTOP_LOSSLESS !in features || HOST_FEATURE_DESKTOP_LOSSLESS in ready.features("deviceFeatures")) &&
         (HOST_FEATURE_SESSION_P2P !in features || readyAdmitsSessionP2p(ready)) &&
-        (HOST_FEATURE_UDP_DPLPMTUD !in features || HOST_FEATURE_UDP_DPLPMTUD in ready.features("deviceFeatures")) &&
         (HOST_FEATURE_BOT !in features || readyAdmitsHostBot(ready)) &&
         (HOST_FEATURE_BOT_DISPATCH_POOL !in features || readyAdmitsHostBotDispatchPool(ready)) &&
         (HOST_FEATURE_BOT_CONNECTORS !in features || readyAdmitsHostBotConnectors(ready)) &&
