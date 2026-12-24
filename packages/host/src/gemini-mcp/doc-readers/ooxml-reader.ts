@@ -162,25 +162,157 @@ async function loadRelationships(zip: ZipArchiveReader, sourcePartPath: string):
 function findAllDescendantsByLower(node: XmlNode, lowerName: string): XmlNode[] {
   const target = lowerName.toLowerCase();
   const out: XmlNode[] = [];
-  const visit = (cur: XmlNode): void => {
-    for (const child of cur.children) {
-      if (child.kind !== "element") continue;
-      if (child.localName.toLowerCase() === target) out.push(child);
-      visit(child);
+  const stack: XmlNode[] = [];
+  for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]!);
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (cur.kind !== "element") continue;
+    if (cur.localName.toLowerCase() === target) out.push(cur);
+    for (let i = cur.children.length - 1; i >= 0; i--) stack.push(cur.children[i]!);
+  }
+  return out;
+}
+
+/**
+ * OOXML Markup Compatibility: expand <mc:AlternateContent> using only its first non-empty
+ * <mc:Choice> (or <mc:Fallback> when Choice is absent/empty) so content is neither dropped
+ * nor duplicated from both branches.
+ */
+function unwrapAlternateContent(nodes: readonly XmlNode[]): XmlNode[] {
+  const out: XmlNode[] = [];
+  const stack: XmlNode[] = [];
+  for (let i = nodes.length - 1; i >= 0; i--) stack.push(nodes[i]!);
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.kind === "element" && node.localName.toLowerCase() === "alternatecontent") {
+      const branches = node.children.filter((c): c is XmlNode => c.kind === "element");
+      const choices = branches.filter((b) => b.localName.toLowerCase() === "choice");
+      const fallbacks = branches.filter((b) => b.localName.toLowerCase() === "fallback");
+      let chosen: XmlNode | undefined;
+      for (const branch of choices) {
+        if (branch.children.some((c) => c.kind === "element")) {
+          chosen = branch;
+          break;
+        }
+      }
+      if (!chosen) {
+        for (const branch of fallbacks) {
+          if (branch.children.some((c) => c.kind === "element")) {
+            chosen = branch;
+            break;
+          }
+        }
+      }
+      if (!chosen) chosen = choices[0] ?? fallbacks[0];
+      if (chosen) {
+        for (let i = chosen.children.length - 1; i >= 0; i--) stack.push(chosen.children[i]!);
+      }
+      continue;
     }
-  };
-  visit(node);
+    out.push(node);
+  }
+  return out;
+}
+
+function shiftSharedFormula(formula: string, rowDelta: number, colDelta: number): string {
+  let out = "";
+  let i = 0;
+  while (i < formula.length) {
+    const ch = formula[i]!;
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < formula.length) {
+        if (formula[j] === '"') {
+          if (formula[j + 1] === '"') {
+            j += 2;
+            continue;
+          }
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      out += formula.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < formula.length) {
+        if (formula[j] === "'") {
+          if (formula[j + 1] === "'") {
+            j += 2;
+            continue;
+          }
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      out += formula.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === "[") {
+      let j = i + 1;
+      while (j < formula.length && formula[j] !== "]") j += 1;
+      if (j < formula.length) j += 1;
+      out += formula.slice(i, j);
+      i = j;
+      continue;
+    }
+    const prev = i > 0 ? formula[i - 1]! : "";
+    if (!/[A-Za-z0-9_]/.test(prev)) {
+      const m = /^(\$?)([A-Za-z]{1,3})(\$?)(\d+)/.exec(formula.slice(i));
+      if (m) {
+        const whole = m[0]!;
+        const colDollar = m[1]!;
+        const colLetters = m[2]!;
+        const rowDollar = m[3]!;
+        const rowDigits = m[4]!;
+        const after = formula[i + whole.length] ?? "";
+        if (!/[A-Za-z0-9_(!]/.test(after)) {
+          let colNumber = 0;
+          const upper = colLetters.toUpperCase();
+          for (let k = 0; k < upper.length; k++) {
+            colNumber = colNumber * 26 + (upper.charCodeAt(k) - 64);
+          }
+          const baseCol = colNumber - 1;
+          const baseRow = Number.parseInt(rowDigits, 10);
+          const targetCol = colDollar ? baseCol : baseCol + colDelta;
+          const targetRow = rowDollar ? baseRow : baseRow + rowDelta;
+          if (
+            !Number.isFinite(targetCol) ||
+            !Number.isFinite(targetRow) ||
+            targetCol < 0 ||
+            targetCol > 16383 ||
+            targetRow < 1 ||
+            targetRow > 1_048_576
+          ) {
+            out += "#REF!";
+          } else {
+            out += `${colDollar}${columnIndexToLetters(targetCol)}${rowDollar}${targetRow}`;
+          }
+          i += whole.length;
+          continue;
+        }
+      }
+    }
+    out += ch;
+    i += 1;
+  }
   return out;
 }
 
 function findFirstDescendantByLower(node: XmlNode, lowerName: string): XmlNode | undefined {
   const target = lowerName.toLowerCase();
-  const stack: XmlNode[] = [...node.children];
+  const stack: XmlNode[] = [];
+  for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]!);
   while (stack.length > 0) {
-    const cur = stack.shift()!;
+    const cur = stack.pop()!;
     if (cur.kind !== "element") continue;
     if (cur.localName.toLowerCase() === target) return cur;
-    if (cur.children.length > 0) stack.unshift(...cur.children);
+    for (let i = cur.children.length - 1; i >= 0; i--) stack.push(cur.children[i]!);
   }
   return undefined;
 }
@@ -275,7 +407,10 @@ function extractChartTitle(titleNode: XmlNode): string {
   return text;
 }
 
-function extractChartPoints(node: XmlNode): Map<number, string> {
+const MAX_CHART_SERIES = 64;
+const MAX_CHART_POINTS = 256;
+
+function extractChartPoints(node: XmlNode, onTruncated?: () => void): Map<number, string> {
   const map = new Map<number, string>();
   const points = findAllDescendants(node, "pt");
   let seq = 0;
@@ -284,6 +419,10 @@ function extractChartPoints(node: XmlNode): Map<number, string> {
     const parsedIdx = idxAttr !== undefined ? Number.parseInt(idxAttr, 10) : seq;
     const idx = Number.isFinite(parsedIdx) && parsedIdx >= 0 ? parsedIdx : seq;
     seq = idx + 1;
+    if (!map.has(idx) && map.size >= MAX_CHART_POINTS) {
+      onTruncated?.();
+      break;
+    }
     const valueNode = findFirstDescendant(pt, "v") ?? findFirstDescendant(pt, "t");
     const value = (valueNode ? collectText(valueNode) : collectText(pt)).trim();
     map.set(idx, value);
@@ -319,9 +458,15 @@ export function parseOoxmlChartMarkdown(chartXml: string): string {
     readonly values: Map<number, string>;
   }
 
+  let chartTruncated = false;
+  const markTruncated = (): void => {
+    chartTruncated = true;
+  };
+
   const seriesList: SeriesData[] = [];
   const serNodes = findAllDescendants(doc, "ser");
-  for (let i = 0; i < serNodes.length; i++) {
+  if (serNodes.length > MAX_CHART_SERIES) markTruncated();
+  for (let i = 0; i < Math.min(serNodes.length, MAX_CHART_SERIES); i++) {
     const ser = serNodes[i]!;
     const txNode = findFirstDescendant(ser, "tx");
     let name = "";
@@ -334,8 +479,8 @@ export function parseOoxmlChartMarkdown(chartXml: string): string {
 
     const catNode = findFirstDescendant(ser, "cat") ?? findFirstDescendant(ser, "xVal");
     const valNode = findFirstDescendant(ser, "val") ?? findFirstDescendant(ser, "yVal");
-    const categories = catNode ? extractChartPoints(catNode) : new Map<number, string>();
-    const values = valNode ? extractChartPoints(valNode) : new Map<number, string>();
+    const categories = catNode ? extractChartPoints(catNode, markTruncated) : new Map<number, string>();
+    const values = valNode ? extractChartPoints(valNode, markTruncated) : new Map<number, string>();
     seriesList.push({ name, categories, values });
   }
 
@@ -343,13 +488,17 @@ export function parseOoxmlChartMarkdown(chartXml: string): string {
   for (const s of seriesList) {
     for (const k of s.categories.keys()) categoryKeys.add(k);
   }
-  const sortedCategoryKeys = [...categoryKeys].sort((a, b) => a - b);
+  const allCategoryKeys = [...categoryKeys].sort((a, b) => a - b);
+  if (allCategoryKeys.length > MAX_CHART_POINTS) markTruncated();
+  const sortedCategoryKeys = allCategoryKeys.slice(0, MAX_CHART_POINTS);
 
   const valueKeys = new Set<number>();
   for (const s of seriesList) {
     for (const k of s.values.keys()) valueKeys.add(k);
   }
-  const sortedValueKeys = [...valueKeys].sort((a, b) => a - b);
+  const allValueKeys = [...valueKeys].sort((a, b) => a - b);
+  if (allValueKeys.length > MAX_CHART_POINTS) markTruncated();
+  const sortedValueKeys = allValueKeys.slice(0, MAX_CHART_POINTS);
 
   const tableRows: string[][] = [];
   if (seriesList.length > 0) {
@@ -381,6 +530,7 @@ export function parseOoxmlChartMarkdown(chartXml: string): string {
     const table = formatMarkdownTable(tableRows);
     if (table) parts.push(table);
   }
+  if (chartTruncated) parts.push("_… (chart points truncated)_");
   return parts.join("\n\n");
 }
 
@@ -539,7 +689,7 @@ function formatCellValue(
 }
 
 function parseCellRef(ref: string): { col: number; row: number } | undefined {
-  const m = /^\$?([A-Za-z]+)\$?(\d+)$/.exec(ref.trim());
+  const m = /^\$?([A-Za-z]{1,3})\$?([1-9]\d{0,6})$/.exec(ref.trim());
   if (!m) return undefined;
   const letters = m[1];
   const rowRaw = m[2];
@@ -551,11 +701,14 @@ function parseCellRef(ref: string): { col: number; row: number } | undefined {
   }
   col -= 1;
   const row = Number.parseInt(rowRaw, 10);
-  if (!Number.isFinite(row) || row < 1 || col < 0) return undefined;
+  if (!Number.isFinite(col) || col < 0 || col > 16383 || !Number.isFinite(row) || row < 1 || row > 1_048_576) {
+    return undefined;
+  }
   return { col, row };
 }
 
 function columnIndexToLetters(index: number): string {
+  if (!Number.isFinite(index) || index < 0 || index > 16383) return "?";
   let n = index + 1;
   let out = "";
   while (n > 0) {
@@ -672,6 +825,7 @@ function parseWorksheetXml(
   let maxCol = -1;
   if (!sheetData) return { rows, minCol: 0, maxCol: -1 };
 
+  const sharedFormulas = new Map<string, { row: number; col: number; formula: string }>();
   let implicitRow = 0;
   for (const rowNode of findChildren(sheetData, "row")) {
     const rowAttr = getAttr(rowNode, "r");
@@ -692,7 +846,19 @@ function parseWorksheetXml(
       const styleIndex = styleAttr !== undefined ? Number.parseInt(styleAttr, 10) : undefined;
 
       const formulaNode = findChildren(cellNode, "f")[0];
-      const formulaRaw = formulaNode ? collectText(formulaNode).trim() : "";
+      let formulaRaw = formulaNode ? collectText(formulaNode).trim() : "";
+      const formulaType = formulaNode ? getAttr(formulaNode, "t") : undefined;
+      const formulaSi = formulaNode ? getAttr(formulaNode, "si") : undefined;
+      if (formulaType === "shared" && formulaSi !== undefined) {
+        if (formulaRaw) {
+          sharedFormulas.set(formulaSi, { row: rowNumber, col, formula: formulaRaw });
+        } else {
+          const master = sharedFormulas.get(formulaSi);
+          if (master) {
+            formulaRaw = shiftSharedFormula(master.formula, rowNumber - master.row, col - master.col);
+          }
+        }
+      }
 
       const valueNode = findChildren(cellNode, "v")[0];
       let rawValue = valueNode ? collectText(valueNode) : "";
@@ -891,17 +1057,37 @@ function renderXlsxSheetMarkdown(
     return lines.join("\n");
   }
   const span = maxCol - data.minCol + 1;
-  const cappedSpan = Math.min(span, MAX_SHEET_OUTPUT_COLS);
-  if (span > MAX_SHEET_OUTPUT_COLS) {
-    warnings.push(`Sheet table truncated to first ${MAX_SHEET_OUTPUT_COLS} columns (${span} columns present)`);
-  }
-  const headerCols: string[] = [];
   const colIndices: number[] = [];
-  for (let i = 0; i < cappedSpan; i++) {
-    const colIdx = data.minCol + i;
-    colIndices.push(colIdx);
-    headerCols.push(columnIndexToLetters(colIdx));
+  if (span <= MAX_SHEET_OUTPUT_COLS) {
+    for (let i = 0; i < span; i++) colIndices.push(data.minCol + i);
+  } else {
+    const populatedSet = new Set<number>();
+    for (const row of selectedRows) {
+      for (const [colIdx, val] of row.cells) {
+        if (val.trim().length > 0) populatedSet.add(colIdx);
+      }
+    }
+    if (populatedSet.size === 0) {
+      for (const row of data.rows) {
+        for (const [colIdx, val] of row.cells) {
+          if (val.trim().length > 0) populatedSet.add(colIdx);
+        }
+      }
+    }
+    const sortedPopulated = [...populatedSet].sort((a, b) => a - b);
+    if (sortedPopulated.length > 0) {
+      colIndices.push(...sortedPopulated.slice(0, MAX_SHEET_OUTPUT_COLS));
+      if (sortedPopulated.length > MAX_SHEET_OUTPUT_COLS) {
+        warnings.push(
+          `Sheet table truncated to first ${MAX_SHEET_OUTPUT_COLS} populated columns (${sortedPopulated.length} populated columns across ${span} column span)`,
+        );
+      }
+    } else {
+      for (let i = 0; i < MAX_SHEET_OUTPUT_COLS; i++) colIndices.push(data.minCol + i);
+      warnings.push(`Sheet table truncated to first ${MAX_SHEET_OUTPUT_COLS} columns (${span} columns present)`);
+    }
   }
+  const headerCols = colIndices.map((colIdx) => columnIndexToLetters(colIdx));
   const tableRows: string[][] = [headerCols];
   for (const row of selectedRows) {
     tableRows.push(colIndices.map((c) => row.cells.get(c) ?? ""));
@@ -1383,7 +1569,7 @@ async function readDocxDocument(zip: ZipArchiveReader, options: NormalizedReadDo
           }
         }
       }
-      for (const child of cur.children) visit(child);
+      for (const child of unwrapAlternateContent(cur.children)) visit(child);
     };
     visit(node);
     return segments.join("");
@@ -1391,7 +1577,7 @@ async function readDocxDocument(zip: ZipArchiveReader, options: NormalizedReadDo
 
   function renderRunNode(runNode: XmlNode, deleted: boolean): string {
     const parts: string[] = [];
-    for (const child of runNode.children) {
+    for (const child of unwrapAlternateContent(runNode.children)) {
       if (child.kind !== "element") continue;
       const ln = child.localName;
       if (ln === "t") {
@@ -1429,7 +1615,9 @@ async function readDocxDocument(zip: ZipArchiveReader, options: NormalizedReadDo
   }
 
   function renderHyperlink(node: XmlNode, deleted: boolean): string {
-    const inner = node.children.map((c) => (c.kind === "element" ? renderInline(c, deleted) : "")).join("");
+    const inner = unwrapAlternateContent(node.children)
+      .map((c) => (c.kind === "element" ? renderInline(c, deleted) : ""))
+      .join("");
     const rid = getAttr(node, "r:id", "id");
     const anchor = getAttr(node, "w:anchor", "anchor");
     let href: string | undefined;
@@ -1449,13 +1637,13 @@ async function readDocxDocument(zip: ZipArchiveReader, options: NormalizedReadDo
     if (ln === "r") return renderRunNode(node, deleted);
     if (ln === "hyperlink") return renderHyperlink(node, deleted);
     if (ln === "ins") {
-      const inner = node.children.map((c) => renderInline(c, deleted)).join("");
+      const inner = unwrapAlternateContent(node.children).map((c) => renderInline(c, deleted)).join("");
       if (!ctx.includeNotes || deleted) return inner;
       const trimmed = inner.trim();
       return trimmed ? `{++${trimmed}++}` : inner;
     }
     if (ln === "del") {
-      const inner = node.children.map((c) => renderInline(c, true)).join("");
+      const inner = unwrapAlternateContent(node.children).map((c) => renderInline(c, true)).join("");
       if (!ctx.includeNotes) return "";
       const trimmed = inner.trim();
       return trimmed ? `{--${trimmed}--}` : inner;
@@ -1472,14 +1660,14 @@ async function readDocxDocument(zip: ZipArchiveReader, options: NormalizedReadDo
     }
     if (ln === "sdt") {
       const content = findFirstDescendant(node, "sdtContent");
-      return content ? content.children.map((c) => renderInline(c, deleted)).join("") : "";
+      return content ? unwrapAlternateContent(content.children).map((c) => renderInline(c, deleted)).join("") : "";
     }
-    return node.children.map((c) => renderInline(c, deleted)).join("");
+    return unwrapAlternateContent(node.children).map((c) => renderInline(c, deleted)).join("");
   }
 
   const renderParagraphText = (pNode: XmlNode): string => {
     const parts: string[] = [];
-    for (const child of pNode.children) {
+    for (const child of unwrapAlternateContent(pNode.children)) {
       if (child.kind !== "element") continue;
       if (child.localName === "pPr") continue;
       parts.push(renderInline(child, false));
@@ -1521,9 +1709,15 @@ async function readDocxDocument(zip: ZipArchiveReader, options: NormalizedReadDo
 
   const renderWordTable = (tblNode: XmlNode): string => {
     const tableRows: string[][] = [];
-    for (const tr of findChildren(tblNode, "tr")) {
+    const trNodes = unwrapAlternateContent(tblNode.children).filter(
+      (c): c is XmlNode => c.kind === "element" && c.localName === "tr",
+    );
+    for (const tr of trNodes) {
       const cells: string[] = [];
-      for (const tc of findChildren(tr, "tc")) {
+      const tcNodes = unwrapAlternateContent(tr.children).filter(
+        (c): c is XmlNode => c.kind === "element" && c.localName === "tc",
+      );
+      for (const tc of tcNodes) {
         const tcPr = findChildren(tc, "tcPr")[0];
         let span = 1;
         if (tcPr) {
@@ -1535,7 +1729,7 @@ async function readDocxDocument(zip: ZipArchiveReader, options: NormalizedReadDo
         }
         const pTexts: string[] = [];
         const collectCell = (node: XmlNode): void => {
-          for (const child of node.children) {
+          for (const child of unwrapAlternateContent(node.children)) {
             if (child.kind !== "element") continue;
             const ln = child.localName;
             if (ln === "p") {
@@ -1592,7 +1786,7 @@ async function readDocxDocument(zip: ZipArchiveReader, options: NormalizedReadDo
   };
 
   const walkBody = (container: XmlNode, currentBlocks: string[]): void => {
-    for (const child of container.children) {
+    for (const child of unwrapAlternateContent(container.children)) {
       if (child.kind !== "element") continue;
       const ln = child.localName;
       if (ln === "p") {
@@ -1734,9 +1928,9 @@ function collectPptxParagraphText(pNode: XmlNode): string {
       return;
     }
     if (ln === "pPr") return;
-    for (const child of cur.children) visit(child);
+    for (const child of unwrapAlternateContent(cur.children)) visit(child);
   };
-  for (const child of pNode.children) visit(child);
+  for (const child of unwrapAlternateContent(pNode.children)) visit(child);
   return out;
 }
 
@@ -1808,6 +2002,25 @@ function extractPptxNotesText(doc: XmlNode): string {
   return texts.join("\n");
 }
 
+function collectPptxChartRids(root: XmlNode | undefined): Set<string> {
+  const rids = new Set<string>();
+  if (!root) return rids;
+  const stack: XmlNode[] = [];
+  const rootChildren = unwrapAlternateContent(root.children);
+  for (let i = rootChildren.length - 1; i >= 0; i--) stack.push(rootChildren[i]!);
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (cur.kind !== "element") continue;
+    if (cur.localName === "chart") {
+      const rid = getAttr(cur, "r:id", "id");
+      if (rid) rids.add(rid);
+    }
+    const children = unwrapAlternateContent(cur.children);
+    for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]!);
+  }
+  return rids;
+}
+
 async function getPptxSlideEntries(zip: ZipArchiveReader): Promise<string[]> {
   const ordered: string[] = [];
   const seen = new Set<string>();
@@ -1858,7 +2071,6 @@ interface PptxNotesInfo {
 async function loadPptxSlideNotes(
   zip: ZipArchiveReader,
   slideRels: RelationshipMap,
-  page: number,
 ): Promise<PptxNotesInfo> {
   let target: string | undefined;
   for (const rel of slideRels.list) {
@@ -1867,10 +2079,6 @@ async function loadPptxSlideNotes(
       target = actualEntry(zip, rel.target);
       if (target) break;
     }
-  }
-  if (!target) {
-    const fallback = actualEntry(zip, `ppt/notesSlides/notesSlide${page}.xml`);
-    if (fallback) target = fallback;
   }
   if (!target) return { text: "", found: false };
   try {
@@ -1959,27 +2167,45 @@ async function readPptxDocument(zip: ZipArchiveReader, options: NormalizedReadDo
       try {
         const xml = await zip.readEntryText(entry);
         const doc = parseXmlDocument(xml);
-        for (const sp of findAllDescendants(doc, "sp")) {
+        const allNodes: XmlNode[] = [];
+        const spTree = findFirstDescendant(doc, "spTree");
+        if (spTree) {
+          const stack: XmlNode[] = [];
+          const rootChildren = unwrapAlternateContent(spTree.children);
+          for (let i = rootChildren.length - 1; i >= 0; i--) stack.push(rootChildren[i]!);
+          while (stack.length > 0) {
+            const cur = stack.pop()!;
+            if (cur.kind !== "element") continue;
+            allNodes.push(cur);
+            const children = unwrapAlternateContent(cur.children);
+            for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]!);
+          }
+        }
+        for (const sp of allNodes) {
+          if (sp.localName !== "sp") continue;
           const ph = findFirstDescendant(sp, "ph");
           const phType = ph ? (getAttr(ph, "type") ?? "").toLowerCase() : "";
           if (phType !== "title" && phType !== "ctrtitle") continue;
           const txBody = findFirstDescendant(sp, "txBody");
           if (!txBody) continue;
           const parts: string[] = [];
-          for (const p of findChildren(txBody, "p")) {
+          for (const p of unwrapAlternateContent(txBody.children)) {
+            if (p.kind !== "element" || p.localName !== "p") continue;
             const t = collectPptxParagraphText(p).replace(/\s+/g, " ").trim();
             if (t) parts.push(t);
           }
           title = parts.join(" ").trim();
           if (title) break;
         }
-        imageCount = findAllDescendants(doc, "pic").length;
+        imageCount = allNodes.filter((n) => n.localName === "pic").length;
         const rels = await loadRelationships(zip, entry);
+        const referencedChartRids = collectPptxChartRids(spTree);
         chartCount = rels.list.filter((r) => {
           const lowType = r.type.toLowerCase();
-          return lowType.endsWith("/chart") || /\/charts\/chart/i.test(r.rawTarget);
+          const isChartRel = lowType.endsWith("/chart") || /\/charts\/chart/i.test(r.rawTarget);
+          return isChartRel && referencedChartRids.has(r.id);
         }).length;
-        const notesInfo = await loadPptxSlideNotes(zip, rels, page);
+        const notesInfo = await loadPptxSlideNotes(zip, rels);
         hasNotes = notesInfo.text.trim().length > 0;
       } catch {
         zip.throwIfAborted();
@@ -2021,12 +2247,16 @@ async function readPptxDocument(zip: ZipArchiveReader, options: NormalizedReadDo
     const doc = parseXmlDocument(xml);
     const rels = await loadRelationships(zip, entry);
 
-    // Preload chart markdown linked via slide relationships.
+    const spTree = findFirstDescendant(doc, "spTree");
+    const referencedChartRids = collectPptxChartRids(spTree);
+
+    // Preload chart markdown linked via slide relationships (only those referenced by the
+    // unwrapped shape tree so unselected mc:Fallback charts are never rendered).
     const chartByRelId = new Map<string, StoredChart>();
     const chartList: StoredChart[] = [];
     const seenChartEntries = new Set<string>();
     for (const rel of rels.list) {
-      if (!rel.target) continue;
+      if (!rel.target || !referencedChartRids.has(rel.id)) continue;
       const lowType = rel.type.toLowerCase();
       if (!lowType.endsWith("/chart") && !/\/charts\/chart/i.test(rel.target)) continue;
       const actual = actualEntry(zip, rel.target);
@@ -2067,7 +2297,7 @@ async function readPptxDocument(zip: ZipArchiveReader, options: NormalizedReadDo
     const processShape = (shape: XmlNode): void => {
       const ln = shape.localName;
       if (ln === "grpSp") {
-        const children = shape.children.filter(
+        const children = unwrapAlternateContent(shape.children).filter(
           (c): c is XmlNode =>
             c.kind === "element" && (c.localName === "sp" || c.localName === "graphicFrame" || c.localName === "pic" || c.localName === "grpSp"),
         );
@@ -2107,7 +2337,8 @@ async function readPptxDocument(zip: ZipArchiveReader, options: NormalizedReadDo
         const txBody = findFirstDescendant(shape, "txBody");
         if (!txBody) return;
         const paragraphTexts: string[] = [];
-        for (const p of findChildren(txBody, "p")) {
+        for (const p of unwrapAlternateContent(txBody.children)) {
+          if (p.kind !== "element" || p.localName !== "p") continue;
           const text = collectPptxParagraphText(p).trim();
           if (!text) continue;
           if (phType === "title" || phType === "ctrtitle") {
@@ -2130,9 +2361,8 @@ async function readPptxDocument(zip: ZipArchiveReader, options: NormalizedReadDo
       }
     };
 
-    const spTree = findFirstDescendant(doc, "spTree");
     if (spTree) {
-      const shapes = spTree.children.filter(
+      const shapes = unwrapAlternateContent(spTree.children).filter(
         (c): c is XmlNode =>
           c.kind === "element" && (c.localName === "sp" || c.localName === "graphicFrame" || c.localName === "pic" || c.localName === "grpSp"),
       );
@@ -2140,16 +2370,17 @@ async function readPptxDocument(zip: ZipArchiveReader, options: NormalizedReadDo
       for (const shape of shapes) processShape(shape);
     }
 
-    // Append any linked charts not already rendered inline via a graphicFrame.
-    for (const chart of chartList) {
-      if (!renderedCharts.has(chart.entry)) {
+    // Append any referenced linked charts not already rendered inline via a graphicFrame.
+    for (const rid of referencedChartRids) {
+      const chart = chartByRelId.get(rid);
+      if (chart && !renderedCharts.has(chart.entry)) {
         renderedCharts.add(chart.entry);
         bodyBlocks.push(chart.markdown);
       }
     }
 
     if (options.includeNotesAndComments) {
-      const notesInfo = await loadPptxSlideNotes(zip, rels, page);
+      const notesInfo = await loadPptxSlideNotes(zip, rels);
       if (notesInfo.text.trim()) {
         bodyBlocks.push(`**Speaker Notes:**\n${notesInfo.text.trim()}`);
       }

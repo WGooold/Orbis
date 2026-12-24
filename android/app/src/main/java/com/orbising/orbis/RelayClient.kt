@@ -195,7 +195,6 @@ class RelayClient internal constructor(
     @Volatile private var foregroundActive: Boolean = true
     @Volatile private var desiredForegroundActive: Boolean = true
     @Volatile private var sessionP2pNegotiated: Boolean = false
-    @Volatile private var sessionP2pDplpmtudSupported: Boolean = false
     var onLanEndpointsChanged: ((List<LanEndpoint>) -> Unit)? = null
 
     /**
@@ -330,7 +329,6 @@ class RelayClient internal constructor(
             deviceId = state.options.deviceId,
             pskRoot = psk,
             relayUrl = currentRelayUrl,
-            supportsDplpmtud = sessionP2pDplpmtudSupported,
             bindPhysicalSocket = bindPhysicalSocket,
             bindPhysicalIpv6Socket = bindPhysicalIpv6Socket,
             resolveOnPhysicalNetwork = resolveOnPhysicalNetwork,
@@ -481,7 +479,6 @@ class RelayClient internal constructor(
             e2e = connection
             currentRelayUrl = device.relayUrl
             sessionP2pNegotiated = false
-            sessionP2pDplpmtudSupported = false
             messageSink = onMessage
             binarySink = onBinaryMessage
             updateLanEndpoints(e2eOptions.lanEndpoints)
@@ -781,7 +778,6 @@ class RelayClient internal constructor(
                     ?.mapNotNull { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull }
                     .orEmpty()
                 synchronized(relayLock) {
-                    sessionP2pDplpmtudSupported = HOST_FEATURE_UDP_DPLPMTUD in hostFeatures
                     if (HOST_FEATURE_SESSION_P2P !in hostFeatures) {
                         sessionP2pNegotiated = false
                         stopP2pTransportAsyncLocked(sendCloseNotice = false, reason = "unsupported")
@@ -1092,7 +1088,6 @@ class RelayClient internal constructor(
         val oldP2p = p2p
         p2p = null
         sessionP2pNegotiated = false
-        sessionP2pDplpmtudSupported = false
         currentRelayUrl = null
         activePath = null
         messageSink = null

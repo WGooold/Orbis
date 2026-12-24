@@ -122,9 +122,7 @@ import {
   HOST_FEATURE_RESOURCES,
   HOST_FEATURE_SHARED_WORKSPACE,
   HOST_FEATURE_REMOTE_DESKTOP,
-  HOST_FEATURE_DESKTOP_LOSSLESS,
   HOST_FEATURE_SESSION_P2P,
-  HOST_FEATURE_UDP_DPLPMTUD,
   REMOTE_DESKTOP_BINARY_RUNTIME_ID,
   MESSAGE_FILE_PREFIX,
   DEVICE_FEATURE_EXPLICIT_TUI,
@@ -3255,9 +3253,7 @@ export class HostService {
         HOST_FEATURE_RESOURCES,
         HOST_FEATURE_SHARED_WORKSPACE,
         HOST_FEATURE_REMOTE_DESKTOP,
-        HOST_FEATURE_DESKTOP_LOSSLESS,
         HOST_FEATURE_SESSION_P2P,
-        HOST_FEATURE_UDP_DPLPMTUD,
         ...(this.#options.preferAutoSessionSpawn === true ? [HOST_FEATURE_SESSION_SPAWN_AUTO] : []),
         DEVICE_FEATURE_EXPLICIT_TUI,
         DEVICE_FEATURE_MESSAGE_RENDER,
@@ -3277,7 +3273,7 @@ export class HostService {
         ...(this.#kimi[KIMI_DESKTOP_KIND] || this.#options.createKimiCodeRuntime && this.#options.kimiCodeDesktopSupported === true ? [DEVICE_FEATURE_KIMI_CODE_DESKTOP] : []),
       ],
       sessionConfiguration: 1,
-      ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_GEMINI_WEB) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || features.has(HOST_FEATURE_DESKTOP_LOSSLESS) || features.has(HOST_FEATURE_SESSION_P2P) || features.has(HOST_FEATURE_UDP_DPLPMTUD) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && (features.has(HOST_FEATURE_BOT) || features.has(HOST_FEATURE_BOT_DISPATCH_POOL) || features.has(HOST_FEATURE_BOT_CONNECTORS) || features.has(HOST_FEATURE_BOT_SCHEDULES)))) ? { deviceFeatures: [...features] } : {}),
+      ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_GEMINI_WEB) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || features.has(HOST_FEATURE_SESSION_P2P) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && (features.has(HOST_FEATURE_BOT) || features.has(HOST_FEATURE_BOT_DISPATCH_POOL) || features.has(HOST_FEATURE_BOT_CONNECTORS) || features.has(HOST_FEATURE_BOT_SCHEDULES)))) ? { deviceFeatures: [...features] } : {}),
     };
   }
 

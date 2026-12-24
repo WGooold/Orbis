@@ -3,13 +3,13 @@
  * Standardized Cross-Platform P2P Hole-Punching Multi-Network Regression Runner (`npm run test:p2p`)
  *
  * Mandatory regression gate whenever P2P hole-punching, STUN/NAT classification, ORBU UDP encryption,
- * KCP session transport, DPLPMTUD, TUN/VPN socket binding, or multi-host transport selection changes.
+ * KCP session transport, TUN/VPN socket binding, or multi-host transport selection changes.
  *
  * Executes:
  *   1. TypeScript build & typecheck (`tsc -b` + `tsc -p tsconfig.tests.json`)
  *   2. Protocol + Host Multi-Network P2P Vitest suites (10-scenario Session P2P Matrix + Campus NAT + Manager)
- *   3. iOS / macOS Swift Testing (`SessionP2PTransportTests`)
- *   4. Android JUnit (`com.orbising.orbis.SessionP2pTransportTest`)
+ *   3. iOS / macOS Swift Testing (`SessionP2PTransportTests` + `RemoteDesktopTests`)
+ *   4. Android JUnit (`com.orbising.orbis.SessionP2pTransportTest` + `com.orbising.orbis.RemoteDesktopTest`)
  *   5. (With `--with-simulator`) Real iOS Simulator Dual-Host NAT Hole-Punching Interactive Regression
  */
 
@@ -79,11 +79,11 @@ async function main() {
       "--package-path",
       join(repoRoot, "ios", "Orbis"),
       "--filter",
-      "SessionP2PTransportTests",
+      "SessionP2PTransportTests|RemoteDesktopTests",
     ];
     if (existsSync(ownedBuild)) {
       steps.push(
-        runStep("iOS / Darwin Swift SessionP2PTransportTests (Owned Build Lease)", "python3", [
+        runStep("iOS / Darwin Swift SessionP2PTransportTests + RemoteDesktopTests (Owned Build Lease)", "python3", [
           ownedBuild,
           "--task",
           "p2p-matrix-swift-unit",
@@ -98,7 +98,9 @@ async function main() {
         ]),
       );
     } else {
-      steps.push(runStep("iOS / Darwin Swift SessionP2PTransportTests", swiftArgs[0], swiftArgs.slice(1)));
+      steps.push(
+        runStep("iOS / Darwin Swift SessionP2PTransportTests + RemoteDesktopTests", swiftArgs[0], swiftArgs.slice(1)),
+      );
     }
   }
 
@@ -113,6 +115,8 @@ async function main() {
       ":app:testDebugUnitTest",
       "--tests",
       "com.orbising.orbis.SessionP2pTransportTest",
+      "--tests",
+      "com.orbising.orbis.RemoteDesktopTest",
       "--no-daemon",
       "-Pkotlin.compiler.execution.strategy=in-process",
       "--max-workers=2",
@@ -121,7 +125,7 @@ async function main() {
     if (existsSync(ownedBuild)) {
       steps.push(
         runStep(
-          "Android JUnit SessionP2pTransportTest (Owned Build Lease)",
+          "Android JUnit SessionP2pTransportTest + RemoteDesktopTest (Owned Build Lease)",
           "python3",
           [
             ownedBuild,
@@ -141,7 +145,7 @@ async function main() {
       );
     } else {
       steps.push(
-        runStep("Android JUnit SessionP2pTransportTest", gradleArgs[0], gradleArgs.slice(1), {
+        runStep("Android JUnit SessionP2pTransportTest + RemoteDesktopTest", gradleArgs[0], gradleArgs.slice(1), {
           cwd: join(repoRoot, "android"),
           env: { ...process.env, ANDROID_HOME: androidHome },
         }),

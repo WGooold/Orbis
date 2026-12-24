@@ -4929,12 +4929,7 @@ internal class HostConnection(
                     supportsCatalogScope = (incomingMessage["hostFeatures"] as? JsonArray)?.contains(JsonPrimitive("session.catalog.scope.v1")) == true
                     val supportsResources = readyAdmitsHostResources(incomingMessage)
                     val supportsWorkspace = readyAdmitsSharedWorkspace(incomingMessage)
-                    val hostFeatureSet = (incomingMessage["hostFeatures"] as? JsonArray)
-                        ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
-                        ?.toSet()
-                        .orEmpty()
-                    val hostOffersDesktop = HOST_FEATURE_REMOTE_DESKTOP in hostFeatureSet
-                    remoteDesktop.updateNegotiatedHostFeatures(hostFeatureSet)
+                    val hostOffersDesktop = (incomingMessage["hostFeatures"] as? JsonArray)?.contains(JsonPrimitive(HOST_FEATURE_REMOTE_DESKTOP)) == true
                     val supportsDesktop = readyAdmitsRemoteDesktop(incomingMessage)
                     val desktopConfirmed = supportsDesktop || !hostOffersDesktop
                     if (supportsDesktop) {

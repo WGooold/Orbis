@@ -180,6 +180,13 @@ export class ZipArchiveReader {
     }
     const fileNameLen = locHeader.readUInt16LE(26);
     const extraLen = locHeader.readUInt16LE(28);
+    const localNameBuf = await this.#source.readSlice(meta.localHeaderOffset + 30, fileNameLen);
+    const localName = normalizeSafeZipEntryName(localNameBuf.toString("utf8"));
+    if (localName !== meta.name) {
+      throw new Error(
+        `ZIP local file header name mismatch for '${entryName}' (local header: '${localName}')`,
+      );
+    }
     const dataOffset = meta.localHeaderOffset + 30 + fileNameLen + extraLen;
     const compressedBuf = await this.#source.readSlice(dataOffset, meta.compressedSize);
 
@@ -211,6 +218,21 @@ export class ZipArchiveReader {
       }
     } else {
       throw new Error(`Unsupported ZIP compression method (${meta.compressionMethod}) on '${entryName}'`);
+    }
+
+    if (meta.uncompressedSize !== 0xffffffff && out.length !== meta.uncompressedSize) {
+      throw new Error(
+        `ZIP entry '${entryName}' size mismatch (declared ${meta.uncompressedSize} bytes, actual ${out.length} bytes)`,
+      );
+    }
+    if (
+      compressedBuf.length > 0 &&
+      out.length > 64 * 1024 &&
+      out.length / compressedBuf.length > MAX_ZIP_INFLATION_RATIO
+    ) {
+      throw new Error(
+        `ZIP bomb defense triggered on '${entryName}': actual compression ratio exceeds ${MAX_ZIP_INFLATION_RATIO}:1`,
+      );
     }
 
     this.#totalExtractedBytes += out.length;
@@ -356,6 +378,11 @@ export class ZipArchiveReader {
       this.#orderedEntries.push(meta);
       this.#entries.set(safeName, meta);
       ptr = headerEnd;
+    }
+    if (parsedCount !== entryCount) {
+      throw new Error(
+        `Truncated or inconsistent ZIP Central Directory (expected ${entryCount} entries, parsed ${parsedCount})`,
+      );
     }
   }
 }

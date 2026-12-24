@@ -310,10 +310,10 @@ describe("ADR-0122 Session P2P KCP & signaling contracts", () => {
     expect(kcp.isDeadLink).toBe(true);
   });
 
-  it("accepts >32 negotiated hostFeatures/deviceFeatures in device.ready and device.features without rejecting host.p2p.v1 + agent.geminiWeb", () => {
+  it("accepts >32 negotiated hostFeatures/deviceFeatures in device.ready and device.features without rejecting host.p2p.v1", () => {
     const fortyFeatures = Array.from({ length: 38 }, (_, i) => `feature.cap${i}.v1`).concat([
       "host.p2p.v1",
-      "agent.geminiWeb",
+      "agent.dshDesktop",
     ]);
     const devFeaturesParsed = DeviceE2ePayloadSchema.safeParse({
       type: "device.features",
@@ -328,7 +328,7 @@ describe("ADR-0122 Session P2P KCP & signaling contracts", () => {
       deviceId: "dev-1",
       notificationEpoch: null,
       runtimes: [],
-      agents: ["pi", "codex", "geminiWeb"],
+      agents: ["pi", "codex"],
       hostFeatures: fortyFeatures,
       deviceFeatures: fortyFeatures,
     });

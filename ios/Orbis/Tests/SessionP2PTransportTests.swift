@@ -302,99 +302,52 @@ struct SessionP2PTransportTests {
         print("SWIFT_LIVE_P2P_RESULT upgrade=\(upgradeDuration) transfer256K=\(transferDuration) bgFallback=\(bgFallbackDuration) fgRepunch=\(fgRepunchDuration)")
     }
 
-    @Test("Uplink stall tracker steps down DPLPMTUD at 1,080ms and fails over at 1,730ms despite continuous inbound Host streaming")
-    func uplinkStallTrackerStepDownAndFailoverDuringInboundStreaming() {
+    @Test("Uplink stall tracker fails over at 2,400ms despite continuous inbound Host streaming")
+    func uplinkStallTrackerFailoverDuringInboundStreaming() {
         let tracker = SessionP2POutboundStallTracker()
-        let kcp = SessionP2PKcp(conv: 0x2468_1357, mtu: sessionP2PKcpMaxMtu) { _ in }
+        let kcp = SessionP2PKcp(conv: 0x2468_1357) { _ in }
 
         kcp.send(Data(repeating: 0x41, count: 2_200), nowMs: 1_000)
         #expect(kcp.sndUna == 0)
         let t0: UInt64 = 1_000_000_000
-        #expect(
-            tracker.evaluate(
-                pendingBytes: kcp.pendingBytes,
-                sndUna: kcp.sndUna,
-                hasOversizedInFlight: kcp.hasOversizedInFlightSegments,
-                verifiedMtuBytes: RemoteDesktopUdpPacket.maxExtendedDatagramBytes,
-                nowNs: t0
-            ) == .none
-        )
+        #expect(tracker.evaluate(pendingBytes: kcp.pendingBytes, sndUna: kcp.sndUna, nowNs: t0) == .none)
 
-        // Host streams inbound packets every 100ms, but Phone->Host >1200B uplink is blackholed so sndUna stays 0
-        for step in 1...10 {
-            let tickNs = t0 + UInt64(step) * 100_000_000
-            tracker.noteInboundProgress(
-                pendingBytes: kcp.pendingBytes,
-                sndUna: 0,
-                hasOversizedInFlight: kcp.hasOversizedInFlightSegments,
-                nowNs: tickNs
-            )
-            #expect(
-                tracker.evaluate(
-                    pendingBytes: kcp.pendingBytes,
-                    sndUna: kcp.sndUna,
-                    hasOversizedInFlight: kcp.hasOversizedInFlightSegments,
-                    verifiedMtuBytes: RemoteDesktopUdpPacket.maxExtendedDatagramBytes,
-                    nowNs: tickNs
-                ) == .none
-            )
+        // Host streams inbound packets every 200ms, while uplink ACKs fail to advance sndUna
+        for step in 1...11 {
+            let tickNs = t0 + UInt64(step) * 200_000_000
+            tracker.noteInboundProgress(pendingBytes: kcp.pendingBytes, sndUna: 0, nowNs: tickNs)
+            #expect(tracker.evaluate(pendingBytes: kcp.pendingBytes, sndUna: kcp.sndUna, nowNs: tickNs) == .none)
         }
 
-        // At +1,080ms, tracker demands step-down to 1200B -> kcp.setMtu(1164) flags oversized in-flight segment
-        let tStepDown = t0 + 1_080_000_000
+        // At +2,400ms -> failActiveStall (instead of 26.91s deadLink!)
         #expect(
             tracker.evaluate(
                 pendingBytes: kcp.pendingBytes,
                 sndUna: kcp.sndUna,
-                hasOversizedInFlight: kcp.hasOversizedInFlightSegments,
-                verifiedMtuBytes: RemoteDesktopUdpPacket.maxExtendedDatagramBytes,
-                nowNs: tStepDown
-            ) == .stepDownMtu
-        )
-        kcp.setMtu(sessionP2PKcpDefaultMtu)
-        #expect(kcp.hasOversizedInFlightSegments)
-        tracker.onVerifiedMtuUpdated(hasOversizedInFlight: true, nowNs: tStepDown)
-
-        // At +640ms after step-down -> none; at +650ms (1,730ms total) -> failMtuBlackhole (instead of 26.91s deadLink!)
-        #expect(
-            tracker.evaluate(
-                pendingBytes: kcp.pendingBytes,
-                sndUna: kcp.sndUna,
-                hasOversizedInFlight: true,
-                verifiedMtuBytes: RemoteDesktopUdpPacket.maxDatagramBytes,
-                nowNs: tStepDown + 640_000_000
-            ) == .none
-        )
-        #expect(
-            tracker.evaluate(
-                pendingBytes: kcp.pendingBytes,
-                sndUna: kcp.sndUna,
-                hasOversizedInFlight: true,
-                verifiedMtuBytes: RemoteDesktopUdpPacket.maxDatagramBytes,
-                nowNs: tStepDown + 650_000_000
-            ) == .failMtuBlackhole
+                nowNs: t0 + 2_400_000_000
+            ) == .failActiveStall
         )
 
-        // Non-MTU asymmetric uplink blackhole (small <=1140B message) fails over at 2,400ms, while real sndUna progress resets!
+        // Real sndUna ACK progress resets the stall window cleanly
         tracker.reset()
         let baseNs: UInt64 = 5_000_000_000
-        #expect(tracker.evaluate(pendingBytes: 320, sndUna: 5, hasOversizedInFlight: false, verifiedMtuBytes: 1200, nowNs: baseNs) == .none)
-        tracker.noteInboundProgress(pendingBytes: 320, sndUna: 6, hasOversizedInFlight: false, nowNs: baseNs + 1_500_000_000)
-        #expect(tracker.evaluate(pendingBytes: 320, sndUna: 6, hasOversizedInFlight: false, verifiedMtuBytes: 1200, nowNs: baseNs + 2_500_000_000) == .none)
-        tracker.noteInboundProgress(pendingBytes: 320, sndUna: 6, hasOversizedInFlight: false, nowNs: baseNs + 3_200_000_000)
-        #expect(tracker.evaluate(pendingBytes: 320, sndUna: 6, hasOversizedInFlight: false, verifiedMtuBytes: 1200, nowNs: baseNs + 3_900_000_000) == .failActiveStall)
+        #expect(tracker.evaluate(pendingBytes: 320, sndUna: 5, nowNs: baseNs) == .none)
+        tracker.noteInboundProgress(pendingBytes: 320, sndUna: 6, nowNs: baseNs + 1_500_000_000)
+        #expect(tracker.evaluate(pendingBytes: 320, sndUna: 6, nowNs: baseNs + 2_500_000_000) == .none)
+        tracker.noteInboundProgress(pendingBytes: 320, sndUna: 6, nowNs: baseNs + 3_200_000_000)
+        #expect(tracker.evaluate(pendingBytes: 320, sndUna: 6, nowNs: baseNs + 3_900_000_000) == .failActiveStall)
     }
 
-    @Test("Live loopback UDP P2PSessionTransport steps down 1472B->1200B and fails over under 2.4s during uplink blackhole + inbound Host streaming")
+    @Test("Live loopback UDP P2PSessionTransport preserves active peer across trickle candidates and fails over at 2.4s on uplink blackhole")
     @MainActor
-    func realUdpUplink1472BlackholeStepsDownAndFailsOverWhileHostStreams() async throws {
-        let hostId = "host-ios-uplink-mtu"
-        let deviceId = "dev-ios-uplink-mtu"
+    func realUdpUplinkBlackholeFailsOverWhileHostStreamsAndTricklePreservesActivePeer() async throws {
+        let hostId = "host-ios-uplink-stall"
+        let deviceId = "dev-ios-uplink-stall"
         let root = Data((0..<32).map { UInt8(($0 * 9 + 11) & 0xff) })
         let rawUdpKey = Data((0..<32).map { UInt8(($0 * 17 + 5) & 0xff) })
         let udpKeyB64 = Base64URL.encode(rawUdpKey)
         let symKey = try RemoteDesktopUdpPacket.symmetricKey(fromBase64URL: udpKeyB64)
-        let udpToken = "ios_uplink_mtu_blackhole_tok"
+        let udpToken = "ios_uplink_stall_blackhole_tok"
         let conv: UInt32 = 0x2718_2818
 
         let hostFd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
@@ -423,22 +376,24 @@ struct SessionP2PTransportTests {
         final class SharedHostState: @unchecked Sendable {
             private let lock = NSLock()
             var running = true
-            var dropOversized = false
-            var sawStepDown1200Ping = false
+            var dropUplinkKcp = false
+            var gotPostTrickleMsg = false
             func isRunning() -> Bool { lock.withLock { running } }
             func stop() { lock.withLock { running = false } }
-            func enableOversizedBlackhole() { lock.withLock { dropOversized = true } }
-            func shouldDropOversized() -> Bool { lock.withLock { dropOversized } }
-            func markSaw1200() { lock.withLock { sawStepDown1200Ping = true } }
-            func didSee1200() -> Bool { lock.withLock { sawStepDown1200Ping } }
+            func enableUplinkKcpBlackhole() { lock.withLock { dropUplinkKcp = true } }
+            func shouldDropUplinkKcp() -> Bool { lock.withLock { dropUplinkKcp } }
+            func markPostTrickleMsg() { lock.withLock { gotPostTrickleMsg = true } }
+            func didGetPostTrickleMsg() -> Bool { lock.withLock { gotPostTrickleMsg } }
         }
         let shared = SharedHostState()
 
         let workerTask = Task.detached(priority: .userInitiated) {
             var peerSin: sockaddr_in?
             var hostChannel: E2EChannel?
+            var hostDecryptChannel: E2EChannel?
+            var hsEstablished = false
             let hostFrameDec = SessionP2PFrameDecoder()
-            let hostKcp = SessionP2PKcp(conv: conv, mtu: sessionP2PKcpMaxMtu) { compound in
+            let hostKcp = SessionP2PKcp(conv: conv) { compound in
                 guard var target = peerSin,
                       let pkt = try? RemoteDesktopUdpPacket.encodeKcpDatagram(compound, key: symKey) else {
                     return
@@ -469,29 +424,21 @@ struct SessionP2PTransportTests {
                 let nowMs = UInt32(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds / 1_000_000)
 
                 if n > 0 {
-                    if shared.shouldDropOversized() && n > RemoteDesktopUdpPacket.maxDatagramBytes {
-                        continue
-                    }
                     peerSin = fromSin
                     let pkt = Data(rxBuf[0..<n])
                     let kind = pkt.count >= 5 ? pkt[4] : 0
                     if kind == RemoteDesktopUdpPacket.pingType,
-                       let parsed = try? RemoteDesktopUdpPacket.decodeHandshakeWithMtu(
+                       let parsed = try? RemoteDesktopUdpPacket.decodeHandshakeWithSeq(
                            pkt,
                            expectedType: RemoteDesktopUdpPacket.pingType,
                            key: symKey,
                            expectedToken: udpToken
                        ) {
-                        if shared.shouldDropOversized(), parsed.verifiedMaxDatagramBytes == RemoteDesktopUdpPacket.maxDatagramBytes {
-                            shared.markSaw1200()
-                        }
-                        let echoPad = (!shared.shouldDropOversized() && n > RemoteDesktopUdpPacket.maxDatagramBytes) ? n : nil
                         if let pong = try? RemoteDesktopUdpPacket.encodePing(
                             token: udpToken,
                             key: symKey,
                             clientSeq: parsed.clientSeq,
-                            packetType: RemoteDesktopUdpPacket.pongType,
-                            padToDatagramBytes: echoPad
+                            packetType: RemoteDesktopUdpPacket.pongType
                         ) {
                             _ = pong.withUnsafeBytes { pRaw in
                                 withUnsafePointer(to: &fromSin) { pPtr in
@@ -501,57 +448,69 @@ struct SessionP2PTransportTests {
                                 }
                             }
                         }
-                    } else if kind == RemoteDesktopUdpPacket.kcpType,
-                              let compound = try? RemoteDesktopUdpPacket.decodeKcpDatagram(pkt, key: symKey),
-                              hostKcp.input(compound, nowMs: nowMs) {
-                        if let ordered = hostKcp.recv(),
-                           let rawFrames = try? hostFrameDec.push(ordered) {
-                            for rf in rawFrames {
-                                guard let data = rf.data(using: .utf8),
-                                      let v2 = try? JSONDecoder().decode(V2Frame.self, from: data),
-                                      v2.envelope.hdr.k == "hs",
-                                      hostChannel == nil,
-                                      let body = try? E2ECrypto.jsonObject(Base64URL.decode(v2.envelope.ct)),
-                                      body["type"] as? String == "hs1",
-                                      let ePubDStr = body["ePubD"] as? String,
-                                      let ePubD = try? Base64URL.decodeFixed(ePubDStr, bytes: 32, label: "ePubD") else {
-                                    continue
-                                }
-                                let hostIdentity = DeviceIdentity.generate()
-                                let ePubHStr = hostIdentity.publicText
-                                if let sharedSecret = try? E2ECrypto.sharedSecret(privateKey: hostIdentity.privateKey, peerPublicRaw: ePubD) {
-                                    let h2d = E2ECrypto.hkdf(sharedSecret, salt: root, info: "h2d|\(ePubHStr)\(ePubDStr)")
-                                    let d2h = E2ECrypto.hkdf(sharedSecret, salt: root, info: "d2h|\(ePubHStr)\(ePubDStr)")
-                                    let macH = E2ECrypto.hmac(h2d, parts: "hs-h|", ePubHStr, ePubDStr)
-                                    let hs2Body: [String: Any] = [
-                                        "type": "hs2",
-                                        "ePubH": ePubHStr,
-                                        "macH": Base64URL.encode(macH),
-                                    ]
-                                    if let ctData = try? E2ECrypto.jsonData(hs2Body) {
-                                        let hs2Env = Envelope(
-                                            v: 2,
-                                            hdr: RoutingHeader(k: "hs", room: hostId, from: hostId, to: deviceId, n: 0, ch: nil),
-                                            ct: Base64URL.encode(ctData)
-                                        )
-                                        for p in EnvelopePieces.fragment(hs2Env) {
-                                            if let v2Data = try? JSONEncoder().encode(V2Frame(type: "v2.frame", protocolVersion: orbisProtocolVersion, envelope: p)) {
-                                                let txt = String(decoding: v2Data, as: UTF8.self)
-                                                hostKcp.send(encodeSessionP2PLengthPrefixedFrame(txt))
+                    } else if kind == RemoteDesktopUdpPacket.kcpType {
+                        if shared.shouldDropUplinkKcp() { continue }
+                        if let compound = try? RemoteDesktopUdpPacket.decodeKcpDatagram(pkt, key: symKey),
+                           hostKcp.input(compound, nowMs: nowMs) {
+                            if let ordered = hostKcp.recv(),
+                               let rawFrames = try? hostFrameDec.push(ordered) {
+                                for rf in rawFrames {
+                                    guard let data = rf.data(using: .utf8),
+                                          let v2 = try? JSONDecoder().decode(V2Frame.self, from: data) else {
+                                        continue
+                                    }
+                                    if v2.envelope.hdr.k == "hs", !hsEstablished {
+                                        guard let body = try? E2ECrypto.jsonObject(Base64URL.decode(v2.envelope.ct)) else { continue }
+                                        if body["type"] as? String == "hs1",
+                                           hostChannel == nil,
+                                           let ePubDStr = body["ePubD"] as? String,
+                                           let ePubD = try? Base64URL.decodeFixed(ePubDStr, bytes: 32, label: "ePubD") {
+                                            let hostIdentity = DeviceIdentity.generate()
+                                            let ePubHStr = hostIdentity.publicText
+                                            if let sharedSecret = try? E2ECrypto.sharedSecret(privateKey: hostIdentity.privateKey, peerPublicRaw: ePubD) {
+                                                let h2d = E2ECrypto.hkdf(sharedSecret, salt: root, info: "h2d|\(ePubHStr)\(ePubDStr)")
+                                                let d2h = E2ECrypto.hkdf(sharedSecret, salt: root, info: "d2h|\(ePubHStr)\(ePubDStr)")
+                                                let macH = E2ECrypto.hmac(h2d, parts: "hs-h|", ePubHStr, ePubDStr)
+                                                let hs2Body: [String: Any] = [
+                                                    "type": "hs2",
+                                                    "ePubH": ePubHStr,
+                                                    "macH": Base64URL.encode(macH),
+                                                ]
+                                                if let ctData = try? E2ECrypto.jsonData(hs2Body) {
+                                                    let hs2Env = Envelope(
+                                                        v: 2,
+                                                        hdr: RoutingHeader(k: "hs", room: hostId, from: hostId, to: deviceId, n: 0, ch: nil),
+                                                        ct: Base64URL.encode(ctData)
+                                                    )
+                                                    for p in EnvelopePieces.fragment(hs2Env) {
+                                                        if let v2Data = try? JSONEncoder().encode(V2Frame(type: "v2.frame", protocolVersion: orbisProtocolVersion, envelope: p)) {
+                                                            let txt = String(decoding: v2Data, as: UTF8.self)
+                                                            hostKcp.send(encodeSessionP2PLengthPrefixedFrame(txt))
+                                                        }
+                                                    }
+                                                    hostChannel = E2EChannel(keys: SessionKeys(hostToDevice: d2h, deviceToHost: h2d))
+                                                    hostDecryptChannel = E2EChannel(keys: SessionKeys(hostToDevice: d2h, deviceToHost: h2d))
+                                                }
                                             }
+                                        } else if body["type"] as? String == "hs3" {
+                                            hsEstablished = true
                                         }
-                                        // Swap keys so Host E2EChannel seals using `h2d`!
-                                        hostChannel = E2EChannel(keys: SessionKeys(hostToDevice: d2h, deviceToHost: h2d))
+                                    } else if v2.envelope.hdr.k == "data",
+                                              let decChan = hostDecryptChannel,
+                                              let plain = try? decChan.open(v2.envelope),
+                                              let str = String(data: plain, encoding: .utf8),
+                                              str.contains("after-trickle") {
+                                        shared.markPostTrickleMsg()
                                     }
                                 }
                             }
+                            hostKcp.flush(nowMs: nowMs)
                         }
-                        hostKcp.flush(nowMs: nowMs)
                     }
                 }
 
                 let nowNs = DispatchTime.now().uptimeNanoseconds
-                if shared.shouldDropOversized(), let chan = hostChannel, nowNs - lastStreamNs >= 120_000_000 {
+                if shared.shouldDropUplinkKcp(), let chan = hostChannel, nowNs - lastStreamNs >= 120_000_000 {
                     lastStreamNs = nowNs
                     streamSeq += 1
                     let payload: [String: Any] = ["type": "agent.delta", "seq": streamSeq]
@@ -573,8 +532,7 @@ struct SessionP2PTransportTests {
             hostId: hostId,
             deviceId: deviceId,
             root: root,
-            relayUrl: nil,
-            supportsDplpmtud: true
+            relayUrl: nil
         )
 
         var becameReady = false
@@ -598,7 +556,6 @@ struct SessionP2PTransportTests {
                 "conv": NSNumber(value: conv),
                 "sessionKey": udpKeyB64,
                 "token": udpToken,
-                "maxUdpDatagramBytes": RemoteDesktopUdpPacket.maxExtendedDatagramBytes,
                 "candidates": [
                     ["address": "127.0.0.1", "port": hostPort, "family": "ipv4"],
                 ],
@@ -610,11 +567,26 @@ struct SessionP2PTransportTests {
             }
             #expect(becameReady)
 
-            // Allow loopback DPLPMTUD 1360 -> 1440 -> 1472 upgrade to complete
-            try await Task.sleep(nanoseconds: 220_000_000)
+            // Trickle late STUN candidates on active session -> MUST preserve verifiedPeer so immediate KCP send succeeds!
+            transport.handleCandidates([
+                "type": "host.p2p.candidates",
+                "protocolVersion": orbisProtocolVersion,
+                "sessionId": transport.sessionId,
+                "natKind": "cone",
+                "candidates": [
+                    ["address": "127.0.0.1", "port": hostPort, "family": "ipv4"],
+                    ["address": "203.0.113.88", "port": 45123, "family": "ipv4"],
+                ],
+            ])
+            #expect(transport.send(["type": "after-trickle"]))
+            let trickleDeadline = ContinuousClock.now + .seconds(1)
+            while !shared.didGetPostTrickleMsg() && ContinuousClock.now < trickleDeadline {
+                try await Task.sleep(nanoseconds: 15_000_000)
+            }
+            #expect(shared.didGetPostTrickleMsg())
 
-            // Enable asymmetric >1200B uplink blackhole while Host streams inbound deltas every 120ms!
-            shared.enableOversizedBlackhole()
+            // Enable asymmetric Phone->Host KCP uplink blackhole while Host streams inbound deltas every 120ms!
+            shared.enableUplinkKcpBlackhole()
             let tBlackhole = ContinuousClock.now
             let queued = transport.send([
                 "type": "agent.prompt",
@@ -622,15 +594,14 @@ struct SessionP2PTransportTests {
             ])
             #expect(queued)
 
-            let failoverDeadline = ContinuousClock.now + .milliseconds(2_600)
+            let failoverDeadline = ContinuousClock.now + .milliseconds(3_600)
             while !wentDown && ContinuousClock.now < failoverDeadline {
                 try await Task.sleep(nanoseconds: 20_000_000)
             }
             let elapsed = tBlackhole.duration(to: ContinuousClock.now)
-            #expect(shared.didSee1200())
             #expect(wentDown)
             #expect(closeReason == "timeout")
-            #expect(elapsed >= .milliseconds(1_400) && elapsed <= .milliseconds(2_500))
+            #expect(elapsed >= .milliseconds(2_200) && elapsed <= .milliseconds(3_400))
         }
         shared.stop()
         transport.close()
@@ -652,8 +623,7 @@ struct SessionP2PTransportTests {
             hostId: "host-wire-reason",
             deviceId: "dev-wire-reason",
             root: Data(repeating: 0x33, count: 32),
-            relayUrl: nil,
-            supportsDplpmtud: true
+            relayUrl: nil
         )
         var emittedReason: String?
         var notifiedDown = false
@@ -671,8 +641,8 @@ struct SessionP2PTransportTests {
         #expect(notifiedDown)
     }
 
-    @Test("Rejects Clash/Shadowrocket Fake-IPv6 prefixes, ranks Global Unicast IPv6 at rank=2, and gates DSCP CS4 to physical LAN")
-    func fakeIpv6FilteringGlobalIpv6RankAndLanQosGate() {
+    @Test("Rejects Clash/Shadowrocket Fake-IPv6 prefixes, ranks Global Unicast IPv6 at rank=2, and detects physical LAN peers")
+    func fakeIpv6FilteringGlobalIpv6RankAndLanPeerCheck() {
         #expect(isBogusOrFakeDarwinGlobalIpv6("2001:2::1234"))
         #expect(isBogusOrFakeDarwinGlobalIpv6("2001:0002:0000:0001::1"))
         #expect(isBogusOrFakeDarwinGlobalIpv6("2001:db8:abcd::1"))
@@ -700,7 +670,6 @@ struct SessionP2PTransportTests {
             "221.218.44.10",
         ])
 
-        // Physical LAN check used to restrict DSCP CS4 (0x80) strictly to non-overlay physical LAN
         #expect(isPhysicalLanUdpPeer(address: "192.168.1.106", viaOverlaySocket: false))
         #expect(!isPhysicalLanUdpPeer(address: "192.168.1.106", viaOverlaySocket: true))
         #expect(!isPhysicalLanUdpPeer(address: "100.86.157.85", viaOverlaySocket: false))
@@ -715,8 +684,7 @@ struct SessionP2PTransportTests {
             hostId: "host-order-check",
             deviceId: "dev-order-check",
             root: Data(repeating: 0x42, count: 32),
-            relayUrl: nil,
-            supportsDplpmtud: true
+            relayUrl: nil
         )
         var signalTypes: [String] = []
         transport.sendRelaySignaling = { msg in

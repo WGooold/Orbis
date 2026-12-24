@@ -11,7 +11,7 @@
  * Verifies:
  *   1. Real STUN `srflx` discovery + NAT classification via `DualPortStunResponder`;
  *   2. Simultaneous real Darwin C-socket UDP hole punching + 16-port linear prediction (`Δ = +2`);
- *   3. `ORBU kind=8` + `KcpSession` + `HS1..HS3` E2EE upgrade (`relay -> p2p`) on BOTH hosts simultaneously;
+ *   3. `ORBU kind=8` + `KcpSession` (locked 1200B MTU baseline) + `HS1..HS3` E2EE upgrade (`relay -> p2p`) on BOTH hosts;
  *   4. Real SwiftUI `"P2P"` connection indicator rendering (captured to `.artifacts/p2p-regression/*.png`);
  *   5. Real SpringBoard backgrounding -> `0ms` `reason="background"` sleep (`p2p -> relay` on both hosts) ->
  *      re-foregrounding automatic re-punch (`relay -> p2p` on both hosts).
@@ -169,9 +169,6 @@ function buildSimulatorAppIfNeeded(skipBuild) {
       { cwd: repoRoot, stdio: "inherit" },
     );
     if (res.status !== 0) {
-      // Apple's `actool` spawns detached `ibtoold --sending-client-environment` via `setsid()`.
-      // When `xcodebuild` itself succeeded (`result.json.exitCode === 0`), invoke the official
-      // `recover-owned-build.py` maintenance tool to verify, SIGTERM residual `ibtoold`, and release the lease.
       let xcodeExit = 1;
       try {
         const parsed = JSON.parse(readFileSync(join(leaseLogDir, "result.json"), "utf8"));
@@ -196,16 +193,10 @@ function buildSimulatorAppIfNeeded(skipBuild) {
   }
 }
 
-/**
- * Real OS-Socket Stateful UDP NAT + Impairment Proxy (`NAT3 Cone APDF` or `NAT4 Sequential Easy-Symmetric Δ=+2 APDF`).
- * Allocates genuine `dgram` UDP sockets bound on `bindIp`, enforces strict RFC 4787 `APDF` `(dstIp:dstPort)`
- * outbound pinhole conntrack before forwarding any inbound packet from `Orbis.app`, and injects configurable
- * packet loss and random jitter.
- */
 class RealOsUdpNatProxy {
   constructor(config) {
     this.config = config;
-    this.mappings = new Map(); // key (`cone` -> "*", `easy_sym` -> `dstIp:dstPort`) => { socket, port, conntrack: Set<string> }
+    this.mappings = new Map();
     this.usedPorts = new Set();
     this.nextSeqIndex = 0;
     this.deliverToHost = null;
@@ -220,6 +211,7 @@ class RealOsUdpNatProxy {
       droppedByApdfFirewall: 0,
       droppedBySimulatedLoss: 0,
       kcpPacketsObserved: 0,
+      maxDatagramBytesObserved: 0,
     };
   }
 
@@ -241,7 +233,6 @@ class RealOsUdpNatProxy {
       this.stats.allocatedWanPorts.push(sock.port);
       return;
     }
-    // For sequential `easy_sym` (`Δ = +2`), reserve a contiguous block of 24 real OS UDP sockets spaced by `delta`!
     const delta = this.config.portDelta ?? 2;
     for (let attempt = 0; attempt < 40; attempt += 1) {
       const basePort = 42_000 + attempt * 60;
@@ -287,6 +278,7 @@ class RealOsUdpNatProxy {
   #attachInbound(entry) {
     entry.socket.on("message", (msg, rinfo) => {
       if (this.closed) return;
+      this.stats.maxDatagramBytesObserved = Math.max(this.stats.maxDatagramBytesObserved, msg.length);
       const cleanSrc = rinfo.address.startsWith("::ffff:") ? rinfo.address.slice(7) : rinfo.address;
       const tuple = `${cleanSrc}:${rinfo.port}`;
       const isStun = msg.length >= 20 && msg.readUInt32BE(4) === 0x2112_a442;
@@ -339,6 +331,7 @@ class RealOsUdpNatProxy {
 
   sendFromHost(pkt, dstPort, dstAddr) {
     if (this.closed) return;
+    this.stats.maxDatagramBytesObserved = Math.max(this.stats.maxDatagramBytesObserved, pkt.byteLength);
     const cleanDst = dstAddr.startsWith("::ffff:") ? dstAddr.slice(7) : dstAddr;
     if (cleanDst.includes(":")) return;
     const entry = this.#getOrCreateMapping(cleanDst, dstPort);
@@ -474,14 +467,14 @@ async function runInsideSimulatorLease(udid) {
       stateDir: dir,
       openClaw: false,
       opencodeConnection: false,
-      lan: false, // Strictly disable LAN WebSocket so ONLY Relay + real UDP hole-punching exist!
+      lan: false,
       reconnect: true,
       log: (line) => logs.push(`[${tag}] ${line}`),
       sessionP2pUdpOptions: {
         bindAddress: "127.0.0.1",
         bindAddress6: false,
         includeLoopbackCandidates: false,
-        interfaces: {}, // Omit raw un-NAT'd local sockets; advertise ONLY STUN-discovered NAT `srflx`!
+        interfaces: {},
         stunServers: stunList,
         stunTimeoutMs: 250,
         natPmpGateway: false,
@@ -540,7 +533,6 @@ async function runInsideSimulatorLease(udid) {
       },
     );
 
-    // 1. Wait for BOTH Host A and Host B to pair and upgrade from Relay -> P2P via real UDP hole punching!
     const { devA, devB } = await waitForCondition(
       "Both Host A (Cone NAT3) and Host B (Easy-Symmetric NAT4 Δ=+2) reach activePath === 'p2p'",
       () => {
@@ -563,11 +555,9 @@ async function runInsideSimulatorLease(udid) {
         `HostA(${devA.deviceId.slice(0, 8)})=p2p, HostB(${devB.deviceId.slice(0, 8)})=p2p`,
     );
 
-    // Let SwiftUI connection badge settle and capture visual evidence
     await delay(900);
     const shotEstablished = takeSimulatorScreenshot(udid, "01-dual-host-p2p-established.png");
 
-    // 2. Background Orbis.app to iOS SpringBoard -> verify 0ms `reason="background"` teardown to `"relay"` on BOTH hosts!
     console.log("[p2p-sim] Backgrounding Orbis.app to SpringBoard to verify 0ms background P2P sleep...");
     const tBg = Date.now();
     execFileSync("xcrun", ["simctl", "launch", udid, "com.apple.springboard"], { stdio: "ignore" });
@@ -585,7 +575,6 @@ async function runInsideSimulatorLease(udid) {
     await delay(400);
     const shotBackground = takeSimulatorScreenshot(udid, "02-springboard-background-sleep.png");
 
-    // 3. Re-foreground existing Orbis.app process -> verify automatic re-punch back to `"p2p"` on BOTH hosts!
     console.log("[p2p-sim] Re-foregrounding Orbis.app to verify automatic P2P re-punch across Cone & Easy-Symmetric NATs...");
     const tFg = Date.now();
     execFileSync("xcrun", ["simctl", "launch", udid, bundleId], { stdio: "ignore" });
@@ -606,6 +595,11 @@ async function runInsideSimulatorLease(udid) {
     if (natA.stats.kcpPacketsObserved < 4 || natB.stats.kcpPacketsObserved < 4) {
       throw new Error(
         `Expected bidirectional ORBU KCP packets through both NAT proxies; got A=${natA.stats.kcpPacketsObserved}, B=${natB.stats.kcpPacketsObserved}`,
+      );
+    }
+    if (natA.stats.maxDatagramBytesObserved > 1200 || natB.stats.maxDatagramBytesObserved > 1200) {
+      throw new Error(
+        `Expected strict <=1200B UDP datagrams across both NAT proxies; got A=${natA.stats.maxDatagramBytesObserved}B, B=${natB.stats.maxDatagramBytesObserved}B`,
       );
     }
 

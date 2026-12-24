@@ -7,10 +7,7 @@ import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
-import android.os.ParcelFileDescriptor
 import android.os.SystemClock
-import android.system.Os
-import android.system.OsConstants
 import android.view.Surface
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -68,8 +65,6 @@ internal const val REMOTE_DESKTOP_BINARY_RUNTIME_ID = "host:desktop"
 internal const val REMOTE_DESKTOP_TRANSFER_PREFIX = "orbis-desktop:"
 
 internal const val REMOTE_DESKTOP_MEDIA_HEADER_BYTES = 20
-internal const val REMOTE_DESKTOP_LOSSLESS_TILE_HEADER_BYTES = 12
-internal const val REMOTE_DESKTOP_TILE_SEQ_FLAG = 0x80000000L
 internal const val REMOTE_DESKTOP_AUDIO_HEADER_BYTES = 16
 internal const val REMOTE_DESKTOP_MAX_FRAME_BYTES = 960 * 1024
 internal const val REMOTE_DESKTOP_MAX_AUDIO_PACKET_BYTES = 16 * 1024
@@ -98,28 +93,7 @@ private const val ORBU_CONTROL_HEADER_BYTES = 8
 private const val ORBU_MEDIA_HEADER_BYTES = 12
 private const val ORBU_NONCE_BYTES = 12
 private const val ORBU_TAG_BYTES = 16
-internal const val ORBU_MAX_DATAGRAM_BYTES = 1200
-internal const val ORBU_MAX_IPV6_DATAGRAM_BYTES = 1452
-internal const val ORBU_MAX_EXTENDED_DATAGRAM_BYTES = 1472
-private const val ORBU_DPLPMTUD_MAGIC_0: Byte = 0x4D
-private const val ORBU_DPLPMTUD_MAGIC_1: Byte = 0x54
-private const val LINUX_IP_TOS = 1
-private const val LINUX_IP_MTU_DISCOVER = 10
-private const val LINUX_IPV6_MTU_DISCOVER = 23
-private const val LINUX_IPV6_TCLASS = 67
-private const val LINUX_IP_PMTUDISC_WANT = 1
-private const val LINUX_IP_PMTUDISC_DO = 2
-private const val DSCP_CS4_TOS = 0x80
-private val REMOTE_DESKTOP_PNG_MAGIC = byteArrayOf(
-    0x89.toByte(),
-    0x50,
-    0x4E,
-    0x47,
-    0x0D,
-    0x0A,
-    0x1A,
-    0x0A,
-)
+private const val ORBU_MAX_DATAGRAM_BYTES = 1200
 internal const val ORBU_MAX_ACTIVE_FRAMES = 16
 internal const val REMOTE_DESKTOP_DECODER_MAX_PENDING_FRAMES = 32
 internal const val REMOTE_DESKTOP_ACK_COALESCE_FRAMES = 4
@@ -193,130 +167,7 @@ internal data class RemoteDesktopUdpOffer(
     val natKind: String? = null,
     val portDelta: Int? = null,
     val supportsDirectControl: Boolean = false,
-    val maxUdpDatagramBytes: Int? = null,
 )
-
-internal data class RemoteDesktopLosslessTilePayload(
-    val baseVideoSeq: Long,
-    val tileX: Int,
-    val tileY: Int,
-    val tileW: Int,
-    val tileH: Int,
-    val pngBytes: ByteArray,
-) {
-    override fun equals(other: Any?): Boolean {
-        if (this === other) return true
-        if (other !is RemoteDesktopLosslessTilePayload) return false
-        return baseVideoSeq == other.baseVideoSeq &&
-            tileX == other.tileX &&
-            tileY == other.tileY &&
-            tileW == other.tileW &&
-            tileH == other.tileH &&
-            pngBytes.contentEquals(other.pngBytes)
-    }
-
-    override fun hashCode(): Int {
-        var result = baseVideoSeq.hashCode()
-        result = 31 * result + tileX
-        result = 31 * result + tileY
-        result = 31 * result + tileW
-        result = 31 * result + tileH
-        result = 31 * result + pngBytes.contentHashCode()
-        return result
-    }
-}
-
-internal data class RemoteDesktopRenderedLosslessTile(
-    val baseVideoSeq: Long,
-    val canvasWidth: Int,
-    val canvasHeight: Int,
-    val tileX: Int,
-    val tileY: Int,
-    val tileW: Int,
-    val tileH: Int,
-    val image: ImageBitmap,
-    val approxBytes: Int,
-)
-
-internal const val REMOTE_DESKTOP_MAX_ACTIVE_LOSSLESS_TILES = 144
-internal const val REMOTE_DESKTOP_MIN_ACTIVE_LOSSLESS_TILE_BYTES = 16 * 1024 * 1024
-internal const val REMOTE_DESKTOP_MAX_ACTIVE_LOSSLESS_TILE_BYTES = 64 * 1024 * 1024
-
-internal fun computeMaxActiveLosslessTileBytes(canvasWidth: Int, canvasHeight: Int): Int {
-    val safeW = canvasWidth.coerceAtLeast(1).toLong()
-    val safeH = canvasHeight.coerceAtLeast(1).toLong()
-    val rawCanvasBytes = safeW * safeH * 4L
-    val withCollarHeadroom = (rawCanvasBytes * 14L) / 10L
-    return withCollarHeadroom.coerceIn(
-        REMOTE_DESKTOP_MIN_ACTIVE_LOSSLESS_TILE_BYTES.toLong(),
-        REMOTE_DESKTOP_MAX_ACTIVE_LOSSLESS_TILE_BYTES.toLong(),
-    ).toInt()
-}
-
-internal fun isLosslessTileCoveredBy(
-    existingX: Int,
-    existingY: Int,
-    existingW: Int,
-    existingH: Int,
-    coverX: Int,
-    coverY: Int,
-    coverW: Int,
-    coverH: Int,
-): Boolean =
-    existingX >= coverX &&
-        existingY >= coverY &&
-        (existingX + existingW) <= (coverX + coverW) &&
-        (existingY + existingH) <= (coverY + coverH)
-
-internal fun shouldRequestKeyframeOnAheadLosslessTile(
-    waitingForKeyframe: Boolean,
-    pendingOutputSeq: Long,
-    lastProcessedSeq: Long,
-    tileBaseVideoSeq: Long,
-): Boolean =
-    !waitingForKeyframe &&
-        pendingOutputSeq < 0L &&
-        lastProcessedSeq >= 0L &&
-        tileBaseVideoSeq > lastProcessedSeq &&
-        (tileBaseVideoSeq - lastProcessedSeq) < 0x8000_0000L
-
-internal fun mergeRenderedLosslessTile(
-    existingTiles: List<RemoteDesktopRenderedLosslessTile>,
-    activeBaseVideoSeq: Long,
-    incoming: RemoteDesktopRenderedLosslessTile,
-): List<RemoteDesktopRenderedLosslessTile> {
-    val baseList = if (activeBaseVideoSeq == incoming.baseVideoSeq) {
-        existingTiles.filterNot { existing ->
-            isLosslessTileCoveredBy(
-                existingX = existing.tileX,
-                existingY = existing.tileY,
-                existingW = existing.tileW,
-                existingH = existing.tileH,
-                coverX = incoming.tileX,
-                coverY = incoming.tileY,
-                coverW = incoming.tileW,
-                coverH = incoming.tileH,
-            )
-        }
-    } else {
-        emptyList()
-    }
-    val maxBytes = computeMaxActiveLosslessTileBytes(incoming.canvasWidth, incoming.canvasHeight)
-    val nextList = ArrayList<RemoteDesktopRenderedLosslessTile>(
-        minOf(REMOTE_DESKTOP_MAX_ACTIVE_LOSSLESS_TILES, baseList.size + 1),
-    )
-    nextList.addAll(baseList)
-    nextList.add(incoming)
-    var totalBytes = nextList.sumOf { it.approxBytes.toLong() }
-    while (
-        nextList.size > REMOTE_DESKTOP_MAX_ACTIVE_LOSSLESS_TILES ||
-        (nextList.size > 1 && totalBytes > maxBytes.toLong())
-    ) {
-        val evicted = nextList.removeAt(0)
-        totalBytes -= evicted.approxBytes.toLong()
-    }
-    return nextList
-}
 
 internal data class RemoteDesktopCursorStateUi(
     val displayId: String,
@@ -461,11 +312,9 @@ internal fun buildHostDesktopStartPayload(
     preferredCodecs: List<String>? = listOf("h264", "jpeg"),
     controlEnabled: Boolean = true,
     audioEnabled: Boolean? = null,
-    supportsLosslessTiles: Boolean? = null,
     udpCandidates: List<RemoteDesktopUdpCandidate>? = null,
     udpNatKind: String? = null,
     udpPortDelta: Int? = null,
-    maxUdpDatagramBytes: Int? = null,
 ): JsonObject {
     require(isRemoteDesktopTransferId(sessionId) && sessionId.length in 16..128) {
         "sessionId must start with $REMOTE_DESKTOP_TRANSFER_PREFIX"
@@ -485,15 +334,11 @@ internal fun buildHostDesktopStartPayload(
             ?.let { codecs -> put("preferredCodecs", JsonArray(codecs.map(::JsonPrimitive))) }
         put("controlEnabled", controlEnabled)
         audioEnabled?.let { put("audioEnabled", it) }
-        supportsLosslessTiles?.let { put("supportsLosslessTiles", it) }
         udpCandidates?.take(16)?.takeIf { it.isNotEmpty() }?.let { candidates ->
             put("udpCandidates", encodeUdpCandidatesJson(candidates))
         }
         udpNatKind?.takeIf { it in ALLOWED_NAT_KINDS }?.let { put("udpNatKind", it) }
         udpPortDelta?.let { put("udpPortDelta", it.coerceIn(-64, 64)) }
-        maxUdpDatagramBytes?.let {
-            put("maxUdpDatagramBytes", it.coerceIn(ORBU_MAX_DATAGRAM_BYTES, ORBU_MAX_EXTENDED_DATAGRAM_BYTES))
-        }
     }
 }
 
@@ -510,12 +355,10 @@ internal fun buildHostDesktopConfigurePayload(
     clientMaxFps: Int? = null,
     controlEnabled: Boolean? = null,
     audioEnabled: Boolean? = null,
-    supportsLosslessTiles: Boolean? = null,
     requestKeyframe: Boolean? = null,
     udpCandidates: List<RemoteDesktopUdpCandidate>? = null,
     udpNatKind: String? = null,
     udpPortDelta: Int? = null,
-    maxUdpDatagramBytes: Int? = null,
 ): JsonObject = buildJsonObject {
     put("type", "host.desktop.configure")
     put("protocolVersion", protocolVersion)
@@ -528,16 +371,12 @@ internal fun buildHostDesktopConfigurePayload(
     clientMaxFps?.let { put("clientMaxFps", it.coerceIn(30, 120)) }
     controlEnabled?.let { put("controlEnabled", it) }
     audioEnabled?.let { put("audioEnabled", it) }
-    supportsLosslessTiles?.let { put("supportsLosslessTiles", it) }
     requestKeyframe?.let { put("requestKeyframe", it) }
     udpCandidates?.take(16)?.takeIf { it.isNotEmpty() }?.let { candidates ->
         put("udpCandidates", encodeUdpCandidatesJson(candidates))
     }
     udpNatKind?.takeIf { it in ALLOWED_NAT_KINDS }?.let { put("udpNatKind", it) }
     udpPortDelta?.let { put("udpPortDelta", it.coerceIn(-64, 64)) }
-    maxUdpDatagramBytes?.let {
-        put("maxUdpDatagramBytes", it.coerceIn(ORBU_MAX_DATAGRAM_BYTES, ORBU_MAX_EXTENDED_DATAGRAM_BYTES))
-    }
 }
 
 internal fun buildHostDesktopStopPayload(
@@ -689,8 +528,6 @@ internal fun parseHostDesktopStateMessage(obj: JsonObject): HostDesktopStateUi {
             val natKind = offerObj.str("natKind")?.takeIf { it in ALLOWED_NAT_KINDS }
             val portDelta = (offerObj["portDelta"] as? JsonPrimitive)?.intOrNull
             val supportsDirectControl = offerObj.bool("supportsDirectControl", false)
-            val maxUdpDatagramBytes = (offerObj["maxUdpDatagramBytes"] as? JsonPrimitive)?.intOrNull
-                ?.takeIf { it in ORBU_MAX_DATAGRAM_BYTES..ORBU_MAX_EXTENDED_DATAGRAM_BYTES }
             RemoteDesktopUdpOffer(
                 sessionKey = sessionKey,
                 token = token,
@@ -698,7 +535,6 @@ internal fun parseHostDesktopStateMessage(obj: JsonObject): HostDesktopStateUi {
                 natKind = natKind,
                 portDelta = portDelta,
                 supportsDirectControl = supportsDirectControl,
-                maxUdpDatagramBytes = maxUdpDatagramBytes,
             )
         }
     }
@@ -810,88 +646,9 @@ internal data class RemoteDesktopMediaFrame(
     }
 }
 
-internal fun encodeRemoteDesktopLosslessTilePayload(
-    tile: RemoteDesktopLosslessTilePayload,
-    canvasWidth: Int? = null,
-    canvasHeight: Int? = null,
-): ByteArray {
-    if (
-        tile.baseVideoSeq < 0L ||
-        tile.tileX !in 0..65_535 ||
-        tile.tileY !in 0..65_535 ||
-        tile.tileW !in 1..65_535 ||
-        tile.tileH !in 1..65_535 ||
-        tile.pngBytes.size < REMOTE_DESKTOP_PNG_MAGIC.size ||
-        tile.pngBytes.size + REMOTE_DESKTOP_LOSSLESS_TILE_HEADER_BYTES + REMOTE_DESKTOP_MEDIA_HEADER_BYTES > REMOTE_DESKTOP_MAX_FRAME_BYTES
-    ) {
-        throw IllegalArgumentException("invalid_remote_desktop_lossless_tile")
-    }
-    for (i in REMOTE_DESKTOP_PNG_MAGIC.indices) {
-        if (tile.pngBytes[i] != REMOTE_DESKTOP_PNG_MAGIC[i]) {
-            throw IllegalArgumentException("invalid_remote_desktop_lossless_tile")
-        }
-    }
-    if (canvasWidth != null && tile.tileX + tile.tileW > canvasWidth) {
-        throw IllegalArgumentException("invalid_remote_desktop_lossless_tile")
-    }
-    if (canvasHeight != null && tile.tileY + tile.tileH > canvasHeight) {
-        throw IllegalArgumentException("invalid_remote_desktop_lossless_tile")
-    }
-    val out = ByteArray(REMOTE_DESKTOP_LOSSLESS_TILE_HEADER_BYTES + tile.pngBytes.size)
-    val buf = ByteBuffer.wrap(out).order(ByteOrder.BIG_ENDIAN)
-    buf.putInt(0, (tile.baseVideoSeq and 0xFFFFFFFFL).toInt())
-    buf.putShort(4, tile.tileX.toShort())
-    buf.putShort(6, tile.tileY.toShort())
-    buf.putShort(8, tile.tileW.toShort())
-    buf.putShort(10, tile.tileH.toShort())
-    tile.pngBytes.copyInto(out, REMOTE_DESKTOP_LOSSLESS_TILE_HEADER_BYTES)
-    return out
-}
-
-internal fun decodeRemoteDesktopLosslessTilePayload(
-    input: ByteArray,
-    canvasWidth: Int? = null,
-    canvasHeight: Int? = null,
-): RemoteDesktopLosslessTilePayload {
-    if (
-        input.size < REMOTE_DESKTOP_LOSSLESS_TILE_HEADER_BYTES + REMOTE_DESKTOP_PNG_MAGIC.size ||
-        input.size + REMOTE_DESKTOP_MEDIA_HEADER_BYTES > REMOTE_DESKTOP_MAX_FRAME_BYTES
-    ) {
-        throw IllegalArgumentException("invalid_remote_desktop_lossless_tile")
-    }
-    for (i in REMOTE_DESKTOP_PNG_MAGIC.indices) {
-        if (input[REMOTE_DESKTOP_LOSSLESS_TILE_HEADER_BYTES + i] != REMOTE_DESKTOP_PNG_MAGIC[i]) {
-            throw IllegalArgumentException("invalid_remote_desktop_lossless_tile")
-        }
-    }
-    val buf = ByteBuffer.wrap(input).order(ByteOrder.BIG_ENDIAN)
-    val baseVideoSeq = buf.getInt(0).toLong() and 0xFFFFFFFFL
-    val tileX = buf.getShort(4).toInt() and 0xFFFF
-    val tileY = buf.getShort(6).toInt() and 0xFFFF
-    val tileW = buf.getShort(8).toInt() and 0xFFFF
-    val tileH = buf.getShort(10).toInt() and 0xFFFF
-    if (tileW < 1 || tileH < 1) {
-        throw IllegalArgumentException("invalid_remote_desktop_lossless_tile")
-    }
-    if (canvasWidth != null && tileX + tileW > canvasWidth) {
-        throw IllegalArgumentException("invalid_remote_desktop_lossless_tile")
-    }
-    if (canvasHeight != null && tileY + tileH > canvasHeight) {
-        throw IllegalArgumentException("invalid_remote_desktop_lossless_tile")
-    }
-    return RemoteDesktopLosslessTilePayload(
-        baseVideoSeq = baseVideoSeq,
-        tileX = tileX,
-        tileY = tileY,
-        tileW = tileW,
-        tileH = tileH,
-        pngBytes = input.copyOfRange(REMOTE_DESKTOP_LOSSLESS_TILE_HEADER_BYTES, input.size),
-    )
-}
-
 internal fun encodeRemoteDesktopMediaFrame(frame: RemoteDesktopMediaFrame): ByteArray {
     if (
-        (frame.codec != "h264" && frame.codec != "jpeg" && frame.codec != "png_tile") ||
+        (frame.codec != "h264" && frame.codec != "jpeg") ||
         frame.width !in 1..65_535 ||
         frame.height !in 1..65_535 ||
         frame.scalePercent !in 1..65_535 ||
@@ -901,21 +658,13 @@ internal fun encodeRemoteDesktopMediaFrame(frame: RemoteDesktopMediaFrame): Byte
     ) {
         throw IllegalArgumentException("invalid_remote_desktop_media_frame")
     }
-    val isLosslessTile = frame.codec == "png_tile"
-    if (isLosslessTile) {
-        decodeRemoteDesktopLosslessTilePayload(frame.data, canvasWidth = frame.width, canvasHeight = frame.height)
-    }
     val out = ByteArray(REMOTE_DESKTOP_MEDIA_HEADER_BYTES + frame.data.size)
     out[0] = 'O'.code.toByte()
     out[1] = 'R'.code.toByte()
     out[2] = 'B'.code.toByte()
     out[3] = 'D'.code.toByte()
-    out[4] = (when (frame.codec) {
-        "h264" -> 1
-        "jpeg" -> 2
-        else -> 3
-    }).toByte()
-    out[5] = (if (!isLosslessTile && frame.keyframe) 1 else 0).toByte()
+    out[4] = (if (frame.codec == "h264") 1 else 2).toByte()
+    out[5] = (if (frame.keyframe) 1 else 0).toByte()
     val buf = ByteBuffer.wrap(out).order(ByteOrder.BIG_ENDIAN)
     buf.putShort(6, frame.width.toShort())
     buf.putShort(8, frame.height.toShort())
@@ -939,7 +688,7 @@ internal fun decodeRemoteDesktopMediaFrame(input: ByteArray): RemoteDesktopMedia
         throw IllegalArgumentException("invalid_remote_desktop_media_frame")
     }
     val codecCode = input[4].toInt() and 0xFF
-    if (codecCode != 1 && codecCode != 2 && codecCode != 3) {
+    if (codecCode != 1 && codecCode != 2) {
         throw IllegalArgumentException("invalid_remote_desktop_media_frame")
     }
     val flags = input[5].toInt() and 0xFF
@@ -952,23 +701,15 @@ internal fun decodeRemoteDesktopMediaFrame(input: ByteArray): RemoteDesktopMedia
     }
     val seq = buf.getInt(12).toLong() and 0xFFFFFFFFL
     val timestampMs = buf.getInt(16).toLong() and 0xFFFFFFFFL
-    val payload = input.copyOfRange(REMOTE_DESKTOP_MEDIA_HEADER_BYTES, input.size)
-    if (codecCode == 3) {
-        decodeRemoteDesktopLosslessTilePayload(payload, canvasWidth = width, canvasHeight = height)
-    }
     return RemoteDesktopMediaFrame(
-        codec = when (codecCode) {
-            1 -> "h264"
-            2 -> "jpeg"
-            else -> "png_tile"
-        },
-        keyframe = codecCode != 3 && (flags and 1) == 1,
+        codec = if (codecCode == 1) "h264" else "jpeg",
+        keyframe = (flags and 1) == 1,
         width = width,
         height = height,
         scalePercent = scalePercent,
         seq = seq,
         timestampMs = timestampMs,
-        data = payload,
+        data = input.copyOfRange(REMOTE_DESKTOP_MEDIA_HEADER_BYTES, input.size),
     )
 }
 
@@ -1201,54 +942,15 @@ internal fun encodeOrbuControlPacket(
     return out
 }
 
-internal fun encodeOrbuProbePacket(
-    sessionKey: ByteArray,
-    tokenBytes: ByteArray,
-    clientSeq: Long? = null,
-    verifiedMaxDatagramBytes: Int? = null,
-    padToDatagramBytes: Int? = null,
-    kind: Int = ORBU_KIND_PROBE,
-    nonce: ByteArray = Crypto.randomBytes(ORBU_NONCE_BYTES),
-): ByteArray {
-    val hasSeq = clientSeq != null
-    val hasMtu = hasSeq && verifiedMaxDatagramBytes != null
-    val basePlainLen = tokenBytes.size + (if (hasSeq) 4 else 0) + (if (hasMtu) 4 else 0)
-    val overhead = ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + ORBU_TAG_BYTES
-    val targetTotal = if (padToDatagramBytes != null) {
-        padToDatagramBytes.coerceIn(basePlainLen + overhead, ORBU_MAX_EXTENDED_DATAGRAM_BYTES)
-    } else {
-        basePlainLen + overhead
-    }
-    val plainLen = maxOf(basePlainLen, targetTotal - overhead)
-    val plaintext = ByteArray(plainLen)
-    tokenBytes.copyInto(plaintext, 0)
-    if (clientSeq != null) {
-        val bb = ByteBuffer.wrap(plaintext).order(ByteOrder.BIG_ENDIAN)
-        bb.putInt(tokenBytes.size, (clientSeq and 0xFFFFFFFFL).toInt())
-        if (verifiedMaxDatagramBytes != null) {
-            val clamped = verifiedMaxDatagramBytes.coerceIn(ORBU_MAX_DATAGRAM_BYTES, ORBU_MAX_EXTENDED_DATAGRAM_BYTES)
-            plaintext[tokenBytes.size + 4] = ORBU_DPLPMTUD_MAGIC_0
-            plaintext[tokenBytes.size + 5] = ORBU_DPLPMTUD_MAGIC_1
-            bb.putShort(tokenBytes.size + 6, clamped.toShort())
-        }
-    }
-    return encodeOrbuControlPacket(
-        kind = kind,
-        sessionKey = sessionKey,
-        plaintext = plaintext,
-        nonce = nonce,
-    )
-}
-
 /**
- * Encrypts a compound KCP datagram (`24..1436 B`) inside an `"ORBU"` `kind = 8` AES-256-GCM UDP packet (`<= 1472 B`).
+ * Encrypts a compound KCP datagram (`24..1164 B`) inside an `"ORBU"` `kind = 8` AES-256-GCM UDP packet (`<= 1200 B`).
  */
 internal fun encodeOrbuKcpPacket(
     sessionKey: ByteArray,
     compoundKcp: ByteArray,
     nonce: ByteArray = Crypto.randomBytes(ORBU_NONCE_BYTES),
 ): ByteArray {
-    val maxPlaintext = ORBU_MAX_EXTENDED_DATAGRAM_BYTES - ORBU_CONTROL_HEADER_BYTES - ORBU_NONCE_BYTES - ORBU_TAG_BYTES
+    val maxPlaintext = ORBU_MAX_DATAGRAM_BYTES - ORBU_CONTROL_HEADER_BYTES - ORBU_NONCE_BYTES - ORBU_TAG_BYTES
     require(compoundKcp.size in 24..maxPlaintext) {
         "invalid ORBU KCP payload byte length: ${compoundKcp.size}"
     }
@@ -1551,7 +1253,7 @@ internal fun decodeOrbuPacket(
         ORBU_KIND_KCP -> {
             if (
                 length < ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + ORBU_TAG_BYTES + 24 ||
-                length > ORBU_MAX_EXTENDED_DATAGRAM_BYTES ||
+                length > ORBU_MAX_DATAGRAM_BYTES ||
                 packet[5].toInt() != 0 ||
                 packet[6].toInt() != 0 ||
                 packet[7].toInt() != 0
@@ -1601,12 +1303,10 @@ internal class OrbuFrameReassembler(
     }
 
     fun dropOlderThan(frameSeq: Long) = synchronized(lock) {
-        if (active.isEmpty() || (frameSeq and REMOTE_DESKTOP_TILE_SEQ_FLAG) != 0L) return
+        if (active.isEmpty()) return
         val iter = active.entries.iterator()
         while (iter.hasNext()) {
-            val key = iter.next().key
-            val isTile = (key and REMOTE_DESKTOP_TILE_SEQ_FLAG) != 0L
-            if (isTile || key < frameSeq) {
+            if (iter.next().key < frameSeq) {
                 iter.remove()
             }
         }
@@ -1642,10 +1342,8 @@ internal class OrbuFrameReassembler(
         evictExpiredLocked(nowMs)
         if (chunk.frameSeq in completedSet) return null
 
-        if ((chunk.frameSeq and REMOTE_DESKTOP_TILE_SEQ_FLAG) == 0L) {
-            if (latestFrameSeq < 0L || chunk.frameSeq > latestFrameSeq) {
-                latestFrameSeq = chunk.frameSeq
-            }
+        if (latestFrameSeq < 0L || chunk.frameSeq > latestFrameSeq) {
+            latestFrameSeq = chunk.frameSeq
         }
 
         if (chunk.chunkCount == 1) {
@@ -1659,26 +1357,10 @@ internal class OrbuFrameReassembler(
             active.remove(chunk.frameSeq)
             partial = null
         }
-        val incomingIsTile = (chunk.frameSeq and REMOTE_DESKTOP_TILE_SEQ_FLAG) != 0L
         if (partial == null) {
             while (active.size >= maxActiveFrames) {
-                // Priority 1: evict oldest in-flight png_tile entry first.
-                var evictKey = active.entries.firstOrNull {
-                    (it.key and REMOTE_DESKTOP_TILE_SEQ_FLAG) != 0L
-                }?.key
-                if (evictKey == null) {
-                    // Admission guard: never let optional png_tile evict any video frame.
-                    if (incomingIsTile) {
-                        return null
-                    }
-                    // Priority 2: incoming video frame evicts oldest non-keyframe first.
-                    evictKey = active.entries.firstOrNull { it.value.keyHint != true }?.key
-                }
-                if (evictKey == null) {
-                    // Priority 3: all slots are incomplete keyframes; evict the oldest.
-                    evictKey = active.keys.firstOrNull() ?: break
-                }
-                active.remove(evictKey)
+                val oldestKey = active.keys.firstOrNull() ?: break
+                active.remove(oldestKey)
             }
             partial = PartialFrame(chunk.chunkCount, nowMs)
             active[chunk.frameSeq] = partial
@@ -1734,13 +1416,12 @@ internal class OrbuFrameReassembler(
         if (active.isEmpty()) return emptyList()
         val out = ArrayList<OrbuChunkRef>()
         for ((seq, partial) in active.entries) {
-            val isTileSeq = (seq and REMOTE_DESKTOP_TILE_SEQ_FLAG) != 0L
-            if (waitingForKeyframe && !isTileSeq && partial.keyHint == false) {
+            if (waitingForKeyframe && partial.keyHint == false) {
                 continue
             }
             val missingTotal = partial.chunkCount - partial.receivedCount
             if (missingTotal <= 0) continue
-            val newerArrived = !isTileSeq && latestFrameSeq > seq && (latestFrameSeq - seq) <= 12L
+            val newerArrived = latestFrameSeq > seq && (latestFrameSeq - seq) <= 12L
             val maxRecoverableMissing = if (partial.chunkCount > 24) {
                 minOf(192, maxOf(32, kotlin.math.ceil(partial.chunkCount * 0.3).toInt()))
             } else {
@@ -1769,18 +1450,12 @@ internal class OrbuFrameReassembler(
     }
 
     fun hasOlderIncompleteFrame(frameSeq: Long): Boolean = synchronized(lock) {
-        if ((frameSeq and REMOTE_DESKTOP_TILE_SEQ_FLAG) != 0L) return false
-        active.keys.any { seq ->
-            (seq and REMOTE_DESKTOP_TILE_SEQ_FLAG) == 0L &&
-                seq < frameSeq &&
-                (frameSeq - seq) <= REMOTE_DESKTOP_UDP_MAX_HELD_FRAMES.toLong()
-        }
+        active.keys.any { seq -> seq < frameSeq && (frameSeq - seq) <= REMOTE_DESKTOP_UDP_MAX_HELD_FRAMES.toLong() }
     }
 
     fun hasActiveKeyframeInProgress(nowMs: Long = System.nanoTime() / 1_000_000L): Boolean = synchronized(lock) {
         evictExpiredLocked(nowMs)
-        active.entries.any { (seq, partial) ->
-            if ((seq and REMOTE_DESKTOP_TILE_SEQ_FLAG) != 0L) return@any false
+        active.values.any { partial ->
             val maybeKey = partial.keyHint == true || (partial.keyHint == null && partial.chunkCount >= 4)
             maybeKey && (nowMs - partial.lastChunkAtMs) < 110L && (nowMs - partial.createdAtMs) < 850L
         }
@@ -1791,9 +1466,7 @@ internal class OrbuFrameReassembler(
         nowMs: Long = System.nanoTime() / 1_000_000L,
     ): Boolean = synchronized(lock) {
         evictExpiredLocked(nowMs)
-        active.entries.any { (seq, partial) ->
-            (seq and REMOTE_DESKTOP_TILE_SEQ_FLAG) == 0L && (nowMs - partial.createdAtMs) >= thresholdMs
-        }
+        active.values.any { partial -> (nowMs - partial.createdAtMs) >= thresholdMs }
     }
 }
 
@@ -2466,7 +2139,6 @@ internal class RemoteDesktopUdpClient(
     private val onMediaFrame: (RemoteDesktopMediaFrame) -> Unit,
     private val onAudioPacket: (RemoteDesktopAudioPacket) -> Unit = {},
     private val onKcpPacket: (ByteArray) -> Unit = {},
-    private val onVerifiedMtuChanged: (Int) -> Unit = {},
     private val onRttMs: (Int) -> Unit = {},
     private val onUdpInactive: () -> Unit = {},
     private val onUdpPeerUpdated: (isLanPeer: Boolean) -> Unit = {},
@@ -2483,14 +2155,6 @@ internal class RemoteDesktopUdpClient(
     private data class HeldMediaFrame(
         val frame: RemoteDesktopMediaFrame,
         val storedAtMs: Long,
-    )
-
-    private data class PendingMtuProbe(
-        val seq: Long,
-        val targetBytes: Int,
-        val stepIndex: Int,
-        val attempts: Int,
-        val sentAtMs: Long,
     )
 
     private val lock = Any()
@@ -2539,16 +2203,6 @@ internal class RemoteDesktopUdpClient(
     private val penalizedPeerIps = java.util.concurrent.ConcurrentHashMap<String, Long>()
     @Volatile private var latestRttMs: Int = 35
     @Volatile private var activeOfferSignature: String? = null
-    private val dfSendLock = Any()
-    @Volatile private var verifiedMaxDatagramBytes: Int = ORBU_MAX_DATAGRAM_BYTES
-    @Volatile private var pendingMtuProbe: PendingMtuProbe? = null
-    @Volatile private var mtuProbingComplete: Boolean = false
-    @Volatile private var baselineBeRttMs: Int? = null
-    @Volatile private var qosProbeStarted: Boolean = false
-    @Volatile private var qosCs4Verified: Boolean = false
-    private val qosPendingSeqs = java.util.concurrent.ConcurrentHashMap<Long, Long>()
-    private val qosMeasuredRtts = java.util.concurrent.CopyOnWriteArrayList<Int>()
-    @Volatile private var qosProbeDeadlineMs: Long = 0L
     private var receiveJob: Job? = null
     private var ipv6ReceiveJob: Job? = null
     private var overlayReceiveJob: Job? = null
@@ -2560,280 +2214,6 @@ internal class RemoteDesktopUdpClient(
 
     private fun currentNackRetryGapMs(): Long =
         latestRttMs.toLong().coerceIn(25L, 100L)
-
-    private fun isPeerIpv6(peer: SocketAddress?): Boolean =
-        (peer as? InetSocketAddress)?.address is Inet6Address
-
-    private fun setFdDscpPreservingEcn(sock: DatagramSocket, fd: java.io.FileDescriptor, dscpTos: Int) {
-        val ecnBits = runCatching { sock.trafficClass and 0x03 }.getOrDefault(0)
-        val merged = (dscpTos and 0xFC) or ecnBits
-        runCatching { Os.setsockoptInt(fd, OsConstants.IPPROTO_IP, LINUX_IP_TOS, merged) }
-        runCatching { Os.setsockoptInt(fd, OsConstants.IPPROTO_IPV6, LINUX_IPV6_TCLASS, merged) }
-    }
-
-    private fun applySocketSteadyQos(sock: DatagramSocket?, enableCs4: Boolean) {
-        if (sock == null || sock.isClosed) return
-        val tos = if (enableCs4) DSCP_CS4_TOS else 0
-        synchronized(dfSendLock) {
-            if (sock.isClosed) return
-            runCatching {
-                val prevTc = runCatching { sock.trafficClass }.getOrDefault(0)
-                sock.trafficClass = (tos and 0xFC) or (prevTc and 0x03)
-            }
-            // Pre-API-29 AOSP ParcelFileDescriptor.fromDatagramSocket did not dup() the underlying fd;
-            // closing the PFD on API 26..28 would close the live DatagramSocket!
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                runCatching {
-                    ParcelFileDescriptor.fromDatagramSocket(sock)?.use { pfd ->
-                        setFdDscpPreservingEcn(sock, pfd.fileDescriptor, tos)
-                    }
-                }
-            }
-        }
-    }
-
-    private fun sendDatagramWithPathOpts(
-        sock: DatagramSocket,
-        pktBytes: ByteArray,
-        target: SocketAddress,
-        forceDontFragment: Boolean = false,
-        overrideTos: Int? = null,
-    ): Boolean {
-        if (closed.get() || sock.isClosed) return false
-        return synchronized(dfSendLock) {
-            if (closed.get() || sock.isClosed) return@synchronized false
-            if (!forceDontFragment && overrideTos == null) {
-                return@synchronized runCatching {
-                    sock.send(DatagramPacket(pktBytes, pktBytes.size, target))
-                    true
-                }.getOrDefault(false)
-            }
-            if (forceDontFragment && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-                return@synchronized false
-            }
-            var pfdUsed = false
-            try {
-                if (overrideTos != null) {
-                    runCatching {
-                        val prevTc = runCatching { sock.trafficClass }.getOrDefault(0)
-                        sock.trafficClass = (overrideTos and 0xFC) or (prevTc and 0x03)
-                    }
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    runCatching {
-                        ParcelFileDescriptor.fromDatagramSocket(sock)?.use { pfd ->
-                            pfdUsed = true
-                            val fd = pfd.fileDescriptor
-                            if (forceDontFragment) {
-                                runCatching { Os.setsockoptInt(fd, OsConstants.IPPROTO_IP, LINUX_IP_MTU_DISCOVER, LINUX_IP_PMTUDISC_DO) }
-                                runCatching { Os.setsockoptInt(fd, OsConstants.IPPROTO_IPV6, LINUX_IPV6_MTU_DISCOVER, LINUX_IP_PMTUDISC_DO) }
-                            }
-                            if (overrideTos != null) {
-                                setFdDscpPreservingEcn(sock, fd, overrideTos)
-                            }
-                        }
-                    }
-                }
-                if (forceDontFragment && !pfdUsed) {
-                    return@synchronized false
-                }
-                runCatching {
-                    sock.send(DatagramPacket(pktBytes, pktBytes.size, target))
-                    true
-                }.getOrDefault(false)
-            } finally {
-                val restoreTos = if (qosCs4Verified) DSCP_CS4_TOS else 0
-                if (overrideTos != null) {
-                    runCatching {
-                        val prevTc = runCatching { sock.trafficClass }.getOrDefault(0)
-                        sock.trafficClass = (restoreTos and 0xFC) or (prevTc and 0x03)
-                    }
-                }
-                if (pfdUsed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    runCatching {
-                        ParcelFileDescriptor.fromDatagramSocket(sock)?.use { pfd ->
-                            val fd = pfd.fileDescriptor
-                            if (forceDontFragment) {
-                                runCatching { Os.setsockoptInt(fd, OsConstants.IPPROTO_IP, LINUX_IP_MTU_DISCOVER, LINUX_IP_PMTUDISC_WANT) }
-                                runCatching { Os.setsockoptInt(fd, OsConstants.IPPROTO_IPV6, LINUX_IPV6_MTU_DISCOVER, LINUX_IP_PMTUDISC_WANT) }
-                            }
-                            if (overrideTos != null) {
-                                setFdDscpPreservingEcn(sock, fd, restoreTos)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private fun resetPathOptimizations(notifyBaseline: Boolean) {
-        applySocketSteadyQos(verifiedSocket ?: socket, enableCs4 = false)
-        val hadElevatedMtu = verifiedMaxDatagramBytes > ORBU_MAX_DATAGRAM_BYTES
-        verifiedMaxDatagramBytes = ORBU_MAX_DATAGRAM_BYTES
-        pendingMtuProbe = null
-        mtuProbingComplete = false
-        baselineBeRttMs = null
-        qosProbeStarted = false
-        qosCs4Verified = false
-        qosPendingSeqs.clear()
-        qosMeasuredRtts.clear()
-        qosProbeDeadlineMs = 0L
-        if (notifyBaseline && hadElevatedMtu) {
-            onVerifiedMtuChanged(ORBU_MAX_DATAGRAM_BYTES)
-        }
-    }
-
-    val verifiedMtuBytes: Int
-        get() = verifiedMaxDatagramBytes
-
-    internal fun setVerifiedMtuForTesting(mtuBytes: Int) {
-        verifiedMaxDatagramBytes = mtuBytes.coerceIn(ORBU_MAX_DATAGRAM_BYTES, ORBU_MAX_EXTENDED_DATAGRAM_BYTES)
-        onVerifiedMtuChanged(verifiedMaxDatagramBytes)
-    }
-
-    fun stepDownToBaselineMtu() {
-        val hadElevatedMtu = verifiedMaxDatagramBytes > ORBU_MAX_DATAGRAM_BYTES
-        verifiedMaxDatagramBytes = ORBU_MAX_DATAGRAM_BYTES
-        pendingMtuProbe = null
-        mtuProbingComplete = true
-        if (hadElevatedMtu) {
-            onVerifiedMtuChanged(ORBU_MAX_DATAGRAM_BYTES)
-            val activeSock = verifiedSocket?.takeIf { !it.isClosed } ?: socket?.takeIf { !it.isClosed }
-            val peer = verifiedPeer
-            if (activeSock != null && peer != null && signaledActive.get() && !closed.get()) {
-                runCatching {
-                    txExecutor.execute {
-                        if (!closed.get() && !activeSock.isClosed && signaledActive.get()) {
-                            sendImmediateProbeTo(activeSock, peer)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private fun mtuStepsForPeer(peer: SocketAddress?): List<Int> {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return emptyList()
-        val offerMax = currentOffer?.maxUdpDatagramBytes ?: return emptyList()
-        if (offerMax <= ORBU_MAX_DATAGRAM_BYTES) return emptyList()
-        val ipv6 = isPeerIpv6(peer)
-        val wireCap = minOf(offerMax, if (ipv6) ORBU_MAX_IPV6_DATAGRAM_BYTES else ORBU_MAX_EXTENDED_DATAGRAM_BYTES)
-        val rawSteps = if (ipv6) listOf(1360, 1440, 1452) else listOf(1360, 1440, 1472)
-        return rawSteps.filter { it in (ORBU_MAX_DATAGRAM_BYTES + 1)..wireCap }
-    }
-
-    private fun sendMtuProbeStep(stepIndex: Int, attempts: Int) {
-        if (closed.get() || !signaledActive.get() || mtuProbingComplete) return
-        val peer = verifiedPeer ?: return
-        val activeKey = sessionKeyBytes ?: return
-        val activeToken = tokenBytes ?: return
-        val activeSock = verifiedSocket?.takeIf { !it.isClosed } ?: socket?.takeIf { !it.isClosed } ?: return
-        val steps = mtuStepsForPeer(peer)
-        if (stepIndex !in steps.indices) {
-            mtuProbingComplete = true
-            pendingMtuProbe = null
-            return
-        }
-        val targetBytes = steps[stepIndex]
-        val seq = probeSeq.getAndIncrement().toLong() and 0xFFFFFFFFL
-        val probeBytes = runCatching {
-            encodeOrbuProbePacket(
-                sessionKey = activeKey,
-                tokenBytes = activeToken,
-                clientSeq = seq,
-                verifiedMaxDatagramBytes = null,
-                padToDatagramBytes = targetBytes,
-            )
-        }.getOrNull() ?: run {
-            mtuProbingComplete = true
-            return
-        }
-        val now = monoMs()
-        val sentOk = sendDatagramWithPathOpts(
-            sock = activeSock,
-            pktBytes = probeBytes,
-            target = peer,
-            forceDontFragment = true,
-        )
-        if (!sentOk) {
-            mtuProbingComplete = true
-            pendingMtuProbe = null
-            return
-        }
-        pendingMtuProbe = PendingMtuProbe(
-            seq = seq,
-            targetBytes = targetBytes,
-            stepIndex = stepIndex,
-            attempts = attempts,
-            sentAtMs = now,
-        )
-    }
-
-    private fun startQosCs4ProbeBurstIfReady(nowMs: Long) {
-        if (closed.get() || !signaledActive.get() || qosProbeStarted) return
-        val baseRtt = baselineBeRttMs ?: return
-        val peer = verifiedPeer ?: return
-        val peerIp = (peer as? InetSocketAddress)?.address?.hostAddress
-        val activeSockSnap = verifiedSocket ?: socket
-        val viaOverlay = overlaySocket != null && activeSockSnap === overlaySocket
-        if (!isPhysicalLanUdpPeer(peerIp, viaOverlaySocket = viaOverlay)) {
-            // Only mark DSCP CS4 (0x80) for local Wi-Fi WMM AC_VI on physical LAN peers;
-            // campus switches and carrier WAN routers frequently CAR-police CS4 bursts while passing 68B probes.
-            qosProbeStarted = true
-            return
-        }
-        qosProbeStarted = true
-        qosPendingSeqs.clear()
-        qosMeasuredRtts.clear()
-        qosProbeDeadlineMs = nowMs + maxOf(240L, baseRtt.toLong() * 4L + 120L)
-        scope.launch(Dispatchers.IO) {
-            for (idx in 0 until 3) {
-                if (idx > 0) delay(24L)
-                if (closed.get() || !signaledActive.get() || verifiedPeer != peer) return@launch
-                val activeKey = sessionKeyBytes ?: return@launch
-                val activeToken = tokenBytes ?: return@launch
-                val activeSock = verifiedSocket?.takeIf { !it.isClosed } ?: socket?.takeIf { !it.isClosed } ?: return@launch
-                val advertisedMtu = verifiedMaxDatagramBytes.takeIf { (currentOffer?.maxUdpDatagramBytes ?: 1200) > 1200 }
-                val seq = probeSeq.getAndIncrement().toLong() and 0xFFFFFFFFL
-                val pktBytes = runCatching {
-                    encodeOrbuProbePacket(
-                        sessionKey = activeKey,
-                        tokenBytes = activeToken,
-                        clientSeq = seq,
-                        verifiedMaxDatagramBytes = advertisedMtu,
-                    )
-                }.getOrNull() ?: return@launch
-                qosPendingSeqs[seq] = monoMs()
-                sendDatagramWithPathOpts(
-                    sock = activeSock,
-                    pktBytes = pktBytes,
-                    target = peer,
-                    overrideTos = DSCP_CS4_TOS,
-                )
-            }
-        }
-    }
-
-    private fun checkPendingPathProbes(nowMs: Long) {
-        val probe = pendingMtuProbe
-        if (probe != null) {
-            val timeoutMs = (latestRttMs.toLong() * 3L + 45L).coerceIn(160L, 600L)
-            if (nowMs - probe.sentAtMs >= timeoutMs) {
-                if (probe.attempts < 2) {
-                    sendMtuProbeStep(stepIndex = probe.stepIndex, attempts = probe.attempts + 1)
-                } else {
-                    pendingMtuProbe = null
-                    mtuProbingComplete = true
-                }
-            }
-        }
-        if (qosProbeStarted && !qosCs4Verified && qosPendingSeqs.isNotEmpty() && qosProbeDeadlineMs > 0L && nowMs >= qosProbeDeadlineMs) {
-            qosPendingSeqs.clear()
-            qosMeasuredRtts.clear()
-            qosProbeDeadlineMs = 0L
-        }
-    }
 
     fun hasActiveKeyframeInProgress(): Boolean =
         reassembler.hasActiveKeyframeInProgress(monoMs())
@@ -3035,7 +2415,6 @@ internal class RemoteDesktopUdpClient(
         var notifyInactive = false
         val reboundResult = synchronized(lock) {
             if (closed.get()) return null
-            resetPathOptimizations(notifyBaseline = true)
             penalizedPeerIps.clear()
             runCatching { socket?.close() }
             runCatching { ipv6Socket?.close() }
@@ -3066,7 +2445,7 @@ internal class RemoteDesktopUdpClient(
 
     fun applyOffer(offer: RemoteDesktopUdpOffer) {
         if (closed.get()) return
-        val signature = "${offer.sessionKey}|${offer.token}|${offer.natKind}|${offer.portDelta}|${offer.maxUdpDatagramBytes}|${offer.candidates.joinToString(",") { "${it.address}:${it.port}" }}"
+        val signature = "${offer.sessionKey}|${offer.token}|${offer.natKind}|${offer.portDelta}|${offer.candidates.joinToString(",") { "${it.address}:${it.port}" }}"
         if (signature == activeOfferSignature) {
             if (!signaledActive.get() && probeJob?.isActive != true) {
                 activeOfferSignature = null
@@ -3081,23 +2460,30 @@ internal class RemoteDesktopUdpClient(
 
         ensureBound()
         var resyncSrflx: Triple<List<RemoteDesktopUdpCandidate>, String, Int?>? = null
+        var notifyInactive = false
         synchronized(lock) {
             if (closed.get()) return
+            val sameSession = currentOffer?.sessionKey == offer.sessionKey && currentOffer?.token == offer.token
+            val preserveActivePeer = sameSession && signaledActive.get() && verifiedPeer != null
             currentOffer = offer
             supportsDirectControl = offer.supportsDirectControl
             activeOfferSignature = signature
             sessionKeyBytes = key
             tokenBytes = tok
-            resetPathOptimizations(notifyBaseline = true)
-            verifiedPeer = null
-            verifiedSocket = null
-            peerActivatedAtMs = 0L
-            if (srflxSamples.isNotEmpty()) {
+            if (!preserveActivePeer) {
+                verifiedPeer = null
+                verifiedSocket = null
+                peerActivatedAtMs = 0L
+                if (signaledActive.compareAndSet(true, false)) {
+                    notifyInactive = true
+                }
+                flushAllHeldFrames()
+                reassembler.clear()
+                lastMediaInboundMs = 0L
+            }
+            if (srflxSamples.isNotEmpty() && !sameSession) {
                 resyncSrflx = Triple(mergedCandidatesWithSrflx(), detectedNatKind, detectedPortDelta)
             }
-            flushAllHeldFrames()
-            reassembler.clear()
-            lastMediaInboundMs = 0L
             probeJob?.cancel()
             recoveryJob?.cancel()
             val currentSock = socket ?: return
@@ -3169,7 +2555,7 @@ internal class RemoteDesktopUdpClient(
                     }
                 }
                 remoteTargets = resolved
-                if (resolved.isEmpty()) return@launch
+                if (resolved.isEmpty() && !signaledActive.get()) return@launch
                 var tick = 0
                 var burstRemaining = 8
                 while (isActive && !closed.get() && !currentSock.isClosed) {
@@ -3191,7 +2577,6 @@ internal class RemoteDesktopUdpClient(
                                 penalizedPeerIps[ip] = now + 15_000L
                             }
                         }
-                        resetPathOptimizations(notifyBaseline = true)
                         verifiedPeer = null
                         peerActivatedAtMs = 0L
                         lastMediaInboundMs = 0L
@@ -3199,10 +2584,6 @@ internal class RemoteDesktopUdpClient(
                             onUdpInactive()
                         }
                         burstRemaining = 8
-                    }
-
-                    if (signaledActive.get()) {
-                        checkPendingPathProbes(now)
                     }
 
                     val activeKey = sessionKeyBytes ?: break
@@ -3220,18 +2601,13 @@ internal class RemoteDesktopUdpClient(
 
                     if (shouldSendProbe) {
                         val seq = probeSeq.getAndIncrement().toLong() and 0xFFFFFFFFL
-                        val advertisedMtu = if (isCurrentlyActive && (currentOffer?.maxUdpDatagramBytes ?: 1200) > 1200) {
-                            verifiedMaxDatagramBytes
-                        } else {
-                            null
-                        }
+                        val pingPlaintext = ByteArray(activeToken.size + 4)
+                        activeToken.copyInto(pingPlaintext, 0)
+                        ByteBuffer.wrap(pingPlaintext, activeToken.size, 4)
+                            .order(ByteOrder.BIG_ENDIAN)
+                            .putInt(seq.toInt())
                         val probeBytes = runCatching {
-                            encodeOrbuProbePacket(
-                                sessionKey = activeKey,
-                                tokenBytes = activeToken,
-                                clientSeq = seq,
-                                verifiedMaxDatagramBytes = advertisedMtu,
-                            )
+                            encodeOrbuControlPacket(ORBU_KIND_PROBE, activeKey, pingPlaintext)
                         }.getOrNull() ?: break
                         probeSentAtMs[seq] = now
                         if (probeSentAtMs.size > 32) {
@@ -3282,6 +2658,9 @@ internal class RemoteDesktopUdpClient(
                 }
             }
         }
+        if (notifyInactive) {
+            onUdpInactive()
+        }
         resyncSrflx?.let { (cands, kind, delta) ->
             onSrflxUpdated(cands, kind, delta)
         }
@@ -3316,7 +2695,9 @@ internal class RemoteDesktopUdpClient(
                 val activeSock = verifiedSocket?.takeIf { !it.isClosed }
                     ?: socketsForProbingTarget(peer, fallbackSock).firstOrNull()
                     ?: fallbackSock
-                sendDatagramWithPathOpts(activeSock, pktBytes, peer)
+                runCatching {
+                    activeSock.send(DatagramPacket(pktBytes, pktBytes.size, peer))
+                }
             }
         }
     }
@@ -3380,21 +2761,18 @@ internal class RemoteDesktopUdpClient(
         val activeKey = sessionKeyBytes ?: return
         val activeToken = tokenBytes ?: return
         val seq = probeSeq.getAndIncrement().toLong() and 0xFFFFFFFFL
-        val advertisedMtu = if (signaledActive.get() && (currentOffer?.maxUdpDatagramBytes ?: 1200) > 1200) {
-            verifiedMaxDatagramBytes
-        } else {
-            null
-        }
+        val pingPlaintext = ByteArray(activeToken.size + 4)
+        activeToken.copyInto(pingPlaintext, 0)
+        ByteBuffer.wrap(pingPlaintext, activeToken.size, 4)
+            .order(ByteOrder.BIG_ENDIAN)
+            .putInt(seq.toInt())
         val probeBytes = runCatching {
-            encodeOrbuProbePacket(
-                sessionKey = activeKey,
-                tokenBytes = activeToken,
-                clientSeq = seq,
-                verifiedMaxDatagramBytes = advertisedMtu,
-            )
+            encodeOrbuControlPacket(ORBU_KIND_PROBE, activeKey, pingPlaintext)
         }.getOrNull() ?: return
         probeSentAtMs[seq] = monoMs()
-        sendDatagramWithPathOpts(sock, probeBytes, peerAddress)
+        runCatching {
+            sock.send(DatagramPacket(probeBytes, probeBytes.size, peerAddress))
+        }
     }
 
     private fun isPeerPenalized(ip: String?, nowMs: Long): Boolean {
@@ -3458,14 +2836,12 @@ internal class RemoteDesktopUdpClient(
         if (missing.isEmpty()) return
         val pktBytes = runCatching { encodeOrbuNackPacket(key, tok, missing) }.getOrNull() ?: return
         val dest = verifiedPeer ?: peerAddress
-        sendDatagramWithPathOpts(sock, pktBytes, dest)
+        runCatching {
+            sock.send(DatagramPacket(pktBytes, pktBytes.size, dest))
+        }
     }
 
     private fun deliverOrderedMediaFrame(frame: RemoteDesktopMediaFrame, nowMs: Long) {
-        if (frame.codec == "png_tile" || (frame.seq and REMOTE_DESKTOP_TILE_SEQ_FLAG) != 0L) {
-            onMediaFrame(frame)
-            return
-        }
         if (frame.keyframe) {
             reassembler.dropOlderThan(frame.seq)
         }
@@ -3613,77 +2989,24 @@ internal class RemoteDesktopUdpClient(
                             (decoded.kind == ORBU_KIND_PONG || decoded.kind == ORBU_KIND_PROBE) &&
                             expected != null &&
                             (decoded.plaintext.contentEquals(expected) ||
-                                (decoded.plaintext.size >= expected.size + 4 &&
+                                (decoded.plaintext.size == expected.size + 4 &&
                                     decoded.plaintext.copyOfRange(0, expected.size).contentEquals(expected)))
                         ) {
                             var echoedSeq = -1L
-                            if (decoded.plaintext.size >= expected.size + 4) {
+                            if (decoded.plaintext.size == expected.size + 4) {
                                 echoedSeq = ByteBuffer.wrap(decoded.plaintext, expected.size, 4)
                                     .order(ByteOrder.BIG_ENDIAN)
                                     .int.toLong() and 0xFFFFFFFFL
-                                if (decoded.kind == ORBU_KIND_PONG) {
-                                    if (
-                                        packet.length <= ORBU_MAX_DATAGRAM_BYTES &&
-                                        decoded.plaintext.size >= expected.size + 8 &&
-                                        decoded.plaintext[expected.size + 4] == ORBU_DPLPMTUD_MAGIC_0 &&
-                                        decoded.plaintext[expected.size + 5] == ORBU_DPLPMTUD_MAGIC_1
-                                    ) {
-                                        val hostEffectiveMtu = ByteBuffer.wrap(decoded.plaintext, expected.size + 6, 2)
-                                            .order(ByteOrder.BIG_ENDIAN)
-                                            .short.toInt() and 0xFFFF
-                                        if (hostEffectiveMtu in ORBU_MAX_DATAGRAM_BYTES until verifiedMaxDatagramBytes) {
-                                            pendingMtuProbe = null
-                                            mtuProbingComplete = true
-                                            verifiedMaxDatagramBytes = hostEffectiveMtu
-                                            onVerifiedMtuChanged(verifiedMaxDatagramBytes)
-                                        }
-                                    }
-                                }
                                 if (decoded.kind == ORBU_KIND_PONG && echoedSeq > 0L) {
                                     val sentAt = probeSentAtMs.remove(echoedSeq)
                                     if (sentAt != null) {
                                         val rtt = (now - sentAt).coerceIn(0L, 9_999L).toInt()
                                         latestRttMs = rtt.coerceIn(1, 1_000)
-                                        val curBase = baselineBeRttMs
-                                        if (curBase == null || latestRttMs < curBase) {
-                                            baselineBeRttMs = latestRttMs
-                                        }
                                         onRttMs(rtt)
-                                    }
-                                    val qosSentAt = qosPendingSeqs.remove(echoedSeq)
-                                    if (qosSentAt != null) {
-                                        val cs4Rtt = (now - qosSentAt).coerceIn(0L, 9_999L).toInt()
-                                        qosMeasuredRtts.add(cs4Rtt)
-                                        if (qosPendingSeqs.isEmpty() && qosMeasuredRtts.size == 3) {
-                                            val avgCs4 = (qosMeasuredRtts[0] + qosMeasuredRtts[1] + qosMeasuredRtts[2]) / 3
-                                            val baseRtt = (baselineBeRttMs ?: latestRttMs).coerceAtLeast(1)
-                                            if (avgCs4 <= maxOf(baseRtt * 2 + 20, baseRtt + 35)) {
-                                                qosCs4Verified = true
-                                                applySocketSteadyQos(sock, enableCs4 = true)
-                                            }
-                                            qosMeasuredRtts.clear()
-                                            qosProbeDeadlineMs = 0L
-                                        }
-                                    }
-                                    val mtuProbe = pendingMtuProbe
-                                    if (mtuProbe != null && mtuProbe.seq == echoedSeq && packet.length >= mtuProbe.targetBytes) {
-                                        pendingMtuProbe = null
-                                        if (mtuProbe.targetBytes > verifiedMaxDatagramBytes) {
-                                            verifiedMaxDatagramBytes = mtuProbe.targetBytes
-                                            onVerifiedMtuChanged(verifiedMaxDatagramBytes)
-                                            sendImmediateProbeTo(sock, packet.socketAddress)
-                                        }
-                                        sendMtuProbeStep(stepIndex = mtuProbe.stepIndex + 1, attempts = 1)
                                     }
                                 }
                             }
                             val peerChanged = noteVerifiedInbound(sock, packet.socketAddress, now)
-                            if (signaledActive.get()) {
-                                if (!mtuProbingComplete && pendingMtuProbe == null && mtuStepsForPeer(packet.socketAddress).isNotEmpty()) {
-                                    sendMtuProbeStep(stepIndex = 0, attempts = 1)
-                                }
-                                startQosCs4ProbeBurstIfReady(now)
-                            }
                             // When receiving a Host hole-punch PONG (seq == 0) or new prflx endpoint,
                             // reply immediately on the same socket so Host locks `#peer` in 0.5 RTT!
                             if (peerChanged || echoedSeq == 0L || decoded.kind == ORBU_KIND_PROBE) {
@@ -3745,7 +3068,6 @@ internal class RemoteDesktopUdpClient(
             ipv6ReceiveJob = null
             overlayReceiveJob?.cancel()
             overlayReceiveJob = null
-            resetPathOptimizations(notifyBaseline = false)
             runCatching { socket?.close() }
             runCatching { ipv6Socket?.close() }
             runCatching { overlaySocket?.close() }
@@ -3823,17 +3145,7 @@ internal class RemoteDesktopDecoder(
     private val onFrameAck: (sessionId: String, lastSeq: Long, decodeMs: Double, requestKeyframe: Boolean, actuallyDecoded: Boolean) -> Unit,
     private val onVideoGeometry: (width: Int, height: Int, codec: String) -> Unit,
     private val onJpegFrame: (ImageBitmap?) -> Unit,
-    private val onVideoFramePresented: (sessionId: String, seq: Long) -> Unit = { _, _ -> },
-    private val onLosslessTilesInvalidated: (sessionId: String) -> Unit = {},
-    private val onLosslessTile: (sessionId: String, tile: RemoteDesktopRenderedLosslessTile) -> Unit = { _, _ -> },
     private val onSurfaceBroken: () -> Unit = {},
-    private val decodePngTileImage: (pngBytes: ByteArray, tileW: Int, tileH: Int) -> Pair<ImageBitmap, Int>? = { pngBytes, tileW, tileH ->
-        runCatching {
-            BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
-        }.getOrNull()?.let { bmp ->
-            bmp.asImageBitmap() to bmp.allocationByteCount.coerceAtLeast(tileW * tileH * 4)
-        }
-    },
 ) {
     private val executor = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "orbis-remote-desktop-decoder").apply { isDaemon = true }
@@ -3841,9 +3153,6 @@ internal class RemoteDesktopDecoder(
     private val closed = AtomicBoolean(false)
     private val queuedTasks = AtomicInteger(0)
     private val awaitingKeyframeFlag = AtomicBoolean(true)
-
-    @Volatile var currentVideoSeq: Long = -1L
-        private set
 
     val isAwaitingKeyframe: Boolean
         get() = awaitingKeyframeFlag.get()
@@ -3867,20 +3176,12 @@ internal class RemoteDesktopDecoder(
     private var consecutiveUnrenderedKeyframes = 0
     private var consecutiveUnrenderedFrames = 0
     private var lastProcessedSeq = -1L
-    private var pendingOutputSeq = -1L
-    private var deferredDrainGeneration = 0L
-    private val pendingDeferredTiles = ArrayList<RemoteDesktopMediaFrame>(8)
-    private val shedInvalidationPending = AtomicBoolean(false)
-    private val latestShedSeq = java.util.concurrent.atomic.AtomicLong(-1L)
-    private var appliedTileVideoSeq = -1L
-    private val appliedTileSeqs = HashSet<Long>()
     private var lastDecodedH264Seq = -1L
     private var hadJpegBitmap = false
     private val bufferInfo = MediaCodec.BufferInfo()
 
     fun resetForSession(sessionId: String?, clearSurface: Boolean = false) {
         if (closed.get()) return
-        latestShedSeq.set(-1L)
         executor.execute {
             releaseCodecInternal()
             if (clearSurface) {
@@ -3894,13 +3195,7 @@ internal class RemoteDesktopDecoder(
             consecutiveUnrenderedKeyframes = 0
             consecutiveUnrenderedFrames = 0
             lastProcessedSeq = -1L
-            pendingOutputSeq = -1L
-            deferredDrainGeneration += 1L
-            pendingDeferredTiles.clear()
-            appliedTileVideoSeq = -1L
-            appliedTileSeqs.clear()
             lastDecodedH264Seq = -1L
-            currentVideoSeq = -1L
             if (hadJpegBitmap) {
                 hadJpegBitmap = false
                 onJpegFrame(null)
@@ -3917,9 +3212,6 @@ internal class RemoteDesktopDecoder(
             releaseCodecInternal()
             surface = nextSurface
             waitingForKeyframe = true
-            pendingOutputSeq = -1L
-            deferredDrainGeneration += 1L
-            pendingDeferredTiles.clear()
             lastDecodedH264Seq = -1L
             val sid = activeSessionId
             if (nextSurface != null && nextSurface.isValid && sid != null) {
@@ -3952,9 +3244,6 @@ internal class RemoteDesktopDecoder(
             releaseCodecInternal()
             surface = candidate
             waitingForKeyframe = true
-            pendingOutputSeq = -1L
-            deferredDrainGeneration += 1L
-            pendingDeferredTiles.clear()
             lastDecodedH264Seq = -1L
             val sid = activeSessionId
             if (sid != null) {
@@ -3987,9 +3276,6 @@ internal class RemoteDesktopDecoder(
             releaseCodecInternal()
             surface = null
             waitingForKeyframe = true
-            pendingOutputSeq = -1L
-            deferredDrainGeneration += 1L
-            pendingDeferredTiles.clear()
             lastDecodedH264Seq = -1L
         }
     }
@@ -3997,37 +3283,9 @@ internal class RemoteDesktopDecoder(
     fun submitFrame(sessionId: String, frame: RemoteDesktopMediaFrame) {
         if (closed.get()) return
         val pending = queuedTasks.incrementAndGet()
-        val shedVideoFrame = pending > REMOTE_DESKTOP_DECODER_MAX_PENDING_FRAMES && !frame.keyframe && frame.codec == "h264"
-        if (
-            shedVideoFrame ||
-            (pending > REMOTE_DESKTOP_DECODER_MAX_PENDING_FRAMES * 2 && frame.codec == "png_tile")
-        ) {
+        if (pending > REMOTE_DESKTOP_DECODER_MAX_PENDING_FRAMES && !frame.keyframe && frame.codec == "h264") {
             // Absorb normal 60fps Wi-Fi frame bursts; only shed when queue exceeds ~530ms of backlog.
             queuedTasks.decrementAndGet()
-            if (shedVideoFrame) {
-                latestShedSeq.accumulateAndGet(frame.seq, ::maxOf)
-                if (shedInvalidationPending.compareAndSet(false, true)) {
-                    runCatching {
-                        executor.execute {
-                            shedInvalidationPending.set(false)
-                            if (closed.get() || (activeSessionId != null && activeSessionId != sessionId)) return@execute
-                            val droppedSeq = latestShedSeq.getAndSet(-1L)
-                            if (droppedSeq > lastProcessedSeq) {
-                                lastProcessedSeq = droppedSeq
-                                currentVideoSeq = -1L
-                                pendingOutputSeq = -1L
-                                deferredDrainGeneration += 1L
-                                pendingDeferredTiles.clear()
-                                waitingForKeyframe = true
-                                onLosslessTilesInvalidated(sessionId)
-                                onFrameAck(sessionId, droppedSeq, 0.0, true, false)
-                            }
-                        }
-                    }.onFailure {
-                        shedInvalidationPending.set(false)
-                    }
-                }
-            }
             return
         }
         try {
@@ -4048,74 +3306,12 @@ internal class RemoteDesktopDecoder(
         if (activeSessionId != null && activeSessionId != sessionId) return
         if (activeSessionId == null) activeSessionId = sessionId
 
-        if (frame.codec == "png_tile") {
-            val tilePayload = runCatching {
-                decodeRemoteDesktopLosslessTilePayload(frame.data, canvasWidth = frame.width, canvasHeight = frame.height)
-            }.getOrNull() ?: return
-            val activeVideoSeq = currentVideoSeq
-            if (activeVideoSeq < 0L || tilePayload.baseVideoSeq != activeVideoSeq) {
-                if (
-                    activeVideoSeq < 0L &&
-                    pendingOutputSeq >= 0L &&
-                    tilePayload.baseVideoSeq == pendingOutputSeq &&
-                    pendingDeferredTiles.size < 32
-                ) {
-                    pendingDeferredTiles.add(frame)
-                    return
-                }
-                if (
-                    shouldRequestKeyframeOnAheadLosslessTile(
-                        waitingForKeyframe = waitingForKeyframe,
-                        pendingOutputSeq = pendingOutputSeq,
-                        lastProcessedSeq = lastProcessedSeq,
-                        tileBaseVideoSeq = tilePayload.baseVideoSeq,
-                    )
-                ) {
-                    waitingForKeyframe = true
-                    onFrameAck(sessionId, lastProcessedSeq, 0.0, true, false)
-                }
-                return
-            }
-            if (appliedTileVideoSeq != activeVideoSeq) {
-                appliedTileVideoSeq = activeVideoSeq
-                appliedTileSeqs.clear()
-            }
-            if (!appliedTileSeqs.add(frame.seq)) {
-                return
-            }
-            val (tileImage, approxBytes) = decodePngTileImage(tilePayload.pngBytes, tilePayload.tileW, tilePayload.tileH) ?: return
-            if (currentVideoSeq != tilePayload.baseVideoSeq) {
-                return
-            }
-            onLosslessTile(
-                sessionId,
-                RemoteDesktopRenderedLosslessTile(
-                    baseVideoSeq = tilePayload.baseVideoSeq,
-                    canvasWidth = frame.width,
-                    canvasHeight = frame.height,
-                    tileX = tilePayload.tileX,
-                    tileY = tilePayload.tileY,
-                    tileW = tilePayload.tileW,
-                    tileH = tilePayload.tileH,
-                    image = tileImage,
-                    approxBytes = approxBytes,
-                ),
-            )
-            return
-        }
-
         if (frame.seq <= lastProcessedSeq) {
             // Duplicate arrival across UDP P2P + E2EE fallback.
             return
         }
         val prevSeq = lastProcessedSeq
         lastProcessedSeq = frame.seq
-        // Invalidate stale base seq and lossless tiles until the new frame is actually rendered.
-        currentVideoSeq = -1L
-        pendingOutputSeq = -1L
-        deferredDrainGeneration += 1L
-        pendingDeferredTiles.clear()
-        onLosslessTilesInvalidated(sessionId)
 
         if (frame.codec == "jpeg") {
             val t0 = SystemClock.elapsedRealtimeNanos()
@@ -4126,8 +3322,6 @@ internal class RemoteDesktopDecoder(
             if (bitmap != null) {
                 waitingForKeyframe = false
                 hadJpegBitmap = true
-                currentVideoSeq = frame.seq
-                onVideoFramePresented(sessionId, frame.seq)
                 onVideoGeometry(bitmap.width, bitmap.height, "jpeg")
                 onJpegFrame(bitmap.asImageBitmap())
             }
@@ -4208,25 +3402,16 @@ internal class RemoteDesktopDecoder(
                     // Hardware VPU accepted 2 consecutive IDRs or 6 consecutive frames with 0 output buffers: force clean codec rebuild!
                     consecutiveUnrenderedKeyframes = 0
                     consecutiveUnrenderedFrames = 0
-                    pendingOutputSeq = -1L
                     releaseCodecInternal()
                     waitingForKeyframe = true
                     lastDecodedH264Seq = -1L
                     onFrameAck(sessionId, frame.seq, 0.0, true, false)
                     return
                 }
-                pendingOutputSeq = frame.seq
-                scheduleDeferredOutputDrain(
-                    sessionId = sessionId,
-                    expectedCodec = codec,
-                    width = frame.width,
-                    height = frame.height,
-                    expectedGen = deferredDrainGeneration,
-                )
+                scheduleDeferredOutputDrain(sessionId, codec, frame.width, frame.height)
             } else {
                 consecutiveUnrenderedKeyframes = 0
                 consecutiveUnrenderedFrames = 0
-                pendingOutputSeq = -1L
             }
             waitingForKeyframe = false
             lastDecodedH264Seq = frame.seq
@@ -4235,15 +3420,12 @@ internal class RemoteDesktopDecoder(
                     hadJpegBitmap = false
                     onJpegFrame(null)
                 }
-                currentVideoSeq = frame.seq
-                onVideoFramePresented(sessionId, frame.seq)
                 onVideoGeometry(frame.width, frame.height, "h264")
             }
             val decodeMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
             onFrameAck(sessionId, frame.seq, decodeMs, false, rendered)
         } catch (_: Throwable) {
             val hadCodecAlready = mediaCodec != null
-            pendingOutputSeq = -1L
             releaseCodecInternal()
             if (frame.keyframe && sps != null && pps != null) {
                 pendingSurfaceKeyframe = frame
@@ -4268,68 +3450,19 @@ internal class RemoteDesktopDecoder(
         codec.queueInputBuffer(inputIndex, 0, frame.data.size, frame.timestampMs * 1_000L, flags)
     }
 
-    internal fun runOnDecoderExecutorForTesting(block: () -> Unit) {
-        executor.execute(block)
-    }
-
-    internal fun simulateDeferredVideoFrameForTesting(
-        sessionId: String,
-        seq: Long,
-        width: Int,
-        height: Int,
-        drainAttemptFn: (attempt: Int) -> Boolean,
-    ) {
-        executor.execute {
-            activeSessionId = sessionId
-            waitingForKeyframe = false
-            lastProcessedSeq = seq
-            lastDecodedH264Seq = seq
-            currentVideoSeq = -1L
-            pendingOutputSeq = seq
-            deferredDrainGeneration += 1L
-            pendingDeferredTiles.clear()
-            onLosslessTilesInvalidated(sessionId)
-            scheduleDeferredOutputDrain(
-                sessionId = sessionId,
-                expectedCodec = null,
-                width = width,
-                height = height,
-                expectedGen = deferredDrainGeneration,
-                drainOverride = drainAttemptFn,
-            )
-        }
-    }
-
     private fun scheduleDeferredOutputDrain(
         sessionId: String,
-        expectedCodec: MediaCodec?,
+        expectedCodec: MediaCodec,
         width: Int,
         height: Int,
-        expectedGen: Long,
         attempt: Int = 1,
-        drainOverride: ((attempt: Int) -> Boolean)? = null,
     ) {
         if (closed.get() || attempt > 3) return
         runCatching {
             executor.schedule(
                 {
-                    if (
-                        closed.get() ||
-                        activeSessionId != sessionId ||
-                        (expectedCodec != null && mediaCodec !== expectedCodec) ||
-                        deferredDrainGeneration != expectedGen
-                    ) {
-                        return@schedule
-                    }
-                    val drained = runCatching {
-                        if (drainOverride != null) {
-                            drainOverride(attempt)
-                        } else if (expectedCodec != null) {
-                            drainOutputBuffers(expectedCodec, firstTimeoutUs = 8_000L)
-                        } else {
-                            false
-                        }
-                    }.getOrDefault(false)
+                    if (closed.get() || activeSessionId != sessionId || mediaCodec !== expectedCodec) return@schedule
+                    val drained = runCatching { drainOutputBuffers(expectedCodec, firstTimeoutUs = 8_000L) }.getOrDefault(false)
                     if (drained) {
                         consecutiveUnrenderedKeyframes = 0
                         consecutiveUnrenderedFrames = 0
@@ -4337,39 +3470,9 @@ internal class RemoteDesktopDecoder(
                             hadJpegBitmap = false
                             onJpegFrame(null)
                         }
-                        val presentedSeq = pendingOutputSeq
-                        if (presentedSeq >= 0L) {
-                            pendingOutputSeq = -1L
-                            currentVideoSeq = presentedSeq
-                            onVideoFramePresented(sessionId, presentedSeq)
-                        }
                         onVideoGeometry(width, height, "h264")
-                        if (presentedSeq >= 0L && pendingDeferredTiles.isNotEmpty()) {
-                            val replay = ArrayList(pendingDeferredTiles)
-                            pendingDeferredTiles.clear()
-                            for (tileFrame in replay) {
-                                decodeInternal(sessionId, tileFrame)
-                            }
-                        }
                     } else if (attempt < 3) {
-                        scheduleDeferredOutputDrain(
-                            sessionId = sessionId,
-                            expectedCodec = expectedCodec,
-                            width = width,
-                            height = height,
-                            expectedGen = expectedGen,
-                            attempt = attempt + 1,
-                            drainOverride = drainOverride,
-                        )
-                    } else {
-                        val stalledSeq = pendingOutputSeq
-                        pendingOutputSeq = -1L
-                        pendingDeferredTiles.clear()
-                        waitingForKeyframe = true
-                        lastDecodedH264Seq = -1L
-                        if (stalledSeq >= 0L) {
-                            onFrameAck(sessionId, maxOf(lastProcessedSeq, stalledSeq), 0.0, true, false)
-                        }
+                        scheduleDeferredOutputDrain(sessionId, expectedCodec, width, height, attempt + 1)
                     }
                 },
                 15L,
@@ -5511,36 +4614,6 @@ internal class RemoteDesktopController(
     private val mutableJpegFrame = MutableStateFlow<ImageBitmap?>(null)
     val jpegFrame: StateFlow<ImageBitmap?> = mutableJpegFrame.asStateFlow()
 
-    private val mutableLosslessTiles = MutableStateFlow<List<RemoteDesktopRenderedLosslessTile>>(emptyList())
-    val losslessTiles: StateFlow<List<RemoteDesktopRenderedLosslessTile>> = mutableLosslessTiles.asStateFlow()
-    @Volatile private var activeTileBaseVideoSeq: Long = -1L
-    @Volatile private var latestVideoFrameSeq: Long = -1L
-    @Volatile private var negotiatedHostFeatures: Set<String> = emptySet()
-
-    fun updateNegotiatedHostFeatures(features: Set<String>) {
-        negotiatedHostFeatures = features
-    }
-
-    private fun clearLosslessTilesInternal(resetVideoSeq: Boolean = false) {
-        activeTileBaseVideoSeq = -1L
-        if (resetVideoSeq) {
-            latestVideoFrameSeq = -1L
-        }
-        if (mutableLosslessTiles.value.isNotEmpty()) {
-            mutableLosslessTiles.value = emptyList()
-        }
-    }
-
-    fun onSurfaceTexturePresented() {
-        synchronized(lock) {
-            val curSeq = latestVideoFrameSeq
-            val activeBase = activeTileBaseVideoSeq
-            if (activeBase >= 0L && curSeq != activeBase) {
-                clearLosslessTilesInternal()
-            }
-        }
-    }
-
     private val pendingClipboardReads = java.util.concurrent.ConcurrentHashMap<String, (Result<String>) -> Unit>()
     private val pendingClipboardWrites = java.util.concurrent.ConcurrentHashMap<String, (Result<Unit>) -> Unit>()
     private val trackedRequestIds = java.util.Collections.synchronizedSet(HashSet<String>())
@@ -5688,7 +4761,7 @@ internal class RemoteDesktopController(
         },
     )
 
-    private val decoder: RemoteDesktopDecoder = RemoteDesktopDecoder(
+    private val decoder = RemoteDesktopDecoder(
         onFrameAck = { sid, seq, decodeMs, reqKeyframe, actuallyDecoded ->
             if (actuallyDecoded) {
                 statsTracker.recordFrame()?.let { measuredFps ->
@@ -5721,39 +4794,7 @@ internal class RemoteDesktopController(
         onJpegFrame = { bmp ->
             mutableJpegFrame.value = bmp
         },
-        onVideoFramePresented = { sid, videoSeq ->
-            synchronized(lock) {
-                if (mutableUi.value.sessionId == sid) {
-                    latestVideoFrameSeq = videoSeq
-                    if (activeTileBaseVideoSeq != videoSeq) {
-                        clearLosslessTilesInternal()
-                    }
-                }
-            }
-        },
-        onLosslessTilesInvalidated = { sid ->
-            synchronized(lock) {
-                if (mutableUi.value.sessionId == sid) {
-                    clearLosslessTilesInternal(resetVideoSeq = true)
-                }
-            }
-        },
-        onLosslessTile = { sid, tile ->
-            synchronized(lock) {
-                if (mutableUi.value.sessionId != sid || latestVideoFrameSeq != tile.baseVideoSeq) {
-                    return@synchronized
-                }
-                val nextList = mergeRenderedLosslessTile(
-                    existingTiles = mutableLosslessTiles.value,
-                    activeBaseVideoSeq = activeTileBaseVideoSeq,
-                    incoming = tile,
-                )
-                activeTileBaseVideoSeq = tile.baseVideoSeq
-                mutableLosslessTiles.value = nextList
-            }
-        },
         onSurfaceBroken = {
-            clearLosslessTilesInternal()
             val nextEpoch = ++surfaceEpochCounter
             mutableUi.update { it.copy(surfaceEpoch = nextEpoch) }
         },
@@ -5844,7 +4885,6 @@ internal class RemoteDesktopController(
         decoder.resetForSession(sessionId, clearSurface = forceFreshSurface)
         mutableCursor.value = null
         mutableJpegFrame.value = null
-        clearLosslessTilesInternal(resetVideoSeq = true)
 
         val nextUdp = RemoteDesktopUdpClient(
             scope = scope,
@@ -5891,8 +4931,6 @@ internal class RemoteDesktopController(
                             udpCandidates = cands,
                             udpNatKind = natKind.takeIf { it != "unknown" },
                             udpPortDelta = portDelta,
-                            maxUdpDatagramBytes = ORBU_MAX_EXTENDED_DATAGRAM_BYTES
-                                .takeIf { HOST_FEATURE_UDP_DPLPMTUD in negotiatedHostFeatures },
                         ),
                     )
                 }
@@ -6005,8 +5043,6 @@ internal class RemoteDesktopController(
                                 sessionId = sessionId,
                                 requestId = cfgReqId,
                                 udpCandidates = refreshedCands,
-                                maxUdpDatagramBytes = ORBU_MAX_EXTENDED_DATAGRAM_BYTES
-                                    .takeIf { HOST_FEATURE_UDP_DPLPMTUD in negotiatedHostFeatures },
                             ),
                         )
                     }
@@ -6064,12 +5100,9 @@ internal class RemoteDesktopController(
                     preferredCodecs = listOf("h264", "jpeg"),
                     controlEnabled = effectiveControl,
                     audioEnabled = effectiveAudio,
-                    supportsLosslessTiles = true.takeIf { HOST_FEATURE_DESKTOP_LOSSLESS in negotiatedHostFeatures },
                     udpCandidates = candidates.takeIf { it.isNotEmpty() },
                     udpNatKind = initNatKind.takeIf { it != "unknown" },
                     udpPortDelta = initPortDelta,
-                    maxUdpDatagramBytes = ORBU_MAX_EXTENDED_DATAGRAM_BYTES
-                        .takeIf { HOST_FEATURE_UDP_DPLPMTUD in negotiatedHostFeatures },
                 ),
             )
             if (!sent) {
@@ -6144,7 +5177,6 @@ internal class RemoteDesktopController(
         decoder.resetForSession(null, clearSurface = clearDecoderSurface || (sendStop && preservePreferences))
         mutableCursor.value = null
         mutableJpegFrame.value = null
-        clearLosslessTilesInternal(resetVideoSeq = true)
         pendingClipboardReads.clear()
         pendingClipboardWrites.clear()
         trackedRequestIds.clear()
@@ -6203,7 +5235,6 @@ internal class RemoteDesktopController(
     fun selectDisplay(displayId: String) {
         val current = mutableUi.value
         if (displayId.isBlank()) return
-        clearLosslessTilesInternal()
         mutableUi.update {
             it.copy(
                 selectedDisplayId = displayId,
@@ -6228,7 +5259,6 @@ internal class RemoteDesktopController(
 
     fun selectQuality(preset: RemoteDesktopQualityPreset) {
         val current = mutableUi.value
-        clearLosslessTilesInternal()
         mutableUi.update { it.copy(quality = preset, selectedMaxDimension = null, selectedMaxFps = null) }
         val sid = current.sessionId
         if (sid != null && startDispatchedSessionId == sid && isReady()) {
@@ -7241,7 +6271,6 @@ internal class RemoteDesktopController(
                     resetPendingMoveInternal(resetActivity = true)
                     decoder.resetForSession(null)
                     mutableJpegFrame.value = null
-                    clearLosslessTilesInternal(resetVideoSeq = true)
                     mutableCursor.value = null
                     mutableUi.update { current ->
                         current.copy(

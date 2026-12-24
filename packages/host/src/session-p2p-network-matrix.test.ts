@@ -18,10 +18,8 @@ import {
 import {
   DeviceE2ePayloadSchema,
   EnvelopeReassembler,
-  HOST_FEATURE_DESKTOP_LOSSLESS,
   HOST_FEATURE_REMOTE_DESKTOP,
   HOST_FEATURE_SESSION_P2P,
-  HOST_FEATURE_UDP_DPLPMTUD,
   KcpSession,
   LengthPrefixedFrameDecoder,
   PROTOCOL_VERSION,
@@ -48,6 +46,7 @@ import {
   encodeUdpKcpDatagram,
 } from "./index.js";
 import {
+  RemoteDesktopUdpTransport,
   classifyUdpCandidateIpv6,
   discoverLocalUdpCandidates,
   isBogusOrFakeGlobalIpv6,
@@ -96,7 +95,7 @@ interface RoutedPacket {
  * Standardized Multi-Network Virtual WAN/Campus/Dual-Stack/TUN Fabric for Session P2P (`ORBU kind=8` + `KcpSession`).
  * Simulates stateful RFC 4787/5382 NAT1..NAT4 conntrack, IPv6 stateful SPI firewalls, SAVI source-address filtering,
  * out-of-order STUN RTT responses, UDP 3478 blocks, Clash/Sing-box/Shadowrocket Fake-IP & Fake-IPv6 TUN interfaces,
- * asymmetric MTU blackholes, packet loss/jitter/reordering, and live NAT rebinding (Wi-Fi -> 5G roaming).
+ * strict 1200B PPPoE/GRE/TUN MTU ceilings, packet loss/jitter/reordering, and live NAT rebinding (Wi-Fi -> 5G roaming).
  */
 class P2pMatrixFabric {
   readonly #stuns = new Map<string, { ip: string; port: number; delayMs: number }>();
@@ -105,6 +104,7 @@ class P2pMatrixFabric {
   readonly #boxesByCampusLan = new Map<string, P2pMatrixNatBox>();
   readonly #timers = new Set<ReturnType<typeof setTimeout>>();
   #rngState = 0x51f2_9a37;
+  maxRoutedDatagramBytes = 0;
 
   registerStun(ip: string, port: number, delayMs = 0): { host: string; port: number } {
     this.#stuns.set(`${ip}:${port}`, { ip, port, delayMs });
@@ -131,7 +131,6 @@ class P2pMatrixFabric {
   }
 
   nextRand(): number {
-    // xorshift32 deterministic PRNG for reproducible loss/jitter tests
     let x = this.#rngState | 0;
     x ^= x << 13;
     x ^= x >>> 17;
@@ -159,6 +158,8 @@ class P2pMatrixFabric {
   }
 
   route(sender: P2pMatrixNatBox, pkt: RoutedPacket): void {
+    this.maxRoutedDatagramBytes = Math.max(this.maxRoutedDatagramBytes, pkt.bytes.byteLength);
+
     // 1. Built-in STUN server with configurable per-server RTT (tests out-of-order STUN responses!)
     const stun = this.#stuns.get(`${pkt.dstIp}:${pkt.dstPort}`);
     if (stun) {
@@ -272,7 +273,6 @@ class P2pMatrixNatBox {
     this.#deliverCb = cb;
   }
 
-  /** Simulates live Wi-Fi -> 5G network roaming / NAT rebinding (wipes old conntrack & allocates fresh WAN IP:port). */
   roamToNewNat(newWanIpv4: string, newBasePort: number): void {
     this.#nat4Mappings.clear();
     this.#reverseNat4.clear();
@@ -309,7 +309,6 @@ class P2pMatrixNatBox {
     }
     const dict: NodeJS.Dict<NetworkInterfaceInfo[]> = { en0 };
     if (this.config.includeProxyTunIfaces !== false) {
-      // Realistic Clash Verge / Mihomo / Sing-box / Shadowrocket `utun5` carrying both Fake-IPv4 and Fake-IPv6!
       dict.utun5 = [
         {
           address: "198.18.0.1",
@@ -364,7 +363,6 @@ class P2pMatrixNatBox {
         this.droppedByIpv6Blackhole += 1;
         return;
       }
-      // Campus SAVI switch drops packets sourced from deprecated SLAAC addresses when activeIpv6 is enforced!
       if (allowedActiveV6 && chosenSrc6 !== allowedActiveV6) {
         this.droppedBySaviDeprecatedIpv6 += 1;
         return;
@@ -494,7 +492,8 @@ class P2pMatrixNatBox {
  * Virtual Mobile Session P2P Peer implementing the exact mobile protocol stack:
  * - Dual-stack candidate gathering + chronological `sendOrder` STUN classification (`portDelta`);
  * - Bounded linear `easy_sym` port prediction (`<= 16` ports) & `prflx` 0.5-RTT lock-on;
- * - `ORBU kind=8` AES-256-GCM + `KcpSession` + independent `HS1..HS3` E2EE `E2eChannel`.
+ * - Same-session trickle `preserveActivePeer` invariant (never wipes `verifiedPeer` on trickle updates);
+ * - `ORBU kind=8` AES-256-GCM + `KcpSession` (locked 1164B MTU) + independent `HS1..HS3` E2EE `E2eChannel`.
  */
 class VirtualMobileSessionP2pPeer {
   readonly box: P2pMatrixNatBox;
@@ -586,6 +585,7 @@ class VirtualMobileSessionP2pPeer {
     const isNewConv = !this.#offer || this.#offer.conv !== offer.conv;
     this.#offer = offer;
     if (isNewConv) {
+      this.verifiedPeer = undefined;
       this.#kcp = new KcpSession({
         conv: offer.conv,
         onOutput: (compound) => {
@@ -626,7 +626,8 @@ class VirtualMobileSessionP2pPeer {
         .find((c) => c.family === "ipv4" && !c.address.startsWith("10.") && !c.address.startsWith("192.168.") && !c.address.startsWith("172."));
       const base = publicBase ?? [...candidates].reverse().find((c) => c.family === "ipv4");
       if (base) {
-        for (let k = 1; k <= 16; k += 1) {
+        const offsets = [1, 2, 3, 4, 5, 6, 7, 8, -1, -2, 9, 10, 11, 12, -3, -4];
+        for (const k of offsets) {
           const p = base.port + remotePortDelta * k;
           if (p >= 1024 && p <= 65_535) {
             targets.push({ address: base.address, port: p, family: "ipv4" });
@@ -646,7 +647,6 @@ class VirtualMobileSessionP2pPeer {
     }
   }
 
-  /** Simulates mobile Wi-Fi -> 5G socket rebind + immediate keepalive PING from new NAT mapping. */
   roamNetwork(newWanIpv4: string, newWanPort: number, newLocalPort = this.localPort4 + 101): void {
     this.localPort4 = newLocalPort;
     this.box.roamToNewNat(newWanIpv4, newWanPort);
@@ -785,10 +785,6 @@ class VirtualMobileSessionP2pPeer {
   }
 }
 
-/**
- * Helper wiring a real `SessionP2pManager` + `HostHandshake` / `E2eChannel` onto a `P2pMatrixNatBox`
- * and pairing it with a `VirtualMobileSessionP2pPeer` via simulated Relay signaling.
- */
 async function runVirtualSessionP2pScenario(params: {
   fabric: P2pMatrixFabric;
   hostBox: P2pMatrixNatBox;
@@ -891,7 +887,6 @@ async function runVirtualSessionP2pScenario(params: {
   const sessionId = `orbis-p2p:matrix-${randomBytes(6).toString("hex")}`;
 
   if (params.sendCandidatesBeforeOpen) {
-    // Simulate trickle `host.p2p.candidates` overtaking `host.p2p.open`!
     manager.handleCandidates(deviceId, {
       type: "host.p2p.candidates",
       sessionId,
@@ -1021,7 +1016,7 @@ describe("Standardized P2P Multi-Network Environment Regression Matrix", () => {
       expect(mobileBox.idsTripped).toBe(false);
       expect(hostBox.idsTripped).toBe(false);
 
-      const largeBlob = randomBytes(192 * 1024).toString("base64"); // ~256 KiB UTF-8 JSON
+      const largeBlob = randomBytes(192 * 1024).toString("base64");
       ctx.sendHostJsonOverP2p({ type: "matrix.large_sync", blob: largeBlob });
       ctx.mobile.sendJsonOverP2p({ type: "matrix.client_ack", ok: true });
 
@@ -1043,7 +1038,6 @@ describe("Standardized P2P Multi-Network Environment Regression Matrix", () => {
   it("2. NAT3 (APDF) <-> Sequential Easy Symmetric (NAT4, Δ=+2) with Out-of-Order STUN RTT responses preserves +Δ sign & punches <= 16 ports", async () => {
     const fabric = new P2pMatrixFabric();
     fabrics.push(fabric);
-    // STUN #1 has 45ms RTT while STUN #2 has 5ms RTT -> STUN #2 (`port 41002`) arrives BEFORE STUN #1 (`port 41000`)!
     const stuns = [
       fabric.registerStun("47.100.88.9", 34780, 45),
       fabric.registerStun("47.100.88.9", 34781, 5),
@@ -1077,7 +1071,6 @@ describe("Standardized P2P Multi-Network Environment Regression Matrix", () => {
     });
     try {
       await vi.waitFor(() => expect(ctx.isEstablished()).toBe(true), { timeout: 3_000 });
-      // Verify Host reported positive `portDelta: +2` (NOT inverted `-2` despite STUN #2 arriving 40ms earlier!)
       const hostSignals = ctx.hostToMobileSignaling.filter(
         (m) => m.type === "host.p2p.offer" || m.type === "host.p2p.candidates",
       );
@@ -1102,14 +1095,13 @@ describe("Standardized P2P Multi-Network Environment Regression Matrix", () => {
       fabric.registerStun("111.13.100.1", 3478),
       fabric.registerStun("120.92.100.2", 3478),
     ];
-    // Host NIC has 3 older `deprecated` SLAAC addresses listed BEFORE the newest active SLAAC address!
     const activeHostV6 = "240c:c983:5:174:59d2:3e04:123b:2ca0";
     const hostIpv6List = [
-      "240c:c983:5:174:143e:f775:e6ee:886e", // permanent or old
-      "240c:c983:5:174:1111:2222:3333:4444", // deprecated #1
-      "240c:c983:5:174:5555:6666:7777:8888", // deprecated #2
-      "240c:c983:5:174:9999:aaaa:bbbb:cccc", // deprecated #3
-      activeHostV6, // newest active temporary SLAAC (last on NIC)
+      "240c:c983:5:174:143e:f775:e6ee:886e",
+      "240c:c983:5:174:1111:2222:3333:4444",
+      "240c:c983:5:174:5555:6666:7777:8888",
+      "240c:c983:5:174:9999:aaaa:bbbb:cccc",
+      activeHostV6,
     ];
     const hostBox = fabric.createBox({
       name: "cernet-campus-host",
@@ -1133,7 +1125,6 @@ describe("Standardized P2P Multi-Network Environment Regression Matrix", () => {
       activeIpv6: mobileActiveV6,
     });
 
-    // Verify Host candidate ordering puts newest active SLAAC first (ahead of middle deprecated addresses!)
     const discoveredHostCands = discoverLocalUdpCandidates(44_000, {
       ipv6Port: 44_006,
       interfaces: hostBox.buildInterfaces(),
@@ -1250,7 +1241,6 @@ describe("Standardized P2P Multi-Network Environment Regression Matrix", () => {
       includeProxyTunIfaces: true,
     });
 
-    // Ensure 0 Fake-IP / Fake-IPv6 candidates leak from `utun5`
     const cands = discoverLocalUdpCandidates(43_900, {
       ipv6Port: 43_906,
       interfaces: hostBox.buildInterfaces(),
@@ -1264,8 +1254,6 @@ describe("Standardized P2P Multi-Network Environment Regression Matrix", () => {
       ),
     ).toBe(false);
 
-    // Also trigger the pre-`host.p2p.open` trickle `host.p2p.candidates` race (where `host.p2p.open` lacks WAN `srflx`,
-    // and only the earlier `host.p2p.candidates` carried WAN `223.72.41.90:56400`!)
     const ctx = await runVirtualSessionP2pScenario({
       fabric,
       hostBox,
@@ -1282,7 +1270,6 @@ describe("Standardized P2P Multi-Network Environment Regression Matrix", () => {
   });
 
   it("6. Same-Campus L3 Direct Routing vs. AP Client Isolation + Broken Hairpin NAT fallback", async () => {
-    // Subcase A: Same campus L3 domain (`10.12.x.x <-> 10.28.x.x`) with broken Hairpin NAT & hard_sym WAN -> L3 direct wins!
     const fabricA = new P2pMatrixFabric();
     fabrics.push(fabricA);
     const stunsA = [
@@ -1302,7 +1289,7 @@ describe("Standardized P2P Multi-Network Environment Regression Matrix", () => {
     const dormPhone = fabricA.createBox({
       name: "campus-dorm-wifi",
       lanIpv4: "10.28.99.23",
-      wanIpv4: "202.112.80.1", // Same campus egress IP with broken Hairpin NAT!
+      wanIpv4: "202.112.80.1",
       baseWanPort: 39_000,
       mapping: "edm_rand",
       filtering: "apdf",
@@ -1324,7 +1311,6 @@ describe("Standardized P2P Multi-Network Environment Regression Matrix", () => {
       ctxA.cleanup();
     }
 
-    // Subcase B: Campus Wi-Fi enables AP Client Isolation (`apIsolation: true`), rescued by CERNET2 IPv6!
     const fabricB = new P2pMatrixFabric();
     fabrics.push(fabricB);
     const stunsB = [
@@ -1373,258 +1359,129 @@ describe("Standardized P2P Multi-Network Environment Regression Matrix", () => {
     }
   });
 
-  it("7. Asymmetric >1200B DPLPMTUD blackhole pins cross-session reconnect to 1200B baseline without 120s Relay lockout", async () => {
-    let nowMs = 50_000;
-    const psk = randomBytes(32);
-    const signaling: Array<Record<string, unknown>> = [];
-    let activeSink: PathSink | undefined;
-    let hostChannel: E2eChannel | undefined;
-    let hostHs: HostHandshake | undefined;
-    const hostReasm = new EnvelopeReassembler();
-
-    const manager = new SessionP2pManager({
-      now: () => nowMs,
-      udpOptions: {
-        bindAddress: "127.0.0.1",
-        bindAddress6: false,
-        includeLoopbackCandidates: true,
-        stunServers: false,
-        natPmpGateway: false,
-      },
-      resolveDevice: () => ({ deviceId: "phone-mtu" }),
-      sendSignaling: (_did, msg) => signaling.push(msg as unknown as Record<string, unknown>),
-      onEnvelope: (_did, env, sink) => {
-        const full = hostReasm.accept(env);
-        if (!full) return;
-        if (full.hdr.k === "hs") {
-          const hs = readHandshakeEnvelope(full);
-          if (hs.type === "hs1") {
-            hostHs = new HostHandshake(psk);
-            const hs2 = hostHs.acceptHello(hs);
-            sink(buildHandshakeEnvelope({ room: "r1", from: "host-1", to: "phone-mtu", body: hs2 }));
-          } else if (hs.type === "hs3" && hostHs) {
-            hostHs.confirm(hs);
-            hostChannel = new E2eChannel({ keys: hostHs.keys, role: "host" });
-            activeSink = sink;
-          }
-        }
-      },
-      onDeviceOffline: () => {
-        activeSink = undefined;
-      },
+  it("7. Strict 1200B PPPoE/GRE/TUN MTU Ceiling (0 >1200B drops) + Multi-NIC p0-authoritative STUN & 16-candidate WAN srflx reachability", async () => {
+    // Part A: Strict 1200B WAN path ceiling drops any UDP payload > 1200B; verify 256 KiB KCP sync passes with 0 MTU drops!
+    const fabric = new P2pMatrixFabric();
+    fabrics.push(fabric);
+    const stuns = [
+      fabric.registerStun("154.12.85.97", 34780),
+      fabric.registerStun("154.12.85.97", 34781),
+    ];
+    const hostBox = fabric.createBox({
+      name: "pppoe-1200b-strict-host",
+      lanIpv4: "192.168.1.33",
+      wanIpv4: "61.148.90.12",
+      baseWanPort: 44_100,
+      mapping: "eim",
+      filtering: "apdf",
+      maxWanDatagramBytes: 1200,
+    });
+    const mobileBox = fabric.createBox({
+      name: "gre-1200b-strict-mobile",
+      lanIpv4: "10.33.7.8",
+      wanIpv4: "117.136.44.9",
+      baseWanPort: 55_200,
+      mapping: "eim",
+      filtering: "apdf",
+      maxWanDatagramBytes: 1200,
     });
 
-    const clientSock = createSocket("udp4");
-    udpList.push(clientSock);
-    await new Promise<void>((res, rej) => {
-      clientSock.once("error", rej);
-      clientSock.bind(0, "127.0.0.1", () => res());
+    const ctx = await runVirtualSessionP2pScenario({
+      fabric,
+      hostBox,
+      mobileBox,
+      hostStuns: stuns,
+      mobileTier0Stuns: stuns,
     });
-    const clientPort = (clientSock.address() as { port: number }).port;
-
     try {
-      // Attempt #1: Client advertises `maxUdpDatagramBytes: 1472`, single probe passes, then >1200B KCP bursts blackhole!
-      await manager.handleOpen("phone-mtu", {
-        type: "host.p2p.open",
-        requestId: "req-mtu-1",
-        sessionId: "orbis-p2p:mtu-attempt-1",
-        maxUdpDatagramBytes: 1472,
-        candidates: [{ address: "127.0.0.1", port: clientPort, family: "ipv4" }],
-      });
-      const offer1 = signaling.find((m) => m.type === "host.p2p.offer") as {
-        conv: number;
-        sessionKey: string;
-        token: string;
-        maxUdpDatagramBytes?: number;
-        candidates: Array<{ address: string; port: number }>;
-      };
-      expect(offer1.maxUdpDatagramBytes).toBe(1472);
-      const hostCand1 = offer1.candidates.find((c) => c.address === "127.0.0.1")!;
+      await vi.waitFor(() => expect(ctx.isEstablished()).toBe(true), { timeout: 2_500 });
+      const blob256k = randomBytes(192 * 1024).toString("base64");
+      ctx.sendHostJsonOverP2p({ type: "matrix.strict_1200b_sync", blob: blob256k });
+      await vi.waitFor(
+        () => expect(ctx.mobile.receivedMessages.some((m) => m.type === "matrix.strict_1200b_sync")).toBe(true),
+        { timeout: 3_500 },
+      );
+      expect(hostBox.droppedByMtuBlackhole).toBe(0);
+      expect(mobileBox.droppedByMtuBlackhole).toBe(0);
+      expect(fabric.maxRoutedDatagramBytes).toBeLessThanOrEqual(1200);
+    } finally {
+      ctx.cleanup();
+    }
 
-      let dropOversized = false;
-      let activeOffer = offer1;
-      let clientKcp = new KcpSession({
-        conv: offer1.conv,
-        onOutput: (compound) => {
-          clientSock.send(
-            encodeUdpKcpDatagram(activeOffer.sessionKey, compound),
-            hostCand1.port,
-            hostCand1.address,
-          );
-        },
-      });
-      clientKcp.setMtu(1436);
-      const clientDec = new LengthPrefixedFrameDecoder();
-      const clientReasm = new EnvelopeReassembler();
-      const clientMsgs: Array<Record<string, unknown>> = [];
-      let clientChan: E2eChannel | undefined;
-      let clientHs = new DeviceHandshake(psk);
-
-      let currentHostPort = hostCand1.port;
-      clientSock.on("message", (msg) => {
-        if (dropOversized && msg.length > 1200) {
-          // Simulate CGNAT dropping burst >1200B packets!
+    // Part B: Host punches all 16 candidates (15 local/overlay/VMware + 16th WAN srflx) without slicing at 12,
+    // and multi-NIC STUN locks advertised srflx strictly to primary socket `p0` (never polluting offer with secondary `p1` ports)!
+    const punchedTargets: Array<{ address: string; port: number }> = [];
+    const multiNicIfaces: NodeJS.Dict<NetworkInterfaceInfo[]> = {
+      en0: [
+        { address: "192.168.31.10", netmask: "255.255.255.0", family: "IPv4", mac: "aa:bb:cc:00:01:01", internal: false, cidr: "192.168.31.10/24" },
+      ],
+      Tailscale: [
+        { address: "100.90.24.47", netmask: "255.192.0.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "100.90.24.47/10" },
+      ],
+      "VMware Network Adapter VMnet8": [
+        { address: "192.168.233.1", netmask: "255.255.255.0", family: "IPv4", mac: "00:50:56:c0:00:08", internal: false, cidr: "192.168.233.1/24" },
+      ],
+    };
+    let deliverToTransport: ((msg: Buffer, rinfo: RemoteInfo) => void) | undefined;
+    let primaryLocalPort: number | undefined;
+    const rdTransport = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1",
+      enableIpv6: false,
+      interfaces: multiNicIfaces,
+      stunServers: [
+        { host: "154.12.85.97", port: 34780 },
+        { host: "154.12.85.97", port: 34781 },
+      ],
+      stunTimeoutMs: 60,
+      natPmpGateway: false,
+      registerVirtualReceiver: (cb) => {
+        deliverToTransport = cb;
+      },
+      sendHook: (sock, pkt, dstPort, dstAddr) => {
+        const addr = sock.address();
+        const localPort = typeof addr === "object" && addr ? addr.port : 0;
+        primaryLocalPort ??= localPort;
+        const txId = decodeStunBindingRequest(pkt);
+        if (txId) {
+          // Simulate primary socket `p0` mapped to WAN port 48000, while secondary socket `p1` maps to WAN port 59999!
+          const mappedWanPort = localPort === primaryLocalPort ? 48_000 : 59_999;
+          const resp = Buffer.from(encodeStunBindingSuccessResponse(txId, "218.194.46.222", mappedWanPort));
+          queueMicrotask(() => {
+            deliverToTransport?.(resp, { address: dstAddr, family: "IPv4", port: dstPort, size: resp.length });
+          });
           return;
         }
-        if (msg.length >= 8 && msg[4] === 8) {
-          const compound = decodeUdpKcpDatagram(msg, activeOffer.sessionKey);
-          if (!clientKcp.input(compound, nowMs)) return;
-          const ordered = clientKcp.recv();
-          const frames = ordered ? clientDec.push(ordered) : [];
-          clientKcp.flush(nowMs);
-          for (const raw of frames) {
-            const f = JSON.parse(raw) as { envelope?: EnvelopeV2 };
-            if (!f.envelope) continue;
-            const full = clientReasm.accept(f.envelope);
-            if (!full) continue;
-            if (full.hdr.k === "hs" && !clientChan) {
-              const hs2 = readHandshakeEnvelope(full);
-              if (hs2.type === "hs2") {
-                const hs3 = clientHs.accept(hs2);
-                clientChan = new E2eChannel({ keys: clientHs.keys, role: "device" });
-                const w = JSON.stringify({
-                  type: "v2.frame",
-                  protocolVersion: PROTOCOL_VERSION,
-                  envelope: buildHandshakeEnvelope({
-                    room: "r1",
-                    from: "phone-mtu",
-                    to: "host-1",
-                    body: hs3,
-                  }),
-                });
-                clientKcp.send(encodeLengthPrefixedFrame(w), nowMs);
-                clientKcp.flush(nowMs);
-              }
-            } else if (full.hdr.k === "data" && clientChan) {
-              const opened = clientChan.open(full);
-              if (opened) {
-                clientMsgs.push(JSON.parse(Buffer.from(opened).toString("utf8")) as Record<string, unknown>);
-              }
-            }
-          }
-        }
-      });
-
-      // Promote Attempt #1 to 1472B and complete HS1..HS3
-      clientSock.send(
-        encodeUdpHandshakePing(offer1.sessionKey, offer1.token, 1, { verifiedMaxDatagramBytes: 1472 }),
-        currentHostPort,
-        hostCand1.address,
-      );
+        punchedTargets.push({ address: dstAddr, port: dstPort });
+      },
+    });
+    try {
       await new Promise((r) => setTimeout(r, 25));
-      const hs1Wire = JSON.stringify({
-        type: "v2.frame",
-        protocolVersion: PROTOCOL_VERSION,
-        envelope: buildHandshakeEnvelope({
-          room: "r1",
-          from: "phone-mtu",
-          to: "host-1",
-          body: clientHs.start(),
-        }),
-      });
-      clientKcp.send(encodeLengthPrefixedFrame(hs1Wire), nowMs);
-      clientKcp.flush(nowMs);
-      await vi.waitFor(() => expect(activeSink).toBeDefined());
+      const srflxCands = rdTransport.offer.candidates.filter((c) => c.address === "218.194.46.222");
+      expect(srflxCands).toEqual([{ address: "218.194.46.222", port: 48_000, family: "ipv4" }]);
 
-      // Turn on >1200B blackhole and send an 8 KiB message from Host -> triggers step-down at +1,100ms & escape close at +1,800ms
-      dropOversized = true;
-      const bigEnv = hostChannel!.seal(
-        { k: "data", room: "r1", from: "host-1", to: "phone-mtu", ch: "msg", n: hostChannel!.nextSequence("msg") },
-        Buffer.from(JSON.stringify({ type: "big1", pad: "X".repeat(8_000) }), "utf8"),
-      );
-      for (const p of fragmentEnvelope(bigEnv)) activeSink!(p);
-
-      nowMs += 1_150;
-      const poke1 = hostChannel!.seal(
-        { k: "data", room: "r1", from: "host-1", to: "phone-mtu", ch: "ctl", n: hostChannel!.nextSequence("ctl") },
-        Buffer.from(JSON.stringify({ type: "poke1" }), "utf8"),
-      );
-      activeSink!(poke1);
-      await new Promise((r) => setTimeout(r, 35));
-
-      nowMs += 750;
-      const poke2 = hostChannel!.seal(
-        { k: "data", room: "r1", from: "host-1", to: "phone-mtu", ch: "ctl", n: hostChannel!.nextSequence("ctl") },
-        Buffer.from(JSON.stringify({ type: "poke2" }), "utf8"),
-      );
-      activeSink?.(poke2);
-      await vi.waitFor(() => expect(manager.hasSession("phone-mtu")).toBe(false), { timeout: 2_000 });
-
-      // Attempt #2 (3s later, STILL under `dropOversized = true` and client STILL requesting `maxUdpDatagramBytes: 1472`!):
-      // Host MUST pin `#mtuFallbackUntil` to 1200B baseline (omitting `offer.maxUdpDatagramBytes`) and deliver 8 KiB cleanly at <= 1200B!
-      nowMs += 3_000;
-      signaling.length = 0;
-      await manager.handleOpen("phone-mtu", {
-        type: "host.p2p.open",
-        requestId: "req-mtu-2",
-        sessionId: "orbis-p2p:mtu-attempt-2",
-        maxUdpDatagramBytes: 1472,
-        candidates: [{ address: "127.0.0.1", port: clientPort, family: "ipv4" }],
-      });
-      const offer2 = signaling.find((m) => m.type === "host.p2p.offer") as typeof offer1 | undefined;
-      expect(offer2).toBeDefined();
-      expect(offer2!.maxUdpDatagramBytes).toBeUndefined();
-
-      activeOffer = offer2!;
-      const hostCand2 = offer2!.candidates.find((c) => c.address === "127.0.0.1")!;
-      currentHostPort = hostCand2.port;
-      clientChan = undefined;
-      clientHs = new DeviceHandshake(psk);
-      clientKcp = new KcpSession({
-        conv: offer2!.conv,
-        onOutput: (compound) => {
-          clientSock.send(
-            encodeUdpKcpDatagram(activeOffer.sessionKey, compound),
-            currentHostPort,
-            hostCand2.address,
-          );
-        },
-      });
-      clientSock.send(
-        encodeUdpHandshakePing(offer2!.sessionKey, offer2!.token, 1, { verifiedMaxDatagramBytes: 1472 }),
-        currentHostPort,
-        hostCand2.address,
-      );
-      await new Promise((r) => setTimeout(r, 25));
-      const hs1Wire2 = JSON.stringify({
-        type: "v2.frame",
-        protocolVersion: PROTOCOL_VERSION,
-        envelope: buildHandshakeEnvelope({
-          room: "r1",
-          from: "phone-mtu",
-          to: "host-1",
-          body: clientHs.start(),
-        }),
-      });
-      clientKcp.send(encodeLengthPrefixedFrame(hs1Wire2), nowMs);
-      clientKcp.flush(nowMs);
-      await vi.waitFor(() => expect(activeSink).toBeDefined());
-
-      const recoveredEnv = hostChannel!.seal(
-        { k: "data", room: "r1", from: "host-1", to: "phone-mtu", ch: "msg", n: hostChannel!.nextSequence("msg") },
-        Buffer.from(JSON.stringify({ type: "recovered_on_1200b", pad: "Z".repeat(8_000) }), "utf8"),
-      );
-      for (const p of fragmentEnvelope(recoveredEnv)) activeSink!(p);
-
-      await vi.waitFor(
-        () => expect(clientMsgs.some((m) => m.type === "recovered_on_1200b")).toBe(true),
-        { timeout: 2_500 },
-      );
+      // Feed 16 candidates where #1..#15 are unreachable private/overlay IPs and #16 is the phone's WAN srflx!
+      const sixteenCandidates: RemoteDesktopUdpCandidate[] = [
+        ...Array.from({ length: 15 }, (_, i) => ({
+          address: `10.10.${i}.2`,
+          port: 50_000 + i,
+          family: "ipv4" as const,
+        })),
+        { address: "223.104.88.99", port: 61_234, family: "ipv4" },
+      ];
+      rdTransport.punchCandidates(sixteenCandidates, { natKind: "cone" });
+      expect(punchedTargets.some((t) => t.address === "223.104.88.99" && t.port === 61_234)).toBe(true);
     } finally {
-      manager.closeAll();
+      rdTransport.close();
     }
   });
 
-  it("8. Weak Wireless Network (15% packet loss + 35ms jitter/reordering) + >32 negotiated features (agent.geminiWeb + host.p2p.v1 + host.udp.pmtud.v1)", async () => {
+  it("8. Weak Wireless Network (15% packet loss + 35ms jitter/reordering) + >32 negotiated features", async () => {
     const fortyTwoFeatures = [
       "device.features",
       "agent.dshDesktop",
-      "agent.geminiWeb",
       HOST_FEATURE_REMOTE_DESKTOP,
-      HOST_FEATURE_DESKTOP_LOSSLESS,
       HOST_FEATURE_SESSION_P2P,
-      HOST_FEATURE_UDP_DPLPMTUD,
-      ...Array.from({ length: 35 }, (_, i) => `feature.matrix.extra${i}.v1`),
+      ...Array.from({ length: 38 }, (_, i) => `feature.matrix.extra${i}.v1`),
     ];
     expect(fortyTwoFeatures.length).toBe(42);
     expect(
@@ -1641,7 +1498,7 @@ describe("Standardized P2P Multi-Network Environment Regression Matrix", () => {
         deviceId: "phone-weak-net",
         notificationEpoch: null,
         runtimes: [],
-        agents: ["pi", "codex", "geminiWeb"],
+        agents: ["pi", "codex"],
         hostFeatures: fortyTwoFeatures,
         deviceFeatures: fortyTwoFeatures,
       }).success,
@@ -1733,16 +1590,11 @@ describe("Standardized P2P Multi-Network Environment Regression Matrix", () => {
       ctx.mobile.sendJsonOverP2p({ type: "pre_roam_ping", seq: 1 });
       await vi.waitFor(() => expect(ctx.hostInbox.some((m) => m.type === "pre_roam_ping")).toBe(true));
 
-      // Phase A: Same-WAN-IP NAT Port Rebinding (`114.249.10.20:51500` -> `114.249.10.20:60111` under ADF):
-      // Direct authenticated ORBU PING re-nominates `#peer` in 0.5 RTT with zero Relay signaling!
       ctx.mobile.roamNetwork("114.249.10.20", 60_111);
       await new Promise((r) => setTimeout(r, 35));
       ctx.mobile.sendJsonOverP2p({ type: "post_port_rebind_uplink", seq: 2 });
       await vi.waitFor(() => expect(ctx.hostInbox.some((m) => m.type === "post_port_rebind_uplink")).toBe(true));
 
-      // Phase B: Full Wi-Fi -> 5G Cellular WAN IP Roaming (`114.249.10.20` -> `223.104.33.77:60912` under ADF/APDF):
-      // Mobile emits trickle `host.p2p.candidates` over Relay (`checkNetworkChangeAndReprobe`) so Host punches a new pinhole,
-      // and the existing KCP + E2EE session survives intact without re-running HS1..HS3!
       ctx.mobile.roamNetwork("223.104.33.77", 60_912);
       ctx.manager.handleCandidates(ctx.deviceId, {
         type: "host.p2p.candidates",
@@ -1760,7 +1612,6 @@ describe("Standardized P2P Multi-Network Environment Regression Matrix", () => {
         expect(ctx.mobile.receivedMessages.some((m) => m.type === "post_roam_downlink")).toBe(true),
       );
 
-      // Verify abrupt un-established disconnect reaps all UDP sockets (`activeSessionCount === 0`)
       await ctx.manager.handleOpen(ctx.deviceId, {
         type: "host.p2p.open",
         requestId: "req-abrupt",
@@ -1941,7 +1792,7 @@ describe("Standardized P2P Multi-Network Environment Regression Matrix", () => {
       });
       sendRelay({
         type: "device.features",
-        features: ["agent.dshDesktop", HOST_FEATURE_SESSION_P2P, HOST_FEATURE_UDP_DPLPMTUD],
+        features: ["agent.dshDesktop", HOST_FEATURE_SESSION_P2P],
       });
       await vi.waitFor(() =>
         expect(
@@ -2070,7 +1921,6 @@ describe("Standardized P2P Multi-Network Environment Regression Matrix", () => {
     const connA = await connectDeviceToHost(relayA.url, idA.hostId, "dev-cred-a", pskA);
     const connB = await connectDeviceToHost(relayB.url, idB.hostId, "dev-cred-b", pskB);
 
-    // 1. Punch P2P to BOTH Host A and Host B simultaneously -> both reach `activePath === "p2p"`!
     const p2pA1 = await connA.punchP2p("orbis-p2p:dual-a-1");
     const p2pB1 = await connB.punchP2p("orbis-p2p:dual-b-1");
     try {
@@ -2079,7 +1929,6 @@ describe("Standardized P2P Multi-Network Environment Regression Matrix", () => {
         expect(hostB.activePathOf(deviceId)).toBe("p2p");
       });
 
-      // 2. App enters background -> both connections send `reason="background"` and fall back to `"relay"` in 0ms!
       connA.sendRelay({ type: "host.p2p.close", sessionId: p2pA1.sid, reason: "background" });
       connB.sendRelay({ type: "host.p2p.close", sessionId: p2pB1.sid, reason: "background" });
       p2pA1.stopLocal();
@@ -2089,7 +1938,6 @@ describe("Standardized P2P Multi-Network Environment Regression Matrix", () => {
         expect(hostB.activePathOf(deviceId)).toBe("relay");
       });
 
-      // 3. App returns to foreground -> re-punches BOTH Host A and Host B (zero cooldown penalty from background!)
       const p2pA2 = await connA.punchP2p("orbis-p2p:dual-a-2");
       const p2pB2 = await connB.punchP2p("orbis-p2p:dual-b-2");
       try {
@@ -2098,7 +1946,6 @@ describe("Standardized P2P Multi-Network Environment Regression Matrix", () => {
           expect(hostB.activePathOf(deviceId)).toBe("p2p");
         });
 
-        // 4. `lan_ready` yield closes P2P cleanly
         connA.sendRelay({ type: "host.p2p.close", sessionId: p2pA2.sid, reason: "lan_ready" });
         await vi.waitFor(() => expect(hostA.activePathOf(deviceId)).toBe("relay"));
         expect(hostB.activePathOf(deviceId)).toBe("p2p");

@@ -1184,64 +1184,143 @@ async function readLinesStreamed(
   startLine: number,
   endLine: number,
   signal?: AbortSignal,
-): Promise<{ text: string; totalLines: number; truncated: boolean; sha256?: string }> {
+): Promise<{ text: string; totalLines?: number; scannedLines: number; truncated: boolean; sha256?: string }> {
   const info = await stat(target);
   const hash = info.size <= 32 * 1024 * 1024 ? createHash("sha256") : undefined;
   const selected: string[] = [];
   let selectedChars = 0;
   let truncated = false;
+  let stoppedEarly = false;
   let lineNo = 0;
-  let remainder = "";
+  let currentLineBuf = "";
+  let currentLineOverflowed = false;
 
+  const appendToCurrentLine = (piece: string) => {
+    if (piece.length === 0) return;
+    const upcomingLineNo = lineNo + 1;
+    if (upcomingLineNo < startLine || upcomingLineNo > endLine) {
+      return;
+    }
+    if (currentLineOverflowed) return;
+    if (selectedChars + currentLineBuf.length + piece.length <= MAX_FULL_READ_BYTES) {
+      currentLineBuf += piece;
+    } else {
+      currentLineOverflowed = true;
+      currentLineBuf = "";
+      truncated = true;
+    }
+  };
+
+  const flushCurrentLine = () => {
+    lineNo += 1;
+    if (lineNo >= startLine && lineNo <= endLine && !currentLineOverflowed) {
+      selected.push(currentLineBuf);
+      selectedChars += currentLineBuf.length + 1;
+    }
+    currentLineBuf = "";
+    currentLineOverflowed = false;
+  };
+
+  const invalidUtf8Message = `${target} contains invalid UTF-8 byte sequences (${info.size} bytes) and cannot be read as UTF-8 text without corruption. Pass encoding='base64' (<=8 MiB) or inspect via run_command.`;
   await new Promise<void>((resolveStream, rejectStream) => {
-    const decoder = new StringDecoder("utf8");
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
     const stream = createReadStream(target, { highWaterMark: 64 * 1024, signal });
-    stream.on("data", (rawChunk: Buffer | string) => {
-      const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
-      hash?.update(buf);
-      remainder += decoder.write(buf);
-      let nlIndex = remainder.indexOf("\n");
-      while (nlIndex !== -1) {
-        lineNo += 1;
-        const line = remainder.slice(0, nlIndex);
-        remainder = remainder.slice(nlIndex + 1);
-        if (lineNo >= startLine && lineNo <= endLine) {
-          if (selectedChars + line.length <= MAX_FULL_READ_BYTES) {
-            selected.push(line);
-            selectedChars += line.length + 1;
-          } else {
-            truncated = true;
+    let settled = false;
+    let sawDecodedChars = false;
+    const rejectInvalidUtf8 = () => {
+      if (settled) return;
+      settled = true;
+      stream.destroy();
+      rejectStream(new Error(invalidUtf8Message));
+    };
+    const consumeDecodedString = (str: string) => {
+      if (str.length === 0) return;
+      sawDecodedChars = true;
+      let pos = 0;
+      while (pos < str.length) {
+        const nl = str.indexOf("\n", pos);
+        if (nl === -1) {
+          appendToCurrentLine(str.slice(pos));
+          if (!hash && currentLineOverflowed && lineNo + 1 >= endLine) {
+            stoppedEarly = true;
+            settled = true;
+            stream.destroy();
+            resolveStream();
           }
+          break;
         }
+        appendToCurrentLine(str.slice(pos, nl));
+        flushCurrentLine();
         if (!hash && lineNo > endLine) {
+          stoppedEarly = true;
+          truncated = true;
+          settled = true;
           stream.destroy();
           resolveStream();
           return;
         }
-        nlIndex = remainder.indexOf("\n");
+        pos = nl + 1;
       }
-    });
-    stream.once("error", rejectStream);
-    stream.once("end", () => {
-      remainder += decoder.end();
-      if (remainder.length > 0 || lineNo === 0) {
-        lineNo += 1;
-        if (lineNo >= startLine && lineNo <= endLine) {
-          if (selectedChars + remainder.length <= MAX_FULL_READ_BYTES) {
-            selected.push(remainder);
-          } else {
-            truncated = true;
-          }
+    };
+    stream.on("data", (rawChunk: Buffer | string) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+      hash?.update(buf);
+      let chunkStr: string;
+      try {
+        chunkStr = decoder.decode(buf, { stream: true });
+      } catch (err) {
+        if (err instanceof TypeError) {
+          rejectInvalidUtf8();
+          return;
         }
+        if (!settled) {
+          settled = true;
+          stream.destroy();
+          rejectStream(err instanceof Error ? err : new Error(String(err)));
+        }
+        return;
       }
+      consumeDecodedString(chunkStr);
+    });
+    stream.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      rejectStream(err);
+    });
+    stream.once("end", () => {
+      if (settled) return;
+      let tailStr: string;
+      try {
+        tailStr = decoder.decode();
+      } catch (err) {
+        if (err instanceof TypeError) {
+          rejectInvalidUtf8();
+          return;
+        }
+        settled = true;
+        rejectStream(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+      consumeDecodedString(tailStr);
+      if (settled) return;
+      if (sawDecodedChars) {
+        flushCurrentLine();
+      }
+      settled = true;
       resolveStream();
     });
-    stream.once("close", () => resolveStream());
+    stream.once("close", () => {
+      if (settled) return;
+      settled = true;
+      resolveStream();
+    });
   });
 
   return {
     text: selected.join("\n"),
-    totalLines: lineNo,
+    ...(!stoppedEarly ? { totalLines: lineNo } : {}),
+    scannedLines: lineNo,
     truncated,
     ...(hash ? { sha256: hash.digest("hex") } : {}),
   };
@@ -1851,12 +1930,15 @@ export async function executeLocalMcpTool(
         }
         throw new Error(`Path is a directory, not a regular file: ${target}. Use list_directory instead.`);
       }
+      if (!info.isFile()) {
+        throw new Error(`Path is not a regular file: ${target}`);
+      }
 
       if (encoding === "base64") {
         if (info.size > MAX_FULL_READ_BYTES) {
           throw new Error(`File size (${info.size} bytes) exceeds 8 MiB single-read cap`);
         }
-        const buf = await readFile(target);
+        const buf = await readFile(target, context.signal ? { signal: context.signal } : undefined);
         const sha256 = sha256Buffer(buf);
         return {
           content: [{ type: "text", text: buf.toString("base64") }],
@@ -1899,9 +1981,21 @@ export async function executeLocalMcpTool(
         if (info.size > MAX_FULL_READ_BYTES) {
           throw new Error(`UTF-16 file size (${info.size} bytes) exceeds 8 MiB single-read cap`);
         }
-        const buf = await readFile(target);
+        const buf = await readFile(target, context.signal ? { signal: context.signal } : undefined);
+        if ((buf.length - headerKind.bomBytes) % 2 !== 0) {
+          throw new Error(
+            `Malformed UTF-16 file (${target}): odd byte length (${buf.length} bytes); pass encoding='base64' to inspect raw bytes`,
+          );
+        }
         const sha256 = sha256Buffer(buf);
-        const fullText = decodeUtf16Buffer(buf, headerKind.encoding, true);
+        let fullText: string;
+        try {
+          fullText = decodeUtf16Buffer(buf, headerKind.encoding, true, true);
+        } catch (err) {
+          throw new Error(
+            `Malformed UTF-16 file (${target}): ${err instanceof Error ? err.message : String(err)}; pass encoding='base64' to inspect raw bytes`,
+          );
+        }
         const allLines = fullText.length === 0 ? [] : fullText.split("\n");
         const totalLines = allLines.length;
         if (hasLineSlice) {
@@ -1946,9 +2040,9 @@ export async function executeLocalMcpTool(
         const meta = {
           path: target,
           ...(streamed.sha256 ? { sha256: streamed.sha256 } : {}),
-          total_lines: streamed.totalLines,
+          ...(streamed.totalLines !== undefined ? { total_lines: streamed.totalLines } : { total_lines_complete: false }),
           start_line: start,
-          end_line: Math.min(end, streamed.totalLines),
+          end_line: Math.min(end, streamed.totalLines ?? Math.min(end, streamed.scannedLines)),
           bytes: info.size,
           truncated: streamed.truncated || info.size > MAX_FULL_READ_BYTES && typeof args.end_line !== "number",
         };
@@ -1964,9 +2058,19 @@ export async function executeLocalMcpTool(
         };
       }
 
-      const buf = await readFile(target);
+      const buf = await readFile(target, context.signal ? { signal: context.signal } : undefined);
       const sha256 = sha256Buffer(buf);
-      const text = buf.toString("utf8");
+      let text: string;
+      try {
+        text = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+      } catch (err) {
+        if (err instanceof TypeError) {
+          throw new Error(
+            `${target} contains invalid UTF-8 byte sequences (${buf.length} bytes) and cannot be read as UTF-8 text without corruption. Pass encoding='base64' (<=8 MiB) or inspect via run_command.`,
+          );
+        }
+        throw err;
+      }
       const totalLines = text.length === 0 ? 0 : text.split("\n").length;
       const meta = { path: target, sha256, total_lines: totalLines, bytes: buf.length, truncated: false };
       if (includeMetadata) {

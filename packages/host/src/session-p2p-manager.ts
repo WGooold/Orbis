@@ -1,12 +1,9 @@
 import { randomBytes } from "node:crypto";
 import {
   KCP_DEFAULT_INTERVAL_MS,
-  KCP_DEFAULT_MTU,
-  KCP_MAX_MTU,
   KcpSession,
   LengthPrefixedFrameDecoder,
   PROTOCOL_VERSION,
-  REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES,
   RelayWireProtocolVersionSchema,
   V2FrameSchema,
   encodeLengthPrefixedFrame,
@@ -111,16 +108,15 @@ export class SessionP2pManager {
   readonly #now: () => number;
   readonly #sessions = new Map<string, ActiveSessionP2pEntry>();
   readonly #generations = new Map<string, number>();
-  readonly #pendingCandidates = new Map<string, HostP2pCandidatesMessage[]>();
+  readonly #pendingCandidates = new Map<
+    string,
+    { gen: number; deviceId: string; items: HostP2pCandidatesMessage[] }
+  >();
   readonly #earlyCandidates = new Map<
     string,
     { deviceId: string; createdAt: number; items: HostP2pCandidatesMessage[] }
   >();
   readonly #stallState = new Map<string, DeviceP2pStallState>();
-  readonly #mtuFallbackUntil = new Map<string, number>();
-  readonly #oversizedStepDownSince = new WeakMap<ActiveSessionP2pEntry, number>();
-  static readonly #OVERSIZED_IN_FLIGHT_GRACE_MS = 650;
-  static readonly #MTU_FALLBACK_WINDOW_MS = 10 * 60_000;
   #closed = false;
 
   constructor(options: SessionP2pManagerOptions) {
@@ -172,12 +168,18 @@ export class SessionP2pManager {
     const gen = (this.#generations.get(deviceId) ?? 0) + 1;
     this.#generations.set(deviceId, gen);
     const early = this.#earlyCandidates.get(request.sessionId);
-    this.#earlyCandidates.delete(request.sessionId);
+    if (early?.deviceId === deviceId) {
+      this.#earlyCandidates.delete(request.sessionId);
+    }
     const initialPending =
       early && early.deviceId === deviceId && now - early.createdAt <= 5_000
         ? [...early.items]
         : [];
-    this.#pendingCandidates.set(request.sessionId, initialPending);
+    this.#pendingCandidates.set(request.sessionId, {
+      gen,
+      deviceId,
+      items: initialPending,
+    });
 
     // Tear down any existing P2P transport for this device before binding a fresh generation
     this.#destroyEntry(deviceId, undefined, true);
@@ -186,42 +188,13 @@ export class SessionP2pManager {
     const relayUrl = this.#options.getRelayUrl?.();
     let entryRef: ActiveSessionP2pEntry | undefined;
 
-    const mtuPinUntil = this.#mtuFallbackUntil.get(deviceId) ?? 0;
-    const mtuPinnedToBaseline = now < mtuPinUntil;
-    if (!mtuPinnedToBaseline && mtuPinUntil > 0) {
-      this.#mtuFallbackUntil.delete(deviceId);
-    }
-    const effectivePeerMaxDatagram =
-      mtuPinnedToBaseline
-        ? REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES
-        : request.maxUdpDatagramBytes;
-
     let udp: RemoteDesktopUdpTransport;
     try {
       udp = await RemoteDesktopUdpTransport.create({
         livenessTimeoutMs: DEFAULT_SESSION_P2P_IDLE_LIVENESS_MS,
         now: this.#now,
         ...(relayUrl ? { relayUrl } : {}),
-        ...(effectivePeerMaxDatagram !== undefined
-          ? { peerMaxDatagramBytes: effectivePeerMaxDatagram }
-          : {}),
         ...this.#options.udpOptions,
-        onMtuUpdated: (effectiveDatagramBytes) => {
-          if (!entryRef || entryRef.closed) return;
-          const nextKcpMtu = Math.min(
-            KCP_MAX_MTU,
-            Math.max(KCP_DEFAULT_MTU, effectiveDatagramBytes - 36),
-          );
-          entryRef.kcp.setMtu(nextKcpMtu);
-          if (entryRef.kcp.hasOversizedInFlightSegments) {
-            if (!this.#oversizedStepDownSince.has(entryRef)) {
-              this.#oversizedStepDownSince.set(entryRef, this.#now());
-            }
-            this.#syncTimer(entryRef);
-          } else {
-            this.#oversizedStepDownSince.delete(entryRef);
-          }
-        },
         onActivated: () => {
           if (entryRef && !entryRef.closed) {
             entryRef.lastKcpInboundAt = this.#now();
@@ -237,9 +210,6 @@ export class SessionP2pManager {
             candidates: offer.candidates,
             ...(offer.natKind ? { natKind: offer.natKind } : {}),
             ...(offer.portDelta !== undefined ? { portDelta: offer.portDelta } : {}),
-            ...(offer.maxUdpDatagramBytes !== undefined
-              ? { maxUdpDatagramBytes: offer.maxUdpDatagramBytes }
-              : {}),
           });
         },
         onKcpPacket: (compoundKcp) => {
@@ -253,21 +223,41 @@ export class SessionP2pManager {
         ...(this.#options.log ? { log: this.#options.log } : {}),
       });
     } catch (error) {
-      this.#pendingCandidates.delete(request.sessionId);
+      const curPending = this.#pendingCandidates.get(request.sessionId);
+      if (curPending?.gen === gen && curPending.deviceId === deviceId) {
+        this.#pendingCandidates.delete(request.sessionId);
+      }
       this.#options.log?.(
         `SessionP2P UDP bind failed for ${deviceId}: ${error instanceof Error ? error.message : String(error)}`,
       );
+      if (!this.#closed && this.#options.resolveDevice(deviceId)) {
+        try {
+          this.#options.sendSignaling(deviceId, {
+            type: "host.p2p.close",
+            protocolVersion: PROTOCOL_VERSION,
+            sessionId: request.sessionId,
+            reason: "timeout",
+          });
+        } catch {
+          // ignore
+        }
+      }
       return;
     }
 
     // Superseded by a newer `host.p2p.open` or `close` while awaiting initial STUN?
+    const activePending = this.#pendingCandidates.get(request.sessionId);
     if (
       this.#closed ||
       this.#generations.get(deviceId) !== gen ||
-      !this.#pendingCandidates.has(request.sessionId) ||
+      !activePending ||
+      activePending.gen !== gen ||
+      activePending.deviceId !== deviceId ||
       !this.#options.resolveDevice(deviceId)
     ) {
-      this.#pendingCandidates.delete(request.sessionId);
+      if (activePending?.gen === gen && activePending.deviceId === deviceId) {
+        this.#pendingCandidates.delete(request.sessionId);
+      }
       udp.close();
       return;
     }
@@ -344,9 +334,6 @@ export class SessionP2pManager {
       candidates: offer.candidates,
       ...(offer.natKind ? { natKind: offer.natKind } : {}),
       ...(offer.portDelta !== undefined ? { portDelta: offer.portDelta } : {}),
-      ...(offer.maxUdpDatagramBytes !== undefined
-        ? { maxUdpDatagramBytes: offer.maxUdpDatagramBytes }
-        : {}),
     });
 
     udp.punchCandidates(request.candidates, {
@@ -355,15 +342,9 @@ export class SessionP2pManager {
     });
 
     const buffered = this.#pendingCandidates.get(request.sessionId);
-    this.#pendingCandidates.delete(request.sessionId);
-    if (buffered) {
-      for (const item of buffered) {
-        if (item.maxUdpDatagramBytes !== undefined) {
-          const pinned = this.#now() < (this.#mtuFallbackUntil.get(deviceId) ?? 0);
-          udp.setPeerMaxDatagramBytes(
-            pinned ? REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES : item.maxUdpDatagramBytes,
-          );
-        }
+    if (buffered?.gen === gen && buffered.deviceId === deviceId) {
+      this.#pendingCandidates.delete(request.sessionId);
+      for (const item of buffered.items) {
         udp.punchCandidates(item.candidates, {
           ...(item.natKind ? { natKind: item.natKind } : {}),
           ...(item.portDelta !== undefined ? { portDelta: item.portDelta } : {}),
@@ -376,12 +357,6 @@ export class SessionP2pManager {
     if (this.#closed) return;
     const entry = this.#sessions.get(deviceId);
     if (entry && !entry.closed && entry.sessionId === message.sessionId) {
-      if (message.maxUdpDatagramBytes !== undefined) {
-        const pinned = this.#now() < (this.#mtuFallbackUntil.get(deviceId) ?? 0);
-        entry.udp.setPeerMaxDatagramBytes(
-          pinned ? REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES : message.maxUdpDatagramBytes,
-        );
-      }
       entry.udp.punchCandidates(message.candidates, {
         ...(message.natKind ? { natKind: message.natKind } : {}),
         ...(message.portDelta !== undefined ? { portDelta: message.portDelta } : {}),
@@ -390,8 +365,8 @@ export class SessionP2pManager {
     }
     const pending = this.#pendingCandidates.get(message.sessionId);
     if (pending) {
-      if (pending.length < 8) {
-        pending.push(message);
+      if (pending.deviceId === deviceId && pending.items.length < 8) {
+        pending.items.push(message);
       }
       return;
     }
@@ -417,20 +392,16 @@ export class SessionP2pManager {
   }
 
   handleClose(deviceId: string, message: HostP2pCloseMessage): void {
-    this.#pendingCandidates.delete(message.sessionId);
-    this.#earlyCandidates.delete(message.sessionId);
+    const pending = this.#pendingCandidates.get(message.sessionId);
+    if (pending?.deviceId === deviceId) {
+      this.#pendingCandidates.delete(message.sessionId);
+    }
+    const early = this.#earlyCandidates.get(message.sessionId);
+    if (early?.deviceId === deviceId) {
+      this.#earlyCandidates.delete(message.sessionId);
+    }
     const entry = this.#sessions.get(deviceId);
     if (!entry || entry.sessionId !== message.sessionId) return;
-    if (
-      message.reason === "timeout" &&
-      entry.udp.peerMaxDatagramBytes > REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES &&
-      entry.kcp.fullMssAckedBytes < SESSION_P2P_SUSTAINED_ACK_BYTES
-    ) {
-      this.#mtuFallbackUntil.set(
-        deviceId,
-        this.#now() + SessionP2pManager.#MTU_FALLBACK_WINDOW_MS,
-      );
-    }
     const recordActiveStall =
       message.reason === "timeout" &&
       entry.firstHandshakeSeen &&
@@ -439,6 +410,11 @@ export class SessionP2pManager {
   }
 
   handleDeviceDisconnected(deviceId: string): void {
+    for (const [sid, rec] of this.#pendingCandidates) {
+      if (rec.deviceId === deviceId) {
+        this.#pendingCandidates.delete(sid);
+      }
+    }
     for (const [sid, rec] of this.#earlyCandidates) {
       if (rec.deviceId === deviceId) {
         this.#earlyCandidates.delete(sid);
@@ -468,7 +444,6 @@ export class SessionP2pManager {
     this.#pendingCandidates.clear();
     this.#earlyCandidates.clear();
     this.#stallState.clear();
-    this.#mtuFallbackUntil.clear();
     for (const deviceId of [...this.#sessions.keys()]) {
       this.#destroyEntry(deviceId, undefined, false);
     }
@@ -483,9 +458,6 @@ export class SessionP2pManager {
       return;
     }
     entry.lastKcpInboundAt = now;
-    if (!entry.kcp.hasOversizedInFlightSegments) {
-      this.#oversizedStepDownSince.delete(entry);
-    }
 
     // Drain ordered stream bytes and parse length-prefixed `v2.frame` envelopes
     let frames: string[] = [];
@@ -577,41 +549,9 @@ export class SessionP2pManager {
   #flushAndSyncTimer(entry: ActiveSessionP2pEntry): void {
     if (entry.closed) return;
     const now = this.#now();
-    const oversizedSince = this.#oversizedStepDownSince.get(entry);
-    if (oversizedSince !== undefined) {
-      if (!entry.kcp.hasOversizedInFlightSegments) {
-        this.#oversizedStepDownSince.delete(entry);
-      } else if (now - oversizedSince >= SessionP2pManager.#OVERSIZED_IN_FLIGHT_GRACE_MS) {
-        this.#oversizedStepDownSince.delete(entry);
-        this.#mtuFallbackUntil.set(
-          entry.deviceId,
-          now + SessionP2pManager.#MTU_FALLBACK_WINDOW_MS,
-        );
-        this.#destroyEntry(entry.deviceId, entry, true, "timeout", true);
-        return;
-      }
-    }
     if (entry.kcp.pendingBytes > 0) {
       entry.outboundStallSince ??= now;
-      if (now - entry.outboundStallSince >= Math.floor(DEFAULT_SESSION_P2P_ACTIVE_STALL_MS * 0.45)) {
-        if (entry.udp.effectiveMaxDatagramBytes > REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES) {
-          this.#mtuFallbackUntil.set(
-            entry.deviceId,
-            now + SessionP2pManager.#MTU_FALLBACK_WINDOW_MS,
-          );
-          entry.udp.stepDownToBaselineMtu();
-        }
-      }
       if (now - entry.outboundStallSince >= DEFAULT_SESSION_P2P_ACTIVE_STALL_MS) {
-        if (
-          entry.udp.peerMaxDatagramBytes > REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES &&
-          entry.kcp.fullMssAckedBytes < SESSION_P2P_SUSTAINED_ACK_BYTES
-        ) {
-          this.#mtuFallbackUntil.set(
-            entry.deviceId,
-            now + SessionP2pManager.#MTU_FALLBACK_WINDOW_MS,
-          );
-        }
         this.#destroyEntry(entry.deviceId, entry, true, "timeout", true);
         return;
       }
@@ -622,15 +562,6 @@ export class SessionP2pManager {
       entry.kcp.flush(now);
     }
     if (entry.kcp.isDeadLink) {
-      if (
-        entry.udp.peerMaxDatagramBytes > REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES &&
-        entry.kcp.fullMssAckedBytes < SESSION_P2P_SUSTAINED_ACK_BYTES
-      ) {
-        this.#mtuFallbackUntil.set(
-          entry.deviceId,
-          now + SessionP2pManager.#MTU_FALLBACK_WINDOW_MS,
-        );
-      }
       this.#destroyEntry(entry.deviceId, entry, true, "timeout", true);
       return;
     }
@@ -638,7 +569,7 @@ export class SessionP2pManager {
   }
 
   #syncTimer(entry: ActiveSessionP2pEntry): void {
-    if (entry.closed || (!entry.kcp.hasPendingWork() && !this.#oversizedStepDownSince.has(entry))) {
+    if (entry.closed || !entry.kcp.hasPendingWork()) {
       if (entry.tickTimer !== undefined) {
         clearInterval(entry.tickTimer);
         entry.tickTimer = undefined;
@@ -668,7 +599,6 @@ export class SessionP2pManager {
     }
     if (current.closed) return;
     current.closed = true;
-    this.#oversizedStepDownSince.delete(current);
     current.drainListener = undefined;
     if (current.handshakeTimer !== undefined) {
       clearTimeout(current.handshakeTimer);

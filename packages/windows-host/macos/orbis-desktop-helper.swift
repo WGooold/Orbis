@@ -23,15 +23,6 @@ private let kPacketKindMedia: UInt8 = 2
 private let kPacketKindAudio: UInt8 = 3
 private let kCodecH264: UInt8 = 1
 private let kCodecJpeg: UInt8 = 2
-private let kCodecPngTile: UInt8 = 3
-private let kTileSeqFlag: UInt32 = 0x8000_0000
-private let kLosslessTileHeaderBytes = 12
-private let kLosslessCellPx = 256
-private let kLosslessCollarPx = 16
-private let kLosslessFeatherPx = 12
-private let kLosslessMaxBytesPerCell = 28 * 1024
-private let kLosslessStillnessMs: UInt64 = 200
-private let kFeatherAlphaLut: [UInt8] = [1, 11, 30, 54, 83, 113, 142, 172, 201, 225, 244, 254]
 private let kAudioCodecImaAdpcm: UInt8 = 1
 private let kMaxPacketPayloadBytes = 8_388_608
 private let kOrbdHeaderBytes = 20
@@ -1448,15 +1439,6 @@ private final class StreamController: @unchecked Sendable {
     private var targetHeight: Int = 1080
 
     private var seq: UInt32 = 0
-    private var lastEmittedVideoSeq: UInt32?
-    private var tileSeqCounter: UInt32 = 0
-    private var losslessTilesEnabled: Bool = false
-    private var lastMotionMs: UInt64 = 0
-    private var refinedCellHashes: [UInt64] = []
-    private var noMergeCellHashes: [UInt64] = []
-    private var refinedGridCols: Int = 0
-    private var refinedGridRows: Int = 0
-    private var losslessGen: UInt64 = 0
     private var lastFrameHash: UInt64?
     private var lastPixelBuffer: CVPixelBuffer?
     private var forceKeyframePending: Bool = true
@@ -1508,7 +1490,6 @@ private final class StreamController: @unchecked Sendable {
         let reqBitrate = max(100, min(100_000, (params["bitrateKbps"] as? NSNumber)?.intValue ?? 1200))
         let reqQuality = max(15, min(95, (params["quality"] as? NSNumber)?.intValue ?? 68))
         let reqAudio = (params["audio"] as? Bool) ?? true
-        let reqLosslessTiles = (params["losslessTiles"] as? Bool) ?? false
 
         return queue.sync { () -> Result<[String: Any], HelperError> in
             stopLocked()
@@ -1520,17 +1501,9 @@ private final class StreamController: @unchecked Sendable {
             self.bitrateKbps = reqBitrate
             self.quality = reqQuality
             self.audioEnabled = reqAudio
-            self.losslessTilesEnabled = reqLosslessTiles
             self.resetAudioStateLocked()
             self.minFrameIntervalMs = UInt64(max(1, 1000 / reqMaxFps))
             self.seq = 0
-            self.lastEmittedVideoSeq = nil
-            self.tileSeqCounter = 0
-            self.lastMotionMs = 0
-            self.refinedCellHashes.removeAll()
-            self.refinedGridCols = 0
-            self.refinedGridRows = 0
-            self.losslessGen &+= 1
             self.lastFrameHash = nil
             self.lastPixelBuffer = nil
             self.forceKeyframePending = true
@@ -1626,22 +1599,9 @@ private final class StreamController: @unchecked Sendable {
                 updateCaptureFpsLocked(fps: maxFps)
             }
 
-            if let newLossless = params["losslessTiles"] as? Bool, newLossless != losslessTilesEnabled {
-                losslessTilesEnabled = newLossless
-                refinedCellHashes.removeAll()
-                refinedGridCols = 0
-                refinedGridRows = 0
-                losslessGen &+= 1
-                if newLossless && codec == "h264" {
-                    scheduleLosslessStillnessPassLocked(delayMs: Int(kLosslessStillnessMs))
-                }
-            }
-
             let reqKeyframe = (params["requestKeyframe"] as? Bool) ?? false
             if reqKeyframe {
                 forceKeyframePending = true
-                refinedCellHashes.removeAll()
-                noMergeCellHashes.removeAll()
             }
 
             if needsRestartCapture {
@@ -1659,12 +1619,6 @@ private final class StreamController: @unchecked Sendable {
                 self.targetHeight = outH
                 self.lastFrameHash = nil
                 self.lastPixelBuffer = nil
-                self.lastEmittedVideoSeq = nil
-                self.refinedCellHashes.removeAll()
-                self.noMergeCellHashes.removeAll()
-                self.refinedGridCols = 0
-                self.refinedGridRows = 0
-                self.losslessGen &+= 1
                 self.forceKeyframePending = true
                 self.stillRefinementRemaining = 0
                 self.refinementGen &+= 1
@@ -1714,7 +1668,6 @@ private final class StreamController: @unchecked Sendable {
                 timestampMs: ts,
                 encoded: frame.data
             ) {
-                self.lastEmittedVideoSeq = currentSeq
                 self.seq &+= 1
             } else {
                 // Frame exceeded 960 KiB cap; step bitrate down and force a compact IDR next frame
@@ -1753,13 +1706,6 @@ private final class StreamController: @unchecked Sendable {
                 return
             }
             let nowMs = monotonicMillis()
-            if self.losslessTilesEnabled
-                && self.minFrameIntervalMs < kLosslessStillnessMs
-                && !self.forceKeyframePending
-                && self.lastMotionMs > 0
-                && nowMs >= self.lastMotionMs + kLosslessStillnessMs {
-                return
-            }
             let jitterSlackMs = max(UInt64(4), self.minFrameIntervalMs / 5)
             if !self.forceKeyframePending && (nowMs - self.lastEmitMs + jitterSlackMs < self.minFrameIntervalMs) {
                 return
@@ -2088,348 +2034,9 @@ private final class StreamController: @unchecked Sendable {
         }
     }
 
-    private func scheduleLosslessStillnessPassLocked(delayMs: Int = Int(kLosslessStillnessMs) + 15) {
-        guard active, codec == "h264", losslessTilesEnabled else { return }
-        losslessGen &+= 1
-        let expectedGen = losslessGen
-        queue.asyncAfter(deadline: .now() + .milliseconds(max(40, delayMs))) { [weak self] in
-            self?.emitLosslessStillTilesIfSettledLocked(expectedGen: expectedGen)
-        }
-    }
-
-    private func computeCellHashesLocked(_ pb: CVPixelBuffer) -> (cols: Int, rows: Int, hashes: [UInt64])? {
-        let w = CVPixelBufferGetWidth(pb)
-        let h = CVPixelBufferGetHeight(pb)
-        guard w >= 16, h >= 16 else { return nil }
-        guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
-        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
-        let bpr = CVPixelBufferGetBytesPerRow(pb)
-        let cols = (w + kLosslessCellPx - 1) / kLosslessCellPx
-        let rows = (h + kLosslessCellPx - 1) / kLosslessCellPx
-        var hashes = [UInt64](repeating: 0, count: cols * rows)
-        for cy in 0..<rows {
-            let y0 = cy * kLosslessCellPx
-            let y1 = min(h, y0 + kLosslessCellPx)
-            for cx in 0..<cols {
-                let x0 = cx * kLosslessCellPx
-                let x1 = min(w, x0 + kLosslessCellPx)
-                var hash: UInt64 = 14_695_981_039_346_656_037
-                var y = y0
-                while y < y1 {
-                    let rowPtr = base.advanced(by: y * bpr).assumingMemoryBound(to: UInt8.self)
-                    var x = x0
-                    while x < x1 {
-                        let pxOff = x * 4
-                        let packed = UInt64(rowPtr[pxOff])
-                            | (UInt64(rowPtr[pxOff + 1]) << 8)
-                            | (UInt64(rowPtr[pxOff + 2]) << 16)
-                        hash ^= packed
-                        hash &*= 1_099_511_628_211
-                        x += 16
-                    }
-                    // Always sample right/bottom boundary pixel of the cell so 1px caret/text edits never slip between 16px strides
-                    let tailOff = (x1 - 1) * 4
-                    let tailPacked = UInt64(rowPtr[tailOff])
-                        | (UInt64(rowPtr[tailOff + 1]) << 8)
-                        | (UInt64(rowPtr[tailOff + 2]) << 16)
-                    hash ^= tailPacked
-                    hash &*= 1_099_511_628_211
-                    y += 8
-                }
-                hashes[cy * cols + cx] = hash
-            }
-        }
-        return (cols, rows, hashes)
-    }
-
-    private func buildFeatheredPngTileLocked(
-        pb: CVPixelBuffer,
-        tileX: Int,
-        tileY: Int,
-        tileW: Int,
-        tileH: Int,
-        canvasW: Int,
-        canvasH: Int
-    ) -> Data? {
-        guard tileW >= 1, tileH >= 1 else { return nil }
-        guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
-        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-        guard let srcBase = CVPixelBufferGetBaseAddress(pb) else { return nil }
-        let srcBpr = CVPixelBufferGetBytesPerRow(pb)
-
-        let featherLeft = tileX > 0
-        let featherTop = tileY > 0
-        let featherRight = (tileX + tileW) < canvasW
-        let featherBottom = (tileY + tileH) < canvasH
-
-        let dstBpr = tileW * 4
-        var tilePixels = [UInt8](repeating: 0, count: dstBpr * tileH)
-        tilePixels.withUnsafeMutableBytes { rawDst in
-            guard let dstPtr = rawDst.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            for ly in 0..<tileH {
-                var minDist = kLosslessFeatherPx
-                if featherTop && ly < minDist { minDist = ly }
-                if featherBottom {
-                    let db = (tileH - 1) - ly
-                    if db < minDist { minDist = db }
-                }
-                let srcRow = srcBase.advanced(by: (tileY + ly) * srcBpr).assumingMemoryBound(to: UInt8.self)
-                let dstRow = dstPtr.advanced(by: ly * dstBpr)
-                for lx in 0..<tileW {
-                    var d = minDist
-                    if featherLeft && lx < d { d = lx }
-                    if featherRight {
-                        let dr = (tileW - 1) - lx
-                        if dr < d { d = dr }
-                    }
-                    let sOff = (tileX + lx) * 4
-                    let dOff = lx * 4
-                    let b = srcRow[sOff]
-                    let g = srcRow[sOff + 1]
-                    let r = srcRow[sOff + 2]
-                    if d >= kLosslessFeatherPx {
-                        dstRow[dOff] = b
-                        dstRow[dOff + 1] = g
-                        dstRow[dOff + 2] = r
-                        dstRow[dOff + 3] = 255
-                    } else {
-                        let alpha = Int(kFeatherAlphaLut[max(0, d)])
-                        // CoreGraphics byteOrder32Little | premultipliedFirst expects premultiplied BGRA
-                        dstRow[dOff] = UInt8((Int(b) * alpha + 127) / 255)
-                        dstRow[dOff + 1] = UInt8((Int(g) * alpha + 127) / 255)
-                        dstRow[dOff + 2] = UInt8((Int(r) * alpha + 127) / 255)
-                        dstRow[dOff + 3] = UInt8(alpha)
-                    }
-                }
-            }
-        }
-
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        var cgTile: CGImage?
-        tilePixels.withUnsafeMutableBytes { rawDst in
-            guard let basePtr = rawDst.baseAddress,
-                  let ctx = CGContext(
-                      data: basePtr,
-                      width: tileW,
-                      height: tileH,
-                      bitsPerComponent: 8,
-                      bytesPerRow: dstBpr,
-                      space: colorSpace,
-                      bitmapInfo: bitmapInfo
-                  ) else {
-                return
-            }
-            cgTile = ctx.makeImage()
-        }
-        guard let image = cgTile else { return nil }
-        let out = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else {
-            return nil
-        }
-        CGImageDestinationAddImage(dest, image, nil)
-        guard CGImageDestinationFinalize(dest) else { return nil }
-        return out as Data
-    }
-
-    private func emitLosslessStillTilesIfSettledLocked(expectedGen: UInt64) {
-        guard active,
-              losslessGen == expectedGen,
-              codec == "h264",
-              losslessTilesEnabled,
-              let disp = display,
-              let pb = lastPixelBuffer,
-              let baseVideoSeq = lastEmittedVideoSeq else {
-            return
-        }
-        let nowMs = monotonicMillis()
-        if lastMotionMs > 0 && nowMs < lastMotionMs + kLosslessStillnessMs {
-            let remain = Int((lastMotionMs + kLosslessStillnessMs) - nowMs) + 10
-            scheduleLosslessStillnessPassLocked(delayMs: remain)
-            return
-        }
-        let pbW = CVPixelBufferGetWidth(pb)
-        let pbH = CVPixelBufferGetHeight(pb)
-        guard pbW == targetWidth, pbH == targetHeight,
-              let grid = computeCellHashesLocked(pb) else {
-            return
-        }
-        let totalCells = grid.cols * grid.rows
-        if refinedGridCols != grid.cols || refinedGridRows != grid.rows || refinedCellHashes.count != totalCells || noMergeCellHashes.count != totalCells {
-            refinedGridCols = grid.cols
-            refinedGridRows = grid.rows
-            refinedCellHashes = [UInt64](repeating: 0, count: totalCells)
-            noMergeCellHashes = [UInt64](repeating: 0, count: totalCells)
-        }
-
-        var dirty = [Bool](repeating: false, count: totalCells)
-        var dirtyCount = 0
-        for i in 0..<totalCells where grid.hashes[i] != refinedCellHashes[i] {
-            dirty[i] = true
-            dirtyCount += 1
-        }
-        guard dirtyCount > 0 else { return }
-
-        let maxEncodeAttemptsPerPass = 4
-        var emittedBoxes = 0
-        var encodeAttempts = 0
-        var remainingDirty = dirtyCount
-        outerRows: for cy in 0..<grid.rows {
-            if emittedBoxes >= 4 || encodeAttempts >= maxEncodeAttemptsPerPass { break }
-            for cx in 0..<grid.cols {
-                if emittedBoxes >= 4 || encodeAttempts >= maxEncodeAttemptsPerPass { break outerRows }
-                let originIdx = cy * grid.cols + cx
-                if !dirty[originIdx] { continue }
-                let canMergeOrigin = (noMergeCellHashes[originIdx] == 0 || noMergeCellHashes[originIdx] != grid.hashes[originIdx])
-                var endCx = cx
-                if canMergeOrigin {
-                    while (endCx + 1) < grid.cols && (endCx + 1 - cx) < 4 {
-                        let nextIdx = cy * grid.cols + (endCx + 1)
-                        guard dirty[nextIdx],
-                              (noMergeCellHashes[nextIdx] == 0 || noMergeCellHashes[nextIdx] != grid.hashes[nextIdx]) else {
-                            break
-                        }
-                        endCx += 1
-                    }
-                }
-                var endCy = cy
-                if canMergeOrigin {
-                    outerGrow: while (endCy + 1) < grid.rows && (endCy + 1 - cy) < 4 {
-                        for tx in cx...endCx {
-                            let nextIdx = (endCy + 1) * grid.cols + tx
-                            if !dirty[nextIdx] || (noMergeCellHashes[nextIdx] != 0 && noMergeCellHashes[nextIdx] == grid.hashes[nextIdx]) {
-                                break outerGrow
-                            }
-                        }
-                        endCy += 1
-                    }
-                }
-                let prevHashes = (cy...endCy).flatMap { ty in
-                    (cx...endCx).map { tx -> (Int, UInt64) in
-                        let idx = ty * grid.cols + tx
-                        return (idx, refinedCellHashes[idx])
-                    }
-                }
-                for ty in cy...endCy {
-                    for tx in cx...endCx {
-                        let idx = ty * grid.cols + tx
-                        dirty[idx] = false
-                        refinedCellHashes[idx] = grid.hashes[idx]
-                        remainingDirty -= 1
-                    }
-                }
-
-                func encodeBox(boxEndCx: Int, boxEndCy: Int) -> (tileX: Int, tileY: Int, tileW: Int, tileH: Int, png: Data)? {
-                    encodeAttempts += 1
-                    let rx0 = cx * kLosslessCellPx
-                    let ry0 = cy * kLosslessCellPx
-                    let rx1 = min(pbW, (boxEndCx + 1) * kLosslessCellPx)
-                    let ry1 = min(pbH, (boxEndCy + 1) * kLosslessCellPx)
-                    let tx0 = max(0, rx0 - kLosslessCollarPx)
-                    let ty0 = max(0, ry0 - kLosslessCollarPx)
-                    let tw = min(pbW, rx1 + kLosslessCollarPx) - tx0
-                    let th = min(pbH, ry1 + kLosslessCollarPx) - ty0
-                    guard tw >= 8, th >= 8 else { return nil }
-                    let areaCells = max(1.0, (Double(tw) * Double(th)) / Double(kLosslessCellPx * kLosslessCellPx))
-                    let maxAllowedBytes = min(
-                        kMaxMediaFrameBytes - kOrbdHeaderBytes - kLosslessTileHeaderBytes,
-                        Int(ceil(areaCells * Double(kLosslessMaxBytesPerCell)))
-                    )
-                    guard let data = buildFeatheredPngTileLocked(
-                        pb: pb,
-                        tileX: tx0,
-                        tileY: ty0,
-                        tileW: tw,
-                        tileH: th,
-                        canvasW: pbW,
-                        canvasH: pbH
-                    ), data.count <= maxAllowedBytes else {
-                        return nil
-                    }
-                    return (tx0, ty0, tw, th, data)
-                }
-
-                let encodedBox: (tileX: Int, tileY: Int, tileW: Int, tileH: Int, png: Data)
-                if let merged = encodeBox(boxEndCx: endCx, boxEndCy: endCy) {
-                    encodedBox = merged
-                } else if endCx > cx || endCy > cy {
-                    // Multi-cell box mixed high-entropy photo with text: mark sub-cells as no-merge for their current content,
-                    // restore sibling sub-cells to dirty, and retry `(cx, cy)` alone so adjacent text cells still sharpen!
-                    for (idx, _) in prevHashes {
-                        noMergeCellHashes[idx] = grid.hashes[idx]
-                    }
-                    for (idx, prevHash) in prevHashes where idx != originIdx {
-                        dirty[idx] = true
-                        refinedCellHashes[idx] = prevHash
-                        remainingDirty += 1
-                    }
-                    if encodeAttempts >= maxEncodeAttemptsPerPass {
-                        if let originPrev = prevHashes.first(where: { $0.0 == originIdx })?.1 {
-                            dirty[originIdx] = true
-                            refinedCellHashes[originIdx] = originPrev
-                            remainingDirty += 1
-                        }
-                        break outerRows
-                    }
-                    guard let single = encodeBox(boxEndCx: cx, boxEndCy: cy) else {
-                        continue
-                    }
-                    encodedBox = single
-                } else {
-                    continue
-                }
-                emittedBoxes += 1
-                let tileX = encodedBox.tileX
-                let tileY = encodedBox.tileY
-                let tileW = encodedBox.tileW
-                let tileH = encodedBox.tileH
-                let pngData = encodedBox.png
-
-                var payload = Data(capacity: kLosslessTileHeaderBytes + pngData.count)
-                payload.append(UInt8((baseVideoSeq >> 24) & 0xFF))
-                payload.append(UInt8((baseVideoSeq >> 16) & 0xFF))
-                payload.append(UInt8((baseVideoSeq >> 8) & 0xFF))
-                payload.append(UInt8(baseVideoSeq & 0xFF))
-                let ux = UInt16(tileX)
-                let uy = UInt16(tileY)
-                let uw = UInt16(tileW)
-                let uh = UInt16(tileH)
-                payload.append(UInt8((ux >> 8) & 0xFF)); payload.append(UInt8(ux & 0xFF))
-                payload.append(UInt8((uy >> 8) & 0xFF)); payload.append(UInt8(uy & 0xFF))
-                payload.append(UInt8((uw >> 8) & 0xFF)); payload.append(UInt8(uw & 0xFF))
-                payload.append(UInt8((uh >> 8) & 0xFF)); payload.append(UInt8(uh & 0xFF))
-                payload.append(pngData)
-
-                tileSeqCounter = (tileSeqCounter &+ 1) & 0x7FFF_FFFF
-                if tileSeqCounter == 0 { tileSeqCounter = 1 }
-                let tileFrameSeq = kTileSeqFlag | tileSeqCounter
-                let ts = UInt32(truncatingIfNeeded: monotonicMillis())
-                _ = writer.sendMedia(
-                    codec: kCodecPngTile,
-                    keyframe: false,
-                    width: pbW,
-                    height: pbH,
-                    scalePercent: disp.scalePercent,
-                    seq: tileFrameSeq,
-                    timestampMs: ts,
-                    encoded: payload
-                )
-            }
-        }
-
-        if remainingDirty > 0 {
-            scheduleLosslessStillnessPassLocked(delayMs: 65)
-        }
-    }
-
     private func processCapturedPixelBufferLocked(_ pb: CVPixelBuffer) {
         guard active, let disp = display else { return }
         let nowMs = monotonicMillis()
-        lastMotionMs = nowMs
-        if codec == "h264" && losslessTilesEnabled {
-            scheduleLosslessStillnessPassLocked()
-        }
         let jitterSlackMs = max(UInt64(2), minFrameIntervalMs / 4)
         if !forceKeyframePending && (nowMs - lastEmitMs + jitterSlackMs < minFrameIntervalMs) {
             lastPixelBuffer = pb
@@ -2548,9 +2155,6 @@ private final class StreamController: @unchecked Sendable {
         h264Encoder = nil
         lastPixelBuffer = nil
         lastFrameHash = nil
-        lastEmittedVideoSeq = nil
-        refinedCellHashes.removeAll()
-        losslessGen &+= 1
         display = nil
     }
 
@@ -4900,6 +4504,7 @@ private func buildPdfOutlineItems(doc: PDFDocument) -> [[String: Any]] {
     }
 
     func walk(_ parent: PDFOutline, _ level: Int) {
+        if level > 32 { return }
         let count = parent.numberOfChildren
         if count <= 0 { return }
         for i in 0..<count {
@@ -5051,21 +4656,13 @@ private func runPdfOpCli(requestPath: String) -> Int32 {
 private func runSampleFootprintsCli() -> Int32 {
     let estimatedBytes = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
     guard estimatedBytes > 0 else { return 1 }
-    var capacity = max(256, Int(estimatedBytes) / MemoryLayout<pid_t>.stride + 128)
-    var pids: [pid_t] = []
-    var actualBytes: Int32 = 0
-    for _ in 0..<4 {
-        pids = [pid_t](repeating: 0, count: capacity)
-        actualBytes = pids.withUnsafeMutableBytes { rawBuf -> Int32 in
-            guard let base = rawBuf.baseAddress else { return -1 }
-            return proc_listpids(UInt32(PROC_ALL_PIDS), 0, base, Int32(rawBuf.count))
-        }
-        guard actualBytes > 0 else { return 1 }
-        if Int(actualBytes) < pids.count * MemoryLayout<pid_t>.stride {
-            break
-        }
-        capacity *= 2
+    let capacity = Int(estimatedBytes) / MemoryLayout<pid_t>.stride + 128
+    var pids = [pid_t](repeating: 0, count: capacity)
+    let actualBytes = pids.withUnsafeMutableBytes { rawBuf -> Int32 in
+        guard let base = rawBuf.baseAddress else { return -1 }
+        return proc_listpids(UInt32(PROC_ALL_PIDS), 0, base, Int32(rawBuf.count))
     }
+    guard actualBytes > 0 else { return 1 }
     let count = min(pids.count, Int(actualBytes) / MemoryLayout<pid_t>.stride)
     let callerUid = Darwin.getuid()
     var out = "PID MEM\n"
