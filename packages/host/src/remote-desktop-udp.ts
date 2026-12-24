@@ -156,13 +156,101 @@ export function isProxyTunInterfaceName(ifaceName: string, address = ""): boolea
   ) {
     return true;
   }
-  // Sing-box / Clash custom `tun` default point-to-point subnet (`172.19.0.1/30`) on a `tun`/`utun`/`wintun` device
+  // Sing-box / Clash custom `tun` default point-to-point subnet (`172.19.0.1/30`, `198.18.0.0/15`) or Fake-IPv6 (`fdfe:dcba:9876::`, `2001:2::/48`)
+  const lowerAddr = address.trim().toLowerCase();
+  const isTunLike =
+    lower.startsWith("tun") ||
+    lower.startsWith("utun") ||
+    lower.startsWith("tap") ||
+    lower.includes("wintun");
   if (
-    (address.startsWith("172.19.0.") || address.startsWith("198.18.") || address.startsWith("198.19.")) &&
-    (lower.startsWith("tun") || lower.startsWith("utun") || lower.includes("wintun"))
+    lowerAddr.startsWith("198.18.") ||
+    lowerAddr.startsWith("198.19.") ||
+    lowerAddr.startsWith("fdfe:dcba:")
   ) {
     return true;
   }
+  if (isTunLike && (lowerAddr.startsWith("172.19.0.") || isFakeBenchmarkingIpv6(lowerAddr))) {
+    return true;
+  }
+  return false;
+}
+
+function isFakeBenchmarkingIpv6(cleanLower: string): boolean {
+  const h = expandIpv6Hextets(cleanLower);
+  if (!h) return false;
+  return h[0] === 0x2001 && h[1] === 0x0002 && h[2] === 0x0000;
+}
+
+function isProxyTunInterfaceEntries(
+  ifaceName: string,
+  entries: ReadonlyArray<{ address: string }> | undefined,
+): boolean {
+  if (isProxyTunInterfaceName(ifaceName)) return true;
+  for (const entry of entries ?? []) {
+    if (isProxyTunInterfaceName(ifaceName, entry.address)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function expandIpv6Hextets(cleanLower: string): number[] | undefined {
+  if (!cleanLower.includes(":")) return undefined;
+  const parts = cleanLower.split("::");
+  if (parts.length > 2) return undefined;
+  const parseSide = (side: string): number[] | undefined => {
+    if (!side) return [];
+    const tokens = side.split(":");
+    const out: number[] = [];
+    for (const tok of tokens) {
+      if (tok.includes(".")) {
+        const v4 = tok.split(".");
+        if (v4.length !== 4) return undefined;
+        const o = v4.map((x) => (/^\d+$/.test(x) ? Number(x) : -1));
+        if (o.some((n) => n < 0 || n > 255)) return undefined;
+        out.push(((o[0]! << 8) | o[1]!) >>> 0, ((o[2]! << 8) | o[3]!) >>> 0);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return undefined;
+        out.push(Number.parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+  const left = parseSide(parts[0]!);
+  if (!left) return undefined;
+  if (parts.length === 1) {
+    return left.length === 8 ? left : undefined;
+  }
+  const right = parseSide(parts[1]!);
+  if (!right || left.length + right.length >= 8) return undefined;
+  const fill = new Array<number>(8 - left.length - right.length).fill(0);
+  return [...left, ...fill, ...right];
+}
+
+/**
+ * Rejects non-routable / proxy-hijacked Global-range IPv6 prefixes:
+ * - `2001:0000::/32` (RFC 4380 Teredo)
+ * - `2001:0002:0000::/48` (RFC 5180 Benchmarking — hijacked as Fake-IPv6 by Clash / Mihomo / Sing-box / Surge / Shadowrocket)
+ * - `2001:0db8::/32` (RFC 3849 Documentation — frequently assigned on user-space proxy TUN interfaces)
+ * - `2002::/16` (RFC 7526 deprecated 6to4 anycast)
+ * - `0100::/64` (RFC 6666 Discard-Only)
+ * - `0064:ff9b::/96` & `0064:ff9b:0001::/48` (NAT64 translation prefixes)
+ */
+export function isBogusOrFakeGlobalIpv6(cleanLower: string): boolean {
+  const h = expandIpv6Hextets(cleanLower);
+  if (!h) return false;
+  const h0 = h[0]!;
+  const h1 = h[1]!;
+  const h2 = h[2]!;
+  if (h0 === 0x2001) {
+    if (h1 === 0x0000) return true; // Teredo 2001:0::/32
+    if (h1 === 0x0002 && h2 === 0x0000) return true; // Benchmarking / Fake-IPv6 2001:2::/48
+    if (h1 === 0x0db8) return true; // Documentation 2001:db8::/32
+  }
+  if (h0 === 0x2002) return true; // Deprecated 6to4
+  if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h[3] === 0) return true; // Discard 100::/64
+  if (h0 === 0x0064 && h1 === 0xff9b) return true; // NAT64 64:ff9b::
   return false;
 }
 
@@ -199,6 +287,13 @@ function isVirtualBridgeInterfaceName(ifaceName: string): boolean {
     lower.startsWith("docker") ||
     lower.startsWith("br-") ||
     lower.startsWith("virbr") ||
+    lower.startsWith("veth") ||
+    lower.startsWith("lxcbr") ||
+    lower.startsWith("podman") ||
+    lower.startsWith("cni") ||
+    lower.startsWith("awdl") ||
+    lower.startsWith("llw") ||
+    lower.startsWith("anpi") ||
     lower.includes("wsl") ||
     lower.includes("npcap") ||
     lower.includes("loopback") ||
@@ -277,8 +372,8 @@ export function classifyUdpCandidateIpv6(
     clean.startsWith("feb") ||
     clean.startsWith("ff") ||
     clean.startsWith("::ffff:") ||
-    clean.startsWith("2001:0:") ||
-    clean.startsWith("2001:0000:")
+    isBogusOrFakeGlobalIpv6(clean) ||
+    isProxyTunInterfaceName(ifaceName, clean)
   ) {
     return { usable: false, rank: 99, cleanAddress: clean };
   }
@@ -292,6 +387,9 @@ export function classifyUdpCandidateIpv6(
   }
   const firstChar = clean[0];
   if (firstChar === "2" || firstChar === "3") {
+    if (isOverlayVpnInterfaceName(ifaceName)) {
+      return { usable: true, rank: 3, cleanAddress: clean };
+    }
     const virtualBridge = isVirtualBridgeInterfaceName(ifaceName);
     return { usable: true, rank: virtualBridge ? 4 : 2, cleanAddress: clean };
   }
@@ -700,6 +798,7 @@ export function discoverLocalUdpCandidates(
   let order = 0;
 
   for (const [ifaceName, entries] of Object.entries(ifaces)) {
+    if (isProxyTunInterfaceEntries(ifaceName, entries)) continue;
     for (const entry of entries ?? []) {
       if (entry.family === "IPv4" && port > 0) {
         if (entry.internal && !options.includeLoopback) continue;
@@ -1627,8 +1726,9 @@ export class RemoteDesktopUdpTransport {
   readonly #chunkCache = new Map<number, CachedUdpMediaSlice>();
   readonly #unackedUdpFrames = new Map<number, { sentAt: number; maxDatagramBytes: number }>();
   readonly #seenReliableControlSeqs = new Set<number>();
-  readonly #pendingStunTx = new Map<string, string>();
-  readonly #srflxSamples: Array<{ serverKey: string; address: string; port: number }> = [];
+  readonly #pendingStunTx = new Map<string, { serverKey: string; sendOrder: number }>();
+  readonly #srflxSamples: Array<{ serverKey: string; address: string; port: number; sendOrder: number }> = [];
+  #stunSendSeq = 0;
   #natPmpCandidate: RemoteDesktopUdpCandidate | undefined;
   #upnpCleanup: (() => Promise<void>) | undefined;
   readonly #punchBurstTimers: Array<ReturnType<typeof setTimeout>> = [];
@@ -1853,7 +1953,7 @@ export class RemoteDesktopUdpTransport {
           out6.push(extra6.socket);
         }
       }
-      return out6.slice(0, 3);
+      return out6.slice(0, 4);
     }
     if (this.#extraSockets4.length === 0) {
       return this.#socket ? [this.#socket] : [];
@@ -2531,9 +2631,15 @@ export class RemoteDesktopUdpTransport {
 
     if (baseTargets.length === 0 && predictedTargets.length === 0) return;
 
+    const wasActiveAtPunchStart = this.#active;
+    const priorPeerKey = this.#peer ? `${this.#peer.address}:${this.#peer.port}` : undefined;
     const fireRound = (includePredicted: boolean) => {
-      if (this.#closed || this.#active) return;
+      if (this.#closed) return;
+      if (!wasActiveAtPunchStart && this.#active) return;
+      const curPeerKey = this.#peer ? `${this.#peer.address}:${this.#peer.port}` : undefined;
+      if (wasActiveAtPunchStart && curPeerKey !== priorPeerKey) return;
       for (const t of baseTargets) {
+        if (`${t.address}:${t.port}` === curPeerKey) continue;
         for (const sock of this.#socketsForPunchTarget(t.address)) {
           this.#sentPunchPackets += 1;
           this.#sendPong(t.address, t.port, 0, sock);
@@ -2541,6 +2647,7 @@ export class RemoteDesktopUdpTransport {
       }
       if (includePredicted) {
         for (const t of predictedTargets) {
+          if (`${t.address}:${t.port}` === curPeerKey) continue;
           for (const sock of this.#socketsForPunchTarget(t.address)) {
             this.#sentPunchPackets += 1;
             this.#sendPong(t.address, t.port, 0, sock);
@@ -2551,18 +2658,25 @@ export class RemoteDesktopUdpTransport {
 
     this.#clearPunchBurstTimers();
     fireRound(true);
-    for (const [delayMs, withPred] of [
-      [65, true],
-      [160, false],
-      [350, true],
-      [600, false],
-      [900, true],
-      [1250, false],
-      [1650, true],
-      [2150, false],
-      [2700, false],
-      [3250, false],
-    ] as const) {
+    const punchSchedule: ReadonlyArray<readonly [number, boolean]> = wasActiveAtPunchStart
+      ? [
+          [65, true],
+          [180, false],
+          [420, false],
+        ]
+      : [
+          [65, true],
+          [160, false],
+          [350, true],
+          [600, false],
+          [900, true],
+          [1250, false],
+          [1650, true],
+          [2150, false],
+          [2700, false],
+          [3250, false],
+        ];
+    for (const [delayMs, withPred] of punchSchedule) {
       const timer = setTimeout(() => {
         fireRound(withPred);
       }, delayMs);
@@ -2799,6 +2913,7 @@ export class RemoteDesktopUdpTransport {
     const candidates: Array<{ address: string; rank: number; isOverlay: boolean }> = [];
     const seen = new Set<string>();
     for (const [ifaceName, entries] of Object.entries(ifaces)) {
+      if (isProxyTunInterfaceEntries(ifaceName, entries)) continue;
       for (const entry of entries ?? []) {
         if (entry.family !== "IPv4" || entry.internal) continue;
         if (entry.address.startsWith("127.")) continue;
@@ -2861,10 +2976,47 @@ export class RemoteDesktopUdpTransport {
     return { socket, port };
   }
 
-  #selectExplicitIpv6Targets(): {
+  async #probeKernelDefaultRouteIpv6(): Promise<string | undefined> {
+    for (const probeTarget of ["2400:3200::1", "2606:4700:4700::1111"]) {
+      const probe = createSocket("udp6");
+      probe.unref();
+      try {
+        const localIp6 = await new Promise<string | undefined>((resolveProbe) => {
+          const timer = setTimeout(() => resolveProbe(undefined), 60);
+          timer.unref?.();
+          probe.once("error", () => {
+            clearTimeout(timer);
+            resolveProbe(undefined);
+          });
+          probe.connect(53, probeTarget, () => {
+            clearTimeout(timer);
+            try {
+              const addr = probe.address();
+              resolveProbe(typeof addr === "object" && addr !== null ? addr.address : undefined);
+            } catch {
+              resolveProbe(undefined);
+            }
+          });
+        });
+        const clean = (localIp6?.trim().split("%")[0] ?? "").toLowerCase();
+        if (clean && clean !== "::" && clean !== "::1" && classifyUdpCandidateIpv6(clean).usable) {
+          return clean;
+        }
+      } finally {
+        try {
+          probe.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return undefined;
+  }
+
+  async #selectExplicitIpv6Targets(): Promise<{
     primary?: string;
     extras: Array<{ address: string; rank: number; isOverlay: boolean }>;
-  } {
+  }> {
     if (
       this.#options.bindAddress6 !== undefined ||
       this.#options.bindAddress !== undefined ||
@@ -2875,20 +3027,54 @@ export class RemoteDesktopUdpTransport {
       return { extras: [] };
     }
     const ifaces = networkInterfaces();
-    const candidates: Array<{ address: string; rank: number; isOverlay: boolean }> = [];
+    const byIface = new Map<string, Array<{ address: string; rank: number; isOverlay: boolean }>>();
     const seen = new Set<string>();
     for (const [ifaceName, entries] of Object.entries(ifaces)) {
+      if (isProxyTunInterfaceEntries(ifaceName, entries)) continue;
+      const list: Array<{ address: string; rank: number; isOverlay: boolean }> = [];
       for (const entry of entries ?? []) {
         if (entry.family !== "IPv6" || entry.internal) continue;
         const c = classifyUdpCandidateIpv6(entry.address, ifaceName, false);
         if (!c.usable || seen.has(c.cleanAddress)) continue;
         seen.add(c.cleanAddress);
         const isOverlay = c.cleanAddress.startsWith("fd7a:115c:a1e0:") || isOverlayVpnInterfaceName(ifaceName);
-        candidates.push({ address: c.cleanAddress, rank: c.rank, isOverlay });
+        list.push({ address: c.cleanAddress, rank: c.rank, isOverlay });
+      }
+      if (list.length > 0) {
+        byIface.set(ifaceName, list);
       }
     }
+    // Prioritize active temporary (last on interface in macOS/Windows/Linux SLAAC privacy rotation),
+    // permanent secured SLAAC (first on interface), and compact/DHCPv6 (`::xxxx`) ahead of older
+    // middle SLAAC addresses which are frequently `deprecated` and dropped by campus SAVI switches!
+    const candidates: Array<{ address: string; rank: number; isOverlay: boolean }> = [];
+    for (const list of byIface.values()) {
+      if (list.length <= 2) {
+        candidates.push(...list);
+        continue;
+      }
+      const picked = new Set<string>();
+      const pushUnique = (item: { address: string; rank: number; isOverlay: boolean } | undefined) => {
+        if (item && !picked.has(item.address)) {
+          picked.add(item.address);
+          candidates.push(item);
+        }
+      };
+      pushUnique(list[list.length - 1]); // newest active temporary SLAAC
+      pushUnique(list[0]); // permanent secured SLAAC
+      for (const item of list) {
+        if (item.address.includes("::")) pushUnique(item); // DHCPv6 / static compact
+      }
+      for (const item of list) {
+        pushUnique(item);
+      }
+    }
+    const kernelIp6 = await this.#probeKernelDefaultRouteIpv6();
+    const kernelPhysical6 = kernelIp6
+      ? candidates.find((c) => c.address === kernelIp6 && !c.isOverlay)
+      : undefined;
     const physical6 = candidates.filter((c) => !c.isOverlay).sort((a, b) => a.rank - b.rank);
-    const primary = physical6[0]?.address ?? candidates[0]?.address;
+    const primary = kernelPhysical6?.address ?? physical6[0]?.address ?? candidates[0]?.address;
     if (!primary) return { extras: [] };
     const extras = candidates
       .filter((c) => c.address !== primary)
@@ -2998,7 +3184,7 @@ export class RemoteDesktopUdpTransport {
         this.#options.bindAddress === "0.0.0.0");
 
     if (wantIpv6) {
-      const explicit6 = this.#selectExplicitIpv6Targets();
+      const explicit6 = await this.#selectExplicitIpv6Targets();
       let bindAddr6 =
         typeof this.#options.bindAddress6 === "string"
           ? this.#options.bindAddress6
@@ -3185,7 +3371,7 @@ export class RemoteDesktopUdpTransport {
       if (!extra.isOverlay && (extra.rank === 1 || extra.rank === 2 || extra.rank === 5)) {
         out.push({ tag: `p${i + 1}`, socket: extra.socket });
       }
-      if (out.length >= 2) break;
+      if (out.length >= 3) break;
     }
     return out;
   }
@@ -3206,7 +3392,8 @@ export class RemoteDesktopUdpTransport {
           const txId = randomBytes(12);
           const txHex = txId.toString("hex");
           const serverKey = `${tierTag}|${sockTag}|${srv.host}:${srv.port}`;
-          this.#pendingStunTx.set(txHex, serverKey);
+          this.#stunSendSeq += 1;
+          this.#pendingStunTx.set(txHex, { serverKey, sendOrder: this.#stunSendSeq });
           if (this.#pendingStunTx.size > 48) {
             const oldest = this.#pendingStunTx.keys().next().value;
             if (oldest) this.#pendingStunTx.delete(oldest);
@@ -3280,9 +3467,10 @@ export class RemoteDesktopUdpTransport {
     const parsed = decodeStunBindingResponse(msg);
     if (!parsed) return true;
     const txHex = Buffer.from(parsed.transactionId).toString("hex");
-    const serverKey = this.#pendingStunTx.get(txHex);
-    if (!serverKey) return true;
+    const pendingMeta = this.#pendingStunTx.get(txHex);
+    if (!pendingMeta) return true;
     this.#pendingStunTx.delete(txHex);
+    const { serverKey, sendOrder } = pendingMeta;
     if (rxSocket && rxSocket !== this.#socket6 && (!this.#srflxSocket || rxSocket === this.#socket)) {
       this.#srflxSocket = rxSocket;
     }
@@ -3295,19 +3483,42 @@ export class RemoteDesktopUdpTransport {
 
     const existingIdx = this.#srflxSamples.findIndex((s) => s.serverKey === serverKey);
     if (existingIdx >= 0) {
-      this.#srflxSamples[existingIdx] = { serverKey, address: parsed.address, port: parsed.port };
+      this.#srflxSamples[existingIdx] = { serverKey, address: parsed.address, port: parsed.port, sendOrder };
     } else {
-      this.#srflxSamples.push({ serverKey, address: parsed.address, port: parsed.port });
+      this.#srflxSamples.push({ serverKey, address: parsed.address, port: parsed.port, sendOrder });
     }
+    // Always preserve chronological outbound send order so `portDelta = s1.port - s0.port` and the
+    // base port for linear prediction reflect actual NAT allocation order even when STUN #2 replies faster!
+    this.#srflxSamples.sort((a, b) => a.sendOrder - b.sendOrder);
 
     const keyParts = serverKey.split("|");
-    const groupPrefix = keyParts.length >= 3 ? `${keyParts[0]}|${keyParts[1]}|` : `${keyParts[0] ?? "t0"}|`;
-    const sameGroupSamples = this.#srflxSamples.filter((s) => s.serverKey.startsWith(groupPrefix));
-    const classified = classifyDualStunSamples(
-      sameGroupSamples.length >= 2 ? sameGroupSamples : this.#srflxSamples,
-    );
-    this.#natKind = classified.natKind;
-    this.#portDelta = classified.portDelta;
+    const tierTag = keyParts[0] ?? "t0";
+    const sockTag = keyParts.length >= 3 ? (keyParts[1] ?? "p0") : "p0";
+    const sameTierAndSock =
+      keyParts.length >= 3
+        ? this.#srflxSamples.filter((s) => s.serverKey.startsWith(`${tierTag}|${sockTag}|`))
+        : this.#srflxSamples.filter((s) => s.serverKey.startsWith(`${tierTag}|`));
+    const sameSockAllTiers =
+      keyParts.length >= 3
+        ? this.#srflxSamples.filter((s) => s.serverKey.split("|")[1] === sockTag)
+        : this.#srflxSamples;
+    const samplePool = sameTierAndSock.length >= 2 ? sameTierAndSock : sameSockAllTiers;
+    const p0Samples = this.#srflxSamples.filter((s) => {
+      const parts = s.serverKey.split("|");
+      return parts.length < 3 || parts[1] === "p0";
+    });
+    // Never mix STUN samples across distinct local UDP sockets (different local source ports would
+    // falsely classify a Cone NAT as Symmetric!), and keep primary socket `p0`'s classification authoritative
+    // once `p0` has >= 2 samples.
+    if (samplePool.length >= 2 && (sockTag === "p0" || p0Samples.length < 2)) {
+      const classified = classifyDualStunSamples(samplePool);
+      this.#natKind = classified.natKind;
+      this.#portDelta = classified.portDelta;
+    } else if (this.#natKind === "unknown" && samplePool.length === 1) {
+      const classified = classifyDualStunSamples(samplePool);
+      this.#natKind = classified.natKind;
+      this.#portDelta = classified.portDelta;
+    }
     this.#rebuildCandidatesList();
 
     for (const wake of [...this.#stunWaiters]) wake();

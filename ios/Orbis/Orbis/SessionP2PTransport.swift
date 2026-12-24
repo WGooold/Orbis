@@ -762,6 +762,8 @@ final class P2PSessionTransport {
     private var kcp: SessionP2PKcp?
     private var currentOffer: RemoteDesktopUdpOffer?
     private var closed = false
+    private var openSignalingSent = false
+    private var pendingPreOpenCandidates: (candidates: [RemoteDesktopUdpCandidate], natKind: String, portDelta: Int?)?
     private var handshakeStarted = false
     private var outboundQueue: [(text: String, lane: String?)] = []
     private var queuedBytes = 0
@@ -790,6 +792,10 @@ final class P2PSessionTransport {
         udpClient.onLocalCandidatesRefreshed = { [weak self] candidates, natKind, portDelta in
             Task { @MainActor [weak self] in
                 guard let self, !self.closed, !candidates.isEmpty else { return }
+                guard self.openSignalingSent else {
+                    self.pendingPreOpenCandidates = (candidates, natKind, portDelta)
+                    return
+                }
                 var msg: [String: Any] = [
                     "type": "host.p2p.candidates",
                     "protocolVersion": orbisProtocolVersion,
@@ -846,15 +852,32 @@ final class P2PSessionTransport {
         udpClient.prepareInitialCandidates(maxWaitMs: 140) { [weak self] candidates, natKind, portDelta in
             Task { @MainActor [weak self] in
                 guard let self, !self.closed else { return }
+                let latest = self.pendingPreOpenCandidates
+                self.pendingPreOpenCandidates = nil
+                self.openSignalingSent = true
+                var seenKeys = Set<String>()
+                var mergedCandidates: [RemoteDesktopUdpCandidate] = []
+                for c in candidates + (latest?.candidates ?? []) {
+                    let k = "\(c.family.lowercased())|\(c.address.lowercased())|\(c.port)"
+                    if seenKeys.insert(k).inserted {
+                        mergedCandidates.append(c)
+                    }
+                    if mergedCandidates.count >= 16 { break }
+                }
+                let finalCandidates = mergedCandidates
+                let finalNatKind = (latest?.natKind != nil && latest?.natKind != "unknown")
+                    ? (latest?.natKind ?? natKind)
+                    : natKind
+                let finalPortDelta = latest?.portDelta ?? portDelta
                 var openMsg: [String: Any] = [
                     "type": "host.p2p.open",
                     "protocolVersion": orbisProtocolVersion,
                     "requestId": "p2p-open:\(UUID().uuidString.lowercased())",
                     "sessionId": self.sessionId,
-                    "candidates": encodeSessionP2PCandidates(candidates),
+                    "candidates": encodeSessionP2PCandidates(finalCandidates),
                 ]
-                if natKind != "unknown" { openMsg["natKind"] = natKind }
-                if let portDelta { openMsg["portDelta"] = portDelta }
+                if finalNatKind != "unknown" { openMsg["natKind"] = finalNatKind }
+                if let finalPortDelta { openMsg["portDelta"] = finalPortDelta }
                 if self.supportsDplpmtud {
                     openMsg["maxUdpDatagramBytes"] = RemoteDesktopUdpPacket.maxExtendedDatagramBytes
                 }
@@ -873,7 +896,6 @@ final class P2PSessionTransport {
             return
         }
         let candidates = decodeSessionP2PCandidates(message["candidates"])
-        guard !candidates.isEmpty else { return }
         let natKind = message["natKind"] as? String
         let portDelta = (message["portDelta"] as? NSNumber)?.intValue
         let maxUdpDatagramBytes = (message["maxUdpDatagramBytes"] as? NSNumber)?.intValue
@@ -932,6 +954,8 @@ final class P2PSessionTransport {
         guard !closed else { return }
         let wasReady = isReady
         closed = true
+        openSignalingSent = false
+        pendingPreOpenCandidates = nil
         outboundGeneration = UUID()
         openTimeoutTask?.cancel(); openTimeoutTask = nil
         tickTask?.cancel(); tickTask = nil

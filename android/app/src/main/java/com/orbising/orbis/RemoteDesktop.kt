@@ -1820,6 +1820,43 @@ internal fun classifyRemoteDesktopUdpIpv4(address: String, allowLoopback: Boolea
     return 4
 }
 
+/**
+ * Rejects non-routable / proxy-hijacked Global-range IPv6 prefixes (`2001:0::/32` Teredo,
+ * `2001:2::/48` RFC 5180 Benchmarking / Clash & Sing-box Fake-IPv6, `2001:db8::/32` Documentation,
+ * `2002::/16` deprecated 6to4, `100::/64` Discard, `64:ff9b::/32` NAT64).
+ */
+internal fun isBogusOrFakeGlobalIpv6(address: String): Boolean {
+    val clean = address.trim().removePrefix("/").substringBefore('%')
+    if (!clean.contains(':')) return true
+    val bytes = runCatching {
+        val parsed = InetAddress.getByName(clean)
+        if (parsed is Inet6Address) parsed.address else null
+    }.getOrNull() ?: return true
+    if (bytes.size != 16) return true
+    val b0 = bytes[0].toInt() and 0xFF
+    val b1 = bytes[1].toInt() and 0xFF
+    val b2 = bytes[2].toInt() and 0xFF
+    val b3 = bytes[3].toInt() and 0xFF
+    val b4 = bytes[4].toInt() and 0xFF
+    val b5 = bytes[5].toInt() and 0xFF
+    if (b0 == 0x20 && b1 == 0x01) {
+        if (b2 == 0x00 && b3 == 0x00) return true // Teredo 2001:0::/32
+        if (b2 == 0x00 && b3 == 0x02 && b4 == 0x00 && b5 == 0x00) return true // Fake-IPv6 2001:2::/48
+        if (b2 == 0x0D && b3 == 0xB8) return true // Documentation 2001:db8::/32
+    }
+    if (b0 == 0x20 && b1 == 0x02) return true // 6to4 2002::/16
+    if (
+        b0 == 0x01 && b1 == 0x00 &&
+        b2 == 0 && b3 == 0 && b4 == 0 && b5 == 0 &&
+        (bytes[6].toInt() and 0xFF) == 0 &&
+        (bytes[7].toInt() and 0xFF) == 0
+    ) {
+        return true // Discard 100::/64
+    }
+    if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B) return true // NAT64 64:ff9b::
+    return false
+}
+
 internal fun remoteDesktopCandidatePriorityRank(address: String): Int {
     val trimmed = address.trim().removePrefix("/").substringBefore('%')
     val clean = if (trimmed.lowercase().startsWith("::ffff:")) trimmed.substring(7) else trimmed
@@ -1827,6 +1864,7 @@ internal fun remoteDesktopCandidatePriorityRank(address: String): Int {
         val lower = clean.lowercase()
         if (lower == "::1") return 0
         if (lower.startsWith("fd7a:115c:a1e0:")) return 3
+        if (isBogusOrFakeGlobalIpv6(lower)) return 99
         if (lower.startsWith("2") || lower.startsWith("3")) return 2
         return 99
     }
@@ -1858,9 +1896,7 @@ internal fun rankRemoteDesktopUdpCandidates(
                 lower.startsWith("fea") ||
                 lower.startsWith("feb") ||
                 lower.startsWith("ff") ||
-                lower.startsWith("::ffff:") ||
-                lower.startsWith("2001:0:") ||
-                lower.startsWith("2001:0000:")
+                lower.startsWith("::ffff:")
             ) {
                 return@forEachIndexed
             }
@@ -1871,8 +1907,12 @@ internal fun rankRemoteDesktopUdpCandidates(
                 3
             } else if (lower.startsWith("fc") || lower.startsWith("fd")) {
                 return@forEachIndexed
+            } else if (isBogusOrFakeGlobalIpv6(lower)) {
+                return@forEachIndexed
+            } else if (lower.startsWith("2") || lower.startsWith("3")) {
+                2
             } else {
-                5
+                return@forEachIndexed
             }
         }
         val isIpv6 = addr.contains(':')
@@ -1905,33 +1945,90 @@ private fun isMobileVpnOrTunInterfaceName(ifaceName: String): Boolean {
         lower.startsWith("zt")
 }
 
-private fun isMobileProxyTunAddress(ifaceName: String, ip: String): Boolean {
+private fun isMobileProxyTunInterfaceNameOnly(ifaceName: String): Boolean {
     val lower = ifaceName.trim().lowercase()
-    if (ip.startsWith("198.18.") || ip.startsWith("198.19.")) return true
-    if (ip.startsWith("172.19.0.") && (lower.startsWith("tun") || lower.startsWith("utun"))) return true
-    if (
-        lower == "meta" ||
+    return lower == "meta" ||
         lower.contains("mihomo") ||
         lower.contains("clash") ||
         lower.contains("sing-box") ||
         lower.contains("singbox") ||
-        lower.contains("surge")
-    ) {
-        return true
+        lower.contains("surge") ||
+        lower.contains("shadowrocket") ||
+        lower.contains("v2ray") ||
+        lower.contains("xray") ||
+        lower.contains("nekobox") ||
+        lower.contains("karing")
+}
+
+private fun isMobileFakeBenchmarkingIpv6(address: String): Boolean {
+    val clean = address.trim().removePrefix("/").substringBefore('%')
+    if (!clean.contains(':')) return false
+    val bytes = runCatching {
+        val parsed = InetAddress.getByName(clean)
+        if (parsed is Inet6Address) parsed.address else null
+    }.getOrNull() ?: return false
+    if (bytes.size != 16) return false
+    return (bytes[0].toInt() and 0xFF) == 0x20 &&
+        (bytes[1].toInt() and 0xFF) == 0x01 &&
+        (bytes[2].toInt() and 0xFF) == 0x00 &&
+        (bytes[3].toInt() and 0xFF) == 0x02 &&
+        (bytes[4].toInt() and 0xFF) == 0x00 &&
+        (bytes[5].toInt() and 0xFF) == 0x00
+}
+
+private fun isMobileProxyTunAddress(ifaceName: String, ip: String): Boolean {
+    if (isMobileProxyTunInterfaceNameOnly(ifaceName)) return true
+    val lower = ifaceName.trim().lowercase()
+    val lowerIp = ip.trim().lowercase()
+    if (lowerIp.startsWith("198.18.") || lowerIp.startsWith("198.19.")) return true
+    if (lowerIp.startsWith("fdfe:dcba:")) return true
+    if (isMobileVpnOrTunInterfaceName(lower)) {
+        if (lowerIp.startsWith("172.19.0.")) return true
+        if (lowerIp.contains(':') && isMobileFakeBenchmarkingIpv6(lowerIp)) return true
     }
     return false
 }
 
-internal fun discoverLocalUdpCandidates(port: Int, overlayPort: Int = 0): List<RemoteDesktopUdpCandidate> {
-    if (port !in 1..65_535 && overlayPort !in 1..65_535) return emptyList()
+internal fun discoverLocalUdpCandidates(
+    port: Int,
+    overlayPort: Int = 0,
+    ipv6Port: Int = 0,
+): List<RemoteDesktopUdpCandidate> {
+    if (port !in 1..65_535 && overlayPort !in 1..65_535 && ipv6Port !in 1..65_535) return emptyList()
     val rawCandidates = ArrayList<RemoteDesktopUdpCandidate>()
-    val interfaces = runCatching { NetworkInterface.getNetworkInterfaces() }.getOrNull() ?: return emptyList()
-    while (interfaces.hasMoreElements() && rawCandidates.size < 32) {
-        val nif = interfaces.nextElement() ?: continue
+    val allIfaces = runCatching {
+        NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+    }.getOrDefault(emptyList())
+    if (allIfaces.isEmpty()) return emptyList()
+
+    val proxyTunIfNames = HashSet<String>()
+    for (nif in allIfaces) {
         val up = runCatching { nif.isUp && !nif.isLoopback }.getOrDefault(false)
         if (!up) continue
         val ifName = nif.name.orEmpty()
+        if (isMobileProxyTunInterfaceNameOnly(ifName)) {
+            proxyTunIfNames.add(ifName)
+            continue
+        }
+        val addrs = nif.inetAddresses
+        while (addrs.hasMoreElements()) {
+            val addr = addrs.nextElement() ?: continue
+            val host = addr.hostAddress?.substringBefore('%') ?: continue
+            if (isMobileProxyTunAddress(ifName, host)) {
+                proxyTunIfNames.add(ifName)
+                break
+            }
+        }
+    }
+
+    for (nif in allIfaces) {
+        if (rawCandidates.size >= 32) break
+        val up = runCatching { nif.isUp && !nif.isLoopback }.getOrDefault(false)
+        if (!up) continue
+        val ifName = nif.name.orEmpty()
+        if (ifName in proxyTunIfNames) continue
         val isVpnIf = isMobileVpnOrTunInterfaceName(ifName)
+        val v6List = ArrayList<RemoteDesktopUdpCandidate>()
         val addrs = nif.inetAddresses
         while (addrs.hasMoreElements() && rawCandidates.size < 32) {
             val addr = addrs.nextElement() ?: continue
@@ -1950,14 +2047,27 @@ internal fun discoverLocalUdpCandidates(port: Int, overlayPort: Int = 0): List<R
                 is Inet6Address -> {
                     val raw = addr.hostAddress ?: continue
                     val clean = raw.substringBefore('%')
-                    if (clean.isNotBlank()) {
-                        val chosenPort = if ((isVpnIf || isTailscaleOverlayTarget(clean)) && overlayPort in 1..65_535) overlayPort else port
+                    if (clean.isNotBlank() && !isMobileProxyTunAddress(ifName, clean)) {
+                        val baseV6Port = if (ipv6Port in 1..65_535) ipv6Port else port
+                        val chosenPort = if ((isVpnIf || isTailscaleOverlayTarget(clean)) && overlayPort in 1..65_535) overlayPort else baseV6Port
                         if (chosenPort in 1..65_535) {
-                            rawCandidates.add(RemoteDesktopUdpCandidate(address = clean, port = chosenPort, family = "ipv6"))
+                            v6List.add(RemoteDesktopUdpCandidate(address = clean, port = chosenPort, family = "ipv6"))
                         }
                     }
                 }
             }
+        }
+        if (v6List.size <= 2) {
+            rawCandidates.addAll(v6List)
+        } else {
+            val picked = HashSet<String>()
+            fun addV6(c: RemoteDesktopUdpCandidate) {
+                if (picked.add("${c.address}|${c.port}")) rawCandidates.add(c)
+            }
+            addV6(v6List.last())
+            addV6(v6List.first())
+            for (c in v6List) if (c.address.contains("::")) addV6(c)
+            for (c in v6List) addV6(c)
         }
     }
     return rankRemoteDesktopUdpCandidates(rawCandidates, allowLoopback = false, maxCount = 16)
@@ -2145,11 +2255,57 @@ private fun resolveNonFakeStunAddress(
 
 internal fun hasActiveVpnTransport(context: android.content.Context): Boolean {
     return runCatching {
-        val cm = context.getSystemService(android.net.ConnectivityManager::class.java) ?: return false
-        cm.allNetworks.any { net ->
-            cm.getNetworkCapabilities(net)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) == true
+        val cm = context.getSystemService(android.net.ConnectivityManager::class.java)
+        if (cm != null) {
+            val activeCaps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            if (
+                activeCaps != null &&
+                (activeCaps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) ||
+                    !activeCaps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN))
+            ) {
+                return@runCatching true
+            }
+            if (
+                cm.allNetworks.any { net ->
+                    cm.getNetworkCapabilities(net)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) == true
+                }
+            ) {
+                return@runCatching true
+            }
         }
+        val ifaces = NetworkInterface.getNetworkInterfaces()
+        while (ifaces != null && ifaces.hasMoreElements()) {
+            val nif = ifaces.nextElement() ?: continue
+            val up = runCatching { nif.isUp && !nif.isLoopback }.getOrDefault(false)
+            if (up && isMobileVpnOrTunInterfaceName(nif.name.orEmpty())) {
+                return@runCatching true
+            }
+        }
+        false
     }.getOrDefault(false)
+}
+
+private fun networkHasUsableGlobalIpv6(
+    cm: android.net.ConnectivityManager,
+    net: android.net.Network,
+): Boolean {
+    val lp = runCatching { cm.getLinkProperties(net) }.getOrNull() ?: return false
+    val ifName = lp.interfaceName.orEmpty()
+    if (isMobileProxyTunInterfaceNameOnly(ifName)) return false
+    return lp.linkAddresses.any { la ->
+        val addr = la.address
+        if (addr !is Inet6Address || addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isMulticastAddress) {
+            false
+        } else {
+            val clean = addr.hostAddress?.substringBefore('%')?.lowercase().orEmpty()
+            clean.isNotBlank() &&
+                !clean.startsWith("fc") &&
+                !clean.startsWith("fd") &&
+                !clean.startsWith("::ffff:") &&
+                (clean.startsWith("2") || clean.startsWith("3")) &&
+                !isBogusOrFakeGlobalIpv6(clean)
+        }
+    }
 }
 
 internal fun findBestPhysicalNetwork(context: android.content.Context): android.net.Network? {
@@ -2163,13 +2319,49 @@ internal fun findBestPhysicalNetwork(context: android.content.Context): android.
             ) {
                 return@mapNotNull null
             }
-            val score = when {
+            val validatedPenalty = if (caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)) 0 else 10
+            val transportScore = when {
                 caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> 0
                 caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> 1
                 caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> 2
                 else -> 3
             }
-            score to net
+            (validatedPenalty + transportScore) to net
+        }.minByOrNull { it.first }?.second
+    }.getOrNull()
+}
+
+internal fun findSecondaryPhysicalIpv6Network(context: android.content.Context): android.net.Network? {
+    return runCatching {
+        val cm = context.getSystemService(android.net.ConnectivityManager::class.java) ?: return null
+        val vpnActive = hasActiveVpnTransport(context)
+        val primary = findBestPhysicalNetwork(context)
+        if (primary != null && networkHasUsableGlobalIpv6(cm, primary)) {
+            return null
+        }
+        cm.allNetworks.mapNotNull { net ->
+            if (net == primary) return@mapNotNull null
+            val caps = cm.getNetworkCapabilities(net) ?: return@mapNotNull null
+            // Avoid silently binding metered 5G cellular data when the user is on normal non-VPN Wi-Fi;
+            // only recruit a metered secondary physical IPv6 network when an active VPN tunnel hijacks routing
+            // (or when the secondary physical network itself is unmetered, e.g. Ethernet + Wi-Fi).
+            val unmetered = caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            if (
+                (!vpnActive && !unmetered) ||
+                !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
+                !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                !networkHasUsableGlobalIpv6(cm, net)
+            ) {
+                return@mapNotNull null
+            }
+            val validatedPenalty = if (caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)) 0 else 10
+            val transportScore = when {
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> 0
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> 1
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> 2
+                else -> 3
+            }
+            (validatedPenalty + transportScore) to net
         }.minByOrNull { it.first }?.second
     }.getOrNull()
 }
@@ -2184,6 +2376,19 @@ internal fun bindUdpSocketToPhysicalNetwork(context: android.content.Context, so
         if (!hasActiveVpnTransport(context)) return false
         val chosen = findBestPhysicalNetwork(context) ?: return false
         chosen.bindSocket(socket)
+        true
+    }.getOrDefault(false)
+}
+
+/**
+ * When VPN is active and the primary physical network (e.g. IPv4-only Wi-Fi) lacks Global IPv6
+ * while a secondary physical network (e.g. 5G Cellular) has Global IPv6, binds an auxiliary UDP
+ * socket directly to that IPv6 physical network so Global IPv6 hole-punching bypasses CGNAT & VPN!
+ */
+internal fun bindSecondaryPhysicalIpv6UdpSocket(context: android.content.Context, socket: DatagramSocket): Boolean {
+    return runCatching {
+        val ipv6Net = findSecondaryPhysicalIpv6Network(context) ?: return false
+        ipv6Net.bindSocket(socket)
         true
     }.getOrDefault(false)
 }
@@ -2269,6 +2474,7 @@ internal class RemoteDesktopUdpClient(
     private val enableStunDiscovery: Boolean = false,
     private val relayUrl: String? = null,
     private val bindPhysicalSocket: ((DatagramSocket) -> Boolean)? = null,
+    private val bindPhysicalIpv6Socket: ((DatagramSocket) -> Boolean)? = null,
     private val resolveOnPhysicalNetwork: ((String) -> InetAddress?)? = null,
     private val stallTimeoutMs: Long = REMOTE_DESKTOP_UDP_CLIENT_STALL_MS,
     private val steadyKeepaliveTicks: Int = 2,
@@ -2303,11 +2509,20 @@ internal class RemoteDesktopUdpClient(
             priority = Thread.MAX_PRIORITY
         }
     }
-    private val pendingStunTx = java.util.concurrent.ConcurrentHashMap<String, String>()
-    private val srflxSamples = java.util.concurrent.CopyOnWriteArrayList<Triple<String, String, Int>>()
+    private data class StunSampleEntry(
+        val serverKey: String,
+        val ip: String,
+        val port: Int,
+        val sendOrder: Int,
+    )
+
+    private val stunSendSeq = java.util.concurrent.atomic.AtomicInteger(0)
+    private val pendingStunTx = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Int>>()
+    private val srflxSamples = java.util.concurrent.CopyOnWriteArrayList<StunSampleEntry>()
     @Volatile private var detectedNatKind: String = "unknown"
     @Volatile private var detectedPortDelta: Int? = null
     @Volatile private var socket: DatagramSocket? = null
+    @Volatile private var ipv6Socket: DatagramSocket? = null
     @Volatile private var overlaySocket: DatagramSocket? = null
     @Volatile private var localCandidates: List<RemoteDesktopUdpCandidate> = emptyList()
     @Volatile private var lastLocalIpSignature: String = ""
@@ -2335,6 +2550,7 @@ internal class RemoteDesktopUdpClient(
     private val qosMeasuredRtts = java.util.concurrent.CopyOnWriteArrayList<Int>()
     @Volatile private var qosProbeDeadlineMs: Long = 0L
     private var receiveJob: Job? = null
+    private var ipv6ReceiveJob: Job? = null
     private var overlayReceiveJob: Job? = null
     private var probeJob: Job? = null
     private var recoveryJob: Job? = null
@@ -2558,6 +2774,15 @@ internal class RemoteDesktopUdpClient(
         if (closed.get() || !signaledActive.get() || qosProbeStarted) return
         val baseRtt = baselineBeRttMs ?: return
         val peer = verifiedPeer ?: return
+        val peerIp = (peer as? InetSocketAddress)?.address?.hostAddress
+        val activeSockSnap = verifiedSocket ?: socket
+        val viaOverlay = overlaySocket != null && activeSockSnap === overlaySocket
+        if (!isPhysicalLanUdpPeer(peerIp, viaOverlaySocket = viaOverlay)) {
+            // Only mark DSCP CS4 (0x80) for local Wi-Fi WMM AC_VI on physical LAN peers;
+            // campus switches and carrier WAN routers frequently CAR-police CS4 bursts while passing 68B probes.
+            qosProbeStarted = true
+            return
+        }
         qosProbeStarted = true
         qosPendingSeqs.clear()
         qosMeasuredRtts.clear()
@@ -2637,6 +2862,19 @@ internal class RemoteDesktopUdpClient(
                 }
             }.getOrNull() ?: return emptyList()
             val boundPhysical = bindPhysicalSocket?.invoke(created) == true
+            val createdIpv6 = runCatching {
+                val candSock6 = DatagramSocket(0).apply {
+                    reuseAddress = true
+                    runCatching { receiveBufferSize = 2 * 1024 * 1024 }
+                    runCatching { sendBufferSize = 1024 * 1024 }
+                }
+                if (bindPhysicalIpv6Socket?.invoke(candSock6) == true) {
+                    candSock6
+                } else {
+                    runCatching { candSock6.close() }
+                    null
+                }
+            }.getOrNull()
             val createdOverlay = if (boundPhysical) {
                 runCatching {
                     DatagramSocket(0).apply {
@@ -2649,20 +2887,26 @@ internal class RemoteDesktopUdpClient(
                 null
             }
             socket = created
+            ipv6Socket = createdIpv6
             overlaySocket = createdOverlay
             pendingStunTx.clear()
             srflxSamples.clear()
+            stunSendSeq.set(0)
             detectedNatKind = "unknown"
             detectedPortDelta = null
             val discovered = discoverLocalUdpCandidates(
                 port = created.localPort,
                 overlayPort = createdOverlay?.localPort ?: 0,
+                ipv6Port = createdIpv6?.localPort ?: 0,
             )
             localCandidates = discovered
             lastLocalIpSignature = ipSignature(discovered)
-            startReceiveLoopLocked(created, isOverlay = false)
+            startReceiveLoopLocked(created, kind = 0)
+            if (createdIpv6 != null) {
+                startReceiveLoopLocked(createdIpv6, kind = 2)
+            }
             if (createdOverlay != null) {
-                startReceiveLoopLocked(createdOverlay, isOverlay = true)
+                startReceiveLoopLocked(createdOverlay, kind = 1)
             }
             if (enableStunDiscovery) {
                 launchStunProbeAsync(created)
@@ -2685,9 +2929,26 @@ internal class RemoteDesktopUdpClient(
 
     private fun socketsForProbingTarget(target: SocketAddress, fallback: DatagramSocket): List<DatagramSocket> {
         val phys = socket?.takeIf { !it.isClosed } ?: fallback
-        val ov = overlaySocket?.takeIf { !it.isClosed } ?: return listOf(phys)
-        val hostAddr = (target as? InetSocketAddress)?.address?.hostAddress ?: return listOf(phys)
-        if (isTailscaleOverlayTarget(hostAddr)) {
+        val inetTarget = target as? InetSocketAddress
+        val hostAddr = inetTarget?.address?.hostAddress
+        val ov = overlaySocket?.takeIf { !it.isClosed }
+        val dedicatedV6 = ipv6Socket?.takeIf { !it.isClosed }
+        if (inetTarget?.address is Inet6Address && hostAddr != null) {
+            val lower6 = hostAddr.substringBefore('%').lowercase()
+            if (inetTarget.address.isLoopbackAddress || isTailscaleOverlayTarget(lower6)) {
+                return if (ov != null) listOf(ov) else listOf(phys)
+            }
+            if (lower6.startsWith("fc") || lower6.startsWith("fd")) {
+                val out = ArrayList<DatagramSocket>(3)
+                if (dedicatedV6 != null) out.add(dedicatedV6)
+                if (!out.any { it === phys }) out.add(phys)
+                if (ov != null && !out.any { it === ov }) out.add(ov)
+                return out
+            }
+            return if (dedicatedV6 != null && dedicatedV6 !== phys) listOf(dedicatedV6, phys) else listOf(phys)
+        }
+        if (ov == null || hostAddr == null) return listOf(phys)
+        if (inetTarget?.address?.isLoopbackAddress == true || isTailscaleOverlayTarget(hostAddr)) {
             return listOf(ov)
         }
         // Happy-Eyeballs dual-path probe for RFC1918 private addresses: covers both physical Wi-Fi/Campus-L3
@@ -2700,28 +2961,40 @@ internal class RemoteDesktopUdpClient(
     }
 
     private fun launchStunProbeAsync(sock: DatagramSocket) {
-        scope.launch(Dispatchers.IO) {
-            for ((host, port) in CHINA_MAINLAND_STUN_HOSTS) {
-                if (closed.get() || sock.isClosed) break
-                val addr = resolveNonFakeStunAddress(host, resolveOnPhysicalNetwork) ?: continue
+        for ((idx, entry) in CHINA_MAINLAND_STUN_HOSTS.withIndex()) {
+            val (host, port) = entry
+            val baseOrder = (idx + 1) * 1000
+            scope.launch(Dispatchers.IO) {
+                if (closed.get() || sock.isClosed) return@launch
+                val addr = resolveNonFakeStunAddress(host, resolveOnPhysicalNetwork) ?: return@launch
+                if (closed.get() || sock.isClosed) return@launch
                 val (reqBytes, txHex) = encodeStunBindingRequestDatagram()
-                pendingStunTx[txHex] = "t0|$host:$port"
+                val order = baseOrder + stunSendSeq.incrementAndGet()
+                pendingStunTx[txHex] = ("t0|$host:$port" to order)
                 runCatching {
                     sock.send(DatagramPacket(reqBytes, reqBytes.size, InetSocketAddress(addr, port)))
                 }
             }
-            val fallbackHosts = relayMobileStunHosts(relayUrl)
-            if (fallbackHosts.isEmpty()) return@launch
+        }
+        val fallbackHosts = relayMobileStunHosts(relayUrl)
+        if (fallbackHosts.isEmpty()) return
+        scope.launch(Dispatchers.IO) {
             delay(160L)
             if (closed.get() || sock.isClosed) return@launch
-            if (srflxSamples.count { it.first.startsWith("t0|") } < 2) {
-                for ((host, port) in fallbackHosts) {
-                    if (closed.get() || sock.isClosed) break
-                    val addr = resolveNonFakeStunAddress(host, resolveOnPhysicalNetwork) ?: continue
-                    val (reqBytes, txHex) = encodeStunBindingRequestDatagram()
-                    pendingStunTx[txHex] = "t1|$host:$port"
-                    runCatching {
-                        sock.send(DatagramPacket(reqBytes, reqBytes.size, InetSocketAddress(addr, port)))
+            if (srflxSamples.count { it.serverKey.startsWith("t0|") } < 2) {
+                for ((idx, entry) in fallbackHosts.withIndex()) {
+                    val (host, port) = entry
+                    val baseOrder = (101 + idx) * 1000
+                    launch(Dispatchers.IO) {
+                        if (closed.get() || sock.isClosed) return@launch
+                        val addr = resolveNonFakeStunAddress(host, resolveOnPhysicalNetwork) ?: return@launch
+                        if (closed.get() || sock.isClosed) return@launch
+                        val (reqBytes, txHex) = encodeStunBindingRequestDatagram()
+                        val order = baseOrder + stunSendSeq.incrementAndGet()
+                        pendingStunTx[txHex] = ("t1|$host:$port" to order)
+                        runCatching {
+                            sock.send(DatagramPacket(reqBytes, reqBytes.size, InetSocketAddress(addr, port)))
+                        }
                     }
                 }
             }
@@ -2734,10 +3007,11 @@ internal class RemoteDesktopUdpClient(
         for (c in localCandidates) {
             if (seen.add("${c.family}|${c.address}|${c.port}")) merged.add(c)
         }
-        for ((_, ip, port) in srflxSamples) {
+        val orderedSrflx = srflxSamples.sortedBy { it.sendOrder }
+        for (sample in orderedSrflx) {
             if (merged.size >= 16) break
-            if (seen.add("ipv4|$ip|$port")) {
-                merged.add(RemoteDesktopUdpCandidate(address = ip, port = port, family = "ipv4"))
+            if (seen.add("ipv4|${sample.ip}|${sample.port}")) {
+                merged.add(RemoteDesktopUdpCandidate(address = sample.ip, port = sample.port, family = "ipv4"))
             }
         }
         return merged
@@ -2751,9 +3025,10 @@ internal class RemoteDesktopUdpClient(
     fun checkNetworkChangeAndReprobe(): List<RemoteDesktopUdpCandidate>? {
         if (closed.get()) return null
         val currentPort = socket?.takeIf { !it.isClosed }?.localPort ?: 0
+        val currentIpv6Port = ipv6Socket?.takeIf { !it.isClosed }?.localPort ?: 0
         val currentOverlayPort = overlaySocket?.takeIf { !it.isClosed }?.localPort ?: 0
         val probePort = if (currentPort in 1..65_535) currentPort else 9999
-        val freshSample = discoverLocalUdpCandidates(probePort, overlayPort = currentOverlayPort)
+        val freshSample = discoverLocalUdpCandidates(probePort, overlayPort = currentOverlayPort, ipv6Port = currentIpv6Port)
         val freshSig = ipSignature(freshSample)
         if (freshSig == lastLocalIpSignature) return null
 
@@ -2763,8 +3038,10 @@ internal class RemoteDesktopUdpClient(
             resetPathOptimizations(notifyBaseline = true)
             penalizedPeerIps.clear()
             runCatching { socket?.close() }
+            runCatching { ipv6Socket?.close() }
             runCatching { overlaySocket?.close() }
             socket = null
+            ipv6Socket = null
             overlaySocket = null
             verifiedPeer = null
             verifiedSocket = null
@@ -2844,23 +3121,48 @@ internal class RemoteDesktopUdpClient(
                         InetSocketAddress(InetAddress.getByName(cand.address), cand.port)
                     }.getOrNull()
                 }
-                // Campus-safe bounded linear prediction (<= 16 ports) when Host reports sequential EasySymmetric NAT4
+                // Campus-safe bounded linear prediction (<= 16 ports) when Host reports sequential EasySymmetric NAT4,
+                // plus bounded 8-offset adjacent prediction on public WAN `srflx` when Host NAT kind is unknown/symmetric.
                 val predictedTargets = buildList {
-                    val delta = offer.portDelta
-                    if (
-                        offer.natKind == "easy_sym" &&
-                        delta != null &&
-                        delta != 0 &&
-                        kotlin.math.abs(delta) <= 16 &&
-                        detectedNatKind != "hard_sym"
-                    ) {
-                        val baseCand = filteredCandidates.lastOrNull { it.family == "ipv4" }
-                        val baseAddr = baseCand?.let { runCatching { InetAddress.getByName(it.address) }.getOrNull() }
-                        if (baseCand != null && baseAddr != null) {
-                            for (k in 1..16) {
-                                val p = baseCand.port + delta * k
-                                if (p in 1024..65_535) {
-                                    add(InetSocketAddress(baseAddr, p))
+                    if (detectedNatKind != "hard_sym") {
+                        val publicBase = filteredCandidates.lastOrNull {
+                            it.family == "ipv4" && !isPrivateOrOverlayTarget(it.address)
+                        }
+                        val fallbackBase = filteredCandidates.lastOrNull { it.family == "ipv4" }
+                        val delta = offer.portDelta
+                        if (
+                            offer.natKind == "easy_sym" &&
+                            delta != null &&
+                            delta != 0 &&
+                            kotlin.math.abs(delta) <= 64
+                        ) {
+                            val baseCand = publicBase ?: fallbackBase
+                            val baseAddr = baseCand?.let { runCatching { InetAddress.getByName(it.address) }.getOrNull() }
+                            if (baseCand != null && baseAddr != null) {
+                                val seenPorts = resolved
+                                    .filter { it.address == baseAddr }
+                                    .mapTo(HashSet()) { it.port }
+                                for (k in 1..16) {
+                                    val p = baseCand.port + delta * k
+                                    if (p in 1024..65_535 && seenPorts.add(p)) {
+                                        add(InetSocketAddress(baseAddr, p))
+                                    }
+                                }
+                            }
+                        } else if (
+                            (offer.natKind == null || offer.natKind == "unknown" || offer.natKind == "hard_sym") &&
+                            publicBase != null
+                        ) {
+                            val baseAddr = runCatching { InetAddress.getByName(publicBase.address) }.getOrNull()
+                            if (baseAddr != null) {
+                                val seenPorts = resolved
+                                    .filter { it.address == baseAddr }
+                                    .mapTo(HashSet()) { it.port }
+                                for (off in intArrayOf(1, 2, 3, 4, 5, 6, -1, -2)) {
+                                    val p = publicBase.port + off
+                                    if (p in 1024..65_535 && seenPorts.add(p)) {
+                                        add(InetSocketAddress(baseAddr, p))
+                                    }
                                 }
                             }
                         }
@@ -3263,11 +3565,11 @@ internal class RemoteDesktopUdpClient(
         }
     }
 
-    private fun startReceiveLoopLocked(sock: DatagramSocket, isOverlay: Boolean = false) {
-        if (isOverlay) {
-            overlayReceiveJob?.cancel()
-        } else {
-            receiveJob?.cancel()
+    private fun startReceiveLoopLocked(sock: DatagramSocket, kind: Int = 0) {
+        when (kind) {
+            1 -> overlayReceiveJob?.cancel()
+            2 -> ipv6ReceiveJob?.cancel()
+            else -> receiveJob?.cancel()
         }
         val job = scope.launch(Dispatchers.IO) {
             val buffer = ByteArray(2048)
@@ -3284,17 +3586,19 @@ internal class RemoteDesktopUdpClient(
                     val stunResp = decodeStunBindingResponseDatagram(packet.data, packet.length)
                     if (stunResp != null) {
                         val (txHex, mappedIp, mappedPort) = stunResp
-                        val srvKey = pendingStunTx.remove(txHex)
-                        if (srvKey != null) {
-                            srflxSamples.removeAll { it.first == srvKey }
-                            srflxSamples.add(Triple(srvKey, mappedIp, mappedPort))
+                        val pendingMeta = pendingStunTx.remove(txHex)
+                        if (pendingMeta != null) {
+                            val (srvKey, sendOrder) = pendingMeta
+                            srflxSamples.removeAll { it.serverKey == srvKey }
+                            srflxSamples.add(StunSampleEntry(srvKey, mappedIp, mappedPort, sendOrder))
+                            val ordered = srflxSamples.sortedBy { it.sendOrder }
                             val tierPrefix = srvKey.substringBefore('|', "t0")
-                            val sameTier = srflxSamples.filter { it.first.startsWith("$tierPrefix|") }
-                            val pool = if (sameTier.size >= 2) sameTier else srflxSamples
-                            val (kind, delta) = classifyMobileStunSamples(pool.map { it.second to it.third })
-                            detectedNatKind = kind
+                            val sameTier = ordered.filter { it.serverKey.startsWith("$tierPrefix|") }
+                            val pool = if (sameTier.size >= 2) sameTier else ordered
+                            val (natKindCls, delta) = classifyMobileStunSamples(pool.map { it.ip to it.port })
+                            detectedNatKind = natKindCls
                             detectedPortDelta = delta
-                            onSrflxUpdated(mergedCandidatesWithSrflx(), kind, delta)
+                            onSrflxUpdated(mergedCandidatesWithSrflx(), natKindCls, delta)
                         }
                     }
                     continue
@@ -3421,10 +3725,10 @@ internal class RemoteDesktopUdpClient(
                 }
             }
         }
-        if (isOverlay) {
-            overlayReceiveJob = job
-        } else {
-            receiveJob = job
+        when (kind) {
+            1 -> overlayReceiveJob = job
+            2 -> ipv6ReceiveJob = job
+            else -> receiveJob = job
         }
     }
 
@@ -3437,12 +3741,16 @@ internal class RemoteDesktopUdpClient(
             recoveryJob = null
             receiveJob?.cancel()
             receiveJob = null
+            ipv6ReceiveJob?.cancel()
+            ipv6ReceiveJob = null
             overlayReceiveJob?.cancel()
             overlayReceiveJob = null
             resetPathOptimizations(notifyBaseline = false)
             runCatching { socket?.close() }
+            runCatching { ipv6Socket?.close() }
             runCatching { overlaySocket?.close() }
             socket = null
+            ipv6Socket = null
             overlaySocket = null
             currentOffer = null
             sessionKeyBytes = null
@@ -5152,6 +5460,7 @@ internal class RemoteDesktopController(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val relayUrlProvider: () -> String? = { null },
     private val bindPhysicalSocket: ((DatagramSocket) -> Boolean)? = null,
+    private val bindPhysicalIpv6Socket: ((DatagramSocket) -> Boolean)? = null,
     private val resolveOnPhysicalNetwork: ((String) -> InetAddress?)? = null,
     private val callbackDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
@@ -5563,6 +5872,7 @@ internal class RemoteDesktopController(
             enableStunDiscovery = true,
             relayUrl = relayUrlProvider(),
             bindPhysicalSocket = bindPhysicalSocket,
+            bindPhysicalIpv6Socket = bindPhysicalIpv6Socket,
             resolveOnPhysicalNetwork = resolveOnPhysicalNetwork,
             isWaitingForKeyframeProvider = { decoder.isAwaitingKeyframe },
             onSrflxUpdated = { cands, natKind, portDelta ->

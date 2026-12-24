@@ -1170,4 +1170,69 @@ class SessionP2pTransportTest {
             http.connectionPool.evictAll()
         }
     }
+
+    @Test
+    fun filtersFakeIpv6RanksGlobalIpv6AtRank2GatesLanQosAndOrdersOpenBeforeCandidates() {
+        assertTrue(isBogusOrFakeGlobalIpv6("2001:2::1234"))
+        assertTrue(isBogusOrFakeGlobalIpv6("2001:0002:0000:0001::1"))
+        assertTrue(isBogusOrFakeGlobalIpv6("2001:db8:abcd::1"))
+        assertTrue(isBogusOrFakeGlobalIpv6("2001:0:4136:e378::1"))
+        assertTrue(isBogusOrFakeGlobalIpv6("2002:c0a8:101::1"))
+        assertTrue(isBogusOrFakeGlobalIpv6("64:ff9b::1.1.1.1"))
+        assertFalse(isBogusOrFakeGlobalIpv6("240c:c983:5:174:59d2:3e04:123b:2ca0"))
+        assertFalse(isBogusOrFakeGlobalIpv6("2409:8900:1b20::88"))
+
+        val ranked = rankRemoteDesktopUdpCandidates(
+            listOf(
+                RemoteDesktopUdpCandidate(address = "198.18.0.1", port = 5000, family = "ipv4"),
+                RemoteDesktopUdpCandidate(address = "2001:2::99", port = 5000, family = "ipv6"),
+                RemoteDesktopUdpCandidate(address = "fdfe:dcba:9876::1", port = 5000, family = "ipv6"),
+                RemoteDesktopUdpCandidate(address = "221.218.44.10", port = 41000, family = "ipv4"),
+                RemoteDesktopUdpCandidate(address = "100.86.157.85", port = 5000, family = "ipv4"),
+                RemoteDesktopUdpCandidate(address = "240c:c983:5:174:59d2:3e04:123b:2ca0", port = 5006, family = "ipv6"),
+                RemoteDesktopUdpCandidate(address = "192.168.1.106", port = 5000, family = "ipv4"),
+            ),
+            allowLoopback = false,
+            maxCount = 16,
+        )
+        assertEquals(
+            listOf(
+                "192.168.1.106",
+                "240c:c983:5:174:59d2:3e04:123b:2ca0",
+                "100.86.157.85",
+                "221.218.44.10",
+            ),
+            ranked.map { it.address },
+        )
+
+        assertTrue(isPhysicalLanUdpPeer("192.168.1.106", viaOverlaySocket = false))
+        assertFalse(isPhysicalLanUdpPeer("192.168.1.106", viaOverlaySocket = true))
+        assertFalse(isPhysicalLanUdpPeer("100.86.157.85", viaOverlaySocket = false))
+        assertFalse(isPhysicalLanUdpPeer("221.218.44.10", viaOverlaySocket = false))
+        assertFalse(isPhysicalLanUdpPeer("240c:c983:5:174::1", viaOverlaySocket = false))
+
+        val signalTypes = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val openLatch = java.util.concurrent.CountDownLatch(1)
+        val transport = SessionP2pTransport(
+            hostId = "host-order-guard",
+            deviceId = "dev-order-guard",
+            pskRoot = ByteArray(32) { 9 },
+            relayUrl = null,
+            supportsDplpmtud = true,
+            sendRelaySignaling = { msg ->
+                val t = (msg["type"] as? JsonPrimitive)?.content.orEmpty()
+                signalTypes.add(t)
+                if (t == "host.p2p.open") openLatch.countDown()
+            },
+            onPlaintext = { _, _ -> },
+            onBinary = {},
+            onReady = {},
+            onDown = {},
+            trace = {},
+        )
+        transport.start()
+        assertTrue(openLatch.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        transport.close(sendCloseNotice = false, reason = "disconnect")
+        assertEquals("host.p2p.open", signalTypes.firstOrNull())
+    }
 }

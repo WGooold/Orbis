@@ -707,6 +707,7 @@ internal class SessionP2pTransport(
     private val relayUrl: String?,
     private val supportsDplpmtud: Boolean = false,
     private val bindPhysicalSocket: ((DatagramSocket) -> Boolean)? = null,
+    private val bindPhysicalIpv6Socket: ((DatagramSocket) -> Boolean)? = null,
     private val resolveOnPhysicalNetwork: ((String) -> InetAddress?)? = null,
     private val sendRelaySignaling: (JsonObject) -> Unit,
     private val onPlaintext: (String, String?) -> Unit,
@@ -723,6 +724,8 @@ internal class SessionP2pTransport(
     private val frameDecoder = SessionP2pFrameDecoder()
 
     private var closed = false
+    private var openSignalingSent = false
+    private var pendingPreOpenCandidates: Triple<List<RemoteDesktopUdpCandidate>, String, Int?>? = null
     private var handshakeStarted = false
     private var kcp: SessionP2pKcp? = null
     private var currentOffer: RemoteDesktopUdpOffer? = null
@@ -770,7 +773,16 @@ internal class SessionP2pTransport(
         },
         onUdpInactive = { fail("udp_liveness_timeout") },
         onSrflxUpdated = { cands, natKind, portDelta ->
-            val shouldPush = synchronized(lock) { !closed && cands.isNotEmpty() }
+            val shouldPush = synchronized(lock) {
+                if (closed || cands.isEmpty()) {
+                    false
+                } else if (!openSignalingSent) {
+                    pendingPreOpenCandidates = Triple(cands, natKind, portDelta)
+                    false
+                } else {
+                    true
+                }
+            }
             if (shouldPush) {
                 sendRelaySignaling(
                     buildJsonObject {
@@ -788,6 +800,7 @@ internal class SessionP2pTransport(
         enableStunDiscovery = true,
         relayUrl = relayUrl,
         bindPhysicalSocket = bindPhysicalSocket,
+        bindPhysicalIpv6Socket = bindPhysicalIpv6Socket,
         resolveOnPhysicalNetwork = resolveOnPhysicalNetwork,
         stallTimeoutMs = 3_600L,
         steadyKeepaliveTicks = 5,
@@ -802,18 +815,40 @@ internal class SessionP2pTransport(
     fun start() {
         scope.launch {
             val (candidates, natKind, portDelta) = udpClient.awaitInitialCandidates(140L)
-            val alive = synchronized(lock) { !closed }
-            if (!alive) return@launch
-            trace("p2p.open sessionId=$sessionId candidates=${candidates.size} nat=$natKind")
+            val snapshot = synchronized(lock) {
+                if (closed) null
+                else {
+                    val latest = pendingPreOpenCandidates
+                    pendingPreOpenCandidates = null
+                    openSignalingSent = true
+                    val seenKeys = HashSet<String>()
+                    val merged = ArrayList<RemoteDesktopUdpCandidate>(16)
+                    for (c in candidates + (latest?.first ?: emptyList())) {
+                        if (merged.size >= 16) break
+                        if (seenKeys.add("${c.family.lowercase()}|${c.address.lowercase()}|${c.port}")) {
+                            merged.add(c)
+                        }
+                    }
+                    val finalKind = if (!latest?.second.isNullOrBlank() && latest?.second != "unknown") {
+                        latest!!.second
+                    } else {
+                        natKind
+                    }
+                    val finalDelta = latest?.third ?: portDelta
+                    Triple(merged, finalKind, finalDelta)
+                }
+            } ?: return@launch
+            val (finalCandidates, finalNatKind, finalPortDelta) = snapshot
+            trace("p2p.open sessionId=$sessionId candidates=${finalCandidates.size} nat=$finalNatKind")
             sendRelaySignaling(
                 buildJsonObject {
                     put("type", "host.p2p.open")
                     put("protocolVersion", PROTOCOL_VERSION)
                     put("requestId", "p2p-open:${UUID.randomUUID()}")
                     put("sessionId", sessionId)
-                    put("candidates", encodeP2pCandidatesArray(candidates))
-                    if (natKind != "unknown") put("natKind", natKind)
-                    if (portDelta != null) put("portDelta", portDelta)
+                    put("candidates", encodeP2pCandidatesArray(finalCandidates))
+                    if (finalNatKind != "unknown") put("natKind", finalNatKind)
+                    if (finalPortDelta != null) put("portDelta", finalPortDelta)
                     if (supportsDplpmtud) put("maxUdpDatagramBytes", ORBU_MAX_EXTENDED_DATAGRAM_BYTES)
                 },
             )

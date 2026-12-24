@@ -170,6 +170,7 @@ internal class HostConnection(
     val hostId: String get() = pairing.hostId
     private val relay = RelayClient(
         bindPhysicalSocket = { sock -> bindUdpSocketToPhysicalNetwork(application, sock) },
+        bindPhysicalIpv6Socket = { sock -> bindSecondaryPhysicalIpv6UdpSocket(application, sock) },
         resolveOnPhysicalNetwork = { host ->
             runCatching { findBestPhysicalNetwork(application)?.getByName(host) }.getOrNull()
         },
@@ -211,6 +212,7 @@ internal class HostConnection(
         },
         relayUrlProvider = { pairing.relayUrl },
         bindPhysicalSocket = { sock -> bindUdpSocketToPhysicalNetwork(application, sock) },
+        bindPhysicalIpv6Socket = { sock -> bindSecondaryPhysicalIpv6UdpSocket(application, sock) },
         resolveOnPhysicalNetwork = { host ->
             runCatching { findBestPhysicalNetwork(application)?.getByName(host) }.getOrNull()
         },

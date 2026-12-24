@@ -100,6 +100,7 @@ private let kDarwinIpTos: Int32 = 3
 private let kDarwinIpDontFrag: Int32 = 28
 private let kDarwinIpv6Tclass: Int32 = 36
 private let kDarwinIpv6DontFrag: Int32 = 62
+private let kDarwinIpv6BoundIf: Int32 = 125
 private let kDarwinSoNetServiceType: Int32 = 0x1116
 private let kDarwinNetServiceTypeBe: Int32 = 0
 private let kDarwinNetServiceTypeVi: Int32 = 3
@@ -2636,6 +2637,36 @@ func classifyRemoteDesktopUdpIpv4(_ address: String, allowLoopback: Bool = false
     return 4
 }
 
+/// Rejects non-routable / proxy-hijacked Global-range IPv6 prefixes (`2001:0::/32` Teredo,
+/// `2001:2::/48` RFC 5180 Benchmarking / Clash & Shadowrocket Fake-IPv6, `2001:db8::/32` Documentation,
+/// `2002::/16` deprecated 6to4, `100::/64` Discard, `64:ff9b::/32` NAT64).
+func isBogusOrFakeDarwinGlobalIpv6(_ address: String) -> Bool {
+    let clean = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        .split(separator: "%", maxSplits: 1)
+        .first
+        .map(String.init) ?? address
+    var addr6 = in6_addr()
+    guard clean.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 else {
+        return true
+    }
+    return withUnsafeBytes(of: &addr6) { b -> Bool in
+        guard b.count == 16 else { return true }
+        if b[0] == 0x20 && b[1] == 0x01 {
+            if b[2] == 0x00 && b[3] == 0x00 { return true } // Teredo 2001:0::/32
+            if b[2] == 0x00 && b[3] == 0x02 && b[4] == 0x00 && b[5] == 0x00 { return true } // Fake-IPv6 2001:2::/48
+            if b[2] == 0x0d && b[3] == 0xb8 { return true } // Documentation 2001:db8::/32
+        }
+        if b[0] == 0x20 && b[1] == 0x02 { return true } // 6to4 2002::/16
+        if b[0] == 0x01 && b[1] == 0x00 && b[2] == 0 && b[3] == 0 && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 {
+            return true // Discard 100::/64
+        }
+        if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b {
+            return true // NAT64 64:ff9b::
+        }
+        return false
+    }
+}
+
 func remoteDesktopCandidatePriorityRank(_ address: String) -> Int {
     let raw = address.trimmingCharacters(in: .whitespacesAndNewlines)
     let clean = raw.lowercased().hasPrefix("::ffff:") ? String(raw.dropFirst(7)) : raw
@@ -2643,6 +2674,7 @@ func remoteDesktopCandidatePriorityRank(_ address: String) -> Int {
         let lower = clean.split(separator: "%", maxSplits: 1).first.map { String($0).lowercased() } ?? clean.lowercased()
         if lower == "::1" { return 0 }
         if lower.hasPrefix("fd7a:115c:a1e0:") { return 3 }
+        if isBogusOrFakeDarwinGlobalIpv6(lower) { return 99 }
         if lower.hasPrefix("2") || lower.hasPrefix("3") { return 2 }
         return 99
     }
@@ -2652,7 +2684,7 @@ func remoteDesktopCandidatePriorityRank(_ address: String) -> Int {
 func rankRemoteDesktopUdpCandidates(
     _ candidates: [RemoteDesktopUdpCandidate],
     allowLoopback: Bool = true,
-    maxCount: Int = 8
+    maxCount: Int = 16
 ) -> [RemoteDesktopUdpCandidate] {
     var seen = Set<String>()
     var ranked: [(candidate: RemoteDesktopUdpCandidate, rank: Int, order: Int)] = []
@@ -2675,9 +2707,7 @@ func rankRemoteDesktopUdpCandidates(
                 || lower.hasPrefix("fea")
                 || lower.hasPrefix("feb")
                 || lower.hasPrefix("ff")
-                || lower.hasPrefix("::ffff:")
-                || lower.hasPrefix("2001:0:")
-                || lower.hasPrefix("2001:0000:") {
+                || lower.hasPrefix("::ffff:") {
                 continue
             }
             if lower == "::1" {
@@ -2687,8 +2717,12 @@ func rankRemoteDesktopUdpCandidates(
                 rank = 3
             } else if lower.hasPrefix("fc") || lower.hasPrefix("fd") {
                 continue
+            } else if isBogusOrFakeDarwinGlobalIpv6(lower) {
+                continue
+            } else if lower.hasPrefix("2") || lower.hasPrefix("3") {
+                rank = 2
             } else {
-                rank = 5
+                continue
             }
             isIpv6 = true
         }
@@ -2715,19 +2749,102 @@ private func isDarwinTunnelInterfaceName(_ name: String) -> Bool {
         || lower.hasPrefix("zt")
 }
 
+private func isDarwinVirtualBridgeInterfaceName(_ name: String) -> Bool {
+    let lower = name.lowercased()
+    return lower.hasPrefix("awdl")
+        || lower.hasPrefix("llw")
+        || lower.hasPrefix("anpi")
+        || lower.hasPrefix("bridge")
+        || lower.hasPrefix("vmnet")
+        || lower.hasPrefix("vmenet")
+        || lower.hasPrefix("vboxnet")
+}
+
+private func isDarwinProxyTunInterfaceNameOnly(_ name: String) -> Bool {
+    let lower = name.lowercased()
+    return lower == "meta"
+        || lower.contains("mihomo")
+        || lower.contains("clash")
+        || lower.contains("sing-box")
+        || lower.contains("singbox")
+        || lower.contains("surge")
+        || lower.contains("shadowrocket")
+        || lower.contains("quantumult")
+        || lower.contains("loon")
+        || lower.contains("v2ray")
+        || lower.contains("xray")
+        || lower.contains("karing")
+}
+
+private func isDarwinFakeBenchmarkingIpv6(_ address: String) -> Bool {
+    let clean = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        .split(separator: "%", maxSplits: 1)
+        .first
+        .map(String.init) ?? address
+    var addr6 = in6_addr()
+    guard clean.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 else { return false }
+    return withUnsafeBytes(of: &addr6) { b -> Bool in
+        b.count == 16 && b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x02 && b[4] == 0x00 && b[5] == 0x00
+    }
+}
+
 private func isDarwinProxyTunAddress(ifName: String, ip: String) -> Bool {
-    if ip.hasPrefix("198.18.") || ip.hasPrefix("198.19.") { return true }
-    if ip.hasPrefix("172.19.0.") && isDarwinTunnelInterfaceName(ifName) { return true }
+    if isDarwinProxyTunInterfaceNameOnly(ifName) { return true }
+    let lowerIp = ip.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if lowerIp.hasPrefix("198.18.") || lowerIp.hasPrefix("198.19.") { return true }
+    if lowerIp.hasPrefix("fdfe:dcba:") { return true }
+    if isDarwinTunnelInterfaceName(ifName) {
+        if lowerIp.hasPrefix("172.19.0.") { return true }
+        if lowerIp.contains(":") && isDarwinFakeBenchmarkingIpv6(lowerIp) { return true }
+    }
     return false
 }
 
-func discoverLocalRemoteDesktopUdpCandidates(port: Int, ipv6Port: Int = 0, overlayPort: Int = 0) -> [RemoteDesktopUdpCandidate] {
-    guard (1...65_535).contains(port) || (1...65_535).contains(ipv6Port) || (1...65_535).contains(overlayPort) else { return [] }
+func discoverLocalRemoteDesktopUdpCandidates(
+    port: Int,
+    ipv6Port: Int = 0,
+    overlayPort: Int = 0,
+    overlayIpv6Port: Int = 0
+) -> [RemoteDesktopUdpCandidate] {
+    guard (1...65_535).contains(port)
+        || (1...65_535).contains(ipv6Port)
+        || (1...65_535).contains(overlayPort)
+        || (1...65_535).contains(overlayIpv6Port) else { return [] }
     var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
     guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else { return [] }
     defer { freeifaddrs(ifaddrPtr) }
 
+    // Pass 1: Identify proxy TUN interfaces (e.g. utun5 carrying 198.18.0.1 / fdfe:dcba:: / 2001:2::)
+    // so neither their IPv4 nor their Fake-IPv6 addresses leak into P2P candidates.
+    var proxyTunIfNames = Set<String>()
+    var scanCursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
+    while let ifa = scanCursor?.pointee {
+        defer { scanCursor = ifa.ifa_next }
+        let flags = Int32(ifa.ifa_flags)
+        guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0, let sa = ifa.ifa_addr else { continue }
+        let ifName = String(cString: ifa.ifa_name)
+        if isDarwinProxyTunInterfaceNameOnly(ifName) {
+            proxyTunIfNames.insert(ifName)
+            continue
+        }
+        let fam = sa.pointee.sa_family
+        guard fam == sa_family_t(AF_INET) || fam == sa_family_t(AF_INET6) else { continue }
+        var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        let saLen = fam == sa_family_t(AF_INET)
+            ? socklen_t(MemoryLayout<sockaddr_in>.size)
+            : socklen_t(MemoryLayout<sockaddr_in6>.size)
+        if getnameinfo(sa, saLen, &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+            let rawIp = String(cString: hostBuf)
+            let clean = rawIp.split(separator: "%", maxSplits: 1).first.map(String.init) ?? rawIp
+            if isDarwinProxyTunAddress(ifName: ifName, ip: clean) {
+                proxyTunIfNames.insert(ifName)
+            }
+        }
+    }
+
     var raw: [RemoteDesktopUdpCandidate] = []
+    var v6ByIface: [String: [RemoteDesktopUdpCandidate]] = [:]
+    var v6IfaceOrder: [String] = []
     var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
     while let ifa = cursor?.pointee {
         defer { cursor = ifa.ifa_next }
@@ -2735,6 +2852,7 @@ func discoverLocalRemoteDesktopUdpCandidates(port: Int, ipv6Port: Int = 0, overl
         guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0,
               let sa = ifa.ifa_addr else { continue }
         let ifName = String(cString: ifa.ifa_name)
+        if proxyTunIfNames.contains(ifName) || isDarwinVirtualBridgeInterfaceName(ifName) { continue }
         let isTunnelIf = isDarwinTunnelInterfaceName(ifName)
         if sa.pointee.sa_family == sa_family_t(AF_INET) {
             var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
@@ -2756,8 +2874,6 @@ func discoverLocalRemoteDesktopUdpCandidates(port: Int, ipv6Port: Int = 0, overl
                 }
             }
         } else if sa.pointee.sa_family == sa_family_t(AF_INET6) {
-            let v6Port = (1...65_535).contains(ipv6Port) ? ipv6Port : port
-            guard (1...65_535).contains(v6Port) else { continue }
             var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             if getnameinfo(
                 sa,
@@ -2770,11 +2886,38 @@ func discoverLocalRemoteDesktopUdpCandidates(port: Int, ipv6Port: Int = 0, overl
             ) == 0 {
                 let rawIp = String(cString: hostBuf)
                 let clean = rawIp.split(separator: "%", maxSplits: 1).first.map(String.init) ?? rawIp
-                raw.append(RemoteDesktopUdpCandidate(address: clean, port: v6Port, family: "ipv6"))
+                let lower = clean.lowercased()
+                if isDarwinProxyTunAddress(ifName: ifName, ip: clean) { continue }
+                let isOverlay6 = isTunnelIf || lower.hasPrefix("fd7a:115c:a1e0:")
+                let baseV6Port = (1...65_535).contains(ipv6Port) ? ipv6Port : port
+                let chosenV6Port = (isOverlay6 && (1...65_535).contains(overlayIpv6Port)) ? overlayIpv6Port : baseV6Port
+                guard (1...65_535).contains(chosenV6Port) else { continue }
+                if v6ByIface[ifName] == nil {
+                    v6IfaceOrder.append(ifName)
+                    v6ByIface[ifName] = []
+                }
+                v6ByIface[ifName]?.append(RemoteDesktopUdpCandidate(address: clean, port: chosenV6Port, family: "ipv6"))
             }
         }
     }
-    return rankRemoteDesktopUdpCandidates(raw, allowLoopback: false, maxCount: 12)
+    for ifName in v6IfaceOrder {
+        guard let list = v6ByIface[ifName], !list.isEmpty else { continue }
+        if list.count <= 2 {
+            raw.append(contentsOf: list)
+        } else {
+            var picked = Set<String>()
+            func appendUnique(_ c: RemoteDesktopUdpCandidate) {
+                if picked.insert("\(c.address)|\(c.port)").inserted {
+                    raw.append(c)
+                }
+            }
+            if let last = list.last { appendUnique(last) }
+            if let first = list.first { appendUnique(first) }
+            for c in list where c.address.contains("::") { appendUnique(c) }
+            for c in list { appendUnique(c) }
+        }
+    }
+    return rankRemoteDesktopUdpCandidates(raw, allowLoopback: false, maxCount: 16)
 }
 
 private extension Array where Element == Int {
@@ -2906,12 +3049,15 @@ final class RemoteDesktopUdpClient {
     private var sock4: Int32 = -1
     private var overlaySock4: Int32 = -1
     private var sock6: Int32 = -1
+    private var overlaySock6: Int32 = -1
     private var boundPort4: Int = 0
     private var overlayBoundPort4: Int = 0
     private var boundPort6: Int = 0
+    private var overlayBoundPort6: Int = 0
     private var readSource4: DispatchSourceRead?
     private var overlayReadSource4: DispatchSourceRead?
     private var readSource6: DispatchSourceRead?
+    private var overlayReadSource6: DispatchSourceRead?
     private var candidateEndpoints: [UdpEndpoint] = []
     private var predictedEndpoints: [UdpEndpoint] = []
     private var verifiedPeer: UdpEndpoint?
@@ -2924,8 +3070,10 @@ final class RemoteDesktopUdpClient {
     private var lastPathSignature: String?
     private var reprobeWorkItem: DispatchWorkItem?
     private var advertisedLocalSignature: String?
-    private var pendingStunTx: [String: String] = [:]
-    private var srflxSamples: [(serverKey: String, ip: String, port: Int)] = []
+    private var pendingStunTx: [String: (serverKey: String, sendOrder: Int)] = [:]
+    private var srflxSamples: [(serverKey: String, ip: String, port: Int, sendOrder: Int)] = []
+    private var nextStunSendOrder: Int = 0
+    private var initialCandidateWaiters: [([RemoteDesktopUdpCandidate], String, Int?) -> Void] = []
     private var detectedNatKind: String = "unknown"
     private var detectedPortDelta: Int?
     private var pingCount = 0
@@ -3016,8 +3164,7 @@ final class RemoteDesktopUdpClient {
                 return
             }
             let hadSockets = !self.stopped && (self.sock4 >= 0 || self.sock6 >= 0)
-            guard !offer.candidates.isEmpty,
-                  let key = try? RemoteDesktopUdpPacket.symmetricKey(fromBase64URL: offer.sessionKey) else {
+            guard let key = try? RemoteDesktopUdpPacket.symmetricKey(fromBase64URL: offer.sessionKey) else {
                 return
             }
             self.activeOffer = offer
@@ -3075,16 +3222,27 @@ final class RemoteDesktopUdpClient {
                 self.stopped = false
                 self.bindSocketsOnQueue()
             }
-            if !self.srflxSamples.isEmpty || self.sock4 < 0 || maxWaitMs <= 0 {
+            if self.srflxSamples.count >= 2 || self.sock4 < 0 || maxWaitMs <= 0 {
                 completion(self.currentMergedCandidatesOnQueue(), self.detectedNatKind, self.detectedPortDelta)
                 return
             }
+            var completed = false
+            let finish: ([RemoteDesktopUdpCandidate], String, Int?) -> Void = { cands, kind, delta in
+                guard !completed else { return }
+                completed = true
+                completion(cands, kind, delta)
+            }
+            self.initialCandidateWaiters.append(finish)
             self.queue.asyncAfter(deadline: .now() + .milliseconds(maxWaitMs)) { [weak self] in
-                guard let self, !self.stopped else {
-                    completion([], "unknown", nil)
+                guard let self else {
+                    finish([], "unknown", nil)
                     return
                 }
-                completion(self.currentMergedCandidatesOnQueue(), self.detectedNatKind, self.detectedPortDelta)
+                guard !self.stopped else {
+                    finish([], "unknown", nil)
+                    return
+                }
+                finish(self.currentMergedCandidatesOnQueue(), self.detectedNatKind, self.detectedPortDelta)
             }
         }
     }
@@ -3239,13 +3397,21 @@ final class RemoteDesktopUdpClient {
         return false
     }
 
-    /// Queries the Darwin kernel routing table via a zero-packet UDP `connect()` probe first:
-    /// - If no `utun`/`tun`/`tap`/`ppp`/`ipsec` VPN owns the default route (standard user without VPN),
-    ///   returns `boundIfIndex = 0, needsOverlaySocket = false` so Darwin's native routing table handles multi-NIC cleanly!
-    /// - Only when a VPN tunnel hijacks the default route (e.g. Shadowrocket / Surge / Clash / Sing-box `utun`,
-    ///   or WireGuard / Corporate VPN), binds the primary socket via `IP_BOUND_IF` to the active physical
-    ///   `en*` / `pdp_ip*` interface while opening `overlaySock4` (`boundIfIndex = 0`) for VPN/overlay routes.
-    private static func detectPhysicalBindStrategy() -> (boundIfIndex: UInt32, needsOverlaySocket: Bool) {
+    private struct DarwinPhysicalBindStrategy {
+        let ipv4BoundIfIndex: UInt32
+        let ipv6BoundIfIndex: UInt32
+        let needsOverlaySocket: Bool
+        let needsOverlayIpv6Socket: Bool
+    }
+
+    /// Queries the Darwin kernel routing table via zero-packet UDPv4 & UDPv6 `connect()` probes:
+    /// - When a VPN tunnel (`utun*` from Shadowrocket / Surge / Clash / Sing-box / WireGuard) hijacks
+    ///   `0.0.0.0/1` or `2000::/3`, binds `sock4` via `IP_BOUND_IF` and `sock6` via `IPV6_BOUND_IF` (`125`)
+    ///   directly to the active physical `en*` / `pdp_ip*` interface while keeping unbound overlay sockets
+    ///   for Tailscale / corporate VPN candidates.
+    /// - When IPv4-only Wi-Fi (`en0`) lacks Global IPv6 while 5G Cellular (`pdp_ip*`) possesses Global IPv6,
+    ///   binds `sock6` via `IPV6_BOUND_IF` to `pdp_ip*` so Global IPv6 hole-punching rescues symmetric Wi-Fi NAT!
+    private static func detectPhysicalBindStrategy() -> DarwinPhysicalBindStrategy {
         var defaultRouteIp: String?
         for targetIp in ["223.5.5.5", "1.1.1.1"] {
             let probeFd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
@@ -3285,57 +3451,205 @@ final class RemoteDesktopUdpClient {
             }
         }
 
+        var defaultRouteIp6: String?
+        for targetIp6 in ["2400:3200::1", "2606:4700:4700::1111"] {
+            let probeFd6 = Darwin.socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
+            guard probeFd6 >= 0 else { continue }
+            defer { Darwin.close(probeFd6) }
+            var dst6 = sockaddr_in6()
+            dst6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            dst6.sin6_family = sa_family_t(AF_INET6)
+            dst6.sin6_port = UInt16(53).bigEndian
+            guard targetIp6.withCString({ inet_pton(AF_INET6, $0, &dst6.sin6_addr) }) == 1 else { continue }
+            let connected6 = withUnsafePointer(to: &dst6) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.connect(probeFd6, sa, socklen_t(MemoryLayout<sockaddr_in6>.size)) == 0
+                }
+            }
+            guard connected6 else { continue }
+            var local6 = sockaddr_in6()
+            var localLen6 = socklen_t(MemoryLayout<sockaddr_in6>.size)
+            let gotName6 = withUnsafeMutablePointer(to: &local6) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    getsockname(probeFd6, sa, &localLen6) == 0
+                }
+            }
+            guard gotName6 else { continue }
+            var hostBuf6 = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let gotIp6 = withUnsafePointer(to: &local6) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    getnameinfo(sa, localLen6, &hostBuf6, socklen_t(hostBuf6.count), nil, 0, NI_NUMERICHOST) == 0
+                }
+            }
+            if gotIp6 {
+                let raw6 = String(cString: hostBuf6)
+                let ip6 = (raw6.split(separator: "%", maxSplits: 1).first.map(String.init) ?? raw6).lowercased()
+                if !ip6.isEmpty && ip6 != "::" && ip6 != "::1" {
+                    defaultRouteIp6 = ip6
+                    break
+                }
+            }
+        }
+
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return (0, false) }
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else {
+            return DarwinPhysicalBindStrategy(
+                ipv4BoundIfIndex: 0,
+                ipv6BoundIfIndex: 0,
+                needsOverlaySocket: false,
+                needsOverlayIpv6Socket: false
+            )
+        }
         defer { freeifaddrs(ifaddrPtr) }
 
+        var proxyTunIfNames = Set<String>()
+        var scanCursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = scanCursor {
+            let entry = current.pointee
+            scanCursor = entry.ifa_next
+            let flags = Int32(entry.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0, let addr = entry.ifa_addr else { continue }
+            let name = String(cString: entry.ifa_name)
+            if isDarwinProxyTunInterfaceNameOnly(name) {
+                proxyTunIfNames.insert(name)
+                continue
+            }
+            let fam = Int32(addr.pointee.sa_family)
+            guard fam == AF_INET || fam == AF_INET6 else { continue }
+            var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                let rawIp = String(cString: hostBuf)
+                let clean = rawIp.split(separator: "%", maxSplits: 1).first.map(String.init) ?? rawIp
+                if isDarwinProxyTunAddress(ifName: name, ip: clean) {
+                    proxyTunIfNames.insert(name)
+                }
+            }
+        }
+
         var hasAnyTunnelUp = false
+        var hasOverlayIpv6 = false
         var defaultRouteIsTunnel = false
-        var bestPhysicalRank = Int.max
-        var bestPhysicalIndex: UInt32 = 0
+        var defaultRoute6IsTunnel = false
+        var physicalDefaultV4Index: UInt32 = 0
+        var physicalDefaultV6Index: UInt32 = 0
+        var bestPhysicalV4Rank = Int.max
+        var bestPhysicalV4Index: UInt32 = 0
+        var bestPhysicalV6Rank = Int.max
+        var bestPhysicalV6Index: UInt32 = 0
 
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
         while let current = cursor {
             let entry = current.pointee
             cursor = entry.ifa_next
             let flags = Int32(entry.ifa_flags)
-            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0,
-                  let addr = entry.ifa_addr, Int32(addr.pointee.sa_family) == AF_INET else {
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0, let addr = entry.ifa_addr else {
                 continue
             }
+            let fam = Int32(addr.pointee.sa_family)
+            guard fam == AF_INET || fam == AF_INET6 else { continue }
             let name = String(cString: entry.ifa_name)
+            if isDarwinVirtualBridgeInterfaceName(name) { continue }
             var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 else {
                 continue
             }
-            let ip = String(cString: hostBuf)
-            let isTunnel = isDarwinTunnelInterfaceName(name) || isDarwinProxyTunAddress(ifName: name, ip: ip) || isTailscaleIpv4(ip)
-            if isTunnel {
-                hasAnyTunnelUp = true
-                if ip == defaultRouteIp {
-                    defaultRouteIsTunnel = true
+            let rawIp = String(cString: hostBuf)
+            let ip = rawIp.split(separator: "%", maxSplits: 1).first.map(String.init) ?? rawIp
+
+            if fam == AF_INET {
+                let isTunnel = proxyTunIfNames.contains(name)
+                    || isDarwinTunnelInterfaceName(name)
+                    || isDarwinProxyTunAddress(ifName: name, ip: ip)
+                    || isTailscaleIpv4(ip)
+                if isTunnel {
+                    hasAnyTunnelUp = true
+                    if ip == defaultRouteIp {
+                        defaultRouteIsTunnel = true
+                    }
+                    continue
                 }
-                continue
-            }
-            guard classifyRemoteDesktopUdpIpv4(ip, allowLoopback: false) != nil else { continue }
-            // If the kernel default route already points to this physical interface and no tunnel hijacked default route, native bind is optimal!
-            if ip == defaultRouteIp {
-                return (0, false)
-            }
-            let rank = name.hasPrefix("en") ? 0 : (name.hasPrefix("pdp_ip") ? 1 : 2)
-            if rank < bestPhysicalRank {
+                guard classifyRemoteDesktopUdpIpv4(ip, allowLoopback: false) != nil else { continue }
                 let idx = if_nametoindex(entry.ifa_name)
-                if idx > 0 {
-                    bestPhysicalRank = rank
-                    bestPhysicalIndex = idx
+                if ip == defaultRouteIp && idx > 0 {
+                    physicalDefaultV4Index = idx
+                }
+                let rank = name.hasPrefix("en") ? 0 : (name.hasPrefix("pdp_ip") ? 1 : 2)
+                if rank < bestPhysicalV4Rank && idx > 0 {
+                    bestPhysicalV4Rank = rank
+                    bestPhysicalV4Index = idx
+                }
+            } else if fam == AF_INET6 {
+                let lower = ip.lowercased()
+                if lower == "::" || lower == "::1"
+                    || lower.hasPrefix("fe8") || lower.hasPrefix("fe9")
+                    || lower.hasPrefix("fea") || lower.hasPrefix("feb")
+                    || lower.hasPrefix("ff") || lower.hasPrefix("::ffff:") {
+                    continue
+                }
+                let isTunnel = proxyTunIfNames.contains(name)
+                    || isDarwinTunnelInterfaceName(name)
+                    || isDarwinProxyTunAddress(ifName: name, ip: lower)
+                if isTunnel {
+                    hasAnyTunnelUp = true
+                    if lower.hasPrefix("fd7a:115c:a1e0:") {
+                        hasOverlayIpv6 = true
+                    }
+                    if lower == defaultRouteIp6 {
+                        defaultRoute6IsTunnel = true
+                    }
+                    continue
+                }
+                if lower.hasPrefix("fc") || lower.hasPrefix("fd") || isBogusOrFakeDarwinGlobalIpv6(lower) {
+                    continue
+                }
+                guard lower.hasPrefix("2") || lower.hasPrefix("3") else { continue }
+                let idx = if_nametoindex(entry.ifa_name)
+                if lower == defaultRouteIp6 && idx > 0 {
+                    physicalDefaultV6Index = idx
+                }
+                let rank = name.hasPrefix("en") ? 0 : (name.hasPrefix("pdp_ip") ? 1 : 2)
+                if rank < bestPhysicalV6Rank && idx > 0 {
+                    bestPhysicalV6Rank = rank
+                    bestPhysicalV6Index = idx
                 }
             }
         }
 
-        if (defaultRouteIsTunnel || (defaultRouteIp == nil && hasAnyTunnelUp)) && bestPhysicalIndex > 0 {
-            return (bestPhysicalIndex, true)
+        let v4Bound: UInt32
+        let needsOv4: Bool
+        if physicalDefaultV4Index > 0 && !defaultRouteIsTunnel {
+            v4Bound = 0
+            needsOv4 = false
+        } else if (defaultRouteIsTunnel || (defaultRouteIp == nil && hasAnyTunnelUp)) && bestPhysicalV4Index > 0 {
+            v4Bound = bestPhysicalV4Index
+            needsOv4 = true
+        } else {
+            v4Bound = 0
+            needsOv4 = false
         }
-        return (0, false)
+
+        let v6Bound: UInt32
+        if bestPhysicalV6Index > 0 {
+            if defaultRoute6IsTunnel || (defaultRouteIp6 == nil && hasAnyTunnelUp) || v4Bound > 0 {
+                // VPN `utun*` is active (hijacking `2000::/3` or `0.0.0.0/1`): bind `sock6` via `IPV6_BOUND_IF`
+                // directly to the physical Global-IPv6 interface (`en*` or `pdp_ip*`) so IPv6 never leaks into `utun*`!
+                v6Bound = bestPhysicalV6Index
+            } else if physicalDefaultV6Index == 0 && physicalDefaultV4Index > 0 && bestPhysicalV6Index != physicalDefaultV4Index {
+                // Primary IPv4 interface (e.g. IPv4-only Wi-Fi `en0`) has no IPv6 route while Cellular (`pdp_ip*`) has Global IPv6!
+                v6Bound = bestPhysicalV6Index
+            } else {
+                v6Bound = 0
+            }
+        } else {
+            v6Bound = 0
+        }
+
+        return DarwinPhysicalBindStrategy(
+            ipv4BoundIfIndex: v4Bound,
+            ipv6BoundIfIndex: v6Bound,
+            needsOverlaySocket: needsOv4,
+            needsOverlayIpv6Socket: v6Bound > 0 && hasOverlayIpv6
+        )
     }
 
     private func bindOneSocket(isIPv6: Bool, boundIfIndex: UInt32 = 0) -> (fd: Int32, port: Int, source: DispatchSourceRead)? {
@@ -3351,6 +3665,10 @@ final class RemoteDesktopUdpClient {
         _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
         if isIPv6 {
             _ = setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, socklen_t(MemoryLayout<Int32>.size))
+            if boundIfIndex > 0 {
+                var ifIdx = boundIfIndex
+                _ = setsockopt(fd, IPPROTO_IPV6, kDarwinIpv6BoundIf, &ifIdx, socklen_t(MemoryLayout<UInt32>.size))
+            }
         } else if boundIfIndex > 0 {
             var ifIdx = boundIfIndex
             _ = setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifIdx, socklen_t(MemoryLayout<UInt32>.size))
@@ -3421,15 +3739,16 @@ final class RemoteDesktopUdpClient {
         teardownSocketsOnQueue()
         pendingStunTx.removeAll()
         srflxSamples.removeAll()
+        nextStunSendOrder = 0
         detectedNatKind = "unknown"
         detectedPortDelta = nil
 
         let strategy = Self.detectPhysicalBindStrategy()
-        if let b4 = bindOneSocket(isIPv6: false, boundIfIndex: strategy.boundIfIndex) {
+        if let b4 = bindOneSocket(isIPv6: false, boundIfIndex: strategy.ipv4BoundIfIndex) {
             sock4 = b4.fd
             boundPort4 = b4.port
             readSource4 = b4.source
-        } else if strategy.boundIfIndex > 0, let fallback4 = bindOneSocket(isIPv6: false, boundIfIndex: 0) {
+        } else if strategy.ipv4BoundIfIndex > 0, let fallback4 = bindOneSocket(isIPv6: false, boundIfIndex: 0) {
             sock4 = fallback4.fd
             boundPort4 = fallback4.port
             readSource4 = fallback4.source
@@ -3439,10 +3758,19 @@ final class RemoteDesktopUdpClient {
             overlayBoundPort4 = ov4.port
             overlayReadSource4 = ov4.source
         }
-        if let b6 = bindOneSocket(isIPv6: true) {
+        if let b6 = bindOneSocket(isIPv6: true, boundIfIndex: strategy.ipv6BoundIfIndex) {
             sock6 = b6.fd
             boundPort6 = b6.port
             readSource6 = b6.source
+        } else if strategy.ipv6BoundIfIndex > 0, let fallback6 = bindOneSocket(isIPv6: true, boundIfIndex: 0) {
+            sock6 = fallback6.fd
+            boundPort6 = fallback6.port
+            readSource6 = fallback6.source
+        }
+        if strategy.needsOverlayIpv6Socket, let ov6 = bindOneSocket(isIPv6: true, boundIfIndex: 0) {
+            overlaySock6 = ov6.fd
+            overlayBoundPort6 = ov6.port
+            overlayReadSource6 = ov6.source
         }
 
         emitLocalCandidatesIfChanged()
@@ -3453,7 +3781,8 @@ final class RemoteDesktopUdpClient {
         var merged = discoverLocalRemoteDesktopUdpCandidates(
             port: boundPort4,
             ipv6Port: boundPort6,
-            overlayPort: overlayBoundPort4
+            overlayPort: overlayBoundPort4,
+            overlayIpv6Port: overlayBoundPort6
         )
         var seen = Set(merged.map { "\($0.family)|\($0.address)|\($0.port)" })
         for sample in srflxSamples {
@@ -3577,39 +3906,55 @@ final class RemoteDesktopUdpClient {
     }
 
     private func sendStunTierAsync(targets: [(host: String, port: UInt16)], tierTag: String, expectedPort4: Int) {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            var resolvedStuns: [(key: String, endpoint: UdpEndpoint)] = []
-            for srv in targets {
-                if let ip = Self.resolveNonFakeStunIpv4(host: srv.host, port: srv.port),
-                   let ep = Self.makeEndpoint(ip: ip, port: Int(srv.port)) {
-                    resolvedStuns.append(("\(tierTag)|\(srv.host):\(srv.port)", ep))
+        for (idx, srv) in targets.enumerated() {
+            let orderOffset = (tierTag == "t0" ? 0 : 100) + idx + 1
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard let ip = Self.resolveNonFakeStunIpv4(host: srv.host, port: srv.port),
+                      let ep = Self.makeEndpoint(ip: ip, port: Int(srv.port)) else {
+                    return
                 }
-            }
-            guard !resolvedStuns.isEmpty else { return }
-            self?.queue.async { [weak self] in
-                guard let self, !self.stopped, self.sock4 >= 0, self.boundPort4 == expectedPort4 else { return }
-                for item in resolvedStuns {
+                let serverKey = "\(tierTag)|\(srv.host):\(srv.port)"
+                self?.queue.async { [weak self] in
+                    guard let self, !self.stopped, self.sock4 >= 0, self.boundPort4 == expectedPort4 else { return }
+                    self.nextStunSendOrder += 1
+                    let sendOrder = orderOffset * 1000 + self.nextStunSendOrder
                     let (pkt, txHex) = RemoteDesktopStunCodec.encodeBindingRequest()
-                    self.pendingStunTx[txHex] = item.key
-                    self.sendRaw(pkt, to: item.endpoint)
+                    self.pendingStunTx[txHex] = (serverKey: serverKey, sendOrder: sendOrder)
+                    self.sendRaw(pkt, to: ep)
                 }
             }
         }
     }
 
     private func resolveOfferEndpointsOnQueue(offer: RemoteDesktopUdpOffer) {
-        let sorted = rankRemoteDesktopUdpCandidates(offer.candidates, allowLoopback: true, maxCount: 12)
+        let sorted = rankRemoteDesktopUdpCandidates(offer.candidates, allowLoopback: true, maxCount: 16)
         candidateEndpoints = sorted.compactMap { Self.makeEndpoint(ip: $0.address, port: $0.port) }
         predictedEndpoints.removeAll()
+        guard detectedNatKind != "hard_sym" else { return }
+        let publicBaseCand = sorted.last(where: { $0.family == "ipv4" && !Self.isPrivateOrOverlayIpv4($0.address) })
+        let fallbackBaseCand = sorted.last(where: { $0.family == "ipv4" })
         if offer.natKind == "easy_sym",
            let delta = offer.portDelta,
            delta != 0,
-           abs(delta) <= 16,
-           detectedNatKind != "hard_sym",
-           let baseCand = sorted.last(where: { $0.family == "ipv4" }) {
+           abs(delta) <= 64,
+           let baseCand = publicBaseCand ?? fallbackBaseCand {
+            var seenPorts = Set(candidateEndpoints.filter { !$0.isIPv6 && $0.address == baseCand.address }.map { Int($0.port) })
             for k in 1...16 {
                 let p = baseCand.port + delta * k
-                if (1024...65_535).contains(p), let ep = Self.makeEndpoint(ip: baseCand.address, port: p) {
+                if (1024...65_535).contains(p),
+                   seenPorts.insert(p).inserted,
+                   let ep = Self.makeEndpoint(ip: baseCand.address, port: p) {
+                    predictedEndpoints.append(ep)
+                }
+            }
+        } else if (offer.natKind == nil || offer.natKind == "unknown" || offer.natKind == "hard_sym"),
+                  let baseCand = publicBaseCand {
+            var seenPorts = Set(candidateEndpoints.filter { !$0.isIPv6 && $0.address == baseCand.address }.map { Int($0.port) })
+            for off in [1, 2, 3, 4, 5, 6, -1, -2] {
+                let p = baseCand.port + off
+                if (1024...65_535).contains(p),
+                   seenPorts.insert(p).inserted,
+                   let ep = Self.makeEndpoint(ip: baseCand.address, port: p) {
                     predictedEndpoints.append(ep)
                 }
             }
@@ -3739,14 +4084,23 @@ final class RemoteDesktopUdpClient {
     }
 
     private func fdsForEndpoint(_ endpoint: UdpEndpoint, isProbing: Bool) -> [Int32] {
-        if endpoint.isIPv6 {
-            return sock6 >= 0 ? [sock6] : []
-        }
         if !isProbing, let peer = verifiedPeer, peer == endpoint, verifiedSockFd >= 0 {
             return [verifiedSockFd]
         }
+        if endpoint.isIPv6 {
+            let lower6 = endpoint.address.lowercased()
+            if overlaySock6 >= 0 {
+                if lower6 == "::1" || lower6.hasPrefix("fd7a:115c:a1e0:") {
+                    return [overlaySock6]
+                }
+                if isProbing && (lower6.hasPrefix("fc") || lower6.hasPrefix("fd")) {
+                    return sock6 >= 0 ? [sock6, overlaySock6] : [overlaySock6]
+                }
+            }
+            return sock6 >= 0 ? [sock6] : (overlaySock6 >= 0 ? [overlaySock6] : [])
+        }
         if overlaySock4 >= 0 {
-            if Self.isTailscaleIpv4(endpoint.address) {
+            if endpoint.address.hasPrefix("127.") || Self.isTailscaleIpv4(endpoint.address) {
                 return [overlaySock4]
             }
             // Happy-Eyeballs dual-path probe for RFC1918 private addresses: covers both physical Wi-Fi/Campus-L3
@@ -3791,6 +4145,9 @@ final class RemoteDesktopUdpClient {
         }
         if sock6 >= 0 {
             applySocketSteadyQos(fd: sock6, isIPv6: true, enableCs4: false)
+        }
+        if overlaySock6 >= 0 {
+            applySocketSteadyQos(fd: overlaySock6, isIPv6: true, enableCs4: false)
         }
         let hadElevatedMtu = verifiedMaxDatagramBytes > RemoteDesktopUdpPacket.maxDatagramBytes
         verifiedMaxDatagramBytes = RemoteDesktopUdpPacket.maxDatagramBytes
@@ -3888,6 +4245,14 @@ final class RemoteDesktopUdpClient {
               !qosProbeStarted,
               baselineBeRttMs != nil,
               let peer = verifiedPeer else {
+            return
+        }
+        let viaOverlay = (overlaySock4 >= 0 && verifiedSockFd == overlaySock4)
+            || (overlaySock6 >= 0 && verifiedSockFd == overlaySock6)
+        guard isPhysicalLanUdpPeer(address: peer.address, viaOverlaySocket: viaOverlay) else {
+            // Only mark DSCP CS4 (0x80) for local Wi-Fi WMM AC_VI on physical LAN peers;
+            // campus switches and carrier WAN routers frequently CAR-police CS4 bursts while passing 68B probes.
+            qosProbeStarted = true
             return
         }
         qosProbeStarted = true
@@ -4080,9 +4445,11 @@ final class RemoteDesktopUdpClient {
     private func handleDatagram(_ data: Data, from sender: UdpEndpoint, viaFd: Int32) {
         if RemoteDesktopStunCodec.isStunDatagram(data) {
             if let stun = RemoteDesktopStunCodec.decodeBindingResponse(data),
-               let srvKey = pendingStunTx.removeValue(forKey: stun.txHex) {
+               let pendingMeta = pendingStunTx.removeValue(forKey: stun.txHex) {
+                let srvKey = pendingMeta.serverKey
                 srflxSamples.removeAll { $0.serverKey == srvKey }
-                srflxSamples.append((srvKey, stun.address, stun.port))
+                srflxSamples.append((srvKey, stun.address, stun.port, pendingMeta.sendOrder))
+                srflxSamples.sort { $0.sendOrder < $1.sendOrder }
                 let tierPrefix = srvKey.split(separator: "|", maxSplits: 1).first.map(String.init) ?? "t0"
                 let sameTier = srflxSamples.filter { $0.serverKey.hasPrefix("\(tierPrefix)|") }
                 let samplePool = sameTier.count >= 2 ? sameTier : Array(srflxSamples)
@@ -4095,6 +4462,14 @@ final class RemoteDesktopUdpClient {
                     resolveOfferEndpointsOnQueue(offer: offer)
                 }
                 emitLocalCandidatesIfChanged()
+                if srflxSamples.count >= 2 && !initialCandidateWaiters.isEmpty {
+                    let waiters = initialCandidateWaiters
+                    initialCandidateWaiters.removeAll()
+                    let merged = currentMergedCandidatesOnQueue()
+                    for w in waiters {
+                        w(merged, detectedNatKind, detectedPortDelta)
+                    }
+                }
             }
             return
         }
@@ -4308,7 +4683,7 @@ final class RemoteDesktopUdpClient {
                 resetPathOptimizationsOnQueue(notifyBaseline: true)
             }
             peerActivatedAtNs = nowNs
-            let viaOverlay = (overlaySock4 >= 0 && viaFd == overlaySock4)
+            let viaOverlay = (overlaySock4 >= 0 && viaFd == overlaySock4) || (overlaySock6 >= 0 && viaFd == overlaySock6)
             onPeerLanChanged?(isPhysicalLanUdpPeer(address: sender.address, viaOverlaySocket: viaOverlay))
         }
         guard becameActive else { return }
@@ -4330,9 +4705,11 @@ final class RemoteDesktopUdpClient {
         sock4 = -1
         overlaySock4 = -1
         sock6 = -1
+        overlaySock6 = -1
         boundPort4 = 0
         overlayBoundPort4 = 0
         boundPort6 = 0
+        overlayBoundPort6 = 0
         if let s4 = readSource4 {
             readSource4 = nil
             s4.cancel()
@@ -4344,6 +4721,17 @@ final class RemoteDesktopUdpClient {
         if let s6 = readSource6 {
             readSource6 = nil
             s6.cancel()
+        }
+        if let ov6 = overlayReadSource6 {
+            overlayReadSource6 = nil
+            ov6.cancel()
+        }
+        if !initialCandidateWaiters.isEmpty {
+            let waiters = initialCandidateWaiters
+            initialCandidateWaiters.removeAll()
+            for w in waiters {
+                w([], "unknown", nil)
+            }
         }
         flushAllHeldFrames()
     }

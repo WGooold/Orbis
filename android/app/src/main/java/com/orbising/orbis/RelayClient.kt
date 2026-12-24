@@ -172,6 +172,7 @@ class RelayClient internal constructor(
     private val json: Json = Json { ignoreUnknownKeys = true },
     private val socketFactory: (Request, RelaySocketListener) -> RelaySocketConnection = { request, listener -> RelaySocket(http, request, listener) },
     private val bindPhysicalSocket: ((DatagramSocket) -> Boolean)? = null,
+    private val bindPhysicalIpv6Socket: ((DatagramSocket) -> Boolean)? = null,
     private val resolveOnPhysicalNetwork: ((String) -> InetAddress?)? = null,
 ) {
     private val consentHttp = http.newBuilder().followRedirects(false).followSslRedirects(false).build()
@@ -331,6 +332,7 @@ class RelayClient internal constructor(
             relayUrl = currentRelayUrl,
             supportsDplpmtud = sessionP2pDplpmtudSupported,
             bindPhysicalSocket = bindPhysicalSocket,
+            bindPhysicalIpv6Socket = bindPhysicalIpv6Socket,
             resolveOnPhysicalNetwork = resolveOnPhysicalNetwork,
             sendRelaySignaling = { sig ->
                 if (e2e === state) {

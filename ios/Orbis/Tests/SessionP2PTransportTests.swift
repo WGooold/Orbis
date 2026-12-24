@@ -670,4 +670,67 @@ struct SessionP2PTransportTests {
         #expect(emittedReason == "timeout")
         #expect(notifiedDown)
     }
+
+    @Test("Rejects Clash/Shadowrocket Fake-IPv6 prefixes, ranks Global Unicast IPv6 at rank=2, and gates DSCP CS4 to physical LAN")
+    func fakeIpv6FilteringGlobalIpv6RankAndLanQosGate() {
+        #expect(isBogusOrFakeDarwinGlobalIpv6("2001:2::1234"))
+        #expect(isBogusOrFakeDarwinGlobalIpv6("2001:0002:0000:0001::1"))
+        #expect(isBogusOrFakeDarwinGlobalIpv6("2001:db8:abcd::1"))
+        #expect(isBogusOrFakeDarwinGlobalIpv6("2001:0:4136:e378::1"))
+        #expect(isBogusOrFakeDarwinGlobalIpv6("2002:c0a8:101::1"))
+        #expect(isBogusOrFakeDarwinGlobalIpv6("64:ff9b::1.1.1.1"))
+        #expect(!isBogusOrFakeDarwinGlobalIpv6("240c:c983:5:174:59d2:3e04:123b:2ca0"))
+        #expect(!isBogusOrFakeDarwinGlobalIpv6("2409:8900:1b20::88"))
+
+        let ranked = rankRemoteDesktopUdpCandidates([
+            RemoteDesktopUdpCandidate(address: "198.18.0.1", port: 5000, family: "ipv4"),
+            RemoteDesktopUdpCandidate(address: "2001:2::99", port: 5000, family: "ipv6"),
+            RemoteDesktopUdpCandidate(address: "fdfe:dcba:9876::1", port: 5000, family: "ipv6"),
+            RemoteDesktopUdpCandidate(address: "221.218.44.10", port: 41000, family: "ipv4"),
+            RemoteDesktopUdpCandidate(address: "100.86.157.85", port: 5000, family: "ipv4"),
+            RemoteDesktopUdpCandidate(address: "240c:c983:5:174:59d2:3e04:123b:2ca0", port: 5006, family: "ipv6"),
+            RemoteDesktopUdpCandidate(address: "192.168.1.106", port: 5000, family: "ipv4"),
+        ], allowLoopback: false)
+
+        let addrs = ranked.map(\.address)
+        #expect(addrs == [
+            "192.168.1.106",
+            "240c:c983:5:174:59d2:3e04:123b:2ca0",
+            "100.86.157.85",
+            "221.218.44.10",
+        ])
+
+        // Physical LAN check used to restrict DSCP CS4 (0x80) strictly to non-overlay physical LAN
+        #expect(isPhysicalLanUdpPeer(address: "192.168.1.106", viaOverlaySocket: false))
+        #expect(!isPhysicalLanUdpPeer(address: "192.168.1.106", viaOverlaySocket: true))
+        #expect(!isPhysicalLanUdpPeer(address: "100.86.157.85", viaOverlaySocket: false))
+        #expect(!isPhysicalLanUdpPeer(address: "221.218.44.10", viaOverlaySocket: false))
+        #expect(!isPhysicalLanUdpPeer(address: "240c:c983:5:174::1", viaOverlaySocket: false))
+    }
+
+    @Test("P2PSessionTransport never emits host.p2p.candidates before host.p2p.open")
+    @MainActor
+    func p2pSessionTransportOrdersOpenBeforeCandidates() async throws {
+        let transport = P2PSessionTransport(
+            hostId: "host-order-check",
+            deviceId: "dev-order-check",
+            root: Data(repeating: 0x42, count: 32),
+            relayUrl: nil,
+            supportsDplpmtud: true
+        )
+        var signalTypes: [String] = []
+        transport.sendRelaySignaling = { msg in
+            if let t = msg["type"] as? String {
+                signalTypes.append(t)
+            }
+        }
+        transport.start()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !signalTypes.contains("host.p2p.open") && ContinuousClock.now < deadline {
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        transport.close()
+        let firstOpenIdx = signalTypes.firstIndex(of: "host.p2p.open")
+        #expect(firstOpenIdx == 0)
+    }
 }
