@@ -981,8 +981,8 @@ internal fun RuntimeSummary.carryingComposerStatus(previous: RuntimeSummary?): R
         permissions = null,
         permissionManagement = sameSession?.permissionManagement,
         steerSupported = steerSupported ?: sameSession?.steerSupported,
-        // This reserved Host route establishes OpenClaw identity before the model read.
-        agentKind = sameSession?.agentKind ?: agentKind.takeIf { it == "openclaw" && runtimeId.startsWith("openclaw:") || it == AGY_KIND && runtimeId.startsWith("$AGY_KIND:") || it == AGY_DESKTOP_KIND && runtimeId.startsWith("agy-desktop:") },
+        // This reserved Host route establishes OpenClaw/AGY/GeminiWeb identity before the model read.
+        agentKind = sameSession?.agentKind ?: agentKind.takeIf { it == "openclaw" && runtimeId.startsWith("openclaw:") || it == AGY_KIND && runtimeId.startsWith("$AGY_KIND:") || it == AGY_DESKTOP_KIND && runtimeId.startsWith("agy-desktop:") || it == GEMINI_WEB_KIND && runtimeId.startsWith("gemini-web:") },
         domainAvailability = sameSession?.domainAvailability.orEmpty(),
     )
 }
@@ -4261,5 +4261,6 @@ internal fun RuntimeSummary.withNamespacedAgentKind(): RuntimeSummary = when {
     runtimeId.startsWith("openclaw:") -> copy(agentKind = "openclaw")
     runtimeId.startsWith("$AGY_KIND:") -> copy(agentKind = AGY_KIND)
     runtimeId.startsWith("agy-desktop:") -> copy(agentKind = AGY_DESKTOP_KIND)
+    runtimeId.startsWith("gemini-web:") -> copy(agentKind = GEMINI_WEB_KIND)
     else -> this
 }

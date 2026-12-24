@@ -3985,7 +3985,16 @@ internal fun ChatScreen(
                         if (!matchesSelectedSlashCommand(value.text, selectedSlashCommandName)) {
                             selectedSlashCommandName = null
                         }
-                        if (triggerIndex != null && !computerPathPickerOpen && state.e2eReady) {
+                        if (selectedSlashCommandName == null && value.text.startsWith("/")) {
+                            val trimmed = value.text.trim()
+                            slashCommands.firstOrNull { cmd ->
+                                cmd.name != "tree" && (value.text.startsWith("/${cmd.name} ") || (trimmed == "/${cmd.name}" && cmd.argument == null))
+                            }?.let { matched ->
+                                selectedSlashCommandName = matched.name
+                            }
+                        }
+                        val geminiWebComposer = (runtime?.agentKind ?: state.launchPage?.agentKind) == GEMINI_WEB_KIND
+                        if (triggerIndex != null && !value.text.trimStart().startsWith("/") && !geminiWebComposer && !computerPathPickerOpen && state.e2eReady) {
                             pendingPathTriggerIndex = triggerIndex
                             restoreComposerFocus = true
                             computerPathPickerOpen = true
