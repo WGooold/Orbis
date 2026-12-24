@@ -4431,8 +4431,11 @@ internal class HostConnection(
     }
 
     internal fun setTransferFeedbackScope(downloads: Boolean, uploadIds: Set<String>) { transferFeedbackScope = TransferFeedbackScope(downloads, uploadIds) }
-    fun setFeedbackVisible(visible: Boolean) {
-        relay.setForegroundActive(visible)
+    fun setAppForeground(foreground: Boolean) {
+        relay.setForegroundActive(foreground)
+    }
+    fun setFeedbackVisible(visible: Boolean, appForeground: Boolean = visible) {
+        relay.setForegroundActive(appForeground)
         if (!visible) {
             browserPreview.close()
             if (remoteDesktop.hasActiveOrPendingSession()) {
@@ -5352,8 +5355,9 @@ internal class HostConnection(
                     ) {
                         refreshSessions()
                         // 诊断目录只在连接建立时读一次：它是目录，不是需要跟帧的东西。
-                        refreshHostModel()
-                        mutableState.value.runtimes.keys.forEach { refreshAgentModel(it) }
+                        // 强制重读（force = true）：避免 onE2eStateChanged(true) 在协商前抢先注册的读订阅把协商后新 modelEpoch / supportsCatalogScope 的重读挡掉。
+                        refreshHostModel(force = true)
+                        mutableState.value.runtimes.keys.forEach { refreshAgentModel(it, force = true) }
                         autoResumeDownloads()
                     }
                     if (sessionEvent?.get("type")?.jsonPrimitive?.contentOrNull == "session.patch") forgetEvictedHistory()

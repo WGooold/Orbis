@@ -3420,6 +3420,7 @@ export class HostService {
           // 只标记对端缺席：停掉这条路的 RTT 探针（否则每两秒换回一条回绝），
           // 日志每段离线只报一次；手机在中继上重新发来任何帧即解除。
           const freshAbsence = this.#links.get(targetDeviceId)?.markPeerAbsent("relay") ?? false;
+          this.#sessionP2pManager.handleRelayPeerAbsent(targetDeviceId);
           if (failed > 0 || freshAbsence) {
             this.#options.log?.(`设备 ${targetDeviceId} 不在中继上${failed > 0 ? `：终止 ${failed} 条下载` : ""}`);
           }
@@ -6535,11 +6536,13 @@ export class HostService {
         !!previous?.has(AGENT_ENABLEMENT_REVIEW_FEATURE) !== message.features.includes(AGENT_ENABLEMENT_REVIEW_FEATURE) ||
         !!previous?.has(DEVICE_FEATURE_OPENCLAW) !== message.features.includes(DEVICE_FEATURE_OPENCLAW) ||
         !!previous?.has(DEVICE_FEATURE_AGY) !== message.features.includes(DEVICE_FEATURE_AGY) ||
-        !!previous?.has(DEVICE_FEATURE_AGY_DESKTOP) !== message.features.includes(DEVICE_FEATURE_AGY_DESKTOP));
+        !!previous?.has(DEVICE_FEATURE_AGY_DESKTOP) !== message.features.includes(DEVICE_FEATURE_AGY_DESKTOP) ||
+        !!previous?.has(DEVICE_FEATURE_GEMINI_WEB) !== message.features.includes(DEVICE_FEATURE_GEMINI_WEB));
       this.#deviceFeatures.set(deviceId, new Set(message.features.filter(feature =>
         (feature !== HOST_FEATURE_BOT_SCHEDULES || this.#options.botManager !== undefined) &&
         (feature !== DEVICE_FEATURE_AGY || this.#options.createAgyRuntime !== undefined) &&
         (feature !== DEVICE_FEATURE_AGY_DESKTOP || this.#agyDesktopConfigured()) &&
+        (feature !== DEVICE_FEATURE_GEMINI_WEB || this.#geminiWebConfigured()) &&
         (feature !== DEVICE_FEATURE_KIMI_CODE || this.#kimi[KIMI_KIND] !== undefined || this.#options.createKimiCodeRuntime !== undefined) &&
         (feature !== DEVICE_FEATURE_KIMI_CODE_DESKTOP || this.#kimi[KIMI_DESKTOP_KIND] !== undefined || this.#options.createKimiCodeRuntime !== undefined && this.#options.kimiCodeDesktopSupported === true))));
       const hadClaudeSendNow = previous?.has(DEVICE_FEATURE_CLAUDE_SEND_NOW) ?? false;

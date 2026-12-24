@@ -487,9 +487,9 @@ final class HostConnection: ObservableObject {
     }
     func dismissFeedbackBanner() { feedback.dismissBanner() }
     func dismissFeedbackToast() { toastTimeout?.cancel(); toastTimeout = nil; feedback.dismissToast() }
-    func setFeedbackForeground(_ active: Bool) {
+    func setFeedbackForeground(_ active: Bool, appForeground: Bool? = nil) {
         feedback.setForeground(active)
-        transport.setForegroundActive(active)
+        transport.setForegroundActive(appForeground ?? active)
         if !active { transfers.browserPreview.close(); toastTimeout?.cancel(); toastTimeout = nil }
     }
     func clearFeedbackScope(preservingConnectionConditions: Bool = false) {

@@ -154,6 +154,7 @@ final class OrbisStore: ObservableObject {
             self.chatScreens.refresh()
         }
         connections[pairing.hostId] = connection
+        connection.setFeedbackForeground(feedbackForeground && pairing.hostId == selectedHostId, appForeground: feedbackForeground)
         observations[pairing.hostId] = connection.objectWillChange.sink { [weak self] _ in self?.publishChanges(hostId: pairing.hostId) }
         if connect { started.insert(pairing.hostId); connection.connect(hostId: pairing.hostId) }
     }
@@ -234,7 +235,7 @@ final class OrbisStore: ObservableObject {
             activeConnection.cancelQueuedAgentDial()
             activeConnection.transfers.browserPreview.close()
             activeConnection.toolContent.close(); activeConnection.turnFileChanges.closeViewer()
-            activeConnection.clearFeedbackScope(preservingConnectionConditions: true); activeConnection.setFeedbackForeground(false)
+            activeConnection.clearFeedbackScope(preservingConnectionConditions: true); activeConnection.setFeedbackForeground(false, appForeground: feedbackForeground)
             connections[hostId]?.clearFeedbackScope(preservingConnectionConditions: true)
         }
         selectedHostId = hostId; pairingError = nil
@@ -348,8 +349,8 @@ final class OrbisStore: ObservableObject {
     private var feedbackForeground = true
     func setFeedbackForeground(_ active: Bool) {
         feedbackForeground = active
-        for (id, connection) in connections { connection.setFeedbackForeground(active && id == selectedHostId) }
-        emptyConnection.setFeedbackForeground(active && selectedHostId == nil)
+        for (id, connection) in connections { connection.setFeedbackForeground(active && id == selectedHostId, appForeground: active) }
+        emptyConnection.setFeedbackForeground(active && selectedHostId == nil, appForeground: active)
     }
     var isSyncing: Bool { activeConnection.isSyncing }
     var activatingSessionId: String? { activeConnection.activatingSessionId }

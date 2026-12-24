@@ -24,6 +24,7 @@ import {
 } from "./remote-desktop-udp.js";
 
 export const DEFAULT_SESSION_P2P_IDLE_LIVENESS_MS = 6_000;
+export const DEFAULT_SESSION_P2P_HANDSHAKE_TIMEOUT_MS = 10_000;
 export const DEFAULT_SESSION_P2P_ACTIVE_STALL_MS = 2_400;
 export const DEFAULT_SESSION_P2P_STALL_WINDOW_MS = 60_000;
 export const DEFAULT_SESSION_P2P_STALL_COOLDOWN_MS = 120_000;
@@ -69,6 +70,8 @@ export interface SessionP2pManagerOptions {
     RemoteDesktopUdpTransportOptions,
     "onActivated" | "onFallback" | "onCandidatesUpdated" | "onKcpPacket"
   >;
+  /** Maximum ms to wait for an incoming `HS1` over KCP before reaping un-established UDP sockets (default 10_000). */
+  handshakeTimeoutMs?: number;
   /** Injectable clock for deterministic liveness testing. */
   now?: () => number;
   /** Optional diagnostic logger. */
@@ -85,6 +88,7 @@ interface ActiveSessionP2pEntry {
   readonly sink: PathSink;
   protocolVersion: RelayWireProtocolVersion | undefined;
   firstHandshakeSeen: boolean;
+  handshakeTimer: ReturnType<typeof setTimeout> | undefined;
   drainListener: (() => void) | undefined;
   tickTimer: ReturnType<typeof setInterval> | undefined;
   lastKcpInboundAt: number;
@@ -285,12 +289,24 @@ export class SessionP2pManager {
       sink,
       protocolVersion: undefined,
       firstHandshakeSeen: false,
+      handshakeTimer: undefined,
       drainListener: undefined,
       tickTimer: undefined,
       lastKcpInboundAt: this.#now(),
       outboundStallSince: undefined,
       closed: false,
     };
+    const handshakeTimeoutMs = Math.max(
+      250,
+      this.#options.handshakeTimeoutMs ?? DEFAULT_SESSION_P2P_HANDSHAKE_TIMEOUT_MS,
+    );
+    const handshakeTimer = setTimeout(() => {
+      if (!entry.closed && !entry.firstHandshakeSeen) {
+        this.#destroyEntry(deviceId, entry, true, "timeout", false);
+      }
+    }, handshakeTimeoutMs);
+    handshakeTimer.unref?.();
+    entry.handshakeTimer = handshakeTimer;
     entryRef = entry;
     this.#sessions.set(deviceId, entry);
 
@@ -365,6 +381,17 @@ export class SessionP2pManager {
     }
     this.#generations.set(deviceId, (this.#generations.get(deviceId) ?? 0) + 1);
     this.#destroyEntry(deviceId, undefined, true);
+  }
+
+  /**
+   * Cleans up un-established (`!firstHandshakeSeen`) P2P UDP sockets immediately when Relay reports
+   * `device_offline`, while preserving any already-established direct P2P session across Relay blips.
+   */
+  handleRelayPeerAbsent(deviceId: string): void {
+    const entry = this.#sessions.get(deviceId);
+    if (entry && !entry.closed && !entry.firstHandshakeSeen) {
+      this.#destroyEntry(deviceId, entry, true);
+    }
   }
 
   closeAll(): void {
@@ -458,6 +485,10 @@ export class SessionP2pManager {
           return;
         }
         entry.firstHandshakeSeen = true;
+        if (entry.handshakeTimer !== undefined) {
+          clearTimeout(entry.handshakeTimer);
+          entry.handshakeTimer = undefined;
+        }
       } else if (envelope.hdr.from !== entry.deviceId) {
         this.#destroyEntry(entry.deviceId, entry, true);
         return;
@@ -542,6 +573,10 @@ export class SessionP2pManager {
     current.closed = true;
     this.#oversizedStepDownSince.delete(current);
     current.drainListener = undefined;
+    if (current.handshakeTimer !== undefined) {
+      clearTimeout(current.handshakeTimer);
+      current.handshakeTimer = undefined;
+    }
     if (current.tickTimer !== undefined) {
       clearInterval(current.tickTimer);
       current.tickTimer = undefined;

@@ -1423,7 +1423,7 @@ export const DeviceE2ePayloadSchema = z.discriminatedUnion("type", [
   MenuOptionsRequestSchema,
   z.strictObject({ type: z.literal("notification.sync"), protocolVersion: z.literal(PROTOCOL_VERSION), runtimeId: z.string().min(1).max(256) }),
   z.strictObject({ type: z.literal("notification.dismiss"), protocolVersion: z.literal(PROTOCOL_VERSION), hostEpoch: z.string().min(1).max(256), runtimeId: z.string().min(1).max(256), notificationId: z.string().min(1).max(256) }),
-  z.strictObject({ type: z.literal("device.features"), protocolVersion: z.literal(PROTOCOL_VERSION), features: z.array(DeviceFeatureSchema).max(32) }),
+  z.strictObject({ type: z.literal("device.features"), protocolVersion: z.literal(PROTOCOL_VERSION), features: z.array(DeviceFeatureSchema).max(128) }),
   z.strictObject({
     type: z.literal("device.version.report"),
     protocolVersion: z.literal(PROTOCOL_VERSION),
@@ -1606,9 +1606,9 @@ export const RelayToDeviceMessageSchema = z.discriminatedUnion("type", [
      /** Gemini Web Chrome 桥接入分档（ADR-0135）；只发给声明了 `agent.geminiWeb` 的设备。 */
      geminiWeb: GeminiWebAttachSchema.nullable().optional(),
      /** Host 能接收的设备侧协商消息；旧 App 忽略此字段。 */
-     hostFeatures: z.array(DeviceFeatureSchema).max(32).optional(),
+     hostFeatures: z.array(DeviceFeatureSchema).max(128).optional(),
      /** Echo the admitted features only to an App that has declared OpenClaw support. */
-     deviceFeatures: z.array(DeviceFeatureSchema).max(32).optional(),
+     deviceFeatures: z.array(DeviceFeatureSchema).max(128).optional(),
   }),
   /**
    * 当前生效的传输路径（spec §6.2 / §14 B4）。

@@ -1211,4 +1211,52 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
       manager.closeAll();
     }
   });
+
+  it("reaps un-established UDP sockets on handshakeTimeoutMs or handleRelayPeerAbsent while preserving established P2P sessions", async () => {
+    const signaling: Array<Record<string, unknown>> = [];
+    const manager = new SessionP2pManager({
+      handshakeTimeoutMs: 300,
+      udpOptions: {
+        bindAddress: "127.0.0.1",
+        bindAddress6: false,
+        includeLoopbackCandidates: true,
+        stunServers: false,
+        natPmpGateway: false,
+      },
+      resolveDevice: () => ({ deviceId: "phone-1" }),
+      sendSignaling: (_did, msg) => signaling.push(msg as unknown as Record<string, unknown>),
+      onEnvelope: () => {},
+      onDeviceOffline: () => {},
+    });
+
+    try {
+      // 1. Un-established open reaped automatically by handshakeTimeoutMs when peer never sends HS1
+      await manager.handleOpen("phone-1", {
+        type: "host.p2p.open",
+        requestId: "req-unest-1",
+        sessionId: "orbis-p2p:unest-timeout-1",
+        candidates: [{ address: "127.0.0.1", port: 54322, family: "ipv4" }],
+      });
+      expect(manager.hasSession("phone-1")).toBe(true);
+      await vi.waitFor(() => expect(manager.hasSession("phone-1")).toBe(false), { timeout: 1_500 });
+      expect(
+        signaling.some(
+          (m) => m.type === "host.p2p.close" && m.sessionId === "orbis-p2p:unest-timeout-1" && m.reason === "timeout",
+        ),
+      ).toBe(true);
+
+      // 2. Un-established open reaped immediately when Relay reports peer absence (device_offline)
+      await manager.handleOpen("phone-1", {
+        type: "host.p2p.open",
+        requestId: "req-unest-2",
+        sessionId: "orbis-p2p:unest-absent-2",
+        candidates: [{ address: "127.0.0.1", port: 54323, family: "ipv4" }],
+      });
+      expect(manager.hasSession("phone-1")).toBe(true);
+      manager.handleRelayPeerAbsent("phone-1");
+      expect(manager.hasSession("phone-1")).toBe(false);
+    } finally {
+      manager.closeAll();
+    }
+  });
 });
