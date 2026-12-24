@@ -531,11 +531,11 @@ class SessionP2pTransportTest {
     }
 
     @Test
-    fun uplinkStallTrackerStepsDownMtuAt1080msAndFailsOverDespiteContinuousInboundStreaming() {
+    fun uplinkStallTrackerFailsOverAt2400msDespiteContinuousInboundStreaming() {
         val tracker = SessionP2pOutboundStallTracker()
-        val kcp = SessionP2pKcp(conv = 0x22446688, mtu = SESSION_P2P_KCP_MAX_MTU) {}
+        val kcp = SessionP2pKcp(conv = 0x22446688) {}
 
-        // 1. Send 2,200B payload at extended 1436B KCP MTU (mss=1412B) -> sn=0 is 1412B in sndBuf
+        // 1. Send 2,200B payload at locked 1164B KCP MTU (1200B ORBU UDP baseline)
         kcp.send(ByteArray(2_200) { (it and 0xFF).toByte() }, nowMs = 1_000L)
         assertEquals(0, kcp.sndUna)
         assertEquals(
@@ -543,18 +543,15 @@ class SessionP2pTransportTest {
             tracker.evaluate(
                 pendingBytes = kcp.pendingBytes,
                 sndUna = kcp.sndUna,
-                hasOversizedInFlight = kcp.hasOversizedInFlightSegments(),
-                verifiedMtuBytes = ORBU_MAX_EXTENDED_DATAGRAM_BYTES,
                 nowMs = 1_000L,
             ),
         )
 
-        // 2. Host keeps streaming inbound packets every 100ms, but uplink >1200B packets are blackholed so sndUna stays 0!
-        for (tickMs in 1_100L..2_000L step 100L) {
+        // 2. Host keeps streaming inbound packets every 100ms, while uplink ACKs fail to advance sndUna
+        for (tickMs in 1_100L..3_300L step 200L) {
             tracker.noteInboundProgress(
                 pendingBytes = kcp.pendingBytes,
                 sndUna = 0,
-                hasOversizedInFlight = kcp.hasOversizedInFlightSegments(),
                 nowMs = tickMs,
             )
             assertEquals(
@@ -562,68 +559,38 @@ class SessionP2pTransportTest {
                 tracker.evaluate(
                     pendingBytes = kcp.pendingBytes,
                     sndUna = kcp.sndUna,
-                    hasOversizedInFlight = kcp.hasOversizedInFlightSegments(),
-                    verifiedMtuBytes = ORBU_MAX_EXTENDED_DATAGRAM_BYTES,
                     nowMs = tickMs,
                 ),
             )
         }
 
-        // 3. At +1,080ms (`2_080L`), tracker triggers uplink step-down to 1200B (`kcp.setMtu(1164)`), arming 650ms grace
+        // 3. At +2,400ms (`3_400L`), fails over cleanly to Relay instead of waiting 26.9s for deadLink=20
         assertEquals(
-            SessionP2pStallAction.STEP_DOWN_MTU,
+            SessionP2pStallAction.FAIL_ACTIVE_STALL,
             tracker.evaluate(
                 pendingBytes = kcp.pendingBytes,
                 sndUna = kcp.sndUna,
-                hasOversizedInFlight = kcp.hasOversizedInFlightSegments(),
-                verifiedMtuBytes = ORBU_MAX_EXTENDED_DATAGRAM_BYTES,
-                nowMs = 2_080L,
-            ),
-        )
-        kcp.setMtu(SESSION_P2P_KCP_DEFAULT_MTU)
-        assertTrue(kcp.hasOversizedInFlightSegments())
-        tracker.onVerifiedMtuUpdated(hasOversizedInFlight = true, nowMs = 2_080L)
-
-        // 4. Before 650ms grace elapses (`2_720L`), still NONE; at `2_730L` (`1,730ms` total), escapes cleanly via FAIL_MTU_BLACKHOLE
-        assertEquals(
-            SessionP2pStallAction.NONE,
-            tracker.evaluate(
-                pendingBytes = kcp.pendingBytes,
-                sndUna = kcp.sndUna,
-                hasOversizedInFlight = true,
-                verifiedMtuBytes = ORBU_MAX_DATAGRAM_BYTES,
-                nowMs = 2_720L,
-            ),
-        )
-        assertEquals(
-            SessionP2pStallAction.FAIL_MTU_BLACKHOLE,
-            tracker.evaluate(
-                pendingBytes = kcp.pendingBytes,
-                sndUna = kcp.sndUna,
-                hasOversizedInFlight = true,
-                verifiedMtuBytes = ORBU_MAX_DATAGRAM_BYTES,
-                nowMs = 2_730L,
+                nowMs = 3_400L,
             ),
         )
 
-        // 5. Non-MTU uplink blackhole (small <=1140B Stop/Approve message at 1200B MTU) while Host streams inbound:
-        // must fail over at +2,400ms instead of waiting 26.9s for deadLink=20, while real sndUna progress resets the timer!
+        // 4. Real sndUna ACK progress resets the stall window cleanly
         tracker.reset()
-        assertEquals(SessionP2pStallAction.NONE, tracker.evaluate(320, sndUna = 5, hasOversizedInFlight = false, verifiedMtuBytes = 1200, nowMs = 5_000L))
-        tracker.noteInboundProgress(pendingBytes = 320, sndUna = 6, hasOversizedInFlight = false, nowMs = 6_500L)
-        assertEquals(SessionP2pStallAction.NONE, tracker.evaluate(320, sndUna = 6, hasOversizedInFlight = false, verifiedMtuBytes = 1200, nowMs = 7_500L))
-        tracker.noteInboundProgress(pendingBytes = 320, sndUna = 6, hasOversizedInFlight = false, nowMs = 8_200L)
-        assertEquals(SessionP2pStallAction.FAIL_ACTIVE_STALL, tracker.evaluate(320, sndUna = 6, hasOversizedInFlight = false, verifiedMtuBytes = 1200, nowMs = 8_900L))
+        assertEquals(SessionP2pStallAction.NONE, tracker.evaluate(320, sndUna = 5, nowMs = 5_000L))
+        tracker.noteInboundProgress(pendingBytes = 320, sndUna = 6, nowMs = 6_500L)
+        assertEquals(SessionP2pStallAction.NONE, tracker.evaluate(320, sndUna = 6, nowMs = 7_500L))
+        tracker.noteInboundProgress(pendingBytes = 320, sndUna = 6, nowMs = 8_200L)
+        assertEquals(SessionP2pStallAction.FAIL_ACTIVE_STALL, tracker.evaluate(320, sndUna = 6, nowMs = 8_900L))
     }
 
     @Test(timeout = 12_000)
-    fun realUdpUplink1472BlackholeStepsDownTo1200AndFailsOverUnder2500msWhileHostStreams() {
-        val hostId = "host-uplink-mtu"
-        val deviceId = "dev-uplink-mtu"
+    fun realUdpUplinkBlackholeFailsOverAt2400msWhileHostStreamsAndTricklePreservesActivePeer() {
+        val hostId = "host-uplink-stall"
+        val deviceId = "dev-uplink-stall"
         val psk = ByteArray(32) { (it * 7 + 9).toByte() }
         val udpRawKey = ByteArray(32) { (it * 13 + 3).toByte() }
         val udpKeyB64 = Crypto.toBase64Url(udpRawKey)
-        val udpToken = "uplink_mtu_blackhole_tok"
+        val udpToken = "uplink_stall_blackhole_tok"
         val tokBytes = udpToken.toByteArray(Charsets.UTF_8)
         val conv = 0x31415926
 
@@ -633,8 +600,7 @@ class SessionP2pTransportTest {
 
         val readyLatch = java.util.concurrent.CountDownLatch(1)
         val downLatch = java.util.concurrent.CountDownLatch(1)
-        val sawStepDown1200Ping = java.util.concurrent.CountDownLatch(1)
-        val dropOversizedUplink = java.util.concurrent.atomic.AtomicBoolean(false)
+        val dropUplinkKcp = java.util.concurrent.atomic.AtomicBoolean(false)
         val closeReasons = java.util.concurrent.CopyOnWriteArrayList<String>()
 
         val transport = SessionP2pTransport(
@@ -642,7 +608,6 @@ class SessionP2pTransportTest {
             deviceId = deviceId,
             pskRoot = psk,
             relayUrl = null,
-            supportsDplpmtud = true,
             sendRelaySignaling = { msg ->
                 if (msg["type"]?.toString()?.contains("host.p2p.close") == true) {
                     closeReasons.add(msg["reason"]?.toString().orEmpty())
@@ -660,9 +625,9 @@ class SessionP2pTransportTest {
         val hostChanRef = AtomicReference<E2eChannel?>(null)
         val hostPieces = EnvelopeReassembler { _, _ -> }
         val hostFrameDec = SessionP2pFrameDecoder()
+        val hostReceivedAfterTrickle = java.util.concurrent.CountDownLatch(1)
         val hostKcp = SessionP2pKcp(
             conv = conv,
-            mtu = SESSION_P2P_KCP_MAX_MTU,
             onOutput = { compound ->
                 val target = peerAddrRef.get() ?: return@SessionP2pKcp
                 val pkt = encodeOrbuKcpPacket(udpRawKey, compound)
@@ -674,6 +639,9 @@ class SessionP2pTransportTest {
             val buf = ByteArray(2048)
             var lastStreamAt = System.nanoTime() / 1_000_000L
             var streamIdx = 0
+            var devPubSaved: ByteArray? = null
+            var hostPubSaved: ByteArray? = null
+            var keysSaved: SessionKeys? = null
             while (hostRunning.get()) {
                 val now = System.nanoTime() / 1_000_000L
                 val dp = java.net.DatagramPacket(buf, buf.size)
@@ -683,41 +651,18 @@ class SessionP2pTransportTest {
                 }.getOrDefault(false)
 
                 if (gotPacket) {
-                    // Simulate asymmetric >1200B Phone->Host uplink MTU blackhole once enabled!
-                    if (dropOversizedUplink.get() && dp.length > ORBU_MAX_DATAGRAM_BYTES) {
-                        continue
-                    }
                     peerAddrRef.set(dp.socketAddress)
                     val copy = buf.copyOf(dp.length)
                     when (val dec = decodeOrbuPacket(udpRawKey, copy)) {
                         is OrbuDecodedPacket.Control -> {
                             if (dec.kind == ORBU_KIND_PROBE && dec.plaintext.size >= tokBytes.size + 4) {
-                                val seq = java.nio.ByteBuffer.wrap(dec.plaintext, tokBytes.size, 4)
-                                    .order(java.nio.ByteOrder.BIG_ENDIAN).int.toLong() and 0xFFFFFFFFL
-                                if (
-                                    dropOversizedUplink.get() &&
-                                    dec.plaintext.size >= tokBytes.size + 8 &&
-                                    dec.plaintext[tokBytes.size + 4] == 0x4D.toByte() &&
-                                    dec.plaintext[tokBytes.size + 5] == 0x54.toByte()
-                                ) {
-                                    val advertised = java.nio.ByteBuffer.wrap(dec.plaintext, tokBytes.size + 6, 2)
-                                        .order(java.nio.ByteOrder.BIG_ENDIAN).short.toInt() and 0xFFFF
-                                    if (advertised == ORBU_MAX_DATAGRAM_BYTES) {
-                                        sawStepDown1200Ping.countDown()
-                                    }
-                                }
-                                val pad = if (!dropOversizedUplink.get() && dp.length > ORBU_MAX_DATAGRAM_BYTES) dp.length else null
-                                val pong = encodeOrbuProbePacket(
-                                    sessionKey = udpRawKey,
-                                    tokenBytes = tokBytes,
-                                    clientSeq = seq,
-                                    kind = ORBU_KIND_PONG,
-                                    padToDatagramBytes = pad,
-                                )
+                                val pongPlain = dec.plaintext.copyOfRange(0, tokBytes.size + 4)
+                                val pong = encodeOrbuControlPacket(ORBU_KIND_PONG, udpRawKey, pongPlain)
                                 runCatching { hostSock.send(java.net.DatagramPacket(pong, pong.size, dp.socketAddress)) }
                             }
                         }
                         is OrbuDecodedPacket.Kcp -> {
+                            if (dropUplinkKcp.get()) continue
                             synchronized(hostKcp) {
                                 if (hostKcp.input(dec.compoundKcp, now)) {
                                     val ordered = hostKcp.recv()
@@ -725,26 +670,42 @@ class SessionP2pTransportTest {
                                     for (rf in frames) {
                                         val v2 = E2eJson.decode<V2Frame>(rf, "v2.frame") ?: continue
                                         val env = hostPieces.accept(v2.envelope) ?: continue
-                                        if (env.hdr.k == "hs" && hostChanRef.get() == null) {
-                                            val hello = PlaintextEnvelope.read<HandshakeHello>(env, "hs")
-                                            if (hello.type == "hs1") {
-                                                val devPub = Crypto.fromBase64UrlFixed(hello.ePubD, Crypto.X25519_KEY_BYTES, "ePubD")
-                                                val hostKp = X25519KeyPair.generate()
-                                                val shared = Crypto.deriveSharedSecret(hostKp.privateRaw, devPub)
-                                                val keys = HandshakeE2e.deriveSessionKeys(shared, psk, hostKp.publicRaw, devPub)
-                                                val macH = HandshakeE2e.handshakeMacFromHost(keys, hostKp.publicRaw, devPub)
-                                                val hs2Env = PlaintextEnvelope.build(
-                                                    "hs",
-                                                    room = hostId,
-                                                    from = hostId,
-                                                    to = deviceId,
-                                                    body = HandshakeAcceptBody("hs2", Crypto.toBase64Url(hostKp.publicRaw), Crypto.toBase64Url(macH)),
-                                                )
-                                                for (p in EnvelopePieces.fragment(hs2Env)) {
-                                                    val txt = E2eJson.json.encodeToString(V2Frame.serializer(), V2Frame("v2.frame", PROTOCOL_VERSION, p))
-                                                    hostKcp.send(encodeSessionP2pLengthPrefixedFrame(txt), now)
+                                        if (env.hdr.k == "hs") {
+                                            if (keysSaved == null) {
+                                                val hello = PlaintextEnvelope.read<HandshakeHello>(env, "hs")
+                                                if (hello.type == "hs1") {
+                                                    val devPub = Crypto.fromBase64UrlFixed(hello.ePubD, Crypto.X25519_KEY_BYTES, "ePubD")
+                                                    val hostKp = X25519KeyPair.generate()
+                                                    val shared = Crypto.deriveSharedSecret(hostKp.privateRaw, devPub)
+                                                    val keys = HandshakeE2e.deriveSessionKeys(shared, psk, hostKp.publicRaw, devPub)
+                                                    devPubSaved = devPub
+                                                    hostPubSaved = hostKp.publicRaw
+                                                    keysSaved = keys
+                                                    val macH = HandshakeE2e.handshakeMacFromHost(keys, hostKp.publicRaw, devPub)
+                                                    val hs2Env = PlaintextEnvelope.build(
+                                                        "hs",
+                                                        room = hostId,
+                                                        from = hostId,
+                                                        to = deviceId,
+                                                        body = HandshakeAcceptBody("hs2", Crypto.toBase64Url(hostKp.publicRaw), Crypto.toBase64Url(macH)),
+                                                    )
+                                                    for (p in EnvelopePieces.fragment(hs2Env)) {
+                                                        val txt = E2eJson.json.encodeToString(V2Frame.serializer(), V2Frame("v2.frame", PROTOCOL_VERSION, p))
+                                                        hostKcp.send(encodeSessionP2pLengthPrefixedFrame(txt), now)
+                                                    }
                                                 }
-                                                hostChanRef.set(E2eChannel(keys, E2eChannel.ROLE_HOST))
+                                            } else if (hostChanRef.get() == null) {
+                                                val confirm = PlaintextEnvelope.read<HandshakeConfirmBody>(env, "hs")
+                                                val expectedMac = HandshakeE2e.handshakeMacFromDevice(keysSaved!!, hostPubSaved!!, devPubSaved!!)
+                                                if (Crypto.constantTimeEqual(Crypto.fromBase64Url(confirm.macD, "macD"), expectedMac)) {
+                                                    hostChanRef.set(E2eChannel(keysSaved!!, E2eChannel.ROLE_HOST))
+                                                }
+                                            }
+                                        } else if (env.hdr.k == "data") {
+                                            val chan = hostChanRef.get() ?: continue
+                                            val opened = chan.open(env)?.toString(Charsets.UTF_8).orEmpty()
+                                            if (opened.contains("after-trickle")) {
+                                                hostReceivedAfterTrickle.countDown()
                                             }
                                         }
                                     }
@@ -756,9 +717,9 @@ class SessionP2pTransportTest {
                     }
                 }
 
-                // Continuously stream <1200B inbound Host->Phone KCP packets every 120ms during the uplink blackhole!
+                // Continuously stream inbound Host->Phone KCP packets every 120ms during the uplink blackhole!
                 val chan = hostChanRef.get()
-                if (dropOversizedUplink.get() && chan != null && now - lastStreamAt >= 120L) {
+                if (dropUplinkKcp.get() && chan != null && now - lastStreamAt >= 120L) {
                     lastStreamAt = now
                     streamIdx += 1
                     val streamBytes = """{"type":"agent.delta","seq":$streamIdx}""".toByteArray(Charsets.UTF_8)
@@ -784,7 +745,6 @@ class SessionP2pTransportTest {
                     put("conv", conv)
                     put("sessionKey", udpKeyB64)
                     put("token", udpToken)
-                    put("maxUdpDatagramBytes", ORBU_MAX_EXTENDED_DATAGRAM_BYTES)
                     put(
                         "candidates",
                         buildJsonArray {
@@ -801,12 +761,28 @@ class SessionP2pTransportTest {
             )
 
             assertTrue("Expected SessionP2pTransport handshake to become ready", readyLatch.await(4, java.util.concurrent.TimeUnit.SECONDS))
-            // On host JVM unit tests Build.VERSION.SDK_INT == 0 (no Android ParcelFileDescriptor/Os DF=1 JNI),
-            // so simulate post-DPLPMTUD verified 1472B state directly on the live transport + UDP client:
-            transport.setVerifiedMtuForTesting(ORBU_MAX_EXTENDED_DATAGRAM_BYTES)
 
-            // Activate asymmetric >1200B Phone->Host uplink blackhole while Host streams inbound deltas every 120ms!
-            dropOversizedUplink.set(true)
+            // Verify trickle `host.p2p.candidates` on the active session preserves `verifiedPeer` without dropping KCP packets!
+            transport.handleCandidates(
+                buildJsonObject {
+                    put("type", "host.p2p.candidates")
+                    put("protocolVersion", PROTOCOL_VERSION)
+                    put("sessionId", transport.sessionId)
+                    put("natKind", "cone")
+                    put(
+                        "candidates",
+                        buildJsonArray {
+                            add(buildJsonObject { put("address", "127.0.0.1"); put("port", hostPort); put("family", "ipv4") })
+                            add(buildJsonObject { put("address", "203.0.113.88"); put("port", 45123); put("family", "ipv4") })
+                        },
+                    )
+                },
+            )
+            assertTrue(transport.sendPayload(buildJsonObject { put("type", "after-trickle") }))
+            assertTrue("Expected immediate KCP delivery without peer reset after trickle candidates", hostReceivedAfterTrickle.await(1, java.util.concurrent.TimeUnit.SECONDS))
+
+            // Activate asymmetric Phone->Host KCP uplink blackhole while Host streams inbound deltas every 120ms!
+            dropUplinkKcp.set(true)
             val tBlackholeNs = System.nanoTime()
             val sent = transport.sendPayload(
                 buildJsonObject {
@@ -817,15 +793,11 @@ class SessionP2pTransportTest {
             assertTrue(sent)
 
             assertTrue(
-                "Expected mobile RemoteDesktopUdpClient.stepDownToBaselineMtu() to advertise MT=1200 PING at ~1.08s",
-                sawStepDown1200Ping.await(1_800, java.util.concurrent.TimeUnit.MILLISECONDS),
-            )
-            assertTrue(
-                "Expected SessionP2pTransport to fail over in ~1.73s instead of freezing 26.9s while Host streamed inbound",
-                downLatch.await(2_600, java.util.concurrent.TimeUnit.MILLISECONDS),
+                "Expected SessionP2pTransport to fail over in ~2.4s instead of freezing 26.9s while Host streamed inbound",
+                downLatch.await(3_600, java.util.concurrent.TimeUnit.MILLISECONDS),
             )
             val failoverMs = (System.nanoTime() - tBlackholeNs) / 1_000_000L
-            assertTrue("Expected failover between 1,400ms and 2,500ms, got ${failoverMs}ms", failoverMs in 1_400L..2_500L)
+            assertTrue("Expected failover between 2,200ms and 3,400ms, got ${failoverMs}ms", failoverMs in 2_200L..3_400L)
         } finally {
             hostRunning.set(false)
             transport.close(sendCloseNotice = false, reason = "test_cleanup")
@@ -839,7 +811,7 @@ class SessionP2pTransportTest {
         for (valid in listOf("background", "lan_ready", "disconnect", "replaced", "timeout")) {
             assertEquals(valid, normalizeSessionP2pWireCloseReason(valid))
         }
-        for (internalReason in listOf("udp_liveness_timeout", "mtu_blackhole", "kcp_active_stall", "kcp_dead_link", "hs1_send_failed", "corrupt_kcp_stream")) {
+        for (internalReason in listOf("udp_liveness_timeout", "kcp_active_stall", "kcp_dead_link", "hs1_send_failed", "corrupt_kcp_stream")) {
             assertEquals("timeout", normalizeSessionP2pWireCloseReason(internalReason))
         }
 
@@ -850,7 +822,6 @@ class SessionP2pTransportTest {
             deviceId = "dev-pre-ready-down",
             pskRoot = ByteArray(32) { 5 },
             relayUrl = null,
-            supportsDplpmtud = true,
             sendRelaySignaling = { msg ->
                 if ((msg["type"] as? JsonPrimitive)?.content == "host.p2p.close") {
                     closeReasons.add((msg["reason"] as? JsonPrimitive)?.content.orEmpty())
@@ -1169,5 +1140,69 @@ class SessionP2pTransportTest {
             http.dispatcher.executorService.shutdownNow()
             http.connectionPool.evictAll()
         }
+    }
+
+    @Test
+    fun filtersFakeIpv6RanksGlobalIpv6AtRank2GatesLanPeerAndOrdersOpenBeforeCandidates() {
+        assertTrue(isBogusOrFakeGlobalIpv6("2001:2::1234"))
+        assertTrue(isBogusOrFakeGlobalIpv6("2001:0002:0000:0001::1"))
+        assertTrue(isBogusOrFakeGlobalIpv6("2001:db8:abcd::1"))
+        assertTrue(isBogusOrFakeGlobalIpv6("2001:0:4136:e378::1"))
+        assertTrue(isBogusOrFakeGlobalIpv6("2002:c0a8:101::1"))
+        assertTrue(isBogusOrFakeGlobalIpv6("64:ff9b::1.1.1.1"))
+        assertFalse(isBogusOrFakeGlobalIpv6("240c:c983:5:174:59d2:3e04:123b:2ca0"))
+        assertFalse(isBogusOrFakeGlobalIpv6("2409:8900:1b20::88"))
+
+        val ranked = rankRemoteDesktopUdpCandidates(
+            listOf(
+                RemoteDesktopUdpCandidate(address = "198.18.0.1", port = 5000, family = "ipv4"),
+                RemoteDesktopUdpCandidate(address = "2001:2::99", port = 5000, family = "ipv6"),
+                RemoteDesktopUdpCandidate(address = "fdfe:dcba:9876::1", port = 5000, family = "ipv6"),
+                RemoteDesktopUdpCandidate(address = "221.218.44.10", port = 41000, family = "ipv4"),
+                RemoteDesktopUdpCandidate(address = "100.86.157.85", port = 5000, family = "ipv4"),
+                RemoteDesktopUdpCandidate(address = "240c:c983:5:174:59d2:3e04:123b:2ca0", port = 5006, family = "ipv6"),
+                RemoteDesktopUdpCandidate(address = "192.168.1.106", port = 5000, family = "ipv4"),
+            ),
+            allowLoopback = false,
+            maxCount = 16,
+        )
+        assertEquals(
+            listOf(
+                "192.168.1.106",
+                "240c:c983:5:174:59d2:3e04:123b:2ca0",
+                "100.86.157.85",
+                "221.218.44.10",
+            ),
+            ranked.map { it.address },
+        )
+
+        assertTrue(isPhysicalLanUdpPeer("192.168.1.106", viaOverlaySocket = false))
+        assertFalse(isPhysicalLanUdpPeer("192.168.1.106", viaOverlaySocket = true))
+        assertFalse(isPhysicalLanUdpPeer("100.86.157.85", viaOverlaySocket = false))
+        assertFalse(isPhysicalLanUdpPeer("221.218.44.10", viaOverlaySocket = false))
+        assertFalse(isPhysicalLanUdpPeer("240c:c983:5:174::1", viaOverlaySocket = false))
+
+        val signalTypes = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val openLatch = java.util.concurrent.CountDownLatch(1)
+        val transport = SessionP2pTransport(
+            hostId = "host-order-guard",
+            deviceId = "dev-order-guard",
+            pskRoot = ByteArray(32) { 9 },
+            relayUrl = null,
+            sendRelaySignaling = { msg ->
+                val t = (msg["type"] as? JsonPrimitive)?.content.orEmpty()
+                signalTypes.add(t)
+                if (t == "host.p2p.open") openLatch.countDown()
+            },
+            onPlaintext = { _, _ -> },
+            onBinary = {},
+            onReady = {},
+            onDown = {},
+            trace = {},
+        )
+        transport.start()
+        assertTrue(openLatch.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        transport.close(sendCloseNotice = false, reason = "disconnect")
+        assertEquals("host.p2p.open", signalTypes.firstOrNull())
     }
 }

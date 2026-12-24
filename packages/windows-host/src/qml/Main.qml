@@ -132,7 +132,7 @@ ApplicationWindow {
     // HOST-GUIDE-01: the overview carries one next step; only that step's controls take the accent.
     readonly property bool hostOnline: host.state === "connected"
     readonly property bool hostLinking: host.resumePending || host.state === "connecting" || host.state === "reconnecting"
-    readonly property int onlineDevices: host.devices.filter(function(device) { return device.path === "lan" || device.path === "relay" }).length
+    readonly property int onlineDevices: host.devices.filter(function(device) { return device.path === "lan" || device.path === "p2p" || device.path === "relay" }).length
     readonly property var overviewAgents: {
         function agent(kind) { return host.agents.find(a => a.kind === kind) }
         const pi = agent("pi"), codex = agent("codex"), dsh = agent("dsh"), hermes = host.hermesCli
@@ -235,7 +235,7 @@ ApplicationWindow {
     readonly property int setupStep: ["activate", "connect", "pair", "enable", "install"].indexOf(nextStep)
     readonly property bool setupComplete: host.activated && host.devices.length > 0 && overviewAgents.some(agent => agent.installed && !agent.broken)
     readonly property bool connectionError: host.state === "error" && !host.resumePending
-    readonly property string publicPath: !hostOnline ? "" : host.devices.some(device => device.path === "lan") ? "局域网" : onlineDevices > 0 ? "中继" : ""
+    readonly property string publicPath: !hostOnline ? "" : host.devices.some(device => device.path === "lan") ? "局域网" : host.devices.some(device => device.path === "p2p") ? "P2P" : onlineDevices > 0 ? "中继" : ""
     // HOST-ACTIVITY-05: while the saved activation is still being read, "not activated" is not known yet.
     readonly property string nextStep: !host.activated ? (host.credentialsLoading ? "" : "activate")
         : !hostOnline ? "connect"
@@ -2534,7 +2534,7 @@ ApplicationWindow {
                                             readonly property var device: deviceRows.row(modelData) || ({deviceId: modelData})
                                             objectName: "overviewDevice-" + modelData
                                             readonly property string path: window.hostOnline ? (device.path || "offline") : "offline"
-                                            readonly property string pathLabel: path === "lan" ? "局域网" : path === "relay" ? "中继" : device.lastSeen ? "离线 · " + new Date(device.lastSeen).toLocaleString(Qt.locale(), "MM-dd hh:mm") : "离线"
+                                            readonly property string pathLabel: path === "lan" ? "局域网" : path === "p2p" ? "P2P" : path === "relay" ? "中继" : device.lastSeen ? "离线 · " + new Date(device.lastSeen).toLocaleString(Qt.locale(), "MM-dd hh:mm") : "离线"
                                             implicitHeight: 32
                                             implicitWidth: Theme.capsuleWidth(32, chipRow.implicitWidth, true, false, 6, 0)
                                             hoverEnabled: true
@@ -3255,7 +3255,7 @@ ApplicationWindow {
                                     ColumnLayout {
                                         Layout.fillWidth: true; spacing: 8
                                         Heading { text: device.label || "手机（" + device.deviceId.slice(0, 8) + "）"; font.pixelSize: Theme.body }
-                                        Hint { text: "连接方式：" + (({lan: "局域网直连", relay: "中继", offline: "离线"})[device.path || "offline"]) }
+                                        Hint { text: "连接方式：" + (({lan: "局域网直连", p2p: "P2P 直连", relay: "中继", offline: "离线"})[device.path || "offline"] || "离线") }
                                         Hint { text: device.lastSeen ? "最近连接：" + new Date(device.lastSeen).toLocaleString(Qt.locale(), "MM-dd hh:mm") : "配对时间：" + new Date(device.createdAt * 1000).toLocaleDateString(); font.pixelSize: Theme.caption }
                                         Hint { visible: !!device.androidUpdateAvailable; text: "Android " + device.appVersion + " → " + device.latestAndroidVersion; color: Theme.warning }
                                     }

@@ -51,7 +51,8 @@ struct OrbisApp: App {
         if let argument = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--preview-screen=") }),
            let screen = argument.split(separator: "=").last {
             _store = StateObject(wrappedValue: makePreviewStore(screen: String(screen)))
-        } else if ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR_B64"] != nil
+        } else if ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QRS_B64"] != nil
+                    || ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR_B64"] != nil
                     || ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR"] != nil {
             _store = StateObject(wrappedValue: OrbisStore(secure: DebugEphemeralSecureStore()))
         }
@@ -111,7 +112,22 @@ struct OrbisApp: App {
                     }
                 }
                 if store.pairings.isEmpty {
-                    if let b64 = ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR_B64"],
+                    if let multiB64 = ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QRS_B64"],
+                       let decodedMulti = Data(base64Encoded: multiB64.trimmingCharacters(in: .whitespacesAndNewlines)),
+                       let multiText = String(data: decodedMulti, encoding: .utf8) {
+                        let qrs = multiText
+                            .split(whereSeparator: \.isNewline)
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                        for (idx, qr) in qrs.enumerated() {
+                            if idx > 0 {
+                                for _ in 0..<120 where store.isPairing {
+                                    try? await Task.sleep(nanoseconds: 50_000_000)
+                                }
+                            }
+                            store.pair(from: qr)
+                        }
+                    } else if let b64 = ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR_B64"],
                        let decoded = Data(base64Encoded: b64.trimmingCharacters(in: .whitespacesAndNewlines)),
                        let qrText = String(data: decoded, encoding: .utf8),
                        !qrText.isEmpty {
@@ -140,6 +156,7 @@ struct OrbisApp: App {
     private func prepareReplyNotifications() {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--preview-screen=") })
+            || ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QRS_B64"] != nil
             || ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR_B64"] != nil
             || ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR"] != nil {
             return

@@ -23,6 +23,7 @@
 - 兼容验证以最近已发版 Git tag 为对照（未进入已发版 tag 的变更不做旧提交兼容），使用真实已发版实现核对新旧互通、重连与回退，并保留同版正对照。
 - Host / Relay 联动测试默认采用隔离环境和合成会话；真实环境操作限定于明确授权范围。结果与边界保存在本任务 `.artifacts/`，文档保留证据指针。
 - 测试入口：Node `npx vitest run <文件>`；Swift `swift test --package-path ios/Orbis --filter <选择器>`；Android 在构建租约内运行 `:app:testDebugUnitTest --tests '<选择器>'`。设备测试统一使用本机共享入口（见 `AGENTS.override.md`）。
+- **P2P 打洞与多网络环境强制回归门禁**：凡涉及 P2P 打洞（`ORBU` UDP / `KCP` / STUN / NAT 类型判定与端口预测 / IPv4·IPv6 双栈选路 / VPN·TUN 物理网卡绑定 / 多主机前后台路径切换）的重大更新或协议改动，合入与交付前必须完整运行跨端标准多网络矩阵 `npm run test:p2p`（覆盖 Cone、顺序对称 NAT4 预测、双栈 IPv6 SPI 救援、UDP 3478 封锁回落、Clash/Shadowrocket Fake-IP/Fake-IPv6 过滤、校园网 L3/AP 隔离、PPPoE/TUN 严格 1200B MTU 边界与多网卡 16 候选 STUN 选路、15% 丢包乱序、Wi-Fi/5G 漫游重绑及双 Host 并发）以及真实模拟器打洞交互回归 `npm run test:p2p:sim`（证据落盘 `.artifacts/p2p-regression/`），全部通过后方可签收。
 
 ## CI/CD
 

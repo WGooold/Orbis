@@ -15,99 +15,17 @@ import UIKit
 #endif
 
 let hostRemoteDesktopFeature = "host.desktop.v1"
-let hostRemoteDesktopLosslessFeature = "host.desktop.lossless.v1"
 let remoteDesktopBinaryRuntimeId = "host:desktop"
 let remoteDesktopTransferPrefix = "orbis-desktop:"
 let remoteDesktopMediaHeaderBytes = 20
-let remoteDesktopLosslessTileHeaderBytes = 12
-let remoteDesktopTileSeqFlag: UInt32 = 0x8000_0000
-let remoteDesktopMaxActiveLosslessTiles = 144
-let remoteDesktopMinActiveLosslessTileBytes = 16 * 1024 * 1024
-let remoteDesktopMaxActiveLosslessTileBytes = 64 * 1024 * 1024
-
-func computeMaxActiveLosslessTileBytes(canvasWidth: Int, canvasHeight: Int) -> Int {
-    let safeW = Int64(max(1, canvasWidth))
-    let safeH = Int64(max(1, canvasHeight))
-    let withCollarHeadroom = (safeW * safeH * 4 * 14) / 10
-    let clamped = min(
-        Int64(remoteDesktopMaxActiveLosslessTileBytes),
-        max(Int64(remoteDesktopMinActiveLosslessTileBytes), withCollarHeadroom)
-    )
-    return Int(clamped)
-}
-
-func isLosslessTileCoveredBy(
-    existingX: Int,
-    existingY: Int,
-    existingW: Int,
-    existingH: Int,
-    coverX: Int,
-    coverY: Int,
-    coverW: Int,
-    coverH: Int
-) -> Bool {
-    existingX >= coverX
-        && existingY >= coverY
-        && (existingX + existingW) <= (coverX + coverW)
-        && (existingY + existingH) <= (coverY + coverH)
-}
-
-func mergeActiveLosslessTile(
-    existingTiles: [RemoteDesktopVideoDecoder.DecodedLosslessTile],
-    activeBaseVideoSeq: UInt32?,
-    incoming: RemoteDesktopVideoDecoder.DecodedLosslessTile
-) -> [RemoteDesktopVideoDecoder.DecodedLosslessTile] {
-    guard incoming.canvasWidth > 0, incoming.canvasHeight > 0 else {
-        return []
-    }
-    var next: [RemoteDesktopVideoDecoder.DecodedLosslessTile]
-    if activeBaseVideoSeq == incoming.baseVideoSeq {
-        next = existingTiles.filter { existing in
-            !isLosslessTileCoveredBy(
-                existingX: existing.tileX,
-                existingY: existing.tileY,
-                existingW: existing.tileW,
-                existingH: existing.tileH,
-                coverX: incoming.tileX,
-                coverY: incoming.tileY,
-                coverW: incoming.tileW,
-                coverH: incoming.tileH
-            )
-        }
-    } else {
-        next = []
-    }
-    let maxBytes = computeMaxActiveLosslessTileBytes(
-        canvasWidth: incoming.canvasWidth,
-        canvasHeight: incoming.canvasHeight
-    )
-    let incomingBytes = max(1, incoming.tileW * incoming.tileH * 4)
-    var totalBytes = next.reduce(0) { $0 + max(1, $1.tileW * $1.tileH * 4) }
-    while !next.isEmpty &&
-        (next.count >= remoteDesktopMaxActiveLosslessTiles || totalBytes + incomingBytes > maxBytes) {
-        let evicted = next.removeFirst()
-        totalBytes = max(0, totalBytes - max(1, evicted.tileW * evicted.tileH * 4))
-    }
-    next.append(incoming)
-    return next
-}
 let remoteDesktopAudioHeaderBytes = 16
 let remoteDesktopMaxFrameBytes = 960 * 1024
 let remoteDesktopMaxAudioPacketBytes = 16 * 1024
 
-private let remoteDesktopPngMagic: [UInt8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
-private let kDarwinIpTos: Int32 = 3
-private let kDarwinIpDontFrag: Int32 = 28
-private let kDarwinIpv6Tclass: Int32 = 36
-private let kDarwinIpv6DontFrag: Int32 = 62
-private let kDarwinSoNetServiceType: Int32 = 0x1116
-private let kDarwinNetServiceTypeBe: Int32 = 0
-private let kDarwinNetServiceTypeVi: Int32 = 3
-private let kDscpCs4Tos: Int32 = 0x80
-
 private let remoteDesktopMediaMagic: [UInt8] = [0x4f, 0x52, 0x42, 0x44] // "ORBD"
 private let remoteDesktopAudioMagic: [UInt8] = [0x4f, 0x52, 0x42, 0x41] // "ORBA"
 private let remoteDesktopUdpMagic: [UInt8] = [0x4f, 0x52, 0x42, 0x55]   // "ORBU"
+private let kDarwinIpv6BoundIf: Int32 = 125
 
 func readyAdmitsRemoteDesktop(_ ready: [String: Any]) -> Bool {
     (ready["hostFeatures"] as? [String] ?? []).contains(hostRemoteDesktopFeature) &&
@@ -241,7 +159,6 @@ struct RemoteDesktopUdpOffer: Equatable, Sendable {
     let natKind: String?
     let portDelta: Int?
     let supportsDirectControl: Bool
-    let maxUdpDatagramBytes: Int?
 
     init(
         sessionKey: String,
@@ -249,8 +166,7 @@ struct RemoteDesktopUdpOffer: Equatable, Sendable {
         candidates: [RemoteDesktopUdpCandidate],
         natKind: String? = nil,
         portDelta: Int? = nil,
-        supportsDirectControl: Bool = false,
-        maxUdpDatagramBytes: Int? = nil
+        supportsDirectControl: Bool = false
     ) {
         self.sessionKey = sessionKey
         self.token = token
@@ -258,7 +174,6 @@ struct RemoteDesktopUdpOffer: Equatable, Sendable {
         self.natKind = natKind
         self.portDelta = portDelta
         self.supportsDirectControl = supportsDirectControl
-        self.maxUdpDatagramBytes = maxUdpDatagramBytes
     }
 }
 
@@ -1057,9 +972,7 @@ func buildHostDesktopStartMessage(
     audioEnabled: Bool? = nil,
     udpCandidates: [RemoteDesktopUdpCandidate]? = nil,
     udpNatKind: String? = nil,
-    udpPortDelta: Int? = nil,
-    supportsLosslessTiles: Bool? = nil,
-    maxUdpDatagramBytes: Int? = nil
+    udpPortDelta: Int? = nil
 ) -> [String: Any] {
     var msg: [String: Any] = [
         "type": "host.desktop.start",
@@ -1096,12 +1009,6 @@ func buildHostDesktopStartMessage(
     if let udpPortDelta {
         msg["udpPortDelta"] = min(64, max(-64, udpPortDelta))
     }
-    if let supportsLosslessTiles {
-        msg["supportsLosslessTiles"] = supportsLosslessTiles
-    }
-    if let maxUdpDatagramBytes {
-        msg["maxUdpDatagramBytes"] = min(1472, max(1200, maxUdpDatagramBytes))
-    }
     return msg
 }
 
@@ -1119,9 +1026,7 @@ func buildHostDesktopConfigureMessage(
     requestKeyframe: Bool? = nil,
     udpCandidates: [RemoteDesktopUdpCandidate]? = nil,
     udpNatKind: String? = nil,
-    udpPortDelta: Int? = nil,
-    supportsLosslessTiles: Bool? = nil,
-    maxUdpDatagramBytes: Int? = nil
+    udpPortDelta: Int? = nil
 ) -> [String: Any] {
     var msg: [String: Any] = [
         "type": "host.desktop.configure",
@@ -1145,12 +1050,6 @@ func buildHostDesktopConfigureMessage(
     }
     if let udpPortDelta {
         msg["udpPortDelta"] = min(64, max(-64, udpPortDelta))
-    }
-    if let supportsLosslessTiles {
-        msg["supportsLosslessTiles"] = supportsLosslessTiles
-    }
-    if let maxUdpDatagramBytes {
-        msg["maxUdpDatagramBytes"] = min(1472, max(1200, maxUdpDatagramBytes))
     }
     return msg
 }
@@ -1324,15 +1223,13 @@ func parseHostDesktopStateMessage(_ raw: [String: Any]) -> HostDesktopStateSnaps
         }
         let portDelta = rdOptionalInt(offerDict["portDelta"])
         let supportsDirectControl = (offerDict["supportsDirectControl"] as? Bool) ?? false
-        let maxUdpDatagramBytes = rdOptionalInt(offerDict["maxUdpDatagramBytes"]).map { min(1472, max(1200, $0)) }
         udpOffer = RemoteDesktopUdpOffer(
             sessionKey: sessionKey,
             token: token,
             candidates: candidates,
             natKind: natKind,
             portDelta: portDelta,
-            supportsDirectControl: supportsDirectControl,
-            maxUdpDatagramBytes: maxUdpDatagramBytes
+            supportsDirectControl: supportsDirectControl
         )
     }
 
@@ -1612,78 +1509,8 @@ enum RemoteDesktopImaAdpcm {
     }
 }
 
-struct RemoteDesktopLosslessTilePayload: Equatable, Sendable {
-    let baseVideoSeq: UInt32
-    let tileX: Int
-    let tileY: Int
-    let tileW: Int
-    let tileH: Int
-    let pngData: Data
-
-    func encode() throws -> Data {
-        guard (0...65_535).contains(tileX),
-              (0...65_535).contains(tileY),
-              (1...65_535).contains(tileW),
-              (1...65_535).contains(tileH),
-              pngData.count > remoteDesktopPngMagic.count,
-              Array(pngData.prefix(remoteDesktopPngMagic.count)) == remoteDesktopPngMagic,
-              remoteDesktopMediaHeaderBytes + remoteDesktopLosslessTileHeaderBytes + pngData.count <= remoteDesktopMaxFrameBytes else {
-            throw RemoteDesktopProtocolError.invalidMediaFrame
-        }
-        var out = Data(capacity: remoteDesktopLosslessTileHeaderBytes + pngData.count)
-        out.append(UInt8((baseVideoSeq >> 24) & 0xff))
-        out.append(UInt8((baseVideoSeq >> 16) & 0xff))
-        out.append(UInt8((baseVideoSeq >> 8) & 0xff))
-        out.append(UInt8(baseVideoSeq & 0xff))
-        let ux = UInt16(tileX), uy = UInt16(tileY), uw = UInt16(tileW), uh = UInt16(tileH)
-        out.append(UInt8((ux >> 8) & 0xff)); out.append(UInt8(ux & 0xff))
-        out.append(UInt8((uy >> 8) & 0xff)); out.append(UInt8(uy & 0xff))
-        out.append(UInt8((uw >> 8) & 0xff)); out.append(UInt8(uw & 0xff))
-        out.append(UInt8((uh >> 8) & 0xff)); out.append(UInt8(uh & 0xff))
-        out.append(pngData)
-        return out
-    }
-
-    static func decode(_ payload: Data, canvasWidth: Int? = nil, canvasHeight: Int? = nil) throws -> RemoteDesktopLosslessTilePayload {
-        guard payload.count > remoteDesktopLosslessTileHeaderBytes + remoteDesktopPngMagic.count else {
-            throw RemoteDesktopProtocolError.invalidMediaFrame
-        }
-        let s = payload.startIndex
-        let baseVideoSeq = (UInt32(payload[s]) << 24)
-            | (UInt32(payload[s + 1]) << 16)
-            | (UInt32(payload[s + 2]) << 8)
-            | UInt32(payload[s + 3])
-        let tileX = (Int(payload[s + 4]) << 8) | Int(payload[s + 5])
-        let tileY = (Int(payload[s + 6]) << 8) | Int(payload[s + 7])
-        let tileW = (Int(payload[s + 8]) << 8) | Int(payload[s + 9])
-        let tileH = (Int(payload[s + 10]) << 8) | Int(payload[s + 11])
-        guard tileW >= 1, tileH >= 1 else {
-            throw RemoteDesktopProtocolError.invalidMediaFrame
-        }
-        if let cw = canvasWidth, tileX + tileW > cw {
-            throw RemoteDesktopProtocolError.invalidMediaFrame
-        }
-        if let ch = canvasHeight, tileY + tileH > ch {
-            throw RemoteDesktopProtocolError.invalidMediaFrame
-        }
-        let pngStart = s + remoteDesktopLosslessTileHeaderBytes
-        for i in 0..<remoteDesktopPngMagic.count where payload[pngStart + i] != remoteDesktopPngMagic[i] {
-            throw RemoteDesktopProtocolError.invalidMediaFrame
-        }
-        return RemoteDesktopLosslessTilePayload(
-            baseVideoSeq: baseVideoSeq,
-            tileX: tileX,
-            tileY: tileY,
-            tileW: tileW,
-            tileH: tileH,
-            pngData: payload.subdata(in: pngStart..<payload.endIndex)
-        )
-    }
-}
-
 struct RemoteDesktopMediaFrame: Equatable, Sendable {
     let codec: RemoteDesktopCodec
-    let isLosslessTile: Bool
     let keyframe: Bool
     let endOfGop: Bool
     let width: Int
@@ -1695,7 +1522,6 @@ struct RemoteDesktopMediaFrame: Equatable, Sendable {
 
     init(
         codec: RemoteDesktopCodec,
-        isLosslessTile: Bool = false,
         keyframe: Bool,
         endOfGop: Bool = false,
         width: Int,
@@ -1706,8 +1532,7 @@ struct RemoteDesktopMediaFrame: Equatable, Sendable {
         data: Data
     ) {
         self.codec = codec
-        self.isLosslessTile = isLosslessTile
-        self.keyframe = isLosslessTile ? false : keyframe
+        self.keyframe = keyframe
         self.endOfGop = endOfGop
         self.width = width
         self.height = height
@@ -1715,11 +1540,6 @@ struct RemoteDesktopMediaFrame: Equatable, Sendable {
         self.seq = seq
         self.timestampMs = timestampMs
         self.data = data
-    }
-
-    func losslessTilePayload() throws -> RemoteDesktopLosslessTilePayload {
-        guard isLosslessTile else { throw RemoteDesktopProtocolError.invalidMediaFrame }
-        return try RemoteDesktopLosslessTilePayload.decode(data, canvasWidth: width, canvasHeight: height)
     }
 
     func encode() throws -> Data {
@@ -1730,14 +1550,11 @@ struct RemoteDesktopMediaFrame: Equatable, Sendable {
               data.count + remoteDesktopMediaHeaderBytes <= remoteDesktopMaxFrameBytes else {
             throw RemoteDesktopProtocolError.invalidMediaFrame
         }
-        if isLosslessTile {
-            _ = try RemoteDesktopLosslessTilePayload.decode(data, canvasWidth: width, canvasHeight: height)
-        }
         var out = Data(capacity: remoteDesktopMediaHeaderBytes + data.count)
         out.append(contentsOf: remoteDesktopMediaMagic)
-        out.append(isLosslessTile ? 3 : (codec == .h264 ? 1 : 2))
-        var flags: UInt8 = (!isLosslessTile && keyframe) ? 1 : 0
-        if !isLosslessTile && endOfGop { flags |= 2 }
+        out.append(codec == .h264 ? 1 : 2)
+        var flags: UInt8 = keyframe ? 1 : 0
+        if endOfGop { flags |= 2 }
         out.append(flags)
         func appendU16BE(_ v: UInt16) {
             out.append(UInt8((v >> 8) & 0xff))
@@ -1775,19 +1592,10 @@ struct RemoteDesktopMediaFrame: Equatable, Sendable {
             }
             let codecCode = base[4]
             let codec: RemoteDesktopCodec
-            let isTile: Bool
             switch codecCode {
-            case 1:
-                codec = .h264
-                isTile = false
-            case 2:
-                codec = .jpeg
-                isTile = false
-            case 3:
-                codec = .h264
-                isTile = true
-            default:
-                throw RemoteDesktopProtocolError.invalidMediaFrame
+            case 1: codec = .h264
+            case 2: codec = .jpeg
+            default: throw RemoteDesktopProtocolError.invalidMediaFrame
             }
             let flags = base[5]
             let width = (Int(base[6]) << 8) | Int(base[7])
@@ -1799,14 +1607,10 @@ struct RemoteDesktopMediaFrame: Equatable, Sendable {
             let seq = (UInt32(base[12]) << 24) | (UInt32(base[13]) << 16) | (UInt32(base[14]) << 8) | UInt32(base[15])
             let ts = (UInt32(base[16]) << 24) | (UInt32(base[17]) << 16) | (UInt32(base[18]) << 8) | UInt32(base[19])
             let payload = Data(bytes: base.advanced(by: remoteDesktopMediaHeaderBytes), count: input.count - remoteDesktopMediaHeaderBytes)
-            if isTile {
-                _ = try RemoteDesktopLosslessTilePayload.decode(payload, canvasWidth: width, canvasHeight: height)
-            }
             return RemoteDesktopMediaFrame(
                 codec: codec,
-                isLosslessTile: isTile,
-                keyframe: isTile ? false : ((flags & 1) == 1),
-                endOfGop: isTile ? false : ((flags & 2) != 0),
+                keyframe: (flags & 1) == 1,
+                endOfGop: (flags & 2) != 0,
                 width: width,
                 height: height,
                 scalePercent: scalePercent,
@@ -1833,10 +1637,6 @@ enum RemoteDesktopUdpPacket {
     static let nackFlagWideIndex: UInt8 = 0x01
     static let maxChunks = 4095
     static let maxDatagramBytes = 1200
-    static let maxIpv6DatagramBytes = 1452
-    static let maxExtendedDatagramBytes = 1472
-    static let dplpmtudMagic0: UInt8 = 0x4d // 'M'
-    static let dplpmtudMagic1: UInt8 = 0x54 // 'T'
     static let maxNackEntries = 16
     static let maxChunkRetransmits = 4
 
@@ -1875,9 +1675,7 @@ enum RemoteDesktopUdpPacket {
         key: SymmetricKey,
         clientSeq: UInt32? = nil,
         packetType: UInt8 = pingType,
-        nonce: AES.GCM.Nonce? = nil,
-        verifiedMaxDatagramBytes: Int? = nil,
-        padToDatagramBytes: Int? = nil
+        nonce: AES.GCM.Nonce? = nil
     ) throws -> Data {
         let header = Data(remoteDesktopUdpMagic + [packetType, 0x00, 0x00, 0x00])
         let actualNonce = nonce ?? AES.GCM.Nonce()
@@ -1885,21 +1683,6 @@ enum RemoteDesktopUdpPacket {
         if let clientSeq {
             var be = clientSeq.bigEndian
             withUnsafeBytes(of: &be) { plaintext.append(contentsOf: $0) }
-            if let verifiedMaxDatagramBytes {
-                let clamped = UInt16(min(maxExtendedDatagramBytes, max(maxDatagramBytes, verifiedMaxDatagramBytes)))
-                plaintext.append(dplpmtudMagic0)
-                plaintext.append(dplpmtudMagic1)
-                plaintext.append(UInt8((clamped >> 8) & 0xff))
-                plaintext.append(UInt8(clamped & 0xff))
-            }
-        }
-        if let padToDatagramBytes {
-            let overhead = 8 + 12 + 16
-            let targetTotal = min(maxExtendedDatagramBytes, max(plaintext.count + overhead, padToDatagramBytes))
-            let padNeeded = targetTotal - overhead - plaintext.count
-            if padNeeded > 0 {
-                plaintext.append(Data(repeating: 0, count: padNeeded))
-            }
         }
         let sealed = try AES.GCM.seal(plaintext, using: key, nonce: actualNonce, authenticating: header)
         var out = Data(capacity: 8 + 12 + sealed.ciphertext.count + sealed.tag.count)
@@ -1916,22 +1699,7 @@ enum RemoteDesktopUdpPacket {
         key: SymmetricKey,
         expectedToken: String
     ) throws -> (token: String, clientSeq: UInt32?) {
-        let parsed = try decodeHandshakeWithMtu(
-            packet,
-            expectedType: expectedType,
-            key: key,
-            expectedToken: expectedToken
-        )
-        return (parsed.token, parsed.clientSeq)
-    }
-
-    static func decodeHandshakeWithMtu(
-        _ packet: Data,
-        expectedType: UInt8 = pingType,
-        key: SymmetricKey,
-        expectedToken: String
-    ) throws -> (token: String, clientSeq: UInt32?, verifiedMaxDatagramBytes: Int?) {
-        guard packet.count >= 8 + 12 + 16, packet.count <= maxExtendedDatagramBytes else {
+        guard packet.count >= 8 + 12 + 16 else {
             throw RemoteDesktopProtocolError.invalidUdpPacket
         }
         let s = packet.startIndex
@@ -1955,22 +1723,12 @@ enum RemoteDesktopUdpPacket {
         let opened = try AES.GCM.open(sealed, using: key, authenticating: header)
         let expectedBytes = Data(expectedToken.utf8)
         if opened == expectedBytes {
-            return (expectedToken, nil, nil)
+            return (expectedToken, nil)
         }
-        if opened.count >= expectedBytes.count + 4 && opened.prefix(expectedBytes.count) == expectedBytes {
-            let seqStart = opened.startIndex + expectedBytes.count
-            let seqSlice = opened.subdata(in: seqStart..<(seqStart + 4))
-            let seq = seqSlice.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-            var reportedMtu: Int? = nil
-            if opened.count >= expectedBytes.count + 8,
-               opened[seqStart + 4] == dplpmtudMagic0,
-               opened[seqStart + 5] == dplpmtudMagic1 {
-                let rawMtu = (Int(opened[seqStart + 6]) << 8) | Int(opened[seqStart + 7])
-                if (maxDatagramBytes...maxExtendedDatagramBytes).contains(rawMtu) {
-                    reportedMtu = rawMtu
-                }
-            }
-            return (expectedToken, seq, reportedMtu)
+        if opened.count == expectedBytes.count + 4 && opened.prefix(expectedBytes.count) == expectedBytes {
+            let tail = opened.suffix(4)
+            let seq = tail.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+            return (expectedToken, seq)
         }
         throw RemoteDesktopProtocolError.invalidUdpPacket
     }
@@ -2049,15 +1807,14 @@ enum RemoteDesktopUdpPacket {
         return out
     }
 
-    /// `"ORBU" + 0x08 + 0x00,0x00,0x00 + 12B nonce + AES.GCM.seal(compoundKcpBytes)` (`<= 1472B`)
+    /// `"ORBU" + 0x08 + 0x00,0x00,0x00 + 12B nonce + AES.GCM.seal(compoundKcpBytes)` (`<= 1200B`)
     static func encodeKcpDatagram(
         _ compoundKcp: Data,
         key: SymmetricKey,
-        nonce: AES.GCM.Nonce? = nil,
-        maxDatagramLimit: Int = maxExtendedDatagramBytes
+        nonce: AES.GCM.Nonce? = nil
     ) throws -> Data {
         let totalLen = 8 + 12 + compoundKcp.count + 16
-        guard compoundKcp.count >= 24, totalLen <= min(maxExtendedDatagramBytes, max(maxDatagramBytes, maxDatagramLimit)) else {
+        guard compoundKcp.count >= 24, totalLen <= maxDatagramBytes else {
             throw RemoteDesktopProtocolError.invalidUdpPacket
         }
         let header = Data(remoteDesktopUdpMagic + [kcpType, 0x00, 0x00, 0x00])
@@ -2072,7 +1829,7 @@ enum RemoteDesktopUdpPacket {
     }
 
     static func decodeKcpDatagram(_ packet: Data, key: SymmetricKey) throws -> Data {
-        guard packet.count >= 8 + 12 + 24 + 16, packet.count <= maxExtendedDatagramBytes else {
+        guard packet.count >= 8 + 12 + 24 + 16, packet.count <= maxDatagramBytes else {
             throw RemoteDesktopProtocolError.invalidUdpPacket
         }
         let s = packet.startIndex
@@ -2375,12 +2132,8 @@ final class RemoteDesktopUdpReassembler {
     func dropOlderThan(_ frameSeq: UInt32) {
         lock.lock()
         defer { lock.unlock() }
-        guard !partials.isEmpty, (frameSeq & remoteDesktopTileSeqFlag) == 0 else { return }
-        // A fresh H.264 IDR keyframe invalidates both older incomplete video frames AND any incomplete
-        // lossless PNG tiles anchored to earlier `baseVideoSeq` frames.
-        partials = partials.filter { seq, _ in
-            (seq & remoteDesktopTileSeqFlag) == 0 && seq >= frameSeq
-        }
+        guard !partials.isEmpty else { return }
+        partials = partials.filter { seq, _ in seq >= frameSeq }
     }
 
     func ingest(
@@ -2402,14 +2155,12 @@ final class RemoteDesktopUdpReassembler {
             return nil
         }
 
-        if (chunk.frameSeq & remoteDesktopTileSeqFlag) == 0 {
-            if let prevLatest = latestFrameSeq {
-                if chunk.frameSeq > prevLatest || (prevLatest - chunk.frameSeq) > 0x8000_0000 {
-                    latestFrameSeq = chunk.frameSeq
-                }
-            } else {
+        if let prevLatest = latestFrameSeq {
+            if chunk.frameSeq > prevLatest || (prevLatest - chunk.frameSeq) > 0x8000_0000 {
                 latestFrameSeq = chunk.frameSeq
             }
+        } else {
+            latestFrameSeq = chunk.frameSeq
         }
 
         if chunk.chunkCount == 1 {
@@ -2472,27 +2223,8 @@ final class RemoteDesktopUdpReassembler {
         }
 
         if partials[chunk.frameSeq] == nil && partials.count >= maxInFlightFrames {
-            let incomingIsTile = (chunk.frameSeq & remoteDesktopTileSeqFlag) != 0
-            // Priority 1: evict oldest in-flight png_tile entry first.
-            var evictKey = partials
-                .filter { ($0.key & remoteDesktopTileSeqFlag) != 0 }
-                .min(by: { $0.value.createdAtNs < $1.value.createdAtNs })?.key
-            if evictKey == nil {
-                // Admission guard: never let optional png_tile evict any video frame.
-                if incomingIsTile {
-                    return nil
-                }
-                // Priority 2: incoming video frame evicts oldest non-keyframe first.
-                evictKey = partials
-                    .filter { $0.value.keyHint != true }
-                    .min(by: { $0.value.createdAtNs < $1.value.createdAtNs })?.key
-            }
-            if evictKey == nil {
-                // Priority 3: all slots are incomplete keyframes; evict the oldest.
-                evictKey = partials.min(by: { $0.value.createdAtNs < $1.value.createdAtNs })?.key
-            }
-            if let evictKey {
-                partials.removeValue(forKey: evictKey)
+            if let oldestKey = partials.min(by: { $0.value.createdAtNs < $1.value.createdAtNs })?.key {
+                partials.removeValue(forKey: oldestKey)
             }
         }
         partials[chunk.frameSeq] = entry
@@ -2512,14 +2244,13 @@ final class RemoteDesktopUdpReassembler {
         let sortedKeys = partials.keys.sorted()
         for seq in sortedKeys {
             guard var entry = partials[seq] else { continue }
-            let isTileSeq = (seq & remoteDesktopTileSeqFlag) != 0
-            if waitingForKeyframe && !isTileSeq && entry.keyHint == false {
+            if waitingForKeyframe && entry.keyHint == false {
                 continue
             }
             let missingTotal = entry.chunkCount - entry.chunks.count
             if missingTotal <= 0 { continue }
             let newerArrived: Bool
-            if !isTileSeq, let newest = latestFrameSeq, newest > seq, (newest - seq) <= UInt32(Self.maxHeldFrames) {
+            if let newest = latestFrameSeq, newest > seq, (newest - seq) <= UInt32(Self.maxHeldFrames) {
                 newerArrived = true
             } else {
                 newerArrived = false
@@ -2560,11 +2291,8 @@ final class RemoteDesktopUdpReassembler {
     func hasOlderInFlightFrame(before frameSeq: UInt32) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard (frameSeq & remoteDesktopTileSeqFlag) == 0 else { return false }
         return partials.keys.contains { seq in
-            (seq & remoteDesktopTileSeqFlag) == 0
-                && seq < frameSeq
-                && (frameSeq - seq) <= UInt32(Self.maxHeldFrames)
+            seq < frameSeq && (frameSeq - seq) <= UInt32(Self.maxHeldFrames)
         }
     }
 
@@ -2572,8 +2300,7 @@ final class RemoteDesktopUdpReassembler {
         lock.lock()
         defer { lock.unlock() }
         evictExpiredLocked(nowNs: nowNs)
-        return partials.contains { seq, entry in
-            guard (seq & remoteDesktopTileSeqFlag) == 0 else { return false }
+        return partials.values.contains { entry in
             let maybeKey = (entry.keyHint == true) || (entry.keyHint == nil && entry.chunkCount >= 4)
             let recentChunk = nowNs < entry.lastChunkAtNs || (nowNs - entry.lastChunkAtNs) < 110_000_000
             let withinWindow = nowNs < entry.createdAtNs || (nowNs - entry.createdAtNs) < 850_000_000
@@ -2588,10 +2315,8 @@ final class RemoteDesktopUdpReassembler {
         lock.lock()
         defer { lock.unlock() }
         evictExpiredLocked(nowNs: nowNs)
-        return partials.contains { seq, entry in
-            (seq & remoteDesktopTileSeqFlag) == 0
-                && nowNs >= entry.createdAtNs
-                && (nowNs - entry.createdAtNs) >= thresholdNs
+        return partials.values.contains { entry in
+            nowNs >= entry.createdAtNs && (nowNs - entry.createdAtNs) >= thresholdNs
         }
     }
 
@@ -2636,6 +2361,36 @@ func classifyRemoteDesktopUdpIpv4(_ address: String, allowLoopback: Bool = false
     return 4
 }
 
+/// Rejects non-routable / proxy-hijacked Global-range IPv6 prefixes (`2001:0::/32` Teredo,
+/// `2001:2::/48` RFC 5180 Benchmarking / Clash & Shadowrocket Fake-IPv6, `2001:db8::/32` Documentation,
+/// `2002::/16` deprecated 6to4, `100::/64` Discard, `64:ff9b::/32` NAT64).
+func isBogusOrFakeDarwinGlobalIpv6(_ address: String) -> Bool {
+    let clean = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        .split(separator: "%", maxSplits: 1)
+        .first
+        .map(String.init) ?? address
+    var addr6 = in6_addr()
+    guard clean.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 else {
+        return true
+    }
+    return withUnsafeBytes(of: &addr6) { b -> Bool in
+        guard b.count == 16 else { return true }
+        if b[0] == 0x20 && b[1] == 0x01 {
+            if b[2] == 0x00 && b[3] == 0x00 { return true } // Teredo 2001:0::/32
+            if b[2] == 0x00 && b[3] == 0x02 && b[4] == 0x00 && b[5] == 0x00 { return true } // Fake-IPv6 2001:2::/48
+            if b[2] == 0x0d && b[3] == 0xb8 { return true } // Documentation 2001:db8::/32
+        }
+        if b[0] == 0x20 && b[1] == 0x02 { return true } // 6to4 2002::/16
+        if b[0] == 0x01 && b[1] == 0x00 && b[2] == 0 && b[3] == 0 && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 {
+            return true // Discard 100::/64
+        }
+        if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b {
+            return true // NAT64 64:ff9b::
+        }
+        return false
+    }
+}
+
 func remoteDesktopCandidatePriorityRank(_ address: String) -> Int {
     let raw = address.trimmingCharacters(in: .whitespacesAndNewlines)
     let clean = raw.lowercased().hasPrefix("::ffff:") ? String(raw.dropFirst(7)) : raw
@@ -2643,6 +2398,7 @@ func remoteDesktopCandidatePriorityRank(_ address: String) -> Int {
         let lower = clean.split(separator: "%", maxSplits: 1).first.map { String($0).lowercased() } ?? clean.lowercased()
         if lower == "::1" { return 0 }
         if lower.hasPrefix("fd7a:115c:a1e0:") { return 3 }
+        if isBogusOrFakeDarwinGlobalIpv6(lower) { return 99 }
         if lower.hasPrefix("2") || lower.hasPrefix("3") { return 2 }
         return 99
     }
@@ -2652,7 +2408,7 @@ func remoteDesktopCandidatePriorityRank(_ address: String) -> Int {
 func rankRemoteDesktopUdpCandidates(
     _ candidates: [RemoteDesktopUdpCandidate],
     allowLoopback: Bool = true,
-    maxCount: Int = 8
+    maxCount: Int = 16
 ) -> [RemoteDesktopUdpCandidate] {
     var seen = Set<String>()
     var ranked: [(candidate: RemoteDesktopUdpCandidate, rank: Int, order: Int)] = []
@@ -2675,9 +2431,7 @@ func rankRemoteDesktopUdpCandidates(
                 || lower.hasPrefix("fea")
                 || lower.hasPrefix("feb")
                 || lower.hasPrefix("ff")
-                || lower.hasPrefix("::ffff:")
-                || lower.hasPrefix("2001:0:")
-                || lower.hasPrefix("2001:0000:") {
+                || lower.hasPrefix("::ffff:") {
                 continue
             }
             if lower == "::1" {
@@ -2687,8 +2441,12 @@ func rankRemoteDesktopUdpCandidates(
                 rank = 3
             } else if lower.hasPrefix("fc") || lower.hasPrefix("fd") {
                 continue
+            } else if isBogusOrFakeDarwinGlobalIpv6(lower) {
+                continue
+            } else if lower.hasPrefix("2") || lower.hasPrefix("3") {
+                rank = 2
             } else {
-                rank = 5
+                continue
             }
             isIpv6 = true
         }
@@ -2715,19 +2473,102 @@ private func isDarwinTunnelInterfaceName(_ name: String) -> Bool {
         || lower.hasPrefix("zt")
 }
 
+private func isDarwinVirtualBridgeInterfaceName(_ name: String) -> Bool {
+    let lower = name.lowercased()
+    return lower.hasPrefix("awdl")
+        || lower.hasPrefix("llw")
+        || lower.hasPrefix("anpi")
+        || lower.hasPrefix("bridge")
+        || lower.hasPrefix("vmnet")
+        || lower.hasPrefix("vmenet")
+        || lower.hasPrefix("vboxnet")
+}
+
+private func isDarwinProxyTunInterfaceNameOnly(_ name: String) -> Bool {
+    let lower = name.lowercased()
+    return lower == "meta"
+        || lower.contains("mihomo")
+        || lower.contains("clash")
+        || lower.contains("sing-box")
+        || lower.contains("singbox")
+        || lower.contains("surge")
+        || lower.contains("shadowrocket")
+        || lower.contains("quantumult")
+        || lower.contains("loon")
+        || lower.contains("v2ray")
+        || lower.contains("xray")
+        || lower.contains("karing")
+}
+
+private func isDarwinFakeBenchmarkingIpv6(_ address: String) -> Bool {
+    let clean = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        .split(separator: "%", maxSplits: 1)
+        .first
+        .map(String.init) ?? address
+    var addr6 = in6_addr()
+    guard clean.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 else { return false }
+    return withUnsafeBytes(of: &addr6) { b -> Bool in
+        b.count == 16 && b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x02 && b[4] == 0x00 && b[5] == 0x00
+    }
+}
+
 private func isDarwinProxyTunAddress(ifName: String, ip: String) -> Bool {
-    if ip.hasPrefix("198.18.") || ip.hasPrefix("198.19.") { return true }
-    if ip.hasPrefix("172.19.0.") && isDarwinTunnelInterfaceName(ifName) { return true }
+    if isDarwinProxyTunInterfaceNameOnly(ifName) { return true }
+    let lowerIp = ip.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if lowerIp.hasPrefix("198.18.") || lowerIp.hasPrefix("198.19.") { return true }
+    if lowerIp.hasPrefix("fdfe:dcba:") { return true }
+    if isDarwinTunnelInterfaceName(ifName) {
+        if lowerIp.hasPrefix("172.19.0.") { return true }
+        if lowerIp.contains(":") && isDarwinFakeBenchmarkingIpv6(lowerIp) { return true }
+    }
     return false
 }
 
-func discoverLocalRemoteDesktopUdpCandidates(port: Int, ipv6Port: Int = 0, overlayPort: Int = 0) -> [RemoteDesktopUdpCandidate] {
-    guard (1...65_535).contains(port) || (1...65_535).contains(ipv6Port) || (1...65_535).contains(overlayPort) else { return [] }
+func discoverLocalRemoteDesktopUdpCandidates(
+    port: Int,
+    ipv6Port: Int = 0,
+    overlayPort: Int = 0,
+    overlayIpv6Port: Int = 0
+) -> [RemoteDesktopUdpCandidate] {
+    guard (1...65_535).contains(port)
+        || (1...65_535).contains(ipv6Port)
+        || (1...65_535).contains(overlayPort)
+        || (1...65_535).contains(overlayIpv6Port) else { return [] }
     var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
     guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else { return [] }
     defer { freeifaddrs(ifaddrPtr) }
 
+    // Pass 1: Identify proxy TUN interfaces (e.g. utun5 carrying 198.18.0.1 / fdfe:dcba:: / 2001:2::)
+    // so neither their IPv4 nor their Fake-IPv6 addresses leak into P2P candidates.
+    var proxyTunIfNames = Set<String>()
+    var scanCursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
+    while let ifa = scanCursor?.pointee {
+        defer { scanCursor = ifa.ifa_next }
+        let flags = Int32(ifa.ifa_flags)
+        guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0, let sa = ifa.ifa_addr else { continue }
+        let ifName = String(cString: ifa.ifa_name)
+        if isDarwinProxyTunInterfaceNameOnly(ifName) {
+            proxyTunIfNames.insert(ifName)
+            continue
+        }
+        let fam = sa.pointee.sa_family
+        guard fam == sa_family_t(AF_INET) || fam == sa_family_t(AF_INET6) else { continue }
+        var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        let saLen = fam == sa_family_t(AF_INET)
+            ? socklen_t(MemoryLayout<sockaddr_in>.size)
+            : socklen_t(MemoryLayout<sockaddr_in6>.size)
+        if getnameinfo(sa, saLen, &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+            let rawIp = String(cString: hostBuf)
+            let clean = rawIp.split(separator: "%", maxSplits: 1).first.map(String.init) ?? rawIp
+            if isDarwinProxyTunAddress(ifName: ifName, ip: clean) {
+                proxyTunIfNames.insert(ifName)
+            }
+        }
+    }
+
     var raw: [RemoteDesktopUdpCandidate] = []
+    var v6ByIface: [String: [RemoteDesktopUdpCandidate]] = [:]
+    var v6IfaceOrder: [String] = []
     var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
     while let ifa = cursor?.pointee {
         defer { cursor = ifa.ifa_next }
@@ -2735,6 +2576,7 @@ func discoverLocalRemoteDesktopUdpCandidates(port: Int, ipv6Port: Int = 0, overl
         guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0,
               let sa = ifa.ifa_addr else { continue }
         let ifName = String(cString: ifa.ifa_name)
+        if proxyTunIfNames.contains(ifName) || isDarwinVirtualBridgeInterfaceName(ifName) { continue }
         let isTunnelIf = isDarwinTunnelInterfaceName(ifName)
         if sa.pointee.sa_family == sa_family_t(AF_INET) {
             var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
@@ -2756,8 +2598,6 @@ func discoverLocalRemoteDesktopUdpCandidates(port: Int, ipv6Port: Int = 0, overl
                 }
             }
         } else if sa.pointee.sa_family == sa_family_t(AF_INET6) {
-            let v6Port = (1...65_535).contains(ipv6Port) ? ipv6Port : port
-            guard (1...65_535).contains(v6Port) else { continue }
             var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             if getnameinfo(
                 sa,
@@ -2770,11 +2610,38 @@ func discoverLocalRemoteDesktopUdpCandidates(port: Int, ipv6Port: Int = 0, overl
             ) == 0 {
                 let rawIp = String(cString: hostBuf)
                 let clean = rawIp.split(separator: "%", maxSplits: 1).first.map(String.init) ?? rawIp
-                raw.append(RemoteDesktopUdpCandidate(address: clean, port: v6Port, family: "ipv6"))
+                let lower = clean.lowercased()
+                if isDarwinProxyTunAddress(ifName: ifName, ip: clean) { continue }
+                let isOverlay6 = isTunnelIf || lower.hasPrefix("fd7a:115c:a1e0:")
+                let baseV6Port = (1...65_535).contains(ipv6Port) ? ipv6Port : port
+                let chosenV6Port = (isOverlay6 && (1...65_535).contains(overlayIpv6Port)) ? overlayIpv6Port : baseV6Port
+                guard (1...65_535).contains(chosenV6Port) else { continue }
+                if v6ByIface[ifName] == nil {
+                    v6IfaceOrder.append(ifName)
+                    v6ByIface[ifName] = []
+                }
+                v6ByIface[ifName]?.append(RemoteDesktopUdpCandidate(address: clean, port: chosenV6Port, family: "ipv6"))
             }
         }
     }
-    return rankRemoteDesktopUdpCandidates(raw, allowLoopback: false, maxCount: 12)
+    for ifName in v6IfaceOrder {
+        guard let list = v6ByIface[ifName], !list.isEmpty else { continue }
+        if list.count <= 2 {
+            raw.append(contentsOf: list)
+        } else {
+            var picked = Set<String>()
+            func appendUnique(_ c: RemoteDesktopUdpCandidate) {
+                if picked.insert("\(c.address)|\(c.port)").inserted {
+                    raw.append(c)
+                }
+            }
+            if let last = list.last { appendUnique(last) }
+            if let first = list.first { appendUnique(first) }
+            for c in list where c.address.contains("::") { appendUnique(c) }
+            for c in list { appendUnique(c) }
+        }
+    }
+    return rankRemoteDesktopUdpCandidates(raw, allowLoopback: false, maxCount: 16)
 }
 
 private extension Array where Element == Int {
@@ -2906,12 +2773,15 @@ final class RemoteDesktopUdpClient {
     private var sock4: Int32 = -1
     private var overlaySock4: Int32 = -1
     private var sock6: Int32 = -1
+    private var overlaySock6: Int32 = -1
     private var boundPort4: Int = 0
     private var overlayBoundPort4: Int = 0
     private var boundPort6: Int = 0
+    private var overlayBoundPort6: Int = 0
     private var readSource4: DispatchSourceRead?
     private var overlayReadSource4: DispatchSourceRead?
     private var readSource6: DispatchSourceRead?
+    private var overlayReadSource6: DispatchSourceRead?
     private var candidateEndpoints: [UdpEndpoint] = []
     private var predictedEndpoints: [UdpEndpoint] = []
     private var verifiedPeer: UdpEndpoint?
@@ -2924,8 +2794,10 @@ final class RemoteDesktopUdpClient {
     private var lastPathSignature: String?
     private var reprobeWorkItem: DispatchWorkItem?
     private var advertisedLocalSignature: String?
-    private var pendingStunTx: [String: String] = [:]
-    private var srflxSamples: [(serverKey: String, ip: String, port: Int)] = []
+    private var pendingStunTx: [String: (serverKey: String, sendOrder: Int)] = [:]
+    private var srflxSamples: [(serverKey: String, ip: String, port: Int, sendOrder: Int)] = []
+    private var nextStunSendOrder: Int = 0
+    private var initialCandidateWaiters: [([RemoteDesktopUdpCandidate], String, Int?) -> Void] = []
     private var detectedNatKind: String = "unknown"
     private var detectedPortDelta: Int?
     private var pingCount = 0
@@ -2942,45 +2814,12 @@ final class RemoteDesktopUdpClient {
     private var markedActive = false
     private var stopped = true
 
-    private struct PendingMtuProbe {
-        let seq: UInt32
-        let targetBytes: Int
-        let stepIndex: Int
-        let attempts: Int
-        let sentAtNs: UInt64
-    }
-
-    private let verifiedMtuLock = NSLock()
-    private var _verifiedMaxDatagramBytes: Int = RemoteDesktopUdpPacket.maxDatagramBytes
-    private var verifiedMaxDatagramBytes: Int {
-        get {
-            verifiedMtuLock.lock()
-            defer { verifiedMtuLock.unlock() }
-            return _verifiedMaxDatagramBytes
-        }
-        set {
-            verifiedMtuLock.lock()
-            _verifiedMaxDatagramBytes = newValue
-            verifiedMtuLock.unlock()
-        }
-    }
-    var verifiedMtuBytes: Int { verifiedMaxDatagramBytes }
-    private var pendingMtuProbe: PendingMtuProbe?
-    private var mtuProbingComplete = false
-    private var baselineBeRttMs: Int?
-    private var qosProbeStarted = false
-    private var qosCs4Verified = false
-    private var qosPendingSeqs: [UInt32: UInt64] = [:]
-    private var qosMeasuredRtts: [Int] = []
-    private var qosProbeDeadlineNs: UInt64 = 0
-
     var onMediaFrame: ((RemoteDesktopMediaFrame) -> Void)?
     var onAudioPacket: ((RemoteDesktopAudioPacket) -> Void)?
     var onKcpPacket: ((Data) -> Void)?
     var onActiveChanged: ((Bool) -> Void)?
     var onPeerLanChanged: ((Bool) -> Void)?
     var onRttMs: ((Int) -> Void)?
-    var onVerifiedMtuChanged: ((Int) -> Void)?
     var onLocalCandidatesRefreshed: (([RemoteDesktopUdpCandidate], String, Int?) -> Void)?
     var relayUrlProvider: (() -> String?)?
     var isWaitingForKeyframeProvider: (() -> Bool)?
@@ -3016,30 +2855,43 @@ final class RemoteDesktopUdpClient {
                 return
             }
             let hadSockets = !self.stopped && (self.sock4 >= 0 || self.sock6 >= 0)
-            guard !offer.candidates.isEmpty,
-                  let key = try? RemoteDesktopUdpPacket.symmetricKey(fromBase64URL: offer.sessionKey) else {
+            guard let key = try? RemoteDesktopUdpPacket.symmetricKey(fromBase64URL: offer.sessionKey) else {
                 return
             }
+            let sameSession = !self.stopped
+                && self.activeOffer?.sessionKey == offer.sessionKey
+                && self.activeOffer?.token == offer.token
+            let preserveActivePeer = sameSession && self.markedActive && self.verifiedPeer != nil
+
             self.activeOffer = offer
             self.symmetricKey = key
             self.stopped = false
-            self.pingCount = 0
-            self.resetPathOptimizationsOnQueue(notifyBaseline: true)
-            self.verifiedPeer = nil
-            self.verifiedSockFd = -1
-            self.lastInboundAtNs = 0
-            self.lastMediaInboundAtNs = 0
-            self.flushAllHeldFrames()
-            self.reassembler.reset()
+            if !preserveActivePeer {
+                let wasActive = self.markedActive
+                self.markedActive = false
+                self.pingCount = 0
+                self.verifiedPeer = nil
+                self.verifiedSockFd = -1
+                self.peerActivatedAtNs = 0
+                self.lastInboundAtNs = 0
+                self.lastMediaInboundAtNs = 0
+                self.flushAllHeldFrames()
+                self.reassembler.reset()
+                if wasActive {
+                    self.onActiveChanged?(false)
+                }
+            }
 
             if !hadSockets {
                 self.bindSocketsOnQueue()
-            } else {
+            } else if !sameSession {
                 self.advertisedLocalSignature = nil
                 self.emitLocalCandidatesIfChanged()
             }
             self.resolveOfferEndpointsOnQueue(offer: offer)
-            self.probeAllCandidates(includePredicted: true)
+            if !preserveActivePeer {
+                self.probeAllCandidates(includePredicted: true)
+            }
 
             if self.pingTimer == nil {
                 self.startPingTimer()
@@ -3075,16 +2927,27 @@ final class RemoteDesktopUdpClient {
                 self.stopped = false
                 self.bindSocketsOnQueue()
             }
-            if !self.srflxSamples.isEmpty || self.sock4 < 0 || maxWaitMs <= 0 {
+            if self.srflxSamples.count >= 2 || self.sock4 < 0 || maxWaitMs <= 0 {
                 completion(self.currentMergedCandidatesOnQueue(), self.detectedNatKind, self.detectedPortDelta)
                 return
             }
+            var completed = false
+            let finish: ([RemoteDesktopUdpCandidate], String, Int?) -> Void = { cands, kind, delta in
+                guard !completed else { return }
+                completed = true
+                completion(cands, kind, delta)
+            }
+            self.initialCandidateWaiters.append(finish)
             self.queue.asyncAfter(deadline: .now() + .milliseconds(maxWaitMs)) { [weak self] in
-                guard let self, !self.stopped else {
-                    completion([], "unknown", nil)
+                guard let self else {
+                    finish([], "unknown", nil)
                     return
                 }
-                completion(self.currentMergedCandidatesOnQueue(), self.detectedNatKind, self.detectedPortDelta)
+                guard !self.stopped else {
+                    finish([], "unknown", nil)
+                    return
+                }
+                finish(self.currentMergedCandidatesOnQueue(), self.detectedNatKind, self.detectedPortDelta)
             }
         }
     }
@@ -3239,13 +3102,21 @@ final class RemoteDesktopUdpClient {
         return false
     }
 
-    /// Queries the Darwin kernel routing table via a zero-packet UDP `connect()` probe first:
-    /// - If no `utun`/`tun`/`tap`/`ppp`/`ipsec` VPN owns the default route (standard user without VPN),
-    ///   returns `boundIfIndex = 0, needsOverlaySocket = false` so Darwin's native routing table handles multi-NIC cleanly!
-    /// - Only when a VPN tunnel hijacks the default route (e.g. Shadowrocket / Surge / Clash / Sing-box `utun`,
-    ///   or WireGuard / Corporate VPN), binds the primary socket via `IP_BOUND_IF` to the active physical
-    ///   `en*` / `pdp_ip*` interface while opening `overlaySock4` (`boundIfIndex = 0`) for VPN/overlay routes.
-    private static func detectPhysicalBindStrategy() -> (boundIfIndex: UInt32, needsOverlaySocket: Bool) {
+    private struct DarwinPhysicalBindStrategy {
+        let ipv4BoundIfIndex: UInt32
+        let ipv6BoundIfIndex: UInt32
+        let needsOverlaySocket: Bool
+        let needsOverlayIpv6Socket: Bool
+    }
+
+    /// Queries the Darwin kernel routing table via zero-packet UDPv4 & UDPv6 `connect()` probes:
+    /// - When a VPN tunnel (`utun*` from Shadowrocket / Surge / Clash / Sing-box / WireGuard) hijacks
+    ///   `0.0.0.0/1` or `2000::/3`, binds `sock4` via `IP_BOUND_IF` and `sock6` via `IPV6_BOUND_IF` (`125`)
+    ///   directly to the active physical `en*` / `pdp_ip*` interface while keeping unbound overlay sockets
+    ///   for Tailscale / corporate VPN candidates.
+    /// - When IPv4-only Wi-Fi (`en0`) lacks Global IPv6 while 5G Cellular (`pdp_ip*`) possesses Global IPv6,
+    ///   binds `sock6` via `IPV6_BOUND_IF` to `pdp_ip*` so Global IPv6 hole-punching rescues symmetric Wi-Fi NAT!
+    private static func detectPhysicalBindStrategy() -> DarwinPhysicalBindStrategy {
         var defaultRouteIp: String?
         for targetIp in ["223.5.5.5", "1.1.1.1"] {
             let probeFd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
@@ -3285,57 +3156,202 @@ final class RemoteDesktopUdpClient {
             }
         }
 
+        var defaultRouteIp6: String?
+        for targetIp6 in ["2400:3200::1", "2606:4700:4700::1111"] {
+            let probeFd6 = Darwin.socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
+            guard probeFd6 >= 0 else { continue }
+            defer { Darwin.close(probeFd6) }
+            var dst6 = sockaddr_in6()
+            dst6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            dst6.sin6_family = sa_family_t(AF_INET6)
+            dst6.sin6_port = UInt16(53).bigEndian
+            guard targetIp6.withCString({ inet_pton(AF_INET6, $0, &dst6.sin6_addr) }) == 1 else { continue }
+            let connected6 = withUnsafePointer(to: &dst6) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.connect(probeFd6, sa, socklen_t(MemoryLayout<sockaddr_in6>.size)) == 0
+                }
+            }
+            guard connected6 else { continue }
+            var local6 = sockaddr_in6()
+            var localLen6 = socklen_t(MemoryLayout<sockaddr_in6>.size)
+            let gotName6 = withUnsafeMutablePointer(to: &local6) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    getsockname(probeFd6, sa, &localLen6) == 0
+                }
+            }
+            guard gotName6 else { continue }
+            var hostBuf6 = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let gotIp6 = withUnsafePointer(to: &local6) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    getnameinfo(sa, localLen6, &hostBuf6, socklen_t(hostBuf6.count), nil, 0, NI_NUMERICHOST) == 0
+                }
+            }
+            if gotIp6 {
+                let raw6 = String(cString: hostBuf6)
+                let ip6 = (raw6.split(separator: "%", maxSplits: 1).first.map(String.init) ?? raw6).lowercased()
+                if !ip6.isEmpty && ip6 != "::" && ip6 != "::1" {
+                    defaultRouteIp6 = ip6
+                    break
+                }
+            }
+        }
+
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return (0, false) }
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else {
+            return DarwinPhysicalBindStrategy(
+                ipv4BoundIfIndex: 0,
+                ipv6BoundIfIndex: 0,
+                needsOverlaySocket: false,
+                needsOverlayIpv6Socket: false
+            )
+        }
         defer { freeifaddrs(ifaddrPtr) }
 
+        var proxyTunIfNames = Set<String>()
+        var scanCursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = scanCursor {
+            let entry = current.pointee
+            scanCursor = entry.ifa_next
+            let flags = Int32(entry.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0, let addr = entry.ifa_addr else { continue }
+            let name = String(cString: entry.ifa_name)
+            if isDarwinProxyTunInterfaceNameOnly(name) {
+                proxyTunIfNames.insert(name)
+                continue
+            }
+            let fam = Int32(addr.pointee.sa_family)
+            guard fam == AF_INET || fam == AF_INET6 else { continue }
+            var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                let rawIp = String(cString: hostBuf)
+                let clean = rawIp.split(separator: "%", maxSplits: 1).first.map(String.init) ?? rawIp
+                if isDarwinProxyTunAddress(ifName: name, ip: clean) {
+                    proxyTunIfNames.insert(name)
+                }
+            }
+        }
+
         var hasAnyTunnelUp = false
+        var hasOverlayIpv6 = false
         var defaultRouteIsTunnel = false
-        var bestPhysicalRank = Int.max
-        var bestPhysicalIndex: UInt32 = 0
+        var defaultRoute6IsTunnel = false
+        var physicalDefaultV4Index: UInt32 = 0
+        var physicalDefaultV6Index: UInt32 = 0
+        var bestPhysicalV4Rank = Int.max
+        var bestPhysicalV4Index: UInt32 = 0
+        var bestPhysicalV6Rank = Int.max
+        var bestPhysicalV6Index: UInt32 = 0
 
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
         while let current = cursor {
             let entry = current.pointee
             cursor = entry.ifa_next
             let flags = Int32(entry.ifa_flags)
-            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0,
-                  let addr = entry.ifa_addr, Int32(addr.pointee.sa_family) == AF_INET else {
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0, let addr = entry.ifa_addr else {
                 continue
             }
+            let fam = Int32(addr.pointee.sa_family)
+            guard fam == AF_INET || fam == AF_INET6 else { continue }
             let name = String(cString: entry.ifa_name)
+            if isDarwinVirtualBridgeInterfaceName(name) { continue }
             var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 else {
                 continue
             }
-            let ip = String(cString: hostBuf)
-            let isTunnel = isDarwinTunnelInterfaceName(name) || isDarwinProxyTunAddress(ifName: name, ip: ip) || isTailscaleIpv4(ip)
-            if isTunnel {
-                hasAnyTunnelUp = true
-                if ip == defaultRouteIp {
-                    defaultRouteIsTunnel = true
+            let rawIp = String(cString: hostBuf)
+            let ip = rawIp.split(separator: "%", maxSplits: 1).first.map(String.init) ?? rawIp
+
+            if fam == AF_INET {
+                let isTunnel = proxyTunIfNames.contains(name)
+                    || isDarwinTunnelInterfaceName(name)
+                    || isDarwinProxyTunAddress(ifName: name, ip: ip)
+                    || isTailscaleIpv4(ip)
+                if isTunnel {
+                    hasAnyTunnelUp = true
+                    if ip == defaultRouteIp {
+                        defaultRouteIsTunnel = true
+                    }
+                    continue
                 }
-                continue
-            }
-            guard classifyRemoteDesktopUdpIpv4(ip, allowLoopback: false) != nil else { continue }
-            // If the kernel default route already points to this physical interface and no tunnel hijacked default route, native bind is optimal!
-            if ip == defaultRouteIp {
-                return (0, false)
-            }
-            let rank = name.hasPrefix("en") ? 0 : (name.hasPrefix("pdp_ip") ? 1 : 2)
-            if rank < bestPhysicalRank {
+                guard classifyRemoteDesktopUdpIpv4(ip, allowLoopback: false) != nil else { continue }
                 let idx = if_nametoindex(entry.ifa_name)
-                if idx > 0 {
-                    bestPhysicalRank = rank
-                    bestPhysicalIndex = idx
+                if ip == defaultRouteIp && idx > 0 {
+                    physicalDefaultV4Index = idx
+                }
+                let rank = name.hasPrefix("en") ? 0 : (name.hasPrefix("pdp_ip") ? 1 : 2)
+                if rank < bestPhysicalV4Rank && idx > 0 {
+                    bestPhysicalV4Rank = rank
+                    bestPhysicalV4Index = idx
+                }
+            } else if fam == AF_INET6 {
+                let lower = ip.lowercased()
+                if lower == "::" || lower == "::1"
+                    || lower.hasPrefix("fe8") || lower.hasPrefix("fe9")
+                    || lower.hasPrefix("fea") || lower.hasPrefix("feb")
+                    || lower.hasPrefix("ff") || lower.hasPrefix("::ffff:") {
+                    continue
+                }
+                let isTunnel = proxyTunIfNames.contains(name)
+                    || isDarwinTunnelInterfaceName(name)
+                    || isDarwinProxyTunAddress(ifName: name, ip: lower)
+                if isTunnel {
+                    hasAnyTunnelUp = true
+                    if lower.hasPrefix("fd7a:115c:a1e0:") {
+                        hasOverlayIpv6 = true
+                    }
+                    if lower == defaultRouteIp6 {
+                        defaultRoute6IsTunnel = true
+                    }
+                    continue
+                }
+                if lower.hasPrefix("fc") || lower.hasPrefix("fd") || isBogusOrFakeDarwinGlobalIpv6(lower) {
+                    continue
+                }
+                guard lower.hasPrefix("2") || lower.hasPrefix("3") else { continue }
+                let idx = if_nametoindex(entry.ifa_name)
+                if lower == defaultRouteIp6 && idx > 0 {
+                    physicalDefaultV6Index = idx
+                }
+                let rank = name.hasPrefix("en") ? 0 : (name.hasPrefix("pdp_ip") ? 1 : 2)
+                if rank < bestPhysicalV6Rank && idx > 0 {
+                    bestPhysicalV6Rank = rank
+                    bestPhysicalV6Index = idx
                 }
             }
         }
 
-        if (defaultRouteIsTunnel || (defaultRouteIp == nil && hasAnyTunnelUp)) && bestPhysicalIndex > 0 {
-            return (bestPhysicalIndex, true)
+        let v4Bound: UInt32
+        let needsOv4: Bool
+        if physicalDefaultV4Index > 0 && !defaultRouteIsTunnel {
+            v4Bound = 0
+            needsOv4 = false
+        } else if (defaultRouteIsTunnel || (defaultRouteIp == nil && hasAnyTunnelUp)) && bestPhysicalV4Index > 0 {
+            v4Bound = bestPhysicalV4Index
+            needsOv4 = true
+        } else {
+            v4Bound = 0
+            needsOv4 = false
         }
-        return (0, false)
+
+        let v6Bound: UInt32
+        if bestPhysicalV6Index > 0 {
+            if defaultRoute6IsTunnel || (defaultRouteIp6 == nil && hasAnyTunnelUp) || v4Bound > 0 {
+                v6Bound = bestPhysicalV6Index
+            } else if physicalDefaultV6Index == 0 && physicalDefaultV4Index > 0 && bestPhysicalV6Index != physicalDefaultV4Index {
+                v6Bound = bestPhysicalV6Index
+            } else {
+                v6Bound = 0
+            }
+        } else {
+            v6Bound = 0
+        }
+
+        return DarwinPhysicalBindStrategy(
+            ipv4BoundIfIndex: v4Bound,
+            ipv6BoundIfIndex: v6Bound,
+            needsOverlaySocket: needsOv4,
+            needsOverlayIpv6Socket: v6Bound > 0 && hasOverlayIpv6
+        )
     }
 
     private func bindOneSocket(isIPv6: Bool, boundIfIndex: UInt32 = 0) -> (fd: Int32, port: Int, source: DispatchSourceRead)? {
@@ -3351,6 +3367,10 @@ final class RemoteDesktopUdpClient {
         _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
         if isIPv6 {
             _ = setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, socklen_t(MemoryLayout<Int32>.size))
+            if boundIfIndex > 0 {
+                var ifIdx = boundIfIndex
+                _ = setsockopt(fd, IPPROTO_IPV6, kDarwinIpv6BoundIf, &ifIdx, socklen_t(MemoryLayout<UInt32>.size))
+            }
         } else if boundIfIndex > 0 {
             var ifIdx = boundIfIndex
             _ = setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifIdx, socklen_t(MemoryLayout<UInt32>.size))
@@ -3421,15 +3441,16 @@ final class RemoteDesktopUdpClient {
         teardownSocketsOnQueue()
         pendingStunTx.removeAll()
         srflxSamples.removeAll()
+        nextStunSendOrder = 0
         detectedNatKind = "unknown"
         detectedPortDelta = nil
 
         let strategy = Self.detectPhysicalBindStrategy()
-        if let b4 = bindOneSocket(isIPv6: false, boundIfIndex: strategy.boundIfIndex) {
+        if let b4 = bindOneSocket(isIPv6: false, boundIfIndex: strategy.ipv4BoundIfIndex) {
             sock4 = b4.fd
             boundPort4 = b4.port
             readSource4 = b4.source
-        } else if strategy.boundIfIndex > 0, let fallback4 = bindOneSocket(isIPv6: false, boundIfIndex: 0) {
+        } else if strategy.ipv4BoundIfIndex > 0, let fallback4 = bindOneSocket(isIPv6: false, boundIfIndex: 0) {
             sock4 = fallback4.fd
             boundPort4 = fallback4.port
             readSource4 = fallback4.source
@@ -3439,10 +3460,19 @@ final class RemoteDesktopUdpClient {
             overlayBoundPort4 = ov4.port
             overlayReadSource4 = ov4.source
         }
-        if let b6 = bindOneSocket(isIPv6: true) {
+        if let b6 = bindOneSocket(isIPv6: true, boundIfIndex: strategy.ipv6BoundIfIndex) {
             sock6 = b6.fd
             boundPort6 = b6.port
             readSource6 = b6.source
+        } else if strategy.ipv6BoundIfIndex > 0, let fallback6 = bindOneSocket(isIPv6: true, boundIfIndex: 0) {
+            sock6 = fallback6.fd
+            boundPort6 = fallback6.port
+            readSource6 = fallback6.source
+        }
+        if strategy.needsOverlayIpv6Socket, let ov6 = bindOneSocket(isIPv6: true, boundIfIndex: 0) {
+            overlaySock6 = ov6.fd
+            overlayBoundPort6 = ov6.port
+            overlayReadSource6 = ov6.source
         }
 
         emitLocalCandidatesIfChanged()
@@ -3453,7 +3483,8 @@ final class RemoteDesktopUdpClient {
         var merged = discoverLocalRemoteDesktopUdpCandidates(
             port: boundPort4,
             ipv6Port: boundPort6,
-            overlayPort: overlayBoundPort4
+            overlayPort: overlayBoundPort4,
+            overlayIpv6Port: overlayBoundPort6
         )
         var seen = Set(merged.map { "\($0.family)|\($0.address)|\($0.port)" })
         for sample in srflxSamples {
@@ -3577,39 +3608,55 @@ final class RemoteDesktopUdpClient {
     }
 
     private func sendStunTierAsync(targets: [(host: String, port: UInt16)], tierTag: String, expectedPort4: Int) {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            var resolvedStuns: [(key: String, endpoint: UdpEndpoint)] = []
-            for srv in targets {
-                if let ip = Self.resolveNonFakeStunIpv4(host: srv.host, port: srv.port),
-                   let ep = Self.makeEndpoint(ip: ip, port: Int(srv.port)) {
-                    resolvedStuns.append(("\(tierTag)|\(srv.host):\(srv.port)", ep))
+        for (idx, srv) in targets.enumerated() {
+            let orderOffset = (tierTag == "t0" ? 0 : 100) + idx + 1
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard let ip = Self.resolveNonFakeStunIpv4(host: srv.host, port: srv.port),
+                      let ep = Self.makeEndpoint(ip: ip, port: Int(srv.port)) else {
+                    return
                 }
-            }
-            guard !resolvedStuns.isEmpty else { return }
-            self?.queue.async { [weak self] in
-                guard let self, !self.stopped, self.sock4 >= 0, self.boundPort4 == expectedPort4 else { return }
-                for item in resolvedStuns {
+                let serverKey = "\(tierTag)|\(srv.host):\(srv.port)"
+                self?.queue.async { [weak self] in
+                    guard let self, !self.stopped, self.sock4 >= 0, self.boundPort4 == expectedPort4 else { return }
+                    self.nextStunSendOrder += 1
+                    let sendOrder = orderOffset * 1000 + self.nextStunSendOrder
                     let (pkt, txHex) = RemoteDesktopStunCodec.encodeBindingRequest()
-                    self.pendingStunTx[txHex] = item.key
-                    self.sendRaw(pkt, to: item.endpoint)
+                    self.pendingStunTx[txHex] = (serverKey: serverKey, sendOrder: sendOrder)
+                    self.sendRaw(pkt, to: ep)
                 }
             }
         }
     }
 
     private func resolveOfferEndpointsOnQueue(offer: RemoteDesktopUdpOffer) {
-        let sorted = rankRemoteDesktopUdpCandidates(offer.candidates, allowLoopback: true, maxCount: 12)
+        let sorted = rankRemoteDesktopUdpCandidates(offer.candidates, allowLoopback: true, maxCount: 16)
         candidateEndpoints = sorted.compactMap { Self.makeEndpoint(ip: $0.address, port: $0.port) }
         predictedEndpoints.removeAll()
+        guard detectedNatKind != "hard_sym" else { return }
+        let publicBaseCand = sorted.last(where: { $0.family == "ipv4" && !Self.isPrivateOrOverlayIpv4($0.address) })
+        let fallbackBaseCand = sorted.last(where: { $0.family == "ipv4" })
         if offer.natKind == "easy_sym",
            let delta = offer.portDelta,
            delta != 0,
-           abs(delta) <= 16,
-           detectedNatKind != "hard_sym",
-           let baseCand = sorted.last(where: { $0.family == "ipv4" }) {
+           abs(delta) <= 64,
+           let baseCand = publicBaseCand ?? fallbackBaseCand {
+            var seenPorts = Set(candidateEndpoints.filter { !$0.isIPv6 && $0.address == baseCand.address }.map { Int($0.port) })
             for k in 1...16 {
                 let p = baseCand.port + delta * k
-                if (1024...65_535).contains(p), let ep = Self.makeEndpoint(ip: baseCand.address, port: p) {
+                if (1024...65_535).contains(p),
+                   seenPorts.insert(p).inserted,
+                   let ep = Self.makeEndpoint(ip: baseCand.address, port: p) {
+                    predictedEndpoints.append(ep)
+                }
+            }
+        } else if (offer.natKind == nil || offer.natKind == "unknown" || offer.natKind == "hard_sym"),
+                  let baseCand = publicBaseCand {
+            var seenPorts = Set(candidateEndpoints.filter { !$0.isIPv6 && $0.address == baseCand.address }.map { Int($0.port) })
+            for off in [1, 2, 3, 4, 5, 6, -1, -2] {
+                let p = baseCand.port + off
+                if (1024...65_535).contains(p),
+                   seenPorts.insert(p).inserted,
+                   let ep = Self.makeEndpoint(ip: baseCand.address, port: p) {
                     predictedEndpoints.append(ep)
                 }
             }
@@ -3622,7 +3669,6 @@ final class RemoteDesktopUdpClient {
             markedActive = false
             onActiveChanged?(false)
         }
-        resetPathOptimizationsOnQueue(notifyBaseline: true)
         verifiedPeer = nil
         verifiedSockFd = -1
         pingCount = 0
@@ -3703,7 +3749,6 @@ final class RemoteDesktopUdpClient {
                 if mediaBlackholeStall && !totalSilenceStall, let peerAddr = self.verifiedPeer?.address.lowercased() {
                     self.penalizedPeersUntilNs[peerAddr] = nowNs + 15_000_000_000
                 }
-                self.resetPathOptimizationsOnQueue(notifyBaseline: true)
                 self.markedActive = false
                 self.verifiedPeer = nil
                 self.verifiedSockFd = -1
@@ -3712,10 +3757,6 @@ final class RemoteDesktopUdpClient {
                 self.pingCount = 0
                 self.onPeerLanChanged?(false)
                 self.onActiveChanged?(false)
-            }
-
-            if self.markedActive {
-                self.checkPendingPathProbesOnQueue(nowNs: nowNs)
             }
 
             self.pingCount += 1
@@ -3739,14 +3780,23 @@ final class RemoteDesktopUdpClient {
     }
 
     private func fdsForEndpoint(_ endpoint: UdpEndpoint, isProbing: Bool) -> [Int32] {
-        if endpoint.isIPv6 {
-            return sock6 >= 0 ? [sock6] : []
-        }
         if !isProbing, let peer = verifiedPeer, peer == endpoint, verifiedSockFd >= 0 {
             return [verifiedSockFd]
         }
+        if endpoint.isIPv6 {
+            let lower6 = endpoint.address.lowercased()
+            if overlaySock6 >= 0 {
+                if lower6 == "::1" || lower6.hasPrefix("fd7a:115c:a1e0:") {
+                    return [overlaySock6]
+                }
+                if isProbing && (lower6.hasPrefix("fc") || lower6.hasPrefix("fd")) {
+                    return sock6 >= 0 ? [sock6, overlaySock6] : [overlaySock6]
+                }
+            }
+            return sock6 >= 0 ? [sock6] : (overlaySock6 >= 0 ? [overlaySock6] : [])
+        }
         if overlaySock4 >= 0 {
-            if Self.isTailscaleIpv4(endpoint.address) {
+            if endpoint.address.hasPrefix("127.") || Self.isTailscaleIpv4(endpoint.address) {
                 return [overlaySock4]
             }
             // Happy-Eyeballs dual-path probe for RFC1918 private addresses: covers both physical Wi-Fi/Campus-L3
@@ -3758,216 +3808,12 @@ final class RemoteDesktopUdpClient {
         return sock4 >= 0 ? [sock4] : []
     }
 
-    private static func setSocketDscpPreservingEcn(fd: Int32, isIPv6: Bool, dscpTos: Int32) {
-        guard fd >= 0 else { return }
-        let level = isIPv6 ? IPPROTO_IPV6 : IPPROTO_IP
-        let optName = isIPv6 ? kDarwinIpv6Tclass : kDarwinIpTos
-        var curTos: Int32 = 0
-        var optLen = socklen_t(MemoryLayout<Int32>.size)
-        let ecnBits: Int32
-        if getsockopt(fd, level, optName, &curTos, &optLen) == 0 {
-            ecnBits = curTos & 0x03
-        } else {
-            ecnBits = 0
-        }
-        var merged = (dscpTos & 0xFC) | ecnBits
-        _ = setsockopt(fd, level, optName, &merged, socklen_t(MemoryLayout<Int32>.size))
-    }
-
-    private func applySocketSteadyQos(fd: Int32, isIPv6: Bool, enableCs4: Bool) {
-        guard fd >= 0 else { return }
-        var svcType: Int32 = enableCs4 ? kDarwinNetServiceTypeVi : kDarwinNetServiceTypeBe
-        _ = setsockopt(fd, SOL_SOCKET, kDarwinSoNetServiceType, &svcType, socklen_t(MemoryLayout<Int32>.size))
-        let tos: Int32 = enableCs4 ? kDscpCs4Tos : 0
-        Self.setSocketDscpPreservingEcn(fd: fd, isIPv6: isIPv6, dscpTos: tos)
-    }
-
-    private func resetPathOptimizationsOnQueue(notifyBaseline: Bool) {
-        if sock4 >= 0 {
-            applySocketSteadyQos(fd: sock4, isIPv6: false, enableCs4: false)
-        }
-        if overlaySock4 >= 0 {
-            applySocketSteadyQos(fd: overlaySock4, isIPv6: false, enableCs4: false)
-        }
-        if sock6 >= 0 {
-            applySocketSteadyQos(fd: sock6, isIPv6: true, enableCs4: false)
-        }
-        let hadElevatedMtu = verifiedMaxDatagramBytes > RemoteDesktopUdpPacket.maxDatagramBytes
-        verifiedMaxDatagramBytes = RemoteDesktopUdpPacket.maxDatagramBytes
-        pendingMtuProbe = nil
-        mtuProbingComplete = false
-        baselineBeRttMs = nil
-        qosProbeStarted = false
-        qosCs4Verified = false
-        qosPendingSeqs.removeAll()
-        qosMeasuredRtts.removeAll()
-        qosProbeDeadlineNs = 0
-        if notifyBaseline && hadElevatedMtu {
-            onVerifiedMtuChanged?(RemoteDesktopUdpPacket.maxDatagramBytes)
-        }
-    }
-
-    func stepDownToBaselineMtu() {
-        queue.async { [weak self] in
-            guard let self else { return }
-            let hadElevatedMtu = self.verifiedMaxDatagramBytes > RemoteDesktopUdpPacket.maxDatagramBytes
-            self.verifiedMaxDatagramBytes = RemoteDesktopUdpPacket.maxDatagramBytes
-            self.pendingMtuProbe = nil
-            self.mtuProbingComplete = true
-            if hadElevatedMtu {
-                self.onVerifiedMtuChanged?(RemoteDesktopUdpPacket.maxDatagramBytes)
-                if !self.stopped, self.markedActive, let peer = self.verifiedPeer {
-                    self.sendPing(to: [peer])
-                }
-            }
-        }
-    }
-
-    private func mtuStepsForPeer(_ peer: UdpEndpoint) -> [Int] {
-        guard let offerMax = activeOffer?.maxUdpDatagramBytes,
-              offerMax > RemoteDesktopUdpPacket.maxDatagramBytes else {
-            return []
-        }
-        let wireCap = min(
-            offerMax,
-            peer.isIPv6
-                ? RemoteDesktopUdpPacket.maxIpv6DatagramBytes
-                : RemoteDesktopUdpPacket.maxExtendedDatagramBytes
-        )
-        let rawSteps = peer.isIPv6 ? [1360, 1440, 1452] : [1360, 1440, 1472]
-        return rawSteps.filter { $0 > RemoteDesktopUdpPacket.maxDatagramBytes && $0 <= wireCap }
-    }
-
-    private func sendMtuProbeStepOnQueue(stepIndex: Int, attempts: Int) {
-        guard markedActive,
-              !mtuProbingComplete,
-              let peer = verifiedPeer,
-              let offer = activeOffer,
-              let key = symmetricKey else {
-            return
-        }
-        let steps = mtuStepsForPeer(peer)
-        guard stepIndex >= 0, stepIndex < steps.count else {
-            mtuProbingComplete = true
-            pendingMtuProbe = nil
-            return
-        }
-        let targetBytes = steps[stepIndex]
-        let seq = nextPingSeq
-        nextPingSeq &+= 1
-        if nextPingSeq == 0 { nextPingSeq = 1 }
-        guard let packet = try? RemoteDesktopUdpPacket.encodePing(
-            token: offer.token,
-            key: key,
-            clientSeq: seq,
-            verifiedMaxDatagramBytes: nil,
-            padToDatagramBytes: targetBytes
-        ) else {
-            mtuProbingComplete = true
-            return
-        }
-        let nowNs = DispatchTime.now().uptimeNanoseconds
-        let sentOk = sendRaw(packet, to: peer, isProbing: false, forceDontFragment: true)
-        if !sentOk {
-            // Local kernel immediately rejected DF=1 datagram with EMSGSIZE -> lock at current verified ceiling!
-            mtuProbingComplete = true
-            pendingMtuProbe = nil
-            return
-        }
-        pendingMtuProbe = PendingMtuProbe(
-            seq: seq,
-            targetBytes: targetBytes,
-            stepIndex: stepIndex,
-            attempts: attempts,
-            sentAtNs: nowNs
-        )
-    }
-
-    private func startQosCs4ProbeBurstIfReadyOnQueue(nowNs: UInt64) {
-        guard markedActive,
-              !qosProbeStarted,
-              baselineBeRttMs != nil,
-              let peer = verifiedPeer else {
-            return
-        }
-        qosProbeStarted = true
-        qosPendingSeqs.removeAll()
-        qosMeasuredRtts.removeAll()
-        let timeoutMs = max(240, (baselineBeRttMs ?? 35) * 4 + 120)
-        qosProbeDeadlineNs = nowNs + UInt64(timeoutMs) * 1_000_000
-        for idx in 0..<3 {
-            let delayMs = idx * 24
-            queue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
-                guard let self,
-                      !self.stopped,
-                      self.markedActive,
-                      self.verifiedPeer == peer,
-                      let offer = self.activeOffer,
-                      let key = self.symmetricKey else {
-                    return
-                }
-                let seq = self.nextPingSeq
-                self.nextPingSeq &+= 1
-                if self.nextPingSeq == 0 { self.nextPingSeq = 1 }
-                guard let pkt = try? RemoteDesktopUdpPacket.encodePing(
-                    token: offer.token,
-                    key: key,
-                    clientSeq: seq,
-                    verifiedMaxDatagramBytes: self.verifiedMaxDatagramBytes
-                ) else {
-                    return
-                }
-                self.qosPendingSeqs[seq] = DispatchTime.now().uptimeNanoseconds
-                _ = self.sendRaw(pkt, to: peer, isProbing: false, overrideTos: kDscpCs4Tos)
-            }
-        }
-    }
-
-    private func checkPendingPathProbesOnQueue(nowNs: UInt64) {
-        if let probe = pendingMtuProbe {
-            let timeoutNs = UInt64(min(600, max(160, latestRttMs * 3 + 45))) * 1_000_000
-            if nowNs > probe.sentAtNs && (nowNs - probe.sentAtNs) >= timeoutNs {
-                if probe.attempts < 2 {
-                    sendMtuProbeStepOnQueue(stepIndex: probe.stepIndex, attempts: probe.attempts + 1)
-                } else {
-                    pendingMtuProbe = nil
-                    mtuProbingComplete = true
-                }
-            }
-        }
-        if qosProbeStarted && !qosCs4Verified && !qosPendingSeqs.isEmpty && qosProbeDeadlineNs > 0 && nowNs >= qosProbeDeadlineNs {
-            // At least one DSCP CS4 probe was dropped/delayed by an intermediate switch: keep safe TOS=0x00 BE!
-            qosPendingSeqs.removeAll()
-            qosMeasuredRtts.removeAll()
-            qosProbeDeadlineNs = 0
-        }
-    }
-
-    @discardableResult
-    private func sendRaw(
-        _ packet: Data,
-        to endpoint: UdpEndpoint,
-        isProbing: Bool = false,
-        forceDontFragment: Bool = false,
-        overrideTos: Int32? = nil
-    ) -> Bool {
+    private func sendRaw(_ packet: Data, to endpoint: UdpEndpoint, isProbing: Bool = false) {
         let fds = fdsForEndpoint(endpoint, isProbing: isProbing)
-        guard !fds.isEmpty else { return false }
-        var anySucceeded = false
+        guard !fds.isEmpty else { return }
         for fd in fds {
-            if forceDontFragment {
-                var one: Int32 = 1
-                if endpoint.isIPv6 {
-                    _ = setsockopt(fd, IPPROTO_IPV6, kDarwinIpv6DontFrag, &one, socklen_t(MemoryLayout<Int32>.size))
-                } else {
-                    _ = setsockopt(fd, IPPROTO_IP, kDarwinIpDontFrag, &one, socklen_t(MemoryLayout<Int32>.size))
-                }
-            }
-            if let tempTos = overrideTos {
-                Self.setSocketDscpPreservingEcn(fd: fd, isIPv6: endpoint.isIPv6, dscpTos: tempTos)
-            }
-            let sent = packet.withUnsafeBytes { pktBuf -> Int in
-                endpoint.rawSockaddr.withUnsafeBytes { addrBuf -> Int in
+            _ = packet.withUnsafeBytes { pktBuf in
+                endpoint.rawSockaddr.withUnsafeBytes { addrBuf in
                     guard let pktBase = pktBuf.baseAddress,
                           let saBase = addrBuf.baseAddress?.assumingMemoryBound(to: sockaddr.self) else {
                         return -1
@@ -3975,23 +3821,7 @@ final class RemoteDesktopUdpClient {
                     return Darwin.sendto(fd, pktBase, packet.count, 0, saBase, socklen_t(endpoint.rawSockaddr.count))
                 }
             }
-            if forceDontFragment {
-                var zero: Int32 = 0
-                if endpoint.isIPv6 {
-                    _ = setsockopt(fd, IPPROTO_IPV6, kDarwinIpv6DontFrag, &zero, socklen_t(MemoryLayout<Int32>.size))
-                } else {
-                    _ = setsockopt(fd, IPPROTO_IP, kDarwinIpDontFrag, &zero, socklen_t(MemoryLayout<Int32>.size))
-                }
-            }
-            if overrideTos != nil {
-                let restoreTos: Int32 = qosCs4Verified ? kDscpCs4Tos : 0
-                Self.setSocketDscpPreservingEcn(fd: fd, isIPv6: endpoint.isIPv6, dscpTos: restoreTos)
-            }
-            if sent == packet.count {
-                anySucceeded = true
-            }
         }
-        return anySucceeded
     }
 
     private func isPeerPenalized(_ address: String, nowNs: UInt64) -> Bool {
@@ -4021,15 +3851,7 @@ final class RemoteDesktopUdpClient {
         let seq = nextPingSeq
         nextPingSeq &+= 1
         if nextPingSeq == 0 { nextPingSeq = 1 }
-        let advertisedMtu = markedActive && (activeOffer?.maxUdpDatagramBytes ?? 1200) > 1200
-            ? verifiedMaxDatagramBytes
-            : nil
-        guard let packet = try? RemoteDesktopUdpPacket.encodePing(
-            token: offer.token,
-            key: key,
-            clientSeq: seq,
-            verifiedMaxDatagramBytes: advertisedMtu
-        ) else { return }
+        guard let packet = try? RemoteDesktopUdpPacket.encodePing(token: offer.token, key: key, clientSeq: seq) else { return }
         let nowNs = DispatchTime.now().uptimeNanoseconds
         pingSentAtNs[seq] = nowNs
         if pingSentAtNs.count > 32 {
@@ -4080,9 +3902,11 @@ final class RemoteDesktopUdpClient {
     private func handleDatagram(_ data: Data, from sender: UdpEndpoint, viaFd: Int32) {
         if RemoteDesktopStunCodec.isStunDatagram(data) {
             if let stun = RemoteDesktopStunCodec.decodeBindingResponse(data),
-               let srvKey = pendingStunTx.removeValue(forKey: stun.txHex) {
+               let pendingMeta = pendingStunTx.removeValue(forKey: stun.txHex) {
+                let srvKey = pendingMeta.serverKey
                 srflxSamples.removeAll { $0.serverKey == srvKey }
-                srflxSamples.append((srvKey, stun.address, stun.port))
+                srflxSamples.append((srvKey, stun.address, stun.port, pendingMeta.sendOrder))
+                srflxSamples.sort { $0.sendOrder < $1.sendOrder }
                 let tierPrefix = srvKey.split(separator: "|", maxSplits: 1).first.map(String.init) ?? "t0"
                 let sameTier = srflxSamples.filter { $0.serverKey.hasPrefix("\(tierPrefix)|") }
                 let samplePool = sameTier.count >= 2 ? sameTier : Array(srflxSamples)
@@ -4095,6 +3919,14 @@ final class RemoteDesktopUdpClient {
                     resolveOfferEndpointsOnQueue(offer: offer)
                 }
                 emitLocalCandidatesIfChanged()
+                if srflxSamples.count >= 2 && !initialCandidateWaiters.isEmpty {
+                    let waiters = initialCandidateWaiters
+                    initialCandidateWaiters.removeAll()
+                    let merged = currentMergedCandidatesOnQueue()
+                    for w in waiters {
+                        w(merged, detectedNatKind, detectedPortDelta)
+                    }
+                }
             }
             return
         }
@@ -4111,65 +3943,21 @@ final class RemoteDesktopUdpClient {
         let nowNs = DispatchTime.now().uptimeNanoseconds
         let kind = data[s + 4]
         if kind == RemoteDesktopUdpPacket.pongType {
-            if let decoded = try? RemoteDesktopUdpPacket.decodeHandshakeWithMtu(
+            if let decoded = try? RemoteDesktopUdpPacket.decodeHandshakeWithSeq(
                 data,
                 expectedType: RemoteDesktopUdpPacket.pongType,
                 key: key,
                 expectedToken: offer.token
             ), decoded.token == offer.token {
                 let wasPeerUnknown = (verifiedPeer != sender)
-                if data.count <= RemoteDesktopUdpPacket.maxDatagramBytes,
-                   let hostEffectiveMtu = decoded.verifiedMaxDatagramBytes,
-                   hostEffectiveMtu < verifiedMaxDatagramBytes {
-                    pendingMtuProbe = nil
-                    mtuProbingComplete = true
-                    verifiedMaxDatagramBytes = hostEffectiveMtu
-                    onVerifiedMtuChanged?(verifiedMaxDatagramBytes)
-                }
-                if let seq = decoded.clientSeq, seq > 0 {
-                    if let sentAtNs = pingSentAtNs.removeValue(forKey: seq), nowNs >= sentAtNs {
+                if let seq = decoded.clientSeq, seq > 0, let sentAtNs = pingSentAtNs.removeValue(forKey: seq) {
+                    if nowNs >= sentAtNs {
                         let rtt = min(9_999, max(0, Int((nowNs - sentAtNs) / 1_000_000)))
                         latestRttMs = min(500, max(1, rtt))
-                        if baselineBeRttMs == nil {
-                            baselineBeRttMs = latestRttMs
-                        } else if let curBase = baselineBeRttMs, latestRttMs < curBase {
-                            baselineBeRttMs = latestRttMs
-                        }
                         onRttMs?(rtt)
-                    }
-                    if let qosSentNs = qosPendingSeqs.removeValue(forKey: seq), nowNs >= qosSentNs {
-                        let cs4Rtt = min(9_999, max(0, Int((nowNs - qosSentNs) / 1_000_000)))
-                        qosMeasuredRtts.append(cs4Rtt)
-                        if qosPendingSeqs.isEmpty && qosMeasuredRtts.count == 3 {
-                            let avgCs4 = (qosMeasuredRtts[0] + qosMeasuredRtts[1] + qosMeasuredRtts[2]) / 3
-                            let baseRtt = max(1, baselineBeRttMs ?? latestRttMs)
-                            if avgCs4 <= max(baseRtt * 2 + 20, baseRtt + 35),
-                               verifiedSockFd >= 0,
-                               let peer = verifiedPeer {
-                                qosCs4Verified = true
-                                applySocketSteadyQos(fd: verifiedSockFd, isIPv6: peer.isIPv6, enableCs4: true)
-                            }
-                            qosMeasuredRtts.removeAll()
-                            qosProbeDeadlineNs = 0
-                        }
-                    }
-                    if let probe = pendingMtuProbe, probe.seq == seq, data.count >= probe.targetBytes {
-                        pendingMtuProbe = nil
-                        if probe.targetBytes > verifiedMaxDatagramBytes {
-                            verifiedMaxDatagramBytes = probe.targetBytes
-                            onVerifiedMtuChanged?(verifiedMaxDatagramBytes)
-                            sendPing(to: [sender])
-                        }
-                        sendMtuProbeStepOnQueue(stepIndex: probe.stepIndex + 1, attempts: 1)
                     }
                 }
                 noteActive(from: sender, viaFd: viaFd, nowNs: nowNs)
-                if markedActive {
-                    if !mtuProbingComplete && pendingMtuProbe == nil && !mtuStepsForPeer(sender).isEmpty {
-                        sendMtuProbeStepOnQueue(stepIndex: 0, attempts: 1)
-                    }
-                    startQosCs4ProbeBurstIfReadyOnQueue(nowNs: nowNs)
-                }
                 // If this was a Host hole-punch PONG (seq == 0) from a Peer-Reflexive (`prflx`) Symmetric NAT port,
                 // reply immediately to `sender` so Host locks onto our active tuple in 1 RTT!
                 if wasPeerUnknown || decoded.clientSeq == 0 {
@@ -4229,10 +4017,6 @@ final class RemoteDesktopUdpClient {
     }
 
     private func deliverOrderedMediaFrame(_ frame: RemoteDesktopMediaFrame, nowNs: UInt64) {
-        if frame.isLosslessTile {
-            onMediaFrame?(frame)
-            return
-        }
         flushExpiredHeldFrames(nowNs: nowNs)
         if frame.keyframe {
             // Fresh IDR keyframe supersedes all older incomplete and held delta P-frames immediately!
@@ -4304,23 +4088,16 @@ final class RemoteDesktopUdpClient {
         }
         let becameActive = !markedActive
         if becameActive || peerChanged {
-            if peerChanged {
-                resetPathOptimizationsOnQueue(notifyBaseline: true)
-            }
             peerActivatedAtNs = nowNs
-            let viaOverlay = (overlaySock4 >= 0 && viaFd == overlaySock4)
+            let viaOverlay = (overlaySock4 >= 0 && viaFd == overlaySock4) || (overlaySock6 >= 0 && viaFd == overlaySock6)
             onPeerLanChanged?(isPhysicalLanUdpPeer(address: sender.address, viaOverlaySocket: viaOverlay))
         }
         guard becameActive else { return }
         markedActive = true
-        if !mtuProbingComplete && pendingMtuProbe == nil && !mtuStepsForPeer(sender).isEmpty {
-            sendMtuProbeStepOnQueue(stepIndex: 0, attempts: 1)
-        }
         onActiveChanged?(true)
     }
 
     private func teardownSocketsOnQueue() {
-        resetPathOptimizationsOnQueue(notifyBaseline: false)
         verifiedPeer = nil
         verifiedSockFd = -1
         peerActivatedAtNs = 0
@@ -4330,9 +4107,11 @@ final class RemoteDesktopUdpClient {
         sock4 = -1
         overlaySock4 = -1
         sock6 = -1
+        overlaySock6 = -1
         boundPort4 = 0
         overlayBoundPort4 = 0
         boundPort6 = 0
+        overlayBoundPort6 = 0
         if let s4 = readSource4 {
             readSource4 = nil
             s4.cancel()
@@ -4344,6 +4123,17 @@ final class RemoteDesktopUdpClient {
         if let s6 = readSource6 {
             readSource6 = nil
             s6.cancel()
+        }
+        if let ov6 = overlayReadSource6 {
+            overlayReadSource6 = nil
+            ov6.cancel()
+        }
+        if !initialCandidateWaiters.isEmpty {
+            let waiters = initialCandidateWaiters
+            initialCandidateWaiters.removeAll()
+            for w in waiters {
+                w([], "unknown", nil)
+            }
         }
         flushAllHeldFrames()
     }
@@ -4382,7 +4172,9 @@ final class RemoteDesktopUdpClient {
         pingTimer?.cancel()
         recoveryTimer?.cancel()
         readSource4?.cancel()
+        overlayReadSource4?.cancel()
         readSource6?.cancel()
+        overlayReadSource6?.cancel()
     }
 }
 
@@ -4402,19 +4194,6 @@ final class RemoteDesktopVideoDecoder {
         let displaySampleBuffer: CMSampleBuffer?
     }
 
-    struct DecodedLosslessTile {
-        let sessionId: String
-        let tileSeq: UInt32
-        let baseVideoSeq: UInt32
-        let canvasWidth: Int
-        let canvasHeight: Int
-        let tileX: Int
-        let tileY: Int
-        let tileW: Int
-        let tileH: Int
-        let cgImage: CGImage
-    }
-
     struct H264AccessUnit: Equatable {
         let sps: Data?
         let pps: Data?
@@ -4428,8 +4207,6 @@ final class RemoteDesktopVideoDecoder {
     private var currentSessionId: String?
     private var lastProcessedSeq: UInt32?
     private var lastDecodedSeq: UInt32?
-    private var appliedTileVideoSeq: UInt32?
-    private var appliedTileSeqs: Set<UInt32> = []
     private var awaitingKeyframe = true {
         didSet {
             stateLock.lock()
@@ -4449,7 +4226,6 @@ final class RemoteDesktopVideoDecoder {
     }
 
     var onDecodedFrame: ((DecodedDesktopFrame) -> Void)?
-    var onDecodedLosslessTile: ((DecodedLosslessTile) -> Void)?
     var onFrameAck: ((_ sessionId: String, _ lastSeq: Int, _ decodeMs: Double, _ requestKeyframe: Bool) -> Void)?
 
     /// Splits an Annex-B byte stream (`00 00 00 01` or `00 00 01` start codes) into raw NAL units.
@@ -4549,8 +4325,6 @@ final class RemoteDesktopVideoDecoder {
         currentSessionId = sessionId
         lastProcessedSeq = nil
         lastDecodedSeq = nil
-        appliedTileVideoSeq = nil
-        appliedTileSeqs.removeAll(keepingCapacity: true)
         awaitingKeyframe = true
         activeSPS = nil
         activePPS = nil
@@ -4564,55 +4338,6 @@ final class RemoteDesktopVideoDecoder {
     private func decodeOnQueue(_ frame: RemoteDesktopMediaFrame, sessionId: String) {
         if currentSessionId != sessionId {
             resetOnQueue(sessionId: sessionId)
-        }
-
-        if frame.isLosslessTile {
-            guard let tile = try? frame.losslessTilePayload() else {
-                return
-            }
-            if !awaitingKeyframe,
-               let lastSeq = lastProcessedSeq,
-               tile.baseVideoSeq != lastSeq,
-               (tile.baseVideoSeq &- lastSeq) > 0,
-               (tile.baseVideoSeq &- lastSeq) < 0x8000_0000 {
-                awaitingKeyframe = true
-                onFrameAck?(sessionId, Int(lastSeq), 0, true)
-                return
-            }
-            guard !awaitingKeyframe,
-                  let curVideoSeq = lastDecodedSeq,
-                  tile.baseVideoSeq == curVideoSeq else {
-                return
-            }
-            if appliedTileVideoSeq != curVideoSeq {
-                appliedTileVideoSeq = curVideoSeq
-                appliedTileSeqs.removeAll(keepingCapacity: true)
-            }
-            guard appliedTileSeqs.insert(frame.seq).inserted else {
-                return
-            }
-            let options: [CFString: Any] = [
-                kCGImageSourceShouldCacheImmediately: kCFBooleanTrue as Any,
-                kCGImageSourceShouldAllowFloat: kCFBooleanFalse as Any,
-            ]
-            guard let source = CGImageSourceCreateWithData(tile.pngData as CFData, nil),
-                  let cgImage = CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary),
-                  lastDecodedSeq == tile.baseVideoSeq else {
-                return
-            }
-            onDecodedLosslessTile?(DecodedLosslessTile(
-                sessionId: sessionId,
-                tileSeq: frame.seq,
-                baseVideoSeq: tile.baseVideoSeq,
-                canvasWidth: frame.width,
-                canvasHeight: frame.height,
-                tileX: tile.tileX,
-                tileY: tile.tileY,
-                tileW: tile.tileW,
-                tileH: tile.tileH,
-                cgImage: cgImage
-            ))
-            return
         }
 
         // Ignore duplicate deliveries (e.g., race between UDP P2P and E2EE fallback).
@@ -5354,47 +5079,15 @@ final class RemoteDesktopController: ObservableObject {
     @Published private(set) var fileInputLabel: String?
     @Published private(set) var fileInputProgress: Double?
 
-    /// Non-published latest decoded frame & active still-refinement lossless tiles so 24-60fps frames bypass SwiftUI view-tree diffing,
-    /// while preserving full 1:1 lossless sharpness across Portrait <-> Fullscreen (`isImmersive`) and Mini-Window `UIView` remounts.
+    /// Non-published latest decoded frame so 24fps frames bypass SwiftUI view-tree diffing.
     private(set) var latestFrameImage: CGImage?
     private(set) var latestDisplaySampleBuffer: CMSampleBuffer?
     private(set) var latestDecodedFrame: RemoteDesktopVideoDecoder.DecodedDesktopFrame?
-    private(set) var activeLosslessTiles: [RemoteDesktopVideoDecoder.DecodedLosslessTile] = []
-    private(set) var activeLosslessTileBaseVideoSeq: UInt32?
     private(set) var decodedFrameCount: Int = 0
-    private(set) var decodedLosslessTileCount: Int = 0
     private(set) var decodedAudioPacketCount: Int = 0
     var onFrameRendered: ((RemoteDesktopVideoDecoder.DecodedDesktopFrame) -> Void)?
     private var frameRenderObservers: [UUID: (RemoteDesktopVideoDecoder.DecodedDesktopFrame) -> Void] = [:]
-    private var losslessTileObservers: [UUID: (RemoteDesktopVideoDecoder.DecodedLosslessTile) -> Void] = [:]
-    private var hostSupportsLosslessTiles = false
-    private var hostSupportsUdpDplpmtud = false
     var onAudioPacketReceived: ((RemoteDesktopAudioPacket) -> Void)?
-
-    private func clearActiveLosslessTiles() {
-        if !activeLosslessTiles.isEmpty {
-            activeLosslessTiles.removeAll(keepingCapacity: true)
-        }
-        activeLosslessTileBaseVideoSeq = nil
-    }
-
-    func updateNegotiatedHostFeatures(_ features: Set<String>) {
-        hostSupportsLosslessTiles = features.contains(hostRemoteDesktopLosslessFeature)
-        hostSupportsUdpDplpmtud = features.contains(hostUdpDplpmtudFeature)
-    }
-
-    @discardableResult
-    func addLosslessTileObserver(
-        _ observer: @escaping (RemoteDesktopVideoDecoder.DecodedLosslessTile) -> Void
-    ) -> UUID {
-        let token = UUID()
-        losslessTileObservers[token] = observer
-        return token
-    }
-
-    func removeLosslessTileObserver(_ token: UUID) {
-        losslessTileObservers.removeValue(forKey: token)
-    }
 
     @discardableResult
     func addFrameRenderObserver(
@@ -5545,9 +5238,6 @@ final class RemoteDesktopController: ObservableObject {
         decoder.onDecodedFrame = { [weak self] decoded in
             DispatchQueue.main.async {
                 guard let self, self.activeSessionId == decoded.sessionId else { return }
-                if decoded.codec != .h264 || self.activeLosslessTileBaseVideoSeq != decoded.seq {
-                    self.clearActiveLosslessTiles()
-                }
                 if let cgImage = decoded.cgImage {
                     self.latestFrameImage = cgImage
                 } else if decoded.codec == .h264 {
@@ -5574,27 +5264,6 @@ final class RemoteDesktopController: ObservableObject {
                 self.onFrameRendered?(decoded)
                 for observer in self.frameRenderObservers.values {
                     observer(decoded)
-                }
-            }
-        }
-
-        decoder.onDecodedLosslessTile = { [weak self] tile in
-            DispatchQueue.main.async {
-                guard let self,
-                      self.activeSessionId == tile.sessionId,
-                      self.latestDecodedFrame?.codec == .h264,
-                      self.latestDecodedFrame?.seq == tile.baseVideoSeq else {
-                    return
-                }
-                self.activeLosslessTiles = mergeActiveLosslessTile(
-                    existingTiles: self.activeLosslessTiles,
-                    activeBaseVideoSeq: self.activeLosslessTileBaseVideoSeq,
-                    incoming: tile
-                )
-                self.activeLosslessTileBaseVideoSeq = tile.baseVideoSeq
-                self.decodedLosslessTileCount += 1
-                for observer in self.losslessTileObservers.values {
-                    observer(tile)
                 }
             }
         }
@@ -5680,10 +5349,7 @@ final class RemoteDesktopController: ObservableObject {
                     sessionId: sessionId,
                     udpCandidates: candidates,
                     udpNatKind: natKind != "unknown" ? natKind : nil,
-                    udpPortDelta: portDelta,
-                    maxUdpDatagramBytes: self.hostSupportsUdpDplpmtud
-                        ? RemoteDesktopUdpPacket.maxExtendedDatagramBytes
-                        : nil
+                    udpPortDelta: portDelta
                 ))
             }
         }
@@ -5848,7 +5514,6 @@ final class RemoteDesktopController: ObservableObject {
         latestFrameImage = nil
         latestDisplaySampleBuffer = nil
         latestDecodedFrame = nil
-        clearActiveLosslessTiles()
         decodedAudioPacketCount = 0
         audioPlayer.setEnabled(audioEnabled)
         ackCoalescer.reset()
@@ -5865,11 +5530,7 @@ final class RemoteDesktopController: ObservableObject {
             clientMaxFps: detectClientDisplayMaxFps(),
             preferredCodecs: [.h264, .jpeg],
             controlEnabled: effectiveControl,
-            audioEnabled: audioEnabled,
-            supportsLosslessTiles: hostSupportsLosslessTiles ? true : nil,
-            maxUdpDatagramBytes: hostSupportsUdpDplpmtud
-                ? RemoteDesktopUdpPacket.maxExtendedDatagramBytes
-                : nil
+            audioEnabled: audioEnabled
         )
         let ok = send(payload)
         if ok {
@@ -5938,7 +5599,6 @@ final class RemoteDesktopController: ObservableObject {
         latestFrameImage = nil
         latestDisplaySampleBuffer = nil
         latestDecodedFrame = nil
-        clearActiveLosslessTiles()
         if let sessionId = activeSessionId {
             locallyStoppedSessionId = sessionId
             activeSessionId = nil
@@ -5971,14 +5631,12 @@ final class RemoteDesktopController: ObservableObject {
         latestFrameImage = nil
         latestDisplaySampleBuffer = nil
         latestDecodedFrame = nil
-        clearActiveLosslessTiles()
         statusError = nil
         endedReason = nil
     }
 
     func selectDisplay(_ displayId: String) {
         guard !displayId.isEmpty else { return }
-        clearActiveLosslessTiles()
         selectedDisplayId = displayId
         guard let sessionId = activeSessionId else {
             _ = startSession(displayId: displayId)
@@ -5995,7 +5653,6 @@ final class RemoteDesktopController: ObservableObject {
 
     func setQuality(_ preset: RemoteDesktopQualityPreset) {
         guard quality != preset || selectedMaxDimension != nil || selectedMaxFps != nil else { return }
-        clearActiveLosslessTiles()
         quality = preset
         selectedMaxDimension = nil
         selectedMaxFps = nil
@@ -6880,7 +6537,6 @@ final class RemoteDesktopController: ObservableObject {
         latestFrameImage = nil
         latestDisplaySampleBuffer = nil
         latestDecodedFrame = nil
-        clearActiveLosslessTiles()
         controlEnabled = desiredControlEnabled
         dragLocked = false
         stickyModifiers.clear()
