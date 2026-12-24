@@ -44,6 +44,8 @@ let mcpProbeBusy = false;
 let lastMcpProbeAt = 0;
 let lastMcpProbeAccount = "";
 let connectorsAuthoritative = false;
+let agentRouteUnsupported = false;
+const agentFallbackChatBySession = new Map();
 
 function normalizeMcpKey(value) {
   return String(value || "").replace(/^@+/, "").replace(/[·•\-_:]+/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
@@ -315,7 +317,7 @@ async function getOrOpenTaskTab(task) {
   const appHomeUrl = baseUrl + "app";
   const rawWanted = typeof task.chatUrl === "string" ? task.chatUrl.trim() : "";
 
-  if (effectiveMode === "task") {
+  if (effectiveMode === "task" && !agentRouteUnsupported) {
     const wanted = isAgentUrl(rawWanted) ? rawWanted : "";
     const targetUrl = wanted || agentHomeUrl;
     if (wanted) {
@@ -338,7 +340,10 @@ async function getOrOpenTaskTab(task) {
     return { tab: await chrome.tabs.get(created.id), targetUrl: "" };
   }
 
-  const wantedChat = isAppChatUrl(rawWanted) ? rawWanted : "";
+  const fallbackSessionUrl = (effectiveMode === "task" && agentRouteUnsupported && task.sessionUuid)
+    ? (agentFallbackChatBySession.get(task.sessionUuid) || "")
+    : "";
+  const wantedChat = isAppChatUrl(rawWanted) ? rawWanted : (isAppChatUrl(fallbackSessionUrl) ? fallbackSessionUrl : "");
   if (wantedChat) {
     const exact = all.tabs.find(tab => (tab.url || "").split("#")[0] === wantedChat.split("#")[0]);
     if (exact) return { tab: exact, targetUrl: "" };
@@ -428,8 +433,27 @@ async function dispatch(task) {
     if (cancelIds.has(task.id)) throw new Error("cancelled");
     const refs = [];
     for (const item of Array.isArray(task.refs) ? task.refs : []) refs.push(await readReference(task.id, item));
-    const currentTab = await chrome.tabs.get(tab.id).catch(() => tab);
-    const result = await chrome.tabs.sendMessage(tab.id, { type: "RUN_TASK", task: { ...task, refs } });
+    let currentTab = await chrome.tabs.get(tab.id).catch(() => tab);
+    let result = await chrome.tabs.sendMessage(tab.id, {
+      type: "RUN_TASK",
+      task: { ...task, refs, ...(agentRouteUnsupported && task.mode !== "chat" ? { forceAppTaskMode: true } : {}) },
+    });
+    if (result && !result.ok && result.fallbackToApp && task.mode !== "chat") {
+      agentRouteUnsupported = true;
+      const allNow = await pageTabs();
+      const baseNow = resolveAccountBaseUrl(allNow.tabs);
+      const fallbackUrl = (task.sessionUuid && agentFallbackChatBySession.get(task.sessionUuid)) || (baseNow + "app");
+      await reportProgress(task.id, { stage: "opening_chat", chatUrl: isAppChatUrl(fallbackUrl) ? fallbackUrl : "", thinkingText: "", responseText: "" });
+      await chrome.tabs.update(tab.id, { url: fallbackUrl });
+      if (!await waitForTab(tab.id, 45000)) throw new Error("chat_unavailable");
+      await ensureContentScript(tab.id);
+      if (cancelIds.has(task.id)) throw new Error("cancelled");
+      currentTab = await chrome.tabs.get(tab.id).catch(() => tab);
+      result = await chrome.tabs.sendMessage(tab.id, {
+        type: "RUN_TASK",
+        task: { ...task, refs, forceAppTaskMode: true },
+      });
+    }
     if (!result || !result.ok) {
       const reason = result && result.reason || "task_failed";
       const status = reason === "cancelled" || cancelIds.has(task.id) ? "cancelled" : (result && result.blocked ? "blocked" : "failed");
@@ -451,6 +475,9 @@ async function dispatch(task) {
     }
     const latestTab = await chrome.tabs.get(tab.id).catch(() => currentTab);
     const settledUrl = result.chatUrl || (isAgentUrl(latestTab.url) || isAppChatUrl(latestTab.url) ? latestTab.url.split("#")[0] : "");
+    if (agentRouteUnsupported && task.mode !== "chat" && task.sessionUuid && isAppChatUrl(settledUrl)) {
+      agentFallbackChatBySession.set(task.sessionUuid, settledUrl);
+    }
     await finish(task.id, "completed", { text: result.responseText || "", thinkingText: result.thinkingText || "", chatUrl: settledUrl, artifacts });
   } catch (error) {
     const isCancelled = cancelIds.has(task.id) || String(error && error.message || "") === "cancelled";
@@ -586,10 +613,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (tabId === null) { sendResponse({ ok: false, error: "no_sender_tab" }); return false; }
     void pageTabs().then(found => {
       const base = resolveAccountBaseUrl(found.tabs);
-      const targetUrl = message.mode === "task" ? base + "agent" : base + "app";
+      const targetUrl = (message.mode === "task" && !agentRouteUnsupported) ? base + "agent" : base + "app";
       return chrome.tabs.update(tabId, { url: targetUrl });
     }).then(() => sendResponse({ ok: true })).catch(err => sendResponse({ ok: false, error: String(err && err.message || err) }));
     return true;
+  }
+  if (message && message.type === "NAVIGATE_GEMINI_URL") {
+    const tabId = sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : null;
+    if (tabId === null) { sendResponse({ ok: false, error: "no_sender_tab" }); return false; }
+    try {
+      const parsed = new URL(String(message.url || ""));
+      if (parsed.origin !== GEMINI_ORIGIN) {
+        sendResponse({ ok: false, error: "invalid_origin" });
+        return false;
+      }
+      void chrome.tabs.update(tabId, { url: parsed.toString() })
+        .then(() => sendResponse({ ok: true }))
+        .catch(err => sendResponse({ ok: false, error: String(err && err.message || err) }));
+      return true;
+    } catch (_) {
+      sendResponse({ ok: false, error: "invalid_url" });
+      return false;
+    }
   }
   if (message && message.type === "CONFIG_UPDATED") { schedulePoll(); sendResponse({ ok: true }); }
   return false;
@@ -609,14 +654,29 @@ const CONTENT_JS = String.raw`
   const SELECTORS = {
     composer: [
       'rich-textarea div[contenteditable="true"]',
+      'rich-textarea [contenteditable="plaintext-only"]',
+      'rich-textarea [contenteditable]:not([contenteditable="false"])',
+      '.route-island-host textarea:not([disabled]):not([readonly])',
       '.route-island-host div[contenteditable="true"]',
+      '.route-island-host [contenteditable="plaintext-only"]',
+      '.route-island-host [contenteditable]:not([contenteditable="false"])',
+      '.route-island-host [role="textbox"]:not([aria-disabled="true"])',
       'div[contenteditable="true"][role="textbox"]',
+      '[contenteditable="plaintext-only"][role="textbox"]',
+      '[role="textbox"][contenteditable]:not([contenteditable="false"])',
       'div[contenteditable="true"][aria-label*="Gemini" i]',
       'textarea[aria-label]',
+      'textarea[placeholder]',
+      'main textarea:not([disabled]):not([readonly])',
+      'mat-sidenav-content textarea:not([disabled]):not([readonly])',
+      'main [contenteditable="true"], main [contenteditable="plaintext-only"]',
+      'mat-sidenav-content [contenteditable="true"], mat-sidenav-content [contenteditable="plaintext-only"]',
     ],
     sendButton: [
       'button[aria-label*="Send" i]',
       'button[aria-label*="发送"]',
+      'button[aria-label*="Submit" i]',
+      'button[aria-label*="提交"]',
       'button.send-button',
       'button[data-test-id="send-button"]',
     ],
@@ -716,7 +776,7 @@ const CONTENT_JS = String.raw`
   function first(selectors, root = document, mustBeVisible = true) {
     for (const selector of selectors) {
       for (const node of root.querySelectorAll(selector)) {
-        if (node.closest && node.closest("#orbis-gemini-web-bar-host")) continue;
+        if (node.closest && node.closest("#orbis-gemini-web-bar-host, #orbis-gemini-web-sidebar-host")) continue;
         if (!mustBeVisible || visible(node)) return node;
       }
     }
@@ -726,7 +786,7 @@ const CONTENT_JS = String.raw`
     const result = [];
     for (const selector of selectors) {
       for (const node of root.querySelectorAll(selector)) {
-        if (node.closest && node.closest("#orbis-gemini-web-bar-host")) continue;
+        if (node.closest && node.closest("#orbis-gemini-web-bar-host, #orbis-gemini-web-sidebar-host")) continue;
         if (!result.includes(node)) result.push(node);
       }
     }
@@ -763,7 +823,7 @@ const CONTENT_JS = String.raw`
 
   function isSidebarOrChatHistoryNode(node) {
     if (!node || !node.closest) return false;
-    if (node.closest('conversations-list, mat-sidenav, nav, aside, [role="navigation"], a[href], #orbis-gemini-web-bar-host')) {
+    if (node.closest('conversations-list, mat-sidenav, nav, aside, [role="navigation"], a[href], #orbis-gemini-web-bar-host, #orbis-gemini-web-sidebar-host')) {
       return true;
     }
     let row = node.parentElement;
@@ -1012,7 +1072,7 @@ const CONTENT_JS = String.raw`
 
   function extractAgentTurns() {
     const root = document.querySelector(".route-island-host") || document.querySelector("main") || document.body;
-    const composer = first(SELECTORS.composer);
+    const composer = findComposer();
     const replySelector = SELECTORS.agentReplyButtons.join(", ");
     const replyButtons = all(SELECTORS.agentReplyButtons, root).filter(visible);
     const turns = [];
@@ -1362,10 +1422,162 @@ const CONTENT_JS = String.raw`
     }
     return output.filter((item, index) => output.findIndex(other => other.url === item.url) === index).slice(0, 24);
   }
+  function isTextInputControl(node) {
+    if (!node) return false;
+    const tag = String(node.tagName || "").toUpperCase();
+    return tag === "TEXTAREA" || tag === "INPUT";
+  }
+  function composerText(node) {
+    if (!node) return "";
+    return isTextInputControl(node) ? String(node.value || "") : String(node.textContent || "");
+  }
+  function setNativeInputValue(node, next) {
+    const str = String(next ?? "");
+    const protoSetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), "value")?.set
+      || (typeof HTMLTextAreaElement !== "undefined" ? Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set : undefined);
+    if (protoSetter) protoSetter.call(node, str);
+    else node.value = str;
+    node.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertText", data: str }));
+    node.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  function isEditableComposerCandidate(node) {
+    if (!node || !node.isConnected) return false;
+    if (node.closest && node.closest("#orbis-gemini-web-bar-host, #orbis-gemini-web-sidebar-host")) return false;
+    if (isSidebarOrChatHistoryNode(node)) return false;
+    const hint = (((node.getAttribute && node.getAttribute("aria-label")) || "") + " " + ((node.getAttribute && node.getAttribute("placeholder")) || "")).trim();
+    if (/^(?:搜索|查找|筛选|search|filter|find)\b/iu.test(hint)) return false;
+    if (!visible(node)) return false;
+    const rect = node.getBoundingClientRect();
+    return rect.width >= 100 && rect.height >= 14;
+  }
+  function findComposer() {
+    for (const selector of SELECTORS.composer) {
+      for (const node of document.querySelectorAll(selector)) {
+        if (isEditableComposerCandidate(node)) return node;
+      }
+    }
+    const shadowSelectors = [
+      'textarea:not([disabled]):not([readonly])',
+      '[contenteditable="true"]',
+      '[contenteditable="plaintext-only"]',
+      '[contenteditable]:not([contenteditable="false"])',
+      '[role="textbox"]:not([aria-disabled="true"])',
+    ];
+    const visited = new Set();
+    const queue = [
+      document.querySelector(".route-island-host"),
+      document.querySelector("main"),
+      document.querySelector("mat-sidenav-content"),
+      document.body,
+    ].filter(Boolean);
+    while (queue.length > 0 && visited.size < 600) {
+      const root = queue.shift();
+      if (!root || visited.has(root)) continue;
+      visited.add(root);
+      if (root.id === "orbis-gemini-web-bar-host" || root.id === "orbis-gemini-web-sidebar-host") continue;
+      if (root.shadowRoot) {
+        for (const sel of shadowSelectors) {
+          for (const candidate of root.shadowRoot.querySelectorAll(sel)) {
+            if (isEditableComposerCandidate(candidate)) return candidate;
+          }
+        }
+        for (const el of root.shadowRoot.querySelectorAll("*")) {
+          if (el.shadowRoot || el.tagName === "IFRAME") queue.push(el);
+        }
+      }
+      if (root.tagName === "IFRAME") {
+        try {
+          const doc = root.contentDocument;
+          if (doc && doc.body) {
+            for (const sel of shadowSelectors) {
+              for (const candidate of doc.querySelectorAll(sel)) {
+                if (visible(candidate)) return candidate;
+              }
+            }
+          }
+        } catch (_) {}
+      }
+      if (root.querySelectorAll) {
+        for (const el of root.querySelectorAll("*")) {
+          if (el.id === "orbis-gemini-web-bar-host" || el.id === "orbis-gemini-web-sidebar-host") continue;
+          if (el.shadowRoot || el.tagName === "IFRAME") queue.push(el);
+        }
+      }
+    }
+    return null;
+  }
+  function findSendButton(composer) {
+    const base = composer || findComposer();
+    const box = base ? composerContainer(base) : null;
+    if (box && box !== document.body && box.querySelectorAll) {
+      const scoped = first(SELECTORS.sendButton, box);
+      if (scoped && !scoped.disabled && scoped.getAttribute("aria-disabled") !== "true") return scoped;
+      const buttons = Array.from(box.querySelectorAll('button, [role="button"]')).filter(btn =>
+        visible(btn) &&
+        !btn.disabled &&
+        btn.getAttribute("aria-disabled") !== "true" &&
+        !btn.closest("#orbis-gemini-web-bar-host, #orbis-gemini-web-sidebar-host")
+      );
+      for (const btn of buttons) {
+        if (btn.getAttribute("type") === "submit") return btn;
+        const lbl = labelOf(btn);
+        if (/(?:^|\b)(?:send|submit|run|start\s*task)(?:\b|$)|发送|提交|运行|开始任务/iu.test(lbl) && !/stop|停止|cancel|取消|voice|语音|mic|麦克风/iu.test(lbl)) {
+          return btn;
+        }
+        const iconText = (btn.querySelector("mat-icon, .mat-icon, .google-symbols, .material-icons")?.textContent || "").trim();
+        if (/^(?:send|arrow_upward|north)$/iu.test(iconText)) return btn;
+      }
+    }
+    const globalBtn = first(SELECTORS.sendButton);
+    if (globalBtn && !globalBtn.disabled && globalBtn.getAttribute("aria-disabled") !== "true") return globalBtn;
+    return null;
+  }
+  async function tryActivateNewAgentTaskTrigger() {
+    const root = document.querySelector(".route-island-host") || document.querySelector("main") || document.querySelector("mat-sidenav-content");
+    if (!root || !root.querySelectorAll) return false;
+    const triggers = Array.from(root.querySelectorAll('button, [role="button"], a')).filter(el =>
+      visible(el) && !isSidebarOrChatHistoryNode(el)
+    );
+    const match = triggers.find(el => /(?:new\s+task|start\s+a?\s*task|create\s+task|新建任务|发起新任务|开始任务|描述.*任务)/iu.test(labelOf(el)));
+    if (match) {
+      realisticClick(match);
+      await sleep(350);
+      return true;
+    }
+    return false;
+  }
+  async function tryEnableAppTaskMode(composer) {
+    if (isGuestPage() || isAgentRoute()) return;
+    const taskRe = /(?:^|[\s·•])(?:任务模式|任务|task\s*mode|agent)(?:$|[\s·•])/iu;
+    const isActive = el =>
+      el.getAttribute("aria-pressed") === "true" ||
+      el.getAttribute("aria-checked") === "true" ||
+      el.getAttribute("aria-selected") === "true" ||
+      el.classList.contains("selected") ||
+      el.classList.contains("active");
+    const root = composerContainer(composer);
+    const activeChip = Array.from(root.querySelectorAll('button, [role="button"], mat-chip, .mat-mdc-chip'))
+      .find(el => visible(el) && !isInsideNavigation(el) && taskRe.test(labelOf(el)) && (isActive(el) || !!el.querySelector('[aria-label*="Remove"], [aria-label*="移除"], [aria-label*="取消"], [aria-label*="Close"]')));
+    if (activeChip) return;
+    const toolsRe = /(?:upload\s*&\s*tools|上传和工具|(?:\b|^)(?:tools|工具)(?:\b|$)|add|添加)/iu;
+    const toolsBtn = Array.from(root.querySelectorAll('button, [role="button"]'))
+      .find(el => visible(el) && !isInsideNavigation(el) && toolsRe.test(labelOf(el)));
+    if (!toolsBtn) return;
+    realisticClick(toolsBtn);
+    await sleep(220);
+    const overlayItems = Array.from(document.querySelectorAll('.cdk-overlay-container [role="menuitemcheckbox"], .cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="option"], .cdk-overlay-container mat-menu-item, .cdk-overlay-container .mat-mdc-menu-item')).filter(visible);
+    const item = overlayItems.find(el => taskRe.test(labelOf(el)));
+    if (item && !isActive(item)) {
+      realisticClick(item);
+      await sleep(180);
+    }
+    await dismissOverlays();
+  }
+
   function placeCaretAtEnd(node) {
     if (!node) return;
     node.focus();
-    if (node instanceof HTMLTextAreaElement || node instanceof HTMLInputElement) {
+    if (isTextInputControl(node)) {
       const len = (node.value || "").length;
       try { node.setSelectionRange(len, len); } catch (_) {}
       return;
@@ -1382,10 +1594,8 @@ const CONTENT_JS = String.raw`
   function clearComposer(node) {
     if (!node) return;
     node.focus();
-    if (node instanceof HTMLTextAreaElement || node instanceof HTMLInputElement) {
-      const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), "value")?.set;
-      if (setter) setter.call(node, ""); else node.value = "";
-      node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+    if (isTextInputControl(node)) {
+      setNativeInputValue(node, "");
       return;
     }
     const sel = window.getSelection();
@@ -1404,7 +1614,7 @@ const CONTENT_JS = String.raw`
 
   function composerSignature(node) {
     if (!node) return "";
-    if (node instanceof HTMLTextAreaElement || node instanceof HTMLInputElement) return node.value || "";
+    if (isTextInputControl(node)) return node.value || "";
     const chipCount = node.querySelectorAll ? node.querySelectorAll('mat-chip, .mat-mdc-chip, [data-mention], [contenteditable="false"]').length : 0;
     return (node.textContent || "") + "\u0000" + String(chipCount);
   }
@@ -1412,12 +1622,9 @@ const CONTENT_JS = String.raw`
   async function insertTextSingleShot(node, value) {
     if (!node || !value) return;
     placeCaretAtEnd(node);
-    if (node instanceof HTMLTextAreaElement || node instanceof HTMLInputElement) {
+    if (isTextInputControl(node)) {
       const next = (node.value || "") + value;
-      const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), "value")?.set;
-      if (setter) setter.call(node, next); else node.value = next;
-      node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
-      node.dispatchEvent(new Event("change", { bubbles: true }));
+      setNativeInputValue(node, next);
       return;
     }
     const beforeSig = composerSignature(node);
@@ -1442,12 +1649,12 @@ const CONTENT_JS = String.raw`
   }
 
   function composerContainer(composer) {
-    const base = composer || first(SELECTORS.composer);
+    const base = composer || findComposer();
     if (!base) return document.body;
     return base.closest('form, .input-area-container, .input-area, [data-test-id*="composer"], .text-input-field') || base.closest("rich-textarea")?.parentElement || base.parentElement || document.body;
   }
   function isInsideNavigation(el) {
-    return !!(el && el.closest && el.closest('nav, aside, mat-sidenav, [role="navigation"], a[href], #orbis-gemini-web-bar-host'));
+    return !!(el && el.closest && el.closest('nav, aside, mat-sidenav, [role="navigation"], a[href], #orbis-gemini-web-bar-host, #orbis-gemini-web-sidebar-host'));
   }
   function findModePickerButton() {
     const triggerSelectors = [
@@ -1562,12 +1769,19 @@ const CONTENT_JS = String.raw`
   }
 
   function hasMountedMcpChip(composer, targetNorm) {
-    if (!composer || !composer.querySelectorAll) return false;
-    const chips = composer.querySelectorAll('mat-chip, .mat-mdc-chip, [data-mention], [contenteditable="false"]');
-    for (const chip of chips) {
-      const chipNorm = normalizeMcpName(primaryLineOf(chip) || labelOf(chip));
-      if (chipNorm && (chipNorm === targetNorm || chipNorm.includes(targetNorm) || targetNorm.includes(chipNorm))) {
-        return true;
+    if (!composer) return false;
+    const roots = [composer];
+    const box = composerContainer(composer);
+    if (box && box !== document.body && box !== composer) roots.push(box);
+    for (const root of roots) {
+      if (!root.querySelectorAll) continue;
+      const chips = root.querySelectorAll('mat-chip, .mat-mdc-chip, [data-mention], [contenteditable="false"]');
+      for (const chip of chips) {
+        if (chip.closest && chip.closest("#orbis-gemini-web-bar-host, #orbis-gemini-web-sidebar-host, bard-mode-switcher")) continue;
+        const chipNorm = normalizeMcpName(primaryLineOf(chip) || labelOf(chip));
+        if (chipNorm && (chipNorm === targetNorm || chipNorm.includes(targetNorm) || targetNorm.includes(chipNorm))) {
+          return true;
+        }
       }
     }
     return false;
@@ -1589,6 +1803,13 @@ const CONTENT_JS = String.raw`
   }
   function deleteTrailingChars(composer, count) {
     if (!composer || count <= 0) return;
+    if (isTextInputControl(composer)) {
+      const chars = Array.from(composer.value || "");
+      const next = chars.slice(0, Math.max(0, chars.length - count)).join("");
+      setNativeInputValue(composer, next);
+      placeCaretAtEnd(composer);
+      return;
+    }
     placeCaretAtEnd(composer);
     for (let i = 0; i < count; i++) {
       try { document.execCommand("delete", false); } catch (_) {}
@@ -1621,12 +1842,12 @@ const CONTENT_JS = String.raw`
     if (!targetNorm) return false;
     if (hasMountedMcpChip(composer, targetNorm)) return true;
 
-    const existingText = composer.textContent || "";
+    const existingText = composerText(composer);
     if (existingText.length > 0 && !/\s$/.test(existingText)) {
       await insertTextSingleShot(composer, " ");
     }
 
-    const beforeMountText = composer.textContent || "";
+    const beforeMountText = composerText(composer);
     const chipsBefore = new Set(composer.querySelectorAll ? composer.querySelectorAll('mat-chip, .mat-mdc-chip, [data-mention], [contenteditable="false"]') : []);
     let typedChars = 1;
     await insertTextSingleShot(composer, "@");
@@ -1661,8 +1882,15 @@ const CONTENT_JS = String.raw`
       realisticClick(matched);
       await sleep(180);
       cleanStrayAtAdjacentToNewChips(composer, chipsBefore);
+      if (isTextInputControl(composer) && hasMountedMcpChip(composer, targetNorm)) {
+        const curVal = composerText(composer);
+        const typedSuffix = "@" + (typedFirstToken ? firstToken : "") + (typedFullHandle ? remainingSuffix : "");
+        if (typedSuffix && curVal.endsWith(typedSuffix)) {
+          setNativeInputValue(composer, curVal.slice(0, curVal.length - typedSuffix.length));
+        }
+      }
       placeCaretAtEnd(composer);
-      const afterText = composer.textContent || "";
+      const afterText = composerText(composer);
       if (afterText.length > 0 && !/\s$/.test(afterText)) {
         await insertTextSingleShot(composer, " ");
       }
@@ -1671,10 +1899,9 @@ const CONTENT_JS = String.raw`
 
     await dismissOverlays();
     deleteTrailingChars(composer, typedChars);
-    const afterDeleteText = composer.textContent || "";
+    const afterDeleteText = composerText(composer);
     const typedSuffix = "@" + (typedFirstToken ? firstToken : "") + (typedFullHandle ? remainingSuffix : "");
     if (typedSuffix && afterDeleteText === beforeMountText + typedSuffix) {
-      // Fallback deletion did not remove typed prefix; append only the remaining portion instead of duplicating @
       const remainder = cleanHandle.slice((typedFirstToken ? firstToken.length : 0) + (typedFullHandle ? remainingSuffix.length : 0));
       await insertTextSingleShot(composer, remainder + " ");
       return false;
@@ -1696,7 +1923,7 @@ const CONTENT_JS = String.raw`
         })
       : [];
     for (const handle of handles) {
-      const target = first(SELECTORS.composer) || composer;
+      const target = findComposer() || composer;
       await mountSingleMcpMention(target, handle);
     }
   }
@@ -1717,19 +1944,19 @@ const CONTENT_JS = String.raw`
       const prefixBound = match[1] || "";
       const beforeEnd = match.index + prefixBound.length;
       if (beforeEnd > lastIndex) {
-        const target = first(SELECTORS.composer) || composer;
+        const target = findComposer() || composer;
         await insertTextSingleShot(target, fullPrompt.slice(lastIndex, beforeEnd));
       }
       const matchedText = (match[2] || "").replace(/^@+/, "").trim();
       const matchedNorm = normalizeMcpName(matchedText);
       const canonical = sorted.find(h => normalizeMcpName(h) === matchedNorm) || matchedText;
-      const target = first(SELECTORS.composer) || composer;
+      const target = findComposer() || composer;
       await mountSingleMcpMention(target, canonical);
       lastIndex = match.index + match[0].length;
       if (fullPrompt[lastIndex] === " ") lastIndex++;
     }
     if (lastIndex < fullPrompt.length) {
-      const target = first(SELECTORS.composer) || composer;
+      const target = findComposer() || composer;
       await insertTextSingleShot(target, fullPrompt.slice(lastIndex));
     }
   }
@@ -1768,11 +1995,28 @@ const CONTENT_JS = String.raw`
     const issue = blocked();
     if (issue) { activeTask = null; return { ok: false, blocked: true, reason: issue.reason, message: issue.message, chatUrl: currentChatUrl() }; }
     let composer = null;
-    for (let waitIdx = 0; waitIdx < 20 && !composer; waitIdx++) {
-      composer = first(SELECTORS.composer);
-      if (!composer) await sleep(200);
+    const maxWaitSteps = isAgentRoute() ? 44 : 24;
+    for (let waitIdx = 0; waitIdx < maxWaitSteps && !composer; waitIdx++) {
+      composer = findComposer();
+      if (!composer && isAgentRoute() && waitIdx === 10) {
+        await tryActivateNewAgentTaskTrigger();
+        composer = findComposer();
+      }
+      if (!composer) await sleep(250);
     }
-    if (!composer) { activeTask = null; return { ok: false, blocked: true, reason: "composer_unavailable", message: "Gemini composer not found", chatUrl: currentChatUrl() }; }
+    if (!composer) {
+      activeTask = null;
+      if (isAgentRoute() && !task.forceAppTaskMode) {
+        return {
+          ok: false,
+          fallbackToApp: true,
+          reason: "composer_unavailable",
+          message: "Gemini /agent route composer not available; falling back to /app",
+          chatUrl: currentChatUrl(),
+        };
+      }
+      return { ok: false, blocked: true, reason: "composer_unavailable", message: "Gemini composer not found", chatUrl: currentChatUrl() };
+    }
 
     const snapBefore = snapshotConversation();
     const beforeResponses = snapBefore.assistantNodes;
@@ -1786,8 +2030,10 @@ const CONTENT_JS = String.raw`
       if (effectiveMode === "chat" && !isAgentRoute()) {
         await selectModel(task.model);
         await selectThinking(task.thinking);
+      } else if (task.forceAppTaskMode && !isAgentRoute()) {
+        await tryEnableAppTaskMode(composer);
       }
-      composer = first(SELECTORS.composer) || composer;
+      composer = findComposer() || composer;
       await attachReferences(task.refs || []);
       const workspace = typeof task.workspacePrefix === "string" ? task.workspacePrefix : "";
       if (workspace) {
@@ -1796,17 +2042,17 @@ const CONTENT_JS = String.raw`
       }
       const prompt = workspace + String(task.prompt || "");
       await attachMcpMentions(composer, task.mcpHandles || [], false);
-      composer = first(SELECTORS.composer) || composer;
+      composer = findComposer() || composer;
       await insertPromptWithMentions(composer, prompt, task.inlineMcpHandles || []);
       await dismissOverlays();
       await sleep(150);
-      composer = first(SELECTORS.composer) || composer;
-      let send = first(SELECTORS.sendButton);
+      composer = findComposer() || composer;
+      let send = findSendButton(composer);
       if (!send) {
         placeCaretAtEnd(composer);
         composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "" }));
         await sleep(120);
-        send = first(SELECTORS.sendButton);
+        send = findSendButton(composer);
       }
       const attemptedAt = Date.now();
       if (send) {
@@ -1818,9 +2064,9 @@ const CONTENT_JS = String.raw`
       await sleep(950);
       if (!isGenerating() && snapshotConversation().userCount < beforeUsers + 1) {
         await dismissOverlays();
-        composer = first(SELECTORS.composer) || composer;
+        composer = findComposer() || composer;
         placeCaretAtEnd(composer);
-        const retrySend = first(SELECTORS.sendButton);
+        const retrySend = findSendButton(composer);
         if (retrySend) realisticClick(retrySend);
         else composer.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
       }
@@ -2020,8 +2266,8 @@ const CONTENT_JS = String.raw`
 
   function findComposerMountAnchor() {
     if (isCustomizeRoute()) return null;
-    const composer = first(SELECTORS.composer);
-    if (!composer) return null;
+    const composer = findComposer();
+    if (!composer || composer.ownerDocument !== document || composer.getRootNode() !== document) return null;
     let box = composerContainer(composer);
     if (!box || box === document.body) return null;
     while (box.parentElement && box.parentElement !== document.body) {
@@ -2074,6 +2320,8 @@ const CONTENT_JS = String.raw`
       barState.online = false;
     }
     renderOrbisBar();
+    renderOrbisSidebar();
+    decorateNativeSidebarChats();
   }
 
   async function loadBrowseDirectory(targetPath) {
@@ -2111,10 +2359,13 @@ const CONTENT_JS = String.raw`
         setTimeout(() => { barState.statusHint = ""; renderOrbisBar(); }, 2200);
       }
       renderOrbisBar();
+      renderOrbisSidebar();
+      decorateNativeSidebarChats();
       return true;
     }
     barState.browseError = (res && res.error === "directory_not_found") ? "目录不存在，请重新选择" : ((res && res.error) || "同步失败");
     renderOrbisBar();
+    renderOrbisSidebar();
     return false;
   }
 
@@ -2418,11 +2669,699 @@ const CONTENT_JS = String.raw`
     barShadow.appendChild(bar);
   }
 
+  const sidebarState = {
+    collapsedDirs: (() => {
+      try {
+        const raw = localStorage.getItem("orbis_gemini_collapsed_dirs_v1");
+        const arr = raw ? JSON.parse(raw) : [];
+        return new Set(Array.isArray(arr) ? arr : []);
+      } catch (_) { return new Set(); }
+    })(),
+    collapsedUnassigned: null,
+    movingKey: "",
+    addingFolder: false,
+    folderInput: "",
+    folderBrowse: null,
+    folderBrowseLoading: false,
+    folderError: "",
+  };
+  let sidebarHost = null;
+  let sidebarShadow = null;
+  let nativeTagStyleEl = null;
+
+  function saveCollapsedDirs() {
+    try {
+      localStorage.setItem("orbis_gemini_collapsed_dirs_v1", JSON.stringify(Array.from(sidebarState.collapsedDirs)));
+    } catch (_) {}
+  }
+
+  function normalizePathKey(p) {
+    return String(p || "").replace(/[\\/]+$/, "").toLowerCase();
+  }
+  function folderBaseName(p) {
+    const clean = String(p || "").replace(/[\\/]+$/, "");
+    if (!clean) return "未命名目录";
+    const parts = clean.split(/[\\/]/).filter(Boolean);
+    return parts[parts.length - 1] || clean;
+  }
+  function extractChatIdFromHref(href) {
+    try {
+      const parsed = new URL(href, location.origin);
+      const appM = /^\/(?:u\/\d+\/)?app\/([A-Za-z0-9_-]+)(?:\/|$)/.exec(parsed.pathname);
+      if (appM && appM[1]) return appM[1];
+      const agM = /^\/(?:u\/\d+\/)?agent\/([A-Za-z0-9_-]+)(?:\/|$)/.exec(parsed.pathname);
+      if (agM && agM[1]) return "agent:" + agM[1];
+      if (/^\/(?:u\/\d+\/)?agent\/?$/.test(parsed.pathname)) return "agent";
+    } catch (_) {}
+    return "";
+  }
+
+  function scanNativeSidebarChats() {
+    const listRoots = Array.from(document.querySelectorAll("conversations-list, mat-sidenav, bard-sidenav, nav, aside"));
+    const anchors = [];
+    const seenEl = new Set();
+    for (const root of listRoots) {
+      if (!root.querySelectorAll) continue;
+      for (const a of root.querySelectorAll('a[href*="/app/"], a[href*="/agent/"]')) {
+        if (seenEl.has(a) || a.closest("#orbis-gemini-web-sidebar-host, #orbis-gemini-web-bar-host")) continue;
+        seenEl.add(a);
+        anchors.push(a);
+      }
+    }
+    const items = [];
+    const seenId = new Set();
+    for (const a of anchors) {
+      const rawHref = a.href || a.getAttribute("href") || "";
+      const fullUrl = (() => {
+        try { return new URL(rawHref, location.origin).toString().split("#")[0]; } catch (_) { return ""; }
+      })();
+      const chatId = extractChatIdFromHref(fullUrl);
+      if (!chatId || chatId === "agent" || seenId.has(chatId)) continue;
+      const clone = a.cloneNode(true);
+      if (clone.querySelectorAll) {
+        for (const junk of clone.querySelectorAll('[data-orbis-tag], mat-icon, .mat-icon, .google-symbols, .material-icons, button, [role="button"], [aria-hidden="true"], svg')) {
+          junk.remove();
+        }
+      }
+      const rawTitle = (clone.innerText || clone.textContent || "").replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+      const title = rawTitle || (a.getAttribute("aria-label") || "").trim() || "未命名对话";
+      seenId.add(chatId);
+      items.push({ chatId, url: fullUrl, title: title.slice(0, 96), anchor: a });
+    }
+    return items;
+  }
+
+  function findSidebarMountTarget() {
+    const convList = document.querySelector("conversations-list");
+    if (convList && convList.parentElement) {
+      const drawer = convList.closest("mat-sidenav, bard-sidenav, aside, nav") || convList.parentElement;
+      const rect = drawer.getBoundingClientRect();
+      return { parent: convList.parentElement, before: convList, expanded: visible(drawer) && rect.width >= 175 };
+    }
+    const fallbackNav = document.querySelector("mat-sidenav, bard-sidenav");
+    if (fallbackNav) {
+      const rect = fallbackNav.getBoundingClientRect();
+      const inner = fallbackNav.querySelector(".sidenav-with-history-container, .overflow-container") || fallbackNav;
+      return { parent: inner, before: inner.firstElementChild, expanded: visible(fallbackNav) && rect.width >= 175 };
+    }
+    return null;
+  }
+
+  function ensureOrbisSidebarMounted() {
+    if (disposed || isCustomizeRoute()) return;
+    const target = findSidebarMountTarget();
+    if (!target || !target.parent) {
+      if (sidebarHost) sidebarHost.style.display = "none";
+      return;
+    }
+    if (!sidebarHost) {
+      sidebarHost = document.createElement("div");
+      sidebarHost.id = "orbis-gemini-web-sidebar-host";
+      sidebarHost.style.cssText = "display:block;width:100%;box-sizing:border-box;padding:6px 10px 4px 10px;z-index:10;";
+      sidebarShadow = sidebarHost.attachShadow({ mode: "open" });
+    }
+    sidebarHost.style.display = target.expanded ? "block" : "none";
+    if (sidebarHost.parentElement !== target.parent || (target.before && target.before !== sidebarHost && sidebarHost.nextElementSibling !== target.before)) {
+      if (target.before && target.before.parentElement === target.parent) {
+        target.parent.insertBefore(sidebarHost, target.before);
+      } else {
+        target.parent.prepend(sidebarHost);
+      }
+      renderOrbisSidebar();
+    }
+    if (target.expanded) {
+      decorateNativeSidebarChats();
+    }
+  }
+
+  async function loadSidebarFolderBrowse(targetPath) {
+    sidebarState.folderBrowseLoading = true;
+    sidebarState.folderError = "";
+    renderOrbisSidebar();
+    const res = await chrome.runtime.sendMessage({ type: "BROWSE_ORBIS_DIR", path: targetPath || "" }).catch(() => null);
+    sidebarState.folderBrowseLoading = false;
+    if (res && res.ok && res.browse) {
+      sidebarState.folderBrowse = res.browse;
+      sidebarState.folderInput = res.browse.path || targetPath || "";
+    } else {
+      sidebarState.folderError = (res && res.error === "directory_not_found") ? "路径不存在" : "无法读取本地目录";
+    }
+    renderOrbisSidebar();
+  }
+
+  async function createNewChatInDirectory(cwdPath) {
+    const mode = isAgentRoute() ? "task" : "chat";
+    const res = await chrome.runtime.sendMessage({
+      type: "SET_ORBIS_CONTEXT",
+      update: { cwd: cwdPath, mode, createNewInCwd: true, chatUrl: currentChatUrl() },
+    }).catch(() => null);
+    if (res && res.ok && res.context) {
+      barState.online = true;
+      barState.context = res.context;
+      barState.lastInjectedCwd = "";
+      renderOrbisBar();
+      renderOrbisSidebar();
+    }
+    if (mode === "chat") {
+      const newBtn = first(SELECTORS.newChatButton);
+      if (newBtn) {
+        realisticClick(newBtn);
+        return;
+      }
+    }
+    await chrome.runtime.sendMessage({ type: "NAVIGATE_GEMINI_MODE", mode }).catch(() => {});
+  }
+
+  async function openSidebarSession(item) {
+    const res = await chrome.runtime.sendMessage({
+      type: "SET_ORBIS_CONTEXT",
+      update: { sessionId: item.sessionId, chatUrl: item.chatUrl || currentChatUrl() },
+    }).catch(() => null);
+    if (res && res.ok && res.context) {
+      barState.online = true;
+      barState.context = res.context;
+      renderOrbisBar();
+      renderOrbisSidebar();
+    }
+    if (item.nativeAnchor && item.nativeAnchor.isConnected) {
+      realisticClick(item.nativeAnchor);
+      return;
+    }
+    if (item.chatUrl) {
+      const cur = location.href.split("#")[0];
+      if (cur !== item.chatUrl.split("#")[0]) {
+        await chrome.runtime.sendMessage({ type: "NAVIGATE_GEMINI_URL", url: item.chatUrl }).catch(() => {});
+      }
+      return;
+    }
+    await chrome.runtime.sendMessage({ type: "NAVIGATE_GEMINI_MODE", mode: item.mode || "chat" }).catch(() => {});
+  }
+
+  async function assignSessionOrChatToDirectory(target, cwdPath) {
+    const update = target.sessionId
+      ? { sessionId: target.sessionId, cwd: cwdPath, ...(target.title ? { title: target.title } : {}), chatUrl: target.chatUrl || "" }
+      : { chatUrl: target.url, cwd: cwdPath, title: target.title, mode: "chat" };
+    const res = await chrome.runtime.sendMessage({ type: "SET_ORBIS_CONTEXT", update }).catch(() => null);
+    sidebarState.movingKey = "";
+    if (res && res.ok && res.context) {
+      barState.online = true;
+      barState.context = res.context;
+      renderOrbisBar();
+      renderOrbisSidebar();
+      decorateNativeSidebarChats();
+    }
+  }
+
+  function decorateNativeSidebarChats() {
+    if (disposed || isCustomizeRoute()) return;
+    const ctx = barState.context;
+    if (!ctx) return;
+    if (!nativeTagStyleEl) {
+      nativeTagStyleEl = document.createElement("style");
+      nativeTagStyleEl.id = "orbis-gemini-sidebar-tag-style";
+      nativeTagStyleEl.textContent = [
+        ".orbis-native-cwd-badge { display: inline-flex; align-items: center; gap: 3px; margin-left: 6px; padding: 1px 6px; border-radius: 999px; font-size: 10.5px; line-height: 1.35; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: rgba(138,180,248,0.16); color: #8ab4f8; border: 1px solid rgba(138,180,248,0.28); vertical-align: middle; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; flex-shrink: 0; }",
+        "body:not([class*='dark']) .orbis-native-cwd-badge { background: rgba(26,115,232,0.10); color: #174ea6; border-color: rgba(26,115,232,0.24); }",
+        ".orbis-native-cwd-assign { display: none; align-items: center; margin-left: 6px; padding: 1px 5px; border-radius: 999px; font-size: 10px; background: rgba(154,160,166,0.18); color: inherit; opacity: 0.8; cursor: pointer; flex-shrink: 0; }",
+        "a:hover .orbis-native-cwd-assign { display: inline-flex; }",
+      ].join("\n");
+      (document.head || document.documentElement).appendChild(nativeTagStyleEl);
+    }
+    const byChatId = new Map();
+    for (const s of (ctx.sidebarSessions || [])) {
+      if (s.geminiChatId && s.geminiChatId !== "agent" && s.cwd) {
+        byChatId.set(s.geminiChatId, s);
+      }
+    }
+    const nativeChats = scanNativeSidebarChats();
+    const fallbackAssignCwd = ctx.cwd || ctx.defaultCwd || (ctx.recentWorkspaces && ctx.recentWorkspaces[0]) || "";
+    for (const chat of nativeChats) {
+      const bound = byChatId.get(chat.chatId);
+      let badge = chat.anchor.querySelector('[data-orbis-tag="1"]');
+      if (bound && bound.cwd) {
+        const label = "📁 " + folderBaseName(bound.cwd);
+        if (!badge || !badge.classList.contains("orbis-native-cwd-badge")) {
+          if (badge) badge.remove();
+          badge = document.createElement("span");
+          badge.setAttribute("data-orbis-tag", "1");
+          badge.className = "orbis-native-cwd-badge";
+          badge.addEventListener("click", e => {
+            e.preventDefault();
+            e.stopPropagation();
+            sidebarState.movingKey = bound.sessionId;
+            renderOrbisSidebar();
+            if (sidebarHost) sidebarHost.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          });
+          chat.anchor.appendChild(badge);
+        }
+        if (badge.textContent !== label) badge.textContent = label;
+        badge.title = "归属目录: " + bound.cwd + "（点击在上方目录树改绑）";
+      } else if (fallbackAssignCwd) {
+        if (!badge || !badge.classList.contains("orbis-native-cwd-assign")) {
+          if (badge) badge.remove();
+          badge = document.createElement("span");
+          badge.setAttribute("data-orbis-tag", "1");
+          badge.className = "orbis-native-cwd-assign";
+          badge.textContent = "📁+";
+          badge.addEventListener("click", e => {
+            e.preventDefault();
+            e.stopPropagation();
+            void assignSessionOrChatToDirectory(chat, fallbackAssignCwd);
+          });
+          chat.anchor.appendChild(badge);
+        }
+        badge.title = "点击归属到目录: " + fallbackAssignCwd;
+      } else if (badge) {
+        badge.remove();
+      }
+    }
+  }
+
+  function renderOrbisSidebar() {
+    if (!sidebarShadow || disposed || isCustomizeRoute()) return;
+    const dark = isDarkPage();
+    const ctx = barState.context;
+    const currentPageChatId = extractChatIdFromHref(location.href);
+    const nativeChats = scanNativeSidebarChats();
+    const nativeByChatId = new Map(nativeChats.map(c => [c.chatId, c]));
+
+    const groups = new Map();
+    const ensureGroup = rawCwd => {
+      if (!rawCwd) return null;
+      const key = normalizePathKey(rawCwd);
+      if (!key) return null;
+      if (!groups.has(key)) {
+        groups.set(key, { key, cwd: rawCwd, name: folderBaseName(rawCwd), sessions: [] });
+      }
+      return groups.get(key);
+    };
+
+    if (ctx) {
+      if (ctx.cwd) ensureGroup(ctx.cwd);
+      for (const rw of (ctx.recentWorkspaces || [])) ensureGroup(rw);
+      for (const s of (ctx.sidebarSessions || [])) {
+        const g = ensureGroup(s.cwd);
+        if (!g) continue;
+        const matchedNative = s.geminiChatId && s.geminiChatId !== "agent" ? nativeByChatId.get(s.geminiChatId) : null;
+        const preferNativeTitle = matchedNative && matchedNative.title && (!s.title || s.title === "新会话" || s.title === "你好");
+        g.sessions.push({
+          ...s,
+          displayTitle: preferNativeTitle ? matchedNative.title : (s.title || (matchedNative && matchedNative.title) || "新会话"),
+          nativeAnchor: matchedNative ? matchedNative.anchor : null,
+        });
+      }
+    }
+
+    const boundChatIds = new Set(
+      ((ctx && ctx.sidebarSessions) || []).map(s => s.geminiChatId).filter(id => id && id !== "agent")
+    );
+    const unboundNative = nativeChats.filter(c => !boundChatIds.has(c.chatId));
+    if (sidebarState.collapsedUnassigned === null) {
+      sidebarState.collapsedUnassigned = unboundNative.length > 4;
+    }
+    const allFolderCwds = Array.from(groups.values()).map(g => g.cwd);
+
+    sidebarShadow.innerHTML = "";
+    const style = document.createElement("style");
+    style.textContent = [
+      ":host { all: initial; display: block; font-family: 'Google Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }",
+      ".panel { display: flex; flex-direction: column; gap: 4px; padding: 8px; border-radius: 12px; margin-bottom: 6px; border: 1px solid " + (dark ? "rgba(255,255,255,0.10)" : "rgba(0,0,0,0.08)") + "; background: " + (dark ? "rgba(30,31,34,0.86)" : "rgba(243,246,251,0.92)") + "; color: " + (dark ? "#e3e5e8" : "#1f2329") + "; font-size: 12px; }",
+      ".hdr { display: flex; align-items: center; justify-content: space-between; padding: 2px 4px 4px 4px; border-bottom: 1px solid " + (dark ? "rgba(255,255,255,0.07)" : "rgba(0,0,0,0.06)") + "; }",
+      ".hdr-title { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; font-size: 11.5px; color: " + (dark ? "#c4c7cc" : "#444746") + "; }",
+      ".dot { width: 6px; height: 6px; border-radius: 50%; background: " + (barState.online ? "#34a853" : "#9aa0a6") + "; }",
+      ".mini-btn { padding: 2px 7px; border-radius: 6px; border: 1px solid " + (dark ? "rgba(255,255,255,0.14)" : "rgba(0,0,0,0.12)") + "; background: " + (dark ? "#282a2e" : "#ffffff") + "; color: inherit; cursor: pointer; font: 500 11px inherit; }",
+      ".mini-btn:hover { background: " + (dark ? "#35383e" : "#e8eef7") + "; }",
+      ".folder { display: flex; flex-direction: column; border-radius: 8px; overflow: hidden; }",
+      ".folder-hdr { display: flex; align-items: center; gap: 5px; padding: 5px 6px; border-radius: 8px; cursor: pointer; user-select: none; font-weight: 600; }",
+      ".folder-hdr:hover { background: " + (dark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.05)") + "; }",
+      ".folder-hdr.current { color: " + (dark ? "#aecbfa" : "#174ea6") + "; }",
+      ".folder-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }",
+      ".folder-sub { font-weight: 400; font-size: 10px; opacity: 0.65; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; padding: 0 6px 3px 22px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }",
+      ".count { font-size: 10px; font-weight: 600; padding: 1px 5px; border-radius: 999px; background: " + (dark ? "rgba(255,255,255,0.10)" : "rgba(0,0,0,0.07)") + "; opacity: 0.85; }",
+      ".icon-act { border: 0; background: transparent; color: inherit; opacity: 0.7; cursor: pointer; padding: 1px 5px; border-radius: 5px; font: 600 12px inherit; }",
+      ".icon-act:hover { opacity: 1; background: " + (dark ? "rgba(255,255,255,0.12)" : "rgba(0,0,0,0.09)") + "; }",
+      ".sess-list { display: flex; flex-direction: column; gap: 1px; padding-left: 12px; }",
+      ".sess { display: flex; align-items: center; gap: 5px; padding: 4px 6px; border-radius: 7px; cursor: pointer; font-size: 11.5px; border-left: 2px solid transparent; }",
+      ".sess:hover { background: " + (dark ? "rgba(255,255,255,0.07)" : "rgba(0,0,0,0.05)") + "; }",
+      ".sess.active { border-left-color: " + (dark ? "#8ab4f8" : "#1a73e8") + "; background: " + (dark ? "rgba(138,180,248,0.14)" : "rgba(26,115,232,0.10)") + "; font-weight: 600; }",
+      ".sess-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }",
+      ".sess .move-btn { opacity: 0; transition: opacity 0.12s; font-size: 10.5px; padding: 1px 4px; }",
+      ".sess:hover .move-btn { opacity: 0.85; }",
+      ".mover { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 6px 6px 14px; }",
+      ".chip { padding: 2px 7px; border-radius: 999px; border: 1px solid " + (dark ? "rgba(255,255,255,0.15)" : "rgba(0,0,0,0.13)") + "; background: " + (dark ? "#282a2e" : "#ffffff") + "; color: inherit; cursor: pointer; font: 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }",
+      ".chip:hover { border-color: " + (dark ? "#8ab4f8" : "#1a73e8") + "; }",
+      ".adder { display: flex; flex-direction: column; gap: 5px; padding: 6px; border-radius: 8px; background: " + (dark ? "#16171a" : "#ffffff") + "; border: 1px solid " + (dark ? "rgba(255,255,255,0.12)" : "rgba(0,0,0,0.10)") + "; }",
+      ".adder-row { display: flex; gap: 4px; align-items: center; }",
+      ".inp { flex: 1; min-width: 0; padding: 4px 7px; border-radius: 6px; border: 1px solid " + (dark ? "#44474e" : "#c4c7c5") + "; background: " + (dark ? "#0f1012" : "#f8fafd") + "; color: inherit; font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }",
+      ".dir-scroll { max-height: 120px; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; }",
+      ".dir-opt { display: flex; align-items: center; justify-content: space-between; padding: 3px 6px; border-radius: 5px; cursor: pointer; font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }",
+      ".dir-opt:hover { background: " + (dark ? "#282a2e" : "#eef2f8") + "; }",
+      ".empty { font-size: 11px; opacity: 0.65; padding: 4px 6px; }",
+      ".err { font-size: 10.5px; color: " + (dark ? "#f28b82" : "#c5221f") + "; }",
+    ].join("\n");
+    sidebarShadow.appendChild(style);
+
+    const panel = document.createElement("div");
+    panel.className = "panel";
+
+    const hdr = document.createElement("div");
+    hdr.className = "hdr";
+    const hdrTitle = document.createElement("span");
+    hdrTitle.className = "hdr-title";
+    const dot = document.createElement("span");
+    dot.className = "dot";
+    const txt = document.createElement("span");
+    txt.textContent = "Orbis 目录会话";
+    hdrTitle.append(dot, txt);
+    const addFolderBtn = document.createElement("button");
+    addFolderBtn.className = "mini-btn";
+    addFolderBtn.textContent = sidebarState.addingFolder ? "收起" : "+ 目录";
+    addFolderBtn.title = "选择本地目录并新建或绑定会话";
+    addFolderBtn.addEventListener("click", () => {
+      sidebarState.addingFolder = !sidebarState.addingFolder;
+      if (sidebarState.addingFolder) {
+        const start = (ctx && (ctx.cwd || ctx.defaultCwd)) || "";
+        sidebarState.folderInput = start;
+        void loadSidebarFolderBrowse(start);
+      } else {
+        renderOrbisSidebar();
+      }
+    });
+    hdr.append(hdrTitle, addFolderBtn);
+    panel.appendChild(hdr);
+
+    if (sidebarState.addingFolder) {
+      const adder = document.createElement("div");
+      adder.className = "adder";
+      const r1 = document.createElement("div");
+      r1.className = "adder-row";
+      const inp = document.createElement("input");
+      inp.className = "inp";
+      inp.placeholder = "本地目录路径…";
+      inp.value = sidebarState.folderInput;
+      inp.addEventListener("input", e => { sidebarState.folderInput = e.target.value; });
+      inp.addEventListener("keydown", e => {
+        e.stopPropagation();
+        if (e.key === "Enter") void loadSidebarFolderBrowse(sidebarState.folderInput);
+      });
+      const brBtn = document.createElement("button");
+      brBtn.className = "mini-btn";
+      brBtn.textContent = "浏览";
+      brBtn.addEventListener("click", () => void loadSidebarFolderBrowse(sidebarState.folderInput));
+      const newInDirBtn = document.createElement("button");
+      newInDirBtn.className = "mini-btn";
+      newInDirBtn.textContent = "新建会话";
+      newInDirBtn.addEventListener("click", () => {
+        const p = (sidebarState.folderInput || (sidebarState.folderBrowse && sidebarState.folderBrowse.path) || "").trim();
+        if (p) {
+          sidebarState.addingFolder = false;
+          void createNewChatInDirectory(p);
+        }
+      });
+      r1.append(inp, brBtn, newInDirBtn);
+      adder.appendChild(r1);
+
+      if (sidebarState.folderBrowse && Array.isArray(sidebarState.folderBrowse.roots)) {
+        const r2 = document.createElement("div");
+        r2.className = "adder-row";
+        r2.style.flexWrap = "wrap";
+        for (const rootP of sidebarState.folderBrowse.roots) {
+          const rb = document.createElement("button");
+          rb.className = "chip";
+          rb.textContent = rootP;
+          rb.addEventListener("click", () => void loadSidebarFolderBrowse(rootP));
+          r2.appendChild(rb);
+        }
+        if (sidebarState.folderBrowse.parent) {
+          const up = document.createElement("button");
+          up.className = "chip";
+          up.textContent = "⬆ 上级";
+          up.addEventListener("click", () => void loadSidebarFolderBrowse(sidebarState.folderBrowse.parent));
+          r2.appendChild(up);
+        }
+        adder.appendChild(r2);
+      }
+      if (sidebarState.folderError) {
+        const err = document.createElement("div");
+        err.className = "err";
+        err.textContent = sidebarState.folderError;
+        adder.appendChild(err);
+      }
+      const dScroll = document.createElement("div");
+      dScroll.className = "dir-scroll";
+      if (sidebarState.folderBrowseLoading) {
+        const ld = document.createElement("div");
+        ld.className = "empty";
+        ld.textContent = "读取目录中…";
+        dScroll.appendChild(ld);
+      } else if (sidebarState.folderBrowse && Array.isArray(sidebarState.folderBrowse.directories)) {
+        for (const d of sidebarState.folderBrowse.directories) {
+          const opt = document.createElement("div");
+          opt.className = "dir-opt";
+          const nm = document.createElement("span");
+          nm.textContent = "📁 " + d.name;
+          nm.style.overflow = "hidden";
+          nm.style.textOverflow = "ellipsis";
+          nm.style.whiteSpace = "nowrap";
+          const useBtn = document.createElement("button");
+          useBtn.className = "mini-btn";
+          useBtn.textContent = "新建";
+          useBtn.addEventListener("click", e => {
+            e.stopPropagation();
+            sidebarState.addingFolder = false;
+            void createNewChatInDirectory(d.path);
+          });
+          opt.addEventListener("click", () => void loadSidebarFolderBrowse(d.path));
+          opt.append(nm, useBtn);
+          dScroll.appendChild(opt);
+        }
+      }
+      adder.appendChild(dScroll);
+      panel.appendChild(adder);
+    }
+
+    if (!barState.online || !ctx) {
+      const off = document.createElement("div");
+      off.className = "empty";
+      off.textContent = "等待连接本地 Orbis Host…";
+      panel.appendChild(off);
+      sidebarShadow.appendChild(panel);
+      return;
+    }
+
+    const activeCwdKey = normalizePathKey(ctx.cwd || "");
+    if (groups.size === 0) {
+      const emp = document.createElement("div");
+      emp.className = "empty";
+      emp.textContent = "暂无已归属目录，点击右上角「+ 目录」创建";
+      panel.appendChild(emp);
+    }
+
+    for (const group of groups.values()) {
+      const folderBox = document.createElement("div");
+      folderBox.className = "folder";
+      const collapsed = sidebarState.collapsedDirs.has(group.key);
+      const isCurrentDir = activeCwdKey && activeCwdKey === group.key;
+
+      const fHdr = document.createElement("div");
+      fHdr.className = "folder-hdr" + (isCurrentDir ? " current" : "");
+      fHdr.title = group.cwd;
+      const chev = document.createElement("span");
+      chev.textContent = collapsed ? "▸" : "▾";
+      chev.style.width = "10px";
+      const fIcon = document.createElement("span");
+      fIcon.textContent = "📁";
+      const fName = document.createElement("span");
+      fName.className = "folder-name";
+      fName.textContent = group.name;
+      const cnt = document.createElement("span");
+      cnt.className = "count";
+      cnt.textContent = String(group.sessions.length);
+      const plus = document.createElement("button");
+      plus.className = "icon-act";
+      plus.textContent = "＋";
+      plus.title = "在 " + group.cwd + " 下新建会话";
+      plus.addEventListener("click", e => {
+        e.stopPropagation();
+        void createNewChatInDirectory(group.cwd);
+      });
+      fHdr.addEventListener("click", () => {
+        if (collapsed) sidebarState.collapsedDirs.delete(group.key);
+        else sidebarState.collapsedDirs.add(group.key);
+        saveCollapsedDirs();
+        renderOrbisSidebar();
+      });
+      fHdr.append(chev, fIcon, fName, cnt, plus);
+      folderBox.appendChild(fHdr);
+
+      if (!collapsed) {
+        const sub = document.createElement("div");
+        sub.className = "folder-sub";
+        sub.textContent = shortPathLabel(group.cwd);
+        sub.title = group.cwd;
+        folderBox.appendChild(sub);
+
+        const sList = document.createElement("div");
+        sList.className = "sess-list";
+        if (group.sessions.length === 0) {
+          const none = document.createElement("div");
+          none.className = "empty";
+          none.textContent = "暂无会话（点 ＋ 新建，或将下方对话归属到此目录）";
+          sList.appendChild(none);
+        }
+        for (const item of group.sessions) {
+          const isCurrent = (ctx.boundSessionId && ctx.boundSessionId === item.sessionId) ||
+            (item.geminiChatId && item.geminiChatId !== "agent" && item.geminiChatId === currentPageChatId);
+          const row = document.createElement("div");
+          row.className = "sess" + (isCurrent ? " active" : "");
+          row.title = item.displayTitle + "\n目录: " + group.cwd;
+          const mIcon = document.createElement("span");
+          mIcon.textContent = item.mode === "task" ? "⚡" : "💬";
+          mIcon.title = item.mode === "task" ? "任务模式" : "对话模式";
+          const sTitle = document.createElement("span");
+          sTitle.className = "sess-title";
+          sTitle.textContent = item.displayTitle;
+          const mvBtn = document.createElement("button");
+          mvBtn.className = "icon-act move-btn";
+          mvBtn.textContent = "⇄";
+          mvBtn.title = "更改此会话的归属目录";
+          mvBtn.addEventListener("click", e => {
+            e.stopPropagation();
+            sidebarState.movingKey = sidebarState.movingKey === item.sessionId ? "" : item.sessionId;
+            renderOrbisSidebar();
+          });
+          row.addEventListener("click", () => void openSidebarSession(item));
+          row.append(mIcon, sTitle, mvBtn);
+          sList.appendChild(row);
+
+          if (sidebarState.movingKey === item.sessionId) {
+            const mover = document.createElement("div");
+            mover.className = "mover";
+            for (const targetCwd of allFolderCwds) {
+              if (normalizePathKey(targetCwd) === group.key) continue;
+              const c = document.createElement("button");
+              c.className = "chip";
+              c.title = "迁移到 " + targetCwd;
+              c.textContent = "→ 📁 " + folderBaseName(targetCwd);
+              c.addEventListener("click", e => {
+                e.stopPropagation();
+                void assignSessionOrChatToDirectory(item, targetCwd);
+              });
+              mover.appendChild(c);
+            }
+            const pickOther = document.createElement("button");
+            pickOther.className = "chip";
+            pickOther.textContent = "浏览其他目录…";
+            pickOther.addEventListener("click", e => {
+              e.stopPropagation();
+              barState.pickerOpen = true;
+              barState.pathInput = group.cwd;
+              void loadBrowseDirectory(group.cwd);
+            });
+            mover.appendChild(pickOther);
+            sList.appendChild(mover);
+          }
+        }
+        folderBox.appendChild(sList);
+      }
+      panel.appendChild(folderBox);
+    }
+
+    if (unboundNative.length > 0) {
+      const uBox = document.createElement("div");
+      uBox.className = "folder";
+      const uCollapsed = Boolean(sidebarState.collapsedUnassigned);
+      const uHdr = document.createElement("div");
+      uHdr.className = "folder-hdr";
+      const uChev = document.createElement("span");
+      uChev.textContent = uCollapsed ? "▸" : "▾";
+      uChev.style.width = "10px";
+      const uIcon = document.createElement("span");
+      uIcon.textContent = "📂";
+      const uName = document.createElement("span");
+      uName.className = "folder-name";
+      uName.textContent = "未归属目录";
+      const uCnt = document.createElement("span");
+      uCnt.className = "count";
+      uCnt.textContent = String(unboundNative.length);
+      uHdr.addEventListener("click", () => {
+        sidebarState.collapsedUnassigned = !uCollapsed;
+        renderOrbisSidebar();
+      });
+      uHdr.append(uChev, uIcon, uName, uCnt);
+      uBox.appendChild(uHdr);
+
+      if (!uCollapsed) {
+        const uList = document.createElement("div");
+        uList.className = "sess-list";
+        for (const chat of unboundNative.slice(0, 15)) {
+          const isCur = chat.chatId === currentPageChatId;
+          const row = document.createElement("div");
+          row.className = "sess" + (isCur ? " active" : "");
+          row.title = chat.title;
+          const icon = document.createElement("span");
+          icon.textContent = "•";
+          const st = document.createElement("span");
+          st.className = "sess-title";
+          st.textContent = chat.title;
+          const bindBtn = document.createElement("button");
+          bindBtn.className = "icon-act move-btn";
+          bindBtn.style.opacity = "0.85";
+          bindBtn.textContent = "归属▾";
+          bindBtn.title = "将此对话归属到本地目录";
+          bindBtn.addEventListener("click", e => {
+            e.stopPropagation();
+            if (allFolderCwds.length === 1) {
+              void assignSessionOrChatToDirectory(chat, allFolderCwds[0]);
+            } else {
+              sidebarState.movingKey = sidebarState.movingKey === chat.chatId ? "" : chat.chatId;
+              renderOrbisSidebar();
+            }
+          });
+          row.addEventListener("click", () => {
+            if (chat.anchor && chat.anchor.isConnected) realisticClick(chat.anchor);
+          });
+          row.append(icon, st, bindBtn);
+          uList.appendChild(row);
+
+          if (sidebarState.movingKey === chat.chatId) {
+            const mover = document.createElement("div");
+            mover.className = "mover";
+            for (const targetCwd of allFolderCwds) {
+              const c = document.createElement("button");
+              c.className = "chip";
+              c.title = "归属到 " + targetCwd;
+              c.textContent = "📁 " + folderBaseName(targetCwd);
+              c.addEventListener("click", e => {
+                e.stopPropagation();
+                void assignSessionOrChatToDirectory(chat, targetCwd);
+              });
+              mover.appendChild(c);
+            }
+            if (allFolderCwds.length === 0 && ctx.defaultCwd) {
+              const c = document.createElement("button");
+              c.className = "chip";
+              c.textContent = "📁 " + folderBaseName(ctx.defaultCwd);
+              c.addEventListener("click", e => {
+                e.stopPropagation();
+                void assignSessionOrChatToDirectory(chat, ctx.defaultCwd);
+              });
+              mover.appendChild(c);
+            }
+            uList.appendChild(mover);
+          }
+        }
+        uBox.appendChild(uList);
+      }
+      panel.appendChild(uBox);
+    }
+
+    sidebarShadow.appendChild(panel);
+  }
+
   function computeMissingDirectSendAttachments(composer, ctx) {
     if (!composer || !ctx) return null;
-    const rawUserText = (composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement)
-      ? (composer.value || "").trim()
-      : (composer.textContent || "").trim();
+    const rawUserText = composerText(composer).trim();
     if (!rawUserText) return null;
     const wantedMcps = Array.isArray(ctx.resolvedMcps) ? ctx.resolvedMcps : [];
     const missingMcps = wantedMcps.filter(handle => {
@@ -2439,7 +3378,7 @@ const CONTENT_JS = String.raw`
 
   async function augmentDirectWebSendIfNeeded(triggerKind) {
     if (activeTask || barState.injectingDirectSend || !barState.autoAttachWebSend || isCustomizeRoute() || isGuestPage()) return false;
-    const composer = first(SELECTORS.composer);
+    const composer = findComposer();
     const plan = computeMissingDirectSendAttachments(composer, barState.context);
     if (!plan) return false;
     const { rawUserText, missingMcps, boundCwd, needsCwdTag } = plan;
@@ -2452,12 +3391,12 @@ const CONTENT_JS = String.raw`
       if (!hasExistingChips) {
         clearComposer(composer);
         for (const handle of missingMcps) {
-          const target = first(SELECTORS.composer) || composer;
+          const target = findComposer() || composer;
           await mountSingleMcpMention(target, handle);
         }
         const prefix = needsCwdTag ? ("[Orbis Workspace: " + boundCwd + "]\n\n") : "";
         if (needsCwdTag) barState.lastInjectedCwd = boundCwd;
-        const target = first(SELECTORS.composer) || composer;
+        const target = findComposer() || composer;
         await insertTextSingleShot(target, prefix + rawUserText);
       } else {
         if (needsCwdTag) {
@@ -2465,17 +3404,17 @@ const CONTENT_JS = String.raw`
           barState.lastInjectedCwd = boundCwd;
         }
         for (const handle of missingMcps) {
-          const target = first(SELECTORS.composer) || composer;
+          const target = findComposer() || composer;
           await mountSingleMcpMention(target, handle);
         }
       }
       await dismissOverlays();
       await sleep(120);
-      const send = first(SELECTORS.sendButton);
+      const send = findSendButton(composer);
       if (send) {
         realisticClick(send);
       } else if (triggerKind === "enter") {
-        const target = first(SELECTORS.composer) || composer;
+        const target = findComposer() || composer;
         placeCaretAtEnd(target);
         target.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
       }
@@ -2490,8 +3429,8 @@ const CONTENT_JS = String.raw`
   function onDocumentKeyDownCapture(event) {
     if (disposed || activeTask || barState.injectingDirectSend || !barState.autoAttachWebSend || isCustomizeRoute() || isGuestPage()) return;
     if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return;
-    const composer = first(SELECTORS.composer);
-    if (!composer || (event.target !== composer && !composer.contains(event.target))) return;
+    const composer = findComposer();
+    if (!composer || (event.target !== composer && !(composer.contains && composer.contains(event.target)))) return;
     if (document.querySelector('.cdk-overlay-container [role="option"], .cdk-overlay-container [role="menuitem"], [role="menu"] [role="menuitem"]')) return;
     if (!computeMissingDirectSendAttachments(composer, barState.context)) return;
     event.preventDefault();
@@ -2501,9 +3440,9 @@ const CONTENT_JS = String.raw`
 
   function onDocumentClickCapture(event) {
     if (disposed || activeTask || barState.injectingDirectSend || !barState.autoAttachWebSend || isCustomizeRoute() || isGuestPage()) return;
-    const send = first(SELECTORS.sendButton);
-    if (!send || (event.target !== send && !send.contains(event.target))) return;
-    const composer = first(SELECTORS.composer);
+    const composer = findComposer();
+    const send = findSendButton(composer);
+    if (!send || (event.target !== send && !(send.contains && send.contains(event.target)))) return;
     if (!computeMissingDirectSendAttachments(composer, barState.context)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -2552,9 +3491,11 @@ const CONTENT_JS = String.raw`
   uiTimer = setInterval(() => {
     if (disposed || isCustomizeRoute()) return;
     ensureOrbisBarMounted();
+    ensureOrbisSidebarMounted();
     void refreshOrbisBarContext(false);
   }, 1200);
   ensureOrbisBarMounted();
+  ensureOrbisSidebarMounted();
   void refreshOrbisBarContext(true);
 
   window.__orbisGeminiWebBridge = {
@@ -2569,6 +3510,12 @@ const CONTENT_JS = String.raw`
       if (barHost && barHost.parentElement) barHost.parentElement.removeChild(barHost);
       barHost = null;
       barShadow = null;
+      if (sidebarHost && sidebarHost.parentElement) sidebarHost.parentElement.removeChild(sidebarHost);
+      sidebarHost = null;
+      sidebarShadow = null;
+      if (nativeTagStyleEl && nativeTagStyleEl.parentElement) nativeTagStyleEl.parentElement.removeChild(nativeTagStyleEl);
+      nativeTagStyleEl = null;
+      for (const tag of document.querySelectorAll('[data-orbis-tag="1"]')) tag.remove();
     },
   };
 })();

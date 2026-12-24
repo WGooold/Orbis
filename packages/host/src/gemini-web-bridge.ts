@@ -476,11 +476,17 @@ export class GeminiWebBridge {
           return;
         }
         const mcpAttachment = text(body.mcpAttachment, 512);
+        const sessionId = text(body.sessionId, 128);
+        const title = text(body.title, 256);
+        const createNewInCwd = typeof body.createNewInCwd === "boolean" ? body.createNewInCwd : undefined;
         const snapshot = await this.#options.onUpdateWebContext({
           ...(chatUrl !== undefined ? { chatUrl } : {}),
           ...(cwd !== undefined ? { cwd } : {}),
           ...(mode !== undefined ? { mode } : {}),
           ...(mcpAttachment !== undefined ? { mcpAttachment } : {}),
+          ...(sessionId !== undefined ? { sessionId } : {}),
+          ...(title !== undefined ? { title } : {}),
+          ...(createNewInCwd !== undefined ? { createNewInCwd } : {}),
         });
         reply(res, 200, { ok: true, context: snapshot }, origin);
         return;

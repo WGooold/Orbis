@@ -20,6 +20,16 @@ export type GeminiWebModelChoice = {
   readonly description?: string | undefined;
 };
 
+export type GeminiWebSidebarSessionItem = {
+  readonly sessionId: string;
+  readonly title: string;
+  readonly cwd: string;
+  readonly chatUrl: string;
+  readonly geminiChatId: string;
+  readonly mode: GeminiWebMode;
+  readonly modifiedAt: number;
+};
+
 export type GeminiWebPageContextSnapshot = {
   readonly boundSessionId: string | null;
   readonly cwd: string;
@@ -31,6 +41,7 @@ export type GeminiWebPageContextSnapshot = {
   readonly availableMcps: readonly string[];
   readonly recentWorkspaces: readonly string[];
   readonly defaultCwd: string;
+  readonly sidebarSessions: readonly GeminiWebSidebarSessionItem[];
 };
 
 export type GeminiWebPageContextUpdate = {
@@ -38,6 +49,9 @@ export type GeminiWebPageContextUpdate = {
   readonly cwd?: string | undefined;
   readonly mode?: GeminiWebMode | undefined;
   readonly mcpAttachment?: string | undefined;
+  readonly sessionId?: string | undefined;
+  readonly title?: string | undefined;
+  readonly createNewInCwd?: boolean | undefined;
 };
 
 export type GeminiWebDirectoryBrowseResult = {

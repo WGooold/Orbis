@@ -1048,5 +1048,57 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
       { role: "user", text: "direct agent question" },
       { role: "assistant", text: "direct agent answer in beta" },
     ]);
+
+    // Sidebar directory grouping: returns sidebarSessions, assigns native chatUrl + title to directory, moves session, and creates new in directory
+    const nativeWebChatUrl = CHAT_URL.replace(/\/app\/.+$/u, "/app/sidebar999abc");
+    const assignNativeRes = await requestJson(config.serverUrl, config.token, "/api/ext/context", "POST", {
+      chatUrl: nativeWebChatUrl,
+      cwd: wsA,
+      mode: "chat",
+      title: "原生网页历史对话归属测试",
+    });
+    expect(assignNativeRes.status).toBe(200);
+    const assignedSnapshot = (assignNativeRes.data as {
+      context: {
+        boundSessionId: string;
+        cwd: string;
+        sidebarSessions: Array<{ sessionId: string; title: string; cwd: string; geminiChatId: string }>;
+      };
+    }).context;
+    expect(assignedSnapshot.cwd).toBe(wsA);
+    const assignedItem = assignedSnapshot.sidebarSessions.find(s => s.geminiChatId === "sidebar999abc");
+    expect(assignedItem).toMatchObject({
+      title: "原生网页历史对话归属测试",
+      cwd: wsA,
+      geminiChatId: "sidebar999abc",
+    });
+
+    // Move that session from wsA to wsB via sessionId
+    const movedRes = await requestJson(config.serverUrl, config.token, "/api/ext/context", "POST", {
+      sessionId: assignedItem!.sessionId,
+      cwd: wsB,
+    });
+    expect(movedRes.status).toBe(200);
+    const movedSnapshot = (movedRes.data as {
+      context: { sidebarSessions: Array<{ sessionId: string; cwd: string }> };
+    }).context;
+    expect(movedSnapshot.sidebarSessions.find(s => s.sessionId === assignedItem!.sessionId)?.cwd).toBe(wsB);
+
+    // Create brand-new unbound session directly inside wsA from sidebar '+' button
+    const createNewRes = await requestJson(config.serverUrl, config.token, "/api/ext/context", "POST", {
+      cwd: wsA,
+      mode: "chat",
+      createNewInCwd: true,
+    });
+    expect(createNewRes.status).toBe(200);
+    const createdSnapshot = (createNewRes.data as {
+      context: { boundSessionId: string; cwd: string; sidebarSessions: Array<{ sessionId: string; cwd: string; chatUrl: string }> };
+    }).context;
+    expect(createdSnapshot.cwd).toBe(wsA);
+    expect(createdSnapshot.boundSessionId).toBeTruthy();
+    expect(createdSnapshot.sidebarSessions.find(s => s.sessionId === createdSnapshot.boundSessionId)).toMatchObject({
+      cwd: wsA,
+      chatUrl: "",
+    });
   });
 });

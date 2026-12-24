@@ -39,6 +39,7 @@ import {
   type GeminiWebPageContextSnapshot,
   type GeminiWebPageContextUpdate,
   type GeminiWebRuntimeOptions,
+  type GeminiWebSidebarSessionItem,
 } from "./gemini-web-types.js";
 import { GeminiWebBridge, openChromeTab, type GeminiWebBridgeProgress, type GeminiWebBridgeTaskResult, type GeminiWebPassiveTurn } from "./gemini-web-bridge.js";
 import { materializeGeminiWebExtension } from "./gemini-web-extension.js";
@@ -208,6 +209,7 @@ export class GeminiWebRuntime implements AgentBackend {
   #availableModelsKey = "";
   #activeAgentSessionId: string | undefined;
   #lastAgentPromptSessionId: string | undefined;
+  #pendingWebNewSessionId: string | undefined;
 
   onStatusChange?: ((status: GeminiWebAttach) => void) | undefined;
   onCatalogChange?: (() => void) | undefined;
@@ -1376,6 +1378,9 @@ export class GeminiWebRuntime implements AgentBackend {
     active.session.chatUrl = bound.chatUrl;
     active.session.geminiChatId = bound.geminiChatId;
     active.session.modifiedAt = bound.modifiedAt;
+    if (this.#pendingWebNewSessionId === active.session.sessionId) {
+      this.#pendingWebNewSessionId = undefined;
+    }
     if (active.turn?.pendingChatUrl === value) active.turn.pendingChatUrl = undefined;
     this.onCatalogChange?.();
   }
@@ -1740,6 +1745,16 @@ export class GeminiWebRuntime implements AgentBackend {
     return store.read(owner, request, signal);
   }
 
+  #sidebarSessionTitle(session: GeminiWebSession): string {
+    const raw = (session.name?.trim() || metadataName(session))
+      .replace(/\s*\[Orbis Workspace:[^\]]*\]\s*/giu, " ")
+      .replace(/^(?:@Orbis[^\s\n]*\s+)+/iu, "")
+      .replace(/[\r\n]+/gu, " ")
+      .replace(/\s+/gu, " ")
+      .trim();
+    return (raw && raw !== "Gemini Web" ? raw : "新会话").slice(0, 96);
+  }
+
   async #resolveBoundSessionForWebUrl(rawChatUrl: string): Promise<GeminiWebSession | undefined> {
     const cleaned = rawChatUrl.trim().split("#")[0] ?? "";
     if (cleaned && GEMINI_BOUND_URL_RE.test(cleaned)) {
@@ -1752,13 +1767,29 @@ export class GeminiWebRuntime implements AgentBackend {
       }
       return undefined;
     }
+    if (this.#pendingWebNewSessionId) {
+      const pending = await this.#store.get(this.#pendingWebNewSessionId);
+      if (pending && !pending.archived && !pending.chatUrl) return pending;
+    }
     const unboundActive = [...this.#active.values()].find(item => !item.session.chatUrl && !item.session.archived);
     return unboundActive?.session;
   }
 
   async #getWebContext(rawChatUrl: string): Promise<GeminiWebPageContextSnapshot> {
-    const recentWorkspaces = await this.#store.recentWorkspaces(12);
-    const bound = await this.#resolveBoundSessionForWebUrl(rawChatUrl);
+    const [recentWorkspaces, allSessions, bound] = await Promise.all([
+      this.#store.recentWorkspaces(20),
+      this.#store.list(false),
+      this.#resolveBoundSessionForWebUrl(rawChatUrl),
+    ]);
+    const sidebarSessions: GeminiWebSidebarSessionItem[] = allSessions.slice(0, 120).map(session => ({
+      sessionId: session.sessionId,
+      title: this.#sidebarSessionTitle(session),
+      cwd: session.cwd,
+      chatUrl: session.chatUrl ?? "",
+      geminiChatId: session.geminiChatId ?? "",
+      mode: session.mode,
+      modifiedAt: session.modifiedAt,
+    }));
     const isAgentPage = /^\/(?:u\/\d+\/)?agent(?:\/|$)/iu.test((() => {
       try { return new URL(rawChatUrl).pathname; } catch { return ""; }
     })());
@@ -1776,6 +1807,7 @@ export class GeminiWebRuntime implements AgentBackend {
       availableMcps: this.#allKnownCustomMcps(),
       recentWorkspaces,
       defaultCwd,
+      sidebarSessions,
     };
   }
 
@@ -1785,6 +1817,7 @@ export class GeminiWebRuntime implements AgentBackend {
     const bindableUrl = rawChatUrl && GEMINI_BOUND_URL_RE.test(rawChatUrl) ? rawChatUrl : undefined;
     const chatId = bindableUrl ? geminiChatIdFromUrl(bindableUrl) : undefined;
     const isSharedAgent = isSharedGeminiAgentChatId(chatId);
+    const cleanedTitle = update.title?.replace(/[\r\n\0]+/gu, " ").replace(/\s+/gu, " ").trim().slice(0, 160) || undefined;
 
     let validatedCwd: string | undefined;
     if (update.cwd !== undefined && update.cwd.trim() !== "") {
@@ -1801,11 +1834,38 @@ export class GeminiWebRuntime implements AgentBackend {
       ? (this.#normalizeMcpSetting(update.mcpAttachment) ?? (() => { throw new Error("invalid_mcp_attachment"); })())
       : undefined;
 
-    let session = await this.#resolveBoundSessionForWebUrl(rawChatUrl);
+    const explicitSession = update.sessionId && this.#storeIdIsValid(update.sessionId)
+      ? await this.#store.get(update.sessionId)
+      : undefined;
+    let session = explicitSession ?? (
+      bindableUrl && !isSharedAgent
+        ? await this.#store.findByChatUrl(bindableUrl)
+        : await this.#resolveBoundSessionForWebUrl(rawChatUrl)
+    );
     const desiredMode: GeminiWebMode = update.mode ?? session?.mode ?? (isSharedAgent ? "task" : "chat");
 
+    if (update.createNewInCwd) {
+      const recent = await this.#store.recentWorkspaces(1);
+      const targetCwd = validatedCwd ?? session?.cwd ?? recent[0] ?? resolve(homedir());
+      session = await this.#store.create(targetCwd, {
+        mode: desiredMode,
+        mcpAttachment: normalizedMcp ?? session?.mcpAttachment ?? "current",
+      });
+      if (cleanedTitle) {
+        session = await this.#store.update(session.sessionId, current => { current.name = cleanedTitle; });
+      }
+      if (desiredMode === "task") {
+        this.#activeAgentSessionId = session.sessionId;
+        this.#lastAgentPromptSessionId = undefined;
+      } else {
+        this.#pendingWebNewSessionId = session.sessionId;
+      }
+      this.onCatalogChange?.();
+      return this.#getWebContext(desiredMode === "task" ? rawChatUrl : "");
+    }
+
     if (validatedCwd) {
-      if (isSharedAgent && session && session.entries.length > 0 && normalizePathForCompare(session.cwd) !== normalizePathForCompare(validatedCwd)) {
+      if (!explicitSession && isSharedAgent && session && session.entries.length > 0 && normalizePathForCompare(session.cwd) !== normalizePathForCompare(validatedCwd)) {
         const existingForWorkspace = await this.#store.findLatestForWorkspace(validatedCwd, desiredMode);
         if (existingForWorkspace) {
           session = existingForWorkspace;
@@ -1837,14 +1897,15 @@ export class GeminiWebRuntime implements AgentBackend {
       });
     }
 
-    if (update.mode !== undefined || normalizedMcp !== undefined) {
+    if (update.mode !== undefined || normalizedMcp !== undefined || (cleanedTitle && !session.name)) {
       session = await this.#store.update(session.sessionId, current => {
         if (update.mode !== undefined) current.mode = update.mode;
         if (normalizedMcp !== undefined) current.mcpAttachment = normalizedMcp;
+        if (cleanedTitle && !current.name) current.name = cleanedTitle;
       });
     }
 
-    if (bindableUrl && isCompatibleModeChatUrl(bindableUrl, session.mode) && session.chatUrl !== bindableUrl) {
+    if (!explicitSession && bindableUrl && isCompatibleModeChatUrl(bindableUrl, session.mode) && session.chatUrl !== bindableUrl) {
       try {
         session = await this.#store.bindChat(session.sessionId, bindableUrl);
       } catch {
@@ -1857,6 +1918,8 @@ export class GeminiWebRuntime implements AgentBackend {
         this.#lastAgentPromptSessionId = undefined;
       }
       this.#activeAgentSessionId = session.sessionId;
+    } else if (!session.chatUrl) {
+      this.#pendingWebNewSessionId = session.sessionId;
     }
 
     const active = this.#active.get(session.runtimeId) ?? this.#detachedRunning.get(session.runtimeId);
@@ -1869,10 +1932,12 @@ export class GeminiWebRuntime implements AgentBackend {
       active.session.chatUrl = session.chatUrl;
       active.session.geminiChatId = session.geminiChatId;
       active.session.modifiedAt = session.modifiedAt;
+      if (session.name) active.session.name = session.name;
       this.announce(active.session.runtimeId);
     }
     this.onCatalogChange?.();
-    return this.#getWebContext(rawChatUrl);
+    const effectiveContextUrl = explicitSession?.chatUrl || rawChatUrl;
+    return this.#getWebContext(effectiveContextUrl);
   }
 
   async #browseDirectory(rawPath: string | undefined): Promise<GeminiWebDirectoryBrowseResult> {
