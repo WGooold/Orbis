@@ -65,6 +65,7 @@ class ChatActivityTraceInstrumentedTest {
             ChatMessage("u1", "user", listOf(RemoteContent("text", "统一折叠工具调用并支持完全不显示")), 1000),
             ChatMessage("a1", "assistant", listOf(
                 RemoteContent("thinking", "先核对双端 chatRows 的分组边界。\n再确认展开后不重复首行，且左侧引用竖线完整对齐多行思考文本。"),
+                RemoteContent("text", "我先看现有界面与分组边界，再把思考和工具收进同一个胶囊。"),
                 RemoteContent("tool_call", toolCallId = "t-read", toolName = "read", summary = readSummary),
             ), 1001),
             ChatMessage("a2", "assistant", listOf(
@@ -106,9 +107,11 @@ class ChatActivityTraceInstrumentedTest {
             }
             compose.waitForIdle()
 
-            // 1. Default Scheme A: 1 unified trace capsule + concluding prose in the same card.
-            compose.onNodeWithTag("chat-tool-group").assertIsDisplayed()
+            // 1. ADR-0136: 1 unified trace capsule + preamble + concluding prose in 1 single card, zero separate "思考过程" bars.
+            compose.onAllNodesWithTag("chat-tool-group").assertCountEquals(1)
+            compose.onAllNodesWithText("思考过程", substring = true).assertCountEquals(0)
             compose.onNodeWithText("已完成 3 步操作", substring = true).assertIsDisplayed()
+            compose.onNodeWithText("我先看现有界面与分组边界，再把思考和工具收进同一个胶囊。").assertIsDisplayed()
             compose.onNodeWithText("已完成统一活动轨迹改造，关闭开关时中间思考块也会一并隐藏。").assertIsDisplayed()
             capture("compact-trace-collapsed-android")
 

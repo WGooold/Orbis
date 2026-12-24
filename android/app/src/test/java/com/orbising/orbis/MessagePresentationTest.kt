@@ -302,7 +302,7 @@ class MessagePresentationTest {
     }
 
     @Test
-    fun `separates assistant cards at actual turn timing boundaries`() {
+    fun `coalesces assistant and tool steps within one turn regardless of native turn timing anchors`() {
         val firstAssistant = ChatMessage("a1", "assistant", listOf(RemoteContent("text", "第一轮")), 1)
         val toolResult = ChatMessage("t1", "tool", listOf(RemoteContent("text", "工具结果")), 2)
         val secondAssistant = ChatMessage("a2", "assistant", listOf(RemoteContent("text", "第二轮")), 3)
@@ -314,8 +314,7 @@ class MessagePresentationTest {
 
         assertEquals(
             listOf(
-                ChatListItem.AssistantTurn(listOf(firstAssistant, toolResult)),
-                ChatListItem.AssistantTurn(listOf(secondAssistant)),
+                ChatListItem.AssistantTurn(listOf(firstAssistant, toolResult, secondAssistant)),
             ),
             items,
         )

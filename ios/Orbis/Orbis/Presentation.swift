@@ -677,6 +677,21 @@ struct MarkdownBlock: Identifiable, Equatable {
     let text: String
 }
 
+extension ChatContent {
+    var replyCopyText: String? {
+        switch type {
+        case "text":
+            guard let value = text.map(copyableMessageText),
+                  !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return value
+        case "render":
+            return renderLabel
+        default:
+            return nil
+        }
+    }
+}
+
 struct ChatRow: Identifiable {
     var messages: [ChatMessage]
     /// Optional explicit copy scope; ordinary visual cards copy their own content.
@@ -687,7 +702,12 @@ struct ChatRow: Identifiable {
     var cardId: String? = nil
     var completedMessageIds: Set<String>? = nil
     var id: String { cardId ?? messages[0].messageId }
-    var plainText: String { copyText ?? (copyMessages ?? messages).map(\.text).joined(separator: "\n\n") }
+    var plainText: String {
+        if let copyText { return copyText }
+        let source = copyMessages ?? messages
+        if isUser { return source.map(\.text).joined(separator: "\n\n") }
+        return source.flatMap { $0.content.compactMap(\.replyCopyText) }.joined(separator: "\n\n")
+    }
     var isUser: Bool { messages[0].role == "user" }
     var completedIds: Set<String> { completedMessageIds ?? Set(messages.map(\.messageId)) }
 }
@@ -832,7 +852,7 @@ func chatPresentation(_ messages: [ChatMessage], showToolOutput: Bool = true) ->
         return ChatMessage(messageId: message.messageId, role: "assistant", content: [
             ChatContent(type: "tool_call", text: nil, toolName: message.toolName ?? summary.toolName, artifact: nil,
                 summary: summary, toolCallId: message.toolCallId ?? summary.tool?.toolCallId)
-        ], timestamp: message.timestamp, isError: message.isError)
+        ], timestamp: message.timestamp, isError: nil)
     }
     return ChatPresentation(messages: visible, toolResults: results)
 }
@@ -977,23 +997,43 @@ struct ChatTranscript {
     }
 }
 
-/// S31: use visible reasoning/text/tool steps, independently of native turn and message packing.
-/// Consecutive process blocks (thinking + tool_call) stay in one unified trace card together with their
-/// concluding prose; when showToolOutput == false ("完全不显示"), all process blocks are omitted cleanly.
+/// ADR-0136: coalesce all reasoning, prose, and tool steps within one user-prompted reply into
+/// a single outer card (bounded only by chatCardProseLimit), while merging all thinking and tool
+/// blocks across the card into one unified leading activity capsule.
 func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = [:], previous: [ChatRow] = [], showToolOutput: Bool = true) -> [ChatRow] {
     var rows: [ChatRow] = [], pending: [ChatMessage] = [], completed = Set<String>(), orphanCompleted = Set<String>()
-    var cardId: String?, hasText = false, hasToolsAfterText = false, proseCount = 0
+    var cardId: String?, cardIdFromPrevious = false, proseCount = 0
     let starts = Set(previous.filter { !$0.isUser }.map(\.id))
+    var usedCardIds = Set<String>()
+
+    func considerCardId(_ candidate: String) {
+        if cardId == nil {
+            cardId = candidate
+            cardIdFromPrevious = starts.contains(candidate) && !usedCardIds.contains(candidate)
+        } else if !cardIdFromPrevious && starts.contains(candidate) && !usedCardIds.contains(candidate) {
+            cardId = candidate
+            cardIdFromPrevious = true
+        }
+    }
+
     func flush() {
         if !pending.isEmpty {
             let allCompleted = orphanCompleted.isEmpty ? completed : completed.union(orphanCompleted)
             orphanCompleted = []
             var row = ChatRow(messages: pending)
-            row.cardId = cardId; row.completedMessageIds = allCompleted
-            row.copyText = pending.map(\.text).filter { !$0.isEmpty }.joined(separator: "\n\n")
+            let rawId = cardId ?? pending[0].messageId
+            let resolvedId: String
+            if usedCardIds.insert(rawId).inserted {
+                resolvedId = rawId
+            } else {
+                resolvedId = "\(pending[0].messageId):dup:\(rows.count)"
+                usedCardIds.insert(resolvedId)
+            }
+            row.cardId = resolvedId; row.completedMessageIds = allCompleted
+            row.copyText = pending.flatMap { $0.content.compactMap(\.replyCopyText) }.joined(separator: "\n\n")
             rows.append(row)
         }
-        pending = []; completed = []; cardId = nil; hasText = false; hasToolsAfterText = false; proseCount = 0
+        pending = []; completed = []; cardId = nil; cardIdFromPrevious = false; proseCount = 0
     }
     func drainOrphanCompletedToLastRow() {
         guard !orphanCompleted.isEmpty else { return }
@@ -1003,7 +1043,7 @@ func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = 
         orphanCompleted = []
     }
     func partId(_ message: ChatMessage, _ index: Int) -> String {
-        if message.content.indices.contains(index), let tool = message.content[index].toolCallId { return "tool-card:\(tool)" }
+        if message.content.indices.contains(index), let tool = message.content[index].toolCallId, !tool.isEmpty { return "tool-card:\(tool)" }
         return index == 0 ? message.messageId : "\(message.messageId):card:\(index)"
     }
     func isToolBlock(_ message: ChatMessage, _ block: ChatContent) -> Bool {
@@ -1028,7 +1068,7 @@ func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = 
         }
         if cardId == nil {
             let firstVisible = (start..<end).first { isVisibleBlock(message, message.content[$0]) } ?? start
-            cardId = partId(message, firstVisible)
+            considerCardId(partId(message, firstVisible))
         }
         if visible.count == message.content.count && (showToolOutput || message.toolSummary == nil) {
             pending.append(message)
@@ -1044,7 +1084,8 @@ func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = 
     }
     for message in messages {
         if message.role == "user" { flush(); drainOrphanCompletedToLastRow(); orphanCompleted = []; rows.append(ChatRow(messages: [message])); continue }
-        if !["assistant", "tool"].contains(message.role) || message.isError == true {
+        let isPureToolCarrier = message.role == "tool" || (!message.content.isEmpty && message.content.allSatisfy { isToolBlock(message, $0) })
+        if !["assistant", "tool"].contains(message.role) || (message.isError == true && !isPureToolCarrier) {
             flush(); append(message, 0, message.content.count); flush(); continue
         }
         var start = 0
@@ -1053,16 +1094,16 @@ func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = 
             let tool = isToolBlock(message, block)
             let thinking = isThinkingBlock(message, block)
             let attachment = (block.type == "render" && block.renderKind == "file_reference") || block.type == "artifact"
-            let knownStart = starts.contains(partId(message, index)) && (!pending.isEmpty || start < index)
-            if knownStart || !tool && (hasToolsAfterText || (thinking && hasText) || (!thinking && !attachment && proseCount >= chatCardProseLimit)) {
+            let substantiveProse = !tool && !thinking && !attachment
+            let blockKey = partId(message, index)
+            let knownProseStart = substantiveProse && proseCount > 0 && starts.contains(blockKey)
+            if knownProseStart || (substantiveProse && proseCount >= chatCardProseLimit) {
                 if start < index { append(message, start, index) }
                 flush(); start = index
             }
-            if tool {
-                if hasText { hasToolsAfterText = true }
-            } else if !thinking {
-                if !attachment { proseCount += 1 }
-                hasText = true
+            considerCardId(blockKey)
+            if substantiveProse {
+                proseCount += 1
             }
         }
         append(message, start, message.content.count)
@@ -1088,7 +1129,10 @@ struct ChatCardTool: Identifiable {
     let message: ChatMessage
     let block: ChatContent
     let index: Int
-    var id: String { block.toolCallId ?? "\(message.messageId):tool:\(index)" }
+    var id: String {
+        if let callId = block.toolCallId, !callId.isEmpty { return callId }
+        return "\(message.messageId):tool:\(index)"
+    }
     var displayMessage: ChatMessage {
         ChatMessage(messageId: id, role: "assistant", content: [block], timestamp: message.timestamp, isError: message.isError)
     }
@@ -1132,65 +1176,95 @@ enum AssistantCardSegment: Identifiable {
     }
 }
 
-/// Preserves chronological process runs (thinking + tool calls) relative to prose blocks within one card.
+/// ADR-0136 §2: merges all thinking and tool items across the card into one leading Process
+/// capsule above all prose messages, eliminating separate scattered "思考过程" bars and deduplicating
+/// process keys across transient live/persisted snapshots.
 func assistantCardSegments(_ messages: [ChatMessage]) -> [AssistantCardSegment] {
-    var segments: [AssistantCardSegment] = []
-    var processBuffer: [ChatProcessItem] = []
-    var proseBuffer: [ChatMessage] = []
+    var processItems: [ChatProcessItem] = []
+    var proseMessages: [ChatMessage] = []
+    var seenProseIds = Set<String>()
+    var seenProcessKeys = Set<String>()
+    var toolIndexByCallId: [String: Int] = [:]
 
-    func flushProcess() {
-        guard let first = processBuffer.first else { return }
-        segments.append(.process(id: first.id, items: processBuffer))
-        processBuffer = []
-    }
-    func flushProse() {
-        guard let first = proseBuffer.first else { return }
-        segments.append(.prose(id: first.messageId, messages: proseBuffer))
-        proseBuffer = []
+    func addTool(_ call: ChatCardTool) {
+        if let callId = call.block.toolCallId, !callId.isEmpty {
+            if let existingIdx = toolIndexByCallId[callId],
+               case .tool(let existingCall) = processItems[existingIdx] {
+                if call.block.summary != nil || existingCall.block.summary == nil {
+                    processItems[existingIdx] = .tool(call)
+                }
+                return
+            }
+            toolIndexByCallId[callId] = processItems.count
+            seenProcessKeys.insert(call.id)
+            processItems.append(.tool(call))
+        } else if seenProcessKeys.insert(call.id).inserted {
+            processItems.append(.tool(call))
+        } else {
+            var uniqueMsg = ChatMessage(
+                messageId: "\(call.message.messageId):proc:\(processItems.count)",
+                role: call.message.role, content: call.message.content,
+                timestamp: call.message.timestamp, isError: call.message.isError
+            )
+            uniqueMsg.toolName = call.message.toolName
+            uniqueMsg.toolCallId = call.message.toolCallId
+            uniqueMsg.toolSummary = call.message.toolSummary
+            let uniqueCall = ChatCardTool(message: uniqueMsg, block: call.block, index: call.index)
+            seenProcessKeys.insert(uniqueCall.id)
+            processItems.append(.tool(uniqueCall))
+        }
     }
 
     for message in messages {
         if let summary = message.toolSummary, !message.content.contains(where: { ["tool_call", "toolCall"].contains($0.type) }) {
-            flushProse()
             let synthetic = ChatContent(type: "tool_call", text: nil, toolName: message.toolName ?? summary.toolName,
                                         artifact: nil, summary: summary, toolCallId: message.toolCallId ?? summary.tool?.toolCallId)
-            processBuffer.append(.tool(ChatCardTool(message: message, block: synthetic, index: 0)))
+            addTool(ChatCardTool(message: message, block: synthetic, index: 0))
         }
         var currentProseBlocks: [ChatContent] = []
-        var firstProseIndex = 0
-        func flushMessageProseSlice() {
-            guard !currentProseBlocks.isEmpty else { return }
-            if currentProseBlocks.count == message.content.count && message.toolSummary == nil {
-                proseBuffer.append(message)
-            } else {
-                proseBuffer.append(ChatMessage(
-                    messageId: firstProseIndex == 0 ? message.messageId : "\(message.messageId):prose:\(firstProseIndex)",
-                    role: message.role, content: currentProseBlocks, timestamp: message.timestamp, isError: message.isError
-                ))
-            }
-            currentProseBlocks = []
-        }
         for (index, block) in message.content.enumerated() {
             if ["tool_call", "toolCall"].contains(block.type) {
-                flushMessageProseSlice()
-                flushProse()
-                processBuffer.append(.tool(ChatCardTool(message: message, block: block, index: index)))
+                addTool(ChatCardTool(message: message, block: block, index: index))
             } else if block.type == "thinking" {
                 let text = block.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 guard !text.isEmpty else { continue }
-                flushMessageProseSlice()
-                flushProse()
-                processBuffer.append(.thinking(id: "\(message.messageId):thinking:\(index)", text: block.text ?? text))
+                let rawKey = "\(message.messageId):thinking:\(index)"
+                let uniqueKey: String
+                if seenProcessKeys.insert(rawKey).inserted {
+                    uniqueKey = rawKey
+                } else {
+                    uniqueKey = "\(rawKey):dup:\(processItems.count)"
+                    seenProcessKeys.insert(uniqueKey)
+                }
+                processItems.append(.thinking(id: uniqueKey, text: block.text ?? text))
             } else {
-                flushProcess()
-                if currentProseBlocks.isEmpty { firstProseIndex = index }
                 currentProseBlocks.append(block)
             }
         }
-        flushMessageProseSlice()
+        if !currentProseBlocks.isEmpty {
+            let uniqueId = seenProseIds.insert(message.messageId).inserted
+                ? message.messageId
+                : "\(message.messageId):prose:\(proseMessages.count)"
+            if currentProseBlocks.count == message.content.count && message.toolSummary == nil && uniqueId == message.messageId {
+                proseMessages.append(message)
+            } else {
+                var slice = ChatMessage(
+                    messageId: uniqueId,
+                    role: message.role, content: currentProseBlocks, timestamp: message.timestamp, isError: message.isError
+                )
+                slice.clientMessageId = message.clientMessageId
+                slice.clientMessageIds = message.clientMessageIds
+                proseMessages.append(slice)
+            }
+        }
     }
-    flushProcess()
-    flushProse()
+    var segments: [AssistantCardSegment] = []
+    if !processItems.isEmpty {
+        segments.append(.process(id: "trace", items: processItems))
+    }
+    if !proseMessages.isEmpty {
+        segments.append(.prose(id: "body", messages: proseMessages))
+    }
     return segments
 }
 

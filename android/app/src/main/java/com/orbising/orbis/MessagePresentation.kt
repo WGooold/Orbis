@@ -84,9 +84,9 @@ internal fun groupTurnTiming(timings: List<TurnTiming>): TurnTiming? {
 }
 
 /**
- * A step contains reasoning, text, then tools. New reasoning/text after tools starts
- * the next card, including when both steps were packed into one native message.
- * Source message IDs/content stay intact outside this local projection.
+ * ADR-0136: all reasoning, prose, and tool steps within one user-prompted reply coalesce into
+ * a single outer card (bounded only by CHAT_CARD_PROSE_LIMIT for extreme prose runs), while
+ * all thinking + tool items inside the card merge into one unified leading activity capsule.
  */
 @Suppress("UNUSED_PARAMETER")
 internal fun buildChatListItems(
@@ -103,14 +103,25 @@ internal fun buildChatListItems(
 ): List<ChatListItem> {
     val items = mutableListOf<ChatListItem>()
     var assistantMessages = mutableListOf<ChatMessage>()
-    var hasText = false
-    var hasToolsAfterText = false
     var proseCount = 0
     var cardKey: String? = null
+    var cardKeyFromPrevious = false
     val completed = linkedSetOf<String>()
     val orphanCompleted = linkedSetOf<String>()
     val reusableUsers = previous.filterIsInstance<ChatListItem.UserMessage>().associateBy { it.message.messageId }
     val reusableTurns = previous.filterIsInstance<ChatListItem.AssistantTurn>().groupBy { it.key }
+    val previousKeys = reusableTurns.keys
+    val usedCardKeys = hashSetOf<String>()
+
+    fun considerCardKey(candidate: String) {
+        if (cardKey == null) {
+            cardKey = candidate
+            cardKeyFromPrevious = candidate in previousKeys && candidate !in usedCardKeys
+        } else if (!cardKeyFromPrevious && candidate in previousKeys && candidate !in usedCardKeys) {
+            cardKey = candidate
+            cardKeyFromPrevious = true
+        }
+    }
 
     fun flushAssistantMessages() {
         if (assistantMessages.isNotEmpty()) {
@@ -119,7 +130,8 @@ internal fun buildChatListItems(
                 addAll(completed)
             }
             orphanCompleted.clear()
-            val key = requireNotNull(cardKey)
+            val rawKey = requireNotNull(cardKey)
+            val key = if (usedCardKeys.add(rawKey)) rawKey else "${assistantMessages.first().messageId}:dup:${items.size}".also(usedCardKeys::add)
             val reused = reusableTurns[key]?.firstOrNull { turn ->
                 turn.completedMessageIds == allCompleted &&
                 turn.messages.size == assistantMessages.size &&
@@ -128,7 +140,7 @@ internal fun buildChatListItems(
             items += reused ?: ChatListItem.AssistantTurn(assistantMessages.toList(), key = key, completedMessageIds = allCompleted.toSet())
             assistantMessages = mutableListOf()
         }
-        completed.clear(); cardKey = null; hasText = false; hasToolsAfterText = false; proseCount = 0
+        completed.clear(); cardKey = null; cardKeyFromPrevious = false; proseCount = 0
     }
 
     fun drainOrphanCompletedToLastTurn() {
@@ -151,7 +163,7 @@ internal fun buildChatListItems(
     }
 
     fun partKey(message: ChatMessage, start: Int): String {
-        val tool = message.content.getOrNull(start)?.toolCallId
+        val tool = message.content.getOrNull(start)?.toolCallId?.takeIf { it.isNotEmpty() }
         return if (tool != null) "tool-card:$tool" else if (start == 0) message.messageId else "${message.messageId}:card:$start"
     }
 
@@ -178,7 +190,7 @@ internal fun buildChatListItems(
         }
         if (cardKey == null) {
             val firstVisible = (start until end).firstOrNull { isVisibleBlock(message, message.content[it]) } ?: start
-            cardKey = partKey(message, firstVisible)
+            considerCardKey(partKey(message, firstVisible))
         }
         assistantMessages += if (visible.size == message.content.size && (showToolOutput || message.toolSummary == null)) message
             else message.copy(content = visible.toList(), toolSummary = if (showToolOutput) message.toolSummary else null)
@@ -194,7 +206,9 @@ internal fun buildChatListItems(
             items += if (cached != null && cached.message === message) cached else ChatListItem.UserMessage(message)
             continue
         }
-        if (message.role !in setOf("assistant", "tool") || message.isError == true) {
+        val isPureToolCarrier = message.role == "tool" ||
+            (message.content.isNotEmpty() && message.content.all { isToolBlock(message, it) })
+        if (message.role !in setOf("assistant", "tool") || (message.isError == true && !isPureToolCarrier)) {
             flushAssistantMessages()
             append(message, 0, message.content.size)
             flushAssistantMessages()
@@ -206,17 +220,17 @@ internal fun buildChatListItems(
             val tool = isToolBlock(message, block)
             val thinking = isThinkingBlock(message, block)
             val attachment = (block.type == "render" && block.renderKind == "file_reference") || block.type == "artifact"
-            val knownStart = partKey(message, index) in reusableTurns && (assistantMessages.isNotEmpty() || start < index)
-            if (knownStart || !tool && (hasToolsAfterText || (thinking && hasText) || (!thinking && !attachment && proseCount >= CHAT_CARD_PROSE_LIMIT))) {
+            val substantiveProse = !tool && !thinking && !attachment
+            val blockKey = partKey(message, index)
+            val knownProseStart = substantiveProse && proseCount > 0 && blockKey in previousKeys
+            if (knownProseStart || (substantiveProse && proseCount >= CHAT_CARD_PROSE_LIMIT)) {
                 if (start < index) append(message, start, index)
                 flushAssistantMessages()
                 start = index
             }
-            if (tool) {
-                if (hasText) hasToolsAfterText = true
-            } else if (!thinking) {
-                if (!attachment) proseCount++
-                hasText = true
+            considerCardKey(blockKey)
+            if (substantiveProse) {
+                proseCount++
             }
         }
         append(message, start, message.content.size)
@@ -227,7 +241,7 @@ internal fun buildChatListItems(
 }
 
 internal data class ChatCardTool(val message: ChatMessage, val block: RemoteContent, val index: Int) {
-    val key: String get() = block.toolCallId ?: "${message.messageId}:tool:$index"
+    val key: String get() = block.toolCallId?.takeIf { it.isNotEmpty() } ?: "${message.messageId}:tool:$index"
 }
 
 internal data class AssistantCardContent(val prose: List<ChatMessage>, val tools: List<ChatCardTool>)
@@ -260,72 +274,95 @@ internal sealed interface AssistantCardSegment {
     data class Prose(override val key: String, val messages: List<ChatMessage>) : AssistantCardSegment
 }
 
+/**
+ * ADR-0136 §2: merges all thinking and tool items across the entire card into one leading Process
+ * capsule above all prose messages, eliminating separate scattered "思考过程" bars and deduplicating
+ * process keys across transient live/persisted snapshots.
+ */
 internal fun assistantCardSegments(messages: List<ChatMessage>): List<AssistantCardSegment> {
-    val segments = mutableListOf<AssistantCardSegment>()
-    var processBuffer = mutableListOf<ChatProcessItem>()
-    var proseBuffer = mutableListOf<ChatMessage>()
+    val processItems = mutableListOf<ChatProcessItem>()
+    val proseMessages = mutableListOf<ChatMessage>()
+    val seenProseIds = hashSetOf<String>()
+    val seenProcessKeys = hashSetOf<String>()
+    val toolIndexByCallId = hashMapOf<String, Int>()
 
-    fun flushProcess() {
-        val first = processBuffer.firstOrNull() ?: return
-        segments += AssistantCardSegment.Process("process:${first.key}", processBuffer.toList())
-        processBuffer = mutableListOf()
-    }
-    fun flushProse() {
-        val first = proseBuffer.firstOrNull() ?: return
-        segments += AssistantCardSegment.Prose("prose:${first.messageId}", proseBuffer.toList())
-        proseBuffer = mutableListOf()
+    fun addTool(call: ChatCardTool) {
+        val callId = call.block.toolCallId?.takeIf { it.isNotEmpty() }
+        if (callId != null) {
+            val existingIdx = toolIndexByCallId[callId]
+            if (existingIdx != null) {
+                val existing = processItems[existingIdx] as ChatProcessItem.Tool
+                if (call.block.summary != null || existing.call.block.summary == null) {
+                    processItems[existingIdx] = ChatProcessItem.Tool(call)
+                }
+                return
+            }
+            toolIndexByCallId[callId] = processItems.size
+            seenProcessKeys += call.key
+            processItems += ChatProcessItem.Tool(call)
+        } else {
+            val uniqueCall = if (seenProcessKeys.add(call.key)) call
+            else ChatCardTool(
+                call.message.copy(messageId = "${call.message.messageId}:proc:${processItems.size}"),
+                call.block,
+                call.index,
+            ).also { seenProcessKeys += it.key }
+            processItems += ChatProcessItem.Tool(uniqueCall)
+        }
     }
 
     for (message in messages) {
         val summary = message.toolSummary
         if (summary != null && message.content.none { it.type in setOf("tool_call", "toolCall") }) {
-            flushProse()
             val synthetic = RemoteContent(
                 type = "tool_call",
                 toolCallId = message.toolCallId ?: summary.tool.toolCallId,
                 toolName = message.toolName ?: summary.toolName,
                 summary = summary,
             )
-            processBuffer += ChatProcessItem.Tool(ChatCardTool(message, synthetic, 0))
+            addTool(ChatCardTool(message, synthetic, 0))
         }
-        var currentProseBlocks = mutableListOf<RemoteContent>()
-        var firstProseIndex = 0
-        fun flushMessageProseSlice() {
-            if (currentProseBlocks.isEmpty()) return
-            proseBuffer += if (currentProseBlocks.size == message.content.size && message.toolSummary == null) message
-            else message.copy(
-                messageId = if (firstProseIndex == 0) message.messageId else "${message.messageId}:prose:$firstProseIndex",
-                content = currentProseBlocks.toList(),
-                toolSummary = null,
-            )
-            currentProseBlocks = mutableListOf()
-        }
+        val currentProseBlocks = mutableListOf<RemoteContent>()
         message.content.forEachIndexed { index, block ->
             when {
                 block.type in setOf("tool_call", "toolCall") -> {
-                    flushMessageProseSlice()
-                    flushProse()
-                    processBuffer += ChatProcessItem.Tool(ChatCardTool(message, block, index))
+                    addTool(ChatCardTool(message, block, index))
                 }
                 block.type == "thinking" -> {
                     val text = block.text?.trim().orEmpty()
                     if (text.isNotEmpty()) {
-                        flushMessageProseSlice()
-                        flushProse()
-                        processBuffer += ChatProcessItem.Thinking("${message.messageId}:thinking:$index", block.text ?: text)
+                        val rawKey = "${message.messageId}:thinking:$index"
+                        val uniqueKey = if (seenProcessKeys.add(rawKey)) rawKey
+                        else "$rawKey:dup:${processItems.size}".also(seenProcessKeys::add)
+                        processItems += ChatProcessItem.Thinking(uniqueKey, block.text ?: text)
                     }
                 }
                 else -> {
-                    flushProcess()
-                    if (currentProseBlocks.isEmpty()) firstProseIndex = index
                     currentProseBlocks += block
                 }
             }
         }
-        flushMessageProseSlice()
+        if (currentProseBlocks.isNotEmpty()) {
+            val uniqueId = if (seenProseIds.add(message.messageId)) message.messageId
+            else "${message.messageId}:prose:${proseMessages.size}"
+            proseMessages += if (currentProseBlocks.size == message.content.size && message.toolSummary == null && uniqueId == message.messageId) {
+                message
+            } else {
+                message.copy(
+                    messageId = uniqueId,
+                    content = currentProseBlocks,
+                    toolSummary = null,
+                )
+            }
+        }
     }
-    flushProcess()
-    flushProse()
+    val segments = mutableListOf<AssistantCardSegment>()
+    if (processItems.isNotEmpty()) {
+        segments += AssistantCardSegment.Process("process", processItems)
+    }
+    if (proseMessages.isNotEmpty()) {
+        segments += AssistantCardSegment.Prose("prose", proseMessages)
+    }
     return segments
 }
 
@@ -528,8 +565,16 @@ internal fun buildConversationPresentation(
         messages = normalized.mapNotNull { message ->
             if (message.role != "tool") message
             else message.toolSummary?.takeIf { message.toolCallId !in represented }?.let { summary ->
-                message.copy(role = "assistant", content = listOf(RemoteContent(type = "tool_call",
-                    toolCallId = summary.tool.toolCallId, toolName = summary.toolName, summary = summary)))
+                message.copy(
+                    role = "assistant",
+                    isError = false,
+                    content = listOf(RemoteContent(
+                        type = "tool_call",
+                        toolCallId = message.toolCallId ?: summary.tool.toolCallId,
+                        toolName = message.toolName ?: summary.toolName,
+                        summary = summary,
+                    )),
+                )
             }
         },
         toolResults = toolResults,

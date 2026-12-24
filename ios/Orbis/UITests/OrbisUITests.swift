@@ -4769,8 +4769,12 @@ final class OrbisUITests: XCTestCase {
         defer { app.terminate() }
         let group = app.buttons["chat-tool-group"]
         XCTAssertTrue(group.waitForExistence(timeout: 8))
+        XCTAssertEqual(app.buttons.matching(identifier: "chat-tool-group").count, 1, "All thinking and tools in the turn must merge into 1 capsule")
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "思考过程")).firstMatch.exists,
+                       "Card must not expose a separate standalone '思考过程' bar outside the unified capsule")
         XCTAssertTrue(group.label.contains("已完成 3 步操作"), "Unexpected trace label: \(group.label)")
         XCTAssertTrue(group.label.contains("读 1 文件"), "Unexpected breakdown label: \(group.label)")
+        XCTAssertTrue(app.staticTexts["我先看现有目录结构与分组逻辑，再做统一收敛。"].exists)
         let reply = app.staticTexts["源文件检查完成。展开工具可查看摘要和按需读取完整输出。"]
         XCTAssertTrue(reply.exists)
         capture("compact-trace-collapsed-ios", app: app)
@@ -4794,6 +4798,7 @@ final class OrbisUITests: XCTestCase {
         XCTAssertTrue(app.buttons["读取下一页"].waitForExistence(timeout: 5))
         capture("compact-trace-sheet-ios", app: app)
         app.buttons["关闭"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["读取下一页"].waitForNonExistence(timeout: 4))
         XCTAssertTrue(app.buttons["历史与分支"].waitForExistence(timeout: 3))
 
         // Switch off "显示思考与工具调用" ("完全不显示") and verify both tool calls AND intermediate thinking disappear.

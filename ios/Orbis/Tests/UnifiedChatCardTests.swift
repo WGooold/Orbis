@@ -29,14 +29,24 @@ struct UnifiedChatCardTests {
             #expect(signature(chatRows(messages)) == fixture.expectedCards, "\(backend)")
         }
         let rows = chatRows(bundled)
-        #expect(rows.map(\.completedIds) == [[], [], ["bundled"]])
-        #expect(assistantCardContent(rows[0].messages).tools.count == 2)
-        #expect(assistantCardContent(rows[1].messages).tools.count == 1)
+        #expect(rows.map(\.completedIds) == [["bundled"]])
+        #expect(assistantCardContent(rows[0].messages).tools.count == 3)
+        let segments = assistantCardSegments(rows[0].messages)
+        #expect(segments.count == 2)
+        if case .process(_, let items) = segments[0] {
+            #expect(items.count == 5)
+        } else {
+            Issue.record("Expected unified leading process segment")
+        }
+        if case .prose(_, let proseMsgs) = segments[1] {
+            #expect(proseMsgs.flatMap(\.content).compactMap(\.text) == ["inspect", "adjust", "done"])
+        } else {
+            Issue.record("Expected unified prose segment")
+        }
         let timing = SessionTurnTiming(turnId: "outer", startedAt: 0, durationMs: 100, turnIndex: nil, messageId: "bundled")
         let transcript = ChatTranscript(messages: bundled, turnTimings: ["outer": timing])
-        #expect(transcript.timingsByRow.keys.sorted() == [rows[2].id])
-        #expect(transcript.changeAnchorsByRow[rows[0].id]?.isEmpty == true)
-        #expect(transcript.changeAnchorsByRow[rows[2].id] == ["bundled"])
+        #expect(transcript.timingsByRow.keys.sorted() == [rows[0].id])
+        #expect(transcript.changeAnchorsByRow[rows[0].id] == ["bundled"])
     }
 
     // Parallel calls stay collapsed/paged and use their stable native tool ID through persistence.
@@ -351,5 +361,146 @@ struct UnifiedChatCardTests {
         #expect(threeTurnPub.transcript.rows.map(\.id) == ["u1", "a1", "u2", "u3", "a3"])
         #expect(threeTurnPub.transcript.rows[4].completedIds == ["a3"])
         #expect(threeTurnPub.transcript.changeAnchorsByRow["a3"] == ["a3", "entry-a3"])
+    }
+
+    // ADR-0136: Codex-style preamble prose + multi-batch thinking/tool loops + concluding prose
+    // coalesce into one outer card and one unified leading Process capsule (zero separate thinking bars),
+    // while preserving source messageIds on sliced prose messages for streaming text markers.
+    @Test func preambleProseAndMultiBatchThinkingToolLoopsCoalesceIntoOneCardAndOneCapsule() {
+        func msg(_ id: String, _ content: [ChatContent]) -> ChatMessage {
+            ChatMessage(messageId: id, role: "assistant", content: content, timestamp: 1, isError: nil)
+        }
+        let preambleAndLeadThinking = msg("m-preamble", [
+            ChatContent(type: "thinking", text: "先看五张参考图和现有界面", toolName: nil, artifact: nil),
+            ChatContent(type: "text", text: "我先看这五张参考图和 Orbis 现有界面，再做一份能直接点按体验的交互稿。", toolName: nil, artifact: nil),
+        ])
+        let batchOneTools = (1...12).map { idx in
+            msg("t1-\(idx)", [ChatContent(type: "tool_call", text: nil, toolName: "commandExecution", artifact: nil, toolCallId: "cmd-\(idx)")])
+        }
+        let batchTwoThinking = msg("r-2", [ChatContent(type: "thinking", text: "继续验证交互状态与云纹联动", toolName: nil, artifact: nil)])
+        let batchTwoTools = (13...16).map { idx in
+            msg("t2-\(idx)", [ChatContent(type: "tool_call", text: nil, toolName: "commandExecution", artifact: nil, toolCallId: "cmd-\(idx)")])
+        }
+        let conclusion = msg("m-final", [ChatContent(type: "text", text: "交互稿已完成并验证通过。", toolName: nil, artifact: nil)])
+
+        let allMessages = [preambleAndLeadThinking] + batchOneTools + [batchTwoThinking] + batchTwoTools + [conclusion]
+        let pres = chatPresentation(allMessages, showToolOutput: true)
+        let rows = chatRows(pres.messages, showToolOutput: true)
+        #expect(rows.count == 1)
+
+        let segments = assistantCardSegments(rows[0].messages)
+        #expect(segments.count == 2)
+        if case .process(_, let items) = segments[0] {
+            #expect(items.count == 18)
+            let toolItems = items.filter { if case .tool = $0 { return true } else { return false } }
+            let thinkingItems = items.filter { if case .thinking = $0 { return true } else { return false } }
+            #expect(toolItems.count == 16 && thinkingItems.count == 2)
+        } else {
+            Issue.record("Expected single leading process capsule")
+        }
+        if case .prose(_, let proseMsgs) = segments[1] {
+            #expect(proseMsgs.map(\.messageId) == ["m-preamble", "m-final"])
+            #expect(proseMsgs.flatMap(\.content).compactMap(\.text) == [
+                "我先看这五张参考图和 Orbis 现有界面，再做一份能直接点按体验的交互稿。",
+                "交互稿已完成并验证通过。",
+            ])
+        } else {
+            Issue.record("Expected single prose segment")
+        }
+        // Copy action must include only visible prose (matching Android replyCopyText), never thinking or tool call lines.
+        #expect(rows[0].plainText == "我先看这五张参考图和 Orbis 现有界面，再做一份能直接点按体验的交互稿。\n\n交互稿已完成并验证通过。")
+
+        // Duplicate toolCallId across transient live + persisted messages deduplicates cleanly and keeps the richer summary.
+        let summary = ToolSummary(
+            tool: ToolIdentity(agent: ToolAgent(hostId: "h", agentKind: "codex", sessionId: "s"), toolCallId: "dup-call"),
+            order: 1, durationMs: 120, toolName: "read", phase: "finished", isError: nil,
+            inputSummary: nil, resultSummary: nil, errorSummary: nil
+        )
+        let dupSegments = assistantCardSegments([
+            msg("live-call", [ChatContent(type: "tool_call", text: nil, toolName: "read", artifact: nil, toolCallId: "dup-call")]),
+            msg("persisted-call", [ChatContent(type: "tool_call", text: nil, toolName: "read", artifact: nil, summary: summary, toolCallId: "dup-call")]),
+        ])
+        #expect(dupSegments.count == 1)
+        if case .process(_, let dupItems) = dupSegments[0], dupItems.count == 1, case .tool(let deduped) = dupItems[0] {
+            #expect(deduped.block.summary?.durationMs == 120)
+        } else {
+            Issue.record("Expected deduplicated single tool item with upgraded summary")
+        }
+    }
+
+    // ADR-0136 §3: leading reasoning items starting empty and populating text after downstream
+    // blocks have mounted never trigger sticky knownStart splits or change the mounted row ID.
+    @Test func leadingEmptyThinkingCompletingMidStreamKeepsSingleCardAndStableRowId() {
+        func msg(_ id: String, _ content: [ChatContent], role: String = "assistant") -> ChatMessage {
+            ChatMessage(messageId: id, role: role, content: content, timestamp: 1, isError: nil)
+        }
+        let u1 = msg("u1", [ChatContent(type: "text", text: "检查界面", toolName: nil, artifact: nil)], role: "user")
+        let frame1 = [
+            u1,
+            msg("r1", [ChatContent(type: "thinking", text: "", toolName: nil, artifact: nil)]),
+            msg("p1", [ChatContent(type: "text", text: "先检查现有布局。", toolName: nil, artifact: nil)]),
+            msg("t1", [ChatContent(type: "tool_call", text: nil, toolName: "bash", artifact: nil, toolCallId: "c1")]),
+            msg("r2", [ChatContent(type: "thinking", text: "", toolName: nil, artifact: nil)]),
+            msg("r3", [ChatContent(type: "thinking", text: "执行后续两步检查", toolName: nil, artifact: nil)]),
+            msg("t2", [ChatContent(type: "tool_call", text: nil, toolName: "bash", artifact: nil, toolCallId: "c2")]),
+        ]
+        let rows1 = chatRows(frame1, showToolOutput: true)
+        let turns1 = rows1.filter { !$0.isUser }
+        #expect(turns1.count == 1 && turns1[0].id == "p1")
+
+        let frame2 = [
+            u1,
+            msg("r1", [ChatContent(type: "thinking", text: "补全首段思考摘要", toolName: nil, artifact: nil)]),
+            msg("p1", [ChatContent(type: "text", text: "先检查现有布局。", toolName: nil, artifact: nil)]),
+            msg("t1", [ChatContent(type: "tool_call", text: nil, toolName: "bash", artifact: nil, toolCallId: "c1")]),
+            msg("r2", [ChatContent(type: "thinking", text: "补全中段思考摘要", toolName: nil, artifact: nil)]),
+            msg("r3", [ChatContent(type: "thinking", text: "执行后续两步检查", toolName: nil, artifact: nil)]),
+            msg("t2", [ChatContent(type: "tool_call", text: nil, toolName: "bash", artifact: nil, toolCallId: "c2")]),
+        ]
+        let rows2 = chatRows(frame2, previous: rows1, showToolOutput: true)
+        let turns2 = rows2.filter { !$0.isUser }
+        #expect(turns2.count == 1 && turns2[0].id == "p1")
+        let segments = assistantCardSegments(turns2[0].messages)
+        #expect(segments.count == 2)
+        if case .process(_, let items) = segments[0] {
+            #expect(items.count == 5)
+        } else {
+            Issue.record("Expected 5 unified process items")
+        }
+    }
+
+    // ADR-0136 §4: an unrepresented role="tool" message with isError=true stays inside the turn's
+    // unified process capsule instead of isolating into a standalone error card.
+    @Test func failedToolSummaryStaysInsideUnifiedProcessTrace() {
+        let failedSummary = ToolSummary(
+            tool: ToolIdentity(agent: ToolAgent(hostId: "h", agentKind: "codex", sessionId: "s"), toolCallId: "cmd-fail"),
+            order: 1, exitCode: 1, toolName: "commandExecution", phase: "finished", isError: true,
+            inputSummary: nil, resultSummary: nil, errorSummary: nil
+        )
+        let aLead = ChatMessage(messageId: "a-lead", role: "assistant", content: [
+            ChatContent(type: "thinking", text: "检索配置项", toolName: nil, artifact: nil),
+            ChatContent(type: "text", text: "先搜索一下旧字段。", toolName: nil, artifact: nil),
+        ], timestamp: 1, isError: nil)
+        var toolFail = ChatMessage(messageId: "cmd-fail:result", role: "tool", content: [
+            ChatContent(type: "text", text: "no matches", toolName: nil, artifact: nil),
+        ], timestamp: 2, isError: true)
+        toolFail.toolCallId = "cmd-fail"
+        toolFail.toolName = "commandExecution"
+        toolFail.toolSummary = failedSummary
+        let aTail = ChatMessage(messageId: "a-tail", role: "assistant", content: [
+            ChatContent(type: "text", text: "旧字段已清理完毕。", toolName: nil, artifact: nil),
+        ], timestamp: 3, isError: nil)
+
+        let pres = chatPresentation([aLead, toolFail, aTail], showToolOutput: true)
+        let rows = chatRows(pres.messages, showToolOutput: true)
+        #expect(rows.count == 1)
+        #expect(pres.toolResults["cmd-fail"]?.isError == true)
+        let segments = assistantCardSegments(rows[0].messages)
+        #expect(segments.count == 2)
+        if case .process(_, let items) = segments[0] {
+            #expect(items.count == 2)
+        } else {
+            Issue.record("Expected unified process segment containing thinking + failed tool")
+        }
     }
 }

@@ -34,9 +34,12 @@ class UnifiedChatCardTest {
             assertEquals(backend, expected, signature(rows(messages)))
         }
         val result = rows(bundled)
-        assertEquals(listOf(emptySet<String>(), emptySet(), setOf("bundled")), result.map { it.completedMessageIds })
-        assertEquals(2, assistantCardContent(result[0].messages).tools.size)
-        assertEquals(1, assistantCardContent(result[1].messages).tools.size)
+        assertEquals(listOf(setOf("bundled")), result.map { it.completedMessageIds })
+        assertEquals(3, assistantCardContent(result.single().messages).tools.size)
+        val segments = assistantCardSegments(result.single().messages)
+        assertEquals(2, segments.size)
+        assertEquals(5, (segments[0] as AssistantCardSegment.Process).items.size)
+        assertEquals(listOf("inspect", "adjust", "done"), (segments[1] as AssistantCardSegment.Prose).messages.flatMap { it.content }.mapNotNull { it.text })
     }
 
     // A large parallel batch stays one collapsed group with bounded local paging, not dozens of frames.
@@ -250,5 +253,131 @@ class UnifiedChatCardTest {
         assertEquals("read", dBare.singleLineTitle)
         val breakdown = summarizeChatToolBreakdown(listOf(dRead, dBare, dSearch, dCmd))
         assertTrue(breakdown.contains("2") && breakdown.contains("1"))
+    }
+
+    // ADR-0136: Codex-style preamble prose + multi-batch thinking/tool loops + concluding prose
+    // coalesce into one outer card and one unified leading Process capsule (zero separate thinking bars),
+    // while preserving source messageIds on sliced prose messages for streaming text markers.
+    @Test fun `preamble prose and multi-batch thinking tool loops coalesce into one card and one process capsule`() {
+        val preambleAndLeadThinking = ChatMessage(
+            "m-preamble", "assistant",
+            listOf(
+                RemoteContent("thinking", text = "先看五张参考图和现有界面"),
+                RemoteContent("text", text = "我先看这五张参考图和 Orbis 现有界面，再做一份能直接点按体验的交互稿。"),
+            ),
+            100L,
+        )
+        val batchOneTools = (1..12).map { idx ->
+            ChatMessage("t1-$idx", "assistant", listOf(RemoteContent("tool_call", toolCallId = "cmd-$idx", toolName = "commandExecution")), 100L + idx)
+        }
+        val batchTwoThinking = ChatMessage("r-2", "assistant", listOf(RemoteContent("thinking", text = "继续验证交互状态与云纹联动")), 120L)
+        val batchTwoTools = (13..16).map { idx ->
+            ChatMessage("t2-$idx", "assistant", listOf(RemoteContent("tool_call", toolCallId = "cmd-$idx", toolName = "commandExecution")), 120L + idx)
+        }
+        val conclusion = ChatMessage("m-final", "assistant", listOf(RemoteContent("text", text = "交互稿已完成并验证通过。")), 150L)
+
+        val allMessages = listOf(preambleAndLeadThinking) + batchOneTools + batchTwoThinking + batchTwoTools + conclusion
+        val pres = buildConversationPresentation(allMessages, showToolOutput = true)
+        val cards = buildChatListItems(pres.messages, showToolOutput = true).filterIsInstance<ChatListItem.AssistantTurn>()
+        assertEquals(1, cards.size)
+
+        val segments = assistantCardSegments(cards.single().messages)
+        assertEquals(2, segments.size)
+        val process = segments[0] as AssistantCardSegment.Process
+        assertEquals(18, process.items.size)
+        assertEquals(16, process.items.filterIsInstance<ChatProcessItem.Tool>().size)
+        assertEquals(2, process.items.filterIsInstance<ChatProcessItem.Thinking>().size)
+
+        val prose = segments[1] as AssistantCardSegment.Prose
+        assertEquals(listOf("m-preamble", "m-final"), prose.messages.map { it.messageId })
+        assertEquals(
+            listOf("我先看这五张参考图和 Orbis 现有界面，再做一份能直接点按体验的交互稿。", "交互稿已完成并验证通过。"),
+            prose.messages.flatMap { it.content }.mapNotNull { it.text },
+        )
+        val copied = cards.single().copyMessages.flatMap { message -> message.content.mapNotNull(RemoteContent::replyCopyText) }.joinToString("\n\n")
+        assertEquals("我先看这五张参考图和 Orbis 现有界面，再做一份能直接点按体验的交互稿。\n\n交互稿已完成并验证通过。", copied)
+
+        // Duplicate toolCallId across transient live + persisted messages deduplicates cleanly and keeps the richer summary.
+        val summary = ToolSummary(
+            tool = ToolIdentity(ToolAgent("host", "codex", "s"), "dup-call"),
+            toolName = "read",
+            phase = "finished",
+            order = 1,
+            durationMs = 120L,
+        )
+        val dupSegments = assistantCardSegments(
+            listOf(
+                ChatMessage("live-call", "assistant", listOf(RemoteContent("tool_call", toolCallId = "dup-call", toolName = "read")), 1L),
+                ChatMessage("persisted-call", "assistant", listOf(RemoteContent("tool_call", toolCallId = "dup-call", toolName = "read", summary = summary)), 2L),
+            ),
+        )
+        val dupProc = dupSegments.single() as AssistantCardSegment.Process
+        assertEquals(1, dupProc.items.size)
+        assertEquals(120L, (dupProc.items.single() as ChatProcessItem.Tool).call.block.summary?.durationMs)
+    }
+
+    // ADR-0136 §3: when leading reasoning items start empty (item/started summary:[]) and populate text
+    // after downstream prose/tools have already mounted, knownProseStart never splits process blocks and
+    // the mounted card preserves its stable cardKey.
+    @Test fun `leading empty thinking completing mid-stream never splits cards or changes card key`() {
+        val u1 = ChatMessage("u1", "user", listOf(RemoteContent("text", "检查界面")), 1L)
+        val frame1 = listOf(
+            u1,
+            ChatMessage("r1", "assistant", listOf(RemoteContent("thinking", text = "")), 2L),
+            ChatMessage("p1", "assistant", listOf(RemoteContent("text", text = "先检查现有布局。")), 3L),
+            ChatMessage("t1", "assistant", listOf(RemoteContent("tool_call", toolCallId = "c1", toolName = "bash")), 4L),
+            ChatMessage("r2", "assistant", listOf(RemoteContent("thinking", text = "")), 5L),
+            ChatMessage("r3", "assistant", listOf(RemoteContent("thinking", text = "执行后续两步检查")), 6L),
+            ChatMessage("t2", "assistant", listOf(RemoteContent("tool_call", toolCallId = "c2", toolName = "bash")), 7L),
+        )
+        val items1 = buildChatListItems(frame1, showToolOutput = true)
+        val turns1 = items1.filterIsInstance<ChatListItem.AssistantTurn>()
+        assertEquals(1, turns1.size)
+        assertEquals("p1", turns1.single().key)
+
+        val frame2 = listOf(
+            u1,
+            ChatMessage("r1", "assistant", listOf(RemoteContent("thinking", text = "补全首段思考摘要")), 2L),
+            ChatMessage("p1", "assistant", listOf(RemoteContent("text", text = "先检查现有布局。")), 3L),
+            ChatMessage("t1", "assistant", listOf(RemoteContent("tool_call", toolCallId = "c1", toolName = "bash")), 4L),
+            ChatMessage("r2", "assistant", listOf(RemoteContent("thinking", text = "补全中段思考摘要")), 5L),
+            ChatMessage("r3", "assistant", listOf(RemoteContent("thinking", text = "执行后续两步检查")), 6L),
+            ChatMessage("t2", "assistant", listOf(RemoteContent("tool_call", toolCallId = "c2", toolName = "bash")), 7L),
+        )
+        val items2 = buildChatListItems(frame2, previous = items1, showToolOutput = true)
+        val turns2 = items2.filterIsInstance<ChatListItem.AssistantTurn>()
+        assertEquals(1, turns2.size)
+        assertEquals("p1", turns2.single().key)
+        val segments = assistantCardSegments(turns2.single().messages)
+        assertEquals(2, segments.size)
+        assertEquals(5, (segments[0] as AssistantCardSegment.Process).items.size)
+    }
+
+    // ADR-0136 §4: an unrepresented role="tool" message with isError=true (e.g. rg exit code 1)
+    // stays inside the turn's unified process trace rather than isolating into 3 outer cards.
+    @Test fun `failed tool summary stays inside unified process trace instead of splitting outer cards`() {
+        val failedSummary = ToolSummary(
+            tool = ToolIdentity(ToolAgent("host", "codex", "s"), "cmd-fail"),
+            toolName = "commandExecution",
+            phase = "finished",
+            order = 1,
+            isError = true,
+            exitCode = 1,
+        )
+        val raw = listOf(
+            ChatMessage("a-lead", "assistant", listOf(RemoteContent("thinking", "检索配置项"), RemoteContent("text", "先搜索一下旧字段。")), 1L),
+            ChatMessage("cmd-fail:result", "tool", listOf(RemoteContent("text", "no matches")), 2L, isError = true, toolCallId = "cmd-fail", toolName = "commandExecution", toolSummary = failedSummary),
+            ChatMessage("a-tail", "assistant", listOf(RemoteContent("text", "旧字段已清理完毕。")), 3L),
+        )
+        val pres = buildConversationPresentation(raw, showToolOutput = true)
+        val turns = buildChatListItems(pres.messages, showToolOutput = true).filterIsInstance<ChatListItem.AssistantTurn>()
+        assertEquals(1, turns.size)
+        assertEquals(true, pres.toolResults["cmd-fail"]?.isError)
+        val segments = assistantCardSegments(turns.single().messages)
+        assertEquals(2, segments.size)
+        val process = segments[0] as AssistantCardSegment.Process
+        assertEquals(2, process.items.size)
+        val toolCall = process.items.filterIsInstance<ChatProcessItem.Tool>().single().call
+        assertEquals(true, toolCall.block.summary?.isError)
     }
 }

@@ -6471,6 +6471,7 @@ internal fun AssistantTurnCard(
                     when (segment) {
                         is AssistantCardSegment.Process -> ChatActivityTrace(
                             runtimeId = runtimeId,
+                            cardId = cardId,
                             items = segment.items,
                             activities = toolActivities,
                             results = toolResults,
@@ -6523,6 +6524,7 @@ private fun ChatToolCategory.iconVector(): ImageVector = when (this) {
 @Composable
 private fun ChatActivityTrace(
     runtimeId: String,
+    cardId: String,
     items: List<ChatProcessItem>,
     activities: Map<String, ToolActivity>,
     results: Map<String, ChatMessage>,
@@ -6559,9 +6561,18 @@ private fun ChatActivityTrace(
             call.block.toolCallId?.let { activities[it]?.isError } == true ||
             call.block.toolCallId?.let { results[it]?.isError } == true
 
+    // Hoist expansion & paging state to cardId at the top of ChatActivityTrace so a user expanding
+    // a single thinking row keeps it expanded when the first tool call arrives and upgrades to multi-step trace.
+    var expanded by rememberSaveable(cardId) { mutableStateOf(false) }
+    var visible by rememberSaveable(cardId) { mutableIntStateOf(CHAT_TOOL_PAGE_SIZE) }
+
     // Single thinking only
     if (items.size == 1 && items[0] is ChatProcessItem.Thinking) {
-        CollapsedThinking((items[0] as ChatProcessItem.Thinking).text)
+        CollapsedThinking(
+            text = (items[0] as ChatProcessItem.Thinking).text,
+            externalExpanded = expanded,
+            onExternalToggle = { expanded = !expanded },
+        )
         return
     }
 
@@ -6594,9 +6605,6 @@ private fun ChatActivityTrace(
     }
 
     // Multi-step unified trace (2+ process items)
-    val traceKey = items.first().key
-    var expanded by rememberSaveable(traceKey) { mutableStateOf(false) }
-    var visible by rememberSaveable(traceKey) { mutableIntStateOf(CHAT_TOOL_PAGE_SIZE) }
     val tools = items.filterIsInstance<ChatProcessItem.Tool>().map { it.call }
     val descriptors = tools.map(::descriptorFor)
     val breakdown = summarizeChatToolBreakdown(descriptors)
@@ -7210,15 +7218,20 @@ internal fun formatByteCount(bytes: Long): String = when {
 }
 
 @Composable
-private fun CollapsedThinking(text: String) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
+private fun CollapsedThinking(
+    text: String,
+    externalExpanded: Boolean? = null,
+    onExternalToggle: (() -> Unit)? = null,
+) {
+    var localExpanded by rememberSaveable { mutableStateOf(false) }
+    val expanded = externalExpanded ?: localExpanded
     CompactDisclosure(
         icon = OrbisSymbols.Psychology,
         title = L10n.tr("思考过程"),
         summary = text,
         collapsedSummary = "",
         expanded = expanded,
-        onClick = { expanded = !expanded },
+        onClick = { onExternalToggle?.invoke() ?: run { localExpanded = !localExpanded } },
         tint = MaterialTheme.colorScheme.secondary,
     )
 }

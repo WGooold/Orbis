@@ -608,26 +608,30 @@ private fun HistoryPreviewPanel(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             items.forEach { item ->
-                                when (item) {
-                                    is ChatListItem.UserMessage -> UserMessageCard(
-                                        runtimeId = runtimeId,
-                                        message = item.message,
-                                        downloads = downloads,
-                                        downloadArtifact = downloadArtifact,
-                                        downloadFile = downloadFile,
-                                    )
+                                androidx.compose.runtime.key(item.key) {
+                                    when (item) {
+                                        is ChatListItem.UserMessage -> UserMessageCard(
+                                            runtimeId = runtimeId,
+                                            message = item.message,
+                                            downloads = downloads,
+                                            downloadArtifact = downloadArtifact,
+                                            downloadFile = downloadFile,
+                                        )
 
-                                    is ChatListItem.AssistantTurn -> AssistantTurnCard(
-                                        runtimeId = runtimeId,
-                                        messages = item.messages,
-                                        turnTiming = null,
-                                        nowMs = 0L,
-                                        toolActivities = emptyMap(),
-                                        toolResults = presentation.toolResults,
-                                        downloads = downloads,
-                                        downloadArtifact = downloadArtifact,
-                                        downloadFile = downloadFile,
-                                    )
+                                        is ChatListItem.AssistantTurn -> AssistantTurnCard(
+                                            cardId = item.key,
+                                            runtimeId = runtimeId,
+                                            messages = item.messages,
+                                            copyMessages = item.copyMessages,
+                                            turnTiming = null,
+                                            nowMs = 0L,
+                                            toolActivities = emptyMap(),
+                                            toolResults = presentation.toolResults,
+                                            downloads = downloads,
+                                            downloadArtifact = downloadArtifact,
+                                            downloadFile = downloadFile,
+                                        )
+                                    }
                                 }
                             }
                         }

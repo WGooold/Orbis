@@ -463,8 +463,8 @@ private struct ChatActivityTrace: View {
 
     var body: some View {
         Group {
-            if items.count == 1, case .thinking(let id, let text) = items[0] {
-                CompactDisclosure(title: L10n.tr("思考过程"), symbol: "sparkles", persistenceKey: id) {
+            if items.count == 1, case .thinking(_, let text) = items[0] {
+                CompactDisclosure(title: L10n.tr("思考过程"), symbol: "sparkles", persistenceKey: "tool-group", externalExpanded: $localExpanded) {
                     Text(text).font(.orbisLabel()).textSelection(.enabled)
                 }
             } else if items.count == 1, case .tool(let call) = items[0] {
@@ -1040,16 +1040,18 @@ struct CompactDisclosure<Content: View>: View {
     var detail: String? = nil
     let symbol: String
     var persistenceKey: String? = nil
+    var externalExpanded: Binding<Bool>? = nil
     @ViewBuilder let content: () -> Content
     @State private var expanded = false
     var body: some View {
         let p = OrbisPalette(scheme)
         let persisted = persistenceKey.flatMap { rowInteraction?.disclosure($0) }
-        let expanded = persisted?.expanded ?? self.expanded
+        let isExpanded = persisted?.expanded ?? externalExpanded?.wrappedValue ?? self.expanded
         VStack(alignment: .leading, spacing: 0) {
             OrbisMotionButton {
                 readingInteraction()
                 if let persisted { persisted.expanded.toggle() }
+                else if let externalExpanded { externalExpanded.wrappedValue.toggle() }
                 else { self.expanded.toggle() }
             } label: {
                 HStack(spacing: 8) {
@@ -1058,11 +1060,11 @@ struct CompactDisclosure<Content: View>: View {
                     if let detail { Text(detail).lineLimit(1) }
                     Spacer(minLength: 0)
                     Image(systemName: "chevron.down").imageScale(.small)
-                        .rotationEffect(.degrees(expanded ? 180 : 0))
-                        .animation(reduced ? nil : .orbisCollapse, value: expanded)
+                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                        .animation(reduced ? nil : .orbisCollapse, value: isExpanded)
                 }.font(.orbisLabel()).foregroundStyle(p.secondary).frame(minHeight: 40).contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityLabel("\(expanded ? L10n.tr("收起") : L10n.tr("展开"))\(title)\(detail.map { "，" + $0 } ?? "")")
-            OrbisCollapse(expanded: expanded) {
+            }.buttonStyle(.plain).accessibilityLabel("\(isExpanded ? L10n.tr("收起") : L10n.tr("展开"))\(title)\(detail.map { "，" + $0 } ?? "")")
+            OrbisCollapse(expanded: isExpanded) {
                 content().frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 10)
             }
         }.padding(.horizontal, 12).padding(.vertical, 4).neuSurface(inset: true, radius: 12, intensity: 0.4)

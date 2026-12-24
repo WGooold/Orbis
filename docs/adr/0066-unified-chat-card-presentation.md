@@ -2,7 +2,7 @@
 
 日期：2026-11-06（Asia/Taipei）
 
-Status: accepted（Android / iOS 已实现并提交；定向自动验证通过，设备视觉回归与用户验收待完成）
+Status: accepted（Android / iOS 已实现并提交；分卡边界、全卡思考/工具单胶囊合一与流式起点稳定性已由 [ADR-0136](0136-single-card-turn-and-unified-process-capsule.md) 修订）
 
 关联：[ADR-0051](0051-ui-style-motion-and-visual-stability-freeze.md) 的 S31、[ADR-0058](0058-shared-interaction-motion.md) 的 SC50 / MOT-27、[ADR-0046](0046-mobile-ui-stability-and-material.md) 的阅读与流式呈现、[ADR-0045](0045-tool-summaries-and-on-demand-content.md) 的工具摘要、[ADR-0052](0052-turn-file-changes-and-on-demand-diff.md) 的文件变更锚点。
 

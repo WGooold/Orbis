@@ -366,13 +366,13 @@ struct PresentationTests {
         #expect(fresh.value(for: second, request: request).other["public"] == "电脑 B")
     }
 
-    @Test func assistantCardsUseToolStepsIndependentlyOfNativeTurnBoundaries() {
+    @Test func assistantCardsCoalesceToolAndProseStepsIndependentlyOfNativeTurnBoundaries() {
         func message(_ id: String, _ role: String) -> ChatMessage {
             ChatMessage(messageId: id, role: role, content: [ChatContent(type: "text", text: id, toolName: nil, artifact: nil)], timestamp: 0, isError: nil)
         }
         let messages = [message("user", "user"), message("first", "assistant"), message("tool", "tool"), message("next", "assistant"), message("last", "assistant")]
-        #expect(chatRows(messages).map { $0.messages.map(\.messageId) } == [["user"], ["first", "tool"], ["next", "last"]])
-        #expect(chatRows(messages, turnIdsByMessageId: ["first": "turn-a", "next": "turn-b"]).map { $0.messages.map(\.messageId) } == [["user"], ["first", "tool"], ["next", "last"]])
+        #expect(chatRows(messages).map { $0.messages.map(\.messageId) } == [["user"], ["first", "tool", "next", "last"]])
+        #expect(chatRows(messages, turnIdsByMessageId: ["first": "turn-a", "next": "turn-b"]).map { $0.messages.map(\.messageId) } == [["user"], ["first", "tool", "next", "last"]])
     }
 
     @Test @MainActor func independentInteractionCachesMergeWithoutRemovingOtherRuntimesDrafts() throws {
