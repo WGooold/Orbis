@@ -4952,6 +4952,14 @@ ApplicationWindow {
                             relayField.text = host.relayUrl
                             nameField.text = host.hostName
                             startupSwitch.checked = host.autoStart
+                            if (Qt.platform.os === "osx") host.refreshMacDesktopPermissions()
+                        }
+                        Timer {
+                            id: macPermPollTimer
+                            interval: 1500
+                            repeat: true
+                            running: Qt.platform.os === "osx" && settingsPane.visible && (!host.macScreenRecordingGranted || !host.macAccessibilityGranted)
+                            onTriggered: host.refreshMacDesktopPermissions()
                         }
                         ColumnLayout {
                             anchors.fill: parent; spacing: 15
@@ -5093,6 +5101,102 @@ ApplicationWindow {
                                             focused: mcpDesktopModeOption.activeFocus; hovered: mcpDesktopModeOption.hovered
                                         }
                                     }
+                                }
+                            }
+                            ColumnLayout {
+                                id: macDesktopPermissionsSection
+                                objectName: "macDesktopPermissionsSection"
+                                visible: Qt.platform.os === "osx"
+                                Layout.fillWidth: true
+                                Layout.topMargin: 6
+                                spacing: 10
+                                Label {
+                                    text: "macOS 系统权限"
+                                    color: Theme.inkMuted
+                                    font.pixelSize: Theme.label
+                                    font.weight: Font.DemiBold
+                                }
+                                Repeater {
+                                    model: [
+                                        {
+                                            kind: "screenRecording",
+                                            buttonName: "openMacScreenRecordingButton",
+                                            title: "屏幕录制",
+                                            detail: "远程查看桌面画面与桌面截图（授权后需重启 Orbis Host）",
+                                            granted: host.macScreenRecordingGranted
+                                        },
+                                        {
+                                            kind: "accessibility",
+                                            buttonName: "openMacAccessibilityButton",
+                                            title: "辅助功能",
+                                            detail: "远程控制鼠标、键盘与窗口元素（勾选后自动生效）",
+                                            granted: host.macAccessibilityGranted
+                                        }
+                                    ]
+                                    delegate: Item {
+                                        id: macPermRow
+                                        required property var modelData
+                                        Layout.fillWidth: true
+                                        implicitHeight: Math.max(54, macPermRowLayout.implicitHeight + 16)
+                                        Surface {
+                                            anchors.fill: parent
+                                            anchors.margins: -8
+                                            margin: 8
+                                            cornerRadius: Theme.radiusSm
+                                            shadowScale: 0.35
+                                            inset: true
+                                        }
+                                        RowLayout {
+                                            id: macPermRowLayout
+                                            anchors.fill: parent
+                                            anchors.leftMargin: 14
+                                            anchors.rightMargin: 12
+                                            anchors.topMargin: 8
+                                            anchors.bottomMargin: 8
+                                            spacing: 10
+                                            StatusDot {
+                                                color: macPermRow.modelData.granted ? Theme.success : Theme.warning
+                                            }
+                                            ColumnLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 2
+                                                RowLayout {
+                                                    spacing: 8
+                                                    Label {
+                                                        text: macPermRow.modelData.title
+                                                        color: Theme.ink
+                                                        font.pixelSize: Theme.body
+                                                        font.weight: Font.Medium
+                                                    }
+                                                    Label {
+                                                        text: macPermRow.modelData.granted ? "已授权" : "未授权"
+                                                        color: macPermRow.modelData.granted ? Theme.success : Theme.warning
+                                                        font.pixelSize: Theme.caption
+                                                        font.weight: Font.DemiBold
+                                                    }
+                                                }
+                                                Label {
+                                                    Layout.fillWidth: true
+                                                    wrapMode: Text.WordWrap
+                                                    text: macPermRow.modelData.detail
+                                                    color: Theme.inkMuted
+                                                    font.pixelSize: Theme.caption
+                                                }
+                                            }
+                                            ActionButton {
+                                                objectName: macPermRow.modelData.buttonName
+                                                compact: true
+                                                implicitHeight: 34
+                                                primary: !macPermRow.modelData.granted
+                                                text: macPermRow.modelData.granted ? "查看设置" : "去授权"
+                                                onClicked: host.openMacDesktopPermissionSettings(macPermRow.modelData.kind)
+                                            }
+                                        }
+                                    }
+                                }
+                                Hint {
+                                    visible: !host.macScreenRecordingGranted || !host.macAccessibilityGranted
+                                    text: "点击「去授权」会自动向系统注册并直达对应设置页；若开关已开启仍提示未授权，请在设置页选中 Orbis Host 点减号移除后重新勾选。"
                                 }
                             }
                             Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 10 }

@@ -1,6 +1,7 @@
 #pragma once
 #include "HostBridgeOutput.h"
 #include "HostVersion.h"
+#include "MacDesktopPermissions.h"
 #include <QObject>
 #include <optional>
 #include <QJsonObject>
@@ -176,6 +177,8 @@ class HostController : public QObject {
     Q_PROPERTY(QString mcpDesktopMode READ mcpDesktopMode NOTIFY changed)
     Q_PROPERTY(int remoteDesktopActiveCount READ remoteDesktopActiveCount NOTIFY changed)
     Q_PROPERTY(bool mcpDesktopActive READ mcpDesktopActive NOTIFY changed)
+    Q_PROPERTY(bool macScreenRecordingGranted READ macScreenRecordingGranted NOTIFY macDesktopPermissionsChanged)
+    Q_PROPERTY(bool macAccessibilityGranted READ macAccessibilityGranted NOTIFY macDesktopPermissionsChanged)
 public:
     HostController(QString runtimeRoot, QString dataDir, QString hostStateDir, QString credentialDir = {}, bool automaticIntegrations = true, QObject *parent = nullptr);
     ~HostController() override;
@@ -329,6 +332,14 @@ public:
     QString mcpDesktopMode() const { return m_desktopControl.value("policy").toMap().value("mcpMode", QStringLiteral("full_control")).toString(); }
     int remoteDesktopActiveCount() const { return m_desktopControl.value("activeSessionsCount", 0).toInt(); }
     bool mcpDesktopActive() const { return m_desktopControl.value("mcpActive", false).toBool(); }
+    bool macScreenRecordingGranted() const { return m_macDesktopPermissions.screenRecording; }
+    bool macAccessibilityGranted() const { return m_macDesktopPermissions.accessibility; }
+    void setMacDesktopPermissionCallbacksForTest(
+        std::function<MacDesktopPermissionStatus()> probe,
+        std::function<bool(const QString &, const QUrl &)> opener) {
+        m_macPermissionProbe = std::move(probe);
+        m_macPermissionOpener = std::move(opener);
+    }
     Q_INVOKABLE void requestCode(const QString &email);
     Q_INVOKABLE void activate(const QString &email, const QString &code);
     Q_INVOKABLE void activateWithoutEmail();
@@ -460,6 +471,8 @@ public:
     Q_INVOKABLE void setRemoteDesktopAllowInput(bool allowInput);
     Q_INVOKABLE void setMcpDesktopMode(const QString &mode);
     Q_INVOKABLE void disconnectAllDesktopSessions();
+    Q_INVOKABLE void refreshMacDesktopPermissions();
+    Q_INVOKABLE bool openMacDesktopPermissionSettings(const QString &kind);
     Q_INVOKABLE void checkUpdates();
     Q_INVOKABLE void checkUpdatesIfStale();
     Q_INVOKABLE void checkAgentUpdatesIfStale();
@@ -540,6 +553,7 @@ signals:
     void githubStarChanged();
     void resourcesChanged();
     void tokenUsageChanged();
+    void macDesktopPermissionsChanged();
 private:
     friend class HostActivationTest;
     friend class HostQaActivationTest;
@@ -749,6 +763,9 @@ private:
     void applyGeminiMcpStatus(const QJsonObject &status);
     void applyDesktopControlStatus(const QJsonObject &status);
     QVariantMap m_desktopControl;
+    MacDesktopPermissionStatus m_macDesktopPermissions;
+    std::function<MacDesktopPermissionStatus()> m_macPermissionProbe;
+    std::function<bool(const QString &, const QUrl &)> m_macPermissionOpener;
     bool m_geminiMcpAdminRequested = false;
     bool m_geminiMcpElevated = false;
     bool m_geminiMcpAgentOrchestrationKnown = false;

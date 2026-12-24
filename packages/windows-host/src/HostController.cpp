@@ -267,6 +267,22 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
     m_agyVaultPool.setMaxThreadCount(1);
     m_githubStarPool.setMaxThreadCount(1);
     m_githubUrlOpener = [](const QUrl &url) { return QDesktopServices::openUrl(url); };
+    m_macPermissionProbe = []() { return queryMacDesktopPermissions(); };
+    m_macPermissionOpener = [](const QString &kind, const QUrl &) {
+        return requestAndOpenMacDesktopPermissionSettings(kind);
+    };
+#ifdef Q_OS_MACOS
+    m_macDesktopPermissions = queryMacDesktopPermissions();
+    if (qGuiApp) {
+        connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+            if (state == Qt::ApplicationActive) {
+                refreshMacDesktopPermissions();
+            }
+        });
+    }
+#else
+    m_macDesktopPermissions = {true, true};
+#endif
     m_githubStarNoticeTimer.setSingleShot(true);
     connect(&m_githubStarNoticeTimer, &QTimer::timeout, this, [this] {
         if (m_githubStarNotice.isEmpty()) return;
@@ -3648,6 +3664,35 @@ void HostController::disconnectAllDesktopSessions() {
         if (result.isObject()) applyDesktopControlStatus(result.toObject());
         setMessage("已断开全部远程桌面连接");
     });
+}
+void HostController::refreshMacDesktopPermissions() {
+    if (!m_macPermissionProbe) return;
+    const MacDesktopPermissionStatus previous = m_macDesktopPermissions;
+    const MacDesktopPermissionStatus next = m_macPermissionProbe();
+    if (next == previous) return;
+    const bool gained = (!previous.screenRecording && next.screenRecording)
+        || (!previous.accessibility && next.accessibility);
+    m_macDesktopPermissions = next;
+    emit macDesktopPermissionsChanged();
+    if (gained && m_bridgeReady) {
+        refreshDesktopControl(true);
+    }
+}
+bool HostController::openMacDesktopPermissionSettings(const QString &kind) {
+    const QUrl url = macDesktopPermissionSettingsUrl(kind);
+    if (!url.isValid()) return false;
+    const bool opened = m_macPermissionOpener ? m_macPermissionOpener(kind, url) : false;
+    refreshMacDesktopPermissions();
+    if (opened) {
+        if (kind == QLatin1String("screenRecording")) {
+            setMessage("已打开系统设置「屏幕录制」，勾选 Orbis Host 后重启应用即可生效");
+        } else if (kind == QLatin1String("accessibility")) {
+            setMessage("已打开系统设置「辅助功能」，勾选 Orbis Host 后将自动生效");
+        }
+    } else {
+        setMessage("无法打开 macOS 系统设置，请手动前往「隐私与安全性」授权");
+    }
+    return opened;
 }
 void HostController::exportDiagnostics() {
     const auto path = QFileDialog::getSaveFileName(nullptr, "导出诊断信息", QStandardPaths::writableLocation(QStandardPaths::DesktopLocation) + "/orbis-diagnostics.json", "JSON (*.json)");
