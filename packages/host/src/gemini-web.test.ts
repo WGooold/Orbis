@@ -192,7 +192,7 @@ describe("Gemini Web extension materialization", () => {
     expect(content).toContain("await sleep(250)");
     expect(content).toContain("stable >= 3");
     expect(content).toContain("PASSIVE_TURN");
-    expect(content).toContain("selectExecutionMode");
+    expect(content).toContain("isAgentRoute");
     expect(content).toContain("attachMcpMentions");
     expect(content).toContain("serializeTable");
     expect(content).toContain("data-math");
@@ -377,7 +377,7 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
       runtimeId: first.sessionId,
       chatUrl: firstChat,
       geminiChatId: "shared-thread",
-      model: "fast",
+      model: "helium",
       thinking: "high",
       entries: [{ data: { message: { clientMessageId: "optimistic-message-0049" } } }],
     });
@@ -613,20 +613,30 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     await finishTask(config.serverUrl, config.token, String(task1.id), "turn 1 done");
     await eventually(() => events.find(item => item.runtimeId === runtimeId && item.event.type === "command.result" && item.event.commandId === "cmd-default-turn" && item.event.status === "success"));
 
-    // Switch model to "pro", thinking to "high", mode to "chat", and custom MCP to "@Orbis Studio, @Orbis Dev Box"
+    // In task mode, /thinking is rejected because Gemini Web Agent/Task mode has no thinking effort control
+    expect(runtime.dispatchCommand(runtimeId, "cmd-thinking-blocked", { type: "slash.execute", name: "thinking", args: "high" })).toBe("handled");
+    await eventually(() => events.find(item =>
+      item.event.type === "command.result" &&
+      item.event.commandId === "cmd-thinking-blocked" &&
+      item.event.status === "failure" &&
+      item.event.error?.includes("任务模式本身不支持设置思考强度"),
+    ));
+    expect(runtime.directoryEntries()[0]?.thinkingLevel).toBeUndefined();
+
+    // Switch model to legacy alias "pro" (-> "carbon" / "Carbon"), switch mode to "chat", then set thinking to "high" and custom MCPs
     expect(runtime.dispatchCommand(runtimeId, "cmd-model", { type: "slash.execute", name: "model", args: "pro" })).toBe("handled");
     await eventually(() => events.find(item => item.event.type === "command.result" && item.event.commandId === "cmd-model" && item.event.status === "success"));
-    expect(runtime.dispatchCommand(runtimeId, "cmd-thinking", { type: "slash.execute", name: "thinking", args: "high" })).toBe("handled");
-    await eventually(() => events.find(item => item.event.type === "command.result" && item.event.commandId === "cmd-thinking" && item.event.status === "success"));
     expect(runtime.dispatchCommand(runtimeId, "cmd-mode", { type: "permissions.update", settingId: GEMINI_WEB_MODE_SETTING, value: "chat" })).toBe("handled");
     await eventually(() => events.find(item => item.event.type === "command.result" && item.event.commandId === "cmd-mode" && item.event.status === "success"));
+    expect(runtime.dispatchCommand(runtimeId, "cmd-thinking", { type: "slash.execute", name: "thinking", args: "high" })).toBe("handled");
+    await eventually(() => events.find(item => item.event.type === "command.result" && item.event.commandId === "cmd-thinking" && item.event.status === "success"));
     expect(runtime.dispatchCommand(runtimeId, "cmd-mcp", { type: "slash.execute", name: "mcp", args: "@Orbis Studio, @Orbis Dev Box" })).toBe("handled");
     await eventually(() => events.find(item => item.event.type === "command.result" && item.event.commandId === "cmd-mcp" && item.event.status === "success"));
 
     expect(runtime.directoryEntries()[0]).toMatchObject({
-      model: expect.objectContaining({ id: "pro", name: "Pro" }),
+      model: expect.objectContaining({ id: "carbon", name: "Carbon" }),
       thinkingLevel: "high",
-      modelSelection: { model: "pro", thinking: "high" },
+      modelSelection: { model: "carbon", thinking: "high" },
       permissionManagement: expect.objectContaining({
         summary: "对话模式 · @Orbis Studio @Orbis Dev Box",
       }),
@@ -638,7 +648,7 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     expect(task2).toMatchObject({
       prompt: "compare with @Orbis Dev Box logs",
       mode: "chat",
-      model: "pro",
+      model: "carbon",
       thinking: "high",
       mcpHandles: ["Orbis Studio"],
       inlineMcpHandles: ["Orbis Dev Box"],
@@ -899,5 +909,144 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     );
     expect(execCommandCalls).toBe(1);
     expect(simResult).toBe("@Orbis Dev Box 你好");
+    expect(contentSource).toContain("insertTextSingleShot");
+    expect(contentSource).toContain("extractAgentTurns");
+    expect(contentSource).toContain("scrapeConnectorsFromDom");
+    expect(contentSource).toContain("orbis-gemini-web-bar-host");
+  });
+
+  it("supports shared /agent Task mode across multiple workspaces, all-MCP attachment, real Helium/Neon/Carbon models, and bidirectional webpage cwd control", async () => {
+    const stateDir = await temporaryDirectory();
+    const { mkdir: fsMkdir } = await import("node:fs/promises");
+    const wsA = join(stateDir, "repo-alpha");
+    const wsB = join(stateDir, "repo-beta");
+    await fsMkdir(wsA, { recursive: true });
+    await fsMkdir(wsB, { recursive: true });
+
+    const { runtime, config } = await makeRuntime(stateDir, { hostName: "Orbis · Alpha" });
+    const events: Array<{ runtimeId: string; event: RuntimeEvent }> = [];
+    runtime.setEventSink((event, runtimeId) => events.push({ runtimeId, event }));
+
+    const agentUrl = CHAT_URL.replace(/\/app\/.+$/u, "/agent");
+
+    // Verify real model names Auto / Helium / Neon / Carbon + Low / Medium / High thinking
+    const initialCatalog = await runtime.sessionConfiguration(wsA);
+    expect(initialCatalog.models.map(m => ({ value: m.value, label: m.label }))).toEqual([
+      { value: "auto", label: "Auto" },
+      { value: "helium", label: "Helium" },
+      { value: "neon", label: "Neon" },
+      { value: "carbon", label: "Carbon" },
+    ]);
+    expect(initialCatalog.models[0]?.thinking.map(t => t.value)).toEqual(["auto", "low", "medium", "high"]);
+
+    // Heartbeat discovers multiple custom MCPs from /customize/connectors
+    await requestJson(config.serverUrl, config.token, "/api/ext/poll", "POST", {
+      activeTabs: 1,
+      hasGeminiTab: true,
+      activeChatUrls: [agentUrl],
+      availableMcps: ["Orbis Alpha", "Orbis Beta", "Custom Dev MCP"],
+      availableModels: [
+        { value: "auto", label: "Auto", description: "Adapts to your needs" },
+        { value: "helium", label: "Helium", description: "Everyday help" },
+        { value: "neon", label: "Neon", description: "Deeper analysis" },
+        { value: "carbon", label: "Carbon", description: "Code & complex work" },
+      ],
+      blockedReason: "",
+      account: "orbis-test@example.com",
+      extensionVersion: "1.2.0",
+    });
+
+    // Activate two different Task-mode workspaces and bind both to shared /agent URL without collision
+    const actA = await runtime.activate(
+      { type: "new", cwd: wsA },
+      { configuration: { permissions: { [GEMINI_WEB_MODE_SETTING]: "task", [GEMINI_WEB_MCP_SETTING]: "all" } } },
+    );
+    const idA = actA.sessionId!;
+
+    // Task mode omits thinking command from capabilities
+    const capA = [...events].reverse().find(item => item.runtimeId === idA && item.event.type === "runtime.capabilities");
+    expect(capA?.event.type).toBe("runtime.capabilities");
+    if (capA?.event.type === "runtime.capabilities") {
+      expect(capA.event.capabilities.commands.some(c => c.name === "thinking")).toBe(false);
+    }
+
+    runtime.dispatchCommand(idA, "turn-a1", { type: "user_message", text: "build alpha" });
+    const taskA1 = await pollUntilTask(config.serverUrl, config.token);
+    expect(taskA1).toMatchObject({
+      mode: "task",
+      thinking: "auto",
+      mcpHandles: ["Orbis Alpha", "Orbis Beta", "Custom Dev MCP"],
+      workspacePrefix: `[Orbis Workspace: ${wsA}]\n\n`,
+    });
+    await finishTask(config.serverUrl, config.token, String(taskA1.id), "alpha built", agentUrl);
+    await eventually(() => events.find(item => item.runtimeId === idA && item.event.type === "command.result" && item.event.commandId === "turn-a1" && item.event.status === "success"));
+
+    const actB = await runtime.activate({ type: "new", cwd: wsB });
+    const idB = actB.sessionId!;
+    runtime.dispatchCommand(idB, "turn-b1", { type: "user_message", text: "build beta" });
+    const taskB1 = await pollUntilTask(config.serverUrl, config.token);
+    expect(taskB1).toMatchObject({
+      mode: "task",
+      workspacePrefix: `[Orbis Workspace: ${wsB}]\n\n`,
+    });
+    await finishTask(config.serverUrl, config.token, String(taskB1.id), "beta built", agentUrl);
+    await eventually(() => events.find(item => item.runtimeId === idB && item.event.type === "command.result" && item.event.commandId === "turn-b1" && item.event.status === "success"));
+
+    // Switching back to Session A on shared /agent re-injects [Orbis Workspace: wsA]
+    runtime.dispatchCommand(idA, "turn-a2", { type: "user_message", text: "verify alpha" });
+    const taskA2 = await pollUntilTask(config.serverUrl, config.token);
+    expect(taskA2).toMatchObject({
+      chatUrl: agentUrl,
+      workspacePrefix: `[Orbis Workspace: ${wsA}]\n\n`,
+    });
+    await finishTask(config.serverUrl, config.token, String(taskA2.id), "alpha verified", agentUrl);
+    await eventually(() => events.find(item => item.runtimeId === idA && item.event.type === "command.result" && item.event.commandId === "turn-a2" && item.event.status === "success"));
+
+    // Bidirectional Webpage Workspace Control: browse local dir, read context, and switch workspace from webpage
+    const browseRes = await requestJson(config.serverUrl, config.token, `/api/ext/browse?path=${encodeURIComponent(stateDir)}`, "GET");
+    expect(browseRes.status).toBe(200);
+    const browseData = (browseRes.data as { browse: { path: string; directories: Array<{ name: string }> } }).browse;
+    expect(browseData.directories.map(d => d.name)).toEqual(expect.arrayContaining(["repo-alpha", "repo-beta"]));
+
+    const ctxBefore = await requestJson(config.serverUrl, config.token, `/api/ext/context?chatUrl=${encodeURIComponent(agentUrl)}`, "GET");
+    expect(ctxBefore.status).toBe(200);
+    expect((ctxBefore.data as { context: { cwd: string } }).context.cwd).toBe(wsA);
+
+    // Switch bound workspace on /agent from webpage to wsB and select two MCPs
+    const ctxUpdated = await requestJson(config.serverUrl, config.token, "/api/ext/context", "POST", {
+      chatUrl: agentUrl,
+      cwd: wsB,
+      mode: "task",
+      mcpAttachment: "Orbis Alpha, Custom Dev MCP",
+    });
+    expect(ctxUpdated.status).toBe(200);
+    expect((ctxUpdated.data as { context: { boundSessionId: string; cwd: string; resolvedMcps: string[] } }).context).toMatchObject({
+      boundSessionId: idB,
+      cwd: wsB,
+      resolvedMcps: ["Orbis Alpha", "Custom Dev MCP"],
+    });
+
+    // Reject relative cwd paths in /api/ext/context and /api/ext/browse
+    const relativeCtxRes = await requestJson(config.serverUrl, config.token, "/api/ext/context", "POST", {
+      chatUrl: agentUrl,
+      cwd: "relative/subpath",
+    });
+    expect(relativeCtxRes.status).toBe(400);
+    const relativeBrowseRes = await requestJson(config.serverUrl, config.token, "/api/ext/browse?path=relative%2Fsubpath", "GET");
+    expect(relativeBrowseRes.status).toBe(400);
+
+    // Passive turn on /agent routes directly into wsB's Orbis session!
+    const passiveOnAgent = await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: agentUrl,
+      userText: `@Orbis Alpha [Orbis Workspace: ${wsB}] direct agent question`,
+      thinkingText: "",
+      responseText: "direct agent answer in beta",
+    });
+    expect(passiveOnAgent.status).toBe(200);
+    const betaTranscript = await runtime.readTranscript({ sessionId: idB, cwd: wsB }, 20);
+    expect(betaTranscript?.messages.slice(-2)).toEqual([
+      { role: "user", text: "direct agent question" },
+      { role: "assistant", text: "direct agent answer in beta" },
+    ]);
   });
 });

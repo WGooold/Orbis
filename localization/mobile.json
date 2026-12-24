@@ -3019,5 +3019,12 @@
   "，进行中": ", in progress",
   "，重置 ": ", resets ",
   "：": ": ",
-  "：{0}": ": {0}"
+  "：{0}": ": {0}",
+  "任务模式不支持": "Unavailable in task mode",
+  "提及 @MCP": "Mention @MCP",
+  "插入": "Insert",
+  "点选要挂载到本条 Gemini Web 消息的电脑 MCP 工具": "Select computer MCP tools to attach to this Gemini Web message",
+  "选择 @MCP": "Select @MCP",
+  "已配对电脑 MCP": "Paired computer MCP",
+  "网页已发现 MCP": "Discovered web MCP"
 }

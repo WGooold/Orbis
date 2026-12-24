@@ -102,7 +102,12 @@ internal fun SessionModelConfigurationSheet(state: RemoteState, runtimeId: Strin
             presentation.selectionTitle?.let { title ->
                 Text(title, style = MaterialTheme.typography.labelMedium)
                 Text(runtime.model?.let(::modelLabel) ?: L10n.tr("未确认"), Modifier.testTag("session-selected-model"))
-                Text(runtime.thinkingLevel ?: L10n.tr("默认深度"))
+                val thinkingLabel = if (runtime.agentKind == GEMINI_WEB_KIND && runtime.thinkingLevel == null && commands.depthCommand() == null) {
+                    L10n.tr("任务模式不支持")
+                } else {
+                    runtime.thinkingLevel ?: L10n.tr("默认深度")
+                }
+                Text(thinkingLabel)
             }
             state.sessionConfigFailure(runtimeId)?.let { failure ->
                 Text(failure.message, color = MaterialTheme.colorScheme.error)

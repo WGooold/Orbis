@@ -4,11 +4,19 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { basename, extname, join } from "node:path";
+import { GEMINI_BOUND_URL_RE } from "./gemini-web-store.js";
+import type {
+  GeminiWebDirectoryBrowseResult,
+  GeminiWebMode,
+  GeminiWebModelChoice,
+  GeminiWebPageContextSnapshot,
+  GeminiWebPageContextUpdate,
+} from "./gemini-web-types.js";
 
 const execFileAsync = promisify(execFile);
 const MAX_JSON_BYTES = 1024 * 1024;
 const MAX_ARTIFACT_BYTES = 50 * 1024 * 1024;
-const GEMINI_CHAT_URL = /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]+(?:[/?#].*)?$/u;
+const GEMINI_CHAT_URL = GEMINI_BOUND_URL_RE;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 
 type TaskStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | "blocked";
@@ -68,6 +76,7 @@ export type GeminiWebExtensionHeartbeat = {
   readonly hasGeminiTab: boolean;
   readonly activeChatUrls: readonly string[];
   readonly availableMcps?: readonly string[] | undefined;
+  readonly availableModels?: readonly GeminiWebModelChoice[] | undefined;
   readonly blockedReason: string;
   readonly account: string;
   readonly extensionVersion: string;
@@ -78,6 +87,9 @@ export type GeminiWebBridgeOptions = {
   readonly onHeartbeat?: ((heartbeat: GeminiWebExtensionHeartbeat | undefined) => void) | undefined;
   readonly onProgress?: ((progress: GeminiWebBridgeProgress) => void) | undefined;
   readonly onPassiveTurn?: ((turn: GeminiWebPassiveTurn) => void | Promise<void>) | undefined;
+  readonly onGetWebContext?: ((chatUrl: string) => Promise<GeminiWebPageContextSnapshot>) | undefined;
+  readonly onUpdateWebContext?: ((update: GeminiWebPageContextUpdate) => Promise<GeminiWebPageContextSnapshot>) | undefined;
+  readonly onBrowseDirectory?: ((rawPath: string | undefined) => Promise<GeminiWebDirectoryBrowseResult>) | undefined;
 };
 export type GeminiWebBridgeTaskHandle = {
   readonly id: string;
@@ -107,6 +119,26 @@ function object(value: unknown): value is JsonRecord {
 }
 function text(value: unknown, maximum: number): string | undefined {
   return typeof value === "string" && value.length <= maximum ? value : undefined;
+}
+function parseAvailableModels(raw: unknown): GeminiWebModelChoice[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const result: GeminiWebModelChoice[] = [];
+  for (const item of raw) {
+    if (!object(item)) continue;
+    const value = text(item.value, 64)?.trim().toLowerCase();
+    const label = text(item.label, 64)?.trim();
+    const description = text(item.description, 160)?.trim();
+    if (!value || !label || !/^[a-z0-9._-]+$/u.test(value) || /[\r\n\0]/u.test(label) || seen.has(value)) continue;
+    seen.add(value);
+    result.push({
+      value,
+      label,
+      ...(description && !/[\r\n\0]/u.test(description) ? { description } : {}),
+    });
+    if (result.length >= 16) break;
+  }
+  return result;
 }
 function safeTokenEqual(candidate: string, expected: string): boolean {
   const left = createHash("sha256").update(candidate, "utf8").digest();
@@ -419,6 +451,50 @@ export class GeminiWebBridge {
         reply(res, 200, { ok: true, service: "gemini-web-bridge", port: this.#boundPort, extensionOnline: this.extensionHeartbeat !== undefined }, origin);
         return;
       }
+      if (req.method === "GET" && url.pathname === "/api/ext/context") {
+        if (!this.#options.onGetWebContext) {
+          reply(res, 501, { error: "context_unavailable" }, origin);
+          return;
+        }
+        const rawChatUrl = text(url.searchParams.get("chatUrl") ?? "", 4096) ?? "";
+        const snapshot = await this.#options.onGetWebContext(rawChatUrl);
+        reply(res, 200, { ok: true, context: snapshot }, origin);
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/ext/context") {
+        if (!this.#options.onUpdateWebContext) {
+          reply(res, 501, { error: "context_unavailable" }, origin);
+          return;
+        }
+        const body = await readJson(req);
+        const chatUrl = text(body.chatUrl, 4096);
+        const cwd = text(body.cwd, 4096);
+        const rawMode = body.mode;
+        const mode: GeminiWebMode | undefined = rawMode === "task" || rawMode === "chat" ? rawMode : undefined;
+        if (rawMode !== undefined && mode === undefined) {
+          reply(res, 400, { error: "invalid_mode" }, origin);
+          return;
+        }
+        const mcpAttachment = text(body.mcpAttachment, 512);
+        const snapshot = await this.#options.onUpdateWebContext({
+          ...(chatUrl !== undefined ? { chatUrl } : {}),
+          ...(cwd !== undefined ? { cwd } : {}),
+          ...(mode !== undefined ? { mode } : {}),
+          ...(mcpAttachment !== undefined ? { mcpAttachment } : {}),
+        });
+        reply(res, 200, { ok: true, context: snapshot }, origin);
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/api/ext/browse") {
+        if (!this.#options.onBrowseDirectory) {
+          reply(res, 501, { error: "browse_unavailable" }, origin);
+          return;
+        }
+        const rawPath = text(url.searchParams.get("path") ?? "", 4096) || undefined;
+        const listing = await this.#options.onBrowseDirectory(rawPath);
+        reply(res, 200, { ok: true, browse: listing }, origin);
+        return;
+      }
       if (req.method === "POST" && url.pathname === "/api/ext/poll") {
         const body = await readJson(req);
         const activeTabs = Number.isInteger(body.activeTabs) && Number(body.activeTabs) >= 0 && Number(body.activeTabs) <= 1000 ? Number(body.activeTabs) : 0;
@@ -426,14 +502,20 @@ export class GeminiWebBridge {
         const activeChatUrls = Array.isArray(body.activeChatUrls)
           ? body.activeChatUrls.filter((item): item is string => typeof item === "string" && item.length <= 4096 && /^https:\/\/gemini\.google\.com\//u.test(item)).slice(0, 100)
           : [];
-        const availableMcps = Array.isArray(body.availableMcps)
+        const parsedMcps = Array.isArray(body.availableMcps)
           ? [...new Set(body.availableMcps
               .filter((item): item is string => typeof item === "string")
               .map(item => item.replace(/^@+/u, "").trim())
               .filter(item => item.length > 0 && item.length <= 128 && !/[\r\n\0]/u.test(item)))].slice(0, 32)
           : [];
+        const availableMcps = parsedMcps.length > 0 || body.authoritativeMcps === true
+          ? parsedMcps
+          : (this.#heartbeat?.availableMcps ?? []);
+        const parsedModels = parseAvailableModels(body.availableModels);
+        const availableModels = parsedModels.length > 0 ? parsedModels : (this.#heartbeat?.availableModels ?? []);
         const heartbeat: GeminiWebExtensionHeartbeat = {
           at: Date.now(), activeTabs, hasGeminiTab, activeChatUrls, availableMcps,
+          ...(availableModels.length > 0 ? { availableModels } : {}),
           blockedReason: text(body.blockedReason, 128) ?? "", account: text(body.account, 256) ?? "",
           extensionVersion: text(body.extensionVersion, 64) ?? "",
         };

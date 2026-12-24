@@ -4,17 +4,22 @@ import { hostname } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { AgentSessionSummarySchema, ChatMessageSchema, RemoteSessionEntrySchema, type AgentSessionSummary, type ChatMessage, type RemoteContent, type RemoteSessionEntry } from "@orbis/protocol";
 import type { NativeTranscript } from "./bot-transcript.js";
-import type { GeminiWebMode } from "./gemini-web-types.js";
+import {
+  normalizeGeminiWebModelId,
+  normalizeGeminiWebThinkingLevel,
+  type GeminiWebMode,
+} from "./gemini-web-types.js";
 
 export const GEMINI_WEB_SESSION_PREFIX = "gemini-web:";
+export const SHARED_GEMINI_AGENT_CHAT_ID = "agent";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
-const GEMINI_URL = /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]+(?:[/?#].*)?$/u;
+export const GEMINI_BOUND_URL_RE = /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?(?:app\/[A-Za-z0-9_-]+|agent(?:\/[A-Za-z0-9_-]+)?)(?:[/?#].*)?$/u;
 const MAX_ENTRIES = 100_000;
 
 export type GeminiWebSession = {
   readonly sessionId: string;
   readonly runtimeId: string;
-  readonly cwd: string;
+  cwd: string;
   readonly createdAt: number;
   modifiedAt: number;
   entries: RemoteSessionEntry[];
@@ -60,9 +65,16 @@ export function geminiChatIdFromUrl(raw: string): string | undefined {
   try {
     const url = new URL(raw);
     if (url.protocol !== "https:" || url.hostname !== "gemini.google.com") return undefined;
-    const match = /^\/(?:u\/\d+\/)?app\/([A-Za-z0-9_-]+)(?:\/|$)/u.exec(url.pathname);
-    return match?.[1];
+    const appMatch = /^\/(?:u\/\d+\/)?app\/([A-Za-z0-9_-]+)(?:\/|$)/u.exec(url.pathname);
+    if (appMatch?.[1]) return appMatch[1];
+    const agentSubMatch = /^\/(?:u\/\d+\/)?agent\/([A-Za-z0-9_-]+)(?:\/|$)/u.exec(url.pathname);
+    if (agentSubMatch?.[1]) return `agent:${agentSubMatch[1]}`;
+    if (/^\/(?:u\/\d+\/)?agent\/?$/u.test(url.pathname)) return SHARED_GEMINI_AGENT_CHAT_ID;
+    return undefined;
   } catch { return undefined; }
+}
+export function isSharedGeminiAgentChatId(chatId: string | undefined): boolean {
+  return chatId === SHARED_GEMINI_AGENT_CHAT_ID;
 }
 function stringField(value: unknown, maximum: number): string | undefined {
   return typeof value === "string" && value.length <= maximum ? value : undefined;
@@ -83,7 +95,7 @@ function parseStored(value: unknown): GeminiWebSession | undefined {
   } catch { return undefined; }
   const chatUrl = stringField(value.chatUrl, 4096);
   const geminiChatId = stringField(value.geminiChatId, 256);
-  if (chatUrl !== undefined && (!GEMINI_URL.test(chatUrl) || geminiChatIdFromUrl(chatUrl) !== geminiChatId)) return undefined;
+  if (chatUrl !== undefined && (!GEMINI_BOUND_URL_RE.test(chatUrl) || geminiChatIdFromUrl(chatUrl) !== geminiChatId)) return undefined;
   if (chatUrl === undefined && geminiChatId !== undefined) return undefined;
   const name = stringField(value.name, 256);
   const workspacePromptCwd = stringField(value.workspacePromptCwd, 4096);
@@ -98,8 +110,8 @@ function parseStored(value: unknown): GeminiWebSession | undefined {
     modifiedAt: value.modifiedAt,
     archived: value.archived,
     entries,
-    model: value.model.slice(0, 1024),
-    thinking: value.thinking.slice(0, 64),
+    model: normalizeGeminiWebModelId(value.model.slice(0, 1024)),
+    thinking: normalizeGeminiWebThinkingLevel(value.thinking.slice(0, 64)),
     mode,
     mcpAttachment,
     ...(chatUrl === undefined ? {} : { chatUrl, geminiChatId }),
@@ -244,8 +256,8 @@ export class GeminiWebSessionStore {
         modifiedAt: now,
         entries: [],
         archived: false,
-        model: configuration?.model ?? "auto",
-        thinking: configuration?.thinking ?? "auto",
+        model: normalizeGeminiWebModelId(configuration?.model),
+        thinking: normalizeGeminiWebThinkingLevel(configuration?.thinking),
         mode: configuration?.mode === "chat" ? "chat" : "task",
         mcpAttachment: configuration?.mcpAttachment?.trim() || "current",
       };
@@ -265,6 +277,39 @@ export class GeminiWebSessionStore {
     });
   }
 
+  async updateCwd(sessionId: string, nextCwd: string): Promise<GeminiWebSession> {
+    if (!isAbsolute(nextCwd) || nextCwd.length > 4096) throw new Error("cwd_missing");
+    const resolved = resolve(nextCwd);
+    return this.update(sessionId, session => {
+      if (!sameWorkspacePath(session.cwd, resolved)) {
+        session.cwd = resolved;
+        delete session.workspacePromptCwd;
+      }
+    });
+  }
+
+  async recentWorkspaces(limit = 12): Promise<string[]> {
+    return this.#serialize(async () => {
+      const all = await this.#listUnsafe();
+      const ordered = [
+        ...all.filter(item => !item.archived),
+        ...all.filter(item => item.archived),
+      ];
+      const seen = new Set<string>();
+      const result: string[] = [];
+      for (const session of ordered) {
+        if (!session.cwd || !isAbsolute(session.cwd)) continue;
+        const resolved = resolve(session.cwd);
+        const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        result.push(resolved);
+        if (result.length >= limit) break;
+      }
+      return result;
+    });
+  }
+
   async setArchived(sessionId: string, archived: boolean): Promise<void> {
     await this.update(sessionId, session => { session.archived = archived; });
   }
@@ -279,9 +324,11 @@ export class GeminiWebSessionStore {
         delete session.workspacePromptCwd;
       } else {
         const chatId = geminiChatIdFromUrl(chatUrl);
-        if (!chatId || !GEMINI_URL.test(chatUrl)) throw new Error("invalid_gemini_chat_url");
-        const owner = (await this.#listUnsafe()).find(candidate => candidate.sessionId !== sessionId && candidate.geminiChatId === chatId);
-        if (owner) throw new Error("gemini_chat_already_bound");
+        if (!chatId || !GEMINI_BOUND_URL_RE.test(chatUrl)) throw new Error("invalid_gemini_chat_url");
+        if (!isSharedGeminiAgentChatId(chatId)) {
+          const owner = (await this.#listUnsafe()).find(candidate => candidate.sessionId !== sessionId && candidate.geminiChatId === chatId);
+          if (owner) throw new Error("gemini_chat_already_bound");
+        }
         session.chatUrl = chatUrl;
         session.geminiChatId = chatId;
       }
@@ -291,10 +338,36 @@ export class GeminiWebSessionStore {
     });
   }
 
-  async findByChatUrl(chatUrl: string): Promise<GeminiWebSession | undefined> {
+  async findByChatUrl(chatUrl: string, preferredSessionId?: string): Promise<GeminiWebSession | undefined> {
     const chatId = geminiChatIdFromUrl(chatUrl);
     if (!chatId) return undefined;
-    return this.#serialize(async () => (await this.#listUnsafe()).find(session => session.geminiChatId === chatId));
+    return this.#serialize(async () => {
+      const all = await this.#listUnsafe();
+      if (isSharedGeminiAgentChatId(chatId)) {
+        if (preferredSessionId) {
+          const preferred = all.find(session =>
+            session.sessionId === preferredSessionId &&
+            !session.archived &&
+            (session.geminiChatId === chatId || session.mode === "task"),
+          );
+          if (preferred) return preferred;
+        }
+        return all.find(session => !session.archived && session.geminiChatId === chatId);
+      }
+      return all.find(session => session.geminiChatId === chatId);
+    });
+  }
+
+  async findLatestForWorkspace(cwd: string, mode?: GeminiWebMode): Promise<GeminiWebSession | undefined> {
+    if (!isAbsolute(cwd) || cwd.length > 4096) return undefined;
+    return this.#serialize(async () => {
+      const all = await this.#listUnsafe();
+      return all.find(session =>
+        !session.archived &&
+        sameWorkspacePath(session.cwd, cwd) &&
+        (mode === undefined || session.mode === mode),
+      );
+    });
   }
 
   async appendMessages(sessionId: string, messages: readonly ChatMessage[]): Promise<GeminiWebSession> {

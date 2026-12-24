@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
-import { extname, isAbsolute, relative, resolve, sep } from "node:path";
+import { readdir, readFile, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   RecoverableSessionSource,
   SessionSyncPreparer,
@@ -29,32 +30,53 @@ import {
   defaultComputerMcpHandle,
   GEMINI_WEB_MCP_SETTING,
   GEMINI_WEB_MODE_SETTING,
+  normalizeGeminiWebModelId,
+  normalizeGeminiWebThinkingLevel,
   type GeminiMcpToolCallEvent,
+  type GeminiWebDirectoryBrowseResult,
   type GeminiWebMode,
+  type GeminiWebModelChoice,
+  type GeminiWebPageContextSnapshot,
+  type GeminiWebPageContextUpdate,
   type GeminiWebRuntimeOptions,
 } from "./gemini-web-types.js";
 import { GeminiWebBridge, openChromeTab, type GeminiWebBridgeProgress, type GeminiWebBridgeTaskResult, type GeminiWebPassiveTurn } from "./gemini-web-bridge.js";
 import { materializeGeminiWebExtension } from "./gemini-web-extension.js";
-import { geminiChatIdFromUrl, GeminiWebSessionStore, type GeminiWebSession } from "./gemini-web-store.js";
+import {
+  GEMINI_BOUND_URL_RE,
+  geminiChatIdFromUrl,
+  GeminiWebSessionStore,
+  isSharedGeminiAgentChatId,
+  type GeminiWebSession,
+} from "./gemini-web-store.js";
 import type { NativeTranscript } from "./bot-transcript.js";
 import { exitViewCapability, matchesViewExit } from "./shared-session-view.js";
 import { localHostname } from "./sessions.js";
 
-const MODELS = [
-  { value: "auto", label: "Auto" },
-  { value: "fast", label: "Fast" },
-  { value: "thinking", label: "Thinking" },
-  { value: "pro", label: "Pro" },
+const DEFAULT_MODELS: readonly GeminiWebModelChoice[] = [
+  { value: "auto", label: "Auto", description: "Adapts to your needs" },
+  { value: "helium", label: "Helium", description: "Everyday help" },
+  { value: "neon", label: "Neon", description: "Deeper analysis" },
+  { value: "carbon", label: "Carbon", description: "Code & complex work" },
 ] as const;
 const THINKING = [
   { value: "auto", label: "默认" },
-  { value: "standard", label: "标准" },
-  { value: "high", label: "深度" },
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
 ] as const;
 const MODES = [
   { value: "task", label: "任务模式" },
   { value: "chat", label: "对话模式" },
 ] as const;
+
+function isCompatibleModeChatUrl(url: string | undefined, mode: GeminiWebMode): boolean {
+  if (!url) return false;
+  const chatId = geminiChatIdFromUrl(url);
+  if (!chatId) return false;
+  const isAgentUrl = isSharedGeminiAgentChatId(chatId) || chatId.startsWith("agent:");
+  return mode === "task" ? isAgentUrl : !isAgentUrl;
+}
 
 function mcpComparisonKey(value: string): string {
   return value.replace(/^@+/u, "").replace(/[·•\-_:]+/gu, " ").replace(/\s+/gu, " ").trim().toLowerCase();
@@ -183,6 +205,9 @@ export class GeminiWebRuntime implements AgentBackend {
   #toolHostId: string;
   #status: GeminiWebAttach = { state: "disabled", reason: "Gemini Web 未启用" };
   #availableMcpsKey = "";
+  #availableModelsKey = "";
+  #activeAgentSessionId: string | undefined;
+  #lastAgentPromptSessionId: string | undefined;
 
   onStatusChange?: ((status: GeminiWebAttach) => void) | undefined;
   onCatalogChange?: (() => void) | undefined;
@@ -205,6 +230,9 @@ export class GeminiWebRuntime implements AgentBackend {
       onHeartbeat: () => this.#refreshStatus(),
       onProgress: progress => this.#onProgress(progress),
       onPassiveTurn: turn => this.#onPassiveTurn(turn),
+      onGetWebContext: rawChatUrl => this.#getWebContext(rawChatUrl),
+      onUpdateWebContext: update => this.#updateWebContext(update),
+      onBrowseDirectory: rawPath => this.#browseDirectory(rawPath),
     });
   }
 
@@ -340,6 +368,7 @@ export class GeminiWebRuntime implements AgentBackend {
   async sessionConfiguration(cwd: string): Promise<SessionConfigurationCatalog> {
     if (!this.isReady()) throw new Error("Gemini Web runtime is not started");
     if (!isAbsolute(cwd) || cwd.length > 4096) throw new Error("cwd_missing");
+    const models = this.#availableModels();
     return {
       binding: "geminiWeb:defaults",
       defaults: {
@@ -350,7 +379,7 @@ export class GeminiWebRuntime implements AgentBackend {
           [GEMINI_WEB_MCP_SETTING]: "current",
         },
       },
-      models: MODELS.map(model => ({
+      models: models.map(model => ({
         value: model.value,
         label: model.label,
         thinking: THINKING.map(choice => ({ ...choice })),
@@ -382,12 +411,13 @@ export class GeminiWebRuntime implements AgentBackend {
         }
       }
     }
+    const models = this.#availableModels();
     let session: GeminiWebSession;
     if (target.type === "new") {
       const catalog = await this.sessionConfiguration(target.cwd);
-      const selectedModel = context?.configuration?.model ?? catalog.defaults.model ?? "auto";
-      const selectedThinking = context?.configuration?.thinking ?? catalog.defaults.thinking ?? "auto";
-      if (!MODELS.some(model => model.value === selectedModel)) throw new Error("Unknown Gemini Web model");
+      const selectedModel = normalizeGeminiWebModelId(context?.configuration?.model ?? catalog.defaults.model ?? "auto");
+      const selectedThinking = normalizeGeminiWebThinkingLevel(context?.configuration?.thinking ?? catalog.defaults.thinking ?? "auto");
+      if (!models.some(model => model.value === selectedModel)) throw new Error("Unknown Gemini Web model");
       if (!THINKING.some(level => level.value === selectedThinking)) throw new Error("Unknown Gemini Web thinking level");
       session = await this.#store.create(target.cwd, {
         model: selectedModel,
@@ -409,13 +439,15 @@ export class GeminiWebRuntime implements AgentBackend {
     if (context?.configuration) {
       let dirty = false;
       if (context.configuration.model !== undefined) {
-        if (!MODELS.some(model => model.value === context.configuration?.model)) throw new Error("Unknown Gemini Web model");
-        active.session.model = context.configuration.model;
+        const normalizedModel = normalizeGeminiWebModelId(context.configuration.model);
+        if (!models.some(model => model.value === normalizedModel)) throw new Error("Unknown Gemini Web model");
+        active.session.model = normalizedModel;
         dirty = true;
       }
       if (context.configuration.thinking !== undefined) {
-        if (!THINKING.some(level => level.value === context.configuration?.thinking)) throw new Error("Unknown Gemini Web thinking level");
-        active.session.thinking = context.configuration.thinking;
+        const normalizedThinking = normalizeGeminiWebThinkingLevel(context.configuration.thinking);
+        if (!THINKING.some(level => level.value === normalizedThinking)) throw new Error("Unknown Gemini Web thinking level");
+        active.session.thinking = normalizedThinking;
         dirty = true;
       }
       if (configuredMode !== undefined && active.session.mode !== configuredMode) {
@@ -427,6 +459,9 @@ export class GeminiWebRuntime implements AgentBackend {
         dirty = true;
       }
       if (dirty) await this.#persistActive(active);
+    }
+    if (active.session.mode === "task") {
+      this.#activeAgentSessionId = active.session.sessionId;
     }
     this.announce(active.session.runtimeId);
     return { sessionId: session.sessionId, spawnMode: "headless" };
@@ -493,6 +528,7 @@ export class GeminiWebRuntime implements AgentBackend {
             return "handled";
           }
           active.session.mode = nextMode;
+          if (nextMode === "task") this.#activeAgentSessionId = active.session.sessionId;
           void this.#persistActive(active)
             .then(() => {
               this.announce(runtimeId);
@@ -521,8 +557,10 @@ export class GeminiWebRuntime implements AgentBackend {
       }
       case "slash.execute": {
         if (command.name === "model") {
+          const normalizedArg = normalizeGeminiWebModelId(command.args);
           const rawArg = command.args.trim().toLowerCase();
-          const chosen = MODELS.find(item => item.value === rawArg || item.label.toLowerCase() === rawArg);
+          const models = this.#availableModels();
+          const chosen = models.find(item => item.value === normalizedArg || item.value === rawArg || item.label.toLowerCase() === rawArg);
           if (!chosen) {
             this.#commandResult(active, commandId, false, "failure", `Unknown Gemini Web model: ${command.args}`);
             return "handled";
@@ -537,8 +575,13 @@ export class GeminiWebRuntime implements AgentBackend {
           return "handled";
         }
         if (command.name === "thinking") {
+          if (active.session.mode !== "chat") {
+            this.#commandResult(active, commandId, false, "failure", "任务模式本身不支持设置思考强度（仅对话模式支持）");
+            return "handled";
+          }
+          const normalizedArg = normalizeGeminiWebThinkingLevel(command.args);
           const rawArg = command.args.trim().toLowerCase();
-          const chosen = THINKING.find(item => item.value === rawArg || item.label.toLowerCase() === rawArg);
+          const chosen = THINKING.find(item => item.value === normalizedArg || item.value === rawArg || item.label.toLowerCase() === rawArg);
           if (!chosen) {
             this.#commandResult(active, commandId, false, "failure", `Unknown Gemini Web thinking level: ${command.args}`);
             return "handled";
@@ -567,6 +610,7 @@ export class GeminiWebRuntime implements AgentBackend {
             return "handled";
           }
           active.session.mode = nextMode;
+          if (nextMode === "task") this.#activeAgentSessionId = active.session.sessionId;
           void this.#persistActive(active)
             .then(() => {
               this.announce(runtimeId);
@@ -579,12 +623,12 @@ export class GeminiWebRuntime implements AgentBackend {
           const rawArg = command.args.trim();
           if (!rawArg || rawArg.toLowerCase() === "status") {
             const resolved = this.#resolveMcpHandles(active.session.mcpAttachment);
-            const discovered = this.#bridge.extensionHeartbeat?.availableMcps ?? [];
+            const discovered = this.#allKnownCustomMcps();
             const summary = [
               `MCP 附带策略：${active.session.mcpAttachment}`,
               `生效 MCP：${resolved.length > 0 ? resolved.map(h => `@${h}`).join(", ") : "无"}`,
               `当前电脑默认 MCP：${this.#hostMcpHandle() ? `@${this.#hostMcpHandle()}` : "未配置"}`,
-              `网页已发现 MCP：${discovered.length > 0 ? discovered.map(h => `@${h}`).join(", ") : "暂无"}`,
+              `已接入全部 MCP：${discovered.length > 0 ? discovered.map(h => `@${h}`).join(", ") : "暂无"}`,
             ].join("\n");
             void this.#appendAssistant(active, summary, "")
               .then(() => this.#commandResult(active, commandId, true, "success"))
@@ -593,7 +637,7 @@ export class GeminiWebRuntime implements AgentBackend {
           }
           const nextMcp = this.#normalizeMcpSetting(rawArg);
           if (!nextMcp) {
-            this.#commandResult(active, commandId, false, "failure", "无效的 MCP 配置，支持 current、none 或指定 MCP 名称（如 @Orbis Workstation）");
+            this.#commandResult(active, commandId, false, "failure", "无效的 MCP 配置，支持 current、all、none 或指定 MCP 名称（支持逗号分隔多选）");
             return "handled";
           }
           active.session.mcpAttachment = nextMcp;
@@ -624,10 +668,11 @@ export class GeminiWebRuntime implements AgentBackend {
             return object(message) && ToolSummarySchema.safeParse(message.toolSummary).success;
           }).length;
           const resolvedMcps = this.#resolveMcpHandles(active.session.mcpAttachment);
+          const thinkingInfo = active.session.mode === "chat" ? active.session.thinking : "任务模式不支持";
           const diagnostic = [
             `Gemini Web bridge: ${this.status().state}`,
             `Mode: ${active.session.mode === "chat" ? "对话模式 (chat)" : "任务模式 (task)"}`,
-            `Model: ${active.session.model} (thinking: ${active.session.thinking})`,
+            `Model: ${active.session.model} (thinking: ${thinkingInfo})`,
             `Attached MCP: ${resolvedMcps.length > 0 ? resolvedMcps.map(h => `@${h}`).join(", ") : "none"}`,
             `Chat URL: ${active.session.chatUrl ?? "未绑定"}`,
             `Verified MCP tool calls: ${toolCount}`,
@@ -781,8 +826,28 @@ export class GeminiWebRuntime implements AgentBackend {
     return active;
   }
 
+  #availableModels(): GeminiWebModelChoice[] {
+    const live = this.#bridge.extensionHeartbeat?.availableModels ?? [];
+    if (live.length === 0) return [...DEFAULT_MODELS];
+    const byId = new Map<string, GeminiWebModelChoice>();
+    for (const item of DEFAULT_MODELS) byId.set(item.value, item);
+    for (const item of live) {
+      const normalized = normalizeGeminiWebModelId(item.value);
+      byId.set(normalized, {
+        value: normalized,
+        label: item.label,
+        ...(item.description ? { description: item.description } : byId.get(normalized)?.description ? { description: byId.get(normalized)!.description } : {}),
+      });
+    }
+    return [...byId.values()];
+  }
+
   #hostMcpHandle(): string {
-    return defaultComputerMcpHandle(this.#options.getHostName?.() || localHostname());
+    const raw = defaultComputerMcpHandle(this.#options.getHostName?.() || localHostname());
+    if (!raw) return "";
+    const key = mcpComparisonKey(raw);
+    const liveMatch = (this.#bridge.extensionHeartbeat?.availableMcps ?? []).find(item => mcpComparisonKey(item) === key);
+    return liveMatch ? liveMatch.replace(/^@+/u, "").trim() : raw;
   }
 
   #envMcpHandles(): string[] {
@@ -792,14 +857,37 @@ export class GeminiWebRuntime implements AgentBackend {
       .filter(Boolean);
   }
 
+  #allKnownCustomMcps(): string[] {
+    const seen = new Set<string>();
+    const result: string[] = [];
+    const candidates = [
+      ...(this.#bridge.extensionHeartbeat?.availableMcps ?? []),
+      ...this.#envMcpHandles(),
+      this.#hostMcpHandle(),
+    ];
+    for (const raw of candidates) {
+      const cleaned = raw.replace(/^@+/u, "").replace(/\s+/gu, " ").trim();
+      const key = mcpComparisonKey(cleaned);
+      if (!cleaned || !key || seen.has(key)) continue;
+      seen.add(key);
+      result.push(cleaned);
+    }
+    return result;
+  }
+
+  #canonicalizeMcpHandle(raw: string): string {
+    const cleaned = raw.replace(/^@+/u, "").replace(/\s+/gu, " ").trim();
+    const key = mcpComparisonKey(cleaned);
+    if (!key) return cleaned;
+    return this.#allKnownCustomMcps().find(candidate => mcpComparisonKey(candidate) === key) ?? cleaned;
+  }
+
   #knownMcpHandles(mcpAttachment: string): string[] {
     const seen = new Set<string>();
     const result: string[] = [];
     const candidates = [
+      ...this.#allKnownCustomMcps(),
       ...this.#resolveMcpHandles(mcpAttachment),
-      this.#hostMcpHandle(),
-      ...(this.#bridge.extensionHeartbeat?.availableMcps ?? []),
-      ...this.#envMcpHandles(),
     ];
     for (const raw of candidates) {
       const cleaned = raw.replace(/^@+/u, "").replace(/\s+/gu, " ").trim();
@@ -827,7 +915,7 @@ export class GeminiWebRuntime implements AgentBackend {
     ORBIS_HANDLE_INLINE_RE.lastIndex = 0;
     let inlineMatch: RegExpExecArray | null;
     while ((inlineMatch = ORBIS_HANDLE_INLINE_RE.exec(text)) !== null) {
-      const captured = inlineMatch[1]?.replace(/[·•\-_]+/gu, " ").replace(/\s+/gu, " ").trim() ?? "";
+      const captured = this.#canonicalizeMcpHandle(inlineMatch[1]?.replace(/[·•\-_]+/gu, " ").replace(/\s+/gu, " ").trim() ?? "");
       const key = mcpComparisonKey(captured);
       if (!captured || !key || seen.has(key)) continue;
       seen.add(key);
@@ -841,11 +929,12 @@ export class GeminiWebRuntime implements AgentBackend {
     if (!trimmed || trimmed.length > 512 || /[\r\n\0]/u.test(trimmed)) return undefined;
     const lower = trimmed.toLowerCase();
     if (lower === "current" || lower === "default" || trimmed === "当前电脑") return "current";
+    if (lower === "all" || trimmed === "全部" || trimmed === "所有" || trimmed === "全部已接入" || trimmed === "全部已接入 MCP") return "all";
     if (lower === "none" || lower === "off" || trimmed === "不附带" || trimmed === "无") return "none";
     const handles: string[] = [];
     const seen = new Set<string>();
     for (const part of trimmed.split(/[,，;]+/u)) {
-      const cleaned = part.trim().replace(/^@+/u, "").replace(/\s+/gu, " ").trim();
+      const cleaned = this.#canonicalizeMcpHandle(part.trim());
       if (!cleaned) continue;
       if (cleaned.length > 128) return undefined;
       const key = mcpComparisonKey(cleaned);
@@ -859,16 +948,18 @@ export class GeminiWebRuntime implements AgentBackend {
   #resolveMcpHandles(mcpAttachment: string): string[] {
     const normalized = this.#normalizeMcpSetting(mcpAttachment) ?? "current";
     if (normalized === "none") return [];
+    if (normalized === "all") return this.#allKnownCustomMcps();
     if (normalized === "current") {
       const hostHandle = this.#hostMcpHandle();
       return hostHandle ? [hostHandle] : [];
     }
-    return normalized.split(",").map(item => item.trim()).filter(Boolean);
+    return normalized.split(",").map(item => this.#canonicalizeMcpHandle(item.trim())).filter(Boolean);
   }
 
   #mcpOptions(currentValue = "current"): Array<{ value: string; label: string; description?: string }> {
     const hostHandle = this.#hostMcpHandle();
     const hostKey = hostHandle ? mcpComparisonKey(hostHandle) : "";
+    const allMcps = this.#allKnownCustomMcps();
     const options: Array<{ value: string; label: string; description?: string }> = [
       {
         value: "current",
@@ -876,10 +967,15 @@ export class GeminiWebRuntime implements AgentBackend {
       },
     ];
     const seenValues = new Set<string>(["current", "none"]);
+    if (allMcps.length >= 2) {
+      options.push({
+        value: "all",
+        label: `全部已接入 MCP (${allMcps.map(item => `@${item}`).join(", ")})`,
+      });
+      seenValues.add("all");
+    }
     const seenKeys = new Set<string>(hostKey ? [hostKey] : []);
-    const discovered = [...(this.#bridge.extensionHeartbeat?.availableMcps ?? []), ...this.#envMcpHandles()];
-    for (const candidate of discovered) {
-      const cleaned = candidate.replace(/^@+/u, "").trim();
+    for (const cleaned of allMcps) {
       const key = mcpComparisonKey(cleaned);
       if (!cleaned || !key || seenKeys.has(key) || seenValues.has(cleaned)) continue;
       seenKeys.add(key);
@@ -889,10 +985,12 @@ export class GeminiWebRuntime implements AgentBackend {
     options.push({ value: "none", label: "不附带 MCP" });
     const normalizedCurrent = this.#normalizeMcpSetting(currentValue) ?? "current";
     if (!seenValues.has(normalizedCurrent)) {
-      const label = normalizedCurrent
-        .split(",")
-        .map(part => `@${part.trim().replace(/^@+/u, "")}`)
-        .join(", ");
+      const label = normalizedCurrent === "all"
+        ? "全部已接入 MCP"
+        : normalizedCurrent
+            .split(",")
+            .map(part => `@${part.trim().replace(/^@+/u, "")}`)
+            .join(", ");
       options.splice(options.length - 1, 0, { value: normalizedCurrent, label });
     }
     return options;
@@ -933,78 +1031,84 @@ export class GeminiWebRuntime implements AgentBackend {
   }
 
   #capabilities(active: ActiveSession): RuntimeCapabilities {
-    const model = MODELS.find(item => item.value === active.session.model) ?? MODELS[0];
-    const thinking = THINKING.find(item => item.value === active.session.thinking) ?? THINKING[0];
+    const models = this.#availableModels();
+    const normalizedModel = normalizeGeminiWebModelId(active.session.model);
+    const normalizedThinking = normalizeGeminiWebThinkingLevel(active.session.thinking);
+    const model = models.find(item => item.value === normalizedModel) ?? models[0]!;
+    const thinking = THINKING.find(item => item.value === normalizedThinking) ?? THINKING[0];
     const mode = MODES.find(item => item.value === active.session.mode) ?? MODES[0];
     const normalizedMcp = this.#normalizeMcpSetting(active.session.mcpAttachment) ?? "current";
     const resolvedMcps = this.#resolveMcpHandles(normalizedMcp);
     const mcpLabel = resolvedMcps.length > 0 ? resolvedMcps.map(item => `@${item}`).join(" ") : "不附带";
-    return {
-      commands: [
-        exitViewCapability(active.viewGeneration),
-        {
-          name: "model",
-          description: `切换模型（当前 ${model.label}）`,
-          source: "builtin",
-          argument: {
-            kind: "select",
-            required: true,
-            options: MODELS.map(item => ({
-              value: item.value,
-              label: item.label,
-              ...(item.value === active.session.model ? { description: "当前设置" } : {}),
-            })),
-          },
+    const commands: RuntimeCapabilities["commands"] = [
+      exitViewCapability(active.viewGeneration),
+      {
+        name: "model",
+        description: `切换模型（当前 ${model.label}）`,
+        source: "builtin",
+        argument: {
+          kind: "select",
+          required: true,
+          options: models.map(item => ({
+            value: item.value,
+            label: item.label,
+            ...(item.value === normalizedModel ? { description: "当前设置" } : item.description ? { description: item.description } : {}),
+          })),
         },
-        {
-          name: "thinking",
-          description: `切换思考深度（当前 ${thinking.label}）`,
-          source: "builtin",
-          argument: {
-            kind: "select",
-            required: true,
-            options: THINKING.map(item => ({
-              value: item.value,
-              label: item.label,
-              ...(item.value === active.session.thinking ? { description: "当前设置" } : {}),
-            })),
-          },
+      },
+      ...(active.session.mode === "chat" ? [{
+        name: "thinking",
+        description: `切换思考深度（当前 ${thinking.label}）`,
+        source: "builtin" as const,
+        argument: {
+          kind: "select" as const,
+          required: true,
+          options: THINKING.map(item => ({
+            value: item.value,
+            label: item.label,
+            ...(item.value === normalizedThinking ? { description: "当前设置" } : {}),
+          })),
         },
-        {
-          name: "mode",
-          description: `切换执行模式（当前 ${mode.label}）`,
-          source: "builtin",
-          argument: {
-            kind: "select",
-            required: true,
-            options: MODES.map(item => ({
-              value: item.value,
-              label: item.label,
-              ...(item.value === active.session.mode ? { description: "当前设置" } : {}),
-            })),
-          },
+      }] : []),
+      {
+        name: "mode",
+        description: `切换执行模式（当前 ${mode.label}）`,
+        source: "builtin",
+        argument: {
+          kind: "select",
+          required: true,
+          options: MODES.map(item => ({
+            value: item.value,
+            label: item.label,
+            ...(item.value === active.session.mode ? { description: "当前设置" } : {}),
+          })),
         },
-        {
-          name: "mcp",
-          description: `设置附带 MCP（当前 ${mcpLabel}）`,
-          source: "builtin",
-          argument: {
-            kind: "select",
-            required: false,
-            options: this.#mcpOptions(normalizedMcp).map(item => ({
-              ...item,
-              ...(item.value === normalizedMcp ? { description: "当前设置" } : {}),
-            })),
-          },
+      },
+      {
+        name: "mcp",
+        description: `设置附带 MCP（当前 ${mcpLabel}）`,
+        source: "builtin",
+        argument: {
+          kind: "select",
+          required: false,
+          options: this.#mcpOptions(normalizedMcp).map(item => ({
+            ...item,
+            ...(item.value === normalizedMcp ? { description: "当前设置" } : {}),
+          })),
         },
-        { name: "new", description: "解绑当前 Gemini Web 网页会话", source: "builtin" },
-        { name: "status", description: "查看 Gemini Web 桥接状态", source: "builtin" },
-      ],
-    };
+      },
+      { name: "new", description: "解绑当前 Gemini Web 网页会话", source: "builtin" },
+      { name: "status", description: "查看 Gemini Web 桥接状态", source: "builtin" },
+    ];
+    return { commands };
   }
 
   #metadata(active: ActiveSession): RuntimeMetadata {
-    const model = MODELS.find(item => item.value === active.session.model) ?? MODELS[0];
+    const models = this.#availableModels();
+    const normalizedModel = normalizeGeminiWebModelId(active.session.model);
+    const normalizedThinking = normalizeGeminiWebThinkingLevel(active.session.thinking);
+    const model = models.find(item => item.value === normalizedModel) ?? models[0]!;
+    const isChatMode = active.session.mode === "chat";
     return {
       runtimeId: active.session.runtimeId,
       sessionId: active.session.sessionId,
@@ -1012,9 +1116,11 @@ export class GeminiWebRuntime implements AgentBackend {
       cwd: active.session.cwd,
       status: active.turn && !active.turn.settled ? "running" : "idle",
       hostname: localHostname(),
-      model: { provider: "Google Gemini Web", id: active.session.model, name: model.label },
-      thinkingLevel: active.session.thinking,
-      modelSelection: { model: active.session.model, thinking: active.session.thinking },
+      model: { provider: "Google Gemini Web", id: normalizedModel, name: model.label },
+      ...(isChatMode ? { thinkingLevel: normalizedThinking } : {}),
+      modelSelection: isChatMode
+        ? { model: normalizedModel, thinking: normalizedThinking }
+        : { model: normalizedModel },
       currentTurnConfigurationSupported: true,
       ...this.#permissionMetadata(active),
     };
@@ -1037,13 +1143,16 @@ export class GeminiWebRuntime implements AgentBackend {
   #refreshStatus(): void {
     const next = this.status();
     const mcpsKey = (this.#bridge.extensionHeartbeat?.availableMcps ?? []).join("\u0000");
+    const modelsKey = (this.#bridge.extensionHeartbeat?.availableModels ?? []).map(item => `${item.value}:${item.label}`).join("\u0000");
     const statusChanged = JSON.stringify(next) !== JSON.stringify(this.#status);
     const mcpsChanged = mcpsKey !== this.#availableMcpsKey;
-    if (!statusChanged && !mcpsChanged) return;
+    const modelsChanged = modelsKey !== this.#availableModelsKey;
+    if (!statusChanged && !mcpsChanged && !modelsChanged) return;
     this.#status = next;
     this.#availableMcpsKey = mcpsKey;
+    this.#availableModelsKey = modelsKey;
     if (statusChanged) this.onStatusChange?.(next);
-    if (mcpsChanged) {
+    if (mcpsChanged || modelsChanged) {
       this.announce();
     } else {
       for (const active of this.#active.values()) this.#notifyMetadataChange(active);
@@ -1134,10 +1243,22 @@ export class GeminiWebRuntime implements AgentBackend {
       if (turn.settled || turn.settling || active.turn !== turn) return;
       const nonImagePaths = (command.attachments ?? []).filter(path => !imageMime(path));
       const workspaceCwd = active.session.cwd;
-      const needsWorkspacePrefix = !!workspaceCwd && active.session.workspacePromptCwd !== workspaceCwd;
+      const compatibleChatUrl = isCompatibleModeChatUrl(active.session.chatUrl, active.session.mode)
+        ? active.session.chatUrl
+        : undefined;
+      const sharedAgentSwitched = active.session.mode === "task" && this.#lastAgentPromptSessionId !== active.session.sessionId;
+      const needsWorkspacePrefix = !!workspaceCwd && (
+        active.session.workspacePromptCwd !== workspaceCwd ||
+        !compatibleChatUrl ||
+        sharedAgentSwitched
+      );
       const workspacePrefix = needsWorkspacePrefix ? `[Orbis Workspace: ${workspaceCwd}]\n\n` : "";
       if (needsWorkspacePrefix) {
         turn.workspacePromptCwdCandidate = workspaceCwd;
+      }
+      if (active.session.mode === "task") {
+        this.#activeAgentSessionId = active.session.sessionId;
+        this.#lastAgentPromptSessionId = active.session.sessionId;
       }
       const prompt = nonImagePaths.length > 0
         ? `${command.text}\n\n[Local file paths for reference]\n${nonImagePaths.map(path => `- ${path}`).join("\n")}`
@@ -1149,13 +1270,17 @@ export class GeminiWebRuntime implements AgentBackend {
         if (!key || inlineKeys.has(key)) return false;
         return !handleMentionRegex(handle).test(command.text) && !promptLower.startsWith(`${key} `);
       });
+      const normalizedModel = normalizeGeminiWebModelId(active.session.model);
+      const normalizedThinking = active.session.mode === "chat"
+        ? normalizeGeminiWebThinkingLevel(active.session.thinking)
+        : "auto";
       const handle = this.#bridge.createTask({
         sessionUuid: active.session.sessionId.slice("gemini-web:".length),
         prompt,
         workspacePrefix,
-        ...(active.session.chatUrl ? { chatUrl: active.session.chatUrl } : {}),
-        model: active.session.model,
-        thinking: active.session.thinking,
+        ...(compatibleChatUrl ? { chatUrl: compatibleChatUrl } : {}),
+        model: normalizedModel,
+        thinking: normalizedThinking,
         mode: active.session.mode,
         mcpHandles,
         inlineMcpHandles,
@@ -1387,10 +1512,10 @@ export class GeminiWebRuntime implements AgentBackend {
 
   async #onPassiveTurn(turn: GeminiWebPassiveTurn): Promise<void> {
     if (!this.isReady()) return;
-    const persisted = await this.#store.findByChatUrl(turn.chatUrl);
+    const persisted = await this.#store.findByChatUrl(turn.chatUrl, this.#activeAgentSessionId);
     let cleanedUserText = turn.userText
       .replace(/^(?:你说|You said)\s+/iu, "")
-      .replace(/^\[Orbis Workspace:[^\]]*\]\s*/iu, "")
+      .replace(/\s*\[Orbis Workspace:[^\]]*\]\s*/giu, " ")
       .trim();
     if (persisted) {
       const candidateHandles = this.#knownMcpHandles(persisted.mcpAttachment);
@@ -1613,6 +1738,201 @@ export class GeminiWebRuntime implements AgentBackend {
     const agent = request.locator.tool.agent;
     if (agent.hostId !== this.#toolHostId || agent.agentKind !== this.kind || !this.#storeIdIsValid(agent.sessionId)) throw new ToolContentReadError("scope_mismatch");
     return store.read(owner, request, signal);
+  }
+
+  async #resolveBoundSessionForWebUrl(rawChatUrl: string): Promise<GeminiWebSession | undefined> {
+    const cleaned = rawChatUrl.trim().split("#")[0] ?? "";
+    if (cleaned && GEMINI_BOUND_URL_RE.test(cleaned)) {
+      const found = await this.#store.findByChatUrl(cleaned, this.#activeAgentSessionId);
+      if (found) return found;
+      const chatId = geminiChatIdFromUrl(cleaned);
+      if (isSharedGeminiAgentChatId(chatId) && this.#activeAgentSessionId) {
+        const activeSession = await this.#store.get(this.#activeAgentSessionId);
+        if (activeSession && !activeSession.archived) return activeSession;
+      }
+      return undefined;
+    }
+    const unboundActive = [...this.#active.values()].find(item => !item.session.chatUrl && !item.session.archived);
+    return unboundActive?.session;
+  }
+
+  async #getWebContext(rawChatUrl: string): Promise<GeminiWebPageContextSnapshot> {
+    const recentWorkspaces = await this.#store.recentWorkspaces(12);
+    const bound = await this.#resolveBoundSessionForWebUrl(rawChatUrl);
+    const isAgentPage = /^\/(?:u\/\d+\/)?agent(?:\/|$)/iu.test((() => {
+      try { return new URL(rawChatUrl).pathname; } catch { return ""; }
+    })());
+    const defaultCwd = bound?.cwd ?? recentWorkspaces[0] ?? resolve(homedir());
+    const mode: GeminiWebMode = bound ? bound.mode : (isAgentPage ? "task" : "chat");
+    const mcpAttachment = bound ? (this.#normalizeMcpSetting(bound.mcpAttachment) ?? "current") : "current";
+    return {
+      boundSessionId: bound?.sessionId ?? null,
+      cwd: bound?.cwd ?? "",
+      mode,
+      model: normalizeGeminiWebModelId(bound?.model),
+      thinking: mode === "chat" ? normalizeGeminiWebThinkingLevel(bound?.thinking) : "auto",
+      mcpAttachment,
+      resolvedMcps: this.#resolveMcpHandles(mcpAttachment),
+      availableMcps: this.#allKnownCustomMcps(),
+      recentWorkspaces,
+      defaultCwd,
+    };
+  }
+
+  async #updateWebContext(update: GeminiWebPageContextUpdate): Promise<GeminiWebPageContextSnapshot> {
+    if (!this.isReady()) throw new Error("gemini_web_not_ready");
+    const rawChatUrl = (update.chatUrl ?? "").trim().split("#")[0] ?? "";
+    const bindableUrl = rawChatUrl && GEMINI_BOUND_URL_RE.test(rawChatUrl) ? rawChatUrl : undefined;
+    const chatId = bindableUrl ? geminiChatIdFromUrl(bindableUrl) : undefined;
+    const isSharedAgent = isSharedGeminiAgentChatId(chatId);
+
+    let validatedCwd: string | undefined;
+    if (update.cwd !== undefined && update.cwd.trim() !== "") {
+      const trimmedCwd = update.cwd.trim();
+      if (!isAbsolute(trimmedCwd) || trimmedCwd.length > 4096) throw new Error("invalid_cwd");
+      const candidate = resolve(trimmedCwd);
+      let info;
+      try { info = await stat(candidate); } catch { throw new Error("directory_not_found"); }
+      if (!info.isDirectory()) throw new Error("not_a_directory");
+      validatedCwd = candidate;
+    }
+
+    const normalizedMcp = update.mcpAttachment !== undefined
+      ? (this.#normalizeMcpSetting(update.mcpAttachment) ?? (() => { throw new Error("invalid_mcp_attachment"); })())
+      : undefined;
+
+    let session = await this.#resolveBoundSessionForWebUrl(rawChatUrl);
+    const desiredMode: GeminiWebMode = update.mode ?? session?.mode ?? (isSharedAgent ? "task" : "chat");
+
+    if (validatedCwd) {
+      if (isSharedAgent && session && session.entries.length > 0 && normalizePathForCompare(session.cwd) !== normalizePathForCompare(validatedCwd)) {
+        const existingForWorkspace = await this.#store.findLatestForWorkspace(validatedCwd, desiredMode);
+        if (existingForWorkspace) {
+          session = existingForWorkspace;
+        } else {
+          session = await this.#store.create(validatedCwd, {
+            model: session.model,
+            thinking: session.thinking,
+            mode: desiredMode,
+            mcpAttachment: normalizedMcp ?? session.mcpAttachment,
+          });
+        }
+      } else if (session) {
+        session = await this.#store.updateCwd(session.sessionId, validatedCwd);
+      } else {
+        const existingUnbound = isSharedAgent
+          ? await this.#store.findLatestForWorkspace(validatedCwd, desiredMode)
+          : undefined;
+        session = existingUnbound ?? await this.#store.create(validatedCwd, {
+          mode: desiredMode,
+          mcpAttachment: normalizedMcp ?? "current",
+        });
+      }
+    } else if (!session) {
+      const recent = await this.#store.recentWorkspaces(1);
+      const fallbackCwd = recent[0] ?? resolve(homedir());
+      session = await this.#store.create(fallbackCwd, {
+        mode: desiredMode,
+        mcpAttachment: normalizedMcp ?? "current",
+      });
+    }
+
+    if (update.mode !== undefined || normalizedMcp !== undefined) {
+      session = await this.#store.update(session.sessionId, current => {
+        if (update.mode !== undefined) current.mode = update.mode;
+        if (normalizedMcp !== undefined) current.mcpAttachment = normalizedMcp;
+      });
+    }
+
+    if (bindableUrl && isCompatibleModeChatUrl(bindableUrl, session.mode) && session.chatUrl !== bindableUrl) {
+      try {
+        session = await this.#store.bindChat(session.sessionId, bindableUrl);
+      } catch {
+        // Ignore if bound to another specific chat thread
+      }
+    }
+
+    if (session.mode === "task") {
+      if (this.#activeAgentSessionId !== session.sessionId) {
+        this.#lastAgentPromptSessionId = undefined;
+      }
+      this.#activeAgentSessionId = session.sessionId;
+    }
+
+    const active = this.#active.get(session.runtimeId) ?? this.#detachedRunning.get(session.runtimeId);
+    if (active) {
+      const cwdChanged = normalizePathForCompare(active.session.cwd) !== normalizePathForCompare(session.cwd);
+      active.session.cwd = session.cwd;
+      if (cwdChanged) active.session.workspacePromptCwd = undefined;
+      active.session.mode = session.mode;
+      active.session.mcpAttachment = session.mcpAttachment;
+      active.session.chatUrl = session.chatUrl;
+      active.session.geminiChatId = session.geminiChatId;
+      active.session.modifiedAt = session.modifiedAt;
+      this.announce(active.session.runtimeId);
+    }
+    this.onCatalogChange?.();
+    return this.#getWebContext(rawChatUrl);
+  }
+
+  async #browseDirectory(rawPath: string | undefined): Promise<GeminiWebDirectoryBrowseResult> {
+    const recentWorkspaces = await this.#store.recentWorkspaces(12);
+    const roots: string[] = [];
+    if (process.platform === "win32") {
+      const checks = Array.from({ length: 26 }, (_, idx) => `${String.fromCharCode(65 + idx)}:\\`);
+      const results = await Promise.all(checks.map(async drive => {
+        try { return (await stat(drive)).isDirectory() ? drive : null; } catch { return null; }
+      }));
+      for (const drive of results) if (drive) roots.push(drive);
+    } else {
+      roots.push("/");
+      if (process.platform === "darwin") {
+        try { if ((await stat("/Volumes")).isDirectory()) roots.push("/Volumes"); } catch { /* ignore */ }
+      }
+      const home = resolve(homedir());
+      if (!roots.includes(home)) roots.push(home);
+    }
+
+    let targetPath: string;
+    if (rawPath?.trim()) {
+      const trimmedPath = rawPath.trim();
+      if (!isAbsolute(trimmedPath) || trimmedPath.length > 4096) throw new Error("invalid_cwd");
+      targetPath = resolve(trimmedPath);
+    } else {
+      targetPath = recentWorkspaces[0] ?? resolve(homedir());
+    }
+    let info;
+    try { info = await stat(targetPath); } catch { throw new Error("directory_not_found"); }
+    if (!info.isDirectory()) throw new Error("not_a_directory");
+
+    const entries = await readdir(targetPath, { withFileTypes: true }).catch(() => []);
+    const directories: Array<{ name: string; path: string }> = [];
+    for (const entry of entries) {
+      if (!entry.name || entry.name === "." || entry.name === "..") continue;
+      const fullPath = join(targetPath, entry.name);
+      let isDir = entry.isDirectory();
+      if (!isDir && entry.isSymbolicLink()) {
+        try { isDir = (await stat(fullPath)).isDirectory(); } catch { isDir = false; }
+      }
+      if (isDir) directories.push({ name: entry.name, path: fullPath });
+    }
+    directories.sort((left, right) => {
+      const leftDot = left.name.startsWith(".");
+      const rightDot = right.name.startsWith(".");
+      if (leftDot !== rightDot) return leftDot ? 1 : -1;
+      return left.name.localeCompare(right.name, undefined, { numeric: true, sensitivity: "base" });
+    });
+    const parentCandidate = dirname(targetPath);
+    const parent = normalizePathForCompare(parentCandidate) !== normalizePathForCompare(targetPath)
+      ? parentCandidate
+      : null;
+    return {
+      path: targetPath,
+      parent,
+      roots,
+      directories: directories.slice(0, 300),
+      recentWorkspaces,
+    };
   }
 
   #storeIdIsValid(sessionId: string): boolean { return this.#active.has(sessionId) || UUID.test(sessionId.slice("gemini-web:".length)) && sessionId.startsWith("gemini-web:"); }

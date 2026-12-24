@@ -2264,7 +2264,7 @@ enum GeminiWebMcpMention {
                 .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let key = comparisonKey(cleaned)
-            guard !cleaned.isEmpty, !key.isEmpty, key != "current", key != "none", !seen.contains(key) else { return }
+            guard !cleaned.isEmpty, !key.isEmpty, key != "current", key != "none", key != "all", !seen.contains(key) else { return }
             seen.insert(key)
             result.append(Candidate(handle: cleaned, subtitle: subtitle))
         }
@@ -2281,6 +2281,15 @@ enum GeminiWebMcpMention {
         }
 
         for option in allOptions where option.value != "current" && option.value != "none" {
+            if option.value == "all" {
+                if let start = option.label.firstIndex(of: "("), let end = option.label.lastIndex(of: ")"), start < end {
+                    let inner = option.label[option.label.index(after: start)..<end]
+                    for part in inner.split(whereSeparator: { $0 == "," || $0 == "，" || $0 == ";" }) {
+                        add(String(part), subtitle: L10n.tr("网页已发现 MCP"))
+                    }
+                }
+                continue
+            }
             for part in option.value.split(whereSeparator: { $0 == "," || $0 == "，" || $0 == ";" }) {
                 add(String(part), subtitle: L10n.tr("网页已发现 MCP"))
             }

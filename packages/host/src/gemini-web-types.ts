@@ -14,6 +14,71 @@ export const GEMINI_WEB_MCP_SETTING = "geminiWeb.mcp";
 
 export type GeminiWebMode = "task" | "chat";
 
+export type GeminiWebModelChoice = {
+  readonly value: string;
+  readonly label: string;
+  readonly description?: string | undefined;
+};
+
+export type GeminiWebPageContextSnapshot = {
+  readonly boundSessionId: string | null;
+  readonly cwd: string;
+  readonly mode: GeminiWebMode;
+  readonly model: string;
+  readonly thinking: string;
+  readonly mcpAttachment: string;
+  readonly resolvedMcps: readonly string[];
+  readonly availableMcps: readonly string[];
+  readonly recentWorkspaces: readonly string[];
+  readonly defaultCwd: string;
+};
+
+export type GeminiWebPageContextUpdate = {
+  readonly chatUrl?: string | undefined;
+  readonly cwd?: string | undefined;
+  readonly mode?: GeminiWebMode | undefined;
+  readonly mcpAttachment?: string | undefined;
+};
+
+export type GeminiWebDirectoryBrowseResult = {
+  readonly path: string;
+  readonly parent: string | null;
+  readonly roots: readonly string[];
+  readonly directories: readonly { readonly name: string; readonly path: string }[];
+  readonly recentWorkspaces: readonly string[];
+};
+
+const LEGACY_MODEL_ALIASES: Readonly<Record<string, string>> = {
+  fast: "helium",
+  flash: "helium",
+  thinking: "neon",
+  pro: "carbon",
+};
+
+const LEGACY_THINKING_ALIASES: Readonly<Record<string, string>> = {
+  standard: "medium",
+  normal: "medium",
+  标准: "medium",
+  默认: "auto",
+  低: "low",
+  中: "medium",
+  高: "high",
+  深度: "high",
+  deep: "high",
+};
+
+export function normalizeGeminiWebModelId(raw: string | undefined): string {
+  const cleaned = (raw ?? "").trim().toLowerCase();
+  if (!cleaned) return "auto";
+  return LEGACY_MODEL_ALIASES[cleaned] ?? cleaned;
+}
+
+export function normalizeGeminiWebThinkingLevel(raw: string | undefined): string {
+  const cleaned = (raw ?? "").trim().toLowerCase();
+  if (!cleaned) return "auto";
+  return LEGACY_THINKING_ALIASES[cleaned] ?? cleaned;
+}
+
 export function isGeminiWebId(id: unknown): boolean {
   return typeof id === "string" && id.startsWith(GEMINI_WEB_RUNTIME_PREFIX);
 }

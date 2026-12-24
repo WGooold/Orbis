@@ -725,8 +725,12 @@ struct SessionDraftView: View {
     private var configurationModel: SessionConfigurationModel? {
         configuration?.catalog.models.first { $0.value == owner.sessionConfigurationValues.model }
     }
+    private var geminiWebTaskModeLocksThinking: Bool {
+        agent == "geminiWeb" && (owner.sessionConfigurationValues.permissions?["geminiWeb.mode"] ?? "task") != "chat"
+    }
     private var thinkingTitle: String {
-        (configurationModel?.thinking.first { $0.value == owner.sessionConfigurationValues.thinking }?.label)
+        if geminiWebTaskModeLocksThinking { return L10n.tr("任务模式不支持") }
+        return (configurationModel?.thinking.first { $0.value == owner.sessionConfigurationValues.thinking }?.label)
             .map { L10n.hostText($0) } ?? owner.sessionConfigurationValues.thinking ?? L10n.tr("默认深度")
     }
     private var permissionSummary: String {
@@ -800,7 +804,8 @@ struct SessionDraftView: View {
                         configurationButton(L10n.tr("模型"), value: configurationModel?.label ?? L10n.tr(configuration == nil ? "模型" : "电脑端默认"),
                             panel: "model", enabled: configuration?.catalog.models.isEmpty == false)
                         HStack(spacing: 8) {
-                            configurationButton(L10n.tr("思考深度"), value: thinkingTitle, panel: "thinking", enabled: configurationModel?.thinking.isEmpty == false)
+                            configurationButton(L10n.tr("思考深度"), value: thinkingTitle, panel: "thinking",
+                                enabled: !geminiWebTaskModeLocksThinking && configurationModel?.thinking.isEmpty == false)
                             if agent != "opencode" {
                                 configurationButton(L10n.tr("权限"), value: nil, panel: "permissions", enabled: configuration != nil)
                             }

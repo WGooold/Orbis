@@ -83,7 +83,7 @@ internal fun geminiWebMcpCandidates(
     fun add(raw: String?, subtitle: String?) {
         val cleaned = raw.orEmpty().trim().replace(Regex("^@+"), "").replace(Regex("\\s+"), " ").trim()
         val key = geminiWebMcpComparisonKey(cleaned)
-        if (cleaned.isEmpty() || key.isEmpty() || key == "current" || key == "none" || !seen.add(key)) return
+        if (cleaned.isEmpty() || key.isEmpty() || key == "current" || key == "none" || key == "all" || !seen.add(key)) return
         result.add(GeminiWebMcpCandidate(cleaned, subtitle))
     }
 
@@ -103,6 +103,16 @@ internal fun geminiWebMcpCandidates(
 
     for (option in allOptions) {
         if (option.value == "current" || option.value == "none") continue
+        if (option.value == "all") {
+            val start = option.label.indexOf('(')
+            val end = option.label.lastIndexOf(')')
+            if (start >= 0 && end > start) {
+                for (part in option.label.substring(start + 1, end).split(MCP_SPLIT_RE)) {
+                    add(part, L10n.tr("网页已发现 MCP"))
+                }
+            }
+            continue
+        }
         for (part in option.value.split(MCP_SPLIT_RE)) {
             add(part, L10n.tr("网页已发现 MCP"))
         }

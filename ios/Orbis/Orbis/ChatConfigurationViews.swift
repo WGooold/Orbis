@@ -93,7 +93,11 @@ struct SessionModelConfigurationView: View {
                         Text(title).font(.orbisCaption()).foregroundStyle(OrbisPalette(scheme).secondary)
                         Text(runtime.model.map { $0.name ?? $0.id } ?? L10n.tr("未确认"))
                             .font(.orbisBody(.semibold)).accessibilityIdentifier("session-selected-model")
-                        Text(runtime.thinkingLevel ?? L10n.tr("默认深度")).font(.orbisLabel())
+                        if runtime.agentKind == "geminiWeb" && runtime.thinkingLevel == nil && OperationKinds.depthCommand(commands) == nil {
+                            Text(L10n.tr("任务模式不支持")).font(.orbisLabel()).foregroundStyle(OrbisPalette(scheme).secondary)
+                        } else {
+                            Text(runtime.thinkingLevel ?? L10n.tr("默认深度")).font(.orbisLabel())
+                        }
                     }
                     if let failure = target.owner.sessionConfigFailure(runtime.runtimeId) {
                         Text(failure.message).font(.orbisLabel()).foregroundStyle(OrbisPalette(scheme).error)

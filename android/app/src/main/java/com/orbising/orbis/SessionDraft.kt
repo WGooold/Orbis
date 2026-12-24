@@ -302,8 +302,11 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                         val permissionSummary = config?.snapshot?.catalog?.permissions?.mapNotNull { setting ->
                             setting.options.firstOrNull { it.value == config.values.permissions[setting.id] }?.label
                         }?.takeIf { it.isNotEmpty() }?.joinToString(" · ") { L10n.hostText(it) } ?: L10n.tr("电脑端默认")
-                        val thinking = config?.model?.thinking?.firstOrNull { it.value == config.values.thinking }?.label
-                            ?.let(L10n::hostText) ?: config?.values?.thinking ?: L10n.tr("默认深度")
+                        val geminiWebTaskModeLocksThinking = kind == GEMINI_WEB_KIND &&
+                            (config?.values?.permissions?.get("geminiWeb.mode") ?: "task") != "chat"
+                        val thinking = if (geminiWebTaskModeLocksThinking) L10n.tr("任务模式不支持")
+                            else config?.model?.thinking?.firstOrNull { it.value == config.values.thinking }?.label
+                                ?.let(L10n::hostText) ?: config?.values?.thinking ?: L10n.tr("默认深度")
                         // S55 / SC79: permissions never claim width from the model or thinking value.
                         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             DraftConfigurationButton(L10n.tr("模型"), config?.model?.label ?: L10n.tr(if (config?.snapshot == null) "模型" else "电脑端默认"),
@@ -311,7 +314,7 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                                 modifier = Modifier.fillMaxWidth(), onClick = { configurationPanel = "model" })
                             DraftConfigurationOptions(showPermissions = kind != "opencode") { slot ->
                                 DraftConfigurationButton(L10n.tr("思考深度"), thinking, panel = "thinking",
-                                    enabled = config?.model?.thinking?.isNotEmpty() == true && config.requestId == null,
+                                    enabled = !geminiWebTaskModeLocksThinking && config?.model?.thinking?.isNotEmpty() == true && config.requestId == null,
                                     modifier = slot, onClick = { configurationPanel = "thinking" })
                                 if (kind != "opencode") {
                                     DraftConfigurationButton(L10n.tr("权限"), null, panel = "permissions", accessibilityValue = permissionSummary,

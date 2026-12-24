@@ -159,7 +159,15 @@
     "目标技能目录被非托管内容占用": "The target Skill directory is occupied by unmanaged content.",
     "目标路径冲突": "Target path conflict.",
     "Agent 自带 MCP 服务受保护，不支持跨 Agent 覆盖或停用": "Built-in agent MCP servers are protected and cannot be overridden or disabled across agents.",
-    "Agent 自带技能受保护，不支持跨 Agent 同步修改": "Built-in agent skills are protected and cannot be modified across agents."
+    "Agent 自带技能受保护，不支持跨 Agent 同步修改": "Built-in agent skills are protected and cannot be modified across agents.",
+    "任务模式": "Task mode",
+    "对话模式": "Chat mode",
+    "执行模式": "Execution mode",
+    "MCP 附带": "Attached MCP",
+    "不附带 MCP": "No MCP",
+    "当前电脑 MCP": "Current computer MCP",
+    "全部已接入 MCP": "All connected MCPs",
+    "任务模式本身不支持设置思考强度（仅对话模式支持）": "Task mode does not support setting reasoning effort (chat mode only)"
   },
   "templates": {
     "未知（{0}）": "Unknown ({0})",
@@ -171,6 +179,8 @@
     "权限问题：{0}": "Permission problem: {0}",
     "原生权限预设：{0}。预设名称只标识配置，实际范围以原生报告的权限事实为准。": "Native permission preset: {0}. The name only identifies a configuration; the effective scope is determined by native permission facts.",
     "切换模型（当前 {0}）": "Switch model (current: {0})",
-    "设置思考强度（当前 {0}）": "Set reasoning effort (current: {0})"
+    "设置思考强度（当前 {0}）": "Set reasoning effort (current: {0})",
+    "当前电脑 ({0})": "Current computer ({0})",
+    "全部已接入 MCP ({0})": "All connected MCPs ({0})"
   }
 }
