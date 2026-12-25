@@ -1,0 +1,521 @@
+import { execFile } from "node:child_process";
+import { constants as fsConstants } from "node:fs";
+import { access, readdir } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+export type GeminiWebBrowserKind = "chrome" | "edge" | "arc" | "brave" | "chromium";
+
+export type GeminiWebBrowserDescriptor = {
+  readonly kind: GeminiWebBrowserKind;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly extensionsUrl: string;
+};
+
+export type GeminiWebBrowserDetection = {
+  readonly preferredBrowser: GeminiWebBrowserKind;
+  readonly defaultBrowser?: GeminiWebBrowserKind | undefined;
+  readonly browsers: readonly GeminiWebBrowserDescriptor[];
+};
+
+export const GEMINI_WEB_BROWSER_CATALOG: Readonly<Record<GeminiWebBrowserKind, GeminiWebBrowserDescriptor>> = {
+  chrome: {
+    kind: "chrome",
+    label: "Google Chrome",
+    shortLabel: "Chrome",
+    extensionsUrl: "chrome://extensions",
+  },
+  edge: {
+    kind: "edge",
+    label: "Microsoft Edge",
+    shortLabel: "Edge",
+    extensionsUrl: "edge://extensions",
+  },
+  arc: {
+    kind: "arc",
+    label: "Arc",
+    shortLabel: "Arc",
+    extensionsUrl: "arc://extensions",
+  },
+  brave: {
+    kind: "brave",
+    label: "Brave",
+    shortLabel: "Brave",
+    extensionsUrl: "brave://extensions",
+  },
+  chromium: {
+    kind: "chromium",
+    label: "Chromium",
+    shortLabel: "Chromium",
+    extensionsUrl: "chrome://extensions",
+  },
+} as const;
+
+const BROWSER_PRIORITY: readonly GeminiWebBrowserKind[] = ["chrome", "edge", "arc", "brave", "chromium"];
+
+export function isGeminiWebBrowserKind(value: unknown): value is GeminiWebBrowserKind {
+  return value === "chrome" || value === "edge" || value === "arc" || value === "brave" || value === "chromium";
+}
+
+export function geminiWebBrowserDescriptor(kind: GeminiWebBrowserKind | undefined): GeminiWebBrowserDescriptor {
+  return GEMINI_WEB_BROWSER_CATALOG[kind && isGeminiWebBrowserKind(kind) ? kind : "chrome"];
+}
+
+export function parseGeminiWebBrowserKind(raw: unknown, userAgent?: string | undefined): GeminiWebBrowserKind | undefined {
+  if (typeof raw === "string") {
+    const cleaned = raw.trim().toLowerCase();
+    if (isGeminiWebBrowserKind(cleaned)) return cleaned;
+  }
+  if (typeof userAgent === "string" && userAgent.trim()) {
+    if (/\bEdg\//iu.test(userAgent)) return "edge";
+    if (/\bBrave\//iu.test(userAgent)) return "brave";
+    if (/\bArc\//iu.test(userAgent)) return "arc";
+    if (/\bChromium\//iu.test(userAgent)) return "chromium";
+    if (/\bChrome\//iu.test(userAgent)) return "chrome";
+  }
+  return undefined;
+}
+
+export type BrowserEnvironmentDeps = {
+  readonly platform?: NodeJS.Platform | undefined;
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  readonly homeDir?: string | undefined;
+  readonly pathExists?: ((candidate: string) => Promise<boolean>) | undefined;
+  readonly listDir?: ((directory: string) => Promise<readonly string[]>) | undefined;
+  readonly runCommand?: ((file: string, args: readonly string[], timeoutMs: number) => Promise<string>) | undefined;
+  readonly execLauncher?: ((file: string, args: readonly string[], options: { timeout: number; windowsHide?: boolean }) => Promise<void>) | undefined;
+};
+
+type ResolvedBrowserTarget = {
+  readonly kind: GeminiWebBrowserKind;
+  readonly executable: string;
+};
+
+async function defaultPathExists(candidate: string): Promise<boolean> {
+  try {
+    await access(candidate, fsConstants.F_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function defaultListDir(directory: string): Promise<readonly string[]> {
+  try {
+    return await readdir(directory);
+  } catch {
+    return [];
+  }
+}
+
+async function defaultRunCommand(file: string, args: readonly string[], timeoutMs: number): Promise<string> {
+  const { stdout } = await execFileAsync(file, [...args], {
+    timeout: timeoutMs,
+    windowsHide: true,
+    maxBuffer: 512 * 1024,
+  });
+  return typeof stdout === "string" ? stdout : String(stdout ?? "");
+}
+
+async function defaultExecLauncher(
+  file: string,
+  args: readonly string[],
+  options: { timeout: number; windowsHide?: boolean },
+): Promise<void> {
+  await execFileAsync(file, [...args], options);
+}
+
+const MAC_APP_NAMES: Readonly<Record<GeminiWebBrowserKind, readonly string[]>> = {
+  chrome: ["Google Chrome.app"],
+  edge: ["Microsoft Edge.app"],
+  arc: ["Arc.app"],
+  brave: ["Brave Browser.app"],
+  chromium: ["Chromium.app"],
+};
+
+const LINUX_BINARIES: Readonly<Record<GeminiWebBrowserKind, readonly string[]>> = {
+  chrome: ["google-chrome", "google-chrome-stable"],
+  edge: ["microsoft-edge", "microsoft-edge-stable"],
+  arc: [],
+  brave: ["brave-browser", "brave"],
+  chromium: ["chromium", "chromium-browser"],
+};
+
+async function resolveMacTargets(
+  home: string,
+  exists: (candidate: string) => Promise<boolean>,
+): Promise<Map<GeminiWebBrowserKind, ResolvedBrowserTarget>> {
+  const found = new Map<GeminiWebBrowserKind, ResolvedBrowserTarget>();
+  const roots = ["/Applications", join(home, "Applications")];
+  for (const kind of BROWSER_PRIORITY) {
+    for (const root of roots) {
+      for (const bundle of MAC_APP_NAMES[kind]) {
+        const candidate = join(root, bundle);
+        if (await exists(candidate)) {
+          found.set(kind, { kind, executable: candidate });
+          break;
+        }
+      }
+      if (found.has(kind)) break;
+    }
+  }
+  return found;
+}
+
+async function detectMacDefaultBrowser(
+  home: string,
+  exists: (candidate: string) => Promise<boolean>,
+  run: (file: string, args: readonly string[], timeoutMs: number) => Promise<string>,
+): Promise<GeminiWebBrowserKind | undefined> {
+  const plist = join(home, "Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist");
+  if (!await exists(plist)) return undefined;
+  try {
+    const raw = await run("plutil", ["-convert", "json", "-o", "-", plist], 1500);
+    const parsed = JSON.parse(raw) as { LSHandlers?: Array<Record<string, unknown>> };
+    const handlers = Array.isArray(parsed.LSHandlers) ? parsed.LSHandlers : [];
+    for (const entry of handlers) {
+      const scheme = typeof entry.LSHandlerURLScheme === "string" ? entry.LSHandlerURLScheme.toLowerCase() : "";
+      if (scheme !== "https" && scheme !== "http") continue;
+      const role = typeof entry.LSHandlerRoleAll === "string" ? entry.LSHandlerRoleAll.toLowerCase() : "";
+      if (role === "com.google.chrome") return "chrome";
+      if (role === "com.microsoft.edgemac") return "edge";
+      if (role === "company.thebrowser.browser") return "arc";
+      if (role === "com.brave.browser") return "brave";
+      if (role === "org.chromium.chromium") return "chromium";
+    }
+  } catch {
+    // Non-fatal: fall back to installed priority order.
+  }
+  return undefined;
+}
+
+function parseWindowsRegDefaultValue(output: string): string | undefined {
+  for (const rawLine of output.split(/\r?\n/u)) {
+    const match = /\bREG_(?:EXPAND_)?SZ\s+(.+)$/iu.exec(rawLine.trim());
+    if (match?.[1]) {
+      const cleaned = match[1].trim().replace(/^"(.*)"$/u, "$1").trim();
+      if (cleaned) return cleaned;
+    }
+  }
+  return undefined;
+}
+
+async function resolveWindowsTargets(
+  env: NodeJS.ProcessEnv,
+  home: string,
+  exists: (candidate: string) => Promise<boolean>,
+  listDir: (directory: string) => Promise<readonly string[]>,
+  run: (file: string, args: readonly string[], timeoutMs: number) => Promise<string>,
+): Promise<Map<GeminiWebBrowserKind, ResolvedBrowserTarget>> {
+  const found = new Map<GeminiWebBrowserKind, ResolvedBrowserTarget>();
+  const pf = env.PROGRAMFILES || "C:\\Program Files";
+  const pfx86 = env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)";
+  const localAppData = env.LOCALAPPDATA || join(home, "AppData", "Local");
+
+  const staticCandidates: Readonly<Record<GeminiWebBrowserKind, readonly string[]>> = {
+    chrome: [
+      join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+      join(pfx86, "Google", "Chrome", "Application", "chrome.exe"),
+      join(localAppData, "Google", "Chrome", "Application", "chrome.exe"),
+    ],
+    edge: [
+      join(pfx86, "Microsoft", "Edge", "Application", "msedge.exe"),
+      join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+      join(localAppData, "Microsoft", "Edge", "Application", "msedge.exe"),
+    ],
+    brave: [
+      join(pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+      join(pfx86, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+      join(localAppData, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+    ],
+    arc: [
+      join(localAppData, "Microsoft", "WindowsApps", "Arc.exe"),
+      join(pf, "Arc", "Application", "Arc.exe"),
+    ],
+    chromium: [
+      join(localAppData, "Chromium", "Application", "chrome.exe"),
+      join(pf, "Chromium", "Application", "chrome.exe"),
+    ],
+  };
+
+  for (const kind of BROWSER_PRIORITY) {
+    for (const candidate of staticCandidates[kind]) {
+      if (await exists(candidate)) {
+        found.set(kind, { kind, executable: candidate });
+        break;
+      }
+    }
+  }
+
+  if (!found.has("arc")) {
+    const packagesRoot = join(localAppData, "Packages");
+    const pkgEntries = await listDir(packagesRoot);
+    const arcPkg = pkgEntries.find(entry => entry.startsWith("TheBrowserCompany.Arc_"));
+    if (arcPkg) {
+      const msixArc = join(packagesRoot, arcPkg, "LocalCache", "Local", "Arc", "Application", "Arc.exe");
+      if (await exists(msixArc)) found.set("arc", { kind: "arc", executable: msixArc });
+    }
+  }
+
+  const appPathNames: ReadonlyArray< readonly [GeminiWebBrowserKind, string] > = [
+    ["chrome", "chrome.exe"],
+    ["edge", "msedge.exe"],
+    ["brave", "brave.exe"],
+  ];
+  for (const [kind, exeName] of appPathNames) {
+    if (found.has(kind)) continue;
+    for (const hive of ["HKCU", "HKLM"]) {
+      try {
+        const out = await run(
+          "reg.exe",
+          ["query", `${hive}\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${exeName}`, "/ve"],
+          1200,
+        );
+        const value = parseWindowsRegDefaultValue(out);
+        if (value && await exists(value)) {
+          found.set(kind, { kind, executable: value });
+          break;
+        }
+      } catch {
+        // Ignore missing registry key.
+      }
+    }
+  }
+
+  return found;
+}
+
+async function detectWindowsDefaultBrowser(
+  run: (file: string, args: readonly string[], timeoutMs: number) => Promise<string>,
+): Promise<GeminiWebBrowserKind | undefined> {
+  try {
+    const out = await run(
+      "reg.exe",
+      ["query", "HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice", "/v", "ProgId"],
+      1200,
+    );
+    const progId = (parseWindowsRegDefaultValue(out) ?? "").toLowerCase();
+    if (progId.startsWith("msedgehtm")) return "edge";
+    if (progId.startsWith("chromehtml")) return "chrome";
+    if (progId.startsWith("bravehtml") || progId.startsWith("bravebhtml")) return "brave";
+    if (progId.includes("arc")) return "arc";
+    if (progId.startsWith("chromiumhtm")) return "chromium";
+  } catch {
+    // Non-fatal.
+  }
+  return undefined;
+}
+
+async function resolveLinuxTargets(
+  env: NodeJS.ProcessEnv,
+  exists: (candidate: string) => Promise<boolean>,
+): Promise<Map<GeminiWebBrowserKind, ResolvedBrowserTarget>> {
+  const found = new Map<GeminiWebBrowserKind, ResolvedBrowserTarget>();
+  const rawDirs = (env.PATH ?? "/usr/local/bin:/usr/bin:/bin:/snap/bin").split(":").filter(Boolean);
+  const pathDirs = rawDirs.includes("/snap/bin") ? rawDirs : [...rawDirs, "/snap/bin"];
+  for (const kind of BROWSER_PRIORITY) {
+    for (const bin of LINUX_BINARIES[kind]) {
+      for (const dir of pathDirs) {
+        const full = join(dir, bin);
+        if (await exists(full)) {
+          found.set(kind, { kind, executable: full });
+          break;
+        }
+      }
+      if (found.has(kind)) break;
+    }
+  }
+  return found;
+}
+
+async function detectLinuxDefaultBrowser(
+  run: (file: string, args: readonly string[], timeoutMs: number) => Promise<string>,
+): Promise<GeminiWebBrowserKind | undefined> {
+  try {
+    const desktop = (await run("xdg-settings", ["get", "default-web-browser"], 1200)).trim().toLowerCase();
+    if (desktop.includes("microsoft-edge")) return "edge";
+    if (desktop.includes("google-chrome")) return "chrome";
+    if (desktop.includes("brave")) return "brave";
+    if (desktop.includes("chromium")) return "chromium";
+  } catch {
+    // Non-fatal.
+  }
+  return undefined;
+}
+
+type DetectionSnapshot = {
+  readonly at: number;
+  readonly detection: GeminiWebBrowserDetection;
+  readonly targets: ReadonlyMap<GeminiWebBrowserKind, ResolvedBrowserTarget>;
+};
+
+const CACHE_TTL_MS = 30_000;
+let cachedDefaultSnapshot: DetectionSnapshot | undefined;
+
+export function clearGeminiWebBrowserCache(): void {
+  cachedDefaultSnapshot = undefined;
+}
+
+async function inspectChromiumEnvironment(deps: BrowserEnvironmentDeps = {}): Promise<DetectionSnapshot> {
+  const isDefaultDeps =
+    deps.platform === undefined &&
+    deps.env === undefined &&
+    deps.homeDir === undefined &&
+    deps.pathExists === undefined &&
+    deps.listDir === undefined &&
+    deps.runCommand === undefined;
+
+  if (isDefaultDeps && cachedDefaultSnapshot && Date.now() - cachedDefaultSnapshot.at < CACHE_TTL_MS) {
+    return cachedDefaultSnapshot;
+  }
+
+  const platform = deps.platform ?? process.platform;
+  const env = deps.env ?? process.env;
+  const home = deps.homeDir ?? homedir();
+  const exists = deps.pathExists ?? defaultPathExists;
+  const listDir = deps.listDir ?? defaultListDir;
+  const run = deps.runCommand ?? defaultRunCommand;
+
+  let targets: Map<GeminiWebBrowserKind, ResolvedBrowserTarget>;
+  let defaultBrowser: GeminiWebBrowserKind | undefined;
+
+  if (platform === "darwin") {
+    [targets, defaultBrowser] = await Promise.all([
+      resolveMacTargets(home, exists),
+      detectMacDefaultBrowser(home, exists, run),
+    ]);
+  } else if (platform === "win32") {
+    [targets, defaultBrowser] = await Promise.all([
+      resolveWindowsTargets(env, home, exists, listDir, run),
+      detectWindowsDefaultBrowser(run),
+    ]);
+  } else {
+    [targets, defaultBrowser] = await Promise.all([
+      resolveLinuxTargets(env, exists),
+      detectLinuxDefaultBrowser(run),
+    ]);
+  }
+
+  const installedKinds = BROWSER_PRIORITY.filter(kind => targets.has(kind));
+  const preferredBrowser: GeminiWebBrowserKind =
+    (defaultBrowser && targets.has(defaultBrowser) ? defaultBrowser : undefined) ??
+    installedKinds[0] ??
+    defaultBrowser ??
+    (platform === "win32" ? "edge" : "chrome");
+
+  const browsers: GeminiWebBrowserDescriptor[] = installedKinds.length > 0
+    ? [
+        ...(installedKinds.includes(preferredBrowser) ? [GEMINI_WEB_BROWSER_CATALOG[preferredBrowser]] : []),
+        ...installedKinds.filter(kind => kind !== preferredBrowser).map(kind => GEMINI_WEB_BROWSER_CATALOG[kind]),
+      ]
+    : (platform === "win32"
+        ? [GEMINI_WEB_BROWSER_CATALOG.edge, GEMINI_WEB_BROWSER_CATALOG.chrome]
+        : [GEMINI_WEB_BROWSER_CATALOG.chrome, GEMINI_WEB_BROWSER_CATALOG.edge]);
+
+  const snapshot: DetectionSnapshot = {
+    at: Date.now(),
+    detection: {
+      preferredBrowser,
+      ...(defaultBrowser ? { defaultBrowser } : {}),
+      browsers,
+    },
+    targets,
+  };
+
+  if (isDefaultDeps) cachedDefaultSnapshot = snapshot;
+  return snapshot;
+}
+
+export async function detectInstalledChromiumBrowsers(
+  deps: BrowserEnvironmentDeps = {},
+): Promise<GeminiWebBrowserDetection> {
+  const snapshot = await inspectChromiumEnvironment(deps);
+  return snapshot.detection;
+}
+
+function validateGeminiWebBrowserTargetUrl(rawUrl: string, allowLocalSetupUrl: boolean): string {
+  const parsed = new URL(rawUrl);
+  if (parsed.username || parsed.password) throw new Error("unsupported_gemini_url");
+  if (parsed.protocol === "https:" && parsed.hostname === "gemini.google.com") {
+    return parsed.toString();
+  }
+  if (
+    allowLocalSetupUrl &&
+    parsed.protocol === "http:" &&
+    parsed.hostname === "127.0.0.1" &&
+    /^\d+$/u.test(parsed.port) &&
+    Number(parsed.port) >= 1 &&
+    Number(parsed.port) <= 65535 &&
+    parsed.pathname === "/setup"
+  ) {
+    return parsed.toString();
+  }
+  throw new Error("unsupported_gemini_url");
+}
+
+export async function openChromiumBrowserUrl(
+  url: string,
+  options: {
+    readonly browserKind?: GeminiWebBrowserKind | undefined;
+    readonly allowLocalSetupUrl?: boolean | undefined;
+    readonly deps?: BrowserEnvironmentDeps | undefined;
+  } = {},
+): Promise<GeminiWebBrowserKind> {
+  const safeUrl = validateGeminiWebBrowserTargetUrl(url, options.allowLocalSetupUrl === true);
+  const deps = options.deps ?? {};
+  const platform = deps.platform ?? process.platform;
+  const launch = deps.execLauncher ?? defaultExecLauncher;
+  const snapshot = await inspectChromiumEnvironment(deps);
+
+  const requested = options.browserKind && isGeminiWebBrowserKind(options.browserKind)
+    ? options.browserKind
+    : undefined;
+  const candidateOrder: GeminiWebBrowserKind[] = [
+    ...(requested ? [requested] : []),
+    snapshot.detection.preferredBrowser,
+    ...snapshot.detection.browsers.map(item => item.kind),
+  ].filter((kind, index, all) => all.indexOf(kind) === index);
+
+  for (const kind of candidateOrder) {
+    const target = snapshot.targets.get(kind);
+    if (!target) continue;
+    try {
+      if (platform === "darwin") {
+        await launch("open", ["-a", target.executable, safeUrl], { timeout: 5000 });
+      } else {
+        await launch(target.executable, [safeUrl], { timeout: 5000, windowsHide: true });
+      }
+      return kind;
+    } catch {
+      // Try next detected Chromium browser.
+    }
+  }
+
+  const chosenKind = requested ?? snapshot.detection.preferredBrowser;
+  if (platform === "darwin") {
+    const appName = MAC_APP_NAMES[chosenKind][0]?.replace(/\.app$/u, "") ?? "Google Chrome";
+    try {
+      await launch("open", ["-a", appName, safeUrl], { timeout: 5000 });
+      return chosenKind;
+    } catch {
+      await launch("open", [safeUrl], { timeout: 5000 });
+      return chosenKind;
+    }
+  }
+  if (platform === "win32") {
+    const winExe = chosenKind === "edge" ? "msedge" : chosenKind === "brave" ? "brave" : "chrome";
+    try {
+      await launch("cmd", ["/c", "start", "", winExe, safeUrl], { timeout: 5000, windowsHide: true });
+      return chosenKind;
+    } catch {
+      await launch("explorer.exe", [safeUrl], { timeout: 5000, windowsHide: true });
+      return chosenKind;
+    }
+  }
+  await launch("xdg-open", [safeUrl], { timeout: 5000 });
+  return chosenKind;
+}

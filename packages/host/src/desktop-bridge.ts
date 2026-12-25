@@ -191,6 +191,7 @@ input.on("line", line => {
         case "provider.default": result = await runtime.mutateProvider(String(p.kind), "default", p); break;
         case "provider.copy": result = await runtime.mutateProvider(String(p.kind), "copy", p); break;
         case "openAgent": await runtime.openAgent(String(p.kind), p.mode === undefined ? "setup" : String(p.mode), typeof p.cwd === "string" ? p.cwd : undefined); break;
+        case "geminiWeb.openSetup": result = await runtime.openGeminiWebSetup(typeof p.browser === "string" ? p.browser : undefined); break;
         case "restartDshServer": await runtime.restartDshServer(); break;
         case "extensions.read": result = await runtime.readExtensions(); break;
         case "extensions.mcp.get": result = await runtime.getExtensionMcp(String(p.id ?? "")); break;

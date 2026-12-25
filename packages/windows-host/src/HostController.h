@@ -454,6 +454,8 @@ public:
     Q_INVOKABLE void restartDshServer();
     Q_INVOKABLE void openAgent(const QString &kind);
     Q_INVOKABLE void openGeminiWebExtensionFolder();
+    Q_INVOKABLE void copyGeminiWebExtensionPath();
+    Q_INVOKABLE void openGeminiWebExtensionSetup(const QString &browserKind = QString());
     Q_INVOKABLE void openAgentTui(const QString &kind);
     Q_INVOKABLE void setAutoStart(bool enabled);
     Q_INVOKABLE void saveSettings(const QString &relay, bool startup, bool codex, const QString &name, bool dsh, const QString &dshUrl, bool piIntegration = true, bool claudeIntegration = true, const QString &kimiSource = QString());
@@ -771,6 +773,7 @@ private:
     MacDesktopPermissionStatus m_macDesktopPermissions;
     std::function<MacDesktopPermissionStatus()> m_macPermissionProbe;
     std::function<bool(const QString &, const QUrl &)> m_macPermissionOpener;
+    std::function<bool(const QString &)> m_fileRevealOpener;
     bool m_geminiMcpAdminRequested = false;
     bool m_geminiMcpElevated = false;
     bool m_geminiMcpAgentOrchestrationKnown = false;

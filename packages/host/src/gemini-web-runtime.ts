@@ -41,6 +41,10 @@ import {
   type GeminiWebRuntimeOptions,
   type GeminiWebSidebarSessionItem,
 } from "./gemini-web-types.js";
+import {
+  geminiWebBrowserDescriptor,
+  type GeminiWebBrowserKind,
+} from "./gemini-web-browser.js";
 import { GeminiWebBridge, openChromeTab, type GeminiWebBridgeProgress, type GeminiWebBridgeTaskResult, type GeminiWebPassiveTurn } from "./gemini-web-bridge.js";
 import { materializeGeminiWebExtension } from "./gemini-web-extension.js";
 import {
@@ -281,6 +285,7 @@ export class GeminiWebRuntime implements AgentBackend {
   #status: GeminiWebAttach = { state: "disabled", reason: "Gemini Web 未启用" };
   #availableMcpsKey = "";
   #availableModelsKey = "";
+  #connectedBrowserKey = "";
   #activeAgentSessionId: string | undefined;
   #lastAgentPromptSessionId: string | undefined;
   #pendingWebNewSessionId: string | undefined;
@@ -380,27 +385,48 @@ export class GeminiWebRuntime implements AgentBackend {
     return [...this.#active.values()].map(active => this.#metadata(active));
   }
 
+  connectedBrowserKind(): GeminiWebBrowserKind | undefined {
+    return this.#bridge.extensionHeartbeat?.browserKind;
+  }
+
   status(): GeminiWebAttach {
     if (!this.isReady()) return { state: "disabled", reason: "Gemini Web 未启用" };
     const heartbeat = this.#bridge.extensionHeartbeat;
     const extensionPath = this.#extensionPath;
+    const browserLabel = geminiWebBrowserDescriptor(heartbeat?.browserKind).shortLabel;
     if (heartbeat?.blockedReason) {
       return { state: "blocked", reason: heartbeat.blockedReason.slice(0, 256), extensionPath, port: this.#bridge.port, activeTabs: heartbeat.activeTabs };
     }
     if (heartbeat?.hasGeminiTab) {
-      return { state: "attached", reason: "已连接 Chrome Gemini 网页", extensionPath, port: this.#bridge.port, activeTabs: heartbeat.activeTabs };
+      return { state: "attached", reason: `已连接 ${browserLabel} Gemini 网页`, extensionPath, port: this.#bridge.port, activeTabs: heartbeat.activeTabs };
     }
     if (heartbeat) {
-      return { state: "noGeminiTab", reason: "Chrome 桥已在线，发送消息时将自动打开 Gemini 标签页", extensionPath, port: this.#bridge.port, activeTabs: 0 };
+      return { state: "noGeminiTab", reason: `${browserLabel} 桥已在线，发送消息时将自动打开 Gemini 标签页`, extensionPath, port: this.#bridge.port, activeTabs: 0 };
     }
-    return { state: "waitingExtension", reason: (`待在 Chrome 加载扩展：${extensionPath}`).slice(0, 256), extensionPath, port: this.#bridge.port, activeTabs: 0 };
+    return { state: "waitingExtension", reason: "待连接浏览器扩展（在桌面端点击「连接浏览器」即可拖入加载）", extensionPath, port: this.#bridge.port, activeTabs: 0 };
   }
 
   extensionDirectory(): string { return this.#extensionPath || this.#store.directory.replace(/[\\/]sessions$/u, "/chrome-extension"); }
 
-  async openGeminiWebTab(): Promise<void> {
-    const launch = this.#options.launchChromeTab ?? (url => openChromeTab(url));
-    await launch("https://gemini.google.com/app");
+  async openGeminiWebTab(preferredBrowser?: GeminiWebBrowserKind): Promise<void> {
+    const browserKind = this.#bridge.extensionHeartbeat?.browserKind ?? preferredBrowser;
+    const launch = this.#options.launchChromeTab ?? ((url, opts) => openChromeTab(url, opts));
+    await launch("https://gemini.google.com/app", browserKind ? { browserKind } : undefined);
+  }
+
+  async openExtensionSetup(preferredBrowser?: GeminiWebBrowserKind): Promise<GeminiWebBrowserKind | undefined> {
+    if (!this.isReady() || !this.#bridge.port) {
+      throw new Error("Gemini Web 桥尚未启动");
+    }
+    const browserKind = preferredBrowser ?? this.#bridge.extensionHeartbeat?.browserKind;
+    const query = browserKind ? `?browser=${encodeURIComponent(browserKind)}` : "";
+    const setupUrl = `http://127.0.0.1:${this.#bridge.port}/setup${query}`;
+    const launch = this.#options.launchChromeTab ?? ((url, opts) => openChromeTab(url, opts));
+    const launched = await launch(setupUrl, {
+      ...(browserKind ? { browserKind } : {}),
+      allowLocalSetupUrl: true,
+    });
+    return launched ?? browserKind;
   }
 
   announce(runtimeId?: string): void {
@@ -1429,13 +1455,15 @@ export class GeminiWebRuntime implements AgentBackend {
     const next = this.status();
     const mcpsKey = (this.#bridge.extensionHeartbeat?.availableMcps ?? []).join("\u0000");
     const modelsKey = (this.#bridge.extensionHeartbeat?.availableModels ?? []).map(item => `${item.value}:${item.label}`).join("\u0000");
-    const statusChanged = JSON.stringify(next) !== JSON.stringify(this.#status);
+    const browserKey = this.#bridge.extensionHeartbeat?.browserKind ?? "";
+    const statusChanged = JSON.stringify(next) !== JSON.stringify(this.#status) || browserKey !== this.#connectedBrowserKey;
     const mcpsChanged = mcpsKey !== this.#availableMcpsKey;
     const modelsChanged = modelsKey !== this.#availableModelsKey;
     if (!statusChanged && !mcpsChanged && !modelsChanged) return;
     this.#status = next;
     this.#availableMcpsKey = mcpsKey;
     this.#availableModelsKey = modelsKey;
+    this.#connectedBrowserKey = browserKey;
     if (statusChanged) this.onStatusChange?.(next);
     if (mcpsChanged || modelsChanged) {
       this.announce();
@@ -1520,7 +1548,7 @@ export class GeminiWebRuntime implements AgentBackend {
       if (!await this.#ensureExtensionOnline()) {
         if (turn.interrupted || turn.settled || turn.settling || active.turn !== turn) return;
         turn.settling = true;
-        const message = `Gemini Web Chrome 扩展尚未连接。请在 Chrome 打开 chrome://extensions，启用“开发者模式”，选择“加载已解压的扩展程序”，并选中：\n${this.extensionDirectory()}\n\n扩展连接后即可继续发送消息。`;
+        const message = `Gemini Web 浏览器扩展尚未连接。可在电脑端 Orbis Host 点击 Gemini Web 旁的「连接浏览器」直接拖入高亮扩展文件夹，或在浏览器打开 chrome://extensions（Edge 为 edge://extensions）开启「开发者模式」后加载：\n${this.extensionDirectory()}\n\n扩展连接后即可继续发送消息。`;
         await this.#appendAssistant(active, message, "");
         this.#finishCommand(active, turn, "gemini_web_extension_offline", message, "failure");
         return;

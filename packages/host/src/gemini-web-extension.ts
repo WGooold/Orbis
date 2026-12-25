@@ -8,10 +8,12 @@ export type GeminiWebExtensionConfig = {
   readonly updatedAt?: number | undefined;
 };
 
+export const GEMINI_WEB_EXTENSION_VERSION = "1.5.0";
+
 const MANIFEST = {
   manifest_version: 3,
   name: "Orbis Gemini Web Bridge",
-  version: "1.4.0",
+  version: GEMINI_WEB_EXTENSION_VERSION,
   description: "Connects an authenticated Gemini Web tab to the local Orbis Host with bidirectional workspace & MCP control.",
   permissions: ["tabs", "storage", "alarms", "scripting"],
   host_permissions: [
@@ -48,7 +50,79 @@ let lastMcpProbeAt = 0;
 let lastMcpProbeAccount = "";
 let connectorsAuthoritative = false;
 let agentRouteUnsupported = false;
+let detectedBrowserKind = "";
+let lastInMemoryReloadTarget = "";
+let lastInMemoryReloadAt = 0;
+const AUTO_RELOAD_COOLDOWN_MS = 60 * 1000;
 const agentFallbackChatBySession = new Map();
+
+async function resolveBrowserKind() {
+  if (detectedBrowserKind) return detectedBrowserKind;
+  try {
+    const ua = (typeof navigator !== "undefined" && navigator.userAgent) ? navigator.userAgent : "";
+    if (/\bEdg\//i.test(ua)) { detectedBrowserKind = "edge"; return detectedBrowserKind; }
+    if (typeof navigator !== "undefined" && navigator.brave && typeof navigator.brave.isBrave === "function") {
+      const brave = await Promise.resolve(navigator.brave.isBrave()).catch(() => false);
+      if (brave) { detectedBrowserKind = "brave"; return detectedBrowserKind; }
+    }
+    if (/\bArc\//i.test(ua)) { detectedBrowserKind = "arc"; return detectedBrowserKind; }
+    if (/\bChromium\//i.test(ua)) { detectedBrowserKind = "chromium"; return detectedBrowserKind; }
+  } catch (_) {}
+  detectedBrowserKind = "chrome";
+  return detectedBrowserKind;
+}
+
+async function readDiskManifestVersion() {
+  try {
+    const response = await fetch(chrome.runtime.getURL("manifest.json"), { cache: "no-store" });
+    if (!response.ok) return null;
+    const data = await response.json();
+    return data && typeof data.version === "string" ? data.version.trim() : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function maybeHotReloadExtension(expectedVersion) {
+  const wanted = typeof expectedVersion === "string" ? expectedVersion.trim() : "";
+  if (!wanted || activeTaskId || mcpProbeBusy) return false;
+  const currentVersion = chrome.runtime.getManifest().version;
+  if (!currentVersion || wanted === currentVersion) return false;
+  if (!chrome.runtime || typeof chrome.runtime.reload !== "function") return false;
+  const cfg = await config();
+  if (cfg.override) return false;
+  const now = Date.now();
+  if (lastInMemoryReloadTarget === wanted && now - lastInMemoryReloadAt < AUTO_RELOAD_COOLDOWN_MS) return false;
+  try {
+    if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.get === "function") {
+      const stored = await chrome.storage.local.get(["lastAutoReloadTarget", "lastAutoReloadAt"]);
+      if (
+        stored &&
+        stored.lastAutoReloadTarget === wanted &&
+        typeof stored.lastAutoReloadAt === "number" &&
+        now - stored.lastAutoReloadAt < AUTO_RELOAD_COOLDOWN_MS
+      ) {
+        return false;
+      }
+    }
+  } catch (_) {}
+  const diskVersion = await readDiskManifestVersion();
+  if (!diskVersion || diskVersion !== wanted) return false;
+  lastInMemoryReloadTarget = wanted;
+  lastInMemoryReloadAt = now;
+  try {
+    if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.set === "function") {
+      await Promise.resolve(chrome.storage.local.set({ lastAutoReloadTarget: wanted, lastAutoReloadAt: now }));
+    }
+  } catch (_) {}
+  if (activeTaskId || mcpProbeBusy) return false;
+  try {
+    chrome.runtime.reload();
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
 
 function normalizeMcpKey(value) {
   return String(value || "").replace(/^@+/, "").replace(/[·•\-_:]+/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
@@ -308,7 +382,7 @@ async function probeInstalledConnectors(force = false) {
   }
 }
 async function statusForPoll() {
-  const found = await pageTabs();
+  const [found, browserKind] = await Promise.all([pageTabs(), resolveBrowserKind()]);
   return {
     ...found,
     hasGeminiTab: found.tabs.length > 0,
@@ -318,6 +392,7 @@ async function statusForPoll() {
     authoritativeMcps: connectorsAuthoritative,
     availableModels: Array.isArray(lastPageState.availableModels) ? lastPageState.availableModels : [],
     extensionVersion: chrome.runtime.getManifest().version,
+    browserKind,
   };
 }
 function isAgentThreadUrl(raw) {
@@ -575,6 +650,7 @@ async function poll() {
         blockedReason: state.blockedReason,
         account: state.account,
         extensionVersion: state.extensionVersion,
+        browserKind: state.browserKind,
       }),
       timeoutMs: 35000,
     });
@@ -612,9 +688,14 @@ async function poll() {
         await saveSessionState();
         void dispatch(response.task);
       }
-    } else if (!activeTaskId && state.hasGeminiTab && !mcpProbeBusy) {
-      const stale = !connectorsAuthoritative || (Date.now() - lastMcpProbeAt > MCP_PROBE_TTL_MS);
-      if (stale) void probeInstalledConnectors(false);
+    } else if (!activeTaskId && !mcpProbeBusy) {
+      if (await maybeHotReloadExtension(response.expectedExtensionVersion)) {
+        return;
+      }
+      if (state.hasGeminiTab) {
+        const stale = !connectorsAuthoritative || (Date.now() - lastMcpProbeAt > MCP_PROBE_TTL_MS);
+        if (stale) void probeInstalledConnectors(false);
+      }
     }
   } catch (_) {
     currentPollAbort = null;
@@ -654,8 +735,8 @@ async function refreshAllOpenGeminiTabs() {
 }
 chrome.alarms.create(ALARM, { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === ALARM) schedulePoll(); });
-chrome.runtime.onStartup.addListener(() => { void refreshAllOpenGeminiTabs(); schedulePoll(); });
-chrome.runtime.onInstalled.addListener(() => { void refreshAllOpenGeminiTabs(); schedulePoll(); });
+chrome.runtime.onStartup.addListener(() => { void refreshAllOpenGeminiTabs(); schedulePoll(20); });
+chrome.runtime.onInstalled.addListener(() => { void refreshAllOpenGeminiTabs(); schedulePoll(20); });
 setTimeout(() => { void refreshAllOpenGeminiTabs(); }, 180);
 chrome.runtime.onSuspend.addListener(() => { if (pollTimer !== null) clearTimeout(pollTimer); pollTimer = null; });
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -765,10 +846,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return false;
     }
   }
-  if (message && message.type === "CONFIG_UPDATED") { schedulePoll(); sendResponse({ ok: true }); }
+  if (message && message.type === "CONFIG_UPDATED") { schedulePoll(20); sendResponse({ ok: true }); }
   return false;
 });
-schedulePoll();
+schedulePoll(20);
 `;
 
 const CONTENT_JS = String.raw`

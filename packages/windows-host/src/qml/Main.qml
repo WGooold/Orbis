@@ -343,7 +343,7 @@ ApplicationWindow {
         return window.agentPhoneState(agent, 0)
     }
     function overviewAgentActionEnabled(agent, installable) {
-        if (agent.kind === "geminiWeb") return host.bridgeReady && host.desiredRunning && !host.busy && (window.geminiWebState() !== "waitingExtension" || !!host.geminiWeb.extensionPath)
+        if (agent.kind === "geminiWeb") return host.bridgeReady && host.desiredRunning && (window.geminiWebState() === "waitingExtension" ? !!host.geminiWeb.extensionPath : !host.busy)
         if (agent.kind === "opencode") return window.canEditAgent
             && (window.openCodeTerminalAvailable(agent.kind) || (window.startActionVisible(agent.kind) && !window.startingAgent(agent.kind)))
         if (window.startActionVisible(agent.kind)) return host.bridgeReady && !host.busy && !window.startingAgent(agent.kind)
@@ -380,7 +380,7 @@ ApplicationWindow {
     }
     function openOverviewAgent(kind) {
         if (kind === "geminiWeb") {
-            if (window.geminiWebState() === "waitingExtension") host.openGeminiWebExtensionFolder()
+            if (window.geminiWebState() === "waitingExtension") window.openGeminiWebSetupDialog()
             else host.openAgent("geminiWeb")
         } else if (kind === "opencode") {
             if (!window.canEditAgent || !window.agentEnabled(kind)) return
@@ -405,11 +405,54 @@ ApplicationWindow {
     function agyDesktopLabel() { return ({attached:"已接入", closed:"待唤醒", notInstalled:"未安装", unsupported:"不可用", error:"接入失败"})[window.agyDesktopState()] || (!host.bridgeReady ? "未知" : window.hostOnline ? "正在检测" : "未连接") }
     function agyDesktopColor() { return ({attached:Theme.success, closed:Theme.warning, error:Theme.danger, notInstalled:Theme.inkMuted, unsupported:Theme.inkMuted})[window.agyDesktopState()] || Theme.inkMuted }
     function agyDesktopReason() { return (host.agyDesktop && host.agyDesktop.reason) ? host.agyDesktop.reason : "" }
+    property string selectedGeminiWebBrowser: ""
     function geminiWebState() { return (host.geminiWeb && host.geminiWeb.state) ? host.geminiWeb.state : "" }
-    function geminiWebLabel() { return ({attached:"已连接", noGeminiTab:"桥已就绪", waitingExtension:"待加载 Chrome 扩展", blocked:"需网页登录/验证", error:"接入失败"})[window.geminiWebState()] || (!host.bridgeReady ? "未知" : window.hostOnline ? "正在检测" : "未连接") }
+    function geminiWebExtensionOnline() {
+        var st = window.geminiWebState()
+        return st === "attached" || st === "noGeminiTab" || st === "blocked"
+    }
+    function geminiWebLabel() { return ({attached:"已连接", noGeminiTab:"桥已就绪", waitingExtension:"待连接扩展", blocked:"需网页登录/验证", error:"接入失败"})[window.geminiWebState()] || (!host.bridgeReady ? "未知" : window.hostOnline ? "正在检测" : "未连接") }
     function geminiWebColor() { return ({attached:Theme.success, noGeminiTab:Theme.success, waitingExtension:Theme.warning, blocked:Theme.warning, error:Theme.danger})[window.geminiWebState()] || Theme.inkMuted }
     function geminiWebReason() { return (host.geminiWeb && host.geminiWeb.reason) ? host.geminiWeb.reason : "" }
-    function geminiWebActionText() { return window.geminiWebState() === "waitingExtension" ? "扩展目录" : window.geminiWebState() === "noGeminiTab" ? "打开 Gemini" : "打开网页" }
+    function geminiWebActionText() { return window.geminiWebState() === "waitingExtension" ? "连接浏览器" : window.geminiWebState() === "noGeminiTab" ? "打开 Gemini" : "打开网页" }
+    function geminiWebBrowserOptions() {
+        var list = (host.geminiWeb && host.geminiWeb.browsers && host.geminiWeb.browsers.length > 0) ? host.geminiWeb.browsers : null
+        if (list) return list
+        return Qt.platform.os === "windows"
+            ? [{kind: "edge", label: "Microsoft Edge", shortLabel: "Edge", extensionsUrl: "edge://extensions"},
+               {kind: "chrome", label: "Google Chrome", shortLabel: "Chrome", extensionsUrl: "chrome://extensions"}]
+            : [{kind: "chrome", label: "Google Chrome", shortLabel: "Chrome", extensionsUrl: "chrome://extensions"},
+               {kind: "edge", label: "Microsoft Edge", shortLabel: "Edge", extensionsUrl: "edge://extensions"}]
+    }
+    function effectiveGeminiWebBrowserKind() {
+        var opts = window.geminiWebBrowserOptions()
+        if (window.selectedGeminiWebBrowser) {
+            for (var i = 0; i < opts.length; ++i) {
+                if (opts[i].kind === window.selectedGeminiWebBrowser) return window.selectedGeminiWebBrowser
+            }
+        }
+        var connected = (host.geminiWeb && host.geminiWeb.connectedBrowser) ? String(host.geminiWeb.connectedBrowser) : ""
+        if (connected) return connected
+        var preferred = (host.geminiWeb && host.geminiWeb.preferredBrowser) ? String(host.geminiWeb.preferredBrowser) : ""
+        if (preferred) return preferred
+        return opts.length > 0 ? opts[0].kind : (Qt.platform.os === "windows" ? "edge" : "chrome")
+    }
+    function currentGeminiWebBrowser() {
+        var target = window.effectiveGeminiWebBrowserKind()
+        var opts = window.geminiWebBrowserOptions()
+        for (var i = 0; i < opts.length; ++i) {
+            if (opts[i].kind === target) return opts[i]
+        }
+        if (target === "edge") return {kind: "edge", label: "Microsoft Edge", shortLabel: "Edge", extensionsUrl: "edge://extensions"}
+        if (target === "arc") return {kind: "arc", label: "Arc", shortLabel: "Arc", extensionsUrl: "arc://extensions"}
+        if (target === "brave") return {kind: "brave", label: "Brave", shortLabel: "Brave", extensionsUrl: "brave://extensions"}
+        if (target === "chromium") return {kind: "chromium", label: "Chromium", shortLabel: "Chromium", extensionsUrl: "chrome://extensions"}
+        return {kind: "chrome", label: "Google Chrome", shortLabel: "Chrome", extensionsUrl: "chrome://extensions"}
+    }
+    function openGeminiWebSetupDialog() {
+        window.selectedGeminiWebBrowser = ""
+        geminiWebSetupDialog.open()
+    }
     // DeepSeek Desktop（ADR-0076）：分档与原因都来自 Host；概览只给短状态，下一步始终是从这里打开。
     function dshDesktopState() { return (host.dshDesktop && host.dshDesktop.state) ? host.dshDesktop.state : "" }
     function dshDesktopBlocked() { return ["running", "incompatible", "error"].indexOf(window.dshDesktopState()) >= 0 }
@@ -3965,10 +4008,12 @@ ApplicationWindow {
                                             ActionButton {
                                                 id: detailOpenBtn
                                                 objectName: "agentDetailOpen"
-                                                text: window.openCodeTerminalAvailable(window.detailKind) ? "打开终端"
+                                                text: window.detailKind === "geminiWeb" ? window.geminiWebActionText()
+                                                    : window.openCodeTerminalAvailable(window.detailKind) ? "打开终端"
                                                     : !detailActionBar.localStart ? "打开" : window.startingAgent(window.detailKind) ? "正在启动" : "启动"
+                                                primary: window.detailKind === "geminiWeb" && window.geminiWebState() === "waitingExtension"
                                                 visible: detailActionBar.hasOpenAction
-                                                enabled: !!window.detailFacts && (window.detailKind === "opencode"
+                                                enabled: !!window.detailFacts && (window.detailKind === "opencode" || window.detailKind === "geminiWeb"
                                                     ? window.overviewAgentActionEnabled(window.detailFacts, false)
                                                     : window.canEditAgent && (detailActionBar.localStart
                                                         ? !window.startingAgent(window.detailKind) : window.detailFacts.installed === true))
@@ -4479,6 +4524,32 @@ ApplicationWindow {
                                                 visible: window.detailKind === "geminiWeb" && text.length > 0
                                                 text: window.geminiWebReason()
                                                 Layout.fillWidth: true
+                                            }
+                                            Flow {
+                                                objectName: "geminiWebIntegrationActions"
+                                                visible: window.detailKind === "geminiWeb" && host.desiredRunning && !!(host.geminiWeb && host.geminiWeb.extensionPath)
+                                                Layout.fillWidth: true; spacing: 8
+                                                ActionButton {
+                                                    objectName: "geminiWebOpenWizardButton"
+                                                    visible: !window.geminiWebExtensionOnline()
+                                                    text: "连接向导"
+                                                    primary: true
+                                                    enabled: host.bridgeReady && host.desiredRunning && !!(host.geminiWeb && host.geminiWeb.extensionPath)
+                                                    onClicked: window.openGeminiWebSetupDialog()
+                                                }
+                                                ActionButton {
+                                                    objectName: "geminiWebRevealFolderButton"
+                                                    text: "定位扩展文件夹"
+                                                    symbol: "folder"
+                                                    onClicked: host.openGeminiWebExtensionFolder()
+                                                }
+                                                ActionButton {
+                                                    objectName: "geminiWebCopyFolderPathButton"
+                                                    visible: !window.geminiWebExtensionOnline()
+                                                    text: "复制文件夹路径"
+                                                    symbol: "content_copy"
+                                                    onClicked: host.copyGeminiWebExtensionPath()
+                                                }
                                             }
                                             RowLayout {
                                                 objectName: "agyDesktopIntegrationStatusRow"
@@ -6710,6 +6781,197 @@ ApplicationWindow {
             ActionButton { text: "恢复自动检测"; visible: !!host.agentEntryOverrides[agentEntryDialog.kind]; enabled: host.bridgeReady && !agentEntryDialog.saving && !host.agentInstalling; onClicked: { agentEntryDialog.error = ""; host.selectAgentEntry(agentEntryDialog.kind, "") } }
             ActionButton { text: "取消"; enabled: !agentEntryDialog.saving; onClicked: agentEntryDialog.close() }
             ActionButton { text: "验证并保存"; primary: true; enabled: host.bridgeReady && !agentEntryDialog.saving && !host.agentInstalling && !!agentEntryPath.text.trim(); loading: agentEntryDialog.saving; onClicked: { agentEntryDialog.error = ""; host.selectAgentEntry(agentEntryDialog.kind, agentEntryPath.text.trim()) } }
+        }
+    }
+    SoftDialog {
+        id: geminiWebSetupDialog
+        objectName: "geminiWebSetupDialog"
+        title: "连接 Gemini Web 浏览器扩展"
+        anchors.centerIn: parent
+        modal: true
+        width: Math.min(540, window.width - 48)
+        Connections {
+            target: host
+            function onGeminiWebChanged() {
+                if (geminiWebSetupDialog.opened && (!host.desiredRunning || window.geminiWebState() === "disabled")) {
+                    geminiWebSetupDialog.close()
+                }
+            }
+        }
+        footer: SoftDialogActions {
+            Item { Layout.fillWidth: true }
+            ActionButton {
+                objectName: "geminiWebSetupClose"
+                text: window.geminiWebExtensionOnline() ? "完成" : "稍后"
+                onClicked: geminiWebSetupDialog.close()
+            }
+            ActionButton {
+                objectName: "geminiWebSetupOpenGemini"
+                visible: window.geminiWebExtensionOnline()
+                text: "打开 Gemini 网页"
+                symbol: "open_in_new"
+                primary: true
+                enabled: host.bridgeReady && host.desiredRunning && !host.busy
+                onClicked: {
+                    geminiWebSetupDialog.close()
+                    host.openAgent("geminiWeb")
+                }
+            }
+        }
+        ColumnLayout {
+            width: parent.width
+            spacing: 14
+            Rectangle {
+                objectName: "geminiWebSetupLiveBanner"
+                Layout.fillWidth: true
+                implicitHeight: bannerRow.implicitHeight + 22
+                radius: Theme.radiusMd
+                color: Qt.alpha(window.geminiWebExtensionOnline() ? Theme.success : Theme.warning, Theme.dark ? 0.16 : 0.10)
+                border.width: 1
+                border.color: Qt.alpha(window.geminiWebExtensionOnline() ? Theme.success : Theme.warning, 0.28)
+                RowLayout {
+                    id: bannerRow
+                    anchors.fill: parent
+                    anchors.leftMargin: 14
+                    anchors.rightMargin: 14
+                    spacing: 10
+                    SymbolIcon {
+                        visible: window.geminiWebExtensionOnline()
+                        name: "check_circle.fill"
+                        color: Theme.success
+                    }
+                    StatusDot {
+                        visible: !window.geminiWebExtensionOnline()
+                        color: Theme.warning
+                        syncing: true
+                    }
+                    Label {
+                        objectName: "geminiWebSetupStatusLabel"
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.body
+                        font.weight: Font.Medium
+                        color: window.geminiWebExtensionOnline() ? Theme.success : Theme.ink
+                        text: window.geminiWebExtensionOnline()
+                            ? ("已连接 " + window.currentGeminiWebBrowser().label + " 扩展，无需填写端口或密钥")
+                            : "正在等待浏览器扩展回连（加载后自动完成配对）"
+                    }
+                }
+            }
+            RowLayout {
+                objectName: "geminiWebSetupBrowserPicker"
+                visible: !window.geminiWebExtensionOnline() && window.geminiWebBrowserOptions().length > 1
+                Layout.fillWidth: true
+                spacing: 8
+                Label {
+                    text: "浏览器"
+                    color: Theme.inkMuted
+                }
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Repeater {
+                        model: window.geminiWebBrowserOptions()
+                        delegate: ActionButton {
+                            required property var modelData
+                            objectName: "geminiWebBrowserOption_" + modelData.kind
+                            text: modelData.label || modelData.shortLabel || modelData.kind
+                            primary: modelData.kind === window.effectiveGeminiWebBrowserKind()
+                            onClicked: window.selectedGeminiWebBrowser = modelData.kind
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: stepOneCol.implicitHeight + 26
+                radius: Theme.radiusMd
+                color: Qt.alpha(Theme.ink, Theme.dark ? 0.05 : 0.03)
+                border.width: 1
+                border.color: Theme.hairline
+                ColumnLayout {
+                    id: stepOneCol
+                    anchors.fill: parent
+                    anchors.margins: 13
+                    spacing: 8
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.body
+                        font.weight: Font.DemiBold
+                        color: Theme.ink
+                        text: "1. 打开 " + window.currentGeminiWebBrowser().label + " 扩展页并开启「开发者模式」"
+                    }
+                    Hint {
+                        Layout.fillWidth: true
+                        text: "点击下方按钮将自动复制 " + window.currentGeminiWebBrowser().extensionsUrl + " 并打开浏览器；在地址栏粘贴回车后，开启右上角「开发者模式」开关。"
+                    }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        ActionButton {
+                            objectName: "geminiWebSetupOpenBrowser"
+                            text: "复制地址并打开 " + (window.currentGeminiWebBrowser().shortLabel || window.currentGeminiWebBrowser().label)
+                            symbol: "open_in_new"
+                            primary: !window.geminiWebExtensionOnline()
+                            enabled: host.bridgeReady && host.desiredRunning
+                            onClicked: host.openGeminiWebExtensionSetup(window.effectiveGeminiWebBrowserKind())
+                        }
+                        ActionButton {
+                            objectName: "geminiWebSetupCopyUrl"
+                            text: "仅复制 " + window.currentGeminiWebBrowser().extensionsUrl
+                            symbol: "content_copy"
+                            onClicked: {
+                                host.copyText(window.currentGeminiWebBrowser().extensionsUrl)
+                            }
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: stepTwoCol.implicitHeight + 26
+                radius: Theme.radiusMd
+                color: Qt.alpha(Theme.ink, Theme.dark ? 0.05 : 0.03)
+                border.width: 1
+                border.color: Theme.hairline
+                ColumnLayout {
+                    id: stepTwoCol
+                    anchors.fill: parent
+                    anchors.margins: 13
+                    spacing: 8
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.body
+                        font.weight: Font.DemiBold
+                        color: Theme.ink
+                        text: "2. 将已高亮的 chrome-extension 文件夹拖入浏览器页面"
+                    }
+                    Hint {
+                        Layout.fillWidth: true
+                        text: "点击定位扩展文件夹后无需点进目录内部，直接将已选中的 chrome-extension 文件夹拖入扩展管理页即可（若点击「加载已解压的扩展程序」，也可直接粘贴文件夹路径）。"
+                    }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        ActionButton {
+                            objectName: "geminiWebSetupRevealFolder"
+                            text: "定位扩展文件夹"
+                            symbol: "folder"
+                            enabled: !!(host.geminiWeb && host.geminiWeb.extensionPath)
+                            onClicked: host.openGeminiWebExtensionFolder()
+                        }
+                        ActionButton {
+                            objectName: "geminiWebSetupCopyPath"
+                            text: "复制文件夹路径"
+                            symbol: "content_copy"
+                            enabled: !!(host.geminiWeb && host.geminiWeb.extensionPath)
+                            onClicked: host.copyGeminiWebExtensionPath()
+                        }
+                    }
+                }
+            }
         }
     }
     SoftDialog {

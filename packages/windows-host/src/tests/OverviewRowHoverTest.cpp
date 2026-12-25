@@ -2,6 +2,7 @@
 #include "../NeuSurface.h"
 #include <QAccessible>
 #include <QApplication>
+#include <QClipboard>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QSignalSpy>
@@ -2360,6 +2361,211 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         auto *agyGoogleLogin = findVisualItem(detail, "agyGoogleLogin");
         QTRY_VERIFY(agyGoogleLogin && agyGoogleLogin->isVisible() && agyGoogleLogin->isEnabled());
 
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
+        controller.shutdown();
+    }
+
+    void geminiWebBrowserSetupWizardHighlightsFolderAndAutoConnects() {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const QString extDirPath = root.filePath("state/gemini-web/chrome-extension");
+        QVERIFY(QDir().mkpath(extDirPath));
+        QFile manifestFile(extDirPath + "/manifest.json");
+        QVERIFY(manifestFile.open(QIODevice::WriteOnly));
+        manifestFile.write("{\"manifest_version\":3,\"version\":\"1.5.0\"}\n");
+        manifestFile.close();
+
+        QDir().mkpath(root.filePath("packages/host/dist"));
+        QFile bridgeFile(root.filePath("packages/host/dist/desktop-bridge.js"));
+        QVERIFY(bridgeFile.open(QIODevice::WriteOnly));
+        bridgeFile.write(R"JS(
+const fs = require("node:fs"), path = require("node:path");
+const out = value => process.stdout.write(JSON.stringify(value) + "\n");
+const extDir = process.env.ORBIS_TEST_GEMINI_EXT_DIR || "";
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method, params } = JSON.parse(line);
+  fs.appendFileSync(path.join(__dirname, "calls.jsonl"), JSON.stringify({ method, params: params || {} }) + "\n");
+  if (method === "initialize") {
+    out({
+      id,
+      result: {
+        hostId: "fixture-gemini-web-host",
+        hostName: "Fixture",
+        devices: [],
+        agentEnablement: {
+          revision: 1,
+          agents: [
+            { kind: "pi", label: "Pi", enabled: true },
+            { kind: "geminiWeb", label: "Gemini Web", enabled: true }
+          ]
+        },
+        agentVersionRequirements: { pi: { kind: "reference", version: "0.84.4" }, geminiWeb: { kind: "unknown" } }
+      }
+    });
+    out({ event: "state", state: "connected" });
+    out({
+      event: "geminiWeb",
+      status: {
+        state: "waitingExtension",
+        reason: "待连接浏览器扩展（在桌面端点击「连接浏览器」即可拖入加载）",
+        extensionPath: extDir,
+        port: 19450,
+        activeTabs: 0,
+        preferredBrowser: "edge",
+        browsers: [
+          { kind: "edge", label: "Microsoft Edge", shortLabel: "Edge", extensionsUrl: "edge:\/\/extensions" },
+          { kind: "chrome", label: "Google Chrome", shortLabel: "Chrome", extensionsUrl: "chrome:\/\/extensions" }
+        ]
+      }
+    });
+    return;
+  }
+  if (method === "detect") {
+    out({ id, result: [{ kind: "pi", installed: true, version: "0.84.4" }] });
+    return;
+  }
+  if (method === "geminiWeb.openSetup") {
+    const b = (params && params.browser) || "edge";
+    const actual = b === "arc" ? "chrome" : b;
+    out({
+      id,
+      result: actual === "chrome"
+        ? { kind: "chrome", label: "Google Chrome", shortLabel: "Chrome", extensionsUrl: "chrome:\/\/extensions" }
+        : { kind: "edge", label: "Microsoft Edge", shortLabel: "Edge", extensionsUrl: "edge:\/\/extensions" }
+    });
+    return;
+  }
+  out({ id, result: {} });
+});
+)JS");
+        bridgeFile.close();
+
+        qputenv("ORBIS_TEST_GEMINI_EXT_DIR", extDirPath.toUtf8());
+        const auto desktop = root.filePath("desktop");
+        QDir().mkpath(desktop);
+        HostController controller(root.path(), desktop, root.filePath("state"), desktop, false);
+        controller.m_settings.setValue("relayUrl", "ws://127.0.0.1:1");
+        controller.m_tick.stop();
+        controller.m_credential = "orbis_host_fixture";
+        controller.m_desiredRunning = true;
+
+        QStringList revealedPaths;
+        controller.m_fileRevealOpener = [&](const QString &nativePath) {
+            revealedPaths.append(nativePath);
+            return true;
+        };
+
+        QQmlApplicationEngine engine;
+        QList<QQmlError> qmlWarnings;
+        QObject::connect(&engine, &QQmlApplicationEngine::warnings, &engine, [&](const QList<QQmlError> &warnings) {
+            qmlWarnings.append(warnings);
+        });
+        engine.rootContext()->setContextProperty("host", &controller);
+        engine.rootContext()->setContextProperty("orbisAppearanceSettings", QUrl::fromLocalFile(desktop + "/appearance.ini"));
+        engine.rootContext()->setContextProperty("orbisMotionEnabled", false);
+        engine.rootContext()->setContextProperty("trayAvailable", false);
+        engine.loadFromModule("Orbis.Host", "Main");
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(1080, 780);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QTRY_VERIFY_WITH_TIMEOUT(controller.bridgeReady() && !controller.busy(), 10000);
+        controller.m_credential = "orbis_host_fixture";
+        controller.m_desiredRunning = true;
+        emit controller.changed();
+        QTRY_COMPARE(controller.geminiWeb().value("state").toString(), QString("waitingExtension"));
+
+        // Redacted diagnostics must never leak extensionPath (contains local OS username)
+        QVERIFY(!controller.diagnostics().contains(extDirPath));
+
+        // Navigate to Gemini Web detail page and verify primary action says "连接浏览器"
+        QVERIFY(QMetaObject::invokeMethod(window, "goAgent", Q_ARG(QVariant, QString("geminiWeb"))));
+        auto *detail = findVisualItem(window->contentItem(), "agentDetail");
+        QVERIFY(detail);
+        auto *statusLabel = findVisualItem(detail, "geminiWebIntegrationStatus");
+        QTRY_VERIFY(statusLabel != nullptr);
+        QCOMPARE(statusLabel->property("text").toString(), QString("待连接扩展"));
+
+        auto *detailOpenBtn = findVisualItem(detail, "agentDetailOpen");
+        QVERIFY(detailOpenBtn && detailOpenBtn->isVisible() && detailOpenBtn->isEnabled());
+        QCOMPARE(detailOpenBtn->property("text").toString(), QString("连接浏览器"));
+        QCOMPARE(detailOpenBtn->property("primary").toBool(), true);
+
+        // Clicking "连接浏览器" opens the 2-step guided setup dialog
+        QVERIFY(QMetaObject::invokeMethod(detailOpenBtn, "clicked"));
+        auto *setupDialog = window->findChild<QObject *>("geminiWebSetupDialog");
+        QVERIFY(setupDialog);
+        QTRY_COMPARE(setupDialog->property("opened").toBool(), true);
+
+        auto *dialogContent = setupDialog->property("contentItem").value<QQuickItem *>();
+        auto *dialogFooter = setupDialog->property("footer").value<QQuickItem *>();
+        QVERIFY(dialogContent && dialogFooter);
+
+        auto *openBrowserBtn = findVisualItem(dialogContent, "geminiWebSetupOpenBrowser");
+        auto *chromePill = findVisualItem(dialogContent, "geminiWebBrowserOption_chrome");
+        auto *edgePill = findVisualItem(dialogContent, "geminiWebBrowserOption_edge");
+        auto *revealBtn = findVisualItem(dialogContent, "geminiWebSetupRevealFolder");
+        auto *copyPathBtn = findVisualItem(dialogContent, "geminiWebSetupCopyPath");
+        auto *liveStatusLabel = findVisualItem(dialogContent, "geminiWebSetupStatusLabel");
+        QVERIFY(openBrowserBtn && chromePill && edgePill && revealBtn && copyPathBtn && liveStatusLabel);
+
+        // Default preferredBrowser from bridge is Edge
+        QCOMPARE(openBrowserBtn->property("text").toString(), QString("复制地址并打开 Edge"));
+
+        // Switch browser pill to Chrome and back to Edge
+        QVERIFY(QMetaObject::invokeMethod(chromePill, "clicked"));
+        QCOMPARE(openBrowserBtn->property("text").toString(), QString("复制地址并打开 Chrome"));
+        QVERIFY(QMetaObject::invokeMethod(edgePill, "clicked"));
+        QCOMPARE(openBrowserBtn->property("text").toString(), QString("复制地址并打开 Edge"));
+
+        // Step 1: Click open browser -> copies edge://extensions and invokes geminiWeb.openSetup without making Host busy
+        QVERIFY(QMetaObject::invokeMethod(openBrowserBtn, "clicked"));
+        QCOMPARE(QApplication::clipboard()->text(), QString("edge://extensions"));
+        QVERIFY(!controller.busy());
+
+        // Fallback browser propagation: if openSetup falls back from arc -> chrome, clipboard updates to chrome://extensions
+        controller.openGeminiWebExtensionSetup("arc");
+        QTRY_COMPARE(QApplication::clipboard()->text(), QString("chrome://extensions"));
+
+        // Step 2: Reveal folder highlights the chrome-extension directory itself using native separators, and copy path puts native path on clipboard
+        const QString expectedNativePath = QDir::toNativeSeparators(QFileInfo(extDirPath).absoluteFilePath());
+        QVERIFY(QMetaObject::invokeMethod(revealBtn, "clicked"));
+        QCOMPARE(revealedPaths, QStringList{expectedNativePath});
+        QVERIFY(QMetaObject::invokeMethod(copyPathBtn, "clicked"));
+        QCOMPARE(QApplication::clipboard()->text(), expectedNativePath);
+
+        // Simulate extension dragged into Edge -> heartbeat arrives -> dialog live banner flips to connected and exposes "打开 Gemini 网页"
+        controller.receiveLine(QJsonObject{
+            {"event", "geminiWeb"},
+            {"status", QJsonObject{
+                {"state", "noGeminiTab"},
+                {"reason", "Edge 桥已在线，发送消息时将自动打开 Gemini 标签页"},
+                {"extensionPath", extDirPath},
+                {"port", 19450},
+                {"activeTabs", 0},
+                {"connectedBrowser", "edge"},
+                {"preferredBrowser", "edge"}
+            }}
+        });
+        QTRY_VERIFY(liveStatusLabel->property("text").toString().contains("已连接 Microsoft Edge 扩展"));
+        auto *openGeminiBtn = findVisualItem(dialogFooter, "geminiWebSetupOpenGemini");
+        QTRY_VERIFY(openGeminiBtn && openGeminiBtn->isVisible() && openGeminiBtn->isEnabled());
+        QVERIFY(QMetaObject::invokeMethod(openGeminiBtn, "clicked"));
+        QTRY_COMPARE(setupDialog->property("opened").toBool(), false);
+
+        const auto readCalls = [&] {
+            QFile f(root.filePath("packages/host/dist/calls.jsonl"));
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+        };
+        QTRY_VERIFY(readCalls().contains("\"method\":\"openAgent\""));
+        const QString loggedCalls = readCalls();
+        QVERIFY(loggedCalls.contains("\"method\":\"geminiWeb.openSetup\""));
+        QVERIFY(loggedCalls.contains("\"browser\":\"edge\""));
+        QVERIFY(loggedCalls.contains("\"kind\":\"geminiWeb\""));
+
+        qunsetenv("ORBIS_TEST_GEMINI_EXT_DIR");
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
         controller.shutdown();
     }
