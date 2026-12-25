@@ -4152,7 +4152,7 @@ class RelayReducer(
         "artifact_changed" -> L10n.tr("电脑端文件已发生变化，请重新下载")
         "artifact_chunk_invalid", "artifact_size_mismatch" -> L10n.tr("文件传输数据不完整")
         null, "" -> L10n.tr("命令执行失败")
-        else -> when {
+        else -> geminiWebErrorText(code) ?: when {
             code.startsWith("ENOENT:") -> L10n.tr("电脑端文件不存在或已被删除")
             code.startsWith("EACCES:") || code.startsWith("EPERM:") -> L10n.tr("Orbis 无权读取电脑端文件")
             else -> L10n.tr("命令执行失败")

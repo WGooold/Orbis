@@ -75,8 +75,10 @@ struct SessionModelConfigurationView: View {
     }
     var body: some View {
         let presentation = target.owner.sessionModelPresentation(runtime)
+        let isGeminiWeb = runtime.agentKind == "geminiWeb"
+        let geminiTaskLocksThinking = isGeminiWeb && runtime.thinkingLevel == nil && OperationKinds.depthCommand(commands) == nil
         VStack(spacing: 0) {
-            OrbisPageHeader(title: runtime.agentKind == "opencode" ? L10n.tr("会话配置") : L10n.tr("模型与深度"), closes: true, back: { dismiss() }) {
+            OrbisPageHeader(title: (runtime.agentKind == "opencode" || isGeminiWeb) ? L10n.tr("会话配置") : L10n.tr("模型与深度"), closes: true, back: { dismiss() }) {
                 OrbisIconButton(symbol: "info.circle", label: L10n.tr("会话信息")) { diagnosticsOpen = true }
             }
             ScrollView {
@@ -128,15 +130,29 @@ struct SessionModelConfigurationView: View {
                         } else if command.argument?.options?.isEmpty != false {
                             Text(L10n.tr((command.argument?.optionCatalog?.count ?? 0) > 0 ? "加载中…" : "暂无可用选项")).font(.orbisLabel())
                         }
+                        let confirmedCurrent: String? = {
+                            switch command.name {
+                            case "agent": return nil
+                            case "mode": return runtime.permissionManagement?.settings.first(where: { $0.id == "geminiWeb.mode" })?.currentValue
+                            case "mcp": return runtime.permissionManagement?.settings.first(where: { $0.id == "geminiWeb.mcp" })?.currentValue
+                            default: return OperationKinds.confirmedValue(runtime, setting: command.name)
+                            }
+                        }()
                         ForEach(command.argument?.options ?? []) { option in
                             OrbisChoiceRow(title: L10n.hostText(option.label), subtitle: "",
-                                selected: command.name != "agent" && OperationKinds.confirmedValue(runtime, setting: command.name) == option.value) {
+                                selected: confirmedCurrent != nil && confirmedCurrent == option.value) {
                                 select(command.name, option.value)
                             }.disabled(!store.canSend).accessibilityIdentifier("session-config-option-" + option.value)
                         }
                     } else {
                         configButton("模型", name: "model")
-                        configButton("思考深度", name: OperationKinds.depthCommand(commands))
+                        configButton(geminiTaskLocksThinking ? "思考深度（任务模式不支持）" : "思考深度", name: OperationKinds.depthCommand(commands))
+                        if isGeminiWeb, commands.contains(where: { $0.name == "mode" && $0.argument?.kind == "select" }) {
+                            configButton("执行模式", name: "mode")
+                        }
+                        if isGeminiWeb, commands.contains(where: { $0.name == "mcp" && $0.argument?.kind == "select" }) {
+                            configButton("MCP 附带", name: "mcp")
+                        }
                         if runtime.agentKind == "opencode", commands.contains(where: { $0.name == "agent" && $0.argument?.kind == "select" }) {
                             configButton("切换 OpenCode Agent", name: "agent")
                         }

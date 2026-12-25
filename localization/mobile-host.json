@@ -167,6 +167,10 @@
     "不附带 MCP": "No MCP",
     "当前电脑 MCP": "Current computer MCP",
     "全部已接入 MCP": "All connected MCPs",
+    "无 MCP": "No MCP",
+    "不附带": "None",
+    "解绑当前 Gemini Web 网页会话": "Unbind current Gemini Web conversation",
+    "查看 Gemini Web 桥接状态": "View Gemini Web bridge status",
     "任务模式本身不支持设置思考强度（仅对话模式支持）": "Task mode does not support setting reasoning effort (chat mode only)"
   },
   "templates": {
@@ -180,6 +184,9 @@
     "原生权限预设：{0}。预设名称只标识配置，实际范围以原生报告的权限事实为准。": "Native permission preset: {0}. The name only identifies a configuration; the effective scope is determined by native permission facts.",
     "切换模型（当前 {0}）": "Switch model (current: {0})",
     "设置思考强度（当前 {0}）": "Set reasoning effort (current: {0})",
+    "切换思考深度（当前 {0}）": "Switch reasoning effort (current: {0})",
+    "切换执行模式（当前 {0}）": "Switch execution mode (current: {0})",
+    "设置附带 MCP（当前 {0}）": "Set attached MCP (current: {0})",
     "当前电脑 ({0})": "Current computer ({0})",
     "全部已接入 MCP ({0})": "All connected MCPs ({0})"
   }

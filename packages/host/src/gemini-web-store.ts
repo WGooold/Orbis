@@ -26,6 +26,7 @@ export type GeminiWebSession = {
   archived: boolean;
   chatUrl?: string | undefined;
   geminiChatId?: string | undefined;
+  boundChatMode?: GeminiWebMode | undefined;
   model: string;
   thinking: string;
   mode: GeminiWebMode;
@@ -44,6 +45,7 @@ type StoredSession = {
   archived: boolean;
   chatUrl?: string;
   geminiChatId?: string;
+  boundChatMode?: GeminiWebMode;
   model: string;
   thinking: string;
   mode?: GeminiWebMode;
@@ -100,6 +102,8 @@ function parseStored(value: unknown): GeminiWebSession | undefined {
   const name = stringField(value.name, 256);
   const workspacePromptCwd = stringField(value.workspacePromptCwd, 4096);
   const mode: GeminiWebMode = value.mode === "chat" ? "chat" : "task";
+  const boundChatMode: GeminiWebMode | undefined =
+    value.boundChatMode === "chat" || value.boundChatMode === "task" ? value.boundChatMode : undefined;
   const rawMcp = stringField(value.mcpAttachment, 512)?.trim();
   const mcpAttachment = rawMcp && rawMcp.length > 0 ? rawMcp : "current";
   return {
@@ -114,7 +118,7 @@ function parseStored(value: unknown): GeminiWebSession | undefined {
     thinking: normalizeGeminiWebThinkingLevel(value.thinking.slice(0, 64)),
     mode,
     mcpAttachment,
-    ...(chatUrl === undefined ? {} : { chatUrl, geminiChatId }),
+    ...(chatUrl === undefined ? {} : { chatUrl, geminiChatId, ...(boundChatMode ? { boundChatMode } : {}) }),
     ...(name === undefined ? {} : { name }),
     ...(workspacePromptCwd === undefined ? {} : { workspacePromptCwd }),
   };
@@ -130,6 +134,7 @@ function toStored(session: GeminiWebSession): StoredSession {
     archived: session.archived,
     ...(session.chatUrl ? { chatUrl: session.chatUrl } : {}),
     ...(session.geminiChatId ? { geminiChatId: session.geminiChatId } : {}),
+    ...(session.chatUrl && session.boundChatMode ? { boundChatMode: session.boundChatMode } : {}),
     model: session.model,
     thinking: session.thinking,
     mode: session.mode,
@@ -314,13 +319,14 @@ export class GeminiWebSessionStore {
     await this.update(sessionId, session => { session.archived = archived; });
   }
 
-  async bindChat(sessionId: string, chatUrl: string | undefined): Promise<GeminiWebSession> {
+  async bindChat(sessionId: string, chatUrl: string | undefined, boundMode?: GeminiWebMode): Promise<GeminiWebSession> {
     return this.#serialize(async () => {
       const session = await this.#readFile(this.#file(sessionId));
       if (!session) throw new Error("gemini_web_session_not_found");
       if (chatUrl === undefined || chatUrl === "") {
         delete session.chatUrl;
         delete session.geminiChatId;
+        delete session.boundChatMode;
         delete session.workspacePromptCwd;
       } else {
         const chatId = geminiChatIdFromUrl(chatUrl);
@@ -331,6 +337,7 @@ export class GeminiWebSessionStore {
         }
         session.chatUrl = chatUrl;
         session.geminiChatId = chatId;
+        session.boundChatMode = boundMode ?? session.mode;
       }
       session.modifiedAt = Date.now();
       await this.#write(session);

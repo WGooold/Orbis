@@ -1269,8 +1269,7 @@ struct ChatComposerView: View, Equatable {
     }
 
     private var geminiWebMcpCandidates: [GeminiWebMcpMention.Candidate] {
-        let currentHost = actions.store.pairings.first(where: { $0.hostId == actions.connection.hostId })?.hostName
-            ?? actions.connection.hostName
+        let currentHost = actions.connection.selectedHost?.hostName
         let pairedNames = actions.store.pairings.map(\.hostName)
         return GeminiWebMcpMention.candidates(
             currentHostName: currentHost,

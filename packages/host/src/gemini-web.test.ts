@@ -1101,4 +1101,179 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
       chatUrl: "",
     });
   });
+
+  it("flushes session.patch before command.result on fast failures, filters dead failed stubs from sidebarSessions, and preserves /app Task-mode thread URLs", async () => {
+    const stateDir = await temporaryDirectory();
+    const { mkdir: fsMkdir } = await import("node:fs/promises");
+    const wsGood = join(stateDir, "good-project");
+    const wsDead = join(stateDir, "dead-stub-dir");
+    await fsMkdir(wsGood, { recursive: true });
+    await fsMkdir(wsDead, { recursive: true });
+
+    const { runtime, config } = await makeRuntime(stateDir, { hostName: "Orbis · Box" });
+    const events: Array<{ runtimeId: string; event: RuntimeEvent }> = [];
+    runtime.setEventSink((event, runtimeId) => events.push({ runtimeId, event }));
+
+    await markExtensionOnline(config.serverUrl, config.token);
+
+    // 1. Create a session in wsDead that fails with composer_unavailable, then detach view -> must be excluded from sidebarSessions
+    const deadAct = await runtime.activate({ type: "new", cwd: wsDead });
+    const deadId = deadAct.sessionId!;
+    events.length = 0;
+    runtime.dispatchCommand(deadId, "dead-cmd-1", {
+      type: "user_message",
+      text: "你好",
+      messageId: "mobile-first-msg-1",
+    });
+    const deadTask = await pollUntilTask(config.serverUrl, config.token);
+    await requestJson(config.serverUrl, config.token, `/api/ext/tasks/${String(deadTask.id)}/finish`, "POST", {
+      status: "blocked",
+      errorCode: "composer_unavailable",
+      errorMessage: "Gemini composer not found",
+      text: "",
+      thinkingText: "",
+      chatUrl: "",
+    });
+    await eventually(() => events.find(e => e.event.type === "command.result" && e.event.commandId === "dead-cmd-1" && e.event.status === "failure"));
+
+    // Verify session.patch materializing mobile-first-msg-1 and the localized error assistant reply fired BEFORE final command.result!
+    const patchIndices = events
+      .map((item, idx) => ({ item, idx }))
+      .filter(({ item }) => item.runtimeId === deadId && item.event.type === "session.patch");
+    const pendingIdx = events.findIndex(item => item.event.type === "command.result" && item.event.commandId === "dead-cmd-1" && item.event.status === "pending");
+    const finalResultIdx = events.findIndex(item => item.event.type === "command.result" && item.event.commandId === "dead-cmd-1" && item.event.status === "failure");
+    expect(patchIndices.length).toBeGreaterThanOrEqual(2);
+    expect(patchIndices[0]!.idx).toBeLessThan(pendingIdx);
+    expect(patchIndices.at(-1)!.idx).toBeLessThan(finalResultIdx);
+
+    const deadTranscript = await runtime.readTranscript({ sessionId: deadId, cwd: wsDead }, 10);
+    expect(deadTranscript?.messages[1]?.text).toContain("未能定位 Gemini 网页输入框");
+
+    // Close/detach the failed session view so it becomes an inactive dead stub on disk
+    expect(runtime.dispatchCommand(deadId, "close-dead", { type: "slash.execute", name: "quit", args: "" })).toBe("handled");
+
+    // 2. Create a real Task-mode session in wsGood that settles on /app/<id> (Gemini Web's native /app Chat|Task toggle)
+    const goodAct = await runtime.activate({ type: "new", cwd: wsGood });
+    const goodId = goodAct.sessionId!;
+    const appTaskThreadUrl = CHAT_URL.replace(/\/app\/.+$/u, "/app/native_app_task_42");
+    runtime.dispatchCommand(goodId, "good-turn-1", { type: "user_message", text: "implement cache" });
+    const goodTask1 = await pollUntilTask(config.serverUrl, config.token);
+    expect(goodTask1.mode).toBe("task");
+    await finishTask(config.serverUrl, config.token, String(goodTask1.id), "cache implemented", appTaskThreadUrl);
+    await eventually(() => events.find(e => e.event.type === "command.result" && e.event.commandId === "good-turn-1" && e.event.status === "success"));
+
+    // Turn 2 in Task mode MUST reuse appTaskThreadUrl because boundChatMode === "task"
+    runtime.dispatchCommand(goodId, "good-turn-2", { type: "user_message", text: "add unit tests" });
+    const goodTask2 = await pollUntilTask(config.serverUrl, config.token);
+    expect(goodTask2).toMatchObject({
+      mode: "task",
+      chatUrl: appTaskThreadUrl,
+      workspacePrefix: "",
+    });
+    await finishTask(config.serverUrl, config.token, String(goodTask2.id), "tests added", appTaskThreadUrl);
+    await eventually(() => events.find(e => e.event.type === "command.result" && e.event.commandId === "good-turn-2" && e.event.status === "success"));
+
+    // Switching to Chat mode must NOT reuse the Task-mode thread URL
+    expect(runtime.dispatchCommand(goodId, "switch-to-chat", { type: "slash.execute", name: "mode", args: "chat" })).toBe("handled");
+    await eventually(() => events.find(e => e.event.type === "command.result" && e.event.commandId === "switch-to-chat" && e.event.status === "success"));
+    runtime.dispatchCommand(goodId, "good-turn-3", { type: "user_message", text: "quick chat question" });
+    const goodTask3 = await pollUntilTask(config.serverUrl, config.token);
+    expect(goodTask3.mode).toBe("chat");
+    expect(goodTask3.chatUrl).toBe("");
+    await finishTask(config.serverUrl, config.token, String(goodTask3.id), "quick answer", CHAT_URL);
+    await eventually(() => events.find(e => e.event.type === "command.result" && e.event.commandId === "good-turn-3" && e.event.status === "success"));
+
+    // 3. Verify /api/ext/context filters out deadId and wsDead, returning only real usable sessions
+    const ctxRes = await requestJson(config.serverUrl, config.token, `/api/ext/context?chatUrl=${encodeURIComponent(CHAT_URL)}`, "GET");
+    expect(ctxRes.status).toBe(200);
+    const ctx = (ctxRes.data as {
+      context: {
+        recentWorkspaces: string[];
+        sidebarSessions: Array<{ sessionId: string; cwd: string }>;
+      };
+    }).context;
+    expect(ctx.sidebarSessions.map(s => s.sessionId)).toContain(goodId);
+    expect(ctx.sidebarSessions.map(s => s.sessionId)).not.toContain(deadId);
+    expect(ctx.recentWorkspaces).toContain(wsGood);
+    expect(ctx.recentWorkspaces).not.toContain(wsDead);
+
+    // 4. Verify v1.4.0 materialized extension contains native inline composer toolbar, M3 SVG icons, portal menu, modal picker, and zero emoji chrome
+    const extDir = runtime.extensionDirectory();
+    const manifestRaw = JSON.parse(await readFile(join(extDir, "manifest.json"), "utf8")) as { version: string };
+    const contentJs = await readFile(join(extDir, "content.js"), "utf8");
+    expect(manifestRaw.version).toBe("1.4.0");
+    expect(contentJs).toContain("tryDismissOnboardingGate");
+    expect(contentJs).toContain("findNativeChatTaskButtons");
+    expect(contentJs).toContain("ensureComposerForMode");
+    expect(contentJs).toContain("findComposerToolbarMount");
+    expect(contentJs).toContain("orbis-gemini-web-menu-host");
+    expect(contentJs).toContain("orbis-gemini-web-modal-host");
+    expect(contentJs).not.toContain("未归属目录");
+    expect(contentJs).not.toContain("Orbis 目录会话");
+    expect(contentJs).not.toContain("📁");
+    expect(contentJs).not.toContain("⇄");
+  });
+
+  it("publishes sessionGraphSync + handshake session.patch on activate, preserves explicit unbound sidebar session context, and notifies catalog on /new", async () => {
+    const stateDir = await temporaryDirectory();
+    const { mkdir: fsMkdir } = await import("node:fs/promises");
+    const wsA = join(stateDir, "alpha-dir");
+    const wsB = join(stateDir, "beta-dir");
+    await fsMkdir(wsA, { recursive: true });
+    await fsMkdir(wsB, { recursive: true });
+
+    const { runtime, config } = await makeRuntime(stateDir, { hostName: "Orbis · Studio" });
+    const events: Array<{ runtimeId: string; event: RuntimeEvent }> = [];
+    const metadataNotifications: Array<{ runtimeId: string; sessionGraphSync?: boolean }> = [];
+    let catalogChanges = 0;
+    runtime.setEventSink((event, runtimeId) => events.push({ runtimeId, event }));
+    runtime.onMetadataChange = meta => metadataNotifications.push({ runtimeId: meta.runtimeId, sessionGraphSync: meta.sessionGraphSync });
+    runtime.onCatalogChange = () => { catalogChanges += 1; };
+
+    await markExtensionOnline(config.serverUrl, config.token);
+
+    // 1. activate() must notify metadata (with sessionGraphSync: true) BEFORE flushing the handshake session.patch (baseSeq: 0 -> seq: 1)
+    const actA = await runtime.activate({ type: "new", cwd: wsA });
+    const idA = actA.sessionId!;
+    expect(runtime.directoryEntries().find(r => r.runtimeId === idA)?.sessionGraphSync).toBe(true);
+    expect(metadataNotifications.some(m => m.runtimeId === idA && m.sessionGraphSync === true)).toBe(true);
+    const handshakePatch = events.find(e => e.runtimeId === idA && e.event.type === "session.patch");
+    expect(handshakePatch?.event).toMatchObject({
+      type: "session.patch",
+      baseSeq: 0,
+      seq: 1,
+      source: { ready: true, seq: 1 },
+    });
+
+    // Bind session A to CHAT_URL
+    runtime.dispatchCommand(idA, "cmd-a", { type: "user_message", text: "hello alpha" });
+    const taskA = await pollUntilTask(config.serverUrl, config.token);
+    await finishTask(config.serverUrl, config.token, String(taskA.id), "alpha reply", CHAT_URL);
+    await eventually(() => events.find(e => e.event.type === "command.result" && e.event.commandId === "cmd-a" && e.event.status === "success"));
+
+    // 2. Create an unbound session B in wsB, then select it explicitly via /api/ext/context even if chatUrl is CHAT_URL
+    const createdBRes = await requestJson(config.serverUrl, config.token, "/api/ext/context", "POST", {
+      cwd: wsB,
+      mode: "chat",
+      createNewInCwd: true,
+    });
+    const unboundIdB = (createdBRes.data as { context: { boundSessionId: string } }).context.boundSessionId;
+    expect(unboundIdB).toBeTruthy();
+
+    const selectBRes = await requestJson(config.serverUrl, config.token, "/api/ext/context", "POST", {
+      sessionId: unboundIdB,
+      chatUrl: CHAT_URL,
+    });
+    expect(selectBRes.status).toBe(200);
+    expect((selectBRes.data as { context: { boundSessionId: string; cwd: string } }).context).toMatchObject({
+      boundSessionId: unboundIdB,
+      cwd: wsB,
+    });
+
+    // 3. Slash /new on session A unbinds chatUrl and fires onCatalogChange
+    const beforeCatalogChanges = catalogChanges;
+    expect(runtime.dispatchCommand(idA, "unbind-a", { type: "slash.execute", name: "new", args: "" })).toBe("handled");
+    await eventually(() => events.find(e => e.event.type === "command.result" && e.event.commandId === "unbind-a" && e.event.status === "success"));
+    expect(catalogChanges).toBeGreaterThan(beforeCatalogChanges);
+  });
 });

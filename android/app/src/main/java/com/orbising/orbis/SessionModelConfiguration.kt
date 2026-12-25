@@ -84,7 +84,9 @@ internal fun SessionModelConfigurationSheet(state: RemoteState, runtimeId: Strin
     val commands = state.capabilities[runtimeId]?.commands.orEmpty()
     val command = commands.firstOrNull { it.name == setting }
     val isOpenCode = runtime.agentKind == "opencode"
-    OrbisChoiceSheet(if (isOpenCode) L10n.tr("会话配置") else L10n.tr("模型与深度"), onClose) {
+    val isGeminiWeb = runtime.agentKind == GEMINI_WEB_KIND
+    val geminiTaskLocksThinking = isGeminiWeb && runtime.thinkingLevel == null && commands.depthCommand() == null
+    OrbisChoiceSheet(if (isOpenCode || isGeminiWeb) L10n.tr("会话配置") else L10n.tr("模型与深度"), onClose) {
         val commit = LocalModalCommit.current
         fun select(name: String, value: String) {
             if (onSelect(name, value) != null) {
@@ -131,14 +133,21 @@ internal fun SessionModelConfigurationSheet(state: RemoteState, runtimeId: Strin
                 )
             }
             if (command == null) {
-                val settings = listOf("model", "thinking") + if (isOpenCode && commands.any { it.name == "agent" && it.argument?.kind == "select" }) listOf("agent") else emptyList()
+                val extraSettings = buildList {
+                    if (isOpenCode && commands.any { it.name == "agent" && it.argument?.kind == "select" }) add("agent")
+                    if (isGeminiWeb && commands.any { it.name == "mode" && it.argument?.kind == "select" }) add("mode")
+                    if (isGeminiWeb && commands.any { it.name == "mcp" && it.argument?.kind == "select" }) add("mcp")
+                }
+                val settings = listOf("model", "thinking") + extraSettings
                 for (name in settings) {
                     val nativeName = if (name == "thinking") commands.depthCommand() else name
                     val available = commands.firstOrNull { it.name == nativeName }
                     val title = when (name) {
                         "model" -> L10n.tr("模型")
                         "agent" -> L10n.tr("切换 OpenCode Agent")
-                        else -> L10n.tr("思考深度")
+                        "mode" -> L10n.tr("执行模式")
+                        "mcp" -> L10n.tr("MCP 附带")
+                        else -> if (geminiTaskLocksThinking) L10n.tr("思考深度（任务模式不支持）") else L10n.tr("思考深度")
                     }
                     NeumorphTextButton(title, dismissOnClick = false, onClick = { onSettingChange(nativeName) },
                         enabled = state.e2eReady && available?.argument?.kind == "select",
@@ -150,9 +159,15 @@ internal fun SessionModelConfigurationSheet(state: RemoteState, runtimeId: Strin
                     Text(L10n.tr(if ((command.argument?.optionCatalog?.count ?: 0) > 0) "加载中…" else "暂无可用选项"),
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+                val confirmedCurrent = when (command.name) {
+                    "agent" -> null
+                    "mode" -> runtime.permissionManagement?.settings?.firstOrNull { it.id == "geminiWeb.mode" }?.currentValue
+                    "mcp" -> runtime.permissionManagement?.settings?.firstOrNull { it.id == "geminiWeb.mcp" }?.currentValue
+                    else -> OperationKinds.confirmedValue(runtime, command.name)
+                }
                 command.argument?.options.orEmpty().forEach { option ->
                     NeumorphTextButton(L10n.hostText(option.label),
-                        filled = command.name != "agent" && OperationKinds.confirmedValue(runtime, command.name) == option.value,
+                        filled = confirmedCurrent != null && confirmedCurrent == option.value,
                         enabled = state.e2eReady, dismissOnClick = false,
                         onClick = { select(command.name, option.value) }, modifier = Modifier.fillMaxWidth())
                 }

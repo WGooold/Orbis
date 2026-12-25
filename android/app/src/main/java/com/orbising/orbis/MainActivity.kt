@@ -2557,7 +2557,13 @@ internal fun ChatScreen(
                         if (following) hasBrowsed = false
                     }
                 } else if (!scrolling && count > chatHeaderCount) {
-                    if (following && distance > 0.5f) listState.scrollToItem(count - 1, Int.MAX_VALUE)
+                    if (following && distance > 0.5f) {
+                        androidx.compose.runtime.withFrameNanos { }
+                        val latestCount = listState.layoutInfo.totalItemsCount
+                        if (following && !userScrolling && !listState.isScrollInProgress && !dragging && latestCount > chatHeaderCount) {
+                            listState.scrollToItem(latestCount - 1, Int.MAX_VALUE)
+                        }
+                    }
                     // A layout change (including an empty recovery projection) is not a
                     // request to follow. Only an actual user scroll ending near the tail is.
                 }
@@ -3121,10 +3127,13 @@ internal fun ChatScreen(
         }
         // Slow/error notices are list rows too. They cannot establish the initial chat anchor;
         // wait until an actual message row has been laid out before enabling history paging.
-        val itemCount = snapshotFlow { listState.layoutInfo }.first { layout ->
+        snapshotFlow { listState.layoutInfo }.first { layout ->
             layout.totalItemsCount == chatHeaderCount + chatItems.size + orphanTools.size &&
                 layout.visibleItemsInfo.any { it.key in chatItemIndexById }
-        }.totalItemsCount
+        }
+        androidx.compose.runtime.withFrameNanos { }
+        val itemCount = listState.layoutInfo.totalItemsCount
+        if (itemCount <= chatHeaderCount) return@LaunchedEffect
         if (!initialPositioned && scrollState == null && following && !userScrolling && !listState.isScrollInProgress) {
             listState.scrollToItem(itemCount - 1, Int.MAX_VALUE)
         }

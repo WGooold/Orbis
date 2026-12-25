@@ -994,6 +994,7 @@ enum FeedbackText {
             unconfirmed ? "请先核对上一次启动及首句结果" : "请在电脑端查看 Orbis Host 的诊断，再返回新建。", language: language)
     }
     static func reason(_ value: String) -> String {
+        if let mapped = geminiWebErrorText(value) { return mapped }
         switch value {
         case "agent_unsupported", "对应的 agent 后端未就绪": return L10n.tr("所选助手尚未就绪，请在电脑端检查")
         case "invalid_request": return L10n.tr("操作未完成，请重试")

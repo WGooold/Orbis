@@ -7227,7 +7227,10 @@ export class HostService {
         const epoch = this.#deviceViewEpochs.get(deviceId);
       const kimiKind = kimiKindFromId(sessionId);
       void (kimiKind ? this.#kimiConfigurations[kimiKind] : sessionId.startsWith(OPENCLAW_PREFIX) ? this.#openClawLaunches
-          : runtimeId.startsWith(OPENCODE_RUNTIME_PREFIX) ? this.#openCodeConfigurations : this.#sessionConfigurations).blocks(sessionId).then(async blocked => {
+          : runtimeId.startsWith(OPENCODE_RUNTIME_PREFIX) ? this.#openCodeConfigurations
+          : isAgyDesktopId(sessionId) ? this.#agyDesktopConfigurations
+          : isGeminiWebId(sessionId) ? this.#geminiWebConfigurations
+          : this.#sessionConfigurations).blocks(sessionId).then(async blocked => {
           const attachmentsVerified = !importTarget || blocked || await this.#uploads.ownsImportAttachments(deviceId, importTarget, command.attachments ?? []);
           if (epoch !== this.#deviceViewEpochs.get(deviceId) || !allowsRuntime(this.#agentView(deviceId), runtimeId)) return;
           if (importFence && !importFence()) rejectTarget();
