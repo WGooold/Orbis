@@ -70,14 +70,15 @@ window.createOrbisDesignDemo = function ({ screen, scene, reduced, onPlayback, o
     { id: "agy", kind: "agyDesktop", name: "Antigravity Desktop", icon: "antigravity.svg" },
     { id: "hermes", kind: "hermes", name: "Hermes Agent", icon: "lobe-hermesagent.svg" },
     { id: "openclaw", kind: "openclaw", name: "OpenClaw", icon: "lobe-openclaw-color.svg" },
+    { id: "gemini", kind: "geminiWeb", name: "Gemini Web", icon: "", variant: "web" },
   ];
   const draftSources = [
     { kind: "codex", index: 1, variant: "terminal" },
     { kind: "codexDesktop", index: 1, variant: "desktop" },
-    ...[3, 2, 4, 0, 5, 6, 7, 8, 9, 10, 11].map(index => ({ kind: agents[index].kind, index })),
+    ...[3, 2, 4, 0, 5, 6, 7, 8, 9, 10, 11, 12].map(index => ({ kind: agents[index].kind, index })),
   ];
   const agentOrder = [1, 3, 2, 0];
-  /* All 13 Host catalog entries in the exact agentEnablementOrder for the upgraded Agent dial. */
+  /* All 14 Host catalog entries in the exact agentEnablementOrder for the upgraded Agent dial. */
   const dialAgents = [
     { kind: "codex", brand: "codex", title: "Codex", label: "Codex CLI", icon: "codex.svg", variant: "terminal", group: "codex", enabled: true, status: "已连接", tone: "success", sessions: ["配置 iOS 应用 TestFlight 上传", "修复重连后的历史停顿"] },
     { kind: "codexDesktop", brand: "codex", title: "Codex Desktop", label: "Codex Desktop", icon: "codex.svg", variant: "desktop", group: "codex", enabled: true, status: "已连接", tone: "success", sessions: ["核对下载页与动效参数"] },
@@ -92,6 +93,7 @@ window.createOrbisDesignDemo = function ({ screen, scene, reduced, onPlayback, o
     { kind: "agyDesktop", brand: "agy", title: "Antigravity Desktop", label: "Antigravity Desktop", icon: "antigravity.svg", variant: "desktop", group: null, enabled: false, status: "未启用", tone: "neutral", sessions: [] },
     { kind: "hermes", brand: "hermes", title: "Hermes Agent", label: "Hermes Agent", icon: "lobe-hermesagent.svg", variant: null, group: null, enabled: false, status: "未启用", tone: "neutral", sessions: [] },
     { kind: "openclaw", brand: "openclaw", title: "OpenClaw", label: "OpenClaw", icon: "lobe-openclaw-color.svg", variant: null, group: null, enabled: true, status: "已连接", tone: "success", sessions: ["巡检夜间构建任务"] },
+    { kind: "geminiWeb", brand: "gemini", title: "Gemini Web", label: "Gemini Web", icon: "", variant: "web", group: null, enabled: false, status: "未启用", tone: "neutral", sessions: [] },
   ];
   const providerCatalog = {
     codex: [
@@ -136,7 +138,9 @@ window.createOrbisDesignDemo = function ({ screen, scene, reduced, onPlayback, o
     if (name === "web-mini") return svg('<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a13 13 0 0 1 0 18"/><path d="M12 3a13 13 0 0 0 0 18"/>', 10);
     return `<i class="ico i-${name}" aria-hidden="true"></i>`;
   };
-  const mark = agent => ["codex", "deepseek", "pi", "claude"].includes(agent.id || agent.brand)
+  const mark = agent => agent.kind === "geminiWeb" || agent.id === "gemini" || agent.brand === "gemini"
+    ? `<span class="demo-agentmark demo-agent-image demo-gemini-mark" aria-hidden="true"><svg width="100%" height="100%" viewBox="0 0 24 24"><path d="M12 1.5 14.6 9.4 22.5 12l-7.9 2.6L12 22.5l-2.6-7.9L1.5 12l7.9-2.6L12 1.5Z" fill="currentColor"/></svg></span>`
+    : ["codex", "deepseek", "pi", "claude"].includes(agent.id || agent.brand)
     ? `<span class="demo-agentmark demo-mark-${agent.id || agent.brand}" aria-hidden="true"></span>`
     : `<span class="demo-agentmark demo-agent-image" aria-hidden="true"><img src="assets/promo/agents/${agent.icon}" alt="" class="${agent.darkIcon ? "agent-mark-on-light" : ""}">${agent.darkIcon ? `<img src="assets/promo/agents/${agent.darkIcon}" alt="" class="agent-mark-on-dark">` : ""}</span>`;
   const button = (action, label, name, extra = "") => `<button type="button" class="demo-icon" data-demo-action="${action}" aria-label="${label}" ${extra}>${icon(name)}</button>`;

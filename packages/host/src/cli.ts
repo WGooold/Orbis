@@ -36,6 +36,7 @@ import { findAgy, openAgyProfile } from "./agy-client.js";
 import { agyEnvironmentKey } from "./agy-credential.js";
 import { AgyRuntime } from "./agy-runtime.js";
 import { AgyDesktopRuntime } from "./agy-desktop-runtime.js";
+import { GeminiWebRuntime } from "./gemini-web-runtime.js";
 import { agySubmissionFence } from "./agy-submission-fence.js";
 import { createOpenCodeLocalLauncher } from "./opencode-local-launch.js";
 import { OpenCodeServiceConnection } from "./opencode-service-connection.js";
@@ -51,6 +52,7 @@ import { checkCliUpdate, performCliUpdate, readCurrentCliVersion } from "./cli-u
 import { runDesktopMcpCli } from "./desktop-mcp-stdio.js";
 import { runProvidersCli } from "./provider-cli-rpc.js";
 import { SessionSpawner } from "./spawner.js";
+import { localHostname } from "./sessions.js";
 
 const USAGE = `orbis —— 电脑侧的 Host 进程
 
@@ -220,6 +222,14 @@ async function runHostUntilShutdown(
         createAgyDesktopRuntime: () => new AgyDesktopRuntime({
           stateDir,
           hasRemoteDevice: () => service?.hasConnectedAgyDesktopDevice() ?? false,
+          log,
+        }),
+        createGeminiWebRuntime: (hostId: string) => new GeminiWebRuntime({
+          stateDir,
+          hostId,
+          getHostName: () => localHostname(),
+          autoLaunchChrome: true,
+          hasRemoteDevice: () => service?.hasConnectedGeminiWebDevice() ?? false,
           log,
         }),
       } : {}),

@@ -290,6 +290,7 @@ const AgentKindUnion = Type.Union([
   Type.Literal("openclaw"),
   Type.Literal("agy"),
   Type.Literal("agyDesktop"),
+  Type.Literal("geminiWeb"),
 ]);
 
 const SubscriptionQuotaAgentKindUnion = Type.Union([

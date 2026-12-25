@@ -66,6 +66,9 @@ import { agyEnvironmentKey } from "./agy-credential.js";
 import { queryAgySubscriptionQuota, queryAgySubscriptionQuotaFromTokenSource } from "./agy-usage.js";
 import { AgyRuntime } from "./agy-runtime.js";
 import { AgyDesktopRuntime } from "./agy-desktop-runtime.js";
+import { openChromeTab } from "./gemini-web-bridge.js";
+import { GeminiWebRuntime } from "./gemini-web-runtime.js";
+import type { GeminiWebRuntimeController } from "./gemini-web-types.js";
 import { detectAgyDesktopInstall, disableAgyDesktopPlugin, launchAgyDesktopApp, resolveAgyDesktopPaths } from "./agy-desktop-plugin.js";
 import { agySubmissionFence } from "./agy-submission-fence.js";
 import { OpenClawNativeSettings } from "./openclaw-native-settings.js";
@@ -278,6 +281,7 @@ export class DesktopRuntime {
   #dshDesktopLifecycle: DshDesktopLifecycle | undefined;
   #dshDesktopRuntime: DshRuntime | undefined;
   #agyDesktopRuntime: AgyDesktopRuntime | undefined;
+  #geminiWebRuntime: GeminiWebRuntimeController | undefined;
   /** Host UI open of DeepSeek Desktop (DSH-DESKTOP-09); independent of the Relay connection. */
   #dshDesktopOpening: Promise<void> | undefined;
   #dshDesktopOpenAbort: AbortController | undefined;
@@ -360,12 +364,18 @@ export class DesktopRuntime {
       const keepKimi = this.#legacyKimiEnabled ?? kimi?.kimiCodeEnabled;
       const legacyKimiKind = kimi?.kimiCodeSource === "desktop" ? KIMI_DESKTOP_KIND : KIMI_KIND;
       return { ...(openClaw.url ? { openclaw: true } : {}), ...(keepKimi === undefined ? {} : { [legacyKimiKind]: keepKimi }), ...(this.#legacyDshEnabled ? { dsh: true } : {}), ...(this.#legacyCodexEnabled ? { codex: true } : {}), ...(this.#legacyPiEnabled ? { pi: true } : {}), ...(this.#legacyClaudeEnabled ? { claude: true } : {}) };
-    }, kind => (kind !== "agy" && kind !== "agyDesktop") || !this.#qa), snapshot => {
+    }, kind => (kind !== "agy" && kind !== "agyDesktop" && kind !== "geminiWeb") || !this.#qa), snapshot => {
       if (!snapshot.agents.some(row => row.kind === "dshDesktop" && row.enabled)) this.#cancelDshDesktopOpen();
       if (!snapshot.agents.some(row => row.kind === "agyDesktop" && row.enabled)) {
         this.#agyDesktopRuntime = undefined;
         this.#emit({ event: "agyDesktop", status: null });
         if (!this.#qa) void disableAgyDesktopPlugin(resolveAgyDesktopPaths()).catch(() => {});
+      }
+      if (!snapshot.agents.some(row => row.kind === "geminiWeb" && row.enabled)) {
+        const geminiWeb = this.#geminiWebRuntime;
+        this.#geminiWebRuntime = undefined;
+        this.#emit({ event: "geminiWeb", status: null });
+        void geminiWeb?.stop().catch(() => {});
       }
       if (!this.#agentEnablement.allows("claude")) this.#claudeIntegrationAbort?.abort();
       if (this.#poll) this.#prepareClaudeIntegration();
@@ -455,6 +465,7 @@ export class DesktopRuntime {
       desktopControl: this.#remoteDesktop,
       agentOrchestrator: createBotFleetGeminiMcpOrchestrator(this.#bot),
       ...(createAdminWorker ? { createAdminWorker } : {}),
+      onToolCallEvent: event => this.#geminiWebRuntime?.recordGeminiMcpToolCall(event),
       getHostName: () => this.#hostName || hostname(),
       getRelayAuth: () => {
         const settings = this.#desired;
@@ -1712,6 +1723,29 @@ export class DesktopRuntime {
             return rt;
           },
           agyDesktopStatus: () => this.#agyDesktopRuntime?.status(),
+          createGeminiWebRuntime: (hostId: string) => {
+            const rt = new GeminiWebRuntime({
+              stateDir: this.#stateDir,
+              hostId,
+              getHostName: () => this.#hostName || hostname(),
+              autoLaunchChrome: !this.#qa,
+              hasRemoteDevice: () => service.hasConnectedGeminiWebDevice(),
+              log: line => this.log(line),
+            });
+            rt.onStatusChange = nextStatus => {
+              if (this.#desired !== settings || this.#geminiWebRuntime !== rt || !this.#agentEnablement.allows("geminiWeb")) return;
+              this.#emit({ event: "geminiWeb", status: nextStatus });
+              service.announceGeminiWebStatus();
+            };
+            this.#geminiWebRuntime = rt;
+            queueMicrotask(() => {
+              if (this.#geminiWebRuntime === rt && this.#agentEnablement.allows("geminiWeb")) {
+                this.#emit({ event: "geminiWeb", status: rt.status() });
+              }
+            });
+            return rt;
+          },
+          geminiWebStatus: () => this.#geminiWebRuntime?.status(),
         } : {}),
         ...(this.#qa ? {} : { createKimiCodeRuntime, kimiCodeDesktopSupported: supportsKimiDesktop, openClawLauncher: createOpenClawLocalLauncher(),
           createOpenCodeConnection: () => new OpenCodeServiceConnection({ launcher: createOpenCodeLocalLauncher() }) }),
@@ -3158,7 +3192,7 @@ export class DesktopRuntime {
 
   async openAgent(kind: string, mode = "setup", cwd?: string): Promise<void> {
     const startLocal = kind === "agy" || kind === "opencode" || kind === "openclaw" || kind === "hermes";
-    if (this.#qa && (kind === "codexDesktop" || kind === "dshDesktop" || kind === "agyDesktop" || kind === KIMI_KIND || kind === KIMI_DESKTOP_KIND || startLocal)) throw new Error("QA Host 不打开正式 Agent 会话");
+    if (this.#qa && (kind === "codexDesktop" || kind === "dshDesktop" || kind === "agyDesktop" || kind === "geminiWeb" || kind === KIMI_KIND || kind === KIMI_DESKTOP_KIND || startLocal)) throw new Error("QA Host 不打开正式 Agent 会话");
     const source = AgentKindSchema.safeParse(kind);
     if (source.success) await this.#requireAgentEnabled(source.data);
     const lease = source.success ? this.#agentEnablement.lease(source.data) : undefined;
@@ -3247,6 +3281,16 @@ export class DesktopRuntime {
       }
       return;
     }
+    if (kind === "geminiWeb") {
+      if (mode !== "setup") throw new Error("未知打开方式");
+      requireCurrent();
+      if (this.#geminiWebRuntime) {
+        await this.#geminiWebRuntime.openGeminiWebTab();
+      } else {
+        await openChromeTab("https://gemini.google.com/app");
+      }
+      return;
+    }
     if (kind === "claude") {
       const workingDirectory = await terminalWorkspace(cwd);
       await this.#claudeLauncher().launch({ cwd: workingDirectory, launchId: randomUUID(), setup: mode === "setup", requireCurrent });
@@ -3311,13 +3355,19 @@ export class DesktopRuntime {
     const codexRuntime = this.#codexRuntime; this.#codexRuntime = undefined;
     const dsh = this.#dshRuntime; this.#dshRuntime = undefined;
     const dshDesktop = this.#dshDesktopRuntime; this.#dshDesktopRuntime = undefined;
+    const agyDesktop = this.#agyDesktopRuntime;
     this.#agyDesktopRuntime = undefined;
     this.#emit({ event: "agyDesktop", status: null });
+    const geminiWeb = this.#geminiWebRuntime;
+    this.#geminiWebRuntime = undefined;
+    this.#emit({ event: "geminiWeb", status: null });
     const desktopStopped = desktopLifecycle?.stop().catch(error => this.log(String(error)));
     this.#lastStatus = "";
     this.#lastCodexDesktopRecovery = undefined;
     const drain = (async () => {
       await service?.stop().catch(error => this.log(String(error)));
+      await agyDesktop?.stop().catch(error => this.log(String(error)));
+      await geminiWeb?.stop().catch(error => this.log(String(error)));
       await codexRuntime?.stop().catch(error => this.log(String(error)));
       await codex?.stop().catch(error => this.log(String(error)));
       await desktopStopped;

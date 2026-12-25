@@ -185,8 +185,12 @@ internal fun RemoteState.applyHostDomainProjection(domains: Map<String, AgentSta
         val supersededWireIds = state.runtimes.values.mapNotNull { rt ->
             rt.sessionId?.takeIf { rt.codexCatalogId != null && it != rt.codexCatalogId }
         }.toSet()
-        val incomingNormalized = entries.map(SessionCatalogEntry::withInferredAgentKind)
-        val normalizedCurrent = state.sessions.mapValues { (_, row) -> row.withInferredAgentKind() }
+        val incomingNormalized = entries.map(SessionCatalogEntry::withInferredAgentKind).filter { entry ->
+            supportsGeminiWeb(kind = entry.agentKind, runtimeId = entry.sessionId, negotiated = state.geminiWebNegotiated)
+        }
+        val normalizedCurrent = state.sessions.mapValues { (_, row) -> row.withInferredAgentKind() }.filterValues { entry ->
+            supportsGeminiWeb(kind = entry.agentKind, runtimeId = entry.sessionId, negotiated = state.geminiWebNegotiated)
+        }
         val shadowIndex = buildUnifiedCodexShadowIndex(
             (normalizedCurrent + incomingNormalized.associateBy(SessionCatalogEntry::sessionId)).values,
         )
@@ -224,6 +228,7 @@ internal fun RemoteState.applyHostDomainProjection(domains: Map<String, AgentSta
         state = state.copy(openClawBackendAdvice = value?.takeIf { state.e2eReady && state.openClawNegotiated }?.let(::openClawBackendAdvice))
         if (value == null) return@let
         fun kinds(key: String) = (value[key] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }?.toSet()
+            ?.let { if (state.geminiWebNegotiated) it else it - GEMINI_WEB_KIND }
         state = state.copy(supportedAgents = kinds("agents") ?: state.supportedAgents,
             launchableAgents = kinds("launchableAgents") ?: state.launchableAgents,
             openCodeAvailability = openCodeAvailability(value),
@@ -232,7 +237,10 @@ internal fun RemoteState.applyHostDomainProjection(domains: Map<String, AgentSta
             },
             agyDesktop = value["agyDesktop"]?.takeUnless { it is JsonNull }?.let {
                 runCatching { json.decodeFromJsonElement<CodexDesktopAttach>(it) }.getOrNull()
-            })
+            },
+            geminiWeb = if (state.geminiWebNegotiated) value["geminiWeb"]?.takeUnless { it is JsonNull }?.let {
+                runCatching { json.decodeFromJsonElement<GeminiWebAttach>(it) }.getOrNull()
+            }?.takeIf { it.valid } else null)
     }
     domains["providers"]?.takeIf { it.availability == "ready" }?.value?.let { element ->
         val rows = ((element as? JsonObject)?.get("providers") as? JsonArray) ?: return@let

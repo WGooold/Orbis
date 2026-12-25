@@ -13,7 +13,10 @@
       "iosAsset": "AgentPi",
       "iosDarkAsset": null,
       "iosOriginal": true,
-      "qmlMark": { "type": "inline", "key": "pi" }
+      "qmlMark": {
+        "type": "inline",
+        "key": "pi"
+      }
     },
     "codex": {
       "enumName": "Codex",
@@ -27,7 +30,10 @@
       "iosAsset": "AgentCodex",
       "iosDarkAsset": null,
       "iosOriginal": false,
-      "qmlMark": { "type": "inline", "key": "codex" }
+      "qmlMark": {
+        "type": "inline",
+        "key": "codex"
+      }
     },
     "deepseek": {
       "enumName": "DeepSeek",
@@ -41,7 +47,10 @@
       "iosAsset": "AgentDeepSeek",
       "iosDarkAsset": null,
       "iosOriginal": false,
-      "qmlMark": { "type": "inline", "key": "dsh" }
+      "qmlMark": {
+        "type": "inline",
+        "key": "dsh"
+      }
     },
     "claude": {
       "enumName": "Claude",
@@ -55,7 +64,10 @@
       "iosAsset": "AgentClaude",
       "iosDarkAsset": null,
       "iosOriginal": true,
-      "qmlMark": { "type": "inline", "key": "claude" }
+      "qmlMark": {
+        "type": "inline",
+        "key": "claude"
+      }
     },
     "kimi": {
       "enumName": "Kimi",
@@ -69,7 +81,11 @@
       "iosAsset": "AgentKimi",
       "iosDarkAsset": null,
       "iosOriginal": true,
-      "qmlMark": { "type": "qrc", "light": "qrc:/agent-marks/kimi-code.svg", "dark": "qrc:/agent-marks/kimi-code.svg" }
+      "qmlMark": {
+        "type": "qrc",
+        "light": "qrc:/agent-marks/kimi-code.svg",
+        "dark": "qrc:/agent-marks/kimi-code.svg"
+      }
     },
     "openclaw": {
       "enumName": "OpenClaw",
@@ -83,7 +99,10 @@
       "iosAsset": "AgentOpenClaw",
       "iosDarkAsset": null,
       "iosOriginal": true,
-      "qmlMark": { "type": "inline", "key": "openclaw" }
+      "qmlMark": {
+        "type": "inline",
+        "key": "openclaw"
+      }
     },
     "hermes": {
       "enumName": "Hermes",
@@ -97,7 +116,11 @@
       "iosAsset": "AgentHermes",
       "iosDarkAsset": null,
       "iosOriginal": false,
-      "qmlMark": { "type": "qrc", "light": "qrc:/agent-marks/hermes-light.svg", "dark": "qrc:/agent-marks/hermes-dark.svg" }
+      "qmlMark": {
+        "type": "qrc",
+        "light": "qrc:/agent-marks/hermes-light.svg",
+        "dark": "qrc:/agent-marks/hermes-dark.svg"
+      }
     },
     "agy": {
       "enumName": "Agy",
@@ -111,7 +134,10 @@
       "iosAsset": "AgentAgy",
       "iosDarkAsset": null,
       "iosOriginal": false,
-      "qmlMark": { "type": "inline", "key": "agy" }
+      "qmlMark": {
+        "type": "inline",
+        "key": "agy"
+      }
     },
     "opencode": {
       "enumName": "OpenCode",
@@ -125,7 +151,28 @@
       "iosAsset": "AgentOpenCode",
       "iosDarkAsset": "AgentOpenCodeDark",
       "iosOriginal": true,
-      "qmlMark": { "type": "qrc", "light": "qrc:/agent-marks/opencode-light.svg", "dark": "qrc:/agent-marks/opencode-dark.svg" }
+      "qmlMark": {
+        "type": "qrc",
+        "light": "qrc:/agent-marks/opencode-light.svg",
+        "dark": "qrc:/agent-marks/opencode-dark.svg"
+      }
+    },
+    "gemini": {
+      "enumName": "Gemini",
+      "title": "Gemini Web",
+      "shortTitle": "Gemini",
+      "lightHex": "#1E64D4",
+      "darkHex": "#8AB4F8",
+      "androidDrawable": "ic_agent_gemini",
+      "androidDarkDrawable": null,
+      "androidTintMode": "accent",
+      "iosAsset": "AgentGemini",
+      "iosDarkAsset": null,
+      "iosOriginal": false,
+      "qmlMark": {
+        "type": "inline",
+        "key": "gemini"
+      }
     }
   },
   "agents": {
@@ -172,7 +219,9 @@
       "usesSharedRemoteView": false,
       "viewOnlyClose": false,
       "closeEffect": "将尝试关闭电脑上的 Codex 终端；不能确认所有后台任务都会停止。",
-      "runtimeIdExactOrColon": ["codex"],
+      "runtimeIdExactOrColon": [
+        "codex"
+      ],
       "runtimeIdPrefixes": []
     },
     "codexDesktop": {
@@ -195,7 +244,9 @@
       "usesSharedRemoteView": false,
       "viewOnlyClose": true,
       "closeEffect": "只退出手机视图，不会停止电脑端的工作。",
-      "runtimeIdExactOrColon": ["codex-desktop"],
+      "runtimeIdExactOrColon": [
+        "codex-desktop"
+      ],
       "runtimeIdPrefixes": []
     },
     "dsh": {
@@ -219,7 +270,9 @@
       "viewOnlyClose": false,
       "closeEffect": "关闭会尝试停止当前回合；不能确认所有后台任务都会停止。",
       "runtimeIdExactOrColon": [],
-      "runtimeIdPrefixes": ["dsh:"]
+      "runtimeIdPrefixes": [
+        "dsh:"
+      ]
     },
     "dshDesktop": {
       "brand": "deepseek",
@@ -242,7 +295,9 @@
       "viewOnlyClose": false,
       "closeEffect": "关闭会尝试停止当前回合；不能确认所有后台任务都会停止。",
       "runtimeIdExactOrColon": [],
-      "runtimeIdPrefixes": ["dsh-desktop:"]
+      "runtimeIdPrefixes": [
+        "dsh-desktop:"
+      ]
     },
     "claude": {
       "brand": "claude",
@@ -265,7 +320,9 @@
       "viewOnlyClose": false,
       "closeEffect": "将结束电脑上的 Claude Code 进程；不能确认所有后台任务都会停止。",
       "runtimeIdExactOrColon": [],
-      "runtimeIdPrefixes": ["claude:"]
+      "runtimeIdPrefixes": [
+        "claude:"
+      ]
     },
     "kimiCode": {
       "brand": "kimi",
@@ -288,7 +345,9 @@
       "viewOnlyClose": true,
       "closeEffect": "只退出手机视图，不会停止电脑端的工作。",
       "runtimeIdExactOrColon": [],
-      "runtimeIdPrefixes": ["kimi-code:"]
+      "runtimeIdPrefixes": [
+        "kimi-code:"
+      ]
     },
     "kimiCodeDesktop": {
       "brand": "kimi",
@@ -311,7 +370,10 @@
       "viewOnlyClose": false,
       "closeEffect": null,
       "runtimeIdExactOrColon": [],
-      "runtimeIdPrefixes": ["kimi-code-desktop:", "kimi-code:desktop-"]
+      "runtimeIdPrefixes": [
+        "kimi-code-desktop:",
+        "kimi-code:desktop-"
+      ]
     },
     "opencode": {
       "brand": "opencode",
@@ -334,7 +396,9 @@
       "viewOnlyClose": true,
       "closeEffect": "只退出手机视图，不会停止电脑端的工作。",
       "runtimeIdExactOrColon": [],
-      "runtimeIdPrefixes": ["opencode:"]
+      "runtimeIdPrefixes": [
+        "opencode:"
+      ]
     },
     "agy": {
       "brand": "agy",
@@ -357,7 +421,9 @@
       "viewOnlyClose": false,
       "closeEffect": null,
       "runtimeIdExactOrColon": [],
-      "runtimeIdPrefixes": ["agy:"]
+      "runtimeIdPrefixes": [
+        "agy:"
+      ]
     },
     "agyDesktop": {
       "brand": "agy",
@@ -380,7 +446,9 @@
       "viewOnlyClose": true,
       "closeEffect": "只退出手机视图，不会停止电脑端的工作。",
       "runtimeIdExactOrColon": [],
-      "runtimeIdPrefixes": ["agy-desktop:"]
+      "runtimeIdPrefixes": [
+        "agy-desktop:"
+      ]
     },
     "hermes": {
       "brand": "hermes",
@@ -403,7 +471,9 @@
       "viewOnlyClose": true,
       "closeEffect": "只退出手机视图，不会停止电脑端的工作。",
       "runtimeIdExactOrColon": [],
-      "runtimeIdPrefixes": ["hermes:"]
+      "runtimeIdPrefixes": [
+        "hermes:"
+      ]
     },
     "openclaw": {
       "brand": "openclaw",
@@ -426,7 +496,34 @@
       "viewOnlyClose": true,
       "closeEffect": "只退出手机视图，不会停止电脑端的工作。",
       "runtimeIdExactOrColon": [],
-      "runtimeIdPrefixes": ["openclaw:"]
+      "runtimeIdPrefixes": [
+        "openclaw:"
+      ]
+    },
+    "geminiWeb": {
+      "brand": "gemini",
+      "family": "geminiWeb",
+      "twinKind": null,
+      "variantBadge": "web",
+      "ownsComputerWindow": false,
+      "wireEnablementLabel": "Gemini Web",
+      "hostDisplayLabel": "Gemini Web",
+      "hostAgentName": "Gemini Web",
+      "botDisplayName": "Gemini Web",
+      "mobileTitle": "Gemini Web",
+      "mobileDialLabelOverride": null,
+      "variantTitle": "Gemini Web",
+      "drawerFilterTitle": "Gemini Web",
+      "dialProviderGroup": null,
+      "hostProviderGroup": null,
+      "deviceFeature": "agent.geminiWeb",
+      "usesSharedRemoteView": true,
+      "viewOnlyClose": true,
+      "closeEffect": "只退出手机视图，不会停止电脑端的工作。",
+      "runtimeIdExactOrColon": [],
+      "runtimeIdPrefixes": [
+        "gemini-web:"
+      ]
     }
   },
   "orders": {
@@ -443,7 +540,8 @@
       "openclaw",
       "opencode",
       "agy",
-      "agyDesktop"
+      "agyDesktop",
+      "geminiWeb"
     ],
     "enablementOrder": [
       "codex",
@@ -458,7 +556,8 @@
       "agy",
       "agyDesktop",
       "hermes",
-      "openclaw"
+      "openclaw",
+      "geminiWeb"
     ],
     "dialProviderGroups": [
       "codex",
@@ -476,7 +575,8 @@
       "openclaw",
       "hermes",
       "agy",
-      "opencode"
+      "opencode",
+      "geminiWeb"
     ],
     "draftFallbackOrder": [
       "codex",
@@ -491,7 +591,8 @@
       "hermes",
       "opencode",
       "agy",
-      "agyDesktop"
+      "agyDesktop",
+      "geminiWeb"
     ],
     "drawerFilterOrder": [
       "pi",
@@ -506,14 +607,27 @@
       "hermes",
       "opencode",
       "agy",
-      "agyDesktop"
+      "agyDesktop",
+      "geminiWeb"
     ]
   },
   "families": {
-    "codex": ["codex", "codexDesktop"],
-    "dsh": ["dsh", "dshDesktop"],
-    "kimiCode": ["kimiCode", "kimiCodeDesktop"],
-    "agy": ["agy", "agyDesktop"]
+    "codex": [
+      "codex",
+      "codexDesktop"
+    ],
+    "dsh": [
+      "dsh",
+      "dshDesktop"
+    ],
+    "kimiCode": [
+      "kimiCode",
+      "kimiCodeDesktop"
+    ],
+    "agy": [
+      "agy",
+      "agyDesktop"
+    ]
   },
   "dial": {
     "infoHints": {
@@ -586,63 +700,85 @@
         "shortLabel": "Claude",
         "mark": "claude",
         "managed": true,
-        "agentKinds": ["claude"]
+        "agentKinds": [
+          "claude"
+        ]
       },
       "codex": {
         "label": "Codex",
         "shortLabel": "Codex",
         "mark": "codex",
         "managed": true,
-        "agentKinds": ["codex", "codexDesktop"]
+        "agentKinds": [
+          "codex",
+          "codexDesktop"
+        ]
       },
       "dsh": {
         "label": "DeepSeek",
         "shortLabel": "DSH",
         "mark": "dsh",
         "managed": true,
-        "agentKinds": ["dsh", "dshDesktop"]
+        "agentKinds": [
+          "dsh",
+          "dshDesktop"
+        ]
       },
       "pi": {
         "label": "Pi",
         "shortLabel": "Pi",
         "mark": "pi",
         "managed": true,
-        "agentKinds": ["pi"]
+        "agentKinds": [
+          "pi"
+        ]
       },
       "opencode": {
         "label": "OpenCode",
         "shortLabel": "OC",
         "mark": "opencode",
         "managed": true,
-        "agentKinds": ["opencode"]
+        "agentKinds": [
+          "opencode"
+        ]
       },
       "kimiCode": {
         "label": "Kimi Code",
         "shortLabel": "Kimi",
         "mark": "kimiCode",
         "managed": true,
-        "agentKinds": ["kimiCode", "kimiCodeDesktop"]
+        "agentKinds": [
+          "kimiCode",
+          "kimiCodeDesktop"
+        ]
       },
       "hermes": {
         "label": "Hermes",
         "shortLabel": "Hermes",
         "mark": "hermes",
         "managed": true,
-        "agentKinds": ["hermes"]
+        "agentKinds": [
+          "hermes"
+        ]
       },
       "agy": {
         "label": "Antigravity",
         "shortLabel": "AGY",
         "mark": "agy",
         "managed": true,
-        "agentKinds": ["agy", "agyDesktop"]
+        "agentKinds": [
+          "agy",
+          "agyDesktop"
+        ]
       },
       "openclaw": {
         "label": "OpenClaw",
         "shortLabel": "OpenClaw",
         "mark": "openclaw",
         "managed": false,
-        "agentKinds": ["openclaw"]
+        "agentKinds": [
+          "openclaw"
+        ]
       }
     }
   },

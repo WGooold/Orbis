@@ -578,6 +578,7 @@ func deviceAgentFeatures(_ ready: [String: Any], includeExtensions: Bool = mobil
         "agent.opencode",
         agyFeature,
         agyDesktopFeature,
+        geminiWebFeature,
         "agent.enablement.v1",
         agentDialReviewFeature,
         "state.compact-bootstrap.v1",
@@ -620,11 +621,40 @@ func readyAdmitsAgyDesktop(_ ready: [String: Any]) -> Bool {
         (ready["deviceFeatures"] as? [String] ?? []).contains(agyDesktopFeature)
 }
 
+let geminiWebFeature = "agent.geminiWeb"
+func readyAdmitsGeminiWeb(_ ready: [String: Any]) -> Bool {
+    (ready["hostFeatures"] as? [String] ?? []).contains(geminiWebFeature) &&
+        (ready["deviceFeatures"] as? [String] ?? []).contains(geminiWebFeature)
+}
+
+func isGeminiWebAgent(kind: String?, runtimeId: String?) -> Bool {
+    kind == "geminiWeb" || runtimeId?.hasPrefix("gemini-web:") == true
+}
+
+func supportsGeminiWeb(kind: String?, runtimeId: String? = nil, negotiated: Bool) -> Bool {
+    !isGeminiWebAgent(kind: kind, runtimeId: runtimeId) || negotiated
+}
+
+func geminiWebDialStatus(_ state: String?) -> (label: String, tone: String)? {
+    switch state {
+    case "attached": return ("已连接", "success")
+    case "noGeminiTab": return ("桥已就绪", "success")
+    case "waitingExtension": return ("待加载 Chrome 扩展", "warning")
+    case "blocked": return ("需网页登录/验证", "warning")
+    case "error": return ("接入失败", "error")
+    default: return nil
+    }
+}
+
 let runtimeCloseFeature = "runtime.close.v1"
 let runtimeViewCloseFeature = "runtime.view-close.v1"
 func readyAdmitsRuntimeClose(_ ready: [String: Any]) -> Bool {
     (ready["hostFeatures"] as? [String] ?? []).contains(runtimeCloseFeature) &&
         (ready["deviceFeatures"] as? [String] ?? []).contains(runtimeCloseFeature)
+}
+func readyAdmitsRuntimeViewClose(_ ready: [String: Any]) -> Bool {
+    (ready["hostFeatures"] as? [String] ?? []).contains(runtimeViewCloseFeature) &&
+        (ready["deviceFeatures"] as? [String] ?? []).contains(runtimeViewCloseFeature)
 }
 
 let codexUnifiedHistoryFeature = "codex.history-unified.v1"
@@ -2382,5 +2412,159 @@ enum ComputerPathMention {
             return "@\"" + path.replacingOccurrences(of: "\"", with: "\\\"") + "\""
         }
         return "@" + path
+    }
+}
+
+/// GEMINI-WEB-MCP-01: vendor-neutral @MCP mention candidate resolver & unquoted @<Handle> insertion for Gemini Web.
+enum GeminiWebMcpMention {
+    struct Candidate: Identifiable, Equatable {
+        let handle: String
+        let subtitle: String?
+        var id: String { handle }
+    }
+
+    static func comparisonKey(_ raw: String) -> String {
+        let stripped = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "^@+", with: "", options: .regularExpression)
+        let separated = stripped.replacingOccurrences(of: "[·•\\-_:]+", with: " ", options: .regularExpression)
+        return separated.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
+
+    static func defaultComputerHandle(_ hostName: String?) -> String? {
+        let cleaned = (hostName ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "^@+", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        let rawBody: String
+        if let match = cleaned.range(of: "^Orbis\\s*[·•]\\s*", options: [.regularExpression, .caseInsensitive]) {
+            rawBody = String(cleaned[match.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            rawBody = cleaned
+        }
+        if rawBody.range(of: "^Orbis(?:\\s+|$)", options: [.regularExpression, .caseInsensitive]) != nil {
+            let collapsed = rawBody.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return collapsed.isEmpty ? nil : collapsed
+        }
+        let tokens = rawBody
+            .replacingOccurrences(of: "[-_]+", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: " ")
+            .map(String.init)
+            .filter { !$0.isEmpty }
+            .map { token -> String in
+                if token.range(of: "^[a-z]+$", options: .regularExpression) != nil, let first = token.first {
+                    return String(first).uppercased() + token.dropFirst()
+                }
+                return token
+            }
+        return tokens.isEmpty ? nil : "Orbis " + tokens.joined(separator: " ")
+    }
+
+    static func extractHandleFromCurrentLabel(_ label: String) -> String? {
+        if let parenRange = label.range(of: "@(.+)\\)\\s*$", options: .regularExpression) {
+            let matched = String(label[parenRange])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let withoutOuterParen = matched.hasSuffix(")") ? String(matched.dropLast()) : matched
+            let inner = withoutOuterParen
+                .replacingOccurrences(of: "^@+", with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return inner.isEmpty ? nil : inner
+        }
+        guard let range = label.range(of: "@([^)]+)", options: .regularExpression) else { return nil }
+        let inner = String(label[range]).replacingOccurrences(of: "^@+", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return inner.isEmpty ? nil : inner
+    }
+
+    static func candidates(
+        currentHostName: String?,
+        pairedHostNames: [String],
+        commands: [SlashCommand],
+        permissionManagement: PermissionManagement?
+    ) -> [Candidate] {
+        var result: [Candidate] = []
+        var seen = Set<String>()
+        func add(_ raw: String?, subtitle: String?) {
+            guard let raw else { return }
+            let cleaned = raw
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "^@+", with: "", options: .regularExpression)
+                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = comparisonKey(cleaned)
+            guard !cleaned.isEmpty, !key.isEmpty, key != "current", key != "none", key != "all", !seen.contains(key) else { return }
+            seen.insert(key)
+            result.append(Candidate(handle: cleaned, subtitle: subtitle))
+        }
+
+        let mcpCmdOptions = commands.first(where: { $0.name == "mcp" })?.argument?.options ?? []
+        let permOptions = permissionManagement?.settings.first(where: { $0.id == "geminiWeb.mcp" })?.options ?? []
+        let allOptions = mcpCmdOptions + permOptions
+
+        if let currentOpt = allOptions.first(where: { $0.value == "current" }),
+           let extracted = extractHandleFromCurrentLabel(currentOpt.label) {
+            add(extracted, subtitle: L10n.tr("当前电脑 MCP"))
+        } else {
+            add(defaultComputerHandle(currentHostName), subtitle: L10n.tr("当前电脑 MCP"))
+        }
+
+        for option in allOptions where option.value != "current" && option.value != "none" {
+            if option.value == "all" {
+                if let start = option.label.firstIndex(of: "("), let end = option.label.lastIndex(of: ")"), start < end {
+                    let inner = option.label[option.label.index(after: start)..<end]
+                    for part in inner.split(whereSeparator: { $0 == "," || $0 == "，" || $0 == ";" }) {
+                        add(String(part), subtitle: L10n.tr("网页已发现 MCP"))
+                    }
+                }
+                continue
+            }
+            for part in option.value.split(whereSeparator: { $0 == "," || $0 == "，" || $0 == ";" }) {
+                add(String(part), subtitle: L10n.tr("网页已发现 MCP"))
+            }
+        }
+
+        for hostName in pairedHostNames {
+            add(defaultComputerHandle(hostName), subtitle: L10n.tr("已配对电脑 MCP"))
+        }
+
+        return result
+    }
+
+    static func insertion(handle: String, into text: String, replacing range: NSRange) -> ComputerPathMention.Insertion? {
+        let source = text as NSString
+        guard range.location >= 0, NSMaxRange(range) <= source.length,
+              source.substring(with: range) == "@" else { return nil }
+        let cleanHandle = handle
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "^@+", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHandle.isEmpty else { return nil }
+        let prefix = source.substring(to: range.location)
+        let suffix = source.substring(from: NSMaxRange(range))
+        let mention = "@" + cleanHandle
+        let leading = prefix.last.map { $0.isWhitespace ? "" : " " } ?? ""
+        let trailing = suffix.first.map { $0.isWhitespace ? "" : " " } ?? " "
+        let inserted = leading + mention + trailing
+        let result = prefix + inserted + suffix
+        return ComputerPathMention.Insertion(text: result, caretUTF16: range.location + inserted.utf16.count)
+    }
+
+    static func appendingMention(_ handle: String, to draft: String) -> ComputerPathMention.Insertion {
+        let cleanHandle = handle
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "^@+", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHandle.isEmpty else {
+            return ComputerPathMention.Insertion(text: draft, caretUTF16: draft.utf16.count)
+        }
+        let separator = draft.last?.isWhitespace == false ? " " : ""
+        let result = draft + separator + "@" + cleanHandle + " "
+        return ComputerPathMention.Insertion(text: result, caretUTF16: result.utf16.count)
     }
 }

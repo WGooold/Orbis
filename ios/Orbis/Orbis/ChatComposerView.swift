@@ -192,6 +192,8 @@ struct ChatComposerView: View, Equatable {
     @State private var computerPathPickerOpen = false
     @State private var pathPickerOwner: HostConnection?
     @State private var pendingPathTriggerRange: NSRange?
+    @State private var mcpPickerOpen = false
+    @State private var pendingMcpTriggerRange: NSRange?
     @State private var filePickerOpen = false
     @State private var photoPickerOpen = false
     @State private var photoPickerItems: [PhotosPickerItem] = []
@@ -210,6 +212,8 @@ struct ChatComposerView: View, Equatable {
     @State private var voiceCleanupStatus: String?
     @State private var voiceCleanupRawDraft: String?
     @State private var voiceCleanupCleanedDraft: String?
+    @State private var stopConfirmArmed = false
+    @State private var stopConfirmTask: Task<Void, Never>?
 
     private var facts: ChatComposerState { model.composer }
     private var runtime: ChatComposerRuntimeFacts { facts.runtime ?? ChatComposerRuntimeFacts(fallbackRuntime) }
@@ -217,6 +221,7 @@ struct ChatComposerView: View, Equatable {
     private var kind: String? { facts.kind }
     private var claudeComposer: Bool { kind == "claude" }
     private var kimiComposer: Bool { isKimiCode(kind: kind, id: runtime.runtimeId) }
+    private var geminiWebComposer: Bool { kind == "geminiWeb" || runtime.runtimeId.hasPrefix("gemini-web:") }
     private var textOnly: Bool { kimiComposer || kind == "openclaw" }
     private var accent: Color { isBotMainChat ? OrbisPalette(scheme).accent : OrbisPalette(scheme).agent(kind) }
     /// PERF-12 / IOS-CHAT-01: typed text belongs to the editor subtree and persists without
@@ -250,7 +255,8 @@ struct ChatComposerView: View, Equatable {
     }
     private var canSubmit: Bool {
         // ADR-0049 §6.2：附件还在上传也可以发送，消息先等上传完成；失败或取消的附件需要先处理。
-        guard facts.canSend, !voiceInput.isActive, !facts.preparing, !kimiComposer || runtime.status != "running", attachments.allSatisfy({ !["failed", "cancelled"].contains($0.status) }),
+        guard facts.canSend, !voiceInput.isActive, !facts.preparing, !kimiComposer || runtime.status != "running",
+              attachments.allSatisfy({ !["failed", "cancelled"].contains($0.status) }),
               hasText || !attachments.isEmpty else { return false }
         if textOnly { return hasText && !slash && runtime.status != "running" }
         if slash {
@@ -286,11 +292,25 @@ struct ChatComposerView: View, Equatable {
                 }.frame(height: 2).accessibilityLabel(L10n.tr("上下文已使用 {0}%", Int(percent)))
             } else { Color.clear.frame(height: 2) }
             QueuedMessagesView(model: model, actions: actions, runtimeId: runtime.runtimeId).equatable()
-            OrbisCollapse(expanded: deliveryChoices && !textOnly) {
+            OrbisCollapse(expanded: deliveryChoices && !textOnly && !geminiWebComposer) {
                 HStack(spacing: 12) {
                     OrbisActionButton(title: deliveryTitle("followUp"), tint: accent) { submit(delivery: "followUp") }
                     OrbisActionButton(title: deliveryTitle("steer"), tint: accent) { submit(delivery: "steer") }
                 }.padding(.horizontal, 16).padding(.top, 10)
+            }
+            if stopConfirmArmed && !voiceInput.isActive && runtime.status == "running" && (textOnly || (!hasText && attachments.isEmpty)) {
+                HStack {
+                    Spacer(minLength: 0)
+                    Text(L10n.tr("再点一次确认停止"))
+                        .font(.orbisCaption(.semibold))
+                        .foregroundStyle(p.error)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(p.error.opacity(0.12), in: Capsule())
+                        .accessibilityIdentifier("stop-confirm-banner")
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
             }
             if !slash {
                 if isBotMainChat {
@@ -305,7 +325,9 @@ struct ChatComposerView: View, Equatable {
                                 }.font(.orbisCaption()).frame(minHeight: 32)
                                     .foregroundStyle(permissions.tone == "problem" ? p.error : accent)
                                     .contentShape(Rectangle().inset(by: -6))
-                            }.buttonStyle(.plain).accessibilityLabel(L10n.tr("会话权限：{0}", L10n.hostSummary(permissions.summary)))
+                            }.buttonStyle(.plain)
+                                .accessibilityIdentifier("chat-permissions-button")
+                                .accessibilityLabel(L10n.tr("会话权限：{0}", L10n.hostSummary(permissions.summary)))
                         }
                         .padding(.horizontal, 20).padding(.top, 4)
                     }
@@ -333,7 +355,9 @@ struct ChatComposerView: View, Equatable {
                                 }.font(.orbisCaption()).frame(minHeight: 32)
                                     .foregroundStyle(permissions.tone == "problem" ? p.error : accent)
                                     .contentShape(Rectangle().inset(by: -6))
-                            }.buttonStyle(.plain).accessibilityLabel(L10n.tr("会话权限：{0}", L10n.hostSummary(permissions.summary)))
+                            }.buttonStyle(.plain)
+                                .accessibilityIdentifier("chat-permissions-button")
+                                .accessibilityLabel(L10n.tr("会话权限：{0}", L10n.hostSummary(permissions.summary)))
                         }
                     }.frame(minHeight: 32).padding(.horizontal, 20).padding(.top, 6)
                 }
@@ -542,6 +566,20 @@ struct ChatComposerView: View, Equatable {
                                        onSelectPath: selectComputerPath).orbisSheet([.large])
                 }
             }
+            .orbisBottomSheet(isPresented: $mcpPickerOpen, onDismiss: {
+                pendingMcpTriggerRange = nil
+                if actions.isCurrent { composerFocus.focused = true }
+            }) {
+                GeminiWebMcpPickerSheet(
+                    candidates: geminiWebMcpCandidates,
+                    accent: accent,
+                    onSelect: { handle in
+                        selectGeminiWebMcp(handle)
+                        mcpPickerOpen = false
+                    },
+                    onDismiss: { mcpPickerOpen = false }
+                ).orbisSheet([.medium, .large])
+            }
             .task(id: command?.argument?.optionCatalog?.id) {
                 guard actions.isCurrent, let command, target.runtimeId != nil else { return }
                 actions.loadMenuOptions(command.name)
@@ -554,6 +592,8 @@ struct ChatComposerView: View, Equatable {
                 pathPickerOwner = nil
                 pendingPathTriggerRange = nil
                 computerPathPickerOpen = false
+                pendingMcpTriggerRange = nil
+                mcpPickerOpen = false
                 voiceInput.cancel()
                 voiceSavedDraft = nil
                 cancelVoiceCleanup()
@@ -963,15 +1003,49 @@ struct ChatComposerView: View, Equatable {
         .allowsHitTesting(canTrigger)
     }
 
+    private func resetStopConfirmation() {
+        stopConfirmTask?.cancel()
+        stopConfirmTask = nil
+        if stopConfirmArmed { stopConfirmArmed = false }
+    }
+
+    private func armStopConfirmation() {
+        stopConfirmTask?.cancel()
+        stopConfirmArmed = true
+        OrbisHaptics.selectionChanged()
+        stopConfirmTask = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: 3_500_000_000) } catch { return }
+            stopConfirmArmed = false
+            stopConfirmTask = nil
+        }
+    }
+
     @ViewBuilder private var submitButton: some View {
         if !voiceInput.isActive && runtime.status == "running" && (textOnly || !hasText && attachments.isEmpty) {
-            OrbisIconButton(symbol: "stop.fill", label: L10n.tr("停止生成"), tint: OrbisPalette(scheme).error, compact: isBotMainChat) {
-                if actions.stopRuntime() { OrbisHaptics.commit() }
-            }.disabled(!facts.canSend)
+            OrbisIconButton(
+                symbol: "stop.fill",
+                label: L10n.tr(stopConfirmArmed ? "再点一次确认停止" : "停止生成"),
+                tint: OrbisPalette(scheme).error,
+                selected: stopConfirmArmed,
+                compact: isBotMainChat
+            ) {
+                if !stopConfirmArmed {
+                    armStopConfirmation()
+                } else {
+                    resetStopConfirmation()
+                    if actions.stopRuntime() { OrbisHaptics.commit() }
+                }
+            }
+            .disabled(!facts.canSend)
+            .onChange(of: runtime.status) { _, next in if next != "running" { resetStopConfirmation() } }
+            .onChange(of: facts.identity) { _, _ in resetStopConfirmation() }
         } else {
             OrbisIconButton(symbol: "arrow.up", label: L10n.tr("发送消息"), tint: accent, compact: isBotMainChat) {
+                resetStopConfirmation()
                 handleReturnSubmit()
-            }.disabled(!canSubmit)
+            }
+            .disabled(!canSubmit)
+            .onAppear { resetStopConfirmation() }
         }
     }
 
@@ -979,6 +1053,16 @@ struct ChatComposerView: View, Equatable {
         let p = OrbisPalette(scheme)
         let canAttach = facts.canSend && !facts.preparing && attachments.count < 10
         return Menu {
+            if geminiWebComposer && !geminiWebMcpCandidates.isEmpty {
+                Button {
+                    guard actions.isCurrent else { return }
+                    pendingMcpTriggerRange = nil
+                    composerFocus.focused = false
+                    mcpPickerOpen = true
+                } label: {
+                    Label(L10n.tr("提及 @MCP"), systemImage: "at")
+                }
+            }
             Button {
                 guard actions.isCurrent else { return }
                 photoSelection = ChatFileSelection(actions: actions, capacity: max(0, 10 - attachments.count))
@@ -1213,14 +1297,47 @@ struct ChatComposerView: View, Equatable {
                                              programmaticRevision: draftStorage.programmaticRevision,
                                              measuredHeight: height, text: text)
         if draftPresentation != next { draftPresentation = next }
-        if actions.connection.connection == .secured,
+        let isSlashDraft = text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
+        if !isSlashDraft,
+           actions.connection.connection == .secured,
            let range = ComputerPathMention.triggerRange(previous: previous, current: text,
                                                         caretUTF16: selectionUTF16, markedText: marked) {
-            pendingPathTriggerRange = range
-            pathPickerOwner = actions.connection
-            composerFocus.focused = false
-            computerPathPickerOpen = true
+            if geminiWebComposer {
+                if !geminiWebMcpCandidates.isEmpty {
+                    pendingMcpTriggerRange = range
+                    composerFocus.focused = false
+                    mcpPickerOpen = true
+                }
+            } else {
+                pendingPathTriggerRange = range
+                pathPickerOwner = actions.connection
+                composerFocus.focused = false
+                computerPathPickerOpen = true
+            }
         }
+    }
+
+    private var geminiWebMcpCandidates: [GeminiWebMcpMention.Candidate] {
+        let currentHost = actions.connection.selectedHost?.hostName
+        let pairedNames = actions.store.pairings.map(\.hostName)
+        return GeminiWebMcpMention.candidates(
+            currentHostName: currentHost,
+            pairedHostNames: pairedNames,
+            commands: facts.commands,
+            permissionManagement: runtime.permissionManagement
+        )
+    }
+
+    private func selectGeminiWebMcp(_ handle: String) {
+        guard actions.isCurrent else { return }
+        if let range = pendingMcpTriggerRange,
+           let insertion = GeminiWebMcpMention.insertion(handle: handle, into: currentDraft, replacing: range) {
+            setProgrammaticDraft(insertion.text, selectionUTF16: insertion.caretUTF16)
+        } else {
+            let insertion = GeminiWebMcpMention.appendingMention(handle, to: currentDraft)
+            setProgrammaticDraft(insertion.text, selectionUTF16: insertion.caretUTF16)
+        }
+        pendingMcpTriggerRange = nil
     }
 
     private func selectComputerPath(_ path: String) {
@@ -1244,6 +1361,14 @@ struct ChatComposerView: View, Equatable {
         if let selectedCommand, !(next == "/" + selectedCommand || next.hasPrefix("/" + selectedCommand + " ")) {
             self.selectedCommand = nil
         }
+        if selectedCommand == nil, next.hasPrefix("/") {
+            let trimmed = next.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let matched = facts.commands.first(where: {
+                $0.name != "tree" && (next.hasPrefix("/" + $0.name + " ") || (trimmed == "/" + $0.name && $0.argument == nil))
+            }) {
+                self.selectedCommand = matched.name
+            }
+        }
         if deliveryChoices && next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             deliveryChoices = false
         }
@@ -1251,7 +1376,10 @@ struct ChatComposerView: View, Equatable {
 
     private func handleReturnSubmit() {
         guard canSubmit else { return }
-        if runtime.status == "running" && !slash && claudeComposer && runtime.steerSupported != true {
+        if runtime.status == "running" && !slash && geminiWebComposer {
+            submit(delivery: "steer")
+        }
+        else if runtime.status == "running" && !slash && claudeComposer && runtime.steerSupported != true {
             submit(delivery: "followUp")
         }
         else if runtime.status == "running" && !slash { deliveryChoices.toggle() }
@@ -1375,6 +1503,70 @@ struct ChatComposerView: View, Equatable {
                 setProgrammaticDraft(""); selectedCommand = nil
             }
             deliveryChoices = false
+        }
+    }
+}
+
+private struct GeminiWebMcpPickerSheet: View {
+    @Environment(\.colorScheme) private var scheme
+    let candidates: [GeminiWebMcpMention.Candidate]
+    let accent: Color
+    let onSelect: (String) -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        let p = OrbisPalette(scheme)
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(L10n.tr("点选要挂载到本条 Gemini Web 消息的电脑 MCP 工具"))
+                        .font(.orbisCaption())
+                        .foregroundStyle(p.secondary)
+                        .padding(.horizontal, 4)
+                    ForEach(candidates) { item in
+                        OrbisMotionButton {
+                            OrbisHaptics.selectionChanged()
+                            onSelect(item.handle)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "desktopcomputer")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(accent)
+                                    .frame(width: 34, height: 34)
+                                    .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("@" + item.handle)
+                                        .font(.orbisBody(.semibold))
+                                        .foregroundStyle(p.text)
+                                    if let subtitle = item.subtitle, !subtitle.isEmpty {
+                                        Text(subtitle)
+                                            .font(.orbisCaption())
+                                            .foregroundStyle(p.secondary)
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                                Image(systemName: "plus.circle.fill")
+                                    .font(.system(size: 18))
+                                    .foregroundStyle(accent)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .neuSurface(inset: false, radius: 16, intensity: 0.55)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("gemini-web-mcp-option-\(item.handle)")
+                    }
+                }
+                .padding(16)
+            }
+            .background(p.base.ignoresSafeArea())
+            .navigationTitle(L10n.tr("选择 @MCP"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10n.tr("取消")) { onDismiss() }
+                }
+            }
         }
     }
 }

@@ -739,6 +739,13 @@ struct AgentProvidersView: View {
             if ["failed", "error", "incompatible", "unsupported"].contains(facts.state) { return ("接入失败", palette.error) }
             if facts.reason.contains("首次启用插件") { return ("需重启桌面端", palette.warning) }
         }
+        if k == "geminiWeb" {
+            guard owner.geminiWebNegotiated else { return ("等待接入", palette.secondary) }
+            if let status = geminiWebDialStatus(owner.geminiWeb?.state) {
+                let color = status.tone == "success" ? palette.success : status.tone == "warning" ? palette.warning : palette.error
+                return (status.label, color)
+            }
+        }
         if (owner.supportedAgents ?? []).contains(k) { return ("已连接", palette.success) }
         if (owner.launchableAgents ?? []).contains(k) { return ("可启动", palette.secondary) }
         return ("等待接入", palette.secondary)

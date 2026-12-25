@@ -54,9 +54,13 @@ internal fun List<RuntimeSlashCommand>.visibleSlashCommands(): List<RuntimeSlash
     return if (menu.any { it.name == "quit" }) menu else menu + RuntimeSlashCommand("quit", source = "builtin")
 }
 
-internal fun RuntimeSummary.remoteCloseCommand(commands: List<RuntimeSlashCommand>, negotiated: Boolean): RuntimeSlashCommand? {
+internal fun RuntimeSummary.remoteCloseCommand(
+    commands: List<RuntimeSlashCommand>,
+    negotiated: Boolean,
+    viewCloseNegotiated: Boolean = negotiated,
+): RuntimeSlashCommand? {
     val name = when {
-        agentKind in sharedViewKinds -> if (negotiated) RUNTIME_VIEW_CLOSE_CAPABILITY else return null
+        agentKind in sharedViewKinds -> if (negotiated && viewCloseNegotiated) RUNTIME_VIEW_CLOSE_CAPABILITY else return null
         negotiated && (agentKind == "claude" || agentKind == AGY_KIND) -> RUNTIME_CLOSE_CAPABILITY
         else -> "quit"
     }
@@ -67,7 +71,11 @@ internal fun RuntimeSummary.remoteCloseCommand(commands: List<RuntimeSlashComman
 internal fun RemoteState.closeTarget(id: String): RuntimeCloseTarget? {
     val runtime = runtimes[id] ?: return null
     val sessionId = runtime.sessionId?.takeIf { it.isNotBlank() } ?: return null
-    val command = runtime.remoteCloseCommand(capabilities[id]?.commands.orEmpty(), runtimeCloseNegotiated) ?: return null
+    val command = runtime.remoteCloseCommand(
+        capabilities[id]?.commands.orEmpty(),
+        negotiated = runtimeCloseNegotiated,
+        viewCloseNegotiated = runtimeViewCloseNegotiated || !runtimeCloseNegotiated,
+    ) ?: return null
     return RuntimeCloseTarget(id, sessionId, runtime.agentKind, command.closeGeneration)
 }
 

@@ -94,7 +94,10 @@ internal fun RuntimePermissionsStatus(
         if (result.status == "pending") return@LaunchedEffect
         feedback = if (result.ok) L10n.tr("已应用到当前会话") else result.error ?: L10n.tr("设置未确认，请检查当前权限后重试")
         pendingId = null
-        if (result.ok) selectedValue = null
+        if (result.ok) {
+            selectedValue = null
+            expanded = false
+        }
     }
     LaunchedEffect(pendingId, connected) {
         val requestId = pendingId ?: return@LaunchedEffect
@@ -129,7 +132,7 @@ internal fun RuntimePermissionsStatus(
     ) {
         Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp).actionGlyphMotion(glyphActivation), tint = tint)
         Text(label, modifier = Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelMedium,
-            color = tint, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Icon(OrbisSymbols.ChevronRight, contentDescription = null, modifier = Modifier.size(14.dp).actionGlyphMotion(glyphActivation), tint = tint)
     }
     if (expanded) SessionControlDialog(L10n.tr("当前会话权限"), onClose = { expanded = false }) {

@@ -1,0 +1,165 @@
+import type {
+  AgentKind,
+  GeminiWebAttach,
+  RuntimeEvent,
+  RuntimeMetadata,
+} from "@orbis/protocol";
+import type { ToolContentStore } from "@orbis/runtime-bridge";
+import type { AgentBackend } from "./agent-backend.js";
+
+export const GEMINI_WEB_KIND = "geminiWeb" as const satisfies AgentKind;
+export const GEMINI_WEB_RUNTIME_PREFIX = "gemini-web:";
+export const GEMINI_WEB_MODE_SETTING = "geminiWeb.mode";
+export const GEMINI_WEB_MCP_SETTING = "geminiWeb.mcp";
+
+export type GeminiWebMode = "task" | "chat";
+
+export type GeminiWebModelChoice = {
+  readonly value: string;
+  readonly label: string;
+  readonly description?: string | undefined;
+};
+
+export type GeminiWebSidebarSessionItem = {
+  readonly sessionId: string;
+  readonly title: string;
+  readonly cwd: string;
+  readonly chatUrl: string;
+  readonly geminiChatId: string;
+  readonly mode: GeminiWebMode;
+  readonly modifiedAt: number;
+};
+
+export type GeminiWebPageContextSnapshot = {
+  readonly boundSessionId: string | null;
+  readonly cwd: string;
+  readonly mode: GeminiWebMode;
+  readonly model: string;
+  readonly thinking: string;
+  readonly mcpAttachment: string;
+  readonly resolvedMcps: readonly string[];
+  readonly availableMcps: readonly string[];
+  readonly recentWorkspaces: readonly string[];
+  readonly defaultCwd: string;
+  readonly sidebarSessions: readonly GeminiWebSidebarSessionItem[];
+};
+
+export type GeminiWebPageContextUpdate = {
+  readonly chatUrl?: string | undefined;
+  readonly cwd?: string | undefined;
+  readonly mode?: GeminiWebMode | undefined;
+  readonly mcpAttachment?: string | undefined;
+  readonly sessionId?: string | undefined;
+  readonly title?: string | undefined;
+  readonly createNewInCwd?: boolean | undefined;
+  readonly archived?: boolean | undefined;
+};
+
+export type GeminiWebDirectoryBrowseResult = {
+  readonly path: string;
+  readonly parent: string | null;
+  readonly roots: readonly string[];
+  readonly directories: readonly { readonly name: string; readonly path: string }[];
+  readonly recentWorkspaces: readonly string[];
+};
+
+const LEGACY_MODEL_ALIASES: Readonly<Record<string, string>> = {
+  fast: "helium",
+  flash: "helium",
+  thinking: "neon",
+  pro: "carbon",
+};
+
+const LEGACY_THINKING_ALIASES: Readonly<Record<string, string>> = {
+  standard: "medium",
+  normal: "medium",
+  标准: "medium",
+  默认: "auto",
+  低: "low",
+  中: "medium",
+  高: "high",
+  深度: "high",
+  deep: "high",
+};
+
+export function normalizeGeminiWebModelId(raw: string | undefined): string {
+  const cleaned = (raw ?? "").trim().toLowerCase();
+  if (!cleaned) return "auto";
+  return LEGACY_MODEL_ALIASES[cleaned] ?? cleaned;
+}
+
+export function normalizeGeminiWebThinkingLevel(raw: string | undefined): string {
+  const cleaned = (raw ?? "").trim().toLowerCase();
+  if (!cleaned) return "auto";
+  return LEGACY_THINKING_ALIASES[cleaned] ?? cleaned;
+}
+
+export function isGeminiWebId(id: unknown): boolean {
+  return typeof id === "string" && id.startsWith(GEMINI_WEB_RUNTIME_PREFIX);
+}
+
+export function defaultComputerMcpHandle(hostName: string | undefined): string {
+  const cleaned = (hostName ?? "").trim().replace(/^@+/u, "").trim();
+  if (!cleaned) return "";
+  const dotMatch = /^Orbis\s*[·•]\s*(.+)$/iu.exec(cleaned);
+  const rawBody = dotMatch ? dotMatch[1]!.trim() : cleaned;
+  if (/^Orbis(?:\s+|$)/iu.test(rawBody)) {
+    return rawBody.replace(/\s+/gu, " ").trim();
+  }
+  const tokens = rawBody
+    .replace(/[-_]+/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim()
+    .split(" ")
+    .filter(Boolean)
+    .map(token => (/^[a-z]+$/u.test(token) ? token[0]!.toUpperCase() + token.slice(1) : token));
+  return tokens.length > 0 ? `Orbis ${tokens.join(" ")}` : "";
+}
+
+export type GeminiMcpToolCallEvent = {
+  readonly callId: string;
+  readonly toolName: string;
+  readonly args: Record<string, unknown>;
+  readonly phase: "start" | "finish";
+  readonly startedAt: number;
+  readonly completedAt?: number | undefined;
+  readonly ok?: boolean | undefined;
+  readonly preview?: string | undefined;
+  readonly fullText?: string | undefined;
+  readonly error?: string | undefined;
+};
+
+export type GeminiWebRuntimeOptions = {
+  readonly stateDir: string;
+  readonly hostId?: string | undefined;
+  readonly getHostName?: (() => string | undefined) | undefined;
+  readonly port?: number | undefined;
+  readonly autoLaunchChrome?: boolean | undefined;
+  readonly extensionWaitTimeoutMs?: number | undefined;
+  readonly taskTimeoutMs?: number | undefined;
+  readonly hasRemoteDevice?: (() => boolean) | undefined;
+  readonly log?: ((line: string) => void) | undefined;
+  readonly launchChromeTab?: ((url: string) => Promise<void>) | undefined;
+};
+
+export interface GeminiWebRuntimeController extends AgentBackend {
+  readonly kind: typeof GEMINI_WEB_KIND;
+  readonly pid: number | null;
+  onStatusChange?: ((status: GeminiWebAttach) => void) | undefined;
+  onCatalogChange?: (() => void) | undefined;
+  onArchiveChange?: ((sessionId: string, archived: boolean) => void) | undefined;
+  onMetadataChange?: ((metadata: RuntimeMetadata) => void) | undefined;
+  onOffline?: ((metadata: RuntimeMetadata, reason: string) => void) | undefined;
+  onReadyChange?: (() => void) | undefined;
+  setEventSink(sink: (event: RuntimeEvent, runtimeId: string) => void): void;
+  setToolContentStore(store: ToolContentStore, hostId: string): void;
+  start(): Promise<void>;
+  stop(options?: { disableExtension?: boolean }): Promise<void>;
+  status(): GeminiWebAttach;
+  canLaunch(): boolean;
+  directoryEntries(): RuntimeMetadata[];
+  announce(runtimeId?: string): void;
+  recordGeminiMcpToolCall(event: GeminiMcpToolCallEvent): void;
+  openGeminiWebTab(): Promise<void>;
+  extensionDirectory(): string;
+}

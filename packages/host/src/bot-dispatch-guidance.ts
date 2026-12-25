@@ -66,6 +66,14 @@ export function getHarnessCapabilities(agentKind: AgentKind): HarnessObjectiveCa
         liveModelChange: true,
         summaryTag: "桌面桥接会话/可热改审批与下轮模型",
       };
+    case "geminiWeb":
+      return {
+        agentKind,
+        nativeReadOnlySandbox: false,
+        livePermissionChange: false,
+        liveModelChange: false,
+        summaryTag: "登录态 Chrome Gemini Web 桥接；结果须独立核对文件与 Git 状态",
+      };
     case "hermes":
       return {
         agentKind,

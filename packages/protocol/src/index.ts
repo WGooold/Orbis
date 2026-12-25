@@ -49,8 +49,8 @@ import {
 export * from "./shared-workspace.js";
 import { AgentExtensionsReadSchema, AgentExtensionsSkillToggleSchema, AgentExtensionsMcpToggleSchema, AgentExtensionsResyncSchema, AgentExtensionsUpdateSchema } from "./agent-extensions.js";
 import { BotRuntimeRoleSchema, HostBotReadSchema, HostBotCreateSchema, HostBotDeleteSchema, HostBotOpenSchema, HostBotConfigureSchema, HostBotItemDismissSchema, HostBotResetSchema, HostBotWatchSchema, HostBotRespondSchema, HostBotDecisionRespondSchema, HostBotControlSchema, HostBotConnectorUpsertSchema, HostBotConnectorRemoveSchema, HostBotConnectorTestSchema, HostBotUpdateSchema } from "./host-bot.js";
-import { AgyDesktopAttachSchema, DshDesktopAttachSchema } from "./host-model-domains.js";
-export { AgyDesktopAttachSchema, type AgyDesktopAttach } from "./host-model-domains.js";
+import { AgyDesktopAttachSchema, DshDesktopAttachSchema, GeminiWebAttachSchema } from "./host-model-domains.js";
+export { AgyDesktopAttachSchema, type AgyDesktopAttach, GeminiWebAttachSchema, type GeminiWebAttach } from "./host-model-domains.js";
 import { ModelSelectionValuesSchema, TurnConfigurationSchema } from "./turn-configuration.js";
 export * from "./turn-configuration.js";
 import { SessionConfigurationReadSchema, SessionConfigurationSaveSchema, ConfiguredSessionLaunchSchema, SessionLaunchReadSchema,
@@ -374,6 +374,7 @@ export const HOST_FEATURE_IMPORT_TARGET = "external-import.target-v1";
 export const DEVICE_FEATURE_OPENCODE = "agent.opencode";
 export const DEVICE_FEATURE_AGY = "agent.agy";
 export const DEVICE_FEATURE_AGY_DESKTOP = "agent.agyDesktop";
+export const DEVICE_FEATURE_GEMINI_WEB = "agent.geminiWeb";
 const DeviceFeatureSchema = z.string().min(1).max(64).regex(/^[a-z][A-Za-z0-9.-]*$/);
 
 /**
@@ -1602,6 +1603,8 @@ export const RelayToDeviceMessageSchema = z.discriminatedUnion("type", [
      dshDesktop: DshDesktopAttachSchema.nullable().optional(),
      /** Antigravity Desktop 接入分档（ADR-0121）；只发给声明了 `agent.agyDesktop` 的设备。 */
      agyDesktop: AgyDesktopAttachSchema.nullable().optional(),
+     /** Gemini Web Chrome 桥接入分档（ADR-0135）；只发给声明了 `agent.geminiWeb` 的设备。 */
+     geminiWeb: GeminiWebAttachSchema.nullable().optional(),
      /** Host 能接收的设备侧协商消息；旧 App 忽略此字段。 */
      hostFeatures: z.array(DeviceFeatureSchema).max(128).optional(),
      /** Echo the admitted features only to an App that has declared OpenClaw support. */

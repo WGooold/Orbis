@@ -99,12 +99,13 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
         "openclaw" -> canLaunchOpenClaw
         AGY_KIND -> state.canLaunchAgy() && supported?.contains(AGY_KIND) != false
         AGY_DESKTOP_KIND -> state.canLaunchAgyDesktop() && supported?.contains(AGY_DESKTOP_KIND) != false
+        GEMINI_WEB_KIND -> state.canLaunchGeminiWeb() && supported?.contains(GEMINI_WEB_KIND) != false
         else -> supported?.contains(variant) == true && state.supportsKimiCode(variant)
     }
     val canUseSelectedAgent = when (kind) {
         "opencode" -> canChooseOpenCode
         "openclaw" -> canLaunchOpenClaw
-        AGY_KIND, AGY_DESKTOP_KIND -> variantLaunchable(kind)
+        AGY_KIND, AGY_DESKTOP_KIND, GEMINI_WEB_KIND -> variantLaunchable(kind)
         else -> supported?.contains(kind) != false
     }
     val config = state.sessionConfiguration.takeIf { it.agentKind == kind && it.cwd == cwd }
@@ -236,7 +237,7 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                             onClick = {
                                 allowUnavailableOpenCode = agent == "opencode" && !canChooseOpenCode
                                 if (chooseCodexVersion) agentMenu = agent
-                                else kind = variants.firstOrNull { variantLaunchable(it) || (supported == null && state.supportsKimiCode(it) && it != AGY_KIND && it != AGY_DESKTOP_KIND) } ?: agent
+                                else kind = variants.firstOrNull { variantLaunchable(it) || (supported == null && state.supportsKimiCode(it) && it != AGY_KIND && it != AGY_DESKTOP_KIND && it != GEMINI_WEB_KIND) } ?: agent
                             },
                             onLongClick = if (chooseCodexVersion) ({ agentMenu = agent }) else null,
                         ).semantics {
@@ -255,7 +256,7 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                                 variants.filter { enabledAgentKinds?.contains(it) != false }.forEach { value ->
                                     NeumorphMenuItem(text = { Text(launchLabel(value)) },
                                         onClick = { allowUnavailableOpenCode = false; kind = value; agentMenu = null },
-                                        enabled = variantLaunchable(value) || (supported == null && state.supportsKimiCode(value) && value != AGY_KIND && value != AGY_DESKTOP_KIND))
+                                        enabled = variantLaunchable(value) || (supported == null && state.supportsKimiCode(value) && value != AGY_KIND && value != AGY_DESKTOP_KIND && value != GEMINI_WEB_KIND))
                                 }
                             }
                         }
@@ -301,8 +302,11 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                         val permissionSummary = config?.snapshot?.catalog?.permissions?.mapNotNull { setting ->
                             setting.options.firstOrNull { it.value == config.values.permissions[setting.id] }?.label
                         }?.takeIf { it.isNotEmpty() }?.joinToString(" · ") { L10n.hostText(it) } ?: L10n.tr("电脑端默认")
-                        val thinking = config?.model?.thinking?.firstOrNull { it.value == config.values.thinking }?.label
-                            ?.let(L10n::hostText) ?: config?.values?.thinking ?: L10n.tr("默认深度")
+                        val geminiWebTaskModeLocksThinking = kind == GEMINI_WEB_KIND &&
+                            (config?.values?.permissions?.get("geminiWeb.mode") ?: "task") != "chat"
+                        val thinking = if (geminiWebTaskModeLocksThinking) L10n.tr("任务模式不支持")
+                            else config?.model?.thinking?.firstOrNull { it.value == config.values.thinking }?.label
+                                ?.let(L10n::hostText) ?: config?.values?.thinking ?: L10n.tr("默认深度")
                         // S55 / SC79: permissions never claim width from the model or thinking value.
                         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             DraftConfigurationButton(L10n.tr("模型"), config?.model?.label ?: L10n.tr(if (config?.snapshot == null) "模型" else "电脑端默认"),
@@ -310,7 +314,7 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                                 modifier = Modifier.fillMaxWidth(), onClick = { configurationPanel = "model" })
                             DraftConfigurationOptions(showPermissions = kind != "opencode") { slot ->
                                 DraftConfigurationButton(L10n.tr("思考深度"), thinking, panel = "thinking",
-                                    enabled = config?.model?.thinking?.isNotEmpty() == true && config.requestId == null,
+                                    enabled = !geminiWebTaskModeLocksThinking && config?.model?.thinking?.isNotEmpty() == true && config.requestId == null,
                                     modifier = slot, onClick = { configurationPanel = "thinking" })
                                 if (kind != "opencode") {
                                     DraftConfigurationButton(L10n.tr("权限"), null, panel = "permissions", accessibilityValue = permissionSummary,

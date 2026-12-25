@@ -33,14 +33,17 @@ internal class HomeUiWorker {
             val before = previousState?.conversations?.get(id)
             val after = source.conversations[id]
             val reuse = previousState != null && old.language == language && previousState.hostId == source.hostId &&
-                previousState.runtimeCloseNegotiated == source.runtimeCloseNegotiated && previousState.runtimes[id] == source.runtimes[id] &&
+                previousState.runtimeCloseNegotiated == source.runtimeCloseNegotiated &&
+                previousState.runtimeViewCloseNegotiated == source.runtimeViewCloseNegotiated &&
+                previousState.runtimes[id] == source.runtimes[id] &&
                 previousState.agentStateSnapshots === source.agentStateSnapshots && previousState.pendingSends === source.pendingSends &&
                 before?.queuedMessages === after?.queuedMessages && before?.interactions === after?.interactions
             (if (reuse) previous?.state?.homeCloseImpacts?.get(id) else null) ?: checkNotNull(source.closeImpact(id))
         }
         val state = RemoteState(hostId = source.hostId, hostName = source.hostName,
             connection = source.connection, e2eReady = source.e2eReady, path = source.path,
-            runtimeCloseNegotiated = source.runtimeCloseNegotiated, homeCloseImpacts = closeImpacts, agentModelEpoch = source.agentModelEpoch,
+            runtimeCloseNegotiated = source.runtimeCloseNegotiated, runtimeViewCloseNegotiated = source.runtimeViewCloseNegotiated,
+            homeCloseImpacts = closeImpacts, agentModelEpoch = source.agentModelEpoch,
             runtimes = source.runtimes, sessions = source.sessions, homeSnapshot = source.homeSnapshot?.map { card -> card.copy(error = source.sessionOperationErrors[card.runtime.runtimeId]) },
             sessionOperationErrors = source.sessionOperationErrors, sessionListError = source.sessionListError,
             catalogQuery = source.catalogQuery,
@@ -49,7 +52,7 @@ internal class HomeUiWorker {
             launchableAgents = source.launchableAgents,
             kimiCodeSupported = source.kimiCodeSupported, kimiCodeDesktopSupported = source.kimiCodeDesktopSupported,
             openClawNegotiated = source.openClawNegotiated, agyNegotiated = source.agyNegotiated, agyDesktopNegotiated = source.agyDesktopNegotiated,
-            codexDesktop = source.codexDesktop, agyDesktop = source.agyDesktop,
+            geminiWebNegotiated = source.geminiWebNegotiated, codexDesktop = source.codexDesktop, agyDesktop = source.agyDesktop, geminiWeb = source.geminiWeb,
             openCodeAvailability = source.openCodeAvailability, openClawBackendAdvice = source.openClawBackendAdvice,
             agentEnablementRevision = source.agentEnablementRevision, agentEnablementRows = source.agentEnablementRows,
             capabilities = source.capabilities, currentProviders = source.currentProviders,

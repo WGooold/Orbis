@@ -1704,7 +1704,7 @@ internal fun RuntimeListScreen(
     }
     var departing by remember(activeHostId) { mutableStateOf(emptyMap<String, DepartingHomeRow>()) }
     var pendingClose by remember(activeHostId, state.ledger.connection, state.agentModelEpoch, state.e2eReady) { mutableStateOf<RuntimeClosePlan?>(null) }
-    var closeBlockNotice by remember(activeHostId, state.ledger.connection, state.agentModelEpoch, state.e2eReady, state.runtimeCloseNegotiated) {
+    var closeBlockNotice by remember(activeHostId, state.ledger.connection, state.agentModelEpoch, state.e2eReady, state.runtimeCloseNegotiated, state.runtimeViewCloseNegotiated) {
         mutableStateOf<String?>(null)
     }
     fun submitClose(hostId: String, ids: Set<String>, plan: RuntimeClosePlan?, confirmed: Boolean): Set<String> {
@@ -1756,7 +1756,7 @@ internal fun RuntimeListScreen(
     val latestHomeRows by rememberUpdatedState(latestRuntimes)
     val visibleRuntimes = rememberViewportItems(presentedRuntimes, homeListState, activeHostId)
     val visibleIds = remember(visibleRuntimes) { visibleRuntimes.map { it.runtime.runtimeId }.toSet() }
-    val closableIds = remember(visibleRuntimes, state.runtimes, state.capabilities, state.runtimeCloseNegotiated) {
+    val closableIds = remember(visibleRuntimes, state.runtimes, state.capabilities, state.runtimeCloseNegotiated, state.runtimeViewCloseNegotiated) {
         visibleRuntimes.filter { state.canCloseRuntime(it.runtime.runtimeId) }.map { it.runtime.runtimeId }.toSet()
     }
     val selectedIds = selectedRuntimeIds.intersect(visibleIds).intersect(closableIds)
@@ -2563,7 +2563,13 @@ internal fun ChatScreen(
                         if (following) hasBrowsed = false
                     }
                 } else if (!scrolling && count > chatHeaderCount) {
-                    if (following && distance > 0.5f) listState.scrollToItem(count - 1, Int.MAX_VALUE)
+                    if (following && distance > 0.5f) {
+                        androidx.compose.runtime.withFrameNanos { }
+                        val latestCount = listState.layoutInfo.totalItemsCount
+                        if (following && !userScrolling && !listState.isScrollInProgress && !dragging && latestCount > chatHeaderCount) {
+                            listState.scrollToItem(latestCount - 1, Int.MAX_VALUE)
+                        }
+                    }
                     // A layout change (including an empty recovery projection) is not a
                     // request to follow. Only an actual user scroll ending near the tail is.
                 }
@@ -2620,16 +2626,26 @@ internal fun ChatScreen(
     }
     var computerPathPickerOpen by remember(runtimeId, sessionId) { mutableStateOf(false) }
     var pendingPathTriggerIndex by remember(runtimeId, sessionId) { mutableStateOf<Int?>(null) }
+    var mcpMentionPickerOpen by remember(runtimeId, sessionId) { mutableStateOf(false) }
+    var pendingMcpTriggerIndex by remember(runtimeId, sessionId) { mutableStateOf<Int?>(null) }
     var restoreComposerFocus by remember(runtimeId, sessionId) { mutableStateOf(false) }
     var voiceBarMode by remember(runtimeId, sessionId) { mutableStateOf(false) }
     val composerFocusRequester = remember(runtimeId, sessionId) { FocusRequester() }
-    LaunchedEffect(computerPathPickerOpen, voiceBarMode) {
-        if (!computerPathPickerOpen && !voiceBarMode && restoreComposerFocus) {
+    LaunchedEffect(computerPathPickerOpen, mcpMentionPickerOpen, voiceBarMode) {
+        if (!computerPathPickerOpen && !mcpMentionPickerOpen && !voiceBarMode && restoreComposerFocus) {
             restoreComposerFocus = false
             runCatching { composerFocusRequester.requestFocus() }
         }
     }
     val openClawComposer = (runtime?.agentKind ?: state.launchPage?.agentKind) == "openclaw"
+    val geminiWebComposer = (runtime?.agentKind ?: state.launchPage?.agentKind) == GEMINI_WEB_KIND || runtimeId.startsWith("gemini-web:")
+    val pairedHosts by model.hosts.collectAsStateWithLifecycle()
+    val pairedHostNames = remember(pairedHosts) {
+        pairedHosts.mapNotNull { host ->
+            host.pairing.hostName?.trim()?.takeIf(String::isNotEmpty)
+                ?: host.state.hostName?.trim()?.takeIf(String::isNotEmpty)
+        }
+    }
     var selectedSlashCommandName by remember(runtimeId) { mutableStateOf<String?>(null) }
     var modelConfigurationOpen by remember(runtimeId) { mutableStateOf(false) }
     var modelConfigurationSetting by remember(runtimeId) { mutableStateOf<String?>(null) }
@@ -2805,6 +2821,15 @@ internal fun ChatScreen(
         input = if (openClawComposer || kimiCode) "" else input,
         hasAttachments = hasComposerAttachments,
     )
+    var stopConfirmArmed by remember(runtimeId, sessionId) { mutableStateOf(false) }
+    LaunchedEffect(stopConfirmArmed, composerMode, runtime?.status) {
+        if (composerMode != ComposerAction.Abort || runtime?.status != "running") {
+            stopConfirmArmed = false
+        } else if (stopConfirmArmed) {
+            delay(3_500)
+            stopConfirmArmed = false
+        }
+    }
     var attachmentMenuExpanded by remember(runtimeId, sessionId) { mutableStateOf(false) }
     LaunchedEffect(canAttachFiles) {
         if (!canAttachFiles) attachmentMenuExpanded = false
@@ -3116,10 +3141,13 @@ internal fun ChatScreen(
         }
         // Slow/error notices are list rows too. They cannot establish the initial chat anchor;
         // wait until an actual message row has been laid out before enabling history paging.
-        val itemCount = snapshotFlow { listState.layoutInfo }.first { layout ->
+        snapshotFlow { listState.layoutInfo }.first { layout ->
             layout.totalItemsCount == chatHeaderCount + chatItems.size + orphanTools.size &&
                 layout.visibleItemsInfo.any { it.key in chatItemIndexById }
-        }.totalItemsCount
+        }
+        androidx.compose.runtime.withFrameNanos { }
+        val itemCount = listState.layoutInfo.totalItemsCount
+        if (itemCount <= chatHeaderCount) return@LaunchedEffect
         if (!initialPositioned && scrollState == null && following && !userScrolling && !listState.isScrollInProgress) {
             listState.scrollToItem(itemCount - 1, Int.MAX_VALUE)
         }
@@ -3208,7 +3236,33 @@ internal fun ChatScreen(
         onClose = { modelConfigurationOpen = false; modelConfigurationSetting = null },
         setting = modelConfigurationSetting, onSettingChange = { modelConfigurationSetting = it },
         onSelect = { name, value -> if (ownsCurrentComposer()) executeSlash(name, value) else null }, onVerify = ::refreshConversation,
-        onRetryOptions = { settingName -> model.setMenuOptionInterest(state.hostId, runtimeId, settingName) })
+        onRetryOptions = { settingName -> model.setMenuOptionInterest(state.hostId, runtimeId, settingName) },
+        onRequestClose = if (!isBotMainChat && state.canCloseRuntime(runtimeId)) {
+            {
+                modelConfigurationOpen = false
+                modelConfigurationSetting = null
+                val plan = state.closePlan(setOf(runtimeId))
+                if (plan?.requiresConfirmation == true) pendingClose = plan
+                else state.hostId?.let { host ->
+                    if (model.closeSessionFromChat(host, runtimeId, plan, confirmed = false)) actionHaptic()
+                }
+            }
+        } else null,
+        onRequestArchive = if (
+            !isBotMainChat &&
+            !sessionId.isNullOrBlank() &&
+            state.canArchiveSessionKind(runtime?.agentKind, sessionId) &&
+            runtime?.agentKind !in setOf("pi", "claude")
+        ) {
+            {
+                modelConfigurationOpen = false
+                modelConfigurationSetting = null
+                if (model.setSessionArchived(sessionId, true)) {
+                    actionHaptic()
+                    onBackOverride?.invoke() ?: model.selectRuntime(null)
+                }
+            }
+        } else null)
 
     // 历史与分支和下载页一样盖在原聊天实例上，右滑时露出原聊天，保留列表、草稿与展开状态。
     OrbisPageHost(
@@ -3424,7 +3478,7 @@ internal fun ChatScreen(
                         allowCancel = !kimiCode,
                         onCancel = model::cancelQueuedMessage,
                     )
-                    OrbisCollapse(expanded = !kimiCode && !openClawComposer && deliveryChoicesVisible(showDeliveryChoices, runtime?.status)) {
+                    OrbisCollapse(expanded = !kimiCode && !openClawComposer && !geminiWebComposer && deliveryChoicesVisible(showDeliveryChoices, runtime?.status)) {
                         Row(
                             Modifier.fillMaxWidth().padding(horizontal = RemoteUi.PagePadding, vertical = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -3487,6 +3541,27 @@ internal fun ChatScreen(
                         }
                     }
                     ComposerContextNotice(composerStatus(runtime))
+                    if (stopConfirmArmed && composerMode == ComposerAction.Abort) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 4.dp)
+                                .testTag("stop-confirm-banner"),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = L10n.tr("再点一次确认停止"),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(MaterialTheme.colorScheme.error.copy(alpha = 0.12f))
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
                     // 目录、分支和权限组成同一组会话信息；附件属于待发送消息，紧贴输入框。
                     // 输入斜杠命令时让位给命令列表，命令紧贴输入框（与 iOS 一致）。
                     if (!input.trimStart().startsWith("/")) {
@@ -3991,11 +4066,36 @@ internal fun ChatScreen(
                         if (!matchesSelectedSlashCommand(value.text, selectedSlashCommandName)) {
                             selectedSlashCommandName = null
                         }
-                        if (triggerIndex != null && !computerPathPickerOpen && state.e2eReady) {
-                            pendingPathTriggerIndex = triggerIndex
-                            restoreComposerFocus = true
-                            computerPathPickerOpen = true
-                            focusManager.clearFocus()
+                        if (selectedSlashCommandName == null && value.text.startsWith("/")) {
+                            val trimmed = value.text.trim()
+                            slashCommands.firstOrNull { cmd ->
+                                cmd.name != "tree" && (value.text.startsWith("/${cmd.name} ") || (trimmed == "/${cmd.name}" && cmd.argument == null))
+                            }?.let { matched ->
+                                selectedSlashCommandName = matched.name
+                            }
+                        }
+                        val mcpCandidates = if (geminiWebComposer) {
+                            geminiWebMcpCandidates(
+                                currentHostName = state.hostName,
+                                pairedHostNames = pairedHostNames,
+                                slashCommands = slashCommands,
+                                permissionManagement = runtime?.permissionManagement,
+                            )
+                        } else emptyList()
+                        if (triggerIndex != null && !value.text.trimStart().startsWith("/") && state.e2eReady) {
+                            if (geminiWebComposer) {
+                                if (!mcpMentionPickerOpen && mcpCandidates.isNotEmpty()) {
+                                    pendingMcpTriggerIndex = triggerIndex
+                                    restoreComposerFocus = true
+                                    mcpMentionPickerOpen = true
+                                    focusManager.clearFocus()
+                                }
+                            } else if (!computerPathPickerOpen) {
+                                pendingPathTriggerIndex = triggerIndex
+                                restoreComposerFocus = true
+                                computerPathPickerOpen = true
+                                focusManager.clearFocus()
+                            }
                         }
                     }
                     val sendEnabled = ownsComposer && when (composerMode) {
@@ -4016,7 +4116,13 @@ internal fun ChatScreen(
                         when (composerMode) {
                             ComposerAction.Abort -> {
                                 showDeliveryChoices = false
-                                if (model.stopRuntime() != null) actionHaptic()
+                                if (!stopConfirmArmed) {
+                                    stopConfirmArmed = true
+                                    voiceHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                } else {
+                                    stopConfirmArmed = false
+                                    if (model.stopRuntime() != null) actionHaptic()
+                                }
                             }
 
                             ComposerAction.Send -> {
@@ -4044,6 +4150,8 @@ internal fun ChatScreen(
                                     } else trackSubmission(
                                         executeSlash(selectedCommand.name, slash.second),
                                     )
+                                } else if (geminiWebComposer && runtime?.status == "running") {
+                                    submitComposerMessage("steer")
                                 } else if (runtime?.status == "running" && runtime.agentKind == "claude" && runtime.steerSupported != true) {
                                     submitComposerMessage("followUp")
                                 } else if (runtime?.status == "running") {
@@ -4077,6 +4185,26 @@ internal fun ChatScreen(
                                 onDismissRequest = { attachmentMenuExpanded = false },
                                 preferAbove = true,
                             ) {
+                                if (geminiWebComposer) {
+                                    val menuMcpCandidates = geminiWebMcpCandidates(
+                                        currentHostName = state.hostName,
+                                        pairedHostNames = pairedHostNames,
+                                        slashCommands = slashCommands,
+                                        permissionManagement = runtime?.permissionManagement,
+                                    )
+                                    if (menuMcpCandidates.isNotEmpty()) {
+                                        DropdownMenuItem(
+                                            text = { Text(L10n.tr("提及 @MCP")) },
+                                            onClick = {
+                                                attachmentMenuExpanded = false
+                                                pendingMcpTriggerIndex = null
+                                                restoreComposerFocus = true
+                                                mcpMentionPickerOpen = true
+                                                focusManager.clearFocus()
+                                            },
+                                        )
+                                    }
+                                }
                                 DropdownMenuItem(
                                     text = { Text(L10n.tr("照片")) },
                                     onClick = {
@@ -4373,12 +4501,22 @@ internal fun ChatScreen(
                                         CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
 
                                     composerMode == ComposerAction.Abort ->
-                                        OrbisMotionIcon(
-                                            Icons.Rounded.StopCircle,
-                                            description = L10n.tr("打断当前任务"),
-                                            tint = if (sendEnabled) MaterialTheme.colorScheme.error else LocalOrbisPalette.current.faint,
-                                            size = 22.dp, activation = composerActivation,
-                                        )
+                                        Box(
+                                            Modifier
+                                                .fillMaxSize()
+                                                .then(
+                                                    if (stopConfirmArmed) Modifier.background(MaterialTheme.colorScheme.error.copy(alpha = 0.16f), CircleShape)
+                                                    else Modifier,
+                                                ),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            OrbisMotionIcon(
+                                                Icons.Rounded.StopCircle,
+                                                description = L10n.tr(if (stopConfirmArmed) "再点一次确认停止" else "打断当前任务"),
+                                                tint = if (sendEnabled) MaterialTheme.colorScheme.error else LocalOrbisPalette.current.faint,
+                                                size = 22.dp, activation = composerActivation,
+                                            )
+                                        }
 
                                     else ->
                                         OrbisMotionIcon(
@@ -5003,6 +5141,97 @@ internal fun ChatScreen(
                 }
             },
         )
+    }
+    if (mcpMentionPickerOpen && geminiWebComposer) {
+        val mcpCandidates = remember(state.hostName, pairedHostNames, slashCommands, runtime?.permissionManagement) {
+            geminiWebMcpCandidates(
+                currentHostName = state.hostName,
+                pairedHostNames = pairedHostNames,
+                slashCommands = slashCommands,
+                permissionManagement = runtime?.permissionManagement,
+            )
+        }
+        ModalBottomSheet(
+            onDismissRequest = {
+                mcpMentionPickerOpen = false
+                pendingMcpTriggerIndex = null
+            },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            maxHeightFraction = 0.68f,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 12.dp)
+                    .navigationBarsPadding(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = L10n.tr("选择 @MCP"),
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = L10n.tr("点选要挂载到本条 Gemini Web 消息的电脑 MCP 工具"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                for (candidate in mcpCandidates) {
+                    NeumorphSurface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(role = Role.Button) {
+                                val triggerIdx = pendingMcpTriggerIndex
+                                val insertion = if (triggerIdx != null) {
+                                    insertGeminiWebMcpMention(composerValue.text, triggerIdx, candidate.handle)
+                                        ?: appendGeminiWebMcpMention(composerValue.text, candidate.handle)
+                                } else {
+                                    appendGeminiWebMcpMention(composerValue.text, candidate.handle)
+                                }
+                                setComposerInput(insertion.text, insertion.caretUtf16)
+                                model.saveDraft(runtimeId, insertion.text)
+                                selectedSlashCommandName = null
+                                showDeliveryChoices = false
+                                pendingMcpTriggerIndex = null
+                                mcpMentionPickerOpen = false
+                            }
+                            .testTag("gemini-web-mcp-option-${candidate.handle}"),
+                        shape = RoundedCornerShape(16.dp),
+                        contentPadding = 14.dp,
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "@${candidate.handle}",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                candidate.subtitle?.takeIf(String::isNotBlank)?.let { sub ->
+                                    Text(
+                                        text = sub,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Text(
+                                text = L10n.tr("插入"),
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
     }
 

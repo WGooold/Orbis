@@ -184,16 +184,16 @@ struct RuntimeSummary: Codable, Hashable, Identifiable {
         if presentationStatus == "background_commands" { return L10n.tr("空闲 · {0}", summary) }
         return summary
     }
-    func allowsRemoteClose(_ commands: [SlashCommand], negotiated: Bool = false) -> Bool {
-        remoteCloseBlockReason(commands, negotiated: negotiated) == nil
+    func allowsRemoteClose(_ commands: [SlashCommand], negotiated: Bool = false, viewCloseNegotiated: Bool? = nil) -> Bool {
+        remoteCloseBlockReason(commands, negotiated: negotiated, viewCloseNegotiated: viewCloseNegotiated) == nil
     }
-    func remoteCloseBlockReason(_ commands: [SlashCommand], negotiated: Bool = false) -> RuntimeCloseBlockReason? {
+    func remoteCloseBlockReason(_ commands: [SlashCommand], negotiated: Bool = false, viewCloseNegotiated: Bool? = nil) -> RuntimeCloseBlockReason? {
         if !negotiated, let tasks = backgroundTasks, tasks.visible, !tasks.allowsQuit {
             if tasks.truncated { return .incompleteTasks }
             if !tasks.confirmed { return .unconfirmedTasks }
             return .activeTasks
         }
-        return remoteCloseCommand(commands, negotiated: negotiated) == nil ? .unavailableCommand : nil
+        return remoteCloseCommand(commands, negotiated: negotiated, viewCloseNegotiated: viewCloseNegotiated) == nil ? .unavailableCommand : nil
     }
     private var usesSharedRemoteView: Bool {
         AgentCatalog.sharedRemoteViewKinds.contains(agentKind ?? "")
@@ -201,8 +201,9 @@ struct RuntimeSummary: Codable, Hashable, Identifiable {
 
     var viewOnlyClose: Bool { AgentCatalog.viewOnlyCloseKinds.contains(agentKind ?? "") }
 
-    func remoteCloseCommand(_ commands: [SlashCommand], negotiated: Bool) -> SlashCommand? {
-        guard !usesSharedRemoteView || negotiated else { return nil }
+    func remoteCloseCommand(_ commands: [SlashCommand], negotiated: Bool, viewCloseNegotiated: Bool? = nil) -> SlashCommand? {
+        let viewAdmitted = viewCloseNegotiated ?? negotiated
+        guard !usesSharedRemoteView || (negotiated && viewAdmitted) else { return nil }
         let name = usesSharedRemoteView ? SlashCommand.viewCloseCapability : negotiated && (agentKind == "claude" || agentKind == "agy") ? SlashCommand.closeCapability : "quit"
         return commands.first {
             $0.name == name && $0.argument?.required != true && (!negotiated || $0.source == "builtin") &&
@@ -495,6 +496,22 @@ struct CodexDesktopAttach: Codable, Hashable {
     var valid: Bool {
         ["unsupported", "notInstalled", "closed", "attached", "error"].contains(state) &&
             !reason.isEmpty && reason.utf16.count <= 256
+    }
+}
+
+struct GeminiWebAttach: Codable, Hashable {
+    let state: String
+    let reason: String
+    let extensionPath: String?
+    let port: Int?
+    let activeTabs: Int?
+
+    var valid: Bool {
+        ["disabled", "waitingExtension", "noGeminiTab", "attached", "blocked", "error"].contains(state) &&
+            !reason.isEmpty && reason.utf16.count <= 256 &&
+            (extensionPath?.utf16.count ?? 0) <= 1_024 &&
+            (port.map { (1...65_535).contains($0) } ?? true) &&
+            (activeTabs.map { (0...256).contains($0) } ?? true)
     }
 }
 
@@ -978,6 +995,7 @@ enum FeedbackText {
             unconfirmed ? "请先核对上一次启动及首句结果" : "请在电脑端查看 Orbis Host 的诊断，再返回新建。", language: language)
     }
     static func reason(_ value: String) -> String {
+        if let mapped = geminiWebErrorText(value) { return mapped }
         switch value {
         case "agent_unsupported", "对应的 agent 后端未就绪": return L10n.tr("所选助手尚未就绪，请在电脑端检查")
         case "invalid_request": return L10n.tr("操作未完成，请重试")

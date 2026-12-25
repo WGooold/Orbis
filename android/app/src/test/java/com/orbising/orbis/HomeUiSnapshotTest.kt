@@ -234,4 +234,42 @@ class HomeUiSnapshotTest {
         val disabled = worker.resolve(source.copy(supportsRemoteDesktop = false), listOf(HostSnapshot(pairing("h"), source.copy(supportsRemoteDesktop = false))), AppLanguage.Chinese)
         assertFalse(disabled.state.supportsRemoteDesktop)
     }
+
+    @Test fun `runtime view close negotiation survives home publication for geminiWeb and codex cards`() {
+        val geminiId = "gemini-web:session-1"
+        val codexId = "codex-desktop:session-2"
+        val runtimes = mapOf(
+            geminiId to RuntimeSummary(runtimeId = geminiId, name = "Gemini Web", cwd = "/repo", status = "idle", sessionId = geminiId, agentKind = "geminiWeb"),
+            codexId to RuntimeSummary(runtimeId = codexId, name = "Codex Desktop", cwd = "/repo", status = "idle", sessionId = codexId, agentKind = "codexDesktop"),
+        )
+        val caps = mapOf(
+            geminiId to RuntimeCapabilities(
+                commands = listOf(RuntimeSlashCommand(RUNTIME_VIEW_CLOSE_CAPABILITY, source = "builtin", closeGeneration = "gen-1")),
+            ),
+            codexId to RuntimeCapabilities(
+                commands = listOf(RuntimeSlashCommand("quit", source = "builtin")),
+            ),
+        )
+        val worker = HomeUiWorker()
+        val unnegotiatedView = RemoteState(
+            hostId = "h",
+            connection = RelayConnection.ONLINE,
+            e2eReady = true,
+            runtimeCloseNegotiated = true,
+            runtimeViewCloseNegotiated = false,
+            runtimes = runtimes,
+            capabilities = caps,
+        )
+        val before = worker.resolve(unnegotiatedView, listOf(HostSnapshot(pairing("h"), unnegotiatedView)), AppLanguage.Chinese)
+        assertFalse(before.state.runtimeViewCloseNegotiated)
+        assertFalse(before.state.canCloseRuntime(geminiId))
+        assertTrue(before.state.canCloseRuntime(codexId))
+
+        val negotiatedView = unnegotiatedView.copy(runtimeViewCloseNegotiated = true)
+        val after = worker.resolve(negotiatedView, listOf(HostSnapshot(pairing("h"), negotiatedView)), AppLanguage.Chinese)
+        assertTrue(after.state.runtimeViewCloseNegotiated)
+        assertTrue(after.state.canCloseRuntime(geminiId))
+        assertTrue(after.state.canCloseRuntime(codexId))
+        assertEquals(setOf(geminiId, codexId), after.state.closePlan(setOf(geminiId, codexId))?.runtimeIds)
+    }
 }

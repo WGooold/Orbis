@@ -82,6 +82,19 @@ data class CodexDesktopAttach(
 )
 
 @Serializable
+data class GeminiWebAttach(
+    val state: String,
+    val reason: String,
+    val extensionPath: String? = null,
+    val port: Int? = null,
+    val activeTabs: Int? = null,
+) {
+    val valid: Boolean get() = state in setOf("disabled", "waitingExtension", "noGeminiTab", "attached", "blocked", "error") &&
+        reason.isNotBlank() && reason.length <= 256 && (extensionPath?.length ?: 0) <= 1_024 &&
+        (port == null || port in 1..65_535) && (activeTabs == null || activeTabs in 0..256)
+}
+
+@Serializable
 data class RuntimeContextUsage(
     /** Estimated tokens in the active context; null while Pi cannot estimate them yet. */
     val tokens: Long? = null,
@@ -149,8 +162,13 @@ data class RuntimeSummary(
             if (presentationStatus == "background_commands") return L10n.tr("空闲 · {0}", summary)
             return summary
         }
-    fun allowsRemoteClose(commands: List<RuntimeSlashCommand>, negotiated: Boolean = false): Boolean =
-        (negotiated || backgroundTasks?.takeIf { it.visible }?.allowsQuit != false) && remoteCloseCommand(commands, negotiated) != null
+    fun allowsRemoteClose(
+        commands: List<RuntimeSlashCommand>,
+        negotiated: Boolean = false,
+        viewCloseNegotiated: Boolean = negotiated,
+    ): Boolean =
+        (negotiated || backgroundTasks?.takeIf { it.visible }?.allowsQuit != false) &&
+            remoteCloseCommand(commands, negotiated = negotiated, viewCloseNegotiated = viewCloseNegotiated) != null
 
     /**
      * 这条 Runtime 是不是 Codex 会话。codex 的对外 runtimeId 形如 `codex:<threadId>`
@@ -240,7 +258,11 @@ data class BackgroundTaskInventory(val availability: String, val items: List<Bac
 }
 
 internal fun RemoteState.canCloseRuntime(id: String): Boolean =
-    runtimes[id]?.allowsRemoteClose(capabilities[id]?.commands.orEmpty(), runtimeCloseNegotiated) == true
+    runtimes[id]?.allowsRemoteClose(
+        capabilities[id]?.commands.orEmpty(),
+        negotiated = runtimeCloseNegotiated,
+        viewCloseNegotiated = runtimeViewCloseNegotiated || !runtimeCloseNegotiated,
+    ) == true
 
 @Serializable
 data class RemoteArtifact(
@@ -548,6 +570,7 @@ data class AgentEnablementRow(val kind: String, val label: String, val enabled: 
 
 data class RemoteState(
     val runtimeCloseNegotiated: Boolean = false,
+    val runtimeViewCloseNegotiated: Boolean = false,
     internal val homeCloseImpacts: Map<String, RuntimeCloseImpact>? = null,
     val agentEnablementAvailable: Boolean = false,
     val agentEnablementRows: List<AgentEnablementRow> = emptyList(),
@@ -639,6 +662,7 @@ data class RemoteState(
     val openClawNegotiated: Boolean = false,
     val agyNegotiated: Boolean = false,
     val agyDesktopNegotiated: Boolean = false,
+    val geminiWebNegotiated: Boolean = false,
     val prefersAutoSessionSpawn: Boolean = false,
     val sessionConfiguration: SessionConfigurationState = SessionConfigurationState(),
     /**
@@ -647,6 +671,7 @@ data class RemoteState(
      */
     val codexDesktop: CodexDesktopAttach? = null,
     val agyDesktop: CodexDesktopAttach? = null,
+    val geminiWeb: GeminiWebAttach? = null,
     val unifiedCodexHistory: Boolean = false,
     val openCodeAvailability: OpenCodeAvailability? = null,
     val openClawBackendAdvice: String? = null,
@@ -966,8 +991,8 @@ internal fun RuntimeSummary.carryingComposerStatus(previous: RuntimeSummary?): R
         permissions = null,
         permissionManagement = sameSession?.permissionManagement,
         steerSupported = steerSupported ?: sameSession?.steerSupported,
-        // This reserved Host route establishes OpenClaw identity before the model read.
-        agentKind = sameSession?.agentKind ?: agentKind.takeIf { it == "openclaw" && runtimeId.startsWith("openclaw:") || it == AGY_KIND && runtimeId.startsWith("$AGY_KIND:") || it == AGY_DESKTOP_KIND && runtimeId.startsWith("agy-desktop:") },
+        // This reserved Host route establishes OpenClaw/AGY/GeminiWeb identity before the model read.
+        agentKind = sameSession?.agentKind ?: agentKind.takeIf { it == "openclaw" && runtimeId.startsWith("openclaw:") || it == AGY_KIND && runtimeId.startsWith("$AGY_KIND:") || it == AGY_DESKTOP_KIND && runtimeId.startsWith("agy-desktop:") || it == GEMINI_WEB_KIND && runtimeId.startsWith("gemini-web:") },
         domainAvailability = sameSession?.domainAvailability.orEmpty(),
     )
 }
@@ -2453,9 +2478,12 @@ class RelayReducer(
                         deviceId = message.string("deviceId"),
                     )
                 }
+                val geminiWebNegotiated = readyAdmitsGeminiWeb(message)
                 val runtimes = message["runtimes"]?.let {
                     json.decodeFromJsonElement<List<RuntimeSummary>>(it)
-                }.orEmpty().map { it.withNamespacedAgentKind().withKimiIdentity() }.associateBy(RuntimeSummary::runtimeId)
+                }.orEmpty().map { it.withNamespacedAgentKind().withKimiIdentity() }
+                    .filter { it.agentKind != GEMINI_WEB_KIND || geminiWebNegotiated }
+                    .associateBy(RuntimeSummary::runtimeId)
                 val botAdmitted = readyAdmitsHostBot(message)
                 val botSchedulesAdmitted = botAdmitted && readyAdmitsHostBotSchedules(message)
                 val managedAgentView = readyAdmitsAgentEnablement(message)
@@ -2463,18 +2491,24 @@ class RelayReducer(
                 val agyNegotiated = readyAdmitsAgy(message)
                 val agyDesktopNegotiated = readyAdmitsAgyDesktop(message)
                 val unifiedCodexHistory = readyAdmitsCodexHistory(message)
-                val projectionChanged = state.agyNegotiated != agyNegotiated || state.agyDesktopNegotiated != agyDesktopNegotiated || state.openClawNegotiated != openClawNegotiated || state.unifiedCodexHistory != unifiedCodexHistory
+                val projectionChanged = state.agyNegotiated != agyNegotiated || state.agyDesktopNegotiated != agyDesktopNegotiated ||
+                    state.geminiWebNegotiated != geminiWebNegotiated || state.openClawNegotiated != openClawNegotiated || state.unifiedCodexHistory != unifiedCodexHistory
                 // 「这台电脑支持哪些 agent」只有 Host 说得准。中继那条种子 device.ready 发的是
                 // 显式 `null`（它不知道装没装 codex）；任何一种"不知道"都保持原判（未知 = 不限制）。
-                val supportedAgents = message["agents"]
+                val supportedAgents = (message["agents"]
                     ?.takeIf { it !is JsonNull }
                     ?.let { element -> json.decodeFromJsonElement<List<String>>(element).toSet() }
-                    ?: state.supportedAgents
-                val launchableAgents = message["launchableAgents"]
+                    ?: state.supportedAgents).let { kinds -> if (geminiWebNegotiated) kinds else kinds?.minus(GEMINI_WEB_KIND) }
+                val launchableAgents = (message["launchableAgents"]
                     ?.takeIf { it !is JsonNull }
                     ?.let { element -> json.decodeFromJsonElement<List<String>>(element).toSet() }
                     ?: state.launchableAgents
-                    ?: supportedAgents
+                    ?: supportedAgents).let { kinds -> if (geminiWebNegotiated) kinds else kinds?.minus(GEMINI_WEB_KIND) }
+                val geminiWeb = if (geminiWebNegotiated) {
+                    message["geminiWeb"]?.takeUnless { it is JsonNull }
+                        ?.let { runCatching { json.decodeFromJsonElement<GeminiWebAttach>(it) }.getOrNull() }
+                        ?.takeIf { it.valid }
+                } else null
                 // 只有 Host 那条经过端到端加密的 device.ready 会走到这里（中继的明文种子在
                 // 上面直接 return 了），所以缺这项就是“不知道”，清回 null 而不是保留旧值。
                 val codexDesktop = message["codexDesktop"]
@@ -2507,7 +2541,9 @@ class RelayReducer(
                         )
                     }
                 }
-                var sessions = state.sessions
+                var sessions = state.sessions.filterValues { row ->
+                    supportsGeminiWeb(kind = row.agentKind, runtimeId = row.sessionId, negotiated = geminiWebNegotiated)
+                }
                 for (runtime in runtimes.values) {
                     sessions = mergeLiveRuntimeCatalog(sessions, runtime, unifiedCodexHistory)
                 }
@@ -2567,8 +2603,10 @@ class RelayReducer(
                     openClawNegotiated = openClawNegotiated,
                     agyNegotiated = agyNegotiated,
                     agyDesktopNegotiated = agyDesktopNegotiated,
+                    geminiWebNegotiated = geminiWebNegotiated,
                     unifiedCodexHistory = unifiedCodexHistory,
                     runtimeCloseNegotiated = readyAdmitsRuntimeClose(message),
+                    runtimeViewCloseNegotiated = readyAdmitsRuntimeViewClose(message),
                     prefersAutoSessionSpawn = (message["hostFeatures"] as? JsonArray)?.contains(JsonPrimitive("session.spawn.auto")) == true,
                     sessions = sessions,
                     sessionGraphs = state.sessionGraphs,
@@ -2586,10 +2624,11 @@ class RelayReducer(
                     agentCatalogRange = state.agentCatalogRange?.takeIf { !projectionChanged && state.agentModelEpoch == message.string("modelEpoch") },
                     agentCatalogRangeRequest = null,
                     catalogQuery = state.catalogQuery.takeUnless { projectionChanged },
-                    supportedAgents = if (managedAgentView || openClawNegotiated || projectionChanged) supportedAgents else state.supportedAgents.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
-                    launchableAgents = if (managedAgentView || openClawNegotiated || projectionChanged) launchableAgents else state.launchableAgents.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
+                    supportedAgents = if (managedAgentView || openClawNegotiated || geminiWebNegotiated || projectionChanged || "agents" in message) supportedAgents else state.supportedAgents.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
+                    launchableAgents = if (managedAgentView || openClawNegotiated || geminiWebNegotiated || projectionChanged || "launchableAgents" in message) launchableAgents else state.launchableAgents.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
                     codexDesktop = state.codexDesktop.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
                     agyDesktop = agyDesktop ?: state.agyDesktop.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
+                    geminiWeb = if ("geminiWeb" in message || !geminiWebNegotiated) geminiWeb else state.geminiWeb.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
                     openCodeAvailability = state.openCodeAvailability.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
                     openClawBackendAdvice = state.openClawBackendAdvice.takeIf { !projectionChanged && state.agentModelEpoch == message.string("modelEpoch") },
                     sessionListRequests = emptySet(),
@@ -2652,6 +2691,7 @@ class RelayReducer(
                 val runtime = message["runtime"]?.let {
                     json.decodeFromJsonElement<RuntimeSummary>(it)
                 }?.withKimiIdentity()?.withNamespacedAgentKind() ?: return state
+                if (!supportsGeminiWeb(kind = runtime.agentKind, runtimeId = runtime.runtimeId, negotiated = state.geminiWebNegotiated)) return state
                 val previousRuntime = state.runtimes[runtime.runtimeId]
                 val hasPreviousRuntime = previousRuntime != null ||
                     state.knownRuntimeSessions.containsKey(runtime.runtimeId)
@@ -4189,7 +4229,7 @@ class RelayReducer(
         "artifact_changed" -> L10n.tr("电脑端文件已发生变化，请重新下载")
         "artifact_chunk_invalid", "artifact_size_mismatch" -> L10n.tr("文件传输数据不完整")
         null, "" -> L10n.tr("命令执行失败")
-        else -> when {
+        else -> geminiWebErrorText(code) ?: when {
             code.startsWith("ENOENT:") -> L10n.tr("电脑端文件不存在或已被删除")
             code.startsWith("EACCES:") || code.startsWith("EPERM:") -> L10n.tr("Orbis 无权读取电脑端文件")
             else -> L10n.tr("命令执行失败")
@@ -4287,13 +4327,19 @@ internal fun RemoteState.allowsAgentSource(kind: String): Boolean =
     agentEnablementRevision == null || agentEnablementRows.any { it.kind == kind && it.enabled }
 
 internal fun RemoteState.supportsSessionConfiguration(agentKind: String): Boolean =
-    allowsAgentSource(agentKind) && sessionConfigurationSupported && (agentKind != "openclaw" || openClawNegotiated) && (agentKind != AGY_KIND || agyNegotiated) && (agentKind != AGY_DESKTOP_KIND || agyDesktopNegotiated) && supportsKimiCode(agentKind)
+    allowsAgentSource(agentKind) && sessionConfigurationSupported && (agentKind != "openclaw" || openClawNegotiated) && (agentKind != AGY_KIND || agyNegotiated) && (agentKind != AGY_DESKTOP_KIND || agyDesktopNegotiated) && (agentKind != GEMINI_WEB_KIND || geminiWebNegotiated) && supportsKimiCode(agentKind)
 
 internal fun RemoteState.canLaunchAgy(): Boolean =
     e2eReady && supportsSessionConfiguration(AGY_KIND) && (launchableAgents ?: supportedAgents)?.contains(AGY_KIND) == true
 
 internal fun RemoteState.canLaunchAgyDesktop(): Boolean =
     e2eReady && supportsSessionConfiguration(AGY_DESKTOP_KIND) && (launchableAgents ?: supportedAgents)?.contains(AGY_DESKTOP_KIND) == true
+
+internal fun supportsGeminiWeb(kind: String?, runtimeId: String? = null, negotiated: Boolean): Boolean =
+    (kind != GEMINI_WEB_KIND && !runtimeId.orEmpty().startsWith("gemini-web:")) || negotiated
+
+internal fun RemoteState.canLaunchGeminiWeb(): Boolean =
+    e2eReady && geminiWebNegotiated && supportsSessionConfiguration(GEMINI_WEB_KIND) && (launchableAgents ?: supportedAgents)?.contains(GEMINI_WEB_KIND) == true
 
 internal fun RemoteState.canLaunchOpenClaw(): Boolean =
     supportsSessionConfiguration("openclaw") && (launchableAgents ?: supportedAgents)?.contains("openclaw") == true
@@ -4303,5 +4349,6 @@ internal fun RuntimeSummary.withNamespacedAgentKind(): RuntimeSummary = when {
     runtimeId.startsWith("openclaw:") -> copy(agentKind = "openclaw")
     runtimeId.startsWith("$AGY_KIND:") -> copy(agentKind = AGY_KIND)
     runtimeId.startsWith("agy-desktop:") -> copy(agentKind = AGY_DESKTOP_KIND)
+    runtimeId.startsWith("gemini-web:") -> copy(agentKind = GEMINI_WEB_KIND)
     else -> this
 }

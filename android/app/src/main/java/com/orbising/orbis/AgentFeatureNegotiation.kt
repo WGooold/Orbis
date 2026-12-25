@@ -22,6 +22,8 @@ internal const val AGY_KIND = "agy"
 internal const val AGY_FEATURE = "agent.agy"
 internal const val AGY_DESKTOP_KIND = "agyDesktop"
 internal const val AGY_DESKTOP_FEATURE = "agent.agyDesktop"
+internal const val GEMINI_WEB_KIND = "geminiWeb"
+internal const val GEMINI_WEB_FEATURE = "agent.geminiWeb"
 private const val KIMI_CODE_FEATURE = "agent.kimiCode"
 private const val KIMI_CODE_DESKTOP_FEATURE = "agent.kimiCodeDesktop"
 internal fun readyAdmitsCodexHistory(ready: JsonObject): Boolean =
@@ -51,6 +53,10 @@ internal fun readyAdmitsHostBotSchedules(ready: JsonObject): Boolean =
     HOST_FEATURE_BOT_SCHEDULES in ready.features("hostFeatures") && HOST_FEATURE_BOT_SCHEDULES in ready.features("deviceFeatures")
 internal fun readyAdmitsRuntimeClose(ready: JsonObject): Boolean =
     RUNTIME_CLOSE_FEATURE in ready.features("hostFeatures") && RUNTIME_CLOSE_FEATURE in ready.features("deviceFeatures")
+internal fun readyAdmitsRuntimeViewClose(ready: JsonObject): Boolean =
+    readyAdmitsRuntimeClose(ready) &&
+        RUNTIME_VIEW_CLOSE_FEATURE in ready.features("hostFeatures") &&
+        RUNTIME_VIEW_CLOSE_FEATURE in ready.features("deviceFeatures")
 
 private fun JsonObject.features(key: String): List<String> = (get(key) as? JsonArray).orEmpty()
     .mapNotNull { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull }
@@ -60,6 +66,9 @@ internal fun readyAdmitsAgy(ready: JsonObject): Boolean =
 
 internal fun readyAdmitsAgyDesktop(ready: JsonObject): Boolean =
     AGY_DESKTOP_FEATURE in ready.features("hostFeatures") && AGY_DESKTOP_FEATURE in ready.features("deviceFeatures")
+
+internal fun readyAdmitsGeminiWeb(ready: JsonObject): Boolean =
+    GEMINI_WEB_FEATURE in ready.features("hostFeatures") && GEMINI_WEB_FEATURE in ready.features("deviceFeatures")
 
 internal fun readyAdmitsOpenClaw(ready: JsonObject): Boolean =
     "agent.openclaw" in ready.features("hostFeatures") && "agent.openclaw" in ready.features("deviceFeatures")
@@ -78,11 +87,12 @@ internal fun requestedAgentFeatures(
         (AGENT_DIAL_REVIEW_FEATURE !in features || readyAdmitsAgentDialReview(ready)) &&
         (AGY_FEATURE !in features || readyAdmitsAgy(ready)) &&
         (AGY_DESKTOP_FEATURE !in features || readyAdmitsAgyDesktop(ready)) &&
+        (GEMINI_WEB_FEATURE !in features || readyAdmitsGeminiWeb(ready)) &&
         (KIMI_CODE_FEATURE !in features || KIMI_CODE_FEATURE in ready.features("deviceFeatures")) &&
         (KIMI_CODE_DESKTOP_FEATURE !in features || KIMI_CODE_DESKTOP_FEATURE in ready.features("deviceFeatures")) &&
         (CODEX_UNIFIED_HISTORY !in features || readyAdmitsCodexHistory(ready)) &&
         (RUNTIME_CLOSE_FEATURE !in features || readyAdmitsRuntimeClose(ready)) &&
-        (RUNTIME_VIEW_CLOSE_FEATURE !in features || RUNTIME_VIEW_CLOSE_FEATURE in ready.features("deviceFeatures")) &&
+        (RUNTIME_VIEW_CLOSE_FEATURE !in features || readyAdmitsRuntimeViewClose(ready)) &&
         (HOST_FEATURE_RESOURCES !in features || HOST_FEATURE_RESOURCES in ready.features("deviceFeatures")) &&
         (HOST_FEATURE_SHARED_WORKSPACE !in features || HOST_FEATURE_SHARED_WORKSPACE in ready.features("deviceFeatures")) &&
         (HOST_FEATURE_REMOTE_DESKTOP !in features || readyAdmitsRemoteDesktop(ready)) &&

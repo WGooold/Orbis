@@ -184,12 +184,28 @@ internal fun mergePendingSends(messages: List<ChatMessage>, pending: List<Pendin
     return result
 }
 
+internal fun geminiWebErrorText(code: String?): String? = when (code) {
+    "composer_unavailable" -> L10n.tr("未能定位 Gemini 网页输入框，请检查电脑端 Chrome 中的 Gemini 页面")
+    "gemini_web_extension_offline" -> L10n.tr("Gemini Web Chrome 扩展尚未连接，请在电脑端 Chrome 加载扩展")
+    "session_expired" -> L10n.tr("电脑端 Chrome 中的 Google 登录已过期，请重新登录 Gemini")
+    "captcha" -> L10n.tr("Gemini 网页触发了人机验证，请在电脑端浏览器完成验证")
+    "rate_limited" -> L10n.tr("Gemini 网页当前额度或频率受限，请稍后再试")
+    "mcp_confirmation_required" -> L10n.tr("Gemini 网页正在等待确认 MCP 工具调用，请在浏览器点击允许或切换任务模式")
+    "generation_timeout", "task_timeout" -> L10n.tr("等待 Gemini 网页响应超时，请检查电脑端浏览器页面")
+    "chat_unavailable", "gemini_tab_open_failed" -> L10n.tr("无法在电脑端 Chrome 打开 Gemini 标签页")
+    "page_busy" -> L10n.tr("电脑端 Gemini 标签页正忙，请等待当前任务完成")
+    "gemini_web_task_failed", "gemini_web_failed", "gemini_web_blocked", "generation_failed", "extension_error" ->
+        L10n.tr("电脑端 Gemini 网页未能完成请求，请重试")
+    else -> null
+}
+
 internal fun pendingSendFailureText(status: String?, error: String?): String = when {
     status == "message_id_conflict" -> L10n.tr("消息身份冲突，请重新发送")
     error == "runtime_busy" -> L10n.tr("会话正在运行，请选择插入或完成后发送")
     error == "权限设置尚未确认，请稍后重试" -> L10n.tr("权限设置尚未确认，请稍后重试")
     error == "权限设置正在保存，请稍后重试" -> L10n.tr("权限设置正在保存，请稍后重试")
     error == "claude_steer_unsupported" -> L10n.tr("Claude Code 不支持插入当前任务")
+    geminiWebErrorText(error) != null -> geminiWebErrorText(error)!!
     !error.isNullOrEmpty() -> error
     else -> L10n.tr("电脑端没有接受这条消息")
 }

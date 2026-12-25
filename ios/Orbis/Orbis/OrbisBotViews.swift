@@ -1501,8 +1501,18 @@ struct WorkbenchCardActions {
 /// The phone pager and the vertical list both own native pans. Decide before
 /// either scroll view begins, and only take an initially leftward card drag.
 /// Observe from the scroll view, not a hit-test overlay covering the buttons.
+struct ExternalWorkbenchSwipeActions {
+    let runtimeId: String
+    let enabled: Bool
+    let selecting: Bool
+    let closeLabel: String
+    let releaseLabel: String
+    let close: () -> Bool
+}
+
 private struct WorkbenchCardGestures: UIViewRepresentable {
     let enabled: Bool
+    var allowHold: Bool = true
     let hold: (UIGestureRecognizer.State) -> Void
     let drag: (CardCloseSwipe, UIGestureRecognizer.State) -> Void
 
@@ -1523,9 +1533,11 @@ private struct WorkbenchCardGestures: UIViewRepresentable {
             var ancestor = superview
             while let view = ancestor, !(view is UIScrollView) { ancestor = view.superview }
             pan.delegate = self
-            hold.delegate = self
             ancestor?.addGestureRecognizer(pan)
-            ancestor?.addGestureRecognizer(hold)
+            if actions?.allowHold != false {
+                hold.delegate = self
+                ancestor?.addGestureRecognizer(hold)
+            }
         }
 
         func detach() {
@@ -1540,7 +1552,7 @@ private struct WorkbenchCardGestures: UIViewRepresentable {
 
         override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard actions?.enabled == true else { return false }
-            if gestureRecognizer === hold { return true }
+            if gestureRecognizer === hold { return actions?.allowHold != false }
             let delta = pan.translation(in: window)
             return CardCloseSwipe.starts(horizontal: delta.x, vertical: delta.y)
         }
@@ -1632,11 +1644,54 @@ private struct WorkbenchCardSwipe: ViewModifier {
 
 /// Keep the full-size origin button behind the content, not around other buttons.
 /// Disclosure, approval and tracking remain independent controls; scrolling cancels a press.
+private struct ExternalWorkbenchCardSwipe: ViewModifier {
+    let actions: ExternalWorkbenchSwipeActions
+    @Binding var tracking: Bool
+    @Environment(\.orbisReduceMotion) private var reduced
+    @State private var swipe = CardCloseSwipe(width: 0, horizontal: 0)
+    @State private var armed = false
+
+    func body(content: Content) -> some View {
+        content.allowsHitTesting(!tracking).offset(x: swipe.offset)
+            .background {
+                if swipe.horizontal < 0 {
+                    CardCloseReveal(swipe: swipe, armed: armed,
+                                    closeLabel: actions.closeLabel, releaseLabel: actions.releaseLabel)
+                }
+            }
+            .background(WorkbenchCardGestures(enabled: actions.enabled && !actions.selecting, allowHold: false, hold: { _ in }, drag: drag))
+            .onChange(of: actions.enabled) { _, enabled in
+                if !enabled {
+                    tracking = false
+                    armed = false
+                    swipe = CardCloseSwipe(width: 0, horizontal: 0)
+                }
+            }
+    }
+
+    private func drag(_ value: CardCloseSwipe, _ state: UIGestureRecognizer.State) {
+        if state == .began || state == .changed {
+            tracking = true
+            let next = value.armed(previously: armed)
+            if next && !armed { OrbisHaptics.commit() }
+            armed = next
+            swipe = value
+        } else {
+            DispatchQueue.main.async { tracking = false }
+            let committed = state == .ended && !actions.selecting && value.commits(wasArmed: armed) && actions.close()
+            armed = false
+            let animation = committed ? (reduced ? nil : InteractionMotion.dismiss) : CardCloseReveal.rebound(reduced)
+            withAnimation(animation) { swipe = CardCloseSwipe(width: 0, horizontal: 0) }
+        }
+    }
+}
+
 struct WorkbenchCard: ViewModifier {
     let title: String
     let identifier: String
     let open: (() -> Void)?
     var actions: WorkbenchCardActions? = nil
+    var externalSwipe: ExternalWorkbenchSwipeActions? = nil
     @Environment(\.orbisSurface) private var parent
     @State private var tracking = false
 
@@ -1645,6 +1700,11 @@ struct WorkbenchCard: ViewModifier {
             card(content)
                 .modifier(WorkbenchCardSwipe(actions: actions, tracking: $tracking))
                 .id(actions.target)
+                .transition(.asymmetric(insertion: .opacity, removal: .move(edge: .leading).combined(with: .opacity)))
+        } else if let externalSwipe {
+            card(content)
+                .modifier(ExternalWorkbenchCardSwipe(actions: externalSwipe, tracking: $tracking))
+                .id(externalSwipe.runtimeId)
                 .transition(.asymmetric(insertion: .opacity, removal: .move(edge: .leading).combined(with: .opacity)))
         } else {
             card(content)
@@ -1685,6 +1745,8 @@ struct WorkbenchCard: ViewModifier {
         if let actions, !actions.selecting {
             Button(L10n.tr("选择卡片"), action: actions.toggle)
             Button(L10n.tr("关闭")) { _ = actions.close() }
+        } else if let externalSwipe, externalSwipe.enabled, !externalSwipe.selecting {
+            Button(externalSwipe.closeLabel) { _ = externalSwipe.close() }
         }
     }
 }
@@ -1733,6 +1795,41 @@ struct OrbisBotLiveWorkbench: View {
         guard store.closeWorkbenchCards(plan) else { return false }
         selected.subtract(targets)
         return true
+    }
+
+    @discardableResult
+    private func closeExternalRuntime(_ runtimeId: String) -> Bool {
+        guard active, !selecting, let hostId, store.selectedHostId == hostId,
+              store.connection == .secured, store.activeConnection.canCloseRuntime(runtimeId) else { return false }
+        let connection = store.activeConnection
+        let plan = connection.closePlan([runtimeId])
+        guard !plan.entries.isEmpty else { return false }
+        if plan.requiresConfirmation {
+            overlay.confirmRuntimeClose(plan) {
+                guard store.selectedHostId == hostId, store.activeConnection === connection else { return }
+                let targets = Set(plan.entries.map(\.target.runtimeId))
+                _ = store.closeRuntimes(hostId: hostId, runtimeIds: targets, plan: plan, confirmed: true)
+            }
+            return false
+        }
+        return !store.closeRuntimes(hostId: hostId, runtimeIds: [runtimeId], plan: plan, confirmed: false).isEmpty
+    }
+
+    private func externalSwipeActions(_ ext: BotDeskSessionUi) -> ExternalWorkbenchSwipeActions {
+        let connection = store.activeConnection
+        let canClose = active && !selecting && store.connection == .secured && connection.canCloseRuntime(ext.runtimeId)
+        let viewOnly = AgentCatalog.viewOnlyCloseKinds.contains(ext.agentKind)
+        let needsReview = connection.closeImpact(ext.runtimeId)?.needsConfirmation == true
+        let closeLabel = viewOnly ? L10n.tr("退出视图") : L10n.tr("关闭")
+        let releaseLabel = needsReview ? L10n.tr("松手确认") : (viewOnly ? L10n.tr("松手退出") : L10n.tr("松手关闭"))
+        return ExternalWorkbenchSwipeActions(
+            runtimeId: ext.runtimeId,
+            enabled: canClose,
+            selecting: selecting,
+            closeLabel: closeLabel,
+            releaseLabel: releaseLabel,
+            close: { closeExternalRuntime(ext.runtimeId) }
+        )
     }
 
     private func confirm(_ plan: WorkbenchClosePlan, title: String, message: String, action: String,
@@ -1849,7 +1946,10 @@ struct OrbisBotLiveWorkbench: View {
         let records = (snap?.settledRecords ?? []).filter { !closing.contains(WorkbenchCloseTarget($0)) }
         let available = board.closeTargets(records: archiveExpanded ? Array(records.suffix(6)) : [])
         let runtimeIds = Set((snap?.items ?? []).compactMap(\.runtimeId))
-        let external = (snap?.deskDigest?.externalSessions ?? []).filter { !$0.watched && !runtimeIds.contains($0.runtimeId) }
+        let closingRuntimes = store.activeConnection.closingRuntimeIds
+        let external = (snap?.deskDigest?.externalSessions ?? []).filter {
+            !$0.watched && !runtimeIds.contains($0.runtimeId) && !closingRuntimes.contains($0.runtimeId)
+        }
         let sortedGroups = board.groups.sorted { $0.needsPersonalDecision(delegating: delegating) && !$1.needsPersonalDecision(delegating: delegating) }
         let activeItems = board.items.filter { $0.status == "running" || $0.status == "needs_you" }
             .sorted { $0.needsPersonalDecision(delegating: delegating) && !$1.needsPersonalDecision(delegating: delegating) }
@@ -1927,6 +2027,7 @@ struct OrbisBotLiveWorkbench: View {
                     OrbisBotSettledArchiveBar(records: records, palette: palette, expanded: $archiveExpanded, actions: actions)
                 }
                 .animation(reduceMotion ? nil : InteractionMotion.dismiss, value: available)
+                .animation(reduceMotion ? nil : InteractionMotion.dismiss, value: external.map(\.runtimeId))
                 .frame(maxWidth: 760, alignment: .leading)
                 .frame(maxWidth: .infinity).padding(.vertical, 12)
             }
@@ -2198,7 +2299,8 @@ struct OrbisBotLiveWorkbench: View {
             .accessibilityIdentifier("orbis-bot-watch-\(ext.runtimeId)")
         }
         .modifier(WorkbenchCard(title: ext.title, identifier: "orbis-bot-external-\(ext.runtimeId)",
-                                open: canOpen ? { onOpenExternalSession(ext) } : nil))
+                                open: canOpen ? { onOpenExternalSession(ext) } : nil,
+                                externalSwipe: externalSwipeActions(ext)))
     }
 
     private func workbenchActionButton(title: String, primary: Bool, danger: Bool = false, palette: OrbisPalette, action: @escaping () -> Void) -> some View {

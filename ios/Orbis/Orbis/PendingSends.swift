@@ -218,8 +218,26 @@ struct PendingSendOutbox: Equatable {
     }
 }
 
+func geminiWebErrorText(_ code: String?) -> String? {
+    switch code {
+    case "composer_unavailable": return L10n.tr("未能定位 Gemini 网页输入框，请检查电脑端 Chrome 中的 Gemini 页面")
+    case "gemini_web_extension_offline": return L10n.tr("Gemini Web Chrome 扩展尚未连接，请在电脑端 Chrome 加载扩展")
+    case "session_expired": return L10n.tr("电脑端 Chrome 中的 Google 登录已过期，请重新登录 Gemini")
+    case "captcha": return L10n.tr("Gemini 网页触发了人机验证，请在电脑端浏览器完成验证")
+    case "rate_limited": return L10n.tr("Gemini 网页当前额度或频率受限，请稍后再试")
+    case "mcp_confirmation_required": return L10n.tr("Gemini 网页正在等待确认 MCP 工具调用，请在浏览器点击允许或切换任务模式")
+    case "generation_timeout", "task_timeout": return L10n.tr("等待 Gemini 网页响应超时，请检查电脑端浏览器页面")
+    case "chat_unavailable", "gemini_tab_open_failed": return L10n.tr("无法在电脑端 Chrome 打开 Gemini 标签页")
+    case "page_busy": return L10n.tr("电脑端 Gemini 标签页正忙，请等待当前任务完成")
+    case "gemini_web_task_failed", "gemini_web_failed", "gemini_web_blocked", "generation_failed", "extension_error":
+        return L10n.tr("电脑端 Gemini 网页未能完成请求，请重试")
+    default: return nil
+    }
+}
+
 func pendingSendFailureText(status: String?, error: String?) -> String {
     if status == "message_id_conflict" { return L10n.tr("消息身份冲突，请重新发送") }
+    if let mapped = geminiWebErrorText(error) { return mapped }
     switch error {
     case "runtime_busy": return L10n.tr("会话正在运行，请选择插入或完成后发送")
     case "权限设置尚未确认，请稍后重试": return L10n.tr("权限设置尚未确认，请稍后重试")

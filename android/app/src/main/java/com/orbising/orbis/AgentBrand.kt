@@ -36,6 +36,7 @@ internal enum class AgentBrand(val key: String, val title: String, val icon: Int
     Hermes("hermes", "Hermes Agent", R.drawable.ic_agent_hermes),
     Agy("agy", "Antigravity CLI", R.drawable.ic_agent_agy),
     OpenCode("opencode", "OpenCode", R.drawable.ic_agent_opencode, R.drawable.ic_agent_opencode_dark),
+    Gemini("gemini", "Gemini Web", R.drawable.ic_agent_gemini),
 }
 
 internal fun agentBrand(isCodex: Boolean) = if (isCodex) AgentBrand.Codex else AgentBrand.Pi

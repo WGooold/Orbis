@@ -15,13 +15,19 @@ class AgentBrandTest {
             "pi" to AgentBrand.Pi, "codex" to AgentBrand.Codex, "codexDesktop" to AgentBrand.Codex,
             "dsh" to AgentBrand.DeepSeek, "dshDesktop" to AgentBrand.DeepSeek, "claude" to AgentBrand.Claude,
             KIMI_CODE_KIND to AgentBrand.Kimi, "openclaw" to AgentBrand.OpenClaw, "hermes" to AgentBrand.Hermes,
-            "opencode" to AgentBrand.OpenCode,
+            "opencode" to AgentBrand.OpenCode, GEMINI_WEB_KIND to AgentBrand.Gemini,
         )
         brands.forEach { (kind, brand) -> assertEquals(kind, brand, knownAgentBrand(kind)) }
         assertEquals(R.drawable.ic_agent_kimi, AgentBrand.Kimi.icon)
         assertEquals(R.drawable.ic_agent_kimi, AgentBrand.Kimi.darkIcon)
         assertEquals(R.drawable.ic_agent_opencode, AgentBrand.OpenCode.icon)
         assertEquals(R.drawable.ic_agent_opencode_dark, AgentBrand.OpenCode.darkIcon)
+        assertEquals(R.drawable.ic_agent_gemini, AgentBrand.Gemini.icon)
+        assertEquals(R.drawable.ic_agent_gemini, AgentBrand.Gemini.darkIcon)
+        val gemini = RuntimeSummary(runtimeId = "gemini-web:conv-1", name = "Gemini Web", cwd = "/workspace", status = "idle", sessionId = "gemini-web:conv-1").withNamespacedAgentKind()
+        assertEquals(GEMINI_WEB_KIND, gemini.agentKind)
+        assertEquals(AgentBrand.Gemini, knownAgentBrand(gemini.agentKind))
+        assertTrue(gemini.viewOnlyClose)
         assertNull(knownAgentBrand("future-agent"))
         assertEquals(AgentBrand.Pi, agentBrand(null))
     }

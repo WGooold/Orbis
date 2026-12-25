@@ -3,7 +3,8 @@
 // Agent identity marks shared with the mobile apps. See THIRD-PARTY-NOTICES.md.
 // Existing monochrome marks take their theme tone; multicolor artwork keeps its own ink.
 var marks = {
-    agy: { viewBox: "0 0 24 24", tinted: true, paths: [{ rule: "nonzero", d: "M12 1.5 14.9 9.1 22.5 12 14.9 14.9 12 22.5 9.1 14.9 1.5 12 9.1 9.1Z" }] },
+    gemini: { viewBox: "0 0 24 24", tinted: true, paths: [{ rule: "nonzero", d: "M12 2 C12 7.52 16.48 12 22 12 C16.48 12 12 16.48 12 22 C12 16.48 7.52 12 2 12 C7.52 12 12 7.52 12 2 Z" }] },
+    agy: { viewBox: "0 0 24 24", tinted: true, paths: [{ rule: "nonzero", d: "M20.104 20.786 C21.221 21.624 22.898 21.065 21.361 19.528 C16.75 15.057 17.728 2.762 12 2.762 C6.272 2.762 7.25 15.057 2.639 19.528 C0.962 21.205 2.779 21.624 3.896 20.786 C8.228 17.852 7.948 12.682 12 12.682 C16.052 12.682 15.772 17.852 20.104 20.786 Z" }] },
     pi: {
         viewBox: "0 0 470 470",
         group: "translate(-165.29 -165.29)",
