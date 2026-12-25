@@ -2244,10 +2244,17 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     expect(setupRes.headers.get("x-frame-options")).toBe("DENY");
     expect(setupRes.headers.get("cross-origin-resource-policy")).toBe("same-origin");
     const setupHtml = await setupRes.text();
+    expect(setupHtml).toContain("Gemini Web 接入指南");
+    expect(setupHtml).toContain("前置条件");
     expect(setupHtml).toContain("Microsoft Edge");
     expect(setupHtml).toContain("edge://extensions");
+    expect(setupHtml).toContain("开发人员模式");
     expect(setupHtml).not.toContain(cfgRaw.token);
     expect(setupHtml).not.toContain(stateDir);
+
+    const chromeSetupHtml = await (await fetch(`${baseUrl}/setup?browser=chrome`)).text();
+    expect(chromeSetupHtml).toContain("右上角 · 开发者模式");
+    expect(chromeSetupHtml).toContain("扩展管理页右上角 → 打开「开发者模式」开关");
 
     const statusBefore = await (await fetch(`${baseUrl}/api/setup-status`)).json() as { connected: boolean; browserKind: string | null };
     expect(statusBefore).toEqual({ ok: true, connected: false, hasGeminiTab: false, browserKind: null });

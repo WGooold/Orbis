@@ -221,51 +221,96 @@ function renderSetupGuideHtml(requestedBrowser: GeminiWebBrowserKind | undefined
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>连接 Orbis Gemini Web 浏览器扩展</title>
+<title>Gemini Web 接入指南 · Orbis</title>
 <style>
-:root{color-scheme:light dark;--bg:#f4f5f7;--card:#ffffff;--ink:#1b222c;--muted:#5e6878;--line:#dde2ea;--accent:#2f65dc;--accent-ink:#ffffff;--ok-bg:#eaf7ef;--ok-ink:#186a3b;--wait-bg:#fff7e8;--wait-ink:#8a5600;--pill:#eef1f6}
-@media(prefers-color-scheme:dark){:root{--bg:#12161d;--card:#1a202b;--ink:#e9eef6;--muted:#9ca8ba;--line:#2b3444;--accent:#4d82f3;--accent-ink:#ffffff;--ok-bg:#143022;--ok-ink:#7be0a3;--wait-bg:#302410;--wait-ink:#f6c26b;--pill:#232b39}}
+:root{color-scheme:light dark;--bg:#f4f5f7;--card:#ffffff;--tile:#f8f9fb;--ink:#1b222c;--muted:#5e6878;--line:#dde2ea;--accent:#2f65dc;--accent-soft:rgba(47,101,220,.085);--accent-ink:#ffffff;--ok-bg:#eaf7ef;--ok-ink:#186a3b;--wait-bg:#fff7e8;--wait-ink:#8a5600;--warn-line:#f0c472;--pill:#eef1f6}
+@media(prefers-color-scheme:dark){:root{--bg:#12161d;--card:#1a202b;--tile:#202736;--ink:#e9eef6;--muted:#9ca8ba;--line:#2b3444;--accent:#4d82f3;--accent-soft:rgba(77,130,243,.14);--accent-ink:#ffffff;--ok-bg:#143022;--ok-ink:#7be0a3;--wait-bg:#302410;--wait-ink:#f6c26b;--warn-line:#6e4e18;--pill:#232b39}}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;padding:40px 20px}
-.wrap{max-width:620px;margin:0 auto}
+body{margin:0;background:var(--bg);color:var(--ink);font:14.5px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;padding:36px 20px}
+.wrap{max-width:780px;margin:0 auto}
 .card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:28px;box-shadow:0 10px 30px rgba(0,0,0,.05)}
-h1{margin:0 0 6px;font-size:21px;font-weight:650}
-.sub{margin:0 0 20px;color:var(--muted);font-size:14px}
-.banner{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border-radius:12px;font-size:14px;font-weight:600;margin-bottom:20px;background:var(--wait-bg);color:var(--wait-ink)}
+h1{margin:0 0 4px;font-size:21px;font-weight:650}
+.sub{margin:0 0 18px;color:var(--muted);font-size:13.5px}
+.banner{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border-radius:12px;font-size:14px;font-weight:600;margin-bottom:18px;background:var(--wait-bg);color:var(--wait-ink)}
 .banner.ok{background:var(--ok-bg);color:var(--ok-ink)}
-.step{border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin-bottom:14px}
-.step-title{font-weight:650;margin-bottom:6px;display:flex;align-items:center;gap:8px}
-.num{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:50%;background:var(--accent);color:var(--accent-ink);font-size:12px;font-weight:700;flex-shrink:0}
-.step p{margin:0;color:var(--muted);font-size:13.5px}
-.row{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-top:12px}
-code{background:var(--pill);padding:5px 10px;border-radius:8px;font:600 13px ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--ink);user-select:all}
-button,a.btn{display:inline-flex;align-items:center;justify-content:center;height:36px;padding:0 15px;border-radius:10px;border:1px solid var(--line);background:var(--pill);color:var(--ink);font:600 13.5px inherit;cursor:pointer;text-decoration:none}
+.prereqs{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:16px}
+.prereqs-label{font-size:12.5px;font-weight:650;color:var(--muted);margin-right:4px}
+.chip{display:inline-flex;align-items:center;height:26px;padding:0 12px;border-radius:999px;background:var(--pill);border:1px solid var(--line);font-size:12px;color:var(--ink)}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+@media(max-width:640px){.grid{grid-template-columns:1fr}}
+.step{background:var(--tile);border:1px solid var(--line);border-radius:14px;padding:15px 16px;display:flex;flex-direction:column;gap:8px}
+.step.callout{background:var(--wait-bg);border-color:var(--warn-line)}
+.step-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.step-title{font-weight:650;display:flex;align-items:center;gap:8px;font-size:14.5px}
+.num{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:50%;background:var(--accent-soft);color:var(--accent);font-size:12px;font-weight:700;flex-shrink:0}
+.path-pill{background:var(--accent-soft);color:var(--accent);border-radius:8px;padding:6px 10px;font-size:12.5px;font-weight:600;line-height:1.45}
+.dev-pill{display:inline-flex;align-items:center;gap:7px;background:var(--card);border:1px solid var(--warn-line);border-radius:999px;padding:3px 10px;font-size:12px;font-weight:650;color:var(--ink)}
+.dev-switch{display:inline-flex;align-items:center;justify-content:flex-end;width:26px;height:14px;border-radius:999px;background:var(--accent);padding:2px}
+.dev-switch i{display:block;width:10px;height:10px;border-radius:50%;background:#fff}
+.step p{margin:0;color:var(--muted);font-size:12.5px;line-height:1.45}
+.step.callout p{color:var(--ink)}
+.row{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:2px}
+code{background:var(--pill);padding:4px 9px;border-radius:7px;font:600 12.5px ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--ink);user-select:all}
+button,a.btn{display:inline-flex;align-items:center;justify-content:center;height:32px;padding:0 13px;border-radius:9px;border:1px solid var(--line);background:var(--card);color:var(--ink);font:600 12.5px inherit;cursor:pointer;text-decoration:none}
 button.primary,a.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
-.hint{font-size:12.5px;color:var(--muted);margin-top:14px}
+.divider{height:1px;background:var(--line);margin:18px 0 14px}
+.footer-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+@media(max-width:640px){.footer-grid{grid-template-columns:1fr}}
+.foot-item strong{display:block;font-size:12.5px;margin-bottom:3px}
+.foot-item span{display:block;font-size:12px;color:var(--muted);line-height:1.45}
 </style>
 </head>
 <body>
 <div class="wrap">
   <main class="card">
-    <h1>连接 Orbis Gemini Web 扩展</h1>
-    <p class="sub">只需一次本地加载，扩展将自动读取配对配置，无需手动填写端口或密钥。</p>
+    <h1>Gemini Web 接入指南</h1>
+    <p class="sub">4 步完成本地浏览器扩展连接，扩展自动读取配对配置，无需手动填写端口或密钥。</p>
     <div id="banner" class="banner">
       <span id="statusText">正在等待浏览器扩展加载…</span>
       <a id="openGemini" class="btn primary" href="https://gemini.google.com/app" style="display:none">打开 Gemini 网页</a>
     </div>
-    <section class="step">
-      <div class="step-title"><span class="num">1</span><span>打开 <span id="browserName">${initial.label}</span> 扩展页并开启「开发者模式」</span></div>
-      <p>点击上方浏览器地址栏粘贴（<span id="pasteKey">Ctrl+V</span>）并回车，打开页面右上角的<strong>开发者模式</strong>开关。</p>
-      <div class="row">
-        <code id="extUrl">${initial.extensionsUrl}</code>
-        <button id="copyBtn" type="button">复制扩展页地址</button>
-      </div>
-    </section>
-    <section class="step">
-      <div class="step-title"><span class="num">2</span><span>直接拖入已高亮的 <code>chrome-extension</code> 文件夹</span></div>
-      <p>在 Orbis Host 点击「定位扩展文件夹」，把文件管理器中已选中的 <code>chrome-extension</code> 文件夹<strong>直接拖进扩展管理页面</strong>即可完成连接。</p>
-    </section>
-    <p class="hint">若通过「加载已解压的扩展程序」按钮选择，可在 Orbis Host 点击「复制文件夹路径」后直接粘贴到系统文件框地址栏。</p>
+    <div class="prereqs">
+      <span class="prereqs-label">前置条件</span>
+      <span class="chip">Chrome / Edge 浏览器</span>
+      <span class="chip" id="prereqDevMode">${initial.kind === "edge" ? "开启开发人员模式" : "开启右上角开发者模式"}</span>
+      <span class="chip">直接拖入整个文件夹</span>
+      <span class="chip">已登录 Google 账号</span>
+    </div>
+    <div class="grid">
+      <section class="step">
+        <div class="step-title"><span class="num">1</span><span>打开 <span id="browserName">${initial.label}</span> 扩展页</span></div>
+        <div class="path-pill">顶部地址栏粘贴（<span id="pasteKey">Ctrl+V</span>）→ 回车进入扩展管理页</div>
+        <div class="row">
+          <code id="extUrl">${initial.extensionsUrl}</code>
+          <button id="copyBtn" type="button">复制扩展页地址</button>
+        </div>
+        <p>由于浏览器安全限制无法由网页直接跳转内部设置页，粘贴回车即可打开。</p>
+      </section>
+      <section class="step callout">
+        <div class="step-head">
+          <div class="step-title"><span class="num">2</span><span id="devModeTitle">${initial.kind === "edge" ? "开启「开发人员模式」开关" : "开启右上角「开发者模式」"}</span></div>
+          <span class="dev-pill"><span id="devPillText">${initial.kind === "edge" ? "开发人员模式" : "右上角 · 开发者模式"}</span><span class="dev-switch"><i></i></span></span>
+        </div>
+        <div class="path-pill" id="devPathPill">${initial.kind === "edge" ? "扩展页右上角（或左侧栏）→ 打开「开发人员模式」开关" : "扩展管理页右上角 → 打开「开发者模式」开关"}</div>
+        <p><strong>必开：未开启此开关时，拖入文件夹不会安装扩展</strong>（只会当成普通目录打开）。开启后页面左上角会出现「加载已解压的扩展程序」。</p>
+      </section>
+      <section class="step">
+        <div class="step-title"><span class="num">3</span><span>拖入已高亮的扩展文件夹</span></div>
+        <div class="path-pill">Orbis Host 点「定位扩展文件夹」→ 将 <code>chrome-extension</code> 整个拖入扩展页</div>
+        <p>无需双击点进目录内部；也可点击页面左上角「加载已解压的扩展程序」后粘贴已复制的文件夹路径。</p>
+      </section>
+      <section class="step">
+        <div class="step-title"><span class="num">4</span><span>自动回连并在手机 / 工作台对话</span></div>
+        <div class="path-pill">状态自动变为「桥已就绪 / 已连接」→ 手机或工作台直接发起会话</div>
+        <p>连接成功后上方横幅将自动变绿；后续新建或恢复会话时，后台将自动无感唤醒浏览器标签页。</p>
+      </section>
+    </div>
+    <div class="divider"></div>
+    <div class="footer-grid">
+      <div class="foot-item"><strong>本机回环隔离</strong><span>仅监听 127.0.0.1 随机端口与本地密钥，公网与局域网均无法访问。</span></div>
+      <div class="foot-item"><strong>无感热更新</strong><span>Host 升级扩展文件后后台自动重载，无需重新拖拽或重填配置。</span></div>
+      <div class="foot-item"><strong>起会话自动唤醒</strong><span>记住已配对浏览器，新建或恢复会话时后台自动预热标签页。</span></div>
+    </div>
   </main>
 </div>
 <script>
@@ -273,15 +318,24 @@ button.primary,a.btn.primary{background:var(--accent);border-color:var(--accent)
   const init = ${initialJson};
   const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
   document.getElementById("pasteKey").textContent = isMac ? "⌘L 后按 ⌘V" : "Ctrl+L 后按 Ctrl+V";
-  function applyBrowser(label, url) {
+  function applyBrowser(kind, label, url) {
     document.getElementById("browserName").textContent = label;
     document.getElementById("extUrl").textContent = url;
+    const isEdge = kind === "edge";
+    document.getElementById("devModeTitle").textContent = isEdge
+      ? "开启「开发人员模式」开关"
+      : "开启右上角「开发者模式」";
+    document.getElementById("devPillText").textContent = isEdge ? "开发人员模式" : "右上角 · 开发者模式";
+    document.getElementById("devPathPill").textContent = isEdge
+      ? "扩展页右上角（或左侧栏）→ 打开「开发人员模式」开关"
+      : "扩展管理页右上角 → 打开「开发者模式」开关";
+    document.getElementById("prereqDevMode").textContent = isEdge ? "开启开发人员模式" : "开启右上角开发者模式";
   }
   if (!init.explicit) {
     const ua = navigator.userAgent || "";
-    if (/\\bEdg\\//i.test(ua)) applyBrowser("Microsoft Edge", "edge://extensions");
+    if (/\\bEdg\\//i.test(ua)) applyBrowser("edge", "Microsoft Edge", "edge://extensions");
     else if (navigator.brave && typeof navigator.brave.isBrave === "function") {
-      Promise.resolve(navigator.brave.isBrave()).then(ok => { if (ok) applyBrowser("Brave", "brave://extensions"); }).catch(() => {});
+      Promise.resolve(navigator.brave.isBrave()).then(ok => { if (ok) applyBrowser("brave", "Brave", "brave://extensions"); }).catch(() => {});
     }
   }
   const copyBtn = document.getElementById("copyBtn");

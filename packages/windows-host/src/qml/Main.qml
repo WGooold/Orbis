@@ -406,6 +406,7 @@ ApplicationWindow {
     function agyDesktopColor() { return ({attached:Theme.success, closed:Theme.warning, error:Theme.danger, notInstalled:Theme.inkMuted, unsupported:Theme.inkMuted})[window.agyDesktopState()] || Theme.inkMuted }
     function agyDesktopReason() { return (host.agyDesktop && host.agyDesktop.reason) ? host.agyDesktop.reason : "" }
     property string selectedGeminiWebBrowser: ""
+    property bool geminiWebSetupOpenedOnce: false
     function geminiWebState() { return (host.geminiWeb && host.geminiWeb.state) ? host.geminiWeb.state : "" }
     function geminiWebExtensionOnline() {
         var st = window.geminiWebState()
@@ -451,6 +452,7 @@ ApplicationWindow {
     }
     function openGeminiWebSetupDialog() {
         window.selectedGeminiWebBrowser = ""
+        if (!window.geminiWebExtensionOnline()) window.geminiWebSetupOpenedOnce = false
         geminiWebSetupDialog.open()
     }
     // DeepSeek Desktop（ADR-0076）：分档与原因都来自 Host；概览只给短状态，下一步始终是从这里打开。
@@ -4551,6 +4553,20 @@ ApplicationWindow {
                                                     onClicked: host.copyGeminiWebExtensionPath()
                                                 }
                                             }
+                                            ColumnLayout {
+                                                visible: window.detailKind === "geminiWeb"
+                                                Layout.fillWidth: true
+                                                Layout.topMargin: 4
+                                                spacing: 14
+                                                Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline }
+                                                GeminiWebGuidePanel {
+                                                    id: geminiWebInlineGuide
+                                                    objectName: "geminiWebGuideCard"
+                                                    Layout.fillWidth: true
+                                                    inDialog: false
+                                                    showHeader: true
+                                                }
+                                            }
                                             RowLayout {
                                                 objectName: "agyDesktopIntegrationStatusRow"
                                                 visible: window.detailKind === "agyDesktop"
@@ -6783,13 +6799,527 @@ ApplicationWindow {
             ActionButton { text: "验证并保存"; primary: true; enabled: host.bridgeReady && !agentEntryDialog.saving && !host.agentInstalling && !!agentEntryPath.text.trim(); loading: agentEntryDialog.saving; onClicked: { agentEntryDialog.error = ""; host.selectAgentEntry(agentEntryDialog.kind, agentEntryPath.text.trim()) } }
         }
     }
+    component GeminiWebGuidePanel: ColumnLayout {
+        id: guideRoot
+        property bool inDialog: false
+        property bool showHeader: true
+        property bool userToggled: false
+        property bool userOpen: false
+        readonly property bool guideExpanded: !showHeader ? true : (userToggled ? userOpen : !window.geminiWebExtensionOnline())
+        readonly property var browser: window.currentGeminiWebBrowser()
+        readonly property bool isEdge: browser.kind === "edge"
+        readonly property bool extReady: !!(host.geminiWeb && host.geminiWeb.extensionPath)
+        spacing: 14
+
+        RowLayout {
+            visible: guideRoot.showHeader
+            Layout.fillWidth: true
+            spacing: 10
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 2
+                Heading { text: "接入指南"; Layout.fillWidth: true }
+                Label {
+                    text: "4 步完成浏览器扩展配对，无需手动配置端口或密钥"
+                    color: Theme.inkMuted
+                    font.pixelSize: 12
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+            }
+            RowTextButton {
+                objectName: "toggleGeminiWebGuideBtn"
+                symbol: "info"
+                text: guideRoot.guideExpanded ? "收起教程" : "展开教程"
+                onClicked: {
+                    guideRoot.userOpen = !guideRoot.guideExpanded
+                    guideRoot.userToggled = true
+                }
+            }
+        }
+
+        ColumnLayout {
+            objectName: guideRoot.inDialog ? "geminiWebSetupGuidePanel" : "geminiWebGuidePanel"
+            visible: guideRoot.guideExpanded
+            Layout.fillWidth: true
+            spacing: 12
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+                Label {
+                    text: "前置条件"
+                    color: Theme.inkMuted
+                    font.pixelSize: 12
+                    font.weight: Font.DemiBold
+                    Layout.alignment: Qt.AlignVCenter
+                }
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Repeater {
+                        model: [
+                            "Chrome / Edge 浏览器",
+                            guideRoot.isEdge ? "开启开发人员模式" : "开启右上角开发者模式",
+                            "直接拖入整个文件夹",
+                            "已登录 Google 账号"
+                        ]
+                        delegate: Rectangle {
+                            required property string modelData
+                            implicitHeight: 26
+                            implicitWidth: Theme.capsuleWidth(26, gwPrereqLbl.implicitWidth, false, false, 0, 0)
+                            radius: 13
+                            color: Qt.alpha(Theme.ink, Theme.dark ? 0.08 : 0.05)
+                            border.width: 1
+                            border.color: Qt.alpha(Theme.hairline, 0.9)
+                            Label {
+                                id: gwPrereqLbl
+                                anchors.centerIn: parent
+                                text: modelData
+                                color: Theme.ink
+                                font.pixelSize: 12
+                            }
+                        }
+                    }
+                }
+            }
+
+            RowLayout {
+                objectName: guideRoot.inDialog ? "geminiWebSetupBrowserPicker" : "geminiWebGuideBrowserPicker"
+                visible: !window.geminiWebExtensionOnline() && window.geminiWebBrowserOptions().length > 1
+                Layout.fillWidth: true
+                spacing: 10
+                Label {
+                    text: "目标浏览器"
+                    color: Theme.inkMuted
+                    font.pixelSize: 12
+                    font.weight: Font.DemiBold
+                }
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Repeater {
+                        model: window.geminiWebBrowserOptions()
+                        delegate: ActionButton {
+                            required property var modelData
+                            objectName: (guideRoot.inDialog ? "geminiWebBrowserOption_" : "geminiWebGuideBrowserOption_") + modelData.kind
+                            compact: true
+                            text: modelData.label || modelData.shortLabel || modelData.kind
+                            primary: modelData.kind === window.effectiveGeminiWebBrowserKind()
+                            onClicked: window.selectedGeminiWebBrowser = modelData.kind
+                        }
+                    }
+                }
+            }
+
+            GridLayout {
+                id: geminiWebStepsGrid
+                Layout.fillWidth: true
+                columns: width >= 500 ? 2 : 1
+                columnSpacing: 12
+                rowSpacing: 12
+
+                // Step 1: Open browser extensions page
+                Rectangle {
+                    id: gwStep1Tile
+                    readonly property bool isStepDone: window.geminiWebExtensionOnline() || window.geminiWebSetupOpenedOnce
+                    readonly property bool isStepCurrent: !window.geminiWebExtensionOnline() && !window.geminiWebSetupOpenedOnce
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    implicitHeight: gwStep1Col.implicitHeight + 26
+                    radius: Theme.radiusMd
+                    color: isStepCurrent
+                        ? Qt.alpha(Theme.accent, Theme.dark ? 0.10 : 0.05)
+                        : Qt.alpha(Theme.ink, Theme.dark ? 0.05 : 0.028)
+                    border.width: 1
+                    border.color: isStepCurrent
+                        ? Qt.alpha(Theme.accent, 0.45)
+                        : Qt.alpha(Theme.hairline, 0.85)
+                    ColumnLayout {
+                        id: gwStep1Col
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                        anchors.margins: 13
+                        spacing: 8
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 8
+                            Rectangle {
+                                Layout.preferredWidth: 22; Layout.preferredHeight: 22; radius: 11
+                                color: gwStep1Tile.isStepDone
+                                    ? Qt.alpha(Theme.success, Theme.dark ? 0.25 : 0.16)
+                                    : Qt.alpha(Theme.accent, Theme.dark ? 0.24 : 0.14)
+                                SymbolIcon {
+                                    visible: gwStep1Tile.isStepDone
+                                    anchors.centerIn: parent; width: 14; height: 14
+                                    name: "check"; color: Theme.success
+                                }
+                                Label {
+                                    visible: !gwStep1Tile.isStepDone
+                                    anchors.centerIn: parent; text: "1"
+                                    color: Theme.accent; font.pixelSize: 12; font.weight: Font.DemiBold
+                                }
+                            }
+                            Label {
+                                text: "打开 " + guideRoot.browser.label + " 扩展页"
+                                color: Theme.ink; font.pixelSize: Theme.label; font.weight: Font.DemiBold
+                                wrapMode: Text.WordWrap; Layout.fillWidth: true
+                            }
+                        }
+                        Rectangle {
+                            Layout.fillWidth: true
+                            implicitHeight: gwPath1.implicitHeight + 10
+                            radius: Theme.radiusXs
+                            color: Qt.alpha(Theme.accent, Theme.dark ? 0.13 : 0.075)
+                            Label {
+                                id: gwPath1
+                                anchors.fill: parent
+                                anchors.leftMargin: 10; anchors.rightMargin: 10
+                                anchors.topMargin: 5; anchors.bottomMargin: 5
+                                text: "点下方打开浏览器 → 顶部地址栏粘贴 " + guideRoot.browser.extensionsUrl + " 回车"
+                                color: Theme.accent; font.pixelSize: 12; font.weight: Font.Medium
+                                wrapMode: Text.WordWrap
+                            }
+                        }
+                        Label {
+                            text: "自动识别系统默认 Chromium 浏览器，点击按钮即自动复制地址并拉起浏览器。"
+                            color: Theme.inkMuted; font.pixelSize: 12; lineHeight: 1.35
+                            wrapMode: Text.WordWrap; Layout.fillWidth: true
+                        }
+                        Flow {
+                            Layout.fillWidth: true; spacing: 8
+                            ActionButton {
+                                objectName: guideRoot.inDialog ? "geminiWebSetupOpenBrowser" : "geminiWebGuideOpenBrowser"
+                                compact: !guideRoot.inDialog
+                                text: "复制地址并打开 " + (guideRoot.browser.shortLabel || guideRoot.browser.label)
+                                symbol: "open_in_new"
+                                primary: !window.geminiWebExtensionOnline() && !window.geminiWebSetupOpenedOnce
+                                enabled: host.bridgeReady && host.desiredRunning
+                                onClicked: {
+                                    window.geminiWebSetupOpenedOnce = true
+                                    host.openGeminiWebExtensionSetup(window.selectedGeminiWebBrowser)
+                                }
+                            }
+                            ActionButton {
+                                objectName: guideRoot.inDialog ? "geminiWebSetupCopyUrl" : "geminiWebGuideCopyUrl"
+                                compact: !guideRoot.inDialog
+                                text: "仅复制 " + guideRoot.browser.extensionsUrl
+                                symbol: "content_copy"
+                                onClicked: host.copyText(guideRoot.browser.extensionsUrl)
+                            }
+                        }
+                    }
+                }
+
+                // Step 2: Turn on top-right Developer Mode toggle (CRITICAL REMINDER)
+                Rectangle {
+                    id: gwStep2Tile
+                    objectName: guideRoot.inDialog ? "geminiWebSetupDevModeCard" : "geminiWebGuideDevModeCard"
+                    readonly property bool isStepDone: window.geminiWebExtensionOnline()
+                    readonly property bool isStepCurrent: !window.geminiWebExtensionOnline()
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    implicitHeight: gwStep2Col.implicitHeight + 26
+                    radius: Theme.radiusMd
+                    color: isStepCurrent
+                        ? Qt.alpha(Theme.warning, Theme.dark ? 0.13 : 0.08)
+                        : Qt.alpha(Theme.ink, Theme.dark ? 0.05 : 0.028)
+                    border.width: 1
+                    border.color: isStepCurrent
+                        ? Qt.alpha(Theme.warning, 0.42)
+                        : Qt.alpha(Theme.hairline, 0.85)
+                    ColumnLayout {
+                        id: gwStep2Col
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                        anchors.margins: 13
+                        spacing: 8
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 8
+                            Rectangle {
+                                Layout.preferredWidth: 22; Layout.preferredHeight: 22; radius: 11
+                                color: gwStep2Tile.isStepDone
+                                    ? Qt.alpha(Theme.success, Theme.dark ? 0.25 : 0.16)
+                                    : Qt.alpha(Theme.accent, Theme.dark ? 0.24 : 0.14)
+                                SymbolIcon {
+                                    visible: gwStep2Tile.isStepDone
+                                    anchors.centerIn: parent; width: 14; height: 14
+                                    name: "check"; color: Theme.success
+                                }
+                                Label {
+                                    visible: !gwStep2Tile.isStepDone
+                                    anchors.centerIn: parent; text: "2"
+                                    color: Theme.accent; font.pixelSize: 12; font.weight: Font.DemiBold
+                                }
+                            }
+                            Label {
+                                objectName: guideRoot.inDialog ? "geminiWebSetupDevModeTitle" : "geminiWebGuideDevModeTitle"
+                                text: guideRoot.isEdge ? "开启「开发人员模式」开关" : "开启右上角「开发者模式」"
+                                color: Theme.ink; font.pixelSize: Theme.label; font.weight: Font.DemiBold
+                                wrapMode: Text.WordWrap; Layout.fillWidth: true
+                            }
+                            Rectangle {
+                                objectName: guideRoot.inDialog ? "geminiWebSetupDevModeBadge" : "geminiWebGuideDevModeBadge"
+                                implicitWidth: gwDevBadgeRow.implicitWidth + 16
+                                implicitHeight: 26
+                                radius: 13
+                                color: Theme.surfaceBase
+                                border.width: 1
+                                border.color: Qt.alpha(Theme.accent, 0.40)
+                                RowLayout {
+                                    id: gwDevBadgeRow
+                                    anchors.centerIn: parent
+                                    spacing: 6
+                                    Label {
+                                        font.pixelSize: 11
+                                        font.weight: Font.DemiBold
+                                        color: Theme.ink
+                                        text: guideRoot.isEdge ? "开发人员模式" : "右上角 · 开发者模式"
+                                    }
+                                    Rectangle {
+                                        implicitWidth: 26; implicitHeight: 14; radius: 7
+                                        color: Theme.accent
+                                        Rectangle {
+                                            width: 10; height: 10; radius: 5
+                                            anchors.right: parent.right; anchors.rightMargin: 2
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            color: "#ffffff"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            Layout.fillWidth: true
+                            implicitHeight: gwPath2.implicitHeight + 10
+                            radius: Theme.radiusXs
+                            color: Qt.alpha(Theme.accent, Theme.dark ? 0.13 : 0.075)
+                            Label {
+                                id: gwPath2
+                                anchors.fill: parent
+                                anchors.leftMargin: 10; anchors.rightMargin: 10
+                                anchors.topMargin: 5; anchors.bottomMargin: 5
+                                text: guideRoot.isEdge
+                                    ? "扩展页右上角（或左侧栏）→ 打开「开发人员模式」开关"
+                                    : "扩展管理页右上角 → 打开「开发者模式」开关"
+                                color: Theme.accent; font.pixelSize: 12; font.weight: Font.Medium
+                                wrapMode: Text.WordWrap
+                            }
+                        }
+                        Label {
+                            text: "必开：未开启该开关时，拖入文件夹不会安装扩展（只会当成普通目录打开）；开启后页面左上角会出现「加载已解压的扩展程序」。"
+                            color: Theme.ink; font.pixelSize: 12; lineHeight: 1.35
+                            wrapMode: Text.WordWrap; Layout.fillWidth: true
+                        }
+                    }
+                }
+
+                // Step 3: Drag highlighted chrome-extension folder into browser page
+                Rectangle {
+                    id: gwStep3Tile
+                    readonly property bool isStepDone: window.geminiWebExtensionOnline()
+                    readonly property bool isStepCurrent: !window.geminiWebExtensionOnline() && window.geminiWebSetupOpenedOnce
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    implicitHeight: gwStep3Col.implicitHeight + 26
+                    radius: Theme.radiusMd
+                    color: isStepCurrent
+                        ? Qt.alpha(Theme.accent, Theme.dark ? 0.10 : 0.05)
+                        : Qt.alpha(Theme.ink, Theme.dark ? 0.05 : 0.028)
+                    border.width: 1
+                    border.color: isStepCurrent
+                        ? Qt.alpha(Theme.accent, 0.45)
+                        : Qt.alpha(Theme.hairline, 0.85)
+                    ColumnLayout {
+                        id: gwStep3Col
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                        anchors.margins: 13
+                        spacing: 8
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 8
+                            Rectangle {
+                                Layout.preferredWidth: 22; Layout.preferredHeight: 22; radius: 11
+                                color: gwStep3Tile.isStepDone
+                                    ? Qt.alpha(Theme.success, Theme.dark ? 0.25 : 0.16)
+                                    : Qt.alpha(Theme.accent, Theme.dark ? 0.24 : 0.14)
+                                SymbolIcon {
+                                    visible: gwStep3Tile.isStepDone
+                                    anchors.centerIn: parent; width: 14; height: 14
+                                    name: "check"; color: Theme.success
+                                }
+                                Label {
+                                    visible: !gwStep3Tile.isStepDone
+                                    anchors.centerIn: parent; text: "3"
+                                    color: Theme.accent; font.pixelSize: 12; font.weight: Font.DemiBold
+                                }
+                            }
+                            Label {
+                                text: "拖入已高亮的扩展文件夹"
+                                color: Theme.ink; font.pixelSize: Theme.label; font.weight: Font.DemiBold
+                                wrapMode: Text.WordWrap; Layout.fillWidth: true
+                            }
+                        }
+                        Rectangle {
+                            Layout.fillWidth: true
+                            implicitHeight: gwPath3.implicitHeight + 10
+                            radius: Theme.radiusXs
+                            color: Qt.alpha(Theme.accent, Theme.dark ? 0.13 : 0.075)
+                            Label {
+                                id: gwPath3
+                                anchors.fill: parent
+                                anchors.leftMargin: 10; anchors.rightMargin: 10
+                                anchors.topMargin: 5; anchors.bottomMargin: 5
+                                text: "点「定位扩展文件夹」→ 将选中的 chrome-extension 整个拖入扩展页"
+                                color: Theme.accent; font.pixelSize: 12; font.weight: Font.Medium
+                                wrapMode: Text.WordWrap
+                            }
+                        }
+                        Label {
+                            text: "无需双击点进目录内部；也可点击页面左上角「加载已解压的扩展程序」后粘贴已复制的文件夹路径。"
+                            color: Theme.inkMuted; font.pixelSize: 12; lineHeight: 1.35
+                            wrapMode: Text.WordWrap; Layout.fillWidth: true
+                        }
+                        Flow {
+                            Layout.fillWidth: true; spacing: 8
+                            ActionButton {
+                                objectName: guideRoot.inDialog ? "geminiWebSetupRevealFolder" : "geminiWebGuideRevealFolder"
+                                compact: !guideRoot.inDialog
+                                text: "定位扩展文件夹"
+                                symbol: "folder"
+                                primary: !window.geminiWebExtensionOnline() && window.geminiWebSetupOpenedOnce
+                                enabled: guideRoot.extReady
+                                onClicked: host.openGeminiWebExtensionFolder()
+                            }
+                            ActionButton {
+                                objectName: guideRoot.inDialog ? "geminiWebSetupCopyPath" : "geminiWebGuideCopyPath"
+                                compact: !guideRoot.inDialog
+                                text: "复制文件夹路径"
+                                symbol: "content_copy"
+                                enabled: guideRoot.extReady
+                                onClicked: host.copyGeminiWebExtensionPath()
+                            }
+                        }
+                    }
+                }
+
+                // Step 4: Auto-connect & session-start auto-warmup
+                Rectangle {
+                    id: gwStep4Tile
+                    readonly property bool isStepDone: window.geminiWebExtensionOnline()
+                    readonly property bool isStepCurrent: window.geminiWebExtensionOnline()
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    implicitHeight: gwStep4Col.implicitHeight + 26
+                    radius: Theme.radiusMd
+                    color: isStepDone
+                        ? Qt.alpha(Theme.success, Theme.dark ? 0.10 : 0.05)
+                        : Qt.alpha(Theme.ink, Theme.dark ? 0.05 : 0.028)
+                    border.width: 1
+                    border.color: isStepDone
+                        ? Qt.alpha(Theme.success, 0.42)
+                        : Qt.alpha(Theme.hairline, 0.85)
+                    ColumnLayout {
+                        id: gwStep4Col
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                        anchors.margins: 13
+                        spacing: 8
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 8
+                            Rectangle {
+                                Layout.preferredWidth: 22; Layout.preferredHeight: 22; radius: 11
+                                color: gwStep4Tile.isStepDone
+                                    ? Qt.alpha(Theme.success, Theme.dark ? 0.25 : 0.16)
+                                    : Qt.alpha(Theme.accent, Theme.dark ? 0.24 : 0.14)
+                                SymbolIcon {
+                                    visible: gwStep4Tile.isStepDone
+                                    anchors.centerIn: parent; width: 14; height: 14
+                                    name: "check"; color: Theme.success
+                                }
+                                Label {
+                                    visible: !gwStep4Tile.isStepDone
+                                    anchors.centerIn: parent; text: "4"
+                                    color: Theme.accent; font.pixelSize: 12; font.weight: Font.DemiBold
+                                }
+                            }
+                            Label {
+                                text: "自动回连并在手机 / 工作台对话"
+                                color: Theme.ink; font.pixelSize: Theme.label; font.weight: Font.DemiBold
+                                wrapMode: Text.WordWrap; Layout.fillWidth: true
+                            }
+                        }
+                        Rectangle {
+                            Layout.fillWidth: true
+                            implicitHeight: gwPath4.implicitHeight + 10
+                            radius: Theme.radiusXs
+                            color: Qt.alpha(Theme.accent, Theme.dark ? 0.13 : 0.075)
+                            Label {
+                                id: gwPath4
+                                anchors.fill: parent
+                                anchors.leftMargin: 10; anchors.rightMargin: 10
+                                anchors.topMargin: 5; anchors.bottomMargin: 5
+                                text: "状态变为「桥已就绪 / 已连接」→ 手机或工作台直接发起会话"
+                                color: Theme.accent; font.pixelSize: 12; font.weight: Font.Medium
+                                wrapMode: Text.WordWrap
+                            }
+                        }
+                        Label {
+                            text: "扩展自动读取本机配对配置，无需手动填端口或密钥；起新会话时将自动在后台无感唤醒 Gemini 标签页。"
+                            color: Theme.inkMuted; font.pixelSize: 12; lineHeight: 1.35
+                            wrapMode: Text.WordWrap; Layout.fillWidth: true
+                        }
+                    }
+                }
+            }
+
+            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline }
+
+            GridLayout {
+                Layout.fillWidth: true
+                columns: width >= 520 ? 3 : 1
+                columnSpacing: 14
+                rowSpacing: 10
+                Repeater {
+                    model: [
+                        { symbol: "lock", tag: "本机回环隔离", text: "仅监听 127.0.0.1 随机端口与本地密钥，公网与局域网均无法访问。" },
+                        { symbol: "shield", tag: "无感热更新", text: "Host 升级扩展文件后后台自动重载，无需重新拖拽或重填配置。" },
+                        { symbol: "open_in_new", tag: "起会话自动唤醒", text: "记住已配对浏览器，新建或恢复会话时后台自动预热标签页。" }
+                    ]
+                    delegate: ColumnLayout {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignTop
+                        spacing: 4
+                        RowLayout {
+                            spacing: 6
+                            SymbolIcon {
+                                name: modelData.symbol
+                                color: Theme.inkMuted
+                                Layout.preferredWidth: 14; Layout.preferredHeight: 14
+                            }
+                            Label {
+                                text: modelData.tag
+                                color: Theme.ink
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                            }
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: modelData.text
+                            color: Theme.inkMuted
+                            font.pixelSize: 12
+                            lineHeight: 1.4
+                            wrapMode: Text.WordWrap
+                        }
+                    }
+                }
+            }
+        }
+    }
     SoftDialog {
         id: geminiWebSetupDialog
         objectName: "geminiWebSetupDialog"
-        title: "连接 Gemini Web 浏览器扩展"
+        title: "Gemini Web 接入指南"
         anchors.centerIn: parent
         modal: true
-        width: Math.min(540, window.width - 48)
+        width: Math.min(720, window.width - 48)
         Connections {
             target: host
             function onGeminiWebChanged() {
@@ -6820,7 +7350,7 @@ ApplicationWindow {
         }
         ColumnLayout {
             width: parent.width
-            spacing: 14
+            spacing: 12
             Rectangle {
                 objectName: "geminiWebSetupLiveBanner"
                 Layout.fillWidth: true
@@ -6854,123 +7384,15 @@ ApplicationWindow {
                         color: window.geminiWebExtensionOnline() ? Theme.success : Theme.ink
                         text: window.geminiWebExtensionOnline()
                             ? ("已连接 " + window.currentGeminiWebBrowser().label + " 扩展，无需填写端口或密钥")
-                            : "正在等待浏览器扩展回连（加载后自动完成配对）"
+                            : "正在等待浏览器扩展回连（按下方 4 步拖入文件夹后自动完成配对）"
                     }
                 }
             }
-            RowLayout {
-                objectName: "geminiWebSetupBrowserPicker"
-                visible: !window.geminiWebExtensionOnline() && window.geminiWebBrowserOptions().length > 1
+            GeminiWebGuidePanel {
+                id: geminiWebDialogGuide
                 Layout.fillWidth: true
-                spacing: 8
-                Label {
-                    text: "浏览器"
-                    color: Theme.inkMuted
-                }
-                Flow {
-                    Layout.fillWidth: true
-                    spacing: 8
-                    Repeater {
-                        model: window.geminiWebBrowserOptions()
-                        delegate: ActionButton {
-                            required property var modelData
-                            objectName: "geminiWebBrowserOption_" + modelData.kind
-                            text: modelData.label || modelData.shortLabel || modelData.kind
-                            primary: modelData.kind === window.effectiveGeminiWebBrowserKind()
-                            onClicked: window.selectedGeminiWebBrowser = modelData.kind
-                        }
-                    }
-                }
-            }
-            Rectangle {
-                Layout.fillWidth: true
-                implicitHeight: stepOneCol.implicitHeight + 26
-                radius: Theme.radiusMd
-                color: Qt.alpha(Theme.ink, Theme.dark ? 0.05 : 0.03)
-                border.width: 1
-                border.color: Theme.hairline
-                ColumnLayout {
-                    id: stepOneCol
-                    anchors.fill: parent
-                    anchors.margins: 13
-                    spacing: 8
-                    Label {
-                        Layout.fillWidth: true
-                        wrapMode: Text.WordWrap
-                        font.pixelSize: Theme.body
-                        font.weight: Font.DemiBold
-                        color: Theme.ink
-                        text: "1. 打开 " + window.currentGeminiWebBrowser().label + " 扩展页并开启「开发者模式」"
-                    }
-                    Hint {
-                        Layout.fillWidth: true
-                        text: "点击下方按钮将自动复制 " + window.currentGeminiWebBrowser().extensionsUrl + " 并打开浏览器；在地址栏粘贴回车后，开启右上角「开发者模式」开关。"
-                    }
-                    Flow {
-                        Layout.fillWidth: true
-                        spacing: 8
-                        ActionButton {
-                            objectName: "geminiWebSetupOpenBrowser"
-                            text: "复制地址并打开 " + (window.currentGeminiWebBrowser().shortLabel || window.currentGeminiWebBrowser().label)
-                            symbol: "open_in_new"
-                            primary: !window.geminiWebExtensionOnline()
-                            enabled: host.bridgeReady && host.desiredRunning
-                            onClicked: host.openGeminiWebExtensionSetup(window.selectedGeminiWebBrowser)
-                        }
-                        ActionButton {
-                            objectName: "geminiWebSetupCopyUrl"
-                            text: "仅复制 " + window.currentGeminiWebBrowser().extensionsUrl
-                            symbol: "content_copy"
-                            onClicked: {
-                                host.copyText(window.currentGeminiWebBrowser().extensionsUrl)
-                            }
-                        }
-                    }
-                }
-            }
-            Rectangle {
-                Layout.fillWidth: true
-                implicitHeight: stepTwoCol.implicitHeight + 26
-                radius: Theme.radiusMd
-                color: Qt.alpha(Theme.ink, Theme.dark ? 0.05 : 0.03)
-                border.width: 1
-                border.color: Theme.hairline
-                ColumnLayout {
-                    id: stepTwoCol
-                    anchors.fill: parent
-                    anchors.margins: 13
-                    spacing: 8
-                    Label {
-                        Layout.fillWidth: true
-                        wrapMode: Text.WordWrap
-                        font.pixelSize: Theme.body
-                        font.weight: Font.DemiBold
-                        color: Theme.ink
-                        text: "2. 将已高亮的 chrome-extension 文件夹拖入浏览器页面"
-                    }
-                    Hint {
-                        Layout.fillWidth: true
-                        text: "点击定位扩展文件夹后无需点进目录内部，直接将已选中的 chrome-extension 文件夹拖入扩展管理页即可（若点击「加载已解压的扩展程序」，也可直接粘贴文件夹路径）。"
-                    }
-                    Flow {
-                        Layout.fillWidth: true
-                        spacing: 8
-                        ActionButton {
-                            objectName: "geminiWebSetupRevealFolder"
-                            text: "定位扩展文件夹"
-                            symbol: "folder"
-                            enabled: !!(host.geminiWeb && host.geminiWeb.extensionPath)
-                            onClicked: host.openGeminiWebExtensionFolder()
-                        }
-                        ActionButton {
-                            objectName: "geminiWebSetupCopyPath"
-                            text: "复制文件夹路径"
-                            symbol: "content_copy"
-                            enabled: !!(host.geminiWeb && host.geminiWeb.extensionPath)
-                            onClicked: host.copyGeminiWebExtensionPath()
-                        }
-                    }
-                }
+                inDialog: true
+                showHeader: false
             }
         }
     }

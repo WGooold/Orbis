@@ -2506,17 +2506,22 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         auto *openBrowserBtn = findVisualItem(dialogContent, "geminiWebSetupOpenBrowser");
         auto *chromePill = findVisualItem(dialogContent, "geminiWebBrowserOption_chrome");
         auto *edgePill = findVisualItem(dialogContent, "geminiWebBrowserOption_edge");
+        auto *devModeCard = findVisualItem(dialogContent, "geminiWebSetupDevModeCard");
+        auto *devModeTitle = findVisualItem(dialogContent, "geminiWebSetupDevModeTitle");
+        auto *devModeBadge = findVisualItem(dialogContent, "geminiWebSetupDevModeBadge");
         auto *revealBtn = findVisualItem(dialogContent, "geminiWebSetupRevealFolder");
         auto *copyPathBtn = findVisualItem(dialogContent, "geminiWebSetupCopyPath");
         auto *liveStatusLabel = findVisualItem(dialogContent, "geminiWebSetupStatusLabel");
-        QVERIFY(openBrowserBtn && chromePill && edgePill && revealBtn && copyPathBtn && liveStatusLabel);
+        QVERIFY(openBrowserBtn && chromePill && edgePill && devModeCard && devModeTitle && devModeBadge && revealBtn && copyPathBtn && liveStatusLabel);
 
         // Default preferredBrowser from bridge is Edge
         QCOMPARE(openBrowserBtn->property("text").toString(), QString("复制地址并打开 Edge"));
+        QVERIFY(devModeTitle->property("text").toString().contains("开发人员模式"));
 
-        // Switch browser pill to Chrome and back to Edge
+        // Switch browser pill to Chrome -> Step 2 explicitly reminds user to turn on top-right Developer Mode
         QVERIFY(QMetaObject::invokeMethod(chromePill, "clicked"));
         QCOMPARE(openBrowserBtn->property("text").toString(), QString("复制地址并打开 Chrome"));
+        QVERIFY(devModeTitle->property("text").toString().contains("开启右上角「开发者模式」"));
         QVERIFY(QMetaObject::invokeMethod(edgePill, "clicked"));
         QCOMPARE(openBrowserBtn->property("text").toString(), QString("复制地址并打开 Edge"));
 

@@ -418,7 +418,7 @@ export class GeminiWebRuntime implements AgentBackend {
     if (heartbeat) {
       return { state: "noGeminiTab", reason: `${browserLabel} 桥已在线，发送消息时将自动打开 Gemini 标签页`, extensionPath, port: this.#bridge.port, activeTabs: 0 };
     }
-    return { state: "waitingExtension", reason: "待连接浏览器扩展（在桌面端点击「连接浏览器」即可拖入加载）", extensionPath, port: this.#bridge.port, activeTabs: 0 };
+    return { state: "waitingExtension", reason: "待连接浏览器扩展（点击「连接浏览器」，开启扩展页右上角「开发者模式」后拖入文件夹）", extensionPath, port: this.#bridge.port, activeTabs: 0 };
   }
 
   extensionDirectory(): string { return this.#extensionPath || this.#store.directory.replace(/[\\/]sessions$/u, "/chrome-extension"); }
@@ -1610,7 +1610,7 @@ export class GeminiWebRuntime implements AgentBackend {
       if (!await this.#ensureExtensionOnline(compatibleChatUrl)) {
         if (turn.interrupted || turn.settled || turn.settling || active.turn !== turn) return;
         turn.settling = true;
-        const message = `Gemini Web 浏览器扩展尚未连接。可在电脑端 Orbis Host 点击 Gemini Web 旁的「连接浏览器」直接拖入高亮扩展文件夹，或在浏览器打开 chrome://extensions（Edge 为 edge://extensions）开启「开发者模式」后加载：\n${this.extensionDirectory()}\n\n扩展连接后即可继续发送消息。`;
+        const message = `Gemini Web 浏览器扩展尚未连接。可在电脑端 Orbis Host 点击 Gemini Web 旁的「连接浏览器」，在浏览器打开 chrome://extensions（Edge 为 edge://extensions）并先开启右上角「开发者模式」开关后，直接拖入高亮扩展文件夹：\n${this.extensionDirectory()}\n\n扩展连接后即可继续发送消息。`;
         await this.#appendAssistant(active, message, "");
         this.#finishCommand(active, turn, "gemini_web_extension_offline", message, "failure");
         return;

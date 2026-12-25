@@ -3458,12 +3458,16 @@ void HostController::openGeminiWebExtensionSetup(const QString &browserKind) {
     if (!explicitTarget.isEmpty()) params.insert("browser", explicitTarget);
     command("geminiWeb.openSetup", params, [this, effective, extUrl, browserLabelFor](const QJsonValue &res) {
         const auto obj = res.toObject();
+        const QString finalKind = obj.value("kind").toString(effective).trimmed().toLower();
         const QString finalUrl = obj.value("extensionsUrl").toString(extUrl);
         const QString finalLabel = obj.value("label").toString(browserLabelFor(effective));
         if (finalUrl != extUrl) {
             if (auto *clipboard = QApplication::clipboard()) clipboard->setText(finalUrl);
         }
-        setMessage(QString("已复制 %1 并打开 %2，请在浏览器地址栏粘贴回车").arg(finalUrl, finalLabel));
+        const QString devModeHint = finalKind == "edge"
+            ? QStringLiteral("请先开启右上角或左侧栏的「开发人员模式」开关，再拖入扩展文件夹")
+            : QStringLiteral("请先开启右上角的「开发者模式」开关，再拖入扩展文件夹");
+        setMessage(QString("已复制 %1 并打开 %2：在地址栏粘贴回车后，%3").arg(finalUrl, finalLabel, devModeHint));
     });
 }
 void HostController::openAgent(const QString &kind) {
