@@ -122,6 +122,7 @@ function describeGeminiWebError(errorCode: string | undefined, rawMessage: strin
     case "mcp_confirmation_required":
       return cleaned || "Gemini 网页端正在等待确认 MCP 工具调用，请在浏览器点击允许，或切换到任务模式自动批准。";
     case "generation_timeout":
+    case "task_timeout":
       return "等待 Gemini 网页响应超时，请在电脑端 Chrome 查看页面是否仍在生成或需要交互确认。";
     case "chat_unavailable":
     case "gemini_tab_open_failed":

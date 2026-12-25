@@ -1276,4 +1276,464 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     await eventually(() => events.find(e => e.event.type === "command.result" && e.event.commandId === "unbind-a" && e.event.status === "success"));
     expect(catalogChanges).toBeGreaterThan(beforeCatalogChanges);
   });
+
+  it("extracts 2026 production aria-live markdown, spark-thinking-steps, and data-at-mention-chip queries while giving running tasks watchdog grace", async () => {
+    const stateDir = await temporaryDirectory();
+    const { runtime, config } = await makeRuntime(stateDir, { hostName: "Orbis · Studio" });
+    const events: Array<{ runtimeId: string; event: RuntimeEvent }> = [];
+    runtime.setEventSink((event, runtimeId) => events.push({ runtimeId, event }));
+
+    const contentJs = await readFile(join(runtime.extensionDirectory(), "content.js"), "utf8");
+
+    // Minimal spec-faithful DOM tree matching production enable-lr26-response-chrome-updates structure
+    type MockAttrMap = Record<string, string>;
+    class MockNode {
+      nodeType: number;
+      nodeValue: string | null;
+      tagName: string;
+      attrs: MockAttrMap;
+      style: Record<string, string>;
+      parentElement: MockNode | null = null;
+      childNodes: MockNode[] = [];
+      isConnected = true;
+
+      constructor(nodeType: number, tagName = "", attrs: MockAttrMap = {}, textValue: string | null = null) {
+        this.nodeType = nodeType;
+        this.tagName = tagName.toUpperCase();
+        this.attrs = { ...attrs };
+        this.nodeValue = textValue;
+        this.style = {};
+        const rawStyle = attrs.style ?? "";
+        for (const decl of rawStyle.split(";")) {
+          const [k, v] = decl.split(":").map(s => s?.trim() ?? "");
+          if (k && v) this.style[k.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())] = v;
+        }
+      }
+
+      get children(): MockNode[] {
+        return this.childNodes.filter(c => c.nodeType === 1);
+      }
+
+      get className(): string {
+        return this.attrs.class ?? "";
+      }
+
+      get id(): string {
+        return this.attrs.id ?? "";
+      }
+
+      get classList() {
+        const tokens = () => (this.attrs.class ?? "").split(/\s+/).filter(Boolean);
+        return {
+          contains: (cls: string) => tokens().includes(cls),
+        };
+      }
+
+      get previousSibling(): MockNode | null {
+        if (!this.parentElement) return null;
+        const idx = this.parentElement.childNodes.indexOf(this);
+        return idx > 0 ? (this.parentElement.childNodes[idx - 1] ?? null) : null;
+      }
+
+      get nextElementSibling(): MockNode | null {
+        if (!this.parentElement) return null;
+        const elems = this.parentElement.children;
+        const idx = elems.indexOf(this);
+        return idx >= 0 && idx + 1 < elems.length ? (elems[idx + 1] ?? null) : null;
+      }
+
+      get previousElementSibling(): MockNode | null {
+        if (!this.parentElement) return null;
+        const elems = this.parentElement.children;
+        const idx = elems.indexOf(this);
+        return idx > 0 ? (elems[idx - 1] ?? null) : null;
+      }
+
+      get textContent(): string {
+        if (this.nodeType === 3) return this.nodeValue ?? "";
+        return this.childNodes.map(c => c.textContent).join("");
+      }
+
+      set textContent(val: string) {
+        if (this.nodeType === 3) {
+          this.nodeValue = val;
+          return;
+        }
+        this.childNodes = val ? [this.appendChild(new MockNode(3, "", {}, val))] : [];
+      }
+
+      get innerText(): string {
+        if (this.nodeType === 3) return this.nodeValue ?? "";
+        if (this.hasAttribute("hidden") || this.style.display === "none" || this.style.visibility === "hidden") return "";
+        if (this.classList.contains("collapsed") && this.getAttribute("aria-hidden") === "true") return "";
+        return this.childNodes.map(c => c.innerText).join("");
+      }
+
+      appendChild(child: MockNode): MockNode {
+        child.parentElement = this;
+        this.childNodes.push(child);
+        return child;
+      }
+
+      removeChild(child: MockNode): MockNode {
+        const idx = this.childNodes.indexOf(child);
+        if (idx >= 0) this.childNodes.splice(idx, 1);
+        child.parentElement = null;
+        return child;
+      }
+
+      remove(): void {
+        if (this.parentElement) this.parentElement.removeChild(this);
+      }
+
+      replaceWith(replacement: MockNode): void {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.childNodes.indexOf(this);
+        if (idx >= 0) {
+          replacement.parentElement = this.parentElement;
+          this.parentElement.childNodes[idx] = replacement;
+          this.parentElement = null;
+        }
+      }
+
+      setAttribute(name: string, value: string): void {
+        this.attrs[name] = value;
+      }
+
+      getAttribute(name: string): string | null {
+        return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name]! : null;
+      }
+
+      hasAttribute(name: string): boolean {
+        return Object.prototype.hasOwnProperty.call(this.attrs, name);
+      }
+
+      getBoundingClientRect() {
+        const hidden = this.hasAttribute("hidden") || this.style.display === "none" || this.style.visibility === "hidden" ||
+          (this.classList.contains("collapsed") && this.getAttribute("aria-hidden") === "true");
+        return hidden
+          ? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }
+          : { left: 100, top: 100, right: 800, bottom: 130, width: 700, height: 30 };
+      }
+
+      cloneNode(deep = false): MockNode {
+        const copy = new MockNode(this.nodeType, this.tagName, this.attrs, this.nodeValue);
+        copy.style = { ...this.style };
+        if (deep) {
+          for (const ch of this.childNodes) copy.appendChild(ch.cloneNode(true));
+        }
+        return copy;
+      }
+
+      contains(other: MockNode | null): boolean {
+        let cur = other;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      }
+
+      matchesSingle(simple: string): boolean {
+        if (this.nodeType !== 1) return false;
+        let rem = simple.trim();
+        if (!rem) return false;
+        const attrRe = /\[\s*([a-zA-Z0-9_-]+)(?:(\*=|=)"([^"]*)")?(?:\s+i)?\s*\]/g;
+        let am: RegExpExecArray | null;
+        while ((am = attrRe.exec(rem)) !== null) {
+          const attrName = am[1]!;
+          const op = am[2];
+          const expected = am[3] ?? "";
+          if (!this.hasAttribute(attrName)) return false;
+          const actual = this.getAttribute(attrName) ?? "";
+          if (op === "=" && actual.toLowerCase() !== expected.toLowerCase()) return false;
+          if (op === "*=" && !actual.toLowerCase().includes(expected.toLowerCase())) return false;
+        }
+        rem = rem.replace(attrRe, "");
+        const idMatch = /#([a-zA-Z0-9_-]+)/.exec(rem);
+        if (idMatch && this.id !== idMatch[1]) return false;
+        rem = rem.replace(/#[a-zA-Z0-9_-]+/g, "");
+        const classes = Array.from(rem.matchAll(/\.([a-zA-Z0-9_-]+)/g)).map(m => m[1]!);
+        for (const cls of classes) {
+          if (!this.classList.contains(cls)) return false;
+        }
+        rem = rem.replace(/\.[a-zA-Z0-9_-]+/g, "").trim();
+        if (rem && rem !== "*" && this.tagName !== rem.toUpperCase()) return false;
+        return true;
+      }
+
+      matches(selectorGroup: string): boolean {
+        if (this.nodeType !== 1) return false;
+        for (const rawSel of selectorGroup.split(",")) {
+          const parts = rawSel.trim().split(/\s+/).filter(Boolean);
+          if (parts.length === 0) continue;
+          if (!this.matchesSingle(parts.at(-1)!)) continue;
+          let anc: MockNode | null = this.parentElement;
+          let ok = true;
+          for (let i = parts.length - 2; i >= 0; i--) {
+            while (anc && !anc.matchesSingle(parts[i]!)) anc = anc.parentElement;
+            if (!anc) { ok = false; break; }
+            anc = anc.parentElement;
+          }
+          if (ok) return true;
+        }
+        return false;
+      }
+
+      closest(selectorGroup: string): MockNode | null {
+        let cur: MockNode | null = this;
+        while (cur) {
+          if (cur.nodeType === 1 && cur.matches(selectorGroup)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      }
+
+      querySelectorAll(selectorGroup: string): MockNode[] {
+        const out: MockNode[] = [];
+        const visit = (n: MockNode) => {
+          for (const ch of n.children) {
+            if (ch.matches(selectorGroup)) out.push(ch);
+            visit(ch);
+          }
+        };
+        visit(this);
+        return out;
+      }
+
+      querySelector(selectorGroup: string): MockNode | null {
+        return this.querySelectorAll(selectorGroup)[0] ?? null;
+      }
+
+      attachShadow() {
+        return new MockNode(1, "shadow-root");
+      }
+
+      addEventListener() {}
+      removeEventListener() {}
+    }
+
+    const el = (tag: string, attrs: MockAttrMap = {}, children: Array<MockNode | string> = []) => {
+      const node = new MockNode(1, tag, attrs);
+      for (const ch of children) {
+        node.appendChild(typeof ch === "string" ? new MockNode(3, "", {}, ch) : ch);
+      }
+      return node;
+    };
+
+    // Build exact production <model-response class="enable-lr26-response-chrome-updates">
+    const prodModelResponse = el("model-response", { class: "enable-lr26-response-chrome-updates ng-star-inserted" }, [
+      el("div", {}, [
+        el("response-container", { class: "reduced-bottom-padding enable-lr26-response-chrome-updates" }, [
+          el("div", { class: "response-container" }, [
+            el("div", { class: "presented-response-container" }, [
+              el("div", { class: "response-container-content has-thoughts" }, [
+                el("div", { class: "response-content" }, [
+                  el("spark-thinking-steps", { class: "ng-star-inserted" }, [
+                    el("div", { class: "spark-thinking-container" }, [
+                      el("div", {
+                        role: "button",
+                        class: "thinking-header clickable done",
+                        "aria-expanded": "false",
+                        "aria-label": "Connected the Orbis workspace successfully.",
+                      }, [
+                        el("span", { "aria-hidden": "true", class: "gds-body-l" }, [" Connected the Orbis workspace successfully. "]),
+                        el("gem-icon", { "aria-hidden": "true" }, [el("mat-icon", { "aria-hidden": "true" })]),
+                      ]),
+                      el("div", { class: "thinking-collapsible collapsed", "aria-hidden": "true", inert: "" }, [
+                        el("div", { class: "steps-list" }, [
+                          el("div", { class: "step-row is-history" }, [
+                            el("div", { class: "step-text gds-body-l" }, ["回应您的问候"]),
+                          ]),
+                          el("div", { class: "step-row is-history" }, [
+                            el("span", { class: "step-text gds-body-l" }, ["Complete"]),
+                          ]),
+                        ]),
+                      ]),
+                      el("div", { "aria-live": "polite", role: "status", class: "cdk-visually-hidden" }, [
+                        "Connected the Orbis workspace successfully.",
+                      ]),
+                    ]),
+                  ]),
+                  el("div", { class: "model-response-label-announcer", "aria-busy": "false", "aria-live": "polite" }, [
+                    el("h6", { class: "cdk-visually-hidden screen-reader-model-response-label" }, [" Gemini said "]),
+                  ]),
+                  el("model-response-content", {}, [
+                    el("structured-content-container", { class: "model-response-text has-thoughts" }, [
+                      el("message-content", { id: "message-content-id-r_prod" }, [
+                        el("div", {
+                          class: "markdown markdown-main-panel md-content tutor-markdown-rendering",
+                          id: "model-response-message-contentr_prod",
+                          "aria-busy": "false",
+                          "aria-live": "polite",
+                        }, [
+                          el("p", { dir: "ltr" }, [
+                            "你好！这边已经连上 Orbis Studio（工作区 ",
+                            el("code", {}, ["D:\\demo"]),
+                            "），有什么需要我帮忙处理的？",
+                          ]),
+                        ]),
+                      ]),
+                    ]),
+                  ]),
+                  el("div", { class: "response-footer gap has-thoughts complete" }, [
+                    el("div", { class: "hotline-card-live-region", "aria-busy": "false", "aria-live": "polite" }),
+                    el("election-info-disclaimer", { style: "display: none;" }, ["Hidden disclaimer text"]),
+                  ]),
+                ]),
+              ]),
+            ]),
+            el("div", { class: "response-container-footer" }, [
+              el("message-actions", { class: "hide-on-print" }, [
+                el("div", { class: "actions-container-v2" }, [
+                  el("span", { hidden: "", id: "message-actions-prompt-context-0" }, [
+                    "@Orbis Studio [Orbis Workspace: D:\\demo]\n\n你好",
+                  ]),
+                ]),
+              ]),
+            ]),
+          ]),
+        ]),
+      ]),
+    ]);
+
+    // Build production <user-query> with data-at-mention-chip="true" (no '@' inside chip text) + multi-word query
+    const prodUserQuery = el("user-query", {}, [
+      el("div", { class: "query-text gds-body-l" }, [
+        el("h5", { class: "cdk-visually-hidden screen-reader-user-query-label" }, [
+          "You said @Orbis Studio [Orbis Workspace: D:\\demo]\n\ncheck build status",
+        ]),
+        el("p", { class: "query-text-line" }, [
+          el("span", { "data-at-mention-chip": "true", class: "query-mention-chip" }, ["Orbis Studio"]),
+          " [Orbis Workspace: D:\\demo]",
+        ]),
+        el("p", { class: "query-text-line" }, ["Please Fix Bug"]),
+        el("p", { class: "query-text-line" }, ["Second line"]),
+      ]),
+    ]);
+
+    const plainTextSameNameQuery = el("user-query", {}, [
+      el("div", { class: "query-text gds-body-l" }, [
+        el("p", { class: "query-text-line" }, ["Orbis Studio 状态如何"]),
+      ]),
+    ]);
+
+    const earlyStreamingResponse = el("model-response", { class: "enable-lr26-response-chrome-updates" }, [
+      el("response-container", {}, [
+        el("spark-thinking-steps", {}, [
+          el("div", { class: "thinking-header", "aria-label": "Reading workspace files" }),
+        ]),
+        el("div", { class: "unknown-loading-hint" }, ["Thinking..."]),
+      ]),
+    ]);
+
+    const codeBlockResponse = el("model-response", {}, [
+      el("message-content", {}, [
+        el("div", { class: "markdown markdown-main-panel", "aria-live": "polite" }, [
+          el("code-block", { "data-language": "ts" }, [
+            el("div", { class: "code-block-decoration" }, [
+              el("span", {}, ["TypeScript"]),
+              el("button", {}, ["Copy code"]),
+            ]),
+            el("pre", {}, [
+              el("code", {}, [
+                el("span", { "aria-hidden": "true" }, ["1 "]),
+                "const ok = true;",
+              ]),
+            ]),
+          ]),
+        ]),
+      ]),
+    ]);
+
+    const docRoot = el("html", {}, [
+      el("head"),
+      el("body", {}, [el("main", {}, [prodUserQuery, prodModelResponse])]),
+    ]);
+    const mockDocument = {
+      documentElement: docRoot,
+      head: docRoot.children[0]!,
+      body: docRoot.children[1]!,
+      activeElement: docRoot.children[1]!,
+      querySelector: (sel: string) => docRoot.querySelector(sel),
+      querySelectorAll: (sel: string) => docRoot.querySelectorAll(sel),
+      createElement: (tag: string) => new MockNode(1, tag),
+      createElementNS: (_ns: string, tag: string) => new MockNode(1, tag),
+      createTextNode: (txt: string) => new MockNode(3, "", {}, txt),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => true,
+    };
+    const mockWindow: Record<string, unknown> = {
+      innerWidth: 1440,
+      innerHeight: 900,
+      getSelection: () => null,
+    };
+    const parsedChatUrl = new URL(CHAT_URL);
+    runInNewContext(contentJs, {
+      window: mockWindow,
+      document: mockDocument,
+      location: { href: CHAT_URL, origin: parsedChatUrl.origin, pathname: parsedChatUrl.pathname, hostname: parsedChatUrl.hostname },
+      Node: { TEXT_NODE: 3, ELEMENT_NODE: 1, DOCUMENT_POSITION_FOLLOWING: 4 },
+      NodeFilter: { SHOW_TEXT: 4 },
+      getComputedStyle: (n: MockNode) => ({
+        display: n.style.display || "block",
+        visibility: n.style.visibility || "visible",
+        opacity: n.style.opacity || "1",
+        overflowY: "visible",
+        fontFamily: "Google Sans, sans-serif",
+        color: "rgb(68, 71, 70)",
+        backgroundColor: "rgb(255, 255, 255)",
+      }),
+      localStorage: { getItem: () => null, setItem: () => {} },
+      chrome: {
+        runtime: {
+          getManifest: () => ({ version: "1.4.0" }),
+          onMessage: { addListener: () => {}, removeListener: () => {} },
+          sendMessage: async (msg: { type?: string }) => msg?.type === "GET_ORBIS_CONTEXT"
+            ? { ok: true, context: { availableMcps: ["Orbis Studio"], resolvedMcps: ["Orbis Studio"], cwd: "D:\\demo" } }
+            : { ok: true },
+        },
+      },
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+    });
+
+    const bridgeApi = mockWindow.__orbisGeminiWebBridge as {
+      extractMarkdown: (n: unknown) => string;
+      extractThoughts: (n: unknown) => string;
+      extractUserQuery: (n: unknown) => string;
+      dispose: () => void;
+    };
+    expect(bridgeApi.extractMarkdown(prodModelResponse)).toBe("你好！这边已经连上 Orbis Studio（工作区 `D:\\demo`），有什么需要我帮忙处理的？");
+    expect(bridgeApi.extractThoughts(prodModelResponse)).toBe("Connected the Orbis workspace successfully.\n回应您的问候");
+    expect(bridgeApi.extractUserQuery(prodUserQuery)).toBe("Please Fix Bug\nSecond line");
+    expect(bridgeApi.extractUserQuery(plainTextSameNameQuery)).toBe("Orbis Studio 状态如何");
+    expect(bridgeApi.extractMarkdown(earlyStreamingResponse)).toBe("");
+    expect(bridgeApi.extractThoughts(earlyStreamingResponse)).toBe("Reading workspace files");
+    expect(bridgeApi.extractMarkdown(codeBlockResponse)).toBe("```ts\nconst ok = true;\n```");
+    bridgeApi.dispose();
+
+    // Verify running task receives grace window beyond timeoutMs, and task_timeout maps to localized Chinese timeout message
+    await markExtensionOnline(config.serverUrl, config.token);
+    const ws = join(stateDir, "timeout-ws");
+    const act = await runtime.activate({ type: "new", cwd: ws });
+    const rid = act.sessionId!;
+    runtime.dispatchCommand(rid, "cmd-timeout-check", { type: "user_message", text: "ping" });
+    const polledTask = await pollUntilTask(config.serverUrl, config.token);
+    await requestJson(config.serverUrl, config.token, `/api/ext/tasks/${String(polledTask.id)}/finish`, "POST", {
+      status: "failed",
+      errorCode: "task_timeout",
+      errorMessage: "Gemini Web task timed out",
+      text: "",
+      thinkingText: "",
+      chatUrl: CHAT_URL,
+    });
+    await eventually(() => events.find(e => e.event.type === "command.result" && e.event.commandId === "cmd-timeout-check" && e.event.status === "failure"));
+    const tr = await runtime.readTranscript({ sessionId: rid, cwd: ws }, 10);
+    expect(tr?.messages[1]?.text).toContain("等待 Gemini 网页响应超时");
+    expect(tr?.messages[1]?.text).not.toContain("Gemini Web task timed out");
+  });
 });

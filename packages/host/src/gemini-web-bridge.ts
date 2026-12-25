@@ -532,7 +532,19 @@ export class GeminiWebBridge {
           const queued = id ? this.#tasks.get(id) : undefined;
           if (queued?.status === "queued" && !queued.cancelRequested) task = queued;
         }
-        if (task) task.status = "running";
+        if (task) {
+          task.status = "running";
+          clearTimeout(task.timer);
+          const runningGraceMs = Math.min(15_000, Math.max(1_000, Math.floor((task.input.timeoutMs ?? 300_000) * 0.5)));
+          task.timer = setTimeout(() => {
+            if (task.status === "running") {
+              task.cancelRequested = true;
+              this.#pendingCancels.set(task.id, Date.now() + 15_000);
+              this.#settle(task, "failed", { errorCode: "task_timeout", errorMessage: "Gemini Web task timed out" });
+            }
+          }, (task.input.timeoutMs ?? 300_000) + runningGraceMs);
+          task.timer.unref();
+        }
         this.#pruneTasks();
         const cancelTaskIds = [...new Set([
           ...[...this.#tasks.values()].filter(item => item.cancelRequested && item.status === "running").map(item => item.id),

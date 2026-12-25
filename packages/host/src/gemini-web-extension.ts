@@ -79,7 +79,7 @@ async function restoreSessionState() {
   sessionRestored = true;
   try {
     const cached = await chrome.storage.local.get(["cachedMcps", "cachedMcpsAt", "cachedMcpsAccount", "cachedMcpsSchema", "cachedModels"]);
-    if (cached.cachedMcpsSchema === 5 && Array.isArray(cached.cachedMcps) && cached.cachedMcps.length > 0) {
+    if (cached.cachedMcpsSchema === 6 && Array.isArray(cached.cachedMcps) && cached.cachedMcps.length > 0) {
       lastPageState.availableMcps = mergeUniqueMcps(cached.cachedMcps, lastPageState.availableMcps);
       lastMcpProbeAt = typeof cached.cachedMcpsAt === "number" ? cached.cachedMcpsAt : 0;
       lastMcpProbeAccount = typeof cached.cachedMcpsAccount === "string" ? cached.cachedMcpsAccount : "";
@@ -281,7 +281,7 @@ async function probeInstalledConnectors(force = false) {
             cachedMcps: cleaned,
             cachedMcpsAt: lastMcpProbeAt,
             cachedMcpsAccount: lastMcpProbeAccount,
-            cachedMcpsSchema: 5,
+            cachedMcpsSchema: 6,
           }));
         } catch (_) {}
       }
@@ -652,7 +652,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       connectorsAuthoritative = true;
       lastMcpProbeAt = Date.now();
       if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.set === "function") {
-        try { Promise.resolve(chrome.storage.local.set({ cachedMcps: incomingMcps, cachedMcpsAt: lastMcpProbeAt })).catch(() => {}); } catch (_) {}
+        try { Promise.resolve(chrome.storage.local.set({ cachedMcps: incomingMcps, cachedMcpsAt: lastMcpProbeAt, cachedMcpsSchema: 6 })).catch(() => {}); } catch (_) {}
       }
     }
     const incomingModels = Array.isArray(message.availableModels) && message.availableModels.length > 0
@@ -823,6 +823,7 @@ const CONTENT_JS = String.raw`
       '.model-response-text',
     ],
     thoughtContainers: [
+      'spark-thinking-steps',
       'model-thoughts',
       '[data-test-id*="thought"]',
       '.thoughts-container',
@@ -835,6 +836,8 @@ const CONTENT_JS = String.raw`
       'button[aria-label*="回复此消息"]',
     ],
   };
+  const MENTION_CHIP_SELECTOR = 'mat-chip, .mat-mdc-chip, [data-mention], [data-at-mention-chip], .query-mention-chip, .ql-mention, [contenteditable="false"]';
+  const PASSIVE_MENTION_CHIP_SELECTOR = '[data-mention], [data-at-mention-chip], .query-mention-chip, .ql-mention, mat-chip, .mat-mdc-chip';
   const MENTION_OPTION_SELECTOR = [
     '.cdk-overlay-container [role="option"]',
     '.cdk-overlay-container [role="menuitem"]',
@@ -849,7 +852,7 @@ const CONTENT_JS = String.raw`
     '.mat-mdc-option',
     '[data-test-id*="mention"]',
   ].join(", ");
-  const BUILTIN_NON_MCP_RE = /^(?:google\s*(?:workspace|flights|hotels|maps|drive|docs|sheets|slides|keep|tasks|calendar|photos|contacts|password\s*manager)?|contacts|gemini\s*notebook|personal\s*intelligence(?:\s*suite)?|verify\s*ai|search\s*services|spotify|github|youtube(?:\s*music)?|gmail|upload(?:\s*(?:files?|images?|&\s*tools))?|上传(?:文件|图片|和工具)?|task\s*mode|任务模式|agent(?:\s*new)?|deep\s*research|深度研究|guided\s*learning|canvas|gems?|saved\s*info|more\s*tools|更多工具|thinking\s*level|思考(?:深度|强度|级别|水平)|more_horiz|more_vert|expand_more|expand_less|chevron_right|chevron_left|arrow_drop_down|open_in_new|close|add|check|delete|edit|settings|tune|search|menu)$/iu;
+  const BUILTIN_NON_MCP_RE = /^(?:google\s*(?:workspace|flights|hotels|maps|drive|docs|sheets|slides|keep|tasks|calendar|photos|contacts|password\s*manager|videos?)?|videos?|labs?|contacts|gemini\s*notebook|personal\s*intelligence(?:\s*suite)?|verify\s*ai|search\s*services|spotify|github|youtube(?:\s*music)?|gmail|upload(?:\s*(?:files?|images?|&\s*tools))?|上传(?:文件|图片|和工具)?|task\s*mode|任务模式|agent(?:\s*new)?|deep\s*research|深度研究|guided\s*learning|canvas|gems?|saved\s*info|more\s*tools|更多工具|thinking\s*level|思考(?:深度|强度|级别|水平)|share(?:\s*conversation)?|pin|unpin|rename|mark\s*as\s*(?:unread|read)|分享(?:对话)?|置顶|取消置顶|重命名|标为未读|标为已读|more_horiz|more_vert|expand_more|expand_less|chevron_right|chevron_left|arrow_drop_down|open_in_new|close|add|check|delete|edit|settings|tune|search|menu)$/iu;
   const ALLOW_PATTERNS = [
     /^(?:在此对话中允许|在此聊天中允许|本次对话允许|Allow\s+in\s+this\s+chat|Allow\s+for\s+this\s+chat)$/iu,
     /^(?:允许一次|仅允许一次|Allow\s+once|Allow\s+this\s+time)$/iu,
@@ -991,8 +994,17 @@ const CONTENT_JS = String.raw`
       found.push(cleaned);
     };
 
+    const headings = Array.from(document.querySelectorAll("h1, h2, h3, h4, div, span")).filter(el => {
+      if (!visible(el) || isSidebarOrChatHistoryNode(el)) return false;
+      const t = (el.textContent || "").trim();
+      return customHeadingRe.test(t) && el.children.length === 0;
+    });
+
     for (const btn of document.querySelectorAll('button[aria-label], [role="button"][aria-label]')) {
       if (!visible(btn) || isSidebarOrChatHistoryNode(btn)) continue;
+      if (headings.length > 0 && !headings.some(h => Boolean(h.compareDocumentPosition(btn) & Node.DOCUMENT_POSITION_FOLLOWING))) {
+        continue;
+      }
       const aria = (btn.getAttribute("aria-label") || "").trim();
       const enMatch = /^More\s+options\s+for\s+(.+)$/i.exec(aria);
       if (enMatch && enMatch[1]) {
@@ -1004,12 +1016,6 @@ const CONTENT_JS = String.raw`
         pushName(zhMatch[1] || zhMatch[2] || zhMatch[3]);
       }
     }
-
-    const headings = Array.from(document.querySelectorAll("h1, h2, h3, h4, div, span")).filter(el => {
-      if (!visible(el) || isSidebarOrChatHistoryNode(el)) return false;
-      const t = (el.textContent || "").trim();
-      return customHeadingRe.test(t) && el.children.length === 0;
-    });
     for (const heading of headings) {
       let section = heading.parentElement;
       for (let depth = 0; section && section !== document.body && depth < 5; depth++) {
@@ -1070,41 +1076,136 @@ const CONTENT_JS = String.raw`
     return { mcps: best, authoritative };
   }
 
-  function cleanUserTextString(rawText) {
-    return String(rawText || "")
+  function extractDetachedBlockText(cloneRoot) {
+    if (!cloneRoot) return "";
+    if (cloneRoot.querySelectorAll) {
+      for (const br of Array.from(cloneRoot.querySelectorAll("br"))) {
+        br.replaceWith(document.createTextNode("\n"));
+      }
+      for (const blk of Array.from(cloneRoot.querySelectorAll("p, div, li, pre, tr, blockquote, h1, h2, h3, h4, h5, h6"))) {
+        blk.appendChild(document.createTextNode("\n"));
+      }
+    }
+    return (cloneRoot.textContent || "")
+      .replace(/\u00a0/g, " ")
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n[ \t]+/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+  function stripLeadingOrbisMentions(input, extraHandles = []) {
+    let cur = String(input || "").trim();
+    if (!cur) return "";
+    const mergedHandles = [...extraHandles, ...collectAllKnownMcps(barState && barState.context)]
+      .map(h => String(h || "").replace(/^@+/, "").trim())
+      .filter(Boolean)
+      .sort((a, b) => b.length - a.length);
+    const boundedOrbisRe = /^@(?:[Oo]rbis(?:[\s·•\-_]+(?:Workstation|Studio|Dev[\s·•\-_]+Box|[A-Z0-9][A-Z0-9._-]*|[A-Za-z0-9._-]*\d[A-Za-z0-9._-]*)){1,3})(?:\s+|$)/u;
+    let changed = true;
+    while (changed && cur) {
+      changed = false;
+      for (const handle of mergedHandles) {
+        const escaped = escapeRegex(handle).replace(/\s+/g, "[\\s·•\\-_]+");
+        const re = new RegExp("^@" + escaped + "(?:\\s+|$)", "iu");
+        if (re.test(cur)) {
+          cur = cur.replace(re, "").trim();
+          changed = true;
+        }
+      }
+      if (boundedOrbisRe.test(cur)) {
+        cur = cur.replace(boundedOrbisRe, "").trim();
+        changed = true;
+      }
+      if (/^\[Orbis Workspace:[^\]]*\]\s*/iu.test(cur)) {
+        cur = cur.replace(/^\[Orbis Workspace:[^\]]*\]\s*/iu, "").trim();
+        changed = true;
+      }
+    }
+    return cur;
+  }
+  function cleanUserTextString(rawText, extraHandles = []) {
+    const base = String(rawText || "")
       .replace(/\u00a0/g, " ")
       .replace(/^(?:你说|You said)\s+/iu, "")
-      .replace(/^(?:@Orbis[^\n]*\s+)+/iu, "")
-      .replace(/\s*\[Orbis Workspace:[^\]]*\]\s*/giu, " ")
-      .replace(/^(?:@Orbis[^\n]*\s+)+/iu, "")
-      .trim()
-      .slice(0, MAX_TEXT);
+      .replace(/[ \t]*\[Orbis Workspace:[^\]]*\][ \t]*/giu, " ")
+      .trim();
+    return stripLeadingOrbisMentions(base, extraHandles).slice(0, MAX_TEXT);
   }
   function userQueryText(node) {
     if (!node) return "";
     const body = (node.querySelector && (node.querySelector(".query-text") || node.querySelector('[data-test-id*="user-query"]'))) || node;
     const clone = body.cloneNode(true);
-    for (const hidden of clone.querySelectorAll('.cdk-visually-hidden, [class*="visually-hidden"], [aria-hidden="true"], .sr-only, button, [role="button"]')) hidden.remove();
-    return cleanUserTextString(clone.innerText || clone.textContent || "");
+    for (const hidden of clone.querySelectorAll('[hidden], .cdk-visually-hidden, [class*="visually-hidden"], [aria-hidden="true"], .sr-only, button, [role="button"]')) hidden.remove();
+    const chipHandles = [];
+    for (const chip of clone.querySelectorAll('[data-at-mention-chip], .query-mention-chip, [data-mention], .ql-mention')) {
+      const chipTxt = (chip.textContent || "").replace(/\s+/g, " ").trim().replace(/^@+/, "");
+      if (chipTxt) {
+        if (/^orbis\b/i.test(chipTxt)) chipHandles.push(chipTxt);
+        chip.textContent = "@" + chipTxt + " ";
+      }
+    }
+    return cleanUserTextString(extractDetachedBlockText(clone), chipHandles);
+  }
+  function notHiddenElement(node) {
+    if (!node || !node.isConnected || (node.hasAttribute && node.hasAttribute("hidden"))) return false;
+    if (typeof getComputedStyle === "function") {
+      const style = getComputedStyle(node);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+    } else if (node.style && (node.style.display === "none" || node.style.visibility === "hidden")) {
+      return false;
+    }
+    return true;
   }
   function markdown(node) {
     if (!node) return "";
-    const candidates = Array.from(node.querySelectorAll('message-content .markdown, .markdown.markdown-main-panel')).filter(visible);
-    const topRoots = candidates.length > 0
+    const mdSelector = 'message-content .markdown, .markdown.markdown-main-panel';
+    const rawCandidates = [
+      ...(node.matches && node.matches(mdSelector) ? [node] : []),
+      ...(node.querySelectorAll ? Array.from(node.querySelectorAll(mdSelector)) : []),
+    ];
+    const candidates = rawCandidates.filter(el => visible(el) || (notHiddenElement(el) && Boolean((el.textContent || "").trim())));
+    const hasDedicatedMarkdownRoot = candidates.length > 0;
+    const isStandardModelResponseShell = Boolean(
+      (node.matches && node.matches('model-response, section[data-test-id="model-response"], response-container')) ||
+      (node.querySelector && node.querySelector('response-container, spark-thinking-steps, model-response-content'))
+    );
+    const messageContentEl = node.querySelector && node.querySelector("message-content");
+    if (!hasDedicatedMarkdownRoot && isStandardModelResponseShell && !messageContentEl) {
+      return "";
+    }
+    const topRoots = hasDedicatedMarkdownRoot
       ? candidates.filter(el => !candidates.some(other => other !== el && other.contains(el)))
-      : [node.querySelector && node.querySelector("message-content") || node];
+      : [messageContentEl || node];
     const bt = String.fromCharCode(96), fence = bt + bt + bt;
     const skipSelector = [
+      '[hidden]',
+      '[aria-hidden="true"]',
       '.cdk-visually-hidden',
       '[class*="visually-hidden"]',
       '.sr-only',
-      '[aria-live]',
       '[role="status"]',
+      '.model-response-label-announcer',
+      '.hotline-card-live-region',
+      '.inline-upgrade-banner-live-region',
+      '.cdk-live-announcer-element',
       'model-thoughts',
+      'spark-thinking-steps',
+      'spark-waiting-for-user-banner',
       '[data-test-id*="thought"]',
       '.thoughts-container',
       'button',
       '[role="button"]',
+      'mat-icon',
+      'gem-icon',
+      'svg',
+      'message-actions',
+      'sources-list',
+      'sensitive-memories-banner',
+      'permissions-reminder-banner',
+      'election-info-disclaimer',
+      'finance-info-disclaimer',
+      '.response-container-header',
+      '.response-container-footer',
       '.response-footer',
       '.follow-up-suggestions',
       '[class*="follow-up"]',
@@ -1114,6 +1215,17 @@ const CONTENT_JS = String.raw`
       '[data-test-id*="suggestion"]',
     ].join(", ");
     const badLangRe = /^(?:copy|copy\s*code|复制|复制代码|运行|run|plaintext|plain\s*text|code)?$/i;
+    function cleanSerializedMarkdown(raw) {
+      return String(raw || "")
+        .replace(/^(?:Gemini\s+(?:replied|said)|Gemini\s*(?:已回复|说))\s*/iu, "")
+        .replace(/\n*(?:Gemini\s+(?:replied|said)|Gemini\s*(?:已回复|说))\s*$/iu, "")
+        .replace(/\n*(?:登录(?:后使用)?\s*Google\s*账号[^\n]*保存聊天记录[\s\S]*|Sign in to save your chats[\s\S]*)$/iu, "")
+        .replace(/\n*下一步可以深入或扩展这些方向[：:]\s*$/u, "")
+        .replace(/[ \t]+\n/g, "\n")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim()
+        .slice(0, MAX_TEXT);
+    }
     function extractLang(el, code) {
       const decText = (el.querySelector('.code-block-decoration span, .code-block-header span, [class*="code-block-decoration"] span')?.textContent || "").trim();
       const langCandidates = [
@@ -1134,7 +1246,7 @@ const CONTENT_JS = String.raw`
     function serializeTable(table) {
       const rows = Array.from(table.querySelectorAll("tr")).map(tr =>
         Array.from(tr.querySelectorAll("th, td")).map(cell =>
-          walk(cell).replace(/\s*\n+\s*/g, " ").replace(/\|/g, "\\|").trim()
+          walk(cell, false).replace(/\s*\n+\s*/g, " ").replace(/\|/g, "\\|").trim()
         )
       ).filter(row => row.length > 0);
       if (!rows.length) return "";
@@ -1145,10 +1257,19 @@ const CONTENT_JS = String.raw`
       const body = rows.slice(1).map(row => "| " + pad(row).join(" | ") + " |");
       return "\n" + [header, sep, ...body].join("\n") + "\n\n";
     }
-    function walk(el) {
+    function isHiddenNonRoot(el) {
+      if (el.hasAttribute && el.hasAttribute("hidden")) return true;
+      if (el.style && (el.style.display === "none" || el.style.visibility === "hidden")) return true;
+      if (typeof getComputedStyle === "function") {
+        const st = getComputedStyle(el);
+        if (st.display === "none" || st.visibility === "hidden") return true;
+      }
+      return false;
+    }
+    function walk(el, isRoot = false) {
       if (el.nodeType === Node.TEXT_NODE) return el.nodeValue || "";
       if (el.nodeType !== Node.ELEMENT_NODE) return "";
-      if (el.matches && el.matches(skipSelector)) return "";
+      if (!isRoot && ((el.matches && el.matches(skipSelector)) || isHiddenNonRoot(el))) return "";
       const tag = el.tagName.toLowerCase();
       if (tag === "br") return "\n";
       const mathAttr = el.getAttribute("data-math");
@@ -1159,16 +1280,21 @@ const CONTENT_JS = String.raw`
         return "$" + mathAttr.trim() + "$";
       }
       if (el.classList.contains("katex-display") || el.classList.contains("katex")) {
-        const tex = el.querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim();
+        const tex = (el.querySelector('annotation[encoding="application/x-tex"]')?.textContent || el.querySelector(".katex-mathml")?.textContent || "").trim();
         if (tex) return el.classList.contains("katex-display") ? "\n$$\n" + tex + "\n$$\n" : "$" + tex + "$";
       }
       if (tag === "code-block" || el.classList.contains("code-block")) {
-        const code = el.querySelector("pre code, code, pre") || el;
+        const code = el.querySelector("pre code, code, pre");
+        if (!code) return "";
         const lang = extractLang(el, code);
-        return "\n" + fence + lang + "\n" + (code.innerText || code.textContent || "").replace(/\n+$/, "") + "\n" + fence + "\n";
+        const codeClone = code.cloneNode(true);
+        if (codeClone.querySelectorAll) {
+          for (const junk of codeClone.querySelectorAll(skipSelector)) junk.remove();
+        }
+        return "\n" + fence + lang + "\n" + (codeClone.textContent || "").replace(/\n+$/, "") + "\n" + fence + "\n";
       }
       if (tag === "table") return serializeTable(el);
-      const children = Array.from(el.childNodes).map(walk).join("");
+      const children = Array.from(el.childNodes).map(ch => walk(ch, false)).join("");
       if (tag === "pre") return "\n" + fence + "\n" + children.replace(/\n+$/, "") + "\n" + fence + "\n";
       if (tag === "code") return bt + children.split(bt).join("\\" + bt) + bt;
       if (tag === "strong" || tag === "b") return "**" + children + "**";
@@ -1181,15 +1307,25 @@ const CONTENT_JS = String.raw`
       if (tag === "p" || tag === "div") return children.trim() ? "\n" + children.trim() + "\n" : children;
       return children;
     }
-    const serialized = topRoots.map(walk).filter(part => part && part.trim()).join("\n\n")
-      .replace(/^(?:Gemini\s+replied|Gemini\s*已回复)\s*/iu, "")
-      .replace(/\n*(?:Gemini\s+replied|Gemini\s*已回复)\s*$/iu, "")
-      .replace(/\n*(?:登录(?:后使用)?\s*Google\s*账号[^\n]*保存聊天记录[\s\S]*|Sign in to save your chats[\s\S]*)$/iu, "")
-      .replace(/\n*下一步可以深入或扩展这些方向[：:]\s*$/u, "")
-      .replace(/[ \t]+\n/g, "\n")
-      .replace(/\n{3,}/g, "\n\n")
-      .trim()
-      .slice(0, MAX_TEXT);
+    let serialized = cleanSerializedMarkdown(topRoots.map(rootEl => walk(rootEl, true)).filter(part => part && part.trim()).join("\n\n"));
+    if (!serialized && hasDedicatedMarkdownRoot) {
+      const fallbackParts = [];
+      for (const rootEl of topRoots) {
+        if (!rootEl || !rootEl.cloneNode) continue;
+        const clone = rootEl.cloneNode(true);
+        if (clone.querySelectorAll) {
+          for (const junk of clone.querySelectorAll(skipSelector)) junk.remove();
+          for (const sub of Array.from(clone.querySelectorAll("*"))) {
+            if ((sub.hasAttribute && sub.hasAttribute("hidden")) || (sub.style && (sub.style.display === "none" || sub.style.visibility === "hidden"))) {
+              sub.remove();
+            }
+          }
+        }
+        const raw = extractDetachedBlockText(clone);
+        if (raw) fallbackParts.push(raw);
+      }
+      serialized = cleanSerializedMarkdown(fallbackParts.join("\n\n"));
+    }
     return serialized;
   }
 
@@ -1211,8 +1347,8 @@ const CONTENT_JS = String.raw`
         if (!val) continue;
         const parent = current.parentElement;
         if (!parent || !visible(parent)) continue;
-        if (parent.closest('button, [role="button"], [aria-hidden="true"], .sr-only, [role="status"], [aria-live]')) continue;
-        if (/^(?:Gemini\s+replied|Gemini\s*已回复)$/iu.test(val)) continue;
+        if (parent.closest('button, [role="button"], [aria-hidden="true"], [hidden], .sr-only, [role="status"], .cdk-visually-hidden, .model-response-label-announcer')) continue;
+        if (/^(?:Gemini\s+(?:replied|said)|Gemini\s*(?:已回复|说))$/iu.test(val)) continue;
         const range = document.createRange();
         range.selectNodeContents(current);
         const rect = range.getBoundingClientRect();
@@ -1313,7 +1449,7 @@ const CONTENT_JS = String.raw`
       const assistantSel = 'model-response, [data-turn-role="model"], [data-turn-role="assistant"], [data-message-author-role="model"], [data-message-author-role="assistant"], [class*="model-response" i], [class*="assistant-turn" i]';
       if (el.matches(userSel) || (el.querySelector && el.querySelector(userSel))) return "user";
       if (el.matches(assistantSel) || (el.querySelector && el.querySelector(assistantSel))) return "assistant";
-      if (el.querySelector && el.querySelector("message-content, model-thoughts")) return "assistant";
+      if (el.querySelector && el.querySelector("message-content, model-thoughts, spark-thinking-steps")) return "assistant";
       const st = getComputedStyle(el);
       if (st.alignSelf === "flex-end" || st.justifySelf === "end" || st.justifySelf === "flex-end") return "user";
       return null;
@@ -1412,11 +1548,53 @@ const CONTENT_JS = String.raw`
       lastAssistantText: lastAssistant ? markdown(lastAssistant) : "",
     };
   }
+  function extractSingleThoughtContainer(container) {
+    if (!container) return "";
+    const isSparkSteps = (container.matches && container.matches("spark-thinking-steps")) ||
+      Boolean(container.querySelector && container.querySelector(".spark-thinking-container, .thinking-header, .step-row .step-text"));
+    if (isSparkSteps && container.querySelectorAll) {
+      const lines = [];
+      const seen = new Set();
+      const pushLine = raw => {
+        const cleaned = String(raw || "").replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+        if (!cleaned || /^(?:Complete|Completed|Done|已完成|完成)$/iu.test(cleaned)) return;
+        const key = cleaned.toLowerCase();
+        if (seen.has(key)) return;
+        seen.add(key);
+        lines.push(cleaned);
+      };
+      const header = container.querySelector(".thinking-header");
+      if (header) {
+        const headerLabel = header.getAttribute("aria-label") || (header.querySelector(".gds-body-l")?.textContent || "");
+        pushLine(headerLabel);
+      }
+      for (const stepEl of container.querySelectorAll(".step-row .step-text")) {
+        const clone = stepEl.cloneNode(true);
+        if (clone.querySelectorAll) {
+          for (const icon of clone.querySelectorAll("mat-icon, gem-icon, .google-symbols, .material-icons, svg")) icon.remove();
+        }
+        pushLine(clone.textContent || "");
+      }
+      if (lines.length > 0) return lines.join("\n");
+    }
+    const visibleText = text(container);
+    if (visibleText) return visibleText;
+    if (container.cloneNode) {
+      const clone = container.cloneNode(true);
+      if (clone.querySelectorAll) {
+        for (const junk of clone.querySelectorAll('[hidden], .cdk-visually-hidden, [class*="visually-hidden"], .sr-only, [role="status"], mat-icon, gem-icon, .google-symbols, .material-icons, svg, button, [role="button"]')) {
+          junk.remove();
+        }
+      }
+      return (clone.textContent || "").replace(/\u00a0/g, " ").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+    }
+    return "";
+  }
   function thoughts(scopeNode) {
     const root = scopeNode && scopeNode.querySelectorAll ? scopeNode : document;
-    const raw = all(SELECTORS.thoughtContainers, root).filter(visible);
+    const raw = all(SELECTORS.thoughtContainers, root).filter(el => visible(el) || notHiddenElement(el));
     const topLevel = raw.filter(node => !raw.some(other => other !== node && other.contains(node)));
-    return topLevel.map(text).filter(Boolean).join("\n").slice(0, MAX_TEXT);
+    return topLevel.map(extractSingleThoughtContainer).filter(Boolean).join("\n").slice(0, MAX_TEXT);
   }
   function isGenerating() {
     if (first(SELECTORS.stopButton)) return true;
@@ -1436,7 +1614,7 @@ const CONTENT_JS = String.raw`
     if (!turnNode || !turnNode.querySelectorAll) return null;
     const buttons = Array.from(turnNode.querySelectorAll('button, [role="button"]')).filter(btn => {
       if (!visible(btn) || btn.disabled || btn.getAttribute("aria-disabled") === "true") return false;
-      if (btn.closest("model-thoughts, .response-footer")) return false;
+      if (btn.closest("model-thoughts, spark-thinking-steps, message-actions, .response-footer, .response-container-footer")) return false;
       const aria = btn.getAttribute("aria-label") || "";
       if (aria && FEEDBACK_BUTTON_RE.test(aria)) return false;
       return true;
@@ -1553,11 +1731,11 @@ const CONTENT_JS = String.raw`
       scrapeConnectorsFromDom();
       return;
     }
-    for (const chip of document.querySelectorAll('[data-mention], mat-chip, .mat-mdc-chip')) {
+    for (const chip of document.querySelectorAll(PASSIVE_MENTION_CHIP_SELECTOR)) {
       if (visible(chip) && !chip.closest("#orbis-gemini-web-bar-host")) recordDiscoveredMcp(primaryLineOf(chip), false);
     }
     for (const opt of document.querySelectorAll(MENTION_OPTION_SELECTOR)) {
-      if (visible(opt)) recordDiscoveredMcp(primaryLineOf(opt), true, opt);
+      if (visible(opt)) recordDiscoveredMcp(primaryLineOf(opt), false, opt);
     }
   }
   function postPageStatus(authoritativeConnectors = false) {
@@ -1935,7 +2113,7 @@ const CONTENT_JS = String.raw`
       sel.addRange(range);
     }
     try { document.execCommand("delete", false); } catch (_) {}
-    if ((node.textContent || "").trim() || (node.querySelector && node.querySelector('mat-chip, .mat-mdc-chip, [data-mention], [contenteditable="false"]'))) {
+    if ((node.textContent || "").trim() || (node.querySelector && node.querySelector(MENTION_CHIP_SELECTOR))) {
       node.replaceChildren();
       node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
     }
@@ -1944,7 +2122,7 @@ const CONTENT_JS = String.raw`
   function composerSignature(node) {
     if (!node) return "";
     if (isTextInputControl(node)) return node.value || "";
-    const chipCount = node.querySelectorAll ? node.querySelectorAll('mat-chip, .mat-mdc-chip, [data-mention], [contenteditable="false"]').length : 0;
+    const chipCount = node.querySelectorAll ? node.querySelectorAll(MENTION_CHIP_SELECTOR).length : 0;
     return (node.textContent || "") + "\u0000" + String(chipCount);
   }
 
@@ -2104,7 +2282,7 @@ const CONTENT_JS = String.raw`
     if (box && box !== document.body && box !== composer) roots.push(box);
     for (const root of roots) {
       if (!root.querySelectorAll) continue;
-      const chips = root.querySelectorAll('mat-chip, .mat-mdc-chip, [data-mention], [contenteditable="false"]');
+      const chips = root.querySelectorAll(MENTION_CHIP_SELECTOR);
       for (const chip of chips) {
         if (chip.closest && chip.closest(ORBIS_OWNED_SELECTOR + ", bard-mode-switcher")) continue;
         const chipNorm = normalizeMcpName(primaryLineOf(chip) || labelOf(chip));
@@ -2146,7 +2324,7 @@ const CONTENT_JS = String.raw`
   }
   function cleanStrayAtAdjacentToNewChips(composer, knownChipsBefore) {
     if (!composer || !composer.querySelectorAll) return;
-    const chips = Array.from(composer.querySelectorAll('mat-chip, .mat-mdc-chip, [data-mention], [contenteditable="false"]'));
+    const chips = Array.from(composer.querySelectorAll(MENTION_CHIP_SELECTOR));
     for (const chip of chips) {
       if (knownChipsBefore && knownChipsBefore.has(chip)) continue;
       const prev = chip.previousSibling;
@@ -2177,7 +2355,7 @@ const CONTENT_JS = String.raw`
     }
 
     const beforeMountText = composerText(composer);
-    const chipsBefore = new Set(composer.querySelectorAll ? composer.querySelectorAll('mat-chip, .mat-mdc-chip, [data-mention], [contenteditable="false"]') : []);
+    const chipsBefore = new Set(composer.querySelectorAll ? composer.querySelectorAll(MENTION_CHIP_SELECTOR) : []);
     let typedChars = 1;
     await insertTextSingleShot(composer, "@");
     let matched = null;
@@ -2312,7 +2490,7 @@ const CONTENT_JS = String.raw`
   }
   async function run(task) {
     if (activeTask && activeTask !== task.id) {
-      if (Date.now() - activeTaskStartedAt > 310000 || cancelTaskId === activeTask) {
+      if (Date.now() - activeTaskStartedAt > Math.max(45000, (Number(task.timeoutMs) || 300000) + 10000) || cancelTaskId === activeTask) {
         activeTask = null;
       } else {
         return { ok: false, reason: "page_busy", message: "A task is already running" };
@@ -2499,11 +2677,12 @@ const CONTENT_JS = String.raw`
       void refreshOrbisBarContext(true);
       return { ok: true, responseText, thinkingText, chatUrl: currentChatUrl(), artifacts: latestMedia };
     } catch (error) {
+      const errMsg = String(error && error.message ? error.message : error);
       return {
         ok: false,
         blocked: !!error.blockedReason,
-        reason: error.blockedReason || (String(error.message) === "cancelled" ? "cancelled" : "generation_failed"),
-        message: String(error.message || error),
+        reason: error.blockedReason || (errMsg === "cancelled" ? "cancelled" : errMsg === "generation_timeout" ? "generation_timeout" : "generation_failed"),
+        message: errMsg,
         responseText: typeof responseText === "string" ? responseText : "",
         thinkingText: typeof thinkingText === "string" ? thinkingText : "",
         chatUrl: currentChatUrl(),
@@ -4141,7 +4320,7 @@ const CONTENT_JS = String.raw`
       const snapBefore = snapshotConversation();
       const beforeUsers = snapBefore.userCount;
       const beforeTurnCount = snapBefore.turns.length;
-      const hasExistingChips = Boolean(composer.querySelector && composer.querySelector('mat-chip, .mat-mdc-chip, [data-mention], [contenteditable="false"]'));
+      const hasExistingChips = Boolean(composer.querySelector && composer.querySelector(MENTION_CHIP_SELECTOR));
       if (!hasExistingChips) {
         clearComposer(composer);
         for (const handle of missingMcps) {
@@ -4336,6 +4515,9 @@ const CONTENT_JS = String.raw`
 
   window.__orbisGeminiWebBridge = {
     version: EXTENSION_VERSION,
+    extractMarkdown: markdown,
+    extractThoughts: thoughts,
+    extractUserQuery: userQueryText,
     dispose(supersededOnly = false) {
       disposed = true;
       if (passiveTimer !== null) { clearInterval(passiveTimer); passiveTimer = null; }

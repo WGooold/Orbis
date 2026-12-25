@@ -191,7 +191,7 @@ internal fun geminiWebErrorText(code: String?): String? = when (code) {
     "captcha" -> L10n.tr("Gemini 网页触发了人机验证，请在电脑端浏览器完成验证")
     "rate_limited" -> L10n.tr("Gemini 网页当前额度或频率受限，请稍后再试")
     "mcp_confirmation_required" -> L10n.tr("Gemini 网页正在等待确认 MCP 工具调用，请在浏览器点击允许或切换任务模式")
-    "generation_timeout" -> L10n.tr("等待 Gemini 网页响应超时，请检查电脑端浏览器页面")
+    "generation_timeout", "task_timeout" -> L10n.tr("等待 Gemini 网页响应超时，请检查电脑端浏览器页面")
     "chat_unavailable", "gemini_tab_open_failed" -> L10n.tr("无法在电脑端 Chrome 打开 Gemini 标签页")
     "page_busy" -> L10n.tr("电脑端 Gemini 标签页正忙，请等待当前任务完成")
     "gemini_web_task_failed", "gemini_web_failed", "gemini_web_blocked", "generation_failed", "extension_error" ->
