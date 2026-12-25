@@ -41,6 +41,10 @@ import {
   type GeminiWebRuntimeOptions,
   type GeminiWebSidebarSessionItem,
 } from "./gemini-web-types.js";
+import {
+  geminiWebBrowserDescriptor,
+  type GeminiWebBrowserKind,
+} from "./gemini-web-browser.js";
 import { GeminiWebBridge, openChromeTab, type GeminiWebBridgeProgress, type GeminiWebBridgeTaskResult, type GeminiWebPassiveTurn } from "./gemini-web-bridge.js";
 import { materializeGeminiWebExtension } from "./gemini-web-extension.js";
 import {
@@ -70,6 +74,9 @@ const MODES = [
   { value: "task", label: "任务模式" },
   { value: "chat", label: "对话模式" },
 ] as const;
+const DEFAULT_EXTENSION_WAIT_TIMEOUT_MS = 12_000;
+const BROWSER_WARMUP_COOLDOWN_MS = 15_000;
+const IN_FLIGHT_LAUNCH_SHARE_MS = 10_000;
 
 function isCompatibleModeChatUrl(
   url: string | undefined,
@@ -281,6 +288,10 @@ export class GeminiWebRuntime implements AgentBackend {
   #status: GeminiWebAttach = { state: "disabled", reason: "Gemini Web 未启用" };
   #availableMcpsKey = "";
   #availableModelsKey = "";
+  #connectedBrowserKey = "";
+  #hasStoredSessions = false;
+  #lastBrowserLaunchAt = 0;
+  #browserLaunchPromise: Promise<void> | undefined;
   #activeAgentSessionId: string | undefined;
   #lastAgentPromptSessionId: string | undefined;
   #pendingWebNewSessionId: string | undefined;
@@ -326,6 +337,11 @@ export class GeminiWebRuntime implements AgentBackend {
   async start(): Promise<void> {
     if (this.#started) return;
     await this.#store.initialize();
+    const [activeSessions, archivedSessions] = await Promise.all([
+      this.#store.catalog(false),
+      this.#store.catalog(true),
+    ]);
+    this.#hasStoredSessions = activeSessions.length > 0 || archivedSessions.length > 0;
     await this.#bridge.start();
     this.#extensionPath = await materializeGeminiWebExtension(this.#options.stateDir, {
       serverUrl: this.#bridge.baseUrl,
@@ -380,27 +396,75 @@ export class GeminiWebRuntime implements AgentBackend {
     return [...this.#active.values()].map(active => this.#metadata(active));
   }
 
+  connectedBrowserKind(): GeminiWebBrowserKind | undefined {
+    return this.#bridge.extensionHeartbeat?.browserKind;
+  }
+
+  pairedBrowserKind(): GeminiWebBrowserKind | undefined {
+    return this.#bridge.lastPairedBrowserKind;
+  }
+
   status(): GeminiWebAttach {
     if (!this.isReady()) return { state: "disabled", reason: "Gemini Web 未启用" };
     const heartbeat = this.#bridge.extensionHeartbeat;
     const extensionPath = this.#extensionPath;
+    const browserLabel = geminiWebBrowserDescriptor(heartbeat?.browserKind).shortLabel;
     if (heartbeat?.blockedReason) {
       return { state: "blocked", reason: heartbeat.blockedReason.slice(0, 256), extensionPath, port: this.#bridge.port, activeTabs: heartbeat.activeTabs };
     }
     if (heartbeat?.hasGeminiTab) {
-      return { state: "attached", reason: "已连接 Chrome Gemini 网页", extensionPath, port: this.#bridge.port, activeTabs: heartbeat.activeTabs };
+      return { state: "attached", reason: `已连接 ${browserLabel} Gemini 网页`, extensionPath, port: this.#bridge.port, activeTabs: heartbeat.activeTabs };
     }
     if (heartbeat) {
-      return { state: "noGeminiTab", reason: "Chrome 桥已在线，发送消息时将自动打开 Gemini 标签页", extensionPath, port: this.#bridge.port, activeTabs: 0 };
+      return { state: "noGeminiTab", reason: `${browserLabel} 桥已在线，发送消息时将自动打开 Gemini 标签页`, extensionPath, port: this.#bridge.port, activeTabs: 0 };
     }
-    return { state: "waitingExtension", reason: (`待在 Chrome 加载扩展：${extensionPath}`).slice(0, 256), extensionPath, port: this.#bridge.port, activeTabs: 0 };
+    return { state: "waitingExtension", reason: "待连接浏览器扩展（在桌面端点击「连接浏览器」即可拖入加载）", extensionPath, port: this.#bridge.port, activeTabs: 0 };
   }
 
   extensionDirectory(): string { return this.#extensionPath || this.#store.directory.replace(/[\\/]sessions$/u, "/chrome-extension"); }
 
-  async openGeminiWebTab(): Promise<void> {
-    const launch = this.#options.launchChromeTab ?? (url => openChromeTab(url));
-    await launch("https://gemini.google.com/app");
+  async openGeminiWebTab(preferredBrowser?: GeminiWebBrowserKind, targetUrl = "https://gemini.google.com/app"): Promise<void> {
+    if (this.#browserLaunchPromise) {
+      await this.#browserLaunchPromise;
+      return;
+    }
+    let safeUrl = "https://gemini.google.com/app";
+    try {
+      const parsed = new URL(targetUrl);
+      if (parsed.protocol === "https:" && parsed.hostname === "gemini.google.com" && !parsed.username && !parsed.password) {
+        safeUrl = parsed.toString();
+      }
+    } catch {
+      // Fall back to default app home URL.
+    }
+    const browserKind = this.#bridge.lastPairedBrowserKind ?? preferredBrowser;
+    const launch = this.#options.launchChromeTab ?? ((url, opts) => openChromeTab(url, opts));
+    const task = (async () => {
+      await launch(safeUrl, browserKind ? { browserKind } : undefined);
+      this.#lastBrowserLaunchAt = Date.now();
+    })();
+    const tracked = task.finally(() => {
+      if (this.#browserLaunchPromise === tracked) {
+        this.#browserLaunchPromise = undefined;
+      }
+    });
+    this.#browserLaunchPromise = tracked;
+    await tracked;
+  }
+
+  async openExtensionSetup(preferredBrowser?: GeminiWebBrowserKind): Promise<GeminiWebBrowserKind | undefined> {
+    if (!this.isReady() || !this.#bridge.port) {
+      throw new Error("Gemini Web 桥尚未启动");
+    }
+    const browserKind = preferredBrowser ?? this.#bridge.lastPairedBrowserKind;
+    const query = browserKind ? `?browser=${encodeURIComponent(browserKind)}` : "";
+    const setupUrl = `http://127.0.0.1:${this.#bridge.port}/setup${query}`;
+    const launch = this.#options.launchChromeTab ?? ((url, opts) => openChromeTab(url, opts));
+    const launched = await launch(setupUrl, {
+      ...(browserKind ? { browserKind } : {}),
+      allowLocalSetupUrl: true,
+    });
+    return launched ?? browserKind;
   }
 
   announce(runtimeId?: string): void {
@@ -559,7 +623,28 @@ export class GeminiWebRuntime implements AgentBackend {
       this.#activeAgentSessionId = active.session.sessionId;
     }
     this.announce(active.session.runtimeId);
+    this.#warmupForActivatedSession(active.session);
     return { sessionId: session.sessionId, spawnMode: "headless" };
+  }
+
+  #warmupForActivatedSession(session: GeminiWebSession): void {
+    if (!this.isReady() || this.#options.autoLaunchChrome === false) return;
+    const targetUrl = isCompatibleModeChatUrl(session.chatUrl, session.mode, session.boundChatMode)
+      ? session.chatUrl!
+      : "https://gemini.google.com/app";
+    const heartbeat = this.#bridge.extensionHeartbeat;
+    if (heartbeat?.hasGeminiTab) return;
+    if (heartbeat) {
+      if (!heartbeat.blockedReason) {
+        this.#bridge.requestTabWarmup(targetUrl);
+      }
+      return;
+    }
+    if (!this.#bridge.hasEverPaired && !this.#hasStoredSessions) return;
+    if (this.#browserLaunchPromise || Date.now() - this.#lastBrowserLaunchAt < BROWSER_WARMUP_COOLDOWN_MS) return;
+    void this.openGeminiWebTab(undefined, targetUrl).catch(error => {
+      this.#log(`Gemini Web session warmup launch failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
   }
 
   dispatchCommand(runtimeId: string, commandId: string, command: RuntimeCommand): CommandDispatch {
@@ -1429,13 +1514,15 @@ export class GeminiWebRuntime implements AgentBackend {
     const next = this.status();
     const mcpsKey = (this.#bridge.extensionHeartbeat?.availableMcps ?? []).join("\u0000");
     const modelsKey = (this.#bridge.extensionHeartbeat?.availableModels ?? []).map(item => `${item.value}:${item.label}`).join("\u0000");
-    const statusChanged = JSON.stringify(next) !== JSON.stringify(this.#status);
+    const browserKey = this.#bridge.extensionHeartbeat?.browserKind ?? "";
+    const statusChanged = JSON.stringify(next) !== JSON.stringify(this.#status) || browserKey !== this.#connectedBrowserKey;
     const mcpsChanged = mcpsKey !== this.#availableMcpsKey;
     const modelsChanged = modelsKey !== this.#availableModelsKey;
     if (!statusChanged && !mcpsChanged && !modelsChanged) return;
     this.#status = next;
     this.#availableMcpsKey = mcpsKey;
     this.#availableModelsKey = modelsKey;
+    this.#connectedBrowserKey = browserKey;
     if (statusChanged) this.onStatusChange?.(next);
     if (mcpsChanged || modelsChanged) {
       this.announce();
@@ -1517,10 +1604,13 @@ export class GeminiWebRuntime implements AgentBackend {
       this.#notifyMetadataChange(active);
       this.#commandResult(active, commandId, true, "pending");
 
-      if (!await this.#ensureExtensionOnline()) {
+      const compatibleChatUrl = isCompatibleModeChatUrl(active.session.chatUrl, active.session.mode, active.session.boundChatMode)
+        ? active.session.chatUrl
+        : undefined;
+      if (!await this.#ensureExtensionOnline(compatibleChatUrl)) {
         if (turn.interrupted || turn.settled || turn.settling || active.turn !== turn) return;
         turn.settling = true;
-        const message = `Gemini Web Chrome 扩展尚未连接。请在 Chrome 打开 chrome://extensions，启用“开发者模式”，选择“加载已解压的扩展程序”，并选中：\n${this.extensionDirectory()}\n\n扩展连接后即可继续发送消息。`;
+        const message = `Gemini Web 浏览器扩展尚未连接。可在电脑端 Orbis Host 点击 Gemini Web 旁的「连接浏览器」直接拖入高亮扩展文件夹，或在浏览器打开 chrome://extensions（Edge 为 edge://extensions）开启「开发者模式」后加载：\n${this.extensionDirectory()}\n\n扩展连接后即可继续发送消息。`;
         await this.#appendAssistant(active, message, "");
         this.#finishCommand(active, turn, "gemini_web_extension_offline", message, "failure");
         return;
@@ -1529,9 +1619,6 @@ export class GeminiWebRuntime implements AgentBackend {
       if (turn.interrupted || turn.settled || turn.settling || active.turn !== turn) return;
       const nonImagePaths = (command.attachments ?? []).filter(path => !imageMime(path));
       const workspaceCwd = active.session.cwd;
-      const compatibleChatUrl = isCompatibleModeChatUrl(active.session.chatUrl, active.session.mode, active.session.boundChatMode)
-        ? active.session.chatUrl
-        : undefined;
       const sharedAgentSwitched = active.session.mode === "task" && this.#lastAgentPromptSessionId !== active.session.sessionId;
       const needsWorkspacePrefix = !!workspaceCwd && (
         active.session.workspacePromptCwd !== workspaceCwd ||
@@ -1597,11 +1684,17 @@ export class GeminiWebRuntime implements AgentBackend {
     }
   }
 
-  async #ensureExtensionOnline(): Promise<boolean> {
+  async #ensureExtensionOnline(targetUrl?: string): Promise<boolean> {
     if (this.#bridge.extensionHeartbeat) return true;
     if (this.#options.autoLaunchChrome === false) return false;
-    try { await this.openGeminiWebTab(); } catch (error) { this.#log(`Gemini Web Chrome launch failed: ${error instanceof Error ? error.message : String(error)}`); }
-    const waitMs = this.#options.extensionWaitTimeoutMs ?? 3500;
+    if (this.#browserLaunchPromise) {
+      await this.#browserLaunchPromise.catch(() => undefined);
+    }
+    if (!this.#bridge.extensionHeartbeat && Date.now() - this.#lastBrowserLaunchAt >= IN_FLIGHT_LAUNCH_SHARE_MS) {
+      try { await this.openGeminiWebTab(undefined, targetUrl); } catch (error) { this.#log(`Gemini Web Chrome launch failed: ${error instanceof Error ? error.message : String(error)}`); }
+    }
+    if (this.#bridge.extensionHeartbeat) return true;
+    const waitMs = this.#options.extensionWaitTimeoutMs ?? DEFAULT_EXTENSION_WAIT_TIMEOUT_MS;
     if (waitMs <= 0) return this.#bridge.extensionHeartbeat !== undefined;
     const until = Date.now() + waitMs;
     while (Date.now() < until && this.isReady()) {

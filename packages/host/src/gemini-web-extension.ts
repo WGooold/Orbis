@@ -8,10 +8,12 @@ export type GeminiWebExtensionConfig = {
   readonly updatedAt?: number | undefined;
 };
 
+export const GEMINI_WEB_EXTENSION_VERSION = "1.5.1";
+
 const MANIFEST = {
   manifest_version: 3,
   name: "Orbis Gemini Web Bridge",
-  version: "1.4.0",
+  version: GEMINI_WEB_EXTENSION_VERSION,
   description: "Connects an authenticated Gemini Web tab to the local Orbis Host with bidirectional workspace & MCP control.",
   permissions: ["tabs", "storage", "alarms", "scripting"],
   host_permissions: [
@@ -48,7 +50,82 @@ let lastMcpProbeAt = 0;
 let lastMcpProbeAccount = "";
 let connectorsAuthoritative = false;
 let agentRouteUnsupported = false;
+let detectedBrowserKind = "";
+let warmupBusy = false;
+let warmupTabId = null;
+let warmupCreatePromise = null;
+let lastInMemoryReloadTarget = "";
+let lastInMemoryReloadAt = 0;
+const AUTO_RELOAD_COOLDOWN_MS = 60 * 1000;
 const agentFallbackChatBySession = new Map();
+
+async function resolveBrowserKind() {
+  if (detectedBrowserKind) return detectedBrowserKind;
+  try {
+    const ua = (typeof navigator !== "undefined" && navigator.userAgent) ? navigator.userAgent : "";
+    if (/\bEdg\//i.test(ua)) { detectedBrowserKind = "edge"; return detectedBrowserKind; }
+    if (typeof navigator !== "undefined" && navigator.brave && typeof navigator.brave.isBrave === "function") {
+      const brave = await Promise.resolve(navigator.brave.isBrave()).catch(() => false);
+      if (brave) { detectedBrowserKind = "brave"; return detectedBrowserKind; }
+    }
+    if (/\bArc\//i.test(ua)) { detectedBrowserKind = "arc"; return detectedBrowserKind; }
+    if (/\bChromium\//i.test(ua)) { detectedBrowserKind = "chromium"; return detectedBrowserKind; }
+  } catch (_) {}
+  detectedBrowserKind = "chrome";
+  return detectedBrowserKind;
+}
+
+async function readDiskManifestVersion() {
+  try {
+    const response = await fetch(chrome.runtime.getURL("manifest.json"), { cache: "no-store" });
+    if (!response.ok) return null;
+    const data = await response.json();
+    return data && typeof data.version === "string" ? data.version.trim() : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function maybeHotReloadExtension(expectedVersion) {
+  const wanted = typeof expectedVersion === "string" ? expectedVersion.trim() : "";
+  if (!wanted || activeTaskId || mcpProbeBusy || warmupBusy) return false;
+  const currentVersion = chrome.runtime.getManifest().version;
+  if (!currentVersion || wanted === currentVersion) return false;
+  if (!chrome.runtime || typeof chrome.runtime.reload !== "function") return false;
+  const cfg = await config();
+  if (cfg.override) return false;
+  const now = Date.now();
+  if (lastInMemoryReloadTarget === wanted && now - lastInMemoryReloadAt < AUTO_RELOAD_COOLDOWN_MS) return false;
+  try {
+    if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.get === "function") {
+      const stored = await chrome.storage.local.get(["lastAutoReloadTarget", "lastAutoReloadAt"]);
+      if (
+        stored &&
+        stored.lastAutoReloadTarget === wanted &&
+        typeof stored.lastAutoReloadAt === "number" &&
+        now - stored.lastAutoReloadAt < AUTO_RELOAD_COOLDOWN_MS
+      ) {
+        return false;
+      }
+    }
+  } catch (_) {}
+  const diskVersion = await readDiskManifestVersion();
+  if (!diskVersion || diskVersion !== wanted) return false;
+  lastInMemoryReloadTarget = wanted;
+  lastInMemoryReloadAt = now;
+  try {
+    if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.set === "function") {
+      await Promise.resolve(chrome.storage.local.set({ lastAutoReloadTarget: wanted, lastAutoReloadAt: now }));
+    }
+  } catch (_) {}
+  if (activeTaskId || mcpProbeBusy || warmupBusy) return false;
+  try {
+    chrome.runtime.reload();
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
 
 function normalizeMcpKey(value) {
   return String(value || "").replace(/^@+/, "").replace(/[·•\-_:]+/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
@@ -308,7 +385,7 @@ async function probeInstalledConnectors(force = false) {
   }
 }
 async function statusForPoll() {
-  const found = await pageTabs();
+  const [found, browserKind] = await Promise.all([pageTabs(), resolveBrowserKind()]);
   return {
     ...found,
     hasGeminiTab: found.tabs.length > 0,
@@ -318,6 +395,7 @@ async function statusForPoll() {
     authoritativeMcps: connectorsAuthoritative,
     availableModels: Array.isArray(lastPageState.availableModels) ? lastPageState.availableModels : [],
     extensionVersion: chrome.runtime.getManifest().version,
+    browserKind,
   };
 }
 function isAgentThreadUrl(raw) {
@@ -332,8 +410,84 @@ function isAgentHomeUrl(raw) {
     return parsed.hostname === "gemini.google.com" && /^\/(?:u\/\d+\/)?agent\/?$/i.test(parsed.pathname);
   } catch (_) { return false; }
 }
+async function createGeminiTabSafe(url, active) {
+  const makeActive = Boolean(active);
+  if (chrome.tabs && typeof chrome.tabs.create === "function") {
+    try {
+      const created = await chrome.tabs.create({ url, active: makeActive });
+      if (created && typeof created.id === "number") return created;
+    } catch (_) {
+      // Browser may be running in background/Dock with zero open normal windows ("No current window").
+    }
+  }
+  if (chrome.windows && typeof chrome.windows.create === "function") {
+    const win = await chrome.windows.create({ url, focused: makeActive });
+    const firstTab = win && Array.isArray(win.tabs) ? win.tabs[0] : null;
+    if (firstTab && typeof firstTab.id === "number") return firstTab;
+    if (win && typeof win.id === "number" && chrome.tabs && typeof chrome.tabs.query === "function") {
+      const winTabs = await chrome.tabs.query({ windowId: win.id }).catch(() => []);
+      if (winTabs[0] && typeof winTabs[0].id === "number") return winTabs[0];
+    }
+  }
+  throw new Error("gemini_tab_open_failed");
+}
+async function warmupGeminiTab(rawUrl) {
+  if (warmupBusy || activeTaskId) return;
+  let safeUrl = APP_URL;
+  try {
+    const parsed = new URL(String(rawUrl || APP_URL));
+    if (parsed.protocol === "https:" && parsed.hostname === "gemini.google.com") {
+      safeUrl = parsed.toString();
+    }
+  } catch (_) {}
+  warmupBusy = true;
+  try {
+    const creating = (async () => {
+      const existing = await pageTabs();
+      if (activeTaskId || existing.tabs.length > 0) return null;
+      const created = await createGeminiTabSafe(safeUrl, false);
+      if (created && typeof created.id === "number") {
+        warmupTabId = created.id;
+        return created;
+      }
+      return null;
+    })();
+    warmupCreatePromise = creating;
+    const tab = await creating.finally(() => {
+      if (warmupCreatePromise === creating) warmupCreatePromise = null;
+    });
+    if (tab && typeof tab.id === "number") {
+      const ready = await waitForTab(tab.id, 25000);
+      if (ready && !activeTaskId) {
+        await ensureContentScript(tab.id);
+      }
+    }
+  } catch (_) {
+  } finally {
+    warmupCreatePromise = null;
+    warmupTabId = null;
+    warmupBusy = false;
+    wakePoll(40);
+  }
+}
 async function getOrOpenTaskTab(task) {
+  if (warmupCreatePromise) {
+    await warmupCreatePromise.catch(() => null);
+  }
   const all = await pageTabs();
+  if (all.tabs.length === 0 && warmupTabId !== null && chrome.tabs && typeof chrome.tabs.get === "function") {
+    const pendingWarm = await chrome.tabs.get(warmupTabId).catch(() => null);
+    const candidateUrl = pendingWarm ? String(pendingWarm.url || pendingWarm.pendingUrl || "") : "";
+    if (
+      pendingWarm &&
+      !pendingWarm.discarded &&
+      typeof pendingWarm.id === "number" &&
+      /^https:\/\/gemini\.google\.com(?:\/|$)/i.test(candidateUrl) &&
+      !isCustomizeUrl(candidateUrl)
+    ) {
+      all.tabs.push(pendingWarm.url ? pendingWarm : { ...pendingWarm, url: candidateUrl });
+    }
+  }
   const effectiveMode = task.mode === "chat" ? "chat" : "task";
   const baseUrl = resolveAccountBaseUrl(all.tabs);
   const agentHomeUrl = baseUrl + "agent";
@@ -362,7 +516,7 @@ async function getOrOpenTaskTab(task) {
       || all.tabs.find(tab => tab.active)
       || all.tabs[0];
     if (reusable) return { tab: reusable, targetUrl: wantedThread };
-    const created = await chrome.tabs.create({ url: wantedThread, active: true });
+    const created = await createGeminiTabSafe(wantedThread, true);
     activeTabId = created.id;
     await saveSessionState();
     await waitForTab(created.id, 45000);
@@ -380,7 +534,7 @@ async function getOrOpenTaskTab(task) {
     }
     const existingAny = all.tabs.find(tab => tab.active) || all.tabs[0];
     if (existingAny) return { tab: existingAny, targetUrl: appHomeUrl };
-    const created = await chrome.tabs.create({ url: appHomeUrl, active: true });
+    const created = await createGeminiTabSafe(appHomeUrl, true);
     activeTabId = created.id;
     await saveSessionState();
     await waitForTab(created.id, 45000);
@@ -391,7 +545,7 @@ async function getOrOpenTaskTab(task) {
   if (reusableAppHome) return { tab: reusableAppHome, targetUrl: "" };
   const existingAny = all.tabs.find(tab => tab.active) || all.tabs[0];
   if (existingAny) return { tab: existingAny, targetUrl: appHomeUrl };
-  const created = await chrome.tabs.create({ url: appHomeUrl, active: true });
+  const created = await createGeminiTabSafe(appHomeUrl, true);
   activeTabId = created.id;
   await saveSessionState();
   await waitForTab(created.id, 45000);
@@ -460,9 +614,17 @@ async function dispatch(task) {
     activeTabId = tab.id;
     await saveSessionState();
     if (resolved.targetUrl) {
-      const progressUrl = isAgentUrl(resolved.targetUrl) || isAppChatUrl(resolved.targetUrl) ? resolved.targetUrl : "";
-      await reportProgress(task.id, { stage: "opening_chat", chatUrl: progressUrl, thinkingText: "", responseText: "" });
-      await chrome.tabs.update(tab.id, { url: resolved.targetUrl });
+      const pendingClean = String(tab.pendingUrl || "").split("#")[0];
+      const targetClean = String(resolved.targetUrl || "").split("#")[0];
+      if (tab.status !== "complete" && pendingClean && pendingClean === targetClean) {
+        if (!await waitForTab(tab.id, 45000)) throw new Error("chat_unavailable");
+      } else {
+        const progressUrl = isAgentUrl(resolved.targetUrl) || isAppChatUrl(resolved.targetUrl) ? resolved.targetUrl : "";
+        await reportProgress(task.id, { stage: "opening_chat", chatUrl: progressUrl, thinkingText: "", responseText: "" });
+        await chrome.tabs.update(tab.id, { url: resolved.targetUrl });
+        if (!await waitForTab(tab.id, 45000)) throw new Error("chat_unavailable");
+      }
+    } else if (tab.status !== "complete") {
       if (!await waitForTab(tab.id, 45000)) throw new Error("chat_unavailable");
     }
     await ensureContentScript(tab.id);
@@ -575,6 +737,7 @@ async function poll() {
         blockedReason: state.blockedReason,
         account: state.account,
         extensionVersion: state.extensionVersion,
+        browserKind: state.browserKind,
       }),
       timeoutMs: 35000,
     });
@@ -612,9 +775,16 @@ async function poll() {
         await saveSessionState();
         void dispatch(response.task);
       }
-    } else if (!activeTaskId && state.hasGeminiTab && !mcpProbeBusy) {
-      const stale = !connectorsAuthoritative || (Date.now() - lastMcpProbeAt > MCP_PROBE_TTL_MS);
-      if (stale) void probeInstalledConnectors(false);
+    } else if (!activeTaskId && !mcpProbeBusy) {
+      if (await maybeHotReloadExtension(response.expectedExtensionVersion)) {
+        return;
+      }
+      if (!state.hasGeminiTab && typeof response.warmupUrl === "string" && response.warmupUrl) {
+        void warmupGeminiTab(response.warmupUrl);
+      } else if (state.hasGeminiTab) {
+        const stale = !connectorsAuthoritative || (Date.now() - lastMcpProbeAt > MCP_PROBE_TTL_MS);
+        if (stale) void probeInstalledConnectors(false);
+      }
     }
   } catch (_) {
     currentPollAbort = null;
@@ -654,8 +824,8 @@ async function refreshAllOpenGeminiTabs() {
 }
 chrome.alarms.create(ALARM, { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === ALARM) schedulePoll(); });
-chrome.runtime.onStartup.addListener(() => { void refreshAllOpenGeminiTabs(); schedulePoll(); });
-chrome.runtime.onInstalled.addListener(() => { void refreshAllOpenGeminiTabs(); schedulePoll(); });
+chrome.runtime.onStartup.addListener(() => { void refreshAllOpenGeminiTabs(); schedulePoll(20); });
+chrome.runtime.onInstalled.addListener(() => { void refreshAllOpenGeminiTabs(); schedulePoll(20); });
 setTimeout(() => { void refreshAllOpenGeminiTabs(); }, 180);
 chrome.runtime.onSuspend.addListener(() => { if (pollTimer !== null) clearTimeout(pollTimer); pollTimer = null; });
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -765,10 +935,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return false;
     }
   }
-  if (message && message.type === "CONFIG_UPDATED") { schedulePoll(); sendResponse({ ok: true }); }
+  if (message && message.type === "CONFIG_UPDATED") { schedulePoll(20); sendResponse({ ok: true }); }
   return false;
 });
-schedulePoll();
+schedulePoll(20);
 `;
 
 const CONTENT_JS = String.raw`

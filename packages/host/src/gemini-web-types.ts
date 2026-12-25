@@ -6,6 +6,7 @@ import type {
 } from "@orbis/protocol";
 import type { ToolContentStore } from "@orbis/runtime-bridge";
 import type { AgentBackend } from "./agent-backend.js";
+import type { GeminiWebBrowserKind } from "./gemini-web-browser.js";
 
 export const GEMINI_WEB_KIND = "geminiWeb" as const satisfies AgentKind;
 export const GEMINI_WEB_RUNTIME_PREFIX = "gemini-web:";
@@ -139,7 +140,13 @@ export type GeminiWebRuntimeOptions = {
   readonly taskTimeoutMs?: number | undefined;
   readonly hasRemoteDevice?: (() => boolean) | undefined;
   readonly log?: ((line: string) => void) | undefined;
-  readonly launchChromeTab?: ((url: string) => Promise<void>) | undefined;
+  readonly launchChromeTab?: ((
+    url: string,
+    options?: {
+      readonly browserKind?: GeminiWebBrowserKind | undefined;
+      readonly allowLocalSetupUrl?: boolean | undefined;
+    },
+  ) => Promise<GeminiWebBrowserKind | void>) | undefined;
 };
 
 export interface GeminiWebRuntimeController extends AgentBackend {
@@ -160,6 +167,9 @@ export interface GeminiWebRuntimeController extends AgentBackend {
   directoryEntries(): RuntimeMetadata[];
   announce(runtimeId?: string): void;
   recordGeminiMcpToolCall(event: GeminiMcpToolCallEvent): void;
-  openGeminiWebTab(): Promise<void>;
+  openGeminiWebTab(preferredBrowser?: GeminiWebBrowserKind, targetUrl?: string): Promise<void>;
+  openExtensionSetup?(preferredBrowser?: GeminiWebBrowserKind): Promise<GeminiWebBrowserKind | undefined>;
+  connectedBrowserKind?(): GeminiWebBrowserKind | undefined;
+  pairedBrowserKind?(): GeminiWebBrowserKind | undefined;
   extensionDirectory(): string;
 }

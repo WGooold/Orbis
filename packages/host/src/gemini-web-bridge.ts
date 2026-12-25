@@ -1,9 +1,15 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { basename, extname, join } from "node:path";
+import {
+  geminiWebBrowserDescriptor,
+  isGeminiWebBrowserKind,
+  openChromiumBrowserUrl,
+  parseGeminiWebBrowserKind,
+  type GeminiWebBrowserKind,
+} from "./gemini-web-browser.js";
+import { GEMINI_WEB_EXTENSION_VERSION } from "./gemini-web-extension.js";
 import { GEMINI_BOUND_URL_RE } from "./gemini-web-store.js";
 import type {
   GeminiWebDirectoryBrowseResult,
@@ -13,7 +19,6 @@ import type {
   GeminiWebPageContextUpdate,
 } from "./gemini-web-types.js";
 
-const execFileAsync = promisify(execFile);
 const MAX_JSON_BYTES = 1024 * 1024;
 const MAX_ARTIFACT_BYTES = 50 * 1024 * 1024;
 const GEMINI_CHAT_URL = GEMINI_BOUND_URL_RE;
@@ -80,6 +85,7 @@ export type GeminiWebExtensionHeartbeat = {
   readonly blockedReason: string;
   readonly account: string;
   readonly extensionVersion: string;
+  readonly browserKind?: GeminiWebBrowserKind | undefined;
 };
 export type GeminiWebBridgeOptions = {
   readonly stateDir: string;
@@ -202,6 +208,130 @@ function reply(res: ServerResponse, status: number, body: unknown, origin?: stri
   });
   res.end(payload);
 }
+function renderSetupGuideHtml(requestedBrowser: GeminiWebBrowserKind | undefined): string {
+  const initial = geminiWebBrowserDescriptor(requestedBrowser);
+  const initialJson = JSON.stringify({
+    kind: initial.kind,
+    label: initial.label,
+    extensionsUrl: initial.extensionsUrl,
+    explicit: requestedBrowser !== undefined,
+  });
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>连接 Orbis Gemini Web 浏览器扩展</title>
+<style>
+:root{color-scheme:light dark;--bg:#f4f5f7;--card:#ffffff;--ink:#1b222c;--muted:#5e6878;--line:#dde2ea;--accent:#2f65dc;--accent-ink:#ffffff;--ok-bg:#eaf7ef;--ok-ink:#186a3b;--wait-bg:#fff7e8;--wait-ink:#8a5600;--pill:#eef1f6}
+@media(prefers-color-scheme:dark){:root{--bg:#12161d;--card:#1a202b;--ink:#e9eef6;--muted:#9ca8ba;--line:#2b3444;--accent:#4d82f3;--accent-ink:#ffffff;--ok-bg:#143022;--ok-ink:#7be0a3;--wait-bg:#302410;--wait-ink:#f6c26b;--pill:#232b39}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;padding:40px 20px}
+.wrap{max-width:620px;margin:0 auto}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:28px;box-shadow:0 10px 30px rgba(0,0,0,.05)}
+h1{margin:0 0 6px;font-size:21px;font-weight:650}
+.sub{margin:0 0 20px;color:var(--muted);font-size:14px}
+.banner{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border-radius:12px;font-size:14px;font-weight:600;margin-bottom:20px;background:var(--wait-bg);color:var(--wait-ink)}
+.banner.ok{background:var(--ok-bg);color:var(--ok-ink)}
+.step{border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin-bottom:14px}
+.step-title{font-weight:650;margin-bottom:6px;display:flex;align-items:center;gap:8px}
+.num{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:50%;background:var(--accent);color:var(--accent-ink);font-size:12px;font-weight:700;flex-shrink:0}
+.step p{margin:0;color:var(--muted);font-size:13.5px}
+.row{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-top:12px}
+code{background:var(--pill);padding:5px 10px;border-radius:8px;font:600 13px ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--ink);user-select:all}
+button,a.btn{display:inline-flex;align-items:center;justify-content:center;height:36px;padding:0 15px;border-radius:10px;border:1px solid var(--line);background:var(--pill);color:var(--ink);font:600 13.5px inherit;cursor:pointer;text-decoration:none}
+button.primary,a.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+.hint{font-size:12.5px;color:var(--muted);margin-top:14px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <main class="card">
+    <h1>连接 Orbis Gemini Web 扩展</h1>
+    <p class="sub">只需一次本地加载，扩展将自动读取配对配置，无需手动填写端口或密钥。</p>
+    <div id="banner" class="banner">
+      <span id="statusText">正在等待浏览器扩展加载…</span>
+      <a id="openGemini" class="btn primary" href="https://gemini.google.com/app" style="display:none">打开 Gemini 网页</a>
+    </div>
+    <section class="step">
+      <div class="step-title"><span class="num">1</span><span>打开 <span id="browserName">${initial.label}</span> 扩展页并开启「开发者模式」</span></div>
+      <p>点击上方浏览器地址栏粘贴（<span id="pasteKey">Ctrl+V</span>）并回车，打开页面右上角的<strong>开发者模式</strong>开关。</p>
+      <div class="row">
+        <code id="extUrl">${initial.extensionsUrl}</code>
+        <button id="copyBtn" type="button">复制扩展页地址</button>
+      </div>
+    </section>
+    <section class="step">
+      <div class="step-title"><span class="num">2</span><span>直接拖入已高亮的 <code>chrome-extension</code> 文件夹</span></div>
+      <p>在 Orbis Host 点击「定位扩展文件夹」，把文件管理器中已选中的 <code>chrome-extension</code> 文件夹<strong>直接拖进扩展管理页面</strong>即可完成连接。</p>
+    </section>
+    <p class="hint">若通过「加载已解压的扩展程序」按钮选择，可在 Orbis Host 点击「复制文件夹路径」后直接粘贴到系统文件框地址栏。</p>
+  </main>
+</div>
+<script>
+(() => {
+  const init = ${initialJson};
+  const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
+  document.getElementById("pasteKey").textContent = isMac ? "⌘L 后按 ⌘V" : "Ctrl+L 后按 Ctrl+V";
+  function applyBrowser(label, url) {
+    document.getElementById("browserName").textContent = label;
+    document.getElementById("extUrl").textContent = url;
+  }
+  if (!init.explicit) {
+    const ua = navigator.userAgent || "";
+    if (/\\bEdg\\//i.test(ua)) applyBrowser("Microsoft Edge", "edge://extensions");
+    else if (navigator.brave && typeof navigator.brave.isBrave === "function") {
+      Promise.resolve(navigator.brave.isBrave()).then(ok => { if (ok) applyBrowser("Brave", "brave://extensions"); }).catch(() => {});
+    }
+  }
+  const copyBtn = document.getElementById("copyBtn");
+  copyBtn.addEventListener("click", async () => {
+    const target = document.getElementById("extUrl").textContent || "chrome://extensions";
+    try {
+      await navigator.clipboard.writeText(target);
+      copyBtn.textContent = "已复制";
+      setTimeout(() => { copyBtn.textContent = "复制扩展页地址"; }, 1600);
+    } catch (_) {}
+  });
+  async function pollStatus() {
+    try {
+      const res = await fetch("/api/setup-status", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && data.connected) {
+        const banner = document.getElementById("banner");
+        banner.classList.add("ok");
+        document.getElementById("statusText").textContent = "浏览器扩展已成功连接 Orbis Host";
+        document.getElementById("openGemini").style.display = "inline-flex";
+        return;
+      }
+    } catch (_) {}
+    setTimeout(pollStatus, 700);
+  }
+  void pollStatus();
+})();
+</script>
+</body>
+</html>`;
+}
+
+function isSafeLoopbackSetupRequest(req: IncomingMessage, port: number): boolean {
+  if (req.method !== "GET" || !isLoopbackHost(req.headers.host, port)) return false;
+  const origin = req.headers.origin;
+  if (
+    origin !== undefined &&
+    origin !== `http://127.0.0.1:${port}` &&
+    origin !== `http://localhost:${port}`
+  ) {
+    return false;
+  }
+  const fetchSite = req.headers["sec-fetch-site"];
+  if (typeof fetchSite === "string" && fetchSite !== "none" && fetchSite !== "same-origin") {
+    return false;
+  }
+  return true;
+}
+
 function resultFor(task: MutableTask, status: GeminiWebBridgeTaskResult["status"], fields: Partial<GeminiWebBridgeTaskResult> = {}): GeminiWebBridgeTaskResult {
   return {
     id: task.id,
@@ -225,6 +355,12 @@ export class GeminiWebBridge {
   #token = "";
   #boundPort = 0;
   #heartbeat: GeminiWebExtensionHeartbeat | undefined;
+  #hasEverPaired = false;
+  #lastPairedBrowser: GeminiWebBrowserKind | undefined;
+  #persistedPaired = false;
+  #persistedBrowserKind: GeminiWebBrowserKind | undefined;
+  #persistBrowserChain: Promise<void> = Promise.resolve();
+  #pendingWarmup: { url: string; expiresAt: number } | undefined;
   #stopped = false;
 
   constructor(options: GeminiWebBridgeOptions) { this.#options = options; }
@@ -232,6 +368,10 @@ export class GeminiWebBridge {
   get port(): number { return this.#boundPort; }
   get token(): string { return this.#token; }
   get baseUrl(): string { return `http://127.0.0.1:${this.#boundPort}`; }
+  get hasEverPaired(): boolean { return this.#hasEverPaired || this.#heartbeat !== undefined; }
+  get lastPairedBrowserKind(): GeminiWebBrowserKind | undefined {
+    return this.extensionHeartbeat?.browserKind ?? this.#heartbeat?.browserKind ?? this.#lastPairedBrowser;
+  }
   get extensionHeartbeat(): GeminiWebExtensionHeartbeat | undefined {
     if (!this.#heartbeat || Date.now() - this.#heartbeat.at > 35_000) return undefined;
     return this.#heartbeat;
@@ -247,6 +387,24 @@ export class GeminiWebBridge {
     const root = join(this.#options.stateDir, "gemini-web");
     await mkdir(root, { recursive: true, mode: 0o700 });
     await chmod(root, 0o700);
+    try {
+      const storedBrowser = JSON.parse(await readFile(join(root, "last-browser.json"), "utf8")) as Record<string, unknown>;
+      if (storedBrowser && typeof storedBrowser === "object") {
+        if (storedBrowser.paired === true) {
+          this.#hasEverPaired = true;
+          this.#persistedPaired = true;
+        }
+        const savedKind = typeof storedBrowser.browserKind === "string" ? storedBrowser.browserKind.trim().toLowerCase() : "";
+        if (isGeminiWebBrowserKind(savedKind)) {
+          this.#lastPairedBrowser = savedKind;
+          this.#persistedBrowserKind = savedKind;
+          this.#hasEverPaired = true;
+          this.#persistedPaired = true;
+        }
+      }
+    } catch {
+      // No saved browser pairing yet.
+    }
     const tokenPath = join(root, "token.txt");
     try {
       const stored = (await readFile(tokenPath, "utf8")).trim();
@@ -300,6 +458,7 @@ export class GeminiWebBridge {
 
   async stop(): Promise<void> {
     this.#stopped = true;
+    this.#pendingWarmup = undefined;
     for (const task of this.#tasks.values()) {
       if (task.status === "queued" || task.status === "running") this.#settle(task, "cancelled", { errorCode: "host_stopped", errorMessage: "Gemini Web bridge stopped" });
     }
@@ -310,6 +469,64 @@ export class GeminiWebBridge {
     this.#heartbeat = undefined;
     this.#options.onHeartbeat?.(undefined);
     if (server) await new Promise<void>(resolve => server.close(() => resolve()));
+    await this.#persistBrowserChain.catch(() => undefined);
+  }
+
+  requestTabWarmup(rawUrl = "https://gemini.google.com/app"): void {
+    if (this.#stopped) return;
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== "https:" || parsed.hostname !== "gemini.google.com" || parsed.username || parsed.password) return;
+      this.#pendingWarmup = { url: parsed.toString(), expiresAt: Date.now() + 30_000 };
+    } catch {
+      // Ignore malformed URL.
+    }
+  }
+
+  #recordPairedBrowser(browserKind: GeminiWebBrowserKind | undefined): void {
+    if (this.#stopped) return;
+    this.#hasEverPaired = true;
+    if (browserKind !== undefined) this.#lastPairedBrowser = browserKind;
+    const desiredKind = this.#lastPairedBrowser;
+    if (this.#persistedPaired && desiredKind === this.#persistedBrowserKind) return;
+    const root = join(this.#options.stateDir, "gemini-web");
+    const targetPath = join(root, "last-browser.json");
+    this.#persistBrowserChain = this.#persistBrowserChain
+      .catch(() => undefined)
+      .then(async () => {
+        if (this.#stopped) return;
+        const currentDesiredKind = this.#lastPairedBrowser;
+        if (this.#persistedPaired && currentDesiredKind === this.#persistedBrowserKind) return;
+        const payload = JSON.stringify({
+          paired: true,
+          ...(currentDesiredKind ? { browserKind: currentDesiredKind } : {}),
+          updatedAt: Date.now(),
+        }) + "\n";
+        const temporary = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
+        const retryCodes = new Set(["EPERM", "EACCES", "EBUSY"]);
+        try {
+          await writeFile(temporary, payload, { encoding: "utf8", mode: 0o600 });
+          await chmod(temporary, 0o600).catch(() => undefined);
+          for (let attempt = 0; ; attempt++) {
+            if (this.#stopped) {
+              await rm(temporary, { force: true }).catch(() => undefined);
+              return;
+            }
+            try {
+              await rename(temporary, targetPath);
+              this.#persistedPaired = true;
+              this.#persistedBrowserKind = currentDesiredKind;
+              break;
+            } catch (error) {
+              const code = (error as NodeJS.ErrnoException | undefined)?.code ?? "";
+              if (!retryCodes.has(code) || attempt >= 4) throw error;
+              await new Promise(resolveDelay => setTimeout(resolveDelay, 20 * (attempt + 1)));
+            }
+          }
+        } catch {
+          await rm(temporary, { force: true }).catch(() => undefined);
+        }
+      });
   }
 
   createTask(input: GeminiWebBridgeTaskInput): GeminiWebBridgeTaskHandle {
@@ -440,15 +657,72 @@ export class GeminiWebBridge {
   }
 
   async #handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const rawUrl = req.url ?? "/";
+    if (rawUrl.length <= 4096) {
+      let parsedPublic: URL | undefined;
+      try {
+        parsedPublic = new URL(rawUrl, this.baseUrl);
+      } catch {
+        parsedPublic = undefined;
+      }
+      if (
+        parsedPublic &&
+        !parsedPublic.username &&
+        !parsedPublic.password &&
+        parsedPublic.hostname === "127.0.0.1" &&
+        (parsedPublic.pathname === "/setup" || parsedPublic.pathname === "/api/setup-status")
+      ) {
+        if (!isSafeLoopbackSetupRequest(req, this.#boundPort)) {
+          req.socket.destroy();
+          return;
+        }
+        if (parsedPublic.pathname === "/setup") {
+          const browserParam = (parsedPublic.searchParams.get("browser") ?? "").trim().toLowerCase();
+          const requestedBrowser = isGeminiWebBrowserKind(browserParam) ? browserParam : undefined;
+          const html = renderSetupGuideHtml(requestedBrowser);
+          res.writeHead(200, {
+            "content-type": "text/html; charset=utf-8",
+            "content-length": String(Buffer.byteLength(html)),
+            "cache-control": "no-store",
+            "x-frame-options": "DENY",
+            "cross-origin-resource-policy": "same-origin",
+            "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+          });
+          res.end(html);
+          return;
+        }
+        const hb = this.extensionHeartbeat;
+        const payload = JSON.stringify({
+          ok: true,
+          connected: hb !== undefined,
+          hasGeminiTab: hb?.hasGeminiTab === true,
+          browserKind: hb?.browserKind ?? null,
+        });
+        res.writeHead(200, {
+          "content-type": "application/json; charset=utf-8",
+          "content-length": String(Buffer.byteLength(payload)),
+          "cache-control": "no-store",
+          "x-frame-options": "DENY",
+          "cross-origin-resource-policy": "same-origin",
+        });
+        res.end(payload);
+        return;
+      }
+    }
     const origin = this.#auth(req, res);
     if (req.socket.destroyed || req.method === "OPTIONS") return;
     try {
-      const rawUrl = req.url ?? "/";
       if (rawUrl.length > 4096) { reply(res, 414, { error: "url_too_long" }, origin); return; }
       const url = new URL(rawUrl, this.baseUrl);
       if (url.username || url.password || url.hostname !== "127.0.0.1") { req.socket.destroy(); return; }
       if (req.method === "GET" && url.pathname === "/api/status") {
-        reply(res, 200, { ok: true, service: "gemini-web-bridge", port: this.#boundPort, extensionOnline: this.extensionHeartbeat !== undefined }, origin);
+        reply(res, 200, {
+          ok: true,
+          service: "gemini-web-bridge",
+          port: this.#boundPort,
+          extensionOnline: this.extensionHeartbeat !== undefined,
+          expectedExtensionVersion: GEMINI_WEB_EXTENSION_VERSION,
+        }, origin);
         return;
       }
       if (req.method === "GET" && url.pathname === "/api/ext/context") {
@@ -521,13 +795,17 @@ export class GeminiWebBridge {
           : (this.#heartbeat?.availableMcps ?? []);
         const parsedModels = parseAvailableModels(body.availableModels);
         const availableModels = parsedModels.length > 0 ? parsedModels : (this.#heartbeat?.availableModels ?? []);
+        const userAgent = typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : undefined;
+        const browserKind = parseGeminiWebBrowserKind(body.browserKind, userAgent) ?? this.#heartbeat?.browserKind;
         const heartbeat: GeminiWebExtensionHeartbeat = {
           at: Date.now(), activeTabs, hasGeminiTab, activeChatUrls, availableMcps,
           ...(availableModels.length > 0 ? { availableModels } : {}),
+          ...(browserKind ? { browserKind } : {}),
           blockedReason: text(body.blockedReason, 128) ?? "", account: text(body.account, 256) ?? "",
           extensionVersion: text(body.extensionVersion, 64) ?? "",
         };
         this.#setHeartbeat(heartbeat);
+        this.#recordPairedBrowser(browserKind);
         let task: MutableTask | undefined;
         while (this.#queue.length > 0 && !task) {
           const id = this.#queue.shift();
@@ -535,6 +813,7 @@ export class GeminiWebBridge {
           if (queued?.status === "queued" && !queued.cancelRequested) task = queued;
         }
         if (task) {
+          this.#pendingWarmup = undefined;
           task.status = "running";
           clearTimeout(task.timer);
           const runningGraceMs = Math.min(15_000, Math.max(1_000, Math.floor((task.input.timeoutMs ?? 300_000) * 0.5)));
@@ -546,6 +825,15 @@ export class GeminiWebBridge {
             }
           }, (task.input.timeoutMs ?? 300_000) + runningGraceMs);
           task.timer.unref();
+        }
+        let warmupUrl: string | undefined;
+        if (hasGeminiTab) {
+          this.#pendingWarmup = undefined;
+        } else if (!task && !heartbeat.blockedReason && this.#pendingWarmup) {
+          if (Date.now() <= this.#pendingWarmup.expiresAt) {
+            warmupUrl = this.#pendingWarmup.url;
+          }
+          this.#pendingWarmup = undefined;
         }
         this.#pruneTasks();
         const cancelTaskIds = [...new Set([
@@ -564,6 +852,8 @@ export class GeminiWebBridge {
             refs: (task.input.refs ?? []).map(ref => ({ idx: ref.idx, name: ref.name, mime: ref.mime })),
           } : null,
           cancelTaskIds,
+          expectedExtensionVersion: GEMINI_WEB_EXTENSION_VERSION,
+          ...(warmupUrl ? { warmupUrl } : {}),
         }, origin);
         return;
       }
@@ -689,18 +979,23 @@ export class GeminiWebBridge {
   }
 }
 
-/** Launches a Gemini URL in the platform browser without a shell-interpolated URL. */
-export async function openChromeTab(url: string, platform: NodeJS.Platform = process.platform): Promise<void> {
-  const parsed = new URL(url);
-  if (parsed.protocol !== "https:" || parsed.hostname !== "gemini.google.com") throw new Error("unsupported_gemini_url");
-  if (platform === "darwin") {
-    try { await execFileAsync("open", ["-a", "Google Chrome", parsed.toString()], { timeout: 5000 }); }
-    catch { await execFileAsync("open", [parsed.toString()], { timeout: 5000 }); }
-    return;
-  }
-  if (platform === "win32") {
-    await execFileAsync("cmd", ["/c", "start", "", "chrome", parsed.toString()], { windowsHide: true, timeout: 5000 });
-    return;
-  }
-  await execFileAsync("xdg-open", [parsed.toString()], { timeout: 5000 });
+/** Launches a Gemini or local setup URL in the detected or specified Chromium browser without a shell-interpolated URL. */
+export async function openChromeTab(
+  url: string,
+  platformOrOptions:
+    | NodeJS.Platform
+    | {
+        readonly platform?: NodeJS.Platform | undefined;
+        readonly browserKind?: GeminiWebBrowserKind | undefined;
+        readonly allowLocalSetupUrl?: boolean | undefined;
+      } = process.platform,
+): Promise<GeminiWebBrowserKind> {
+  const options = typeof platformOrOptions === "string"
+    ? { platform: platformOrOptions }
+    : platformOrOptions;
+  return openChromiumBrowserUrl(url, {
+    ...(options.browserKind ? { browserKind: options.browserKind } : {}),
+    ...(options.allowLocalSetupUrl ? { allowLocalSetupUrl: options.allowLocalSetupUrl } : {}),
+    ...(options.platform ? { deps: { platform: options.platform } } : {}),
+  });
 }

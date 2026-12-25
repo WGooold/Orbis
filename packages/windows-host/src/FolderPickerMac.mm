@@ -35,3 +35,14 @@ QStringList pickMacDirectoriesModal(const QString &title, const QString &initial
         return result;
     }
 }
+
+bool revealInMacFinder(const QString &path) {
+    @autoreleasepool {
+        const QString trimmed = path.trimmed();
+        if (trimmed.isEmpty()) return false;
+        NSURL *url = [NSURL fileURLWithPath:trimmed.toNSString()];
+        if (!url) return false;
+        [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[url]];
+        return true;
+    }
+}

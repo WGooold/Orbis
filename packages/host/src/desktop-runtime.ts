@@ -66,6 +66,13 @@ import { agyEnvironmentKey } from "./agy-credential.js";
 import { queryAgySubscriptionQuota, queryAgySubscriptionQuotaFromTokenSource } from "./agy-usage.js";
 import { AgyRuntime } from "./agy-runtime.js";
 import { AgyDesktopRuntime } from "./agy-desktop-runtime.js";
+import {
+  detectInstalledChromiumBrowsers,
+  geminiWebBrowserDescriptor,
+  isGeminiWebBrowserKind,
+  type GeminiWebBrowserDescriptor,
+  type GeminiWebBrowserDetection,
+} from "./gemini-web-browser.js";
 import { openChromeTab } from "./gemini-web-bridge.js";
 import { GeminiWebRuntime } from "./gemini-web-runtime.js";
 import type { GeminiWebRuntimeController } from "./gemini-web-types.js";
@@ -282,6 +289,8 @@ export class DesktopRuntime {
   #dshDesktopRuntime: DshRuntime | undefined;
   #agyDesktopRuntime: AgyDesktopRuntime | undefined;
   #geminiWebRuntime: GeminiWebRuntimeController | undefined;
+  #geminiWebBrowsers: GeminiWebBrowserDetection | undefined;
+  #geminiWebBrowsersPending: Promise<void> | undefined;
   /** Host UI open of DeepSeek Desktop (DSH-DESKTOP-09); independent of the Relay connection. */
   #dshDesktopOpening: Promise<void> | undefined;
   #dshDesktopOpenAbort: AbortController | undefined;
@@ -1734,13 +1743,13 @@ export class DesktopRuntime {
             });
             rt.onStatusChange = nextStatus => {
               if (this.#desired !== settings || this.#geminiWebRuntime !== rt || !this.#agentEnablement.allows("geminiWeb")) return;
-              this.#emit({ event: "geminiWeb", status: nextStatus });
+              this.#emitDesktopGeminiWebStatus(rt, nextStatus);
               service.announceGeminiWebStatus();
             };
             this.#geminiWebRuntime = rt;
             queueMicrotask(() => {
               if (this.#geminiWebRuntime === rt && this.#agentEnablement.allows("geminiWeb")) {
-                this.#emit({ event: "geminiWeb", status: rt.status() });
+                this.#emitDesktopGeminiWebStatus(rt, rt.status());
               }
             });
             return rt;
@@ -3285,9 +3294,11 @@ export class DesktopRuntime {
       if (mode !== "setup") throw new Error("未知打开方式");
       requireCurrent();
       if (this.#geminiWebRuntime) {
-        await this.#geminiWebRuntime.openGeminiWebTab();
+        await this.#geminiWebRuntime.openGeminiWebTab(this.#geminiWebBrowsers?.preferredBrowser);
       } else {
-        await openChromeTab("https://gemini.google.com/app");
+        await openChromeTab("https://gemini.google.com/app", {
+          ...(this.#geminiWebBrowsers?.preferredBrowser ? { browserKind: this.#geminiWebBrowsers.preferredBrowser } : {}),
+        });
       }
       return;
     }
@@ -3325,6 +3336,64 @@ export class DesktopRuntime {
       throw new Error("无法打开终端界面，请重试");
     }
   }
+  #emitDesktopGeminiWebStatus(
+    rt: GeminiWebRuntimeController,
+    baseStatus: ReturnType<GeminiWebRuntimeController["status"]>,
+  ): void {
+    const connectedBrowser = rt.connectedBrowserKind?.();
+    const pairedBrowser = rt.pairedBrowserKind?.();
+    const detected = this.#geminiWebBrowsers;
+    const preferredBrowser = connectedBrowser ?? pairedBrowser ?? detected?.preferredBrowser;
+    this.#emit({
+      event: "geminiWeb",
+      status: {
+        ...baseStatus,
+        ...(connectedBrowser ? { connectedBrowser } : {}),
+        ...(preferredBrowser ? { preferredBrowser } : {}),
+        ...(detected ? { browsers: detected.browsers } : {}),
+      },
+    });
+    if (!detected && !this.#geminiWebBrowsersPending) {
+      this.#geminiWebBrowsersPending = detectInstalledChromiumBrowsers()
+        .then(found => {
+          this.#geminiWebBrowsers = found;
+          if (this.#geminiWebRuntime === rt && this.#agentEnablement.allows("geminiWeb")) {
+            this.#emitDesktopGeminiWebStatus(rt, rt.status());
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          this.#geminiWebBrowsersPending = undefined;
+        });
+    }
+  }
+
+  async openGeminiWebSetup(rawBrowser?: string): Promise<GeminiWebBrowserDescriptor> {
+    if (this.#qa) throw new Error("QA Host 不打开正式 Agent 会话");
+    await this.#requireAgentEnabled("geminiWeb");
+    const lease = this.#agentEnablement.lease("geminiWeb");
+    const settings = this.#desired;
+    const generation = this.#lifecycleGeneration;
+    const runtime = this.#geminiWebRuntime;
+    if (!settings || !runtime?.openExtensionSetup) {
+      throw new Error("请先启动 Host，再连接 Gemini Web 浏览器扩展");
+    }
+    const requireCurrent = (): void => {
+      if (!lease?.isCurrent()) throw new Error("Gemini Web 已停用");
+      if (this.#desired !== settings || this.#lifecycleGeneration !== generation || this.#geminiWebRuntime !== runtime) {
+        throw new Error("Host 已暂停，已取消打开浏览器扩展引导");
+      }
+    };
+    const detected = await detectInstalledChromiumBrowsers();
+    requireCurrent();
+    this.#geminiWebBrowsers = detected;
+    const cleaned = typeof rawBrowser === "string" ? rawBrowser.trim().toLowerCase() : "";
+    const requested = isGeminiWebBrowserKind(cleaned) ? cleaned : undefined;
+    const target = requested ?? runtime.connectedBrowserKind?.() ?? runtime.pairedBrowserKind?.() ?? detected.preferredBrowser;
+    const launched = await runtime.openExtensionSetup(target);
+    return geminiWebBrowserDescriptor(launched ?? target);
+  }
+
   async openProvider(kind: string, id: string, cwd?: string): Promise<void> {
     // Validate before switching providers: a cancelled or stale workspace must not change configuration.
     if (kind === "pi" || kind === "codex") await terminalWorkspace(cwd);

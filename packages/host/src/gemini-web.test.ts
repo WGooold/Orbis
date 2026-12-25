@@ -6,8 +6,14 @@ import { runInNewContext } from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ToolContentStore } from "@orbis/runtime-bridge";
 import { RUNTIME_VIEW_CLOSE_CAPABILITY, type RuntimeEvent, type ToolContentReadRequest, type ToolContentLocator } from "@orbis/protocol";
+import {
+  clearGeminiWebBrowserCache,
+  detectInstalledChromiumBrowsers,
+  openChromiumBrowserUrl,
+  parseGeminiWebBrowserKind,
+} from "./gemini-web-browser.js";
 import { GeminiWebBridge } from "./gemini-web-bridge.js";
-import { materializeGeminiWebExtension } from "./gemini-web-extension.js";
+import { GEMINI_WEB_EXTENSION_VERSION, materializeGeminiWebExtension } from "./gemini-web-extension.js";
 import { GeminiWebRuntime } from "./gemini-web-runtime.js";
 import { GeminiWebSessionStore } from "./gemini-web-store.js";
 import { defaultComputerMcpHandle, GEMINI_WEB_MCP_SETTING, GEMINI_WEB_MODE_SETTING } from "./gemini-web-types.js";
@@ -1197,11 +1203,11 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     expect(ctx.recentWorkspaces).toContain(wsGood);
     expect(ctx.recentWorkspaces).not.toContain(wsDead);
 
-    // 4. Verify v1.4.0 materialized extension contains native inline composer toolbar, M3 SVG icons, portal menu, modal picker, and zero emoji chrome
+    // 4. Verify materialized extension contains native inline composer toolbar, M3 SVG icons, portal menu, modal picker, and zero emoji chrome
     const extDir = runtime.extensionDirectory();
     const manifestRaw = JSON.parse(await readFile(join(extDir, "manifest.json"), "utf8")) as { version: string };
     const contentJs = await readFile(join(extDir, "content.js"), "utf8");
-    expect(manifestRaw.version).toBe("1.4.0");
+    expect(manifestRaw.version).toBe(GEMINI_WEB_EXTENSION_VERSION);
     expect(contentJs).toContain("tryDismissOnboardingGate");
     expect(contentJs).toContain("findNativeChatTaskButtons");
     expect(contentJs).toContain("ensureComposerForMode");
@@ -2065,5 +2071,480 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     expect(generating).toBe(false);
     expect(clicks).toEqual(["primary-stop", "confirm-stop"]);
     stopBridge.dispose();
+  });
+
+  it("detects installed and default Chromium browsers across Windows, macOS, and Linux and routes URLs safely", async () => {
+    clearGeminiWebBrowserCache();
+    expect(parseGeminiWebBrowserKind(undefined, "Mozilla/5.0 Chrome/138.0.0.0 Safari/537.36 Edg/138.0.0.0")).toBe("edge");
+    expect(parseGeminiWebBrowserKind("brave", "Mozilla/5.0 Chrome/138.0.0.0")).toBe("brave");
+    expect(parseGeminiWebBrowserKind(undefined, "Mozilla/5.0 Chrome/138.0.0.0 Safari/537.36")).toBe("chrome");
+
+    // 1. Clean Windows 11 PC with Microsoft Edge only (no Chrome installed)
+    const edgeExe = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+    const winEdgeOnly = await detectInstalledChromiumBrowsers({
+      platform: "win32",
+      env: { PROGRAMFILES: "C:\\Program Files", "PROGRAMFILES(X86)": "C:\\Program Files (x86)", LOCALAPPDATA: "C:\\Users\\demo\\AppData\\Local" },
+      homeDir: "C:\\Users\\demo",
+      pathExists: async p => p.replace(/\//gu, "\\") === edgeExe,
+      listDir: async () => [],
+      runCommand: async () => "    ProgId    REG_SZ    MSEdgeHTM\r\n",
+    });
+    expect(winEdgeOnly.preferredBrowser).toBe("edge");
+    expect(winEdgeOnly.browsers[0]).toMatchObject({ kind: "edge", label: "Microsoft Edge", extensionsUrl: "edge://extensions" });
+
+    // 2. Windows 11 PC with BOTH Chrome and Edge where Edge is user's default browser
+    const chromeExe = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+    const winBothEdgeDefault = await detectInstalledChromiumBrowsers({
+      platform: "win32",
+      env: { PROGRAMFILES: "C:\\Program Files", "PROGRAMFILES(X86)": "C:\\Program Files (x86)", LOCALAPPDATA: "C:\\Users\\demo\\AppData\\Local" },
+      homeDir: "C:\\Users\\demo",
+      pathExists: async p => [edgeExe, chromeExe].includes(p.replace(/\//gu, "\\")),
+      listDir: async () => [],
+      runCommand: async () => "    ProgId    REG_SZ    MSEdgeHTM\r\n",
+    });
+    expect(winBothEdgeDefault.preferredBrowser).toBe("edge");
+    expect(winBothEdgeDefault.browsers.map(b => b.kind)).toEqual(["edge", "chrome"]);
+
+    // Launch setup URL in Edge on Windows without shell interpolation
+    const launchedCalls: Array<{ file: string; args: readonly string[] }> = [];
+    const launchedKind = await openChromiumBrowserUrl("http://127.0.0.1:19450/setup?browser=edge", {
+      browserKind: "edge",
+      allowLocalSetupUrl: true,
+      deps: {
+        platform: "win32",
+        env: { PROGRAMFILES: "C:\\Program Files", "PROGRAMFILES(X86)": "C:\\Program Files (x86)", LOCALAPPDATA: "C:\\Users\\demo\\AppData\\Local" },
+        homeDir: "C:\\Users\\demo",
+        pathExists: async p => [edgeExe, chromeExe].includes(p.replace(/\//gu, "\\")),
+        listDir: async () => [],
+        runCommand: async () => "    ProgId    REG_SZ    ChromeHTML\r\n",
+        execLauncher: async (file, args) => { launchedCalls.push({ file, args }); },
+      },
+    });
+    expect(launchedKind).toBe("edge");
+    expect(launchedCalls).toHaveLength(1);
+    expect(launchedCalls[0]?.file.replace(/\//gu, "\\")).toBe(edgeExe);
+    expect(launchedCalls[0]?.args).toEqual(["http://127.0.0.1:19450/setup?browser=edge"]);
+
+    // Reject local setup URL when allowLocalSetupUrl is omitted/false, and reject arbitrary external URLs
+    await expect(openChromiumBrowserUrl("http://127.0.0.1:19450/setup")).rejects.toThrow("unsupported_gemini_url");
+    await expect(openChromiumBrowserUrl("https://evil.example/app", { allowLocalSetupUrl: true })).rejects.toThrow("unsupported_gemini_url");
+
+    // 3. macOS with Chrome and Arc where Arc is LaunchServices default HTTPS handler
+    const macArcDefault = await detectInstalledChromiumBrowsers({
+      platform: "darwin",
+      homeDir: "/Users/demo",
+      pathExists: async p => [
+        "/Applications/Google Chrome.app",
+        "/Applications/Arc.app",
+        "/Users/demo/Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist",
+      ].includes(p),
+      runCommand: async () => JSON.stringify({
+        LSHandlers: [{ LSHandlerURLScheme: "https", LSHandlerRoleAll: "company.thebrowser.browser" }],
+      }),
+    });
+    expect(macArcDefault.preferredBrowser).toBe("arc");
+    expect(macArcDefault.browsers.map(b => b.kind)).toEqual(["arc", "chrome"]);
+
+    // 4. Linux discovers Snap Chromium (/snap/bin/chromium) even when env.PATH is minimal, and falls back when first launcher fails
+    const linuxSnap = await detectInstalledChromiumBrowsers({
+      platform: "linux",
+      env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
+      homeDir: "/home/demo",
+      pathExists: async p => p === "/snap/bin/chromium" || p === "/usr/bin/google-chrome",
+      runCommand: async () => "chromium_chromium.desktop\n",
+    });
+    expect(linuxSnap.preferredBrowser).toBe("chromium");
+    expect(linuxSnap.browsers.map(b => b.kind)).toEqual(["chromium", "chrome"]);
+
+    const fallbackKind = await openChromiumBrowserUrl("http://127.0.0.1:19450/setup?browser=chromium", {
+      browserKind: "chromium",
+      allowLocalSetupUrl: true,
+      deps: {
+        platform: "linux",
+        env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
+        homeDir: "/home/demo",
+        pathExists: async p => p === "/snap/bin/chromium" || p === "/usr/bin/google-chrome",
+        runCommand: async () => "chromium_chromium.desktop\n",
+        execLauncher: async file => {
+          if (file === "/snap/bin/chromium") throw new Error("snap_sandbox_unavailable");
+        },
+      },
+    });
+    expect(fallbackKind).toBe("chrome");
+  });
+
+  it("serves zero-secret loopback /setup guide, blocks cross-site probes, and routes openGeminiWebTab to connected browser", async () => {
+    const stateDir = await temporaryDirectory();
+    const launched: Array<{ url: string; browserKind?: string; allowLocalSetupUrl?: boolean }> = [];
+    const runtime = new GeminiWebRuntime({
+      stateDir,
+      autoLaunchChrome: false,
+      launchChromeTab: async (url, opts) => {
+        launched.push({
+          url,
+          ...(opts?.browserKind ? { browserKind: opts.browserKind } : {}),
+          ...(opts?.allowLocalSetupUrl ? { allowLocalSetupUrl: opts.allowLocalSetupUrl } : {}),
+        });
+      },
+    });
+    runtimes.push(runtime);
+    await runtime.start();
+    const status0 = runtime.status();
+    expect(status0.state).toBe("waitingExtension");
+    expect(status0.reason).not.toContain(stateDir);
+    const port = status0.port!;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const cfgRaw = JSON.parse(await readFile(join(runtime.extensionDirectory(), "bridge-config.json"), "utf8")) as { token: string };
+
+    // 1. Setup page renders Edge guidance with zero token or filesystem path leakage
+    const setupRes = await fetch(`${baseUrl}/setup?browser=edge`);
+    expect(setupRes.status).toBe(200);
+    expect(setupRes.headers.get("x-frame-options")).toBe("DENY");
+    expect(setupRes.headers.get("cross-origin-resource-policy")).toBe("same-origin");
+    const setupHtml = await setupRes.text();
+    expect(setupHtml).toContain("Microsoft Edge");
+    expect(setupHtml).toContain("edge://extensions");
+    expect(setupHtml).not.toContain(cfgRaw.token);
+    expect(setupHtml).not.toContain(stateDir);
+
+    const statusBefore = await (await fetch(`${baseUrl}/api/setup-status`)).json() as { connected: boolean; browserKind: string | null };
+    expect(statusBefore).toEqual({ ok: true, connected: false, hasGeminiTab: false, browserKind: null });
+
+    // 2. Cross-site Origin or Sec-Fetch-Site probes to /api/setup-status must destroy socket without HTTP response
+    await expect(new Promise<number>((resolve, reject) => {
+      const req = httpRequest(`${baseUrl}/api/setup-status`, {
+        method: "GET",
+        headers: { Origin: "https://evil.example", "Sec-Fetch-Site": "cross-site" },
+      }, res => resolve(res.statusCode ?? 0));
+      req.on("error", reject);
+      req.end();
+    })).rejects.toThrow();
+
+    // 3. openExtensionSetup launches loopback /setup?browser=edge in requested browser
+    await runtime.openExtensionSetup("edge");
+    expect(launched).toContainEqual({
+      url: `${baseUrl}/setup?browser=edge`,
+      browserKind: "edge",
+      allowLocalSetupUrl: true,
+    });
+
+    // 4. Edge MV3 worker connects -> status reflects Edge and openGeminiWebTab routes to Edge automatically
+    await fetch(`${baseUrl}/api/ext/poll`, {
+      method: "POST",
+      headers: {
+        "X-Bridge-Token": cfgRaw.token,
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/138.0.0.0 Safari/537.36 Edg/138.0.0.0",
+      },
+      body: JSON.stringify({
+        activeTabs: 1,
+        hasGeminiTab: true,
+        activeChatUrls: [CHAT_URL],
+        extensionVersion: GEMINI_WEB_EXTENSION_VERSION,
+      }),
+    });
+    expect(runtime.connectedBrowserKind()).toBe("edge");
+    expect(runtime.status()).toMatchObject({
+      state: "attached",
+      reason: "已连接 Edge Gemini 网页",
+    });
+    const statusAfter = await (await fetch(`${baseUrl}/api/setup-status`)).json() as { connected: boolean; hasGeminiTab: boolean; browserKind: string | null };
+    expect(statusAfter).toEqual({ ok: true, connected: true, hasGeminiTab: true, browserKind: "edge" });
+
+    launched.length = 0;
+    await runtime.openGeminiWebTab("chrome");
+    expect(launched).toEqual([{ url: "https://gemini.google.com/app", browserKind: "edge" }]);
+  });
+
+  it("silently hot-reloads idle unpacked MV3 worker on Host upgrade while preventing reload loops on stale copied folders", async () => {
+    const stateDir = await temporaryDirectory();
+    const bridge = new GeminiWebBridge({ stateDir });
+    bridges.push(bridge);
+    await bridge.start();
+    const extensionDirectory = await materializeGeminiWebExtension(stateDir, {
+      serverUrl: bridge.baseUrl,
+      token: bridge.token,
+    });
+    const backgroundSource = await readFile(join(extensionDirectory, "background.js"), "utf8");
+
+    async function runWorkerSimulation(options: {
+      loadedVersion: string;
+      diskManifestVersion: string;
+      override?: boolean;
+    }): Promise<{ reloads: number; polls: number; stored: Record<string, unknown> }> {
+      let reloads = 0;
+      let polls = 0;
+      const stored: Record<string, unknown> = options.override
+        ? { serverUrl: bridge.baseUrl, token: bridge.token }
+        : {};
+      let suspendWorker: (() => void) | undefined;
+      const noopEvent = { addListener: () => undefined };
+      const chromeApi = {
+        runtime: {
+          getURL: (path: string) => `chrome-extension://${"b".repeat(32)}/${path}`,
+          getManifest: () => ({ version: options.loadedVersion }),
+          reload: () => { reloads += 1; },
+          onStartup: noopEvent,
+          onInstalled: noopEvent,
+          onSuspend: { addListener: (fn: () => void) => { suspendWorker = fn; } },
+          onMessage: noopEvent,
+        },
+        storage: {
+          local: {
+            get: async (keys: string[]) => {
+              const out: Record<string, unknown> = {};
+              for (const k of keys) if (k in stored) out[k] = stored[k];
+              return out;
+            },
+            set: async (items: Record<string, unknown>) => { Object.assign(stored, items); },
+          },
+          session: { get: async () => ({}), set: async () => undefined },
+        },
+        alarms: { create: () => undefined, onAlarm: noopEvent },
+        tabs: { query: async () => [], sendMessage: async () => ({ ok: true }) },
+        scripting: { executeScript: async () => undefined },
+      };
+      const extFetch = async (input: string, init?: RequestInit): Promise<Response> => {
+        if (input.endsWith("/bridge-config.json")) {
+          const text = await readFile(join(extensionDirectory, "bridge-config.json"), "utf8");
+          return new Response(text, { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        if (input.endsWith("/manifest.json")) {
+          return new Response(JSON.stringify({ version: options.diskManifestVersion }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const res = await fetch(input, init);
+        if (input.endsWith("/api/ext/poll")) polls += 1;
+        return res;
+      };
+      runInNewContext(backgroundSource, {
+        chrome: chromeApi,
+        navigator: { userAgent: "Mozilla/5.0 Chrome/138.0.0.0 Edg/138.0.0.0" },
+        fetch: extFetch,
+        AbortController,
+        URL,
+        Blob,
+        Uint8Array,
+        ArrayBuffer,
+        btoa: (val: string) => Buffer.from(val, "binary").toString("base64"),
+        setTimeout,
+        clearTimeout,
+      });
+      await eventually(() => (polls >= 1 ? true : undefined));
+      await new Promise(resolve => setTimeout(resolve, 60));
+      suspendWorker?.();
+      return { reloads, polls, stored };
+    }
+
+    // 1. Stale copied folder where disk manifest is still 1.4.0 must NOT reload (prevents infinite reload loop)
+    const staleResult = await runWorkerSimulation({
+      loadedVersion: "1.4.0",
+      diskManifestVersion: "1.4.0",
+    });
+    expect(staleResult.polls).toBeGreaterThanOrEqual(1);
+    expect(staleResult.reloads).toBe(0);
+
+    // 2. Manual override configuration must NOT auto-reload
+    const overrideResult = await runWorkerSimulation({
+      loadedVersion: "1.4.0",
+      diskManifestVersion: GEMINI_WEB_EXTENSION_VERSION,
+      override: true,
+    });
+    expect(overrideResult.polls).toBeGreaterThanOrEqual(1);
+    expect(overrideResult.reloads).toBe(0);
+
+    // 3. In-place Host upgrade where loaded worker is 1.4.0 and disk manifest is 1.5.1 reloads cleanly once
+    const upgradedResult = await runWorkerSimulation({
+      loadedVersion: "1.4.0",
+      diskManifestVersion: GEMINI_WEB_EXTENSION_VERSION,
+    });
+    expect(upgradedResult.polls).toBeGreaterThanOrEqual(1);
+    expect(upgradedResult.reloads).toBe(1);
+    expect(upgradedResult.stored.lastAutoReloadTarget).toBe(GEMINI_WEB_EXTENSION_VERSION);
+    expect(bridge.extensionHeartbeat?.browserKind).toBe("edge");
+  });
+
+  it("warms up the persisted paired browser on session start without focus-stealing or duplicate tabs and falls back to windows.create when 0 windows exist", async () => {
+    const stateDir = await temporaryDirectory();
+    const workspaceDir = await temporaryDirectory();
+    const launched: Array<{ url: string; browserKind?: string }> = [];
+
+    // Phase 1: Brand-new unpaired environment -> activate() must NOT blindly pop open gemini.google.com/app
+    const initialRt = new GeminiWebRuntime({
+      stateDir,
+      autoLaunchChrome: true,
+      extensionWaitTimeoutMs: 500,
+      launchChromeTab: async (url, opts) => {
+        launched.push({ url, ...(opts?.browserKind ? { browserKind: opts.browserKind } : {}) });
+      },
+    });
+    runtimes.push(initialRt);
+    await initialRt.start();
+    const firstSession = await initialRt.activate({ type: "new", cwd: workspaceDir });
+    await new Promise(resolve => setTimeout(resolve, 40));
+    expect(launched).toEqual([]);
+
+    // Extension pairs once from Microsoft Edge -> persists last-browser.json
+    const cfg0 = JSON.parse(await readFile(join(initialRt.extensionDirectory(), "bridge-config.json"), "utf8")) as {
+      serverUrl: string;
+      token: string;
+    };
+    await fetch(`${cfg0.serverUrl}/api/ext/poll`, {
+      method: "POST",
+      headers: {
+        "X-Bridge-Token": cfg0.token,
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 Chrome/138.0.0.0 Edg/138.0.0.0",
+      },
+      body: JSON.stringify({
+        activeTabs: 1,
+        hasGeminiTab: true,
+        activeChatUrls: [CHAT_URL],
+        extensionVersion: GEMINI_WEB_EXTENSION_VERSION,
+      }),
+    });
+    expect(initialRt.pairedBrowserKind()).toBe("edge");
+
+    // State C (attached): creating another session while a Gemini tab is already open does NOT spawn tabs/windows
+    await initialRt.activate({ type: "new", cwd: workspaceDir });
+    await new Promise(resolve => setTimeout(resolve, 40));
+    expect(launched).toEqual([]);
+    await initialRt.stop();
+
+    // Phase 2: Restart runtime with Edge completely closed -> remembers "edge" from last-browser.json
+    // Also verify a transient launch failure on first activate() rolls back cooldown so the immediate next action retries!
+    let failNextLaunch = true;
+    const coldRt = new GeminiWebRuntime({
+      stateDir,
+      autoLaunchChrome: true,
+      extensionWaitTimeoutMs: 1200,
+      launchChromeTab: async (url, opts) => {
+        if (failNextLaunch) {
+          failNextLaunch = false;
+          throw new Error("transient_spawn_busy");
+        }
+        launched.push({ url, ...(opts?.browserKind ? { browserKind: opts.browserKind } : {}) });
+      },
+    });
+    runtimes.push(coldRt);
+    await coldRt.start();
+    expect(coldRt.pairedBrowserKind()).toBe("edge");
+
+    // First activate() experiences transient launch failure -> #lastBrowserLaunchAt is NOT poisoned
+    await coldRt.activate({ type: "resume", sessionId: firstSession.sessionId });
+    await new Promise(resolve => setTimeout(resolve, 35));
+    expect(launched).toHaveLength(0);
+
+    // Immediate retry activate() succeeds and stamps cooldown
+    const resumed = await coldRt.activate({ type: "resume", sessionId: firstSession.sessionId });
+    await eventually(() => (launched.length === 1 ? true : undefined));
+    expect(launched).toEqual([{ url: "https://gemini.google.com/app", browserKind: "edge" }]);
+
+    // Rapid second session activation within 15s cooldown must NOT spawn a duplicate browser tab
+    await coldRt.activate({ type: "new", cwd: workspaceDir });
+    await new Promise(resolve => setTimeout(resolve, 40));
+    expect(launched).toHaveLength(1);
+
+    // Sending a message right after activate() while Edge is still booting shares the recent launch (still 1 launch)
+    const cfg1 = JSON.parse(await readFile(join(coldRt.extensionDirectory(), "bridge-config.json"), "utf8")) as {
+      serverUrl: string;
+      token: string;
+    };
+    const events: RuntimeEvent[] = [];
+    coldRt.setEventSink(event => events.push(event));
+    const fulfillColdTurn = (async () => {
+      await new Promise(resolve => setTimeout(resolve, 120));
+      const task = await pollUntilTask(cfg1.serverUrl, cfg1.token);
+      await finishTask(cfg1.serverUrl, cfg1.token, String(task.id), "warmed reply", CHAT_URL);
+    })();
+    expect(coldRt.dispatchCommand(resumed.sessionId!, "cmd-warm-1", {
+      type: "user_message",
+      text: "hello after cold start",
+      delivery: "steer",
+    })).toBe("handled");
+    await fulfillColdTurn;
+    await eventually(() => (events.some(e => e.type === "command.result" && e.commandId === "cmd-warm-1" && e.status === "success") ? true : undefined));
+    expect(launched).toHaveLength(1);
+
+    // Phase 3: State B (noGeminiTab + 0 open windows in macOS Dock) -> activate() queues warmupUrl and MV3 worker falls back to chrome.windows.create({ focused: false })
+    await fetch(`${cfg1.serverUrl}/api/ext/poll`, {
+      method: "POST",
+      headers: {
+        "X-Bridge-Token": cfg1.token,
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 Chrome/138.0.0.0 Edg/138.0.0.0",
+      },
+      body: JSON.stringify({
+        activeTabs: 0,
+        hasGeminiTab: false,
+        activeChatUrls: [],
+        extensionVersion: GEMINI_WEB_EXTENSION_VERSION,
+      }),
+    });
+    expect(coldRt.status().state).toBe("noGeminiTab");
+
+    const backgroundSource = await readFile(join(coldRt.extensionDirectory(), "background.js"), "utf8");
+    const createdWindows: Array<{ url: string; focused: boolean }> = [];
+    let suspendWorker: (() => void) | undefined;
+    const noopEvent = { addListener: () => undefined };
+    const chromeApi = {
+      runtime: {
+        getURL: (path: string) => `chrome-extension://${"c".repeat(32)}/${path}`,
+        getManifest: () => ({ version: GEMINI_WEB_EXTENSION_VERSION }),
+        reload: () => undefined,
+        onStartup: noopEvent,
+        onInstalled: { addListener: (fn: () => void) => { setTimeout(fn, 0); } },
+        onSuspend: { addListener: (fn: () => void) => { suspendWorker = fn; } },
+        onMessage: noopEvent,
+      },
+      storage: {
+        local: { get: async () => ({}), set: async () => undefined },
+        session: { get: async () => ({}), set: async () => undefined },
+      },
+      alarms: { create: () => undefined, onAlarm: noopEvent },
+      tabs: {
+        query: async () => [],
+        create: async () => { throw new Error("No current window"); },
+        get: async (id: number) => ({ id, url: CHAT_URL, status: "complete", discarded: false }),
+        sendMessage: async () => ({ ok: true, version: GEMINI_WEB_EXTENSION_VERSION }),
+      },
+      windows: {
+        create: async (opts: { url: string; focused: boolean }) => {
+          createdWindows.push(opts);
+          return { id: 101, tabs: [{ id: 501, url: opts.url, status: "complete", discarded: false }] };
+        },
+      },
+      scripting: { executeScript: async () => undefined },
+    };
+
+    // Resuming session bound to CHAT_URL queues warmupUrl = CHAT_URL (without OS focus-stealing launch)
+    await coldRt.activate({ type: "resume", sessionId: resumed.sessionId });
+    expect(launched).toHaveLength(1);
+
+    const extFetch = async (input: string, init?: RequestInit): Promise<Response> => {
+      if (input.endsWith("/bridge-config.json")) {
+        const text = await readFile(join(coldRt.extensionDirectory(), "bridge-config.json"), "utf8");
+        return new Response(text, { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return fetch(input, init);
+    };
+    runInNewContext(backgroundSource, {
+      chrome: chromeApi,
+      navigator: { userAgent: "Mozilla/5.0 Chrome/138.0.0.0 Edg/138.0.0.0" },
+      fetch: extFetch,
+      AbortController,
+      URL,
+      Blob,
+      Uint8Array,
+      ArrayBuffer,
+      btoa: (val: string) => Buffer.from(val, "binary").toString("base64"),
+      setTimeout,
+      clearTimeout,
+    });
+    const openedWin = await eventually(() => createdWindows[0]);
+    expect(openedWin).toEqual({ url: CHAT_URL, focused: false });
+    suspendWorker?.();
   });
 });

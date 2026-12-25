@@ -43,7 +43,8 @@ target_compile_definitions(orbis-host-controller PUBLIC
   $<$<BOOL:${BUILD_TESTING}>:ORBIS_SMOKE_INTERACTION>
   $<$<BOOL:${ORBIS_QA_BUILD}>:ORBIS_QA_BUILD=1>)
 target_link_libraries(orbis-host-controller PUBLIC
-  orbis-host-support Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Concurrent)
+  orbis-host-support Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Concurrent
+  $<$<PLATFORM_ID:Windows>:shell32 ole32>)
 if(APPLE)
   target_link_libraries(orbis-host-controller PUBLIC "-framework AppKit" "-framework ApplicationServices" "-framework CoreGraphics")
 endif()
@@ -218,7 +219,8 @@ if(BUILD_TESTING)
     target_compile_definitions(orbis-host-controller-standard PUBLIC
       ORBIS_DEFAULT_RELAY="${ORBIS_DEFAULT_RELAY}" ORBIS_SMOKE_INTERACTION)
     target_link_libraries(orbis-host-controller-standard PUBLIC
-      orbis-host-support Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Concurrent)
+      orbis-host-support Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Concurrent
+      $<$<PLATFORM_ID:Windows>:shell32 ole32>)
     if(APPLE)
       target_link_libraries(orbis-host-controller-standard PUBLIC "-framework AppKit" "-framework ApplicationServices" "-framework CoreGraphics")
     endif()
@@ -234,7 +236,8 @@ if(BUILD_TESTING)
     target_compile_definitions(orbis-host-controller-qa PUBLIC
       ORBIS_QA_BUILD=1 ORBIS_DEFAULT_RELAY="${ORBIS_DEFAULT_RELAY}")
     target_link_libraries(orbis-host-controller-qa PUBLIC
-      orbis-host-support Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Concurrent)
+      orbis-host-support Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Concurrent
+      $<$<PLATFORM_ID:Windows>:shell32 ole32>)
     if(APPLE)
       target_link_libraries(orbis-host-controller-qa PUBLIC "-framework AppKit" "-framework ApplicationServices" "-framework CoreGraphics")
     endif()

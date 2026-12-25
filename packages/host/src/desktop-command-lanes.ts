@@ -30,7 +30,7 @@ export function desktopCommandLane(method: string): DesktopCommandLane {
   if (method.startsWith("desktopControl.")) return "desktopControl";
   if (LIFECYCLE.has(method)) return "lifecycle";
   if (BACKGROUND.has(method)) return "background";
-  if (method.startsWith("geminiMcp.")) return "geminiMcp";
+  if (method.startsWith("geminiMcp.") || method.startsWith("geminiWeb.")) return "geminiMcp";
   if (INSTALL.has(method)) return "install";
   if (RESOURCES.has(method)) return "resources";
   if (USAGE.has(method)) return "usage";

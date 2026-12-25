@@ -1235,4 +1235,97 @@ stdin.on('line', line => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("aborts openGeminiWebSetup when Host pauses concurrently and propagates fallback browser descriptors", async () => {
+    const browserMod = await import("./gemini-web-browser.js");
+    const bridgeMod = await import("./gemini-web-bridge.js");
+    const { GeminiWebRuntime } = await import("./gemini-web-runtime.js");
+    const root = await mkdtemp(join(tmpdir(), "orbis-desktop-gemini-setup-"));
+    const credential = "orbis_host_" + "A".repeat(43);
+    const relay = await createRelayServer({ runtimeCredentials: [credential] });
+    const events: DesktopEvent[] = [];
+    const openTabSpy = vi.spyOn(bridgeMod, "openChromeTab").mockResolvedValue("chrome");
+    const defaultDetection = {
+      preferredBrowser: "edge" as const,
+      defaultBrowser: "edge" as const,
+      browsers: [
+        browserMod.geminiWebBrowserDescriptor("edge"),
+        browserMod.geminiWebBrowserDescriptor("chrome"),
+      ],
+    };
+    const detectSpy = vi.spyOn(browserMod, "detectInstalledChromiumBrowsers").mockResolvedValue(defaultDetection);
+    const openSetupSpy = vi.spyOn(GeminiWebRuntime.prototype, "openExtensionSetup").mockResolvedValue("chrome");
+    const runtime = new DesktopRuntime(event => events.push(event), join(root, "state"),
+      { pi: join(root, "pi"), codex: join(root, "codex"), dsh: join(root, "dsh") });
+    try {
+      await expect(runtime.openGeminiWebSetup("edge")).rejects.toThrow(/启用/);
+      const initialEnablement = await runtime.readAgentEnablement();
+      await runtime.setAgentEnablement({
+        kind: "geminiWeb",
+        enabled: true,
+        expectedRevision: initialEnablement.revision,
+      });
+      await expect(runtime.openGeminiWebSetup("edge")).rejects.toThrow(/启动 Host/);
+      await runtime.start({
+        relayUrl: relay.url,
+        credential,
+        lanPort: 0,
+        codexEnabled: false,
+        dshEnabled: false,
+        piIntegrationEnabled: false,
+        claudeIntegrationEnabled: false,
+      });
+      await vi.waitFor(() => expect(events).toContainEqual(
+        expect.objectContaining({
+          event: "geminiWeb",
+          status: expect.objectContaining({ state: "waitingExtension" }),
+        }),
+      ));
+
+      // 1. Concurrent pause while browser detection is in flight must reject without opening gemini.google.com/app
+      let releaseDetect: (() => void) | undefined;
+      detectSpy.mockImplementationOnce(
+        () => new Promise(resolve => {
+          releaseDetect = () => resolve(defaultDetection);
+        }),
+      );
+      const racingSetup = runtime.openGeminiWebSetup("edge");
+      racingSetup.catch(() => undefined);
+      await vi.waitFor(() => expect(typeof releaseDetect).toBe("function"));
+      await runtime.stop();
+      releaseDetect!();
+      await expect(racingSetup).rejects.toThrow(/暂停/);
+      expect(openSetupSpy).not.toHaveBeenCalled();
+      expect(openTabSpy).not.toHaveBeenCalled();
+
+      // 2. Restart Host and verify fallback browser ("edge" requested -> "chrome" actually launched) is returned
+      events.length = 0;
+      await runtime.start({
+        relayUrl: relay.url,
+        credential,
+        lanPort: 0,
+        codexEnabled: false,
+        dshEnabled: false,
+        piIntegrationEnabled: false,
+        claudeIntegrationEnabled: false,
+      });
+      await vi.waitFor(() => expect(events).toContainEqual(
+        expect.objectContaining({
+          event: "geminiWeb",
+          status: expect.objectContaining({ state: "waitingExtension" }),
+        }),
+      ));
+      const descriptor = await runtime.openGeminiWebSetup("edge");
+      expect(openSetupSpy).toHaveBeenCalledWith("edge");
+      expect(descriptor).toMatchObject({
+        kind: "chrome",
+        label: "Google Chrome",
+        extensionsUrl: "chrome://extensions",
+      });
+    } finally {
+      await runtime.close();
+      await relay.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

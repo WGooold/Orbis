@@ -23,6 +23,9 @@
 #ifdef Q_OS_MACOS
 #include "FolderPickerMac.h"
 #endif
+#ifdef Q_OS_WIN
+#include <shlobj.h>
+#endif
 #include <QFutureWatcher>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -664,7 +667,7 @@ static bool isProviderBackgroundRequest(const QString &method) {
  * not grey out unrelated controls; their own controls read activityKinds instead.
  */
 static bool isBackgroundRequest(const QString &method) {
-    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "bot.item.preview" || method == "bot.connector.test" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "updateAgent" || method == "installAll" || method == "activateInstallation" || method == "selectAgentEntry" || method == "selectCodexEntry" || method == "resources.read" || method == "resources.action" || method == "usage.read" || method == "usage.sync" || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method.startsWith("agy.accounts.") || method.startsWith("github.star.") || method == "openclaw.config.read" || method.startsWith("desktopControl.");
+    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "bot.item.preview" || method == "bot.connector.test" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "updateAgent" || method == "installAll" || method == "activateInstallation" || method == "selectAgentEntry" || method == "selectCodexEntry" || method == "resources.read" || method == "resources.action" || method == "usage.read" || method == "usage.sync" || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method.startsWith("agy.accounts.") || method.startsWith("github.star.") || method == "openclaw.config.read" || method.startsWith("desktopControl.") || method.startsWith("geminiMcp.") || method.startsWith("geminiWeb.");
 }
 /**
  * 每个桥命令在界面上叫什么。返回空 = 不值得单独提示（Agent 安装/更新有自己一套进度 UI）。
@@ -3385,7 +3388,80 @@ void HostController::restartDshServer() {
 }
 void HostController::openGeminiWebExtensionFolder() {
     const auto path = m_geminiWeb.value("extensionPath").toString().trimmed();
-    if (!path.isEmpty()) QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    if (path.isEmpty()) return;
+    const QFileInfo info(path);
+    const QString resolvedPath = info.exists() ? info.absoluteFilePath() : path;
+    const QString nativePath = QDir::toNativeSeparators(resolvedPath);
+    bool revealed = false;
+    if (m_fileRevealOpener) {
+        revealed = m_fileRevealOpener(nativePath);
+    } else {
+#ifdef Q_OS_MACOS
+        if (info.exists()) revealed = revealInMacFinder(resolvedPath);
+#elif defined(Q_OS_WIN)
+        if (info.exists()) {
+            const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            if (PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(reinterpret_cast<PCWSTR>(nativePath.utf16()))) {
+                revealed = SUCCEEDED(SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0));
+                ILFree(pidl);
+            }
+            if (SUCCEEDED(coHr)) CoUninitialize();
+        }
+#endif
+        if (!revealed) {
+            const QString fallbackDir = info.exists() ? info.dir().absolutePath() : resolvedPath;
+            revealed = QDesktopServices::openUrl(QUrl::fromLocalFile(fallbackDir));
+        }
+    }
+    if (revealed) {
+        setMessage("已定位 chrome-extension 文件夹，可直接拖入浏览器扩展页");
+    }
+}
+void HostController::copyGeminiWebExtensionPath() {
+    const auto path = m_geminiWeb.value("extensionPath").toString().trimmed();
+    if (path.isEmpty()) return;
+    const QFileInfo info(path);
+    const QString nativePath = QDir::toNativeSeparators(info.exists() ? info.absoluteFilePath() : path);
+    if (auto *clipboard = QApplication::clipboard()) clipboard->setText(nativePath);
+    setMessage("扩展文件夹路径已复制");
+}
+void HostController::openGeminiWebExtensionSetup(const QString &browserKind) {
+    if (!m_bridgeReady || !m_desiredRunning || !agentEnabled("geminiWeb")) return;
+    const QString requested = browserKind.trimmed().toLower();
+    const QString connected = m_geminiWeb.value("connectedBrowser").toString().trimmed().toLower();
+    const QString preferred = m_geminiWeb.value("preferredBrowser").toString().trimmed().toLower();
+    const QString effective = !requested.isEmpty() ? requested
+        : !connected.isEmpty() ? connected
+        : !preferred.isEmpty() ? preferred
+#ifdef Q_OS_WIN
+        : QStringLiteral("edge");
+#else
+        : QStringLiteral("chrome");
+#endif
+    const auto extensionsUrlFor = [](const QString &kind) {
+        if (kind == "edge") return QStringLiteral("edge://extensions");
+        if (kind == "arc") return QStringLiteral("arc://extensions");
+        if (kind == "brave") return QStringLiteral("brave://extensions");
+        return QStringLiteral("chrome://extensions");
+    };
+    const auto browserLabelFor = [](const QString &kind) {
+        if (kind == "edge") return QStringLiteral("Microsoft Edge");
+        if (kind == "arc") return QStringLiteral("Arc");
+        if (kind == "brave") return QStringLiteral("Brave");
+        if (kind == "chromium") return QStringLiteral("Chromium");
+        return QStringLiteral("Google Chrome");
+    };
+    const QString extUrl = extensionsUrlFor(effective);
+    if (auto *clipboard = QApplication::clipboard()) clipboard->setText(extUrl);
+    command("geminiWeb.openSetup", {{"browser", effective}}, [this, effective, extUrl, browserLabelFor](const QJsonValue &res) {
+        const auto obj = res.toObject();
+        const QString finalUrl = obj.value("extensionsUrl").toString(extUrl);
+        const QString finalLabel = obj.value("label").toString(browserLabelFor(effective));
+        if (finalUrl != extUrl) {
+            if (auto *clipboard = QApplication::clipboard()) clipboard->setText(finalUrl);
+        }
+        setMessage(QString("已复制 %1 并打开 %2，请在浏览器地址栏粘贴回车").arg(finalUrl, finalLabel));
+    });
 }
 void HostController::openAgent(const QString &kind) {
     if (kind == "pi" || kind == "claude") { openAgentTui(kind); return; }
@@ -3529,7 +3605,9 @@ QString HostController::diagnostics() const {
         for (const auto &key : {"path", "entry", "error", "installations", "copies"}) agent.remove(key);
         agents.append(agent);
     }
-    QJsonObject result{{"version", version()}, {"state", m_state}, {"activated", activated()}, {"devices", m_devices.size()}, {"agents", agents}, {"codexDesktop", QJsonObject::fromVariantMap(m_codexDesktop)}, {"dshDesktop", QJsonObject::fromVariantMap(m_dshDesktop)}, {"agyDesktop", QJsonObject::fromVariantMap(m_agyDesktop)}, {"geminiWeb", QJsonObject::fromVariantMap(m_geminiWeb)}, {"logs", QJsonArray::fromStringList(m_logs.snapshot())}};
+    auto geminiWebDiag = QJsonObject::fromVariantMap(m_geminiWeb);
+    geminiWebDiag.remove("extensionPath");
+    QJsonObject result{{"version", version()}, {"state", m_state}, {"activated", activated()}, {"devices", m_devices.size()}, {"agents", agents}, {"codexDesktop", QJsonObject::fromVariantMap(m_codexDesktop)}, {"dshDesktop", QJsonObject::fromVariantMap(m_dshDesktop)}, {"agyDesktop", QJsonObject::fromVariantMap(m_agyDesktop)}, {"geminiWeb", geminiWebDiag}, {"logs", QJsonArray::fromStringList(m_logs.snapshot())}};
     return QString::fromUtf8(QJsonDocument(result).toJson());
 }
 void HostController::copyDiagnostics() { QApplication::clipboard()->setText(diagnostics()); setMessage("脱敏诊断信息已复制"); }
