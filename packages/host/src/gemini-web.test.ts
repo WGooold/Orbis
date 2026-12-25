@@ -2332,7 +2332,7 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
         setTimeout,
         clearTimeout,
       });
-      await eventually(() => polls >= 1);
+      await eventually(() => (polls >= 1 ? true : undefined));
       await new Promise(resolve => setTimeout(resolve, 60));
       suspendWorker?.();
       return { reloads, polls, stored };
@@ -2355,7 +2355,7 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     expect(overrideResult.polls).toBeGreaterThanOrEqual(1);
     expect(overrideResult.reloads).toBe(0);
 
-    // 3. In-place Host upgrade where loaded worker is 1.4.0 and disk manifest is 1.5.0 reloads cleanly once
+    // 3. In-place Host upgrade where loaded worker is 1.4.0 and disk manifest is 1.5.1 reloads cleanly once
     const upgradedResult = await runWorkerSimulation({
       loadedVersion: "1.4.0",
       diskManifestVersion: GEMINI_WEB_EXTENSION_VERSION,
@@ -2364,5 +2364,187 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     expect(upgradedResult.reloads).toBe(1);
     expect(upgradedResult.stored.lastAutoReloadTarget).toBe(GEMINI_WEB_EXTENSION_VERSION);
     expect(bridge.extensionHeartbeat?.browserKind).toBe("edge");
+  });
+
+  it("warms up the persisted paired browser on session start without focus-stealing or duplicate tabs and falls back to windows.create when 0 windows exist", async () => {
+    const stateDir = await temporaryDirectory();
+    const workspaceDir = await temporaryDirectory();
+    const launched: Array<{ url: string; browserKind?: string }> = [];
+
+    // Phase 1: Brand-new unpaired environment -> activate() must NOT blindly pop open gemini.google.com/app
+    const initialRt = new GeminiWebRuntime({
+      stateDir,
+      autoLaunchChrome: true,
+      extensionWaitTimeoutMs: 500,
+      launchChromeTab: async (url, opts) => {
+        launched.push({ url, ...(opts?.browserKind ? { browserKind: opts.browserKind } : {}) });
+      },
+    });
+    runtimes.push(initialRt);
+    await initialRt.start();
+    const firstSession = await initialRt.activate({ type: "new", cwd: workspaceDir });
+    await new Promise(resolve => setTimeout(resolve, 40));
+    expect(launched).toEqual([]);
+
+    // Extension pairs once from Microsoft Edge -> persists last-browser.json
+    const cfg0 = JSON.parse(await readFile(join(initialRt.extensionDirectory(), "bridge-config.json"), "utf8")) as {
+      serverUrl: string;
+      token: string;
+    };
+    await fetch(`${cfg0.serverUrl}/api/ext/poll`, {
+      method: "POST",
+      headers: {
+        "X-Bridge-Token": cfg0.token,
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 Chrome/138.0.0.0 Edg/138.0.0.0",
+      },
+      body: JSON.stringify({
+        activeTabs: 1,
+        hasGeminiTab: true,
+        activeChatUrls: [CHAT_URL],
+        extensionVersion: GEMINI_WEB_EXTENSION_VERSION,
+      }),
+    });
+    expect(initialRt.pairedBrowserKind()).toBe("edge");
+
+    // State C (attached): creating another session while a Gemini tab is already open does NOT spawn tabs/windows
+    await initialRt.activate({ type: "new", cwd: workspaceDir });
+    await new Promise(resolve => setTimeout(resolve, 40));
+    expect(launched).toEqual([]);
+    await initialRt.stop();
+
+    // Phase 2: Restart runtime with Edge completely closed -> remembers "edge" from last-browser.json
+    // Also verify a transient launch failure on first activate() rolls back cooldown so the immediate next action retries!
+    let failNextLaunch = true;
+    const coldRt = new GeminiWebRuntime({
+      stateDir,
+      autoLaunchChrome: true,
+      extensionWaitTimeoutMs: 1200,
+      launchChromeTab: async (url, opts) => {
+        if (failNextLaunch) {
+          failNextLaunch = false;
+          throw new Error("transient_spawn_busy");
+        }
+        launched.push({ url, ...(opts?.browserKind ? { browserKind: opts.browserKind } : {}) });
+      },
+    });
+    runtimes.push(coldRt);
+    await coldRt.start();
+    expect(coldRt.pairedBrowserKind()).toBe("edge");
+
+    // First activate() experiences transient launch failure -> #lastBrowserLaunchAt is NOT poisoned
+    await coldRt.activate({ type: "resume", sessionId: firstSession.sessionId });
+    await new Promise(resolve => setTimeout(resolve, 35));
+    expect(launched).toHaveLength(0);
+
+    // Immediate retry activate() succeeds and stamps cooldown
+    const resumed = await coldRt.activate({ type: "resume", sessionId: firstSession.sessionId });
+    await eventually(() => (launched.length === 1 ? true : undefined));
+    expect(launched).toEqual([{ url: "https://gemini.google.com/app", browserKind: "edge" }]);
+
+    // Rapid second session activation within 15s cooldown must NOT spawn a duplicate browser tab
+    await coldRt.activate({ type: "new", cwd: workspaceDir });
+    await new Promise(resolve => setTimeout(resolve, 40));
+    expect(launched).toHaveLength(1);
+
+    // Sending a message right after activate() while Edge is still booting shares the recent launch (still 1 launch)
+    const cfg1 = JSON.parse(await readFile(join(coldRt.extensionDirectory(), "bridge-config.json"), "utf8")) as {
+      serverUrl: string;
+      token: string;
+    };
+    const events: RuntimeEvent[] = [];
+    coldRt.setEventSink(event => events.push(event));
+    const fulfillColdTurn = (async () => {
+      await new Promise(resolve => setTimeout(resolve, 120));
+      const task = await pollUntilTask(cfg1.serverUrl, cfg1.token);
+      await finishTask(cfg1.serverUrl, cfg1.token, String(task.id), "warmed reply", CHAT_URL);
+    })();
+    expect(coldRt.dispatchCommand(resumed.sessionId!, "cmd-warm-1", {
+      type: "user_message",
+      text: "hello after cold start",
+      delivery: "steer",
+    })).toBe("handled");
+    await fulfillColdTurn;
+    await eventually(() => (events.some(e => e.type === "command.result" && e.commandId === "cmd-warm-1" && e.status === "success") ? true : undefined));
+    expect(launched).toHaveLength(1);
+
+    // Phase 3: State B (noGeminiTab + 0 open windows in macOS Dock) -> activate() queues warmupUrl and MV3 worker falls back to chrome.windows.create({ focused: false })
+    await fetch(`${cfg1.serverUrl}/api/ext/poll`, {
+      method: "POST",
+      headers: {
+        "X-Bridge-Token": cfg1.token,
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 Chrome/138.0.0.0 Edg/138.0.0.0",
+      },
+      body: JSON.stringify({
+        activeTabs: 0,
+        hasGeminiTab: false,
+        activeChatUrls: [],
+        extensionVersion: GEMINI_WEB_EXTENSION_VERSION,
+      }),
+    });
+    expect(coldRt.status().state).toBe("noGeminiTab");
+
+    const backgroundSource = await readFile(join(coldRt.extensionDirectory(), "background.js"), "utf8");
+    const createdWindows: Array<{ url: string; focused: boolean }> = [];
+    let suspendWorker: (() => void) | undefined;
+    const noopEvent = { addListener: () => undefined };
+    const chromeApi = {
+      runtime: {
+        getURL: (path: string) => `chrome-extension://${"c".repeat(32)}/${path}`,
+        getManifest: () => ({ version: GEMINI_WEB_EXTENSION_VERSION }),
+        reload: () => undefined,
+        onStartup: noopEvent,
+        onInstalled: { addListener: (fn: () => void) => { setTimeout(fn, 0); } },
+        onSuspend: { addListener: (fn: () => void) => { suspendWorker = fn; } },
+        onMessage: noopEvent,
+      },
+      storage: {
+        local: { get: async () => ({}), set: async () => undefined },
+        session: { get: async () => ({}), set: async () => undefined },
+      },
+      alarms: { create: () => undefined, onAlarm: noopEvent },
+      tabs: {
+        query: async () => [],
+        create: async () => { throw new Error("No current window"); },
+        get: async (id: number) => ({ id, url: CHAT_URL, status: "complete", discarded: false }),
+        sendMessage: async () => ({ ok: true, version: GEMINI_WEB_EXTENSION_VERSION }),
+      },
+      windows: {
+        create: async (opts: { url: string; focused: boolean }) => {
+          createdWindows.push(opts);
+          return { id: 101, tabs: [{ id: 501, url: opts.url, status: "complete", discarded: false }] };
+        },
+      },
+      scripting: { executeScript: async () => undefined },
+    };
+
+    // Resuming session bound to CHAT_URL queues warmupUrl = CHAT_URL (without OS focus-stealing launch)
+    await coldRt.activate({ type: "resume", sessionId: resumed.sessionId });
+    expect(launched).toHaveLength(1);
+
+    const extFetch = async (input: string, init?: RequestInit): Promise<Response> => {
+      if (input.endsWith("/bridge-config.json")) {
+        const text = await readFile(join(coldRt.extensionDirectory(), "bridge-config.json"), "utf8");
+        return new Response(text, { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return fetch(input, init);
+    };
+    runInNewContext(backgroundSource, {
+      chrome: chromeApi,
+      navigator: { userAgent: "Mozilla/5.0 Chrome/138.0.0.0 Edg/138.0.0.0" },
+      fetch: extFetch,
+      AbortController,
+      URL,
+      Blob,
+      Uint8Array,
+      ArrayBuffer,
+      btoa: (val: string) => Buffer.from(val, "binary").toString("base64"),
+      setTimeout,
+      clearTimeout,
+    });
+    const openedWin = await eventually(() => createdWindows[0]);
+    expect(openedWin).toEqual({ url: CHAT_URL, focused: false });
+    suspendWorker?.();
   });
 });

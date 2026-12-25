@@ -167,8 +167,9 @@ export interface GeminiWebRuntimeController extends AgentBackend {
   directoryEntries(): RuntimeMetadata[];
   announce(runtimeId?: string): void;
   recordGeminiMcpToolCall(event: GeminiMcpToolCallEvent): void;
-  openGeminiWebTab(preferredBrowser?: GeminiWebBrowserKind): Promise<void>;
+  openGeminiWebTab(preferredBrowser?: GeminiWebBrowserKind, targetUrl?: string): Promise<void>;
   openExtensionSetup?(preferredBrowser?: GeminiWebBrowserKind): Promise<GeminiWebBrowserKind | undefined>;
   connectedBrowserKind?(): GeminiWebBrowserKind | undefined;
+  pairedBrowserKind?(): GeminiWebBrowserKind | undefined;
   extensionDirectory(): string;
 }

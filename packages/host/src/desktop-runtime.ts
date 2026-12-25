@@ -3341,8 +3341,9 @@ export class DesktopRuntime {
     baseStatus: ReturnType<GeminiWebRuntimeController["status"]>,
   ): void {
     const connectedBrowser = rt.connectedBrowserKind?.();
+    const pairedBrowser = rt.pairedBrowserKind?.();
     const detected = this.#geminiWebBrowsers;
-    const preferredBrowser = connectedBrowser ?? detected?.preferredBrowser;
+    const preferredBrowser = connectedBrowser ?? pairedBrowser ?? detected?.preferredBrowser;
     this.#emit({
       event: "geminiWeb",
       status: {
@@ -3388,7 +3389,7 @@ export class DesktopRuntime {
     this.#geminiWebBrowsers = detected;
     const cleaned = typeof rawBrowser === "string" ? rawBrowser.trim().toLowerCase() : "";
     const requested = isGeminiWebBrowserKind(cleaned) ? cleaned : undefined;
-    const target = requested ?? runtime.connectedBrowserKind?.() ?? detected.preferredBrowser;
+    const target = requested ?? runtime.connectedBrowserKind?.() ?? runtime.pairedBrowserKind?.() ?? detected.preferredBrowser;
     const launched = await runtime.openExtensionSetup(target);
     return geminiWebBrowserDescriptor(launched ?? target);
   }
