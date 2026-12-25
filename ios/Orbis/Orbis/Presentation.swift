@@ -737,6 +737,105 @@ let chatCardProseLimit = 4
 let chatToolPageSize = 8
 func chatViewportRows(_ rows: [ChatRow], previous: [ChatRow] = []) -> [ChatRow] { rows }
 
+/// Timings describe the native work ending in this card, independently of visual boundaries.
+/// If several native turns end here (e.g. Pi / Claude / DSH multi-step tool loops), the interval
+/// spans all of them and remains live until all finish.
+func groupTurnTiming(_ timings: [SessionTurnTiming]) -> SessionTurnTiming? {
+    guard let first = timings.min(by: { ($0.startedAt, $0.turnId) < ($1.startedAt, $1.turnId) }) else { return nil }
+    if timings.contains(where: { $0.durationMs == nil }) {
+        return SessionTurnTiming(turnId: first.turnId, startedAt: first.startedAt, durationMs: nil, turnIndex: first.turnIndex, messageId: first.messageId)
+    }
+    let lastEnd = timings.map { $0.startedAt + ($0.durationMs ?? 0) }.max() ?? first.startedAt
+    return SessionTurnTiming(turnId: first.turnId, startedAt: first.startedAt, durationMs: max(0, lastEnd - first.startedAt), turnIndex: first.turnIndex, messageId: first.messageId)
+}
+
+func isAutonomousTurnStartMessage(_ messageId: String) -> Bool {
+    messageId.hasPrefix("bot-notice:") ||
+        messageId.hasPrefix("bot-entry:bot-notice:") ||
+        messageId.hasPrefix("bot-turn:") ||
+        messageId.contains(":bot-turn")
+}
+
+extension ChatMessage {
+    var hasAnyToolActivity: Bool {
+        role == "tool" || toolSummary != nil || content.contains { ["tool_call", "toolCall"].contains($0.type) }
+    }
+}
+
+/// Identifies non-user-separated assistant messages that start a brand-new independent turn
+/// (e.g. silent scheduled/connector Bot wakeups after an earlier tool-free turn already finished),
+/// while preserving multi-sub-turn tool continuations (Pi / Claude / DSH) and 4 KiB segments.
+func detectIndependentTurnStartIds(
+    _ messages: [ChatMessage],
+    timings: [SessionTurnTiming],
+    aliases: [String: String] = [:],
+    displayIds: [String: String] = [:]
+) -> Set<String> {
+    guard !messages.isEmpty, !timings.isEmpty else { return [] }
+    var timingsByMessage: [String: [SessionTurnTiming]] = [:]
+    func appendUnique(_ timing: SessionTurnTiming, for id: String) {
+        if timingsByMessage[id]?.contains(where: { $0.turnId == timing.turnId }) != true {
+            timingsByMessage[id, default: []].append(timing)
+        }
+    }
+    for timing in timings {
+        guard let mid = timing.messageId else { continue }
+        appendUnique(timing, for: mid)
+        if let display = displayIds[mid] {
+            appendUnique(timing, for: display)
+        }
+        if let canonical = aliases[mid] {
+            appendUnique(timing, for: canonical)
+            if let display = displayIds[canonical] {
+                appendUnique(timing, for: display)
+            }
+        }
+    }
+    for (live, canonical) in aliases {
+        if let items = timingsByMessage[canonical] {
+            for item in items { appendUnique(item, for: live) }
+        }
+    }
+    guard !timingsByMessage.isEmpty else { return [] }
+    var starts: Set<String> = []
+    var lastToolFreeFinished: SessionTurnTiming?
+    var firstCandidateAfterFinished: String?
+    for message in messages {
+        if message.role == "user" || message.hasAnyToolActivity || message.role != "assistant" {
+            lastToolFreeFinished = nil
+            firstCandidateAfterFinished = nil
+            continue
+        }
+        if lastToolFreeFinished != nil && firstCandidateAfterFinished == nil {
+            firstCandidateAfterFinished = message.messageId
+        }
+        let msgTimings = timingsByMessage[message.messageId] ?? []
+        if let prev = lastToolFreeFinished,
+           msgTimings.contains(where: { next in next.turnId != prev.turnId && next.startedAt >= prev.startedAt + (prev.durationMs ?? 0) }) {
+            starts.insert(firstCandidateAfterFinished ?? message.messageId)
+            firstCandidateAfterFinished = nil
+        }
+        if let latestFinished = msgTimings.filter({ $0.durationMs != nil }).max(by: { ($0.startedAt + ($0.durationMs ?? 0)) < ($1.startedAt + ($1.durationMs ?? 0)) }) {
+            lastToolFreeFinished = latestFinished
+            firstCandidateAfterFinished = nil
+        }
+    }
+    return starts
+}
+
+/// Returns unique source messages whose truncation flag lived on a non-prose block (e.g. `thinking`)
+/// so the card still renders `TruncatedMessageContent` ("查看完整内容") after extracting process items.
+func truncatedNonProseMessages(in messages: [ChatMessage], excluding alreadyRenderedIds: Set<String>) -> [ChatMessage] {
+    var seen = alreadyRenderedIds
+    var result: [ChatMessage] = []
+    for message in messages where message.content.contains(where: { $0.truncated == true }) {
+        if seen.insert(message.messageId).inserted {
+            result.append(message)
+        }
+    }
+    return result
+}
+
 struct ChatPresentation {
     let messages: [ChatMessage]
     let toolResults: [String: ChatMessage]
@@ -911,13 +1010,14 @@ struct ChatTranscript {
     init(messages: [ChatMessage], turnTimings: [String: SessionTurnTiming], previousRows: [ChatRow] = [],
          displayIds: [String: String] = [:], aliases: [String: String] = [:], contentRevision: UUID = UUID(),
          previous: ChatTranscript? = nil, excludedQuestions: Set<String> = [],
-         showToolOutput: Bool = true,
+         showToolOutput: Bool = true, hasRunningTool: Bool = false,
          prepareToolText: (ChatContent, ChatMessage?) -> PreparedChatToolText = { PreparedChatToolText(content: $0, result: $1) }) {
         let presentation = chatPresentation(messages, showToolOutput: showToolOutput)
         let timings = turnTimings.values.sorted { ($0.startedAt, $0.turnId) < ($1.startedAt, $1.turnId) }
         let turnIds = Dictionary(timings.compactMap { timing in timing.messageId.map { ($0, timing.turnId) } }, uniquingKeysWith: { _, last in last })
+        let independentStarts = detectIndependentTurnStartIds(messages, timings: timings, aliases: aliases, displayIds: displayIds)
         let previousByID = Dictionary(previousRows.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
-        rows = chatRows(presentation.messages, turnIdsByMessageId: turnIds, previous: previousRows, showToolOutput: showToolOutput).map { row in
+        rows = chatRows(presentation.messages, turnIdsByMessageId: turnIds, previous: previousRows, showToolOutput: showToolOutput, independentTurnStartIds: independentStarts).map { row in
             guard let old = previousByID[row.id], old.messages == row.messages,
                   old.copyMessages == row.copyMessages, old.copyText == row.copyText,
                   old.completedIds == row.completedIds else { return row }
@@ -930,8 +1030,28 @@ struct ChatTranscript {
         var results: [String: [String: ChatMessage]] = [:], rowTimings: [String: [SessionTurnTiming]] = [:]
         var toolText: [String: [String: PreparedChatToolText]] = [:]
         var anchorsByMessage: [String: Set<String>] = [:], rowAnchors: [String: Set<String>] = [:]
-        for (entry, message) in displayIds { anchorsByMessage[message, default: []].insert(entry) }
-        for (message, entry) in aliases { anchorsByMessage[message, default: []].insert(entry) }
+        var displayTargetsByTimingId: [String: Set<String>] = [:]
+        for (entry, message) in displayIds {
+            anchorsByMessage[message, default: []].insert(entry)
+            displayTargetsByTimingId[entry, default: []].insert(message)
+        }
+        for (message, entry) in aliases {
+            anchorsByMessage[message, default: []].insert(entry)
+            displayTargetsByTimingId[message, default: []].insert(entry)
+            displayTargetsByTimingId[entry, default: []].insert(message)
+            if let canonicalDisplay = displayIds[entry] {
+                displayTargetsByTimingId[message, default: []].insert(canonicalDisplay)
+            }
+        }
+        let rawById = Dictionary(messages.map { ($0.messageId, $0) }, uniquingKeysWith: { _, last in last })
+        let allCompleted = Set(rows.filter { !$0.isUser }.flatMap(\.completedIds))
+        func matchesCompleted(_ messageId: String, in target: Set<String>) -> Bool {
+            target.contains(messageId) || (displayTargetsByTimingId[messageId]?.isDisjoint(with: target) == false)
+        }
+        let unboundLive = timings.filter { timing in
+            timing.durationMs == nil && (timing.messageId.map { !matchesCompleted($0, in: allCompleted) } ?? true)
+        }
+        let tailAssistantRowId = rows.last.flatMap { $0.isUser ? nil : $0.id }
         for (index, row) in rows.enumerated() {
             indices[row.id] = index
             if row.isUser, !excludedQuestions.contains(row.id), let message = row.messages.first {
@@ -980,7 +1100,36 @@ struct ChatTranscript {
                 toolText[row.id] = prepared
             }
             let completedIds = row.completedIds
-            let rowTiming = timings.filter { timing in timing.messageId.map(completedIds.contains) == true }
+            var rowTiming = timings.filter { timing in timing.messageId.map { matchesCompleted($0, in: completedIds) } == true }
+            if row.id == tailAssistantRowId, !unboundLive.isEmpty, let minLiveStart = unboundLive.map(\.startedAt).min() {
+                let hasPriorFinished = rowTiming.contains { $0.durationMs != nil }
+                let shouldAttach: Bool
+                if hasPriorFinished {
+                    let hasTerminalOutcome = rowTiming.contains {
+                        $0.durationMs != nil && ["completed", "failed", "cancelled"].contains($0.outcome ?? "")
+                    }
+                    if hasTerminalOutcome {
+                        shouldAttach = false
+                    } else {
+                        let hasNonTerminalSubTurn = rowTiming.contains { $0.durationMs != nil && $0.outcome == "unknown" }
+                        let lastEnd = rowTiming.compactMap { t in t.durationMs.map { t.startedAt + $0 } }.max()
+                        let cardHasTools = completedIds.union(row.messages.map(\.messageId)).contains { id in rawById[id]?.hasAnyToolActivity == true }
+                        shouldAttach = hasNonTerminalSubTurn ||
+                            ((cardHasTools || hasRunningTool) && lastEnd != nil && minLiveStart <= lastEnd! + 5_000)
+                    }
+                } else if !rowTiming.isEmpty {
+                    shouldAttach = true
+                } else {
+                    let maxCardTs = completedIds.union(row.messages.map(\.messageId)).compactMap { rawById[$0]?.timestamp }.max()
+                    shouldAttach = maxCardTs != nil && maxCardTs! >= minLiveStart - 5_000
+                }
+                if shouldAttach {
+                    var seenTurns = Set(rowTiming.map(\.turnId))
+                    for live in unboundLive where seenTurns.insert(live.turnId).inserted {
+                        rowTiming.append(live)
+                    }
+                }
+            }
             if !rowTiming.isEmpty { rowTimings[row.id] = rowTiming }
             let turn = row.copyMessages ?? row.messages
             if !row.isUser, row.messages.last?.messageId == turn.last?.messageId {
@@ -1000,7 +1149,7 @@ struct ChatTranscript {
 /// ADR-0136: coalesce all reasoning, prose, and tool steps within one user-prompted reply into
 /// a single outer card (bounded only by chatCardProseLimit), while merging all thinking and tool
 /// blocks across the card into one unified leading activity capsule.
-func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = [:], previous: [ChatRow] = [], showToolOutput: Bool = true) -> [ChatRow] {
+func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = [:], previous: [ChatRow] = [], showToolOutput: Bool = true, independentTurnStartIds: Set<String> = []) -> [ChatRow] {
     var rows: [ChatRow] = [], pending: [ChatMessage] = [], completed = Set<String>(), orphanCompleted = Set<String>()
     var cardId: String?, cardIdFromPrevious = false, proseCount = 0
     let starts = Set(previous.filter { !$0.isUser }.map(\.id))
@@ -1087,6 +1236,10 @@ func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = 
         let isPureToolCarrier = message.role == "tool" || (!message.content.isEmpty && message.content.allSatisfy { isToolBlock(message, $0) })
         if !["assistant", "tool"].contains(message.role) || (message.isError == true && !isPureToolCarrier) {
             flush(); append(message, 0, message.content.count); flush(); continue
+        }
+        if !pending.isEmpty, message.role == "assistant",
+           (isAutonomousTurnStartMessage(message.messageId) || independentTurnStartIds.contains(message.messageId)) {
+            flush()
         }
         var start = 0
         for (index, block) in message.content.enumerated() {
@@ -1904,6 +2057,7 @@ actor ChatTranscriptWorker {
     func publish(identity: String, input: ChatPublicationInput) -> ChatPublication {
         let baseMessages = input.showToolOutput ? materializeLiveTools(input.messages, tools: input.tools, liveOrders: input.orders) : input.messages
         let messages = PendingSendOutbox.merge(baseMessages, pending: input.pending)
+        let runningTool = input.tools.contains { !["finished", "cancelled"].contains($0.phase) }
         let changed = self.identity != identity || publishedMessages != messages
         if changed {
             publishedMessages = messages; messageToken = UUID()
@@ -1911,6 +2065,7 @@ actor ChatTranscriptWorker {
         let transcript: ChatTranscript
         if !changed, let old = previousInput, let cached = previousTranscript,
            old.showToolOutput == input.showToolOutput,
+           old.tools.contains(where: { !["finished", "cancelled"].contains($0.phase) }) == runningTool,
            old.timings == input.timings, old.displayIds == input.displayIds, old.aliases == input.aliases,
            old.pending.map(\.messageId) == input.pending.map(\.messageId) {
             transcript = cached
@@ -1919,7 +2074,7 @@ actor ChatTranscriptWorker {
                 previousRows: self.identity == identity ? previousRows : [], displayIds: input.displayIds, aliases: input.aliases,
                 previous: self.identity == identity ? previousTranscript : nil,
                 excludedQuestions: Set(input.pending.map(\.messageId)),
-                showToolOutput: input.showToolOutput,
+                showToolOutput: input.showToolOutput, hasRunningTool: runningTool,
                 prepareToolText: prepareToolText)
             warmTailMarkdown(transcript.rows)
         }

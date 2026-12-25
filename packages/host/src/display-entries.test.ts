@@ -239,4 +239,30 @@ describe("显示投影：路径不完整时如实报告", () => {
     expect(projectDisplayEntries(entries, "b", { boundaryParentId: "other" }).status).toBe("missing_parent");
     expect(projectDisplayEntries(entries, "b", { boundaryParentId: null }).status).toBe("missing_parent");
   });
+
+  it("条目级 wireTruncation 在含 thinking + text 混合消息中优先打在可见 text 块上", () => {
+    const mixed: RemoteSessionEntry = {
+      entryId: "m-trunc",
+      parentId: null,
+      type: "message",
+      timestamp: "2026-12-25T00:00:00.000Z",
+      data: {
+        wireTruncation: { originalBytes: 40960 },
+        message: {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "前导思考" },
+            { type: "text", text: "截断后的可见正文" },
+          ],
+        },
+      },
+    };
+    const projected = projectDisplayEntries([mixed], "m-trunc");
+    expect(projected.status).toBe("complete");
+    const blocks = projected.entries[0]?.message?.content ?? [];
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0]).toMatchObject({ type: "thinking", text: "前导思考" });
+    expect(blocks[0]?.truncated).toBeUndefined();
+    expect(blocks[1]).toMatchObject({ type: "text", text: "截断后的可见正文", truncated: true, originalBytes: 40960 });
+  });
 });

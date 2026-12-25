@@ -8,6 +8,7 @@ struct SessionTurnTiming: Codable, Equatable {
     let durationMs: Int64?
     let turnIndex: Int64?
     let messageId: String?
+    var outcome: String? = nil
     var valid: Bool {
         !turnId.isEmpty && turnId.utf16.count <= 256 && startedAt >= 0 && startedAt <= 9_007_199_254_740_991 &&
         durationMs.map { $0 >= 0 && $0 <= 9_007_199_254_740_991 } != false && turnIndex.map { $0 >= 0 } != false

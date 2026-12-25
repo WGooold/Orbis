@@ -122,6 +122,7 @@ type Turn = {
   stops: Set<string>; commands: Set<string>; projectedBytes: number; sent: boolean; stopping: boolean; overflow: boolean; queued?: Queued;
   tools: Map<string, { summary: ToolSummary; kind: string | undefined; acpTitle?: string | undefined; rawInput?: unknown }>;
   silentUserBubble?: boolean;
+  silentTurnBoundaryTagged?: boolean;
   assistantText: string;
   separateParagraph?: boolean;
   settle?: (outcome: ManagedSessionTurnOutcome) => void;
@@ -141,7 +142,9 @@ type Active = {
 type Replay = { profile: SessionProfile; separateParagraph?: boolean; messages: ChatMessage[]; tools: Map<string, ChatMessage>; bytes: number; overflow: boolean; options?: AgyOptions; title?: string; context?: RuntimeMetadata["contextUsage"] };
 
 function append(entries: RemoteSessionEntry[], message: ChatMessage): string {
-  const entryId = `agy-entry:${entries.length + 1}`;
+  const entryId = message.messageId.startsWith("bot-turn:")
+    ? `agy-entry:${entries.length + 1}:bot-turn`
+    : `agy-entry:${entries.length + 1}`;
   entries.push({ entryId, parentId: entries.at(-1)?.entryId ?? null, type: "message",
     timestamp: new Date(message.timestamp).toISOString(), data: { message } });
   return entryId;
@@ -1402,7 +1405,10 @@ export class AgyRuntime implements AgentBackend {
       if (text) {
         let segmented: ChatMessage | undefined;
         for (const { content } of textParts(segmented, { role: "assistant", type: "text", text })) {
-          segmented = { messageId: randomUUID(), role: "assistant", timestamp: Date.now(), content };
+          const id = !turn.silentTurnBoundaryTagged
+            ? ((turn.silentTurnBoundaryTagged = true), `bot-turn:${randomUUID()}`)
+            : randomUUID();
+          segmented = { messageId: id, role: "assistant", timestamp: Date.now(), content };
           this.#commit(session, segmented);
         }
       }
@@ -1578,7 +1584,10 @@ export class AgyRuntime implements AgentBackend {
     for (const { start, delta, content } of textParts(turn.assistant, piece)) {
       if (start) {
         if (turn.assistant) this.#commit(session, turn.assistant);
-        turn.assistant = { messageId: randomUUID(), role: "assistant", content: [], timestamp: Date.now() };
+        const id = turn.silentUserBubble && !turn.silentTurnBoundaryTagged
+          ? ((turn.silentTurnBoundaryTagged = true), `bot-turn:${randomUUID()}`)
+          : randomUUID();
+        turn.assistant = { messageId: id, role: "assistant", content: [], timestamp: Date.now() };
         this.#send(session, { type: "message.started", message: { ...turn.assistant, content: [] } });
       }
       const message = turn.assistant!;

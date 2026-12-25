@@ -2316,7 +2316,8 @@ internal fun OfflineHistoryScreen(
                         cardId = item.key,
                         runtimeId = offlineRuntimeId,
                         messages = item.messages,
-                        turnTiming = groupTurnTiming(item.completedMessageIds.mapNotNull { messageTurnTimings[it] }),
+                        turnTiming = projection?.cardTimingsByKey?.get(item.key)
+                            ?: groupTurnTiming(item.completedMessageIds.mapNotNull { messageTurnTimings[it] }),
                         nowMs = System.currentTimeMillis(),
                         toolActivities = emptyMap(),
                         toolResults = presentation.toolResults,
@@ -2419,10 +2420,12 @@ internal fun ChatScreen(
         state.e2eReady && conversation.sourceReady && !conversation.isChatSyncing))
     val messageTurnTimings = projection?.timings.orEmpty()
     val turnIdsByMessageId = projection?.turnIds.orEmpty()
+    val allTurnIdsByMessageId = projection?.allTurnIdsByMessage.orEmpty()
     val turnChangeProjection = rememberTurnChangePresentation(TurnChangePresentationRequest(
         TurnChangePresentationIdentity(runtimeId, pageSessionId, state.sessionBranchGenerations[runtimeId] ?: 0),
         projection?.items.orEmpty(), turnIdsByMessageId,
-        state.turnChanges[runtimeId]?.summaries.orEmpty()))
+        state.turnChanges[runtimeId]?.summaries.orEmpty(),
+        allTurnIdsByMessageId = allTurnIdsByMessageId))
     val truncatedContent = projection?.truncated
     val chatItemIndexById = projection?.indexByMessage.orEmpty()
     val orphanTools = projection?.orphanTools.orEmpty()
@@ -2442,7 +2445,10 @@ internal fun ChatScreen(
                 is ChatListItem.UserMessage -> listOf(item.message.messageId)
                 is ChatListItem.AssistantTurn -> (item.messages.map { it.messageId } + item.completedMessageIds).distinct()
             } }
-            model.requestChangeSummaries(runtimeId, entries, entries.mapNotNull(turnIdsByMessageId::get))
+            val turnIds = entries.flatMapTo(linkedSetOf()) { id ->
+                allTurnIdsByMessageId[id] ?: listOfNotNull(turnIdsByMessageId[id])
+            }.toList()
+            model.requestChangeSummaries(runtimeId, entries, turnIds)
         }
     }
     val sourceRead = state.sessionReadForWindow(runtimeId, SessionReadKind.SOURCE)
@@ -4738,37 +4744,41 @@ internal fun ChatScreen(
                             openInWorkspace = if (state.supportsSharedWorkspace) ::openInWorkspace else null,
                         )
 
-                        is ChatListItem.AssistantTurn -> AssistantTurnCard(
-                            cardId = item.key,
-                            runtimeId = runtimeId,
-                            messages = item.messages,
-                            copyMessages = item.copyMessages,
-                            turnTiming = groupTurnTiming(item.completedMessageIds.mapNotNull { messageTurnTimings[it] }),
-                            nowMs = if (item.completedMessageIds.mapNotNull { messageTurnTimings[it] }.any { it.durationMs == null }) timerNow else 0L,
-                            streamingMessageIds = rowResources?.rows?.get(item.key)?.streaming.orEmpty(),
-                            replyArrivals = replyArrivals,
-                            toolActivities = projection?.activitiesByRow?.get(item.key).orEmpty(),
-                            toolResults = projection?.resultsByRow?.get(item.key).orEmpty(),
-                            downloads = rowResources?.rows?.get(item.key)?.downloads.orEmpty(),
-                            downloadArtifact = { artifact -> if (model.downloadArtifact(artifact)) chatFlight.launch() },
-                            downloadFile = { path -> if (model.downloadFile(path)) chatFlight.launch() },
-                            openInWorkspace = if (state.supportsSharedWorkspace) ::openInWorkspace else null,
-                            workspaceCwd = currentSessionCwd,
-                            fileChanges = {
-                                if (!kimiCode) {
-                                    val changes = state.turnChanges[runtimeId]
-                                    turnChangeProjection?.summariesByRow?.get(item.key).orEmpty().forEach { summary ->
-                                        if (changes == null) return@forEach
-                                        key(summary.changeSetId) {
-                                            TurnChangeSummaryView(summary, changes.manifests[summary.versionKey] ?: ChangeManifest(summary),
-                                                state.connection == RelayConnection.ONLINE,
-                                                onReadManifest = { model.readChangeManifest(runtimeId, summary) },
-                                                onOpenFile = { model.openChangeViewer(runtimeId, summary, it) })
+                        is ChatListItem.AssistantTurn -> {
+                            val cardTiming = projection?.cardTimingsByKey?.get(item.key)
+                                ?: groupTurnTiming(item.completedMessageIds.mapNotNull { messageTurnTimings[it] })
+                            AssistantTurnCard(
+                                cardId = item.key,
+                                runtimeId = runtimeId,
+                                messages = item.messages,
+                                copyMessages = item.copyMessages,
+                                turnTiming = cardTiming,
+                                nowMs = if (cardTiming != null && cardTiming.durationMs == null) timerNow else 0L,
+                                streamingMessageIds = rowResources?.rows?.get(item.key)?.streaming.orEmpty(),
+                                replyArrivals = replyArrivals,
+                                toolActivities = projection?.activitiesByRow?.get(item.key).orEmpty(),
+                                toolResults = projection?.resultsByRow?.get(item.key).orEmpty(),
+                                downloads = rowResources?.rows?.get(item.key)?.downloads.orEmpty(),
+                                downloadArtifact = { artifact -> if (model.downloadArtifact(artifact)) chatFlight.launch() },
+                                downloadFile = { path -> if (model.downloadFile(path)) chatFlight.launch() },
+                                openInWorkspace = if (state.supportsSharedWorkspace) ::openInWorkspace else null,
+                                workspaceCwd = currentSessionCwd,
+                                fileChanges = {
+                                    if (!kimiCode) {
+                                        val changes = state.turnChanges[runtimeId]
+                                        turnChangeProjection?.summariesByRow?.get(item.key).orEmpty().forEach { summary ->
+                                            if (changes == null) return@forEach
+                                            key(summary.changeSetId) {
+                                                TurnChangeSummaryView(summary, changes.manifests[summary.versionKey] ?: ChangeManifest(summary),
+                                                    state.connection == RelayConnection.ONLINE,
+                                                    onReadManifest = { model.readChangeManifest(runtimeId, summary) },
+                                                    onOpenFile = { model.openChangeViewer(runtimeId, summary, it) })
+                                            }
                                         }
                                     }
-                                }
-                            },
-                        )
+                                },
+                            )
+                        }
                     }
                 }
                 items(orphanTools, key = ToolActivity::toolCallId) { tool -> ToolCard(tool) }

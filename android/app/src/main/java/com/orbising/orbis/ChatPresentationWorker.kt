@@ -44,6 +44,8 @@ internal class ChatPresentationProjection(
     excludedQuestions: Set<String>,
     val error: String? = null,
     val hasSourceMessages: Boolean = false,
+    val allTurnIdsByMessage: Map<String, Set<String>> = emptyMap(),
+    val cardTimingsByKey: Map<String, TurnTiming> = emptyMap(),
 ) {
     val identity get() = input.identity
     // Cached rows may stay visible during refresh, but their error/empty result
@@ -139,12 +141,74 @@ internal class ChatPresentationWorker {
         val source = request.graph?.let(::projectSessionGraph)
         val base = source?.messages ?: request.messages
         val timings = if (source == null) request.timings else source.turnTimings.associateBy(TurnTiming::turnId)
-        val byMessage = timings.values.mapNotNull { timing -> timing.messageId?.let { it to timing } }.toMap()
+        val timingsByMessage = timings.values
+            .filter { it.messageId != null }
+            .groupBy { requireNotNull(it.messageId) }
+        val byMessage = timingsByMessage.mapValues { (_, list) ->
+            list.maxWith(compareBy<TurnTiming> { it.durationMs == null }.thenBy { it.startedAt })
+        }
         val turns = byMessage.mapValues { it.value.turnId }
+        val allTurnIds = timingsByMessage.mapValues { (_, list) ->
+            list.mapTo(linkedSetOf(), TurnTiming::turnId)
+        }
         val merged = mergePendingSends(base, request.pending.chatRows(request.identity.session, request.identity.runtime.takeUnless { it.startsWith("offline:") }))
+        val independentStarts = detectIndependentTurnStartIds(merged, timingsByMessage)
         val presentation = buildConversationPresentation(merged, showToolOutput = request.showToolOutput)
-        val grouped = buildChatListItems(presentation.messages, turns, old?.grouped.orEmpty(), showToolOutput = request.showToolOutput)
+        val grouped = buildChatListItems(
+            presentation.messages,
+            turns,
+            old?.grouped.orEmpty(),
+            showToolOutput = request.showToolOutput,
+            independentTurnStartIds = independentStarts,
+        )
         val items = chatViewportItems(grouped, old?.projection?.items.orEmpty())
+        val rawById = merged.associateBy(ChatMessage::messageId)
+        val allCompletedIds = items.filterIsInstance<ChatListItem.AssistantTurn>()
+            .flatMapTo(hashSetOf()) { it.completedMessageIds }
+        val unboundLive = timings.values.filter {
+            it.durationMs == null && (it.messageId == null || it.messageId !in allCompletedIds)
+        }
+        val hasRunningTool = request.tools.values.any { it.state != "finished" }
+        val tailAssistant = items.lastOrNull() as? ChatListItem.AssistantTurn
+        val cardTimings = buildMap<String, TurnTiming> {
+            for (item in items) {
+                if (item !is ChatListItem.AssistantTurn) continue
+                val matched = item.completedMessageIds.flatMap { timingsByMessage[it].orEmpty() }.toMutableList()
+                if (item === tailAssistant && unboundLive.isNotEmpty()) {
+                    val minLiveStart = unboundLive.minOf(TurnTiming::startedAt)
+                    val hasPriorFinished = matched.any { it.durationMs != null }
+                    val shouldAttach = if (hasPriorFinished) {
+                        val hasTerminalOutcome = matched.any {
+                            it.durationMs != null && it.outcome in setOf("completed", "failed", "cancelled")
+                        }
+                        if (hasTerminalOutcome) {
+                            false
+                        } else {
+                            val hasNonTerminalSubTurn = matched.any { it.durationMs != null && it.outcome == "unknown" }
+                            val lastEnd = matched.mapNotNull { t -> t.durationMs?.let { t.startedAt + it } }.maxOrNull()
+                            val cardHasTools = (item.completedMessageIds + item.messages.map(ChatMessage::messageId))
+                                .any { id -> rawById[id]?.hasAnyToolActivity() == true }
+                            hasNonTerminalSubTurn ||
+                                ((cardHasTools || hasRunningTool) && lastEnd != null && minLiveStart <= lastEnd + 5_000L)
+                        }
+                    } else {
+                        matched.isNotEmpty() || run {
+                            val maxCardTs = (item.completedMessageIds + item.messages.map(ChatMessage::messageId))
+                                .mapNotNull { id -> rawById[id]?.timestamp }
+                                .maxOrNull()
+                            maxCardTs != null && maxCardTs >= minLiveStart - 5_000L
+                        }
+                    }
+                    if (shouldAttach) {
+                        val seenTurns = matched.mapTo(hashSetOf(), TurnTiming::turnId)
+                        for (live in unboundLive) {
+                            if (seenTurns.add(live.turnId)) matched += live
+                        }
+                    }
+                }
+                groupTurnTiming(matched)?.let { put(item.key, it) }
+            }
+        }
         val represented = presentation.messages.flatMap { it.content }.mapNotNull(RemoteContent::toolCallId).toSet()
         val orphan = if (request.showToolOutput) orphanToolActivities(request.tools.values, represented) else emptyList()
         val next = ChatPresentationProjection(
@@ -152,6 +216,8 @@ internal class ChatPresentationWorker {
             if (request.showToolOutput) request.tools else emptyMap(),
             orphan, base, request.pending.keys, source?.error,
             hasSourceMessages = merged.isNotEmpty(),
+            allTurnIdsByMessage = allTurnIds,
+            cardTimingsByKey = cardTimings,
         )
         synchronized(lock) {
             val entry = CachedEntry(request, next, grouped)

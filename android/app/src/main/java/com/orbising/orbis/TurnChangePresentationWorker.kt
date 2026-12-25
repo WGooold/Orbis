@@ -26,9 +26,11 @@ internal class TurnChangePresentationRequest(
     val items: List<ChatListItem>,
     val turnIdsByMessageId: Map<String, String>,
     val summaries: Map<String, TurnChangeSummary>,
+    val allTurnIdsByMessageId: Map<String, Set<String>> = emptyMap(),
 ) {
     override fun equals(other: Any?): Boolean = other is TurnChangePresentationRequest &&
-        identity == other.identity && items === other.items && turnIdsByMessageId === other.turnIdsByMessageId && summaries === other.summaries
+        identity == other.identity && items === other.items && turnIdsByMessageId === other.turnIdsByMessageId &&
+        allTurnIdsByMessageId === other.allTurnIdsByMessageId && summaries === other.summaries
 
     override fun hashCode(): Int = identity.hashCode()
 }
@@ -50,7 +52,12 @@ internal class TurnChangePresentationWorker {
         val byRow = buildMap {
             request.items.filterIsInstance<ChatListItem.AssistantTurn>().forEach { item ->
                 val messageIds = item.completedMessageIds
-                val turns = messageIds.mapNotNullTo(hashSetOf(), request.turnIdsByMessageId::get)
+                val turns = hashSetOf<String>().apply {
+                    for (id in messageIds) {
+                        request.turnIdsByMessageId[id]?.let(::add)
+                        request.allTurnIdsByMessageId[id]?.let(::addAll)
+                    }
+                }
                 val matches = request.summaries.values.filter { summary ->
                     if (summary.anchorEntryId != null) summary.anchorEntryId in messageIds
                     else summary.reviewTurnId in turns || summary.sourceTurnIds.lastOrNull() in turns

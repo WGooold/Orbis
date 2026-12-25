@@ -317,7 +317,14 @@ describe("ManagedSessionCore concurrency, lifecycle, and schema invariants", () 
       if (wireSegmentation) {
         expect(pieces.length).toBeGreaterThan(1);
         for (const part of pieces) expect(Buffer.byteLength(part)).toBeLessThanOrEqual(WIRE_LIVE_LIMIT_BYTES / 2);
-      } else expect(pieces).toHaveLength(1);
+        expect(core.entries()[0]!.entryId).toContain(":bot-turn:");
+        for (const later of core.entries().slice(1)) {
+          expect(later.entryId).not.toContain(":bot-turn:");
+        }
+      } else {
+        expect(pieces).toHaveLength(1);
+        expect(core.entries()[0]!.entryId).toContain(":bot-turn:");
+      }
       expect(events.some(e => e.type === "message.started" || e.type === "message.delta")).toBe(false);
       expect(events.filter(e => e.type === "message.finished")).toHaveLength(pieces.length);
       expect(events.find(e => e.type === "turn.finished")?.persistedMessages).toHaveLength(pieces.length);
@@ -404,6 +411,27 @@ describe("ManagedSessionCore concurrency, lifecycle, and schema invariants", () 
     } finally {
       await core.close();
       await store.dispose();
+    }
+  });
+
+  it("marks only the first segment of non-user-preceded standby Bot turns with bot-turn boundary", async () => {
+    const { buildSegmentedStandbyEntries } = await import("./bot-engine.js");
+    const longSilentReply = "巡检汇报📡".repeat(400);
+    const restored = buildSegmentedStandbyEntries(
+      "ops",
+      [
+        { role: "user", text: "早安", timestamp: 1_000 },
+        { role: "assistant", text: "早安，今日任务正常。", timestamp: 2_000 },
+        { role: "assistant", text: longSilentReply, timestamp: 3_600_000 },
+      ],
+      [],
+    );
+    expect(restored[0]!.entryId).not.toContain(":bot-turn:");
+    expect(restored[1]!.entryId).not.toContain(":bot-turn:");
+    expect(restored.length).toBeGreaterThan(3);
+    expect(restored[2]!.entryId).toContain(":bot-turn:");
+    for (const continuation of restored.slice(3)) {
+      expect(continuation.entryId).not.toContain(":bot-turn:");
     }
   });
 });

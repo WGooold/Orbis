@@ -380,4 +380,249 @@ class UnifiedChatCardTest {
         val toolCall = process.items.filterIsInstance<ChatProcessItem.Tool>().single().call
         assertEquals(true, toolCall.block.summary?.isError)
     }
+
+    // ADR-0136 §5: Pi multi-sub-turn live gaps keep card timing continuously live from sub-turn 0,
+    // preserve multiple TurnTimings sharing a fallback messageId, and split independent silent Bot wakeups.
+    @Test fun `pi multi sub-turn live gaps stay active while independent silent bot turns split cleanly`() {
+        val worker = ChatPresentationWorker()
+        val id = ChatPresentationIdentity("host", "rt-pi", "s-pi", 0)
+        val u1 = ChatMessage("u1", "user", listOf(RemoteContent("text", "检查仓库")), 900L)
+        val a0 = ChatMessage(
+            "entry-a0", "assistant",
+            listOf(
+                RemoteContent("thinking", "先读配置"),
+                RemoteContent("text", "我先读取配置文件。"),
+                RemoteContent("tool_call", toolCallId = "call-1", toolName = "read"),
+            ),
+            1_200L,
+        )
+        val tRes = ChatMessage("entry-tool-1", "tool", listOf(RemoteContent("text", "ok")), 3_800L, toolCallId = "call-1", toolName = "read")
+        // Sub-turn 0 finished (1000..4000), Sub-turn 1 started at 4100 (durationMs == null, messageId == null)
+        val gapTimings = mapOf(
+            "turn-0" to TurnTiming("turn-0", startedAt = 1_000L, durationMs = 3_000L, messageId = "entry-a0"),
+            "turn-1" to TurnTiming("turn-1", startedAt = 4_100L, durationMs = null, messageId = null),
+        )
+        val gapProjShown = worker.peekOrResolveImmediate(
+            ChatPresentationRequest(id, listOf(u1, a0, tRes), gapTimings, emptyMap(), emptyMap(), showToolOutput = true),
+        )
+        val shownTurn = gapProjShown.items.filterIsInstance<ChatListItem.AssistantTurn>().single()
+        val shownCardTiming = gapProjShown.cardTimingsByKey[shownTurn.key]
+        assertEquals(1_000L, shownCardTiming?.startedAt)
+        assertNull(shownCardTiming?.durationMs)
+
+        // Even with showToolOutput = false, the raw tool call on a0 keeps sub-turn 1 attached without flicker
+        val gapProjHidden = worker.peekOrResolveImmediate(
+            ChatPresentationRequest(id, listOf(u1, a0, tRes), gapTimings, emptyMap(), emptyMap(), showToolOutput = false),
+        )
+        val hiddenTurn = gapProjHidden.items.filterIsInstance<ChatListItem.AssistantTurn>().single()
+        assertNull(gapProjHidden.cardTimingsByKey[hiddenTurn.key]?.durationMs)
+
+        // Multiple TurnTimings anchored to the same fallback messageId (e.g. aborted sub-turn) keep earliest startedAt
+        val sharedAnchorTimings = mapOf(
+            "turn-0" to TurnTiming("turn-0", startedAt = 1_000L, durationMs = 3_000L, messageId = "entry-a0"),
+            "turn-1" to TurnTiming("turn-1", startedAt = 4_500L, durationMs = 2_500L, messageId = "entry-a0"),
+        )
+        val sharedProj = worker.peekOrResolveImmediate(
+            ChatPresentationRequest(id.copy(branch = 1), listOf(u1, a0, tRes), sharedAnchorTimings, emptyMap(), emptyMap(), showToolOutput = true),
+        )
+        val sharedTurn = sharedProj.items.filterIsInstance<ChatListItem.AssistantTurn>().single()
+        assertEquals(1_000L, sharedProj.cardTimingsByKey[sharedTurn.key]?.startedAt)
+        assertEquals(6_000L, sharedProj.cardTimingsByKey[sharedTurn.key]?.durationMs)
+        assertEquals(setOf("turn-0", "turn-1"), sharedProj.allTurnIdsByMessage["entry-a0"])
+
+        // Orbis Bot: 09:00 reply followed by 12:00 silent wakeup (both via bot-turn: marker and via live Codex tool-free finished TurnTiming)
+        val botId = ChatPresentationIdentity("host", "orbis-bot", "orbis-bot", 0)
+        val botReply1 = ChatMessage("m-9am", "assistant", listOf(RemoteContent("text", "早安，构建监控已开启。")), 10_000L)
+        val botSilentSeg1 = ChatMessage("m-12pm-1", "assistant", listOf(RemoteContent("text", "午间巡检第一段。")), 10_810_000L)
+        val botSilentSeg2 = ChatMessage("m-12pm-2", "assistant", listOf(RemoteContent("text", "午间巡检第二段。")), 10_814_000L)
+        val botNotice = ChatMessage("bot-entry:bot-notice:n1", "assistant", listOf(RemoteContent("text", "Worker 任务完成提醒")), 10_900_000L)
+
+        // While 12:00 silent heartbeat is still running in background with zero emitted messages, 09:00 card must NOT tick live
+        // — even if the 09:00 turn used tools (both live terminal outcome="completed" 200ms later and cold-reloaded outcome=null hours later).
+        val botToolReply1 = ChatMessage(
+            "m-9am-tool", "assistant",
+            listOf(
+                RemoteContent("tool_call", toolCallId = "bot-c1", toolName = "bash"),
+                RemoteContent("text", "早安，工具巡检已完成。"),
+            ),
+            10_000L,
+        )
+        val botBgAfterCompletedToolTurn = worker.peekOrResolveImmediate(
+            ChatPresentationRequest(
+                botId.copy(branch = 10),
+                listOf(u1, botToolReply1),
+                mapOf(
+                    "bot-t1" to TurnTiming("bot-t1", startedAt = 6_000L, durationMs = 4_000L, messageId = "m-9am-tool", outcome = "completed"),
+                    "bot-t2" to TurnTiming("bot-t2", startedAt = 10_200L, durationMs = null, messageId = null),
+                ),
+                emptyMap(),
+                emptyMap(),
+            ),
+        )
+        val completedToolCard = botBgAfterCompletedToolTurn.items.filterIsInstance<ChatListItem.AssistantTurn>().single()
+        assertEquals(4_000L, botBgAfterCompletedToolTurn.cardTimingsByKey[completedToolCard.key]?.durationMs)
+
+        val botBgAfterColdReloadedToolTurn = worker.peekOrResolveImmediate(
+            ChatPresentationRequest(
+                botId.copy(branch = 11),
+                listOf(u1, botToolReply1),
+                mapOf(
+                    "bot-t1" to TurnTiming("bot-t1", startedAt = 6_000L, durationMs = 4_000L, messageId = "m-9am-tool", outcome = null),
+                    "bot-t2" to TurnTiming("bot-t2", startedAt = 10_810_000L, durationMs = null, messageId = null),
+                ),
+                emptyMap(),
+                emptyMap(),
+            ),
+        )
+        val coldToolCard = botBgAfterColdReloadedToolTurn.items.filterIsInstance<ChatListItem.AssistantTurn>().single()
+        assertEquals(4_000L, botBgAfterColdReloadedToolTurn.cardTimingsByKey[coldToolCard.key]?.durationMs)
+
+        // Conversely, an active multi-sub-turn loop (outcome="unknown") stays continuously live even across a 45s tool execution gap.
+        val longToolLoopProj = worker.peekOrResolveImmediate(
+            ChatPresentationRequest(
+                botId.copy(branch = 12),
+                listOf(u1, a0, tRes),
+                mapOf(
+                    "turn-0" to TurnTiming("turn-0", startedAt = 1_000L, durationMs = 3_000L, messageId = "entry-a0", outcome = "unknown"),
+                    "turn-1" to TurnTiming("turn-1", startedAt = 49_000L, durationMs = null, messageId = null),
+                ),
+                emptyMap(),
+                emptyMap(),
+            ),
+        )
+        val longLoopCard = longToolLoopProj.items.filterIsInstance<ChatListItem.AssistantTurn>().single()
+        assertNull(longToolLoopProj.cardTimingsByKey[longLoopCard.key]?.durationMs)
+
+        val botBgRunningProj = worker.peekOrResolveImmediate(
+            ChatPresentationRequest(
+                botId,
+                listOf(u1, botReply1),
+                mapOf(
+                    "bot-t1" to TurnTiming("bot-t1", startedAt = 6_000L, durationMs = 4_000L, messageId = "m-9am"),
+                    "bot-t2" to TurnTiming("bot-t2", startedAt = 10_810_000L, durationMs = null, messageId = null),
+                ),
+                emptyMap(),
+                emptyMap(),
+            ),
+        )
+        val morningOnlyCard = botBgRunningProj.items.filterIsInstance<ChatListItem.AssistantTurn>().single()
+        assertEquals(4_000L, botBgRunningProj.cardTimingsByKey[morningOnlyCard.key]?.durationMs)
+
+        // Once 12:00 2-segment silent turn and notice arrive, they split into 3 independent cards with independent durations
+        val botDoneProj = worker.peekOrResolveImmediate(
+            ChatPresentationRequest(
+                botId.copy(branch = 1),
+                listOf(u1, botReply1, botSilentSeg1, botSilentSeg2, botNotice),
+                mapOf(
+                    "bot-t1" to TurnTiming("bot-t1", startedAt = 6_000L, durationMs = 4_000L, messageId = "m-9am"),
+                    "bot-t2" to TurnTiming("bot-t2", startedAt = 10_810_000L, durationMs = 5_000L, messageId = "m-12pm-2"),
+                ),
+                emptyMap(),
+                emptyMap(),
+            ),
+        )
+        val botCards = botDoneProj.items.filterIsInstance<ChatListItem.AssistantTurn>()
+        assertEquals(3, botCards.size)
+        assertEquals(listOf("m-9am"), botCards[0].messages.map(ChatMessage::messageId))
+        assertEquals(listOf("m-12pm-1", "m-12pm-2"), botCards[1].messages.map(ChatMessage::messageId))
+        assertEquals(listOf("bot-entry:bot-notice:n1"), botCards[2].messages.map(ChatMessage::messageId))
+        assertEquals(4_000L, botDoneProj.cardTimingsByKey[botCards[0].key]?.durationMs)
+        assertEquals(5_000L, botDoneProj.cardTimingsByKey[botCards[1].key]?.durationMs)
+
+        // Standby restored bot-turn: marker splits even when turnTimings are empty
+        val standbyCards = buildChatListItems(
+            listOf(
+                u1,
+                ChatMessage("bot-entry:2:bot-restored", "assistant", listOf(RemoteContent("text", "早安回复")), 2_000L),
+                ChatMessage("bot-entry:3:bot-turn:ops", "assistant", listOf(RemoteContent("text", "定时汇报首段")), 3_600_000L),
+                ChatMessage("bot-entry:4:bot-restored", "assistant", listOf(RemoteContent("text", "定时汇报续段")), 3_600_000L),
+            ),
+        ).filterIsInstance<ChatListItem.AssistantTurn>()
+        assertEquals(2, standbyCards.size)
+        assertEquals(1, standbyCards[0].messages.size)
+        assertEquals(2, standbyCards[1].messages.size)
+
+        // End-to-end FixtureRelayReducer session.patch: live->canonical handoff upgrades TurnTiming.messageId,
+        // preserves terminal outcome across wire RuntimeTurnTiming (outcome == null), and prevents an
+        // immediate empty [[SILENT]] turn from anchoring onto the finished card.
+        val reducer = FixtureRelayReducer()
+        val initialState = RemoteState(
+            hostId = "host",
+            selectedRuntimeId = "rt-bot",
+            runtimes = mapOf(
+                "rt-bot" to RuntimeSummary("rt-bot", "Orbis Bot", "/tmp/bot", "running", "s-bot", agentKind = "pi"),
+            ),
+            conversations = mapOf(
+                "rt-bot" to RuntimeConversation(
+                    sourceEpoch = "ep-1",
+                    sourceSeq = 1,
+                    sourceReady = true,
+                    hasLiveSnapshot = true,
+                ),
+            ),
+        )
+        val afterLiveT1 = reducer.reduce(
+            initialState,
+            """
+            {"type":"runtime.event","runtimeId":"rt-bot","sequence":1,"event":{
+              "type":"session.patch","sessionId":"s-bot",
+              "source":{"epoch":"ep-1","seq":2,"ready":true},"baseSeq":1,"seq":2,
+              "checkpointId":"ep-1:2","head":{"leafId":null},"headCompleteness":"complete",
+              "live":{
+                "complete":true,
+                "turn":{"turnId":"t1","startedAt":1000,"durationMs":2000,"outcome":"completed"},
+                "messages":[{"message":{"messageId":"live-1","role":"assistant","content":[{"type":"text","text":"巡检完成"}],"timestamp":2500},"finished":true,"contentComplete":true}],
+                "tools":[]
+              }
+            }}
+            """.trimIndent(),
+        )
+        assertEquals("live-1", afterLiveT1.conversations.getValue("rt-bot").turnTimings["t1"]?.messageId)
+        assertEquals("completed", afterLiveT1.conversations.getValue("rt-bot").turnTimings["t1"]?.outcome)
+
+        val afterCanonicalAndSilentT2 = reducer.reduce(
+            afterLiveT1,
+            """
+            {"type":"runtime.event","runtimeId":"rt-bot","sequence":2,"event":{
+              "type":"session.patch","sessionId":"s-bot",
+              "source":{"epoch":"ep-1","seq":3,"ready":true},"baseSeq":2,"seq":3,
+              "checkpointId":"ep-1:3","head":{"leafId":"entry-1"},"headCompleteness":"complete",
+              "entries":[{"entryId":"entry-1","parentId":null,"type":"message","timestamp":"2026-12-24T00:00:02.500Z","data":{}}],
+              "display":{"projectionVersion":4,"windowStart":"entry-1","entries":[{"displayId":"entry-1","entryId":"entry-1","kind":"message","message":{"messageId":"entry-1","role":"assistant","content":[{"type":"text","text":"巡检完成"}],"timestamp":2500}}]},
+              "live":{
+                "complete":true,
+                "turn":{"turnId":"t2-silent","startedAt":3100,"durationMs":200,"outcome":"completed"},
+                "messages":[{"persistedEntryId":"entry-1","message":{"messageId":"live-1","role":"assistant","content":[{"type":"text","text":"巡检完成"}],"timestamp":2500},"finished":true,"contentComplete":true}],
+                "tools":[]
+              }
+            }}
+            """.trimIndent(),
+        )
+        val conv = afterCanonicalAndSilentT2.conversations.getValue("rt-bot")
+        assertEquals("entry-1", conv.turnTimings["t1"]?.messageId)
+        assertEquals("completed", conv.turnTimings["t1"]?.outcome)
+        assertNull(conv.turnTimings["t2-silent"]?.messageId)
+
+        // Subsequent session.snapshot carrying wire RuntimeTurnTiming (outcome == null) preserves existing outcome
+        val withPendingSync = afterCanonicalAndSilentT2.copy(
+            sessionSyncCommands = mapOf("sync" to PendingSessionSync("rt-bot", "s-bot", "sync-1", "preview")),
+        )
+        val afterSnapshot = reducer.reduce(
+            withPendingSync,
+            """
+            {"type":"runtime.event","runtimeId":"rt-bot","sequence":3,"event":{
+              "type":"session.snapshot","sessionId":"s-bot","syncId":"sync-1","mode":"replace",
+              "range":"preview","targetLeafId":"entry-1","complete":true,"cursor":{"leafId":"entry-1"},
+              "entries":[{"entryId":"entry-1","parentId":null,"type":"message","timestamp":"2026-12-24T00:00:02.500Z","data":{}}],
+              "display":{"projectionVersion":4,"windowStart":"entry-1","entries":[{"displayId":"entry-1","entryId":"entry-1","kind":"message","message":{"messageId":"entry-1","role":"assistant","content":[{"type":"text","text":"巡检完成"}],"timestamp":2500}}]},
+              "turnTimings":[{"turnId":"t1","startedAt":1000,"durationMs":2000,"messageId":"entry-1"}],
+              "source":{"epoch":"ep-1","seq":3,"ready":true},
+              "checkpoint":{"checkpointId":"ep-1:3","head":{"leafId":"entry-1"},"headCompleteness":"complete","inventoryComplete":true},
+              "live":{"complete":true,"turn":null,"messages":[],"tools":[]}
+            }}
+            """.trimIndent(),
+        )
+        assertEquals("entry-1", afterSnapshot.conversations.getValue("rt-bot").turnTimings["t1"]?.messageId)
+        assertEquals("completed", afterSnapshot.conversations.getValue("rt-bot").turnTimings["t1"]?.outcome)
+    }
 }

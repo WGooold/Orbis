@@ -147,6 +147,10 @@ struct ChatMessageRow: View, Equatable {
                     } else {
                         let content = assistantCardContent(row.messages)
                         let segments = assistantCardSegments(row.messages)
+                        let proseTruncatedIds = Set(segments.flatMap { segment -> [String] in
+                            guard case .prose(_, let proseMessages) = segment else { return [] }
+                            return proseMessages.filter { $0.content.contains { $0.truncated == true } }.map(\.messageId)
+                        })
                         ForEach(segments) { segment in
                             switch segment {
                             case .process(_, let items):
@@ -157,13 +161,16 @@ struct ChatMessageRow: View, Equatable {
                                 }
                             }
                         }
+                        ForEach(truncatedNonProseMessages(in: row.messages, excluding: proseTruncatedIds)) { truncatedMessage in
+                            TruncatedMessageContent(message: truncatedMessage, readContext: readContext)
+                        }
                         workspaceDirectoryCards(content.prose)
                     }
                     if row.isUser && !uploads.isEmpty { PendingAttachments(tasks: uploads) }
                     if !row.isUser, let changes {
                         TurnChangeCards(changes: changes, context: readContext, state: fileChanges)
                     }
-                    ForEach(timings, id: \.turnId) { timing in
+                    if let timing = groupTurnTiming(timings) {
                         ChatTurnTimingLabel(timing: timing)
                     }
                 }.frame(maxWidth: row.isUser ? nil : .infinity, alignment: .leading)

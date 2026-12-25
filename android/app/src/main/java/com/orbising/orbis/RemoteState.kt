@@ -1752,6 +1752,26 @@ private fun RuntimeConversation.withoutActiveTurn(): RuntimeConversation {
     )
 }
 
+private fun mergeTurnTiming(existing: TurnTiming?, incoming: TurnTiming): TurnTiming {
+    if (existing == null) return incoming
+    return incoming.copy(
+        turnIndex = incoming.turnIndex ?: existing.turnIndex,
+        messageId = incoming.messageId ?: existing.messageId,
+        outcome = incoming.outcome ?: existing.outcome,
+    )
+}
+
+private fun mergeTurnTimingMap(
+    base: Map<String, TurnTiming>,
+    overlay: Iterable<TurnTiming>,
+): Map<String, TurnTiming> {
+    val result = base.toMutableMap()
+    for (incoming in overlay) {
+        result[incoming.turnId] = mergeTurnTiming(result[incoming.turnId], incoming)
+    }
+    return result
+}
+
 private fun completedTurnTimingsFor(
     turnTimings: Map<String, TurnTiming>,
     messages: List<ChatMessage>,
@@ -1774,7 +1794,7 @@ private fun RuntimeConversation.applyProjection(
         emptyMap()
     }
     val completed = completedTurnTimingsFor(
-        turnTimings.filterValues { it.durationMs != null } + projectedTimings,
+        mergeTurnTimingMap(turnTimings.filterValues { it.durationMs != null }, projection.turnTimings),
         messages,
     )
     return copy(
@@ -1929,6 +1949,7 @@ private fun RuntimeConversation.applySourceLiveCheckpoint(
     }.toMutableList()
     val overlayIds = if (replaceInventory && !retainMissingMessages) mutableSetOf() else previousOverlayIds.toMutableSet()
     val finished = if (replaceInventory && !retainMissingMessages) mutableSetOf() else finishedMessageIds.toMutableSet()
+    val replacedLiveToCanonical = hashMapOf<String, String>()
     for (item in live.messages) {
         val liveId = item.message.messageId
         val canonicalId = item.persistedEntryId
@@ -1937,6 +1958,7 @@ private fun RuntimeConversation.applySourceLiveCheckpoint(
             retained.removeAll { it.messageId == liveId }
             overlayIds.remove(liveId)
             finished.remove(liveId)
+            if (liveId != canonicalId) replacedLiveToCanonical[liveId] = canonicalId
             continue
         }
         val index = retained.indexOfFirst { it.messageId == liveId }
@@ -1947,14 +1969,46 @@ private fun RuntimeConversation.applySourceLiveCheckpoint(
     }
     val displayed = retained
     val checkpointTurn = live.turn
-    val retainedTimings = if (replaceInventory) {
+    val baseTimings = if (replaceInventory) {
         turnTimings.filterValues { it.durationMs != null }
     } else {
         turnTimings
-    }.toMutableMap()
+    }
+    val retainedTimings = baseTimings.mapValuesTo(mutableMapOf()) { (_, timing) ->
+        val upgraded = timing.messageId?.let(replacedLiveToCanonical::get)
+        if (upgraded != null) timing.copy(messageId = upgraded) else timing
+    }
     if (checkpointTurn != null) {
+        val existing = retainedTimings[checkpointTurn.turnId]
+        val fallbackAnchor = if (existing?.messageId == null && checkpointTurn.durationMs != null) {
+            val lastUserIdx = displayed.indexOfLast { it.role == "user" }
+            val priorTerminalIds = retainedTimings.values
+                .filter {
+                    it.turnId != checkpointTurn.turnId &&
+                        it.durationMs != null &&
+                        it.startedAt + it.durationMs <= checkpointTurn.startedAt &&
+                        it.outcome != "unknown"
+                }
+                .mapNotNullTo(hashSetOf()) { it.messageId }
+            val lastPriorTerminalIdx = if (priorTerminalIds.isEmpty()) {
+                -1
+            } else {
+                displayed.indexOfLast { it.messageId in priorTerminalIds }
+            }
+            val cutoffIdx = maxOf(lastUserIdx, lastPriorTerminalIdx)
+            displayed.subList(cutoffIdx + 1, displayed.size)
+                .lastOrNull {
+                    it.role in setOf("assistant", "tool") &&
+                        it.timestamp >= checkpointTurn.startedAt - 1_000L
+                }?.messageId
+        } else null
         retainedTimings[checkpointTurn.turnId] = TurnTiming(
-            checkpointTurn.turnId, checkpointTurn.startedAt, checkpointTurn.durationMs, outcome = checkpointTurn.outcome,
+            turnId = checkpointTurn.turnId,
+            startedAt = checkpointTurn.startedAt,
+            durationMs = checkpointTurn.durationMs,
+            turnIndex = existing?.turnIndex,
+            messageId = existing?.messageId ?: fallbackAnchor,
+            outcome = checkpointTurn.outcome ?: existing?.outcome,
         )
     }
     val checkpointTools = live.tools.associate { tool ->
@@ -2009,7 +2063,20 @@ private fun RuntimeConversation.applyCompleteSourceState(
     } else if (sourceEpoch == source.epoch && sameBranch && headAvailable) {
         mergeTemporaryOlderMessages(projection, graph, messages.filterNot { it.messageId in streamingMessageIds })
     } else projection
-    return applyProjection(canonical, keepLiveTiming = false)
+    val canonicalMessageIds = canonical.messages.mapTo(hashSetOf(), ChatMessage::messageId)
+    val liveRemaps = live.messages.mapNotNull { item ->
+        val canonicalId = item.persistedEntryId
+        if (canonicalId != null && canonicalId != item.message.messageId && canonicalId in canonicalMessageIds) {
+            item.message.messageId to canonicalId
+        } else null
+    }.toMap()
+    val remappedSelf = if (liveRemaps.isEmpty()) this else copy(
+        turnTimings = turnTimings.mapValues { (_, timing) ->
+            val target = timing.messageId?.let(liveRemaps::get)
+            if (target != null) timing.copy(messageId = target) else timing
+        },
+    )
+    return remappedSelf.applyProjection(canonical, keepLiveTiming = false)
         .let { if (waitingForParent) it else it.copy(streamingMessageIds = emptySet(), finishedMessageIds = emptySet()) }
         .applySourceLiveCheckpoint(source, live, replaceInventory = true, retainMissingMessages = waitingForParent)
         .copy(
@@ -3615,9 +3682,13 @@ class RelayReducer(
                             messages = full.messages + baseMessages.filterNot {
                                 it.messageId in projectedIds
                             },
-                            turnTimings = (full.turnTimings + projectionConversation.turnTimings.values +
-                            snapshotForProjection.turnTimings.orEmpty())
-                                .associateBy(TurnTiming::turnId).values.toList(),
+                            turnTimings = mergeTurnTimingMap(
+                                mergeTurnTimingMap(
+                                    full.turnTimings.associateBy(TurnTiming::turnId),
+                                    projectionConversation.turnTimings.values,
+                                ),
+                                snapshotForProjection.turnTimings.orEmpty(),
+                            ).values.toList(),
                         )
                     } else if (waitingForParent) {
                         // The new entry arrived before its parent: keep the current rows until the

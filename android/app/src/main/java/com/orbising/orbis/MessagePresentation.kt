@@ -83,6 +83,56 @@ internal fun groupTurnTiming(timings: List<TurnTiming>): TurnTiming? {
     return first.copy(durationMs = maxOf(0L, lastEnd - first.startedAt))
 }
 
+internal fun isAutonomousTurnStartMessage(messageId: String): Boolean =
+    messageId.startsWith("bot-notice:") ||
+        messageId.startsWith("bot-entry:bot-notice:") ||
+        messageId.startsWith("bot-turn:") ||
+        ":bot-turn" in messageId
+
+internal fun ChatMessage.hasAnyToolActivity(): Boolean =
+    role == "tool" || toolSummary != null || content.any { it.type in setOf("tool_call", "toolCall") }
+
+/**
+ * Identifies non-user-separated assistant messages that start a brand-new independent turn
+ * (e.g. silent scheduled/connector Bot wakeups after an earlier tool-free turn already finished),
+ * while preserving multi-sub-turn tool continuations (Pi / Claude / DSH) and 4 KiB segments.
+ */
+internal fun detectIndependentTurnStartIds(
+    messages: List<ChatMessage>,
+    timingsByMessageId: Map<String, List<TurnTiming>>,
+): Set<String> {
+    if (messages.isEmpty() || timingsByMessageId.isEmpty()) return emptySet()
+    val starts = hashSetOf<String>()
+    var lastToolFreeFinished: TurnTiming? = null
+    var firstCandidateAfterFinished: String? = null
+    for (message in messages) {
+        if (message.role == "user" || message.hasAnyToolActivity() || message.role != "assistant") {
+            lastToolFreeFinished = null
+            firstCandidateAfterFinished = null
+            continue
+        }
+        val prev = lastToolFreeFinished
+        if (prev != null && firstCandidateAfterFinished == null) {
+            firstCandidateAfterFinished = message.messageId
+        }
+        val msgTimings = timingsByMessageId[message.messageId].orEmpty()
+        if (prev != null && msgTimings.any { next ->
+                next.turnId != prev.turnId && next.startedAt >= prev.startedAt + (prev.durationMs ?: 0L)
+            }) {
+            starts += firstCandidateAfterFinished ?: message.messageId
+            firstCandidateAfterFinished = null
+        }
+        val latestFinished = msgTimings
+            .filter { it.durationMs != null }
+            .maxByOrNull { it.startedAt + (it.durationMs ?: 0L) }
+        if (latestFinished != null) {
+            lastToolFreeFinished = latestFinished
+            firstCandidateAfterFinished = null
+        }
+    }
+    return starts
+}
+
 /**
  * ADR-0136: all reasoning, prose, and tool steps within one user-prompted reply coalesce into
  * a single outer card (bounded only by CHAT_CARD_PROSE_LIMIT for extreme prose runs), while
@@ -100,6 +150,7 @@ internal fun buildChatListItems(
      */
     previous: List<ChatListItem> = emptyList(),
     showToolOutput: Boolean = true,
+    independentTurnStartIds: Set<String> = emptySet(),
 ): List<ChatListItem> {
     val items = mutableListOf<ChatListItem>()
     var assistantMessages = mutableListOf<ChatMessage>()
@@ -213,6 +264,12 @@ internal fun buildChatListItems(
             append(message, 0, message.content.size)
             flushAssistantMessages()
             continue
+        }
+        if (assistantMessages.isNotEmpty() &&
+            message.role == "assistant" &&
+            (isAutonomousTurnStartMessage(message.messageId) || message.messageId in independentTurnStartIds)
+        ) {
+            flushAssistantMessages()
         }
         var start = 0
         message.content.forEachIndexed { index, block ->

@@ -503,4 +503,194 @@ struct UnifiedChatCardTests {
             Issue.record("Expected unified process segment containing thinking + failed tool")
         }
     }
+
+    // ADR-0136 §5: groupTurnTiming coalesces Pi multi-sub-turn intervals into one card duration,
+    // keeps sub-turn live gaps active without flashing settled durations, splits independent silent
+    // Bot turns, and preserves ADR-0038 truncation actions when thinking blocks are truncated.
+    @Test func piMultiSubTurnTimingCoalescingSilentBotBoundariesAndTruncatedThinking() async {
+        // 1. groupTurnTiming parity with Android
+        let t0 = SessionTurnTiming(turnId: "t0", startedAt: 1_000, durationMs: 3_000, turnIndex: 0, messageId: "a0")
+        let t1Live = SessionTurnTiming(turnId: "t1", startedAt: 4_100, durationMs: nil, turnIndex: 1, messageId: nil)
+        let t1Done = SessionTurnTiming(turnId: "t1", startedAt: 4_100, durationMs: 5_900, turnIndex: 1, messageId: "a1")
+        let liveGrouped = groupTurnTiming([t0, t1Live])
+        #expect(liveGrouped?.startedAt == 1_000)
+        #expect(liveGrouped?.durationMs == nil)
+        let doneGrouped = groupTurnTiming([t0, t1Done])
+        #expect(doneGrouped?.startedAt == 1_000)
+        #expect(doneGrouped?.durationMs == 9_000)
+
+        // 2. Live sub-turn gap continuity on Pi (both showToolOutput = true and false)
+        let u1 = ChatMessage(messageId: "u1", role: "user", content: [ChatContent(type: "text", text: "检查仓库", toolName: nil, artifact: nil)], timestamp: 900, isError: nil)
+        let a0 = ChatMessage(messageId: "a0", role: "assistant", content: [
+            ChatContent(type: "thinking", text: "先读配置", toolName: nil, artifact: nil),
+            ChatContent(type: "text", text: "我先读取配置文件。", toolName: nil, artifact: nil),
+            ChatContent(type: "tool_call", text: nil, toolName: "read", artifact: nil, toolCallId: "c1"),
+        ], timestamp: 1_200, isError: nil)
+        let worker = ChatTranscriptWorker()
+        for showTools in [true, false] {
+            let pub = await worker.publish(
+                identity: "h|rt-pi|s|\(showTools ? 1 : 0)|0",
+                input: ChatPublicationInput(
+                    messages: [u1, a0],
+                    timings: ["t0": t0, "t1": t1Live],
+                    showToolOutput: showTools
+                )
+            )
+            let row = try! #require(pub.transcript.rows.last)
+            let merged = groupTurnTiming(pub.transcript.timingsByRow[row.id] ?? [])
+            #expect(merged?.startedAt == 1_000)
+            #expect(merged?.durationMs == nil)
+        }
+
+        // 3. Independent silent Bot wakeups split cleanly and never inflate groupTurnTiming across hours
+        let botReply1 = ChatMessage(messageId: "m-9am", role: "assistant", content: [ChatContent(type: "text", text: "早安，监控已开启。", toolName: nil, artifact: nil)], timestamp: 10_000, isError: nil)
+        let botSilent1 = ChatMessage(messageId: "m-12pm-1", role: "assistant", content: [ChatContent(type: "text", text: "午间巡检第一段。", toolName: nil, artifact: nil)], timestamp: 10_810_000, isError: nil)
+        let botSilent2 = ChatMessage(messageId: "m-12pm-2", role: "assistant", content: [ChatContent(type: "text", text: "午间巡检第二段。", toolName: nil, artifact: nil)], timestamp: 10_814_000, isError: nil)
+        let botNotice = ChatMessage(messageId: "bot-entry:bot-notice:n1", role: "assistant", content: [ChatContent(type: "text", text: "Worker 完成通知", toolName: nil, artifact: nil)], timestamp: 10_900_000, isError: nil)
+        let bt1 = SessionTurnTiming(turnId: "bt1", startedAt: 6_000, durationMs: 4_000, turnIndex: nil, messageId: "m-9am")
+        let bt2Live = SessionTurnTiming(turnId: "bt2", startedAt: 10_810_000, durationMs: nil, turnIndex: nil, messageId: nil)
+        let bt2Done = SessionTurnTiming(turnId: "bt2", startedAt: 10_810_000, durationMs: 5_000, turnIndex: nil, messageId: "m-12pm-2")
+
+        // Background silent turn running before emitting any message must NOT attach to 09:00 card
+        // — including tool-using 09:00 cards (live outcome="completed" 200ms later or cold-reloaded outcome=nil hours later)
+        // and untimed historical bot-notice cards.
+        let botToolReply1 = ChatMessage(messageId: "m-9am-tool", role: "assistant", content: [
+            ChatContent(type: "tool_call", text: nil, toolName: "bash", artifact: nil, toolCallId: "bot-c1"),
+            ChatContent(type: "text", text: "早安，工具巡检已完成。", toolName: nil, artifact: nil),
+        ], timestamp: 10_000, isError: nil)
+        let bt1ToolDone = SessionTurnTiming(turnId: "bt1", startedAt: 6_000, durationMs: 4_000, turnIndex: nil, messageId: "m-9am-tool", outcome: "completed")
+        let bt2ImmediateLive = SessionTurnTiming(turnId: "bt2", startedAt: 10_200, durationMs: nil, turnIndex: nil, messageId: nil)
+        let completedToolPub = await worker.publish(
+            identity: "h|orbis-bot|orbis-bot-tool|0|0",
+            input: ChatPublicationInput(messages: [u1, botToolReply1], timings: ["bt1": bt1ToolDone, "bt2": bt2ImmediateLive])
+        )
+        let completedToolRow = try! #require(completedToolPub.transcript.rows.last)
+        #expect(groupTurnTiming(completedToolPub.transcript.timingsByRow[completedToolRow.id] ?? [])?.durationMs == 4_000)
+
+        let bt1ToolCold = SessionTurnTiming(turnId: "bt1", startedAt: 6_000, durationMs: 4_000, turnIndex: nil, messageId: "m-9am-tool", outcome: nil)
+        let coldToolPub = await worker.publish(
+            identity: "h|orbis-bot|orbis-bot-cold|0|0",
+            input: ChatPublicationInput(messages: [u1, botToolReply1], timings: ["bt1": bt1ToolCold, "bt2": bt2Live])
+        )
+        let coldToolRow = try! #require(coldToolPub.transcript.rows.last)
+        #expect(groupTurnTiming(coldToolPub.transcript.timingsByRow[coldToolRow.id] ?? [])?.durationMs == 4_000)
+
+        // Active multi-sub-turn loop with outcome="unknown" stays live across a 45s tool execution gap,
+        // and showToolOutput=false cache invalidates when running tool state transitions.
+        let t0Unknown = SessionTurnTiming(turnId: "t0", startedAt: 1_000, durationMs: 3_000, turnIndex: 0, messageId: "a0", outcome: "unknown")
+        let t1DelayedLive = SessionTurnTiming(turnId: "t1", startedAt: 49_000, durationMs: nil, turnIndex: 1, messageId: nil)
+        let longGapPub = await worker.publish(
+            identity: "h|rt-pi|s-long|0|0",
+            input: ChatPublicationInput(messages: [u1, a0], timings: ["t0": t0Unknown, "t1": t1DelayedLive], showToolOutput: false)
+        )
+        let longGapRow = try! #require(longGapPub.transcript.rows.last)
+        #expect(groupTurnTiming(longGapPub.transcript.timingsByRow[longGapRow.id] ?? [])?.durationMs == nil)
+
+        let runningSummary = ToolSummary(
+            tool: ToolIdentity(agent: ToolAgent(hostId: "h", agentKind: "pi", sessionId: "s"), toolCallId: "live-only"),
+            order: 1, toolName: "bash", phase: "running", isError: nil,
+            inputSummary: nil, resultSummary: nil, errorSummary: nil
+        )
+        let finishedSummary = ToolSummary(
+            tool: ToolIdentity(agent: ToolAgent(hostId: "h", agentKind: "pi", sessionId: "s"), toolCallId: "live-only"),
+            order: 1, toolName: "bash", phase: "finished", isError: nil,
+            inputSummary: nil, resultSummary: nil, errorSummary: nil
+        )
+        let textOnlyMsg = ChatMessage(messageId: "m-text", role: "assistant", content: [ChatContent(type: "text", text: "思考完成", toolName: nil, artifact: nil)], timestamp: 1_200, isError: nil)
+        let t0Cold = SessionTurnTiming(turnId: "t0", startedAt: 1_000, durationMs: 3_000, turnIndex: 0, messageId: "m-text", outcome: nil)
+        let t1NearLive = SessionTurnTiming(turnId: "t1", startedAt: 4_500, durationMs: nil, turnIndex: 1, messageId: nil)
+        let cacheRunningPub = await worker.publish(
+            identity: "h|rt-pi|s-cache|0|0",
+            input: ChatPublicationInput(messages: [u1, textOnlyMsg], timings: ["t0": t0Cold, "t1": t1NearLive], tools: [runningSummary], showToolOutput: false)
+        )
+        #expect(groupTurnTiming(cacheRunningPub.transcript.timingsByRow["m-text"] ?? [])?.durationMs == nil)
+        let cacheFinishedPub = await worker.publish(
+            identity: "h|rt-pi|s-cache|0|0",
+            input: ChatPublicationInput(messages: [u1, textOnlyMsg], timings: ["t0": t0Cold, "t1": t1NearLive], tools: [finishedSummary], showToolOutput: false)
+        )
+        #expect(groupTurnTiming(cacheFinishedPub.transcript.timingsByRow["m-text"] ?? [])?.durationMs == 3_000)
+
+        let botRunningPub = await worker.publish(
+            identity: "h|orbis-bot|orbis-bot|0|0",
+            input: ChatPublicationInput(messages: [u1, botReply1], timings: ["bt1": bt1, "bt2": bt2Live])
+        )
+        let morningRow = try! #require(botRunningPub.transcript.rows.last)
+        #expect(groupTurnTiming(botRunningPub.transcript.timingsByRow[morningRow.id] ?? [])?.durationMs == 4_000)
+
+        let botDonePub = await worker.publish(
+            identity: "h|orbis-bot|orbis-bot|1|0",
+            input: ChatPublicationInput(messages: [u1, botReply1, botSilent1, botSilent2, botNotice], timings: ["bt1": bt1, "bt2": bt2Done])
+        )
+        let botAssistantRows = botDonePub.transcript.rows.filter { !$0.isUser }
+        #expect(botAssistantRows.count == 3)
+        #expect(botAssistantRows[0].messages.map(\.messageId) == ["m-9am"])
+        #expect(botAssistantRows[1].messages.map(\.messageId) == ["m-12pm-1", "m-12pm-2"])
+        #expect(botAssistantRows[2].messages.map(\.messageId) == ["bot-entry:bot-notice:n1"])
+        #expect(groupTurnTiming(botDonePub.transcript.timingsByRow[botAssistantRows[0].id] ?? [])?.durationMs == 4_000)
+        #expect(groupTurnTiming(botDonePub.transcript.timingsByRow[botAssistantRows[1].id] ?? [])?.durationMs == 5_000)
+
+        // Standby restored bot-turn: marker splits without turnTimings
+        let standbyRows = chatRows([
+            u1,
+            ChatMessage(messageId: "bot-entry:2:bot-restored", role: "assistant", content: [ChatContent(type: "text", text: "早安回复", toolName: nil, artifact: nil)], timestamp: 2_000, isError: nil),
+            ChatMessage(messageId: "bot-entry:3:bot-turn:ops", role: "assistant", content: [ChatContent(type: "text", text: "定时汇报首段", toolName: nil, artifact: nil)], timestamp: 3_600_000, isError: nil),
+            ChatMessage(messageId: "bot-entry:4:bot-restored", role: "assistant", content: [ChatContent(type: "text", text: "定时汇报续段", toolName: nil, artifact: nil)], timestamp: 3_600_000, isError: nil),
+        ]).filter { !$0.isUser }
+        #expect(standbyRows.count == 2)
+        #expect(standbyRows[0].messages.count == 1)
+        #expect(standbyRows[1].messages.count == 2)
+
+        // 4. Truncated thinking block still surfaces source message for TruncatedMessageContent without duplicating truncated prose
+        let truncThinkingMsg = ChatMessage(messageId: "m-trunc-think", role: "assistant", content: [
+            ChatContent(type: "thinking", text: "超长推理…（已截断）", toolName: nil, artifact: nil, truncated: true, originalBytes: 32_768),
+            ChatContent(type: "text", text: "简短结论", toolName: nil, artifact: nil),
+        ], timestamp: 1, isError: nil)
+        let truncProseMsg = ChatMessage(messageId: "m-trunc-prose", role: "assistant", content: [
+            ChatContent(type: "thinking", text: "普通推理", toolName: nil, artifact: nil),
+            ChatContent(type: "text", text: "超长正文…（已截断）", toolName: nil, artifact: nil, truncated: true, originalBytes: 40_960),
+        ], timestamp: 2, isError: nil)
+        let cardMessages = [truncThinkingMsg, truncProseMsg]
+        let segs = assistantCardSegments(cardMessages)
+        let proseTruncated = Set(segs.flatMap { seg -> [String] in
+            guard case .prose(_, let msgs) = seg else { return [] }
+            return msgs.filter { $0.content.contains { $0.truncated == true } }.map(\.messageId)
+        })
+        #expect(proseTruncated == ["m-trunc-prose"])
+        let fallbackTruncated = truncatedNonProseMessages(in: cardMessages, excluding: proseTruncated)
+        #expect(fallbackTruncated.map(\.messageId) == ["m-trunc-think"])
+
+        // 5. Bidirectional aliases (liveId <-> entryId) and displayIds (entryId -> displayId) timing resolution
+        let liveA0 = ChatMessage(messageId: "live-a0", role: "assistant", content: [
+            ChatContent(type: "tool_call", text: nil, toolName: "bash", artifact: nil, toolCallId: "c-live"),
+            ChatContent(type: "text", text: "流式工具答复", toolName: nil, artifact: nil),
+        ], timestamp: 2_000, isError: nil)
+        let persistedTimingByEntry = SessionTurnTiming(turnId: "t-canon", startedAt: 1_000, durationMs: 2_000, turnIndex: nil, messageId: "entry-a0", outcome: "completed")
+        let nextSilentLive = SessionTurnTiming(turnId: "t-silent", startedAt: 3_200, durationMs: nil, turnIndex: nil, messageId: nil)
+        let liveAliasPub = await worker.publish(
+            identity: "h|rt-alias|s-alias|0|0",
+            input: ChatPublicationInput(
+                messages: [u1, liveA0],
+                timings: ["t-canon": persistedTimingByEntry, "t-silent": nextSilentLive],
+                aliases: ["live-a0": "entry-a0"]
+            )
+        )
+        let liveAliasRow = try! #require(liveAliasPub.transcript.rows.last)
+        #expect(groupTurnTiming(liveAliasPub.transcript.timingsByRow[liveAliasRow.id] ?? [])?.durationMs == 2_000)
+
+        let retiredDispA0 = ChatMessage(messageId: "disp-a0", role: "assistant", content: [
+            ChatContent(type: "text", text: "已落盘展示答复", toolName: nil, artifact: nil),
+        ], timestamp: 2_000, isError: nil)
+        let liveCapturedTiming = SessionTurnTiming(turnId: "t-live-cap", startedAt: 1_000, durationMs: 2_000, turnIndex: nil, messageId: "live-a0", outcome: "completed")
+        let retiredAliasPub = await worker.publish(
+            identity: "h|rt-alias|s-alias|1|0",
+            input: ChatPublicationInput(
+                messages: [u1, retiredDispA0],
+                timings: ["t-live-cap": liveCapturedTiming, "t-silent": nextSilentLive],
+                displayIds: ["entry-a0": "disp-a0"],
+                aliases: ["live-a0": "entry-a0"]
+            )
+        )
+        let retiredAliasRow = try! #require(retiredAliasPub.transcript.rows.last)
+        #expect(groupTurnTiming(retiredAliasPub.transcript.timingsByRow[retiredAliasRow.id] ?? [])?.durationMs == 2_000)
+    }
 }

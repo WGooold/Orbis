@@ -407,6 +407,7 @@ export function buildSegmentedStandbyEntries(
   profile: SessionProfile = { role: "bot_foreman", features: BOT_FOREMAN_SESSION_FEATURES },
 ): RemoteSessionEntry[] {
   const entries: RemoteSessionEntry[] = [];
+  let lastRole: ChatMessage["role"] | null = null;
   const append = (message: ChatMessage) => {
     const entryId = message.messageId.startsWith("bot-notice:")
       ? `bot-entry:${message.messageId}`
@@ -418,6 +419,7 @@ export function buildSegmentedStandbyEntries(
       timestamp: new Date(message.timestamp).toISOString(),
       data: { message },
     });
+    lastRole = message.role;
   };
   const notices = [...initialNotices];
   let index = 0;
@@ -443,12 +445,16 @@ export function buildSegmentedStandbyEntries(
       continue;
     }
     const text = profile.role === "bot_foreman" ? normalizeBackgroundAssistantText(msg.text) : msg.text;
+    const autonomousTurnStart = lastRole !== "user";
+    let emittedInTurn = false;
     for (const [type, raw] of [["thinking", profile.features.thinkingBlocks && msg.thinking], ["text", text]] as const) {
       if (!raw) continue;
       for (const content of splitStandbyAssistantBlocks(type, raw)) {
         index += 1;
+        const prefix = autonomousTurnStart && !emittedInTurn ? "bot-turn:" : "bot-restored:";
+        emittedInTurn = true;
         append({
-          messageId: `bot-restored:${botId}:${index}`,
+          messageId: `${prefix}${botId}:${index}`,
           role: "assistant",
           content,
           timestamp: msg.timestamp,

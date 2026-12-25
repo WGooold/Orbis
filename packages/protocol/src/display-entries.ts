@@ -153,7 +153,8 @@ function withWireTruncation(entry: RemoteSessionEntry, row: DisplayEntry): Displ
   if (!originalBytes || !row.message || row.message.content.some(block =>
     (block.type === "text" || block.type === "thinking") && block.truncated)) return row;
   const content = [...row.message.content];
-  const index = content.findIndex(block => block.type === "text" || block.type === "thinking");
+  const textIndex = content.findIndex(block => block.type === "text");
+  const index = textIndex >= 0 ? textIndex : content.findIndex(block => block.type === "thinking");
   if (index >= 0) content[index] = { ...content[index] as Extract<RemoteContent, { type: "text" | "thinking" }>, truncated: true, originalBytes };
   else content.push({ type: "text", text: `…（已截断，原始 ${originalBytes} 字节）`, truncated: true, originalBytes });
   return { ...row, message: { ...row.message, content } };

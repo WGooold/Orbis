@@ -79,6 +79,7 @@ type ActiveTurnState = {
   assistant?: ChatMessage;
   assistantText: string;
   background: boolean;
+  silentTurnBoundaryTagged?: boolean;
   separateParagraph?: boolean;
   steered: BotCoreTranscriptMessage[];
   subTurnPersisted: { messageId: string; entryId: string }[];
@@ -933,13 +934,20 @@ export class ManagedSessionCore {
       turn.assistantText = text ?? "";
       outcome = { ...outcome, text: turn.assistantText };
       if (text) {
+        const nextAssistantId = (): string => {
+          if (turn.request.silentUserBubble && !turn.silentTurnBoundaryTagged) {
+            turn.silentTurnBoundaryTagged = true;
+            return `bot-turn:${randomUUID()}`;
+          }
+          return randomUUID();
+        };
         if (this.#options.profile().features.wireSegmentation) {
           for (const part of segmentAssistantText(undefined, "text", text)) {
             if (part.start && turn.assistant) this.#commitMessage(turn, turn.assistant);
-            turn.assistant = { messageId: randomUUID(), role: "assistant", timestamp: Date.now(), content: part.content };
+            turn.assistant = { messageId: nextAssistantId(), role: "assistant", timestamp: Date.now(), content: part.content };
           }
         } else {
-          turn.assistant = { messageId: randomUUID(), role: "assistant", timestamp: Date.now(), content: [{ type: "text", text }] };
+          turn.assistant = { messageId: nextAssistantId(), role: "assistant", timestamp: Date.now(), content: [{ type: "text", text }] };
         }
       }
     } else if (
@@ -977,9 +985,16 @@ export class ManagedSessionCore {
     if (turn.background) return;
     const { wireSegmentation: wireSegEnabled, thinkingBlocks } = this.#options.profile().features;
     if (type === "thinking" && !thinkingBlocks) return;
+    const nextLiveAssistantId = (): string => {
+      if (turn.request.silentUserBubble && !turn.silentTurnBoundaryTagged) {
+        turn.silentTurnBoundaryTagged = true;
+        return `bot-turn:${randomUUID()}`;
+      }
+      return randomUUID();
+    };
     if (!wireSegEnabled) {
       if (!turn.assistant) {
-        turn.assistant = { messageId: randomUUID(), role: "assistant", content: [], timestamp: Date.now() };
+        turn.assistant = { messageId: nextLiveAssistantId(), role: "assistant", content: [], timestamp: Date.now() };
         this.#emit({ type: "message.started", message: { ...turn.assistant, content: [] } });
       }
       const last = turn.assistant.content.at(-1);
@@ -1009,7 +1024,7 @@ export class ManagedSessionCore {
           this.#source?.discardLiveMessage(turn.assistant.messageId);
         }
         turn.assistant = {
-          messageId: randomUUID(),
+          messageId: nextLiveAssistantId(),
           role: "assistant",
           content: part.content,
           timestamp: Date.now(),

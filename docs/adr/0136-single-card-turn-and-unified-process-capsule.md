@@ -46,6 +46,12 @@ Android 与 iOS 对所有后端统一取消“工具后出现思考或正文”�
 
 `buildConversationPresentation`（Android）与 `chatPresentation`（iOS）将未被 `tool_call` 块代表的 `role == "tool"` `toolSummary` 消息合成为助手工具块载体时，载体消息本身的 `isError` 置为 `false` / `nil`；工具执行失败事实继续由 `summary.isError` 与 `toolResults[toolCallId]?.isError` 精确承载。同时分卡器对纯工具块载体不走助手级错误隔离分支，使返回非零退出码的命令留在当前卡的统一轨迹胶囊内并汇总为失败步骤状态。
 
+### 5. 跨 Agent 多子轮次计时聚合、独立静默轮次边界与截断推理全文入口
+
+- **多子轮次计时合一与流式子轮次间隙连续性（Pi / Claude Code / DSH）**：Pi、Claude Code、DSH 与 `ManagedSessionCore` 在单次用户提问的多次“LLM 调用 + 工具执行”循环中会产生多条原生子轮次 `TurnTiming` / `SessionTurnTiming`。Android 与 iOS 统一通过 `groupTurnTiming` 将同一张卡片覆盖的全部子轮次合并为单条总耗时（从最早 `startedAt` 至最晚结束时刻，任一子轮次未完结时整卡保持进行中；同 `messageId` 锚定多条子轮次时完整保留全部记录）。流式期间若当前活动子轮次（`durationMs == null`）尚未产出首个可见块，只要末尾助手卡尚无已完成计时、或该卡已包含工具活动/正在执行的工具，即把该未绑定活动计时并入尾卡，消除子轮次切换窗口在“已完成耗时”与“已运行读秒”之间的闪烁跳变。
+- **无用户气泡分隔的独立后台轮次切卡（Orbis Bot 定时任务 / 连接器静默唤醒 / 后台通知）**：当 Orbis Bot 通过 `silentUserBubble: true`（定时任务、连接器静默触发）或 `bot-notice:` 连续产出多轮无 `role == "user"` 分隔的助手回复时，Host 在每个独立静默轮次的首段助手消息（以及冷待机恢复 `buildSegmentedStandbyEntries` 中非用户前导轮次的首段切片）打上 `bot-turn:` 身份前缀（同轮后续 4 KiB 分段保持普通身份），同时双端投影层对“前序无工具纯正文轮次已完结、后续消息属于更晚的新 `turnId`”识别为独立轮次起点。分卡器据此将各次静默唤醒切为独立卡片与独立耗时（避免合并跨小时空闲时间），同时保证带工具接力的 Pi / Claude / DSH 多子轮次（无论是否开启过程展示）始终收敛为单张卡片，且不贴合未出字的静默后台空轮次（`[[SILENT]]`）。
+- **超长推理截断的「查看完整内容」入口保留（ADR-0038 协同）**：`display-entries.ts` 回填条目级 `wireTruncation` 时优先标记可见 `text` 块再回退 `thinking` 块；iOS `ChatMessageRow` 在将 `thinking` 块抽离至顶部 `Process` 胶囊后，对截断标记落在非正文块上的源消息仍按去重后的源 `messageId` 渲染 `TruncatedMessageContent`，确保超长推理或混合消息始终可按需取回完整原文。
+
 ## Implementation
 
 | 入口 | 职责 |

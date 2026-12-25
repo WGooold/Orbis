@@ -1699,6 +1699,7 @@ final class HostConnection: ObservableObject {
         }
     }
     private var timingsBySession: [String: [String: SessionTurnTiming]] = [:] { didSet { projectionInputRevision &+= 1 } }
+    private var liveTurnTimings: [String: [String: SessionTurnTiming]] = [:]
     private var cachedIndexLoaded = false
     private var pendingEvents: [(message: [String: Any], channel: String?, bytes: Int, payload: Data?, ownership: UUID?)] = []
     private var pendingEventBytes = 0
@@ -2231,7 +2232,7 @@ final class HostConnection: ObservableObject {
             if !hostState.connected { unifiedCodexHistory = false }
             _ = queueSessionCatalog([], loadKey: sessionCacheKey(pairing))
         }
-        cachedSessionIds = []; cachedIndexLoaded = false; cachedHistoryOptions = []; turnTimings = [:]; timingsBySession = [:]
+        cachedSessionIds = []; cachedIndexLoaded = false; cachedHistoryOptions = []; turnTimings = [:]; timingsBySession = [:]; liveTurnTimings = [:]
         loadCachedIndex(pairing)
         conversations = [:]; liveMessageIds = [:]; unfinishedLiveMessageIds = [:]; streamingMessageIds = []; displayMessageIds = [:]; messageAliases = [:]; excludedDisplayEntries = [:]
         liveOrders = [:]; liveToolReferences = [:]; liveTools = [:]
@@ -6184,7 +6185,7 @@ final class HostConnection: ObservableObject {
         }
         if event["mode"] as? String == "replace" {
             conversations[runtimeId] = prefix
-            liveMessageIds[runtimeId] = []; unfinishedLiveMessageIds[runtimeId] = []; liveOrders[runtimeId] = [:]
+            liveMessageIds[runtimeId] = []; unfinishedLiveMessageIds[runtimeId] = []; liveOrders[runtimeId] = [:]; liveTurnTimings[runtimeId] = [:]
             if prefix.isEmpty { displayMessageIds[runtimeId] = [:] }
         }
         guard await applyProjection(event, runtimeId: runtimeId) else { return }
@@ -6287,8 +6288,14 @@ final class HostConnection: ObservableObject {
             conversations[runtime.runtimeId]?.removeAll { hiddenMessages.contains($0.messageId) }
             graphs[storageId] = committed.graph
             cachedSessionIds.insert(storageId)
-            if committed.epochChanged { timingsBySession[storageId] = [:] }
-            for timing in committed.turnTimings { timingsBySession[storageId, default: [:]][timing.turnId] = timing }
+            if committed.epochChanged { timingsBySession[storageId] = [:]; liveTurnTimings[runtime.runtimeId] = [:] }
+            for var timing in committed.turnTimings {
+                if timing.outcome == nil {
+                    timing.outcome = timingsBySession[storageId]?[timing.turnId]?.outcome
+                        ?? liveTurnTimings[runtime.runtimeId]?[timing.turnId]?.outcome
+                }
+                timingsBySession[storageId, default: [:]][timing.turnId] = timing
+            }
             rememberReplyNotificationCompletions(committed.turnTimings.compactMap { timing in
                 guard timing.durationMs != nil else { return nil }
                 return ReplyNotificationCleanup.Turn(runtime: runtime.runtimeId, session: sessionId, id: timing.turnId, startedAt: timing.startedAt)
@@ -6401,6 +6408,86 @@ final class HostConnection: ObservableObject {
             guard !Task.isCancelled, generation == historyGeneration,
                   branch == branchGenerations[runtimeId] ?? 0 else { return false }
             let turn = ((event["live"] as? [String: Any])?["turn"] as? [String: Any])
+            if prepared.hasLive {
+                var liveMap = liveTurnTimings[runtimeId] ?? [:]
+                for (tid, item) in liveMap {
+                    if let mid = item.messageId, !next.liveIds.contains(mid),
+                       let entry = next.aliases[mid], let canonicalDisplayId = next.displayIds[entry],
+                       canonicalDisplayId != mid {
+                        liveMap[tid] = SessionTurnTiming(
+                            turnId: item.turnId,
+                            startedAt: item.startedAt,
+                            durationMs: item.durationMs,
+                            turnIndex: item.turnIndex,
+                            messageId: canonicalDisplayId,
+                            outcome: item.outcome
+                        )
+                    }
+                }
+                if let turn,
+                   let turnId = turn["turnId"] as? String, !turnId.isEmpty, turnId.utf16.count <= 256,
+                   let startedAt = integer(turn["startedAt"]), startedAt >= 0 {
+                    let rawDuration = turn["durationMs"]
+                    let duration: Int64? = (rawDuration == nil || rawDuration is NSNull) ? nil : integer(rawDuration).flatMap { $0 >= 0 ? $0 : nil }
+                    if duration == nil {
+                        liveMap = liveMap.filter { $0.key == turnId || $0.value.durationMs != nil }
+                    }
+                    let existing = liveMap[turnId]
+                    let outcome = (turn["outcome"] as? String) ?? existing?.outcome
+                    var fallbackAnchor: String?
+                    if existing?.messageId == nil, duration != nil {
+                        let persistedMap = timingsBySession[storageId] ?? [:]
+                        let allKnown = liveMap.merging(persistedMap) { live, persisted in
+                            if persisted.outcome != nil || live.outcome == nil { return persisted }
+                            var copy = persisted; copy.outcome = live.outcome; return copy
+                        }
+                        var priorTerminalIds: Set<String> = []
+                        for item in allKnown.values {
+                            guard item.turnId != turnId, let d = item.durationMs,
+                                  item.startedAt + d <= startedAt, item.outcome != "unknown",
+                                  let mid = item.messageId else { continue }
+                            priorTerminalIds.insert(mid)
+                            if let displayId = next.displayIds[mid] {
+                                priorTerminalIds.insert(displayId)
+                            }
+                            if let entryId = next.aliases[mid] {
+                                priorTerminalIds.insert(entryId)
+                                if let displayId = next.displayIds[entryId] {
+                                    priorTerminalIds.insert(displayId)
+                                }
+                            }
+                        }
+                        let lastUserIdx = next.messages.lastIndex(where: { $0.role == "user" }) ?? -1
+                        let lastPriorTerminalIdx = priorTerminalIds.isEmpty
+                            ? -1
+                            : (next.messages.lastIndex(where: { msg in
+                                priorTerminalIds.contains(msg.messageId) ||
+                                    (next.aliases[msg.messageId].map(priorTerminalIds.contains) == true)
+                            }) ?? -1)
+                        let cutoffIdx = max(lastUserIdx, lastPriorTerminalIdx)
+                        let tailSlice = next.messages.dropFirst(cutoffIdx + 1)
+                        fallbackAnchor = tailSlice.last(where: { msg in
+                            ["assistant", "tool"].contains(msg.role) &&
+                                msg.timestamp >= startedAt - 1000
+                        })?.messageId
+                    }
+                    liveMap[turnId] = SessionTurnTiming(
+                        turnId: turnId,
+                        startedAt: startedAt,
+                        durationMs: duration,
+                        turnIndex: existing?.turnIndex,
+                        messageId: existing?.messageId ?? fallbackAnchor,
+                        outcome: outcome
+                    )
+                    if liveMap.count > 64 {
+                        let keep = Set(liveMap.values.sorted { ($0.startedAt, $0.turnId) < ($1.startedAt, $1.turnId) }.suffix(64).map(\.turnId))
+                        liveMap = liveMap.filter { keep.contains($0.key) }
+                    }
+                } else {
+                    liveMap = liveMap.filter { $0.value.durationMs != nil }
+                }
+                liveTurnTimings[runtimeId] = liveMap
+            }
             if let turnId = turn?["turnId"] as? String, !turnId.isEmpty, turnId.utf16.count <= 256,
                let startedAt = integer(turn?["startedAt"]), turn?["outcome"] as? String == "completed",
                (event["source"] as? [String: Any])?["ready"] as? Bool == true,
@@ -6486,7 +6573,13 @@ final class HostConnection: ObservableObject {
     private func publishMessages() {
         reconcilePendingSends()
         guard let runtimeId = selectedRuntimeId else { messages = []; streamingMessageIds = []; updateSyncing(); return }
-        let visibleTimings = selectedRuntime?.directorySessionId.flatMap { timingsBySession[$0] } ?? [:]
+        let persistedTimings = selectedRuntime?.directorySessionId.flatMap { timingsBySession[$0] } ?? [:]
+        let visibleTimings = (liveTurnTimings[runtimeId] ?? [:]).merging(persistedTimings) { live, persisted in
+            if persisted.outcome != nil || live.outcome == nil { return persisted }
+            var copy = persisted
+            copy.outcome = live.outcome
+            return copy
+        }
         // 清单尚未追上本次投影时沿用上一次已确认的工具，避免卡片闪烁或用旧清单造出重复卡片。
         if let reference = liveToolReferences[runtimeId], toolInventories.covers(reference, runtime: runtimeId) {
             liveTools[runtimeId] = toolInventories.visible[runtimeId] ?? []
@@ -6499,8 +6592,9 @@ final class HostConnection: ObservableObject {
         if renderedTranscriptIdentity != identity {
             let cached = cachedPublications[identity] ?? cachedPublicationsByRuntime[rtKey]
             let rawConv = conversations[runtimeId] ?? []
-            let liveForRt = showToolOutput ? (liveTools[runtimeId] ?? []) : []
-            if let cached, liveForRt.isEmpty, pending.isEmpty, cached.messages == rawConv {
+            let allLiveTools = liveTools[runtimeId] ?? []
+            let liveForRt = showToolOutput ? allLiveTools : []
+            if let cached, allLiveTools.isEmpty, pending.isEmpty, cached.messages == rawConv {
                 messages = rawConv
                 chatTranscript = cached.transcript
                 streamingMessageIds = cached.streaming
@@ -6525,7 +6619,8 @@ final class HostConnection: ObservableObject {
                         aliases: messageAliases[runtimeId] ?? [:],
                         previous: cached?.transcript,
                         excludedQuestions: Set(pending.map(\.messageId)),
-                        showToolOutput: showToolOutput
+                        showToolOutput: showToolOutput,
+                        hasRunningTool: (liveTools[runtimeId] ?? []).contains { !["finished", "cancelled"].contains($0.phase) }
                     )
                     let streaming = (unfinishedLiveMessageIds[runtimeId] ?? []).intersection(merged.lazy.filter { $0.role == "assistant" }.map(\.messageId))
                     let ids = Set(merged.map(\.messageId))
@@ -6605,7 +6700,7 @@ final class HostConnection: ObservableObject {
         let actions = runtimeActions.filter { $0.value.runtimeId == runtimeId }.map(\.key)
         for id in actions { runtimeActions[id] = nil; composerActionDrafts[id] = nil; pendingActionIds.remove(id); actionTimeouts.removeValue(forKey: id)?.cancel() }
         conversations[runtimeId] = nil
-        liveMessageIds[runtimeId] = nil; unfinishedLiveMessageIds[runtimeId] = nil; liveOrders[runtimeId] = nil; liveToolReferences[runtimeId] = nil; liveTools[runtimeId] = nil
+        liveMessageIds[runtimeId] = nil; unfinishedLiveMessageIds[runtimeId] = nil; liveOrders[runtimeId] = nil; liveToolReferences[runtimeId] = nil; liveTools[runtimeId] = nil; liveTurnTimings[runtimeId] = nil
         displayMessageIds[runtimeId] = nil; messageAliases[runtimeId] = nil
         sourcePositions[runtimeId] = nil; appliedBaselines[runtimeId] = nil; retiredEpochs[runtimeId] = nil; syncDemands.remove(runtimeId)
         pendingLiveBaselines[runtimeId] = nil

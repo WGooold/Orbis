@@ -1343,10 +1343,12 @@ export class BotForemanBackend {
             if (silentTrigger) {
               const text = normalizeBackgroundAssistantText(res.text);
               if (text) {
+                let tagged = false;
                 for (const { start, content } of assistantTextParts(run.turn.assistant, text)) {
                   if (start) {
                     if (run.turn.assistant) this.#commit(session, run.turn, run.turn.assistant, false);
-                    run.turn.assistant = { messageId: randomUUID(), role: "assistant", timestamp: Date.now(), content };
+                    const id = !tagged ? ((tagged = true), `bot-turn:${randomUUID()}`) : randomUUID();
+                    run.turn.assistant = { messageId: id, role: "assistant", timestamp: Date.now(), content };
                   } else {
                     run.turn.assistant!.content = content;
                   }
