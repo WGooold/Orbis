@@ -375,6 +375,49 @@ export class GeminiWebSessionStore {
     });
   }
 
+  async findArchivedByChatUrl(chatUrl: string): Promise<GeminiWebSession | undefined> {
+    const chatId = geminiChatIdFromUrl(chatUrl);
+    if (!chatId || isSharedGeminiAgentChatId(chatId)) return undefined;
+    return this.#serialize(async () => {
+      const all = await this.#listUnsafe();
+      if (all.some(session => !session.archived && session.geminiChatId === chatId)) return undefined;
+      return all.find(session => session.archived && session.geminiChatId === chatId);
+    });
+  }
+
+  async knownChatIds(limit = 500): Promise<string[]> {
+    return this.#serialize(async () => {
+      const all = await this.#listUnsafe();
+      const seen = new Set<string>();
+      const result: string[] = [];
+      for (const session of all) {
+        const chatId = session.geminiChatId;
+        if (!chatId || isSharedGeminiAgentChatId(chatId) || seen.has(chatId)) continue;
+        seen.add(chatId);
+        result.push(chatId);
+        if (result.length >= limit) break;
+      }
+      return result;
+    });
+  }
+
+  async deleteByChatIds(chatIds: readonly string[]): Promise<GeminiWebSession[]> {
+    const wanted = new Set(
+      chatIds
+        .map(id => id.trim())
+        .filter(id => id.length > 0 && !isSharedGeminiAgentChatId(id)),
+    );
+    if (wanted.size === 0) return [];
+    return this.#serialize(async () => {
+      const all = await this.#listUnsafe();
+      const matched = all.filter(session => session.geminiChatId !== undefined && wanted.has(session.geminiChatId));
+      for (const session of matched) {
+        await rm(this.#file(session.sessionId), { force: true }).catch(() => undefined);
+      }
+      return matched;
+    });
+  }
+
   async findLatestForWorkspace(cwd: string, mode?: GeminiWebMode): Promise<GeminiWebSession | undefined> {
     if (!isAbsolute(cwd) || cwd.length > 4096) return undefined;
     return this.#serialize(async () => {

@@ -8,7 +8,7 @@ export type GeminiWebExtensionConfig = {
   readonly updatedAt?: number | undefined;
 };
 
-export const GEMINI_WEB_EXTENSION_VERSION = "1.6.1";
+export const GEMINI_WEB_EXTENSION_VERSION = "1.6.2";
 
 const MANIFEST = {
   manifest_version: 3,
@@ -56,6 +56,7 @@ let warmupTabId = null;
 let warmupCreatePromise = null;
 let lastInMemoryReloadTarget = "";
 let lastInMemoryReloadAt = 0;
+let lastContextRevision = 0;
 const AUTO_RELOAD_COOLDOWN_MS = 60 * 1000;
 const agentFallbackChatBySession = new Map();
 
@@ -769,6 +770,16 @@ async function poll() {
       timeoutMs: 35000,
     });
     currentPollAbort = null;
+    if (typeof response.contextRevision === "number" && response.contextRevision > 0) {
+      if (lastContextRevision > 0 && response.contextRevision !== lastContextRevision) {
+        for (const tab of state.tabs) {
+          if (typeof tab.id === "number") {
+            void chrome.tabs.sendMessage(tab.id, { type: "REFRESH_ORBIS_BAR" }).catch(() => {});
+          }
+        }
+      }
+      lastContextRevision = response.contextRevision;
+    }
     for (const taskId of Array.isArray(response.cancelTaskIds) ? response.cancelTaskIds : []) {
       cancelIds.add(taskId);
       if (activeTaskId === taskId && activeTabId !== null) {
@@ -940,6 +951,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch(error => sendResponse({ ok: false, error: String(error && error.message || error) }));
     return true;
   }
+  if (message && message.type === "REPORT_DELETED_CHATS") {
+    const chatIds = Array.isArray(message.chatIds) ? message.chatIds : [];
+    const chatUrl = typeof message.chatUrl === "string" ? message.chatUrl : "";
+    void bridgeRequest("/api/ext/deleted-chats", {
+      method: "POST",
+      body: JSON.stringify({ chatIds, chatUrl }),
+      timeoutMs: 10000,
+    }).then(async data => {
+      if (typeof data.contextRevision === "number" && data.contextRevision > 0) {
+        lastContextRevision = data.contextRevision;
+      }
+      const found = await pageTabs().catch(() => ({ tabs: [] }));
+      for (const tab of found.tabs) {
+        if (typeof tab.id === "number" && (!sender.tab || tab.id !== sender.tab.id)) {
+          void chrome.tabs.sendMessage(tab.id, { type: "REFRESH_ORBIS_BAR" }).catch(() => {});
+        }
+      }
+      schedulePoll(40);
+      sendResponse({ ok: true, context: data.context });
+    }).catch(error => sendResponse({ ok: false, error: String(error && error.message || error) }));
+    return true;
+  }
   if (message && message.type === "BROWSE_ORBIS_DIR") {
     const q = message.path ? "?path=" + encodeURIComponent(String(message.path)) : "";
     void bridgeRequest("/api/ext/browse" + q, { method: "GET", timeoutMs: 10000 })
@@ -972,8 +1005,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ ok: false, error: "invalid_origin" });
         return false;
       }
-      void chrome.tabs.update(tabId, { url: parsed.toString() })
-        .then(() => sendResponse({ ok: true }))
+      const targetHref = parsed.toString();
+      const checkDeleted = message.checkDeletedOnRedirect === true && isAppChatUrl(targetHref);
+      void chrome.tabs.update(tabId, { url: targetHref })
+        .then(() => {
+          sendResponse({ ok: true });
+          if (checkDeleted) {
+            void (async () => {
+              const loaded = await waitForTab(tabId, 15000);
+              if (!loaded) return;
+              await new Promise(resolve => setTimeout(resolve, 650));
+              const settled = await chrome.tabs.get(tabId).catch(() => null);
+              if (settled && settled.status === "complete" && !lastPageState.blockedReason && isAppHomeUrl(settled.url || "")) {
+                const data = await bridgeRequest("/api/ext/deleted-chats", {
+                  method: "POST",
+                  body: JSON.stringify({ chatIds: [targetHref], chatUrl: settled.url || "" }),
+                  timeoutMs: 10000,
+                }).catch(() => null);
+                if (data && typeof data.contextRevision === "number" && data.contextRevision > 0) {
+                  lastContextRevision = data.contextRevision;
+                }
+                void chrome.tabs.sendMessage(tabId, { type: "REFRESH_ORBIS_BAR" }).catch(() => {});
+              }
+            })();
+          }
+        })
         .catch(err => sendResponse({ ok: false, error: String(err && err.message || err) }));
       return true;
     } catch (_) {
@@ -990,7 +1046,7 @@ schedulePoll(20);
 const CONTENT_JS = String.raw`
 (() => {
   const EXTENSION_VERSION = (() => {
-    try { return chrome.runtime.getManifest().version || "1.6.1"; } catch (_) { return "1.6.1"; }
+    try { return chrome.runtime.getManifest().version || "1.6.2"; } catch (_) { return "1.6.2"; }
   })();
   const BRIDGE_EPOCH = String(Date.now()) + "-" + Math.random().toString(36).slice(2);
   const ORBIS_OWNED_SELECTOR = "#orbis-gemini-web-bar-host, #orbis-gemini-web-sidebar-host, #orbis-gemini-web-modal-host, #orbis-gemini-web-menu-host";
@@ -1004,6 +1060,13 @@ const CONTENT_JS = String.raw`
     }
     for (const stale of document.querySelectorAll("#orbis-gemini-web-bar-host, #orbis-gemini-web-sidebar-host, #orbis-gemini-web-modal-host, #orbis-gemini-web-menu-host, #orbis-gemini-sidebar-tag-style, [data-orbis-tag]")) {
       stale.remove();
+    }
+    for (const prevRow of document.querySelectorAll('[data-orbis-conv-row="1"]')) {
+      prevRow.removeAttribute("data-orbis-conv-row");
+      prevRow.removeAttribute("data-orbis-row-wired");
+      if (prevRow.style && prevRow.style.removeProperty) {
+        prevRow.style.removeProperty("--orbis-conv-pad-right");
+      }
     }
   } catch (_) {}
 
@@ -4966,7 +5029,11 @@ const CONTENT_JS = String.raw`
     if (item.chatUrl) {
       const cur = location.href.split("#")[0];
       if (cur !== item.chatUrl.split("#")[0]) {
-        await chrome.runtime.sendMessage({ type: "NAVIGATE_GEMINI_URL", url: item.chatUrl }).catch(() => {});
+        await chrome.runtime.sendMessage({
+          type: "NAVIGATE_GEMINI_URL",
+          url: item.chatUrl,
+          checkDeletedOnRedirect: true,
+        }).catch(() => {});
       }
       return;
     }
@@ -4995,6 +5062,276 @@ const CONTENT_JS = String.raw`
     }
   }
 
+  const reportedDeletedChatIds = new Set();
+  let sidebarOrderBaseline = [];
+  let sidebarBaselineAccount = "";
+  const pendingSidebarMissing = new Map();
+  let lastNativeMenuTarget = null;
+  let pendingNativeDelete = null;
+
+  async function reportDeletedChatsToHost(rawIds) {
+    if (disposed || isBridgeSuperseded() || !Array.isArray(rawIds)) return false;
+    const ids = [];
+    for (const raw of rawIds) {
+      const clean = String(raw || "").trim();
+      if (!clean || clean === "agent" || reportedDeletedChatIds.has(clean)) continue;
+      reportedDeletedChatIds.add(clean);
+      ids.push(clean);
+    }
+    if (ids.length === 0) return false;
+    for (const id of ids) {
+      pendingSidebarMissing.delete(id);
+    }
+    sidebarOrderBaseline = sidebarOrderBaseline.filter(id => !ids.includes(id));
+    const url = currentChatUrl() || location.href.split("#")[0];
+    const res = await chrome.runtime.sendMessage({
+      type: "REPORT_DELETED_CHATS",
+      chatIds: ids,
+      chatUrl: url,
+    }).catch(() => null);
+    if (disposed || isBridgeSuperseded()) return false;
+    if (res && res.ok && res.context) {
+      barState.online = true;
+      barState.context = res.context;
+      renderOrbisBar();
+      if (barState.mcpMenuOpen) renderMcpMenuPortal();
+      renderOrbisSidebar();
+      decorateNativeSidebarChats();
+      return true;
+    }
+    for (const id of ids) reportedDeletedChatIds.delete(id);
+    return false;
+  }
+
+  function resolveNativeChatRow(anchor) {
+    if (!anchor) return null;
+    const stopSel = "conversations-list, .conversations-list, #recent-chats-list, mat-sidenav, bard-sidenav, nav, aside, ul, ol, body";
+    const listClassRe = /\b(?:conversations-container|chat-history-list|recent-chats|history-container|scroll-container)\b/i;
+    const rowClassRe = /\b(?:conversation-items-container|conversation-row|chat-item)\b/i;
+    const anchorRect = anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : { width: 0, height: 0 };
+    let best = anchor;
+    let cur = anchor.parentElement;
+    for (let depth = 0; cur && depth < 3; depth++, cur = cur.parentElement) {
+      if (cur.matches && cur.matches(stopSel)) break;
+      const cls = typeof cur.className === "string" ? cur.className : "";
+      if (cls && listClassRe.test(cls)) break;
+      if (!cur.querySelectorAll) break;
+      const links = cur.querySelectorAll('a[href*="/app/"], a[href*="/agent/"]');
+      if (links.length !== 1) break;
+      let disp = "block";
+      try { disp = getComputedStyle(cur).display || "block"; } catch (_) {}
+      if (disp === "none") break;
+      if (disp === "inline" || disp === "contents") continue;
+      const r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : { width: 0, height: 0 };
+      if (r.height > 72) break;
+      if (anchorRect.width > 40 && r.width < anchorRect.width * 0.8) continue;
+      best = cur;
+      if ((cls && rowClassRe.test(cls)) || findNativeRowActionsButtons(cur, anchor, null).length > 0) {
+        break;
+      }
+    }
+    return best;
+  }
+
+  function findNativeRowActionsButtons(rowEl, anchor, ownBtn) {
+    if (!rowEl || !rowEl.querySelectorAll) return [];
+    const roots = [rowEl];
+    if (rowEl === anchor && anchor.nextElementSibling && anchor.nextElementSibling.querySelectorAll) {
+      const sib = anchor.nextElementSibling;
+      if (!sib.matches || !sib.matches('a[href*="/app/"], a[href*="/agent/"]')) {
+        const ar = anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : null;
+        const sr = sib.getBoundingClientRect ? sib.getBoundingClientRect() : null;
+        if (!ar || !sr || sr.width === 0 || Math.abs(sr.top - ar.top) <= 18) {
+          roots.push(sib);
+        }
+      }
+    }
+    const candidates = [];
+    for (const root of roots) {
+      for (const el of root.querySelectorAll('button, [role="button"], .conversation-actions-container mat-icon, .actions-container mat-icon, .pin-icon, [data-test-id*="pin"]')) {
+        if (el === anchor || el === ownBtn) continue;
+        if (ownBtn && ownBtn.contains && ownBtn.contains(el)) continue;
+        if (anchor && anchor.contains && anchor.contains(el) && !(el.matches && el.matches('button, [role="button"]'))) continue;
+        if (el.contains && el.contains(anchor)) continue;
+        if (el.getAttribute && el.getAttribute("data-orbis-tag") === "1") continue;
+        if (el.closest && el.closest(ORBIS_OWNED_SELECTOR)) continue;
+        candidates.push(el);
+      }
+    }
+    return candidates;
+  }
+
+  function syncNativeFolderBtnOffset(rowEl, anchor, btn) {
+    if (!rowEl || !btn) return 44;
+    const rowRect = rowEl.getBoundingClientRect ? rowEl.getBoundingClientRect() : { left: 0, right: 0, width: 0 };
+    const nativeBtns = findNativeRowActionsButtons(rowEl, anchor, btn);
+    let rightPx = 44;
+    if (nativeBtns.length > 0 && rowRect.width > 80) {
+      let leftmost = Infinity;
+      for (const nb of nativeBtns) {
+        if (!nb.getBoundingClientRect) continue;
+        try {
+          if (getComputedStyle(nb).display === "none") continue;
+        } catch (_) {}
+        const mr = nb.getBoundingClientRect();
+        if (mr.width >= 12 && mr.width <= 76 && mr.right <= rowRect.right + 12 && mr.left >= rowRect.left + rowRect.width * 0.5) {
+          if (mr.left < leftmost) leftmost = mr.left;
+        }
+      }
+      if (Number.isFinite(leftmost)) {
+        rightPx = Math.max(40, Math.min(132, Math.round(rowRect.right - leftmost + 4)));
+      }
+    }
+    btn.style.right = rightPx + "px";
+    if (rowEl.style && rowEl.style.setProperty) {
+      rowEl.style.setProperty("--orbis-conv-pad-right", (rightPx + 30) + "px");
+    }
+    return rightPx;
+  }
+
+  function reconcileSidebarDeletions(nativeChats, minConfirmAgeMs = 800) {
+    const ctx = barState.context;
+    if (!ctx || isCustomizeRoute() || isGuestPage() || blocked()) return [];
+    const now = Date.now();
+    const acct = getAccount() || "";
+    if (acct && sidebarBaselineAccount && acct !== sidebarBaselineAccount) {
+      sidebarOrderBaseline = [];
+      pendingSidebarMissing.clear();
+    }
+    if (acct) sidebarBaselineAccount = acct;
+    if (!Array.isArray(nativeChats) || nativeChats.length === 0) {
+      pendingSidebarMissing.clear();
+      return [];
+    }
+    const currIds = nativeChats.map(c => c.chatId).filter(id => id && id !== "agent");
+    if (currIds.length === 0) {
+      pendingSidebarMissing.clear();
+      return [];
+    }
+    const currIndexById = new Map();
+    currIds.forEach((id, idx) => {
+      if (!currIndexById.has(id)) currIndexById.set(id, idx);
+    });
+
+    for (const [trackedId] of Array.from(pendingSidebarMissing.entries())) {
+      if (currIndexById.has(trackedId)) {
+        pendingSidebarMissing.delete(trackedId);
+      }
+    }
+
+    const knownSet = new Set();
+    for (const id of (ctx.knownChatIds || [])) {
+      if (id && id !== "agent" && !reportedDeletedChatIds.has(id)) knownSet.add(id);
+    }
+    for (const s of (ctx.sidebarSessions || [])) {
+      if (s && s.geminiChatId && s.geminiChatId !== "agent" && !reportedDeletedChatIds.has(s.geminiChatId)) {
+        knownSet.add(s.geminiChatId);
+      }
+    }
+
+    const confirmedDeleted = [];
+    for (const chatId of knownSet) {
+      if (currIndexById.has(chatId)) {
+        pendingSidebarMissing.delete(chatId);
+        continue;
+      }
+      const existingPending = pendingSidebarMissing.get(chatId);
+      if (existingPending) {
+        const stillBoundedBelow = existingPending.olderIds.some(olderId => {
+          const idx = currIndexById.get(olderId);
+          return idx !== undefined && idx >= existingPending.prevIdx;
+        });
+        if (stillBoundedBelow) {
+          if (now - existingPending.firstMissingAt >= minConfirmAgeMs) {
+            existingPending.hits += 1;
+            if (existingPending.hits >= 2) {
+              pendingSidebarMissing.delete(chatId);
+              confirmedDeleted.push(chatId);
+            }
+          }
+        } else {
+          pendingSidebarMissing.delete(chatId);
+        }
+        continue;
+      }
+      const prevIdx = sidebarOrderBaseline.indexOf(chatId);
+      if (prevIdx < 0) continue;
+      const olderIds = sidebarOrderBaseline.slice(prevIdx + 1);
+      const boundedBelow = olderIds.some(olderId => {
+        const idx = currIndexById.get(olderId);
+        return idx !== undefined && idx >= prevIdx;
+      });
+      if (boundedBelow) {
+        pendingSidebarMissing.set(chatId, { prevIdx, olderIds, firstMissingAt: now, hits: 1 });
+      }
+    }
+
+    sidebarOrderBaseline = currIds;
+    if (confirmedDeleted.length > 0) {
+      void reportDeletedChatsToHost(confirmedDeleted);
+    }
+    return confirmedDeleted;
+  }
+
+  function cleanActionItemLabel(el) {
+    if (!el) return "";
+    const clone = el.cloneNode(true);
+    if (clone.querySelectorAll) {
+      for (const ic of clone.querySelectorAll("mat-icon, .mat-icon, .google-symbols, .material-icons, svg, [aria-hidden='true']")) {
+        ic.remove();
+      }
+    }
+    const txt = (clone.innerText || clone.textContent || "").replace(/\s+/g, " ").trim();
+    if (txt) return txt;
+    return ((el.getAttribute && el.getAttribute("aria-label")) || "").replace(/\s+/g, " ").trim();
+  }
+
+  function isDeleteMenuItem(el) {
+    if (!el || !el.getAttribute) return false;
+    const tid = (el.getAttribute("data-test-id") || "").toLowerCase();
+    if (/\bdelete\b/.test(tid)) return true;
+    if (el.querySelectorAll) {
+      for (const ic of el.querySelectorAll("mat-icon, .mat-icon, .google-symbols, .material-icons")) {
+        const iconName = (ic.textContent || "").trim().toLowerCase();
+        if (iconName === "delete" || iconName === "delete_outline" || iconName === "delete_forever") return true;
+      }
+    }
+    const lbl = cleanActionItemLabel(el);
+    return /^(?:delete|delete\s+chat|delete\s+conversation|remove|删除|删除对话|删除聊天|移除)$/iu.test(lbl);
+  }
+
+  function isCancelDialogButton(el) {
+    if (!el || !el.getAttribute) return false;
+    const tid = (el.getAttribute("data-test-id") || "").toLowerCase();
+    if (/\bcancel\b|\bclose\b/.test(tid) || el.hasAttribute("mat-dialog-close")) return true;
+    const lbl = cleanActionItemLabel(el);
+    return /^(?:cancel|close|no|keep|取消|关闭|保留)$/iu.test(lbl);
+  }
+
+  function isConfirmDeleteDialogButton(el) {
+    if (!el || !el.getAttribute) return false;
+    if (isCancelDialogButton(el)) return false;
+    const tid = (el.getAttribute("data-test-id") || "").toLowerCase();
+    if (tid === "confirm-button" || /\bconfirm\b|\bdelete\b/.test(tid)) return true;
+    const lbl = cleanActionItemLabel(el);
+    return /^(?:delete|delete\s+chat|confirm|remove|yes|删除|确认删除|删除对话|确定)$/iu.test(lbl);
+  }
+
+  async function verifyAndReportNativeDelete(candidate) {
+    if (!candidate || !candidate.chatId || candidate.chatId === "agent") return false;
+    for (let step = 0; step < 28; step++) {
+      await sleep(150);
+      if (disposed || isBridgeSuperseded()) return false;
+      const chatsNow = scanNativeSidebarChats();
+      const removedFromSidebar = candidate.inSidebar && !chatsNow.some(c => c.chatId === candidate.chatId);
+      const leftCurrentPage = candidate.wasCurrentUrl && extractChatIdFromHref(location.href) !== candidate.chatId;
+      if (removedFromSidebar || leftCurrentPage) {
+        return await reportDeletedChatsToHost([candidate.chatId]);
+      }
+    }
+    return false;
+  }
+
   function decorateNativeSidebarChats() {
     if (disposed || isCustomizeRoute()) return;
     const ctx = barState.context;
@@ -5003,9 +5340,11 @@ const CONTENT_JS = String.raw`
       nativeTagStyleEl = document.createElement("style");
       nativeTagStyleEl.id = "orbis-gemini-sidebar-tag-style";
       nativeTagStyleEl.textContent = [
-        ".orbis-native-folder-btn { display: none; align-items: center; justify-content: center; width: 22px; height: 22px; margin-left: 4px; border-radius: 50%; color: inherit; opacity: 0.62; cursor: pointer; flex-shrink: 0; transition: opacity 0.12s, background 0.12s; }",
-        "a:hover .orbis-native-folder-btn { display: inline-flex; }",
-        ".orbis-native-folder-btn:hover { opacity: 1; background: rgba(128,134,139,0.16); }",
+        "[data-orbis-conv-row=\"1\"] { position: relative; }",
+        ".orbis-native-folder-btn { position: absolute; top: 50%; right: 44px; transform: translateY(-50%); z-index: 6; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; margin: 0; border: 0; border-radius: 50%; background: transparent; color: inherit; opacity: 0; pointer-events: none; cursor: pointer; flex-shrink: 0; transition: opacity 0.12s ease, background-color 0.12s ease; }",
+        "[data-orbis-conv-row=\"1\"]:hover .orbis-native-folder-btn, [data-orbis-conv-row=\"1\"]:focus-within .orbis-native-folder-btn { opacity: 0.76; pointer-events: auto; }",
+        ".orbis-native-folder-btn:hover, .orbis-native-folder-btn:focus-visible { opacity: 1 !important; background: rgba(128,134,139,0.20); }",
+        "[data-orbis-conv-row=\"1\"]:hover a[href*=\"/app/\"], [data-orbis-conv-row=\"1\"]:hover a[href*=\"/agent/\"] { padding-right: var(--orbis-conv-pad-right, 74px) !important; box-sizing: border-box; }",
       ].join("\n");
       (document.head || document.documentElement).appendChild(nativeTagStyleEl);
     }
@@ -5016,19 +5355,81 @@ const CONTENT_JS = String.raw`
       }
     }
     const nativeChats = scanNativeSidebarChats();
+    reconcileSidebarDeletions(nativeChats);
     for (const chat of nativeChats) {
       const bound = byChatId.get(chat.chatId);
-      let btn = chat.anchor.querySelector('[data-orbis-tag="1"]');
-      if (!btn || !btn.classList.contains("orbis-native-folder-btn")) {
-        if (btn) btn.remove();
-        btn = document.createElement("span");
+      const rowEl = resolveNativeChatRow(chat.anchor) || chat.anchor;
+      rowEl.setAttribute("data-orbis-conv-row", "1");
+      try {
+        if (getComputedStyle(rowEl).position === "static") {
+          if (!rowEl.hasAttribute("data-orbis-orig-pos")) {
+            rowEl.setAttribute("data-orbis-orig-pos", rowEl.style.position || "");
+          }
+          rowEl.style.position = "relative";
+        }
+      } catch (_) {}
+      if (rowEl !== chat.anchor) {
+        for (const staleInAnchor of chat.anchor.querySelectorAll('[data-orbis-tag="1"]')) {
+          staleInAnchor.remove();
+        }
+      }
+      let btn = null;
+      for (const candidate of rowEl.querySelectorAll('[data-orbis-tag="1"]')) {
+        if (candidate.parentElement === rowEl && candidate.classList.contains("orbis-native-folder-btn")) {
+          btn = candidate;
+        } else {
+          candidate.remove();
+        }
+      }
+      if (!btn) {
+        const useButtonTag = rowEl !== chat.anchor;
+        btn = document.createElement(useButtonTag ? "button" : "span");
+        if (useButtonTag) {
+          btn.type = "button";
+        } else {
+          btn.setAttribute("role", "button");
+          btn.setAttribute("tabindex", "0");
+        }
         btn.setAttribute("data-orbis-tag", "1");
         btn.className = "orbis-native-folder-btn";
         btn.appendChild(createM3Icon("drive_file_move", 15));
-        chat.anchor.appendChild(btn);
+        const suppressNav = e => {
+          e.stopPropagation();
+        };
+        btn.addEventListener("pointerdown", suppressNav);
+        btn.addEventListener("mousedown", suppressNav);
+        rowEl.appendChild(btn);
+      }
+      try {
+        const sampledColor = getComputedStyle(chat.anchor).color;
+        if (sampledColor) btn.style.color = sampledColor;
+      } catch (_) {}
+      syncNativeFolderBtnOffset(rowEl, chat.anchor, btn);
+      if (rowEl.getAttribute("data-orbis-row-wired") !== "1") {
+        rowEl.setAttribute("data-orbis-row-wired", "1");
+        const onRowEnter = () => {
+          if (disposed || isBridgeSuperseded()) return;
+          const measure = () => {
+            if (disposed || isBridgeSuperseded()) return;
+            const curBtn = Array.from(rowEl.children || []).find(ch => ch.getAttribute && ch.getAttribute("data-orbis-tag") === "1");
+            const curAnchor = rowEl.matches && rowEl.matches('a[href*="/app/"], a[href*="/agent/"]')
+              ? rowEl
+              : (rowEl.querySelector && rowEl.querySelector('a[href*="/app/"], a[href*="/agent/"]'));
+            if (!curBtn || !curAnchor) return;
+            syncNativeFolderBtnOffset(rowEl, curAnchor, curBtn);
+          };
+          measure();
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(measure);
+          }
+          setTimeout(measure, 36);
+        };
+        rowEl.addEventListener("pointerenter", onRowEnter);
+        rowEl.addEventListener("mouseenter", onRowEnter);
       }
       if (bound && bound.cwd) {
         btn.title = "所在目录: " + folderBaseName(bound.cwd) + "（点击移动）";
+        btn.setAttribute("aria-label", btn.title);
         btn.onclick = e => {
           e.preventDefault();
           e.stopPropagation();
@@ -5036,6 +5437,7 @@ const CONTENT_JS = String.raw`
         };
       } else {
         btn.title = "移入工作目录";
+        btn.setAttribute("aria-label", btn.title);
         btn.onclick = e => {
           e.preventDefault();
           e.stopPropagation();
@@ -5440,6 +5842,7 @@ const CONTENT_JS = String.raw`
     if (isBridgeSuperseded()) return;
     lastUserInteractionAt = Date.now();
     if (event.key === "Escape") {
+      pendingNativeDelete = null;
       if (modalState.open) {
         closeDirectoryModal();
         return;
@@ -5447,6 +5850,23 @@ const CONTENT_JS = String.raw`
       if (barState.mcpMenuOpen) {
         closeMcpMenu();
         renderOrbisBar();
+      }
+    }
+    if (event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey && !event.isComposing) {
+      if (pendingNativeDelete && Date.now() - pendingNativeDelete.at < 60000) {
+        const openDialog = document.querySelector('.cdk-overlay-container [role="dialog"], .cdk-overlay-container mat-dialog-container, [role="dialog"], mat-dialog-container');
+        if (openDialog) {
+          const focusedBtn = (event.target && event.target.closest && event.target.closest('button, [role="button"]'))
+            || (document.activeElement && document.activeElement.closest && document.activeElement.closest('button, [role="button"]'));
+          if (focusedBtn && isCancelDialogButton(focusedBtn)) {
+            pendingNativeDelete = null;
+          } else {
+            const confirmedTarget = pendingNativeDelete;
+            pendingNativeDelete = null;
+            void verifyAndReportNativeDelete(confirmedTarget);
+          }
+          return;
+        }
       }
     }
     if (activeTask || barState.injectingDirectSend || isCustomizeRoute() || isGuestPage()) return;
@@ -5462,9 +5882,103 @@ const CONTENT_JS = String.raw`
     void augmentDirectWebSendIfNeeded("enter");
   }
 
+  function trackNativeConversationDeleteInteraction(rawTarget) {
+    const target = (rawTarget && rawTarget.nodeType === 3) ? rawTarget.parentElement : rawTarget;
+    if (!target || !target.closest || isCustomizeRoute() || isGuestPage()) return;
+    if (target.closest(ORBIS_OWNED_SELECTOR) || target.closest('[data-orbis-tag="1"]')) return;
+
+    const dialogEl = target.closest('.cdk-overlay-container [role="dialog"], .cdk-overlay-container mat-dialog-container, [role="dialog"], mat-dialog-container');
+    if (dialogEl && pendingNativeDelete && Date.now() - pendingNativeDelete.at < 60000) {
+      const dialogBtn = target.closest('button, [role="button"]');
+      if (dialogBtn) {
+        if (isCancelDialogButton(dialogBtn)) {
+          pendingNativeDelete = null;
+          return;
+        }
+        if (isConfirmDeleteDialogButton(dialogBtn)) {
+          const confirmedTarget = pendingNativeDelete;
+          pendingNativeDelete = null;
+          void verifyAndReportNativeDelete(confirmedTarget);
+          return;
+        }
+      }
+    }
+
+    const menuEl = target.closest('.cdk-overlay-container [role="menu"], [role="menu"]');
+    if (menuEl) {
+      const menuItem = target.closest('[role="menuitem"], .mat-mdc-menu-item, button');
+      if (menuItem && isDeleteMenuItem(menuItem)) {
+        const curId = extractChatIdFromHref(location.href);
+        const fallbackTarget = (curId && curId !== "agent")
+          ? {
+              chatId: curId,
+              chatUrl: currentChatUrl(),
+              inSidebar: scanNativeSidebarChats().some(c => c.chatId === curId),
+              at: Date.now(),
+            }
+          : null;
+        const candidate = (lastNativeMenuTarget && Date.now() - lastNativeMenuTarget.at < 30000)
+          ? lastNativeMenuTarget
+          : fallbackTarget;
+        if (candidate && candidate.chatId && candidate.chatId !== "agent") {
+          pendingNativeDelete = {
+            ...candidate,
+            wasCurrentUrl: extractChatIdFromHref(location.href) === candidate.chatId,
+            at: Date.now(),
+          };
+        }
+      }
+      return;
+    }
+
+    const clickedBtn = target.closest('button, [role="button"]');
+    if (!clickedBtn) return;
+
+    const convRow = clickedBtn.closest('[data-orbis-conv-row="1"]') || (() => {
+      const inNav = clickedBtn.closest("conversations-list, .conversations-list, #recent-chats-list, mat-sidenav, bard-sidenav, nav, aside");
+      if (!inNav) return null;
+      let cur = clickedBtn.parentElement;
+      for (let d = 0; cur && cur !== inNav && d < 4; d++, cur = cur.parentElement) {
+        const links = cur.querySelectorAll ? cur.querySelectorAll('a[href*="/app/"], a[href*="/agent/"]') : [];
+        if (links.length === 1) return cur;
+        if (links.length > 1) break;
+      }
+      return null;
+    })();
+
+    if (convRow) {
+      const anchor = convRow.matches && convRow.matches('a[href*="/app/"], a[href*="/agent/"]')
+        ? convRow
+        : (convRow.querySelector && convRow.querySelector('a[href*="/app/"], a[href*="/agent/"]'));
+      if (anchor && clickedBtn !== anchor) {
+        const rawHref = anchor.href || (anchor.getAttribute && anchor.getAttribute("href")) || "";
+        let fullUrl = "";
+        try { fullUrl = new URL(rawHref, location.origin).toString().split("#")[0]; } catch (_) {}
+        const chatId = extractChatIdFromHref(fullUrl);
+        if (chatId && chatId !== "agent") {
+          lastNativeMenuTarget = { chatId, chatUrl: fullUrl, inSidebar: true, at: Date.now() };
+          return;
+        }
+      }
+    }
+
+    if (!isSidebarOrChatHistoryNode(clickedBtn) && !clickedBtn.closest("user-query, model-response, message-content, model-thoughts, rich-textarea")) {
+      const curId = extractChatIdFromHref(location.href);
+      if (curId && curId !== "agent") {
+        lastNativeMenuTarget = {
+          chatId: curId,
+          chatUrl: currentChatUrl(),
+          inSidebar: scanNativeSidebarChats().some(c => c.chatId === curId),
+          at: Date.now(),
+        };
+      }
+    }
+  }
+
   function onDocumentClickCapture(event) {
     if (isBridgeSuperseded()) return;
     lastUserInteractionAt = Date.now();
+    trackNativeConversationDeleteInteraction(event.target);
     if (barState.mcpMenuOpen && !isEventInsideOrbisControls(event)) {
       closeMcpMenu();
       renderOrbisBar();
@@ -5570,6 +6084,11 @@ const CONTENT_JS = String.raw`
     recordOverlayModels,
     applyWebControls,
     observePassive,
+    decorateNativeSidebarChats,
+    resolveNativeChatRow,
+    syncNativeFolderBtnOffset,
+    reconcileSidebarDeletions,
+    trackNativeConversationDeleteInteraction,
     dispose(supersededOnly = false) {
       disposed = true;
       if (passiveTimer !== null) { clearInterval(passiveTimer); passiveTimer = null; }
@@ -5594,6 +6113,17 @@ const CONTENT_JS = String.raw`
       nativeTagStyleEl = null;
       if (!supersededOnly) {
         for (const tag of document.querySelectorAll('[data-orbis-tag="1"]')) tag.remove();
+        for (const row of document.querySelectorAll('[data-orbis-conv-row="1"]')) {
+          if (row.hasAttribute("data-orbis-orig-pos")) {
+            row.style.position = row.getAttribute("data-orbis-orig-pos") || "";
+            row.removeAttribute("data-orbis-orig-pos");
+          }
+          row.removeAttribute("data-orbis-conv-row");
+          row.removeAttribute("data-orbis-row-wired");
+          if (row.style && row.style.removeProperty) {
+            row.style.removeProperty("--orbis-conv-pad-right");
+          }
+        }
       }
     },
   };

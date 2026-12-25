@@ -43,6 +43,7 @@ export type GeminiWebPageContextSnapshot = {
   readonly recentWorkspaces: readonly string[];
   readonly defaultCwd: string;
   readonly sidebarSessions: readonly GeminiWebSidebarSessionItem[];
+  readonly knownChatIds?: readonly string[] | undefined;
   readonly lastUserText?: string | undefined;
   readonly lastAssistantText?: string | undefined;
 };

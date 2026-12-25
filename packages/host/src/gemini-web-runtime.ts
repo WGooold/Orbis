@@ -349,6 +349,7 @@ export class GeminiWebRuntime implements AgentBackend {
       onPassiveTurn: turn => this.#onPassiveTurn(turn),
       onGetWebContext: rawChatUrl => this.#getWebContext(rawChatUrl),
       onUpdateWebContext: update => this.#updateWebContext(update),
+      onDeleteWebChats: (chatIds, rawChatUrl) => this.#deleteWebChats(chatIds, rawChatUrl),
       onBrowseDirectory: rawPath => this.#browseDirectory(rawPath),
     });
   }
@@ -546,11 +547,13 @@ export class GeminiWebRuntime implements AgentBackend {
         }
         this.#detachedRunning.delete(sessionId);
         if (this.#isActiveView(active)) {
+          this.#bridge.bumpContextRevision();
           this.#detachSessionView(active, undefined, "session_archived");
           return;
         }
       }
     }
+    this.#bridge.bumpContextRevision();
     this.onCatalogChange?.();
   }
 
@@ -637,6 +640,7 @@ export class GeminiWebRuntime implements AgentBackend {
       if (session.archived) {
         session.archived = false;
         await this.#store.setArchived(session.sessionId, false);
+        this.#bridge.bumpContextRevision();
         this.onCatalogChange?.();
         this.onArchiveChange?.(session.sessionId, false);
       }
@@ -2563,9 +2567,10 @@ export class GeminiWebRuntime implements AgentBackend {
   }
 
   async #getWebContext(rawChatUrl: string, overrideBound?: GeminiWebSession): Promise<GeminiWebPageContextSnapshot> {
-    const [storeWorkspaces, allSessions, bound] = await Promise.all([
+    const [storeWorkspaces, allSessions, knownChatIds, bound] = await Promise.all([
       this.#store.recentWorkspaces(20),
       this.#store.list(false),
+      this.#store.knownChatIds(),
       overrideBound !== undefined ? Promise.resolve(overrideBound) : this.#resolveBoundSessionForWebUrl(rawChatUrl),
     ]);
     const seenChatIds = new Set<string>();
@@ -2630,6 +2635,7 @@ export class GeminiWebRuntime implements AgentBackend {
       recentWorkspaces,
       defaultCwd,
       sidebarSessions,
+      knownChatIds,
       ...(includeTailHistory ? {
         lastUserText: lastUserEntryText(boundEntries!) ?? "",
         lastAssistantText: lastAssistantEntryText(boundEntries!) ?? "",
@@ -2679,6 +2685,19 @@ export class GeminiWebRuntime implements AgentBackend {
         ? await this.#store.findByChatUrl(bindableUrl)
         : await this.#resolveBoundSessionForWebUrl(rawChatUrl)
     );
+    if (!session && !explicitSession && bindableUrl && !isSharedAgent && !update.createNewInCwd) {
+      const archivedOwner = await this.#store.findArchivedByChatUrl(bindableUrl);
+      if (archivedOwner) {
+        if (validatedCwd !== undefined) {
+          await this.#store.setArchived(archivedOwner.sessionId, false);
+          archivedOwner.archived = false;
+          this.onArchiveChange?.(archivedOwner.sessionId, false);
+          session = archivedOwner;
+        } else {
+          return this.#getWebContext(rawChatUrl);
+        }
+      }
+    }
     const desiredMode: GeminiWebMode = update.mode ?? session?.mode ?? (isSharedAgent ? "task" : "chat");
 
     const isModelOnlyOnUnboundThread = Boolean(
@@ -2795,9 +2814,81 @@ export class GeminiWebRuntime implements AgentBackend {
       if (session.name) active.session.name = session.name;
       this.announce(active.session.runtimeId);
     }
+    this.#bridge.bumpContextRevision();
     this.onCatalogChange?.();
     const effectiveContextUrl = explicitSession ? (session.chatUrl ?? "") : rawChatUrl;
     return this.#getWebContext(effectiveContextUrl, explicitSession ? session : undefined);
+  }
+
+  async #deleteWebChats(rawTargets: readonly string[], rawChatUrl: string): Promise<GeminiWebPageContextSnapshot> {
+    if (!this.isReady()) throw new Error("gemini_web_not_ready");
+    const targetIds: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of rawTargets) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const extracted = trimmed.startsWith("https://")
+        ? geminiChatIdFromUrl(trimmed.split("#")[0] ?? "")
+        : (/^(?:agent:)?[A-Za-z0-9_-]+$/u.test(trimmed) ? trimmed : undefined);
+      if (!extracted || isSharedGeminiAgentChatId(extracted) || seen.has(extracted)) continue;
+      seen.add(extracted);
+      targetIds.push(extracted);
+    }
+    if (targetIds.length === 0) {
+      return this.#getWebContext(rawChatUrl);
+    }
+    const deletedSessions = await this.#store.deleteByChatIds(targetIds);
+    for (const deleted of deletedSessions) {
+      const sessionId = deleted.sessionId;
+      if (this.#activeAgentSessionId === sessionId) {
+        this.#activeAgentSessionId = undefined;
+        this.#lastAgentPromptSessionId = undefined;
+      }
+      if (this.#pendingWebNewSessionId === sessionId) {
+        this.#pendingWebNewSessionId = undefined;
+      }
+      this.#toolOrderBySession.delete(sessionId);
+      const active = this.#active.get(sessionId) ?? this.#detachedRunning.get(sessionId);
+      if (active) {
+        this.#cancelPendingTurnCommands(active, "网页端对话已删除");
+        this.#cancelQueuedFollowUps(active, "网页端对话已删除");
+        const runningTurn = active.turn;
+        if (runningTurn && !runningTurn.settled) {
+          clearTimeout(runningTurn.passiveWatchdog);
+          runningTurn.passiveWatchdog = undefined;
+          runningTurn.interrupted = true;
+          if (runningTurn.taskId) {
+            this.#bridge.cancelTask(runningTurn.taskId);
+            this.#taskSessions.delete(runningTurn.taskId);
+          }
+          for (const [callId, projection] of this.#toolCalls) {
+            if (projection.session === active && projection.turnId === runningTurn.turnId) {
+              this.#toolCalls.delete(callId);
+            }
+          }
+          runningTurn.settled = true;
+          runningTurn.settling = false;
+          active.toolSummaries.clear();
+          active.turn = undefined;
+        }
+        this.#detachedRunning.delete(sessionId);
+        if (this.#isActiveView(active)) {
+          const metadataSnapshot = this.#metadata(active);
+          active.source.flushPending();
+          active.source.setAvailability(false, false);
+          this.#active.delete(sessionId);
+          this.onOffline?.(metadataSnapshot, "session_deleted");
+        }
+      }
+      if (!deleted.archived) {
+        this.onArchiveChange?.(sessionId, true);
+      }
+    }
+    if (deletedSessions.length > 0) {
+      this.#bridge.bumpContextRevision();
+      this.onCatalogChange?.();
+    }
+    return this.#getWebContext(rawChatUrl);
   }
 
   async #browseDirectory(rawPath: string | undefined): Promise<GeminiWebDirectoryBrowseResult> {

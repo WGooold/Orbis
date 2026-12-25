@@ -104,6 +104,7 @@ export type GeminiWebBridgeOptions = {
   readonly onPassiveTurn?: ((turn: GeminiWebPassiveTurn) => void | Promise<void>) | undefined;
   readonly onGetWebContext?: ((chatUrl: string) => Promise<GeminiWebPageContextSnapshot>) | undefined;
   readonly onUpdateWebContext?: ((update: GeminiWebPageContextUpdate) => Promise<GeminiWebPageContextSnapshot>) | undefined;
+  readonly onDeleteWebChats?: ((chatIds: readonly string[], chatUrl: string) => Promise<GeminiWebPageContextSnapshot>) | undefined;
   readonly onBrowseDirectory?: ((rawPath: string | undefined) => Promise<GeminiWebDirectoryBrowseResult>) | undefined;
 };
 export type GeminiWebBridgeTaskHandle = {
@@ -430,6 +431,7 @@ export class GeminiWebBridge {
   #persistedBrowserKind: GeminiWebBrowserKind | undefined;
   #persistBrowserChain: Promise<void> = Promise.resolve();
   #pendingWarmup: { url: string; expiresAt: number } | undefined;
+  #contextRevision = 1;
   #stopped = false;
 
   constructor(options: GeminiWebBridgeOptions) { this.#options = options; }
@@ -540,6 +542,13 @@ export class GeminiWebBridge {
     this.#options.onHeartbeat?.(undefined);
     if (server) await new Promise<void>(resolve => server.close(() => resolve()));
     await this.#persistBrowserChain.catch(() => undefined);
+  }
+
+  get contextRevision(): number { return this.#contextRevision; }
+
+  bumpContextRevision(): number {
+    this.#contextRevision += 1;
+    return this.#contextRevision;
   }
 
   requestTabWarmup(rawUrl = "https://gemini.google.com/app"): void {
@@ -886,6 +895,24 @@ export class GeminiWebBridge {
         reply(res, 200, { ok: true, context: snapshot }, origin);
         return;
       }
+      if (req.method === "POST" && url.pathname === "/api/ext/deleted-chats") {
+        if (!this.#options.onDeleteWebChats) {
+          reply(res, 501, { error: "delete_sync_unavailable" }, origin);
+          return;
+        }
+        const body = await readJson(req);
+        const rawList = Array.isArray(body.chatIds) ? body.chatIds : [];
+        const chatIds = [...new Set(
+          rawList
+            .filter((item): item is string => typeof item === "string")
+            .map(item => item.trim())
+            .filter(item => item.length > 0 && item.length <= 4096 && !/[\r\n\0]/u.test(item)),
+        )].slice(0, 64);
+        const chatUrl = text(body.chatUrl ?? "", 4096) ?? "";
+        const snapshot = await this.#options.onDeleteWebChats(chatIds, chatUrl);
+        reply(res, 200, { ok: true, context: snapshot, contextRevision: this.#contextRevision }, origin);
+        return;
+      }
       if (req.method === "GET" && url.pathname === "/api/ext/browse") {
         if (!this.#options.onBrowseDirectory) {
           reply(res, 501, { error: "browse_unavailable" }, origin);
@@ -978,6 +1005,7 @@ export class GeminiWebBridge {
           } : null,
           cancelTaskIds,
           controlSync,
+          contextRevision: this.#contextRevision,
           expectedExtensionVersion: GEMINI_WEB_EXTENSION_VERSION,
           ...(warmupUrl ? { warmupUrl } : {}),
         }, origin);

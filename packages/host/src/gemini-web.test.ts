@@ -3324,4 +3324,444 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     expect(passivePayloads).toHaveLength(2);
     api.dispose();
   });
+
+  it("syncs Web-deleted conversations to App, keeps App archive reversible with instant contextRevision wakeup, and avoids overlapping native sidebar '...' menus", async () => {
+    const stateDir = await temporaryDirectory();
+    const { mkdir: fsMkdir } = await import("node:fs/promises");
+    const wsA = join(stateDir, "ws-alpha");
+    const wsB = join(stateDir, "ws-beta");
+    await fsMkdir(wsA, { recursive: true });
+    await fsMkdir(wsB, { recursive: true });
+    const { runtime, config } = await makeRuntime(stateDir, { hostName: "Orbis · Workstation" });
+
+    const offlines: Array<{ runtimeId: string; reason: string }> = [];
+    const archiveChanges: Array<{ sessionId: string; archived: boolean }> = [];
+    let catalogChanges = 0;
+    runtime.onOffline = (meta, reason) => offlines.push({ runtimeId: meta.runtimeId, reason });
+    runtime.onArchiveChange = (sessionId, archived) => archiveChanges.push({ sessionId, archived });
+    runtime.onCatalogChange = () => { catalogChanges += 1; };
+
+    await markExtensionOnline(config.serverUrl, config.token);
+
+    // 1. Create two active bound sessions: s1 (to be deleted on Web) and s2 (to be archived in App)
+    const url1 = "https://gemini.google.com/app/webdel111aaa";
+    const url2 = "https://gemini.google.com/app/apparch222bbb";
+    const act1 = await runtime.activate({ type: "new", cwd: wsA });
+    const s1 = act1.sessionId!;
+    const p1 = (async () => {
+      const task = await pollUntilTask(config.serverUrl, config.token);
+      await finishTask(config.serverUrl, config.token, String(task.id), "reply 1", url1);
+    })();
+    runtime.dispatchCommand(s1, "c1", { type: "user_message", text: "first thread", delivery: "steer" });
+    await p1;
+
+    const act2 = await runtime.activate({ type: "new", cwd: wsA });
+    const s2 = act2.sessionId!;
+    const p2 = (async () => {
+      const task = await pollUntilTask(config.serverUrl, config.token);
+      await finishTask(config.serverUrl, config.token, String(task.id), "reply 2", url2);
+    })();
+    runtime.dispatchCommand(s2, "c2", { type: "user_message", text: "second thread", delivery: "steer" });
+    await p2;
+    await eventually(async () => ((await runtime.catalog(false)).length === 2 ? true : undefined));
+
+    const pollBefore = await requestJson(config.serverUrl, config.token, "/api/ext/poll", "POST", {
+      activeTabs: 1,
+      hasGeminiTab: true,
+      activeChatUrls: [url1],
+    });
+    const revBefore = (pollBefore.data as { contextRevision: number }).contextRevision;
+    expect(typeof revBefore).toBe("number");
+
+    // 2. App archives s2 -> bumps contextRevision for instant Web sidebar refresh, moves s2 to catalog(true) (reversible, not deleted), and includes both chatIds in knownChatIds
+    await runtime.setArchived(s2, true);
+    const pollAfterArchive = await requestJson(config.serverUrl, config.token, "/api/ext/poll", "POST", {
+      activeTabs: 1,
+      hasGeminiTab: true,
+      activeChatUrls: [url1],
+    });
+    expect((pollAfterArchive.data as { contextRevision: number }).contextRevision).toBeGreaterThan(revBefore);
+    expect((await runtime.catalog(false)).map(s => s.sessionId)).toEqual([s1]);
+    expect((await runtime.catalog(true)).map(s => s.sessionId)).toEqual([s2]);
+
+    const ctxAfterArchive = await requestJson(config.serverUrl, config.token, `/api/ext/context?chatUrl=${encodeURIComponent(url1)}`, "GET");
+    const snap1 = (ctxAfterArchive.data as { context: { sidebarSessions: Array<{ sessionId: string }>; knownChatIds: string[] } }).context;
+    expect(snap1.sidebarSessions.map(s => s.sessionId)).toEqual([s1]);
+    expect(snap1.knownChatIds).toEqual(expect.arrayContaining(["webdel111aaa", "apparch222bbb"]));
+
+    // Moving archived url2 into wsB from Web sidebar unarchives and reuses s2 instead of creating a duplicate session
+    archiveChanges.length = 0;
+    const moveArchivedRes = await requestJson(config.serverUrl, config.token, "/api/ext/context", "POST", {
+      chatUrl: url2,
+      cwd: wsB,
+      mode: "task",
+    });
+    expect(moveArchivedRes.status).toBe(200);
+    expect(archiveChanges).toEqual([{ sessionId: s2, archived: false }]);
+    expect((await runtime.catalog(false)).map(s => s.sessionId).sort()).toEqual([s1, s2].sort());
+    expect(await runtime.catalog(true)).toHaveLength(0);
+
+    // Re-archive s2, then delete BOTH active url1 and archived url2 from Web -> s1 detaches with session_deleted + emits archiveChanged(true) to evict mobile cache, and both vanish from active & archived catalogs
+    await runtime.setArchived(s2, true);
+    archiveChanges.length = 0;
+    offlines.length = 0;
+    const catBeforeDel = catalogChanges;
+
+    const delRes = await requestJson(config.serverUrl, config.token, "/api/ext/deleted-chats", "POST", {
+      chatIds: ["webdel111aaa", url2],
+      chatUrl: "https://gemini.google.com/app",
+    });
+    expect(delRes.status).toBe(200);
+    expect(offlines).toContainEqual({ runtimeId: s1, reason: "session_deleted" });
+    expect(archiveChanges).toEqual([{ sessionId: s1, archived: true }]);
+    expect(catalogChanges).toBeGreaterThan(catBeforeDel);
+    expect(await runtime.catalog(false)).toHaveLength(0);
+    expect(await runtime.catalog(true)).toHaveLength(0);
+
+    // 3. Verify content.js sidebar button placement (0px overlap with native '...' and pin buttons) + interactive & passive delete detection
+    const extDir = await materializeGeminiWebExtension(stateDir, { serverUrl: config.serverUrl, token: config.token });
+    const contentJs = await readFile(join(extDir, "content.js"), "utf8");
+
+    type Box = { left: number; top: number; right: number; bottom: number; width: number; height: number };
+    class SideNode {
+      nodeType = 1;
+      tagName: string;
+      attrs: Record<string, string>;
+      nodeValue: string | null;
+      childNodes: SideNode[] = [];
+      parentElement: SideNode | null = null;
+      box: Box = { left: 0, top: 0, right: 280, bottom: 36, width: 280, height: 36 };
+      styleObj: Record<string, string> = {};
+      listeners: Record<string, Array<(e: unknown) => void>> = {};
+      onclick: ((e: unknown) => void) | null = null;
+      type = "";
+      title = "";
+      constructor(nodeType: number, tag = "div", attrs: Record<string, string> = {}, val: string | null = null, box?: Box) {
+        this.nodeType = nodeType;
+        this.tagName = tag.toUpperCase();
+        this.attrs = { ...attrs };
+        this.nodeValue = val;
+        if (box) this.box = box;
+      }
+      get style() {
+        const self = this;
+        return new Proxy(this.styleObj, {
+          get(target, prop: string) {
+            if (prop === "setProperty") return (k: string, v: string) => { target[k] = v; };
+            if (prop === "removeProperty") return (k: string) => { delete target[k]; };
+            return target[prop] ?? "";
+          },
+          set(target, prop: string, val: string) {
+            target[prop] = val;
+            if (prop === "right" && self.parentElement) {
+              const rPx = parseFloat(val) || 0;
+              const pr = self.parentElement.box;
+              self.box = { left: pr.right - rPx - 26, top: pr.top + 5, right: pr.right - rPx, bottom: pr.top + 31, width: 26, height: 26 };
+            }
+            return true;
+          },
+        });
+      }
+      get isConnected(): boolean { return true; }
+      get id(): string { return this.attrs.id ?? ""; }
+      set id(v: string) { this.attrs.id = v; }
+      get className(): string { return this.attrs.class ?? ""; }
+      set className(v: string) { this.attrs.class = v; }
+      get href(): string { return this.attrs.href ?? ""; }
+      get classList() {
+        return {
+          contains: (c: string) => (this.attrs.class ?? "").split(/\s+/).filter(Boolean).includes(c),
+        };
+      }
+      get children(): SideNode[] { return this.childNodes.filter(c => c.nodeType === 1); }
+      get nextElementSibling(): SideNode | null {
+        if (!this.parentElement) return null;
+        const sibs = this.parentElement.children;
+        const i = sibs.indexOf(this);
+        return i >= 0 && i + 1 < sibs.length ? sibs[i + 1]! : null;
+      }
+      get previousElementSibling(): SideNode | null {
+        if (!this.parentElement) return null;
+        const sibs = this.parentElement.children;
+        const i = sibs.indexOf(this);
+        return i > 0 ? sibs[i - 1]! : null;
+      }
+      get innerText(): string { return this.nodeType === 3 ? (this.nodeValue ?? "") : this.childNodes.map(c => c.innerText).join(""); }
+      get textContent(): string { return this.innerText; }
+      set textContent(v: string) { this.childNodes = [new SideNode(3, "", {}, v)]; }
+      appendChild(c: SideNode): SideNode { c.parentElement = this; this.childNodes.push(c); return c; }
+      prepend(c: SideNode): void { c.parentElement = this; this.childNodes.unshift(c); }
+      insertBefore(c: SideNode, ref: SideNode | null): SideNode {
+        c.parentElement = this;
+        const idx = ref ? this.childNodes.indexOf(ref) : -1;
+        if (idx >= 0) this.childNodes.splice(idx, 0, c);
+        else this.childNodes.push(c);
+        return c;
+      }
+      append(...nodes: SideNode[]): void { for (const n of nodes) this.appendChild(n); }
+      removeChild(c: SideNode): SideNode {
+        const idx = this.childNodes.indexOf(c);
+        if (idx >= 0) { this.childNodes.splice(idx, 1); c.parentElement = null; }
+        return c;
+      }
+      remove(): void { if (this.parentElement) this.parentElement.removeChild(this); }
+      cloneNode(deep = false): SideNode {
+        const cp = new SideNode(this.nodeType, this.tagName, this.attrs, this.nodeValue, { ...this.box });
+        cp.styleObj = { ...this.styleObj };
+        if (deep) for (const ch of this.childNodes) cp.appendChild(ch.cloneNode(true));
+        return cp;
+      }
+      contains(other: SideNode | null): boolean {
+        let cur = other;
+        while (cur) { if (cur === this) return true; cur = cur.parentElement; }
+        return false;
+      }
+      getAttribute(k: string): string | null { return this.attrs[k] ?? null; }
+      hasAttribute(k: string): boolean { return k in this.attrs; }
+      setAttribute(k: string, v: string): void { this.attrs[k] = v; }
+      removeAttribute(k: string): void { delete this.attrs[k]; }
+      addEventListener(ev: string, fn: (e: unknown) => void): void { (this.listeners[ev] ??= []).push(fn); }
+      removeEventListener(): void {}
+      getBoundingClientRect(): Box { return this.styleObj.display === "none" ? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 } : this.box; }
+      matchesSingle(s: string): boolean {
+        if (this.nodeType !== 1) return false;
+        let rem = s.trim();
+        const attrRe = /\[\s*([a-zA-Z0-9_-]+)(?:(\*=|=)"([^"]*)")?(?:\s+i)?\s*\]/g;
+        let m: RegExpExecArray | null;
+        while ((m = attrRe.exec(rem)) !== null) {
+          const val = this.attrs[m[1]!] ?? "";
+          if (!(m[1]! in this.attrs)) return false;
+          if (m[2] === "=" && val.toLowerCase() !== (m[3] ?? "").toLowerCase()) return false;
+          if (m[2] === "*=" && !val.toLowerCase().includes((m[3] ?? "").toLowerCase())) return false;
+        }
+        rem = rem.replace(attrRe, "");
+        const idM = /#([a-zA-Z0-9_-]+)/.exec(rem);
+        if (idM && this.id !== idM[1]) return false;
+        rem = rem.replace(/#[a-zA-Z0-9_-]+/g, "");
+        const clsList = (this.attrs.class ?? "").split(/\s+/).filter(Boolean);
+        for (const c of Array.from(rem.matchAll(/\.([a-zA-Z0-9_-]+)/g)).map(x => x[1]!)) {
+          if (!clsList.includes(c)) return false;
+        }
+        rem = rem.replace(/\.[a-zA-Z0-9_-]+/g, "").trim();
+        return !rem || rem === "*" || this.tagName === rem.toUpperCase();
+      }
+      matches(group: string): boolean {
+        for (const raw of group.split(",")) {
+          const parts = raw.trim().match(/(?:[^\s[\]]+|\[[^\]]*\])+/g) ?? [];
+          if (!parts.length || !this.matchesSingle(parts.at(-1)!)) continue;
+          let anc = this.parentElement;
+          let ok = true;
+          for (let i = parts.length - 2; i >= 0; i--) {
+            while (anc && !anc.matchesSingle(parts[i]!)) anc = anc.parentElement;
+            if (!anc) { ok = false; break; }
+            anc = anc.parentElement;
+          }
+          if (ok) return true;
+        }
+        return false;
+      }
+      closest(g: string): SideNode | null {
+        let cur: SideNode | null = this;
+        while (cur) { if (cur.nodeType === 1 && cur.matches(g)) return cur; cur = cur.parentElement; }
+        return null;
+      }
+      querySelectorAll(g: string): SideNode[] {
+        const out: SideNode[] = [];
+        const walk = (n: SideNode) => { for (const c of n.children) { if (c.matches(g)) out.push(c); walk(c); } };
+        walk(this);
+        return out;
+      }
+      querySelector(g: string): SideNode | null { return this.querySelectorAll(g)[0] ?? null; }
+      attachShadow() { return new SideNode(1, "shadow-root"); }
+    }
+
+    const mkSidebarRow = (chatId: string, title: string, topY: number, withPin = false) => {
+      const row = new SideNode(1, "div", { class: "conversation-items-container" }, null, { left: 0, top: topY, right: 280, bottom: topY + 36, width: 280, height: 36 });
+      const anchor = new SideNode(1, "a", { class: "conversation", href: `/app/${chatId}` }, null, { left: 0, top: topY, right: 280, bottom: topY + 36, width: 280, height: 36 });
+      const titleDiv = new SideNode(1, "div", { class: "conversation-title" });
+      titleDiv.appendChild(new SideNode(3, "", {}, title));
+      anchor.appendChild(titleDiv);
+      const actionsWrap = new SideNode(1, "div", { class: "conversation-actions-container" }, null, { left: withPin ? 210 : 242, top: topY, right: 276, bottom: topY + 36, width: withPin ? 66 : 34, height: 36 });
+      if (withPin) {
+        const pinIcon = new SideNode(1, "mat-icon", { class: "pin-icon", "data-test-id": "pin-icon" }, null, { left: 212, top: topY + 6, right: 236, bottom: topY + 30, width: 24, height: 24 });
+        pinIcon.appendChild(new SideNode(3, "", {}, "push_pin"));
+        actionsWrap.appendChild(pinIcon);
+      }
+      const dotsBtn = new SideNode(1, "button", {
+        class: "conversation-actions-menu-button",
+        "data-test-id": "actions-menu-button",
+        "aria-label": "Open menu for conversation actions",
+      }, null, { left: 244, top: topY + 4, right: 272, bottom: topY + 32, width: 28, height: 28 });
+      const dotsIcon = new SideNode(1, "mat-icon");
+      dotsIcon.appendChild(new SideNode(3, "", {}, "more_vert"));
+      dotsBtn.appendChild(dotsIcon);
+      actionsWrap.appendChild(dotsBtn);
+      row.appendChild(anchor);
+      row.appendChild(actionsWrap);
+      const customHost = new SideNode(1, "conversation-item", {}, null, { left: 0, top: topY, right: 0, bottom: topY + 18, width: 0, height: 18 });
+      customHost.styleObj.display = "inline";
+      customHost.appendChild(row);
+      return { customHost, row, anchor, dotsBtn };
+    };
+
+    const sidenav = new SideNode(1, "bard-sidenav", {}, null, { left: 0, top: 0, right: 288, bottom: 900, width: 288, height: 900 });
+    const convList = new SideNode(1, "conversations-list", {}, null, { left: 0, top: 120, right: 280, bottom: 800, width: 280, height: 680 });
+    const rTop = mkSidebarRow("chat_top_pinned", "置顶会话", 120, true);
+    const rMid = mkSidebarRow("chat_mid_interactive", "待交互删除会话", 160, false);
+    const rPass = mkSidebarRow("chat_passive_del", "待被动同步删除会话", 200, false);
+    const rTail = mkSidebarRow("chat_older_anchor", "较早锚点会话", 240, false);
+    convList.append(rTop.customHost, rMid.customHost, rPass.customHost, rTail.customHost);
+    sidenav.appendChild(convList);
+
+    const overlay = new SideNode(1, "div", { class: "cdk-overlay-container" });
+    const main = new SideNode(1, "main");
+    const body = new SideNode(1, "body");
+    body.append(sidenav, main, overlay);
+    const html = new SideNode(1, "html");
+    html.append(new SideNode(1, "head"), body);
+
+    const deletedReports: string[][] = [];
+    const mockContext = {
+      boundSessionId: null,
+      cwd: wsA,
+      defaultCwd: wsA,
+      mode: "task",
+      model: "neon",
+      resolvedMcps: ["Orbis Workstation"],
+      availableMcps: ["Orbis Workstation"],
+      recentWorkspaces: [wsA],
+      knownChatIds: ["chat_top_pinned", "chat_mid_interactive", "chat_passive_del", "chat_older_anchor"],
+      sidebarSessions: [
+        { sessionId: "gemini-web:11111111-1111-4111-8111-111111111111", title: "待交互删除会话", cwd: wsA, chatUrl: "https://gemini.google.com/app/chat_mid_interactive", geminiChatId: "chat_mid_interactive", mode: "task", modifiedAt: Date.now() },
+        { sessionId: "gemini-web:22222222-2222-4222-8222-222222222222", title: "待被动同步删除会话", cwd: wsA, chatUrl: "https://gemini.google.com/app/chat_passive_del", geminiChatId: "chat_passive_del", mode: "task", modifiedAt: Date.now() },
+      ],
+    };
+
+    const win: Record<string, unknown> = { innerWidth: 1440, innerHeight: 900, getSelection: () => null };
+    const homeParsed = new URL("https://gemini.google.com/app");
+    runInNewContext(contentJs, {
+      window: win,
+      document: {
+        documentElement: html,
+        head: html.children[0]!,
+        body,
+        activeElement: body,
+        querySelector: (s: string) => html.querySelector(s),
+        querySelectorAll: (s: string) => html.querySelectorAll(s),
+        createElement: (t: string) => new SideNode(1, t),
+        createElementNS: (_ns: string, t: string) => new SideNode(1, t),
+        createTextNode: (t: string) => new SideNode(3, "", {}, t),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => true,
+      },
+      location: { href: homeParsed.toString(), origin: homeParsed.origin, pathname: homeParsed.pathname, hostname: homeParsed.hostname },
+      URL,
+      MouseEvent: class {},
+      PointerEvent: class {},
+      KeyboardEvent: class {},
+      Node: { TEXT_NODE: 3, ELEMENT_NODE: 1, DOCUMENT_POSITION_FOLLOWING: 4 },
+      NodeFilter: { SHOW_TEXT: 4 },
+      getComputedStyle: (n: SideNode) => ({
+        display: n.styleObj.display || "block",
+        position: n.styleObj.position || "relative",
+        visibility: "visible",
+        opacity: "1",
+        overflowY: "visible",
+        fontFamily: "sans-serif",
+        color: "rgb(227, 227, 227)",
+        backgroundColor: "rgb(30, 31, 32)",
+      }),
+      localStorage: { getItem: () => null, setItem: () => {} },
+      requestAnimationFrame: (cb: () => void) => { cb(); return 1; },
+      chrome: {
+        runtime: {
+          getManifest: () => ({ version: GEMINI_WEB_EXTENSION_VERSION }),
+          onMessage: { addListener: () => {}, removeListener: () => {} },
+          sendMessage: async (msg: Record<string, unknown>) => {
+            if (msg.type === "GET_ORBIS_CONTEXT") {
+              return { ok: true, context: mockContext };
+            }
+            if (msg.type === "REPORT_DELETED_CHATS") {
+              const ids = msg.chatIds as string[];
+              deletedReports.push(ids);
+              mockContext.sidebarSessions = mockContext.sidebarSessions.filter(s => !ids.includes(s.geminiChatId));
+              mockContext.knownChatIds = mockContext.knownChatIds.filter(id => !ids.includes(id));
+              return { ok: true, context: mockContext };
+            }
+            return { ok: true };
+          },
+        },
+      },
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+    });
+
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const api = win.__orbisGeminiWebBridge as {
+      decorateNativeSidebarChats: () => void;
+      reconcileSidebarDeletions: (chats: Array<{ chatId: string }>, minAgeMs?: number) => string[];
+      trackNativeConversationDeleteInteraction: (target: SideNode) => void;
+      dispose: () => void;
+    };
+    api.decorateNativeSidebarChats();
+
+    // Check 3A: Folder button is mounted on row wrapper (NOT inside <a>) and clears both '...' (244..272) and '[pin]+[...]' (212..272) with 0px overlap!
+    const midFolderBtn = rMid.row.children.find(c => c.className === "orbis-native-folder-btn")!;
+    expect(midFolderBtn).toBeDefined();
+    expect(rMid.anchor.querySelector('[data-orbis-tag="1"]')).toBeNull();
+    expect(midFolderBtn.tagName).toBe("BUTTON");
+    expect(midFolderBtn.getBoundingClientRect().right).toBeLessThanOrEqual(rMid.dotsBtn.getBoundingClientRect().left - 4);
+
+    const topFolderBtn = rTop.row.children.find(c => c.className === "orbis-native-folder-btn")!;
+    expect(topFolderBtn).toBeDefined();
+    expect(topFolderBtn.getBoundingClientRect().right).toBeLessThanOrEqual(212 - 4);
+
+    // Check 3B: Interactive '...' -> '删除' -> '取消' does NOT report deletion; '...' -> '删除' -> '删除' + DOM removal reports exact chatId!
+    const menu = new SideNode(1, "div", { role: "menu" });
+    const delMenuItem = new SideNode(1, "button", { role: "menuitem", "data-test-id": "delete-button" });
+    const delIcon = new SideNode(1, "mat-icon");
+    delIcon.appendChild(new SideNode(3, "", {}, "delete"));
+    delMenuItem.append(delIcon, new SideNode(3, "", {}, "删除"));
+    menu.appendChild(delMenuItem);
+    overlay.appendChild(menu);
+
+    const dialog = new SideNode(1, "mat-dialog-container", { role: "dialog" });
+    const cancelBtn = new SideNode(1, "button", { "data-test-id": "cancel-button" });
+    cancelBtn.appendChild(new SideNode(3, "", {}, "取消"));
+    const confirmBtn = new SideNode(1, "button", { "data-test-id": "confirm-button" });
+    confirmBtn.appendChild(new SideNode(3, "", {}, "删除"));
+    dialog.append(cancelBtn, confirmBtn);
+    overlay.appendChild(dialog);
+
+    api.trackNativeConversationDeleteInteraction(rMid.dotsBtn);
+    api.trackNativeConversationDeleteInteraction(delMenuItem);
+    api.trackNativeConversationDeleteInteraction(cancelBtn);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(deletedReports).toHaveLength(0);
+
+    // Now confirm delete and remove rMid.row from DOM (simulating Gemini Web deleting the conversation)
+    api.trackNativeConversationDeleteInteraction(rMid.dotsBtn);
+    api.trackNativeConversationDeleteInteraction(delMenuItem);
+    api.trackNativeConversationDeleteInteraction(confirmBtn);
+    rMid.customHost.remove();
+    await eventually(() => (deletedReports.length === 1 ? true : undefined));
+    expect(deletedReports[0]).toEqual(["chat_mid_interactive"]);
+
+    // Check 3C: Passive interior-removal reconciliation catches chat_passive_del vanishing above chat_older_anchor, while ignoring tail pagination truncation
+    rPass.customHost.remove();
+    expect(api.reconcileSidebarDeletions([{ chatId: "chat_top_pinned" }, { chatId: "chat_older_anchor" }], 0)).toEqual([]);
+    expect(api.reconcileSidebarDeletions([{ chatId: "chat_top_pinned" }, { chatId: "chat_older_anchor" }], 0)).toEqual(["chat_passive_del"]);
+    await eventually(() => (deletedReports.length === 2 ? true : undefined));
+    expect(deletedReports[1]).toEqual(["chat_passive_del"]);
+
+    // Tail truncation (chat_older_anchor pushed off bottom by newer chats) must NOT false-positive
+    expect(api.reconcileSidebarDeletions([{ chatId: "brand_new_chat" }, { chatId: "chat_top_pinned" }], 0)).toEqual([]);
+    expect(api.reconcileSidebarDeletions([{ chatId: "brand_new_chat" }, { chatId: "chat_top_pinned" }], 0)).toEqual([]);
+    expect(deletedReports).toHaveLength(2);
+
+    api.dispose();
+  });
 });
