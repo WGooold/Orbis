@@ -1704,7 +1704,7 @@ internal fun RuntimeListScreen(
     }
     var departing by remember(activeHostId) { mutableStateOf(emptyMap<String, DepartingHomeRow>()) }
     var pendingClose by remember(activeHostId, state.ledger.connection, state.agentModelEpoch, state.e2eReady) { mutableStateOf<RuntimeClosePlan?>(null) }
-    var closeBlockNotice by remember(activeHostId, state.ledger.connection, state.agentModelEpoch, state.e2eReady, state.runtimeCloseNegotiated) {
+    var closeBlockNotice by remember(activeHostId, state.ledger.connection, state.agentModelEpoch, state.e2eReady, state.runtimeCloseNegotiated, state.runtimeViewCloseNegotiated) {
         mutableStateOf<String?>(null)
     }
     fun submitClose(hostId: String, ids: Set<String>, plan: RuntimeClosePlan?, confirmed: Boolean): Set<String> {
@@ -1756,7 +1756,7 @@ internal fun RuntimeListScreen(
     val latestHomeRows by rememberUpdatedState(latestRuntimes)
     val visibleRuntimes = rememberViewportItems(presentedRuntimes, homeListState, activeHostId)
     val visibleIds = remember(visibleRuntimes) { visibleRuntimes.map { it.runtime.runtimeId }.toSet() }
-    val closableIds = remember(visibleRuntimes, state.runtimes, state.capabilities, state.runtimeCloseNegotiated) {
+    val closableIds = remember(visibleRuntimes, state.runtimes, state.capabilities, state.runtimeCloseNegotiated, state.runtimeViewCloseNegotiated) {
         visibleRuntimes.filter { state.canCloseRuntime(it.runtime.runtimeId) }.map { it.runtime.runtimeId }.toSet()
     }
     val selectedIds = selectedRuntimeIds.intersect(visibleIds).intersect(closableIds)

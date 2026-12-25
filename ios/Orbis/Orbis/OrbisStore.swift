@@ -1744,6 +1744,7 @@ final class HostConnection: ObservableObject {
     private var pairingTransport: RelayTransport?
     private var connectionGeneration = UUID()
     private var runtimeCloseNegotiated = false { didSet { if oldValue != runtimeCloseNegotiated { homeViewRevision &+= 1 } } }
+    private var runtimeViewCloseNegotiated = false { didSet { if oldValue != runtimeViewCloseNegotiated { homeViewRevision &+= 1 } } }
     private var historyGeneration = UUID()
     private var historyConnected = false
     private var projectionInputRevision = 0
@@ -2137,7 +2138,7 @@ final class HostConnection: ObservableObject {
         lastConfirmedRemoteDesktop = nil
         preferences?.removeObject(forKey: persistedRemoteDesktopKey(hostId))
         importReady = false; resetHostResources(); finishExternalImport(.unconfirmed); finishExternalLaunch(.unconfirmed)
-        connectionGeneration = UUID(); runtimeCloseNegotiated = false; filteredReady = nil; resetAgentEnablement()
+        connectionGeneration = UUID(); runtimeCloseNegotiated = false; runtimeViewCloseNegotiated = false; filteredReady = nil; resetAgentEnablement()
         inboundTask?.cancel(); inboundTask = nil; incomingMessages = []; incomingBytes = 0
         admittedRuntimeSessions = [:]; admittedModelEpoch = nil; runtimeOwnership = [:]
         cancelPendingWork()
@@ -2161,7 +2162,7 @@ final class HostConnection: ObservableObject {
     func shutdown() {
         clearFeedbackScope()
         importReady = false; resetHostResources(); finishExternalImport(.unconfirmed); finishExternalLaunch(.unconfirmed)
-        connectionGeneration = UUID(); runtimeCloseNegotiated = false; filteredReady = nil; resetAgentEnablement()
+        connectionGeneration = UUID(); runtimeCloseNegotiated = false; runtimeViewCloseNegotiated = false; filteredReady = nil; resetAgentEnablement()
         inboundTask?.cancel(); inboundTask = nil; incomingMessages = []; incomingBytes = 0
         admittedRuntimeSessions = [:]; admittedModelEpoch = nil; runtimeOwnership = [:]
         cancelPendingWork()
@@ -2202,7 +2203,7 @@ final class HostConnection: ObservableObject {
         notificationDirectoryUpdates = 0; notificationOfflineRuntimes = []
         defaultSessionSpawnMode = "tui"
         importReady = false; resetHostResources(); finishExternalImport(.unconfirmed); finishExternalLaunch(.unconfirmed)
-        connectionGeneration = UUID(); runtimeCloseNegotiated = false; filteredReady = nil; resetAgentEnablement()
+        connectionGeneration = UUID(); runtimeCloseNegotiated = false; runtimeViewCloseNegotiated = false; filteredReady = nil; resetAgentEnablement()
         inboundTask?.cancel(); inboundTask = nil; incomingMessages = []; incomingBytes = 0
         admittedRuntimeSessions = [:]; admittedModelEpoch = nil; runtimeOwnership = [:]
         cancelPendingWork()
@@ -3821,7 +3822,7 @@ final class HostConnection: ObservableObject {
 
     /// Close a home-list selection without changing the active conversation or its draft.
     func canCloseRuntime(_ id: String) -> Bool {
-        runtimeIndex[id]?.allowsRemoteClose(commands[id] ?? [], negotiated: runtimeCloseNegotiated) == true
+        runtimeIndex[id]?.allowsRemoteClose(commands[id] ?? [], negotiated: runtimeCloseNegotiated, viewCloseNegotiated: runtimeViewCloseNegotiated || !runtimeCloseNegotiated) == true
     }
 
     func closeImpact(_ id: String) -> RuntimeCloseImpact? {
@@ -3840,7 +3841,7 @@ final class HostConnection: ObservableObject {
 
     private func closeTarget(_ runtime: RuntimeSummary) -> RuntimeClosePlan.Target? {
         guard let session = runtime.sessionId, !session.isEmpty,
-              let command = runtime.remoteCloseCommand(commands[runtime.runtimeId] ?? [], negotiated: runtimeCloseNegotiated) else { return nil }
+              let command = runtime.remoteCloseCommand(commands[runtime.runtimeId] ?? [], negotiated: runtimeCloseNegotiated, viewCloseNegotiated: runtimeViewCloseNegotiated || !runtimeCloseNegotiated) else { return nil }
         return .init(runtimeId: runtime.runtimeId, sessionId: session, agentKind: runtime.agentKind, closeGeneration: command.closeGeneration)
     }
 
@@ -3860,7 +3861,7 @@ final class HostConnection: ObservableObject {
         var submitted: Set<String> = []
         for runtime in runtimes where runtimeIds.contains(runtime.runtimeId) {
             let id = runtime.runtimeId
-            if let reason = runtime.remoteCloseBlockReason(commands[id] ?? [], negotiated: runtimeCloseNegotiated) {
+            if let reason = runtime.remoteCloseBlockReason(commands[id] ?? [], negotiated: runtimeCloseNegotiated, viewCloseNegotiated: runtimeViewCloseNegotiated || !runtimeCloseNegotiated) {
                 agentState.subscribe(runtime: runtime, force: true)
                 inlineFeedback(reason.message, runtimeId: id, cardOnly: cardOnly)
                 continue
@@ -3922,6 +3923,7 @@ final class HostConnection: ObservableObject {
     /// 连接断开：已写入的操作统一转结果不明，旧连接上的核对读取作废（L4）。
     private func ledgerCloseConnection() {
         runtimeCloseNegotiated = false
+        runtimeViewCloseNegotiated = false
         guard ledgerConnectionOpen else { return }
         ledgerConnectionOpen = false; ledgerReads = [:]; ledgerFresh = []
         handleLedger(ledger.connectionLost())
@@ -4913,6 +4915,7 @@ final class HostConnection: ObservableObject {
             let admittedOpenClaw = features.contains("agent.openclaw") && (message["deviceFeatures"] as? [String])?.contains("agent.openclaw") == true
             let admittedCodex = readyAdmitsCodexHistory(message)
             let admittedClose = readyAdmitsRuntimeClose(message)
+            let admittedViewClose = readyAdmitsRuntimeViewClose(message)
             let filtered = features.contains("device.features") && (message["dshDesktop"] == nil || features.contains("agent.openclaw") && !admittedOpenClaw ||
                features.contains(Self.agentEnablementFeature) && !readyAdmitsAgentEnablement(message) ||
                features.contains(agentDialReviewFeature) && !readyAdmitsAgentDialReview(message) ||
@@ -4923,7 +4926,7 @@ final class HostConnection: ObservableObject {
                features.contains("agent.kimiCode") && !(message["deviceFeatures"] as? [String] ?? []).contains("agent.kimiCode") ||
                features.contains("agent.kimiCodeDesktop") && !(message["deviceFeatures"] as? [String] ?? []).contains("agent.kimiCodeDesktop") ||
                features.contains(codexUnifiedHistoryFeature) && !admittedCodex || features.contains(runtimeCloseFeature) && !admittedClose ||
-               features.contains(runtimeViewCloseFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(runtimeViewCloseFeature) ||
+               features.contains(runtimeViewCloseFeature) && !admittedViewClose ||
                features.contains(hostResourcesFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostResourcesFeature) ||
                features.contains(hostRemoteDesktopFeature) && !readyAdmitsRemoteDesktop(message) ||
                features.contains(hostSessionP2PFeature) && !readyAdmitsSessionP2P(message) ||
@@ -5002,6 +5005,7 @@ final class HostConnection: ObservableObject {
             guard hostState.beginEpoch(message["modelEpoch"] as? String), agentState.beginEpoch(message["modelEpoch"] as? String) else { return }
             let modelEpoch = message["modelEpoch"] as? String
             runtimeCloseNegotiated = admittedClose
+            runtimeViewCloseNegotiated = admittedViewClose
             let hostRestarted = modelEpoch != nil && authenticatedModelEpoch != nil && modelEpoch != authenticatedModelEpoch
             if let modelEpoch { authenticatedModelEpoch = modelEpoch }
             importReady = (message["hostFeatures"] as? [String])?.contains("external-import.target-v1") == true

@@ -102,8 +102,15 @@ private suspend fun PointerInputScope.detectPageDrag(accepts: (Offset) -> Boolea
     onDragEnd: () -> Unit, onDragCancel: () -> Unit, onHorizontalDrag: (PointerInputChange, Float) -> Unit) = awaitEachGesture {
     val down = awaitFirstDown(requireUnconsumed = false)
     if (!accepts(down.position)) return@awaitEachGesture
+    var goingBack: Boolean? = null
     var overSlop = 0f
-    val drag = awaitHorizontalTouchSlopOrCancellation(down.id) { change, over -> change.consume(); overSlop = over }
+    val drag = awaitHorizontalTouchSlopOrCancellation(down.id) { change, over ->
+        if (goingBack == null) goingBack = over > 0f
+        if (goingBack == true) {
+            change.consume()
+            overSlop = over
+        }
+    }
     if (drag != null) {
         onDragStart()
         onHorizontalDrag(drag, overSlop)

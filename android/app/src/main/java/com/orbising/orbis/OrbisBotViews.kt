@@ -2842,6 +2842,7 @@ internal fun OrbisBotLiveWorkbench(
     onControlCollab: (action: String, groupId: String, nodeId: String?, agentKind: String?) -> Unit = { _, _, _, _ -> },
     onStopWorker: (String) -> Unit = {},
     onCloseCards: (WorkbenchCloseRequest) -> Boolean = { false },
+    onCloseExternalRuntimes: ((String, Set<String>, RuntimeClosePlan?, Boolean) -> Set<String>)? = null,
     onRespond: (BotDispatchItemUi, String, String?) -> Unit,
     onReturn: () -> Unit,
     onOpenRemoteDesktop: (() -> Unit)? = null,
@@ -2853,8 +2854,64 @@ internal fun OrbisBotLiveWorkbench(
     val board = remember(items, snap?.collabGroups, delegating) { BotWorkbench(items, snap?.collabGroups.orEmpty(), delegating) }
     val cards = rememberWorkbenchActions(state, board, onCloseCards)
     val watchedRuntimeIds = remember(items) { items.mapNotNull { it.runtimeId }.toSet() }
-    val unwatchedExternals = remember(snap?.deskDigest, watchedRuntimeIds) {
-        snap?.deskDigest?.externalSessions.orEmpty().filter { !it.watched && it.runtimeId !in watchedRuntimeIds }
+    val activeHostId = state.hostId
+    var departingExternals by remember(activeHostId) { mutableStateOf(emptyMap<String, Pair<BotDeskSessionUi, Int>>()) }
+    var pendingExternalClose by remember(activeHostId, state.ledger.connection, state.agentModelEpoch, state.e2eReady) {
+        mutableStateOf<RuntimeClosePlan?>(null)
+    }
+    var externalCloseBlockNotice by remember(
+        activeHostId, state.ledger.connection, state.agentModelEpoch, state.e2eReady,
+        state.runtimeCloseNegotiated, state.runtimeViewCloseNegotiated,
+    ) { mutableStateOf<String?>(null) }
+    val liveUnwatchedExternals = remember(snap?.deskDigest, watchedRuntimeIds, state.closingRuntimeIds) {
+        snap?.deskDigest?.externalSessions.orEmpty().filter {
+            !it.watched && it.runtimeId !in watchedRuntimeIds && it.runtimeId !in state.closingRuntimeIds
+        }
+    }
+    val unwatchedExternals = remember(liveUnwatchedExternals, departingExternals) {
+        liveUnwatchedExternals.toMutableList().also { rows ->
+            departingExternals.values.sortedBy { it.second }.forEach { (row, index) ->
+                if (rows.none { it.runtimeId == row.runtimeId }) rows.add(index.coerceAtMost(rows.size), row)
+            }
+        }
+    }
+    fun submitExternalClose(hostId: String, ids: Set<String>, plan: RuntimeClosePlan?, confirmed: Boolean): Set<String> {
+        val handler = onCloseExternalRuntimes ?: return emptySet()
+        val submitted = handler(hostId, ids, plan, confirmed)
+        departingExternals = departingExternals + liveUnwatchedExternals.mapIndexedNotNull { index, row ->
+            if (row.runtimeId in submitted) row.runtimeId to (row to index) else null
+        }
+        return submitted
+    }
+    val requestExternalSwipeClose by rememberUpdatedState(fun(runtimeId: String): Boolean {
+        val hostId = state.hostId ?: return false
+        if (onCloseExternalRuntimes == null || !state.e2eReady) return false
+        val blocked = state.legacyClaudeBackgroundCloseBlock(runtimeId)
+        if (blocked != null) {
+            externalCloseBlockNotice = blocked
+            return false
+        }
+        if (!state.canCloseRuntime(runtimeId)) return false
+        val plan = state.closePlan(setOf(runtimeId))
+        if (plan?.requiresConfirmation == true) {
+            pendingExternalClose = plan
+            return false
+        }
+        return submitExternalClose(hostId, setOf(runtimeId), plan, false).isNotEmpty()
+    })
+    externalCloseBlockNotice?.let { reason ->
+        AlertDialog(
+            onDismissRequest = { externalCloseBlockNotice = null },
+            title = { Text(L10n.tr("暂不可关闭")) },
+            text = { Text("$reason\n\n${L10n.tr("结束后台任务后重试，或更新电脑端 Orbis。")}") },
+            confirmButton = { NeumorphTextButton(L10n.tr("知道了"), { externalCloseBlockNotice = null }) },
+        )
+    }
+    pendingExternalClose?.let { plan ->
+        RuntimeCloseDialog(plan, onDismiss = { pendingExternalClose = null }) {
+            pendingExternalClose = null
+            submitExternalClose(plan.hostId, plan.runtimeIds, plan, true)
+        }
     }
     var canvasGroupId by rememberSaveable { mutableStateOf<String?>(null) }
     fun setCanvasGroup(id: String?) { canvasGroupId = id }
@@ -3160,44 +3217,65 @@ internal fun OrbisBotLiveWorkbench(
                         modifier = Modifier.padding(start = 4.dp, top = 4.dp),
                     )
                     unwatchedExternals.forEach { ext ->
-                        val canOpen = state.workbenchTarget(ext.runtimeId, ext.sessionId) != null
-                        BotWorkbenchCard(
-                            modifier = Modifier.testTag("orbis-bot-external-${ext.runtimeId}"),
-                            onOpen = if (canOpen && !cards.selecting) ({ onOpenExternalRuntime(ext.runtimeId, ext.sessionId) }) else null,
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().heightIn(min = RemoteUi.TouchTarget),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        val runtime = state.runtimes[ext.runtimeId]
+                        val leaving = ext.runtimeId in departingExternals
+                        val canOpen = !leaving && state.workbenchTarget(ext.runtimeId, ext.sessionId) != null
+                        val swipeExplainsBlock = onCloseExternalRuntimes != null && !leaving && state.e2eReady &&
+                            state.legacyClaudeBackgroundCloseBlock(ext.runtimeId) != null
+                        val canClose = onCloseExternalRuntimes != null && !leaving && state.hostId != null &&
+                            state.e2eReady && state.canCloseRuntime(ext.runtimeId)
+                        val viewOnly = runtime?.viewOnlyClose ?: (ext.agentKind in AgentCatalog.viewOnlyCloseKinds)
+                        SwipeCloseBox(
+                            modifier = Modifier.fillMaxWidth().then(if (leaving) Modifier.clearAndSetSemantics {} else Modifier),
+                            enabled = canClose || swipeExplainsBlock,
+                            selecting = cards.selecting,
+                            identity = ext.runtimeId to ext.agentKind,
+                            progressTag = "orbis-bot-external-${ext.runtimeId}-close-progress",
+                            departure = ext.runtimeId.takeIf { leaving },
+                            onDeparted = { departingExternals -= ext.runtimeId },
+                            onClose = { requestExternalSwipeClose(ext.runtimeId) },
+                            needsReview = { state.closeImpact(ext.runtimeId)?.needsConfirmation == true },
+                            viewOnly = viewOnly,
+                            swipeExplainsBlock = swipeExplainsBlock,
+                        ) { swipe, dragging ->
+                            BotWorkbenchCard(
+                                modifier = swipe.testTag("orbis-bot-external-${ext.runtimeId}"),
+                                onOpen = if (canOpen && !cards.selecting) ({ if (!dragging) onOpenExternalRuntime(ext.runtimeId, ext.sessionId) }) else null,
                             ) {
-                                AgentIcon(agentBrand(ext.agentKind), Modifier.size(18.dp))
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = RemoteUi.TouchTarget),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Text(
-                                        ext.title,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.Medium,
-                                        color = palette.ink,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        botShortRepoName(ext.cwd),
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                        color = palette.muted,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                                    AgentIcon(agentBrand(ext.agentKind), Modifier.size(18.dp))
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            ext.title,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Medium,
+                                            color = palette.ink,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            botShortRepoName(ext.cwd),
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                            color = palette.muted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    NeumorphTextButton(
+                                        text = L10n.tr("加入跟踪"),
+                                        onClick = { if (!dragging) onWatchSession(ext.runtimeId, true) },
+                                        enabled = state.e2eReady && !state.botBusy && !cards.selecting && !leaving,
+                                        dismissOnClick = false,
+                                        modifier = Modifier.testTag("orbis-bot-watch-${ext.runtimeId}"),
                                     )
                                 }
-                                NeumorphTextButton(
-                                    text = L10n.tr("加入跟踪"),
-                                    onClick = { onWatchSession(ext.runtimeId, true) },
-                                    enabled = state.e2eReady && !state.botBusy && !cards.selecting,
-                                    dismissOnClick = false,
-                                    modifier = Modifier.testTag("orbis-bot-watch-${ext.runtimeId}"),
-                                )
                             }
                         }
                     }
@@ -4345,6 +4423,7 @@ internal fun OrbisBotWorkspaceScreen(
                         onWatchSession = { rid, watch -> model.watchHostBotSession(rid, watch) },
                         onStopWorker = { itemId -> model.controlHostBot(action = "stop_worker", itemId = itemId) },
                         onCloseCards = model::closeWorkbenchCards,
+                        onCloseExternalRuntimes = model::closeRuntimesOn,
                         onControlCollab = { action, groupId, nodeId, agentKind ->
                             model.controlHostBot(action = action, groupId = groupId, nodeId = nodeId, agentKind = agentKind)
                         },

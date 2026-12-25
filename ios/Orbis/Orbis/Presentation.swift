@@ -652,6 +652,10 @@ func readyAdmitsRuntimeClose(_ ready: [String: Any]) -> Bool {
     (ready["hostFeatures"] as? [String] ?? []).contains(runtimeCloseFeature) &&
         (ready["deviceFeatures"] as? [String] ?? []).contains(runtimeCloseFeature)
 }
+func readyAdmitsRuntimeViewClose(_ ready: [String: Any]) -> Bool {
+    (ready["hostFeatures"] as? [String] ?? []).contains(runtimeViewCloseFeature) &&
+        (ready["deviceFeatures"] as? [String] ?? []).contains(runtimeViewCloseFeature)
+}
 
 let codexUnifiedHistoryFeature = "codex.history-unified.v1"
 

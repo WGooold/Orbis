@@ -184,16 +184,16 @@ struct RuntimeSummary: Codable, Hashable, Identifiable {
         if presentationStatus == "background_commands" { return L10n.tr("空闲 · {0}", summary) }
         return summary
     }
-    func allowsRemoteClose(_ commands: [SlashCommand], negotiated: Bool = false) -> Bool {
-        remoteCloseBlockReason(commands, negotiated: negotiated) == nil
+    func allowsRemoteClose(_ commands: [SlashCommand], negotiated: Bool = false, viewCloseNegotiated: Bool? = nil) -> Bool {
+        remoteCloseBlockReason(commands, negotiated: negotiated, viewCloseNegotiated: viewCloseNegotiated) == nil
     }
-    func remoteCloseBlockReason(_ commands: [SlashCommand], negotiated: Bool = false) -> RuntimeCloseBlockReason? {
+    func remoteCloseBlockReason(_ commands: [SlashCommand], negotiated: Bool = false, viewCloseNegotiated: Bool? = nil) -> RuntimeCloseBlockReason? {
         if !negotiated, let tasks = backgroundTasks, tasks.visible, !tasks.allowsQuit {
             if tasks.truncated { return .incompleteTasks }
             if !tasks.confirmed { return .unconfirmedTasks }
             return .activeTasks
         }
-        return remoteCloseCommand(commands, negotiated: negotiated) == nil ? .unavailableCommand : nil
+        return remoteCloseCommand(commands, negotiated: negotiated, viewCloseNegotiated: viewCloseNegotiated) == nil ? .unavailableCommand : nil
     }
     private var usesSharedRemoteView: Bool {
         AgentCatalog.sharedRemoteViewKinds.contains(agentKind ?? "")
@@ -201,8 +201,9 @@ struct RuntimeSummary: Codable, Hashable, Identifiable {
 
     var viewOnlyClose: Bool { AgentCatalog.viewOnlyCloseKinds.contains(agentKind ?? "") }
 
-    func remoteCloseCommand(_ commands: [SlashCommand], negotiated: Bool) -> SlashCommand? {
-        guard !usesSharedRemoteView || negotiated else { return nil }
+    func remoteCloseCommand(_ commands: [SlashCommand], negotiated: Bool, viewCloseNegotiated: Bool? = nil) -> SlashCommand? {
+        let viewAdmitted = viewCloseNegotiated ?? negotiated
+        guard !usesSharedRemoteView || (negotiated && viewAdmitted) else { return nil }
         let name = usesSharedRemoteView ? SlashCommand.viewCloseCapability : negotiated && (agentKind == "claude" || agentKind == "agy") ? SlashCommand.closeCapability : "quit"
         return commands.first {
             $0.name == name && $0.argument?.required != true && (!negotiated || $0.source == "builtin") &&
