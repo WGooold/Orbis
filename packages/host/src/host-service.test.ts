@@ -4339,10 +4339,15 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     const thread = { id, cwd: stateDir, name: "Before pairing", preview: "x".repeat(4000), createdAt: 1_780_000_000, updatedAt: 1_780_000_001,
       modelProvider: "fixture", status: { type: "notLoaded" } };
     let archived = false, loaded = false;
+    let movedByDesktop = false;
+    const moved = { ...thread, id: "moved-by-desktop", path: join(historyHome, "archived_sessions", "rollout-moved.jsonl") };
     const rpc = vi.fn(async (method: string, params?: { threadId?: string; archived?: boolean }) => {
       const saved = { ...thread, path: join(historyHome, archived ? "archived_sessions" : "sessions", "rollout-fixture.jsonl") };
-      if (method === "thread/list") return { data: (params?.archived === true) === archived ? [saved] : [], nextCursor: null };
+      if (method === "thread/list") return { data: [
+        ...((params?.archived === true) === archived ? [saved] : []), ...(params?.archived && movedByDesktop ? [moved] : []),
+      ], nextCursor: null };
       if (method === "thread/loaded/list") return { data: loaded ? [id] : [] };
+      if (method === "thread/read" && params?.threadId === moved.id) throw new Error("thread not found");
       if (method === "thread/read") return { thread: saved };
       if (method === "thread/resume") { loaded = true; return { thread: { ...saved, turns: [], status: { type: "idle" } } }; }
       if (method === "thread/archive" || method === "thread/unarchive") { archived = method === "thread/archive"; loaded = false; return {}; }
@@ -4395,6 +4400,14 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     expect(rpc.mock.calls.some(([method, params]) => method === "thread/list" && params?.archived)).toBe(true);
     send({ type: "agent.state.range.request", requestId: "active-after-archive", scope: "host", domain: "catalog" });
     expect(await reply("active-after-archive")).toMatchObject({ page: { sessions: [], totalSessions: 0 } });
+    // CODEX-ARCHIVE-SYNC-01: a cached negative route during the desktop move is not final.
+    movedByDesktop = true;
+    const movedId = codexHistoryId(host.hostId, `local:${historyHome}`, moved.id);
+    send({ type: "session.archive", requestId: "already-moved", agentKind: "codex", sessionId: movedId, archived: true });
+    expect(await reply("already-moved")).toMatchObject({ type: "session.archive.changed", sessionId: movedId, archived: true });
+    send({ type: "session.archive", requestId: "wrong-store", agentKind: "codex", sessionId: codexHistoryId(host.hostId, "other", moved.id), archived: true });
+    expect(await reply("wrong-store")).toMatchObject({ type: "protocol.error", code: "session_not_found" });
+    expect(rpc.mock.calls.filter(([method]) => method === "thread/archive")).toHaveLength(1);
     send({ type: "session.archive", requestId: "unarchive", agentKind: "codex", sessionId: idOnWire, archived: false });
     await reply("unarchive");
     const resume = (requestId: string, codexLaunchMode?: string) => send({ type: "session.activate", requestId,

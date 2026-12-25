@@ -1924,11 +1924,11 @@ final class HostConnection: ObservableObject {
                 self.agyDesktop = backends.value["agyDesktop"].decoded(CodexDesktopAttach.self).flatMap { $0.valid ? $0 : nil }
             }
         }
-        hostState.didChangeCatalog = { [weak self] incoming, completeKinds in
+        hostState.didChangeCatalog = { [weak self] incoming, completeKinds, completeCodexQuery in
             guard let self else { return }
             self.modelCatalogReceived = true
             let generation = self.connectionGeneration
-            await self.queueSessionCatalog(incoming, completeKinds: completeKinds).value
+            await self.queueSessionCatalog(incoming, completeKinds: completeKinds, completeCodexQuery: completeCodexQuery).value
             guard !Task.isCancelled, generation == self.connectionGeneration else { return }
             // ADR-0049 §7.5：完整目录是归档的权威状态。
             self.ledgerAuthority(OperationKinds.catalogDomain, read: nil, complete: true)
@@ -4578,7 +4578,9 @@ final class HostConnection: ObservableObject {
     private var loadedSessionCacheKey: String?
     private func queueSessionCatalog(_ incoming: [SessionSummary], completeKinds: Set<String> = [],
                                      identity: RuntimeSummary? = nil, loadKey: String? = nil,
-                                     replacing: Bool = false, previewTitles: [String: String] = [:]) -> Task<Void, Never> {
+                                     replacing: Bool = false, previewTitles: [String: String] = [:],
+                                     archiveChange: (id: String, kind: String, archived: Bool)? = nil,
+                                     completeCodexQuery: CatalogQuery? = nil) -> Task<Void, Never> {
         let prior = sessionCatalogTask, id = UUID(), generation = connectionGeneration
         sessionCatalogTaskID = id
         let task = Task { [weak self] in
@@ -4587,6 +4589,13 @@ final class HostConnection: ObservableObject {
             defer { if self.sessionCatalogTaskID == id { self.sessionCatalogTask = nil } }
             guard !Task.isCancelled, generation == self.connectionGeneration else { return }
             var rows = incoming
+            // Read after prior catalog writes, so a Desktop notification changes only the archive bit.
+            if let change = archiveChange {
+                guard var row = self.sessionIndex[change.id], row.agentKind == change.kind,
+                      row.archived != change.archived else { return }
+                row.archived = change.archived
+                rows = [row]
+            }
             if let loadKey { rows = await self.localStores.loadCatalog(key: loadKey, preferences: self.preferences) }
             guard !Task.isCancelled, generation == self.connectionGeneration else { return }
             let onlineDirectoryIds = Set(self.runtimes.compactMap(\.directorySessionId))
@@ -4605,7 +4614,7 @@ final class HostConnection: ObservableObject {
                 supersededWireIds: supersededWireIds, cacheLoaded: self.cachedIndexLoaded,
                 identity: identity, replacing: replacing || loadKey != nil,
                 unifiedCodex: unified, keepOtherCodexView: loadKey == nil,
-                fromLocalCache: loadKey != nil, previewTitles: previewTitles)
+                fromLocalCache: loadKey != nil, previewTitles: previewTitles, completeCodexQuery: completeCodexQuery)
             guard !Task.isCancelled, generation == self.connectionGeneration else { return }
             if let loadKey {
                 self.loadedSessionCacheKey = loadKey
@@ -5239,8 +5248,11 @@ final class HostConnection: ObservableObject {
                 }
             }
         case "session.archive.changed":
-            if message["archived"] as? Bool == true, let id = message["sessionId"] as? String, let kind = message["agentKind"] as? String {
-                clearArchivedHistory(id, agentKind: kind)
+            if let archived = message["archived"] as? Bool, let id = message["sessionId"] as? String, let kind = message["agentKind"] as? String {
+                if archived { clearArchivedHistory(id, agentKind: kind) }
+                // Active-only and paged refreshes may never contain the archived row.
+                _ = queueSessionCatalog([], archiveChange: (id, kind, archived))
+                hostState.archiveChanged()
             }
             // 同一 requestId 的变更通知即这次归档的成功回执（ADR-0049 §7.5）。
             if let requestId = message["requestId"] as? String, ledger.operation(requestId) != nil {

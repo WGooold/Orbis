@@ -22,6 +22,22 @@ class AgentCatalogRangeTest {
          "complete":true,"truncated":false$error}}
     """.trimIndent()
 
+    // An empty project is evidence only for this exact, unfiltered, complete query snapshot.
+    @Test fun `project archive reconciles even while the host wide inventory is paged`() {
+        val rows = listOf("old", "other").map { SessionCatalogEntry("codex-history:$it", cwd = "/$it", agentKind = "codex", hasHistoryCache = true) }
+        val state = RemoteState(unifiedCodexHistory = true, sessions = rows.associateBy { it.sessionId }).withModelFixture(
+            "catalog", """{"totalSessions":2,"sessions":[{"sessionId":"first","agentKind":"pi"}],
+                "backends":[{"kind":"codex","ready":true,"complete":true,"sessions":1}],
+                "snapshotId":"active","nextCursor":"more","truncated":false}""", scope = "host")
+        val query = CatalogQuery(agentKind = "codex", directory = catalogDirectoryId("/old"))
+        val result = CatalogQueryResult(query, "fixture-model", 1, "active", emptyList(), 0, 0, null, true, false, emptyList(), false, false)
+        for (partial in listOf(result.copy(nextCursor = "more"), result.copy(snapshotId = "other"), result.copy(truncated = true),
+            result.copy(query = query.copy(archived = true)), result.copy(query = query.copy(text = "x")), result.copy(query = query.copy(provider = "current")))) {
+            assertEquals(state.sessions, state.withCatalogQuery(partial, emptyList()).sessions)
+        }
+        assertEquals(setOf("first", "codex-history:other"), state.withCatalogQuery(result, emptyList()).sessions.keys)
+    }
+
     @Test fun `first window retains directory until every fixed page arrives`() {
         val old = RemoteState(sessions = mapOf("old" to SessionCatalogEntry("old", agentKind = "pi"),
             "cached" to SessionCatalogEntry("cached", agentKind = "pi", hasHistoryCache = true)))

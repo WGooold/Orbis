@@ -1826,7 +1826,7 @@ export class CodexRuntime implements AgentBackend {
 
   get sharedHistoryVerified(): boolean { return this.#server.historyHome !== undefined; }
 
-  async #readNativeCatalog(server: CodexAppServer, archived: boolean, includeUnified: boolean): Promise<NativeCatalogPages> {
+  async #readNativeCatalog(server: CodexAppServer, archived: boolean, includeUnified: boolean, archiveProbe?: string): Promise<NativeCatalogPages> {
     const limit = CODEX_CATALOG_PAGE_SIZE, maxPages = includeUnified ? 8 : 1;
     const seen = new Set<string>();
     const pages: AgentSessionSummary[][] = [];
@@ -1842,6 +1842,10 @@ export class CodexRuntime implements AgentBackend {
           const thread = object(raw);
           if (thread.ephemeral === true || isCodexSubagentSource(thread.source, thread.parentThreadId)) return [];
           const id = thread.id;
+          // The native index can lag a Desktop move. Never publish an archived rollout as active.
+          const archivedPath = typeof thread.path === "string" && thread.path.split(/[\\/]/).includes("archived_sessions");
+          if (!archived && archivedPath) return [];
+          if (archiveProbe !== undefined && (id !== archiveProbe || !archivedPath || object(thread.status).type === "active")) return [];
           const cwd = thread.cwd;
           const createdAt = toMillis(thread.createdAt);
           const modifiedAt = toMillis(thread.updatedAt);
@@ -1868,6 +1872,7 @@ export class CodexRuntime implements AgentBackend {
             ...(modelProvider === undefined ? {} : { modelProvider }),
           }];
         }));
+        if (archiveProbe !== undefined && pages[page]!.length > 0) break;
         if (typeof result.nextCursor !== "string" || !result.nextCursor) {
           complete = !malformed && (result.nextCursor === null || (result.nextCursor === undefined && result.data.length < limit));
           break;
@@ -2268,13 +2273,31 @@ export class CodexRuntime implements AgentBackend {
         throw new SessionArchiveError("session_busy", "Codex 子任务未完结或无法核对");
       }
     }
-    const before = object(object(await server.request("thread/read", { threadId: sessionId })).thread);
+    let before: Record<string, unknown> = {};
+    let readError: unknown;
+    try {
+      before = object(object(await server.request("thread/read", { threadId: sessionId })).thread);
+    } catch (error) { readError = error; }
     const status = object(before.status).type;
     if (status === "active") {
       throw new SessionArchiveError("session_busy", "请等待 Codex 完成当前任务后再归档");
     }
     const path = before.path;
-    if (typeof path !== "string" || !path) throw new SessionArchiveError("session_not_found", "会话尚未保存，无法归档");
+    if (typeof path !== "string" || !path) {
+      // Some connections cannot read a thread after Desktop moved it. Only fresh, positive
+      // evidence from this same server can acknowledge a retry; never infer success from absence.
+      const error = readError ?? new SessionArchiveError("session_not_found", "会话尚未保存，无法归档");
+      if (!archived || guard || this.#server !== server || (before.id !== undefined && before.id !== sessionId)) throw error;
+      const probe = await this.#readNativeCatalog(server, true, true, sessionId);
+      if (this.#server !== server || !probe.pages.some(page => page.length > 0)) throw error;
+      requireCurrent?.();
+      const current = this.#threads.get(sessionId);
+      if (current && (current !== thread || this.#statusOf(current) !== "idle" || current.queue.length > 0)) {
+        throw new SessionArchiveError("session_busy", "请等待 Codex 完成当前任务后再归档");
+      }
+      this.#deactivateThread(sessionId, "会话已归档");
+      return;
+    }
     const directories = path.split(/[\\/]/);
     const wasArchived = directories.includes("archived_sessions");
     if ((requireCurrent || guard) && before.id !== sessionId) throw new SessionArchiveError("session_not_found", "无法核对 Codex 原生会话");

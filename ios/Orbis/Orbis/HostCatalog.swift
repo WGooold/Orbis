@@ -217,7 +217,8 @@ actor SessionCatalogPreparationWorker {
                retained: Set<String>, onlineDirectoryIds: Set<String> = [], supersededWireIds: Set<String> = [],
                cacheLoaded: Bool, identity: RuntimeSummary? = nil, replacing: Bool = false,
                unifiedCodex: Bool = false, keepOtherCodexView: Bool = false,
-               fromLocalCache: Bool = false, previewTitles: [String: String] = [:]) -> PreparedSessionCatalog {
+               fromLocalCache: Bool = false, previewTitles: [String: String] = [:],
+               completeCodexQuery: CatalogQuery? = nil) -> PreparedSessionCatalog {
         beforeWork?()
         func trimmedNonEmpty(_ value: String?) -> String? {
             guard let text = value?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
@@ -361,6 +362,12 @@ actor SessionCatalogPreparationWorker {
                 ["codex", "codexDesktop"].contains(effectiveKind) && !row.sessionId.hasPrefix("codex-history:") {
                 return false
             }
+            // A local transcript is not an active Codex route. Retire only the directory row;
+            // an absent ID is not proof of an archive and must not erase the history itself.
+            if unifiedCodex && effectiveKind == "codex" && row.sessionId.hasPrefix("codex-history:") && row.archived != true {
+                if completeKinds.contains("codex") { return false }
+                if let query = completeCodexQuery, query.directory == nil || query.directory == catalogDirectoryId(row.cwd) { return false }
+            }
             if otherCodexView(row) || retained.contains(row.sessionId) || !cacheLoaded { return true }
             return !completeKinds.contains(effectiveKind)
         }.map { ($0.sessionId, $0) }, uniquingKeysWith: { _, last in last })
@@ -398,6 +405,17 @@ struct CatalogQueryResult {
     var directoryTotals: [String: Int] = [:]
     var loading = false
     var error: String?
+
+    // Opening a directory can finish its active inventory while the host-wide range is still paged.
+    func coversActiveCodex(in catalog: HostCatalogRange?) -> Bool {
+        guard !loading, error == nil, !range.truncated, range.nextCursor == nil, !query.archived,
+              query.text.isEmpty, query.provider == "all", query.agentKind == nil || query.agentKind == "codex",
+              let catalog, !catalog.truncated, catalog.modelEpoch == range.modelEpoch,
+              catalog.revision == range.revision, catalog.snapshotId == range.snapshotId else { return false }
+        return catalog.value["backends"].array.contains {
+            $0["kind"].string == "codex" && $0["ready"].bool == true && $0["complete"].bool == true
+        }
+    }
 }
 
 /// A fixed visible query owns all retries. Timer ticks can settle an existing read but never
@@ -453,6 +471,10 @@ final class CatalogViewReads {
     }
     func sourceChanged(epoch: String, revision: Int64) {
         guard let old = result, old.range.modelEpoch != epoch || revision > old.range.revision else { return }
+        invalidate()
+    }
+    // A control-channel archive may overtake even the first query page, before it has a revision.
+    func invalidate() {
         result = nil; read = nil
         if visible { needMore() }
     }

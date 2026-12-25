@@ -327,7 +327,7 @@ final class HostState: ObservableObject {
     var send: (([String: Any]) -> Bool)?
     var didChangeProviders: (() -> Void)?
     var didProject: (([String: HostDomain], Set<String>) -> Void)?
-    var didChangeCatalog: (([SessionSummary], Set<String>) async -> Void)?
+    var didChangeCatalog: (([SessionSummary], Set<String>, CatalogQuery?) async -> Void)?
     @Published private(set) var catalogRange: HostCatalogRange?
     private var catalogRequest: HostCatalogRequest?
     private var catalogTimeout: Task<Void, Never>?
@@ -340,12 +340,14 @@ final class HostState: ObservableObject {
     private(set) var catalogQueryRevision = UUID()
     // Query decoding is synchronous; consume drains these rows into the async,
     // generation-fenced store publication before the authenticated read completes.
-    private var catalogQueryRows: [SessionSummary] = []
+    private var catalogQueryRows: [SessionSummary]?
     var didChangeCatalogQuery: (() -> Void)?
     private lazy var queryReads = CatalogViewReads(send: { [weak self] in self?.send?($0) ?? false }, publish: { [weak self] result, rows in
         guard let self else { return }
         self.catalogQuery = result; self.catalogQueryRevision = UUID()
-        if !rows.isEmpty { self.catalogQueryRows = rows }
+        if !result.loading && result.error == nil && (!rows.isEmpty || result.range.totalSessions == 0) {
+            self.catalogQueryRows = rows
+        }
         self.didChangeCatalogQuery?()
     })
 
@@ -355,11 +357,16 @@ final class HostState: ObservableObject {
     }
     func negotiateCatalogReadFormat() { queryReads.connect() }
 
+    func archiveChanged() {
+        catalogRequest = nil; catalogTimeout?.cancel()
+        queryReads.invalidate()
+    }
+
     /// The same source version can have a different feature projection on a new handshake.
     func invalidateBackendProjection() {
         cancelRequests()
         for name in ["catalog", "backends", "providers", "management", "operations"] { domains[name] = nil; missing[name] = nil }
-        catalogRange = nil; catalogQuery = nil; catalogQueryRows = []
+        catalogRange = nil; catalogQuery = nil; catalogQueryRows = nil
         queryReads.disconnect(resetProjection: true)
     }
 
@@ -695,9 +702,13 @@ final class HostState: ObservableObject {
     func consume(_ message: [String: Any]) async -> Bool {
         guard connected, let type = message["type"] as? String else { return false }
         if queryReads.consume(message) {
-            let rows = catalogQueryRows; catalogQueryRows = []
+            let rows = catalogQueryRows; catalogQueryRows = nil
             if queryReads.supported { catalogRequest = nil; catalogTimeout?.cancel(); catalogPageWanted = false }
-            if !rows.isEmpty { await didChangeCatalog?(rows, []) }
+            if let rows, let result = catalogQuery {
+                if result.coversActiveCodex(in: catalogRange) {
+                    await didChangeCatalog?(result.range.sessions, [], result.query)
+                } else if !rows.isEmpty { await didChangeCatalog?(rows, [], nil) }
+            }
             return true
         }
         switch type {
@@ -851,7 +862,7 @@ final class HostState: ObservableObject {
     }
 
     private func publishCatalog(_ range: HostCatalogRange) async {
-        await didChangeCatalog?(range.sessions, range.completeKinds)
+        await didChangeCatalog?(range.sessions, range.completeKinds, nil)
     }
 
     func requestCatalogPage() {

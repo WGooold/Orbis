@@ -13,6 +13,23 @@ const read = (kind: "codex" | "codexDesktop", store: string, sessions: AgentSess
 });
 
 describe("CodexHistoryCatalog", () => {
+  // CODEX-ARCHIVE-SYNC-01: a timeout after a Desktop move must not resurrect the old row.
+  it("retains native archive changes across partial reads only in the notifying store", () => {
+    const catalog = new CodexHistoryCatalog("host");
+    const enabled = new Set(["codex", "codexDesktop"] as const);
+    const first = catalog.update([read("codexDesktop", "A", [row("same")]), read("codex", "B", [row("same")])], enabled);
+    const a = catalog.id("A", "same"), b = catalog.id("B", "same");
+    for (const archived of [true, false]) {
+      catalog.archiveChanged("A", "same", archived);
+      const refreshed = catalog.update([read("codexDesktop", "A", [], false), read("codex", "B", [], false)], enabled);
+      expect(refreshed.complete).toBe(false);
+      expect(refreshed.sessions.find(r => r.sessionId === a)?.archived).toBe(archived);
+      expect(catalog.route(a)?.archived).toBe(archived);
+      expect(catalog.route(b)?.archived).toBe(false);
+      expect(first.sessions.find(r => r.sessionId === a)?.archived).toBe(false);
+    }
+  });
+
   it("merges equal thread IDs only inside the same confirmed native store", () => {
     const catalog = new CodexHistoryCatalog("host-a");
     const merged = catalog.update([

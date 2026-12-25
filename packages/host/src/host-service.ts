@@ -2717,6 +2717,7 @@ export class HostService {
   }
 
   #publishCodexArchive(backend: CodexRuntime, threadId: string, archived: boolean, requester?: { deviceId: string; requestId: string }): void {
+    this.#codexHistory.archiveChanged(backend.historyStore, threadId, archived);
     for (const deviceId of this.#links.keys()) {
       const unified = this.#unifiedCodex(deviceId);
       const message = { type: "session.archive.changed" as const, agentKind: unified ? "codex" as const : backend.kind,
@@ -7810,12 +7811,15 @@ export class HostService {
     }
   }
 
-  async #codexHistoryRoute(sessionId: string, revive?: { deviceId: string; mode?: CodexLaunchMode }) {
-    await this.#catalogWithCache();
+  async #codexHistoryRoute(sessionId: string, revive?: { deviceId: string; mode?: CodexLaunchMode; archive?: boolean }) {
+    const { cached } = await this.#catalogWithCache();
     let route = this.#codexHistory.route(sessionId);
-    if (!route && revive && this.#codexRuntimes().length === 0) {
-      await this.#reviveCodexForStore(revive.deviceId, undefined, revive.mode);
-      if (this.#codexRuntimes().length > 0) {
+    if (!route && revive) {
+      const cold = this.#codexRuntimes().length === 0;
+      if (cold) await this.#reviveCodexForStore(revive.deviceId, undefined, revive.mode);
+      // A cached scan can straddle Desktop's move between the active and archived lists.
+      // Retry a negative lookup once; never acknowledge a missing or wrong-store identity.
+      if ((cold || (revive.archive && cached)) && this.#codexRuntimes().length > 0) {
         this.#invalidateCatalog();
         await this.#catalogWithCache();
         route = this.#codexHistory.route(sessionId);
@@ -8020,7 +8024,7 @@ export class HostService {
     try {
       if (message.type === "session.archive" && isCodexHistoryId(message.sessionId)) {
         const link = this.#links.get(deviceId), epoch = this.#deviceViewEpochs.get(deviceId);
-        const route = await this.#codexHistoryRoute(message.sessionId, { deviceId });
+        const route = await this.#codexHistoryRoute(message.sessionId, { deviceId, archive: message.archived });
         await this.#reviveCodexForStore(deviceId, route.store);
         const candidates = this.#codexRuntimes(route.store);
         const live = candidates.filter(runtime => runtime.servingActivation(route.threadId));

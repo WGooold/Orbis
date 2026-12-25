@@ -104,7 +104,34 @@ data class CatalogQueryResult(
     val previewsComplete: Boolean = false,
     val directoryTotals: Map<String, Int> = emptyMap(),
     val loading: Boolean = false, val error: String? = null,
-)
+) {
+    // A directory can be complete even when the host-wide catalog has more pages.
+    fun coversActiveCodex(catalog: AgentCatalogRange?): Boolean {
+        if (loading || error != null || truncated || nextCursor != null || query.archived || query.text.isNotEmpty() ||
+            query.provider != "all" || query.agentKind != null && query.agentKind != "codex" ||
+            catalog == null || catalog.truncated || catalog.modelEpoch != modelEpoch ||
+            catalog.revision != revision || catalog.snapshotId != snapshotId) return false
+        return (catalog.value["backends"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>().any {
+            it.text("kind") == "codex" && it["ready"]?.jsonPrimitive?.booleanOrNull == true && it["complete"]?.jsonPrimitive?.booleanOrNull == true
+        }
+    }
+}
+
+internal fun RemoteState.withCatalogQuery(result: CatalogQueryResult, rows: List<SessionCatalogEntry>): RemoteState {
+    val previous = if (unifiedCodexHistory && result.coversActiveCodex(agentCatalogRange)) {
+        val listed = result.sessions.mapTo(mutableSetOf()) { it.sessionId }
+        val online = runtimes.values.mapNotNullTo(mutableSetOf()) { it.directorySessionId }
+        val directory = result.query.directory
+        sessions.filterValues { row ->
+            row.sessionId in listed || row.sessionId in online || row.archived == true || !isCodexCatalogId(row.sessionId) ||
+                row.withInferredAgentKind().agentKind != "codex" || directory != null && catalogDirectoryId(row.cwd) != directory
+        }
+    } else sessions
+    val merged = if (rows.isEmpty()) previous else previous + rows.associate { entry ->
+        entry.sessionId to mergeSessionCatalogEntry(previous[entry.sessionId], entry)
+    }
+    return copy(catalogQuery = result, sessions = merged)
+}
 
 /** One visible query owns its immutable cursor, retries and late responses. IO ticks never
  * create demand; only a view change, source invalidation or viewport request can do that. */
@@ -155,6 +182,10 @@ internal class CatalogViewReads(
     @Synchronized fun sourceChanged(epoch: String?, revision: Long?) {
         val old = result ?: return
         if (epoch == null || revision == null || old.modelEpoch == epoch && revision <= old.revision) return
+        invalidate()
+    }
+    // A control-channel archive can overtake an in-flight first page with no known revision.
+    @Synchronized fun invalidate() {
         result = null; read = null; cursors.clear()
         if (visible) needMore()
     }

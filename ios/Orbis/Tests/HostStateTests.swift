@@ -97,7 +97,7 @@ struct HostStateTests {
         state.setCatalogVisible(true)
         let request = sent.last
         var committed: [String] = []
-        state.didChangeCatalog = { rows, completeKinds in
+        state.didChangeCatalog = { rows, completeKinds, _ in
             await Task.yield()
             #expect(completeKinds.isEmpty)
             committed.append(contentsOf: rows.map(\.sessionId))
@@ -504,6 +504,39 @@ struct HostStateTests {
                   "totalSessions": 2, "sessions": sessions, "nextCursor": cursor as Any? ?? NSNull(), "complete": true, "truncated": false]]
     }
 
+    // A project may now have zero active threads while other projects keep the first page full.
+    @Test func emptyProjectReconcilesOnlyACompleteUnfilteredCodexQueryOnTheSameSnapshot() async throws {
+        let (state, sent) = setup()
+        await state.consume(snapshot(sent, domains: [domain("catalog", value: ["totalSessions": 2, "sessions": [session("first")],
+            "snapshotId": "active", "nextCursor": "more", "truncated": false,
+            "backends": [["kind": "codex", "ready": true, "complete": true, "sessions": 1]]])]))
+        state.negotiateCatalogReadFormat()
+        await state.consume(["type": "session.catalog.capabilities", "format": "v1", "requestId": sent.last["requestId"]!])
+        let query = CatalogQuery(agentKind: "codex", directory: catalogDirectoryId("/old"))
+        state.setCatalogQuery(query); state.setCatalogVisible(true)
+        var covered: CatalogQuery?
+        state.didChangeCatalog = { _, _, scope in covered = scope }
+        let request = sent.last
+        await state.consume(["type": "session.catalog.page", "format": "v1", "requestId": request["requestId"]!, "query": request["query"]!,
+            "page": ["modelEpoch": "model-a", "revision": 1, "snapshotId": "active", "offset": 0, "totalSessions": 0,
+                     "sessions": [], "nextCursor": NSNull(), "complete": true, "truncated": false] as [String: Any],
+            "directoryCount": 0, "previewsComplete": true, "providers": [], "unknownProvider": false, "providersTruncated": false])
+        #expect(covered == query)
+        let rows = ["old", "other"].map { SessionSummary(sessionId: "codex-history:" + $0, cwd: "/" + $0,
+            createdAt: 1, modifiedAt: 2, messageCount: 1, agentKind: "codex") }
+        let merged = await SessionCatalogPreparationWorker().merge(current: rows, incoming: [], completeKinds: [],
+            retained: Set(rows.map(\.sessionId)), cacheLoaded: true, unifiedCodex: true, completeCodexQuery: covered)
+        #expect(merged.sessions.map(\.sessionId) == ["codex-history:other"])
+        let result = try #require(state.catalogQuery)
+        var pending = result; pending.range.nextCursor = "more"
+        #expect(!pending.coversActiveCodex(in: state.catalogRange))
+        #expect(!result.coversActiveCodex(in: nil))
+        for filtered in [CatalogQuery(text: "x"), CatalogQuery(provider: "current"), CatalogQuery(archived: true)] {
+            let partial = CatalogQueryResult(query: filtered, range: result.range, directoryCount: 0, providers: [], unknownProvider: false, providersTruncated: false)
+            #expect(!partial.coversActiveCodex(in: state.catalogRange))
+        }
+    }
+
     @Test func closedCatalogAndCommittedPageDoNotDownloadTheRemainder() async {
         let (state, sent) = setup()
         await catalog(state, sent, requestNext: false)
@@ -539,7 +572,7 @@ struct HostStateTests {
     @Test func catalogPagesAccumulateFixedSnapshotBeforeAllowingPruning() async throws {
         let (state, sent) = setup()
         var inventories: [([SessionSummary], Set<String>)] = []
-        state.didChangeCatalog = { inventories.append(($0, $1)) }
+        state.didChangeCatalog = { rows, kinds, _ in inventories.append((rows, kinds)) }
         await catalog(state, sent)
         #expect(inventories.last?.0.map(\.sessionId) == ["first"])
         #expect(inventories.last?.1.isEmpty == true)

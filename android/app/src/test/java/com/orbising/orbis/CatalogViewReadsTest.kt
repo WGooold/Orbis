@@ -24,6 +24,19 @@ class CatalogViewReadsTest {
         assertTrue(loader.consume(buildJsonObject { put("type", "session.catalog.capabilities"); put("requestId", sent.last()["requestId"]!!); put("format", "v1") }))
     }
 
+    // An archive on ctl can arrive before an older catalog page on msg.
+    @Test fun `archive invalidates even the first page in flight`() {
+        val sent = mutableListOf<JsonObject>(); val applied = mutableListOf<CatalogQueryResult>()
+        val loader = CatalogViewReads({ sent += it; true }, { result, _ -> applied += result })
+        enable(loader, sent); loader.setView(CatalogQuery())
+        val old = sent.last()
+        loader.invalidate()
+        loader.consume(page(old, listOf("stale")))
+        assertTrue(applied.isEmpty())
+        loader.consume(page(sent.last(), listOf("current")))
+        assertEquals(listOf("current"), applied.single().sessions.map { it.sessionId })
+    }
+
     // SC-01/04: opening and scrolling own demand; a response alone must not download the
     // rest, and neither a closed view nor a replaced query may accept a delayed page.
     @Test fun `pages require visible demand and retain exact query ownership`() {

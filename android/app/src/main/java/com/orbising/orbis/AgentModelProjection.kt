@@ -203,6 +203,9 @@ internal fun RemoteState.applyHostDomainProjection(domains: Map<String, AgentSta
                 effectiveKind in setOf("codex", "codexDesktop") && !isCodexCatalogId(entry.sessionId)) {
                 return@filterValues false
             }
+            // Local history is not evidence of active directory membership. Leave the transcript alone.
+            if (state.unifiedCodexHistory && "codex" in completeKinds && effectiveKind == "codex" &&
+                isCodexCatalogId(entry.sessionId) && entry.archived != true) return@filterValues false
             if (entry.hasHistoryCache) return@filterValues true
             effectiveKind !in completeKinds ||
                 (effectiveKind in setOf("codex", "codexDesktop") &&

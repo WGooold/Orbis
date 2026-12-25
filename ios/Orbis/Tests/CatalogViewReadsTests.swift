@@ -27,6 +27,17 @@ struct CatalogViewReadsTests {
             "page": raw, "directoryCount": 1, "previewsComplete": true, "providers": ["outside-first-page"], "unknownProvider": false, "providersTruncated": false]
     }
 
+    // An archive on ctl can arrive before an older catalog page on msg.
+    @Test func archiveInvalidatesEvenTheFirstPageInFlight() {
+        let h = Harness(); h.enable(); h.reads.setView(CatalogQuery())
+        let old = h.last
+        h.reads.invalidate()
+        h.reads.consume(page(old, ids: ["stale"]))
+        #expect(h.applied.isEmpty)
+        h.reads.consume(page(h.last, ids: ["current"]))
+        #expect(h.applied.last?.range.sessions.map(\.sessionId) == ["current"])
+    }
+
     // SC-01/04: responses cannot create viewport demand, or cross a closed/replaced view.
     @Test func pagesRequireVisibleDemandAndRejectOldQueries() {
         let h = Harness(); h.enable()

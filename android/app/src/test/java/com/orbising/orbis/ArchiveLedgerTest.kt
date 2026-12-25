@@ -56,6 +56,31 @@ class ArchiveLedgerTest {
 
     private fun reconnect(state: RemoteState) = ready(state.markReconnecting()).copy(e2eReady = true).ledgerOpenConnection()
 
+    // CODEX-ARCHIVE-SYNC-01: a Desktop event has no phone request or optimistic override.
+    @Test fun desktopArchiveAndRestoreMoveTheExistingRowWithoutAFullCatalog() {
+        var state = setup()
+        for ((kind, value, expected) in listOf(Triple("pi", true, false), Triple("codex", true, true), Triple("codex", false, false))) {
+            state = reducer.reduce(state, """{"type":"session.archive.changed","agentKind":"$kind","sessionId":"s1","archived":$value}""", channel = "ctl")
+            assertEquals(expected, state.sessions["s1"]?.archived)
+            assertEquals(false, state.sessions["s2"]?.archived)
+        }
+    }
+
+    // Complete active coverage retires a stale row even if its transcript is still on this phone.
+    @Test fun missedDesktopArchiveReconcilesEvenWithLocalHistory() {
+        val id = "codex-history:old"
+        val state = setup().copy(unifiedCodexHistory = true, sessions = listOf(id, "legacy").associateWith {
+            entry(it, false).copy(hasHistoryCache = true)
+        }, sessionGraphs = mapOf(id to SessionGraph(id)))
+        for (complete in listOf(false, true)) {
+            val updated = state.withModelFixture("catalog", """{"totalSessions":0,"truncated":false,"sessions":[],
+                "backends":[{"kind":"codex","ready":true,"complete":$complete,"sessions":0}]}""", scope = "host")
+            assertEquals(!complete, id in updated.sessions)
+            assertTrue("legacy" in updated.sessions)
+            assertTrue(id in updated.sessionGraphs)
+        }
+    }
+
     @Test fun archiveMovesAtOnceAndLandsWhenTheCatalogShowsIt() {
         var (state, id) = archive(setup(), "s1")
         assertTrue(archived(state, "s1"))

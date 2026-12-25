@@ -103,6 +103,38 @@ describe("Codex sidebar catalog batch", () => {
     return { server, runtime, request };
   }
 
+  // CODEX-ARCHIVE-SYNC-01: the desktop can move a rollout before its active index catches up.
+  it("excludes a native archived path from active views even if thread/list still returns it", async () => {
+    const h = source("owned", home());
+    h.request.mockResolvedValue({ data: [row("live"), { ...row("moved"), path: "C:\\codex\\archived_sessions\\rollout.jsonl" }], nextCursor: null });
+    const view = await h.runtime.catalogViews(false, true);
+    expect(view.legacy.map(item => item.sessionId)).toEqual(["live"]);
+    expect(view.unified.sessions.map(item => item.sessionId)).toEqual(["live"]);
+  });
+
+  // Do not rely on a missing-thread error string or treat all failures as successful archives.
+  it("confirms a repeated archive against the native archive when Desktop can no longer read the active thread", async () => {
+    const h = source("desktop", home());
+    const current = vi.fn();
+    h.request.mockImplementation(async (method, params) => {
+      if (method === "thread/read") throw new Error("thread not found");
+      if (method === "thread/list" && params.archived) return { data: [
+        { ...row("moved"), path: "/codex/archived_sessions/rollout.jsonl" },
+        { ...row("active"), path: "/codex/sessions/rollout.jsonl" },
+      ], nextCursor: null };
+      throw new Error(`unexpected RPC ${method}`);
+    });
+    await expect(h.runtime.setNativeArchived("moved", true, current)).resolves.toBeUndefined();
+    expect(current).toHaveBeenCalled();
+    h.request.mockResolvedValueOnce({ thread: { id: "moved", path: null } });
+    await expect(h.runtime.setNativeArchived("moved", true, current)).resolves.toBeUndefined();
+    await expect(h.runtime.setNativeArchived("moved", true, () => { throw new Error("revoked"); })).rejects.toThrow("revoked");
+    await expect(h.runtime.setNativeArchived("missing", true, current)).rejects.toThrow("thread not found");
+    await expect(h.runtime.setNativeArchived("active", true, current)).rejects.toThrow("thread not found");
+    await expect(h.runtime.setNativeArchived("moved", false, current)).rejects.toThrow("thread not found");
+    expect(h.request.mock.calls.every(([method]) => method === "thread/list" || method === "thread/read")).toBe(true);
+  });
+
   // Only the raw pages are common. A connection's attached title must not leak to its sibling.
   it("shares pagination per category, not titles, ownership or results of the previous refresh", async () => {
     const desktop = desktopHarness();

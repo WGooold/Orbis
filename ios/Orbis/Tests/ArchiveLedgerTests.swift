@@ -82,6 +82,28 @@ struct ArchiveLedgerTests {
         await transport.ready()
     }
 
+    // CODEX-ARCHIVE-SYNC-01: Desktop changes have no phone request or optimistic override.
+    @Test func desktopArchiveAndRestoreMoveTheExistingRowWithoutAFullCatalog() async throws {
+        let (host, transport, fixture) = try await setup(); defer { withExtendedLifetime(fixture) {} }
+        for (kind, value, expected) in [("pi", true, false), ("codex", true, true), ("codex", false, false)] {
+            await transport.emit(["type": "session.archive.changed", "agentKind": kind, "sessionId": "s1", "archived": value])
+            #expect(try session(host, "s1").archived == expected)
+            #expect(!archived(host, "s2"))
+        }
+    }
+
+    // A complete active catalog can retire stale directory rows, not their chat data or another view.
+    @Test func missedDesktopArchiveReconcilesEvenWithLocalHistory() async {
+        let worker = SessionCatalogPreparationWorker()
+        let ids = ["codex-history:old", "codex-history:live", "legacy"]
+        let rows = ids.map { SessionSummary(sessionId: $0, cwd: "/repo", createdAt: 1, modifiedAt: 2, messageCount: 4, agentKind: "codex") }
+        for complete in [false, true] {
+            let result = await worker.merge(current: rows, incoming: [], completeKinds: complete ? ["codex"] : [],
+                retained: Set(ids), onlineDirectoryIds: [ids[1]], cacheLoaded: true, unifiedCodex: true, keepOtherCodexView: true)
+            #expect(Set(result.index.keys) == (complete ? Set(ids.dropFirst()) : Set(ids)))
+        }
+    }
+
     @Test func archiveMovesAtOnceAndLandsWhenTheCatalogShowsIt() async throws {
         let (host, transport, fixture) = try await setup(); defer { withExtendedLifetime(fixture) {} }
         host.archive(try session(host, "s1"), archived: true)

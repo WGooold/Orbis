@@ -27,6 +27,17 @@ export class CodexHistoryCatalog {
     return undefined;
   }
 
+  /** A partial read may reuse this row, but never its pre-notification archive state. */
+  archiveChanged(store: string, threadId: string, archived: boolean): void {
+    const slice = this.#slices.get(store);
+    if (!slice) return;
+    const id = this.id(store, threadId);
+    const route = slice.routes.get(id);
+    if (!route || route.archived === archived) return;
+    slice.routes.set(id, { ...route, archived });
+    slice.rows = slice.rows.map(row => row.sessionId === id ? { ...row, archived } : row);
+  }
+
   update(reads: readonly CodexHistoryRead[], enabled: ReadonlySet<CodexRuntimeKind>): { sessions: AgentSessionSummary[]; complete: boolean } {
     const groups = new Map<string, CodexHistoryRead[]>();
     for (const read of reads) {

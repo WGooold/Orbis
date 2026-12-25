@@ -1046,7 +1046,13 @@ private fun reduceSessionArchiveChanged(state: RemoteState, message: JsonObject)
     val entry = state.sessions[sessionId]
     val changed = entry?.archived != archived
     val current = if (archived) state.withoutCachedHistory(setOf(sessionId)) else state
-    val next = current.copy(sessionListEpoch = if (changed) state.sessionListEpoch + 1 else state.sessionListEpoch)
+    // A Desktop change has no optimistic phone operation. The active-only page can omit this row forever.
+    val row = current.sessions[sessionId]
+    val next = if (!changed) current else current.copy(
+        sessionListEpoch = state.sessionListEpoch + 1,
+        agentCatalogRangeRequest = null,
+        sessions = if (row == null) current.sessions else current.sessions + (sessionId to row.copy(archived = archived)),
+    )
     // 同一 requestId 的变更通知即这次归档的成功回执（ADR-0049 §7.5）。
     return if (requestId != null && state.ledger.operation(requestId) != null)
         next.ledgerReceipt(requestId, LedgerReceipt.Succeeded, System.currentTimeMillis()) else next

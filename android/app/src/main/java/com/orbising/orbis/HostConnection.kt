@@ -1110,14 +1110,8 @@ internal class HostConnection(
     private var catalogQuery = CatalogQuery()
     private val catalogReads by lazy {
         CatalogViewReads(relay::sendDeviceMessage, { result, rows ->
-            updateState { state ->
-                val merged = if (rows.isEmpty()) state.sessions else state.sessions + rows.associate { entry ->
-                    val prior = state.sessions[entry.sessionId]
-                    entry.sessionId to mergeSessionCatalogEntry(prior, entry)
-                }
-                state.copy(catalogQuery = result, sessions = merged)
-            }
-            if (rows.isNotEmpty()) scheduleSessionCatalogSave()
+            updateState { it.withCatalogQuery(result, rows) }
+            if (rows.isNotEmpty() || result.coversActiveCodex(mutableState.value.agentCatalogRange)) scheduleSessionCatalogSave()
         })
     }
 
@@ -5359,6 +5353,7 @@ internal class HostConnection(
                     }
                     if (sessionEvent?.get("type")?.jsonPrimitive?.contentOrNull == "session.patch") forgetEvictedHistory()
                     if (archiveChanged && currentGeneration == generation && interactiveChannel != null) {
+                        catalogReads.invalidate()
                         if (incomingMessage?.get("archived")?.jsonPrimitive?.booleanOrNull == true) {
                             mutableState.value.archiveSessionId(incomingMessage)?.let { id ->
                                 withContext(Dispatchers.IO) { sessionGraphStore.clearSession(device, id) }
