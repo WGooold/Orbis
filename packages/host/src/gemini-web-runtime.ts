@@ -165,6 +165,19 @@ const MAX_TURN_TEXT = 500_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const ORBIS_HANDLE_INLINE_RE = /(?:^|[\s([{"'“‘])@(Orbis(?:[\s·•\-_]+(?:[A-Z][A-Za-z0-9._-]*|[A-Za-z0-9._-]*\d[A-Za-z0-9._-]*)){1,3})(?=$|[\s)\]}"'”’，。！？、,:;]|[\u0080-\u{10FFFF}])/gu;
 
+type QueuedFollowUp = {
+  readonly queueId: string;
+  readonly commandId: string;
+  readonly command: Extract<RuntimeCommand, { type: "user_message" }>;
+  readonly displayText: string;
+};
+type PendingTurnCommand = {
+  readonly commandId: string;
+  readonly messageId?: string | undefined;
+  readonly epoch: number;
+  cancelled: boolean;
+};
+type DeliveryQueueEvent = Extract<RuntimeEvent, { type: "message.queued" }>;
 type Turn = {
   readonly turnId: string;
   readonly commandId: string;
@@ -177,6 +190,7 @@ type Turn = {
   thinkingText: string;
   settled: boolean;
   settling: boolean;
+  interrupted?: boolean | undefined;
   pendingChatUrl?: string | undefined;
   inlineMcpHandles: string[];
   workspacePromptCwdCandidate?: string | undefined;
@@ -189,6 +203,11 @@ type ActiveSession = {
   viewGeneration: string;
   entries: RemoteSessionEntry[];
   turn?: Turn | undefined;
+  turnChain: Promise<void>;
+  cancelEpoch: number;
+  readonly pendingTurnCommands: PendingTurnCommand[];
+  readonly followUpQueue: QueuedFollowUp[];
+  readonly deliveries: Map<string, DeliveryQueueEvent>;
   readonly toolSummaries: Map<string, ToolSummary>;
   toolOrder: number;
 };
@@ -268,6 +287,7 @@ export class GeminiWebRuntime implements AgentBackend {
 
   onStatusChange?: ((status: GeminiWebAttach) => void) | undefined;
   onCatalogChange?: (() => void) | undefined;
+  onArchiveChange?: ((sessionId: string, archived: boolean) => void) | undefined;
   onMetadataChange?: ((metadata: RuntimeMetadata) => void) | undefined;
   onOffline?: ((metadata: RuntimeMetadata, reason: string) => void) | undefined;
   onReadyChange?: (() => void) | undefined;
@@ -325,8 +345,11 @@ export class GeminiWebRuntime implements AgentBackend {
     const settlements: Promise<void>[] = [];
     const allSessions = new Set<ActiveSession>([...this.#active.values(), ...this.#detachedRunning.values()]);
     for (const active of allSessions) {
+      this.#cancelPendingTurnCommands(active, "Host stopped");
+      this.#cancelQueuedFollowUps(active, "Host stopped");
       const turn = active.turn;
       if (turn && !turn.settled) {
+        turn.interrupted = true;
         if (turn.taskId) this.#bridge.cancelTask(turn.taskId);
         if (!turn.settling) {
           settlements.push(this.#settleTurn(active, turn, "cancelled", "Host stopped"));
@@ -388,7 +411,7 @@ export class GeminiWebRuntime implements AgentBackend {
       this.#notifyMetadataChange(active);
       this.#emit(active, { type: "runtime.metadata", metadata });
       this.#emit(active, { type: "runtime.capabilities", capabilities: this.#capabilities(active) });
-      this.#emit(active, { type: "delivery.snapshot", items: [], complete: true });
+      this.#emitDeliverySnapshot(active);
       this.#emit(active, { type: "interaction.snapshot", requests: [] });
     }
   }
@@ -404,15 +427,28 @@ export class GeminiWebRuntime implements AgentBackend {
     if (!session) throw new Error("gemini_web_session_not_found");
     requireCurrent?.(session.cwd, session.modifiedAt);
     const updated = await this.#store.update(sessionId, current => { current.archived = archived; });
+    if (archived) {
+      if (this.#activeAgentSessionId === sessionId) {
+        this.#activeAgentSessionId = undefined;
+        this.#lastAgentPromptSessionId = undefined;
+      }
+      if (this.#pendingWebNewSessionId === sessionId) {
+        this.#pendingWebNewSessionId = undefined;
+      }
+    }
     const active = this.#active.get(sessionId) ?? this.#detachedRunning.get(sessionId);
     if (active) {
       active.session.archived = archived;
       active.session.modifiedAt = updated.modifiedAt;
       if (archived) {
-        if (active.turn && !active.turn.settled && !active.turn.settling) {
+        this.#cancelPendingTurnCommands(active, "会话已归档");
+        this.#cancelQueuedFollowUps(active, "会话已归档");
+        if (active.turn && !active.turn.settled) {
+          active.turn.interrupted = true;
           if (active.turn.taskId) this.#bridge.cancelTask(active.turn.taskId);
-          void this.#settleTurn(active, active.turn, "cancelled", "Session archived");
+          void this.#settleTurn(active, active.turn, "cancelled", "会话已归档");
         }
+        this.#detachedRunning.delete(sessionId);
         if (this.#isActiveView(active)) {
           this.#detachSessionView(active, undefined, "session_archived");
           return;
@@ -490,6 +526,8 @@ export class GeminiWebRuntime implements AgentBackend {
       if (session.archived) {
         session.archived = false;
         await this.#store.setArchived(session.sessionId, false);
+        this.onCatalogChange?.();
+        this.onArchiveChange?.(session.sessionId, false);
       }
     }
     const active = this.#attach(session);
@@ -556,27 +594,88 @@ export class GeminiWebRuntime implements AgentBackend {
           this.#commandResult(active, commandId, false, "failure", error instanceof Error ? error.message : "session_sync_failed");
         }
         return "handled";
-      case "user_message":
-        if (active.turn && !active.turn.settled) {
-          this.#commandResult(active, commandId, false, "failure", "Gemini Web is already running a turn");
+      case "user_message": {
+        const busy = this.#isSessionBusy(active);
+        if (busy && command.delivery === "followUp") {
+          const queueId = (command.messageId?.trim() || commandId).slice(0, 256);
+          const displayText = (command.text.trim() || "（附件消息）").slice(0, 4096);
+          active.followUpQueue.push({ queueId, commandId, command, displayText });
+          this.#recordDelivery(active, { type: "message.queued", queueId, text: displayText, delivery: "followUp", state: "accepted" });
+          this.#commandResult(active, commandId, true, "pending");
           return "handled";
         }
-        void this.#runTurn(active, commandId, command);
+        if (busy) {
+          this.#cancelPendingTurnCommands(active, "已被新消息打断", false);
+          let settlePrev: Promise<void> | undefined;
+          if (active.turn && !active.turn.settled) {
+            const prevTurn = active.turn;
+            prevTurn.interrupted = true;
+            if (prevTurn.taskId) this.#bridge.cancelTask(prevTurn.taskId);
+            settlePrev = this.#settleTurn(active, prevTurn, "cancelled", "已被新消息打断");
+          }
+          this.#enqueueTurnCommand(active, commandId, command, settlePrev);
+          return "handled";
+        }
+        this.#enqueueTurnCommand(active, commandId, command);
         return "handled";
-      case "stop":
-        if (active.turn && !active.turn.settled && !active.turn.settling) {
+      }
+      case "stop": {
+        const hadPendingTurns = active.pendingTurnCommands.some(item => !item.cancelled);
+        this.#cancelPendingTurnCommands(active, "已停止生成", false);
+        this.#cancelQueuedFollowUps(active, "已停止生成");
+        if (active.turn && !active.turn.settled) {
+          active.turn.interrupted = true;
           if (active.turn.taskId) this.#bridge.cancelTask(active.turn.taskId);
-          void this.#settleTurn(active, active.turn, "cancelled", "Stopped by user");
+          if (!active.turn.settling) {
+            void this.#settleTurn(active, active.turn, "cancelled", "已停止生成");
+          }
+        } else if (hadPendingTurns) {
+          this.#emit(active, { type: "runtime.status", status: "idle" });
+          this.#notifyMetadataChange(active);
         }
         this.#commandResult(active, commandId, true, "success");
         return "handled";
-      case "user_message.cancel":
-        if (active.turn?.clientMessageId === command.messageId && !active.turn.settled && !active.turn.settling) {
+      }
+      case "user_message.cancel": {
+        const qIdx = active.followUpQueue.findIndex(
+          item => item.queueId === command.messageId || item.command.messageId === command.messageId || item.commandId === command.messageId,
+        );
+        if (qIdx >= 0) {
+          const [removed] = active.followUpQueue.splice(qIdx, 1);
+          if (removed) {
+            this.#recordDelivery(active, { type: "message.queued", queueId: removed.queueId, text: removed.displayText, delivery: "followUp", state: "cancelled" });
+            this.#commandResult(active, removed.commandId, false, "cancelled", "cancelled");
+          }
+          this.#commandResult(active, commandId, true, "success");
+          return "handled";
+        }
+        const pIdx = active.pendingTurnCommands.findIndex(
+          item => !item.cancelled && (item.messageId === command.messageId || item.commandId === command.messageId),
+        );
+        if (pIdx >= 0) {
+          const [removedPending] = active.pendingTurnCommands.splice(pIdx, 1);
+          if (removedPending) {
+            removedPending.cancelled = true;
+            this.#commandResult(active, removedPending.commandId, false, "cancelled", "已取消发送");
+          }
+          if (!this.#isSessionBusy(active)) {
+            this.#emit(active, { type: "runtime.status", status: "idle" });
+            this.#notifyMetadataChange(active);
+            this.#drainNextFollowUp(active);
+          }
+          this.#commandResult(active, commandId, true, "success");
+          return "handled";
+        }
+        if (active.turn?.clientMessageId === command.messageId && !active.turn.settled) {
+          active.turn.interrupted = true;
           if (active.turn.taskId) this.#bridge.cancelTask(active.turn.taskId);
-          void this.#settleTurn(active, active.turn, "cancelled", "Cancelled by user");
+          if (!active.turn.settling) {
+            void this.#settleTurn(active, active.turn, "cancelled", "已取消发送");
+          }
         }
         this.#commandResult(active, commandId, true, "success");
         return "handled";
+      }
       case "permissions.update": {
         if (command.settingId === GEMINI_WEB_MODE_SETTING) {
           const nextMode = parseModeArg(command.value);
@@ -707,7 +806,7 @@ export class GeminiWebRuntime implements AgentBackend {
           return "handled";
         }
         if (command.name === "new") {
-          if (active.turn && !active.turn.settled) {
+          if (this.#isSessionBusy(active)) {
             this.#commandResult(active, commandId, false, "failure", "请先停止当前正在生成的回答，再解绑网页会话");
             return "handled";
           }
@@ -822,7 +921,7 @@ export class GeminiWebRuntime implements AgentBackend {
     active.source.flushPending();
     active.source.setAvailability(false, false);
     this.#active.delete(runtimeId);
-    if (active.turn && !active.turn.settled) {
+    if (this.#isSessionBusy(active)) {
       this.#detachedRunning.set(runtimeId, active);
     }
     this.onOffline?.(metadataSnapshot, reason);
@@ -889,6 +988,11 @@ export class GeminiWebRuntime implements AgentBackend {
       preparer: new SessionSyncPreparer(),
       viewGeneration: randomUUID(),
       entries: [...session.entries],
+      turnChain: Promise.resolve(),
+      cancelEpoch: 0,
+      pendingTurnCommands: [],
+      followUpQueue: [],
+      deliveries: new Map(),
       toolSummaries: new Map(),
       toolOrder: this.#toolOrderBySession.get(session.sessionId) ?? 0,
     };
@@ -1192,7 +1296,7 @@ export class GeminiWebRuntime implements AgentBackend {
       name: metadataName(active.session),
       ...(active.session.name ? { sessionName: active.session.name } : {}),
       cwd: active.session.cwd,
-      status: active.turn && !active.turn.settled ? "running" : "idle",
+      status: this.#isSessionBusy(active) ? "running" : "idle",
       sessionGraphSync: true,
       sessionLeafId: active.entries.at(-1)?.entryId ?? null,
       hostname: localHostname(),
@@ -1214,6 +1318,107 @@ export class GeminiWebRuntime implements AgentBackend {
   #notifyMetadataChange(active: ActiveSession): void {
     if (!this.#isActiveView(active)) return;
     this.onMetadataChange?.(this.#metadata(active));
+  }
+
+  #isSessionBusy(active: ActiveSession): boolean {
+    return Boolean((active.turn && !active.turn.settled) || active.pendingTurnCommands.some(item => !item.cancelled));
+  }
+
+  #recordDelivery(active: ActiveSession, event: DeliveryQueueEvent): void {
+    active.deliveries.set(event.queueId, event);
+    if (active.deliveries.size > 96) {
+      const oldestSettled = [...active.deliveries].find(([, value]) => value.state !== "accepted" && value.state !== "unconfirmed");
+      if (oldestSettled) active.deliveries.delete(oldestSettled[0]);
+      else active.deliveries.delete(active.deliveries.keys().next().value!);
+    }
+    this.#emit(active, event);
+  }
+
+  #emitDeliverySnapshot(active: ActiveSession): void {
+    this.#emit(active, {
+      type: "delivery.snapshot",
+      items: [...active.deliveries.values()].map(({ queueId, text, delivery, state, error }) => ({
+        queueId,
+        text,
+        delivery,
+        state,
+        ...(error ? { error } : {}),
+      })),
+      complete: active.deliveries.size < 96,
+    });
+  }
+
+  #cancelPendingTurnCommands(active: ActiveSession, reason: string, bumpEpoch = true): void {
+    if (bumpEpoch) active.cancelEpoch += 1;
+    if (active.pendingTurnCommands.length === 0) return;
+    const pending = active.pendingTurnCommands.splice(0, active.pendingTurnCommands.length);
+    for (const item of pending) {
+      if (item.cancelled) continue;
+      item.cancelled = true;
+      this.#commandResult(active, item.commandId, false, "cancelled", reason);
+    }
+  }
+
+  #enqueueTurnCommand(
+    active: ActiveSession,
+    commandId: string,
+    command: Extract<RuntimeCommand, { type: "user_message" }>,
+    waitFirst?: Promise<unknown>,
+  ): void {
+    const pending: PendingTurnCommand = {
+      commandId,
+      ...(command.messageId?.trim() ? { messageId: command.messageId.trim() } : {}),
+      epoch: active.cancelEpoch,
+      cancelled: false,
+    };
+    active.pendingTurnCommands.push(pending);
+    const base = waitFirst ? active.turnChain.then(() => waitFirst) : active.turnChain;
+    active.turnChain = base
+      .catch(() => undefined)
+      .then(async () => {
+        const idx = active.pendingTurnCommands.indexOf(pending);
+        if (idx >= 0) active.pendingTurnCommands.splice(idx, 1);
+        if (pending.cancelled || pending.epoch !== active.cancelEpoch) {
+          return;
+        }
+        if (!this.isReady() || active.session.archived) {
+          this.#commandResult(active, commandId, false, "cancelled", "会话已关闭或归档");
+          return;
+        }
+        await this.#runTurn(active, commandId, command);
+      });
+  }
+
+  #cancelQueuedFollowUps(active: ActiveSession, reason: string): void {
+    if (active.followUpQueue.length === 0) return;
+    const cancelled = active.followUpQueue.splice(0, active.followUpQueue.length);
+    for (const item of cancelled) {
+      this.#recordDelivery(active, {
+        type: "message.queued",
+        queueId: item.queueId,
+        text: item.displayText,
+        delivery: "followUp",
+        state: "cancelled",
+        error: reason,
+      });
+      this.#commandResult(active, item.commandId, false, "cancelled", reason);
+    }
+  }
+
+  #drainNextFollowUp(active: ActiveSession): void {
+    if (!this.isReady() || active.session.archived || this.#isSessionBusy(active) || active.followUpQueue.length === 0) {
+      return;
+    }
+    const next = active.followUpQueue.shift();
+    if (!next) return;
+    this.#recordDelivery(active, {
+      type: "message.queued",
+      queueId: next.queueId,
+      text: next.displayText,
+      delivery: "followUp",
+      state: "delivered",
+    });
+    this.#enqueueTurnCommand(active, next.commandId, next.command);
   }
 
   #commandResult(active: ActiveSession, commandId: string, ok: boolean, status: RuntimeCommandStatus = ok ? "success" : "failure", error?: string): void {
@@ -1283,7 +1488,7 @@ export class GeminiWebRuntime implements AgentBackend {
     };
     try {
       await this.#store.addMessage(active.session.sessionId, userMessage);
-      if (active.turn !== turn || turn.settled || turn.settling) return;
+      if (turn.interrupted || active.turn !== turn || turn.settled || turn.settling) return;
       const storedAfterUser = await this.#store.get(active.session.sessionId);
       if (!storedAfterUser) throw new Error("Gemini Web session disappeared after saving user message");
       active.entries = [...storedAfterUser.entries];
@@ -1313,7 +1518,7 @@ export class GeminiWebRuntime implements AgentBackend {
       this.#commandResult(active, commandId, true, "pending");
 
       if (!await this.#ensureExtensionOnline()) {
-        if (turn.settled || turn.settling || active.turn !== turn) return;
+        if (turn.interrupted || turn.settled || turn.settling || active.turn !== turn) return;
         turn.settling = true;
         const message = `Gemini Web Chrome 扩展尚未连接。请在 Chrome 打开 chrome://extensions，启用“开发者模式”，选择“加载已解压的扩展程序”，并选中：\n${this.extensionDirectory()}\n\n扩展连接后即可继续发送消息。`;
         await this.#appendAssistant(active, message, "");
@@ -1321,7 +1526,7 @@ export class GeminiWebRuntime implements AgentBackend {
         return;
       }
       const refs = await this.#stageAttachments(command.attachments ?? []);
-      if (turn.settled || turn.settling || active.turn !== turn) return;
+      if (turn.interrupted || turn.settled || turn.settling || active.turn !== turn) return;
       const nonImagePaths = (command.attachments ?? []).filter(path => !imageMime(path));
       const workspaceCwd = active.session.cwd;
       const compatibleChatUrl = isCompatibleModeChatUrl(active.session.chatUrl, active.session.mode, active.session.boundChatMode)
@@ -1370,9 +1575,14 @@ export class GeminiWebRuntime implements AgentBackend {
       });
       turn.taskId = handle.id;
       this.#taskSessions.set(handle.id, { active, runtimeId: active.session.runtimeId, turnId: turn.turnId });
+      if (turn.interrupted || turn.settled || turn.settling) {
+        this.#bridge.cancelTask(handle.id);
+        this.#taskSessions.delete(handle.id);
+        return;
+      }
       const result = await handle.result;
       this.#taskSessions.delete(handle.id);
-      if (turn.settled || turn.settling || active.turn !== turn) return;
+      if (turn.interrupted || turn.settled || turn.settling || active.turn !== turn) return;
       await this.#finishFromTask(active, turn, result);
     } catch (error) {
       if (turn.settled || active.turn !== turn) return;
@@ -1576,20 +1786,21 @@ export class GeminiWebRuntime implements AgentBackend {
       active.toolSummaries.clear();
       active.turn = undefined;
     }
-    if (this.#detachedRunning.get(active.session.runtimeId) === active && !active.turn) {
+    if (this.#detachedRunning.get(active.session.runtimeId) === active && !this.#isSessionBusy(active)) {
       this.#detachedRunning.delete(active.session.runtimeId);
     }
-    this.#emit(active, { type: "runtime.status", status: "idle" });
+    this.#emit(active, { type: "runtime.status", status: this.#isSessionBusy(active) ? "running" : "idle" });
     this.#notifyMetadataChange(active);
     this.#emit(active, { type: "command.result", commandId: turn.commandId, ok: status === "success", status,
       ...(errorCode ? { error: errorCode } : {}), ...(errorMessage ? { result: { message: errorMessage } } : {}) });
+    this.#drainNextFollowUp(active);
   }
 
   #settleTurn(active: ActiveSession, turn: Turn, status: "cancelled" | "failure", reason: string): Promise<void> {
     if (turn.settled) return Promise.resolve();
     if (turn.settling) return turn.settlePromise ?? Promise.resolve();
     turn.settling = true;
-    const text = turn.responseText || (status === "cancelled" ? "Gemini Web response cancelled." : `Gemini Web failed: ${reason}`);
+    const text = turn.responseText || (status === "cancelled" ? (reason || "已停止生成") : `Gemini Web 请求失败：${reason}`);
     const promise = this.#appendAssistant(active, text, turn.thinkingText, status === "failure").catch(error => {
       this.#log(`Gemini Web cancellation message persistence failed: ${error instanceof Error ? error.message : String(error)}`);
     }).finally(() => {
@@ -1959,6 +2170,11 @@ export class GeminiWebRuntime implements AgentBackend {
     const explicitSession = update.sessionId && this.#storeIdIsValid(update.sessionId)
       ? await this.#store.get(update.sessionId)
       : undefined;
+    if (update.archived !== undefined && explicitSession) {
+      await this.setArchived(explicitSession.sessionId, update.archived);
+      this.onArchiveChange?.(explicitSession.sessionId, update.archived);
+      return this.#getWebContext(rawChatUrl);
+    }
     let session = explicitSession ?? (
       bindableUrl && !isSharedAgent
         ? await this.#store.findByChatUrl(bindableUrl)

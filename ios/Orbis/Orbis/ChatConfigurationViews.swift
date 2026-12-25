@@ -56,6 +56,7 @@ struct PermissionsView: View {
 struct SessionModelConfigurationView: View {
     @EnvironmentObject private var store: OrbisStore
     @EnvironmentObject private var agent: AgentState
+    @EnvironmentObject private var overlay: OrbisOverlay
     @Environment(\.colorScheme) private var scheme
     @OrbisDismiss private var dismiss
     @State private var setting: String?
@@ -155,6 +156,47 @@ struct SessionModelConfigurationView: View {
                         }
                         if runtime.agentKind == "opencode", commands.contains(where: { $0.name == "agent" && $0.argument?.kind == "select" }) {
                             configButton("切换 OpenCode Agent", name: "agent")
+                        }
+                        if let sessionId = runtime.sessionId, !sessionId.isEmpty,
+                           let kind = runtime.agentKind,
+                           !["hermes", "agy", "agyDesktop", "pi", "claude"].contains(kind),
+                           !sessionId.hasPrefix("agy:"), !sessionId.hasPrefix("agy-desktop:"),
+                           (!sessionId.hasPrefix("codex-history:") || target.owner.unifiedCodexHistory),
+                           supportsKimiCode(kind: kind, id: sessionId, web: target.owner.kimiCodeSupported, desktop: target.owner.kimiCodeDesktopSupported),
+                           (kind != "openclaw" || target.owner.openClawNegotiated) {
+                            OrbisActionButton(title: L10n.tr("归档会话")) {
+                                let summary = target.owner.sessions.first(where: { $0.sessionId == sessionId })
+                                    ?? SessionSummary(sessionId: sessionId, name: runtime.sessionName ?? runtime.name, cwd: runtime.cwd, firstMessage: nil, createdAt: 0, modifiedAt: 0, messageCount: 0, agentKind: kind, archived: false)
+                                if target.owner.archive(summary, archived: true) {
+                                    OrbisHaptics.commit()
+                                    dismiss()
+                                }
+                            }
+                            .disabled(!store.canSend || runtime.status != "idle" || target.owner.isArchiving(sessionId))
+                            .accessibilityIdentifier("session-config-archive")
+                        }
+                        if target.owner.canCloseRuntime(runtime.runtimeId) {
+                            OrbisActionButton(
+                                title: runtime.viewOnlyClose ? L10n.tr("退出视图") : L10n.tr("关闭会话"),
+                                tint: runtime.viewOnlyClose ? nil : OrbisPalette(scheme).error
+                            ) {
+                                let id = runtime.runtimeId
+                                let owner = target.owner
+                                let plan = owner.closePlan([id])
+                                dismiss()
+                                let performClose: (Bool) -> Void = { confirmed in
+                                    if owner.closeRuntimes([id], plan: plan, confirmed: confirmed, cardOnly: false).contains(id) {
+                                        OrbisHaptics.commit()
+                                    }
+                                }
+                                if plan.requiresConfirmation {
+                                    overlay.confirmRuntimeClose(plan) { performClose(true) }
+                                } else {
+                                    performClose(false)
+                                }
+                            }
+                            .disabled(!store.canSend)
+                            .accessibilityIdentifier("session-config-close")
                         }
                     }
                 }.padding(20).frame(maxWidth: .infinity, alignment: .leading)

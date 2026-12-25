@@ -616,8 +616,8 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         return state.externalImportRuntimes().firstOrNull { it.sessionId == target.sessionId && it.cwd == target.cwd }
     }
 
-    fun setSessionArchived(sessionId: String, archived: Boolean) =
-        active()?.setSessionArchived(sessionId, archived)
+    fun setSessionArchived(sessionId: String, archived: Boolean): Boolean =
+        active()?.setSessionArchived(sessionId, archived) == true
 
     fun browseSessions(path: String? = null) = active()?.browseSessions(path)
 
@@ -694,8 +694,9 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
 
     fun clearComposerError(runtimeId: String) = active()?.clearComposerError(runtimeId)
 
-    fun setSessionArchivedOn(hostId: String, sessionId: String, archived: Boolean) =
+    fun setSessionArchivedOn(hostId: String, sessionId: String, archived: Boolean) {
         connectionFor(hostId)?.setSessionArchived(sessionId, archived)
+    }
 
     fun sendMessage(
         text: String,

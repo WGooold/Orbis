@@ -449,10 +449,12 @@ async function uploadArtifact(taskId, tabId, item, index) {
   return data.artifact;
 }
 async function dispatch(task) {
+  if (activeTaskId && activeTaskId !== task.id) return;
   activeTaskId = task.id;
   await saveSessionState();
   try {
     const resolved = await getOrOpenTaskTab(task);
+    if (activeTaskId !== task.id || cancelIds.has(task.id)) throw new Error("cancelled");
     const tab = resolved && resolved.tab;
     if (!tab || typeof tab.id !== "number") throw new Error("gemini_tab_open_failed");
     activeTabId = tab.id;
@@ -584,13 +586,28 @@ async function poll() {
       }
     }
     if (response.task) {
-      if (activeTaskId && activeTaskId !== response.task.id) {
+      const expectedPrev = activeTaskId;
+      if (expectedPrev && expectedPrev !== response.task.id) {
         const waitStart = Date.now();
-        while (activeTaskId && activeTaskId !== response.task.id && Date.now() - waitStart < 5000) {
+        while (activeTaskId === expectedPrev && Date.now() - waitStart < 8000) {
           await new Promise(resolve => setTimeout(resolve, 40));
         }
-      }
-      if (!activeTaskId) {
+        if (activeTaskId === expectedPrev && cancelIds.has(expectedPrev)) {
+          activeTaskId = response.task.id;
+          activeTabId = null;
+          await saveSessionState();
+          void dispatch(response.task);
+        } else if (!activeTaskId) {
+          activeTaskId = response.task.id;
+          await saveSessionState();
+          void dispatch(response.task);
+        } else if (activeTaskId !== response.task.id) {
+          await finish(response.task.id, "failed", {
+            errorCode: "page_busy",
+            errorMessage: "Previous task is still running on Gemini tab",
+          });
+        }
+      } else if (!activeTaskId) {
         activeTaskId = response.task.id;
         await saveSessionState();
         void dispatch(response.task);
@@ -805,8 +822,11 @@ const CONTENT_JS = String.raw`
     ],
     stopButton: [
       'button[aria-label*="Stop" i]',
+      'button[aria-label*="Cancel task" i]',
       'button[aria-label*="停止"]',
+      'button[aria-label*="取消任务"]',
       'button[data-test-id="stop-button"]',
+      'button[data-test-id*="stop" i]',
     ],
     newChatButton: [
       'a[aria-label*="New chat" i]',
@@ -2482,11 +2502,90 @@ const CONTENT_JS = String.raw`
     input.dispatchEvent(new Event("change", { bubbles: true }));
     await sleep(500);
   }
+  let activeStopPromise = null;
+  function findStopButton() {
+    const direct = first(SELECTORS.stopButton);
+    if (direct && !direct.disabled && direct.getAttribute("aria-disabled") !== "true") return direct;
+    const root = document.querySelector(".route-island-host") || document.querySelector("main") || document.querySelector("mat-sidenav-content");
+    if (!root || !root.querySelectorAll) return null;
+    const candidates = Array.from(root.querySelectorAll('button, [role="button"]')).filter(el =>
+      visible(el) &&
+      !el.disabled &&
+      el.getAttribute("aria-disabled") !== "true" &&
+      !el.closest(ORBIS_OWNED_SELECTOR) &&
+      !isSidebarOrChatHistoryNode(el) &&
+      !el.closest("user-query, model-response, message-content, model-thoughts, spark-thinking-steps, .response-footer")
+    );
+    return candidates.find(el => /(?:^|\b)(?:stop(?:\s+(?:generating|response|task|run))?|cancel\s+task)(?:\b|$)|停止(?:生成|回答|任务|运行)?|取消任务/iu.test(labelOf(el))) || null;
+  }
+  function findStopConfirmationButton(excludeBtn) {
+    const confirmLabelRe = /^(?:Stop(?:\s+(?:task|generating|response|run))?|Cancel\s+task|Yes,?\s*(?:stop|cancel)|Confirm(?:\s+(?:stop|cancel))?|停止(?:任务|生成|回答|运行)?|确认(?:停止|取消)|取消任务)$/iu;
+    const keepRunningRe = /^(?:Keep\s+running|Continue(?:\s+(?:task|running|generating))?|Don['’]t\s+stop|Back|Dismiss|No|继续(?:运行|执行|生成)?|不停止|返回|否)$/iu;
+    const dialogContextRe = /(?:stop|cancel|abort|interrupt|task|generating|response|停止|取消|中断|终止|任务|生成|回答)/iu;
+    const containers = [
+      ...Array.from(document.querySelectorAll('.cdk-overlay-container [role="alertdialog"], .cdk-overlay-container [role="dialog"], .cdk-overlay-container mat-dialog-container, .cdk-overlay-container .mat-mdc-dialog-container, .cdk-overlay-container .mat-mdc-menu-panel, [role="alertdialog"], [role="dialog"]')),
+    ].filter(el => visible(el) && !el.closest(ORBIS_OWNED_SELECTOR));
+    for (const box of containers) {
+      const boxText = text(box);
+      const buttons = Array.from(box.querySelectorAll('button, [role="button"], [role="menuitem"]')).filter(btn =>
+        btn !== excludeBtn &&
+        visible(btn) &&
+        !btn.disabled &&
+        btn.getAttribute("aria-disabled") !== "true" &&
+        !btn.closest(ORBIS_OWNED_SELECTOR)
+      );
+      if (buttons.length === 0) continue;
+      const hasKeepRunningSibling = buttons.some(btn => keepRunningRe.test(primaryLineOf(btn) || labelOf(btn)));
+      if (!hasKeepRunningSibling && !dialogContextRe.test(boxText)) continue;
+      for (const btn of buttons) {
+        const raw = (primaryLineOf(btn) || (btn.getAttribute("aria-label") || "")).replace(/\s+/g, " ").trim();
+        if (!raw || keepRunningRe.test(raw)) continue;
+        if (confirmLabelRe.test(raw) || (hasKeepRunningSibling && /^(?:Confirm|Yes|确认|确定|是)$/iu.test(raw))) {
+          return btn;
+        }
+      }
+    }
+    return null;
+  }
+  async function stopGenerationWithConfirmation(maxWaitMs = 4500) {
+    if (activeStopPromise) return activeStopPromise;
+    activeStopPromise = (async () => {
+      const firstStop = findStopButton();
+      if (!firstStop && !isGenerating()) return true;
+      if (firstStop) realisticClick(firstStop);
+      const started = Date.now();
+      let clickedConfirm = false;
+      let reclickedStop = false;
+      while (Date.now() - started < maxWaitMs) {
+        await sleep(110);
+        const confirmBtn = findStopConfirmationButton(reclickedStop ? null : firstStop);
+        if (confirmBtn) {
+          realisticClick(confirmBtn);
+          clickedConfirm = true;
+          await sleep(220);
+        }
+        if (!isGenerating() && !findStopConfirmationButton(null)) {
+          return true;
+        }
+        if (!clickedConfirm && !reclickedStop && Date.now() - started >= 520) {
+          const secondStop = findStopButton();
+          if (secondStop) {
+            realisticClick(secondStop);
+            reclickedStop = true;
+            await sleep(180);
+          }
+        }
+      }
+      return !isGenerating();
+    })().finally(() => {
+      activeStopPromise = null;
+    });
+    return activeStopPromise;
+  }
   async function cancel(taskId) {
     if (activeTask !== taskId) return;
     cancelTaskId = taskId;
-    const stop = first(SELECTORS.stopButton);
-    if (stop) realisticClick(stop);
+    await stopGenerationWithConfirmation(4500);
   }
   async function run(task) {
     if (activeTask && activeTask !== task.id) {
@@ -2499,6 +2598,17 @@ const CONTENT_JS = String.raw`
     activeTask = task.id;
     activeTaskStartedAt = Date.now();
     cancelTaskId = null;
+    if (isGenerating() || findStopConfirmationButton(null)) {
+      const stopped = await stopGenerationWithConfirmation(4500);
+      const settleStart = Date.now();
+      while ((isGenerating() || findStopConfirmationButton(null)) && Date.now() - settleStart < 1500) {
+        await sleep(100);
+      }
+      if (!stopped || isGenerating() || findStopConfirmationButton(null)) {
+        activeTask = null;
+        return { ok: false, reason: "page_busy", message: "Previous generation could not be stopped", chatUrl: currentChatUrl() };
+      }
+    }
     const effectiveMode = task.mode === "chat" ? "chat" : "task";
     const ensured = await ensureComposerForMode(effectiveMode, task);
     if (ensured.blocked) {
@@ -2581,8 +2691,7 @@ const CONTENT_JS = String.raw`
       let latestMedia = [];
       while (Date.now() - attemptedAt < Math.max(30000, Number(task.timeoutMs) || 300000)) {
         if (cancelTaskId === task.id) {
-          const stop = first(SELECTORS.stopButton);
-          if (stop) realisticClick(stop);
+          await stopGenerationWithConfirmation(4500);
           throw new Error("cancelled");
         }
         const blockedNow = blocked();
@@ -2649,8 +2758,7 @@ const CONTENT_JS = String.raw`
         });
         if (progress && progress.cancelRequested) {
           cancelTaskId = task.id;
-          const stop = first(SELECTORS.stopButton);
-          if (stop) realisticClick(stop);
+          await stopGenerationWithConfirmation(4500);
           throw new Error("cancelled");
         }
         if (hasNewResponseNode && candidate && !isGenerating() && isStoppedResponse(candidate)) {
@@ -2762,6 +2870,7 @@ const CONTENT_JS = String.raw`
     search: "M784-120 532-372q-30 24-69 38t-83 14q-109 0-184.5-75.5T120-580q0-109 75.5-184.5T380-840q109 0 184.5 75.5T640-580q0 44-14 83t-38 69l252 252-56 56ZM380-400q75 0 127.5-52.5T560-580q0-75-52.5-127.5T380-760q-75 0-127.5 52.5T200-580q0 75 52.5 127.5T380-400Z",
     bolt: "m280-80 160-300-320-40 480-460h80L520-580l320 40L360-80h-80Z",
     chat: "M240-400h320v-80H240v80Zm0-120h480v-80H240v80Zm0-120h480v-80H240v80ZM80-80v-720q0-33 23.5-56.5T160-880h640q33 0 56.5 23.5T880-800v480q0 33-23.5 56.5T800-240H240L80-80Zm126-240h594v-480H160v525l46-45Zm-46 0v-480 480Z",
+    archive: "M200-120q-33 0-56.5-23.5T120-200v-499q0-14 4.5-27t13.5-24l50-61q11-14 27.5-21.5T250-840h460q18 0 34.5 7.5T772-811l50 61q9 11 13.5 24t4.5 27v499q0 33-23.5 56.5T760-120H200Zm16-600h528l-34-40H250l-34 40Zm-16 520h560v-440H200v440Zm280-120 160-160-56-56-64 62v-166h-80v166l-64-62-56 56 160 160Z",
   };
 
   function createM3Icon(name, size = 18) {
@@ -4266,8 +4375,28 @@ const CONTENT_JS = String.raw`
             openDirectoryModal({ intent: "move-session", target: item, initialPath: group.cwd });
           });
 
+          const arch = document.createElement("button");
+          arch.type = "button";
+          arch.className = "icon-btn mv";
+          arch.title = "归档会话（可在手机端「已归档」恢复）";
+          arch.appendChild(createM3Icon("archive", 15));
+          arch.addEventListener("click", async e => {
+            e.stopPropagation();
+            const res = await chrome.runtime.sendMessage({
+              type: "SET_ORBIS_CONTEXT",
+              update: { sessionId: item.sessionId, archived: true, chatUrl: currentChatUrl() },
+            }).catch(() => null);
+            if (res && res.ok && res.context) {
+              barState.online = true;
+              barState.context = res.context;
+              renderOrbisBar();
+              renderOrbisSidebar();
+              decorateNativeSidebarChats();
+            }
+          });
+
           row.addEventListener("click", () => void openSidebarSession(item));
-          row.append(sTitle, mv);
+          row.append(sTitle, mv, arch);
           sList.appendChild(row);
         }
         if (group.sessions.length > 3) {
@@ -4518,6 +4647,7 @@ const CONTENT_JS = String.raw`
     extractMarkdown: markdown,
     extractThoughts: thoughts,
     extractUserQuery: userQueryText,
+    stopGeneration: stopGenerationWithConfirmation,
     dispose(supersededOnly = false) {
       disposed = true;
       if (passiveTimer !== null) { clearInterval(passiveTimer); passiveTimer = null; }

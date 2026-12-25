@@ -455,7 +455,8 @@ final class OrbisStore: ObservableObject {
     #if DEBUG
     func createCaptureSession(agentKind: String, cwd: String) { activeConnection.createCaptureSession(agentKind: agentKind, cwd: cwd) }
     #endif
-    func archive(_ session: SessionSummary, archived: Bool) { activeConnection.archive(session, archived: archived) }
+    @discardableResult
+    func archive(_ session: SessionSummary, archived: Bool) -> Bool { activeConnection.archive(session, archived: archived) }
     func browseDirectory(_ path: String? = nil) { activeConnection.browseDirectory(path) }
     func dismissBrowse() { activeConnection.dismissBrowse() }
     func executeSlash(_ name: String, args: String = "", composerDraft: String? = nil) -> Bool {

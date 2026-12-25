@@ -332,7 +332,7 @@ export class GeminiWebSessionStore {
         const chatId = geminiChatIdFromUrl(chatUrl);
         if (!chatId || !GEMINI_BOUND_URL_RE.test(chatUrl)) throw new Error("invalid_gemini_chat_url");
         if (!isSharedGeminiAgentChatId(chatId)) {
-          const owner = (await this.#listUnsafe()).find(candidate => candidate.sessionId !== sessionId && candidate.geminiChatId === chatId);
+          const owner = (await this.#listUnsafe()).find(candidate => !candidate.archived && candidate.sessionId !== sessionId && candidate.geminiChatId === chatId);
           if (owner) throw new Error("gemini_chat_already_bound");
         }
         session.chatUrl = chatUrl;
@@ -361,7 +361,7 @@ export class GeminiWebSessionStore {
         }
         return all.find(session => !session.archived && session.geminiChatId === chatId);
       }
-      return all.find(session => session.geminiChatId === chatId);
+      return all.find(session => !session.archived && session.geminiChatId === chatId);
     });
   }
 

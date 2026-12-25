@@ -971,16 +971,28 @@ private fun DrawerSessionRow(row: CachedSessionRow, runtimeStatus: String?, runt
     }
 }
 
+internal fun RemoteState.canArchiveSessionKind(agentKind: String?, sessionId: String): Boolean {
+    if (agentKind == null) return false
+    if (agentKind in setOf("hermes", AGY_KIND, AGY_DESKTOP_KIND) ||
+        sessionId.startsWith("$AGY_KIND:") ||
+        sessionId.startsWith("agy-desktop:")
+    ) return false
+    if (isCodexCatalogId(sessionId) && !unifiedCodexHistory) return false
+    if (!supportsKimiCode(agentKind, sessionId)) return false
+    if (agentKind == "openclaw" && !openClawNegotiated) return false
+    return true
+}
+
 internal fun drawerArchiveUnavailableReason(row: CachedSessionRow, state: RemoteState): String? = when {
     !state.e2eReady -> L10n.tr("连接电脑后可操作")
     row.agentKind == "openclaw" && !state.openClawNegotiated -> L10n.tr("连接电脑后可操作")
     row.catalogEntry?.agentKind == null -> L10n.tr("尚未获取会话类型")
     row.sessionId in state.archivingSessionIds -> L10n.tr("处理中…")
-    row.agentKind == "hermes" || row.agentKind == AGY_KIND || row.agentKind == AGY_DESKTOP_KIND -> L10n.tr("不支持归档")
+    !state.canArchiveSessionKind(row.agentKind, row.sessionId) -> L10n.tr("不支持归档")
     row.isArchived || !row.isOnline -> null
     row.agentKind == "pi" -> L10n.tr("请先退出 Pi 会话")
     row.agentKind == "claude" -> L10n.tr("请先退出 Claude Code 会话")
-    (row.isCodex || row.agentKind == "dsh" || row.agentKind == "dshDesktop" || row.agentKind == "openclaw") && state.runtimes[row.runtimeId]?.status == "idle" -> null
+    state.runtimes[row.runtimeId]?.status == "idle" -> null
     else -> L10n.tr("等待任务完成后归档")
 }
 

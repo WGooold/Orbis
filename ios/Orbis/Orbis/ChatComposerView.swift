@@ -212,6 +212,8 @@ struct ChatComposerView: View, Equatable {
     @State private var voiceCleanupStatus: String?
     @State private var voiceCleanupRawDraft: String?
     @State private var voiceCleanupCleanedDraft: String?
+    @State private var stopConfirmArmed = false
+    @State private var stopConfirmTask: Task<Void, Never>?
 
     private var facts: ChatComposerState { model.composer }
     private var runtime: ChatComposerRuntimeFacts { facts.runtime ?? ChatComposerRuntimeFacts(fallbackRuntime) }
@@ -254,7 +256,6 @@ struct ChatComposerView: View, Equatable {
     private var canSubmit: Bool {
         // ADR-0049 §6.2：附件还在上传也可以发送，消息先等上传完成；失败或取消的附件需要先处理。
         guard facts.canSend, !voiceInput.isActive, !facts.preparing, !kimiComposer || runtime.status != "running",
-              !(geminiWebComposer && !slash && runtime.status == "running"),
               attachments.allSatisfy({ !["failed", "cancelled"].contains($0.status) }),
               hasText || !attachments.isEmpty else { return false }
         if textOnly { return hasText && !slash && runtime.status != "running" }
@@ -296,6 +297,20 @@ struct ChatComposerView: View, Equatable {
                     OrbisActionButton(title: deliveryTitle("followUp"), tint: accent) { submit(delivery: "followUp") }
                     OrbisActionButton(title: deliveryTitle("steer"), tint: accent) { submit(delivery: "steer") }
                 }.padding(.horizontal, 16).padding(.top, 10)
+            }
+            if stopConfirmArmed && !voiceInput.isActive && runtime.status == "running" && (textOnly || (!hasText && attachments.isEmpty)) {
+                HStack {
+                    Spacer(minLength: 0)
+                    Text(L10n.tr("再点一次确认停止"))
+                        .font(.orbisCaption(.semibold))
+                        .foregroundStyle(p.error)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(p.error.opacity(0.12), in: Capsule())
+                        .accessibilityIdentifier("stop-confirm-banner")
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
             }
             if !slash {
                 if isBotMainChat {
@@ -988,15 +1003,49 @@ struct ChatComposerView: View, Equatable {
         .allowsHitTesting(canTrigger)
     }
 
+    private func resetStopConfirmation() {
+        stopConfirmTask?.cancel()
+        stopConfirmTask = nil
+        if stopConfirmArmed { stopConfirmArmed = false }
+    }
+
+    private func armStopConfirmation() {
+        stopConfirmTask?.cancel()
+        stopConfirmArmed = true
+        OrbisHaptics.selectionChanged()
+        stopConfirmTask = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: 3_500_000_000) } catch { return }
+            stopConfirmArmed = false
+            stopConfirmTask = nil
+        }
+    }
+
     @ViewBuilder private var submitButton: some View {
-        if !voiceInput.isActive && runtime.status == "running" && (textOnly || (geminiWebComposer && !slash) || !hasText && attachments.isEmpty) {
-            OrbisIconButton(symbol: "stop.fill", label: L10n.tr("停止生成"), tint: OrbisPalette(scheme).error, compact: isBotMainChat) {
-                if actions.stopRuntime() { OrbisHaptics.commit() }
-            }.disabled(!facts.canSend)
+        if !voiceInput.isActive && runtime.status == "running" && (textOnly || !hasText && attachments.isEmpty) {
+            OrbisIconButton(
+                symbol: "stop.fill",
+                label: L10n.tr(stopConfirmArmed ? "再点一次确认停止" : "停止生成"),
+                tint: OrbisPalette(scheme).error,
+                selected: stopConfirmArmed,
+                compact: isBotMainChat
+            ) {
+                if !stopConfirmArmed {
+                    armStopConfirmation()
+                } else {
+                    resetStopConfirmation()
+                    if actions.stopRuntime() { OrbisHaptics.commit() }
+                }
+            }
+            .disabled(!facts.canSend)
+            .onChange(of: runtime.status) { _, next in if next != "running" { resetStopConfirmation() } }
+            .onChange(of: facts.identity) { _, _ in resetStopConfirmation() }
         } else {
             OrbisIconButton(symbol: "arrow.up", label: L10n.tr("发送消息"), tint: accent, compact: isBotMainChat) {
+                resetStopConfirmation()
                 handleReturnSubmit()
-            }.disabled(!canSubmit)
+            }
+            .disabled(!canSubmit)
+            .onAppear { resetStopConfirmation() }
         }
     }
 
@@ -1327,7 +1376,10 @@ struct ChatComposerView: View, Equatable {
 
     private func handleReturnSubmit() {
         guard canSubmit else { return }
-        if runtime.status == "running" && !slash && claudeComposer && runtime.steerSupported != true {
+        if runtime.status == "running" && !slash && geminiWebComposer {
+            submit(delivery: "steer")
+        }
+        else if runtime.status == "running" && !slash && claudeComposer && runtime.steerSupported != true {
             submit(delivery: "followUp")
         }
         else if runtime.status == "running" && !slash { deliveryChoices.toggle() }

@@ -3634,24 +3634,26 @@ final class HostConnection: ObservableObject {
     }
 
     /// ADR-0049 §6.4 `archive`：卡片立即移到目标列表；回执、断线、期限与核对全部交给账本。
-    func archive(_ session: SessionSummary, archived: Bool) {
-        guard session.agentKind != "agy", session.agentKind != "agyDesktop", !session.sessionId.hasPrefix("agy:"), !session.sessionId.hasPrefix("agy-desktop:") else { return }
-        guard !session.sessionId.hasPrefix("codex-history:") || unifiedCodexHistory else { return }
-        if session.agentKind == "openclaw", !openClawNegotiated { return }
-        guard connection == .secured, let kind = session.agentKind, supportsKimiCode(kind: kind, id: session.sessionId, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported) else { return }
+    @discardableResult
+    func archive(_ session: SessionSummary, archived: Bool) -> Bool {
+        guard session.agentKind != "hermes", session.agentKind != "agy", session.agentKind != "agyDesktop", !session.sessionId.hasPrefix("agy:"), !session.sessionId.hasPrefix("agy-desktop:") else { return false }
+        guard !session.sessionId.hasPrefix("codex-history:") || unifiedCodexHistory else { return false }
+        if session.agentKind == "openclaw", !openClawNegotiated { return false }
+        guard connection == .secured, let kind = session.agentKind, supportsKimiCode(kind: kind, id: session.sessionId, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported) else { return false }
         let requestId = UUID().uuidString
         let creation = ledger.create(opId: requestId, kind: OperationKinds.archive,
                                      target: OperationKinds.archiveTarget(agentKind: kind, sessionId: session.sessionId),
                                      policy: OperationKinds.archivePolicy, basis: ledgerBasis(OperationKinds.catalogDomain),
                                      payload: .archive(sessionId: session.sessionId, agentKind: kind, archived: archived), written: false, now: Date())
-        guard creation == .created else { return }
+        guard creation == .created else { return false }
         guard transport.send(["type": "session.archive", "protocolVersion": orbisProtocolVersion, "requestId": requestId,
                               "sessionId": session.sessionId, "agentKind": kind, "archived": archived]) else {
             ledger.remove(requestId); handleLedger([])
-            sessionOperationErrors[session.sessionId] = L10n.tr("操作未送达，请连接后重试。"); return
+            sessionOperationErrors[session.sessionId] = L10n.tr("操作未送达，请连接后重试。"); return false
         }
         sessionOperationErrors[session.sessionId] = nil
         handleLedger(ledger.written(requestId, now: Date()))
+        return true
     }
 
     /// 目录叠加未结算的归档操作：卡片立即出现在目标列表（ADR-0049 §6.4）。

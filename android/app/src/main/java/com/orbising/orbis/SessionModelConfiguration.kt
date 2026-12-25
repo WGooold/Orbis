@@ -78,7 +78,8 @@ internal fun RemoteState.sessionModelPresentation(runtimeId: String): SessionMod
 @Composable
 internal fun SessionModelConfigurationSheet(state: RemoteState, runtimeId: String, onClose: () -> Unit,
     setting: String?, onSettingChange: (String?) -> Unit, onSelect: (String, String) -> String?, onVerify: () -> Unit,
-    onRetryOptions: ((String) -> Unit)? = null) {
+    onRetryOptions: ((String) -> Unit)? = null, onRequestClose: (() -> Unit)? = null,
+    onRequestArchive: (() -> Unit)? = null) {
     val runtime = state.runtimes[runtimeId] ?: return
     val presentation = state.sessionModelPresentation(runtimeId)
     val commands = state.capabilities[runtimeId]?.commands.orEmpty()
@@ -152,6 +153,23 @@ internal fun SessionModelConfigurationSheet(state: RemoteState, runtimeId: Strin
                     NeumorphTextButton(title, dismissOnClick = false, onClick = { onSettingChange(nativeName) },
                         enabled = state.e2eReady && available?.argument?.kind == "select",
                         modifier = Modifier.fillMaxWidth().testTag("session-config-$name"))
+                }
+                if (onRequestArchive != null) {
+                    NeumorphTextButton(
+                        L10n.tr("归档会话"),
+                        enabled = state.e2eReady && runtime.status == "idle" && runtime.sessionId !in state.archivingSessionIds,
+                        onClick = onRequestArchive,
+                        modifier = Modifier.fillMaxWidth().testTag("session-config-archive"),
+                    )
+                }
+                if (onRequestClose != null && state.canCloseRuntime(runtimeId)) {
+                    NeumorphTextButton(
+                        if (runtime.viewOnlyClose) L10n.tr("退出视图") else L10n.tr("关闭会话"),
+                        enabled = state.e2eReady,
+                        danger = !runtime.viewOnlyClose,
+                        onClick = onRequestClose,
+                        modifier = Modifier.fillMaxWidth().testTag("session-config-close"),
+                    )
                 }
             } else {
                 NeumorphTextButton(L10n.tr("返回"), dismissOnClick = false, onClick = { onSettingChange(null) })

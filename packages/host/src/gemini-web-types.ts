@@ -52,6 +52,7 @@ export type GeminiWebPageContextUpdate = {
   readonly sessionId?: string | undefined;
   readonly title?: string | undefined;
   readonly createNewInCwd?: boolean | undefined;
+  readonly archived?: boolean | undefined;
 };
 
 export type GeminiWebDirectoryBrowseResult = {
@@ -146,6 +147,7 @@ export interface GeminiWebRuntimeController extends AgentBackend {
   readonly pid: number | null;
   onStatusChange?: ((status: GeminiWebAttach) => void) | undefined;
   onCatalogChange?: (() => void) | undefined;
+  onArchiveChange?: ((sessionId: string, archived: boolean) => void) | undefined;
   onMetadataChange?: ((metadata: RuntimeMetadata) => void) | undefined;
   onOffline?: ((metadata: RuntimeMetadata, reason: string) => void) | undefined;
   onReadyChange?: (() => void) | undefined;

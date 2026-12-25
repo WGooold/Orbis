@@ -2447,16 +2447,15 @@ internal class HostConnection(
     }
 
     /** ADR-0049 §6.4 `archive`：卡片立即移到目标列表；回执、断线、期限与核对全部交给账本（替代原 30 秒超时）。 */
-    fun setSessionArchived(sessionId: String, archived: Boolean) {
+    fun setSessionArchived(sessionId: String, archived: Boolean): Boolean {
         val state = mutableState.value
-        if (sessionId.startsWith("$AGY_KIND:") || sessionId.startsWith("agy-desktop:") || isCodexCatalogId(sessionId) && !state.unifiedCodexHistory) return
-        val entry = state.sessions[sessionId] ?: return
-        val agentKind = entry.agentKind ?: return
-        if (!state.supportsKimiCode(agentKind, sessionId)) return
-        if (agentKind == "openclaw" && !state.openClawNegotiated) return
+        val agentKind = state.sessions[sessionId]?.agentKind
+            ?: state.runtimes.values.firstOrNull { it.sessionId == sessionId || it.runtimeId == sessionId }?.agentKind
+            ?: return false
+        if (!state.canArchiveSessionKind(agentKind, sessionId)) return false
         if (state.connection != RelayConnection.ONLINE || state.hostId.isNullOrBlank()) {
             updateState { it.sessionFailure(sessionId, L10n.tr("尚未连接到电脑，连接建立后才能操作会话")) }
-            return
+            return false
         }
         val requestId = UUID.randomUUID().toString()
         var created = false
@@ -2465,7 +2464,7 @@ internal class HostConnection(
             created = creation is LedgerCreation.Created
             if (created) next else current
         }
-        if (!created) return
+        if (!created) return false
         val sent = relay.sendDeviceMessage(buildJsonObject {
             put("type", "session.archive")
             put("protocolVersion", PROTOCOL_VERSION)
@@ -2476,9 +2475,10 @@ internal class HostConnection(
         })
         if (!sent) {
             updateState { it.copy(ledger = it.ledger.remove(requestId)).sessionFailure(sessionId, L10n.tr("会话操作未发送，请连接电脑后重试")) }
-            return
+            return false
         }
         updateState { it.ledgerWritten(requestId, System.currentTimeMillis()) }
+        return true
     }
 
     // An IO reply must either save before shutdown (and unpair cleanup), or not write at all.

@@ -1736,4 +1736,334 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     expect(tr?.messages[1]?.text).toContain("等待 Gemini 网页响应超时");
     expect(tr?.messages[1]?.text).not.toContain("Gemini Web task timed out");
   });
+
+  it("supports interrupting a running turn to insert a new message, followUp queueing + cancel, 2-step webpage stop confirmation, and archived session isolation", async () => {
+    const stateDir = await temporaryDirectory();
+    const { runtime, config } = await makeRuntime(stateDir, { hostName: "Orbis · Studio" });
+    const events: Array<{ runtimeId: string; event: RuntimeEvent }> = [];
+    const archiveEvents: Array<{ sessionId: string; archived: boolean }> = [];
+    runtime.setEventSink((event, runtimeId) => events.push({ runtimeId, event }));
+    runtime.onArchiveChange = (sessionId, archived) => archiveEvents.push({ sessionId, archived });
+
+    await markExtensionOnline(config.serverUrl, config.token);
+    const workspace = join(stateDir, "interrupt-ws");
+    const activation = await runtime.activate({ type: "new", cwd: workspace });
+    const runtimeId = activation.sessionId!;
+
+    // 1. Start Turn 1 and stream partial progress
+    expect(runtime.dispatchCommand(runtimeId, "cmd-turn-1", {
+      type: "user_message",
+      text: "第一条长任务",
+      messageId: "msg-1",
+    })).toBe("handled");
+    const task1 = await pollUntilTask(config.serverUrl, config.token);
+    await postTaskProgress(config.serverUrl, config.token, String(task1.id), "正在执行第一步…", "分析上下文");
+
+    // 2. Send Turn 2 while Turn 1 is STILL running (steer / interrupt-and-insert)
+    expect(runtime.dispatchCommand(runtimeId, "cmd-turn-2", {
+      type: "user_message",
+      text: "打断并改成第二条指令",
+      messageId: "msg-2",
+      delivery: "steer",
+    })).toBe("handled");
+
+    // Turn 1 must settle as cancelled while preserving its partial streamed output, and Turn 2 task must immediately enqueue
+    await eventually(() => events.find(e => e.event.type === "command.result" && e.event.commandId === "cmd-turn-1" && e.event.status === "cancelled"));
+    const poll2 = await requestJson(config.serverUrl, config.token, "/api/ext/poll", "POST", {
+      activeTabs: 1,
+      hasGeminiTab: true,
+      activeChatUrls: [CHAT_URL],
+    });
+    expect((poll2.data as { cancelTaskIds: string[] }).cancelTaskIds).toContain(String(task1.id));
+    const task2 = (poll2.data as { task?: { id: string; prompt: string } }).task ?? await pollUntilTask(config.serverUrl, config.token);
+    expect(task2.prompt).toContain("打断并改成第二条指令");
+
+    // 3. Enqueue two followUp messages while Turn 2 is running, cancel the first one, let the second drain automatically
+    expect(runtime.dispatchCommand(runtimeId, "cmd-follow-cancel", {
+      type: "user_message",
+      text: "稍后撤回的跟进",
+      messageId: "q-cancel",
+      delivery: "followUp",
+    })).toBe("handled");
+    expect(runtime.dispatchCommand(runtimeId, "cmd-follow-keep", {
+      type: "user_message",
+      text: "自动续跑的跟进",
+      messageId: "q-keep",
+      delivery: "followUp",
+    })).toBe("handled");
+    expect(runtime.dispatchCommand(runtimeId, "cmd-withdraw", {
+      type: "user_message.cancel",
+      messageId: "q-cancel",
+    })).toBe("handled");
+    expect(events.some(e => e.event.type === "message.queued" && e.event.queueId === "q-cancel" && e.event.state === "cancelled")).toBe(true);
+
+    // Finish Turn 2 -> q-keep drains automatically into Turn 3
+    await finishTask(config.serverUrl, config.token, String(task2.id), "第二条已完成");
+    const task3 = await pollUntilTask(config.serverUrl, config.token);
+    expect(task3.prompt).toContain("自动续跑的跟进");
+    await finishTask(config.serverUrl, config.token, String(task3.id), "跟进已完成");
+    await eventually(() => events.find(e => e.event.type === "command.result" && e.event.commandId === "cmd-follow-keep" && e.event.status === "success"));
+
+    expect(runtime.dispatchCommand(runtimeId, "cmd-sync-deliveries", {
+      type: "session.sync",
+      sessionId: runtimeId,
+      syncId: "sync-deliveries",
+      range: "preview",
+    })).toBe("handled");
+    const lastDeliverySnap = [...events].reverse().find(e => e.runtimeId === runtimeId && e.event.type === "delivery.snapshot");
+    expect(lastDeliverySnap?.event.type).toBe("delivery.snapshot");
+    if (lastDeliverySnap?.event.type === "delivery.snapshot") {
+      expect(lastDeliverySnap.event.items).toEqual(expect.arrayContaining([
+        expect.objectContaining({ queueId: "q-cancel", state: "cancelled" }),
+        expect.objectContaining({ queueId: "q-keep", state: "delivered" }),
+      ]));
+    }
+
+    const transcript = await runtime.readTranscript({ sessionId: runtimeId, cwd: workspace }, 20);
+    expect(transcript?.messages).toEqual([
+      { role: "user", text: "第一条长任务" },
+      { role: "assistant", text: "正在执行第一步…" },
+      { role: "user", text: "打断并改成第二条指令" },
+      { role: "assistant", text: "第二条已完成" },
+      { role: "user", text: "自动续跑的跟进" },
+      { role: "assistant", text: "跟进已完成" },
+    ]);
+
+    // 4. Archive session via web context API -> detaches active view, clears boundSessionId, and ignores passive turns while archived
+    const archivedCtx = await requestJson(config.serverUrl, config.token, "/api/ext/context", "POST", {
+      sessionId: runtimeId,
+      archived: true,
+      chatUrl: CHAT_URL,
+    });
+    expect(archivedCtx.status).toBe(200);
+    expect((archivedCtx.data as { context: { boundSessionId: string | null } }).context.boundSessionId).toBeNull();
+    expect(runtime.ownsRuntime(runtimeId)).toBe(false);
+    expect(archiveEvents).toContainEqual({ sessionId: runtimeId, archived: true });
+
+    await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: CHAT_URL,
+      userText: "归档后网页散聊",
+      thinkingText: "",
+      responseText: "不应写入已归档会话",
+    });
+    const archivedTranscript = await runtime.readTranscript({ sessionId: runtimeId, cwd: workspace, archived: true }, 20);
+    expect(archivedTranscript?.messages).toHaveLength(6);
+
+    // Resuming archived session unarchives and notifies onArchiveChange(id, false)
+    await runtime.activate({ type: "resume", sessionId: runtimeId });
+    expect(archiveEvents.at(-1)).toEqual({ sessionId: runtimeId, archived: false });
+
+    // 4b. Synchronous steer -> stop cancels queued turnChain command before it starts
+    expect(runtime.dispatchCommand(runtimeId, "cmd-race-1", {
+      type: "user_message",
+      text: "被立即停止的长任务",
+      messageId: "msg-race-1",
+    })).toBe("handled");
+    const raceTask1 = await pollUntilTask(config.serverUrl, config.token);
+    expect(raceTask1.prompt).toContain("被立即停止的长任务");
+
+    // Dispatch steering message AND stop synchronously in the same tick while settlePrev is still in flight
+    expect(runtime.dispatchCommand(runtimeId, "cmd-race-steer", {
+      type: "user_message",
+      text: "不应被发出的打断消息",
+      messageId: "msg-race-steer",
+      delivery: "steer",
+    })).toBe("handled");
+    expect(runtime.dispatchCommand(runtimeId, "cmd-race-stop", { type: "stop" })).toBe("handled");
+
+    await eventually(() => events.find(e => e.event.type === "command.result" && e.event.commandId === "cmd-race-steer" && e.event.status === "cancelled"));
+    await eventually(() => events.find(e => e.event.type === "command.result" && e.event.commandId === "cmd-race-1" && e.event.status === "cancelled"));
+    await new Promise(resolve => setTimeout(resolve, 60));
+    const checkNoLeakedSteerPoll = await requestJson(config.serverUrl, config.token, "/api/ext/poll", "POST", {
+      activeTabs: 1,
+      hasGeminiTab: true,
+      activeChatUrls: [CHAT_URL],
+    });
+    expect((checkNoLeakedSteerPoll.data as { task?: unknown }).task).toBeFalsy();
+    expect(runtime.directoryEntries().find(r => r.runtimeId === runtimeId)?.status).toBe("idle");
+
+    // 5. Verify 2-step stopGenerationWithConfirmation clicks both primary Stop button and secondary confirmation dialog button
+    const extDir = await materializeGeminiWebExtension(stateDir, { serverUrl: config.serverUrl, token: config.token });
+    const contentJs = await readFile(join(extDir, "content.js"), "utf8");
+    const clicks: string[] = [];
+    let stopClicked = false;
+    let dialogOpen = false;
+    let generating = true;
+
+    class StopMockNode {
+      nodeType = 1;
+      tagName: string;
+      attrs: Record<string, string>;
+      nodeValue: string | null;
+      childNodes: StopMockNode[] = [];
+      parentElement: StopMockNode | null = null;
+      style: Record<string, string> = {};
+      onClick?: () => void;
+      constructor(type: number, tag = "div", attrs: Record<string, string> = {}, val: string | null = null, onClick?: () => void) {
+        this.nodeType = type;
+        this.tagName = tag.toUpperCase();
+        this.attrs = { ...attrs };
+        this.nodeValue = val;
+        this.onClick = onClick;
+      }
+      get isConnected(): boolean { return true; }
+      get id(): string { return this.attrs.id ?? ""; }
+      get children(): StopMockNode[] { return this.childNodes.filter(c => c.nodeType === 1); }
+      get innerText(): string { return this.nodeType === 3 ? (this.nodeValue ?? "") : this.childNodes.map(c => c.innerText).join(""); }
+      get textContent(): string { return this.innerText; }
+      appendChild(c: StopMockNode): StopMockNode { c.parentElement = this; this.childNodes.push(c); return c; }
+      remove(): void {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.childNodes.indexOf(this);
+        if (idx >= 0) this.parentElement.childNodes.splice(idx, 1);
+      }
+      getAttribute(k: string): string | null { return this.attrs[k] ?? null; }
+      hasAttribute(k: string): boolean { return k in this.attrs; }
+      setAttribute(k: string, v: string): void { this.attrs[k] = v; }
+      getBoundingClientRect() {
+        return this.style.display === "none"
+          ? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }
+          : { left: 40, top: 40, right: 160, bottom: 80, width: 120, height: 40 };
+      }
+      dispatchEvent() { return true; }
+      scrollIntoView() {}
+      click() { this.onClick?.(); }
+      matchesSingle(s: string): boolean {
+        if (this.nodeType !== 1) return false;
+        let rem = s.trim();
+        const attrRe = /\[\s*([a-zA-Z0-9_-]+)(?:(\*=|=)"([^"]*)")?(?:\s+i)?\s*\]/g;
+        let m: RegExpExecArray | null;
+        while ((m = attrRe.exec(rem)) !== null) {
+          const val = this.attrs[m[1]!] ?? "";
+          if (!(m[1]! in this.attrs)) return false;
+          if (m[2] === "=" && val.toLowerCase() !== (m[3] ?? "").toLowerCase()) return false;
+          if (m[2] === "*=" && !val.toLowerCase().includes((m[3] ?? "").toLowerCase())) return false;
+        }
+        rem = rem.replace(attrRe, "");
+        const idM = /#([a-zA-Z0-9_-]+)/.exec(rem);
+        if (idM && this.id !== idM[1]) return false;
+        rem = rem.replace(/#[a-zA-Z0-9_-]+/g, "");
+        const clsList = (this.attrs.class ?? "").split(/\s+/).filter(Boolean);
+        for (const c of Array.from(rem.matchAll(/\.([a-zA-Z0-9_-]+)/g)).map(x => x[1]!)) {
+          if (!clsList.includes(c)) return false;
+        }
+        rem = rem.replace(/\.[a-zA-Z0-9_-]+/g, "").trim();
+        return !rem || rem === "*" || this.tagName === rem.toUpperCase();
+      }
+      matches(group: string): boolean {
+        for (const raw of group.split(",")) {
+          const parts = raw.trim().split(/\s+/).filter(Boolean);
+          if (!parts.length || !this.matchesSingle(parts.at(-1)!)) continue;
+          let anc = this.parentElement;
+          let ok = true;
+          for (let i = parts.length - 2; i >= 0; i--) {
+            while (anc && !anc.matchesSingle(parts[i]!)) anc = anc.parentElement;
+            if (!anc) { ok = false; break; }
+            anc = anc.parentElement;
+          }
+          if (ok) return true;
+        }
+        return false;
+      }
+      closest(g: string): StopMockNode | null {
+        let cur: StopMockNode | null = this;
+        while (cur) { if (cur.nodeType === 1 && cur.matches(g)) return cur; cur = cur.parentElement; }
+        return null;
+      }
+      querySelectorAll(g: string): StopMockNode[] {
+        const out: StopMockNode[] = [];
+        const walk = (n: StopMockNode) => { for (const c of n.children) { if (c.matches(g)) out.push(c); walk(c); } };
+        walk(this);
+        return out;
+      }
+      querySelector(g: string): StopMockNode | null { return this.querySelectorAll(g)[0] ?? null; }
+      attachShadow() { return new StopMockNode(1, "shadow-root"); }
+    }
+
+    const overlayContainer = new StopMockNode(1, "div", { class: "cdk-overlay-container" });
+    const stopBtn = new StopMockNode(1, "button", { "aria-label": "Stop response" }, null, () => {
+      clicks.push("primary-stop");
+      stopClicked = true;
+      if (!dialogOpen) {
+        dialogOpen = true;
+        const dlg = new StopMockNode(1, "div", { role: "dialog" });
+        const title = new StopMockNode(1, "div");
+        title.appendChild(new StopMockNode(3, "", {}, "Stop task?"));
+        const keepBtn = new StopMockNode(1, "button", {}, null, () => clicks.push("keep-running"));
+        keepBtn.appendChild(new StopMockNode(3, "", {}, "Keep running"));
+        const confirmStopBtn = new StopMockNode(1, "button", {}, null, () => {
+          clicks.push("confirm-stop");
+          generating = false;
+          stopBtn.style.display = "none";
+          dlg.remove();
+        });
+        confirmStopBtn.appendChild(new StopMockNode(3, "", {}, "Stop task"));
+        dlg.appendChild(title);
+        dlg.appendChild(keepBtn);
+        dlg.appendChild(confirmStopBtn);
+        overlayContainer.appendChild(dlg);
+      }
+    });
+    const mainNode = new StopMockNode(1, "main");
+    mainNode.appendChild(stopBtn);
+    const bodyNode = new StopMockNode(1, "body");
+    bodyNode.appendChild(mainNode);
+    bodyNode.appendChild(overlayContainer);
+    const htmlNode = new StopMockNode(1, "html");
+    htmlNode.appendChild(new StopMockNode(1, "head"));
+    htmlNode.appendChild(bodyNode);
+
+    const stopWin: Record<string, unknown> = { innerWidth: 1280, innerHeight: 800, getSelection: () => null };
+    const parsedUrl = new URL(CHAT_URL);
+    runInNewContext(contentJs, {
+      window: stopWin,
+      document: {
+        documentElement: htmlNode,
+        head: htmlNode.children[0]!,
+        body: bodyNode,
+        activeElement: bodyNode,
+        querySelector: (s: string) => htmlNode.querySelector(s),
+        querySelectorAll: (s: string) => htmlNode.querySelectorAll(s),
+        createElement: (t: string) => new StopMockNode(1, t),
+        createElementNS: (_ns: string, t: string) => new StopMockNode(1, t),
+        createTextNode: (t: string) => new StopMockNode(3, "", {}, t),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => true,
+      },
+      location: { href: CHAT_URL, origin: parsedUrl.origin, pathname: parsedUrl.pathname, hostname: parsedUrl.hostname },
+      Node: { TEXT_NODE: 3, ELEMENT_NODE: 1, DOCUMENT_POSITION_FOLLOWING: 4 },
+      NodeFilter: { SHOW_TEXT: 4 },
+      MouseEvent: class { constructor(public type: string, public init?: unknown) {} },
+      PointerEvent: class { constructor(public type: string, public init?: unknown) {} },
+      KeyboardEvent: class { constructor(public type: string, public init?: unknown) {} },
+      getComputedStyle: (n: StopMockNode) => ({
+        display: n.style.display || "block",
+        visibility: "visible",
+        opacity: "1",
+        fontFamily: "sans-serif",
+        color: "rgb(0,0,0)",
+        backgroundColor: "rgb(255,255,255)",
+      }),
+      localStorage: { getItem: () => null, setItem: () => {} },
+      chrome: {
+        runtime: {
+          getManifest: () => ({ version: "1.4.0" }),
+          onMessage: { addListener: () => {}, removeListener: () => {} },
+          sendMessage: async () => ({ ok: true }),
+        },
+      },
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+    });
+
+    const stopBridge = stopWin.__orbisGeminiWebBridge as { stopGeneration: (ms?: number) => Promise<boolean>; dispose: () => void };
+    await expect(stopBridge.stopGeneration(1500)).resolves.toBe(true);
+    expect(stopClicked).toBe(true);
+    expect(generating).toBe(false);
+    expect(clicks).toEqual(["primary-stop", "confirm-stop"]);
+    stopBridge.dispose();
+  });
 });

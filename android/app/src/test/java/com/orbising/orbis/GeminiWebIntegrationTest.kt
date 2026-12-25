@@ -140,4 +140,60 @@ class GeminiWebIntegrationTest {
         val appended = appendGeminiWebMcpMention("请排查构建失败", "Orbis Studio Mac")
         assertEquals("请排查构建失败 @Orbis Studio Mac ", appended.text)
     }
+
+    @Test fun onlineIdleGeminiWebSessionAllowsArchiveWhileRunningBlocks() = kotlinx.coroutines.runBlocking {
+        val sessionId = "gemini-web:11111111-2222-4333-8444-555555555555"
+        val entry = SessionCatalogEntry(
+            sessionId = sessionId,
+            name = "Gemini 任务",
+            cwd = "/repo/app",
+            createdAt = 100L,
+            modifiedAt = 200L,
+            messageCount = 2,
+            agentKind = GEMINI_WEB_KIND,
+            archived = false,
+        )
+        val idleRuntime = RuntimeSummary(
+            runtimeId = sessionId,
+            name = "Gemini 任务",
+            cwd = "/repo/app",
+            status = "idle",
+            sessionId = sessionId,
+            agentKind = GEMINI_WEB_KIND,
+        )
+        val idleState = RemoteState(
+            hostId = "host-1",
+            hostName = "Orbis Studio",
+            e2eReady = true,
+            connection = RelayConnection.ONLINE,
+            geminiWebNegotiated = true,
+            sessions = mapOf(sessionId to entry),
+            runtimes = mapOf(sessionId to idleRuntime),
+        )
+        val idleRow = DrawerCatalogWorker().resolve(
+            DrawerCatalogRequest(
+                state = idleState,
+                language = AppLanguage.Chinese,
+                filter = DrawerCatalogFilter("all", false, CURRENT_CODEX_PROVIDER, null, null, ""),
+            ),
+        ).content.sessions.single { it.sessionId == sessionId }
+        assertNull(drawerArchiveUnavailableReason(idleRow, idleState))
+
+        val runningState = idleState.copy(
+            runtimes = mapOf(sessionId to idleRuntime.copy(status = "running")),
+        )
+        val runningRow = DrawerCatalogWorker().resolve(
+            DrawerCatalogRequest(
+                state = runningState,
+                language = AppLanguage.Chinese,
+                filter = DrawerCatalogFilter("all", false, CURRENT_CODEX_PROVIDER, null, null, ""),
+            ),
+        ).content.sessions.single { it.sessionId == sessionId }
+        assertEquals(L10n.tr("等待任务完成后归档"), drawerArchiveUnavailableReason(runningRow, runningState))
+
+        // Running composer allows sending non-blank text (interrupt-and-insert) and shows Abort only when blank
+        assertEquals(ComposerAction.Abort, composerAction(isWorking = true, input = "", hasAttachments = false))
+        assertEquals(ComposerAction.Send, composerAction(isWorking = true, input = "打断并插入新消息", hasAttachments = false))
+        assertEquals(ComposerAction.Send, composerAction(isWorking = true, input = "", hasAttachments = true))
+    }
 }

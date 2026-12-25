@@ -1731,6 +1731,11 @@ export class HostService {
     if (this.#toolContentStore) runtime.setToolContentStore(this.#toolContentStore, this.#identity.hostId);
     runtime.setEventSink((event, id) => { if (isCurrent() && this.#geminiWeb === runtime) this.#publishRuntimeEvent(id, event); });
     runtime.onCatalogChange = () => { if (isCurrent() && this.#geminiWeb === runtime) this.#invalidateCatalog(); };
+    runtime.onArchiveChange = (sessionId, archived) => {
+      if (!isCurrent() || this.#geminiWeb !== runtime) return;
+      this.#invalidateCatalog();
+      this.#publishSessionArchive(runtime, sessionId, archived);
+    };
     runtime.onMetadataChange = metadata => {
       if (!isCurrent() || this.#geminiWeb !== runtime) return;
       const { runtimeId, sessionId } = metadata;
@@ -3842,14 +3847,14 @@ export class HostService {
         seen.add(entry.runtimeId);
         const claudeProc = backend.kind === "claude" ? claudeProcesses.get(entry.runtimeId) : undefined;
         const piPid = backend.kind === "pi" ? this.#loopback?.runtimePid(entry.runtimeId) : undefined;
-        const canCloseSession = !sharedViewBackend(backend.kind) && (
+        const canCloseSession = backend.kind === GEMINI_WEB_KIND || (!sharedViewBackend(backend.kind) && (
           backend.kind === "pi"
           || (backend.kind === "claude" && claudeProc !== undefined)
           || backend.kind === AGY_KIND
           || backend.kind === "codex"
           || backend.kind === "dsh"
           || backend.kind === KIMI_KIND
-        );
+        ));
         result.push({
           runtimeId: entry.runtimeId,
           sessionId: entry.sessionId ?? null,
@@ -4206,7 +4211,7 @@ export class HostService {
     if (target.agentKind === "pi") {
       return this.#loopback?.sendCommand(target.runtimeId, randomUUID(), { type: "slash.execute", name: "quit", args: "" }) ?? false;
     }
-    if (sharedViewBackend(target.agentKind)) return false;
+    if (sharedViewBackend(target.agentKind) && target.agentKind !== GEMINI_WEB_KIND) return false;
     const backend = this.#backends.find(candidate => candidate.kind === target.agentKind && candidate.isReady() && candidate.ownsRuntime(target.runtimeId));
     if (!backend) return false;
     if (target.agentKind === AGY_KIND && target.sessionId) {
@@ -8054,7 +8059,7 @@ export class HostService {
     const manager = this.#options.botManager;
     const backend = this.#backends.find(b => b.kind === agentKind);
     // Only these adapters can recheck native identity and busy state at the write boundary.
-    if (!manager || !(backend instanceof PiBackend || backend instanceof ClaudeBackend || backend instanceof CodexRuntime)) {
+    if (!manager || !backend || !(backend instanceof PiBackend || backend instanceof ClaudeBackend || backend instanceof CodexRuntime || backend.kind === GEMINI_WEB_KIND)) {
       return skip("后端不支持安全核验归档");
     }
     if (isBotRuntimeId(sessionId) || isCodexHistoryId(sessionId as unknown)) return skip("不是普通会话目录身份");

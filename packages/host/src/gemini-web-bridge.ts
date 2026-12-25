@@ -479,6 +479,7 @@ export class GeminiWebBridge {
         const sessionId = text(body.sessionId, 128);
         const title = text(body.title, 256);
         const createNewInCwd = typeof body.createNewInCwd === "boolean" ? body.createNewInCwd : undefined;
+        const archived = typeof body.archived === "boolean" ? body.archived : undefined;
         const snapshot = await this.#options.onUpdateWebContext({
           ...(chatUrl !== undefined ? { chatUrl } : {}),
           ...(cwd !== undefined ? { cwd } : {}),
@@ -487,6 +488,7 @@ export class GeminiWebBridge {
           ...(sessionId !== undefined ? { sessionId } : {}),
           ...(title !== undefined ? { title } : {}),
           ...(createNewInCwd !== undefined ? { createNewInCwd } : {}),
+          ...(archived !== undefined ? { archived } : {}),
         });
         reply(res, 200, { ok: true, context: snapshot }, origin);
         return;
