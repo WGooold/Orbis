@@ -3350,8 +3350,12 @@ internal fun ChatScreen(
             } else {
             TopAppBar(
                 title = {
+                    val showsSessionConfiguration = runtime?.agentKind == "opencode" ||
+                        runtime?.agentKind == GEMINI_WEB_KIND ||
+                        ((runtime?.agentKind == "dsh" || runtime?.agentKind == "dshDesktop") &&
+                            runtime.permissionManagement?.settings?.any { it.id == "agent-preset" } == true)
                     BoxWithConstraints(Modifier.testTag("session-model-entry").clickable(enabled = runtime != null,
-                        onClickLabel = if (runtime?.agentKind == "opencode") L10n.tr("会话配置") else L10n.tr("模型与深度")) { modelConfigurationOpen = true }) {
+                        onClickLabel = if (showsSessionConfiguration) L10n.tr("会话配置") else L10n.tr("模型与深度")) { modelConfigurationOpen = true }) {
                         val compactConfiguration = maxWidth < 200.dp * LocalDensity.current.fontScale
                         Column {
                         Row(

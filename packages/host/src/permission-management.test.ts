@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { PermissionManagementSchema } from "@orbis/protocol";
 import { CODEX_PERMISSION_COMMANDS, codexPermissions } from "./codex-permissions.js";
-import { dshPermissionOptions, dshPermissions } from "./dsh-permissions.js";
+import {
+  DSH_AGENT_PRESET_SETTING,
+  dshAgentPresetDisplay,
+  dshAgentPresetOptions,
+  dshDefaultAgentPreset,
+  dshPermissionOptions,
+  dshPermissions,
+  parseDshAgentPresets,
+} from "./dsh-permissions.js";
 import { codexPermissionManagement, dshPermissionManagement } from "./permission-management.js";
 
 const nativeOptions = dshPermissionOptions({ options: [
@@ -112,5 +120,68 @@ describe("DSH permission management projection", () => {
     expect(busy.tone).toBe("problem");
     expect(busy.details).toContain("原生权限配置失败");
     expect(busy.settings.every(setting => setting.disabledReason === "会话配置正在更新或恢复，请稍后重试。")).toBe(true);
+  });
+
+  it("resolves built-in and user-developed DSH agent presets while filtering broken entries", () => {
+    const presets = parseDshAgentPresets({
+      presets: [
+        { id: "standard", order: 1, isDefault: false },
+        { id: "chat", order: 2, isDefault: false },
+        { id: "ptc", order: 3, isDefault: false },
+        { id: "data", order: 4, isDefault: true, name: "数据模式", description: "连接数据库，用自然语言完成数据探索、SQL编写与业务分析。" },
+        { id: "minimal", order: 5, isDefault: false },
+        { id: "cordis", order: 6, isDefault: false },
+        { id: "desktop-control", order: 7, isDefault: false, name: "电脑操控", description: "Windows 桌面操控子智能体" },
+        { id: "broken-custom", order: 8, isDefault: false, name: "异常模式", broken: "Plugin failed to start" },
+      ],
+    });
+    const options = dshAgentPresetOptions(presets)!;
+    expect(options.map(option => [option.value, option.label])).toEqual([
+      ["standard", "标准模式"],
+      ["chat", "聊天模式"],
+      ["ptc", "PTC 模式"],
+      ["data", "数据模式"],
+      ["minimal", "极简模式"],
+      ["cordis", "创造模式"],
+      ["desktop-control", "电脑操控"],
+    ]);
+    expect(options.find(option => option.value === "standard")?.description).toContain("检索、编辑和终端");
+    expect(options.find(option => option.value === "desktop-control")?.description).toBe("Windows 桌面操控子智能体");
+    expect(dshDefaultAgentPreset(presets)).toBe("data");
+
+    // User override on a built-in id that supplies `name` uses the user's display fields verbatim.
+    const overridden = parseDshAgentPresets({ presets: [{ id: "standard", isDefault: true, name: "自定义标准" }] });
+    expect(dshAgentPresetOptions(overridden)).toEqual([{ value: "standard", label: "自定义标准" }]);
+
+    // Recorded session using an uninstalled or broken custom preset still displays cleanly.
+    expect(dshAgentPresetDisplay(presets, "broken-custom")).toMatchObject({ label: "异常模式", broken: "Plugin failed to start" });
+    expect(dshAgentPresetDisplay(presets, "uninstalled-preset")).toEqual({ label: "uninstalled-preset" });
+
+    const editable = dshPermissionManagement(
+      { sandbox: "workspace-write", approvalPolicy: "ask", profile: "workspace-write" },
+      nativeOptions,
+      false,
+      { options, currentValue: "desktop-control", currentLabel: "电脑操控", selectable: true, running: false },
+    )!;
+    expect(editable.summary).toBe("电脑操控 · 工作区可写，工作区可写，需要时询问");
+    expect(editable.details).toContain("会话模式：电脑操控。");
+    expect(editable.settings.map(setting => [setting.id, setting.currentValue, setting.disabledReason])).toEqual([
+      [DSH_AGENT_PRESET_SETTING, "desktop-control", undefined],
+      ["permission-preset", "workspace-write", undefined],
+    ]);
+    expect(PermissionManagementSchema.parse(editable)).toEqual(editable);
+
+    const locked = dshPermissionManagement(
+      { sandbox: "workspace-write", approvalPolicy: "ask", profile: "workspace-write" },
+      nativeOptions,
+      false,
+      { options, currentValue: "uninstalled-preset", currentLabel: "旧自定义模式", selectable: false, running: false },
+    )!;
+    const lockedSetting = locked.settings.find(setting => setting.id === DSH_AGENT_PRESET_SETTING)!;
+    expect(lockedSetting.currentValue).toBe("uninstalled-preset");
+    expect(lockedSetting.disabledReason).toContain("会话模式已固定");
+    expect(lockedSetting.options.some(option => option.value === "uninstalled-preset")).toBe(true);
+    // Permission preset remains editable even after agentPreset locks on turn 1.
+    expect(locked.settings.find(setting => setting.id === "permission-preset")?.disabledReason).toBeUndefined();
   });
 });

@@ -14,11 +14,20 @@ import {
   type TurnConfiguration,
 } from "@orbis/protocol";
 import type { AgentActivateTarget, AgentActivateContext, AgentBackend, BackendActivation, CommandDispatch } from "./agent-backend.js";
-import { DshWebClient, DshWebUnconfirmedError, type DshWebConnection, type DshWebEvent, type DshWebTransportDiagnostic } from "./dsh-web-client.js";
+import { DshWebClient, DshWebRemoteError, DshWebUnconfirmedError, type DshWebConnection, type DshWebEvent, type DshWebTransportDiagnostic } from "./dsh-web-client.js";
 import { dshErrorText, dshWebEntries, dshWebEntryId, dshWebEntryText, dshWebIsUserMessage, dshWebMessage, dshWebTreeOptions, type DshStreamDecoder, type DshWebLogEvent } from "./dsh-web-history.js";
 import { dshMediaContent } from "./dsh-history.js";
 import { localHostname } from "./sessions.js";
-import { dshPermissionOptions, dshPermissions } from "./dsh-permissions.js";
+import {
+  DSH_AGENT_PRESET_SETTING,
+  dshAgentPresetDisplay,
+  dshAgentPresetOptions,
+  dshDefaultAgentPreset,
+  dshPermissionOptions,
+  dshPermissions,
+  parseDshAgentPresets,
+  type DshAgentPresetView,
+} from "./dsh-permissions.js";
 import { dshUserQuestionInteraction, dshUserQuestionAnswer } from "./dsh-user-questions.js";
 import { dshPermissionManagement } from "./permission-management.js";
 import { ActivationError } from "./spawner.js";
@@ -56,6 +65,13 @@ export const DSH_WEB_FLAVOR: DshFlavor = { kind: "dsh", prefix: "dsh:", product:
 export const DSH_DESKTOP_FLAVOR: DshFlavor = { kind: "dshDesktop", prefix: "dsh-desktop:", product: "DeepSeek Desktop", runtimeName: "DeepSeek Harness Desktop", managesProvider: false };
 const textOf = (value: unknown): string => value instanceof Error ? value.message : String(value);
 const wire = (value: unknown): string => JSON.stringify(value);
+const remoteErrorCode = (error: unknown): string | undefined =>
+  error instanceof DshWebRemoteError ? error.code
+    : typeof (error as { code?: unknown })?.code === "string" ? String((error as { code?: unknown }).code) : undefined;
+const isAgentPresetsUnavailable = (error: unknown): boolean =>
+  remoteErrorCode(error) === "gateway/invocation-unavailable" || /HTTP 404\b|invocation-unavailable/i.test(textOf(error));
+const isAgentLookupNotFound = (error: unknown): boolean =>
+  remoteErrorCode(error) === "gateway/lookup-not-found" || /lookup-not-found/i.test(textOf(error));
 const webEntrySeq = (entryId: string): number => {
   const suffix = /:web:(\d+)$/.exec(entryId)?.[1];
   const seq = suffix === undefined ? Number.MAX_SAFE_INTEGER : Number(suffix);
@@ -109,7 +125,9 @@ type WebSession = {
   permissionProfile?: string; permissionSandbox?: string; permissionApproval?: string;
   permissionSeq: number; permissionSandboxSeq: number; permissionApprovalSeq: number; permissionGeneration: number;
   permissionBusy: boolean; permissionOptions: ReturnType<typeof dshPermissionOptions>;
-  configurationUnconfirmed?: { model?: string; thinking?: string; permission?: string };
+  agentPreset?: string | null; agentPresetComposed?: string | null; agentPresetSelectable?: boolean;
+  agentPresetSeq: number; agentPresetSelectableSeq: number; agentPresetGeneration: number;
+  configurationUnconfirmed?: { model?: string; thinking?: string; permission?: string; agentPreset?: string };
   queue: Map<string, { itemId: string; text: string; delivery: "steer" | "followUp" }>;
   deliverySeq: number; deliveryGeneration: number;
   activity: Extract<RuntimeEvent, { type: "execution.activity" }>;
@@ -210,6 +228,7 @@ export class DshWebRuntime implements AgentBackend {
   readonly #sessions = new Map<string, WebSession>();
   readonly #activating = new Map<string, Promise<BackendActivation>>();
   readonly #approvals = new Map<string, Approval>();
+  #agentPresets: DshAgentPresetView[] = [];
   #ready = true;
   #controlUnsubscribe: (() => void) | undefined;
   #controlRetry: NodeJS.Timeout | undefined;
@@ -289,19 +308,26 @@ export class DshWebRuntime implements AgentBackend {
             this.#permissionProjection(session, baseline);
             this.#deliveryProjection(session, baseline);
             this.#modelSelectionProjection(session, baseline);
+            this.#agentPresetProjection(session, baseline);
           }
         }
       } else if (frame.type === "projection" && typeof frame.sessionId === "string") {
         // Newer DSH publishes all projection replacements from one committed event together.
         const changes = Array.isArray(frame.changes) ? frame.changes.map(object) : [{ key: frame.key, val: frame.value }];
-        const taskChange = changes.find(change => change.key === "subagentCatalog");
-        if (taskChange) this.#discovery.taskControlUpdate(frame.sessionId, { asOfSeq: frame.seq, values: { subagentCatalog: taskChange.val } });
-        const baseline = { asOfSeq: frame.seq, values: { [String(frame.key)]: frame.value } };
-        if (frame.key === "title") this.#titleProjection(frame.sessionId, baseline);
+        const values: Obj = {};
+        for (const change of changes) {
+          if (typeof change.key === "string") values[change.key] = "val" in change ? change.val : change.value;
+        }
+        const baseline = { asOfSeq: frame.seq, values };
+        if ("subagentCatalog" in values) this.#discovery.taskControlUpdate(frame.sessionId, { asOfSeq: frame.seq, values: { subagentCatalog: values.subagentCatalog } });
+        if ("title" in values) this.#titleProjection(frame.sessionId, baseline);
         const session = this.#sessions.get(this.#publicId(frame.sessionId));
-        if (session && frame.key === "permissions") this.#permissionProjection(session, baseline);
-        if (session && frame.key === "inbox") this.#deliveryProjection(session, baseline);
-        if (session && frame.key === "modelSelection") this.#modelSelectionProjection(session, baseline);
+        if (session) {
+          if ("permissions" in values) this.#permissionProjection(session, baseline);
+          if ("inbox" in values) this.#deliveryProjection(session, baseline);
+          if ("modelSelection" in values) this.#modelSelectionProjection(session, baseline);
+          if ("agentPreset" in values || "agentPresetSelectable" in values) this.#agentPresetProjection(session, baseline);
+        }
       }
     }, () => {
       this.#controlUnsubscribe?.(); this.#controlUnsubscribe = undefined;
@@ -314,6 +340,7 @@ export class DshWebRuntime implements AgentBackend {
   announce(): void {
     for (const session of this.#sessions.values()) {
       void this.#loadModelCatalog(session);
+      void this.#loadAgentPresets(session);
       session.notifications.announce();
       this.#publishMetadata(session, true);
       this.#publishTasks(session, true);
@@ -332,6 +359,7 @@ export class DshWebRuntime implements AgentBackend {
     if (codes.has("dsh.skills")) void this.#loadSkills(session);
     if (codes.has("dsh.models")) void this.#loadModelCatalog(session);
     if (codes.has("dsh.permissions")) void this.#loadPermissions(session);
+    if (codes.has("dsh.agent-presets")) void this.#loadAgentPresets(session);
     if (codes.has("dsh.recovery") && !session.following) this.#discovery.retry();
   }
   ownsRuntime(runtimeId: string): boolean { return this.#sessions.has(runtimeId); }
@@ -456,15 +484,23 @@ export class DshWebRuntime implements AgentBackend {
   }
   async #activate(target: AgentActivateTarget, context?: AgentActivateContext): Promise<BackendActivation> {
     let id: string; let cwd: string; let title: string | undefined; let createdAt = Date.now();
+    const requestedPreset = context?.configuration?.permissions?.[DSH_AGENT_PRESET_SETTING];
+    let createdWithAgentPreset = false;
     if (target.type === "new") {
       cwd = target.cwd;
       if (!isAbsolute(cwd) || !(await stat(cwd).then(info => info.isDirectory(), () => false))) throw new ActivationError("cwd_missing", "请选择存在的绝对目录");
       await this.#prepareModelCatalog(context?.deviceId !== "host:bot");
       const workspaceId = await this.#ensureWorkspace(cwd);
       context?.requireCurrent?.();
-      const created = object(await this.#client.request("session/create", { request: { workspaceId } }));
+      const created = object(await this.#client.request("session/create", { request: {
+        workspaceId,
+        ...(requestedPreset === undefined ? {} : { agentPreset: requestedPreset }),
+      } }));
       id = typeof created.sessionId === "string" ? created.sessionId : "";
       if (!id) throw new Error(`${this.#flavor.product} 没有返回会话 ID`);
+      if (requestedPreset !== undefined && typeof created.agentPreset === "string" && created.agentPreset !== requestedPreset)
+        throw new Error("DeepSeek 未确认所选会话模式，首句未发送");
+      createdWithAgentPreset = requestedPreset !== undefined;
       await context?.onCreated?.({ sessionId: this.#publicId(id), spawnMode: "headless" });
 
     } else {
@@ -476,19 +512,58 @@ export class DshWebRuntime implements AgentBackend {
       const workspaceId = await this.#ensureWorkspace(cwd);
       await this.#client.request("session/create", { request: { sessionId: id, workspaceId } });
     }
-    const selected = context?.configuration && await this.#configureLaunch(id, context.configuration, context.requireCurrent);
+    const selected = context?.configuration && await this.#configureLaunch(id, context.configuration, context.requireCurrent, {
+      createdWithAgentPreset,
+      isNewSession: target.type === "new",
+      hasLaunchId: context.launchId !== undefined,
+    });
     if (!this.#ready) throw new ActivationError("agent_unsupported", `${this.#flavor.product} 已断开`);
     this.#detached.delete(id);
     // 重新打开一个刚 detach 的会话时，#sessions 里已经没有它；用发现流保存的原生 running，
     // 否则手机在下一帧状态通知到达前会把它显示成「空闲」。
     this.#attach({ sessionId: id, cwd, createdAt, ...(title === undefined ? {} : { title }), running: this.#sessions.get(this.#publicId(id))?.running ?? this.#running.get(id) ?? false });
     const session = this.#sessions.get(this.#publicId(id));
+    if (target.type === "new" && requestedPreset !== undefined && session && session.agentPresetSeq < 0) {
+      session.agentPreset = requestedPreset;
+      this.#publishMetadata(session);
+      this.#publishCapabilities(session);
+    }
     if (selected && session && session.selectionSeq < 0) this.#applySelection(session, selected);
     return { sessionId: this.#publicId(id), spawnMode: "headless" };
   }
 
-  async #configureLaunch(id: string, values: SessionConfigurationValues, requireCurrent?: () => void): Promise<Obj | undefined> {
+  async #configureLaunch(
+    id: string,
+    values: SessionConfigurationValues,
+    requireCurrent?: () => void,
+    options: { createdWithAgentPreset?: boolean; isNewSession?: boolean; hasLaunchId?: boolean } = {},
+  ): Promise<Obj | undefined> {
     let selected: Obj | undefined;
+    const agentPreset = values.permissions?.[DSH_AGENT_PRESET_SETTING];
+    if (agentPreset !== undefined && !options.createdWithAgentPreset && (options.isNewSession || options.hasLaunchId)) {
+      requireCurrent?.();
+      const baseline = object(await this.#client.request("session/projections", { request: { sessionId: id } }).catch(() => ({})));
+      const projectionValues = object(baseline.values);
+      const recordedPreset = typeof projectionValues.agentPreset === "string" && projectionValues.agentPreset.trim().length > 0
+        ? projectionValues.agentPreset.trim() : undefined;
+      if (recordedPreset !== agentPreset) {
+        if (projectionValues.agentPresetSelectable === false) {
+          throw new Error("DeepSeek 未确认所选会话模式，首句未发送");
+        }
+        try {
+          const committed = await this.#client.request("agentPresets/select", { agentId: id, agentPreset });
+          if (typeof committed === "string" && committed !== agentPreset)
+            throw new Error("DeepSeek 未确认所选会话模式，首句未发送");
+        } catch (error) {
+          if (remoteErrorCode(error) === "agent-preset/locked") {
+            const after = object(object(await this.#client.request("session/projections", { request: { sessionId: id } }).catch(() => ({}))).values);
+            if (after.agentPreset !== agentPreset) throw new Error("DeepSeek 未确认所选会话模式，首句未发送");
+          } else {
+            throw error;
+          }
+        }
+      }
+    }
     if (values.model !== undefined) {
       const chosen = this.#findModel(await dshWebModelCatalog(this.#client), values.model);
       if (!chosen) throw new Error("DeepSeek 模型选项已失效");
@@ -541,11 +616,13 @@ export class DshWebRuntime implements AgentBackend {
         void this.#loadSkills(current);
         void this.#loadModelCatalog(current);
         void this.#loadPermissions(current);
+        void this.#loadAgentPresets(current);
       }
       if (changed) this.#publishMetadata(current);
       return;
     }
     const session: WebSession = { id, cwd: item.cwd, createdAt: item.createdAt, ...(item.title ? { title: item.title } : {}), entries: [], preparer: new SessionSyncPreparer(), skills: [], running: item.running, closing: false, options: [], lastSeq: -1, selectionSeq: -1, permissionSeq: -1, permissionSandboxSeq: -1, permissionApprovalSeq: -1, permissionGeneration: 0, permissionBusy: false, permissionOptions: [],
+      agentPresetSeq: -1, agentPresetSelectableSeq: -1, agentPresetGeneration: 0,
       source: new RecoverableSessionSource(this.#publicId(id), event => {
         if (this.#sessions.get(this.#publicId(id)) === session) this.#sink(event, this.#publicId(id));
       }, { coalesceMs: this.#coalesceMs, publishTools: event => this.#sink(event, this.#publicId(id)) }), sourceCheckedAt: 0,
@@ -564,6 +641,7 @@ export class DshWebRuntime implements AgentBackend {
     void this.#loadSkills(session);
     void this.#loadModelCatalog(session);
     void this.#loadPermissions(session);
+    void this.#loadAgentPresets(session);
   }
 
   #followSession(session: WebSession): void {
@@ -603,7 +681,8 @@ export class DshWebRuntime implements AgentBackend {
         || !command.args.trim() && ["session", "skills", "tree"].includes(command.name));
       const state = { phase: session.running ? "running" as const : "idle" as const, mutating: session.permissionBusy || session.configurationUnconfirmed !== undefined,
         compacting: session.activity.compaction !== "unavailable" && session.activity.compaction.phase === "running" };
-      const configuration = command.type === "permissions.update" || command.type === "slash.execute" && ["model", "thinking", "permission-preset"].includes(command.name);
+      const configuration = command.type === "permissions.update"
+        || command.type === "slash.execute" && ["model", "thinking", "mode", DSH_AGENT_PRESET_SETTING, "permission-preset"].includes(command.name);
       const error = configuration ? configurationMutationError(state)
         : inputMutationError(state, query ? "read" : command.type === "slash.execute" && command.name === "quit" ? "close" : "write");
       if (error) throw new Error(error);
@@ -618,6 +697,7 @@ export class DshWebRuntime implements AgentBackend {
         if (session.configurationUnconfirmed) {
           const baseline = await this.#client.request("session/projections", { request: { sessionId: session.id } });
           this.#modelSelectionProjection(session, baseline); this.#permissionProjection(session, baseline);
+          this.#agentPresetProjection(session, baseline);
         }
         this.#publishTasks(session, true);
         this.#emit(session, structuredClone(session.activity));
@@ -655,6 +735,10 @@ export class DshWebRuntime implements AgentBackend {
         this.#cancelSessionApprovals(session, "cancelled"); break;
       case "interaction.respond": await this.#respondInteraction(session, command); break;
       case "permissions.update":
+        if (command.settingId === DSH_AGENT_PRESET_SETTING) {
+          await this.#slash(session, command.value, "mode");
+          break;
+        }
         if (command.settingId !== "permission-preset") throw new Error("权限设置不可用，请刷新会话");
         await this.#slash(session, command.value, "permission-preset"); break;
       case "slash.execute":
@@ -710,6 +794,10 @@ export class DshWebRuntime implements AgentBackend {
 
   async #slash(session: WebSession, args: string, name: string, messageId?: string): Promise<unknown> {
     if (name === "tree") return await this.#tree(session, args.trim());
+    if (name === "mode" || name === DSH_AGENT_PRESET_SETTING) {
+      await this.#selectAgentPreset(session, args.trim());
+      return;
+    }
     if (name === "permission-preset") {
       if (session.permissionBusy) throw new Error("权限配置正在更新，请稍后重试");
       const selected = args.trim();
@@ -780,6 +868,56 @@ export class DshWebRuntime implements AgentBackend {
       return;
     }
     throw new Error(`不支持的 DSH Web 命令：/${name}`);
+  }
+  async #selectAgentPreset(session: WebSession, selected: string): Promise<void> {
+    if (!selected) throw new Error("请选择要切换的会话模式");
+    if (session.permissionBusy || session.configurationUnconfirmed) throw new Error("会话配置正在更新或核对，请稍后重试");
+    if (session.running) throw new Error("会话正在执行任务，请等待当前轮次结束后再切换会话模式");
+    if (session.agentPresetSelectable === false) throw new Error("当前会话已开始对话，会话模式已固定；如需使用其他模式请新建会话");
+    let options = dshAgentPresetOptions(this.#agentPresets) ?? [];
+    if (!options.some(option => option.value === selected)) {
+      await this.#listAgentPresets();
+      options = dshAgentPresetOptions(this.#agentPresets) ?? [];
+    }
+    if (!options.some(option => option.value === selected)) throw new Error("所选会话模式不可用，请刷新会话后重试");
+    session.permissionBusy = true;
+    this.#publishMetadata(session);
+    this.#publishCapabilities(session);
+    try {
+      let committed: unknown;
+      try {
+        committed = await this.#client.request("agentPresets/select", { agentId: session.id, agentPreset: selected });
+      } catch (error) {
+        if (!isAgentLookupNotFound(error)) throw error;
+        const workspaceId = await this.#ensureWorkspace(session.cwd);
+        await this.#client.request("session/create", { request: { sessionId: session.id, workspaceId } });
+        committed = await this.#client.request("agentPresets/select", { agentId: session.id, agentPreset: selected });
+      }
+      if (typeof committed === "string" && committed !== selected) throw new Error("DeepSeek 未确认所选会话模式");
+      const baseline = await this.#client.request("session/projections", { request: { sessionId: session.id } });
+      this.#agentPresetProjection(session, baseline);
+      if (session.agentPreset !== selected && committed === selected) session.agentPreset = selected;
+      if (this.#effectiveAgentPreset(session) !== selected) throw new Error("会话模式尚未确认，请检查当前配置后重试");
+      void this.#loadSkills(session);
+    } catch (error) {
+      if (remoteErrorCode(error) === "agent-preset/locked") {
+        session.agentPresetSelectable = false;
+        throw new Error("当前会话已开始对话，会话模式已固定；如需使用其他模式请新建会话");
+      }
+      if (remoteErrorCode(error) === "agent-preset/not-found" || remoteErrorCode(error) === "agent-preset/invalid") {
+        void this.#loadAgentPresets(session);
+        throw new Error("所选会话模式不可用，请刷新会话后重试");
+      }
+      if (error instanceof DshWebUnconfirmedError) {
+        session.configurationUnconfirmed = { ...(session.configurationUnconfirmed ?? {}), agentPreset: selected };
+        throw new DshWebUnconfirmedError("会话模式尚未确认，请刷新核对；后续消息已暂停");
+      }
+      throw error;
+    } finally {
+      session.permissionBusy = false;
+      this.#publishMetadata(session);
+      this.#publishCapabilities(session);
+    }
   }
   async #changeSelection(session: WebSession, selected: ModelSelection): Promise<Obj> {
     if (session.permissionBusy || session.configurationUnconfirmed) throw new Error("会话配置正在更新或核对");
@@ -875,7 +1013,18 @@ export class DshWebRuntime implements AgentBackend {
   #event(event: DshWebEvent): void {
     if (!this.#ready) return;
     if (event.type === "emit") {
-      if (event.event === "permission-presets/catalog-changed") for (const session of this.#sessions.values()) void this.#loadPermissions(session);
+      if (event.event === "permission-presets/catalog-changed") {
+        for (const session of this.#sessions.values()) {
+          void this.#loadPermissions(session);
+          void this.#loadAgentPresets(session);
+        }
+      } else if (
+        event.event === "agent-preset/selected" ||
+        event.event === "agent-presets/changed" ||
+        event.event === "settings/document-updated"
+      ) {
+        for (const session of this.#sessions.values()) void this.#loadAgentPresets(session);
+      }
       this.#discovery.event(event); return;
     }
     if (event.type === "cancel") { this.#cancelApproval(event.eventId, "cancelled"); return; }
@@ -977,10 +1126,14 @@ export class DshWebRuntime implements AgentBackend {
         delete session.followSnapshotPending;
         return;
       }
+      if (typeof header.agentPreset === "string" && header.agentPreset.trim().length > 0 && session.agentPresetSeq < 0) {
+        session.agentPreset = header.agentPreset.trim();
+      }
       this.#titleProjection(session.id, frame.projections, true);
       this.#permissionProjection(session, frame.projections);
       this.#deliveryProjection(session, frame.projections);
       this.#modelSelectionProjection(session, frame.projections);
+      this.#agentPresetProjection(session, frame.projections);
       for (const event of events) this.#permissionEvent(session, event);
       this.#rememberTools(session, events);
       const snapshotEntries = this.#toolEntries(session, events);
@@ -1235,10 +1388,15 @@ export class DshWebRuntime implements AgentBackend {
       delete session.fileChangeAnchor;
       delete session.currentTurnConfiguration;
       session.running = true;
+      if (typeof session.agentPreset === "string" && session.agentPreset.length > 0 && event.seq > session.agentPresetSelectableSeq) {
+        session.agentPresetSelectable = false;
+        session.agentPresetSelectableSeq = event.seq;
+      }
       session.turnId = dshWebEntryId(session.id, event.seq);
       session.turnStartedAt = event.time;
       session.source.setAvailability(true, true);
       this.#emit(session, { type: "turn.started", turnId: session.turnId, startedAt: event.time, ...(typeof data.turn === "number" ? { turnIndex: data.turn } : {}) });
+      this.#publishCapabilities(session);
     }
     if (event.type === "request/header") this.#requestConfiguration(session, data);
     if (event.type === "tool/result") {
@@ -1262,6 +1420,7 @@ export class DshWebRuntime implements AgentBackend {
       const outcome = reason === "completed" ? "completed" : reason === "error" ? "failed"
         : reason === "cancelled" || reason === "aborted" ? "cancelled" : "unknown";
       this.#emit(session, { type: "turn.finished", turnId, startedAt, durationMs: Math.max(0, event.time - startedAt), outcome, ...(session.fileChangeAnchor ? { persistedMessageId: session.fileChangeAnchor } : {}), ...(typeof data.turn === "number" ? { turnIndex: data.turn } : {}), ...(persistedMessages.length ? { persistedMessages } : {}) });
+      this.#publishCapabilities(session);
     }
     if (existing) this.#emit(session, { type: "message.finished", message: existing });
     this.#publishMetadata(session);
@@ -1403,7 +1562,7 @@ export class DshWebRuntime implements AgentBackend {
       ++session.followGeneration;
       session.source.setAvailability(false, false);
       session.sourceCheckedAt = 0;
-      ++session.skillsGeneration; ++session.modelGeneration; ++session.permissionGeneration;
+      ++session.skillsGeneration; ++session.modelGeneration; ++session.permissionGeneration; ++session.agentPresetGeneration;
       // Keep a pending source check, but reopen its follow only after discovery
       // verifies native membership and the fresh archive baseline (ADR-0020).
       session.notifications.upsert({ code: "dsh.recovery", occurrenceId: "follow", scope: {}, severity: "info", lifecycle: "condition", message: `${this.#flavor.product} 已重连，会话流正在恢复` });
@@ -1466,14 +1625,67 @@ export class DshWebRuntime implements AgentBackend {
     this.#publishMetadata(session);
     if (previous?.provider !== next.provider || previous?.model !== next.model) this.#publishCapabilities(session);
   }
+  #effectiveAgentPreset(session: WebSession): string | undefined {
+    return typeof session.agentPreset === "string" && session.agentPreset.length > 0 ? session.agentPreset
+      : typeof session.agentPresetComposed === "string" && session.agentPresetComposed.length > 0 ? session.agentPresetComposed : undefined;
+  }
+  #agentPresetProjection(session: WebSession, raw: unknown): void {
+    const baseline = object(raw);
+    const seq = baseline.asOfSeq;
+    if (!Number.isSafeInteger(seq)) return;
+    const values = object(baseline.values);
+    const previous = this.#effectiveAgentPreset(session);
+    const hadPreset = session.agentPreset !== undefined || session.agentPresetComposed !== undefined;
+    let changed = false;
+    if ("agentPreset" in values && Number(seq) >= session.agentPresetSeq) {
+      const value = values.agentPreset;
+      if (typeof value === "string" && value.trim().length > 0) {
+        const trimmed = value.trim();
+        session.agentPresetSeq = Number(seq);
+        if (session.agentPreset !== trimmed) { session.agentPreset = trimmed; changed = true; }
+      } else if (value === null) {
+        session.agentPresetSeq = Number(seq);
+        if (session.agentPreset !== null) { session.agentPreset = null; changed = true; }
+      }
+    }
+    if ("agentPresetSelectable" in values && typeof values.agentPresetSelectable === "boolean" && Number(seq) >= session.agentPresetSelectableSeq) {
+      session.agentPresetSelectableSeq = Number(seq);
+      if (session.agentPresetSelectable !== values.agentPresetSelectable) {
+        session.agentPresetSelectable = values.agentPresetSelectable;
+        changed = true;
+      }
+    }
+    this.#confirmPendingConfiguration(session);
+    if (!changed) return;
+    const next = this.#effectiveAgentPreset(session);
+    if (hadPreset && next !== undefined && next !== previous) void this.#loadSkills(session);
+    this.#publishMetadata(session);
+    this.#publishCapabilities(session);
+  }
   #permissionMetadata(session: WebSession): Pick<RuntimeMetadata, "permissionManagement"> {
-    const management = dshPermissionManagement(dshPermissions(session.permissionProfile, session.permissionSandbox, session.permissionApproval), session.permissionOptions ?? [], session.permissionBusy || session.configurationUnconfirmed !== undefined);
+    const presetOptions = dshAgentPresetOptions(this.#agentPresets) ?? [];
+    const currentPreset = this.#effectiveAgentPreset(session);
+    const presetDisplay = dshAgentPresetDisplay(this.#agentPresets, currentPreset);
+    const management = dshPermissionManagement(
+      dshPermissions(session.permissionProfile, session.permissionSandbox, session.permissionApproval),
+      session.permissionOptions ?? [],
+      session.permissionBusy || session.configurationUnconfirmed !== undefined,
+      presetOptions.length > 0 || currentPreset !== undefined ? {
+        options: presetOptions,
+        ...(currentPreset === undefined ? {} : { currentValue: currentPreset }),
+        ...(presetDisplay?.label === undefined ? {} : { currentLabel: presetDisplay.label }),
+        ...(presetDisplay?.description === undefined ? {} : { currentDescription: presetDisplay.description }),
+        ...(session.agentPresetSelectable === undefined ? {} : { selectable: session.agentPresetSelectable }),
+        running: session.running,
+      } : undefined,
+    );
     return management ? { permissionManagement: management } : {};
   }
   #confirmPendingConfiguration(session: WebSession): void {
     const pending = session.configurationUnconfirmed; if (!pending) return;
     const selected = this.#selection(session);
     if ((pending.permission === undefined || pending.permission === session.permissionProfile)
+      && (pending.agentPreset === undefined || pending.agentPreset === this.#effectiveAgentPreset(session))
       && (pending.model === undefined || pending.model === JSON.stringify([selected?.provider, selected?.model]))
       && (pending.thinking === undefined || pending.thinking === selected?.reasoningEffort)) delete session.configurationUnconfirmed;
   }
@@ -1586,6 +1798,26 @@ export class DshWebRuntime implements AgentBackend {
       this.#titleProjection(session.id, { asOfSeq: event.seq, values: { title: data.title } });
       return;
     }
+    if (event.type === "agent-preset/selected") {
+      const preset = typeof data.agentPreset === "string" && data.agentPreset.trim().length > 0 ? data.agentPreset.trim() : undefined;
+      if (!preset || event.seq <= session.agentPresetSeq) return;
+      const previous = this.#effectiveAgentPreset(session);
+      const hadPreset = session.agentPreset !== undefined || session.agentPresetComposed !== undefined;
+      session.agentPresetSeq = event.seq;
+      session.agentPreset = preset;
+      this.#confirmPendingConfiguration(session);
+      if (hadPreset && previous !== preset) void this.#loadSkills(session);
+      this.#publishMetadata(session);
+      this.#publishCapabilities(session);
+      return;
+    }
+    if (event.type === "turn/start" && typeof session.agentPreset === "string" && session.agentPreset.length > 0 && event.seq > session.agentPresetSelectableSeq) {
+      session.agentPresetSelectable = false;
+      session.agentPresetSelectableSeq = event.seq;
+      this.#publishMetadata(session);
+      this.#publishCapabilities(session);
+      return;
+    }
     if (event.type === "sandbox/mode" && event.seq > session.permissionSandboxSeq && ["read-only", "workspace-write", "danger-full-access"].includes(String(data.mode))) {
       session.permissionSandbox = String(data.mode); session.permissionSandboxSeq = event.seq;
     } else if (event.type === "approval/policy" && event.seq > session.permissionApprovalSeq && ["ask", "never"].includes(String(data.policy))) {
@@ -1593,6 +1825,49 @@ export class DshWebRuntime implements AgentBackend {
     }
     else return;
     this.#publishMetadata(session);
+  }
+  async #listAgentPresets(): Promise<DshAgentPresetView[]> {
+    try {
+      const raw = await this.#client.request("agentPresets/list", {});
+      const presets = parseDshAgentPresets(raw);
+      this.#agentPresets = presets;
+      return presets;
+    } catch (error) {
+      if (isAgentPresetsUnavailable(error)) {
+        this.#agentPresets = [];
+        return [];
+      }
+      throw error;
+    }
+  }
+  async #loadAgentPresets(session: WebSession): Promise<void> {
+    const generation = ++session.agentPresetGeneration;
+    try {
+      const presets = await this.#listAgentPresets();
+      if (session.closing || generation !== session.agentPresetGeneration || this.#sessions.get(this.#publicId(session.id)) !== session) return;
+      if (presets.length > 0) {
+        const baseline = await this.#client.request("session/projections", { request: { sessionId: session.id } });
+        if (session.closing || generation !== session.agentPresetGeneration || this.#sessions.get(this.#publicId(session.id)) !== session) return;
+        this.#agentPresetProjection(session, baseline);
+        if (session.agentPreset === null || session.agentPreset === undefined) {
+          try {
+            const composed = await this.#client.request("agentPresets/composed", { agentId: session.id });
+            if (!session.closing && generation === session.agentPresetGeneration && this.#sessions.get(this.#publicId(session.id)) === session) {
+              session.agentPresetComposed = typeof composed === "string" && composed.trim().length > 0 ? composed.trim() : null;
+            }
+          } catch (error) {
+            if (!isAgentPresetsUnavailable(error) && !isAgentLookupNotFound(error)) throw error;
+          }
+        }
+      }
+      this.#publishMetadata(session);
+      this.#publishCapabilities(session);
+      session.notifications.resolve("dsh.agent-presets");
+    } catch (error) {
+      if (!session.closing && generation === session.agentPresetGeneration && this.#sessions.get(this.#publicId(session.id)) === session) {
+        this.#report(`无法刷新 ${this.#flavor.product} 会话模式：${textOf(error)}`, this.#publicId(session.id), "dsh.agent-presets");
+      }
+    }
   }
   async #loadPermissions(session: WebSession): Promise<void> {
     const generation = ++session.permissionGeneration;
@@ -1635,8 +1910,18 @@ export class DshWebRuntime implements AgentBackend {
     } catch (error) { if (generation === session.modelGeneration && this.#sessions.get(this.#publicId(session.id)) === session) this.#report(`无法读取 ${this.#flavor.product} 模型目录：${textOf(error)}`, this.#publicId(session.id), "dsh.models"); }
   }
   async sessionConfiguration(_cwd?: string, mode?: "session-only"): Promise<SessionConfigurationCatalog> {
-    const catalog = await this.#prepareModelCatalog(mode !== "session-only");
-    const permissions = dshPermissionOptions(await this.#client.request("permissionPresets/catalog", {})) ?? [];
+    const [catalog, permissionCatalog, presets] = await Promise.all([
+      this.#prepareModelCatalog(mode !== "session-only"),
+      this.#client.request("permissionPresets/catalog", {}),
+      this.#listAgentPresets(),
+    ]);
+    const permissions = dshPermissionOptions(permissionCatalog) ?? [];
+    const presetOptions = dshAgentPresetOptions(presets) ?? [];
+    const defaultPreset = dshDefaultAgentPreset(presets);
+    const defaultPermissions: Record<string, string> = {
+      ...(defaultPreset !== undefined && presetOptions.some(item => item.value === defaultPreset)
+        ? { [DSH_AGENT_PRESET_SETTING]: defaultPreset } : {}),
+    };
     const fallback = object(catalog.default);
     const modelValue = typeof fallback.provider === "string" && typeof fallback.model === "string"
       ? JSON.stringify({ provider: fallback.provider, model: fallback.model }) : undefined;
@@ -1651,9 +1936,18 @@ export class DshWebRuntime implements AgentBackend {
       });
     });
     return { binding: createHash("sha256").update(JSON.stringify(catalog.groups ?? [])).digest("hex"),
-      defaults: { ...(modelValue === undefined ? {} : { model: modelValue }),
-        ...(typeof fallback.reasoningEffort === "string" ? { thinking: fallback.reasoningEffort } : {}) }, models,
-      permissions: permissions.length ? [{ id: "permission-preset", label: "权限预设", options: permissions }] : [] };
+      defaults: {
+        ...(modelValue === undefined ? {} : { model: modelValue }),
+        ...(typeof fallback.reasoningEffort === "string" ? { thinking: fallback.reasoningEffort } : {}),
+        ...(Object.keys(defaultPermissions).length ? { permissions: defaultPermissions } : {}),
+      },
+      models,
+      permissions: [
+        ...(presetOptions.length ? [{ id: DSH_AGENT_PRESET_SETTING, label: "会话模式",
+          ...(defaultPreset === undefined ? {} : { currentValue: defaultPreset }),
+          options: presetOptions }] : []),
+        ...(permissions.length ? [{ id: "permission-preset", label: "权限预设", options: permissions }] : []),
+      ] };
   }
 
   #modelInfo(catalog: Obj | undefined, provider: string, id: string): RuntimeMetadata["model"] | undefined {
@@ -1691,11 +1985,14 @@ export class DshWebRuntime implements AgentBackend {
   #capabilities(session?: WebSession): RuntimeCapabilities {
     const modelChoices = session ? this.#modelChoices(session) : [];
     const thinkingChoices = session ? this.#thinkingChoices(session) : [];
+    const presetChoices = session && !session.running && !session.permissionBusy && session.configurationUnconfirmed === undefined && session.agentPresetSelectable !== false
+      ? dshAgentPresetOptions(this.#agentPresets) ?? [] : [];
     const builtin = [
       // 历史与分支：DSH 的原生日志是线性的，「跳分支」就是原生 `session/fork`（新会话），
       // 所以这张树只负责让手机看清每一轮和当前位置。
       ...(session && session.entries.length > 0 ? [{ name: "tree", description: "浏览这段会话的历史，并从某一轮创建分支", source: "builtin" as const,
         argument: { kind: "tree" as const, required: true, options: dshWebTreeOptions(session.entries) } }] : []),
+      ...(presetChoices.length ? [{ name: "mode", description: "会话模式", source: "builtin" as const, argument: { kind: "select" as const, required: true, options: presetChoices } }] : []),
       ...(session?.permissionOptions?.length && session.permissionProfile ? [{ name: "permission-preset", description: "权限配置", source: "builtin" as const, argument: { kind: "select" as const, required: true, options: session.permissionOptions } }] : []),
       { name: "model", description: `${this.#flavor.product} /model`, source: "builtin" as const, ...(modelChoices.length ? { argument: { kind: "select" as const, required: true, options: modelChoices } } : {}) },
       ...(thinkingChoices.length ? [{ name: "thinking", description: `${this.#flavor.product} /thinking`, source: "builtin" as const, argument: { kind: "select" as const, required: true, options: thinkingChoices } }] : []),

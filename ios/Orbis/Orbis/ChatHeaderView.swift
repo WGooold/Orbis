@@ -398,7 +398,7 @@ struct ChatHeaderView: View, Equatable {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(L10n.tr("{0}，{1}，{2}", botChatIdentity?.name ?? agentTitle(kind), facts.displayName, facts.connection == .secured ? runtime.presentationTitle : connectionTitle(facts.connection)))
                 .modifier(ChatTitleDiagnostics(value: [presentation.model, presentation.thinking, presentation.indicator].compactMap { $0 }.joined(separator: " · ")))
-                .accessibilityHint(runtime.agentKind == "opencode" ? L10n.tr("会话配置") : L10n.tr("模型与深度")).accessibilityIdentifier("chat-title")
+                .accessibilityHint((runtime.agentKind == "opencode" || runtime.agentKind == "geminiWeb" || ((runtime.agentKind == "dsh" || runtime.agentKind == "dshDesktop") && runtime.permissionManagement?.settings.contains(where: { $0.id == "agent-preset" }) == true)) ? L10n.tr("会话配置") : L10n.tr("模型与深度")).accessibilityIdentifier("chat-title")
                 .accessibilityAddTraits(.isButton)
         } trailing: {
             if actions.connection.canOpenRemoteDesktop, let onRemoteDesktop {

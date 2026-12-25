@@ -25,8 +25,9 @@ Windows 桌面使用步骤：
 
 1. 在 Agent 页重新检测，确认出现 DeepSeek Harness。
 2. 可选：在设置中勾选「启动 Host 时预启动 DeepSeek Harness」。不勾选时，App 发起 DeepSeek 新建 / 恢复请求后，Host 会按需启动或接入服务；已接入时直接复用。
-3. Android 连接同一 Host 后，选择「新建会话 → DeepSeek」，选择电脑上的工作目录。只有本机 DSH 已安装且 Host 能调用时，DeepSeek 才会作为可启动选项出现。
-4. 使用会话的 `/model` 菜单选择模型；当前模型声明推理档位时，再使用 `/thinking` 菜单切换档位。`/quit` 会先中断该会话正在运行的 turn，再关闭手机当前打开的会话连接并保留历史；浏览器在该会话里开始新一轮工作时会重新接入。需要隐藏会话时，在侧边栏会话菜单使用「归档」。
+3. Android / iOS 连接同一 Host 后，选择「新建会话 → DeepSeek」，选择电脑上的工作目录。只有本机 DSH 已安装且 Host 能调用时，DeepSeek 才会作为可启动选项出现。
+4. 若本机 DSH 提供标准 `@deepseek-ai/dsh-agent-preset-registry` 服务（`agentPresets/list`、`agentPresets/select`、`agentPresets/composed`），新建会话卡片的「会话模式」与权限面板会自动列出全部健康模式——包括内置模式（`标准模式`、`聊天模式`、`PTC 模式`、`极简模式`、`创造模式`）、插件市场模式（如 `数据模式`）以及用户在 `$DSH_HOME/cordis.patch.yml` 或创造模式中自行开发的自定义 `@deepseek-ai/dsh-agent-preset` 模式，并在 `session/create` 时直接写入所选 `agentPreset`。会话尚未发出首轮对话（`agentPresetSelectable = true` 且处于空闲）时，也可通过顶栏「会话配置 → 会话模式」、底部「当前会话权限 → 会话模式」或 `/mode` 实时切换并自动刷新该模式挂载的 skills；首轮对话开始后遵循 DSH 原生锁定语义固定当前模式并只读展示。连接未提供 `agentPresets` 的旧版 DSH 时自动降级隐藏模式项。
+5. 使用会话的 `/model` 菜单选择模型；当前模型声明推理档位时，再使用 `/thinking` 菜单切换档位。`/quit` 会先中断该会话正在运行的 turn，再关闭手机当前打开的会话连接并保留历史；浏览器在该会话里开始新一轮工作时会重新接入。需要隐藏会话时，在侧边栏会话菜单使用「归档」。
 
 已有 Web 服务自动恢复（2026-11-05，源码已实施 / 设备验证中）：预启动关闭时，桌面与 CLI Host 也会立即探测已有服务，此后每次探测完成后 2 秒再查。Host 重启、网页服务晚启动或认证连接终止后，通过当前有效 descriptor / 手动配置的完整链接重新认证并发现正在工作的会话。后台探测不启动缺席服务、不修改供应商凭据、不重发消息或创建会话；未就绪不会假报在线。暂停 Host 后停止探测并清理在途客户端，网页服务继续由其启动方持有。手动服务仍需配置有效完整链接；失效 token 不自动猜测或扫描其他服务。
 

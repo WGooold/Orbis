@@ -77,9 +77,13 @@ struct SessionModelConfigurationView: View {
     var body: some View {
         let presentation = target.owner.sessionModelPresentation(runtime)
         let isGeminiWeb = runtime.agentKind == "geminiWeb"
+        let isDsh = runtime.agentKind == "dsh" || runtime.agentKind == "dshDesktop"
+        let dshPresetSetting = isDsh ? runtime.permissionManagement?.settings.first(where: { $0.id == "agent-preset" }) : nil
+        let dshModeCommand = isDsh && commands.contains(where: { $0.name == "mode" && $0.argument?.kind == "select" })
+        let hasSessionConfigExtras = runtime.agentKind == "opencode" || isGeminiWeb || dshPresetSetting != nil || dshModeCommand
         let geminiTaskLocksThinking = isGeminiWeb && runtime.thinkingLevel == nil && OperationKinds.depthCommand(commands) == nil
         VStack(spacing: 0) {
-            OrbisPageHeader(title: (runtime.agentKind == "opencode" || isGeminiWeb) ? L10n.tr("会话配置") : L10n.tr("模型与深度"), closes: true, back: { dismiss() }) {
+            OrbisPageHeader(title: hasSessionConfigExtras ? L10n.tr("会话配置") : L10n.tr("模型与深度"), closes: true, back: { dismiss() }) {
                 OrbisIconButton(symbol: "info.circle", label: L10n.tr("会话信息")) { diagnosticsOpen = true }
             }
             ScrollView {
@@ -134,13 +138,14 @@ struct SessionModelConfigurationView: View {
                         let confirmedCurrent: String? = {
                             switch command.name {
                             case "agent": return nil
-                            case "mode": return runtime.permissionManagement?.settings.first(where: { $0.id == "geminiWeb.mode" })?.currentValue
+                            case "mode": return runtime.permissionManagement?.settings.first(where: { $0.id == "geminiWeb.mode" || $0.id == "agent-preset" })?.currentValue
                             case "mcp": return runtime.permissionManagement?.settings.first(where: { $0.id == "geminiWeb.mcp" })?.currentValue
                             default: return OperationKinds.confirmedValue(runtime, setting: command.name)
                             }
                         }()
                         ForEach(command.argument?.options ?? []) { option in
-                            OrbisChoiceRow(title: L10n.hostText(option.label), subtitle: "",
+                            OrbisChoiceRow(title: L10n.hostText(option.label),
+                                subtitle: option.description.map { L10n.hostText($0) } ?? "",
                                 selected: confirmedCurrent != nil && confirmedCurrent == option.value) {
                                 select(command.name, option.value)
                             }.disabled(!store.canSend).accessibilityIdentifier("session-config-option-" + option.value)
@@ -150,6 +155,24 @@ struct SessionModelConfigurationView: View {
                         configButton(geminiTaskLocksThinking ? "思考深度（任务模式不支持）" : "思考深度", name: OperationKinds.depthCommand(commands))
                         if isGeminiWeb, commands.contains(where: { $0.name == "mode" && $0.argument?.kind == "select" }) {
                             configButton("执行模式", name: "mode")
+                        }
+                        if isDsh, (dshModeCommand || dshPresetSetting != nil) {
+                            let modeLabel: String? = dshPresetSetting.flatMap { s in
+                                (s.options.first(where: { $0.value == s.currentValue })?.label).map { L10n.hostText($0) } ?? s.currentValue
+                            }
+                            let modeLocked = dshPresetSetting?.disabledReason == "当前会话已开始对话，会话模式已固定；如需使用其他模式请新建会话。"
+                            let modeButtonTitle: String = {
+                                if !dshModeCommand, let modeLabel, modeLocked {
+                                    return L10n.tr("会话模式（{0} · 已固定）", modeLabel)
+                                } else if let modeLabel {
+                                    return L10n.tr("会话模式（{0}）", modeLabel)
+                                } else {
+                                    return L10n.tr("会话模式")
+                                }
+                            }()
+                            OrbisActionButton(title: modeButtonTitle) { setting = "mode" }
+                                .disabled(!store.canSend || !dshModeCommand)
+                                .accessibilityIdentifier("session-config-mode")
                         }
                         if isGeminiWeb, commands.contains(where: { $0.name == "mcp" && $0.argument?.kind == "select" }) {
                             configButton("MCP 附带", name: "mcp")

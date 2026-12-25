@@ -7349,7 +7349,7 @@ export class HostService {
     importTarget?: ExternalImportTarget): void {
     // Owner controls take priority over an in-flight multi-step Bot change.
     if (command.type === "permissions.update" || command.type === "session.close" || command.type === "stop" ||
-        (command.type === "slash.execute" && ["model", "thinking", "effort", "permission-preset", "quit"].includes(command.name))) {
+        (command.type === "slash.execute" && ["model", "thinking", "effort", "mode", "agent-preset", "permission-preset", "quit"].includes(command.name))) {
       this.#workerControls.invalidate(runtimeId);
     }
     const inputScope = this.#agentFacts.scopeOf(runtimeId);
@@ -7821,8 +7821,13 @@ export class HostService {
           delete values.thinking;
           if (chosen?.defaultThinking !== undefined) values.thinking = chosen.defaultThinking;
         }
-        values.permissions = Object.fromEntries(Object.entries(values.permissions).filter(([id, value]) =>
-          catalog.permissions.some(setting => setting.id === id && !setting.disabledReason && setting.options.some(option => option.value === value))));
+        values.permissions = Object.fromEntries(Object.entries(values.permissions).flatMap(([id, value]) => {
+          const setting = catalog.permissions.find(item => item.id === id && !item.disabledReason);
+          if (!setting) return [];
+          if (setting.options.some(option => option.value === value)) return [[id, value]];
+          const fallback = catalog.defaults.permissions?.[id];
+          return fallback !== undefined && setting.options.some(option => option.value === fallback) ? [[id, fallback]] : [];
+        }));
         this.#sendToDevice(deviceId, { type: "session.configuration.result", requestId: message.requestId,
           agentKind: message.agentKind, cwd: message.cwd, binding: catalog.binding, revision: saved.revision, values, catalog });
         return;

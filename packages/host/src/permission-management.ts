@@ -1,8 +1,19 @@
 import type { PermissionManagement, RuntimePermissions } from "@orbis/protocol";
 import { CODEX_PERMISSION_COMMANDS } from "./codex-permissions.js";
+import { DSH_AGENT_PRESET_SETTING } from "./dsh-permissions.js";
 
 type PermissionOption = { value: string; label: string; description?: string | undefined };
+export type DshAgentPresetManagement = {
+  options: PermissionOption[];
+  currentValue?: string | undefined;
+  currentLabel?: string | undefined;
+  currentDescription?: string | undefined;
+  selectable?: boolean | undefined;
+  running?: boolean | undefined;
+};
 const busyReason = "会话配置正在更新或恢复，请稍后重试。";
+const lockedAgentPresetReason = "当前会话已开始对话，会话模式已固定；如需使用其他模式请新建会话。";
+const runningAgentPresetReason = "会话正在执行任务，请等待当前轮次结束后再切换会话模式。";
 const sessionDetails = "这里修改的是当前会话的持久权限设置，不会改变其他会话或新会话默认值。允许一次（once）只批准当前操作，不会修改会话权限。";
 const unknown = (value: string | undefined) => value && value !== "unknown" ? `未知（${value}）` : "未知";
 
@@ -73,9 +84,48 @@ export function codexPermissionManagement(permissions: RuntimePermissions | unde
   };
 }
 
-export function dshPermissionManagement(permissions: RuntimePermissions | undefined, options: PermissionOption[], busy = false): PermissionManagement | undefined {
-  // A native catalogue is the evidence that this backend supports permission management.
-  if (options.length === 0) return undefined;
+export function dshPermissionManagement(
+  permissions: RuntimePermissions | undefined,
+  options: PermissionOption[],
+  busy = false,
+  agentPreset?: DshAgentPresetManagement,
+): PermissionManagement | undefined {
+  const hasAgentPresets = Boolean(agentPreset && (agentPreset.options.length > 0 || agentPreset.currentValue));
+  // A native catalogue is the evidence that this backend supports permission or preset management.
+  if (options.length === 0 && !hasAgentPresets) return undefined;
+  const presetValue = agentPreset?.currentValue;
+  const presetLabel = agentPreset?.currentLabel
+    ?? (presetValue ? agentPreset?.options.find(option => option.value === presetValue)?.label ?? presetValue : undefined);
+  const presetDisabledReason = agentPreset?.selectable === false ? lockedAgentPresetReason
+    : busy ? busyReason
+      : agentPreset?.running ? runningAgentPresetReason : undefined;
+  const presetOptions = agentPreset ? agentPreset.options.map(option => ({ ...option })) : [];
+  if (presetValue && presetDisabledReason && !presetOptions.some(option => option.value === presetValue)) {
+    presetOptions.push({
+      value: presetValue,
+      label: presetLabel ?? presetValue,
+      ...(agentPreset?.currentDescription ? { description: agentPreset.currentDescription } : {}),
+    });
+  }
+  const presetDetails = hasAgentPresets ? [
+    `会话模式：${presetLabel ?? "未记录"}。`,
+    ...(agentPreset?.selectable === false ? [lockedAgentPresetReason] : []),
+  ] : [];
+  const presetSetting = hasAgentPresets && (presetOptions.length > 0 || presetValue) ? [{
+    id: DSH_AGENT_PRESET_SETTING,
+    label: "会话模式",
+    options: presetOptions,
+    ...(presetValue && presetOptions.some(option => option.value === presetValue) ? { currentValue: presetValue } : {}),
+    ...(presetDisabledReason ? { disabledReason: presetDisabledReason } : {}),
+  }] : [];
+  if (options.length === 0) {
+    return {
+      summary: presetLabel ?? "会话模式未确认",
+      details: [...presetDetails, sessionDetails].join("\n"),
+      tone: presetLabel ? "restricted" : "unknown",
+      settings: presetSetting,
+    };
+  }
   const fileScope = scope(permissions, true);
   const approvals: Record<string, { label: string; detail: string }> = {
     ask: { label: "需要时询问", detail: "ask：受限操作会请求审批，单次批准仅适用于当前操作。" },
@@ -86,19 +136,24 @@ export function dshPermissionManagement(permissions: RuntimePermissions | undefi
   const profile = permissions?.profile;
   const profileLabel = profile === "custom" ? "自定义" : options.find(option => option.value === profile)?.label;
   const details = [
+    ...presetDetails,
     `原生权限预设：${profileLabel ?? unknown(profile)}。预设名称只标识配置，实际范围以原生报告的权限事实为准。`,
     fileScope.detail, networkDetail(permissions),
     `审批：${approval?.detail ?? `${unknown(permissions?.approvalPolicy)}；当前审批行为尚未确认。`}`,
     ...rootsDetails(permissions), sessionDetails,
     ...(permissions?.problem ? [`权限问题：${permissions.problem}`] : []),
   ];
+  const baseSummary = permissions?.problem ? "权限配置存在问题" : `${profileLabel ? `${profileLabel}，` : ""}${fileScope.label}，${approval?.label ?? "审批策略未知"}`;
   return {
-    summary: permissions?.problem ? "权限配置存在问题" : `${profileLabel ? `${profileLabel}，` : ""}${fileScope.label}，${approval?.label ?? "审批策略未知"}`,
+    summary: permissions?.problem || !presetLabel ? baseSummary : `${presetLabel} · ${baseSummary}`,
     details: details.join("\n"),
     tone: permissions?.problem ? "problem" : !approval ? "unknown" : fileScope.tone,
-    settings: [{ id: "permission-preset", label: "会话权限预设", options: options.map(option => ({ ...option })),
-      ...(profile && profile !== "unknown" ? { currentValue: profile } : {}),
-      ...(busy ? { disabledReason: busyReason } : {}),
-    }],
+    settings: [
+      ...presetSetting,
+      { id: "permission-preset", label: "会话权限预设", options: options.map(option => ({ ...option })),
+        ...(profile && profile !== "unknown" ? { currentValue: profile } : {}),
+        ...(busy ? { disabledReason: busyReason } : {}),
+      },
+    ],
   };
 }

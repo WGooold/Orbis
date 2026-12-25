@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RuntimeEventSchema, type RuntimeEvent } from "@orbis/protocol";
-import { DshWebUnconfirmedError, type DshWebConnection } from "./dsh-web-client.js";
+import { DshWebRemoteError, DshWebUnconfirmedError, type DshWebConnection } from "./dsh-web-client.js";
 import { DSH_DESKTOP_FLAVOR, DshWebRuntime } from "./dsh-web-runtime.js";
 import { AgentConversationState } from "./agent-conversation-state.js";
 import { AgentStateRegistry, type StateScope } from "./agent-state-registry.js";
@@ -1805,5 +1805,266 @@ describe("DeepSeek Desktop flavor", () => {
     const config = await f.runtime.sessionConfiguration(cwd);
     expect(config.defaults).toMatchObject({ model: JSON.stringify({ provider: "deepseek-official", model: "deepseek-flash" }) });
     expect(f.request).toHaveBeenCalledWith("session/modelCatalog", {});
+  });
+
+  it("discovers standard and user-developed agentPresets, passes agentPreset to session/create, switches live before turn 1, refreshes skills, and locks after turn/start", async () => {
+    const f = discoveryFixture();
+    const cwd = await mkdtemp(join(tmpdir(), "orbis-dsh-presets-")); roots.push(cwd);
+    const inherited = f.request.getMockImplementation()!;
+    let currentPreset: string | null = "standard";
+    let selectable = true;
+    let projectionSeq = 1;
+    const skillsByPreset: Record<string, { name: string; description: string }[]> = {
+      standard: [{ name: "review", description: "Code review" }],
+      data: [{ name: "sql-explore", description: "Explore database tables" }],
+      "desktop-control": [{ name: "win-click", description: "Control Windows desktop" }],
+    };
+    const presetsPayload = {
+      presets: [
+        { id: "standard", order: 1, isDefault: true },
+        { id: "chat", order: 2, isDefault: false },
+        { id: "ptc", order: 3, isDefault: false },
+        { id: "data", order: 4, isDefault: false, name: "数据模式", description: "连接数据库，用自然语言完成数据探索、SQL编写与业务分析。" },
+        { id: "cordis", order: 5, isDefault: false },
+        { id: "desktop-control", order: 6, isDefault: false, name: "电脑操控", description: "Windows 桌面操控子智能体" },
+        { id: "broken-mode", order: 7, isDefault: false, name: "损坏模式", broken: "missing dependency" },
+      ],
+    };
+    f.request.mockImplementation(async (method, args) => {
+      if (method === "models/catalog") {
+        return { default: { provider: "deepseek-official", model: "deepseek-chat" },
+          groups: [{ id: "deepseek-official", name: "DeepSeek", models: [{ id: "deepseek-chat", name: "DeepSeek V4" }] }] };
+      }
+      if (method === "permissionPresets/catalog") {
+        return { options: [{ value: "workspace-write", name: "Workspace" }, { value: "danger-full-access", name: "Full" }] };
+      }
+      if (method === "agentPresets/list") return presetsPayload;
+      if (method === "session/create") {
+        const req = (args as { request?: { agentPreset?: string } })?.request;
+        currentPreset = req?.agentPreset ?? "standard";
+        return { sessionId: "preset-session", agentPreset: currentPreset };
+      }
+      if (method === "agentPresets/select") {
+        if (!selectable) throw new DshWebRemoteError("agent-preset/locked", "Agent preset can no longer be changed for this session.");
+        const target = (args as { agentPreset: string }).agentPreset;
+        currentPreset = target;
+        projectionSeq += 1;
+        return target;
+      }
+      if (method === "session/projections") {
+        return {
+          asOfSeq: projectionSeq,
+          values: {
+            permissions: { currentValue: "workspace-write" },
+            agentPreset: currentPreset,
+            agentPresetSelectable: selectable,
+            inbox: { "next-turn": [], "next-step": [] },
+          },
+        };
+      }
+      if (method === "skills/list") {
+        return { skills: skillsByPreset[currentPreset ?? "standard"] ?? [] };
+      }
+      return inherited(method, args);
+    });
+
+    await f.runtime.start();
+    const config = await f.runtime.sessionConfiguration(cwd);
+    expect(config.defaults.permissions).toEqual({ "agent-preset": "standard" });
+    const presetCatalog = config.permissions.find(item => item.id === "agent-preset")!;
+    expect(presetCatalog.options.map(option => [option.value, option.label])).toEqual([
+      ["standard", "标准模式"],
+      ["chat", "聊天模式"],
+      ["ptc", "PTC 模式"],
+      ["data", "数据模式"],
+      ["cordis", "创造模式"],
+      ["desktop-control", "电脑操控"],
+    ]);
+
+    // Launch a new session directly in a user-developed custom preset ("desktop-control").
+    const activated = await f.runtime.activate({ type: "new", cwd }, {
+      configuration: { permissions: { "agent-preset": "desktop-control" } },
+    });
+    expect(activated).toEqual({ sessionId: "dsh:preset-session", spawnMode: "headless" });
+    expect(f.request).toHaveBeenCalledWith("session/create", {
+      request: { workspaceId: "workspace", agentPreset: "desktop-control" },
+    });
+
+    await vi.waitFor(() => {
+      const entry = f.runtime.directoryEntries()[0];
+      expect(entry?.permissionManagement?.settings.find(s => s.id === "agent-preset")).toMatchObject({
+        currentValue: "desktop-control",
+      });
+    });
+
+    // Switch live before first turn via /mode -> calls agentPresets/select and refreshes skills/list.
+    expect(f.runtime.dispatchCommand("dsh:preset-session", "cmd-mode-1", {
+      type: "slash.execute", name: "mode", args: "data",
+    })).toBe("handled");
+    await vi.waitFor(() => {
+      expect(f.events).toContainEqual(expect.objectContaining({
+        runtimeId: "dsh:preset-session",
+        event: expect.objectContaining({ type: "command.result", commandId: "cmd-mode-1", ok: true, status: "success" }),
+      }));
+    });
+    expect(f.request).toHaveBeenCalledWith("agentPresets/select", { agentId: "preset-session", agentPreset: "data" });
+    await vi.waitFor(() => {
+      const caps = [...f.events].reverse().find(item => item.event.type === "runtime.capabilities")?.event;
+      expect(caps?.type === "runtime.capabilities" && caps.capabilities.commands.some(c => c.name === "sql-explore")).toBe(true);
+    });
+
+    // Also switch via permissions.update(settingId: "agent-preset").
+    expect(f.runtime.dispatchCommand("dsh:preset-session", "cmd-mode-2", {
+      type: "permissions.update", settingId: "agent-preset", value: "cordis",
+    })).toBe("handled");
+    await vi.waitFor(() => {
+      expect(f.events).toContainEqual(expect.objectContaining({
+        runtimeId: "dsh:preset-session",
+        event: expect.objectContaining({ type: "command.result", commandId: "cmd-mode-2", ok: true, status: "success" }),
+      }));
+    });
+    expect(f.runtime.directoryEntries()[0]?.permissionManagement?.summary).toContain("创造模式 · ");
+
+    // Simulate newer DSH multi-change session/control projection locking the preset when turn 1 starts & finishes.
+    selectable = false;
+    projectionSeq += 1;
+    const control = f.subscriptions.find(item => item.method === "session/control" && !item.closed)!;
+    control.frame({
+      type: "projection",
+      sessionId: "preset-session",
+      seq: projectionSeq,
+      changes: [
+        { key: "agentPreset", val: "cordis" },
+        { key: "agentPresetSelectable", val: false },
+      ],
+    });
+    const lockedSetting = f.runtime.directoryEntries()[0]?.permissionManagement?.settings.find(s => s.id === "agent-preset");
+    expect(lockedSetting?.currentValue).toBe("cordis");
+    expect(lockedSetting?.disabledReason).toContain("会话模式已固定");
+    const latestCaps = [...f.events].reverse().find(item => item.event.type === "runtime.capabilities")?.event;
+    expect(latestCaps?.type === "runtime.capabilities" && latestCaps.capabilities.commands.some(c => c.name === "mode")).toBe(false);
+  });
+
+  it("degrades cleanly when connected to an older DSH deployment without agentPresets", async () => {
+    const f = discoveryFixture();
+    const cwd = await mkdtemp(join(tmpdir(), "orbis-dsh-no-presets-")); roots.push(cwd);
+    const inherited = f.request.getMockImplementation()!;
+    f.request.mockImplementation(async (method, args) => {
+      if (method === "models/catalog") {
+        return { default: { provider: "deepseek-official", model: "deepseek-chat" },
+          groups: [{ id: "deepseek-official", models: [{ id: "deepseek-chat" }] }] };
+      }
+      if (method === "permissionPresets/catalog") return { options: [{ value: "workspace-write", name: "Workspace" }] };
+      if (method === "agentPresets/list") throw new DshWebRemoteError("gateway/invocation-unavailable", "Service not registered");
+      return inherited(method, args);
+    });
+    await f.runtime.start();
+    const config = await f.runtime.sessionConfiguration(cwd);
+    expect(config.permissions.map(item => item.id)).toEqual(["permission-preset"]);
+    expect(config.defaults.permissions).toBeUndefined();
+  });
+
+  it("handles cold unrecorded sessions (gateway/lookup-not-found) and idempotent resume without errors", async () => {
+    const f = discoveryFixture();
+    const cwd = await mkdtemp(join(tmpdir(), "orbis-dsh-cold-presets-")); roots.push(cwd);
+    let agentWoken = false;
+    let currentPreset: string | null = null;
+    let selectable = true;
+    const inherited = f.request.getMockImplementation()!;
+    f.list([{ ...f.live("cold-session", true), cwd }]);
+    f.request.mockImplementation(async (method, args) => {
+      if (method === "models/catalog") {
+        return { default: { provider: "deepseek-official", model: "deepseek-chat" },
+          groups: [{ id: "deepseek-official", models: [{ id: "deepseek-chat" }] }] };
+      }
+      if (method === "workspace/create") return { workspace: { workspaceId: "workspace", path: cwd } };
+      if (method === "agentPresets/list") {
+        return {
+          presets: [
+            { id: "standard", order: 1, isDefault: true },
+            { id: "computer-use", name: "电脑操控", description: "Windows 桌面操控子智能体", order: 7, isDefault: false },
+          ],
+        };
+      }
+      if (method === "permissionPresets/catalog") return { options: [{ value: "workspace-write", name: "Workspace" }] };
+      if (method === "session/projections") {
+        return { asOfSeq: 1, values: { agentPreset: currentPreset, agentPresetSelectable: selectable, permissions: { currentValue: "workspace-write" } } };
+      }
+      if (method === "agentPresets/composed") {
+        if (!agentWoken) throw new DshWebRemoteError("gateway/lookup-not-found", "Agent not loaded");
+        return "standard";
+      }
+      if (method === "session/create") {
+        agentWoken = true;
+        return { sessionId: "cold-session", workspaceId: "workspace" };
+      }
+      if (method === "agentPresets/select") {
+        if (!agentWoken) throw new DshWebRemoteError("gateway/lookup-not-found", "Agent not loaded");
+        if (!selectable) throw new DshWebRemoteError("agent-preset/locked", "This session has already started");
+        currentPreset = String((args as { agentPreset: string }).agentPreset);
+        return currentPreset;
+      }
+      return inherited(method, args);
+    });
+
+    await f.runtime.start();
+    await vi.waitFor(() => expect(f.runtime.ownsRuntime("dsh:cold-session")).toBe(true));
+    await vi.waitFor(() => expect(f.request).toHaveBeenCalledWith("agentPresets/composed", { agentId: "cold-session" }));
+    // Cold lookup-not-found must NOT emit any dsh.agent-presets error notification!
+    expect(f.events.some(item =>
+      item.event.type === "runtime.notification.upserted" && item.event.item.code === "dsh.agent-presets"
+    )).toBe(false);
+
+    // While running, switching /mode is cleanly blocked:
+    expect(f.runtime.dispatchCommand("dsh:cold-session", "cmd-cold-switch", {
+      type: "slash.execute", name: "mode", args: "computer-use",
+    })).toBe("handled");
+    await vi.waitFor(() => {
+      expect(f.events).toContainEqual(expect.objectContaining({
+        runtimeId: "dsh:cold-session",
+        event: expect.objectContaining({ type: "command.result", commandId: "cmd-cold-switch", ok: false }),
+      }));
+    });
+
+    // Transition to idle via follow snapshot + turn/end, then switching /mode on a cold session automatically wakes via session/create and retries agentPresets/select:
+    f.follows()[0]!.frame({
+      type: "snapshot",
+      header: { createdAt: 1000 },
+      cursor: 1,
+      records: [
+        { event: { seq: 0, time: 1000, type: "turn/start", data: { turn: 1 } } },
+        { event: { seq: 1, time: 1001, type: "turn/end", data: { turn: 1, reason: "completed" } } },
+      ],
+      projections: { asOfSeq: 1, values: { agentPreset: null, agentPresetSelectable: true } },
+    });
+    f.follows()[0]!.frame({
+      type: "event",
+      event: { seq: 2, time: 1002, type: "turn/end", data: { turn: 1, reason: "completed" } },
+    });
+    await vi.waitFor(() => {
+      expect(f.runtime.directoryEntries()[0]?.status).toBe("idle");
+    });
+    expect(f.runtime.dispatchCommand("dsh:cold-session", "cmd-cold-switch-2", {
+      type: "slash.execute", name: "mode", args: "computer-use",
+    })).toBe("handled");
+    await vi.waitFor(() => {
+      expect(f.events).toContainEqual(expect.objectContaining({
+        runtimeId: "dsh:cold-session",
+        event: expect.objectContaining({ type: "command.result", commandId: "cmd-cold-switch-2", ok: true, status: "success" }),
+      }));
+    });
+    expect(agentWoken).toBe(true);
+    expect(currentPreset).toBe("computer-use");
+
+    // Once locked after turn 1, resuming with a different saved draft configuration does not fail with agent-preset/locked,
+    // and launch recovery with matching preset succeeds idempotently.
+    selectable = false;
+    await expect(f.runtime.activate({ type: "resume", sessionId: "dsh:cold-session" }, {
+      configuration: { permissions: { "agent-preset": "standard" } },
+    })).resolves.toEqual({ sessionId: "dsh:cold-session", spawnMode: "headless" });
+    await expect(f.runtime.activate({ type: "resume", sessionId: "dsh:cold-session" }, {
+      launchId: "recover-1",
+      configuration: { permissions: { "agent-preset": "computer-use" } },
+    })).resolves.toEqual({ sessionId: "dsh:cold-session", spawnMode: "headless" });
   });
 });

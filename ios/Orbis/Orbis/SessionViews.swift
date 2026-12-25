@@ -725,6 +725,15 @@ struct SessionDraftView: View {
     private var configurationModel: SessionConfigurationModel? {
         configuration?.catalog.models.first { $0.value == owner.sessionConfigurationValues.model }
     }
+    private var agentPresetSetting: PermissionManagement.Setting? {
+        configuration?.catalog.permissions.first { $0.id == "agent-preset" && $0.disabledReason == nil }
+    }
+    private var agentPresetTitle: String {
+        guard let setting = agentPresetSetting else { return L10n.tr("电脑端默认") }
+        let current = owner.sessionConfigurationValues.permissions?["agent-preset"] ?? setting.currentValue
+        return (setting.options.first { $0.value == current }?.label).map { L10n.hostText($0) }
+            ?? current ?? L10n.tr("电脑端默认")
+    }
     private var geminiWebTaskModeLocksThinking: Bool {
         agent == "geminiWeb" && (owner.sessionConfigurationValues.permissions?["geminiWeb.mode"] ?? "task") != "chat"
     }
@@ -733,9 +742,12 @@ struct SessionDraftView: View {
         return (configurationModel?.thinking.first { $0.value == owner.sessionConfigurationValues.thinking }?.label)
             .map { L10n.hostText($0) } ?? owner.sessionConfigurationValues.thinking ?? L10n.tr("默认深度")
     }
+    private var draftPermissionSettings: [PermissionManagement.Setting] {
+        configuration?.catalog.permissions.filter { $0.id != "agent-preset" } ?? []
+    }
     private var permissionSummary: String {
-        guard let config = configuration else { return L10n.tr("权限") }
-        let labels = config.catalog.permissions.compactMap { setting in
+        guard configuration != nil else { return L10n.tr("权限") }
+        let labels = draftPermissionSettings.compactMap { setting in
             setting.options.first { $0.value == owner.sessionConfigurationValues.permissions?[setting.id] }?.label
         }
         return labels.isEmpty ? L10n.tr("电脑端默认") : labels.map { L10n.hostText($0) }.joined(separator: " · ")
@@ -803,11 +815,15 @@ struct SessionDraftView: View {
                     VStack(spacing: 8) {
                         configurationButton(L10n.tr("模型"), value: configurationModel?.label ?? L10n.tr(configuration == nil ? "模型" : "电脑端默认"),
                             panel: "model", enabled: configuration?.catalog.models.isEmpty == false)
+                        if let presetSetting = agentPresetSetting {
+                            configurationButton(L10n.tr("会话模式"), value: agentPresetTitle,
+                                panel: "mode", enabled: !presetSetting.options.isEmpty)
+                        }
                         HStack(spacing: 8) {
                             configurationButton(L10n.tr("思考深度"), value: thinkingTitle, panel: "thinking",
                                 enabled: !geminiWebTaskModeLocksThinking && configurationModel?.thinking.isEmpty == false)
                             if agent != "opencode" {
-                                configurationButton(L10n.tr("权限"), value: nil, panel: "permissions", enabled: configuration != nil)
+                                configurationButton(L10n.tr("权限"), value: nil, panel: "permissions", enabled: configuration != nil && !draftPermissionSettings.isEmpty)
                             }
                         }
                     }
@@ -994,19 +1010,19 @@ struct SessionDraftView: View {
     }
     private var configurationSheet: some View {
         VStack(spacing: 12) {
-            OrbisPageHeader(title: L10n.tr(configurationPanel == "model" ? "模型" : configurationPanel == "thinking" ? "思考深度" : "新会话权限"), closes: true,
+            OrbisPageHeader(title: L10n.tr(configurationPanel == "model" ? "模型" : configurationPanel == "thinking" ? "思考深度" : configurationPanel == "mode" ? "会话模式" : "新会话权限"), closes: true,
                             back: { choosingConfiguration = false }) {
                 if let notice = configuration?.catalog.notice {
                     OrbisInfoButton(title: L10n.tr("新会话配置"), message: L10n.hostText(notice))
                 }
             }
-            if configurationPanel == "permissions", let config = configuration {
-                OrbisPermissionChoices(settings: config.catalog.permissions, values: proposedPermissions,
+            if configurationPanel == "permissions", configuration != nil {
+                OrbisPermissionChoices(settings: draftPermissionSettings, values: proposedPermissions,
                     currentValues: owner.sessionConfigurationValues.permissions ?? [:], enabled: owner.connection == .secured && owner.sessionConfigurationRequest == nil) { id, value in
                         proposedPermissions[id] = value
                         if id == "sandbox" && value == "dangerFullAccess" { proposedPermissions["network"] = "enabled" }
                     }
-                if !config.catalog.permissions.isEmpty {
+                if !draftPermissionSettings.isEmpty {
                     OrbisActionButton(title: L10n.tr("应用到新会话")) {
                         var value = owner.sessionConfigurationValues; value.permissions = proposedPermissions
                         choosingConfiguration = false; owner.saveSessionConfiguration(value)
@@ -1023,6 +1039,22 @@ struct SessionDraftView: View {
                                     if !model.thinking.contains(where: { $0.value == value.thinking }) { value.thinking = model.defaultThinking }
                                     choosingConfiguration = false; owner.saveSessionConfiguration(value)
                                 }
+                            }
+                        } else if configurationPanel == "mode", let presetSetting = configuration?.catalog.permissions.first(where: { $0.id == "agent-preset" }) {
+                            let currentMode = owner.sessionConfigurationValues.permissions?["agent-preset"] ?? presetSetting.currentValue
+                            ForEach(presetSetting.options) { option in
+                                OrbisChoiceRow(
+                                    title: L10n.hostText(option.label),
+                                    subtitle: option.description.map { L10n.hostText($0) } ?? "",
+                                    selected: currentMode == option.value
+                                ) {
+                                    var value = owner.sessionConfigurationValues
+                                    var permissions = value.permissions ?? [:]
+                                    permissions["agent-preset"] = option.value
+                                    value.permissions = permissions
+                                    choosingConfiguration = false
+                                    owner.saveSessionConfiguration(value)
+                                }.accessibilityIdentifier("draft-mode-option-" + option.value)
                             }
                         } else {
                             ForEach(configurationModel?.thinking ?? []) { option in

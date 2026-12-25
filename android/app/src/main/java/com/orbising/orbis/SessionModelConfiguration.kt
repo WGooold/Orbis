@@ -3,11 +3,17 @@ package com.orbising.orbis
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import com.orbising.orbis.OrbisActionIcon as Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlinx.serialization.Serializable
 
@@ -86,8 +92,12 @@ internal fun SessionModelConfigurationSheet(state: RemoteState, runtimeId: Strin
     val command = commands.firstOrNull { it.name == setting }
     val isOpenCode = runtime.agentKind == "opencode"
     val isGeminiWeb = runtime.agentKind == GEMINI_WEB_KIND
+    val isDsh = runtime.agentKind == "dsh" || runtime.agentKind == "dshDesktop"
+    val dshPresetSetting = if (isDsh) runtime.permissionManagement?.settings?.firstOrNull { it.id == "agent-preset" } else null
+    val dshModeCommand = isDsh && commands.any { it.name == "mode" && it.argument?.kind == "select" }
+    val hasSessionConfigExtras = isOpenCode || isGeminiWeb || dshPresetSetting != null || dshModeCommand
     val geminiTaskLocksThinking = isGeminiWeb && runtime.thinkingLevel == null && commands.depthCommand() == null
-    OrbisChoiceSheet(if (isOpenCode || isGeminiWeb) L10n.tr("会话配置") else L10n.tr("模型与深度"), onClose) {
+    OrbisChoiceSheet(if (hasSessionConfigExtras) L10n.tr("会话配置") else L10n.tr("模型与深度"), onClose) {
         val commit = LocalModalCommit.current
         fun select(name: String, value: String) {
             if (onSelect(name, value) != null) {
@@ -137,6 +147,7 @@ internal fun SessionModelConfigurationSheet(state: RemoteState, runtimeId: Strin
                 val extraSettings = buildList {
                     if (isOpenCode && commands.any { it.name == "agent" && it.argument?.kind == "select" }) add("agent")
                     if (isGeminiWeb && commands.any { it.name == "mode" && it.argument?.kind == "select" }) add("mode")
+                    else if (isDsh && (dshModeCommand || dshPresetSetting != null)) add("mode")
                     if (isGeminiWeb && commands.any { it.name == "mcp" && it.argument?.kind == "select" }) add("mcp")
                 }
                 val settings = listOf("model", "thinking") + extraSettings
@@ -146,7 +157,19 @@ internal fun SessionModelConfigurationSheet(state: RemoteState, runtimeId: Strin
                     val title = when (name) {
                         "model" -> L10n.tr("模型")
                         "agent" -> L10n.tr("切换 OpenCode Agent")
-                        "mode" -> L10n.tr("执行模式")
+                        "mode" -> if (isDsh) {
+                            val currentModeLabel = dshPresetSetting?.let { s ->
+                                s.options.firstOrNull { it.value == s.currentValue }?.label?.let(L10n::hostText) ?: s.currentValue
+                            }
+                            val modeLocked = dshPresetSetting?.disabledReason == "当前会话已开始对话，会话模式已固定；如需使用其他模式请新建会话。"
+                            if (!dshModeCommand && currentModeLabel != null && modeLocked) {
+                                L10n.tr("会话模式（{0} · 已固定）", currentModeLabel)
+                            } else if (currentModeLabel != null) {
+                                L10n.tr("会话模式（{0}）", currentModeLabel)
+                            } else {
+                                L10n.tr("会话模式")
+                            }
+                        } else L10n.tr("执行模式")
                         "mcp" -> L10n.tr("MCP 附带")
                         else -> if (geminiTaskLocksThinking) L10n.tr("思考深度（任务模式不支持）") else L10n.tr("思考深度")
                     }
@@ -179,15 +202,53 @@ internal fun SessionModelConfigurationSheet(state: RemoteState, runtimeId: Strin
                 }
                 val confirmedCurrent = when (command.name) {
                     "agent" -> null
-                    "mode" -> runtime.permissionManagement?.settings?.firstOrNull { it.id == "geminiWeb.mode" }?.currentValue
+                    "mode" -> runtime.permissionManagement?.settings?.firstOrNull {
+                        it.id == "geminiWeb.mode" || it.id == "agent-preset"
+                    }?.currentValue
                     "mcp" -> runtime.permissionManagement?.settings?.firstOrNull { it.id == "geminiWeb.mcp" }?.currentValue
                     else -> OperationKinds.confirmedValue(runtime, command.name)
                 }
                 command.argument?.options.orEmpty().forEach { option ->
-                    NeumorphTextButton(L10n.hostText(option.label),
-                        filled = confirmedCurrent != null && confirmedCurrent == option.value,
-                        enabled = state.e2eReady, dismissOnClick = false,
-                        onClick = { select(command.name, option.value) }, modifier = Modifier.fillMaxWidth())
+                    val chosen = confirmedCurrent != null && confirmedCurrent == option.value
+                    val subtitle = option.description?.takeIf { it.isNotBlank() }?.let(L10n::hostText)
+                    if (subtitle != null) {
+                        NeumorphSurface(
+                            Modifier.fillMaxWidth().testTag("session-config-option-${option.value}").semantics { selected = chosen },
+                            shape = RemoteUi.ControlShape,
+                            style = if (chosen) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                            enabled = state.e2eReady,
+                            onClick = { select(command.name, option.value) },
+                            contentInset = 12.dp,
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        L10n.hostText(option.label),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = if (chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        subtitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                if (chosen) {
+                                    Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                                }
+                            }
+                        }
+                    } else {
+                        NeumorphTextButton(L10n.hostText(option.label),
+                            filled = chosen,
+                            enabled = state.e2eReady, dismissOnClick = false,
+                            onClick = { select(command.name, option.value) },
+                            modifier = Modifier.fillMaxWidth().testTag("session-config-option-${option.value}"))
+                    }
                 }
             }
         }

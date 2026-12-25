@@ -171,7 +171,30 @@
     "不附带": "None",
     "解绑当前 Gemini Web 网页会话": "Unbind current Gemini Web conversation",
     "查看 Gemini Web 桥接状态": "View Gemini Web bridge status",
-    "任务模式本身不支持设置思考强度（仅对话模式支持）": "Task mode does not support setting reasoning effort (chat mode only)"
+    "任务模式本身不支持设置思考强度（仅对话模式支持）": "Task mode does not support setting reasoning effort (chat mode only)",
+    "会话模式": "Session mode",
+    "权限预设": "Permission preset",
+    "标准模式": "Standard mode",
+    "聊天模式": "Chat mode",
+    "PTC 模式": "PTC mode",
+    "极简模式": "Minimal mode",
+    "创造模式": "Creator mode",
+    "处理代码、文件和资料，适合大多数任务。Agent 会按需使用检索、编辑和终端等工具。": "Work with code, files, and information. Suitable for most tasks, with search, editing, terminal commands, and other tools available as needed.",
+    "接近 DeepSeek 网页端的对话体验：按需联网搜索、阅读链接后作答。不读写文件，也不运行命令。": "A conversation close to DeepSeek Chat on the web. It searches the web and reads links as needed, and does not read or change files or run commands.",
+    "包含标准模式的所有能力，更适合批量调用工具，并对结果进行筛选、整理、去重、统计或汇总的任务。": "Includes all Standard mode capabilities. Better suited to tasks that call tools in batches and then filter, organize, deduplicate, count, or summarize the results.",
+    "Agent 使用终端和图片读取工具，并支持上下文压缩，适合测试和对比其基础表现。": "The agent uses a terminal and image reading, with context compaction. Useful for testing and comparing its basic performance.",
+    "用对话定制 DSH：让 Agent 编写插件，添加新功能或界面；也能组合工具和提示词，创建自己的模式。": "Customize DSH through conversation. Let the agent write plugins that add features or UI, or combine tools and prompts to create your own mode.",
+    "内置预设允许访问工作区外文件，审批为「不申请审批」，仍受电脑账户权限限制。": "Built-in preset allowing access to files outside the workspace with approval set to never request approval, subject to computer account permissions.",
+    "当前会话已开始对话，会话模式已固定；如需使用其他模式请新建会话。": "This session has started; its mode is now fixed. Start a new session to use a different mode.",
+    "会话正在执行任务，请等待当前轮次结束后再切换会话模式。": "The session is running a turn. Wait for the current turn to finish before switching session mode.",
+    "会话配置正在更新或恢复，请稍后重试。": "Session configuration is updating or recovering. Try again shortly.",
+    "会话模式未确认": "Session mode unconfirmed",
+    "会话模式：未记录。": "Session mode: unrecorded.",
+    "会话模式：标准模式。": "Session mode: Standard mode.",
+    "会话模式：聊天模式。": "Session mode: Chat mode.",
+    "会话模式：PTC 模式。": "Session mode: PTC mode.",
+    "会话模式：极简模式。": "Session mode: Minimal mode.",
+    "会话模式：创造模式。": "Session mode: Creator mode."
   },
   "templates": {
     "未知（{0}）": "Unknown ({0})",
@@ -188,6 +211,7 @@
     "切换执行模式（当前 {0}）": "Switch execution mode (current: {0})",
     "设置附带 MCP（当前 {0}）": "Set attached MCP (current: {0})",
     "当前电脑 ({0})": "Current computer ({0})",
-    "全部已接入 MCP ({0})": "All connected MCPs ({0})"
+    "全部已接入 MCP ({0})": "All connected MCPs ({0})",
+    "会话模式：{0}。": "Session mode: {0}."
   }
 }

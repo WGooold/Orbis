@@ -299,9 +299,17 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                     // Keep the draft, but do not show stale settings for a retired source.
                 } else if (state.supportsSessionConfiguration(kind)) {
                     if (agentFamily(kind) != KIMI_CODE_KIND) {
-                        val permissionSummary = config?.snapshot?.catalog?.permissions?.mapNotNull { setting ->
-                            setting.options.firstOrNull { it.value == config.values.permissions[setting.id] }?.label
-                        }?.takeIf { it.isNotEmpty() }?.joinToString(" · ") { L10n.hostText(it) } ?: L10n.tr("电脑端默认")
+                        val draftPermissionSettings = config?.snapshot?.catalog?.permissions
+                            ?.filter { it.id != "agent-preset" }.orEmpty()
+                        val permissionSummary = draftPermissionSettings.mapNotNull { setting ->
+                            setting.options.firstOrNull { it.value == config?.values?.permissions?.get(setting.id) }?.label
+                        }.takeIf { it.isNotEmpty() }?.joinToString(" · ") { L10n.hostText(it) } ?: L10n.tr("电脑端默认")
+                        val agentPresetSetting = config?.snapshot?.catalog?.permissions?.firstOrNull {
+                            it.id == "agent-preset" && it.disabledReason == null
+                        }
+                        val agentPresetValue = config?.values?.permissions?.get("agent-preset") ?: agentPresetSetting?.currentValue
+                        val agentPresetLabel = agentPresetSetting?.options?.firstOrNull { it.value == agentPresetValue }?.label
+                            ?.let(L10n::hostText) ?: agentPresetValue ?: L10n.tr("电脑端默认")
                         val geminiWebTaskModeLocksThinking = kind == GEMINI_WEB_KIND &&
                             (config?.values?.permissions?.get("geminiWeb.mode") ?: "task") != "chat"
                         val thinking = if (geminiWebTaskModeLocksThinking) L10n.tr("任务模式不支持")
@@ -312,13 +320,18 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                             DraftConfigurationButton(L10n.tr("模型"), config?.model?.label ?: L10n.tr(if (config?.snapshot == null) "模型" else "电脑端默认"),
                                 panel = "model", enabled = config?.snapshot?.catalog?.models?.isNotEmpty() == true && config.requestId == null,
                                 modifier = Modifier.fillMaxWidth(), onClick = { configurationPanel = "model" })
+                            if (agentPresetSetting != null) {
+                                DraftConfigurationButton(L10n.tr("会话模式"), agentPresetLabel,
+                                    panel = "mode", enabled = agentPresetSetting.options.isNotEmpty() && config.requestId == null,
+                                    modifier = Modifier.fillMaxWidth(), onClick = { configurationPanel = "mode" })
+                            }
                             DraftConfigurationOptions(showPermissions = kind != "opencode") { slot ->
                                 DraftConfigurationButton(L10n.tr("思考深度"), thinking, panel = "thinking",
                                     enabled = !geminiWebTaskModeLocksThinking && config?.model?.thinking?.isNotEmpty() == true && config.requestId == null,
                                     modifier = slot, onClick = { configurationPanel = "thinking" })
                                 if (kind != "opencode") {
                                     DraftConfigurationButton(L10n.tr("权限"), null, panel = "permissions", accessibilityValue = permissionSummary,
-                                        enabled = config?.snapshot != null && config.requestId == null, modifier = slot,
+                                        enabled = config?.snapshot != null && draftPermissionSettings.isNotEmpty() && config.requestId == null, modifier = slot,
                                         onClick = { proposedPermissions = config?.values?.permissions.orEmpty(); configurationPanel = "permissions" })
                                 }
                             }
@@ -358,7 +371,15 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
             }
         }
         val panel = configurationPanel
-        if (panel != null && panel != "permissions" && config?.snapshot != null) OrbisChoiceSheet(L10n.tr(if (panel == "model") "模型" else if (panel == "thinking") "思考深度" else "权限"), { configurationPanel = null }) {
+        if (panel != null && panel != "permissions" && config?.snapshot != null) OrbisChoiceSheet(
+            L10n.tr(when (panel) {
+                "model" -> "模型"
+                "thinking" -> "思考深度"
+                "mode" -> "会话模式"
+                else -> "权限"
+            }),
+            { configurationPanel = null },
+        ) {
             Column(Modifier.fillMaxWidth().heightIn(max = 440.dp).verticalScroll(androidx.compose.foundation.rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (panel == "model") config.snapshot.catalog.models.forEach { model ->
                     NeumorphTextButton(model.label, filled = config.values.model == model.value, onClick = {
@@ -371,21 +392,63 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                         onSaveConfiguration(config.values.copy(thinking = option.value)); configurationPanel = null
                     }, modifier = Modifier.fillMaxWidth())
                 }
-
+                if (panel == "mode") {
+                    val modeSetting = config.snapshot.catalog.permissions.firstOrNull { it.id == "agent-preset" }
+                    val currentMode = config.values.permissions["agent-preset"] ?: modeSetting?.currentValue
+                    modeSetting?.options.orEmpty().forEach { option ->
+                        val chosen = currentMode == option.value
+                        val subtitle = option.description?.takeIf { it.isNotBlank() }?.let(L10n::hostText)
+                        NeumorphSurface(
+                            Modifier.fillMaxWidth().testTag("draft-mode-option-${option.value}").semantics { selected = chosen },
+                            shape = RemoteUi.ControlShape,
+                            style = if (chosen) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                            onClick = {
+                                onSaveConfiguration(config.values.copy(permissions = config.values.permissions + ("agent-preset" to option.value)))
+                                configurationPanel = null
+                            },
+                            contentInset = 12.dp,
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        L10n.hostText(option.label),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = if (chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    if (subtitle != null) {
+                                        Text(
+                                            subtitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                if (chosen) {
+                                    Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         if (panel == "permissions" && config?.snapshot != null) SessionControlDialog(L10n.tr("新会话权限"), { configurationPanel = null }) {
+            val draftPermissionSettings = config.snapshot.catalog.permissions.filter { it.id != "agent-preset" }
             val closeAndApply = sheetCloseAction {
                 onSaveConfiguration(config.values.copy(permissions = proposedPermissions)); configurationPanel = null
             }
-            PermissionSettingChoices(config.snapshot.catalog.permissions, permissionCategory, proposedPermissions, config.values.permissions,
+            PermissionSettingChoices(draftPermissionSettings, permissionCategory, proposedPermissions, config.values.permissions,
                 enabled = state.e2eReady && config.requestId == null, modifier = Modifier.weight(1f), onCategory = { permissionCategory = it },
                 onSelect = { id, value ->
                     proposedPermissions = proposedPermissions + (id to value)
                     if (id == "sandbox" && value == "dangerFullAccess") proposedPermissions = proposedPermissions + ("network" to "enabled")
                 })
             config.snapshot.catalog.notice?.let { InlineInfoButton(L10n.hostText(it), L10n.tr("新会话权限")) }
-            if (config.snapshot.catalog.permissions.isNotEmpty()) NeumorphTextButton(L10n.tr("应用到新会话"), filled = true,
+            if (draftPermissionSettings.isNotEmpty()) NeumorphTextButton(L10n.tr("应用到新会话"), filled = true,
                 dismissOnClick = false, onClick = closeAndApply,
                 enabled = state.e2eReady && config.requestId == null && proposedPermissions != config.values.permissions,
                 modifier = Modifier.fillMaxWidth().padding(16.dp).testTag("draft-permissions-apply"))

@@ -8492,4 +8492,216 @@ final class OrbisUITests: XCTestCase {
         saveShot("10-chat-manual-auto-local-wait-hint", app: app)
     }
 
+    func testDshAgentPresetsLiveEndToEnd() throws {
+        guard let qrB64 = ProcessInfo.processInfo.environment["ORBIS_DSH_LIVE_PAIRING_QR_B64"], !qrB64.isEmpty else {
+            throw XCTSkip("Requires ORBIS_DSH_LIVE_PAIRING_QR_B64 live DSH harness")
+        }
+        let expectedWorkDir = ProcessInfo.processInfo.environment["ORBIS_DSH_LIVE_WORK_DIR"] ?? ""
+        let shotsDir = ProcessInfo.processInfo.environment["ORBIS_DSH_LIVE_SHOTS_DIR"] ?? "/tmp/orbis-dsh-live-shots"
+        try? FileManager.default.createDirectory(atPath: shotsDir, withIntermediateDirectories: true)
+
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+
+        func saveShot(_ name: String, app: XCUIApplication) {
+            settle()
+            Thread.sleep(forTimeInterval: 0.4)
+            capture(name, app: app)
+            let data = XCUIScreen.main.screenshot().pngRepresentation
+            try? data.write(to: URL(fileURLWithPath: "\(shotsDir)/\(name).png"))
+        }
+
+        let app = XCUIApplication()
+        app.launchArguments = ["--preview-reset-design", "--preview-reduce-motion"]
+        app.launchEnvironment["ORBIS_DEBUG_AUTOPAIR_QR_B64"] = qrB64
+        app.launch()
+        defer { app.terminate() }
+
+        // 1. Pair over E2EE with real RelayServer + HostService + real dsh web
+        let newSession = app.buttons["home-new-session"]
+        XCTAssertTrue(newSession.waitForExistence(timeout: 35), "配对后应进入远控首页")
+        saveShot("01-ios-dsh-home-paired", app: app)
+
+        // 2. Open New Session -> Select DeepSeek (draft-agent-dsh) -> Choose workspace directory
+        newSession.tap()
+        let draftDsh = app.buttons["draft-agent-dsh"]
+        XCTAssertTrue(draftDsh.waitForExistence(timeout: 15), "新建会话面板应包含 DeepSeek")
+        XCTAssertTrue(waitUntilEnabled(draftDsh, timeout: 15), "DeepSeek 启动能力确认后应可点击")
+        let selectDeadline = Date().addingTimeInterval(10)
+        while !draftDsh.isSelected && Date() < selectDeadline {
+            draftDsh.tap()
+            Thread.sleep(forTimeInterval: 0.35)
+        }
+        XCTAssertTrue(draftDsh.isSelected, "应选中 DeepSeek")
+
+        let draftDir = app.buttons["draft-directory"]
+        XCTAssertTrue(draftDir.waitForExistence(timeout: 8))
+        if (!expectedWorkDir.isEmpty && !draftDir.label.contains(expectedWorkDir)) || draftDir.label.contains("选择工作目录") {
+            draftDir.tap()
+            let pickDir = app.buttons["选择这个目录"]
+            XCTAssertTrue(pickDir.waitForExistence(timeout: 10), "应打开远程工作目录选择器")
+            if !expectedWorkDir.isEmpty {
+                let pathField = app.textFields["session-directory-path"]
+                if pathField.waitForExistence(timeout: 5) {
+                    let currentVal = (pathField.value as? String) ?? ""
+                    if currentVal != expectedWorkDir {
+                        pathField.tap()
+                        Thread.sleep(forTimeInterval: 0.35)
+                        if (pathField.value(forKey: "hasKeyboardFocus") as? Bool) != true {
+                            pathField.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.5)).tap()
+                            Thread.sleep(forTimeInterval: 0.35)
+                        }
+                        if !currentVal.isEmpty && currentVal != "电脑路径" && currentVal != "电脑根目录" {
+                            pathField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: currentVal.count + 8))
+                        }
+                        pathField.typeText(expectedWorkDir)
+                        Thread.sleep(forTimeInterval: 0.25)
+                        let jumpBtn = app.buttons["session-directory-jump"]
+                        if jumpBtn.waitForExistence(timeout: 4) && jumpBtn.isEnabled {
+                            jumpBtn.tap()
+                        } else {
+                            pathField.typeText("\n")
+                        }
+                    }
+                }
+            }
+            XCTAssertTrue(waitUntilEnabled(pickDir, timeout: 12), "远程工作目录读取完成后应允许选择")
+            pickDir.tap()
+            XCTAssertTrue(pickDir.waitForNonExistence(timeout: 8))
+        }
+
+        // 3. Verify draft-config-mode loads all 7 DSH presets (5 built-in + 2 custom user modes) and select 电脑操控
+        let draftModeBtn = app.buttons["draft-config-mode"]
+        XCTAssertTrue(draftModeBtn.waitForExistence(timeout: 20), "新建 DeepSeek 会话应展示会话模式选择器")
+        XCTAssertTrue(waitUntilEnabled(draftModeBtn, timeout: 20), "DSH sessionConfiguration 加载后会话模式应可点击")
+        XCTAssertEqual(draftModeBtn.value as? String, "标准模式")
+        draftModeBtn.tap()
+
+        let optStandard = app.buttons["draft-mode-option-standard"]
+        XCTAssertTrue(optStandard.waitForExistence(timeout: 8), "应展示内置标准模式")
+        XCTAssertTrue(app.buttons["draft-mode-option-chat"].exists, "应展示内置聊天模式")
+        XCTAssertTrue(app.buttons["draft-mode-option-ptc"].exists, "应展示内置 PTC 模式")
+        let optData = app.buttons["draft-mode-option-data"]
+        XCTAssertTrue(optData.exists, "应展示用户自定义数据模式")
+        let optComputerUse = app.buttons["draft-mode-option-computer-use"]
+        var scrollTries = 0
+        while (!optComputerUse.exists || !optComputerUse.isHittable) && scrollTries < 4 {
+            app.swipeUp()
+            scrollTries += 1
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+        XCTAssertTrue(optComputerUse.exists, "应展示用户自定义电脑操控模式")
+        saveShot("02-ios-dsh-draft-mode-picker", app: app)
+        optComputerUse.tap()
+        XCTAssertTrue(optComputerUse.waitForNonExistence(timeout: 6))
+        XCTAssertEqual(draftModeBtn.value as? String, "电脑操控")
+
+        // Verify draft-config-permissions opens 新会话权限 directly on 权限预设 without duplicating 会话模式
+        let draftPermBtn = app.buttons["draft-config-permissions"]
+        XCTAssertTrue(waitUntilEnabled(draftPermBtn, timeout: 8))
+        draftPermBtn.tap()
+        XCTAssertTrue(app.buttons["permission-tab-permission-preset"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["permission-tab-agent-preset"].exists, "新会话权限面板不应重复出现会话模式分类")
+        app.buttons["关闭"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["permission-tab-permission-preset"].waitForNonExistence(timeout: 6))
+
+        let draftSend = app.buttons["draft-send"]
+        XCTAssertTrue(waitUntilEnabled(draftSend, timeout: 15), "草稿配置确认后应允许空白启动会话")
+        saveShot("03-ios-dsh-draft-ready-computer-use", app: app)
+        draftSend.tap()
+
+        // 4. Blank session starts in custom mode 电脑操控
+        let composer = app.descendants(matching: .any)["chat-composer"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 35), "空白启动 DSH 会话后应进入聊天页")
+        let permPill = app.buttons["chat-permissions-button"].firstMatch
+        XCTAssertTrue(permPill.waitForExistence(timeout: 25), "底部应显示当前会话权限入口")
+        let computerUseDeadline = Date().addingTimeInterval(20)
+        while !permPill.label.contains("电脑操控，") && Date() < computerUseDeadline {
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+        XCTAssertTrue(permPill.label.contains("电脑操控，"), "新建空白会话应生效电脑操控模式，实际 label=\(permPill.label)")
+        saveShot("04-ios-dsh-blank-session-computer-use", app: app)
+
+        // 5. Pre-Turn-1 Switch 1: top-bar chat-title -> 会话配置 -> 会话模式（电脑操控） -> 数据模式
+        let chatTitle = app.descendants(matching: .any)["chat-title"].firstMatch
+        XCTAssertTrue(chatTitle.waitForExistence(timeout: 10))
+        chatTitle.tap()
+
+        let sessionModeBtn = app.buttons["session-config-mode"].firstMatch
+        XCTAssertTrue(sessionModeBtn.waitForExistence(timeout: 10), "顶栏会话配置应包含会话模式按钮")
+        XCTAssertTrue(sessionModeBtn.isEnabled, "首轮对话前会话模式应可切换")
+        XCTAssertTrue(sessionModeBtn.label.contains("会话模式（电脑操控）"), "应展示当前会话模式，实际=\(sessionModeBtn.label)")
+        sessionModeBtn.tap()
+
+        let liveOptData = app.buttons["session-config-option-data"].firstMatch
+        XCTAssertTrue(liveOptData.waitForExistence(timeout: 8), "活跃会话模式列表应包含自定义数据模式及简介")
+        saveShot("05-ios-dsh-session-config-modes", app: app)
+        liveOptData.tap()
+        XCTAssertTrue(liveOptData.waitForNonExistence(timeout: 8))
+
+        let dataModeDeadline = Date().addingTimeInterval(20)
+        while !permPill.label.contains("数据模式，") && Date() < dataModeDeadline {
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+        XCTAssertTrue(permPill.label.contains("数据模式，"), "通过顶栏 /mode 切换后底部权限摘要应实时更新为数据模式，实际=\(permPill.label)")
+
+        // 6. Pre-Turn-1 Switch 2: bottom chat-permissions-button -> 当前会话权限 -> PTC 模式
+        permPill.tap()
+        let permApply = app.buttons["permissions-apply"].firstMatch
+        XCTAssertTrue(permApply.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["permission-tab-agent-preset"].exists)
+        let permOptPtc = app.buttons["permission-option-agent-preset-ptc"].firstMatch
+        XCTAssertTrue(permOptPtc.waitForExistence(timeout: 6))
+        permOptPtc.tap()
+        XCTAssertTrue(waitUntilEnabled(permApply, timeout: 6))
+        permApply.tap()
+        XCTAssertTrue(permApply.waitForNonExistence(timeout: 10))
+
+        let ptcModeDeadline = Date().addingTimeInterval(20)
+        while !permPill.label.contains("PTC 模式，") && Date() < ptcModeDeadline {
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+        XCTAssertTrue(permPill.label.contains("PTC 模式，"), "通过当前会话权限切换后应实时更新为 PTC 模式，实际=\(permPill.label)")
+        saveShot("06-ios-dsh-switched-to-ptc", app: app)
+
+        // 7. Send Turn 1 message -> wait for real dsh web reply -> verify post-turn lock
+        composer.tap()
+        composer.typeText("测试首轮对话后锁定会话模式")
+        Thread.sleep(forTimeInterval: 0.25)
+        let sendBtn = app.buttons["发送消息"].firstMatch
+        XCTAssertTrue(waitUntilEnabled(sendBtn, timeout: 8))
+        sendBtn.tap()
+
+        let replyPredicate = NSPredicate(format: "label CONTAINS %@", "DSH_LIVE_PRESET_OK")
+        let replyText = app.descendants(matching: .any).matching(replyPredicate).firstMatch
+        XCTAssertTrue(replyText.waitForExistence(timeout: 35), "真实 dsh web 应返回首轮对话内容")
+        Thread.sleep(forTimeInterval: 0.8)
+        saveShot("07-ios-dsh-turn1-reply", app: app)
+
+        // 8. Verify Post-Turn-1 Lock in both 会话配置 and 当前会话权限
+        chatTitle.tap()
+        XCTAssertTrue(sessionModeBtn.waitForExistence(timeout: 10))
+        let lockDeadline = Date().addingTimeInterval(10)
+        while !sessionModeBtn.label.contains("已固定") && Date() < lockDeadline {
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+        XCTAssertTrue(sessionModeBtn.label.contains("会话模式（PTC 模式 · 已固定）"), "首轮对话后顶栏会话配置应提示已固定，实际=\(sessionModeBtn.label)")
+        XCTAssertFalse(sessionModeBtn.isEnabled, "首轮对话后会话模式按钮应处于禁用态")
+        saveShot("08-ios-dsh-post-turn-config-locked", app: app)
+        app.buttons["关闭"].firstMatch.tap()
+        XCTAssertTrue(sessionModeBtn.waitForNonExistence(timeout: 8))
+
+        permPill.tap()
+        XCTAssertTrue(permApply.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["当前不可修改"].waitForExistence(timeout: 6), "首轮对话后当前会话权限应提示当前不可修改")
+        let permPresetTab = app.buttons["permission-tab-permission-preset"].firstMatch
+        XCTAssertTrue(permPresetTab.exists)
+        permPresetTab.tap()
+        let readOnlyOpt = app.buttons["permission-option-permission-preset-read-only"].firstMatch
+        XCTAssertTrue(readOnlyOpt.waitForExistence(timeout: 6))
+        XCTAssertTrue(readOnlyOpt.isEnabled, "会话模式固定后，会话权限预设仍应保持可修改")
+        saveShot("09-ios-dsh-post-turn-permissions-locked", app: app)
+        app.buttons["关闭"].firstMatch.tap()
+    }
+
 }
