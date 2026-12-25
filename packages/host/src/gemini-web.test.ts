@@ -1621,7 +1621,10 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
 
     const plainTextSameNameQuery = el("user-query", {}, [
       el("div", { class: "query-text gds-body-l" }, [
-        el("p", { class: "query-text-line" }, ["Orbis Studio 状态如何"]),
+        el("h5", { class: "cdk-visually-hidden screen-reader-user-query-label" }, ["You said Orbis Studio 状态如何"]),
+        el("p", { class: "query-text-line ng-star-inserted", "aria-hidden": "true" }, [
+          el("span", { class: "ng-star-inserted" }, ["Orbis Studio 状态如何"]),
+        ]),
       ]),
     ]);
 
@@ -2595,5 +2598,730 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     const openedWin = await eventually(() => createdWindows[0]);
     expect(openedWin).toEqual({ url: CHAT_URL, focused: false });
     suspendWorker?.();
+  });
+
+  it("synchronizes localized/tier/versioned model catalogs and bidirectional active model selection between Gemini Web and App", async () => {
+    const stateDir = await temporaryDirectory();
+    const { mkdir: fsMkdir } = await import("node:fs/promises");
+    const workspace = join(stateDir, "model-sync-ws");
+    await fsMkdir(workspace, { recursive: true });
+    const { runtime, config } = await makeRuntime(stateDir, { hostName: "Orbis · MCC" });
+    const events: Array<{ runtimeId: string; event: RuntimeEvent }> = [];
+    runtime.setEventSink((event, runtimeId) => events.push({ runtimeId, event }));
+
+    // 1. Extension reports Chinese localized model catalog ("自动 / 快速 / 思考 / Pro") and active Web model ("思考" -> neon)
+    await requestJson(config.serverUrl, config.token, "/api/ext/poll", "POST", {
+      activeTabs: 1,
+      hasGeminiTab: true,
+      activeChatUrls: [CHAT_URL],
+      availableMcps: ["Orbis MCC"],
+      availableModels: [
+        { value: "auto", label: "自动", description: "根据需要自动调整" },
+        { value: "helium", label: "快速", description: "日常协助" },
+        { value: "neon", label: "思考", description: "深入分析" },
+        { value: "carbon", label: "Pro", description: "编码与复杂任务" },
+      ],
+      activeModel: { value: "neon", label: "思考" },
+      blockedReason: "",
+      account: "orbis-test@example.com",
+      extensionVersion: "1.5.0",
+    });
+
+    // SessionConfigurationCatalog mirrors the exact Web labels and defaults to the active Web model ("neon" / "思考")
+    const catalog = await runtime.sessionConfiguration(workspace);
+    expect(catalog.defaults.model).toBe("neon");
+    expect(catalog.models.map(m => ({ value: m.value, label: m.label }))).toEqual([
+      { value: "auto", label: "自动" },
+      { value: "helium", label: "快速" },
+      { value: "neon", label: "思考" },
+      { value: "carbon", label: "Pro" },
+    ]);
+
+    const activation = await runtime.activate({ type: "new", cwd: workspace });
+    const runtimeId = activation.sessionId!;
+    expect(runtime.directoryEntries()[0]).toMatchObject({
+      runtimeId,
+      model: { id: "neon", name: "思考" },
+      modelSelection: { model: "neon" },
+    });
+
+    // 2. App switches model via /model 快速 -> queues immediate controlSync to switch Chrome's Gemini Web dropdown even while idle in Task mode
+    expect(runtime.dispatchCommand(runtimeId, "cmd-switch-fast", {
+      type: "slash.execute",
+      name: "model",
+      args: "快速",
+    })).toBe("handled");
+    await eventually(() => events.find(e => e.event.type === "command.result" && e.event.commandId === "cmd-switch-fast" && e.event.status === "success"));
+    expect(runtime.directoryEntries()[0]).toMatchObject({
+      model: { id: "helium", name: "快速" },
+      modelSelection: { model: "helium" },
+    });
+
+    const syncPoll = await requestJson(config.serverUrl, config.token, "/api/ext/poll", "POST", {
+      activeTabs: 1,
+      hasGeminiTab: true,
+      activeChatUrls: [CHAT_URL],
+    });
+    expect((syncPoll.data as { controlSync: unknown }).controlSync).toMatchObject({
+      sessionUuid: runtimeId.slice("gemini-web:".length),
+      model: "helium",
+      mode: "task",
+    });
+
+    // 3. User changes model directly on Gemini Web to Pro -> updates Host session & pushes updated model metadata to App immediately
+    const ctxRes = await requestJson(config.serverUrl, config.token, "/api/ext/context", "POST", {
+      chatUrl: CHAT_URL,
+      model: "carbon",
+      modelLabel: "Pro",
+      mode: "task",
+    });
+    expect(ctxRes.status).toBe(200);
+    expect(runtime.directoryEntries()[0]).toMatchObject({
+      model: { id: "carbon", name: "Pro" },
+      modelSelection: { model: "carbon" },
+    });
+
+    // 4. Verify content.js parseModelChoiceFromText, detectCurrentPageModel, recordOverlayModels, and applyWebControls in Task mode
+    const extDir = await materializeGeminiWebExtension(stateDir, { serverUrl: config.serverUrl, token: config.token });
+    const contentJs = await readFile(join(extDir, "content.js"), "utf8");
+    let activePickerLabel = "Open mode picker, currently Neon";
+    let menuOpen = false;
+    const pickedChoices: string[] = [];
+
+    class PickerNode {
+      nodeType = 1;
+      tagName: string;
+      attrs: Record<string, string>;
+      nodeValue: string | null;
+      childNodes: PickerNode[] = [];
+      parentElement: PickerNode | null = null;
+      style: Record<string, string> = {};
+      onClick?: () => void;
+      constructor(type: number, tag = "div", attrs: Record<string, string> = {}, val: string | null = null, onClick?: () => void) {
+        this.nodeType = type;
+        this.tagName = tag.toUpperCase();
+        this.attrs = { ...attrs };
+        this.nodeValue = val;
+        this.onClick = onClick;
+      }
+      get isConnected(): boolean { return true; }
+      get id(): string { return this.attrs.id ?? ""; }
+      get children(): PickerNode[] { return this.childNodes.filter(c => c.nodeType === 1); }
+      get innerText(): string { return this.nodeType === 3 ? (this.nodeValue ?? "") : this.childNodes.map(c => c.innerText).join(""); }
+      get textContent(): string { return this.innerText; }
+      appendChild(c: PickerNode): PickerNode { c.parentElement = this; this.childNodes.push(c); return c; }
+      replaceWith(c: PickerNode): void {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.childNodes.indexOf(this);
+        if (idx >= 0) { c.parentElement = this.parentElement; this.parentElement.childNodes[idx] = c; }
+      }
+      remove(): void {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.childNodes.indexOf(this);
+        if (idx >= 0) this.parentElement.childNodes.splice(idx, 1);
+      }
+      cloneNode(deep = false): PickerNode {
+        const cp = new PickerNode(this.nodeType, this.tagName, this.attrs, this.nodeValue);
+        cp.style = { ...this.style };
+        if (deep) for (const ch of this.childNodes) cp.appendChild(ch.cloneNode(true));
+        return cp;
+      }
+      removeChild(c: PickerNode): PickerNode {
+        const idx = this.childNodes.indexOf(c);
+        if (idx >= 0) { this.childNodes.splice(idx, 1); c.parentElement = null; }
+        return c;
+      }
+      getAttribute(k: string): string | null { return this.attrs[k] ?? null; }
+      hasAttribute(k: string): boolean { return k in this.attrs; }
+      setAttribute(k: string, v: string): void { this.attrs[k] = v; }
+      getBoundingClientRect() {
+        return this.style.display === "none"
+          ? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }
+          : { left: 100, top: 800, right: 200, bottom: 840, width: 100, height: 40 };
+      }
+      dispatchEvent() { return true; }
+      scrollIntoView() {}
+      click() { this.onClick?.(); }
+      matchesSingle(s: string): boolean {
+        if (this.nodeType !== 1) return false;
+        let rem = s.trim();
+        const attrRe = /\[\s*([a-zA-Z0-9_-]+)(?:(\*=|=)"([^"]*)")?(?:\s+i)?\s*\]/g;
+        let m: RegExpExecArray | null;
+        while ((m = attrRe.exec(rem)) !== null) {
+          const val = this.attrs[m[1]!] ?? "";
+          if (!(m[1]! in this.attrs)) return false;
+          if (m[2] === "=" && val.toLowerCase() !== (m[3] ?? "").toLowerCase()) return false;
+          if (m[2] === "*=" && !val.toLowerCase().includes((m[3] ?? "").toLowerCase())) return false;
+        }
+        rem = rem.replace(attrRe, "");
+        const idM = /#([a-zA-Z0-9_-]+)/.exec(rem);
+        if (idM && this.id !== idM[1]) return false;
+        rem = rem.replace(/#[a-zA-Z0-9_-]+/g, "");
+        const clsList = (this.attrs.class ?? "").split(/\s+/).filter(Boolean);
+        for (const c of Array.from(rem.matchAll(/\.([a-zA-Z0-9_-]+)/g)).map(x => x[1]!)) {
+          if (!clsList.includes(c)) return false;
+        }
+        rem = rem.replace(/\.[a-zA-Z0-9_-]+/g, "").trim();
+        return !rem || rem === "*" || this.tagName === rem.toUpperCase();
+      }
+      matches(group: string): boolean {
+        for (const raw of group.split(",")) {
+          const parts = raw.trim().split(/\s+/).filter(Boolean);
+          if (!parts.length || !this.matchesSingle(parts.at(-1)!)) continue;
+          let anc = this.parentElement;
+          let ok = true;
+          for (let i = parts.length - 2; i >= 0; i--) {
+            while (anc && !anc.matchesSingle(parts[i]!)) anc = anc.parentElement;
+            if (!anc) { ok = false; break; }
+            anc = anc.parentElement;
+          }
+          if (ok) return true;
+        }
+        return false;
+      }
+      closest(g: string): PickerNode | null {
+        let cur: PickerNode | null = this;
+        while (cur) { if (cur.nodeType === 1 && cur.matches(g)) return cur; cur = cur.parentElement; }
+        return null;
+      }
+      querySelectorAll(g: string): PickerNode[] {
+        const out: PickerNode[] = [];
+        const walk = (n: PickerNode) => { for (const c of n.children) { if (c.matches(g)) out.push(c); walk(c); } };
+        walk(this);
+        return out;
+      }
+      querySelector(g: string): PickerNode | null { return this.querySelectorAll(g)[0] ?? null; }
+      attachShadow() { return new PickerNode(1, "shadow-root"); }
+    }
+
+    const overlay = new PickerNode(1, "div", { class: "cdk-overlay-container" });
+    const modeBtn = new PickerNode(1, "button", { "aria-label": activePickerLabel }, null, () => {
+      menuOpen = !menuOpen;
+      overlay.childNodes = [];
+      if (menuOpen) {
+        for (const [title, desc] of [["自动", "根据需要自动调整"], ["快速", "日常协助"], ["思考", "深入分析"], ["Pro", "编码与复杂工作"]] as const) {
+          const item = new PickerNode(1, "div", { role: "menuitemradio" }, null, () => {
+            pickedChoices.push(title);
+            activePickerLabel = `打开模式选择器，当前为${title}`;
+            modeBtn.setAttribute("aria-label", activePickerLabel);
+            overlay.childNodes = [];
+            menuOpen = false;
+          });
+          const tDiv = new PickerNode(1, "div");
+          tDiv.appendChild(new PickerNode(3, "", {}, title));
+          const dDiv = new PickerNode(1, "div");
+          dDiv.appendChild(new PickerNode(3, "", {}, desc));
+          item.appendChild(tDiv);
+          item.appendChild(dDiv);
+          overlay.appendChild(item);
+        }
+      }
+    });
+    const switcher = new PickerNode(1, "bard-mode-switcher");
+    switcher.appendChild(modeBtn);
+    const main = new PickerNode(1, "main");
+    main.appendChild(switcher);
+    const body = new PickerNode(1, "body");
+    body.appendChild(main);
+    body.appendChild(overlay);
+    const html = new PickerNode(1, "html");
+    html.appendChild(new PickerNode(1, "head"));
+    html.appendChild(body);
+
+    const sentRuntimeMessages: Array<Record<string, unknown>> = [];
+    const win: Record<string, unknown> = { innerWidth: 1440, innerHeight: 900, getSelection: () => null };
+    const parsed = new URL(CHAT_URL);
+    runInNewContext(contentJs, {
+      window: win,
+      document: {
+        documentElement: html,
+        head: html.children[0]!,
+        body,
+        activeElement: body,
+        querySelector: (s: string) => html.querySelector(s),
+        querySelectorAll: (s: string) => html.querySelectorAll(s),
+        createElement: (t: string) => new PickerNode(1, t),
+        createElementNS: (_ns: string, t: string) => new PickerNode(1, t),
+        createTextNode: (t: string) => new PickerNode(3, "", {}, t),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => true,
+      },
+      location: { href: CHAT_URL, origin: parsed.origin, pathname: parsed.pathname, hostname: parsed.hostname },
+      Node: { TEXT_NODE: 3, ELEMENT_NODE: 1, DOCUMENT_POSITION_FOLLOWING: 4 },
+      NodeFilter: { SHOW_TEXT: 4 },
+      MouseEvent: class { constructor(public type: string, public init?: unknown) {} },
+      PointerEvent: class { constructor(public type: string, public init?: unknown) {} },
+      KeyboardEvent: class { constructor(public type: string, public init?: unknown) {} },
+      getComputedStyle: (n: PickerNode) => ({
+        display: n.style.display || "block",
+        visibility: "visible",
+        opacity: "1",
+        overflowY: "visible",
+        fontFamily: "sans-serif",
+        color: "rgb(0,0,0)",
+        backgroundColor: "rgb(255,255,255)",
+      }),
+      localStorage: { getItem: () => null, setItem: () => {} },
+      chrome: {
+        runtime: {
+          getManifest: () => ({ version: "1.5.0" }),
+          onMessage: { addListener: () => {}, removeListener: () => {} },
+          sendMessage: async (msg: Record<string, unknown>) => {
+            sentRuntimeMessages.push(msg);
+            if (msg.type === "GET_ORBIS_CONTEXT") {
+              return { ok: true, context: { boundSessionId: runtimeId, cwd: workspace, mode: "task", model: "helium", resolvedMcps: [], availableMcps: [] } };
+            }
+            return { ok: true };
+          },
+        },
+      },
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+    });
+
+    const api = win.__orbisGeminiWebBridge as {
+      detectCurrentPageModel: () => { value: string; label: string } | null;
+      parseModelChoiceFromText: (raw: string) => { value: string; label: string } | null;
+      applyWebControls: (controls: Record<string, unknown>) => Promise<{ ok: boolean }>;
+      dispose: () => void;
+    };
+    expect(api.detectCurrentPageModel()).toEqual({ value: "neon", label: "Neon" });
+    expect(api.parseModelChoiceFromText("2.5 Pro Experimental")).toEqual(expect.objectContaining({ value: "2.5-pro", label: "2.5 Pro" }));
+    expect(api.parseModelChoiceFromText("2.0 Flash Thinking")).toEqual(expect.objectContaining({ value: "2.0-flash-thinking", label: "2.0 Flash Thinking" }));
+
+    // Applying App -> Web controlSync in Task mode switches Gemini Web's dropdown to "快速" without bouncing SET_ORBIS_CONTEXT back
+    sentRuntimeMessages.length = 0;
+    await expect(api.applyWebControls({
+      id: "sync-1",
+      sessionUuid: runtimeId.slice("gemini-web:".length),
+      chatUrl: CHAT_URL,
+      model: "helium",
+      thinking: "auto",
+      mode: "task",
+    })).resolves.toEqual({ ok: true });
+    expect(pickedChoices).toEqual(["快速"]);
+    expect(api.detectCurrentPageModel()).toEqual({ value: "helium", label: "快速" });
+    expect(sentRuntimeMessages.some(m => m.type === "SET_ORBIS_CONTEXT")).toBe(false);
+    expect(sentRuntimeMessages.find(m => m.type === "PAGE_STATUS")).toMatchObject({
+      availableModels: [
+        { value: "auto", label: "自动", description: "根据需要自动调整" },
+        { value: "helium", label: "快速", description: "日常协助" },
+        { value: "neon", label: "思考", description: "深入分析" },
+        { value: "carbon", label: "Pro", description: "编码与复杂工作" },
+      ],
+      activeModel: { value: "helium", label: "快速" },
+    });
+    api.dispose();
+  });
+
+  it("streams Web-sent turns under Angular CDK DOM virtualization, auto-binds new /app Web chats, and reconciles missed tail turns", async () => {
+    const stateDir = await temporaryDirectory();
+    const { mkdir: fsMkdir } = await import("node:fs/promises");
+    const workspace = join(stateDir, "virtual-passive-ws");
+    await fsMkdir(workspace, { recursive: true });
+    const { runtime, config } = await makeRuntime(stateDir, { hostName: "Orbis · MCC" });
+    const events: Array<{ runtimeId: string; event: RuntimeEvent }> = [];
+    runtime.setEventSink((event, runtimeId) => events.push({ runtimeId, event }));
+
+    await markExtensionOnline(config.serverUrl, config.token);
+
+    // 1. Open a brand-new unbound session in App, then user types directly on Gemini Web (/app -> /app/new_web_thread_1)
+    const unboundAct = await runtime.activate({ type: "new", cwd: workspace });
+    const runtimeId = unboundAct.sessionId!;
+    const newWebChatUrl = "https://gemini.google.com/app/new_web_thread_1";
+
+    const progressRes = await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: newWebChatUrl,
+      userText: "You said @Orbis MCC [Orbis Workspace: " + workspace + "]\n\norbis怎么15G",
+      thinkingText: "正在检查目录体积",
+      responseText: "让我先看看各个子目录…",
+      phase: "progress",
+      turnKey: "web-turn-live-1",
+      liveObserved: true,
+      cwd: workspace,
+      mode: "task",
+      model: "neon",
+      modelLabel: "Neon",
+    });
+    expect(progressRes.status).toBe(200);
+    expect(runtime.directoryEntries()[0]).toMatchObject({
+      runtimeId,
+      status: "running",
+      model: { id: "neon", name: "Neon" },
+    });
+
+    // Correlate a live MCP tool call during the Web-initiated turn!
+    runtime.recordGeminiMcpToolCall({
+      callId: "web-mcp-001",
+      toolName: "run_command",
+      args: { cwd: workspace, command: "du -sh *" },
+      phase: "start",
+      startedAt: Date.now(),
+    });
+    runtime.recordGeminiMcpToolCall({
+      callId: "web-mcp-001",
+      toolName: "run_command",
+      args: { cwd: workspace, command: "du -sh *" },
+      phase: "finish",
+      startedAt: Date.now() - 120,
+      completedAt: Date.now(),
+      ok: true,
+      preview: "15G worktrees",
+      fullText: "15G worktrees",
+    });
+    await new Promise(resolve => setTimeout(resolve, 60));
+
+    // Settle the Web-initiated turn
+    const completeRes = await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: newWebChatUrl,
+      userText: "You said @Orbis MCC orbis怎么15G",
+      thinkingText: "正在检查目录体积",
+      responseText: "主要是多个 worktree 的 node_modules 和编译缓存占用了 15GB。",
+      phase: "completed",
+      turnKey: "web-turn-live-1",
+      liveObserved: true,
+      cwd: workspace,
+      mode: "task",
+      model: "neon",
+      modelLabel: "Neon",
+    });
+    expect(completeRes.status).toBe(200);
+    expect(runtime.directoryEntries()[0]).toMatchObject({ runtimeId, status: "idle" });
+
+    const transcript1 = await runtime.readTranscript({ sessionId: runtimeId, cwd: workspace }, 10);
+    expect(transcript1?.messages).toEqual([
+      { role: "user", text: "orbis怎么15G" },
+      { role: "assistant", text: "主要是多个 worktree 的 node_modules 和编译缓存占用了 15GB。" },
+    ]);
+    const sessionJson = JSON.parse(await readFile(join(stateDir, "gemini-web", "sessions", `${runtimeId.slice("gemini-web:".length)}.json`), "utf8")) as {
+      chatUrl?: string;
+      entries: Array<{ data: { message?: { role?: string } } }>;
+    };
+    expect(sessionJson.chatUrl).toBe(newWebChatUrl);
+    expect(sessionJson.entries.some(e => e.data.message?.role === "tool")).toBe(true);
+
+    // 2. Brand-new completely unbound Web chat URL with no empty active session auto-creates a bound session in catalog
+    const brandNewUrl = "https://gemini.google.com/app/spontaneous_web_chat_2";
+    await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: brandNewUrl,
+      userText: "网页直接新建的第二个话题",
+      thinkingText: "",
+      responseText: "已自动同步创建会话到 App 列表。",
+      phase: "completed",
+      turnKey: "web-turn-live-2",
+      liveObserved: true,
+      cwd: workspace,
+      mode: "task",
+    });
+    const allCatalog = await runtime.catalog(false);
+    const createdSummary = allCatalog.find(s => s.sessionId !== runtimeId);
+    expect(createdSummary).toBeDefined();
+    const transcript2 = await runtime.readTranscript({ sessionId: createdSummary!.sessionId, cwd: workspace }, 10);
+    expect(transcript2?.messages).toEqual([
+      { role: "user", text: "网页直接新建的第二个话题" },
+      { role: "assistant", text: "已自动同步创建会话到 App 列表。" },
+    ]);
+
+    // 3. Verify content.js observePassive handles Angular CDK virtual-scroll unmounting (userCount stays 2, responseCount drops 2 -> 1 -> 2)
+    const extDir = await materializeGeminiWebExtension(stateDir, { serverUrl: config.serverUrl, token: config.token });
+    const contentJs = await readFile(join(extDir, "content.js"), "utf8");
+    let generating = false;
+    const passivePayloads: Array<Record<string, unknown>> = [];
+
+    class VirtNode {
+      nodeType = 1;
+      tagName: string;
+      attrs: Record<string, string>;
+      nodeValue: string | null;
+      childNodes: VirtNode[] = [];
+      parentElement: VirtNode | null = null;
+      style: Record<string, string> = {};
+      constructor(type: number, tag = "div", attrs: Record<string, string> = {}, val: string | null = null) {
+        this.nodeType = type;
+        this.tagName = tag.toUpperCase();
+        this.attrs = { ...attrs };
+        this.nodeValue = val;
+      }
+      get isConnected(): boolean { return true; }
+      get id(): string { return this.attrs.id ?? ""; }
+      get className(): string { return this.attrs.class ?? ""; }
+      get classList() {
+        return {
+          contains: (c: string) => (this.attrs.class ?? "").split(/\s+/).filter(Boolean).includes(c),
+        };
+      }
+      get children(): VirtNode[] { return this.childNodes.filter(c => c.nodeType === 1); }
+      get innerText(): string { return this.nodeType === 3 ? (this.nodeValue ?? "") : this.childNodes.map(c => c.innerText).join(""); }
+      get textContent(): string { return this.innerText; }
+      appendChild(c: VirtNode): VirtNode { c.parentElement = this; this.childNodes.push(c); return c; }
+      replaceWith(c: VirtNode): void {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.childNodes.indexOf(this);
+        if (idx >= 0) { c.parentElement = this.parentElement; this.parentElement.childNodes[idx] = c; }
+      }
+      remove(): void {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.childNodes.indexOf(this);
+        if (idx >= 0) this.parentElement.childNodes.splice(idx, 1);
+      }
+      cloneNode(deep = false): VirtNode {
+        const cp = new VirtNode(this.nodeType, this.tagName, this.attrs, this.nodeValue);
+        cp.style = { ...this.style };
+        if (deep) for (const ch of this.childNodes) cp.appendChild(ch.cloneNode(true));
+        return cp;
+      }
+      contains(other: VirtNode | null): boolean {
+        let cur = other;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      }
+      removeChild(c: VirtNode): VirtNode {
+        const idx = this.childNodes.indexOf(c);
+        if (idx >= 0) { this.childNodes.splice(idx, 1); c.parentElement = null; }
+        return c;
+      }
+      getAttribute(k: string): string | null { return this.attrs[k] ?? null; }
+      hasAttribute(k: string): boolean { return k in this.attrs; }
+      setAttribute(k: string, v: string): void { this.attrs[k] = v; }
+      getBoundingClientRect() {
+        return this.style.display === "none"
+          ? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }
+          : { left: 40, top: 100, right: 840, bottom: 260, width: 800, height: 160 };
+      }
+      matchesSingle(s: string): boolean {
+        if (this.nodeType !== 1) return false;
+        let rem = s.trim();
+        const attrRe = /\[\s*([a-zA-Z0-9_-]+)(?:(\*=|=)"([^"]*)")?(?:\s+i)?\s*\]/g;
+        let m: RegExpExecArray | null;
+        while ((m = attrRe.exec(rem)) !== null) {
+          const val = this.attrs[m[1]!] ?? "";
+          if (!(m[1]! in this.attrs)) return false;
+          if (m[2] === "=" && val.toLowerCase() !== (m[3] ?? "").toLowerCase()) return false;
+          if (m[2] === "*=" && !val.toLowerCase().includes((m[3] ?? "").toLowerCase())) return false;
+        }
+        rem = rem.replace(attrRe, "");
+        const idM = /#([a-zA-Z0-9_-]+)/.exec(rem);
+        if (idM && this.id !== idM[1]) return false;
+        rem = rem.replace(/#[a-zA-Z0-9_-]+/g, "");
+        const clsList = (this.attrs.class ?? "").split(/\s+/).filter(Boolean);
+        for (const c of Array.from(rem.matchAll(/\.([a-zA-Z0-9_-]+)/g)).map(x => x[1]!)) {
+          if (!clsList.includes(c)) return false;
+        }
+        rem = rem.replace(/\.[a-zA-Z0-9_-]+/g, "").trim();
+        return !rem || rem === "*" || this.tagName === rem.toUpperCase();
+      }
+      matches(group: string): boolean {
+        for (const raw of group.split(",")) {
+          const parts = raw.trim().match(/(?:[^\s[\]]+|\[[^\]]*\])+/g) ?? [];
+          if (!parts.length || !this.matchesSingle(parts.at(-1)!)) continue;
+          let anc = this.parentElement;
+          let ok = true;
+          for (let i = parts.length - 2; i >= 0; i--) {
+            while (anc && !anc.matchesSingle(parts[i]!)) anc = anc.parentElement;
+            if (!anc) { ok = false; break; }
+            anc = anc.parentElement;
+          }
+          if (ok) return true;
+        }
+        return false;
+      }
+      closest(g: string): VirtNode | null {
+        let cur: VirtNode | null = this;
+        while (cur) { if (cur.nodeType === 1 && cur.matches(g)) return cur; cur = cur.parentElement; }
+        return null;
+      }
+      querySelectorAll(g: string): VirtNode[] {
+        const out: VirtNode[] = [];
+        const walk = (n: VirtNode) => { for (const c of n.children) { if (c.matches(g)) out.push(c); walk(c); } };
+        walk(this);
+        return out;
+      }
+      querySelector(g: string): VirtNode | null { return this.querySelectorAll(g)[0] ?? null; }
+      attachShadow() { return new VirtNode(1, "shadow-root"); }
+    }
+
+    const mkTurn = (uTxt: string, aTxt: string, thoughtTxt = "") => {
+      const wrap = new VirtNode(1, "div", { class: "conversation-container" });
+      const uq = new VirtNode(1, "user-query");
+      const qt = new VirtNode(1, "div", { class: "query-text" });
+      qt.appendChild(new VirtNode(3, "", {}, uTxt));
+      uq.appendChild(qt);
+      const mr = new VirtNode(1, "model-response");
+      if (thoughtTxt) {
+        const th = new VirtNode(1, "spark-thinking-steps");
+        const hdr = new VirtNode(1, "div", { class: "thinking-header", "aria-label": thoughtTxt });
+        th.appendChild(hdr);
+        mr.appendChild(th);
+      }
+      if (aTxt) {
+        const mc = new VirtNode(1, "message-content");
+        const md = new VirtNode(1, "div", { class: "markdown markdown-main-panel" });
+        const p = new VirtNode(1, "p");
+        p.appendChild(new VirtNode(3, "", {}, aTxt));
+        md.appendChild(p);
+        mc.appendChild(md);
+        mr.appendChild(mc);
+      }
+      wrap.appendChild(uq);
+      wrap.appendChild(mr);
+      return { wrap, uq, mr };
+    };
+
+    const t7 = mkTurn("第七轮问题", "第七轮回答");
+    const t8 = mkTurn("再看看", "收到，已准备好");
+    const stopBtn = new VirtNode(1, "button", { "aria-label": "Stop response" });
+    stopBtn.style.display = "none";
+
+    const main = new VirtNode(1, "main");
+    // Unmounted virtualized placeholders 0..6
+    for (let i = 0; i < 7; i++) main.appendChild(new VirtNode(1, "div", { class: "conversation-container" }));
+    main.appendChild(t7.wrap);
+    main.appendChild(t8.wrap);
+    main.appendChild(stopBtn);
+    const body = new VirtNode(1, "body");
+    body.appendChild(main);
+    const html = new VirtNode(1, "html");
+    html.appendChild(new VirtNode(1, "head"));
+    html.appendChild(body);
+
+    const win: Record<string, unknown> = { innerWidth: 1440, innerHeight: 900, getSelection: () => null };
+    const parsed = new URL(CHAT_URL);
+    runInNewContext(contentJs, {
+      window: win,
+      document: {
+        documentElement: html,
+        head: html.children[0]!,
+        body,
+        activeElement: body,
+        querySelector: (s: string) => html.querySelector(s),
+        querySelectorAll: (s: string) => html.querySelectorAll(s),
+        createElement: (t: string) => new VirtNode(1, t),
+        createElementNS: (_ns: string, t: string) => new VirtNode(1, t),
+        createTextNode: (t: string) => new VirtNode(3, "", {}, t),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => true,
+      },
+      location: { href: CHAT_URL, origin: parsed.origin, pathname: parsed.pathname, hostname: parsed.hostname },
+      Node: { TEXT_NODE: 3, ELEMENT_NODE: 1, DOCUMENT_POSITION_FOLLOWING: 4 },
+      NodeFilter: { SHOW_TEXT: 4 },
+      getComputedStyle: (n: VirtNode) => ({
+        display: n.style.display || "block",
+        visibility: "visible",
+        opacity: "1",
+        overflowY: "visible",
+        fontFamily: "sans-serif",
+        color: "rgb(0,0,0)",
+        backgroundColor: "rgb(255,255,255)",
+      }),
+      localStorage: { getItem: () => null, setItem: () => {} },
+      chrome: {
+        runtime: {
+          getManifest: () => ({ version: "1.5.0" }),
+          onMessage: { addListener: () => {}, removeListener: () => {} },
+          sendMessage: async (msg: Record<string, unknown>) => {
+            if (msg.type === "PASSIVE_TURN") passivePayloads.push(msg.turn as Record<string, unknown>);
+            if (msg.type === "GET_ORBIS_CONTEXT") {
+              return {
+                ok: true,
+                context: {
+                  boundSessionId: runtimeId,
+                  cwd: workspace,
+                  mode: "task",
+                  model: "neon",
+                  lastUserText: "再看看",
+                  lastAssistantText: "收到，已准备好",
+                  resolvedMcps: [],
+                  availableMcps: [],
+                },
+              };
+            }
+            return { ok: true };
+          },
+        },
+      },
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+    });
+
+    const api = win.__orbisGeminiWebBridge as { observePassive: () => void; dispose: () => void };
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(passivePayloads).toHaveLength(0);
+
+    // Simulate Angular CDK virtual scroll: t7 unmounts at top while t9 mounts at bottom with empty markdown + thinking!
+    // Total mounted user-query stays 2 (t8 + t9) and mounted non-empty model-response drops from 2 -> 1!
+    t7.wrap.childNodes = [];
+    generating = true;
+    stopBtn.style.display = "block";
+    void generating;
+    const t9 = mkTurn("orbis怎么15G", "", "分析磁盘占用");
+    main.remove();
+    const main2 = new VirtNode(1, "main");
+    for (let i = 0; i < 8; i++) main2.appendChild(new VirtNode(1, "div", { class: "conversation-container" }));
+    main2.appendChild(t8.wrap);
+    main2.appendChild(t9.wrap);
+    main2.appendChild(stopBtn);
+    body.appendChild(main2);
+
+    api.observePassive();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(passivePayloads).toHaveLength(1);
+    expect(passivePayloads[0]).toMatchObject({
+      chatUrl: CHAT_URL,
+      userText: "orbis怎么15G",
+      thinkingText: "分析磁盘占用",
+      responseText: "",
+      phase: "progress",
+      liveObserved: true,
+    });
+
+    // Now t9 finishes generating its markdown response and stopBtn hides
+    const mc9 = new VirtNode(1, "message-content");
+    const md9 = new VirtNode(1, "div", { class: "markdown markdown-main-panel" });
+    const p9 = new VirtNode(1, "p");
+    p9.appendChild(new VirtNode(3, "", {}, "worktrees 占了 15G。"));
+    md9.appendChild(p9);
+    mc9.appendChild(md9);
+    t9.mr.appendChild(mc9);
+    stopBtn.style.display = "none";
+
+    // Two settled ticks -> emits completed passive turn!
+    api.observePassive();
+    api.observePassive();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(passivePayloads).toHaveLength(2);
+    expect(passivePayloads[1]).toMatchObject({
+      chatUrl: CHAT_URL,
+      userText: "orbis怎么15G",
+      thinkingText: "分析磁盘占用",
+      responseText: "worktrees 占了 15G。",
+      phase: "completed",
+      liveObserved: true,
+    });
+
+    // Remounting a fresh DOM node with identical tail text (scroll up -> scroll down) must NOT re-emit
+    const t9Remount = mkTurn("orbis怎么15G", "worktrees 占了 15G。", "分析磁盘占用");
+    t9.wrap.remove();
+    main2.appendChild(t9Remount.wrap);
+    api.observePassive();
+    api.observePassive();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(passivePayloads).toHaveLength(2);
+
+    // Scrolling up so t9 unmounts into an empty 900px virtual-scroll placeholder below t8 must NOT treat t8 as a new turn
+    t9Remount.wrap.childNodes = [];
+    api.observePassive();
+    api.observePassive();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(passivePayloads).toHaveLength(2);
+    api.dispose();
   });
 });

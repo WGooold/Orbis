@@ -8,7 +8,7 @@ export type GeminiWebExtensionConfig = {
   readonly updatedAt?: number | undefined;
 };
 
-export const GEMINI_WEB_EXTENSION_VERSION = "1.5.1";
+export const GEMINI_WEB_EXTENSION_VERSION = "1.6.1";
 
 const MANIFEST = {
   manifest_version: 3,
@@ -38,7 +38,7 @@ void APP_URL;
 let activeTaskId = null;
 let activeTabId = null;
 let cancelIds = new Set();
-let lastPageState = { blockedReason: "", account: "", availableMcps: [], availableModels: [] };
+let lastPageState = { blockedReason: "", account: "", availableMcps: [], availableModels: [], activeModel: null };
 let pollBusy = false;
 let pollTimer = null;
 let currentPollAbort = null;
@@ -155,14 +155,17 @@ async function restoreSessionState() {
   if (sessionRestored) return;
   sessionRestored = true;
   try {
-    const cached = await chrome.storage.local.get(["cachedMcps", "cachedMcpsAt", "cachedMcpsAccount", "cachedMcpsSchema", "cachedModels"]);
+    const cached = await chrome.storage.local.get(["cachedMcps", "cachedMcpsAt", "cachedMcpsAccount", "cachedMcpsSchema", "cachedModels", "cachedModelsSchema", "cachedActiveModel"]);
     if (cached.cachedMcpsSchema === 6 && Array.isArray(cached.cachedMcps) && cached.cachedMcps.length > 0) {
       lastPageState.availableMcps = mergeUniqueMcps(cached.cachedMcps, lastPageState.availableMcps);
       lastMcpProbeAt = typeof cached.cachedMcpsAt === "number" ? cached.cachedMcpsAt : 0;
       lastMcpProbeAccount = typeof cached.cachedMcpsAccount === "string" ? cached.cachedMcpsAccount : "";
     }
-    if (Array.isArray(cached.cachedModels) && cached.cachedModels.length > 0) {
+    if (cached.cachedModelsSchema === 4 && Array.isArray(cached.cachedModels) && cached.cachedModels.length > 0) {
       lastPageState.availableModels = cached.cachedModels;
+    }
+    if (cached.cachedActiveModel && typeof cached.cachedActiveModel.value === "string" && typeof cached.cachedActiveModel.label === "string") {
+      lastPageState.activeModel = cached.cachedActiveModel;
     }
   } catch (_) {}
   try {
@@ -394,9 +397,31 @@ async function statusForPoll() {
     availableMcps: Array.isArray(lastPageState.availableMcps) ? lastPageState.availableMcps : [],
     authoritativeMcps: connectorsAuthoritative,
     availableModels: Array.isArray(lastPageState.availableModels) ? lastPageState.availableModels : [],
+    activeModel: lastPageState.activeModel || null,
     extensionVersion: chrome.runtime.getManifest().version,
     browserKind,
   };
+}
+async function dispatchControlSync(controls) {
+  if (!controls || activeTaskId) return;
+  try {
+    const found = await pageTabs();
+    if (!found.tabs.length) return;
+    const wantedUrl = typeof controls.chatUrl === "string" ? controls.chatUrl.trim().split("#")[0] : "";
+    let targetTab = null;
+    if (wantedUrl) {
+      targetTab = found.tabs.find(tab => (tab.url || "").split("#")[0] === wantedUrl) || null;
+    } else {
+      targetTab = found.tabs.find(tab => tab.active && (isAppHomeUrl(tab.url || "") || isAgentHomeUrl(tab.url || "")))
+        || found.tabs.find(tab => isAppHomeUrl(tab.url || "") || isAgentHomeUrl(tab.url || ""))
+        || found.tabs.find(tab => tab.active)
+        || found.tabs[0]
+        || null;
+    }
+    if (!targetTab || typeof targetTab.id !== "number") return;
+    await ensureContentScript(targetTab.id);
+    await chrome.tabs.sendMessage(targetTab.id, { type: "APPLY_WEB_CONTROLS", controls }).catch(() => {});
+  } catch (_) {}
 }
 function isAgentThreadUrl(raw) {
   try {
@@ -721,6 +746,7 @@ async function poll() {
       state.blockedReason,
       state.availableMcps,
       state.availableModels,
+      state.activeModel,
     ]);
     const abortCtrl = new AbortController();
     currentPollAbort = abortCtrl;
@@ -734,6 +760,7 @@ async function poll() {
         availableMcps: state.availableMcps,
         authoritativeMcps: state.authoritativeMcps,
         availableModels: state.availableModels,
+        ...(state.activeModel ? { activeModel: state.activeModel } : {}),
         blockedReason: state.blockedReason,
         account: state.account,
         extensionVersion: state.extensionVersion,
@@ -747,6 +774,9 @@ async function poll() {
       if (activeTaskId === taskId && activeTabId !== null) {
         await chrome.tabs.sendMessage(activeTabId, { type: "CANCEL_TASK", taskId }).catch(() => {});
       }
+    }
+    if (response.controlSync && !response.task && !activeTaskId) {
+      void dispatchControlSync(response.controlSync);
     }
     if (response.task) {
       const expectedPrev = activeTaskId;
@@ -845,15 +875,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const incomingModels = Array.isArray(message.availableModels) && message.availableModels.length > 0
       ? message.availableModels.slice(0, 16)
       : (lastPageState.availableModels || []);
-    if (Array.isArray(message.availableModels) && message.availableModels.length > 0 && chrome.storage && chrome.storage.local && typeof chrome.storage.local.set === "function") {
-      try { Promise.resolve(chrome.storage.local.set({ cachedModels: incomingModels })).catch(() => {}); } catch (_) {}
+    const incomingActiveModel = (message.activeModel && typeof message.activeModel.value === "string" && typeof message.activeModel.label === "string")
+      ? { value: message.activeModel.value, label: message.activeModel.label }
+      : (lastPageState.activeModel || null);
+    if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.set === "function") {
+      const toStore = {};
+      if (Array.isArray(message.availableModels) && message.availableModels.length > 0) {
+        toStore.cachedModels = incomingModels;
+        toStore.cachedModelsSchema = 4;
+      }
+      if (incomingActiveModel) {
+        toStore.cachedActiveModel = incomingActiveModel;
+      }
+      if (Object.keys(toStore).length > 0) {
+        try { Promise.resolve(chrome.storage.local.set(toStore)).catch(() => {}); } catch (_) {}
+      }
     }
-    if (sender.tab && sender.tab.id === activeTabId || !activeTaskId) {
+    if ((sender.tab && sender.tab.id === activeTabId) || !activeTaskId) {
+      const focusableSender = !sender.tab || sender.tab.active || sender.tab.id === activeTabId || !lastPageState.activeModel;
       lastPageState = {
         blockedReason: String(message.blockedReason || ""),
         account: String(message.account || lastPageState.account || ""),
         availableMcps: incomingMcps,
         availableModels: incomingModels,
+        activeModel: focusableSender ? incomingActiveModel : (lastPageState.activeModel || incomingActiveModel),
       };
     } else {
       lastPageState = { ...lastPageState, availableMcps: incomingMcps, availableModels: incomingModels };
@@ -866,6 +911,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       lastPageState.blockedReason,
       lastPageState.availableMcps,
       lastPageState.availableModels,
+      lastPageState.activeModel,
     ]);
     if (!lastSentStateSignature.startsWith("[true,") || !lastSentStateSignature.includes(nextSig.slice(6))) {
       wakePoll(35);
@@ -944,7 +990,7 @@ schedulePoll(20);
 const CONTENT_JS = String.raw`
 (() => {
   const EXTENSION_VERSION = (() => {
-    try { return chrome.runtime.getManifest().version || "1.4.0"; } catch (_) { return "1.4.0"; }
+    try { return chrome.runtime.getManifest().version || "1.6.1"; } catch (_) { return "1.6.1"; }
   })();
   const BRIDGE_EPOCH = String(Date.now()) + "-" + Math.random().toString(36).slice(2);
   const ORBIS_OWNED_SELECTOR = "#orbis-gemini-web-bar-host, #orbis-gemini-web-sidebar-host, #orbis-gemini-web-modal-host, #orbis-gemini-web-menu-host";
@@ -1059,15 +1105,46 @@ const CONTENT_JS = String.raw`
   let cancelTaskId = null;
   let passiveTimer = null;
   let uiTimer = null;
-  let priorUserCount = 0;
-  let priorResponseCount = 0;
   let passivePending = false;
-  let passiveStable = 0;
-  let passiveSig = "";
+  const passiveStateByUrl = new Map();
+  const reconciledTailByUrl = new Set();
+  let appHomeBaselineUserNode = null;
+  let pendingWebSend = null;
+  let lastObservedPageModel = "";
+  let lastSyncedContextModel = "";
+  let applyingWebControlsUntil = 0;
+  let modelProbeDone = false;
+  let modelProbeBusy = false;
+  let lastUserInteractionAt = 0;
+  const pageLoadedAt = Date.now();
   let discoveredMcps = new Set();
   let discoveredModels = [];
   const clickedApprovalAt = new WeakMap();
   const MAX_TEXT = 500000;
+
+  try {
+    if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local && typeof chrome.storage.local.get === "function") {
+      Promise.resolve(chrome.storage.local.get(["cachedModels", "cachedModelsSchema"])).then(cached => {
+        if (cached && cached.cachedModelsSchema === 4 && Array.isArray(cached.cachedModels) && cached.cachedModels.length >= 1 && discoveredModels.length === 0) {
+          discoveredModels = cached.cachedModels;
+          modelProbeDone = true;
+        }
+      }).catch(() => {});
+    }
+  } catch (_) {}
+
+  function isFollowingInDom(earlier, later) {
+    if (!earlier || !later || earlier === later) return false;
+    if (typeof earlier.compareDocumentPosition === "function") {
+      return Boolean(earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING);
+    }
+    const allEls = document.documentElement && document.documentElement.querySelectorAll
+      ? Array.from(document.documentElement.querySelectorAll("*"))
+      : [];
+    const idxA = allEls.indexOf(earlier);
+    const idxB = allEls.indexOf(later);
+    return idxA >= 0 && idxB > idxA;
+  }
 
   function isAgentRoute() {
     return /^\/(?:u\/\d+\/)?agent(?:\/|$)/i.test(location.pathname);
@@ -1325,7 +1402,11 @@ const CONTENT_JS = String.raw`
     if (!node) return "";
     const body = (node.querySelector && (node.querySelector(".query-text") || node.querySelector('[data-test-id*="user-query"]'))) || node;
     const clone = body.cloneNode(true);
-    for (const hidden of clone.querySelectorAll('[hidden], .cdk-visually-hidden, [class*="visually-hidden"], [aria-hidden="true"], .sr-only, button, [role="button"]')) hidden.remove();
+    for (const hidden of clone.querySelectorAll(
+      '[hidden], .cdk-visually-hidden, [class*="visually-hidden"], .sr-only, button, [role="button"], mat-icon, .mat-icon, .google-symbols, .material-icons, svg'
+    )) {
+      hidden.remove();
+    }
     const chipHandles = [];
     for (const chip of clone.querySelectorAll('[data-at-mention-chip], .query-mention-chip, [data-mention], .ql-mention')) {
       const chipTxt = (chip.textContent || "").replace(/\s+/g, " ").trim().replace(/^@+/, "");
@@ -1334,7 +1415,12 @@ const CONTENT_JS = String.raw`
         chip.textContent = "@" + chipTxt + " ";
       }
     }
-    return cleanUserTextString(extractDetachedBlockText(clone), chipHandles);
+    let extracted = extractDetachedBlockText(clone);
+    if (!extracted && body.querySelector) {
+      const sr = body.querySelector(".screen-reader-user-query-label, .cdk-visually-hidden");
+      if (sr) extracted = (sr.textContent || "").trim();
+    }
+    return cleanUserTextString(extracted, chipHandles);
   }
   function notHiddenElement(node) {
     if (!node || !node.isConnected || (node.hasAttribute && node.hasAttribute("hidden"))) return false;
@@ -1692,8 +1778,8 @@ const CONTENT_JS = String.raw`
 
   function standardResponses() {
     const raw = all(SELECTORS.responseContainers).filter(node => visible(node) && (text(node) || mediaUrls(node).length > 0));
-    const topLevel = raw.filter(node => !raw.some(other => other !== node && other.contains(node)));
-    topLevel.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
+    const topLevel = raw.filter(node => !raw.some(other => other !== node && other.contains && other.contains(node)));
+    topLevel.sort((a, b) => isFollowingInDom(a, b) ? -1 : 1);
     return topLevel;
   }
   function responses() {
@@ -1889,37 +1975,209 @@ const CONTENT_JS = String.raw`
     }
   }
 
+  function parseModelChoiceFromText(rawText) {
+    const cleaned = String(rawText || "")
+      .replace(/^(?:Selected|已选择|当前已选)\s*/iu, "")
+      .replace(/^(?:Open\s+mode\s+picker,?\s*currently|Mode\s+picker,?\s*currently|打开模式选择器[，,\s]*当前(?:为|已选|选择)?[：:\s]*|模式选择器[，,\s]*当前(?:为|已选|选择)?[：:\s]*)\s*/iu, "")
+      .replace(/\b(?:New|Experimental|Preview)\b/gi, " ")
+      .replace(/(?:最新|实验版|预览版)/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!cleaned) return null;
+    if (/^(?:Low|Medium|High|低|中|高)\b/iu.test(cleaned) || /thinking\s*level|思考(?:深度|强度|级别|水平)/iu.test(cleaned)) {
+      return null;
+    }
+    if (/^(?:Upgrade|More\s+models|Learn\s+more|升级|更多模型|了解详情)\b/iu.test(cleaned)) {
+      return null;
+    }
+    const verMatch = /(?:^|\b)(\d+(?:\.\d+)?\s*(?:Flash(?:\s*Thinking)?|Pro|Thinking|Ultra|Nano))\b/i.exec(cleaned);
+    if (verMatch && verMatch[1]) {
+      const label = verMatch[1].replace(/\s+/g, " ").trim();
+      const value = label.toLowerCase().replace(/\s+/g, "-");
+      return { value, label, matchedToken: verMatch[1] };
+    }
+    const enThinking = /\b(Neon|Thinking)\b/i.exec(cleaned);
+    if (enThinking && enThinking[1]) {
+      const tok = enThinking[1];
+      return { value: "neon", label: tok[0].toUpperCase() + tok.slice(1).toLowerCase(), matchedToken: tok };
+    }
+    const zhThinking = /^(深度思考|思考)(?:$|[\s，,。：:·•(（])/u.exec(cleaned);
+    if (zhThinking && zhThinking[1]) {
+      return { value: "neon", label: zhThinking[1], matchedToken: zhThinking[1] };
+    }
+    const enFast = /\b(Helium|Fast|Flash)\b/i.exec(cleaned);
+    if (enFast && enFast[1]) {
+      const tok = enFast[1];
+      return { value: "helium", label: tok[0].toUpperCase() + tok.slice(1).toLowerCase(), matchedToken: tok };
+    }
+    const zhFast = /^(快速|极速)(?:$|[\s，,。：:·•(（])/u.exec(cleaned);
+    if (zhFast && zhFast[1]) {
+      return { value: "helium", label: zhFast[1], matchedToken: zhFast[1] };
+    }
+    const enPro = /\b(Carbon|Pro)\b/i.exec(cleaned);
+    if (enPro && enPro[1]) {
+      const tok = enPro[1];
+      return { value: "carbon", label: tok[0].toUpperCase() + tok.slice(1).toLowerCase(), matchedToken: tok };
+    }
+    const zhPro = /^(专业版|高级版)(?:$|[\s，,。：:·•(（])/u.exec(cleaned);
+    if (zhPro && zhPro[1]) {
+      return { value: "carbon", label: zhPro[1], matchedToken: zhPro[1] };
+    }
+    const enAuto = /\b(Auto)\b/i.exec(cleaned);
+    if (enAuto && enAuto[1]) {
+      return { value: "auto", label: "Auto", matchedToken: enAuto[1] };
+    }
+    const zhAuto = /^(自动)(?:$|[\s，,。：:·•(（])/u.exec(cleaned) || (/^自动/u.test(cleaned) ? ["自动", "自动"] : null);
+    if (zhAuto && zhAuto[1]) {
+      return { value: "auto", label: "自动", matchedToken: zhAuto[1] };
+    }
+    return null;
+  }
+
+  function extractCleanNodeLines(node) {
+    if (!node) return [];
+    if (typeof node.cloneNode === "function") {
+      const clone = node.cloneNode(true);
+      if (clone.querySelectorAll) {
+        for (const junk of clone.querySelectorAll('mat-icon, .mat-icon, .google-symbols, .material-icons, [aria-hidden="true"], .cdk-visually-hidden, [hidden], svg')) {
+          junk.remove();
+        }
+      }
+      const detached = extractDetachedBlockText(clone);
+      if (detached) {
+        return detached.split(/\r?\n/).map(line => line.replace(/\s+/g, " ").trim()).filter(Boolean);
+      }
+    }
+    const raw = text(node);
+    return raw ? raw.split(/\r?\n/).map(line => line.replace(/\s+/g, " ").trim()).filter(Boolean) : [];
+  }
+
+  function isLockedUpgradeModelItem(item) {
+    if (!item) return false;
+    const upsellWordRe = /(?:^|\b)(?:Upgrade|Unlock|Get\s+(?:Google\s+AI\s+)?(?:Ultra|Pro)|Try\s+(?:Google\s+AI\s+)?(?:Ultra|Pro))(?:\b|$)|升级|解锁|开通|订阅/iu;
+    let probeRoot = item;
+    for (let depth = 0; depth < 2 && probeRoot && probeRoot.parentElement; depth++) {
+      const p = probeRoot.parentElement;
+      const radioCount = p.querySelectorAll ? p.querySelectorAll('[role="menuitemradio"], [role="option"]').length : 2;
+      if (radioCount <= 1) probeRoot = p;
+      else break;
+    }
+    if ((item.getAttribute && item.getAttribute("aria-disabled") === "true") ||
+        (probeRoot.getAttribute && probeRoot.getAttribute("aria-disabled") === "true")) {
+      return true;
+    }
+    const rawCheck = ((probeRoot.getAttribute && probeRoot.getAttribute("aria-label")) || "") + "\n" +
+      (probeRoot.innerText || probeRoot.textContent || "");
+    if (upsellWordRe.test(rawCheck)) return true;
+    if (probeRoot.querySelectorAll) {
+      for (const sub of probeRoot.querySelectorAll('[aria-label], button, [role="button"], a, mat-chip, .mat-mdc-chip')) {
+        const subText = ((sub.getAttribute && sub.getAttribute("aria-label")) || "") + " " + (sub.textContent || "");
+        if (upsellWordRe.test(subText)) return true;
+      }
+    }
+    return false;
+  }
+
   function recordOverlayModels(menuItems) {
     const found = [];
     const seen = new Set();
     for (const item of menuItems) {
-      if (item.getAttribute("role") !== "menuitemradio") continue;
-      const full = labelOf(item).replace(/^(?:Selected|已选择|当前已选)\s*/iu, "").replace(/\bNew\b/gi, "").trim();
+      const role = item.getAttribute && item.getAttribute("role");
+      if (role !== "menuitemradio" && role !== "option") continue;
+      if (isLockedUpgradeModelItem(item)) continue;
+      const lines = extractCleanNodeLines(item);
+      const full = labelOf(item).replace(/^(?:Selected|已选择|当前已选)\s*/iu, "").replace(/\b(?:New|Experimental|Preview)\b/gi, "").trim();
       if (/^(?:Low|Medium|High|低|中|高)\b/iu.test(full) || /thinking\s*level|思考(?:深度|强度|级别|水平)/iu.test(full)) continue;
-      let label = "";
-      const knownMatch = /\b(Auto|Helium|Neon|Carbon|Fast|Flash|Thinking|Pro)\b/i.exec(full);
-      if (knownMatch) {
-        label = knownMatch[1][0].toUpperCase() + knownMatch[1].slice(1).toLowerCase();
-      } else if (/^自动/u.test(full)) {
-        label = "Auto";
+      const parsed = (lines[0] && parseModelChoiceFromText(lines[0])) || parseModelChoiceFromText(full);
+      if (!parsed || seen.has(parsed.value)) continue;
+      seen.add(parsed.value);
+      let desc = "";
+      if (lines.length >= 2) {
+        desc = lines.slice(1)
+          .map(l => l.replace(/^(?:New|最新|实验版|预览版|Selected|已选择)$/iu, "").trim())
+          .filter(Boolean)
+          .join(" ")
+          .trim();
       }
-      if (!label) continue;
-      const value = label.toLowerCase();
-      if (seen.has(value)) continue;
-      seen.add(value);
-      const desc = full
-        .replace(label === "Auto" ? /^(?:Auto|自动)\s*/iu : new RegExp("\\b" + escapeRegex(label) + "\\b", "i"), "")
-        .replace(/\s+/g, " ")
-        .trim();
-      found.push({ value, label, ...(desc ? { description: desc } : {}) });
+      if (!desc) {
+        desc = full
+          .replace(new RegExp("^" + escapeRegex(parsed.matchedToken) + "\\s*", "iu"), "")
+          .replace(new RegExp("\\b" + escapeRegex(parsed.matchedToken) + "\\b", "iu"), "")
+          .replace(/^(?:自动|快速|极速|深度思考|思考|专业版|高级版)\s*/u, "")
+          .replace(/\s+/g, " ")
+          .trim();
+      }
+      if (desc && desc.toLowerCase() === parsed.label.toLowerCase()) desc = "";
+      found.push({ value: parsed.value, label: parsed.label, ...(desc ? { description: desc.slice(0, 140) } : {}) });
     }
-    if (found.length >= 2) discoveredModels = found;
+    if (found.length >= 1) discoveredModels = found;
+  }
+
+  function detectCurrentPageModel() {
+    if (isAgentRoute() || isCustomizeRoute()) return null;
+    const button = findModePickerButton();
+    if (!button) return null;
+    const aria = (button.getAttribute && button.getAttribute("aria-label")) || "";
+    const curEn = /currently\s+(.+)$/i.exec(aria);
+    if (curEn && curEn[1]) {
+      const parsedAria = parseModelChoiceFromText(curEn[1]);
+      if (parsedAria) return { value: parsedAria.value, label: parsedAria.label };
+    }
+    const curZh = /当前(?:为|已选|选择)?[：:\s]*(.+)$/u.exec(aria);
+    if (curZh && curZh[1]) {
+      const parsedZh = parseModelChoiceFromText(curZh[1]);
+      if (parsedZh) return { value: parsedZh.value, label: parsedZh.label };
+    }
+    const lines = extractCleanNodeLines(button);
+    for (const line of lines) {
+      const parsedLine = parseModelChoiceFromText(line);
+      if (parsedLine) return { value: parsedLine.value, label: parsedLine.label };
+    }
+    const parsedFull = parseModelChoiceFromText(labelOf(button));
+    return parsedFull ? { value: parsedFull.value, label: parsedFull.label } : null;
+  }
+
+  async function maybeProbeAvailableModels() {
+    if (discoveredModels.length >= 2 || modelProbeDone || modelProbeBusy) return;
+    if (disposed || activeTask || isCustomizeRoute() || isAgentRoute() || isGuestPage() || isGenerating()) return;
+    if (Date.now() - pageLoadedAt < 900 || Date.now() - lastUserInteractionAt < 1500) return;
+    if (modalState.open || barState.mcpMenuOpen) return;
+    if (document.querySelector('.cdk-overlay-container [role="menu"], .cdk-overlay-container [role="listbox"], .cdk-overlay-container [role="dialog"]')) {
+      return;
+    }
+    const button = findModePickerButton();
+    if (!button) return;
+    modelProbeBusy = true;
+    modelProbeDone = true;
+    const prevFocus = document.activeElement;
+    try {
+      realisticClick(button);
+      await sleep(190);
+      const menuItems = Array.from(document.querySelectorAll(
+        '.cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container [role="option"], [role="menuitemradio"]'
+      )).filter(visible);
+      recordOverlayModels(menuItems);
+      await dismissOverlays();
+      if (prevFocus && prevFocus !== button && typeof prevFocus.focus === "function") {
+        try { prevFocus.focus(); } catch (_) {}
+      }
+      if (discoveredModels.length >= 2) {
+        postPageStatus(false);
+      }
+    } catch (_) {
+    } finally {
+      modelProbeBusy = false;
+    }
   }
 
   function scanPassiveMcps() {
     if (isConnectorsRoute()) {
       scrapeConnectorsFromDom();
       return;
+    }
+    const openModelItems = Array.from(document.querySelectorAll('.cdk-overlay-container [role="menuitemradio"]')).filter(visible);
+    if (openModelItems.length >= 2) {
+      recordOverlayModels(openModelItems);
     }
     for (const chip of document.querySelectorAll(PASSIVE_MENTION_CHIP_SELECTOR)) {
       if (visible(chip) && !chip.closest("#orbis-gemini-web-bar-host")) recordDiscoveredMcp(primaryLineOf(chip), false);
@@ -1931,12 +2189,14 @@ const CONTENT_JS = String.raw`
   function postPageStatus(authoritativeConnectors = false) {
     scanPassiveMcps();
     const issue = blocked();
+    const activeModel = detectCurrentPageModel();
     chrome.runtime.sendMessage({
       type: "PAGE_STATUS",
       blockedReason: issue ? issue.reason : "",
       account: getAccount(),
       availableMcps: Array.from(discoveredMcps),
       availableModels: discoveredModels,
+      ...(activeModel ? { activeModel } : {}),
       authoritativeConnectors: Boolean(authoritativeConnectors),
     }).catch(() => {});
   }
@@ -2361,11 +2621,12 @@ const CONTENT_JS = String.raw`
       'button[aria-label*="mode picker" i]',
       '[role="button"][aria-label*="mode picker" i]',
       'button[aria-label*="模式选择器"]',
+      '[role="button"][aria-label*="模式选择器"]',
       '.input-area-switch button',
     ];
     let button = first(triggerSelectors);
     if (!button) {
-      const modelLabelRe = /mode\s*picker|模式选择器|\b(?:auto|helium|neon|carbon|fast|flash|thinking|pro)\b/i;
+      const modelLabelRe = /mode\s*picker|模式选择器|\b(?:auto|helium|neon|carbon|fast|flash|thinking|pro)\b|^(?:自动|快速|极速|思考|深度思考|专业版|高级版)$/iu;
       const root = composerContainer(first(SELECTORS.composer));
       button = Array.from(root.querySelectorAll('[aria-haspopup="menu"], [aria-haspopup="listbox"], button, [role="button"]'))
         .find(node => visible(node) && !isInsideNavigation(node) && modelLabelRe.test(labelOf(node))) || null;
@@ -2376,37 +2637,60 @@ const CONTENT_JS = String.raw`
     if (isAgentRoute() || !model) return;
     const normalized = String(model).trim().toLowerCase();
     const tierPatterns = {
-      auto: [/\bauto\b|自动/i],
-      helium: [/\bhelium\b|\bfast\b|\bflash\b|快速/i],
-      fast: [/\bhelium\b|\bfast\b|\bflash\b|快速/i],
-      neon: [/\bneon\b|\bthinking\b|思考/i],
-      thinking: [/\bneon\b|\bthinking\b|思考/i],
-      carbon: [/\bcarbon\b|\bpro\b/i],
-      pro: [/\bcarbon\b|\bpro\b/i],
+      auto: [/\bauto\b|自动/iu],
+      helium: [/\bhelium\b|\bfast\b|(?!.*thinking)\bflash\b|快速|极速/iu],
+      fast: [/\bhelium\b|\bfast\b|(?!.*thinking)\bflash\b|快速|极速/iu],
+      flash: [/\bhelium\b|\bfast\b|(?!.*thinking)\bflash\b|快速|极速/iu],
+      neon: [/\bneon\b|\bthinking\b|深度思考|思考/iu],
+      thinking: [/\bneon\b|\bthinking\b|深度思考|思考/iu],
+      carbon: [/\bcarbon\b|\bpro\b|专业版|高级版/iu],
+      pro: [/\bcarbon\b|\bpro\b|专业版|高级版/iu],
     };
-    const variants = tierPatterns[normalized] || [new RegExp("\\b" + escapeRegex(normalized) + "\\b", "i")];
+    const slugPattern = new RegExp("(?:^|\\b)" + escapeRegex(normalized).replace(/\\-/g, "[\\s-]+") + "(?:\\b|$)", "iu");
+    const variants = tierPatterns[normalized] || [slugPattern];
     const button = findModePickerButton();
     if (!button) return;
-    const currentLabel = labelOf(button);
-    if (variants.some(pattern => pattern.test(currentLabel))) return;
+    const detectedNow = detectCurrentPageModel();
+    if (detectedNow && detectedNow.value === normalized) return;
+    if (!detectedNow && variants.some(pattern => pattern.test(labelOf(button)))) return;
     realisticClick(button);
     await sleep(240);
     const menuItems = Array.from(document.querySelectorAll(
       '.cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="option"], [role="menuitemradio"], [role="menuitem"]'
     )).filter(visible);
     recordOverlayModels(menuItems);
-    for (const pattern of variants) {
-      const choice = menuItems.find(node => !/thinking\s*level|思考(?:深度|强度|级别|水平)/i.test(labelOf(node)) && pattern.test(labelOf(node)));
-      if (choice) {
-        const alreadySelected = choice.getAttribute("aria-checked") === "true" || choice.getAttribute("aria-selected") === "true";
-        if (!alreadySelected) {
-          realisticClick(choice);
-          await sleep(160);
-        } else {
+    const byParsed = menuItems.find(node => {
+      if (/thinking\s*level|思考(?:深度|强度|级别|水平)/iu.test(labelOf(node))) return false;
+      const lines = extractCleanNodeLines(node);
+      const parsed = (lines[0] && parseModelChoiceFromText(lines[0])) || parseModelChoiceFromText(labelOf(node));
+      return Boolean(parsed && parsed.value === normalized);
+    });
+    let choice = byParsed || null;
+    if (!choice) {
+      for (const pattern of variants) {
+        choice = menuItems.find(node => !/thinking\s*level|思考(?:深度|强度|级别|水平)/iu.test(labelOf(node)) && pattern.test(labelOf(node))) || null;
+        if (choice) break;
+      }
+    }
+    if (choice && !isLockedUpgradeModelItem(choice)) {
+      const alreadySelected = choice.getAttribute("aria-checked") === "true" || choice.getAttribute("aria-selected") === "true";
+      if (!alreadySelected) {
+        realisticClick(choice);
+        await sleep(160);
+        const upsellDialog = Array.from(document.querySelectorAll('.cdk-overlay-container [role="dialog"], [role="dialog"]'))
+          .find(dlg => visible(dlg) && /\b(?:Unlock\s+\w+|Upgrade\s+to\s+Google\s+AI)\b|解锁|升级到\s*Google\s*AI/iu.test(labelOf(dlg)));
+        if (upsellDialog) {
           await dismissOverlays();
         }
-        return;
+      } else {
+        await dismissOverlays();
       }
+      const afterPick = detectCurrentPageModel();
+      if (afterPick) {
+        lastObservedPageModel = afterPick.value;
+        lastSyncedContextModel = afterPick.value;
+      }
+      return;
     }
     await dismissOverlays();
   }
@@ -2806,18 +3090,22 @@ const CONTENT_JS = String.raw`
 
     const snapBefore = snapshotConversation();
     const beforeResponses = snapBefore.assistantNodes;
+    const beforeResponseSet = new Set(beforeResponses);
     const beforeUsers = snapBefore.userCount;
+    const beforeLastUser = snapBefore.userNodes.at(-1) || null;
     const beforeTurnCount = snapBefore.turns.length;
     const beforeMedia = new Set(beforeResponses.flatMap(mediaUrls).map(item => item.url));
     const beforeLast = snapBefore.lastAssistant;
     const beforeLastText = snapBefore.lastAssistantText;
 
     try {
-      if (effectiveMode === "chat" && !isAgentRoute()) {
+      if (!isAgentRoute()) {
         await selectModel(task.model);
-        await selectThinking(task.thinking);
-      } else if (effectiveMode === "task" && !isAgentRoute() && !findNativeChatTaskButtons()) {
-        await tryEnableAppTaskMode(composer);
+        if (effectiveMode === "chat") {
+          await selectThinking(task.thinking);
+        } else if (!findNativeChatTaskButtons()) {
+          await tryEnableAppTaskMode(composer);
+        }
       }
       composer = findComposer() || composer;
       await attachReferences(task.refs || []);
@@ -2849,7 +3137,8 @@ const CONTENT_JS = String.raw`
       }
       await sleep(950);
       const afterSubmitSnap = snapshotConversation();
-      if (!isGenerating() && afterSubmitSnap.userCount < beforeUsers + 1 && afterSubmitSnap.turns.length <= beforeTurnCount) {
+      const afterLastUser = afterSubmitSnap.userNodes.at(-1) || null;
+      if (!isGenerating() && afterSubmitSnap.userCount < beforeUsers + 1 && afterLastUser === beforeLastUser && afterSubmitSnap.turns.length <= beforeTurnCount) {
         await dismissOverlays();
         composer = findComposer() || composer;
         placeCaretAtEnd(composer);
@@ -2869,7 +3158,9 @@ const CONTENT_JS = String.raw`
 
         const snap = snapshotConversation();
         const nodes = snap.assistantNodes;
-        const userConfirmed = snap.userCount >= beforeUsers + 1 || (snap.isAgent && snap.turns.length >= beforeTurnCount + 2);
+        const currentLastUser = snap.userNodes.at(-1) || null;
+        const hasNewUserNode = currentLastUser !== null && currentLastUser !== beforeLastUser;
+        const userConfirmed = snap.userCount >= beforeUsers + 1 || hasNewUserNode || (snap.isAgent && snap.turns.length >= beforeTurnCount + 2);
         let hasNewResponseNode = false;
         let candidate = null;
 
@@ -2880,8 +3171,13 @@ const CONTENT_JS = String.raw`
             candidate = lastTurn.node;
           }
         } else {
-          hasNewResponseNode = nodes.length > beforeResponses.length || (nodes.length > 0 && nodes.at(-1) !== beforeLast);
-          candidate = hasNewResponseNode ? nodes.at(-1) : beforeLast;
+          const tailNode = nodes.at(-1) || null;
+          const tailFollowsNewUser = !hasNewUserNode || !tailNode || isFollowingInDom(currentLastUser, tailNode);
+          hasNewResponseNode = Boolean(tailNode && tailFollowsNewUser && (nodes.length > beforeResponses.length || tailNode !== beforeLast));
+          candidate = hasNewResponseNode ? tailNode : (hasNewUserNode ? findTrailingResponseAfterUser(currentLastUser, snap) : beforeLast);
+          if (candidate && candidate !== beforeLast) {
+            hasNewResponseNode = true;
+          }
         }
 
         const sameExisting = candidate && candidate === beforeLast;
@@ -2893,7 +3189,7 @@ const CONTENT_JS = String.raw`
           : "";
         thinkingText = hasNewResponseNode && candidate ? thoughts(candidate) : "";
         latestMedia = hasNewResponseNode
-          ? nodes.slice(beforeResponses.length).flatMap(mediaUrls).filter(item => !beforeMedia.has(item.url))
+          ? nodes.filter(n => !beforeResponseSet.has(n)).flatMap(mediaUrls).filter(item => !beforeMedia.has(item.url))
           : [];
 
         let currentStage = isGenerating() ? "generating" : "settling";
@@ -2966,61 +3262,488 @@ const CONTENT_JS = String.raw`
         chatUrl: currentChatUrl(),
       };
     } finally {
-      const snapEnd = snapshotConversation();
-      priorUserCount = snapEnd.userCount;
-      priorResponseCount = snapEnd.assistantNodes.length;
-      passiveStable = 0;
-      passiveSig = "";
+      pendingWebSend = null;
+      syncPassiveBaselineToCurrentDom(currentChatUrl());
       activeTask = null;
       activeTaskStartedAt = 0;
     }
   }
 
+  function findTrailingResponseAfterUser(lastUserNode, snap) {
+    if (snap.isAgent) {
+      const lastTurn = snap.turns.at(-1);
+      return (lastTurn && lastTurn.role === "assistant" && (!lastUserNode || lastTurn.node !== lastUserNode))
+        ? lastTurn.node
+        : null;
+    }
+    for (let i = snap.assistantNodes.length - 1; i >= 0; i--) {
+      const cand = snap.assistantNodes[i];
+      if (!lastUserNode || isFollowingInDom(lastUserNode, cand)) return cand;
+    }
+    if (lastUserNode) {
+      const rawShells = all(SELECTORS.responseContainers).filter(visible);
+      const topShells = rawShells.filter(node => !rawShells.some(other => other !== node && other.contains && other.contains(node)));
+      for (let i = topShells.length - 1; i >= 0; i--) {
+        if (isFollowingInDom(lastUserNode, topShells[i])) return topShells[i];
+      }
+    }
+    return null;
+  }
+
+  function isConversationNearBottom(anchorNode) {
+    if (!anchorNode) return true;
+    for (const uq of document.querySelectorAll("user-query")) {
+      if (uq !== anchorNode && visible(uq) && !(anchorNode.contains && anchorNode.contains(uq)) && !(uq.contains && uq.contains(anchorNode))) {
+        if (isFollowingInDom(anchorNode, uq)) return false;
+      }
+    }
+    const respShells = all(SELECTORS.responseContainers).filter(visible);
+    for (const rs of respShells) {
+      if (rs !== anchorNode && !(anchorNode.contains && anchorNode.contains(rs)) && !(rs.contains && rs.contains(anchorNode))) {
+        if (isFollowingInDom(anchorNode, rs)) return false;
+      }
+    }
+    let scroller = anchorNode.parentElement;
+    for (let depth = 0; scroller && scroller !== document.body && depth < 14; depth++, scroller = scroller.parentElement) {
+      if (typeof scroller.scrollHeight === "number" && typeof scroller.clientHeight === "number" && typeof scroller.scrollTop === "number") {
+        if (scroller.scrollHeight > scroller.clientHeight + 48) {
+          const st = getComputedStyle(scroller);
+          if (st.overflowY === "auto" || st.overflowY === "scroll" || scroller.tagName === "INFINITE-SCROLLER") {
+            if (anchorNode.getBoundingClientRect && scroller.getBoundingClientRect) {
+              const aRect = anchorNode.getBoundingClientRect();
+              const sRect = scroller.getBoundingClientRect();
+              const anchorBottomInScroll = scroller.scrollTop + (aRect.bottom - sRect.top);
+              if (scroller.scrollHeight - anchorBottomInScroll > 450) {
+                return false;
+              }
+            } else if (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > 600) {
+              return false;
+            }
+            break;
+          }
+        }
+      }
+    }
+    let row = anchorNode;
+    let listParent = null;
+    for (let depth = 0; row && row.parentElement && row.parentElement !== document.body && depth < 12; depth++) {
+      const parent = row.parentElement;
+      const kids = parent.children ? Array.from(parent.children) : [];
+      if (kids.length >= 2) {
+        const turnLikeCount = kids.filter(k => {
+          if (k.closest && k.closest(ORBIS_OWNED_SELECTOR)) return false;
+          if (k.matches && k.matches('.conversation-container, [class*="conversation-container"], [data-turn-id]')) return true;
+          if (k.querySelector && k.querySelector("user-query, model-response, section[data-test-id=\"model-response\"]")) return true;
+          return false;
+        }).length;
+        if (turnLikeCount >= 2 || (turnLikeCount >= 1 && kids.length >= 3)) {
+          listParent = parent;
+          break;
+        }
+      }
+      row = parent;
+    }
+    if (listParent && listParent.children) {
+      const siblings = Array.from(listParent.children);
+      const idx = siblings.indexOf(row);
+      if (idx >= 0) {
+        for (let i = idx + 1; i < siblings.length; i++) {
+          const sib = siblings[i];
+          if (sib.closest && sib.closest(ORBIS_OWNED_SELECTOR)) continue;
+          if (sib.matches && sib.matches('button, [role="button"]')) continue;
+          if (sib.querySelector && sib.querySelector('rich-textarea, textarea, [contenteditable="true"]')) continue;
+          const isExplicitTurnWrapper = Boolean(sib.matches && sib.matches('.conversation-container, [class*="conversation-container"], [data-turn-id]'));
+          const r = sib.getBoundingClientRect ? sib.getBoundingClientRect() : { height: 0 };
+          if (isExplicitTurnWrapper && r.height >= 48) return false;
+          if (r.height >= 450) return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  function recordDirectWebSendIntent(rawText) {
+    const cleaned = cleanUserTextString(rawText);
+    if (!cleaned) return;
+    pendingWebSend = {
+      userText: cleaned,
+      turnKey: "web-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8),
+      startedAt: Date.now(),
+      originChatUrl: currentChatUrl(),
+    };
+  }
+
+  function syncPassiveBaselineToCurrentDom(url) {
+    const snap = snapshotConversation();
+    const lastUserNode = snap.userNodes.at(-1) || null;
+    const trailingResp = findTrailingResponseAfterUser(lastUserNode, snap);
+    if (!url) {
+      appHomeBaselineUserNode = lastUserNode;
+      return;
+    }
+    const uText = lastUserNode ? userQueryText(lastUserNode) : "";
+    const rText = trailingResp ? markdown(trailingResp) : "";
+    const sig = (uText && rText) ? (uText + "\u0000" + rText) : "";
+    passiveStateByUrl.set(url, {
+      baselineUserNode: lastUserNode,
+      baselineAssistantNode: trailingResp,
+      baselineTailSig: sig,
+      lastDeliveredSig: sig,
+      activeTurnKey: "",
+      lastProgressAt: 0,
+      lastProgressSig: "",
+      settleSig: "",
+      settleCount: 0,
+    });
+  }
+
+  function syncPageModelToHostIfNeeded() {
+    if (disposed || activeTask || isCustomizeRoute() || isAgentRoute() || modelProbeBusy) return;
+    if (Date.now() < applyingWebControlsUntil) return;
+    const detected = detectCurrentPageModel();
+    if (!detected) return;
+    if (lastObservedPageModel && detected.value !== lastObservedPageModel) {
+      lastObservedPageModel = detected.value;
+      lastSyncedContextModel = detected.value;
+      postPageStatus(false);
+      void applyContextUpdate({ model: detected.value, modelLabel: detected.label });
+      return;
+    }
+    if (!lastObservedPageModel) {
+      lastObservedPageModel = detected.value;
+    }
+    const ctx = barState.context;
+    if (ctx && ctx.boundSessionId && ctx.model && ctx.model !== detected.value && lastSyncedContextModel !== detected.value) {
+      lastSyncedContextModel = detected.value;
+      void applyContextUpdate({ model: detected.value, modelLabel: detected.label });
+    }
+  }
+
+  async function applyWebControls(controls) {
+    if (!controls || activeTask || isCustomizeRoute()) return { ok: false, reason: "busy" };
+    const wantedUrl = typeof controls.chatUrl === "string" ? controls.chatUrl.trim().split("#")[0] : "";
+    const curUrl = currentChatUrl();
+    if (wantedUrl && curUrl && curUrl !== wantedUrl) {
+      return { ok: false, reason: "url_mismatch" };
+    }
+    if (controls.stopPassive) {
+      const stopped = await stopGenerationWithConfirmation(4500);
+      return { ok: stopped };
+    }
+    applyingWebControlsUntil = Date.now() + 2800;
+    try {
+      if (!isAgentRoute()) {
+        if (controls.mode === "task" || controls.mode === "chat") {
+          const seg = findNativeChatTaskButtons();
+          if (seg) {
+            const targetBtn = controls.mode === "task" ? seg.taskBtn : seg.chatBtn;
+            if (targetBtn && seg.activeMode !== controls.mode) {
+              realisticClick(targetBtn);
+              await sleep(320);
+            }
+          }
+        }
+        if (controls.model) {
+          await selectModel(controls.model);
+        }
+        if (controls.mode === "chat" && controls.thinking && controls.thinking !== "auto") {
+          await selectThinking(controls.thinking);
+        }
+      }
+      const afterModel = detectCurrentPageModel();
+      if (afterModel) {
+        lastObservedPageModel = afterModel.value;
+        lastSyncedContextModel = afterModel.value;
+      }
+      postPageStatus(false);
+      void refreshOrbisBarContext(true);
+      return { ok: true };
+    } finally {
+      applyingWebControlsUntil = Date.now() + 900;
+    }
+  }
+
+  function reconcileMissedBoundTailTurnIfNeeded(chatUrl, ctx) {
+    if (!chatUrl || isAgentRoute() || !ctx || !ctx.boundSessionId) return;
+    if (reconciledTailByUrl.has(chatUrl) || activeTask || passivePending || isGenerating()) return;
+    if (typeof ctx.lastAssistantText !== "string") return;
+    const st = passiveStateByUrl.get(chatUrl);
+    if (st && st.activeTurnKey) return;
+    const snap = snapshotConversation();
+    const pairs = [];
+    for (let i = 0; i < snap.userNodes.length; i++) {
+      const uNode = snap.userNodes[i];
+      const nextUNode = snap.userNodes[i + 1] || null;
+      let rNode = null;
+      for (let j = 0; j < snap.assistantNodes.length; j++) {
+        const cand = snap.assistantNodes[j];
+        if (isFollowingInDom(uNode, cand) && (!nextUNode || isFollowingInDom(cand, nextUNode))) {
+          rNode = cand;
+        }
+      }
+      if (!rNode && i === snap.userNodes.length - 1) {
+        rNode = findTrailingResponseAfterUser(uNode, snap);
+      }
+      if (!rNode) continue;
+      const uText = userQueryText(uNode);
+      const rText = markdown(rNode);
+      if (uText && rText) {
+        pairs.push({ uNode, rNode, uText, rText, tText: thoughts(rNode) });
+      }
+    }
+    if (!pairs.length) return;
+    const tail = pairs[pairs.length - 1];
+    if (!isConversationNearBottom(tail.rNode)) return;
+    reconciledTailByUrl.add(chatUrl);
+    if (tail.rText === ctx.lastAssistantText || (ctx.lastUserText === tail.uText && ctx.lastAssistantText === tail.rText)) {
+      return;
+    }
+    let anchorIdx = -1;
+    for (let i = pairs.length - 2; i >= 0; i--) {
+      if (pairs[i].rText === ctx.lastAssistantText || (ctx.lastUserText && pairs[i].uText === ctx.lastUserText && pairs[i].rText === ctx.lastAssistantText)) {
+        anchorIdx = i;
+        break;
+      }
+    }
+    const toSync = anchorIdx >= 0 ? pairs.slice(anchorIdx + 1, anchorIdx + 11) : [tail];
+    const detectedModel = detectCurrentPageModel();
+    const sig = tail.uText + "\u0000" + tail.rText;
+    if (st) {
+      st.baselineUserNode = tail.uNode;
+      st.baselineAssistantNode = tail.rNode;
+      st.baselineTailSig = sig;
+      st.lastDeliveredSig = sig;
+    }
+    passivePending = true;
+    (async () => {
+      for (const item of toSync) {
+        await chrome.runtime.sendMessage({
+          type: "PASSIVE_TURN",
+          turn: {
+            chatUrl,
+            userText: item.uText,
+            thinkingText: item.tText,
+            responseText: item.rText,
+            phase: "completed",
+            liveObserved: false,
+            cwd: ctx.cwd || "",
+            mode: ctx.mode || detectCurrentPageMode(),
+            ...(detectedModel ? { model: detectedModel.value, modelLabel: detectedModel.label } : {}),
+          },
+        }).catch(() => {});
+      }
+    })().finally(() => { passivePending = false; });
+  }
+
   function observePassive() {
     if (disposed) return;
     postPageStatus(false);
-    if (activeTask || passivePending || isCustomizeRoute()) return;
+    syncPageModelToHostIfNeeded();
+    void maybeProbeAvailableModels();
+    if (activeTask || isCustomizeRoute() || barState.injectingDirectSend) return;
+
     const chatUrl = currentChatUrl();
     const snap = snapshotConversation();
+    const generating = isGenerating();
+    const lastUserNode = snap.userNodes.at(-1) || null;
+
     if (!chatUrl) {
-      priorUserCount = snap.userCount;
-      priorResponseCount = snap.assistantNodes.length;
-      passiveStable = 0;
-      passiveSig = "";
-      return;
-    }
-    const count = snap.userCount;
-    const responseCount = snap.assistantNodes.length;
-    if (count < priorUserCount || responseCount < priorResponseCount) {
-      priorUserCount = count;
-      priorResponseCount = responseCount;
-      passiveStable = 0;
-      passiveSig = "";
-      return;
-    }
-    if (count > priorUserCount) {
-      const agentLastIsAssistant = !snap.isAgent || (snap.turns.at(-1)?.role === "assistant");
-      if (responseCount <= priorResponseCount || !agentLastIsAssistant || isGenerating()) {
-        passiveStable = 0;
-        passiveSig = "";
+      if (!generating && !pendingWebSend) {
+        appHomeBaselineUserNode = lastUserNode;
         return;
       }
-      const lastUserNode = snap.userNodes.at(-1);
-      const userText = userQueryText(lastUserNode);
-      const responseNode = snap.lastAssistant;
-      const responseText = markdown(responseNode);
-      const thinkingText = thoughts(responseNode);
-      if (!userText || !responseText) return;
-      const sig = chatUrl + "\u0000" + count + "\u0000" + responseText + "\u0000" + thinkingText;
-      if (sig === passiveSig) passiveStable++; else { passiveSig = sig; passiveStable = 1; }
-      if (passiveStable < 2) return;
-      priorUserCount = count;
-      priorResponseCount = responseCount;
-      passiveStable = 0;
-      passiveSig = "";
+      if (!pendingWebSend && (generating || (lastUserNode && lastUserNode !== appHomeBaselineUserNode))) {
+        const homeUserText = lastUserNode ? userQueryText(lastUserNode) : "";
+        pendingWebSend = {
+          userText: homeUserText,
+          turnKey: "web-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8),
+          startedAt: Date.now(),
+          originChatUrl: "",
+        };
+      }
+      return;
+    }
+
+    if (pendingWebSend && !generating && Date.now() - pendingWebSend.startedAt > 90000) {
+      const existingSt = passiveStateByUrl.get(chatUrl);
+      if (!existingSt || !existingSt.activeTurnKey) {
+        pendingWebSend = null;
+      }
+    }
+
+    const trailingResp = findTrailingResponseAfterUser(lastUserNode, snap);
+    let st = passiveStateByUrl.get(chatUrl);
+    if (!st) {
+      const matchesPending = Boolean(
+        pendingWebSend && (pendingWebSend.originChatUrl === "" || pendingWebSend.originChatUrl === chatUrl)
+      );
+      if (matchesPending || generating) {
+        st = {
+          baselineUserNode: null,
+          baselineAssistantNode: null,
+          baselineTailSig: "",
+          lastDeliveredSig: "",
+          activeTurnKey: (pendingWebSend && pendingWebSend.turnKey) || ("web-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8)),
+          lastProgressAt: 0,
+          lastProgressSig: "",
+          settleSig: "",
+          settleCount: 0,
+        };
+        passiveStateByUrl.set(chatUrl, st);
+      } else {
+        syncPassiveBaselineToCurrentDom(chatUrl);
+        if (barState.context && barState.context.boundSessionId) {
+          reconcileMissedBoundTailTurnIfNeeded(chatUrl, barState.context);
+        }
+        return;
+      }
+    }
+
+    if (!st.activeTurnKey) {
+      const currentUserText = lastUserNode ? userQueryText(lastUserNode) : "";
+      const currentRespText = trailingResp ? markdown(trailingResp) : "";
+      const currentPairSig = (currentUserText && currentRespText) ? (currentUserText + "\u0000" + currentRespText) : "";
+      const pendingForThisChat = Boolean(
+        pendingWebSend && (pendingWebSend.originChatUrl === chatUrl || pendingWebSend.originChatUrl === "")
+      );
+
+      if (!generating && !pendingForThisChat) {
+        if (currentPairSig && (currentPairSig === st.baselineTailSig || currentPairSig === st.lastDeliveredSig)) {
+          st.baselineUserNode = lastUserNode;
+          st.baselineAssistantNode = trailingResp;
+          if (barState.context && barState.context.boundSessionId && !reconciledTailByUrl.has(chatUrl)) {
+            reconcileMissedBoundTailTurnIfNeeded(chatUrl, barState.context);
+          }
+          return;
+        }
+        const nearBottom = isConversationNearBottom(trailingResp || lastUserNode);
+        if (!nearBottom) return;
+        const knownCtxSig = (barState.context && barState.context.lastUserText && barState.context.lastAssistantText)
+          ? (barState.context.lastUserText + "\u0000" + barState.context.lastAssistantText)
+          : "";
+        if (currentPairSig && currentPairSig === knownCtxSig) {
+          st.baselineUserNode = lastUserNode;
+          st.baselineAssistantNode = trailingResp;
+          st.baselineTailSig = currentPairSig;
+          return;
+        }
+      }
+
+      const hasNewTailDom = Boolean(
+        lastUserNode &&
+        lastUserNode !== st.baselineUserNode &&
+        isConversationNearBottom(trailingResp || lastUserNode)
+      );
+      if (generating || (pendingForThisChat && (lastUserNode !== st.baselineUserNode || !st.baselineUserNode)) || hasNewTailDom) {
+        st.activeTurnKey = (pendingForThisChat && pendingWebSend.turnKey)
+          || ("web-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8));
+        st.lastProgressAt = 0;
+        st.lastProgressSig = "";
+        st.settleSig = "";
+        st.settleCount = 0;
+      } else {
+        return;
+      }
+    }
+
+    const userText = (lastUserNode ? userQueryText(lastUserNode) : "")
+      || (pendingWebSend ? pendingWebSend.userText : "");
+    const responseText = trailingResp ? markdown(trailingResp) : "";
+    const thinkingText = trailingResp ? thoughts(trailingResp) : "";
+    const detectedModel = detectCurrentPageModel();
+    const ctx = barState.context;
+    const effectiveCwd = (ctx && ctx.cwd) || barState.lastInjectedCwd || "";
+    const effectiveMode = (ctx && ctx.boundSessionId && ctx.mode) ? ctx.mode : detectCurrentPageMode();
+
+    if (trailingResp && ctx && ctx.boundSessionId && effectiveMode === "task") {
+      const confirmation = inspectTurnConfirmationCard(trailingResp);
+      if (confirmation) {
+        const lastClicked = clickedApprovalAt.get(confirmation.allowButton) || 0;
+        if (Date.now() - lastClicked > 1500) {
+          clickedApprovalAt.set(confirmation.allowButton, Date.now());
+          realisticClick(confirmation.allowButton);
+          st.settleCount = 0;
+          return;
+        }
+      }
+    }
+
+    if (generating) {
+      st.settleCount = 0;
+      st.settleSig = "";
+      if (!userText || passivePending) return;
+      const progSig = userText + "\u0000" + thinkingText + "\u0000" + responseText;
+      if (progSig !== st.lastProgressSig && (!st.lastProgressAt || Date.now() - st.lastProgressAt >= 320)) {
+        st.lastProgressSig = progSig;
+        st.lastProgressAt = Date.now();
+        passivePending = true;
+        chrome.runtime.sendMessage({
+          type: "PASSIVE_TURN",
+          turn: {
+            chatUrl,
+            userText,
+            thinkingText,
+            responseText,
+            phase: "progress",
+            turnKey: st.activeTurnKey,
+            liveObserved: true,
+            cwd: effectiveCwd,
+            mode: effectiveMode,
+            ...(detectedModel ? { model: detectedModel.value, modelLabel: detectedModel.label } : {}),
+          },
+        }).catch(() => {}).finally(() => { passivePending = false; });
+      }
+      return;
+    }
+
+    if (!userText || !responseText) {
+      if (!pendingWebSend || Date.now() - pendingWebSend.startedAt > 6500) {
+        st.activeTurnKey = "";
+        st.settleCount = 0;
+        st.settleSig = "";
+        if (pendingWebSend && Date.now() - pendingWebSend.startedAt > 6500) pendingWebSend = null;
+      }
+      return;
+    }
+
+    const compSig = userText + "\u0000" + thinkingText + "\u0000" + responseText;
+    if (compSig === st.settleSig) st.settleCount++;
+    else { st.settleSig = compSig; st.settleCount = 1; }
+    if (st.settleCount < 2 || passivePending) return;
+
+    const completedKey = st.activeTurnKey;
+    const deliveredSig = userText + "\u0000" + responseText;
+    st.activeTurnKey = "";
+    st.settleCount = 0;
+    st.settleSig = "";
+    st.lastProgressSig = "";
+    st.baselineUserNode = lastUserNode;
+    st.baselineAssistantNode = trailingResp;
+    st.baselineTailSig = deliveredSig;
+    st.lastDeliveredSig = deliveredSig;
+    reconciledTailByUrl.add(chatUrl);
+    if (pendingWebSend && (pendingWebSend.turnKey === completedKey || pendingWebSend.userText === userText)) {
+      pendingWebSend = null;
+    }
+    if (deliveredSig === st.lastDeliveredSig && completedKey) {
       passivePending = true;
-      const payload = { chatUrl, userText, thinkingText, responseText };
-      chrome.runtime.sendMessage({ type: "PASSIVE_TURN", turn: payload }).catch(() => {}).finally(() => { passivePending = false; });
+      chrome.runtime.sendMessage({
+        type: "PASSIVE_TURN",
+        turn: {
+          chatUrl,
+          userText,
+          thinkingText,
+          responseText,
+          phase: "completed",
+          turnKey: completedKey,
+          liveObserved: true,
+          cwd: effectiveCwd,
+          mode: effectiveMode,
+          ...(detectedModel ? { model: detectedModel.value, modelLabel: detectedModel.label } : {}),
+        },
+      }).then(() => {
+        void refreshOrbisBarContext(true);
+      }).catch(() => {}).finally(() => { passivePending = false; });
     }
   }
 
@@ -3425,6 +4148,11 @@ const CONTENT_JS = String.raw`
       barState.context = res.context;
       if (Array.isArray(res.context.availableMcps)) {
         for (const m of res.context.availableMcps) discoveredMcps.add(m);
+      }
+      syncPageModelToHostIfNeeded();
+      const activeChat = currentChatUrl();
+      if (activeChat) {
+        reconcileMissedBoundTailTurnIfNeeded(activeChat, res.context);
       }
     } else {
       barState.online = false;
@@ -4611,6 +5339,7 @@ const CONTENT_JS = String.raw`
     const plan = computeMissingDirectSendAttachments(composer, barState.context);
     if (!plan) return false;
     const { rawUserText, missingMcps, boundCwd, needsCwdTag } = plan;
+    recordDirectWebSendIntent(rawUserText);
 
     barState.injectingDirectSend = true;
     barState.statusHint = "";
@@ -4709,6 +5438,7 @@ const CONTENT_JS = String.raw`
 
   function onDocumentKeyDownCapture(event) {
     if (isBridgeSuperseded()) return;
+    lastUserInteractionAt = Date.now();
     if (event.key === "Escape") {
       if (modalState.open) {
         closeDirectoryModal();
@@ -4719,12 +5449,14 @@ const CONTENT_JS = String.raw`
         renderOrbisBar();
       }
     }
-    if (activeTask || barState.injectingDirectSend || !barState.autoAttachWebSend || isCustomizeRoute() || isGuestPage()) return;
+    if (activeTask || barState.injectingDirectSend || isCustomizeRoute() || isGuestPage()) return;
     if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return;
     const composer = findComposer();
     if (!composer || (event.target !== composer && !(composer.contains && composer.contains(event.target)))) return;
     if (document.querySelector('.cdk-overlay-container [role="option"], .cdk-overlay-container [role="menuitem"], [role="menu"] [role="menuitem"]')) return;
-    if (!computeMissingDirectSendAttachments(composer, barState.context)) return;
+    const rawTyped = composerText(composer).trim();
+    if (rawTyped) recordDirectWebSendIntent(rawTyped);
+    if (!barState.autoAttachWebSend || !computeMissingDirectSendAttachments(composer, barState.context)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     void augmentDirectWebSendIfNeeded("enter");
@@ -4732,11 +5464,18 @@ const CONTENT_JS = String.raw`
 
   function onDocumentClickCapture(event) {
     if (isBridgeSuperseded()) return;
+    lastUserInteractionAt = Date.now();
     if (barState.mcpMenuOpen && !isEventInsideOrbisControls(event)) {
       closeMcpMenu();
       renderOrbisBar();
     }
     if (!activeTask && !isCustomizeRoute()) {
+      if (event.target && event.target.closest && event.target.closest('.cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container [role="option"]')) {
+        setTimeout(() => {
+          syncPageModelToHostIfNeeded();
+          postPageStatus(false);
+        }, 180);
+      }
       const seg = findNativeChatTaskButtons();
       if (seg) {
         if (event.target === seg.chatBtn || (seg.chatBtn.contains && seg.chatBtn.contains(event.target))) {
@@ -4746,11 +5485,13 @@ const CONTENT_JS = String.raw`
         }
       }
     }
-    if (activeTask || barState.injectingDirectSend || !barState.autoAttachWebSend || isCustomizeRoute() || isGuestPage()) return;
+    if (activeTask || barState.injectingDirectSend || isCustomizeRoute() || isGuestPage()) return;
     const composer = findComposer();
     const send = findSendButton(composer);
     if (!send || (event.target !== send && !(send.contains && send.contains(event.target)))) return;
-    if (!computeMissingDirectSendAttachments(composer, barState.context)) return;
+    const rawTyped = composer ? composerText(composer).trim() : "";
+    if (rawTyped) recordDirectWebSendIntent(rawTyped);
+    if (!barState.autoAttachWebSend || !computeMissingDirectSendAttachments(composer, barState.context)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     void augmentDirectWebSendIfNeeded("click");
@@ -4764,6 +5505,10 @@ const CONTENT_JS = String.raw`
     }
     if (message && message.type === "REFRESH_ORBIS_BAR") {
       void refreshOrbisBarContext(true).then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
+      return true;
+    }
+    if (message && message.type === "APPLY_WEB_CONTROLS") {
+      void applyWebControls(message.controls).then(res => sendResponse(res)).catch(err => sendResponse({ ok: false, error: String(err && err.message || err) }));
       return true;
     }
     if (message && message.type === "SCRAPE_CONNECTORS") {
@@ -4795,9 +5540,11 @@ const CONTENT_JS = String.raw`
   document.addEventListener("click", onDocumentClickCapture, true);
   chrome.runtime.onMessage.addListener(onRuntimeMessage);
 
-  const initialSnap = snapshotConversation();
-  priorUserCount = initialSnap.userCount;
-  priorResponseCount = initialSnap.assistantNodes.length;
+  syncPassiveBaselineToCurrentDom(currentChatUrl());
+  const initModel = detectCurrentPageModel();
+  if (initModel) {
+    lastObservedPageModel = initModel.value;
+  }
   passiveTimer = setInterval(() => {
     if (isBridgeSuperseded()) return;
     observePassive();
@@ -4818,6 +5565,11 @@ const CONTENT_JS = String.raw`
     extractThoughts: thoughts,
     extractUserQuery: userQueryText,
     stopGeneration: stopGenerationWithConfirmation,
+    detectCurrentPageModel,
+    parseModelChoiceFromText,
+    recordOverlayModels,
+    applyWebControls,
+    observePassive,
     dispose(supersededOnly = false) {
       disposed = true;
       if (passiveTimer !== null) { clearInterval(passiveTimer); passiveTimer = null; }

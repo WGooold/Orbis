@@ -43,17 +43,31 @@ export type GeminiWebPageContextSnapshot = {
   readonly recentWorkspaces: readonly string[];
   readonly defaultCwd: string;
   readonly sidebarSessions: readonly GeminiWebSidebarSessionItem[];
+  readonly lastUserText?: string | undefined;
+  readonly lastAssistantText?: string | undefined;
 };
 
 export type GeminiWebPageContextUpdate = {
   readonly chatUrl?: string | undefined;
   readonly cwd?: string | undefined;
   readonly mode?: GeminiWebMode | undefined;
+  readonly model?: string | undefined;
+  readonly modelLabel?: string | undefined;
   readonly mcpAttachment?: string | undefined;
   readonly sessionId?: string | undefined;
   readonly title?: string | undefined;
   readonly createNewInCwd?: boolean | undefined;
   readonly archived?: boolean | undefined;
+};
+
+export type GeminiWebControlSync = {
+  readonly id: string;
+  readonly sessionUuid: string;
+  readonly chatUrl: string;
+  readonly model: string;
+  readonly thinking: string;
+  readonly mode: GeminiWebMode;
+  readonly stopPassive?: boolean | undefined;
 };
 
 export type GeminiWebDirectoryBrowseResult = {
@@ -65,10 +79,18 @@ export type GeminiWebDirectoryBrowseResult = {
 };
 
 const LEGACY_MODEL_ALIASES: Readonly<Record<string, string>> = {
+  auto: "auto",
+  自动: "auto",
   fast: "helium",
   flash: "helium",
+  快速: "helium",
+  极速: "helium",
   thinking: "neon",
+  思考: "neon",
+  深度思考: "neon",
   pro: "carbon",
+  专业版: "carbon",
+  高级版: "carbon",
 };
 
 const LEGACY_THINKING_ALIASES: Readonly<Record<string, string>> = {

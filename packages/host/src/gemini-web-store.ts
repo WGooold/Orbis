@@ -365,6 +365,16 @@ export class GeminiWebSessionStore {
     });
   }
 
+  async hasArchivedOwner(chatUrl: string): Promise<boolean> {
+    const chatId = geminiChatIdFromUrl(chatUrl);
+    if (!chatId || isSharedGeminiAgentChatId(chatId)) return false;
+    return this.#serialize(async () => {
+      const all = await this.#listUnsafe();
+      if (all.some(session => !session.archived && session.geminiChatId === chatId)) return false;
+      return all.some(session => session.archived && session.geminiChatId === chatId);
+    });
+  }
+
   async findLatestForWorkspace(cwd: string, mode?: GeminiWebMode): Promise<GeminiWebSession | undefined> {
     if (!isAbsolute(cwd) || cwd.length > 4096) return undefined;
     return this.#serialize(async () => {

@@ -12,6 +12,7 @@ import {
 import { GEMINI_WEB_EXTENSION_VERSION } from "./gemini-web-extension.js";
 import { GEMINI_BOUND_URL_RE } from "./gemini-web-store.js";
 import type {
+  GeminiWebControlSync,
   GeminiWebDirectoryBrowseResult,
   GeminiWebMode,
   GeminiWebModelChoice,
@@ -74,6 +75,13 @@ export type GeminiWebPassiveTurn = {
   readonly userText: string;
   readonly thinkingText: string;
   readonly responseText: string;
+  readonly phase?: "progress" | "completed" | undefined;
+  readonly turnKey?: string | undefined;
+  readonly liveObserved?: boolean | undefined;
+  readonly cwd?: string | undefined;
+  readonly mode?: GeminiWebMode | undefined;
+  readonly model?: string | undefined;
+  readonly modelLabel?: string | undefined;
 };
 export type GeminiWebExtensionHeartbeat = {
   readonly at: number;
@@ -82,6 +90,7 @@ export type GeminiWebExtensionHeartbeat = {
   readonly activeChatUrls: readonly string[];
   readonly availableMcps?: readonly string[] | undefined;
   readonly availableModels?: readonly GeminiWebModelChoice[] | undefined;
+  readonly activeModel?: GeminiWebModelChoice | undefined;
   readonly blockedReason: string;
   readonly account: string;
   readonly extensionVersion: string;
@@ -126,22 +135,27 @@ function object(value: unknown): value is JsonRecord {
 function text(value: unknown, maximum: number): string | undefined {
   return typeof value === "string" && value.length <= maximum ? value : undefined;
 }
+function parseModelChoice(item: unknown): GeminiWebModelChoice | undefined {
+  if (!object(item)) return undefined;
+  const value = text(item.value, 64)?.trim().toLowerCase();
+  const label = text(item.label, 64)?.trim();
+  const description = text(item.description, 160)?.trim();
+  if (!value || !label || !/^[a-z0-9._-]+$/u.test(value) || /[\r\n\0]/u.test(label)) return undefined;
+  return {
+    value,
+    label,
+    ...(description && !/[\r\n\0]/u.test(description) ? { description } : {}),
+  };
+}
 function parseAvailableModels(raw: unknown): GeminiWebModelChoice[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
   const result: GeminiWebModelChoice[] = [];
   for (const item of raw) {
-    if (!object(item)) continue;
-    const value = text(item.value, 64)?.trim().toLowerCase();
-    const label = text(item.label, 64)?.trim();
-    const description = text(item.description, 160)?.trim();
-    if (!value || !label || !/^[a-z0-9._-]+$/u.test(value) || /[\r\n\0]/u.test(label) || seen.has(value)) continue;
-    seen.add(value);
-    result.push({
-      value,
-      label,
-      ...(description && !/[\r\n\0]/u.test(description) ? { description } : {}),
-    });
+    const parsed = parseModelChoice(item);
+    if (!parsed || seen.has(parsed.value)) continue;
+    seen.add(parsed.value);
+    result.push(parsed);
     if (result.length >= 16) break;
   }
   return result;
@@ -404,6 +418,7 @@ export class GeminiWebBridge {
   readonly #options: GeminiWebBridgeOptions;
   readonly #tasks = new Map<string, MutableTask>();
   readonly #queue: string[] = [];
+  readonly #controlSyncQueue: GeminiWebControlSync[] = [];
   readonly #pendingCancels = new Map<string, number>();
   #server: Server | undefined;
   #token = "";
@@ -517,6 +532,7 @@ export class GeminiWebBridge {
       if (task.status === "queued" || task.status === "running") this.#settle(task, "cancelled", { errorCode: "host_stopped", errorMessage: "Gemini Web bridge stopped" });
     }
     this.#pendingCancels.clear();
+    this.#controlSyncQueue.length = 0;
     const server = this.#server;
     this.#server = undefined;
     this.#boundPort = 0;
@@ -607,6 +623,12 @@ export class GeminiWebBridge {
     }, timeoutMs);
     task.timer.unref();
     this.#tasks.set(id, task);
+    for (let i = this.#controlSyncQueue.length - 1; i >= 0; i--) {
+      const sync = this.#controlSyncQueue[i]!;
+      if (sync.sessionUuid === input.sessionUuid && !sync.stopPassive) {
+        this.#controlSyncQueue.splice(i, 1);
+      }
+    }
     this.#queue.push(id);
     this.#pruneTasks();
     return { id, result };
@@ -628,6 +650,35 @@ export class GeminiWebBridge {
   findTask(id: string): Readonly<{ status: TaskStatus; cancelRequested: boolean }> | undefined {
     const task = this.#tasks.get(id);
     return task ? { status: task.status, cancelRequested: task.cancelRequested } : undefined;
+  }
+
+  queueControlSync(sync: Omit<GeminiWebControlSync, "id">): GeminiWebControlSync | undefined {
+    if (!this.#server || this.#stopped) return undefined;
+    if (!UUID.test(sync.sessionUuid)) return undefined;
+    const cleanChatUrl = (sync.chatUrl ?? "").trim().split("#")[0] ?? "";
+    if (cleanChatUrl && !GEMINI_CHAT_URL.test(cleanChatUrl)) return undefined;
+    for (let i = this.#controlSyncQueue.length - 1; i >= 0; i--) {
+      const existing = this.#controlSyncQueue[i]!;
+      if (existing.sessionUuid === sync.sessionUuid || (cleanChatUrl && existing.chatUrl === cleanChatUrl)) {
+        if (!existing.stopPassive || sync.stopPassive) {
+          this.#controlSyncQueue.splice(i, 1);
+        }
+      }
+    }
+    const item: GeminiWebControlSync = {
+      id: randomUUID(),
+      sessionUuid: sync.sessionUuid,
+      chatUrl: cleanChatUrl,
+      model: sync.model.trim().toLowerCase() || "auto",
+      thinking: sync.thinking.trim().toLowerCase() || "auto",
+      mode: sync.mode === "chat" ? "chat" : "task",
+      ...(sync.stopPassive ? { stopPassive: true } : {}),
+    };
+    this.#controlSyncQueue.push(item);
+    if (this.#controlSyncQueue.length > 16) {
+      this.#controlSyncQueue.splice(0, this.#controlSyncQueue.length - 16);
+    }
+    return item;
   }
 
   #setHeartbeat(value: GeminiWebExtensionHeartbeat): void {
@@ -770,12 +821,20 @@ export class GeminiWebBridge {
       const url = new URL(rawUrl, this.baseUrl);
       if (url.username || url.password || url.hostname !== "127.0.0.1") { req.socket.destroy(); return; }
       if (req.method === "GET" && url.pathname === "/api/status") {
+        const hb = this.extensionHeartbeat;
         reply(res, 200, {
           ok: true,
           service: "gemini-web-bridge",
           port: this.#boundPort,
-          extensionOnline: this.extensionHeartbeat !== undefined,
+          extensionOnline: hb !== undefined,
           expectedExtensionVersion: GEMINI_WEB_EXTENSION_VERSION,
+          ...(hb ? {
+            extensionVersion: hb.extensionVersion,
+            activeTabs: hb.activeTabs,
+            activeModel: hb.activeModel ?? null,
+            availableModels: hb.availableModels ?? [],
+            ...(hb.browserKind ? { browserKind: hb.browserKind } : {}),
+          } : {}),
         }, origin);
         return;
       }
@@ -803,6 +862,10 @@ export class GeminiWebBridge {
           reply(res, 400, { error: "invalid_mode" }, origin);
           return;
         }
+        const rawModel = text(body.model, 64)?.trim();
+        const model = rawModel && !/[\r\n\0]/u.test(rawModel) ? rawModel : undefined;
+        const rawModelLabel = text(body.modelLabel, 64)?.trim();
+        const modelLabel = rawModelLabel && !/[\r\n\0]/u.test(rawModelLabel) ? rawModelLabel : undefined;
         const mcpAttachment = text(body.mcpAttachment, 512);
         const sessionId = text(body.sessionId, 128);
         const title = text(body.title, 256);
@@ -812,6 +875,8 @@ export class GeminiWebBridge {
           ...(chatUrl !== undefined ? { chatUrl } : {}),
           ...(cwd !== undefined ? { cwd } : {}),
           ...(mode !== undefined ? { mode } : {}),
+          ...(model !== undefined ? { model } : {}),
+          ...(modelLabel !== undefined ? { modelLabel } : {}),
           ...(mcpAttachment !== undefined ? { mcpAttachment } : {}),
           ...(sessionId !== undefined ? { sessionId } : {}),
           ...(title !== undefined ? { title } : {}),
@@ -849,11 +914,14 @@ export class GeminiWebBridge {
           : (this.#heartbeat?.availableMcps ?? []);
         const parsedModels = parseAvailableModels(body.availableModels);
         const availableModels = parsedModels.length > 0 ? parsedModels : (this.#heartbeat?.availableModels ?? []);
+        const parsedActiveModel = parseModelChoice(body.activeModel);
+        const activeModel = parsedActiveModel ?? this.#heartbeat?.activeModel;
         const userAgent = typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : undefined;
         const browserKind = parseGeminiWebBrowserKind(body.browserKind, userAgent) ?? this.#heartbeat?.browserKind;
         const heartbeat: GeminiWebExtensionHeartbeat = {
           at: Date.now(), activeTabs, hasGeminiTab, activeChatUrls, availableMcps,
           ...(availableModels.length > 0 ? { availableModels } : {}),
+          ...(activeModel ? { activeModel } : {}),
           ...(browserKind ? { browserKind } : {}),
           blockedReason: text(body.blockedReason, 128) ?? "", account: text(body.account, 256) ?? "",
           extensionVersion: text(body.extensionVersion, 64) ?? "",
@@ -894,6 +962,9 @@ export class GeminiWebBridge {
           ...[...this.#tasks.values()].filter(item => item.cancelRequested && item.status === "running").map(item => item.id),
           ...this.#pendingCancels.keys(),
         ])].slice(0, 64);
+        const controlSync = !task && this.#controlSyncQueue.length > 0
+          ? this.#controlSyncQueue.shift()!
+          : null;
         reply(res, 200, {
           task: task ? {
             id: task.id, sessionUuid: task.input.sessionUuid, prompt: task.input.prompt,
@@ -906,6 +977,7 @@ export class GeminiWebBridge {
             refs: (task.input.refs ?? []).map(ref => ({ idx: ref.idx, name: ref.name, mime: ref.mime })),
           } : null,
           cancelTaskIds,
+          controlSync,
           expectedExtensionVersion: GEMINI_WEB_EXTENSION_VERSION,
           ...(warmupUrl ? { warmupUrl } : {}),
         }, origin);
@@ -1016,11 +1088,40 @@ export class GeminiWebBridge {
         const body = await readJson(req);
         const chatUrl = text(body.chatUrl, 4096), userText = text(body.userText, 100_000);
         const thinkingText = text(body.thinkingText, 500_000), responseText = text(body.responseText, 500_000);
-        if (!chatUrl || !GEMINI_CHAT_URL.test(chatUrl) || !userText?.trim() || thinkingText === undefined || !responseText?.trim()) {
+        const rawPhase = body.phase;
+        if (rawPhase !== undefined && rawPhase !== "progress" && rawPhase !== "completed") {
           reply(res, 400, { error: "invalid_passive_turn" }, origin);
           return;
         }
-        await this.#options.onPassiveTurn?.({ chatUrl, userText, thinkingText, responseText });
+        const phase: "progress" | "completed" = rawPhase === "progress" ? "progress" : "completed";
+        const validResponse = phase === "progress" ? responseText !== undefined : Boolean(responseText?.trim());
+        if (!chatUrl || !GEMINI_CHAT_URL.test(chatUrl) || !userText?.trim() || thinkingText === undefined || !validResponse) {
+          reply(res, 400, { error: "invalid_passive_turn" }, origin);
+          return;
+        }
+        const rawTurnKey = text(body.turnKey, 128)?.trim();
+        const turnKey = rawTurnKey && !/[\r\n\0]/u.test(rawTurnKey) ? rawTurnKey : undefined;
+        const liveObserved = typeof body.liveObserved === "boolean" ? body.liveObserved : undefined;
+        const rawCwd = text(body.cwd, 4096)?.trim();
+        const cwd = rawCwd && !/[\r\n\0]/u.test(rawCwd) ? rawCwd : undefined;
+        const mode: GeminiWebMode | undefined = body.mode === "task" || body.mode === "chat" ? body.mode : undefined;
+        const rawModel = text(body.model, 64)?.trim();
+        const model = rawModel && !/[\r\n\0]/u.test(rawModel) ? rawModel : undefined;
+        const rawModelLabel = text(body.modelLabel, 64)?.trim();
+        const modelLabel = rawModelLabel && !/[\r\n\0]/u.test(rawModelLabel) ? rawModelLabel : undefined;
+        await this.#options.onPassiveTurn?.({
+          chatUrl,
+          userText,
+          thinkingText,
+          responseText: responseText ?? "",
+          phase,
+          ...(turnKey !== undefined ? { turnKey } : {}),
+          ...(liveObserved !== undefined ? { liveObserved } : {}),
+          ...(cwd !== undefined ? { cwd } : {}),
+          ...(mode !== undefined ? { mode } : {}),
+          ...(model !== undefined ? { model } : {}),
+          ...(modelLabel !== undefined ? { modelLabel } : {}),
+        });
         reply(res, 200, { ok: true }, origin);
         return;
       }
