@@ -3430,9 +3430,10 @@ void HostController::openGeminiWebExtensionSetup(const QString &browserKind) {
     const QString requested = browserKind.trimmed().toLower();
     const QString connected = m_geminiWeb.value("connectedBrowser").toString().trimmed().toLower();
     const QString preferred = m_geminiWeb.value("preferredBrowser").toString().trimmed().toLower();
-    const QString effective = !requested.isEmpty() ? requested
+    const QString explicitTarget = !requested.isEmpty() ? requested
         : !connected.isEmpty() ? connected
-        : !preferred.isEmpty() ? preferred
+        : preferred;
+    const QString effective = !explicitTarget.isEmpty() ? explicitTarget
 #ifdef Q_OS_WIN
         : QStringLiteral("edge");
 #else
@@ -3453,7 +3454,9 @@ void HostController::openGeminiWebExtensionSetup(const QString &browserKind) {
     };
     const QString extUrl = extensionsUrlFor(effective);
     if (auto *clipboard = QApplication::clipboard()) clipboard->setText(extUrl);
-    command("geminiWeb.openSetup", {{"browser", effective}}, [this, effective, extUrl, browserLabelFor](const QJsonValue &res) {
+    QJsonObject params;
+    if (!explicitTarget.isEmpty()) params.insert("browser", explicitTarget);
+    command("geminiWeb.openSetup", params, [this, effective, extUrl, browserLabelFor](const QJsonValue &res) {
         const auto obj = res.toObject();
         const QString finalUrl = obj.value("extensionsUrl").toString(extUrl);
         const QString finalLabel = obj.value("label").toString(browserLabelFor(effective));

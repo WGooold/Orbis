@@ -11,6 +11,7 @@ import {
   detectInstalledChromiumBrowsers,
   openChromiumBrowserUrl,
   parseGeminiWebBrowserKind,
+  spawnDetachedGuiProcess,
 } from "./gemini-web-browser.js";
 import { GeminiWebBridge } from "./gemini-web-bridge.js";
 import { GEMINI_WEB_EXTENSION_VERSION, materializeGeminiWebExtension } from "./gemini-web-extension.js";
@@ -2156,6 +2157,7 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     expect(linuxSnap.preferredBrowser).toBe("chromium");
     expect(linuxSnap.browsers.map(b => b.kind)).toEqual(["chromium", "chrome"]);
 
+    const fallbackCalls: Array<{ file: string; args: readonly string[]; detached?: boolean; windowsHide?: boolean }> = [];
     const fallbackKind = await openChromiumBrowserUrl("http://127.0.0.1:19450/setup?browser=chromium", {
       browserKind: "chromium",
       allowLocalSetupUrl: true,
@@ -2165,12 +2167,52 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
         homeDir: "/home/demo",
         pathExists: async p => p === "/snap/bin/chromium" || p === "/usr/bin/google-chrome",
         runCommand: async () => "chromium_chromium.desktop\n",
-        execLauncher: async file => {
+        execLauncher: async (file, args, opts) => {
+          fallbackCalls.push({
+            file,
+            args,
+            ...(opts.detached !== undefined ? { detached: opts.detached } : {}),
+            ...(opts.windowsHide !== undefined ? { windowsHide: opts.windowsHide } : {}),
+          });
           if (file === "/snap/bin/chromium") throw new Error("snap_sandbox_unavailable");
         },
       },
     });
     expect(fallbackKind).toBe("chrome");
+    // Rewrites ?browser=chromium -> ?browser=chrome when falling back, and launches detached without windowsHide
+    expect(fallbackCalls[1]).toEqual({
+      file: "/usr/bin/google-chrome",
+      args: ["http://127.0.0.1:19450/setup?browser=chrome"],
+      detached: true,
+      windowsHide: false,
+    });
+
+    // 5. Cold-start GUI browser process (never exits during launch call) resolves via detached spawn instead of timing out into Edge
+    const coldStartAt = Date.now();
+    await expect(
+      spawnDetachedGuiProcess(process.execPath, ["-e", "setTimeout(() => {}, 1500)"], {
+        timeout: 3000,
+        detached: true,
+        windowsHide: false,
+      }),
+    ).resolves.toBeUndefined();
+    expect(Date.now() - coldStartAt).toBeLessThan(1200);
+
+    // Warm IPC handoff exiting 0 resolves immediately, while broken binary exiting non-zero rejects for fallback
+    await expect(
+      spawnDetachedGuiProcess(process.execPath, ["-e", "process.exit(0)"], {
+        timeout: 3000,
+        detached: true,
+        windowsHide: false,
+      }),
+    ).resolves.toBeUndefined();
+    await expect(
+      spawnDetachedGuiProcess(process.execPath, ["-e", "process.exit(2)"], {
+        timeout: 3000,
+        detached: true,
+        windowsHide: false,
+      }),
+    ).rejects.toThrow(/exited early/);
   });
 
   it("serves zero-secret loopback /setup guide, blocks cross-site probes, and routes openGeminiWebTab to connected browser", async () => {

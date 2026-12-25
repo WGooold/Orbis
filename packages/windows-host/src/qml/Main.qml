@@ -6915,7 +6915,7 @@ ApplicationWindow {
                             symbol: "open_in_new"
                             primary: !window.geminiWebExtensionOnline()
                             enabled: host.bridgeReady && host.desiredRunning
-                            onClicked: host.openGeminiWebExtensionSetup(window.effectiveGeminiWebBrowserKind())
+                            onClicked: host.openGeminiWebExtensionSetup(window.selectedGeminiWebBrowser)
                         }
                         ActionButton {
                             objectName: "geminiWebSetupCopyUrl"

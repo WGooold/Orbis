@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
 import { access, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -80,6 +80,12 @@ export function parseGeminiWebBrowserKind(raw: unknown, userAgent?: string | und
   return undefined;
 }
 
+export type BrowserLaunchOptions = {
+  readonly timeout: number;
+  readonly windowsHide?: boolean;
+  readonly detached?: boolean;
+};
+
 export type BrowserEnvironmentDeps = {
   readonly platform?: NodeJS.Platform | undefined;
   readonly env?: NodeJS.ProcessEnv | undefined;
@@ -87,7 +93,7 @@ export type BrowserEnvironmentDeps = {
   readonly pathExists?: ((candidate: string) => Promise<boolean>) | undefined;
   readonly listDir?: ((directory: string) => Promise<readonly string[]>) | undefined;
   readonly runCommand?: ((file: string, args: readonly string[], timeoutMs: number) => Promise<string>) | undefined;
-  readonly execLauncher?: ((file: string, args: readonly string[], options: { timeout: number; windowsHide?: boolean }) => Promise<void>) | undefined;
+  readonly execLauncher?: ((file: string, args: readonly string[], options: BrowserLaunchOptions) => Promise<void>) | undefined;
 };
 
 type ResolvedBrowserTarget = {
@@ -121,11 +127,70 @@ async function defaultRunCommand(file: string, args: readonly string[], timeoutM
   return typeof stdout === "string" ? stdout : String(stdout ?? "");
 }
 
+export async function spawnDetachedGuiProcess(
+  file: string,
+  args: readonly string[],
+  options: BrowserLaunchOptions,
+  spawnImpl: typeof spawn = spawn,
+): Promise<void> {
+  const probeMs = Math.min(250, Math.max(25, options.timeout));
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let probeTimer: ReturnType<typeof setTimeout> | undefined;
+    const spawnGuardTimer = setTimeout(() => {
+      finishErr(new Error(`browser spawn timed out after ${options.timeout}ms`));
+    }, options.timeout);
+    spawnGuardTimer.unref?.();
+
+    const child = spawnImpl(file, [...args], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: options.windowsHide ?? false,
+    });
+
+    const cleanupTimers = (): void => {
+      clearTimeout(spawnGuardTimer);
+      if (probeTimer !== undefined) clearTimeout(probeTimer);
+    };
+    const finishOk = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      child.unref();
+      resolve();
+    };
+    const finishErr = (err: unknown): void => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    child.once("error", finishErr);
+    child.once("exit", (code, signal) => {
+      if (code === 0) {
+        finishOk();
+      } else {
+        finishErr(new Error(`browser exited early (code=${String(code)}, signal=${String(signal)})`));
+      }
+    });
+    child.once("spawn", () => {
+      clearTimeout(spawnGuardTimer);
+      probeTimer = setTimeout(finishOk, probeMs);
+      probeTimer.unref?.();
+    });
+  });
+}
+
 async function defaultExecLauncher(
   file: string,
   args: readonly string[],
-  options: { timeout: number; windowsHide?: boolean },
+  options: BrowserLaunchOptions,
 ): Promise<void> {
+  if (options.detached) {
+    await spawnDetachedGuiProcess(file, args, options);
+    return;
+  }
   await execFileAsync(file, [...args], options);
 }
 
@@ -457,6 +522,24 @@ function validateGeminiWebBrowserTargetUrl(rawUrl: string, allowLocalSetupUrl: b
   throw new Error("unsupported_gemini_url");
 }
 
+function urlForBrowserCandidate(safeUrl: string, kind: GeminiWebBrowserKind): string {
+  try {
+    const parsed = new URL(safeUrl);
+    if (
+      parsed.protocol === "http:" &&
+      parsed.hostname === "127.0.0.1" &&
+      parsed.pathname === "/setup" &&
+      parsed.searchParams.has("browser")
+    ) {
+      parsed.searchParams.set("browser", kind);
+      return parsed.toString();
+    }
+  } catch {
+    // Keep validated URL unchanged.
+  }
+  return safeUrl;
+}
+
 export async function openChromiumBrowserUrl(
   url: string,
   options: {
@@ -483,11 +566,14 @@ export async function openChromiumBrowserUrl(
   for (const kind of candidateOrder) {
     const target = snapshot.targets.get(kind);
     if (!target) continue;
+    const candidateUrl = urlForBrowserCandidate(safeUrl, kind);
     try {
       if (platform === "darwin") {
-        await launch("open", ["-a", target.executable, safeUrl], { timeout: 5000 });
+        await launch("open", ["-a", target.executable, candidateUrl], { timeout: 5000 });
       } else {
-        await launch(target.executable, [safeUrl], { timeout: 5000, windowsHide: true });
+        // Cold-started GUI browsers (chrome.exe, msedge.exe, google-chrome, chromium) stay alive as
+        // the main browser process instead of exiting, and must not receive windowsHide=true (SW_HIDE).
+        await launch(target.executable, [candidateUrl], { timeout: 5000, detached: true, windowsHide: false });
       }
       return kind;
     } catch {
@@ -496,26 +582,27 @@ export async function openChromiumBrowserUrl(
   }
 
   const chosenKind = requested ?? snapshot.detection.preferredBrowser;
+  const fallbackUrl = urlForBrowserCandidate(safeUrl, chosenKind);
   if (platform === "darwin") {
     const appName = MAC_APP_NAMES[chosenKind][0]?.replace(/\.app$/u, "") ?? "Google Chrome";
     try {
-      await launch("open", ["-a", appName, safeUrl], { timeout: 5000 });
+      await launch("open", ["-a", appName, fallbackUrl], { timeout: 5000 });
       return chosenKind;
     } catch {
-      await launch("open", [safeUrl], { timeout: 5000 });
+      await launch("open", [fallbackUrl], { timeout: 5000 });
       return chosenKind;
     }
   }
   if (platform === "win32") {
     const winExe = chosenKind === "edge" ? "msedge" : chosenKind === "brave" ? "brave" : "chrome";
     try {
-      await launch("cmd", ["/c", "start", "", winExe, safeUrl], { timeout: 5000, windowsHide: true });
+      await launch("cmd", ["/c", "start", "", winExe, fallbackUrl], { timeout: 5000, windowsHide: true });
       return chosenKind;
     } catch {
-      await launch("explorer.exe", [safeUrl], { timeout: 5000, windowsHide: true });
+      await launch("explorer.exe", [fallbackUrl], { timeout: 5000, detached: true, windowsHide: false });
       return chosenKind;
     }
   }
-  await launch("xdg-open", [safeUrl], { timeout: 5000 });
+  await launch("xdg-open", [fallbackUrl], { timeout: 5000, detached: true });
   return chosenKind;
 }

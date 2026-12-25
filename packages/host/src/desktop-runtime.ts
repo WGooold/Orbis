@@ -550,6 +550,20 @@ export class DesktopRuntime {
     await this.#remoteDesktop.ensureLoaded().catch(() => {});
     this.#ensureClaudeIntegration(settings);
     this.#scheduleClaudeDetection();
+    if (!this.#qa && !this.#geminiWebBrowsers && !this.#geminiWebBrowsersPending) {
+      this.#geminiWebBrowsersPending = detectInstalledChromiumBrowsers()
+        .then(found => {
+          this.#geminiWebBrowsers = found;
+          const rt = this.#geminiWebRuntime;
+          if (rt && this.#agentEnablement.allows("geminiWeb")) {
+            this.#emitDesktopGeminiWebStatus(rt, rt.status());
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          this.#geminiWebBrowsersPending = undefined;
+        });
+    }
     const identity = await loadOrCreateHostIdentity({ dir: this.#stateDir });
     this.#hostId = identity.hostId;
     this.#hostName = identity.hostName;
@@ -3387,6 +3401,9 @@ export class DesktopRuntime {
     const detected = await detectInstalledChromiumBrowsers();
     requireCurrent();
     this.#geminiWebBrowsers = detected;
+    if (this.#agentEnablement.allows("geminiWeb")) {
+      this.#emitDesktopGeminiWebStatus(runtime, runtime.status());
+    }
     const cleaned = typeof rawBrowser === "string" ? rawBrowser.trim().toLowerCase() : "";
     const requested = isGeminiWebBrowserKind(cleaned) ? cleaned : undefined;
     const target = requested ?? runtime.connectedBrowserKind?.() ?? runtime.pairedBrowserKind?.() ?? detected.preferredBrowser;
