@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  WIRE_LIVE_LIMIT_BYTES,
+  WIRE_ENTRY_LIMIT_BYTES,
   createToolSummary,
   type AgentKey,
   type ChatMessage,
@@ -16,7 +16,11 @@ import {
 import { AGY_DESKTOP_KIND } from "./agy-desktop-catalog.js";
 
 const DEFAULT_AGY_CONTEXT_WINDOW = 1_048_576;
-const SEGMENT_MAX_BYTES = Math.floor(WIRE_LIVE_LIMIT_BYTES / 2);
+// Persisted RemoteSessionEntry records use WIRE_ENTRY_LIMIT_BYTES (24 KiB), not the 8 KiB live-delta budget.
+// Keeping each text segment <= 18 KiB raw UTF-8 and <= 22 KiB JSON-encoded leaves headroom for entry metadata
+// so normal multi-thousand-character replies never split mid-sentence across multiple cards.
+const SEGMENT_MAX_BYTES = 18 * 1024;
+const SEGMENT_JSON_OVERHEAD_BYTES = 2 * 1024;
 const encoder = new TextEncoder();
 
 export interface AgyDesktopToolRecord {
@@ -81,15 +85,106 @@ export function normalizeUserMatchText(text: string): string {
   return text.replace(/\r\n/gu, "\n").trim();
 }
 
+function isInsideOpenCodeFence(text: string): boolean {
+  let open = false;
+  for (const line of text.split("\n")) {
+    if (/^\s*```/u.test(line)) open = !open;
+  }
+  return open;
+}
+
+function chooseCleanBreakIndex(window: string, minBreak: number): number | undefined {
+  const safeMin = Math.max(1, minBreak);
+  // 1. Prefer paragraph breaks (\n\n) outside fenced code blocks.
+  let pos = window.length;
+  while (pos > safeMin) {
+    const idx = window.lastIndexOf("\n\n", pos - 1);
+    if (idx < safeMin) break;
+    const cut = idx + 2;
+    if (!isInsideOpenCodeFence(window.slice(0, cut))) return cut;
+    pos = idx;
+  }
+  // 2. Prefer single line breaks (\n) outside fenced code blocks, then any line break.
+  let anyLineBreak: number | undefined;
+  pos = window.length;
+  while (pos > safeMin) {
+    const idx = window.lastIndexOf("\n", pos - 1);
+    if (idx < safeMin) break;
+    const cut = idx + 1;
+    if (anyLineBreak === undefined) anyLineBreak = cut;
+    if (!isInsideOpenCodeFence(window.slice(0, cut))) return cut;
+    pos = idx;
+  }
+  if (anyLineBreak !== undefined) return anyLineBreak;
+
+  // 3. Fall back to sentence boundaries (skipping inside unclosed markdown link brackets).
+  for (let i = window.length - 1; i >= safeMin; i--) {
+    const ch = window[i]!;
+    if (ch === "。" || ch === "！" || ch === "？" || ch === "." || ch === "!" || ch === "?") {
+      const cut = i + 1;
+      const prefix = window.slice(0, cut);
+      const lastOpenBracket = prefix.lastIndexOf("[");
+      const lastCloseParen = prefix.lastIndexOf(")");
+      if (lastOpenBracket > lastCloseParen) continue;
+      return cut;
+    }
+  }
+  return undefined;
+}
+
 export function splitUtf8Segments(text: string, maxBytes = SEGMENT_MAX_BYTES): string[] {
   if (!text) return [];
-  if (Buffer.byteLength(text, "utf8") <= maxBytes) return [text];
+  const effectiveMaxBytes = Math.max(64, maxBytes);
+  const maxJsonBytes =
+    maxBytes === SEGMENT_MAX_BYTES
+      ? Math.max(effectiveMaxBytes, WIRE_ENTRY_LIMIT_BYTES - SEGMENT_JSON_OVERHEAD_BYTES)
+      : Number.POSITIVE_INFINITY;
+  if (
+    Buffer.byteLength(text, "utf8") <= effectiveMaxBytes &&
+    Buffer.byteLength(JSON.stringify(text), "utf8") <= maxJsonBytes
+  ) {
+    return [text];
+  }
   const segments: string[] = [];
-  const scratch = new Uint8Array(maxBytes);
+  const scratch = new Uint8Array(effectiveMaxBytes);
   let remaining = text;
   while (remaining.length > 0) {
+    if (
+      Buffer.byteLength(remaining, "utf8") <= effectiveMaxBytes &&
+      Buffer.byteLength(JSON.stringify(remaining), "utf8") <= maxJsonBytes
+    ) {
+      segments.push(remaining);
+      break;
+    }
     const { read } = encoder.encodeInto(remaining, scratch);
-    const take = Math.max(1, read);
+    let maxTake = Math.max(1, read);
+    // Avoid splitting a UTF-16 surrogate pair if encodeInto landed mid-pair (defensive).
+    if (maxTake < remaining.length) {
+      const lastCode = remaining.charCodeAt(maxTake - 1);
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff && maxTake > 1) maxTake -= 1;
+    }
+    // Shrink maxTake when heavy JSON escaping pushes serialized payload past WIRE_ENTRY_LIMIT_BYTES.
+    if (Number.isFinite(maxJsonBytes) && Buffer.byteLength(JSON.stringify(remaining.slice(0, maxTake)), "utf8") > maxJsonBytes) {
+      let lo = 1;
+      let hi = maxTake;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        if (Buffer.byteLength(JSON.stringify(remaining.slice(0, mid)), "utf8") <= maxJsonBytes) {
+          lo = mid;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      maxTake = Math.max(1, lo);
+      if (maxTake < remaining.length) {
+        const lastCode = remaining.charCodeAt(maxTake - 1);
+        if (lastCode >= 0xd800 && lastCode <= 0xdbff && maxTake > 1) maxTake -= 1;
+      }
+    }
+    const cleanBreak = maxTake < remaining.length
+      ? chooseCleanBreakIndex(remaining.slice(0, maxTake), Math.floor(maxTake * 0.5))
+      : undefined;
+    const take = cleanBreak ?? maxTake;
     segments.push(remaining.slice(0, take));
     remaining = remaining.slice(take);
   }

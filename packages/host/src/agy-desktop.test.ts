@@ -233,13 +233,19 @@ describe("Antigravity Desktop integration (ADR-0121)", () => {
     expect(result.records[0]?.summary.cwd).toBe("/Users/demo/my project");
   });
 
-  it("unwraps <USER_REQUEST>, splits >4 KiB UTF-8 segments, and serves ToolSummary + paged tool content", async () => {
+  it("unwraps <USER_REQUEST>, keeps normal >4 KiB replies intact, splits >18 KiB text on clean boundaries under WIRE_ENTRY_LIMIT_BYTES, and serves ToolSummary + paged tool content", async () => {
     const root = await makeTempRoot();
     const convId = "11111111-1111-4111-8111-111111111111";
     const brainConvDir = join(root, "brain", convId);
     await mkdir(brainConvDir, { recursive: true });
     const transcriptFile = join(brainConvDir, "transcript_full.jsonl");
-    const bigText = "甲乙丙丁".repeat(1500);
+    const normalChineseReply = "已完成修改并绑定新 Host（PID 41492），参见 [agy-desktop-runtime.ts](file:///repo/src/agy-desktop-runtime.ts)。\n\n".repeat(45);
+    expect(Buffer.byteLength(normalChineseReply, "utf8")).toBeGreaterThan(4096);
+    expect(Buffer.byteLength(normalChineseReply, "utf8")).toBeLessThan(18 * 1024);
+
+    const paragraph = "这是一段用于验证超长回复段落边界切分的完整中文说明，包含链接 [RemoteState.kt](file:///repo/src/RemoteState.kt) 与状态说明。\n\n";
+    const bigText = paragraph.repeat(180);
+    expect(Buffer.byteLength(bigText, "utf8")).toBeGreaterThan(24 * 1024);
     const lines = [
       JSON.stringify({
         type: "USER_INPUT",
@@ -252,6 +258,14 @@ describe("Antigravity Desktop integration (ADR-0121)", () => {
         type: "PLANNER_RESPONSE",
         stepIndex: 1,
         status: "DONE",
+        createdAt: "2026-12-19T12:00:01Z",
+        content: normalChineseReply,
+        model: "MODEL_PLACEHOLDER_M37",
+      }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        stepIndex: 2,
+        status: "DONE",
         createdAt: "2026-12-19T12:00:02Z",
         thinking: bigText,
         content: bigText,
@@ -263,7 +277,7 @@ describe("Antigravity Desktop integration (ADR-0121)", () => {
       }),
       JSON.stringify({
         type: "GENERIC",
-        stepIndex: 2,
+        stepIndex: 3,
         status: "DONE",
         createdAt: "2026-12-19T12:00:03Z",
         content: "PASS src/agy-desktop.test.ts\n" + "line\n".repeat(400),
@@ -285,10 +299,23 @@ describe("Antigravity Desktop integration (ADR-0121)", () => {
     expect(messages[0]?.role).toBe("user");
     expect(messages[0]?.content).toEqual([{ type: "text", text: "实现桌面远控桥接" }]);
 
+    // Step 1 (~5.5 KiB) must stay as a SINGLE intact assistant message, never split mid-sentence.
+    const step1Replies = messages.filter(m => m.messageId.startsWith("agy-desktop-msg:s1:a:"));
+    expect(step1Replies).toHaveLength(1);
+    expect(step1Replies[0]?.content).toEqual([{ type: "text", text: normalChineseReply.trim() }]);
+
+    // Step 2 (>24 KiB) splits cleanly on paragraph boundaries and every projected entry fits <= 24 KiB WIRE_ENTRY_LIMIT_BYTES.
     const thinkingMsgs = messages.filter(m => m.role === "assistant" && m.content.some(c => c.type === "thinking"));
-    const assistantTextMsgs = messages.filter(m => m.role === "assistant" && m.content.some(c => c.type === "text"));
+    const step2Replies = messages.filter(m => m.messageId.startsWith("agy-desktop-msg:s2:a:"));
     expect(thinkingMsgs.length).toBeGreaterThan(1);
-    expect(assistantTextMsgs.length).toBeGreaterThan(1);
+    expect(step2Replies.length).toBeGreaterThan(1);
+    expect(step2Replies.map(m => (m.content[0] as { text: string }).text).join("")).toBe(bigText.trim());
+    for (let i = 0; i < step2Replies.length - 1; i++) {
+      expect((step2Replies[i]!.content[0] as { text: string }).text.endsWith("\n\n")).toBe(true);
+    }
+    for (const entry of projected.entries) {
+      expect(Buffer.byteLength(JSON.stringify(entry), "utf8")).toBeLessThanOrEqual(24 * 1024);
+    }
 
     const toolMsg = messages.find(m => m.role === "tool");
     expect(toolMsg?.toolSummary?.toolName).toBe("run_command");
