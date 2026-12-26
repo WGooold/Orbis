@@ -11,38 +11,32 @@ ART = ROOT / 'shared/cloud-rhythm.json'
 PERIOD = 16
 
 
-def pulse(t, width):
-    distance = abs(math.remainder(t, PERIOD))
-    return .5 + .5 * math.cos(math.pi * distance / width) if distance < width else 0
-
-
-# YUN-04: one gust, a smaller echo and a rest. Sample the wind, not every
-# vertex of every path. Both clients interpolate the same small cyclic tables.
+# Pure vertical traveling ripple (zero horizontal reversal). Both clients
+# interpolate the same cyclic table alongside one-way left-to-right stream drift.
 WIND = {
-    'drift': lambda t: pulse(t - 3, 4.6) + .52 * pulse(t - 10, 3.1) - .36,
-    'lift': lambda t: 5 - 20 * (pulse(t - 1, 3.2) - .32 * pulse(t - 4.3, 3.5) + .62 * pulse(t - 8.6, 2.5)),
-    'unfurl': lambda t: pulse(t - 2.5, 3.6),
-    'wisp': lambda t: .9 * pulse(t - 5.9, 4.7),
-    'head': lambda t: .32 + .68 * pulse(t - 2.6, 4.7) + .46 * pulse(t - 10.3, 3.9),
-    'tail': lambda t: .57 + .43 * pulse(t - 5.8, 5.7) + .24 * pulse(t - 12.7, 3.5),
+    'ripple': lambda t: 5.2 * math.sin(2 * math.pi * t / PERIOD) + 1.8 * math.sin(4 * math.pi * t / PERIOD + 0.8),
 }
 
 
-def leaf(box, count, seed, scale):
-    """The proof's seeded leaf(), batched by opacity instead of a draw per fleck."""
+def leaf(box, count, seed, scale, groups=1):
+    """The proof's seeded leaf(), batched by opacity (and optional staggered twinkle groups)."""
     def rand():
         nonlocal seed
         seed = seed * 16807 % 2147483647
         return seed / 2147483647
 
     x, y, w, h = box
-    paths = {}
-    for _ in range(count):
+    buckets = [{} for _ in range(groups)]
+    for i in range(count):
         a, b = round(x + w * rand(), 1), round(y + h * rand(), 1)
         s = round(scale * (.35 + rand() ** 4 * 2.4), 1)
         alpha = round(.22 + .76 * rand(), 1)
-        paths.setdefault(alpha, []).append(f'M{a} {b}L{a+s:g} {b-.5:g}L{a+s+.6:g} {b-.5+s:g}L{a+.6:g} {b-.1+s:g}Z')
-    return [dict(width=0, path=''.join(group), alpha=alpha) for alpha, group in paths.items()]
+        buckets[i % groups].setdefault(alpha, []).append(
+            f'M{a} {b}L{a+s:g} {b-.5:g}L{a+s+.6:g} {b-.5+s:g}L{a+.6:g} {b-.1+s:g}Z'
+        )
+    grouped = [[dict(width=0, path=''.join(group), alpha=alpha) for alpha, group in bucket.items()]
+               for bucket in buckets]
+    return grouped[0] if groups == 1 else grouped
 
 
 def card_rgb(rgb):
@@ -63,8 +57,15 @@ def generate(swift):
     pigments, stops = artwork.pop('pigments'), artwork.pop('stops')
     motifs, layers = artwork.pop('cardMotifs'), artwork.pop('cardLayers')
     motion, weaves = artwork.pop('cardMotion'), artwork.pop('cardWeaves')
+    flow = artwork.pop('flow')
     for name, dust in artwork.pop('cardDust').items():
-        motifs[name] = leaf(**dust)
+        groups = dust.get('groups', 1)
+        generated = leaf(**dust)
+        if groups == 1:
+            motifs[name] = generated
+        else:
+            for idx, group_parts in enumerate(generated):
+                motifs[f'{name}{chr(65 + idx)}'] = group_parts
     if swift:
         cases = ', '.join(stops)
         lines += ['import SwiftUI', '', f'enum CloudInk: Int {{ case {cases} }}', '',
@@ -78,6 +79,13 @@ def generate(swift):
     for key, value in artwork.pop('layout').items():
         decl = f'static let {key}: CGFloat' if swift else f'const val {key}'
         lines.append(f'    {decl} = {number(value)}')
+    for key, value in flow.items():
+        if key.endswith('Ms'):
+            decl = f'static let {key}: Int' if swift else f'const val {key}'
+            lines.append(f'    {decl} = {int(value)}')
+        else:
+            decl = f'static let {key}: CGFloat' if swift else f'const val {key}'
+            lines.append(f'    {decl} = {number(value)}')
     # Emit the immutable ramps in CloudInk order; neither renderer rebuilds stops per frame.
     for index, name in enumerate(('day', 'night')):
         lines.append(f'    static let {name}: [Gradient] = [' if swift else f'    val {name} = arrayOf(')
@@ -119,13 +127,16 @@ def generate(swift):
     lines += ['}', '', 'enum CloudCards {' if swift else 'internal object CloudCards {']
     prop = 'static let' if swift else 'val'
     start, end = ('[', ']') if swift else ('listOf(', ')')
-    # A reset must occur at the same point in every alternating and linear animation.
-    periods = [PERIOD, motion['trace']] + [2 * motion[k] for k in ('drift', 'sway', 'shine')]
+    # A reset must occur at the same point in every periodic stream, tracer and twinkle cycle.
+    periods = [
+        PERIOD, flow['hemDuration'], flow['crownDuration'], flow['sheenDuration'],
+        motion['trace'], motion['shine'], motion['shineB'], motion['shineC'],
+    ]
     motion['cycle'] = math.lcm(*(round(t * 10) for t in periods)) / 10
     for key, value in motion.items():
         decl = f'static let {key}: Double' if swift else f'const val {key}'
         lines.append(f'    {decl} = {number(value)}')
-    colors = set()
+    colors = {'foil', 'glint'}
     for group in layers.values():
         for layer in group:
             colors.add(layer['edge'])

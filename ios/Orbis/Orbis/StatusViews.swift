@@ -1185,7 +1185,7 @@ private struct ProviderDialView: View {
                     .accessibilityIdentifier("provider-agent-keyboard")
                     .position(x: g.centerX, y: g.centerY)
                 disc(radius: g.holeRadius, inset: true, intensity: 1).position(x: g.centerX, y: g.centerY)
-                OrbisDialBrocade(g: g)
+                OrbisDialBrocade(g: g, profilePosition: profilePosition, agentPosition: groupPosition)
                 ForEach(0..<45, id: \.self) { tick in
                     let angle = Double(tick * 8) * .pi / 180
                     Circle().fill(palette.faint.opacity(0.5)).frame(width: 3, height: 3)

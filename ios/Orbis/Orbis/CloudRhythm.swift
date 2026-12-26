@@ -151,21 +151,39 @@ extension View {
     }
 }
 
+private final class CloudPauseBox {
+    var clock = CloudPauseClock()
+}
+
 /// Shared river canvas so an active aura well can drive its rim and river from one clock.
 struct OrbisCloudRiverCanvas: View {
     let time: Double
     let dark: Bool
+    var moving: Bool = true
+    var voiceDrift: Double? = nil
+    var voiceRipplePhase: Double? = nil
+    var voiceAmplitude: Double = 1.0
+    var voiceEnergy: Double = 0
 
     var body: some View {
         let painter = CloudPainter(dark: dark)
-        let raw = time.truncatingRemainder(dividingBy: CloudArtwork.period)
-        let t = PorcelainMotion.wind(raw < 0 ? raw + CloudArtwork.period : raw, period: CloudArtwork.period, gust: CloudFeedback.gustPercent)
         GeometryReader { proxy in
             let size = proxy.size
             let space = max(size.height * 0.52, size.height - CloudArtwork.riverTextBand)
             Canvas(rendersAsynchronously: true) { context, bounds in
                 context.scaleBy(x: bounds.width / 326, y: bounds.height / 95)
-                painter.river(in: context, time: t + 2.5)
+                if let drift = voiceDrift, let ripplePhase = voiceRipplePhase {
+                    painter.voiceRiver(
+                        in: context,
+                        drift: CGFloat(drift),
+                        ripplePhase: CGFloat(ripplePhase),
+                        amplitude: CGFloat(voiceAmplitude),
+                        energy: CGFloat(voiceEnergy),
+                        moving: moving
+                    )
+                } else {
+                    painter.river(in: context, time: CGFloat(time), moving: moving)
+                }
             }
             .frame(height: min(space, size.height * CloudArtwork.riverFraction, CloudArtwork.riverMax))
             .frame(maxHeight: .infinity, alignment: .bottom)
@@ -184,6 +202,7 @@ struct OrbisCloudRhythm: View {
     let viewport: ChatViewportController?
     let activity: ChatVisualActivity?
     @State private var tail: CGFloat = 0
+    @State private var pauseBox = CloudPauseBox()
     @Environment(\.scenePhase) private var scenePhase
     let flowing: Bool
     @OrbisVisualActive private var active
@@ -217,14 +236,15 @@ struct OrbisCloudRhythm: View {
             let bottomFade = dial ? size.height * CloudArtwork.dialFadeBottom : CloudArtwork.edgeBottom
             let depth = (scheme == .dark ? 0.9 : 1) * (placement == .settings ? 0.72 : 1.0)
             TimelineView(.animation(minimumInterval: 1.0 / 24, paused: still || scrolling)) { tick in
-                let raw = tick.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: CloudArtwork.period)
-                let t = still ? 0 : PorcelainMotion.wind(raw, period: CloudArtwork.period, gust: CloudFeedback.gustPercent)
+                let adjusted = still ? 0 : pauseBox.clock.sample(now: tick.date.timeIntervalSinceReferenceDate, paused: scrolling)
+                let cycleTime = adjusted.truncatingRemainder(dividingBy: CloudCards.cycle)
+                let t = CGFloat(cycleTime < 0 ? cycleTime + CloudCards.cycle : cycleTime)
                 if placement == .river {
                     // A single-line composer has less clear porcelain below its text than a voice well.
                     let space = max(size.height * 0.52, size.height - CloudArtwork.riverTextBand)
                     Canvas(rendersAsynchronously: true) { context, bounds in
                         context.scaleBy(x: bounds.width / 326, y: bounds.height / 95)
-                        painter.river(in: context, time: t + 2.5)
+                        painter.river(in: context, time: t, moving: !still)
                     }.frame(height: min(space, size.height * CloudArtwork.riverFraction, CloudArtwork.riverMax)).frame(maxHeight: .infinity, alignment: .bottom)
                         .offset(y: min(10, size.height * 0.09))
                 } else {
@@ -232,18 +252,18 @@ struct OrbisCloudRhythm: View {
                         Canvas(rendersAsynchronously: true) { context, bounds in
                             var ink = context
                             ink.scaleBy(x: crown, y: crown)
-                            ink.translateBy(x: -186, y: -54)
+                            ink.translateBy(x: 0, y: -54)
                             ink.opacity = depth * CloudArtwork.crownAlpha
-                            painter.crown(in: ink, time: t - 2.7)
+                            painter.crown(in: ink, time: t, moving: !still)
                             painter.fade(in: context, width: bounds.width, from: -crownY, to: topFade - crownY)
                         }
-                        .frame(width: 204 * crown, height: 292 * crown)
-                        .offset(x: size.width - 204 * crown, y: crownY)
+                        .frame(width: 390 * crown, height: 292 * crown)
+                        .offset(x: size.width - 390 * crown, y: crownY)
                         Canvas(rendersAsynchronously: true) { context, bounds in
                             var ink = context
                             ink.scaleBy(x: scale, y: hem)
                             ink.opacity = depth * CloudArtwork.hemAlpha
-                            painter.hem(in: ink, time: t + 1.5)
+                            painter.hem(in: ink, time: t, moving: !still)
                             painter.fade(in: context, width: bounds.width, from: bottom, to: bottom - bottomFade)
                         }
                         .frame(width: min(size.width, 450 * scale), height: 160 * hem)
@@ -255,6 +275,9 @@ struct OrbisCloudRhythm: View {
         .modifier(CloudGlazeHandoff(scheme: scheme, still: still))
         .opacity(dim ? Double(CloudFeedback.quietPercent) / 100 : 1)
         .animation(still ? nil : .easeOut(duration: Double(CloudFeedback.handoffMs) / 1000), value: dim)
+        .onChange(of: scrolling) { _, isScrolling in
+            if isScrolling { pauseBox.clock.markPaused() }
+        }
         .onChange(of: still ? 0 : pull?.fraction ?? 0, initial: true) { _, next in
             // Only the bottom filament trails a release. The gesture and header remain 1:1.
             withAnimation(!still && next < tail ? .easeOut(duration: Double(CloudFeedback.tailMs) / 1000) : nil) { tail = next }
@@ -283,17 +306,40 @@ struct OrbisCloudFinial: View {
     @Environment(\.orbisReduceMotion) private var reduced
     @Environment(\.colorSchemeContrast) private var contrast
     var body: some View {
-        let amount = reduced || contrast == .increased ? 0 : pull.fraction
+        let amount = reduced || contrast == .increased ? 0 : min(1.3, max(0, pull.fraction))
+        let clamped = min(1, amount)
+        let dark = scheme == .dark
         Canvas { context, size in
             guard size.width > 36 else { return }
             let s = min(size.width / 176, size.height / 72)
             context.translateBy(x: 0, y: (size.height - 72 * s) / 2)
             context.scaleBy(x: s, y: s)
             context.opacity = 0.62
-            CloudPainter(dark: scheme == .dark).paint(CloudArtwork.finial, in: context)
+            let painter = CloudPainter(dark: dark)
+            // Keep the golden sun circular while floating up, with a soft threshold halo ring.
+            if let sun = CloudArtwork.finial.first {
+                var sunCtx = context
+                sunCtx.translateBy(x: 127, y: 27 - 5 * clamped)
+                let sunScale = 1 + 0.06 * clamped
+                sunCtx.scaleBy(x: sunScale, y: sunScale)
+                sunCtx.translateBy(x: -127, y: -27)
+                if amount > 0.7 {
+                    let haloAlpha = cloudEase(Double((amount - 0.7) / 0.3)) * 0.55
+                    let halo = Path(ellipseIn: CGRect(x: 106, y: 6, width: 42, height: 42))
+                    var haloCtx = sunCtx
+                    haloCtx.opacity *= haloAlpha
+                    let foil = dark ? CloudCards.foil.night : CloudCards.foil.day
+                    haloCtx.stroke(halo, with: .color(foil), lineWidth: 1.4)
+                }
+                painter.paint([sun], in: sunCtx)
+            }
+            // Only the cloud plume and gold ribbon stretch during pull-to-refresh.
+            var plumeCtx = context
+            plumeCtx.translateBy(x: 4 * amount, y: 58 + 2 * amount)
+            plumeCtx.scaleBy(x: 1 + 0.10 * amount, y: 1 + 0.14 * amount)
+            plumeCtx.translateBy(x: 0, y: -58)
+            painter.paint(Array(CloudArtwork.finial.dropFirst()), in: plumeCtx)
         }
-        .scaleEffect(x: 1 + 0.09 * amount, y: 1 + 0.12 * amount, anchor: .leading)
-        .offset(x: 4 * amount, y: 2 * amount)
         .allowsHitTesting(false).accessibilityHidden(true)
     }
 }
@@ -353,6 +399,7 @@ private let cloudThreadTravel: CGFloat = 11
 private final class CloudCardPrints {
     struct Stamp {
         let effect: CloudCardLayer.Effect
+        let shineIndex: Int
         let image: Image
         let rect: CGRect
     }
@@ -396,7 +443,13 @@ private final class CloudCardPrints {
         self.idle = Self.bake(CloudCards.idle, scale: scale, dark: dark).map { [$0] } ?? []
         self.carved = Self.bake(CloudCards.carved, scale: scale, dark: dark).map { [$0] } ?? []
         self.waiting = Self.bake(CloudCards.waiting, scale: scale, dark: dark).map { [$0] } ?? []
-        self.running = Self.batchRunning(CloudCards.running).compactMap { Self.bake($0, scale: scale, dark: dark) }
+        var shineOrder = 0
+        self.running = Self.batchRunning(CloudCards.running).compactMap { batch in
+            let isShine = batch.first?.effect == .shine
+            let idx = isShine ? shineOrder : 0
+            if isShine { shineOrder += 1 }
+            return Self.bake(batch, scale: scale, dark: dark, shineIndex: idx)
+        }
     }
 
     private static func batchRunning(_ layers: [CloudCardLayer]) -> [[CloudCardLayer]] {
@@ -438,7 +491,7 @@ private final class CloudCardPrints {
         return UIColor(alpha == 1 ? base : base.opacity(alpha)).cgColor
     }
 
-    private static func bake(_ layers: [CloudCardLayer], scale: CGFloat, dark: Bool) -> Stamp? {
+    private static func bake(_ layers: [CloudCardLayer], scale: CGFloat, dark: Bool, shineIndex: Int = 0) -> Stamp? {
         guard let first = layers.first else { return nil }
         let effect = first.effect
         let artRect: CGRect
@@ -530,13 +583,25 @@ private final class CloudCardPrints {
             ctx.restoreGState()
         }
         guard let cgImage = ctx.makeImage() else { return nil }
-        return Stamp(effect: effect, image: Image(decorative: cgImage, scale: scale), rect: artRect)
+        return Stamp(effect: effect, shineIndex: shineIndex, image: Image(decorative: cgImage, scale: scale), rect: artRect)
     }
 
-    func draw(_ stamp: Stamp, in layer: GraphicsContext, time: Double, opacity: Double = 1) {
+    func draw(_ stamp: Stamp, in layer: GraphicsContext, time: Double, opacity: Double = 1, moving: Bool = true) {
         func wave(_ duration: Double, lead: Double = 0) -> Double { (1 - cos(.pi * (time + lead) / duration)) / 2 }
         var c = layer
-        c.opacity *= opacity * (stamp.effect == .shine ? 0.42 + 0.58 * wave(CloudCards.shine, lead: CloudCards.shineLead) : 1)
+        if stamp.effect == .shine {
+            let period: Double
+            let lead: Double
+            switch stamp.shineIndex % 3 {
+            case 1: period = CloudCards.shineB; lead = CloudCards.shineLeadB
+            case 2: period = CloudCards.shineC; lead = CloudCards.shineLeadC
+            default: period = CloudCards.shine; lead = CloudCards.shineLead
+            }
+            let glint = moving ? 0.34 + 0.64 * (1 - cos(2 * .pi * (time + lead) / period)) / 2 : 0.72
+            c.opacity *= opacity * glint
+        } else {
+            c.opacity *= opacity
+        }
         switch stamp.effect {
         case .drift:
             let phase = wave(CloudCards.drift)
@@ -560,21 +625,34 @@ private final class CloudCardPrints {
 
     func drawTraceGlint(in layer: GraphicsContext, dark: Bool, time: Double, gain: Double) {
         guard let traceLayer, let line = traceLayer.lines.first else { return }
-        var c = layer
-        c.opacity *= gain
-        let start = (time / CloudCards.trace).truncatingRemainder(dividingBy: 1)
-        let style = StrokeStyle(lineWidth: 2.7, lineCap: .round)
+        let raw = (time / CloudCards.trace).truncatingRemainder(dividingBy: 1)
+        let u = raw < 0 ? raw + 1 : raw
+        let fade = PorcelainMotion.traceFade(u) * gain
+        guard fade > 0.002 else { return }
+        let head = PorcelainMotion.traceHead(u)
         let b = line.path.boundingRect
         let ramps = dark ? CloudArtwork.night : CloudArtwork.day
-        let glint = GraphicsContext.Shading.linearGradient(
+        let bodyShading = GraphicsContext.Shading.linearGradient(
             ramps[CloudInk.tracer.rawValue],
             startPoint: CGPoint(x: b.minX, y: b.minY + 0.3 * b.height),
             endPoint: CGPoint(x: b.maxX, y: b.minY + 0.7 * b.height)
         )
-        c.stroke(line.path.trimmedPath(from: start, to: min(1, start + 0.13)), with: glint, style: style)
-        if start > 0.87 {
-            c.stroke(line.path.trimmedPath(from: 0, to: start - 0.87), with: glint, style: style)
+        let foilColor = dark ? CloudCards.foil.night : CloudCards.foil.day
+        let glintColor = dark ? CloudCards.glint.night : CloudCards.glint.day
+
+        func strokeTail(length: Double, width: CGFloat, alpha: Double, shading: GraphicsContext.Shading) {
+            let from = max(0, min(1, head - length))
+            let to = max(0, min(1, head))
+            guard to - from > 0.001 else { return }
+            var c = layer
+            c.opacity *= fade * alpha
+            c.stroke(line.path.trimmedPath(from: from, to: to), with: shading, style: StrokeStyle(lineWidth: width, lineCap: .round))
         }
+
+        // Three-stroke tapered gold tracer: soft wider wake, main gold body, bright leading tip.
+        strokeTail(length: 0.22, width: 4.0, alpha: 0.26, shading: .color(foilColor))
+        strokeTail(length: 0.11, width: 2.15, alpha: 0.92, shading: bodyShading)
+        strokeTail(length: 0.032, width: 2.75, alpha: 1.0, shading: .color(glintColor))
     }
 
     func drawTraceFinish(in layer: GraphicsContext, dark: Bool, progress: Double, nib: Double) {
@@ -617,6 +695,7 @@ struct OrbisCardEngraving: View {
     var settling = false
     var session = ""
     var pull: OrbisCloudPull? = nil
+    @State private var pauseBox = CloudPauseBox()
     @Environment(\.isEnabled) private var enabled
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -638,12 +717,16 @@ struct OrbisCardEngraving: View {
                 CloudBeat(signal: finishSignal, duration: CloudFeedback.finishMs, minimumInterval: 1.0 / 30) { progress, edge, tickDate in
                     if kind == .running, active, !reduced {
                         TimelineView(.animation(minimumInterval: 1.0 / 24, paused: scrolling)) { tick in
-                            artwork(cardHeight: size.height, time: phase(tick.date, lag: lag), moving: true, gain: gain)
+                            let adjusted = pauseBox.clock.sample(now: tick.date.timeIntervalSinceReferenceDate, paused: scrolling)
+                            artwork(cardHeight: size.height, time: phase(adjusted, lag: lag), moving: true, gain: gain)
                         }
                     } else if progress < 1, finishSignal == true {
                         let start = edge ?? tickDate
-                        let nib = (phase(start, lag: lag) / CloudCards.trace).truncatingRemainder(dividingBy: 1)
-                        artwork(cardHeight: size.height, time: phase(tickDate, lag: lag), moving: true, finish: progress, nib: nib)
+                        let startPhase = phase(pauseBox.clock.sample(now: start.timeIntervalSinceReferenceDate, paused: true), lag: lag)
+                        let rawU = (startPhase / CloudCards.trace).truncatingRemainder(dividingBy: 1)
+                        let nib = min(0.98, max(0, PorcelainMotion.traceHead(rawU < 0 ? rawU + 1 : rawU)))
+                        let nowPhase = phase(pauseBox.clock.sample(now: tickDate.timeIntervalSinceReferenceDate, paused: false), lag: lag)
+                        artwork(cardHeight: size.height, time: nowPhase, moving: true, finish: progress, nib: nib)
                     } else {
                         artwork(cardHeight: size.height, time: 0, moving: false)
                     }
@@ -652,6 +735,9 @@ struct OrbisCardEngraving: View {
                 .opacity(0.62 * (kind == .approval ? 0.29 : 1))
                 .offset(x: size.width - w, y: size.height - h)
             }
+        }
+        .onChange(of: scrolling) { _, isScrolling in
+            if isScrolling { pauseBox.clock.markPaused() }
         }
         .clipShape(RoundedRectangle(cornerRadius: OrbisRadius.card, style: .continuous))
         .allowsHitTesting(false).accessibilityHidden(true)
@@ -664,9 +750,9 @@ struct OrbisCardEngraving: View {
     }
 
     // YUN-08. Dry the running impression towards the curl, within the same text/selection mask.
-    private func phase(_ date: Date, lag: Double) -> Double {
-        let raw = (date.timeIntervalSinceReferenceDate - lag).truncatingRemainder(dividingBy: CloudCards.cycle)
-        return PorcelainMotion.wind(raw < 0 ? raw + CloudCards.cycle : raw, period: CloudArtwork.period, gust: CloudFeedback.gustPercent)
+    private func phase(_ seconds: TimeInterval, lag: Double) -> Double {
+        let raw = (seconds - lag).truncatingRemainder(dividingBy: CloudCards.cycle)
+        return raw < 0 ? raw + CloudCards.cycle : raw
     }
 
     private func stamps(from prints: CloudCardPrints) -> [CloudCardPrints.Stamp] {
@@ -690,9 +776,9 @@ struct OrbisCardEngraving: View {
             scaled.scaleBy(x: size.width / cloudCardArt.width, y: size.height / cloudCardArt.height)
             if finish < 1 {
                 let restingOpacity = cloudEase(finish / 0.65)
-                for stamp in layers { prints.draw(stamp, in: scaled, time: 0, opacity: restingOpacity) }
+                for stamp in layers { prints.draw(stamp, in: scaled, time: 0, opacity: restingOpacity, moving: false) }
                 scaled.drawLayer { wash in
-                    for stamp in prints.running { prints.draw(stamp, in: wash, time: time) }
+                    for stamp in prints.running { prints.draw(stamp, in: wash, time: time, moving: moving) }
                     let x = -78 + 310 * finish
                     wash.blendMode = .destinationIn
                     wash.fill(Path(CGRect(origin: .zero, size: cloudCardArt)),
@@ -707,7 +793,7 @@ struct OrbisCardEngraving: View {
                         prints.drawTraceBase(in: scaled, dark: dark)
                         baseDrawn = true
                     }
-                    prints.draw(stamp, in: scaled, time: time)
+                    prints.draw(stamp, in: scaled, time: time, moving: moving)
                 }
                 if running {
                     if !baseDrawn { prints.drawTraceBase(in: scaled, dark: dark) }
@@ -755,8 +841,13 @@ struct OrbisCardEngraving: View {
 /// branches in the visible upper annulus, clear of the pin, the Agent seats and the scale.
 struct OrbisDialBrocade: View {
     let g: ProviderDialGeometry.Layout
+    var profilePosition: Double = 0
+    var agentPosition: Double = 0
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisReduceMotion) private var reduced
     var body: some View {
+        let ringRot = reduced ? -12.0 : -12.0 - profilePosition * g.profileStep * 0.55
+        let holeRot = reduced ? -12.0 : -12.0 + agentPosition * g.agentStep * 0.45
         Canvas { context, _ in
             let painter = CloudPainter(dark: scheme == .dark)
             let band = g.radius - g.hubRadius - 30
@@ -764,24 +855,33 @@ struct OrbisDialBrocade: View {
             let d = min(78, band - 12, g.centerY * 0.5)
             if d > 28 {
                 let dy = min(r * 0.57, g.centerY - d / 2 - 4)
-                painter.brocade(in: context, x: g.centerX + sqrt(r * r - dy * dy), y: g.centerY - dy, diameter: d)
+                painter.brocade(in: context, x: g.centerX + sqrt(r * r - dy * dy), y: g.centerY - dy, diameter: d, rotation: ringRot)
             }
             let hole = g.holeRadius
             context.clip(to: Path(ellipseIn: CGRect(x: g.centerX - hole, y: g.centerY - hole, width: hole * 2, height: hole * 2)))
-            painter.brocade(in: context, x: g.centerX + 0.62 * hole - 4, y: g.centerY, diameter: hole * 1.24)
+            painter.brocade(in: context, x: g.centerX + 0.62 * hole - 4, y: g.centerY, diameter: hole * 1.24, rotation: holeRot)
         }.allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 
 private struct CloudPainter {
+    let dark: Bool
     let ramps: [Gradient]
-    init(dark: Bool) { ramps = dark ? CloudArtwork.night : CloudArtwork.day }
+    init(dark: Bool) {
+        self.dark = dark
+        self.ramps = dark ? CloudArtwork.night : CloudArtwork.day
+    }
 
     private func sample(_ values: [CGFloat], _ time: CGFloat) -> CGFloat {
         let index = time * CGFloat(values.count) / CloudArtwork.period
         let base = floor(index)
         let i = (Int(base) % values.count + values.count) % values.count
         return values[i] + (values[(i + 1) % values.count] - values[i]) * (index - base)
+    }
+
+    private func unit(_ value: CGFloat, period: CGFloat) -> CGFloat {
+        let raw = value.truncatingRemainder(dividingBy: period) / period
+        return raw < 0 ? raw + 1 : raw
     }
 
     // Feather the two canvas edges in viewport space without masking the entire page.
@@ -793,19 +893,20 @@ private struct CloudPainter {
                startPoint: CGPoint(x: 0, y: from), endPoint: CGPoint(x: 0, y: to)))
     }
 
-    private func haze(in layer: GraphicsContext, x: CGFloat, y: CGFloat, rx: CGFloat, ry: CGFloat) {
+    private func haze(in layer: GraphicsContext, x: CGFloat, y: CGFloat, rx: CGFloat, ry: CGFloat, opacity: CGFloat = 0.86) {
         var c = layer
+        c.opacity *= opacity
         c.translateBy(x: x, y: y)
         c.scaleBy(x: 1, y: ry / rx)
         let circle = Path(ellipseIn: CGRect(x: -rx, y: -rx, width: 2 * rx, height: 2 * rx))
         c.fill(circle, with: .radialGradient(ramps[CloudInk.haze.rawValue], center: .zero, startRadius: 0, endRadius: rx))
     }
 
-    func brocade(in layer: GraphicsContext, x: CGFloat, y: CGFloat, diameter: CGFloat) {
+    func brocade(in layer: GraphicsContext, x: CGFloat, y: CGFloat, diameter: CGFloat, rotation: Double = -12) {
         var c = layer
         c.translateBy(x: x, y: y)
         c.scaleBy(x: diameter / 200, y: diameter / 200)
-        c.rotate(by: .degrees(-12))
+        c.rotate(by: .degrees(rotation))
         c.opacity = 0.31
         for _ in 0..<3 {
             var arm = c
@@ -815,49 +916,175 @@ private struct CloudPainter {
         }
     }
 
-    func crown(in layer: GraphicsContext, time: CGFloat) {
-        haze(in: layer, x: 406, y: 211, rx: 169, ry: 134)
-        paint(CloudArtwork.crown, in: layer, wind: .crown, time: time, intensity: sample(CloudArtwork.tail, time))
+    private func drawTwoStreams(
+        in layer: GraphicsContext,
+        primaryU: CGFloat,
+        travelX: CGFloat,
+        travelY: CGFloat,
+        echoDy: CGFloat,
+        echoScale: CGFloat,
+        edgeIn: Double = 0.16,
+        edgeOut: Double = 0.84,
+        moving: Bool,
+        draw: (GraphicsContext) -> Void
+    ) {
+        if !moving {
+            draw(layer)
+            return
+        }
+        for copy in 0..<2 {
+            let u = (primaryU + CGFloat(copy) * 0.5).truncatingRemainder(dividingBy: 1)
+            let fade = CGFloat(PorcelainMotion.streamFade(Double(u), edgeIn: edgeIn, edgeOut: edgeOut))
+            guard fade > 0.002 else { continue }
+            var c = layer
+            c.opacity *= fade
+            c.translateBy(x: -travelX + 2 * travelX * u, y: -travelY + 2 * travelY * u)
+            if copy == 1 {
+                c.translateBy(x: 0, y: echoDy)
+                c.scaleBy(x: echoScale, y: echoScale)
+            }
+            draw(c)
+        }
     }
 
-    func hem(in layer: GraphicsContext, time: CGFloat) {
-        haze(in: layer, x: 18, y: 95, rx: 151, ry: 64)
-        paint(CloudArtwork.loose, in: layer, wind: .loose, time: time, intensity: sample(CloudArtwork.wisp, time))
-        paint(CloudArtwork.curl, in: layer, wind: .bend, time: time, intensity: sample(CloudArtwork.head, time))
-        paint(CloudArtwork.trail, in: layer, wind: .bend, time: time, intensity: sample(CloudArtwork.tail, time))
+    func crown(in layer: GraphicsContext, time: CGFloat, moving: Bool) {
+        let u = unit(time + CloudArtwork.crownDuration * 0.5, period: CloudArtwork.crownDuration)
+        let sheenU = unit(time + 4.6, period: CloudArtwork.sheenDuration)
+        drawTwoStreams(
+            in: layer,
+            primaryU: u,
+            travelX: CloudArtwork.crownTravelX,
+            travelY: CloudArtwork.crownTravelY,
+            echoDy: CloudArtwork.crownEchoDy,
+            echoScale: CloudArtwork.crownEchoScale,
+            moving: moving
+        ) { c in
+            haze(in: c, x: 406, y: 211, rx: 169, ry: 134)
+            paint(CloudArtwork.crown, in: c, wind: moving ? .crown : .still, time: time + 2.7)
+            if moving, let gold = CloudArtwork.crown.last {
+                drawGoldSheen(gold, in: c, wind: .crown, time: time + 2.7, progress: sheenU, width: 1.45, intensity: 0.65)
+            }
+        }
     }
 
-    func river(in layer: GraphicsContext, time: CGFloat) {
-        paint(CloudArtwork.riverHead, in: layer, wind: .bend, time: time, intensity: 0.62 * sample(CloudArtwork.head, time))
-        paint(CloudArtwork.riverTail, in: layer, wind: .bend, time: time, intensity: 0.62 * sample(CloudArtwork.tail, time))
+    func hem(in layer: GraphicsContext, time: CGFloat, moving: Bool) {
+        let u = unit(time + CloudArtwork.hemDuration * 0.5, period: CloudArtwork.hemDuration)
+        let sheenU = unit(time + 1.8, period: CloudArtwork.sheenDuration)
+        drawTwoStreams(
+            in: layer,
+            primaryU: u,
+            travelX: CloudArtwork.hemTravelX,
+            travelY: CloudArtwork.hemTravelY,
+            echoDy: CloudArtwork.hemEchoDy,
+            echoScale: CloudArtwork.hemEchoScale,
+            moving: moving
+        ) { c in
+            haze(in: c, x: 18, y: 95, rx: 151, ry: 64)
+            paint(CloudArtwork.curl, in: c, wind: moving ? .bend : .still, time: time + 1.5)
+            paint(CloudArtwork.trail, in: c, wind: moving ? .bend : .still, time: time + 1.5)
+            if moving, CloudArtwork.trail.count > 3 {
+                drawGoldSheen(CloudArtwork.trail[3], in: c, wind: .bend, time: time + 1.5, progress: sheenU, width: 1.5, intensity: 0.68)
+            }
+        }
     }
 
-    enum Wind { case still, bend, crown, loose }
-    func paint(_ strokes: [CloudStroke], in layer: GraphicsContext, wind: Wind = .still, time: CGFloat = 0, intensity: CGFloat = 1) {
+    func river(in layer: GraphicsContext, time: CGFloat, moving: Bool) {
+        let u = unit(time + CloudArtwork.riverDuration * 0.5, period: CloudArtwork.riverDuration)
+        let sheenU = unit(time + 2.2, period: CloudArtwork.sheenDuration)
+        drawTwoStreams(
+            in: layer,
+            primaryU: u,
+            travelX: CloudArtwork.riverTravelX,
+            travelY: 0,
+            echoDy: CloudArtwork.riverEchoDy,
+            echoScale: CloudArtwork.riverEchoScale,
+            edgeIn: 0.20,
+            edgeOut: 0.78,
+            moving: moving
+        ) { c in
+            haze(in: c, x: 152, y: 64, rx: 148, ry: 44, opacity: 0.55)
+            paint(CloudArtwork.riverHead, in: c, wind: moving ? .bend : .still, time: time + 2.5, intensity: 0.64)
+            paint(CloudArtwork.riverTail, in: c, wind: moving ? .bend : .still, time: time + 2.5, intensity: 0.64)
+            if moving, let gold = CloudArtwork.riverTail.last {
+                drawGoldSheen(gold, in: c, wind: .bend, time: time + 2.5, progress: sheenU, width: 1.75, intensity: 0.62)
+            }
+        }
+    }
+
+    func voiceRiver(in layer: GraphicsContext, drift: CGFloat, ripplePhase: CGFloat, amplitude: CGFloat, energy: CGFloat, moving: Bool) {
+        let rippleTime = ripplePhase * (CloudArtwork.period / (2 * .pi))
+        let sheenU = unit(ripplePhase * 0.22, period: 1)
+        drawTwoStreams(
+            in: layer,
+            primaryU: drift,
+            travelX: CloudArtwork.riverTravelX,
+            travelY: 0,
+            echoDy: CloudArtwork.riverEchoDy,
+            echoScale: CloudArtwork.riverEchoScale,
+            edgeIn: 0.20,
+            edgeOut: 0.78,
+            moving: moving
+        ) { c in
+            haze(in: c, x: 152, y: 64, rx: 148, ry: 44, opacity: 0.62)
+            paint(CloudArtwork.riverHead, in: c, wind: moving ? .bend : .still, time: rippleTime, intensity: 0.66, rippleScale: amplitude)
+            paint(CloudArtwork.riverTail, in: c, wind: moving ? .bend : .still, time: rippleTime, intensity: 0.66, rippleScale: amplitude)
+            if moving, let gold = CloudArtwork.riverTail.last {
+                drawGoldSheen(gold, in: c, wind: .bend, time: rippleTime, progress: sheenU, width: 1.8, intensity: 0.22 + 0.58 * energy, rippleScale: amplitude)
+            }
+        }
+    }
+
+    enum Wind { case still, bend, crown }
+
+    private func buildPath(_ stroke: CloudStroke, wind: Wind, time: CGFloat, rippleScale: CGFloat) -> Path {
+        func point(_ i: Int) -> CGPoint {
+            let x = stroke.points[i], y = stroke.points[i + 1]
+            if wind == .still { return CGPoint(x: x, y: y) }
+            // Pure gentle vertical traveling ripple (dx = 0) so the cloud never reverses horizontally.
+            let phase = time - stroke.lag - x / 105
+            let reach: CGFloat = wind == .crown ? 0.55 : 1.15 - y / 210
+            return CGPoint(x: x, y: y + sample(CloudArtwork.ripple, phase) * reach * rippleScale)
+        }
+        var path = Path()
+        path.move(to: point(0))
+        for i in stride(from: 2, to: stroke.points.count, by: 6) {
+            path.addCurve(to: point(i + 4), control1: point(i), control2: point(i + 2))
+        }
+        return path
+    }
+
+    private func drawGoldSheen(
+        _ stroke: CloudStroke,
+        in layer: GraphicsContext,
+        wind: Wind,
+        time: CGFloat,
+        progress: CGFloat,
+        width: CGFloat,
+        intensity: CGFloat,
+        rippleScale: CGFloat = 1
+    ) {
+        let fade = sin(.pi * progress)
+        let alpha = fade * intensity
+        guard alpha > 0.002 else { return }
+        let path = buildPath(stroke, wind: wind, time: time, rippleScale: rippleScale)
+        let head = -0.04 + 1.18 * progress
+        let from = max(0, min(1, head - 0.15))
+        let to = max(0, min(1, head))
+        guard to - from > 0.002 else { return }
+        var c = layer
+        c.opacity *= alpha
+        let glintColor = dark ? CloudCards.glint.night : CloudCards.glint.day
+        c.stroke(path.trimmedPath(from: from, to: to), with: .color(glintColor), style: StrokeStyle(lineWidth: width, lineCap: .round))
+    }
+
+    func paint(_ strokes: [CloudStroke], in layer: GraphicsContext, wind: Wind = .still, time: CGFloat = 0, intensity: CGFloat = 1, rippleScale: CGFloat = 1) {
         guard intensity > 0.002 else { return }
-        let u = min(1, max(0, (time.truncatingRemainder(dividingBy: CloudArtwork.period) - 1) / 9))
         for stroke in strokes {
             let effectiveOpacity = stroke.alpha * intensity
             guard effectiveOpacity > 0.002 else { continue }
-            func point(_ i: Int) -> CGPoint {
-                let x = stroke.points[i], y = stroke.points[i + 1]
-                if wind == .still { return CGPoint(x: x, y: y) }
-                if wind == .loose {
-                    let lift = sample(CloudArtwork.unfurl, time - x / 60)
-                    return CGPoint(x: 62 + u * 194 + x * (0.7 + 0.68 * u), y: y - 22 * lift - 14 * u)
-                }
-                let phase = time - stroke.lag - x / 76
-                let reach = wind == .crown ? 0.65 : 1.3 - y / 210
-                return CGPoint(x: x + sample(CloudArtwork.drift, phase) * (wind == .crown ? 28 : 52 * reach),
-                               y: y + sample(CloudArtwork.lift, phase) * reach)
-            }
-            var path = Path()
-            path.move(to: point(0))
-            for i in stride(from: 2, to: stroke.points.count, by: 6) {
-                path.addCurve(to: point(i + 4), control1: point(i), control2: point(i + 2))
-            }
+            let path = buildPath(stroke, wind: wind, time: time, rippleScale: rippleScale)
             var canvas = layer
-            canvas.opacity *= stroke.alpha * intensity
+            canvas.opacity *= effectiveOpacity
             let bounds = path.boundingRect
             let end = stroke.ink == .wash ? CGPoint(x: bounds.minX, y: bounds.maxY) : CGPoint(x: bounds.maxX, y: bounds.minY)
             let shading = GraphicsContext.Shading.linearGradient(ramps[stroke.ink.rawValue], startPoint: bounds.origin, endPoint: end)

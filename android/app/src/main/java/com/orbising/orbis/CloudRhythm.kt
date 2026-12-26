@@ -78,7 +78,7 @@ import kotlinx.coroutines.withContext
 
 internal enum class CloudPlacement { Sessions, Chat, Dial, Settings }
 internal class CloudStroke(val ink: CloudInk, val alpha: Float, val width: Float, val lag: Float, val points: FloatArray)
-private enum class Wind { Still, Bend, Crown, Loose }
+private enum class Wind { Still, Bend, Crown }
 
 internal val LocalPowerSaveMode = staticCompositionLocalOf { false }
 
@@ -161,8 +161,6 @@ internal fun rememberCloudBeat(
     return beat.asState()
 }
 
-private class WindFreeze(var value: Float = 0f, var initialized: Boolean = false)
-
 @Composable
 internal fun rememberCloudWind(
     period: Float = CloudArtwork.period,
@@ -177,19 +175,12 @@ internal fun rememberCloudWind(
         infiniteRepeatable(tween((period * 1000).toInt(), easing = LinearEasing)), label = "wind",
     )
     val pausedState = rememberUpdatedState(paused)
-    val freeze = remember(period, fps) { WindFreeze(quantizeCloudWind(origin, 0f, period, fps), true) }
+    val continuity = remember(period, fps) { CloudWindContinuity(period, fps).apply { seed(origin) } }
     // Only paint observes the clock; quantize to match iOS 24fps pacing and stop reading
-    // clock while paused (e.g. active scroll) so zero decorative draw invalidations fire.
+    // clock while paused (e.g. active scroll) without jumping phase on resume.
     return remember(clock, period, fps) {
         derivedStateOf(structuralEqualityPolicy()) {
-            if (pausedState.value && freeze.initialized) {
-                freeze.value
-            } else {
-                val next = quantizeCloudWind(origin, clock.value, period, fps)
-                freeze.value = next
-                freeze.initialized = true
-                next
-            }
+            continuity.sample(origin, { clock.value }, pausedState.value)
         }
     }
 }
@@ -241,7 +232,7 @@ internal fun Modifier.cloudRhythm(
     quiet: Boolean = false,
     scrolling: Boolean = false,
     pull: (() -> Float)? = null,
-): Modifier = cloudRhythm(placement, rememberCloudWind(paused = scrolling), quiet, pull)
+): Modifier = cloudRhythm(placement, rememberCloudWind(period = CloudCards.cycle, paused = scrolling), quiet, pull)
 
 /** A single underglaze behind opaque content using an explicit wind clock. */
 @Composable
@@ -287,18 +278,20 @@ internal fun Modifier.cloudRhythm(
         val clear = base.copy(alpha = 0f)
         val topEdge = Brush.verticalGradient(listOf(base, clear), endY = topFade)
         val bottomEdge = Brush.verticalGradient(listOf(clear, base), endY = bottomFade)
-        val crownFadeLeft = (size.width - 210f * upper).coerceAtLeast(0f)
+        val crownFadeLeft = (size.width - 390f * upper).coerceAtLeast(0f)
         val hemFadeWidth = minOf(size.width, 460f * scale)
         val baseDepth = (if (dark) 0.9f else 1f) * (if (placement == CloudPlacement.Settings) 0.72f else 1f)
         val crown = CloudArtwork.crown.brushes(dark)
         val curl = CloudArtwork.curl.brushes(dark)
-        val loose = CloudArtwork.loose.brushes(dark)
         val trail = CloudArtwork.trail.brushes(dark)
+        val crownSheen = CloudGoldSheen(CloudArtwork.crown.last(), dark, 1.45f)
+        val hemSheen = CloudGoldSheen(CloudArtwork.trail[3], dark, 1.5f)
         val haze = CloudHazeCache.bitmap(dark)
         onDrawBehind {
             if (scale <= 0f) return@onDrawBehind
             val depth = baseDepth * gain.value * (0.72f + 0.28f * cloudEase(glaze?.value ?: 1f))
-            val t = PorcelainMotion.wind(time?.value ?: 0f, CloudArtwork.period, CloudFeedback.gustPercent)
+            val moving = time != null
+            val t = time?.value ?: 0f
             val tug = if (time == null) 0f else (pull?.invoke() ?: 0f).coerceIn(0f, 1.3f) * density
             val tailTug = tail?.value?.times(density) ?: tug
             clipRect {
@@ -306,36 +299,55 @@ internal fun Modifier.cloudRhythm(
                     translate(size.width - 390 * upper, anchor - 174 * upper + CloudArtwork.pullCrown * tug)
                     scale(upper, upper, Offset.Zero)
                 }) {
-                    withTransform({
-                        translate(406f - 169f, 211f - 134f)
-                        scale(338f / HazeBitmapSize, 268f / HazeBitmapSize, Offset.Zero)
-                    }) {
-                        drawImage(haze, alpha = depth * CloudArtwork.crownAlpha)
+                    val crownAlpha = depth * CloudArtwork.crownAlpha
+                    val crownU = positiveUnit(t + CloudArtwork.crownDuration * 0.5f, CloudArtwork.crownDuration)
+                    val crownSheenU = positiveUnit(t + 4.6f, CloudArtwork.sheenDuration)
+                    drawTwoCloudStreams(
+                        primaryU = crownU,
+                        travelX = CloudArtwork.crownTravelX,
+                        travelY = CloudArtwork.crownTravelY,
+                        echoDy = CloudArtwork.crownEchoDy,
+                        echoScale = CloudArtwork.crownEchoScale,
+                        moving = moving,
+                    ) { fade ->
+                        val a = crownAlpha * fade
+                        withTransform({
+                            translate(406f - 169f, 211f - 134f)
+                            scale(338f / HazeBitmapSize, 268f / HazeBitmapSize, Offset.Zero)
+                        }) {
+                            drawImage(haze, alpha = a * 0.86f)
+                        }
+                        crown.paint(this, a, if (moving) Wind.Crown else Wind.Still, t + 2.7f)
+                        if (moving) crownSheen.draw(this, Wind.Crown, t + 2.7f, crownSheenU, a * 0.65f)
                     }
-                    crown.paint(this, depth * CloudArtwork.crownAlpha * sample(CloudArtwork.tail, t - 2.7f), Wind.Crown, t - 2.7f)
                 }
                 withTransform({
                     translate(0f, size.height - bottom + CloudArtwork.pullHem * tailTug)
                     scale(scale, hem, Offset.Zero)
                 }) {
-                    val phase = t + 1.5f
-                    val alpha = depth * CloudArtwork.hemAlpha
-                    withTransform({
-                        translate(18f - 151f, 95f - 64f)
-                        scale(302f / HazeBitmapSize, 128f / HazeBitmapSize, Offset.Zero)
-                    }) {
-                        drawImage(haze, alpha = alpha)
-                    }
-                    val wisp = sample(CloudArtwork.wisp, phase)
-                    if (wisp > 0f) {
-                        // Move the shader with the loose filament, not just its outline.
-                        val u = ((phase % CloudArtwork.period - 1f) / 9f).coerceIn(0f, 1f)
-                        withTransform({ translate(62f + u * 194f, -14f * u); scale(0.7f + 0.68f * u, 1f, Offset.Zero) }) {
-                            loose.paint(this, alpha * wisp, Wind.Loose, phase)
+                    val hemAlpha = depth * CloudArtwork.hemAlpha
+                    val hemU = positiveUnit(t + CloudArtwork.hemDuration * 0.5f, CloudArtwork.hemDuration)
+                    val hemSheenU = positiveUnit(t + 1.8f, CloudArtwork.sheenDuration)
+                    drawTwoCloudStreams(
+                        primaryU = hemU,
+                        travelX = CloudArtwork.hemTravelX,
+                        travelY = CloudArtwork.hemTravelY,
+                        echoDy = CloudArtwork.hemEchoDy,
+                        echoScale = CloudArtwork.hemEchoScale,
+                        moving = moving,
+                    ) { fade ->
+                        val a = hemAlpha * fade
+                        withTransform({
+                            translate(18f - 151f, 95f - 64f)
+                            scale(302f / HazeBitmapSize, 128f / HazeBitmapSize, Offset.Zero)
+                        }) {
+                            drawImage(haze, alpha = a * 0.86f)
                         }
+                        val wind = if (moving) Wind.Bend else Wind.Still
+                        curl.paint(this, a, wind, t + 1.5f)
+                        trail.paint(this, a, wind, t + 1.5f)
+                        if (moving) hemSheen.draw(this, Wind.Bend, t + 1.5f, hemSheenU, a * 0.68f)
                     }
-                    curl.paint(this, alpha * sample(CloudArtwork.head, phase), Wind.Bend, phase)
-                    trail.paint(this, alpha * sample(CloudArtwork.tail, phase), Wind.Bend, phase)
                 }
                 if (size.width > crownFadeLeft) {
                     drawRect(topEdge, topLeft = Offset(crownFadeLeft, 0f), size = Size(size.width - crownFadeLeft, topFade))
@@ -353,23 +365,91 @@ internal fun Modifier.cloudRhythm(
 /** Painted inside the existing active tool, microphone or composer well's clip. */
 @Composable
 internal fun rememberCloudRiver(flowing: Boolean, sharedTime: State<Float>? = null): DrawScope.(Float) -> Unit {
-    val time = sharedTime ?: if (flowing) rememberCloudWind() else null
+    val time = sharedTime ?: if (flowing) rememberCloudWind(period = 48f) else null
     val dark = LocalOrbisDarkTheme.current
     return remember(time, dark) {
         val head = CloudArtwork.riverHead.brushes(dark)
         val tail = CloudArtwork.riverTail.brushes(dark)
+        val sheen = CloudGoldSheen(CloudArtwork.riverTail.last(), dark, 1.75f)
+        val haze = CloudHazeCache.bitmap(dark)
         val drawRiver: DrawScope.(Float) -> Unit = { gain ->
-            val raw = (time?.value ?: 0f) % CloudArtwork.period
-            val t = PorcelainMotion.wind(raw, CloudArtwork.period, CloudFeedback.gustPercent) + 2.5f
+            val moving = time != null
+            val t = time?.value ?: 0f
+            val u = positiveUnit(t + CloudArtwork.riverDuration * 0.5f, CloudArtwork.riverDuration)
+            val sheenU = positiveUnit(t + 2.2f, CloudArtwork.sheenDuration)
             val space = maxOf(size.height * 0.52f, size.height - CloudArtwork.riverTextBand * density)
             val height = minOf(space, size.height * CloudArtwork.riverFraction, CloudArtwork.riverMax * density)
             val drop = minOf(10f * density, size.height * 0.09f)
             withTransform({ translate(0f, size.height - height + drop); scale(size.width / 326f, height / 95f, Offset.Zero) }) {
-                head.paint(this, gain * 0.62f * sample(CloudArtwork.head, t), Wind.Bend, t)
-                tail.paint(this, gain * 0.62f * sample(CloudArtwork.tail, t), Wind.Bend, t)
+                drawTwoCloudStreams(
+                    primaryU = u,
+                    travelX = CloudArtwork.riverTravelX,
+                    travelY = 0f,
+                    echoDy = CloudArtwork.riverEchoDy,
+                    echoScale = CloudArtwork.riverEchoScale,
+                    edgeIn = 0.20f,
+                    edgeOut = 0.78f,
+                    moving = moving,
+                ) { fade ->
+                    val a = gain * fade
+                    withTransform({
+                        translate(152f - 148f, 64f - 44f)
+                        scale(296f / HazeBitmapSize, 88f / HazeBitmapSize, Offset.Zero)
+                    }) {
+                        drawImage(haze, alpha = a * 0.55f)
+                    }
+                    val wind = if (moving) Wind.Bend else Wind.Still
+                    head.paint(this, a * 0.64f, wind, t + 2.5f)
+                    tail.paint(this, a * 0.64f, wind, t + 2.5f)
+                    if (moving) sheen.draw(this, Wind.Bend, t + 2.5f, sheenU, a * 0.62f)
+                }
             }
         }
         drawRiver
+    }
+}
+
+/** Voice-driven one-way river canvas: voice energy modulates drift speed & ripple depth without vertical bouncing. */
+@Composable
+internal fun rememberVoiceCloudRiver(): DrawScope.(VoiceCloudEnvelope, Float, Boolean) -> Unit {
+    val dark = LocalOrbisDarkTheme.current
+    return remember(dark) {
+        val head = CloudArtwork.riverHead.brushes(dark)
+        val tail = CloudArtwork.riverTail.brushes(dark)
+        val sheen = CloudGoldSheen(CloudArtwork.riverTail.last(), dark, 1.8f)
+        val haze = CloudHazeCache.bitmap(dark)
+        val drawVoiceRiver: DrawScope.(VoiceCloudEnvelope, Float, Boolean) -> Unit = { env, gain, moving ->
+            val rippleTime = env.ripplePhase * (CloudArtwork.period / (2f * PI.toFloat()))
+            val sheenU = positiveUnit(env.ripplePhase * 0.22f, 1f)
+            val space = maxOf(size.height * 0.52f, size.height - CloudArtwork.riverTextBand * density)
+            val height = minOf(space, size.height * CloudArtwork.riverFraction, CloudArtwork.riverMax * density)
+            val drop = minOf(10f * density, size.height * 0.09f)
+            withTransform({ translate(0f, size.height - height + drop); scale(size.width / 326f, height / 95f, Offset.Zero) }) {
+                drawTwoCloudStreams(
+                    primaryU = env.drift,
+                    travelX = CloudArtwork.riverTravelX,
+                    travelY = 0f,
+                    echoDy = CloudArtwork.riverEchoDy,
+                    echoScale = CloudArtwork.riverEchoScale,
+                    edgeIn = 0.20f,
+                    edgeOut = 0.78f,
+                    moving = moving,
+                ) { fade ->
+                    val a = gain * fade
+                    withTransform({
+                        translate(152f - 148f, 64f - 44f)
+                        scale(296f / HazeBitmapSize, 88f / HazeBitmapSize, Offset.Zero)
+                    }) {
+                        drawImage(haze, alpha = a * 0.62f)
+                    }
+                    val wind = if (moving) Wind.Bend else Wind.Still
+                    head.paint(this, a * 0.66f, wind, rippleTime, env.rippleAmplitude)
+                    tail.paint(this, a * 0.66f, wind, rippleTime, env.rippleAmplitude)
+                    if (moving) sheen.draw(this, Wind.Bend, rippleTime, sheenU, a * (0.22f + 0.58f * env.energy), env.rippleAmplitude)
+                }
+            }
+        }
+        drawVoiceRiver
     }
 }
 
@@ -378,16 +458,39 @@ internal fun Modifier.cloudFinial(pull: () -> Float): Modifier {
     val dark = LocalOrbisDarkTheme.current
     val animate = LocalPageActive.current && ValueAnimator.areAnimatorsEnabled()
     return drawWithCache {
-        val brushes = CloudArtwork.finial.brushes(dark)
+        val sun = listOf(CloudArtwork.finial.first()).brushes(dark)
+        val plume = CloudArtwork.finial.drop(1).brushes(dark)
+        val haloColor = if (dark) CloudCards.foil.second else CloudCards.foil.first
+        val haloStroke = Stroke(1.4f)
         val px = density
         val s = minOf(size.width / 176f, (size.height + 7f * px) / 72f)
         onDrawBehind {
             val amount = if (animate) pull().coerceIn(0f, 1.3f) else 0f
+            val clamped = amount.coerceIn(0f, 1f)
             if (size.width > 36 * px) withTransform({
-                val sy = s * (1 + 0.12f * amount)
-                translate(4f * amount * px, (size.height - 72 * sy) / 2f + (2f * amount - 1) * px)
-                scale(s * (1 + 0.09f * amount), sy, Offset.Zero)
-            }) { brushes.paint(this, 0.62f) }
+                translate(0f, (size.height - 72f * s) / 2f - px)
+                scale(s, s, Offset.Zero)
+            }) {
+                // Keep the golden sun circular while floating up, with a soft threshold halo ring.
+                withTransform({
+                    translate(0f, -5f * clamped)
+                    val sunScale = 1f + 0.06f * clamped
+                    scale(sunScale, sunScale, Offset(127f, 27f))
+                }) {
+                    if (amount > 0.7f) {
+                        val haloAlpha = cloudEase((amount - 0.7f) / 0.3f) * 0.55f
+                        drawCircle(haloColor, radius = 21f, center = Offset(127f, 27f), alpha = 0.62f * haloAlpha, style = haloStroke)
+                    }
+                    sun.paint(this, 0.62f)
+                }
+                // Only the cloud plume and gold ribbon stretch during pull-to-refresh.
+                withTransform({
+                    translate(4f * amount, 2f * amount)
+                    scale(1f + 0.10f * amount, 1f + 0.14f * amount, Offset(0f, 58f))
+                }) {
+                    plume.paint(this, 0.62f)
+                }
+            }
         }
     }
 }
@@ -616,8 +719,7 @@ internal fun Modifier.cloudEngraving(
             }
             val progress = finish?.value ?: 1f
             val sampledRaw = if (running || progress < 1f) cardWind?.value else null
-            fun phase(at: Float) = PorcelainMotion.wind(if (at < 0) at + CloudCards.cycle else at,
-                CloudArtwork.period, CloudFeedback.gustPercent)
+            fun phase(at: Float) = ((at % CloudCards.cycle) + CloudCards.cycle) % CloudCards.cycle
             val t = if (sampledRaw == null) 0f else phase(sampledRaw - lag)
             val currentGain = if (running && sampledRaw != null) gain?.value ?: 1f else 1f
             val rawPresent = sampledRaw != null
@@ -635,17 +737,18 @@ internal fun Modifier.cloudEngraving(
                     withTransform({ scale(width / CardArt.width, height / CardArt.height, Offset.Zero) }) {
                         if (progress < 1f && wash != null) {
                             // YUN-08. Dry the ink towards the curl, inside both text masks.
-                            layers.forEach { drawPrint(it, 0f, cloudEase(progress / 0.65f)) }
+                            layers.forEach { drawPrint(it, 0f, cloudEase(progress / 0.65f), moving = false) }
                             val bounds = Rect(Offset.Zero, CardArt)
                             drawContext.canvas.withSaveLayer(bounds, wash) {
-                                art.running.forEach { drawPrint(it, t) }
+                                art.running.forEach { drawPrint(it, t, moving = rawPresent) }
                                 val x = -78f + 310f * progress
                                 drawRect(Brush.linearGradient(listOf(Color.Transparent, Color.Black),
                                     Offset(x - 28, 99f), Offset(x + 37, 74f)), size = bounds.size, blendMode = BlendMode.DstIn)
                             }
                             // Recover the visible nib at the falling edge, not the start of the path.
                             val nibOrigin = phase((start ?: 0f) - lag)
-                            trace.finish(this, progress, nibOrigin / CloudCards.trace % 1f)
+                            val nibU = positiveUnit(nibOrigin, CloudCards.trace)
+                            trace.finish(this, progress, PorcelainMotion.traceHead(nibU).coerceIn(0f, 0.98f))
                         } else {
                             var baseDrawn = false
                             layers.forEach { stamp ->
@@ -653,7 +756,7 @@ internal fun Modifier.cloudEngraving(
                                     trace.drawBase(this)
                                     baseDrawn = true
                                 }
-                                drawPrint(stamp, t)
+                                drawPrint(stamp, t, moving = rawPresent)
                             }
                             if (running) {
                                 if (!baseDrawn) trace.drawBase(this)
@@ -708,6 +811,7 @@ internal class CloudPrints(private val density: Density, private val dark: Boole
         val scale: Float,
         val originX: Float,
         val originY: Float,
+        val shineIndex: Int = 0,
     )
 
     private fun tightBounds(layer: CloudCardLayer): Rect? {
@@ -734,7 +838,7 @@ internal class CloudPrints(private val density: Density, private val dark: Boole
         )
     }
 
-    private fun print(layers: List<CloudCardLayer>): Print {
+    private fun print(layers: List<CloudCardLayer>, shineIndex: Int = 0): Print {
         val effect = layers.first().effect
         val scale = density.density
         val tight = if (layers.size == 1) tightBounds(layers.first()) else null
@@ -766,13 +870,20 @@ internal class CloudPrints(private val density: Density, private val dark: Boole
             }
         }
         image.prepareToDraw()
-        return Print(effect, image, scale, originX, originY)
+        return Print(effect, image, scale, originX, originY, shineIndex)
     }
 
     val idle = listOf(print(CloudCards.idle))
     val carved = listOf(print(CloudCards.carved))
     val waiting = listOf(print(CloudCards.waiting))
-    val running = batchRunningCardLayers(CloudCards.running).map { print(it) }
+    val running = run {
+        var shineOrder = 0
+        batchRunningCardLayers(CloudCards.running).map { batch ->
+            val isShine = batch.firstOrNull()?.effect == CloudCardEffect.Shine
+            val idx = if (isShine) shineOrder++ else 0
+            print(batch, shineIndex = idx)
+        }
+    }
 }
 
 internal val LocalCloudPrints = staticCompositionLocalOf<State<CloudPrints?>> { mutableStateOf(null) }
@@ -805,9 +916,19 @@ internal fun rememberCloudPrints(dark: Boolean): State<CloudPrints?> {
     return state
 }
 
-private fun DrawScope.drawPrint(stamp: CloudPrints.Print, t: Float, opacity: Float = 1f) {
+private fun DrawScope.drawPrint(stamp: CloudPrints.Print, t: Float, opacity: Float = 1f, moving: Boolean = true) {
     fun wave(duration: Float, lead: Float = 0f) = (1f - cos(PI * (t + lead) / duration).toFloat()) / 2f
-    val alpha = opacity * if (stamp.effect == CloudCardEffect.Shine) 0.42f + 0.58f * wave(CloudCards.shine, CloudCards.shineLead) else 1f
+    val alpha = opacity * if (stamp.effect == CloudCardEffect.Shine) {
+        if (!moving) 0.72f
+        else {
+            val (period, lead) = when (stamp.shineIndex % 3) {
+                1 -> CloudCards.shineB to CloudCards.shineLeadB
+                2 -> CloudCards.shineC to CloudCards.shineLeadC
+                else -> CloudCards.shine to CloudCards.shineLead
+            }
+            0.34f + 0.64f * (1f - cos(2.0 * PI * (t + lead) / period).toFloat()) / 2f
+        }
+    } else 1f
     withTransform({
         when (stamp.effect) {
             CloudCardEffect.Drift -> {
@@ -856,10 +977,14 @@ private class CloudTrace(layer: CloudCardLayer, dark: Boolean) {
     private val path = line.path
     private val baseStyle = line.style
     private val ink = if (dark) layer.edge.second else layer.edge.first
-    private val glint = if (dark) CloudCards.rim.second else CloudCards.rim.first
+    private val rim = if (dark) CloudCards.rim.second else CloudCards.rim.first
+    private val foil = if (dark) CloudCards.foil.second else CloudCards.foil.first
+    private val glint = if (dark) CloudCards.glint.second else CloudCards.glint.first
     private val measure = PathMeasure().apply { setPath(path, false) }
     private val segment = Path()
-    private val style = Stroke(2.7f, cap = StrokeCap.Round)
+    private val wakeStyle = Stroke(4.0f, cap = StrokeCap.Round)
+    private val bodyStyle = Stroke(2.15f, cap = StrokeCap.Round)
+    private val tipStyle = Stroke(2.75f, cap = StrokeCap.Round)
     private val brush = line.bounds.let { b ->
         Brush.linearGradient(*(if (dark) CloudArtwork.night else CloudArtwork.day)[CloudInk.Tracer.ordinal],
             start = Offset(b.left, b.top + b.height * 0.3f), end = Offset(b.right, b.top + b.height * 0.7f))
@@ -870,12 +995,23 @@ private class CloudTrace(layer: CloudCardLayer, dark: Boolean) {
     }
 
     fun draw(scope: DrawScope, time: Float, alpha: Float) {
-        val start = time / CloudCards.trace % 1f
+        val u = positiveUnit(time, CloudCards.trace)
+        val fade = PorcelainMotion.traceFade(u) * alpha
+        if (fade <= 0.002f) return
+        val head = PorcelainMotion.traceHead(u)
         val length = measure.length
-        segment.rewind()
-        measure.getSegment(start * length, minOf(1f, start + 0.13f) * length, segment)
-        if (start > 0.87f) measure.getSegment(0f, (start - 0.87f) * length, segment)
-        scope.drawPath(segment, brush, alpha = alpha, style = style)
+        fun drawTail(tailLen: Float, drawStroke: () -> Unit) {
+            val from = (head - tailLen).coerceIn(0f, 1f)
+            val to = head.coerceIn(0f, 1f)
+            if (to - from <= 0.001f) return
+            segment.rewind()
+            measure.getSegment(from * length, to * length, segment)
+            drawStroke()
+        }
+        // Three-stroke tapered gold tracer: soft wider wake, main gold body, bright leading tip.
+        drawTail(0.22f) { scope.drawPath(segment, foil, alpha = fade * 0.26f, style = wakeStyle) }
+        drawTail(0.11f) { scope.drawPath(segment, brush, alpha = fade * 0.92f, style = bodyStyle) }
+        drawTail(0.032f) { scope.drawPath(segment, glint, alpha = fade, style = tipStyle) }
     }
 
     fun finish(scope: DrawScope, progress: Float, start: Float) {
@@ -887,14 +1023,21 @@ private class CloudTrace(layer: CloudCardLayer, dark: Boolean) {
         scope.drawPath(segment, ink, alpha, Stroke(1.1f))
         segment.rewind()
         measure.getSegment(from * length, minOf(1f, from + 0.085f) * length, segment)
-        scope.drawPath(segment, glint, alpha, Stroke(2.1f, cap = StrokeCap.Round))
+        scope.drawPath(segment, rim, alpha, Stroke(2.1f, cap = StrokeCap.Round))
     }
 }
 
 /** The true hub axis is off screen. Repeat the three branches on the visible upper annulus. */
 @Composable
-internal fun Modifier.dialBrocade(g: DualDialGeometry): Modifier {
+internal fun Modifier.dialBrocade(
+    g: DualDialGeometry,
+    profilePosition: () -> Float = { 0f },
+    agentPosition: () -> Float = { 0f },
+): Modifier {
     val dark = LocalOrbisDarkTheme.current
+    val motion = cloudMotionEnabled()
+    val currentProfile by rememberUpdatedState(profilePosition)
+    val currentAgent by rememberUpdatedState(agentPosition)
     return drawWithCache {
         val px = density
         val band = g.radius - g.hubRadius - 30f
@@ -903,20 +1046,58 @@ internal fun Modifier.dialBrocade(g: DualDialGeometry): Modifier {
         val dy = minOf(r * 0.57f, g.cy - d / 2 - 4f)
         val hole = Path().apply { addOval(Rect(Offset(g.cx, g.cy), g.holeRadius)) }
         val arms = CloudArtwork.brocade.brushes(dark)
-        fun DrawScope.brocade(x: Float, y: Float, diameter: Float) {
+        fun DrawScope.brocade(x: Float, y: Float, diameter: Float, rotation: Float) {
             withTransform({ translate(x, y); scale(diameter / 200f, diameter / 200f, Offset.Zero) }) {
                 repeat(3) { index ->
-                    withTransform({ rotate(index * 120f - 12f, Offset.Zero); translate(-100f, -100f) }) {
+                    withTransform({ rotate(index * 120f + rotation, Offset.Zero); translate(-100f, -100f) }) {
                         arms.paint(this, 0.31f)
                     }
                 }
             }
         }
         onDrawBehind {
+            val ringRot = if (motion) -12f - currentProfile() * g.profileStep * 0.55f else -12f
+            val holeRot = if (motion) -12f + currentAgent() * g.agentStep * 0.45f else -12f
             withTransform({ scale(px, px, Offset.Zero) }) {
-                if (d > 28) brocade(g.cx + sqrt(r * r - dy * dy), g.cy - dy, d)
-                clipPath(hole) { brocade(g.cx + 0.62f * g.holeRadius - 4f, g.cy, g.holeRadius * 1.24f) }
+                if (d > 28) brocade(g.cx + sqrt(r * r - dy * dy), g.cy - dy, d, ringRot)
+                clipPath(hole) { brocade(g.cx + 0.62f * g.holeRadius - 4f, g.cy, g.holeRadius * 1.24f, holeRot) }
             }
+        }
+    }
+}
+
+private fun positiveUnit(value: Float, period: Float): Float {
+    val raw = (value % period) / period
+    return if (raw < 0f) raw + 1f else raw
+}
+
+private inline fun DrawScope.drawTwoCloudStreams(
+    primaryU: Float,
+    travelX: Float,
+    travelY: Float,
+    echoDy: Float,
+    echoScale: Float,
+    edgeIn: Float = 0.16f,
+    edgeOut: Float = 0.84f,
+    moving: Boolean,
+    draw: DrawScope.(Float) -> Unit,
+) {
+    if (!moving) {
+        draw(1f)
+        return
+    }
+    for (copy in 0 until 2) {
+        val u = (primaryU + copy * 0.5f) % 1f
+        val fade = PorcelainMotion.streamFade(u, edgeIn, edgeOut)
+        if (fade <= 0.002f) continue
+        withTransform({
+            translate(-travelX + 2f * travelX * u, -travelY + 2f * travelY * u)
+            if (copy == 1) {
+                translate(0f, echoDy)
+                scale(echoScale, echoScale, Offset.Zero)
+            }
+        }) {
+            draw(fade)
         }
     }
 }
@@ -929,11 +1110,63 @@ private fun sample(values: FloatArray, time: Float): Float {
 }
 
 private fun List<CloudStroke>.brushes(dark: Boolean) = map { CloudBrush(it, dark) }
-private fun List<CloudBrush>.paint(scope: DrawScope, alpha: Float, wind: Wind = Wind.Still, time: Float = 0f) {
-    forEach { it.paint(scope, alpha, wind, time) }
+private fun List<CloudBrush>.paint(
+    scope: DrawScope,
+    alpha: Float,
+    wind: Wind = Wind.Still,
+    time: Float = 0f,
+    rippleScale: Float = 1f,
+) {
+    forEach { it.paint(scope, alpha, wind, time, rippleScale) }
 }
 
-/** Keep one path and shader per stroke while the wind travels along the Bezier control points. */
+private fun bendCloudY(stroke: CloudStroke, x: Float, y: Float, wind: Wind, time: Float, rippleScale: Float): Float {
+    if (wind == Wind.Still) return y
+    // Pure gentle vertical traveling ripple (dx = 0) so the cloud never reverses horizontally.
+    val phase = time - stroke.lag - x / 105f
+    val reach = if (wind == Wind.Crown) 0.55f else 1.15f - y / 210f
+    return y + sample(CloudArtwork.ripple, phase) * reach * rippleScale
+}
+
+private fun fillStrokePath(path: Path, stroke: CloudStroke, wind: Wind, time: Float, rippleScale: Float) {
+    val pts = stroke.points
+    path.rewind()
+    path.moveTo(pts[0], bendCloudY(stroke, pts[0], pts[1], wind, time, rippleScale))
+    for (i in 2 until pts.size step 6) {
+        path.cubicTo(
+            pts[i], bendCloudY(stroke, pts[i], pts[i + 1], wind, time, rippleScale),
+            pts[i + 2], bendCloudY(stroke, pts[i + 2], pts[i + 3], wind, time, rippleScale),
+            pts[i + 4], bendCloudY(stroke, pts[i + 4], pts[i + 5], wind, time, rippleScale),
+        )
+    }
+}
+
+/** Reusable sheen highlight gliding along a drifting cloud's gold stroke with zero per-frame allocations. */
+private class CloudGoldSheen(private val stroke: CloudStroke, dark: Boolean, width: Float) {
+    private val fullPath = Path()
+    private val segment = Path()
+    private val measure = PathMeasure()
+    private val style = Stroke(width, cap = StrokeCap.Round)
+    private val color = if (dark) CloudCards.glint.second else CloudCards.glint.first
+
+    fun draw(scope: DrawScope, wind: Wind, time: Float, progress: Float, intensity: Float, rippleScale: Float = 1f) {
+        val alpha = sin(PI * progress).toFloat() * intensity
+        if (alpha <= 0.002f) return
+        val head = -0.04f + 1.18f * progress
+        val from = (head - 0.15f).coerceIn(0f, 1f)
+        val to = head.coerceIn(0f, 1f)
+        if (to - from <= 0.002f) return
+        fillStrokePath(fullPath, stroke, wind, time, rippleScale)
+        measure.setPath(fullPath, false)
+        val length = measure.length
+        if (length <= 0f) return
+        segment.rewind()
+        measure.getSegment(from * length, to * length, segment)
+        scope.drawPath(segment, color, alpha = alpha, style = style)
+    }
+}
+
+/** Keep one path and shader per stroke while the ripple travels along the Bezier control points. */
 private class CloudBrush(private val stroke: CloudStroke, dark: Boolean) {
     private val path = Path()
     private var stillBuilt = false
@@ -951,47 +1184,19 @@ private class CloudBrush(private val stroke: CloudStroke, dark: Boolean) {
                 else Brush.verticalGradient(*stops, startY = start, endY = end)
     }
 
-    private fun bendX(x: Float, y: Float, wind: Wind, time: Float): Float {
-        if (wind == Wind.Still || wind == Wind.Loose) return x
-        val phase = time - stroke.lag - x / 76f
-        val reach = if (wind == Wind.Crown) 0.65f else 1.3f - y / 210f
-        return x + sample(CloudArtwork.drift, phase) * (if (wind == Wind.Crown) 28f else 52f * reach)
-    }
-
-    private fun bendY(x: Float, y: Float, wind: Wind, time: Float): Float {
-        if (wind == Wind.Still) return y
-        if (wind == Wind.Loose) return y - 22f * sample(CloudArtwork.unfurl, time - x / 60f)
-        val phase = time - stroke.lag - x / 76f
-        val reach = if (wind == Wind.Crown) 0.65f else 1.3f - y / 210f
-        return y + sample(CloudArtwork.lift, phase) * reach
-    }
-
-    fun paint(scope: DrawScope, alpha: Float, wind: Wind, time: Float) {
+    fun paint(scope: DrawScope, alpha: Float, wind: Wind, time: Float, rippleScale: Float = 1f) {
         val effectiveAlpha = stroke.alpha * alpha
         if (effectiveAlpha <= 0.002f) return
-        val pts = stroke.points
         if (wind == Wind.Still) {
             if (!stillBuilt) {
-                path.rewind()
-                path.moveTo(pts[0], pts[1])
-                for (i in 2 until pts.size step 6) {
-                    path.cubicTo(pts[i], pts[i + 1], pts[i + 2], pts[i + 3], pts[i + 4], pts[i + 5])
-                }
+                fillStrokePath(path, stroke, Wind.Still, 0f, 1f)
                 stillBuilt = true
             }
             scope.drawPath(path, brush, alpha = effectiveAlpha, style = style)
             return
         }
         stillBuilt = false
-        path.rewind()
-        path.moveTo(bendX(pts[0], pts[1], wind, time), bendY(pts[0], pts[1], wind, time))
-        for (i in 2 until pts.size step 6) {
-            path.cubicTo(
-                bendX(pts[i], pts[i + 1], wind, time), bendY(pts[i], pts[i + 1], wind, time),
-                bendX(pts[i + 2], pts[i + 3], wind, time), bendY(pts[i + 2], pts[i + 3], wind, time),
-                bendX(pts[i + 4], pts[i + 5], wind, time), bendY(pts[i + 4], pts[i + 5], wind, time),
-            )
-        }
+        fillStrokePath(path, stroke, wind, time, rippleScale)
         scope.drawPath(path, brush, alpha = effectiveAlpha, style = style)
     }
 }

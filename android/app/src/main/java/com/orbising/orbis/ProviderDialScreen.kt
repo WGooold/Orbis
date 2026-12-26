@@ -603,7 +603,7 @@ private fun DualProviderDial(kinds: List<String>, rows: Map<String, AgentEnablem
                 NeumorphSurface(Modifier.disc(g.hubRadius).graphicsLayer { alpha = if (grabbed == ProviderDialRing.Profile) 0.4f else 1f; compositingStrategy = CompositingStrategy.ModulateAlpha },
                     CircleShape, shadowScale = if (grabbed == ProviderDialRing.Agent) 1f else 0.65f) {}
                 NeumorphSurface(Modifier.disc(g.holeRadius), CircleShape, NeumorphStyle.Pressed, shadowScale = 1f) {}
-                Spacer(Modifier.matchParentSize().dialBrocade(g))
+                Spacer(Modifier.matchParentSize().dialBrocade(g, profilePosition = { itemPosition.floatValue }, agentPosition = { agentPosition }))
                 if (!managed) NeumorphSurface(Modifier.offset(x = (g.cx + g.agentRadius - 20).dp, y = (g.cy - 20).dp).size(40.dp)
                     .graphicsLayer { scaleX = agentPop.value; scaleY = agentPop.value },
                     CircleShape, NeumorphStyle.Pressed, shadowScale = 0.4f) {}

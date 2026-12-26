@@ -190,6 +190,7 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -2668,6 +2669,7 @@ internal fun ChatScreen(
     var pendingMcpTriggerIndex by remember(runtimeId, sessionId) { mutableStateOf<Int?>(null) }
     var restoreComposerFocus by remember(runtimeId, sessionId) { mutableStateOf(false) }
     var voiceBarMode by remember(runtimeId, sessionId) { mutableStateOf(false) }
+    var composerFocused by remember(runtimeId, sessionId) { mutableStateOf(false) }
     val composerFocusRequester = remember(runtimeId, sessionId) { FocusRequester() }
     LaunchedEffect(computerPathPickerOpen, mcpMentionPickerOpen, voiceBarMode) {
         if (!computerPathPickerOpen && !mcpMentionPickerOpen && !voiceBarMode && restoreComposerFocus) {
@@ -4604,6 +4606,7 @@ internal fun ChatScreen(
                                         active = composerAuraActive,
                                         tint = palette.accent,
                                         shape = RoundedCornerShape(24.dp),
+                                        focused = composerFocused,
                                     )
                                     .onGloballyPositioned { sendFlight.composer = it.boundsInWindow() },
                                 shape = RoundedCornerShape(24.dp),
@@ -4639,6 +4642,7 @@ internal fun ChatScreen(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .focusRequester(composerFocusRequester)
+                                                .onFocusChanged { composerFocused = it.isFocused }
                                                 .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
                                             enabled = composerFieldEnabled,
                                             readOnly = composerFieldReadOnly,
@@ -4761,11 +4765,14 @@ internal fun ChatScreen(
                                 OutlinedTextField(
                                     value = composerValue,
                                     onValueChange = onComposerValueChange,
-                                    modifier = Modifier.weight(1f).focusRequester(composerFocusRequester)
+                                    modifier = Modifier.weight(1f)
+                                        .focusRequester(composerFocusRequester)
+                                        .onFocusChanged { composerFocused = it.isFocused }
                                         .orbisAgentAuraWell(
                                             active = composerAuraActive,
                                             tint = MaterialTheme.colorScheme.primary,
                                             shape = RemoteUi.ControlShape,
+                                            focused = composerFocused,
                                         )
                                         .onGloballyPositioned { sendFlight.composer = it.boundsInWindow() },
                                     placeholder = { Text(L10n.tr(if (openClawComposer) "发给 {0}" else "发给 {0}，/ 命令", LocalAgentBrand.current.title), maxLines = 1, overflow = TextOverflow.Ellipsis) },

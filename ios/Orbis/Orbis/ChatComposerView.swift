@@ -457,6 +457,7 @@ struct ChatComposerView: View, Equatable {
                 .orbisAgentAuraWell(
                     active: !voiceInput.isListening && model.visualActivity.ink == .waiting,
                     tint: accent,
+                    focused: focused,
                     radius: 24
                 )
                 .overlay(
@@ -521,6 +522,7 @@ struct ChatComposerView: View, Equatable {
                         .orbisAgentAuraWell(
                             active: !voiceInput.isListening && model.visualActivity.ink == .waiting,
                             tint: accent,
+                            focused: focused,
                             radius: OrbisRadius.control
                         )
                         .orbisAnchor(sendFlight.composer)

@@ -25,6 +25,12 @@
     "crownAlpha": 0.31, "hemAlpha": 0.38, "hemInset": 132, "dialHemInset": 112,
     "pullCrown": 20, "pullHem": 8, "riverMax": 78, "riverFraction": 0.68, "riverTextBand": 32
   },
+  "flow": {
+    "riverDuration": 16, "riverTravelX": 340, "riverEchoDy": 3, "riverEchoScale": 0.96,
+    "hemDuration": 24, "hemTravelX": 390, "hemTravelY": -12, "hemEchoDy": 5, "hemEchoScale": 0.95,
+    "crownDuration": 24, "crownTravelX": 240, "crownTravelY": -42, "crownEchoDy": 6, "crownEchoScale": 0.94,
+    "sheenDuration": 12, "glazeDuration": 4.8, "glazeWakeMs": 780
+  },
   "finial": [
     {"ink": "foil", "alpha": 1, "width": 0, "lag": 0, "path": "M127 11C136 11 143 18 143 27C143 36 136 43 127 43C118 43 111 36 111 27C111 18 118 11 127 11Z"},
     {"ink": "wash", "alpha": 1, "width": 0, "lag": 0, "path": "M1 58C42 60 45 27 77 37C89 8 130 13 132 39C121 51 85 67 49 55Z"},
@@ -38,10 +44,6 @@
     {"ink": "tip", "alpha": 1, "width": 1.3, "lag": 0, "path": "M15 112C16 60 78 80 90 48C100 23 130 35 123 51C117 65 97 53 108 45"},
     {"ink": "ink", "alpha": 1, "width": 0.94, "lag": 0, "path": "M16 96C27 50 39 73 48 45C54 27 75 34 82 37C99 3 164 27 143 72"},
     {"ink": "gold", "alpha": 1, "width": 1.3, "lag": 0, "path": "M23 123C13 37 95 7 140 28"}
-  ],
-  "loose": [
-    {"ink": "tip", "alpha": 1, "width": 1.05, "lag": 0, "path": "M0 75C55 84 76 32 101 53C113 31 143 38 142 54C142 70 119 67 125 55C127 51 133 52 133 55"},
-    {"ink": "wash", "alpha": 1, "width": 0, "lag": 0, "path": "M34 72C64 70 83 46 106 57C116 42 134 43 139 49C115 43 118 67 94 60C77 56 54 74 34 72Z"}
   ],
   "riverHead": [
     {"ink": "wash", "alpha": 0.65, "width": 0, "lag": 0, "path": "M-60 25C69 92 82 22 169 54C226 75 256 14 358 39C274 35 221 107 158 67C100 30 53 107 -60 25Z"},
@@ -58,7 +60,7 @@
     {"ink": "gold", "alpha": 1, "width": 1.0, "lag": 1.1, "path": "M235 223C315 231 349 186 359 147C370 103 391 104 463 66"}
   ],
   "curl": [
-    {"ink": "wash", "alpha": 0.51, "width": 0, "lag": 1.3, "path": "M-72 51C7 103 31 48 77 57C43 58 18 97 -14 105Z"},
+    {"ink": "wash", "alpha": 0.51, "width": 0, "lag": 0.9, "path": "M-72 51C7 103 31 48 77 57C43 58 18 97 -72 51Z"},
     {"ink": "wash", "alpha": 0.85, "width": 0, "lag": 0, "path": "M-39 112C4 110 13 59 65 65C108 70 95 40 130 47C109 49 124 77 74 82C16 88 39 123 -39 112Z"},
     {"ink": "ink", "alpha": 1, "width": 1.15, "lag": 0, "path": "M-19 91C17 94 13 48 50 58C54 43 72 38 84 49C97 29 126 33 132 48C162 37 165 70 149 75C134 80 131 61 143 62"},
     {"ink": "tip", "alpha": 1, "width": 1.28, "lag": 0, "path": "M-22 98C18 102 21 50 65 65C96 75 100 40 125 47C151 55 129 87 113 71C107 63 116 54 122 60C124 62 121 65 120 64"},
@@ -81,9 +83,14 @@
     "tailMs": 128, "quietPercent": 54, "handoffMs": 180, "riseMs": 112, "focusMs": 96,
     "skeletonMs": 2450, "edgeWidth": 12, "inkMs": 210, "selectionStepMs": 18
   },
-  "cardMotion": {"drift": 13, "sway": 9, "shine": 3.5, "trace": 4.8, "swayLead": 3, "shineLead": 2},
+  "cardMotion": {
+    "drift": 13, "sway": 9,
+    "shine": 3.5, "shineB": 4.2, "shineC": 6.0,
+    "trace": 4.8, "swayLead": 3,
+    "shineLead": 1.1, "shineLeadB": 2.3, "shineLeadC": 4.1
+  },
   "cardDust": {
-    "spark": {"box": [59,22,123,85], "count": 57, "seed": 92, "scale": 0.94},
+    "spark": {"box": [59,22,123,85], "count": 57, "seed": 92, "scale": 0.94, "groups": 3},
     "fleck": {"box": [72,38,114,86], "count": 30, "seed": 78, "scale": 0.86}
   },
   "cardWeaves": {
@@ -121,12 +128,14 @@
   "cardLayers": {
     "running": [
       {"motif": "bank", "weave": "fibres", "edge": "cut", "fill": "pale", "transform": [58, 11, 0.36, 0.59, 0], "alpha": 0.74},
-      {"motif": "wisp", "edge": "cut", "fill": "snow", "transform": [31, 56, 0.77, 0.65, -14], "effect": "drift"},
-      {"motif": "plume", "weave": "damask", "edge": "rim", "fill": "blue", "transform": [31, 82, 0.57, 0.58, -17], "effect": "sway"},
+      {"motif": "wisp", "edge": "cut", "fill": "snow", "transform": [31, 56, 0.77, 0.65, -14]},
+      {"motif": "plume", "weave": "damask", "edge": "rim", "fill": "blue", "transform": [31, 82, 0.57, 0.58, -17]},
       {"motif": "plume", "weave": "fishscale", "edge": "rim", "fill": "deep", "transform": [12, 111, 0.76, 0.64, -15]},
       {"motif": "wisp", "edge": "cut", "fill": "snow", "transform": [56, 121, 0.67, 0.63, -10]},
       {"motif": "river", "edge": "gilt", "transform": [0, 0, 1, 1, 0], "effect": "trace"},
-      {"motif": "spark", "edge": "gilt", "transform": [0, 0, 1, 1, 0], "effect": "shine"}
+      {"motif": "sparkA", "edge": "gilt", "transform": [0, 0, 1, 1, 0], "effect": "shine"},
+      {"motif": "sparkB", "edge": "gilt", "transform": [0, 0, 1, 1, 0], "effect": "shine"},
+      {"motif": "sparkC", "edge": "gilt", "transform": [0, 0, 1, 1, 0], "effect": "shine"}
     ],
     "waiting": [
       {"motif": "bank", "weave": "fibres", "edge": "iron", "fill": "pale", "transform": [67, 33, 0.35, 0.49, 0], "alpha": 0.43},

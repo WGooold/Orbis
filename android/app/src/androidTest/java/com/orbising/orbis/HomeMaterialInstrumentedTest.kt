@@ -50,7 +50,7 @@ class HomeMaterialInstrumentedTest {
         }
         compose.waitUntil { prints.value != null }
         val dayPrints = prints.value!!
-        assertEquals(5, dayPrints.running.size)
+        assertEquals(4, dayPrints.running.size)
         compose.runOnIdle { dark.value = true }
         compose.waitUntil { prints.value != null && prints.value !== dayPrints }
         val nightPrints = prints.value

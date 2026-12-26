@@ -374,4 +374,105 @@ internal object PorcelainMotion {
         val t = (progress / 0.9f).coerceIn(0f, 1f)
         return start + (1f - start) * t * t * (3f - 2f * t)
     }
+    fun smoothstep(edge0: Float, edge1: Float, value: Float): Float {
+        if (edge0 == edge1) return if (value >= edge1) 1f else 0f
+        val t = ((value - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+    /** Smooth fade-in and fade-out envelope for one-way drifting cloud streams. */
+    fun streamFade(unit: Float, edgeIn: Float = 0.16f, edgeOut: Float = 0.84f): Float {
+        val u = unit.coerceIn(0f, 1f)
+        return smoothstep(0f, edgeIn, u) * smoothstep(1f, edgeOut, u)
+    }
+    /** Tapered gold tracer head position along [0, 1] with gentle deceleration into the curl. */
+    fun traceHead(unit: Float): Float {
+        val u = unit.coerceIn(0f, 1f)
+        return -0.05f + 1.24f * (1f - (1f - u).toDouble().let { Math.pow(it, 1.45) }.toFloat())
+    }
+    /** Smooth start/end opacity envelope for the running card gold tracer. */
+    fun traceFade(unit: Float): Float {
+        val u = unit.coerceIn(0f, 1f)
+        return smoothstep(0f, 0.09f, u) * (1f - smoothstep(0.84f, 1f, u))
+    }
+    /** Smooth left-to-right progress and edge fade for the recessed well bottom-lip highlight. */
+    fun glazeProgress(unit: Float): Float {
+        val u = unit.coerceIn(0f, 1f)
+        return u * u * (3f - 2f * u) * 0.32f + u * 0.68f
+    }
+    fun glazeFade(unit: Float): Float {
+        val u = unit.coerceIn(0f, 1f)
+        return sin((Math.PI * u).toFloat())
+    }
+}
+
+/** Preserves continuous cloud phase across scroll pauses without reading the clock while paused. */
+internal class CloudWindContinuity(private val period: Float, private val fps: Float) {
+    var value: Float = 0f
+        private set
+    private var lastClock: Float = 0f
+    private var offset: Float = 0f
+    private var wasPaused: Boolean = false
+    private var initialized: Boolean = false
+
+    fun seed(origin: Float) {
+        if (!initialized) {
+            value = quantizeCloudWind(origin, 0f, period, fps)
+            initialized = true
+        }
+    }
+
+    fun sample(origin: Float, clock: () -> Float, paused: Boolean): Float {
+        if (paused && initialized) {
+            wasPaused = true
+            return value
+        }
+        val rawClock = clock()
+        if (initialized && wasPaused) {
+            val delta = ((rawClock - lastClock) % period + period) % period
+            offset = ((offset - delta) % period + period) % period
+        }
+        wasPaused = false
+        lastClock = rawClock
+        val next = quantizeCloudWind(origin + offset, rawClock, period, fps)
+        value = next
+        initialized = true
+        return next
+    }
+}
+
+/** Critically damped envelope driving one-way voice cloud flow speed and gentle ripple depth. */
+internal class VoiceCloudEnvelope {
+    var energy: Float = 0f
+        private set
+    var velocity: Float = 0f
+        private set
+    var drift: Float = 0.5f
+        private set
+    var ripplePhase: Float = 0f
+        private set
+    var glazeTravel: Float = 0f
+        private set
+
+    val rippleAmplitude: Float get() = 0.28f + 0.72f * energy
+
+    fun step(target: Float, rawDt: Float) {
+        val dt = if (rawDt.isFinite()) rawDt.coerceIn(0f, 0.04f) else 0f
+        if (dt <= 0f) return
+        val clampedTarget = if (target.isFinite()) target.coerceIn(0f, 1f) else 0f
+        val stiffness = 14f
+        val damping = 7.6f
+        velocity += ((clampedTarget - energy) * stiffness - velocity * damping) * dt
+        energy = (energy + velocity * dt).coerceIn(0f, 1f)
+        drift = (drift + dt * (0.055f + 0.105f * energy)) % 1f
+        ripplePhase += dt * (0.55f + 1.45f * energy)
+        glazeTravel = (glazeTravel + dt * (0.16f + 0.22f * energy)) % 1f
+    }
+
+    fun reset() {
+        energy = 0f
+        velocity = 0f
+        drift = 0.5f
+        ripplePhase = 0f
+        glazeTravel = 0f
+    }
 }

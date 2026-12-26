@@ -201,4 +201,71 @@ class InteractionMotionTest {
         assertTrue(OrbisVitalityTokens.voiceAuraAlpha(1f, motionEnabled = true) > OrbisVitalityTokens.voiceAuraAlpha(0f, motionEnabled = true))
     }
 
+    @Test fun oneWayCloudFlowPauseContinuityVoiceEnvelopeAndRunningStamps() {
+        // Two staggered one-way streams overlap smoothly with no dark gap.
+        assertEquals(0f, PorcelainMotion.streamFade(0f), 0.0001f)
+        assertEquals(0f, PorcelainMotion.streamFade(1f), 0.0001f)
+        assertEquals(1f, PorcelainMotion.streamFade(0.5f), 0.0001f)
+        for (step in 0..40) {
+            val u = step / 40f
+            val primary = PorcelainMotion.streamFade(u, edgeIn = 0.20f, edgeOut = 0.78f)
+            val echo = PorcelainMotion.streamFade((u + 0.5f) % 1f, edgeIn = 0.20f, edgeOut = 0.78f)
+            assertTrue(primary + echo >= 0.99f)
+        }
+
+        // Tapered gold tracer moves monotonically forward with clean edge fade.
+        val heads = (0..20).map { PorcelainMotion.traceHead(it / 20f) }
+        assertTrue(heads.zipWithNext().all { (a, b) -> b > a })
+        assertEquals(0f, PorcelainMotion.traceFade(0f), 0.0001f)
+        assertEquals(0f, PorcelainMotion.traceFade(1f), 0.0001f)
+        assertEquals(1f, PorcelainMotion.traceFade(0.5f), 0.0001f)
+
+        // Bottom-lip edge highlight moves monotonically left-to-right and fades cleanly at edges.
+        val glazes = (0..20).map { PorcelainMotion.glazeProgress(it / 20f) }
+        assertEquals(0f, glazes.first(), 0.0001f)
+        assertEquals(1f, glazes.last(), 0.0001f)
+        assertTrue(glazes.zipWithNext().all { (a, b) -> b > a })
+        assertEquals(0f, PorcelainMotion.glazeFade(0f), 0.001f)
+        assertEquals(1f, PorcelainMotion.glazeFade(0.5f), 0.001f)
+        assertEquals(0f, PorcelainMotion.glazeFade(1f), 0.001f)
+
+        // Pausing skips clock reads completely and resumes from the exact frozen phase.
+        val continuity = CloudWindContinuity(period = 48f, fps = 0f).apply { seed(10f) }
+        var clockValue = 2f
+        var reads = 0
+        val readClock = { reads++; clockValue }
+        assertEquals(12f, continuity.sample(10f, readClock, paused = false), 0.0001f)
+        clockValue = 6f
+        val readsBeforePause = reads
+        assertEquals(12f, continuity.sample(10f, readClock, paused = true), 0.0001f)
+        assertEquals(readsBeforePause, reads)
+        assertEquals(12f, continuity.sample(10f, readClock, paused = false), 0.0001f)
+        clockValue = 6.25f
+        assertEquals(12.25f, continuity.sample(10f, readClock, paused = false), 0.0001f)
+
+        // Voice envelope ramps smoothly, speeds up one-way flow while speaking, and never reverses.
+        val quiet = VoiceCloudEnvelope()
+        val speaking = VoiceCloudEnvelope()
+        var lastRipple = 0f
+        repeat(20) {
+            quiet.step(0f, 1f / 30f)
+            speaking.step(0.9f, 1f / 30f)
+            assertTrue(speaking.ripplePhase > lastRipple)
+            assertTrue(speaking.energy in 0f..1f)
+            lastRipple = speaking.ripplePhase
+        }
+        assertTrue(speaking.energy > 0.5f)
+        assertTrue(speaking.ripplePhase > quiet.ripplePhase)
+        assertTrue(speaking.rippleAmplitude > quiet.rippleAmplitude)
+        speaking.reset()
+        assertEquals(0f, speaking.energy, 0.0001f)
+
+        // Running cards batch all 5 steady cloud bodies into 1 stamp plus 3 staggered shine stamps.
+        val runningBatches = batchRunningCardLayers(CloudCards.running)
+        assertEquals(4, runningBatches.size)
+        assertEquals(5, runningBatches[0].size)
+        assertTrue(runningBatches[0].all { it.effect == CloudCardEffect.Still })
+        assertTrue(runningBatches.drop(1).all { it.size == 1 && it[0].effect == CloudCardEffect.Shine })
+    }
+
 }

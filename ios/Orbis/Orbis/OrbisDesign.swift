@@ -2587,6 +2587,86 @@ private struct OrbisFrostedFloaterModifier: ViewModifier {
     }
 }
 
+private final class VoiceCloudBox {
+    var envelope = VoiceCloudEnvelope()
+    var lastTick: TimeInterval?
+
+    func advance(now: TimeInterval, target: Double) -> VoiceCloudEnvelope {
+        let dt = lastTick.map { now - $0 } ?? (1.0 / 30.0)
+        lastTick = now
+        envelope.step(target: target, dt: dt)
+        return envelope
+    }
+
+    func reset() {
+        lastTick = nil
+        envelope.reset()
+    }
+}
+
+private struct OrbisBottomGlazeCanvas: View {
+    let radius: CGFloat
+    let tint: Color
+    let dark: Bool
+    let progress: Double
+    let glazeOpacity: Double
+    let bottomTintOpacity: Double
+
+    var body: some View {
+        Canvas(rendersAsynchronously: true) { context, size in
+            guard size.width > 4, size.height > 4 else { return }
+            let bounds = CGRect(origin: .zero, size: size)
+            let outerPath = RoundedRectangle(cornerRadius: radius, style: .continuous).path(in: bounds)
+            context.clip(to: outerPath)
+
+            // Soft bottom-biased inner tint along the lower bevel (top shadowed rim stays clean).
+            if bottomTintOpacity > 0.002 {
+                let tintHeight = min(size.height * 0.55, max(16, radius * 0.95))
+                let tintRect = CGRect(x: 0, y: size.height - tintHeight, width: size.width, height: tintHeight)
+                context.fill(
+                    Path(tintRect),
+                    with: .linearGradient(
+                        Gradient(colors: [.clear, tint.opacity(bottomTintOpacity)]),
+                        startPoint: CGPoint(x: 0, y: tintRect.minY),
+                        endPoint: CGPoint(x: 0, y: tintRect.maxY)
+                    )
+                )
+            }
+
+            // Bottom-lip grazing highlight gliding left-to-right inside the inner rim mask.
+            if glazeOpacity > 0.002 {
+                let lineWidth: CGFloat = 1.4
+                let insetRect = bounds.insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
+                let rimPath = RoundedRectangle(cornerRadius: max(0, radius - lineWidth / 2), style: .continuous).path(in: insetRect)
+                let cx = (-0.30 + 1.60 * CGFloat(progress)) * size.width
+                let rx = max(48, size.width * 0.34)
+                let ry = max(14, min(size.height * 0.62, radius * 1.15 + 6))
+                let peak = dark
+                    ? CloudCards.glint.night.opacity(0.76)
+                    : Color.white.opacity(0.88)
+                let gradient = Gradient(stops: [
+                    .init(color: peak, location: 0.0),
+                    .init(color: tint.opacity(dark ? 0.52 : 0.46), location: 0.42),
+                    .init(color: tint.opacity(dark ? 0.16 : 0.14), location: 0.75),
+                    .init(color: .clear, location: 1.0),
+                ])
+                var rimCtx = context
+                rimCtx.opacity *= glazeOpacity
+                rimCtx.clip(to: rimPath.strokedPath(StrokeStyle(lineWidth: lineWidth)))
+                rimCtx.translateBy(x: cx, y: size.height)
+                rimCtx.scaleBy(x: 1, y: ry / rx)
+                let ellipse = Path(ellipseIn: CGRect(x: -rx, y: -rx, width: rx * 2, height: rx * 2))
+                rimCtx.fill(
+                    ellipse,
+                    with: .radialGradient(gradient, center: .zero, startRadius: 0, endRadius: rx)
+                )
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
 private struct OrbisAgentAuraWellModifier: ViewModifier {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -2598,61 +2678,104 @@ private struct OrbisAgentAuraWellModifier: ViewModifier {
     let tint: Color?
     let voiceLevel: CGFloat
     let voice: Bool
+    let focused: Bool
     let radius: CGFloat
     @State private var started = Date()
+    @State private var voiceBox = VoiceCloudBox()
 
     func body(content: Content) -> some View {
         let resolvedTint = tint ?? pageAccent ?? OrbisPalette(scheme).accent
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        let seepageAlpha = active ? VitalityGeometry.voiceAuraOpacity(level: voiceLevel, reducedMotion: reduced) : 0
-        let animate = active && visualActive && scenePhase == .active && !reduced && !voice && contrast != .increased
-        let strength = voice && !reduced ? 0.24 + 0.76 * min(1, max(0, voiceLevel)) : 1
+        let dark = scheme == .dark
+        let animate = active && visualActive && scenePhase == .active && !reduced && contrast != .increased
         let handoff = visualActive && !reduced ? Animation.easeOut(duration: Double(CloudFeedback.handoffMs) / 1000) : nil
+        let wakeSignal: Bool? = (!active && !voice && contrast != .increased) ? focused : nil
         content
             .overlay {
                 // Keep handoff animation scoped to the decorative overlay so inner composer/tool content never animates.
                 ZStack {
                     if active {
                         TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !animate)) { context in
-                            let elapsed = animate ? context.date.timeIntervalSince(started) : 0
-                            let riverTime = animate ? context.date.timeIntervalSinceReferenceDate : 0
+                            let now = context.date.timeIntervalSinceReferenceDate
+                            let elapsed = animate ? max(0, context.date.timeIntervalSince(started)) : 0
+                            let voiceState = (voice && animate) ? voiceBox.advance(now: now, target: Double(voiceLevel)) : nil
+                            let glazeU: Double = {
+                                guard animate else { return 0.5 }
+                                if let voiceState { return voiceState.glazeTravel }
+                                let raw = (elapsed / Double(CloudArtwork.glazeDuration)).truncatingRemainder(dividingBy: 1)
+                                return PorcelainMotion.glazeProgress(raw < 0 ? raw + 1 : raw)
+                            }()
+                            let glazeOpacity: Double = {
+                                guard animate else { return 0.42 }
+                                if let voiceState {
+                                    return PorcelainMotion.glazeFade(voiceState.glazeTravel) * (0.22 + 0.62 * voiceState.energy)
+                                }
+                                let raw = (elapsed / Double(CloudArtwork.glazeDuration)).truncatingRemainder(dividingBy: 1)
+                                return PorcelainMotion.glazeFade(raw < 0 ? raw + 1 : raw) * 0.82
+                            }()
+                            let bottomTint: Double = {
+                                if let voiceState {
+                                    return 0.10 + 0.16 * voiceState.energy
+                                }
+                                let base = VitalityGeometry.voiceAuraOpacity(level: voiceLevel, reducedMotion: reduced)
+                                if !animate { return base * 0.85 }
+                                let breathe = 0.68 + 0.32 * (0.5 + 0.5 * sin(elapsed * .pi * 2.0 / 4.2))
+                                return base * breathe
+                            }()
                             ZStack {
                                 if contrast != .increased {
-                                    OrbisCloudRiverCanvas(time: riverTime, dark: scheme == .dark)
+                                    if let voiceState {
+                                        OrbisCloudRiverCanvas(
+                                            time: 0,
+                                            dark: dark,
+                                            moving: true,
+                                            voiceDrift: voiceState.drift,
+                                            voiceRipplePhase: voiceState.ripplePhase,
+                                            voiceAmplitude: voiceState.rippleAmplitude,
+                                            voiceEnergy: voiceState.energy
+                                        )
                                         .clipShape(shape)
-                                        .opacity(strength)
-                                        .animation(reduced ? nil : .easeOut(duration: 0.12), value: strength)
+                                        .opacity(0.55 + 0.45 * voiceState.energy)
+                                    } else {
+                                        OrbisCloudRiverCanvas(time: animate ? now : 0, dark: dark, moving: animate)
+                                            .clipShape(shape)
+                                            .opacity(voice ? (0.42 + 0.58 * min(1, max(0, Double(voiceLevel)))) : 1)
+                                    }
                                 }
-                                shape
-                                    .strokeBorder(resolvedTint.opacity(seepageAlpha), lineWidth: 2.2)
-                                    .blur(radius: 2.4)
-                                    .clipShape(shape)
-                                if animate {
-                                    let deg = VitalityGeometry.organicAuraDegrees(elapsed: elapsed)
-                                    let breathe = 0.58 + 0.34 * (0.5 + 0.5 * sin(elapsed * .pi * 2.0 / VitalityGeometry.auraCycleDuration))
-                                    shape.strokeBorder(
-                                        AngularGradient(
-                                            stops: [
-                                                .init(color: .clear, location: 0.0),
-                                                .init(color: resolvedTint.opacity(0.66), location: 0.16),
-                                                .init(color: OrbisPalette(scheme).light.opacity(0.75), location: 0.24),
-                                                .init(color: resolvedTint.opacity(0.32), location: 0.38),
-                                                .init(color: .clear, location: 0.62),
-                                                .init(color: .clear, location: 1.0),
-                                            ],
-                                            center: .center,
-                                            angle: .degrees(deg)
-                                        ),
-                                        lineWidth: 1.4
-                                    )
-                                    .opacity(breathe)
-                                }
+                                OrbisBottomGlazeCanvas(
+                                    radius: radius,
+                                    tint: resolvedTint,
+                                    dark: dark,
+                                    progress: glazeU,
+                                    glazeOpacity: glazeOpacity,
+                                    bottomTintOpacity: bottomTint
+                                )
                             }
                         }
                         .transition(.opacity)
+                    } else if wakeSignal != nil {
+                        CloudBeat(signal: wakeSignal, duration: CloudArtwork.glazeWakeMs, minimumInterval: 1.0 / 30) { phase, _ in
+                            if phase < 1 {
+                                OrbisBottomGlazeCanvas(
+                                    radius: radius,
+                                    tint: resolvedTint,
+                                    dark: dark,
+                                    progress: PorcelainMotion.glazeProgress(phase),
+                                    glazeOpacity: PorcelainMotion.glazeFade(phase) * 0.74,
+                                    bottomTintOpacity: 0
+                                )
+                            }
+                        }
                     }
                 }
                 .animation(handoff, value: active)
+                .onChange(of: active) { _, isActive in
+                    if isActive {
+                        started = Date()
+                    } else {
+                        voiceBox.reset()
+                    }
+                }
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
             }
@@ -2689,8 +2812,8 @@ extension View {
         modifier(OrbisFrostedFloaterModifier(radius: radius, padding: padding))
     }
 
-    func orbisAgentAuraWell(active: Bool, tint: Color? = nil, voice: Bool = false, voiceLevel: CGFloat = 0, radius: CGFloat = OrbisRadius.control) -> some View {
-        modifier(OrbisAgentAuraWellModifier(active: active, tint: tint, voiceLevel: voiceLevel, voice: voice, radius: radius))
+    func orbisAgentAuraWell(active: Bool, tint: Color? = nil, voice: Bool = false, voiceLevel: CGFloat = 0, focused: Bool = false, radius: CGFloat = OrbisRadius.control) -> some View {
+        modifier(OrbisAgentAuraWellModifier(active: active, tint: tint, voiceLevel: voiceLevel, voice: voice, focused: focused, radius: radius))
     }
 
     func orbisMicroStagger(index: Int) -> some View {

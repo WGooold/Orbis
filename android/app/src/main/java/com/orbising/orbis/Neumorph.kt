@@ -125,6 +125,7 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -1514,8 +1515,9 @@ internal fun chatInk(running: Boolean, approval: Boolean, streaming: Boolean, to
 }
 
 /**
- * VITALITY-03: Inner-wall living-ink seepage for active recessed wells (running tool trace, active
- * composer, voice capture). Strictly clipped inside the well perimeter; zero animation when inactive.
+ * VITALITY-03: Bottom-lip grazing highlight and one-way cloud flow inside active recessed wells
+ * (running tool trace, active composer, voice capture). Strictly clipped inside the well perimeter;
+ * zero animation when inactive.
  */
 @Composable
 internal fun Modifier.orbisAgentAuraWell(
@@ -1524,77 +1526,159 @@ internal fun Modifier.orbisAgentAuraWell(
     shape: Shape = RoundedCornerShape(14.dp),
     voiceLevel: Float = 0f,
     voice: Boolean = false,
+    focused: Boolean = false,
 ): Modifier {
     val motion = cloudMotionEnabled()
+    val dark = LocalOrbisDarkTheme.current
     val opacity = animateFloatAsState(if (active) 1f else 0f,
         tween(if (motion) CloudFeedback.handoffMs else 0), label = "ink-handoff")
-    // Only cross composition on the visible/hidden boundary; draw phase reads fade frames.
-    val visible by remember(active, opacity) { androidx.compose.runtime.derivedStateOf { active || opacity.value > 0f } }
-    if (!visible) return this
-    // Share a single 30fps clock (176s = lcm(16s wind, 2.2s aura)) for both river and rim.
-    val sharedClock = if (motion && !voice) rememberCloudWind(period = 176f, fps = 30f) else null
-    val river = rememberCloudRiver(flowing = !voice, sharedTime = sharedClock)
-    val wallAlpha = if (voice) {
-        OrbisVitalityTokens.voiceAuraAlpha(voiceLevel, motion)
-    } else {
-        OrbisVitalityTokens.AuraInnerTintAlpha
+    val wake = rememberCloudBeat(if (!active && !voice && motion) focused else null, CloudArtwork.glazeWakeMs)
+    // Only cross composition on the visible/hidden boundary; draw phase reads fade/wake frames.
+    val visible by remember(active, opacity, wake) {
+        androidx.compose.runtime.derivedStateOf { active || opacity.value > 0f || (wake != null && wake.value < 1f) }
     }
+    if (!visible) return this
+    // Share a single 30fps clock (48s = lcm(16s river, 12s sheen, 4.8s bottom-lip glaze)).
+    val sharedClock = if (motion && !voice && (active || opacity.value > 0f)) rememberCloudWind(period = 48f, fps = 30f) else null
+    val river = rememberCloudRiver(flowing = !voice && (active || opacity.value > 0f), sharedTime = sharedClock)
+    val voiceRiver = if (voice) rememberVoiceCloudRiver() else null
+    val voiceEnvelope = remember(voice) { if (voice) VoiceCloudEnvelope() else null }
+    val latestVoiceLevel = androidx.compose.runtime.rememberUpdatedState(voiceLevel)
+    val voiceTick = remember(voice) { androidx.compose.runtime.mutableLongStateOf(0L) }
+    androidx.compose.runtime.LaunchedEffect(voice, active, motion) {
+        if (!voice || !active || !motion) {
+            voiceEnvelope?.reset()
+            return@LaunchedEffect
+        }
+        var lastNs = 0L
+        var lastPublishNs = 0L
+        while (true) {
+            androidx.compose.runtime.withFrameNanos { nowNs ->
+                if (lastNs == 0L) {
+                    lastNs = nowNs
+                    lastPublishNs = nowNs
+                    voiceEnvelope?.step(latestVoiceLevel.value, 1f / 30f)
+                    voiceTick.longValue = nowNs
+                    return@withFrameNanos
+                }
+                if (nowNs - lastPublishNs >= 32_000_000L) {
+                    val dt = ((nowNs - lastNs) / 1_000_000_000.0).toFloat()
+                    lastNs = nowNs
+                    lastPublishNs = nowNs
+                    voiceEnvelope?.step(latestVoiceLevel.value, dt)
+                    voiceTick.longValue = nowNs
+                }
+            }
+        }
+    }
+    val baseTintAlpha = OrbisVitalityTokens.AuraInnerTintAlpha
     return drawWithCache {
         val corner = shapeCornerPx(shape, size, this)
         val bodyPath = Path().apply {
             addRoundRect(RoundRect(0f, 0f, size.width, size.height, CornerRadius(corner, corner)))
         }
-        val ringStroke = 1.6.dp.toPx()
-        val glowStroke = 4.2.dp.toPx()
-        val glowStyle = Stroke(width = glowStroke)
-        val ringStyle = Stroke(width = ringStroke)
-        val glowTopLeft = Offset(glowStroke / 2f, glowStroke / 2f)
-        val ringTopLeft = Offset(ringStroke / 2f, ringStroke / 2f)
-        val glowSize = Size((size.width - glowStroke).coerceAtLeast(0f), (size.height - glowStroke).coerceAtLeast(0f))
-        val ringSize = Size((size.width - ringStroke).coerceAtLeast(0f), (size.height - ringStroke).coerceAtLeast(0f))
-        val glowCorner = CornerRadius((corner - glowStroke / 2f).coerceAtLeast(0f))
-        val ringCorner = CornerRadius((corner - ringStroke / 2f).coerceAtLeast(0f))
-        val auraStops = arrayOf(
-            0f to tint.copy(alpha = wallAlpha),
-            0.55f to tint.copy(alpha = wallAlpha * 0.35f),
-            1f to Color.Transparent,
+        val ringStroke = 1.4.dp.toPx()
+        val innerCorner = (corner - ringStroke).coerceAtLeast(0f)
+        val innerPath = Path().apply {
+            if (size.width > ringStroke * 2f && size.height > ringStroke * 2f) {
+                addRoundRect(
+                    RoundRect(
+                        ringStroke, ringStroke,
+                        size.width - ringStroke, size.height - ringStroke,
+                        CornerRadius(innerCorner, innerCorner),
+                    )
+                )
+            }
+        }
+        val rimMaskPath = Path().apply {
+            op(bodyPath, innerPath, androidx.compose.ui.graphics.PathOperation.Difference)
+        }
+        val tintHeight = minOf(size.height * 0.55f, maxOf(16.dp.toPx(), corner * 0.95f))
+        val tintTop = (size.height - tintHeight).coerceAtLeast(0f)
+        val bottomTintBrush = Brush.verticalGradient(
+            0f to Color.Transparent,
+            1f to tint,
+            startY = tintTop,
+            endY = size.height,
         )
-        val auraCycleSeconds = OrbisVitalityTokens.AuraCycleMs / 1000f
+        val rx = maxOf(48.dp.toPx(), size.width * 0.34f)
+        val ry = maxOf(14.dp.toPx(), minOf(size.height * 0.62f, corner * 1.15f + 6.dp.toPx()))
+        val peak = if (dark) CloudCards.glint.second.copy(alpha = 0.76f) else Color.White.copy(alpha = 0.88f)
+        val glazeBrush = Brush.radialGradient(
+            0f to peak,
+            0.42f to tint.copy(alpha = if (dark) 0.52f else 0.46f),
+            0.75f to tint.copy(alpha = if (dark) 0.16f else 0.14f),
+            1f to Color.Transparent,
+            center = Offset.Zero,
+            radius = rx,
+        )
+        val glazePeriod = CloudArtwork.glazeDuration
         onDrawWithContent {
             drawContent()
+            if (size.width <= ringStroke * 2f || size.height <= ringStroke * 2f) return@onDrawWithContent
             val alpha = opacity.value
-            if (alpha <= 0f || size.width <= glowStroke || size.height <= glowStroke) return@onDrawWithContent
-            val angleDeg = sharedClock?.let {
-                OrbisVitalityTokens.organicAuraDegrees((it.value / auraCycleSeconds) % 1f)
-            } ?: 135f
-            val rad = Math.toRadians(angleDeg.toDouble())
-            val cx = size.width / 2f
-            val cy = size.height / 2f
-            val dx = kotlin.math.cos(rad).toFloat() * cx
-            val dy = kotlin.math.sin(rad).toFloat() * cy
-            val wallBrush = Brush.linearGradient(
-                *auraStops,
-                start = Offset(cx + dx, cy + dy),
-                end = Offset(cx - dx, cy - dy),
-            )
-            clipPath(bodyPath) {
-                river(alpha * if (voice && motion) 0.24f + 0.76f * voiceLevel.coerceIn(0f, 1f) else 1f)
-                drawRoundRect(
-                    brush = wallBrush,
-                    topLeft = glowTopLeft,
-                    size = glowSize,
-                    cornerRadius = glowCorner,
-                    alpha = 0.45f * alpha,
-                    style = glowStyle,
-                )
-                drawRoundRect(
-                    brush = wallBrush,
-                    topLeft = ringTopLeft,
-                    size = ringSize,
-                    cornerRadius = ringCorner,
-                    alpha = alpha,
-                    style = ringStyle,
-                )
+            val wakeP = wake?.value ?: 1f
+            if (alpha > 0f) {
+                // Read voiceTick strictly inside draw phase to keep voice updates out of composition.
+                if (voice && motion) voiceTick.longValue
+                val env = if (voice && motion) voiceEnvelope else null
+                val rawTime = sharedClock?.value ?: 0f
+                val glazeRawU = if (env != null) env.glazeTravel else ((rawTime % glazePeriod) / glazePeriod).let { if (it < 0f) it + 1f else it }
+                val glazeU = when {
+                    !motion -> 0.5f
+                    env != null -> env.glazeTravel
+                    else -> PorcelainMotion.glazeProgress(glazeRawU)
+                }
+                val glazeAlpha = alpha * when {
+                    !motion -> 0.42f
+                    env != null -> PorcelainMotion.glazeFade(env.glazeTravel) * (0.22f + 0.62f * env.energy)
+                    else -> PorcelainMotion.glazeFade(glazeRawU) * 0.82f
+                }
+                val bottomTintAlpha = alpha * when {
+                    env != null -> 0.10f + 0.16f * env.energy
+                    !motion -> baseTintAlpha * 0.85f
+                    else -> baseTintAlpha * (0.68f + 0.32f * (0.5f + 0.5f * kotlin.math.sin((rawTime * Math.PI * 2.0 / 4.2).toFloat())))
+                }
+                clipPath(bodyPath) {
+                    if (voice && voiceRiver != null && voiceEnvelope != null) {
+                        val voiceGain = if (motion) 0.55f + 0.45f * voiceEnvelope.energy else 0.42f + 0.58f * latestVoiceLevel.value.coerceIn(0f, 1f)
+                        voiceRiver(voiceEnvelope, alpha * voiceGain, motion)
+                    } else {
+                        river(alpha)
+                    }
+                    if (bottomTintAlpha > 0.002f) {
+                        drawRect(
+                            brush = bottomTintBrush,
+                            topLeft = Offset(0f, tintTop),
+                            size = Size(size.width, size.height - tintTop),
+                            alpha = bottomTintAlpha,
+                        )
+                    }
+                    if (glazeAlpha > 0.002f) {
+                        val cx = (-0.30f + 1.60f * glazeU) * size.width
+                        clipPath(rimMaskPath) {
+                            withTransform({
+                                translate(cx, size.height)
+                                scale(1f, ry / rx, Offset.Zero)
+                            }) {
+                                drawCircle(glazeBrush, radius = rx, center = Offset.Zero, alpha = glazeAlpha)
+                            }
+                        }
+                    }
+                }
+            } else if (wakeP < 1f) {
+                val glazeAlpha = PorcelainMotion.glazeFade(wakeP) * 0.74f
+                if (glazeAlpha > 0.002f) {
+                    val cx = (-0.30f + 1.60f * PorcelainMotion.glazeProgress(wakeP)) * size.width
+                    clipPath(rimMaskPath) {
+                        withTransform({
+                            translate(cx, size.height)
+                            scale(1f, ry / rx, Offset.Zero)
+                        }) {
+                            drawCircle(glazeBrush, radius = rx, center = Offset.Zero, alpha = glazeAlpha)
+                        }
+                    }
+                }
             }
         }
     }

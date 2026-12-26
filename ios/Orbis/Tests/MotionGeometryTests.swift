@@ -191,4 +191,59 @@ struct MotionGeometryTests {
         #expect(VitalityGeometry.voiceAuraOpacity(level: 1.0) > VitalityGeometry.voiceAuraOpacity(level: 0.0))
         #expect(VitalityGeometry.voiceWellDepthScale(level: 0.8, reducedMotion: true) == 1.0)
     }
+
+    @Test("One-way cloud stream fade, tapered gold tracer, bottom glaze, scroll-pause continuity, and voice envelope")
+    func oneWayCloudFlowContinuityAndVoiceEnvelope() {
+        // Two staggered one-way streams never leave a dark gap across the full cycle.
+        #expect(PorcelainMotion.streamFade(0) == 0)
+        #expect(PorcelainMotion.streamFade(1) == 0)
+        #expect(PorcelainMotion.streamFade(0.5) == 1)
+        for step in 0...40 {
+            let u = Double(step) / 40.0
+            let primary = PorcelainMotion.streamFade(u, edgeIn: 0.20, edgeOut: 0.78)
+            let echo = PorcelainMotion.streamFade((u + 0.5).truncatingRemainder(dividingBy: 1), edgeIn: 0.20, edgeOut: 0.78)
+            #expect(primary + echo >= 0.99)
+        }
+
+        // Tapered gold tracer moves monotonically forward with smooth entry/exit fade.
+        let heads = (0...20).map { PorcelainMotion.traceHead(Double($0) / 20.0) }
+        #expect(zip(heads, heads.dropFirst()).allSatisfy { $1 > $0 })
+        #expect(PorcelainMotion.traceFade(0) == 0)
+        #expect(PorcelainMotion.traceFade(1) == 0)
+        #expect(PorcelainMotion.traceFade(0.5) == 1)
+
+        // Bottom-lip edge highlight moves monotonically left-to-right and fades cleanly at edges.
+        let glazes = (0...20).map { PorcelainMotion.glazeProgress(Double($0) / 20.0) }
+        #expect(glazes.first == 0 && glazes.last == 1)
+        #expect(zip(glazes, glazes.dropFirst()).allSatisfy { $1 > $0 })
+        #expect(abs(PorcelainMotion.glazeFade(0)) < 0.0001)
+        #expect(abs(PorcelainMotion.glazeFade(0.5) - 1) < 0.0001)
+        #expect(abs(PorcelainMotion.glazeFade(1)) < 0.0001)
+
+        // Pausing during scroll and resuming later never jumps cloud phase forward.
+        var clock = CloudPauseClock()
+        #expect(abs(clock.sample(now: 100.0, paused: false) - 100.0) < 0.0001)
+        #expect(abs(clock.sample(now: 100.5, paused: false) - 100.5) < 0.0001)
+        clock.markPaused()
+        #expect(abs(clock.sample(now: 102.0, paused: true) - 100.5) < 0.0001)
+        #expect(abs(clock.sample(now: 105.0, paused: false) - 100.5) < 0.0001)
+        #expect(abs(clock.sample(now: 105.25, paused: false) - 100.75) < 0.0001)
+
+        // Voice envelope smoothly ramps up, accelerates one-way drift, and never reverses.
+        var quiet = VoiceCloudEnvelope()
+        var speaking = VoiceCloudEnvelope()
+        var lastRipple = 0.0
+        for _ in 0..<20 {
+            quiet.step(target: 0.0, dt: 1.0 / 30.0)
+            speaking.step(target: 0.9, dt: 1.0 / 30.0)
+            #expect(speaking.ripplePhase > lastRipple)
+            #expect(speaking.energy >= 0 && speaking.energy <= 1)
+            lastRipple = speaking.ripplePhase
+        }
+        #expect(speaking.energy > 0.5)
+        #expect(speaking.ripplePhase > quiet.ripplePhase)
+        #expect(speaking.rippleAmplitude > quiet.rippleAmplitude)
+        speaking.reset()
+        #expect(speaking.energy == 0 && speaking.ripplePhase == 0)
+    }
 }

@@ -666,4 +666,96 @@ enum PorcelainMotion {
         let t = min(1, max(0, progress / 0.9))
         return start + (1 - start) * t * t * (3 - 2 * t)
     }
+
+    static func smoothstep(_ edge0: Double, _ edge1: Double, _ value: Double) -> Double {
+        guard edge0 != edge1 else { return value >= edge1 ? 1 : 0 }
+        let t = min(1, max(0, (value - edge0) / (edge1 - edge0)))
+        return t * t * (3 - 2 * t)
+    }
+
+    /// Smooth fade-in and fade-out envelope for one-way drifting cloud streams.
+    static func streamFade(_ unit: Double, edgeIn: Double = 0.16, edgeOut: Double = 0.84) -> Double {
+        let u = min(1, max(0, unit))
+        return smoothstep(0, edgeIn, u) * smoothstep(1, edgeOut, u)
+    }
+
+    /// Tapered gold tracer head position along [0, 1] with gentle deceleration into the curl.
+    static func traceHead(_ unit: Double) -> Double {
+        let u = min(1, max(0, unit))
+        return -0.05 + 1.24 * (1 - pow(1 - u, 1.45))
+    }
+
+    /// Smooth start/end opacity envelope for the running card gold tracer.
+    static func traceFade(_ unit: Double) -> Double {
+        let u = min(1, max(0, unit))
+        return smoothstep(0, 0.09, u) * (1 - smoothstep(0.84, 1.0, u))
+    }
+
+    /// Smooth left-to-right progress and edge fade for the recessed well bottom-lip highlight.
+    static func glazeProgress(_ unit: Double) -> Double {
+        let u = min(1, max(0, unit))
+        return u * u * (3 - 2 * u) * 0.32 + u * 0.68
+    }
+
+    static func glazeFade(_ unit: Double) -> Double {
+        let u = min(1, max(0, unit))
+        return sin(Double.pi * u)
+    }
+}
+
+/// Preserves continuous cloud phase across scroll pauses so resuming never snaps forward.
+struct CloudPauseClock {
+    private(set) var lastActive: TimeInterval?
+    private(set) var pausedDuration: TimeInterval = 0
+    private(set) var wasPaused = false
+
+    mutating func markPaused() {
+        wasPaused = true
+    }
+
+    mutating func sample(now: TimeInterval, paused: Bool) -> TimeInterval {
+        guard now.isFinite else { return 0 }
+        if paused {
+            wasPaused = true
+            return (lastActive ?? now) - pausedDuration
+        }
+        if wasPaused, let last = lastActive {
+            pausedDuration += max(0, now - last)
+        }
+        wasPaused = false
+        lastActive = now
+        return now - pausedDuration
+    }
+}
+
+/// Critically damped envelope driving one-way voice cloud flow speed and gentle ripple depth.
+struct VoiceCloudEnvelope {
+    private(set) var energy: Double = 0
+    private(set) var velocity: Double = 0
+    private(set) var drift: Double = 0.5
+    private(set) var ripplePhase: Double = 0
+    private(set) var glazeTravel: Double = 0
+
+    var rippleAmplitude: Double { 0.28 + 0.72 * energy }
+
+    mutating func step(target: Double, dt rawDt: Double) {
+        let dt = min(0.04, max(0, rawDt.isFinite ? rawDt : 0))
+        guard dt > 0 else { return }
+        let clampedTarget = min(1, max(0, target.isFinite ? target : 0))
+        let stiffness = 14.0
+        let damping = 7.6
+        velocity += ((clampedTarget - energy) * stiffness - velocity * damping) * dt
+        energy = min(1, max(0, energy + velocity * dt))
+        drift = (drift + dt * (0.055 + 0.105 * energy)).truncatingRemainder(dividingBy: 1)
+        ripplePhase += dt * (0.55 + 1.45 * energy)
+        glazeTravel = (glazeTravel + dt * (0.16 + 0.22 * energy)).truncatingRemainder(dividingBy: 1)
+    }
+
+    mutating func reset() {
+        energy = 0
+        velocity = 0
+        drift = 0.5
+        ripplePhase = 0
+        glazeTravel = 0
+    }
 }
