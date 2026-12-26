@@ -4741,7 +4741,20 @@ internal class HostConnection(
                 if (interactiveChannel == "ctl" && currentGeneration == generation && incomingMessage != null && browserPreview.consume(incomingMessage)) continue
                 if (interactiveChannel != null && currentGeneration == generation && incomingMessage != null && imageThumbnails.consume(incomingMessage)) continue
                 if (interactiveChannel != null && currentGeneration == generation && incomingMessage != null &&
-                    !incomingMessage.hasUnsupportedProtocolVersion() && remoteDesktop.consumeControlMessage(incomingMessage)) continue
+                    !incomingMessage.hasUnsupportedProtocolVersion()) {
+                    val stageType = (incomingMessage["type"] as? JsonPrimitive)?.contentOrNull
+                    if (stageType == "host.desktop.stage.launcher.state" ||
+                        stageType == "host.desktop.stage.window.action.result" ||
+                        stageType == "host.desktop.stage.text.commit.result" ||
+                        stageType == "host.desktop.stage.menu.state" ||
+                        stageType == "host.desktop.stage.menu.invoke.result" ||
+                        stageType == "host.desktop.stage.event"
+                    ) {
+                        remoteDesktop.consumeStageMessage(stageType, incomingMessage)
+                        continue
+                    }
+                    if (remoteDesktop.consumeControlMessage(incomingMessage)) continue
+                }
                 if (interactiveChannel != null && incomingMessage != null && currentGeneration == generation &&
                     supportedProtocolVersion(incomingMessage["protocolVersion"]) != null) {
                     when ((incomingMessage["type"] as? JsonPrimitive)?.contentOrNull) {
@@ -5071,6 +5084,8 @@ internal class HostConnection(
                     val supportsWorkspace = readyAdmitsSharedWorkspace(incomingMessage)
                     val hostOffersDesktop = (incomingMessage["hostFeatures"] as? JsonArray)?.contains(JsonPrimitive(HOST_FEATURE_REMOTE_DESKTOP)) == true
                     val supportsDesktop = readyAdmitsRemoteDesktop(incomingMessage)
+                    val supportsDesktopStage = readyAdmitsRemoteDesktopStage(incomingMessage)
+                    remoteDesktop.setStageFeatureNegotiated(supportsDesktopStage)
                     val desktopConfirmed = supportsDesktop || !hostOffersDesktop
                     if (supportsDesktop) {
                         negotiatedDesktopGeneration.set(currentGeneration)

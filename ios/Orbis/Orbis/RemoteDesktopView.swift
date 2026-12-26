@@ -89,6 +89,8 @@ private func computeIosFittedDesktopRect(
 struct RemoteDesktopView: View {
     @EnvironmentObject private var store: OrbisStore
     let onBack: () -> Void
+    var onSwitchToChat: (() -> Void)? = nil
+    var isStageForegroundVisible: Bool = true
     var miniWindowOpen: Binding<Bool>? = nil
     var miniWindowContent: (() -> AnyView)? = nil
     var previewMode: Bool = false
@@ -107,6 +109,8 @@ struct RemoteDesktopView: View {
             store: store,
             desktop: previewDesktop ?? store.remoteDesktop,
             onBack: onBack,
+            onSwitchToChat: onSwitchToChat,
+            isStageForegroundVisible: isStageForegroundVisible,
             miniWindowOpen: miniWindowOpen,
             miniWindowContent: miniWindowContent,
             previewMode: previewMode,
@@ -133,6 +137,8 @@ private struct RemoteDesktopSessionContent: View {
     @ObservedObject var store: OrbisStore
     @ObservedObject var desktop: RemoteDesktopController
     let onBack: () -> Void
+    let onSwitchToChat: (() -> Void)?
+    let isStageForegroundVisible: Bool
     let miniWindowOpen: Binding<Bool>?
     let miniWindowContent: (() -> AnyView)?
     let previewMode: Bool
@@ -242,6 +248,8 @@ private struct RemoteDesktopSessionContent: View {
         store: OrbisStore,
         desktop: RemoteDesktopController,
         onBack: @escaping () -> Void,
+        onSwitchToChat: (() -> Void)? = nil,
+        isStageForegroundVisible: Bool = true,
         miniWindowOpen: Binding<Bool>? = nil,
         miniWindowContent: (() -> AnyView)? = nil,
         previewMode: Bool = false,
@@ -257,6 +265,8 @@ private struct RemoteDesktopSessionContent: View {
         self.store = store
         self.desktop = desktop
         self.onBack = onBack
+        self.onSwitchToChat = onSwitchToChat
+        self.isStageForegroundVisible = isStageForegroundVisible
         self.miniWindowOpen = miniWindowOpen
         self.miniWindowContent = miniWindowContent
         self.previewMode = previewMode
@@ -306,7 +316,156 @@ private struct RemoteDesktopSessionContent: View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
         let darkHud = darkHudPalette(for: palette)
         let activePanel: RemoteDesktopInputPanel = (inputPanel == .none && (directKeyboardActive || quickTextFocused)) ? .systemIme : inputPanel
+        let stageActive = desktop.isStageModeActive && !previewMode
 
+        ZStack {
+            if stageActive {
+                StageWorkspaceView(
+                    store: store,
+                    desktop: desktop,
+                    isForegroundVisible: isStageForegroundVisible,
+                    onSwitchToChat: onSwitchToChat ?? leavePage,
+                    onDisconnect: leavePage
+                )
+            } else {
+                legacyDesktopBody(palette: palette, darkHud: darkHud, activePanel: activePanel)
+            }
+        }
+        .onAppear {
+            if !previewMode {
+                desktop.setScreenMounted(true)
+            }
+            if !desktop.isStageModeActive && isStageForegroundVisible && immersiveRequested && !previewMode && !isPadDevice {
+                requestOrientation(.landscape)
+            }
+        }
+        .onChange(of: desktop.isStageModeActive) { _, nextStage in
+            if nextStage {
+                requestOrientation(.allButUpsideDown)
+            } else if isStageForegroundVisible && immersiveRequested && !previewMode && !isPadDevice {
+                requestOrientation(.landscape)
+            }
+        }
+        .onChange(of: isStageForegroundVisible) { _, visible in
+            if !visible {
+                dismissSystemKeyboard()
+                requestOrientation(.allButUpsideDown)
+            } else if !desktop.isStageModeActive && immersiveRequested && !previewMode && !isPadDevice {
+                requestOrientation(.landscape)
+            }
+        }
+        .onChange(of: immersiveRequested) { _, nextImmersive in
+            if !nextImmersive {
+                miniEdgeDockSide = 0
+                if isMiniWindowOpen {
+                    dismissSystemKeyboard()
+                    miniWindowSuspendedForPortrait = true
+                    miniWindowOpen?.wrappedValue = false
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("remote-desktop-view")
+        .orbisBottomSheet(isPresented: $settingsSheetOpen) {
+            settingsSheet(palette: palette)
+                .orbisSheet([.medium, .large])
+        }
+        .photosPicker(
+            isPresented: $photoPickerOpen,
+            selection: $pickedPhotoItems,
+            maxSelectionCount: 16,
+            matching: .images
+        )
+        .onChange(of: pickedPhotoItems) { _, items in
+            guard !items.isEmpty else { return }
+            let capturedMode = pendingFilePasteMode
+            pickedPhotoItems = []
+            handlePickedPhotos(items, pasteMode: capturedMode)
+        }
+        .fileImporter(
+            isPresented: $fileImporterOpen,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            let capturedMode = pendingFilePasteMode
+            switch result {
+            case .success(let urls):
+                handleImportedFileURLs(urls, pasteMode: capturedMode)
+            case .failure:
+                break
+            }
+        }
+        .orbisTaskAfterArrival(id: "\(previewMode)|\(store.selectedHostId ?? "")|\(connected)|\(desktopSupported)|\(scenePhase == .active)") {
+            guard !previewMode else { return }
+            desktop.setScreenMounted(scenePhase == .active)
+            guard connected, desktopSupported, scenePhase == .active else { return }
+            desktop.readState()
+            if desktop.activeSessionId == nil && desktop.endedReason == nil {
+                _ = desktop.startSession()
+            } else if desktop.desiredControlEnabled && !desktop.controlEnabled {
+                desktop.setControlEnabled(true)
+            }
+        }
+        .onChange(of: scenePhase) { _, nextPhase in
+            if nextPhase != .active {
+                hudAutoHideTask?.cancel()
+            }
+            if nextPhase == .active, !desktop.isStageModeActive, isStageForegroundVisible, immersiveRequested, !previewMode, !isPadDevice {
+                requestOrientation(.landscape)
+                DispatchQueue.main.async {
+                    if !desktop.isStageModeActive && isStageForegroundVisible && immersiveRequested && !previewMode && !isPadDevice {
+                        requestOrientation(.landscape)
+                    }
+                }
+            }
+            guard !previewMode else { return }
+            if nextPhase == .background {
+                cancelVoiceSessionAndReceipt()
+                miniEditBarOpen = false
+                inputPanel = .none
+                directKeyboardActive = false
+                quickTextFocused = false
+                composingPreview = ""
+                wheelModeLocked = false
+                desktop.stopSession(sendStop: true, preserveViewOnlyPreference: true)
+            }
+        }
+        .onChange(of: desktop.controlEnabled) { _, next in
+            if !next {
+                cancelVoiceSessionAndReceipt()
+                miniEditBarOpen = false
+                inputPanel = .none
+                directKeyboardActive = false
+                quickTextFocused = false
+                composingPreview = ""
+                wheelModeLocked = false
+            }
+        }
+        .onChange(of: voiceController.errorMessage) { _, err in
+            guard let err, !err.isEmpty else { return }
+            showTransientToast(L10n.tr(err))
+            voiceController.clearError()
+        }
+        .onDisappear {
+            hudAutoHideTask?.cancel()
+            voiceReceiptTask?.cancel()
+            voiceController.cancel()
+            desktop.setVoiceCaptureDucking(false)
+            miniEditBarOpen = false
+            inputPanel = .none
+            directKeyboardActive = false
+            quickTextFocused = false
+            composingPreview = ""
+            wheelModeLocked = false
+            restoreOrientationPreference()
+            if !previewMode {
+                desktop.exitScreen()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func legacyDesktopBody(palette: OrbisPalette, darkHud: OrbisPalette, activePanel: RemoteDesktopInputPanel) -> some View {
         ZStack {
             GeometryReader { geo in
                 let isLandscape = geo.size.width > geo.size.height
@@ -369,7 +528,7 @@ private struct RemoteDesktopSessionContent: View {
 
             // Floating bottom input tray placed OUTSIDE `.ignoresSafeArea(.keyboard)` so it rides
             // cleanly right on top of the iOS soft keyboard while the desktop stage behind never squishes.
-            GeometryReader { fullGeo in
+            GeometryReader { _ in
                 let isImmersive = immersiveRequested
                 if isImmersive && !isMiniWindowOpen && desktop.controlEnabled && activePanel != .none && connected && desktopSupported {
                     VStack(spacing: 0) {
@@ -426,122 +585,6 @@ private struct RemoteDesktopSessionContent: View {
                         miniWindowOpen?.wrappedValue = true
                     }
                 )
-            }
-        }
-        .onAppear {
-            if !previewMode {
-                desktop.setScreenMounted(true)
-            }
-            if immersiveRequested && !previewMode && !isPadDevice {
-                requestOrientation(.landscape)
-            }
-        }
-        .onChange(of: immersiveRequested) { _, nextImmersive in
-            if !nextImmersive {
-                miniEdgeDockSide = 0
-                if isMiniWindowOpen {
-                    dismissSystemKeyboard()
-                    miniWindowSuspendedForPortrait = true
-                    miniWindowOpen?.wrappedValue = false
-                }
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("remote-desktop-view")
-        .orbisBottomSheet(isPresented: $settingsSheetOpen) {
-            settingsSheet(palette: palette)
-                .orbisSheet([.medium, .large])
-        }
-        .photosPicker(
-            isPresented: $photoPickerOpen,
-            selection: $pickedPhotoItems,
-            maxSelectionCount: 16,
-            matching: .images
-        )
-        .onChange(of: pickedPhotoItems) { _, items in
-            guard !items.isEmpty else { return }
-            let capturedMode = pendingFilePasteMode
-            pickedPhotoItems = []
-            handlePickedPhotos(items, pasteMode: capturedMode)
-        }
-        .fileImporter(
-            isPresented: $fileImporterOpen,
-            allowedContentTypes: [.item],
-            allowsMultipleSelection: true
-        ) { result in
-            let capturedMode = pendingFilePasteMode
-            switch result {
-            case .success(let urls):
-                handleImportedFileURLs(urls, pasteMode: capturedMode)
-            case .failure:
-                break
-            }
-        }
-        .orbisTaskAfterArrival(id: "\(previewMode)|\(store.selectedHostId ?? "")|\(connected)|\(desktopSupported)|\(scenePhase == .active)") {
-            guard !previewMode else { return }
-            desktop.setScreenMounted(scenePhase == .active)
-            guard connected, desktopSupported, scenePhase == .active else { return }
-            desktop.readState()
-            if desktop.activeSessionId == nil && desktop.endedReason == nil {
-                _ = desktop.startSession()
-            } else if desktop.desiredControlEnabled && !desktop.controlEnabled {
-                desktop.setControlEnabled(true)
-            }
-        }
-        .onChange(of: scenePhase) { _, nextPhase in
-            if nextPhase != .active {
-                hudAutoHideTask?.cancel()
-            }
-            if nextPhase == .active, immersiveRequested, !previewMode, !isPadDevice {
-                requestOrientation(.landscape)
-                DispatchQueue.main.async {
-                    if immersiveRequested && !previewMode && !isPadDevice {
-                        requestOrientation(.landscape)
-                    }
-                }
-            }
-            guard !previewMode else { return }
-            if nextPhase == .background {
-                cancelVoiceSessionAndReceipt()
-                miniEditBarOpen = false
-                inputPanel = .none
-                directKeyboardActive = false
-                quickTextFocused = false
-                composingPreview = ""
-                wheelModeLocked = false
-                desktop.stopSession(sendStop: true, preserveViewOnlyPreference: true)
-            }
-        }
-        .onChange(of: desktop.controlEnabled) { _, next in
-            if !next {
-                cancelVoiceSessionAndReceipt()
-                miniEditBarOpen = false
-                inputPanel = .none
-                directKeyboardActive = false
-                quickTextFocused = false
-                composingPreview = ""
-                wheelModeLocked = false
-            }
-        }
-        .onChange(of: voiceController.errorMessage) { _, err in
-            guard let err, !err.isEmpty else { return }
-            showTransientToast(L10n.tr(err))
-            voiceController.clearError()
-        }
-        .onDisappear {
-            hudAutoHideTask?.cancel()
-            voiceReceiptTask?.cancel()
-            voiceController.cancel()
-            desktop.setVoiceCaptureDucking(false)
-            miniEditBarOpen = false
-            inputPanel = .none
-            directKeyboardActive = false
-            quickTextFocused = false
-            composingPreview = ""
-            wheelModeLocked = false
-            restoreOrientationPreference()
-            if !previewMode {
-                desktop.exitScreen()
             }
         }
     }
@@ -2220,6 +2263,42 @@ private struct RemoteDesktopSessionContent: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    if desktop.supportsDesktopStage {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(L10n.tr("显示模式"))
+                                .font(.orbisCaption(.semibold))
+                                .foregroundStyle(palette.secondary)
+
+                            HStack(spacing: 8) {
+                                Button {
+                                    OrbisHaptics.selectionChanged()
+                                    settingsSheetOpen = false
+                                    desktop.setStageMode(.stage)
+                                } label: {
+                                    Text(L10n.tr("一窗一屏"))
+                                        .font(.orbisLabel(.semibold))
+                                        .foregroundStyle(desktop.isStageModeActive ? palette.accent : palette.text)
+                                        .frame(maxWidth: .infinity, minHeight: 42)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(NeuButtonStyle(selected: desktop.isStageModeActive, radius: 12))
+
+                                Button {
+                                    OrbisHaptics.selectionChanged()
+                                    settingsSheetOpen = false
+                                    desktop.setStageMode(.desktop)
+                                } label: {
+                                    Text(L10n.tr("完整桌面"))
+                                        .font(.orbisLabel(.semibold))
+                                        .foregroundStyle(!desktop.isStageModeActive ? palette.accent : palette.text)
+                                        .frame(maxWidth: .infinity, minHeight: 42)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(NeuButtonStyle(selected: !desktop.isStageModeActive, radius: 12))
+                            }
+                        }
+                    }
+
                     if let displays = desktop.stateSnapshot?.displays, !displays.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
                             Text(L10n.tr("选择显示器"))
@@ -4530,12 +4609,15 @@ private struct RemoteDesktopDirectImeProxy: UIViewRepresentable {
 
 // MARK: - UIKit Video + Multi-Touch Gesture Canvas
 
-private struct RemoteDesktopCanvasRepresentable: UIViewRepresentable {
+struct RemoteDesktopCanvasRepresentable: UIViewRepresentable {
     @ObservedObject var desktop: RemoteDesktopController
     let isMacHost: Bool
     let wheelModeLocked: Bool
     @Binding var zoomScale: CGFloat
     let resetZoomToken: Int
+    var imePanY: CGFloat = 0
+    var isStageMode: Bool = false
+    var onStageDirectTapNormY: ((Double) -> Void)? = nil
 
     final class Coordinator {
         var parent: RemoteDesktopCanvasRepresentable
@@ -4577,7 +4659,10 @@ private struct RemoteDesktopCanvasRepresentable: UIViewRepresentable {
             cursorShape: desktop.cursorState?.shape,
             cursorVisible: desktop.cursorState?.visible ?? true,
             videoSize: desktop.frameSize,
-            resetZoomToken: resetZoomToken
+            resetZoomToken: resetZoomToken,
+            imePanY: imePanY,
+            isStageMode: isStageMode,
+            onStageDirectTapNormY: onStageDirectTapNormY
         )
     }
 
@@ -4612,6 +4697,10 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
 
     private var scale: CGFloat = 1.0
     private var translation: CGPoint = .zero
+    private var imePanY: CGFloat = 0
+    private var isStageMode = false
+    private var onStageDirectTapNormY: ((Double) -> Void)?
+    private var scrollSentBegan = false
     private var pinchAnchorInContent: CGPoint = .zero
     private var isPinching = false
 
@@ -4822,8 +4911,11 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        scrollFlingTask?.cancel()
-        scrollFlingTask = nil
+        if scrollFlingTask != nil {
+            scrollFlingTask?.cancel()
+            scrollFlingTask = nil
+            controller?.sendTrackpadScroll(deltaX: 0, deltaY: 0, scrollPhase: .cancelled)
+        }
         super.touchesBegan(touches, with: event)
     }
 
@@ -4839,7 +4931,10 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         cursorShape: RemoteDesktopCursorShape?,
         cursorVisible: Bool,
         videoSize: CGSize,
-        resetZoomToken: Int
+        resetZoomToken: Int,
+        imePanY: CGFloat = 0,
+        isStageMode: Bool = false,
+        onStageDirectTapNormY: ((Double) -> Void)? = nil
     ) {
         if self.controller !== controller
             || frameObserverToken == nil
@@ -4868,6 +4963,23 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         self.cursorNormX = cursorNormX
         self.cursorNormY = cursorNormY
         self.cursorVisible = cursorVisible
+        self.isStageMode = isStageMode
+        self.onStageDirectTapNormY = onStageDirectTapNormY
+
+        let nextImePanY = imePanY.isFinite ? min(0, imePanY) : 0
+        if abs(self.imePanY - nextImePanY) > 0.25 {
+            self.imePanY = nextImePanY
+            UIView.animate(
+                withDuration: 0.22,
+                delay: 0,
+                usingSpringWithDamping: 0.88,
+                initialSpringVelocity: 0.2,
+                options: [.beginFromCurrentState, .allowUserInteraction]
+            ) {
+                self.applyViewportTransform()
+                self.updateCursorOverlayPosition()
+            }
+        }
 
         if videoSize.width > 0 && videoSize.height > 0 && self.videoSize != videoSize {
             self.videoSize = videoSize
@@ -5045,15 +5157,17 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func applyViewportTransform() {
-        let transform = CGAffineTransform(translationX: translation.x, y: translation.y)
+        let effectiveY = translation.y + imePanY
+        let transform = CGAffineTransform(translationX: translation.x, y: effectiveY)
             .scaledBy(x: scale, y: scale)
         contentContainer.transform = transform
     }
 
     private func viewPointToContentPoint(_ pointInSelf: CGPoint) -> CGPoint {
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let effectiveY = translation.y + imePanY
         let dx = (pointInSelf.x - center.x - translation.x) / max(1.0, scale)
-        let dy = (pointInSelf.y - center.y - translation.y) / max(1.0, scale)
+        let dy = (pointInSelf.y - center.y - effectiveY) / max(1.0, scale)
         return CGPoint(x: center.x + dx, y: center.y + dy)
     }
 
@@ -5101,7 +5215,12 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         (isMacHost ? 36.0 : -120.0) / 18.0
     }
 
-    private func emitAccumulatedScroll(dxPts: CGFloat, dyPts: CGFloat, flushRemainder: Bool = false) {
+    private func emitAccumulatedScroll(
+        dxPts: CGFloat,
+        dyPts: CGFloat,
+        phase: StageScrollPhase? = nil,
+        flushRemainder: Bool = false
+    ) {
         guard controlEnabled else { return }
         pendingScrollX += Double(dxPts) * wheelGainX
         pendingScrollY += Double(dyPts) * wheelGainY
@@ -5110,10 +5229,17 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         if sendX != 0 || sendY != 0 {
             pendingScrollX -= Double(sendX)
             pendingScrollY -= Double(sendY)
-            controller?.sendTrackpadScroll(deltaX: Double(sendX), deltaY: Double(sendY))
+            let resolvedPhase: StageScrollPhase = phase ?? (scrollSentBegan ? .changed : .began)
+            if resolvedPhase == .began {
+                scrollSentBegan = true
+            }
+            controller?.sendTrackpadScroll(deltaX: Double(sendX), deltaY: Double(sendY), scrollPhase: resolvedPhase)
         } else if flushRemainder {
             pendingScrollX = 0
             pendingScrollY = 0
+            if let phase, (phase == .ended || phase == .cancelled), scrollSentBegan {
+                controller?.sendTrackpadScroll(deltaX: 0, deltaY: 0, scrollPhase: phase)
+            }
         }
     }
 
@@ -5128,6 +5254,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             var vy = Double(velocityPtsPerSec.y) * 0.016
             var remX = 0.0
             var remY = 0.0
+            var sentMomentum = false
             while !Task.isCancelled, let self, self.controlEnabled, hypot(vx, vy) >= 0.9 {
                 try? await Task.sleep(for: .milliseconds(16))
                 guard !Task.isCancelled else { break }
@@ -5138,11 +5265,16 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                 if sx != 0 || sy != 0 {
                     remX -= Double(sx)
                     remY -= Double(sy)
-                    self.controller?.sendTrackpadScroll(deltaX: Double(sx), deltaY: Double(sy))
+                    sentMomentum = true
+                    self.controller?.sendTrackpadScroll(deltaX: Double(sx), deltaY: Double(sy), scrollPhase: .momentum)
                 }
                 vx *= 0.88
                 vy *= 0.88
             }
+            if !Task.isCancelled, sentMomentum, let self, self.controlEnabled {
+                self.controller?.sendTrackpadScroll(deltaX: 0, deltaY: 0, scrollPhase: .ended)
+            }
+            self?.scrollFlingTask = nil
         }
     }
 
@@ -5199,6 +5331,8 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             switch recognizer.state {
             case .began:
                 scrollFlingTask?.cancel()
+                scrollFlingTask = nil
+                scrollSentBegan = false
                 pendingScrollX = 0
                 pendingScrollY = 0
                 lastPanPoint = loc
@@ -5208,9 +5342,12 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                 lastPanPoint = loc
                 emitAccumulatedScroll(dxPts: dx, dyPts: dy)
             case .ended:
-                emitAccumulatedScroll(dxPts: 0, dyPts: 0, flushRemainder: true)
+                emitAccumulatedScroll(dxPts: 0, dyPts: 0, phase: .ended, flushRemainder: true)
+                scrollSentBegan = false
                 startScrollInertia(velocityPtsPerSec: recognizer.velocity(in: self))
             case .cancelled, .failed:
+                emitAccumulatedScroll(dxPts: 0, dyPts: 0, phase: .cancelled, flushRemainder: true)
+                scrollSentBegan = false
                 pendingScrollX = 0
                 pendingScrollY = 0
             default:
@@ -5300,6 +5437,8 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         switch recognizer.state {
         case .began:
             scrollFlingTask?.cancel()
+            scrollFlingTask = nil
+            scrollSentBegan = false
             pendingScrollX = 0
             pendingScrollY = 0
             lastTwoFingerPoint = loc
@@ -5317,10 +5456,16 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                 applyViewportTransform()
             }
         case .ended:
-            guard !isPinching, controlEnabled else { return }
-            emitAccumulatedScroll(dxPts: 0, dyPts: 0, flushRemainder: true)
+            guard !isPinching, controlEnabled else {
+                scrollSentBegan = false
+                return
+            }
+            emitAccumulatedScroll(dxPts: 0, dyPts: 0, phase: .ended, flushRemainder: true)
+            scrollSentBegan = false
             startScrollInertia(velocityPtsPerSec: recognizer.velocity(in: self))
         case .cancelled, .failed:
+            emitAccumulatedScroll(dxPts: 0, dyPts: 0, phase: .cancelled, flushRemainder: true)
+            scrollSentBegan = false
             pendingScrollX = 0
             pendingScrollY = 0
         default:
@@ -5345,10 +5490,12 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
 
         switch pointerMode {
         case .trackpad:
+            onStageDirectTapNormY?(cursorNormY)
             controller?.sendTrackpadClick(button: "left", doubleClick: isDouble)
         case .direct:
             let contentPoint = viewPointToContentPoint(loc)
             guard let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) else { return }
+            onStageDirectTapNormY?(norm.normY)
             controller?.sendDirectTap(normX: norm.normX, normY: norm.normY, button: "left", doubleClick: isDouble)
         }
     }

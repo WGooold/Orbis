@@ -1,0 +1,371 @@
+import AppKit
+import CoreGraphics
+import Darwin
+import Foundation
+import ObjectiveC
+
+// MARK: - Dynamic Objective-C Bridge for Private CGVirtualDisplay API
+
+enum StageObjC {
+    static let send = dlsym(dlopen(nil, RTLD_LAZY), "objc_msgSend")
+
+    static func method<T>(_ receiver: AnyObject, _ name: String, _: T.Type) -> (T, Selector)? {
+        let selector = NSSelectorFromString(name)
+        guard let send, class_respondsToSelector(object_getClass(receiver), selector) else {
+            return nil
+        }
+        return (unsafeBitCast(send, to: T.self), selector)
+    }
+
+    static func allocate(_ name: String) -> UnsafeMutableRawPointer? {
+        guard let cls = NSClassFromString(name),
+              let (call, sel) = method(cls as AnyObject, "alloc", (@convention(c) (AnyObject, Selector) -> UnsafeMutableRawPointer?).self) else {
+            return nil
+        }
+        return call(cls as AnyObject, sel)
+    }
+
+    static func make(_ name: String, initializer: String = "init", argument: AnyObject? = nil) -> NSObject? {
+        guard let ptr = allocate(name) else { return nil }
+        let owned = Unmanaged<NSObject>.fromOpaque(ptr)
+        let receiver = owned.takeUnretainedValue()
+        let result: UnsafeMutableRawPointer?
+        if let argument {
+            guard let (call, sel) = method(
+                receiver,
+                initializer,
+                (@convention(c) (UnsafeMutableRawPointer, Selector, AnyObject) -> UnsafeMutableRawPointer?).self
+            ) else {
+                owned.release()
+                return nil
+            }
+            result = call(ptr, sel, argument)
+        } else {
+            guard let (call, sel) = method(
+                receiver,
+                initializer,
+                (@convention(c) (UnsafeMutableRawPointer, Selector) -> UnsafeMutableRawPointer?).self
+            ) else {
+                owned.release()
+                return nil
+            }
+            result = call(ptr, sel)
+        }
+        return result.map { Unmanaged<NSObject>.fromOpaque($0).takeRetainedValue() }
+    }
+
+    static func mode(width: UInt, height: UInt, refreshRate: Double) -> NSObject? {
+        guard let ptr = allocate("CGVirtualDisplayMode") else { return nil }
+        let owned = Unmanaged<NSObject>.fromOpaque(ptr)
+        guard let (call, sel) = method(
+            owned.takeUnretainedValue(),
+            "initWithWidth:height:refreshRate:",
+            (@convention(c) (UnsafeMutableRawPointer, Selector, UInt, UInt, Double) -> UnsafeMutableRawPointer?).self
+        ) else {
+            owned.release()
+            return nil
+        }
+        return call(ptr, sel, width, height, refreshRate).map { Unmanaged<NSObject>.fromOpaque($0).takeRetainedValue() }
+    }
+
+    static func set(_ object: NSObject, _ key: String, _ value: UInt32) -> Bool {
+        guard let (call, sel) = method(object, key, (@convention(c) (AnyObject, Selector, UInt32) -> Void).self) else {
+            return false
+        }
+        call(object, sel, value)
+        return true
+    }
+
+    static func set(_ object: NSObject, _ key: String, _ value: AnyObject) -> Bool {
+        guard let (call, sel) = method(object, key, (@convention(c) (AnyObject, Selector, AnyObject) -> Void).self) else {
+            return false
+        }
+        call(object, sel, value)
+        return true
+    }
+
+    static func setCGSize(_ object: NSObject, _ key: String, _ value: CGSize) -> Bool {
+        guard let (call, sel) = method(object, key, (@convention(c) (AnyObject, Selector, CGSize) -> Void).self) else {
+            return false
+        }
+        call(object, sel, value)
+        return true
+    }
+
+    static func setPoint(_ object: NSObject, _ key: String, _ value: CGPoint) -> Bool {
+        guard let (call, sel) = method(object, key, (@convention(c) (AnyObject, Selector, CGPoint) -> Void).self) else {
+            return false
+        }
+        call(object, sel, value)
+        return true
+    }
+}
+
+// MARK: - Geometry Helpers & ADR-0139 §4.1 Proportional Fit Formula
+
+func stageValidFrame(_ rect: CGRect) -> Bool {
+    rect.origin.x.isFinite &&
+        rect.origin.y.isFinite &&
+        rect.size.width.isFinite &&
+        rect.size.height.isFinite &&
+        rect.size.width >= 1.0 &&
+        rect.size.height >= 1.0
+}
+
+func stageSameFrame(_ a: CGRect, _ b: CGRect, tolerance: CGFloat = 1.0) -> Bool {
+    abs(a.minX - b.minX) <= tolerance &&
+        abs(a.minY - b.minY) <= tolerance &&
+        abs(a.maxX - b.maxX) <= tolerance &&
+        abs(a.maxY - b.maxY) <= tolerance
+}
+
+struct StageWindowGeometry: Equatable {
+    let frame: CGRect
+    var panel: CGRect? = nil
+
+    var visible: CGRect {
+        panel.map { frame.union($0) } ?? frame
+    }
+
+    func matches(_ other: StageWindowGeometry) -> Bool {
+        guard stageSameFrame(frame, other.frame) else { return false }
+        if let p = panel, let op = other.panel {
+            return stageSameFrame(p, op)
+        }
+        return panel == nil && other.panel == nil
+    }
+}
+
+/// Global top-left CG coordinates for a Stage virtual display and its usable work area.
+struct StageDisplayArea: Equatable {
+    let bounds: CGRect
+    let usable: CGRect
+
+    init?(bounds: CGRect, local: CGRect) {
+        guard stageValidFrame(bounds),
+              stageValidFrame(local),
+              CGRect(origin: .zero, size: bounds.size).contains(local) else {
+            return nil
+        }
+        self.bounds = bounds
+        self.usable = local.offsetBy(dx: bounds.minX, dy: bounds.minY)
+    }
+
+    init?(_ display: StageDisplay) {
+        self.init(bounds: CGDisplayBounds(display.id), local: display.usableArea)
+    }
+
+    /// Translates a global rect inside `usable` into display-local coordinates.
+    func localCrop(_ global: CGRect) -> CGRect? {
+        guard stageValidFrame(global), usable.contains(global) else { return nil }
+        return global.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
+    }
+
+    /// Intersects a global rect with `bounds` and translates to display-local coordinates.
+    func clampedLocalCrop(_ global: CGRect) -> CGRect? {
+        let clipped = global.intersection(bounds)
+        guard !clipped.isNull, stageValidFrame(clipped) else { return nil }
+        return clipped.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
+    }
+}
+
+/// ADR-0139 §4.1 proportional fit formula:
+/// `kNeed = max(1, Mw/Vw, Mh/Vh)`, `kCap = min(Dw/Vw, Dh/Vh)`, `factor = min(kNeed, kCap)`.
+func stageFitFrame(viewport: CGSize, in usable: CGRect, after measured: StageWindowGeometry? = nil) -> CGRect {
+    guard viewport.width > 0, viewport.height > 0, usable.width > 0, usable.height > 0 else {
+        return usable
+    }
+    let minimum = measured?.visible.size ?? .zero
+    let kNeed = max(1.0, minimum.width / viewport.width, minimum.height / viewport.height)
+    let kCap = min(usable.width / viewport.width, usable.height / viewport.height)
+    let factor = min(kNeed, kCap)
+    let width = max(1.0, (viewport.width * factor).rounded())
+    let height = max(1.0, (viewport.height * factor).rounded())
+    var origin = usable.origin
+    if let measured {
+        let overhangX = max(0.0, measured.frame.minX - measured.visible.minX)
+        let overhangY = max(0.0, measured.frame.minY - measured.visible.minY)
+        origin.x += min(max(0.0, usable.width - width), overhangX)
+        origin.y += min(max(0.0, usable.height - height), overhangY)
+    }
+    return CGRect(x: origin.x, y: origin.y, width: width, height: height)
+}
+
+// MARK: - Square HiDPI Virtual Display (`CGVirtualDisplay`)
+
+struct StageDisplay {
+    private static let callbackQueue = DispatchQueue(label: "com.orbis.desktop.stage.vdisplay", qos: .userInitiated)
+    static let vendor: UInt32 = 0x4F52
+    private static let primaryLogicalSide = 2560
+    private static let fallbackLogicalSide = 2048
+    private static let lastGoodSerialKey = "StageDisplayLastGoodSerial"
+
+    let object: NSObject
+    let id: CGDirectDisplayID
+    let serial: UInt32
+    let hiDPI: Bool
+    let logicalSide: Int
+
+    static func active(_ id: CGDirectDisplayID) -> Bool {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+        var count: UInt32 = 0
+        return CGGetActiveDisplayList(32, &ids, &count) == .success && ids.prefix(Int(count)).contains(id)
+    }
+
+    var isReady: Bool {
+        guard id != CGMainDisplayID(),
+              Self.active(id),
+              CGDisplayIsInMirrorSet(id) == 0,
+              CGDisplayVendorNumber(id) == Self.vendor,
+              CGDisplaySerialNumber(id) == serial,
+              let mode = CGDisplayCopyDisplayMode(id) else {
+            return false
+        }
+        let pixels = logicalSide * (hiDPI ? 2 : 1)
+        return mode.width == logicalSide &&
+            mode.height == logicalSide &&
+            mode.pixelWidth == pixels &&
+            mode.pixelHeight == pixels &&
+            CGDisplayBounds(id).size == CGSize(width: logicalSide, height: logicalSide)
+    }
+
+    /// Converts AppKit bottom-left screen `frame` & `visibleFrame` into CG top-left local work area,
+    /// always reserving at least a 32pt bottom Dock buffer.
+    static func workArea(frame: CGRect, visible: CGRect) -> CGRect {
+        let available = visible.intersection(frame)
+        guard !available.isEmpty else { return .zero }
+        let top = (frame.maxY - available.maxY).rounded(.up)
+        let bottom = max(32.0, (available.minY - frame.minY).rounded(.up))
+        let x = (available.minX - frame.minX).rounded(.up)
+        let w = available.width.rounded(.down)
+        let h = max(0.0, frame.height - top - bottom)
+        return CGRect(x: x, y: top, width: w, height: h)
+    }
+
+    var usableArea: CGRect {
+        guard isReady else { return .zero }
+        return runOnMainSync {
+            guard let screen = NSScreen.screens.first(where: {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
+            }), screen.frame.size == CGDisplayBounds(id).size else {
+                return .zero
+            }
+            return Self.workArea(frame: screen.frame, visible: screen.visibleFrame)
+        }
+    }
+
+    private func apply(width: Int, height: Int) -> Bool {
+        runOnMainSync {
+            guard let settings = StageObjC.make("CGVirtualDisplaySettings"),
+                  let mode = StageObjC.mode(width: UInt(width), height: UInt(height), refreshRate: 60.0),
+                  StageObjC.set(settings, "setHiDPI:", UInt32(hiDPI ? 1 : 0)),
+                  StageObjC.set(settings, "setModes:", [mode] as NSArray),
+                  let (applyFn, sel) = StageObjC.method(
+                      object,
+                      "applySettings:",
+                      (@convention(c) (AnyObject, Selector, AnyObject) -> Bool).self
+                  ) else {
+                return false
+            }
+            return applyFn(object, sel, settings)
+        }
+    }
+
+    private static func make(logicalSide: Int, hiDPI: Bool, serial: UInt32) -> StageDisplay? {
+        runOnMainSync {
+            let maxPixels = UInt32(logicalSide * (hiDPI ? 2 : 1))
+            let terminated: @convention(block) (AnyObject?, AnyObject?) -> Void = { _, _ in }
+            guard let descriptor = StageObjC.make("CGVirtualDisplayDescriptor"),
+                  StageObjC.set(descriptor, "setName:", "Orbis Stage" as NSString),
+                  StageObjC.set(descriptor, "setQueue:", callbackQueue),
+                  StageObjC.set(descriptor, "setTerminationHandler:", terminated as AnyObject),
+                  StageObjC.set(descriptor, "setSerialNum:", serial),
+                  StageObjC.set(descriptor, "setMaxPixelsWide:", maxPixels),
+                  StageObjC.set(descriptor, "setMaxPixelsHigh:", maxPixels),
+                  StageObjC.set(descriptor, "setVendorID:", vendor),
+                  StageObjC.set(descriptor, "setProductID:", UInt32(1)),
+                  StageObjC.setCGSize(descriptor, "setSizeInMillimeters:", CGSize(width: 560, height: 560)),
+                  StageObjC.setPoint(descriptor, "setRedPrimary:", CGPoint(x: 0.640, y: 0.330)),
+                  StageObjC.setPoint(descriptor, "setGreenPrimary:", CGPoint(x: 0.300, y: 0.600)),
+                  StageObjC.setPoint(descriptor, "setBluePrimary:", CGPoint(x: 0.150, y: 0.060)),
+                  StageObjC.setPoint(descriptor, "setWhitePoint:", CGPoint(x: 0.3127, y: 0.3290)),
+                  let display = StageObjC.make("CGVirtualDisplay", initializer: "initWithDescriptor:", argument: descriptor),
+                  let (getID, idSel) = StageObjC.method(
+                      display,
+                      "displayID",
+                      (@convention(c) (AnyObject, Selector) -> UInt32).self
+                  ) else {
+                return nil
+            }
+            let did = getID(display, idSel)
+            guard did != kCGNullDirectDisplay else { return nil }
+            return StageDisplay(object: display, id: did, serial: serial, hiDPI: hiDPI, logicalSide: logicalSide)
+        }
+    }
+
+    private static func attemptSide(
+        logicalSide: Int,
+        hiDPI: Bool,
+        serial: UInt32,
+        deadline: UInt64
+    ) -> StageDisplay? {
+        guard let candidate = make(logicalSide: logicalSide, hiDPI: hiDPI, serial: serial) else {
+            return nil
+        }
+        // Kickstart WindowServer HiDPI backing scale via a tiny mode nudge when hiDPI is requested.
+        if candidate.hiDPI && candidate.apply(width: logicalSide - 2, height: logicalSide) {
+            let probeEnd = min(deadline, monotonicMillis() + 300)
+            while monotonicMillis() < probeEnd {
+                if let mode = CGDisplayCopyDisplayMode(candidate.id),
+                   mode.width == logicalSide - 2 || mode.width == (logicalSide - 2) * 2 {
+                    break
+                }
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+        }
+        guard candidate.apply(width: logicalSide, height: logicalSide) else {
+            return nil
+        }
+        let end = min(deadline, monotonicMillis() + 1_600)
+        while monotonicMillis() < end {
+            if !candidate.usableArea.isEmpty {
+                return candidate
+            }
+            Thread.sleep(forTimeInterval: 0.025)
+        }
+        return nil
+    }
+
+    static func create(scale: Double, excluding used: Set<UInt32> = []) -> StageDisplay? {
+        guard !Thread.isMainThread else { return nil }
+        guard NSClassFromString("CGVirtualDisplay") != nil else { return nil }
+
+        var taken = used
+        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(32, &ids, &count) == .success else { return nil }
+        for id in ids.prefix(Int(count)) where CGDisplayVendorNumber(id) == vendor {
+            taken.insert(CGDisplaySerialNumber(id))
+        }
+
+        let hiDPI = scale >= 1.25
+        let deadline = monotonicMillis() + 4_500
+        let last = UInt32(clamping: UserDefaults.standard.integer(forKey: lastGoodSerialKey))
+        let order = (UInt32(1)...4).sorted { ($0 == last ? 0 : $0) < ($1 == last ? 0 : $1) }
+        let candidateSides = [primaryLogicalSide, fallbackLogicalSide]
+
+        for serial in order where !taken.contains(serial) {
+            if monotonicMillis() >= deadline { break }
+            for logicalSide in candidateSides {
+                if monotonicMillis() >= deadline { break }
+                if let created = attemptSide(logicalSide: logicalSide, hiDPI: hiDPI, serial: serial, deadline: deadline) {
+                    if serial != last {
+                        UserDefaults.standard.set(Int(serial), forKey: lastGoodSerialKey)
+                    }
+                    return created
+                }
+            }
+        }
+        return nil
+    }
+}

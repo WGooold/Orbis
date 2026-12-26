@@ -107,6 +107,10 @@
 		A00100010000000000000902 /* ResourceManagerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000902 /* ResourceManagerView.swift */; };
 		A00100010000000000000911 /* RemoteDesktop.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000911 /* RemoteDesktop.swift */; };
 		A00100010000000000000912 /* RemoteDesktopView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000912 /* RemoteDesktopView.swift */; };
+		D13900010000000000000001 /* StageModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = D13910010000000000000001 /* StageModels.swift */; };
+		D13900010000000000000002 /* StageTextComposition.swift in Sources */ = {isa = PBXBuildFile; fileRef = D13910010000000000000002 /* StageTextComposition.swift */; };
+		D13900010000000000000003 /* StageWorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D13910010000000000000003 /* StageWorkspaceView.swift */; };
+		D13900010000000000000004 /* StageLauncherView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D13910010000000000000004 /* StageLauncherView.swift */; };
 		A00100010000000000000913 /* SessionP2PTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000913 /* SessionP2PTransport.swift */; };
 		A00100010000000000000903 /* HostBot.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000903 /* HostBot.swift */; };
 		A00100010000000000000904 /* OrbisBotViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000904 /* OrbisBotViews.swift */; };
@@ -240,6 +244,10 @@
 		A00110010000000000000902 /* ResourceManagerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResourceManagerView.swift; sourceTree = "<group>"; };
 		A00110010000000000000911 /* RemoteDesktop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteDesktop.swift; sourceTree = "<group>"; };
 		A00110010000000000000912 /* RemoteDesktopView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteDesktopView.swift; sourceTree = "<group>"; };
+		D13910010000000000000001 /* StageModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageModels.swift; sourceTree = "<group>"; };
+		D13910010000000000000002 /* StageTextComposition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageTextComposition.swift; sourceTree = "<group>"; };
+		D13910010000000000000003 /* StageWorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageWorkspaceView.swift; sourceTree = "<group>"; };
+		D13910010000000000000004 /* StageLauncherView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageLauncherView.swift; sourceTree = "<group>"; };
 		A00110010000000000000913 /* SessionP2PTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionP2PTransport.swift; sourceTree = "<group>"; };
 		A00110010000000000000903 /* HostBot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostBot.swift; sourceTree = "<group>"; };
 		A00110010000000000000904 /* OrbisBotViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrbisBotViews.swift; sourceTree = "<group>"; };
@@ -390,6 +398,10 @@
 				A00110010000000000000902 /* ResourceManagerView.swift */,
 				A00110010000000000000911 /* RemoteDesktop.swift */,
 				A00110010000000000000912 /* RemoteDesktopView.swift */,
+				D13910010000000000000001 /* StageModels.swift */,
+				D13910010000000000000002 /* StageTextComposition.swift */,
+				D13910010000000000000003 /* StageWorkspaceView.swift */,
+				D13910010000000000000004 /* StageLauncherView.swift */,
 				A00110010000000000000913 /* SessionP2PTransport.swift */,
 				A00110010000000000000903 /* HostBot.swift */,
 				A00110010000000000000904 /* OrbisBotViews.swift */,
@@ -658,6 +670,10 @@
 				A00100010000000000000902 /* ResourceManagerView.swift in Sources */,
 				A00100010000000000000911 /* RemoteDesktop.swift in Sources */,
 				A00100010000000000000912 /* RemoteDesktopView.swift in Sources */,
+				D13900010000000000000001 /* StageModels.swift in Sources */,
+				D13900010000000000000002 /* StageTextComposition.swift in Sources */,
+				D13900010000000000000003 /* StageWorkspaceView.swift in Sources */,
+				D13900010000000000000004 /* StageLauncherView.swift in Sources */,
 				A00100010000000000000913 /* SessionP2PTransport.swift in Sources */,
 				A00100010000000000000903 /* HostBot.swift in Sources */,
 				A00100010000000000000904 /* OrbisBotViews.swift in Sources */,

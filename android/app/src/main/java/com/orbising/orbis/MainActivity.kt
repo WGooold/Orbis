@@ -150,6 +150,7 @@ import androidx.compose.material3.Text
 import com.orbising.orbis.RemoteTopAppBar as TopAppBar
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.CompositionLocalProvider
@@ -188,6 +189,7 @@ import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -434,6 +436,7 @@ internal fun RemoteApp(
     var allDownloadsOpen by rememberSaveable { mutableStateOf(false) }
     var resourcesOpen by rememberSaveable { mutableStateOf(false) }
     var remoteDesktopOpen by rememberSaveable { mutableStateOf(false) }
+    var remoteDesktopSuspendedToChat by rememberSaveable { mutableStateOf(false) }
     var remoteDesktopImmersive by rememberSaveable { mutableStateOf(true) }
     var remoteDesktopMiniWindowOpen by rememberSaveable { mutableStateOf(false) }
     var remoteDesktopMiniWindowSuspended by rememberSaveable { mutableStateOf(false) }
@@ -443,12 +446,13 @@ internal fun RemoteApp(
     var homeTab by rememberSaveable { mutableStateOf(if (effectiveBotMode) HomeTab.Bot else HomeTab.Chat) }
     LaunchedEffect(remoteDesktopOpen) {
         if (!remoteDesktopOpen) {
+            if (remoteDesktopSuspendedToChat) remoteDesktopSuspendedToChat = false
             if (remoteDesktopMiniWindowOpen) remoteDesktopMiniWindowOpen = false
             if (remoteDesktopMiniWindowSuspended) remoteDesktopMiniWindowSuspended = false
             if (!remoteDesktopImmersive) remoteDesktopImmersive = true
         }
     }
-    val activeRemoteDesktopMiniWindow = remoteDesktopOpen && remoteDesktopImmersive && remoteDesktopMiniWindowOpen
+    val activeRemoteDesktopMiniWindow = remoteDesktopOpen && !remoteDesktopSuspendedToChat && remoteDesktopImmersive && remoteDesktopMiniWindowOpen
     val permanentDirectory = !activeRemoteDesktopMiniWindow &&
         androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 600
     // The inline draft owns visibility separately from an optional directory shortcut preset.
@@ -553,7 +557,7 @@ internal fun RemoteApp(
             switchRootTab(HomeTab.Bot)
         }
     }
-    val remoteDesktopBlocksWorkspace = remoteDesktopOpen && !activeRemoteDesktopMiniWindow
+    val remoteDesktopBlocksWorkspace = remoteDesktopOpen && !remoteDesktopSuspendedToChat && !activeRemoteDesktopMiniWindow
     val hasPendingSessionActivation = state.sessionActivateRequests.isNotEmpty() || state.activatedSessionToOpen != null
     LaunchedEffect(homeTab, effectiveBotMode, activeBotRuntime?.runtimeId, state.selectedRuntimeId, state.selectedOfflineSessionId, viewingBotWorkerOverlay, hasPendingSessionActivation, addingHost, allDownloadsOpen, resourcesOpen, remoteDesktopBlocksWorkspace, sessionsOverlayOpen, providersOverlayOpen, settingsOverlayOpen) {
         if (viewingBotWorkerOverlay && !shouldRetainBotWorkerOverlay(
@@ -626,11 +630,17 @@ internal fun RemoteApp(
         if (compactDrawerState.isOpen) {
             rootScope.launch { compactDrawerState.close() }
         }
+        if (remoteDesktopOpen && remoteDesktopSuspendedToChat) {
+            remoteDesktopSuspendedToChat = false
+            return
+        }
+        val stageWillBeActive = model.remoteDesktopFor(state.hostId)?.uiState?.value?.isStageModeActive == true
         val inTinyMultiWindow = rootHostActivity?.isInMultiWindowMode == true &&
             rootConfig.screenWidthDp < 460 && rootConfig.screenHeightDp < 520
         remoteDesktopImmersive = true
         remoteDesktopMiniWindowSuspended = false
-        remoteDesktopMiniWindowOpen = fromChat && !inTinyMultiWindow
+        remoteDesktopSuspendedToChat = false
+        remoteDesktopMiniWindowOpen = fromChat && !inTinyMultiWindow && !stageWillBeActive
         remoteDesktopOpen = true
     }
     val runtimeListStateHolder = rememberSaveableStateHolder()
@@ -852,15 +862,22 @@ internal fun RemoteApp(
         sessionsOverlayOpen = sessionsOverlayOpen,
         providersOverlayOpen = providersOverlayOpen,
         settingsOverlayOpen = settingsOverlayOpen,
-        remoteDesktopOpen = remoteDesktopOpen,
+        remoteDesktopOpen = remoteDesktopOpen && !remoteDesktopSuspendedToChat,
     )
     val basePage = overlayLayers.base
     val topPage = overlayLayers.top
     val overlayPage = overlayLayers.overlay
     val page = overlayLayers.active
-    val remoteDesktopDarkStage = page == HomeOverlay.RemoteDesktop && remoteDesktopImmersive
+    val activeDesktopController = model.remoteDesktopFor(state.hostId)
+    val activeDesktopUi by (activeDesktopController?.uiState?.collectAsState() ?: remember { mutableStateOf(RemoteDesktopUiState()) })
+    val remoteDesktopDarkStage = page == HomeOverlay.RemoteDesktop && (remoteDesktopImmersive || activeDesktopUi.isStageModeActive)
     OrbisSystemBars(
-        surface = if (remoteDesktopDarkStage) androidx.compose.ui.graphics.Color(0xFF0D1016) else MaterialTheme.colorScheme.surface,
+        surface = if (remoteDesktopDarkStage) {
+            if (activeDesktopUi.isStageModeActive) androidx.compose.ui.graphics.Color(0xFF050506)
+            else androidx.compose.ui.graphics.Color(0xFF0D1016)
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
         darkTheme = if (remoteDesktopDarkStage) true else LocalOrbisDarkTheme.current,
     )
     when {
@@ -1078,82 +1095,128 @@ internal fun RemoteApp(
                                 latestWorkspaceTree()
                             }
                         }
-                        // Three fixed page layers keep primary overlays (Sessions / Providers / Settings) and
-                        // detail pages (Chat / Downloads / Resources) mounted alive under RemoteDesktop, and
-                        // move the live full-featured Orbis workspace seamlessly into the floating mini-window
-                        // when `remoteDesktopMiniWindowOpen` is active without losing scroll or draft state.
-                        OrbisPageHost(
-                            onBack = {
-                                if (miniWindowHostedInRemoteDesktop) {
-                                    remoteDesktopMiniWindowSuspended = false
-                                    remoteDesktopMiniWindowOpen = false
-                                } else {
-                                    remoteDesktopMiniWindowSuspended = false
-                                    remoteDesktopMiniWindowOpen = false
-                                    remoteDesktopOpen = false
-                                }
-                            },
-                            open = overlayPage != null,
-                            contentKey = overlayPage,
-                            canNavigateBack = !miniWindowHostedInRemoteDesktop,
-                            animateEnter = true,
-                            underlay = {
+                        // Keep RemoteDesktop / Stage mounted in a fixed composition slot while `remoteDesktopOpen`
+                        // is true so switching between Stage and Chat (`remoteDesktopSuspendedToChat`) swaps pages
+                        // cleanly without tearing down the live desktop session, decoder, or video surface (ADR-0139 SC-08).
+                        val desktopVisible = overlayPage == HomeOverlay.RemoteDesktop
+                        BackHandler(enabled = desktopVisible && !miniWindowHostedInRemoteDesktop) {
+                            remoteDesktopMiniWindowSuspended = false
+                            remoteDesktopMiniWindowOpen = false
+                            remoteDesktopSuspendedToChat = false
+                            remoteDesktopOpen = false
+                        }
+                        Box(Modifier.fillMaxSize()) {
+                            Box(
+                                Modifier
+                                    .fillMaxSize()
+                                    .zIndex(if (desktopVisible) 0f else 1f),
+                            ) {
                                 if (!miniWindowHostedInRemoteDesktop) {
                                     movableWorkspaceTree()
-                                } else {
-                                    Box(Modifier.fillMaxSize())
                                 }
-                            },
-                        ) {
-                            when (overlayPage) {
-                                HomeOverlay.RemoteDesktop -> RemoteDesktopScreen(
-                                    state = state,
-                                    controller = model.remoteDesktopFor(state.hostId),
-                                    onBack = {
-                                        remoteDesktopMiniWindowSuspended = false
-                                        remoteDesktopMiniWindowOpen = false
-                                        remoteDesktopOpen = false
-                                    },
-                                    onFeedback = { msg -> model.showShortFeedback(msg, "remote-desktop:${java.util.UUID.randomUUID()}") },
-                                    immersiveOpen = remoteDesktopImmersive,
-                                    onImmersiveOpenChange = { wantImmersive ->
-                                        if (!wantImmersive) {
-                                            if (remoteDesktopMiniWindowOpen) {
-                                                remoteDesktopMiniWindowSuspended = true
+                            }
+                            if (remoteDesktopOpen) {
+                                Box(
+                                    Modifier
+                                        .fillMaxSize()
+                                        .zIndex(if (desktopVisible) 2f else 0f)
+                                        .graphicsLayer { alpha = if (desktopVisible) 1f else 0f },
+                                ) {
+                                    RemoteDesktopScreen(
+                                        state = state,
+                                        controller = activeDesktopController,
+                                        onBack = {
+                                            remoteDesktopMiniWindowSuspended = false
+                                            remoteDesktopMiniWindowOpen = false
+                                            remoteDesktopSuspendedToChat = false
+                                            remoteDesktopOpen = false
+                                        },
+                                        onFeedback = { msg -> model.showShortFeedback(msg, "remote-desktop:${java.util.UUID.randomUUID()}") },
+                                        immersiveOpen = remoteDesktopImmersive,
+                                        onImmersiveOpenChange = { wantImmersive ->
+                                            if (!wantImmersive) {
+                                                if (remoteDesktopMiniWindowOpen) {
+                                                    remoteDesktopMiniWindowSuspended = true
+                                                    remoteDesktopMiniWindowOpen = false
+                                                }
+                                                remoteDesktopImmersive = false
+                                            } else {
+                                                remoteDesktopImmersive = true
+                                                if (remoteDesktopMiniWindowSuspended) {
+                                                    remoteDesktopMiniWindowSuspended = false
+                                                    remoteDesktopMiniWindowOpen = true
+                                                }
+                                            }
+                                        },
+                                        miniWindowOpen = miniWindowHostedInRemoteDesktop,
+                                        onMiniWindowOpenChange = { wantOpen ->
+                                            remoteDesktopMiniWindowSuspended = false
+                                            if (wantOpen && remoteDesktopImmersive) {
+                                                if (settingsOverlayOpen) settingsOverlayOpen = false
+                                                if (state.selectedRuntimeId == null && !effectiveBotMode && homeTab == HomeTab.Settings) {
+                                                    homeTab = HomeTab.Chat
+                                                }
+                                                remoteDesktopMiniWindowOpen = true
+                                            } else {
                                                 remoteDesktopMiniWindowOpen = false
                                             }
-                                            remoteDesktopImmersive = false
-                                        } else {
-                                            remoteDesktopImmersive = true
-                                            if (remoteDesktopMiniWindowSuspended) {
-                                                remoteDesktopMiniWindowSuspended = false
-                                                remoteDesktopMiniWindowOpen = true
+                                        },
+                                        miniWindowContent = {
+                                            CompositionLocalProvider(
+                                                LocalPageActive provides true,
+                                                LocalPageBackGate provides null,
+                                            ) {
+                                                movableWorkspaceTree()
                                             }
-                                        }
-                                    },
-                                    miniWindowOpen = miniWindowHostedInRemoteDesktop,
-                                    onMiniWindowOpenChange = { wantOpen ->
-                                        remoteDesktopMiniWindowSuspended = false
-                                        if (wantOpen && remoteDesktopImmersive) {
+                                        },
+                                        stageActiveVisible = desktopVisible,
+                                        onSwitchToChat = {
+                                            remoteDesktopMiniWindowSuspended = false
+                                            remoteDesktopMiniWindowOpen = false
                                             if (settingsOverlayOpen) settingsOverlayOpen = false
+                                            if (sessionsOverlayOpen) sessionsOverlayOpen = false
+                                            if (providersOverlayOpen) providersOverlayOpen = false
+                                            allDownloadsOpen = false
+                                            resourcesOpen = false
                                             if (state.selectedRuntimeId == null && !effectiveBotMode && homeTab == HomeTab.Settings) {
                                                 homeTab = HomeTab.Chat
                                             }
-                                            remoteDesktopMiniWindowOpen = true
-                                        } else {
-                                            remoteDesktopMiniWindowOpen = false
+                                            remoteDesktopSuspendedToChat = true
+                                        },
+                                    )
+                                }
+                            }
+                            if (remoteDesktopOpen && remoteDesktopSuspendedToChat) {
+                                Row(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .statusBarsPadding()
+                                        .padding(top = 56.dp, end = 12.dp)
+                                        .zIndex(3f)
+                                        .clip(CircleShape)
+                                        .background(androidx.compose.ui.graphics.Color(0xEE101218))
+                                        .border(0.85.dp, androidx.compose.ui.graphics.Color.White.copy(alpha = 0.16f), CircleShape)
+                                        .clickable(role = androidx.compose.ui.semantics.Role.Button) {
+                                            remoteDesktopSuspendedToChat = false
                                         }
-                                    },
-                                    miniWindowContent = {
-                                        CompositionLocalProvider(
-                                            LocalPageActive provides true,
-                                            LocalPageBackGate provides null,
-                                        ) {
-                                            movableWorkspaceTree()
-                                        }
-                                    },
-                                )
-                                else -> Unit
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                        .testTag("stage-return-to-desktop-pill"),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    StageAppIcon(
+                                        appKey = activeDesktopUi.activeStageAppId,
+                                        appName = activeDesktopUi.activeStageAppName ?: L10n.tr("切回桌面"),
+                                        iconPngBase64 = activeDesktopUi.activeStageIconBase64,
+                                        size = 18.dp,
+                                    )
+                                    Text(
+                                        text = L10n.tr("切回桌面"),
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = androidx.compose.ui.graphics.Color.White,
+                                        maxLines = 1,
+                                    )
+                                }
                             }
                         }
                         FeedbackOverlay(

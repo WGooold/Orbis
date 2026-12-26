@@ -1,0 +1,658 @@
+package com.orbising.orbis
+
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.put
+import java.util.Locale
+
+internal enum class RemoteDesktopStageMode(val wireValue: String) {
+    Desktop("desktop"),
+    Stage("stage");
+
+    companion object {
+        fun fromWire(raw: String?): RemoteDesktopStageMode? =
+            entries.firstOrNull { it.wireValue == raw }
+    }
+}
+
+internal enum class RemoteDesktopStageBackend(val wireValue: String) {
+    Desktop("desktop"),
+    CgVirtualDisplay("cg_virtual_display");
+
+    companion object {
+        fun fromWire(raw: String?): RemoteDesktopStageBackend =
+            entries.firstOrNull { it.wireValue == raw } ?: Desktop
+    }
+}
+
+internal enum class StageWindowActionKind(val wireValue: String) {
+    Focus("focus"),
+    OpenApp("open_app"),
+    NewWindow("new_window"),
+    Close("close");
+
+    companion object {
+        fun fromWire(raw: String?): StageWindowActionKind? =
+            entries.firstOrNull { it.wireValue == raw }
+    }
+}
+
+internal enum class StageEventKind(val wireValue: String) {
+    WindowClosed("window_closed"),
+    FocusChanged("focus_changed"),
+    LayoutUpdated("layout_updated"),
+    TextFocus("text_focus"),
+    PrivacyCoverChanged("privacy_cover_changed");
+
+    companion object {
+        fun fromWire(raw: String?): StageEventKind? =
+            entries.firstOrNull { it.wireValue == raw }
+    }
+}
+
+internal data class RemoteDesktopStageViewport(
+    val width: Double,
+    val height: Double,
+    val scale: Double,
+) {
+    fun toJsonObject(): JsonObject = buildJsonObject {
+        put("width", width.coerceIn(1.0, 8192.0))
+        put("height", height.coerceIn(1.0, 8192.0))
+        put("scale", scale.coerceIn(1.0, 4.0))
+    }
+
+    fun isEquivalentTo(other: RemoteDesktopStageViewport?): Boolean {
+        if (other == null) return false
+        return kotlin.math.abs(width - other.width) < 1.5 &&
+            kotlin.math.abs(height - other.height) < 1.5 &&
+            kotlin.math.abs(scale - other.scale) < 0.05
+    }
+}
+
+internal data class RemoteDesktopStageRect(
+    val x: Double,
+    val y: Double,
+    val width: Double,
+    val height: Double,
+)
+
+internal data class RemoteDesktopStageNormRect(
+    val x: Double,
+    val y: Double,
+    val width: Double,
+    val height: Double,
+) {
+    val centerYNorm: Float
+        get() = ((y + height * 0.5).toFloat()).coerceIn(0f, 1000f)
+}
+
+internal data class RemoteDesktopStageStateUi(
+    val mode: RemoteDesktopStageMode,
+    val backend: RemoteDesktopStageBackend,
+    val activeWindowId: String? = null,
+    val activePid: Int? = null,
+    val activeAppName: String? = null,
+    val activeBundleId: String? = null,
+    val shownArea: RemoteDesktopStageRect? = null,
+    val privacyCoverActive: Boolean? = null,
+)
+
+internal data class StageMenuItemUi(
+    val title: String,
+    val menuPath: List<Int>,
+    val enabled: Boolean,
+    val hasSubmenu: Boolean,
+    val isSeparator: Boolean = false,
+    val checked: Boolean = false,
+    val shortcut: String? = null,
+    val breadcrumb: String? = null,
+    val pinyinFull: String? = null,
+    val pinyinInitials: String? = null,
+) {
+    val pathKey: String
+        get() = menuPath.joinToString(".")
+}
+
+internal data class StageMenuStateUi(
+    val topItems: List<StageMenuItemUi> = emptyList(),
+    val childrenByPathKey: Map<String, List<StageMenuItemUi>> = emptyMap(),
+    val searchItems: List<StageMenuItemUi> = emptyList(),
+    val loading: Boolean = false,
+    val cachedPid: Int? = null,
+)
+
+internal data class HostDesktopStageMenuStateMessageUi(
+    val requestId: String,
+    val sessionId: String,
+    val pid: Int? = null,
+    val appName: String? = null,
+    val parentPath: List<Int>? = null,
+    val items: List<StageMenuItemUi>,
+    val error: String? = null,
+)
+
+internal data class HostDesktopStageMenuInvokeResultUi(
+    val requestId: String,
+    val sessionId: String,
+    val ok: Boolean,
+    val triggeredTitle: String? = null,
+    val error: String? = null,
+)
+
+internal data class StageLauncherWindowUi(
+    val windowId: String,
+    val pid: Int,
+    val appName: String,
+    val bundleId: String? = null,
+    val title: String,
+    val displayId: String? = null,
+    val bounds: RemoteDesktopStageRect,
+    val isFocused: Boolean,
+    val isMinimized: Boolean,
+    val isHidden: Boolean = false,
+    val pinyinFull: String? = null,
+    val pinyinInitials: String? = null,
+    val iconPngBase64: String? = null,
+    val thumbnailJpegBase64: String? = null,
+) {
+    val appIdentityKey: String
+        get() = bundleId?.takeIf { it.isNotBlank() } ?: appName.ifBlank { "pid:$pid" }
+}
+
+internal data class StageLauncherAppUi(
+    val appId: String,
+    val appName: String,
+    val bundleId: String? = null,
+    val pid: Int? = null,
+    val isRunning: Boolean,
+    val windowCount: Int,
+    val dockIndex: Int? = null,
+    val pinyinFull: String? = null,
+    val pinyinInitials: String? = null,
+    val iconPngBase64: String? = null,
+) {
+    val appIdentityKey: String
+        get() = bundleId?.takeIf { it.isNotBlank() } ?: appName.ifBlank { appId }
+}
+
+internal data class StageLauncherStateUi(
+    val windows: List<StageLauncherWindowUi> = emptyList(),
+    val apps: List<StageLauncherAppUi> = emptyList(),
+    val loading: Boolean = false,
+    val error: String? = null,
+    val updatedAtMs: Long = 0L,
+)
+
+internal data class StageTextFocusUi(
+    val focused: Boolean = false,
+    val caretNormRect: RemoteDesktopStageNormRect? = null,
+)
+
+internal data class StageSwitchingTargetUi(
+    val appId: String? = null,
+    val bundleId: String? = null,
+    val appName: String,
+    val windowId: String? = null,
+    val iconPngBase64: String? = null,
+    val startedAtMs: Long = 0L,
+)
+
+internal data class HostDesktopStageLauncherStateMessageUi(
+    val requestId: String,
+    val sessionId: String,
+    val windows: List<StageLauncherWindowUi>,
+    val apps: List<StageLauncherAppUi>,
+    val error: String? = null,
+)
+
+internal data class HostDesktopStageWindowActionResultUi(
+    val requestId: String,
+    val sessionId: String,
+    val ok: Boolean,
+    val action: StageWindowActionKind,
+    val windowId: String? = null,
+    val pid: Int? = null,
+    val error: String? = null,
+)
+
+internal data class HostDesktopStageTextCommitResultUi(
+    val requestId: String,
+    val sessionId: String,
+    val ok: Boolean,
+    val insertedUtf16: Int? = null,
+    val backspaces: Int? = null,
+    val error: String? = null,
+)
+
+internal data class HostDesktopStageEventUi(
+    val sessionId: String,
+    val eventKind: StageEventKind,
+    val windowId: String? = null,
+    val pid: Int? = null,
+    val appName: String? = null,
+    val bundleId: String? = null,
+    val shownArea: RemoteDesktopStageRect? = null,
+    val focused: Boolean? = null,
+    val caretNormRect: RemoteDesktopStageNormRect? = null,
+    val privacyCoverActive: Boolean? = null,
+)
+
+// ── Outbound JSON Builders (ADR-0139) ──
+
+internal fun buildHostDesktopStageLauncherListPayload(
+    sessionId: String,
+    requestId: String = connectionRequestId(),
+    query: String? = null,
+    includeThumbnails: Boolean? = null,
+    knownIconAppIds: List<String>? = null,
+    protocolVersion: Int = PROTOCOL_VERSION,
+): JsonObject = buildJsonObject {
+    put("type", "host.desktop.stage.launcher.list")
+    put("protocolVersion", protocolVersion)
+    put("requestId", requestId)
+    put("sessionId", sessionId)
+    query?.takeIf { it.isNotBlank() }?.let { put("query", it.take(128)) }
+    includeThumbnails?.let { put("includeThumbnails", it) }
+    val cleanIds = knownIconAppIds.orEmpty().filter { it.isNotBlank() }.distinct().take(512)
+    if (cleanIds.isNotEmpty()) {
+        put("knownIconAppIds", buildJsonArray { cleanIds.forEach { add(JsonPrimitive(it.take(256))) } })
+    }
+}
+
+internal fun buildHostDesktopStageWindowActionPayload(
+    sessionId: String,
+    action: StageWindowActionKind,
+    requestId: String = connectionRequestId(),
+    windowId: String? = null,
+    pid: Int? = null,
+    bundleId: String? = null,
+    appId: String? = null,
+    appName: String? = null,
+    protocolVersion: Int = PROTOCOL_VERSION,
+): JsonObject = buildJsonObject {
+    put("type", "host.desktop.stage.window.action")
+    put("protocolVersion", protocolVersion)
+    put("requestId", requestId)
+    put("sessionId", sessionId)
+    put("action", action.wireValue)
+    windowId?.takeIf { it.isNotBlank() }?.let { put("windowId", it.take(128)) }
+    pid?.takeIf { it > 0 }?.let { put("pid", it) }
+    bundleId?.takeIf { it.isNotBlank() }?.let { put("bundleId", it.take(256)) }
+    appId?.takeIf { it.isNotBlank() }?.let { put("appId", it.take(256)) }
+    appName?.takeIf { it.isNotBlank() }?.let { put("appName", it.take(256)) }
+}
+
+internal fun buildHostDesktopStageTextCommitPayload(
+    sessionId: String,
+    text: String,
+    backspacesBefore: Int? = null,
+    requestId: String = connectionRequestId(),
+    protocolVersion: Int = PROTOCOL_VERSION,
+): JsonObject = buildJsonObject {
+    put("type", "host.desktop.stage.text.commit")
+    put("protocolVersion", protocolVersion)
+    put("requestId", requestId)
+    put("sessionId", sessionId)
+    put("text", text.take(65_536))
+    backspacesBefore?.takeIf { it > 0 }?.let { put("backspacesBefore", it.coerceAtMost(4096)) }
+}
+
+internal fun buildHostDesktopStageMenuListPayload(
+    sessionId: String,
+    requestId: String = connectionRequestId(),
+    pid: Int? = null,
+    parentPath: List<Int>? = null,
+    query: String? = null,
+    protocolVersion: Int = PROTOCOL_VERSION,
+): JsonObject = buildJsonObject {
+    put("type", "host.desktop.stage.menu.list")
+    put("protocolVersion", protocolVersion)
+    put("requestId", requestId)
+    put("sessionId", sessionId)
+    pid?.takeIf { it > 0 }?.let { put("pid", it) }
+    val cleanPath = parentPath.orEmpty().take(5).map { it.coerceIn(0, 255) }
+    if (cleanPath.isNotEmpty()) {
+        put("parentPath", buildJsonArray { cleanPath.forEach { add(JsonPrimitive(it)) } })
+    }
+    query?.trim()?.takeIf { it.isNotEmpty() }?.let { put("query", it.take(128)) }
+}
+
+internal fun buildHostDesktopStageMenuInvokePayload(
+    sessionId: String,
+    menuPath: List<Int>,
+    requestId: String = connectionRequestId(),
+    pid: Int? = null,
+    protocolVersion: Int = PROTOCOL_VERSION,
+): JsonObject = buildJsonObject {
+    put("type", "host.desktop.stage.menu.invoke")
+    put("protocolVersion", protocolVersion)
+    put("requestId", requestId)
+    put("sessionId", sessionId)
+    pid?.takeIf { it > 0 }?.let { put("pid", it) }
+    val cleanPath = menuPath.take(6).map { it.coerceIn(0, 255) }
+    put("menuPath", buildJsonArray { cleanPath.forEach { add(JsonPrimitive(it)) } })
+}
+
+// ── Inbound JSON Parsers (ADR-0139) ──
+
+private fun JsonObject.stageStr(key: String): String? =
+    (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+
+private fun JsonObject.stageInt(key: String): Int? =
+    (this[key] as? JsonPrimitive)?.intOrNull
+
+private fun JsonObject.stageDouble(key: String): Double? =
+    (this[key] as? JsonPrimitive)?.doubleOrNull?.takeIf { it.isFinite() }
+
+private fun JsonObject.stageBool(key: String): Boolean? =
+    (this[key] as? JsonPrimitive)?.booleanOrNull
+
+internal fun parseRemoteDesktopStageRect(obj: JsonObject?): RemoteDesktopStageRect? {
+    if (obj == null) return null
+    val x = obj.stageDouble("x") ?: return null
+    val y = obj.stageDouble("y") ?: return null
+    val width = obj.stageDouble("width")?.takeIf { it > 0.0 } ?: return null
+    val height = obj.stageDouble("height")?.takeIf { it > 0.0 } ?: return null
+    return RemoteDesktopStageRect(x = x, y = y, width = width, height = height)
+}
+
+internal fun parseRemoteDesktopStageNormRect(obj: JsonObject?): RemoteDesktopStageNormRect? {
+    if (obj == null) return null
+    val x = obj.stageDouble("x")?.coerceIn(0.0, 1000.0) ?: return null
+    val y = obj.stageDouble("y")?.coerceIn(0.0, 1000.0) ?: return null
+    val width = obj.stageDouble("width")?.coerceIn(0.0, 1000.0) ?: return null
+    val height = obj.stageDouble("height")?.coerceIn(0.0, 1000.0) ?: return null
+    return RemoteDesktopStageNormRect(x = x, y = y, width = width, height = height)
+}
+
+internal fun parseRemoteDesktopStageState(obj: JsonObject?): RemoteDesktopStageStateUi? {
+    if (obj == null) return null
+    val mode = RemoteDesktopStageMode.fromWire(obj.stageStr("mode")) ?: return null
+    val backend = RemoteDesktopStageBackend.fromWire(obj.stageStr("backend"))
+    return RemoteDesktopStageStateUi(
+        mode = mode,
+        backend = backend,
+        activeWindowId = obj.stageStr("activeWindowId")?.takeIf { it.isNotBlank() },
+        activePid = obj.stageInt("activePid")?.takeIf { it > 0 },
+        activeAppName = obj.stageStr("activeAppName")?.takeIf { it.isNotBlank() },
+        activeBundleId = obj.stageStr("activeBundleId")?.takeIf { it.isNotBlank() },
+        shownArea = parseRemoteDesktopStageRect(obj["shownArea"] as? JsonObject),
+        privacyCoverActive = obj.stageBool("privacyCoverActive"),
+    )
+}
+
+internal fun parseStageLauncherWindow(obj: JsonObject): StageLauncherWindowUi? {
+    val windowId = obj.stageStr("windowId")?.takeIf { it.isNotBlank() } ?: return null
+    val pid = obj.stageInt("pid")?.takeIf { it > 0 } ?: return null
+    val bounds = parseRemoteDesktopStageRect(obj["bounds"] as? JsonObject) ?: return null
+    return StageLauncherWindowUi(
+        windowId = windowId,
+        pid = pid,
+        appName = obj.stageStr("appName").orEmpty(),
+        bundleId = obj.stageStr("bundleId")?.takeIf { it.isNotBlank() },
+        title = obj.stageStr("title").orEmpty(),
+        displayId = obj.stageStr("displayId")?.takeIf { it.isNotBlank() },
+        bounds = bounds,
+        isFocused = obj.stageBool("isFocused") ?: false,
+        isMinimized = obj.stageBool("isMinimized") ?: false,
+        isHidden = obj.stageBool("isHidden") ?: false,
+        pinyinFull = obj.stageStr("pinyinFull")?.takeIf { it.isNotBlank() },
+        pinyinInitials = obj.stageStr("pinyinInitials")?.takeIf { it.isNotBlank() },
+        iconPngBase64 = obj.stageStr("iconPngBase64")?.takeIf { it.isNotBlank() },
+        thumbnailJpegBase64 = obj.stageStr("thumbnailJpegBase64")?.takeIf { it.isNotBlank() },
+    )
+}
+
+internal fun parseStageLauncherApp(obj: JsonObject): StageLauncherAppUi? {
+    val appId = obj.stageStr("appId")?.takeIf { it.isNotBlank() } ?: return null
+    val appName = obj.stageStr("appName").orEmpty()
+    return StageLauncherAppUi(
+        appId = appId,
+        appName = appName,
+        bundleId = obj.stageStr("bundleId")?.takeIf { it.isNotBlank() },
+        pid = obj.stageInt("pid")?.takeIf { it > 0 },
+        isRunning = obj.stageBool("isRunning") ?: false,
+        windowCount = (obj.stageInt("windowCount") ?: 0).coerceAtLeast(0),
+        dockIndex = obj.stageInt("dockIndex")?.takeIf { it >= 0 },
+        pinyinFull = obj.stageStr("pinyinFull")?.takeIf { it.isNotBlank() },
+        pinyinInitials = obj.stageStr("pinyinInitials")?.takeIf { it.isNotBlank() },
+        iconPngBase64 = obj.stageStr("iconPngBase64")?.takeIf { it.isNotBlank() },
+    )
+}
+
+internal fun parseHostDesktopStageLauncherState(obj: JsonObject): HostDesktopStageLauncherStateMessageUi? {
+    val requestId = obj.stageStr("requestId")?.takeIf { it.isNotBlank() } ?: return null
+    val sessionId = obj.stageStr("sessionId")?.takeIf { it.isNotBlank() } ?: return null
+    val windows = (obj["windows"] as? JsonArray).orEmpty().mapNotNull { el ->
+        (el as? JsonObject)?.let(::parseStageLauncherWindow)
+    }
+    val apps = (obj["apps"] as? JsonArray).orEmpty().mapNotNull { el ->
+        (el as? JsonObject)?.let(::parseStageLauncherApp)
+    }
+    return HostDesktopStageLauncherStateMessageUi(
+        requestId = requestId,
+        sessionId = sessionId,
+        windows = windows,
+        apps = apps,
+        error = obj.stageStr("error")?.takeIf { it.isNotBlank() },
+    )
+}
+
+internal fun parseHostDesktopStageWindowActionResult(obj: JsonObject): HostDesktopStageWindowActionResultUi? {
+    val requestId = obj.stageStr("requestId")?.takeIf { it.isNotBlank() } ?: return null
+    val sessionId = obj.stageStr("sessionId")?.takeIf { it.isNotBlank() } ?: return null
+    val action = StageWindowActionKind.fromWire(obj.stageStr("action")) ?: return null
+    return HostDesktopStageWindowActionResultUi(
+        requestId = requestId,
+        sessionId = sessionId,
+        ok = obj.stageBool("ok") ?: false,
+        action = action,
+        windowId = obj.stageStr("windowId")?.takeIf { it.isNotBlank() },
+        pid = obj.stageInt("pid")?.takeIf { it > 0 },
+        error = obj.stageStr("error")?.takeIf { it.isNotBlank() },
+    )
+}
+
+internal fun parseHostDesktopStageTextCommitResult(obj: JsonObject): HostDesktopStageTextCommitResultUi? {
+    val requestId = obj.stageStr("requestId")?.takeIf { it.isNotBlank() } ?: return null
+    val sessionId = obj.stageStr("sessionId")?.takeIf { it.isNotBlank() } ?: return null
+    return HostDesktopStageTextCommitResultUi(
+        requestId = requestId,
+        sessionId = sessionId,
+        ok = obj.stageBool("ok") ?: false,
+        insertedUtf16 = obj.stageInt("insertedUtf16"),
+        backspaces = obj.stageInt("backspaces"),
+        error = obj.stageStr("error")?.takeIf { it.isNotBlank() },
+    )
+}
+
+internal fun parseHostDesktopStageMenuState(obj: JsonObject): HostDesktopStageMenuStateMessageUi? {
+    val requestId = obj.stageStr("requestId")?.takeIf { it.isNotBlank() } ?: return null
+    val sessionId = obj.stageStr("sessionId")?.takeIf { it.isNotBlank() } ?: return null
+    val parentPath = (obj["parentPath"] as? JsonArray)
+        ?.mapNotNull { (it as? JsonPrimitive)?.intOrNull?.takeIf { n -> n in 0..255 } }
+        ?.takeIf { it.isNotEmpty() }
+    val items = (obj["items"] as? JsonArray)?.mapNotNull { el ->
+        val itemObj = el as? JsonObject ?: return@mapNotNull null
+        val path = (itemObj["menuPath"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.intOrNull?.takeIf { n -> n in 0..255 } }
+            ?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+        StageMenuItemUi(
+            title = itemObj.stageStr("title").orEmpty(),
+            menuPath = path,
+            enabled = itemObj.stageBool("enabled") ?: true,
+            hasSubmenu = itemObj.stageBool("hasSubmenu") ?: false,
+            isSeparator = itemObj.stageBool("isSeparator") ?: false,
+            checked = itemObj.stageBool("checked") ?: false,
+            shortcut = itemObj.stageStr("shortcut")?.takeIf { it.isNotBlank() },
+            breadcrumb = itemObj.stageStr("breadcrumb")?.takeIf { it.isNotBlank() },
+            pinyinFull = itemObj.stageStr("pinyinFull")?.takeIf { it.isNotBlank() },
+            pinyinInitials = itemObj.stageStr("pinyinInitials")?.takeIf { it.isNotBlank() },
+        )
+    }.orEmpty()
+    return HostDesktopStageMenuStateMessageUi(
+        requestId = requestId,
+        sessionId = sessionId,
+        pid = obj.stageInt("pid")?.takeIf { it > 0 },
+        appName = obj.stageStr("appName")?.takeIf { it.isNotBlank() },
+        parentPath = parentPath,
+        items = items,
+        error = obj.stageStr("error")?.takeIf { it.isNotBlank() },
+    )
+}
+
+internal fun parseHostDesktopStageMenuInvokeResult(obj: JsonObject): HostDesktopStageMenuInvokeResultUi? {
+    val requestId = obj.stageStr("requestId")?.takeIf { it.isNotBlank() } ?: return null
+    val sessionId = obj.stageStr("sessionId")?.takeIf { it.isNotBlank() } ?: return null
+    return HostDesktopStageMenuInvokeResultUi(
+        requestId = requestId,
+        sessionId = sessionId,
+        ok = obj.stageBool("ok") ?: false,
+        triggeredTitle = obj.stageStr("triggeredTitle")?.takeIf { it.isNotBlank() },
+        error = obj.stageStr("error")?.takeIf { it.isNotBlank() },
+    )
+}
+
+internal fun parseHostDesktopStageEvent(obj: JsonObject): HostDesktopStageEventUi? {
+    val sessionId = obj.stageStr("sessionId")?.takeIf { it.isNotBlank() } ?: return null
+    val eventKind = StageEventKind.fromWire(obj.stageStr("eventKind")) ?: return null
+    return HostDesktopStageEventUi(
+        sessionId = sessionId,
+        eventKind = eventKind,
+        windowId = obj.stageStr("windowId")?.takeIf { it.isNotBlank() },
+        pid = obj.stageInt("pid")?.takeIf { it > 0 },
+        appName = obj.stageStr("appName")?.takeIf { it.isNotBlank() },
+        bundleId = obj.stageStr("bundleId")?.takeIf { it.isNotBlank() },
+        shownArea = parseRemoteDesktopStageRect(obj["shownArea"] as? JsonObject),
+        focused = obj.stageBool("focused"),
+        caretNormRect = parseRemoteDesktopStageNormRect(obj["caretNormRect"] as? JsonObject),
+        privacyCoverActive = obj.stageBool("privacyCoverActive"),
+    )
+}
+
+// ── Launcher Search, Grouping & Dock Helpers ──
+
+internal data class StageLauncherWindowGroup(
+    val groupKey: String,
+    val appName: String,
+    val bundleId: String?,
+    val appId: String?,
+    val iconPngBase64: String?,
+    val windows: List<StageLauncherWindowUi>,
+)
+
+internal fun matchesStageSearch(query: String, vararg fields: String?): Boolean {
+    val normalized = query.trim().lowercase(Locale.ROOT)
+    if (normalized.isEmpty()) return true
+    val tokens = normalized.split(Regex("\\s+")).filter { it.isNotEmpty() }
+    if (tokens.isEmpty()) return true
+    val candidates = fields.mapNotNull { it?.trim()?.lowercase(Locale.ROOT)?.takeIf { s -> s.isNotEmpty() } }
+    if (candidates.isEmpty()) return false
+    return tokens.all { token -> candidates.any { it.contains(token) } }
+}
+
+internal fun filterStageLauncherWindows(
+    windows: List<StageLauncherWindowUi>,
+    query: String,
+): List<StageLauncherWindowUi> {
+    if (query.isBlank()) return windows
+    return windows.filter { w ->
+        matchesStageSearch(query, w.appName, w.title, w.bundleId, w.pinyinFull, w.pinyinInitials)
+    }
+}
+
+internal fun filterStageLauncherApps(
+    apps: List<StageLauncherAppUi>,
+    query: String,
+): List<StageLauncherAppUi> {
+    if (query.isBlank()) return apps
+    return apps.filter { a ->
+        matchesStageSearch(query, a.appName, a.bundleId, a.pinyinFull, a.pinyinInitials)
+    }
+}
+
+internal fun stageDockApps(apps: List<StageLauncherAppUi>): List<StageLauncherAppUi> {
+    val docked = apps.filter { it.dockIndex != null }.sortedBy { it.dockIndex }
+    return if (docked.isNotEmpty()) docked else apps.filter { it.isRunning }
+}
+
+internal fun groupStageWindowsByApp(
+    windows: List<StageLauncherWindowUi>,
+    apps: List<StageLauncherAppUi>,
+    activeWindowId: String? = null,
+): List<StageLauncherWindowGroup> {
+    if (windows.isEmpty()) return emptyList()
+    val appByBundle = apps.mapNotNull { a -> a.bundleId?.let { it to a } }.toMap()
+    val appByName = apps.associateBy { it.appName.lowercase(Locale.ROOT) }
+    val grouped = LinkedHashMap<String, MutableList<StageLauncherWindowUi>>()
+    for (win in windows) {
+        val key = win.appIdentityKey
+        grouped.getOrPut(key) { ArrayList() }.add(win)
+    }
+    return grouped.entries.map { (key, list) ->
+        val sortedWindows = list.sortedWith(
+            compareByDescending<StageLauncherWindowUi> { it.windowId == activeWindowId }
+                .thenByDescending { it.isFocused }
+                .thenBy { it.isMinimized },
+        )
+        val first = sortedWindows.first()
+        val matchedApp = first.bundleId?.let(appByBundle::get)
+            ?: appByName[first.appName.lowercase(Locale.ROOT)]
+        StageLauncherWindowGroup(
+            groupKey = key,
+            appName = first.appName.ifBlank { matchedApp?.appName ?: key },
+            bundleId = first.bundleId ?: matchedApp?.bundleId,
+            appId = matchedApp?.appId ?: first.bundleId ?: first.appName,
+            iconPngBase64 = first.iconPngBase64 ?: matchedApp?.iconPngBase64,
+            windows = sortedWindows,
+        )
+    }.sortedWith(
+        compareByDescending<StageLauncherWindowGroup> { group ->
+            group.windows.any { it.windowId == activeWindowId }
+        }.thenByDescending { group ->
+            group.windows.any { it.isFocused }
+        },
+    )
+}
+
+// ── Zero-Reflow Local Keyboard Avoidance (ADR-0139 §4.6) ──
+
+/**
+ * Computes the local vertical canvas pan offset (`<= 0`) to keep the focused or tapped line cleanly
+ * above the floating modifier key bar and soft keyboard without changing remote `viewportPoints`.
+ *
+ * Returns `0f` whenever the keyboard is closed, `focusNormY` is unknown, or the focused line already
+ * sits above the occlusion threshold (`canvasHeightPx - imeBottomPx - keyRowHeightPx - breathingMarginPx`).
+ */
+internal fun computeStageImePanY(
+    canvasHeightPx: Float,
+    imeBottomPx: Float,
+    keyRowHeightPx: Float,
+    focusNormY: Float?,
+    breathingMarginPx: Float = 96f,
+): Float {
+    if (!canvasHeightPx.isFinite() || canvasHeightPx <= 1f) return 0f
+    if (!imeBottomPx.isFinite() || imeBottomPx <= 0f) return 0f
+    if (focusNormY == null || !focusNormY.isFinite()) return 0f
+
+    val safeKeyRow = if (keyRowHeightPx.isFinite()) keyRowHeightPx.coerceAtLeast(0f) else 0f
+    val safeMargin = if (breathingMarginPx.isFinite()) breathingMarginPx.coerceAtLeast(0f) else 0f
+    val clampedNormY = focusNormY.coerceIn(0f, 1000f)
+    val focusY = (clampedNormY / 1000f) * canvasHeightPx
+    val occlusionTopY = (canvasHeightPx - imeBottomPx - safeKeyRow).coerceAtLeast(0f)
+    val targetMaxFocusY = (occlusionTopY - safeMargin).coerceAtLeast(0f)
+    if (focusY <= targetMaxFocusY) return 0f
+
+    val desiredShift = targetMaxFocusY - focusY // negative
+    val maxUpwardShift = (imeBottomPx + safeKeyRow + safeMargin * 0.5f)
+        .coerceAtMost(canvasHeightPx * 0.82f)
+        .coerceAtLeast(0f)
+    return desiredShift.coerceIn(-maxUpwardShift, 0f)
+}

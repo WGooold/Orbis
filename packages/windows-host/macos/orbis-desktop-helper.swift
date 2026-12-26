@@ -30,14 +30,14 @@ private let kOrbaHeaderBytes = 16
 private let kMaxMediaFrameBytes = 960 * 1024 // Matches REMOTE_DESKTOP_MAX_FRAME_BYTES in protocol
 private let kMaxAudioPacketBytes = 16 * 1024
 private let kMaxScreenshotBytes = 2_500_000
-private let kOrbisEventUserData: Int64 = 0x4F52_4253 // "ORBS"
+let kOrbisEventUserData: Int64 = 0x4F52_4253 // "ORBS"
 private let kHeldInputLeaseMs: UInt64 = 15_000
 
-private struct HelperError: Error {
+struct HelperError: Error {
     let code: String
 }
 
-private func monotonicMillis() -> UInt64 {
+func monotonicMillis() -> UInt64 {
     var info = mach_timebase_info_data_t()
     mach_timebase_info(&info)
     let ticks = mach_absolute_time()
@@ -237,7 +237,7 @@ private func buildOrhPacket(kind: UInt8, payload: Data) -> Data? {
 
 // MARK: - Thread-Safe Binary Packet Writer
 
-private final class PacketWriter: @unchecked Sendable {
+final class PacketWriter: @unchecked Sendable {
     private let fd: Int32
     private let lock = NSLock()
 
@@ -346,7 +346,7 @@ private final class PacketWriter: @unchecked Sendable {
 
 // MARK: - Display Enumeration
 
-private struct DisplayInfo {
+struct DisplayInfo {
     let cgId: CGDirectDisplayID
     let id: String
     let name: String
@@ -384,14 +384,14 @@ private struct DisplayInfo {
     }
 }
 
-private func runOnMainSync<T>(_ block: () -> T) -> T {
+func runOnMainSync<T>(_ block: () -> T) -> T {
     if Thread.isMainThread {
         return block()
     }
     return DispatchQueue.main.sync(execute: block)
 }
 
-private func enumerateDisplays() -> [DisplayInfo] {
+func enumerateDisplays() -> [DisplayInfo] {
     var count: UInt32 = 0
     guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else {
         return []
@@ -521,7 +521,7 @@ private func resolveDisplay(displayId: String?, displays: [DisplayInfo]) -> Disp
 
 // MARK: - Image Utilities & Hashing
 
-private func computeScaledDimensions(srcWidth: Int, srcHeight: Int, maxDimension: Int, forceEven: Bool) -> (Int, Int) {
+func computeScaledDimensions(srcWidth: Int, srcHeight: Int, maxDimension: Int, forceEven: Bool) -> (Int, Int) {
     let clampedMax = max(64, maxDimension)
     let longest = max(srcWidth, srcHeight)
     var outW = srcWidth
@@ -543,7 +543,7 @@ private func computeScaledDimensions(srcWidth: Int, srcHeight: Int, maxDimension
     return (outW, outH)
 }
 
-private func resizeCGImage(_ image: CGImage, width: Int, height: Int) -> CGImage? {
+func resizeCGImage(_ image: CGImage, width: Int, height: Int) -> CGImage? {
     if image.width == width && image.height == height {
         return image
     }
@@ -565,7 +565,7 @@ private func resizeCGImage(_ image: CGImage, width: Int, height: Int) -> CGImage
     return ctx.makeImage()
 }
 
-private func encodeCGImage(_ image: CGImage, format: String, quality: Int, maxBytes: Int) -> (data: Data, mimeType: String)? {
+func encodeCGImage(_ image: CGImage, format: String, quality: Int, maxBytes: Int) -> (data: Data, mimeType: String)? {
     let isPng = (format.lowercased() == "png")
     if isPng {
         let out = NSMutableData()
@@ -836,7 +836,7 @@ private func isMacSessionLocked() -> Bool {
     return false
 }
 
-private func isAxElementSecure(_ elem: AXUIElement) -> Bool {
+func isAxElementSecure(_ elem: AXUIElement) -> Bool {
     var roleRef: CFTypeRef?
     if AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleRef) == .success,
        let role = roleRef as? String,
@@ -1559,12 +1559,13 @@ private final class SCStreamOutputBridge: NSObject, SCStreamOutput, SCStreamDele
     }
 }
 
-private final class StreamController: @unchecked Sendable {
+final class StreamController: @unchecked Sendable {
     private let writer: PacketWriter
     private let queue = DispatchQueue(label: "com.orbis.desktop.helper.stream", qos: .userInteractive)
 
     private var active = false
     private var display: DisplayInfo?
+    private var stageCapture: StageCaptureTarget? = nil
     private var codec: String = "h264"
     private var maxDimension: Int = 1920
     private var maxFps: Int = 24
@@ -1632,7 +1633,18 @@ private final class StreamController: @unchecked Sendable {
         return queue.sync { () -> Result<[String: Any], HelperError> in
             stopLocked()
             var activeCodec = reqCodec
-            self.display = targetDisplay
+            let activeStage = self.stageCapture
+            let effectiveDisplay: DisplayInfo
+            if let st = activeStage,
+               st.mode == "stage",
+               let vdid = st.displayID,
+               params["displayId"] == nil,
+               let vDisp = displays.first(where: { $0.cgId == vdid }) {
+                effectiveDisplay = vDisp
+            } else {
+                effectiveDisplay = targetDisplay
+            }
+            self.display = effectiveDisplay
             self.codec = activeCodec
             self.maxDimension = reqMaxDim
             self.maxFps = reqMaxFps
@@ -1651,12 +1663,7 @@ private final class StreamController: @unchecked Sendable {
             self.refinementGen &+= 1
             self.lastCursorKey = ""
 
-            let (outW, outH) = computeScaledDimensions(
-                srcWidth: targetDisplay.physicalWidth,
-                srcHeight: targetDisplay.physicalHeight,
-                maxDimension: reqMaxDim,
-                forceEven: true
-            )
+            let (outW, outH) = computeOutputDimensionsLocked(display: effectiveDisplay, maxDim: reqMaxDim)
             self.targetWidth = outW
             self.targetHeight = outH
 
@@ -1675,17 +1682,17 @@ private final class StreamController: @unchecked Sendable {
             self.minFrameIntervalMs = UInt64(max(1, 1000 / max(1, effectiveFps)))
 
             self.active = true
-            startCaptureBackendLocked(display: targetDisplay, width: outW, height: outH, fps: effectiveFps)
+            startCaptureBackendLocked(display: effectiveDisplay, width: outW, height: outH, fps: effectiveFps)
             startCursorPollingLocked()
-            kickImmediateInitialFrameLocked(display: targetDisplay, width: outW, height: outH, requireNativeSize: false)
+            kickImmediateInitialFrameLocked(display: effectiveDisplay, width: outW, height: outH, requireNativeSize: false)
 
             return .success([
                 "started": true,
-                "displayId": targetDisplay.id,
+                "displayId": effectiveDisplay.id,
                 "codec": activeCodec,
                 "width": outW,
                 "height": outH,
-                "scalePercent": targetDisplay.scalePercent,
+                "scalePercent": effectiveDisplay.scalePercent,
             ])
         }
     }
@@ -1753,12 +1760,7 @@ private final class StreamController: @unchecked Sendable {
                 h264Encoder?.invalidate()
                 h264Encoder = nil
                 self.display = targetDisplay
-                let (outW, outH) = computeScaledDimensions(
-                    srcWidth: targetDisplay.physicalWidth,
-                    srcHeight: targetDisplay.physicalHeight,
-                    maxDimension: maxDimension,
-                    forceEven: true
-                )
+                let (outW, outH) = computeOutputDimensionsLocked(display: targetDisplay, maxDim: maxDimension)
                 self.targetWidth = outW
                 self.targetHeight = outH
                 self.lastFrameHash = nil
@@ -1851,6 +1853,138 @@ private final class StreamController: @unchecked Sendable {
         }
     }
 
+    private func computeOutputDimensionsLocked(display: DisplayInfo, maxDim: Int) -> (Int, Int) {
+        if let st = stageCapture, st.mode == "stage", st.displayID == display.cgId {
+            let srcPhysW = max(16, Int((Double(st.localShownArea.width) * display.scaleFactor).rounded()))
+            let srcPhysH = max(16, Int((Double(st.localShownArea.height) * display.scaleFactor).rounded()))
+            return computeScaledDimensions(srcWidth: srcPhysW, srcHeight: srcPhysH, maxDimension: maxDim, forceEven: true)
+        }
+        return computeScaledDimensions(
+            srcWidth: display.physicalWidth,
+            srcHeight: display.physicalHeight,
+            maxDimension: maxDim,
+            forceEven: true
+        )
+    }
+
+    @available(macOS 12.3, *)
+    private func buildSCFilterAndConfigLocked(
+        content: SCShareableContent,
+        display: DisplayInfo,
+        width: Int,
+        height: Int,
+        fps: Int
+    ) -> (filter: SCContentFilter, config: SCStreamConfiguration)? {
+        guard let scDisplay = content.displays.first(where: { $0.displayID == display.cgId }) else {
+            return nil
+        }
+        let filter: SCContentFilter
+        let config = SCStreamConfiguration()
+        if let st = stageCapture, st.mode == "stage", st.displayID == display.cgId {
+            if let targetPid = st.pid,
+               let scApp = content.applications.first(where: { $0.processID == targetPid }) {
+                filter = SCContentFilter(display: scDisplay, including: [scApp], exceptingWindows: [])
+            } else {
+                filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+            }
+            config.sourceRect = st.localShownArea
+            config.scalesToFit = true
+        } else {
+            filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+        }
+        config.width = width
+        config.height = height
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.queueDepth = 4
+        config.showsCursor = false
+        if #available(macOS 13.0, *) {
+            config.capturesAudio = audioEnabled
+            config.sampleRate = 24_000
+            config.channelCount = 2
+            config.excludesCurrentProcessAudio = false
+        }
+        return (filter, config)
+    }
+
+    /// Hot-switches SCStream filter & configuration in-place on the same virtual display without
+    /// stopping capture or interrupting audio; only recreates VTCompressionSession if dimensions change.
+    @discardableResult
+    func applyStageCapture(_ next: StageCaptureTarget?) -> Bool {
+        return queue.sync {
+            self.stageCapture = next
+            guard self.active else { return true }
+
+            let displays = enumerateDisplays()
+            let targetDisplay: DisplayInfo
+            if let next, next.mode == "stage", let vdid = next.displayID,
+               let vDisp = displays.first(where: { $0.cgId == vdid }) {
+                targetDisplay = vDisp
+            } else if let cur = self.display,
+                      displays.contains(where: { $0.cgId == cur.cgId && CGDisplayVendorNumber($0.cgId) != StageDisplay.vendor }) {
+                targetDisplay = cur
+            } else if let primary = displays.first(where: { $0.isPrimary }) ?? displays.first {
+                targetDisplay = primary
+            } else {
+                return false
+            }
+
+            let (outW, outH) = computeOutputDimensionsLocked(display: targetDisplay, maxDim: maxDimension)
+            let sameDisplay = (self.display?.cgId == targetDisplay.cgId)
+
+            if #available(macOS 12.3, *), sameDisplay, let stream = scStreamRef as? SCStream,
+               let content = ShareableContentCache.shared.fetch(forceRefresh: true),
+               let built = buildSCFilterAndConfigLocked(
+                   content: content,
+                   display: targetDisplay,
+                   width: outW,
+                   height: outH,
+                   fps: maxFps
+               ) {
+                let dimsChanged = (outW != self.targetWidth || outH != self.targetHeight)
+                self.display = targetDisplay
+                self.targetWidth = outW
+                self.targetHeight = outH
+                self.lastPixelBuffer = nil
+                self.lastFrameHash = nil
+                self.forceKeyframePending = true
+
+                if dimsChanged && codec == "h264" {
+                    h264Encoder?.invalidate()
+                    h264Encoder = makeEncoderLocked(width: outW, height: outH, bitrateKbps: bitrateKbps, maxFps: maxFps)
+                }
+
+                let semFilter = DispatchSemaphore(value: 0)
+                stream.updateContentFilter(built.filter) { _ in semFilter.signal() }
+                _ = semFilter.wait(timeout: .now() + 1.0)
+
+                let semConfig = DispatchSemaphore(value: 0)
+                stream.updateConfiguration(built.config) { _ in semConfig.signal() }
+                _ = semConfig.wait(timeout: .now() + 1.0)
+                return true
+            }
+
+            // Different display (e.g. desktop <-> virtual display transition): rebuild stream cleanly.
+            stopCaptureBackendLocked()
+            h264Encoder?.invalidate()
+            h264Encoder = nil
+            self.display = targetDisplay
+            self.targetWidth = outW
+            self.targetHeight = outH
+            self.lastFrameHash = nil
+            self.lastPixelBuffer = nil
+            self.forceKeyframePending = true
+            self.stillRefinementRemaining = 0
+            self.refinementGen &+= 1
+            if codec == "h264" {
+                self.h264Encoder = makeEncoderLocked(width: outW, height: outH, bitrateKbps: bitrateKbps, maxFps: maxFps)
+            }
+            startCaptureBackendLocked(display: targetDisplay, width: outW, height: outH, fps: maxFps)
+            kickImmediateInitialFrameLocked(display: targetDisplay, width: outW, height: outH, requireNativeSize: false)
+            return true
+        }
+    }
+
     func stop() {
         queue.sync {
             stopLocked()
@@ -1938,8 +2072,19 @@ private final class StreamController: @unchecked Sendable {
         snapshotGeneration &+= 1
         let expectedGen = snapshotGeneration
         let startSeq = self.seq
+        let fallbackRect: CGRect? = (self.stageCapture?.displayID == display.cgId) ? self.stageCapture?.localShownArea : nil
         snapshotQueue.async { [weak self] in
-            guard let pb = captureImmediatePixelBuffer(display: display, width: width, height: height) else {
+            let capturedPb: CVPixelBuffer?
+            if let fallbackRect {
+                if let img = captureScreenshotImage(display: display, localRect: fallbackRect, maxDimension: max(width, height)) {
+                    capturedPb = drawCGImageIntoPixelBuffer(img, width: width, height: height)
+                } else {
+                    capturedPb = nil
+                }
+            } else {
+                capturedPb = captureImmediatePixelBuffer(display: display, width: width, height: height)
+            }
+            guard let pb = capturedPb else {
                 return
             }
             self?.queue.async { [weak self] in
@@ -2023,20 +2168,17 @@ private final class StreamController: @unchecked Sendable {
         let box = SetupBox()
         let sem = DispatchSemaphore(value: 0)
 
-        let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
-        let config = SCStreamConfiguration()
-        config.width = width
-        config.height = height
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
-        config.pixelFormat = kCVPixelFormatType_32BGRA
-        config.queueDepth = 4
-        config.showsCursor = false
-        if #available(macOS 13.0, *) {
-            config.capturesAudio = self.audioEnabled
-            config.sampleRate = 24_000
-            config.channelCount = 2
-            config.excludesCurrentProcessAudio = false
+        guard let built = self.buildSCFilterAndConfigLocked(
+            content: content,
+            display: display,
+            width: width,
+            height: height,
+            fps: fps
+        ) else {
+            return false
         }
+        let filter = built.filter
+        let config = built.config
 
         let bridge = SCStreamOutputBridge(
             onScreenSample: { [weak self] sampleBuffer in
@@ -2105,6 +2247,10 @@ private final class StreamController: @unchecked Sendable {
             config.pixelFormat = kCVPixelFormatType_32BGRA
             config.queueDepth = 4
             config.showsCursor = false
+            if let st = stageCapture, st.mode == "stage", st.displayID == display?.cgId {
+                config.sourceRect = st.localShownArea
+                config.scalesToFit = true
+            }
             if #available(macOS 13.0, *) {
                 config.capturesAudio = audioEnabled
                 config.sampleRate = 24_000
@@ -2376,18 +2522,29 @@ private final class StreamController: @unchecked Sendable {
     private func pollCursorLocked() {
         guard active, let activeDisp = display else { return }
         guard let loc = CGEvent(source: nil)?.location else { return }
-        let displays = enumerateDisplays()
-        let containing = displays.first { d in
-            loc.x >= CGFloat(d.originX) && loc.x < CGFloat(d.originX + d.width) &&
-                loc.y >= CGFloat(d.originY) && loc.y < CGFloat(d.originY + d.height)
-        } ?? activeDisp
 
-        let normX = max(0.0, min(1000.0, ((Double(loc.x) - Double(containing.originX)) / Double(max(1, containing.width))) * 1000.0))
-        let normY = max(0.0, min(1000.0, ((Double(loc.y) - Double(containing.originY)) / Double(max(1, containing.height))) * 1000.0))
+        let normX: Double
+        let normY: Double
+        let reportDisplayId: String
+        if let st = stageCapture, st.mode == "stage", st.displayID == activeDisp.cgId {
+            let area = st.globalShownArea
+            normX = max(0.0, min(1000.0, ((Double(loc.x) - Double(area.minX)) / Double(max(1.0, area.width))) * 1000.0))
+            normY = max(0.0, min(1000.0, ((Double(loc.y) - Double(area.minY)) / Double(max(1.0, area.height))) * 1000.0))
+            reportDisplayId = activeDisp.id
+        } else {
+            let displays = enumerateDisplays()
+            let containing = displays.first { d in
+                loc.x >= CGFloat(d.originX) && loc.x < CGFloat(d.originX + d.width) &&
+                    loc.y >= CGFloat(d.originY) && loc.y < CGFloat(d.originY + d.height)
+            } ?? activeDisp
+            normX = max(0.0, min(1000.0, ((Double(loc.x) - Double(containing.originX)) / Double(max(1, containing.width))) * 1000.0))
+            normY = max(0.0, min(1000.0, ((Double(loc.y) - Double(containing.originY)) / Double(max(1, containing.height))) * 1000.0))
+            reportDisplayId = containing.id
+        }
         let visible = true
         let qx = Int((normX * 10.0).rounded())
         let qy = Int((normY * 10.0).rounded())
-        let key = "\(containing.id):\(qx):\(qy):\(visible)"
+        let key = "\(reportDisplayId):\(qx):\(qy):\(visible)"
         guard key != lastCursorKey else { return }
         lastCursorKey = key
 
@@ -2396,7 +2553,7 @@ private final class StreamController: @unchecked Sendable {
         writer.sendJsonObject([
             "event": "cursor",
             "cursor": [
-                "displayId": containing.id,
+                "displayId": reportDisplayId,
                 "normX": roundedX,
                 "normY": roundedY,
                 "visible": visible,
@@ -2781,8 +2938,22 @@ private final class InputInjector: @unchecked Sendable {
         let btnName = (ev["button"] as? String) ?? "left"
         let (btn, downType, upType, dragType) = buttonTypes(btnName)
         let flags = modifierFlags(from: ev["modifiers"])
-        let pt = resolveMousePoint(ev, displays: displays)
         let isBackground = (ev["background"] as? Bool) ?? false
+        let stageTarget: StageCaptureTarget? = {
+            guard !isBackground,
+                  let t = StageRuntime.shared.currentTarget(),
+                  t.mode == "stage",
+                  t.displayID != nil else {
+                return nil
+            }
+            return t
+        }()
+        let pt: CGPoint = {
+            if let stageTarget {
+                return StageInput.shared.resolveStageMousePoint(ev, target: stageTarget)
+            }
+            return resolveMousePoint(ev, displays: displays)
+        }()
         let checkOcclusion = (ev["checkOcclusion"] as? Bool) ?? false
         let explicitPid = (ev["targetPid"] as? NSNumber)?.int32Value ?? 0
         let explicitWinId = ((ev["windowId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2802,6 +2973,16 @@ private final class InputInjector: @unchecked Sendable {
                 return .failure(HelperError(code: "window_not_found"))
             }
             lastBackgroundPid = validPid
+        } else if let stageTarget {
+            // Stage virtual display foreground trust boundary:
+            // never reject clicks on popups/dropdowns/sheets via occlusion or panelIDs;
+            // on discrete gesture start, fast-activate target app if not frontmost.
+            let scrollPhase = (ev["scrollPhase"] as? String)?.lowercased()
+            let isDiscreteStart = (action == "down" || action == "click" || action == "double_click" || action == "drag") ||
+                (action == "scroll" && (scrollPhase == nil || scrollPhase == "began"))
+            if isDiscreteStart {
+                StageInput.shared.ensureTargetActiveFastIfNeeded(target: stageTarget)
+            }
         } else if checkOcclusion && (action == "click" || action == "double_click" || action == "down" || action == "drag") {
             let expectedPid: pid_t? = explicitPid > 0
                 ? pid_t(explicitPid)
@@ -2868,14 +3049,17 @@ private final class InputInjector: @unchecked Sendable {
         case "drag":
             var endPt = pt
             if let endNormX = (ev["endNormX"] as? NSNumber)?.doubleValue,
-               let endNormY = (ev["endNormY"] as? NSNumber)?.doubleValue,
-               let resolvedEnd = resolvePointFromNorm(
-                   normX: endNormX,
-                   normY: endNormY,
-                   displayId: (ev["endDisplayId"] as? String) ?? (ev["displayId"] as? String),
-                   displays: displays
-               ) {
-                endPt = resolvedEnd
+               let endNormY = (ev["endNormY"] as? NSNumber)?.doubleValue {
+                if let stageTarget {
+                    endPt = stageTarget.mapNormalizedPoint(normX: endNormX, normY: endNormY)
+                } else if let resolvedEnd = resolvePointFromNorm(
+                    normX: endNormX,
+                    normY: endNormY,
+                    displayId: (ev["endDisplayId"] as? String) ?? (ev["displayId"] as? String),
+                    displays: displays
+                ) {
+                    endPt = resolvedEnd
+                }
             } else if let ex = (ev["endX"] as? NSNumber)?.doubleValue,
                       let ey = (ev["endY"] as? NSNumber)?.doubleValue {
                 endPt = CGPoint(x: ex, y: ey)
@@ -2909,31 +3093,15 @@ private final class InputInjector: @unchecked Sendable {
             postMouseEvent(source: source, type: upType, point: endPt, button: btn, clickState: 1, flags: flags, targetPid: bgPid)
             return .success(true)
         case "scroll":
-            if !isBackground && ev["normX"] != nil && ev["normY"] != nil {
-                postMouseEvent(source: source, type: .mouseMoved, point: pt, button: .left, clickState: 0, flags: flags)
-            }
-            let sy = Int32(((ev["scrollY"] as? NSNumber)?.doubleValue ?? 0.0).rounded())
-            let sx = Int32(((ev["scrollX"] as? NSNumber)?.doubleValue ?? 0.0).rounded())
-            guard let scrollEv = CGEvent(
-                scrollWheelEvent2Source: source,
-                units: .pixel,
-                wheelCount: 2,
-                wheel1: sy,
-                wheel2: sx,
-                wheel3: 0
-            ) else {
-                return .success(false)
-            }
-            scrollEv.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
-            if !flags.isEmpty {
-                scrollEv.flags = flags
-            }
-            if let pid = bgPid, pid > 0 {
-                scrollEv.postToPid(pid)
-            } else {
-                scrollEv.post(tap: .cghidEventTap)
-            }
-            return .success(true)
+            let ok = StageInput.shared.postSmoothScroll(
+                ev: ev,
+                point: pt,
+                flags: flags,
+                source: source,
+                isStageActive: stageTarget != nil,
+                targetPid: bgPid
+            )
+            return .success(ok)
         default:
             return .success(false)
         }
@@ -3026,8 +3194,9 @@ private final class InputInjector: @unchecked Sendable {
     func releaseHeldButtons() {
         lock.lock()
         defer { lock.unlock() }
-        guard !heldButtons.isEmpty || !heldKeys.isEmpty else { return }
         let source = CGEventSource(stateID: .hidSystemState)
+        StageInput.shared.endActiveScroll(source: source)
+        guard !heldButtons.isEmpty || !heldKeys.isEmpty else { return }
         let pt = CGEvent(source: nil)?.location ?? .zero
         let buttons = heldButtons
         heldButtons.removeAll()
@@ -3203,7 +3372,7 @@ private func mapMacVirtualKey(_ rawKey: String) -> (code: CGKeyCode, needsShift:
 
 // MARK: - Window Management, Accessibility Tree & Skydive Overlay Annotations
 
-private func axCopyString(_ elem: AXUIElement, _ attr: String) -> String? {
+func axCopyString(_ elem: AXUIElement, _ attr: String) -> String? {
     var ref: CFTypeRef?
     guard AXUIElementCopyAttributeValue(elem, attr as CFString, &ref) == .success, let val = ref else {
         return nil
@@ -3213,7 +3382,7 @@ private func axCopyString(_ elem: AXUIElement, _ attr: String) -> String? {
     return nil
 }
 
-private func axCopyBool(_ elem: AXUIElement, _ attr: String) -> Bool? {
+func axCopyBool(_ elem: AXUIElement, _ attr: String) -> Bool? {
     var ref: CFTypeRef?
     guard AXUIElementCopyAttributeValue(elem, attr as CFString, &ref) == .success, let val = ref else {
         return nil
@@ -3223,7 +3392,7 @@ private func axCopyBool(_ elem: AXUIElement, _ attr: String) -> Bool? {
     return nil
 }
 
-private func axCopyBounds(_ elem: AXUIElement) -> CGRect? {
+func axCopyBounds(_ elem: AXUIElement) -> CGRect? {
     var posRef: CFTypeRef?
     var sizeRef: CFTypeRef?
     guard AXUIElementCopyAttributeValue(elem, kAXPositionAttribute as CFString, &posRef) == .success,
@@ -3243,7 +3412,7 @@ private func axCopyBounds(_ elem: AXUIElement) -> CGRect? {
     return CGRect(origin: pt, size: sz)
 }
 
-private func axCopyChildren(_ elem: AXUIElement, _ attr: String = kAXChildrenAttribute as String) -> [AXUIElement] {
+func axCopyChildren(_ elem: AXUIElement, _ attr: String = kAXChildrenAttribute as String) -> [AXUIElement] {
     var ref: CFTypeRef?
     guard AXUIElementCopyAttributeValue(elem, attr as CFString, &ref) == .success,
           let arr = ref as? [AXUIElement] else {
@@ -3252,7 +3421,7 @@ private func axCopyChildren(_ elem: AXUIElement, _ attr: String = kAXChildrenAtt
     return arr
 }
 
-private func findDisplayIdForBounds(_ rect: CGRect, displays: [DisplayInfo]) -> String? {
+func findDisplayIdForBounds(_ rect: CGRect, displays: [DisplayInfo]) -> String? {
     let cx = rect.midX
     let cy = rect.midY
     for d in displays {
@@ -4177,16 +4346,21 @@ private func runSelfTestEncode() -> Int32 {
 private final class HelperServer: @unchecked Sendable {
     private let writer: PacketWriter
     private let stream: StreamController
+    private let stageQueue: DispatchQueue
+    private let stageObserver: StageObserver
     private let inputInjector = InputInjector()
     private let overlayController = MacOverlayAnnotationController()
     private let inputQueue = DispatchQueue(label: "com.orbis.desktop.helper.input", qos: .userInteractive)
+    private let launcherQueue = DispatchQueue(label: "com.orbis.desktop.helper.launcher", qos: .utility)
     private let coalescedMoveLock = NSLock()
     private var pendingCoalescedMove: [String: Any]? = nil
     private var moveDrainScheduled = false
 
-    init(writer: PacketWriter) {
+    init(writer: PacketWriter, stageQueue: DispatchQueue) {
         self.writer = writer
+        self.stageQueue = stageQueue
         self.stream = StreamController(writer: writer)
+        self.stageObserver = StageObserver(writer: writer, stream: self.stream, stageQueue: stageQueue)
     }
 
     func shutdown() {
@@ -4199,6 +4373,78 @@ private final class HelperServer: @unchecked Sendable {
         }
         overlayController.clearAll()
         stream.stop()
+        StageWindowManager.shared.exitStage(stream: stream, observer: stageObserver)
+    }
+
+    /// Four-lane fast dispatcher invoked directly on `stdinQueue` (non-blocking):
+    /// - ALL `"input"` (fire-and-forget AND with `id`) + `"stage.text.commit"` -> `inputQueue` (`userInteractive`)
+    /// - `"stage.launcher.list"` -> `launcherQueue` (`utility`)
+    /// - Everything else returns `false` so `stdinQueue` routes it to `stageQueue` (`userInitiated`).
+    func tryHandleFastLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let data = trimmed.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let cmd = obj["cmd"] as? String else {
+            return false
+        }
+        let id = (obj["id"] as? String) ?? ""
+        let params = (obj["params"] as? [String: Any]) ?? [:]
+
+        switch cmd {
+        case "input":
+            handleInput(id: id, params: params)
+            return true
+        case "stage.text.commit":
+            guard !id.isEmpty else { return true }
+            inputQueue.async { [weak self] in
+                guard let self else { return }
+                self.flushPendingMoveOnInputQueue()
+                switch StageInput.shared.handleTextCommit(params: params) {
+                case .success(let res): self.writer.sendOk(id: id, result: res)
+                case .failure(let err): self.writer.sendError(id: id, error: err.code)
+                }
+            }
+            return true
+        case "stage.launcher.list":
+            guard !id.isEmpty else { return true }
+            launcherQueue.async { [weak self] in
+                guard let self else { return }
+                let result = autoreleasepool { StageLauncher.shared.handleList(params: params) }
+                self.writer.sendOk(id: id, result: result)
+            }
+            return true
+        case "stage.menu.list":
+            guard !id.isEmpty else { return true }
+            launcherQueue.async { [weak self] in
+                guard let self else { return }
+                let result = autoreleasepool { StageMenuBar.shared.handleList(params: params) }
+                self.writer.sendOk(id: id, result: result)
+            }
+            return true
+        case "stage.menu.invoke":
+            guard !id.isEmpty else { return true }
+            launcherQueue.async { [weak self] in
+                guard let self else { return }
+                switch StageMenuBar.shared.handleInvoke(params: params) {
+                case .success(let res): self.writer.sendOk(id: id, result: res)
+                case .failure(let err): self.writer.sendError(id: id, error: err.code)
+                }
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func flushPendingMoveOnInputQueue() {
+        coalescedMoveLock.lock()
+        let flushedMove = pendingCoalescedMove
+        pendingCoalescedMove = nil
+        coalescedMoveLock.unlock()
+        if let flushedMove {
+            _ = inputInjector.apply(events: [flushedMove])
+        }
     }
 
     func handleLine(_ line: String) {
@@ -4236,8 +4482,49 @@ private final class HelperServer: @unchecked Sendable {
             inputQueue.async { [weak self] in
                 self?.inputInjector.releaseHeldButtons()
             }
+            StagePrivacyCover.shared.teardown()
+            StageCursor.shared.reset()
             stream.stop()
             writer.sendOk(id: id, result: ["stopped": true])
+        case "stage.configure":
+            switch StageWindowManager.shared.handleConfigure(params: params, stream: stream, observer: stageObserver, writer: writer) {
+            case .success(let res): writer.sendOk(id: id, result: res)
+            case .failure(let err): writer.sendError(id: id, error: err.code)
+            }
+        case "stage.window.action":
+            switch StageWindowManager.shared.handleWindowAction(params: params, stream: stream, observer: stageObserver) {
+            case .success(let res): writer.sendOk(id: id, result: res)
+            case .failure(let err): writer.sendError(id: id, error: err.code)
+            }
+        case "stage.launcher.list":
+            launcherQueue.async { [weak self] in
+                guard let self else { return }
+                let result = autoreleasepool { StageLauncher.shared.handleList(params: params) }
+                self.writer.sendOk(id: id, result: result)
+            }
+        case "stage.menu.list":
+            launcherQueue.async { [weak self] in
+                guard let self else { return }
+                let result = autoreleasepool { StageMenuBar.shared.handleList(params: params) }
+                self.writer.sendOk(id: id, result: result)
+            }
+        case "stage.menu.invoke":
+            launcherQueue.async { [weak self] in
+                guard let self else { return }
+                switch StageMenuBar.shared.handleInvoke(params: params) {
+                case .success(let res): self.writer.sendOk(id: id, result: res)
+                case .failure(let err): self.writer.sendError(id: id, error: err.code)
+                }
+            }
+        case "stage.text.commit":
+            inputQueue.async { [weak self] in
+                guard let self else { return }
+                self.flushPendingMoveOnInputQueue()
+                switch StageInput.shared.handleTextCommit(params: params) {
+                case .success(let res): self.writer.sendOk(id: id, result: res)
+                case .failure(let err): self.writer.sendError(id: id, error: err.code)
+                }
+            }
         case "input":
             handleInput(id: id, params: params)
         case "input.release":
@@ -4286,6 +4573,10 @@ private final class HelperServer: @unchecked Sendable {
                 "exclude_apps",
                 "background_input",
                 "occlusion_guard",
+                "stage_core",
+                "stage_menu",
+                "stage_privacy_cover",
+                "stage_cursor_shape",
             ],
         ]
         if let front = getFrontmostWindowSummary() {
@@ -4430,6 +4721,21 @@ private final class HelperServer: @unchecked Sendable {
         return ev
     }
 
+    private func scheduleCursorSampleIfPointer(_ events: [[String: Any]]) {
+        guard let lastMouse = events.last(where: { ($0["kind"] as? String) == "mouse" }) else {
+            return
+        }
+        let dispId = lastMouse["displayId"] as? String
+        let nx = (lastMouse["normX"] as? NSNumber)?.doubleValue
+        let ny = (lastMouse["normY"] as? NSNumber)?.doubleValue
+        StageCursor.shared.scheduleSampleAfterPointerInput(
+            writer: writer,
+            fallbackDisplayId: dispId,
+            normX: nx,
+            normY: ny
+        )
+    }
+
     private func handleInput(id: String, params: [String: Any]) {
         guard let events = params["events"] as? [[String: Any]] else {
             if !id.isEmpty {
@@ -4456,39 +4762,32 @@ private final class HelperServer: @unchecked Sendable {
                         self.coalescedMoveLock.unlock()
                         if let latest {
                             _ = self.inputInjector.apply(events: [latest])
+                            self.scheduleCursorSampleIfPointer([latest])
                         }
                     }
                 }
             } else {
                 inputQueue.async { [weak self] in
                     guard let self = self else { return }
-                    self.coalescedMoveLock.lock()
-                    let flushedMove = self.pendingCoalescedMove
-                    self.pendingCoalescedMove = nil
-                    self.coalescedMoveLock.unlock()
-                    if let flushedMove {
-                        _ = self.inputInjector.apply(events: [flushedMove])
-                    }
+                    self.flushPendingMoveOnInputQueue()
                     _ = self.inputInjector.apply(events: events)
+                    self.scheduleCursorSampleIfPointer(events)
                 }
             }
             return
         }
-        let syncResult: Result<Int, HelperError> = inputQueue.sync {
-            self.coalescedMoveLock.lock()
-            let flushedMove = self.pendingCoalescedMove
-            self.pendingCoalescedMove = nil
-            self.coalescedMoveLock.unlock()
-            if let flushedMove {
-                _ = self.inputInjector.apply(events: [flushedMove])
+        // Non-empty `id`: still dispatch asynchronously onto `inputQueue` so stdin never stalls
+        // and input never queues behind `stageQueue`!
+        inputQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.flushPendingMoveOnInputQueue()
+            switch self.inputInjector.apply(events: events) {
+            case .success(let count):
+                self.scheduleCursorSampleIfPointer(events)
+                self.writer.sendOk(id: id, result: ["applied": count])
+            case .failure(let err):
+                self.writer.sendError(id: id, error: err.code)
             }
-            return self.inputInjector.apply(events: events)
-        }
-        switch syncResult {
-        case .success(let count):
-            writer.sendOk(id: id, result: ["applied": count])
-        case .failure(let err):
-            writer.sendError(id: id, error: err.code)
         }
     }
 
@@ -5071,88 +5370,123 @@ private func runSampleFootprintsCli() -> Int32 {
     return 0
 }
 
-if CommandLine.arguments.contains("--sample-footprints") {
-    exit(runSampleFootprintsCli())
-}
+@main
+enum OrbisDesktopHelperMain {
+    private static var signalSources: [DispatchSourceSignal] = []
 
-if CommandLine.arguments.contains("--self-test-encode") {
-    exit(runSelfTestEncode())
-}
+    static func main() {
+        if CommandLine.arguments.contains("--sample-footprints") {
+            exit(runSampleFootprintsCli())
+        }
 
-if let pdfOpIndex = CommandLine.arguments.firstIndex(of: "--pdf-op"),
-   pdfOpIndex + 1 < CommandLine.arguments.count {
-    exit(runPdfOpCli(requestPath: CommandLine.arguments[pdfOpIndex + 1]))
-}
+        if CommandLine.arguments.contains("--self-test-encode") {
+            exit(runSelfTestEncode())
+        }
 
-Darwin.signal(SIGPIPE, SIG_IGN)
-fflush(stdout)
-let rawOutFd = Darwin.dup(STDOUT_FILENO)
-guard rawOutFd >= 0 else {
-    fputs("Failed to duplicate stdout fd\n", stderr)
-    exit(1)
-}
-_ = Darwin.dup2(STDERR_FILENO, STDOUT_FILENO)
+        if CommandLine.arguments.contains("--self-test-stage") {
+            exit(runSelfTestStage())
+        }
 
-// Prohibit Dock icon or menu bar activation while keeping NSScreen / NSPasteboard operational
-_ = NSApplication.shared
-NSApp.setActivationPolicy(.prohibited)
+        if let pdfOpIndex = CommandLine.arguments.firstIndex(of: "--pdf-op"),
+           pdfOpIndex + 1 < CommandLine.arguments.count {
+            exit(runPdfOpCli(requestPath: CommandLine.arguments[pdfOpIndex + 1]))
+        }
 
-private let packetWriter = PacketWriter(fd: rawOutFd)
-private let server = HelperServer(writer: packetWriter)
+        Darwin.signal(SIGPIPE, SIG_IGN)
+        fflush(stdout)
+        let rawOutFd = Darwin.dup(STDOUT_FILENO)
+        guard rawOutFd >= 0 else {
+            fputs("Failed to duplicate stdout fd\n", stderr)
+            exit(1)
+        }
+        _ = Darwin.dup2(STDERR_FILENO, STDOUT_FILENO)
 
-// Pre-warm VideoToolbox trust/CMIO anchors and ShareableContentCache asynchronously on boot so the
-// first stream.start never blocks 750-1100ms on cold SecTrustCopyAppleTrustAnchors / SCShareableContent IPC.
-DispatchQueue.global(qos: .utility).async {
-    var warmSession: VTCompressionSession?
-    let spec: [CFString: Any] = [
-        kVTVideoEncoderSpecification_EnableLowLatencyRateControl: kCFBooleanTrue as Any,
-    ]
-    if VTCompressionSessionCreate(
-        allocator: kCFAllocatorDefault,
-        width: 128,
-        height: 128,
-        codecType: kCMVideoCodecType_H264,
-        encoderSpecification: spec as CFDictionary,
-        imageBufferAttributes: nil,
-        compressedDataAllocator: nil,
-        outputCallback: nil,
-        refcon: nil,
-        compressionSessionOut: &warmSession
-    ) == noErr, let s = warmSession {
-        VTCompressionSessionInvalidate(s)
-    }
-    if #available(macOS 12.3, *), CGPreflightScreenCaptureAccess() {
-        _ = ShareableContentCache.shared.fetch(forceRefresh: true)
-    }
-}
+        // Pre-warm VideoToolbox trust/CMIO anchors and ShareableContentCache asynchronously on boot so the
+        // first stream.start never blocks 750-1100ms on cold SecTrustCopyAppleTrustAnchors / SCShareableContent IPC.
+        DispatchQueue.global(qos: .utility).async {
+            var warmSession: VTCompressionSession?
+            let spec: [CFString: Any] = [
+                kVTVideoEncoderSpecification_EnableLowLatencyRateControl: kCFBooleanTrue as Any,
+            ]
+            if VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                width: 128,
+                height: 128,
+                codecType: kCMVideoCodecType_H264,
+                encoderSpecification: spec as CFDictionary,
+                imageBufferAttributes: nil,
+                compressedDataAllocator: nil,
+                outputCallback: nil,
+                refcon: nil,
+                compressionSessionOut: &warmSession
+            ) == noErr, let s = warmSession {
+                VTCompressionSessionInvalidate(s)
+            }
+            if #available(macOS 12.3, *), CGPreflightScreenCaptureAccess() {
+                _ = ShareableContentCache.shared.fetch(forceRefresh: true)
+            }
+        }
 
-private let stdinQueue = DispatchQueue(label: "com.orbis.desktop.helper.stdin", qos: .userInitiated)
-stdinQueue.async {
-    var buffer = Data()
-    var chunk = [UInt8](repeating: 0, count: 16_384)
-    while true {
-        let n = Darwin.read(STDIN_FILENO, &chunk, chunk.count)
-        if n > 0 {
-            buffer.append(chunk, count: n)
-            while let nlIndex = buffer.firstIndex(of: 0x0A) {
-                let lineData = buffer.subdata(in: 0..<nlIndex)
-                buffer.removeSubrange(0...nlIndex)
-                if let line = String(data: lineData, encoding: .utf8) {
-                    server.handleLine(line)
+        // Accessory policy avoids Dock icon / menu bar while pumping NSScreen & CGVirtualDisplay updates.
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.accessory)
+
+        let stageQueue = DispatchQueue(label: "com.orbis.desktop.helper.stage", qos: .userInitiated)
+        let packetWriter = PacketWriter(fd: rawOutFd)
+        let server = HelperServer(writer: packetWriter, stageQueue: stageQueue)
+
+        let terminateHelper = {
+            server.shutdown()
+            Darwin.close(rawOutFd)
+            exit(0)
+        }
+
+        signalSources = [SIGTERM, SIGINT].map { sig -> DispatchSourceSignal in
+            Darwin.signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: stageQueue)
+            source.setEventHandler { terminateHelper() }
+            source.resume()
+            return source
+        }
+
+        stageQueue.async {
+            StageInput.shared.recoverStaleKeyboardSource()
+        }
+
+        let stdinQueue = DispatchQueue(label: "com.orbis.desktop.helper.stdin", qos: .userInteractive)
+        stdinQueue.async {
+            var buffer = Data()
+            var chunk = [UInt8](repeating: 0, count: 16_384)
+            while true {
+                let n = Darwin.read(STDIN_FILENO, &chunk, chunk.count)
+                if n > 0 {
+                    buffer.append(chunk, count: n)
+                    while let nlIndex = buffer.firstIndex(of: 0x0A) {
+                        let lineData = buffer.subdata(in: 0..<nlIndex)
+                        buffer.removeSubrange(0...nlIndex)
+                        if let line = String(data: lineData, encoding: .utf8) {
+                            let handledFast = autoreleasepool { server.tryHandleFastLine(line) }
+                            if !handledFast {
+                                stageQueue.async { autoreleasepool { server.handleLine(line) } }
+                            }
+                        }
+                    }
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
                 }
             }
-        } else if n < 0 && errno == EINTR {
-            continue
-        } else {
-            break
+            if !buffer.isEmpty, let tail = String(data: buffer, encoding: .utf8) {
+                let handledFast = autoreleasepool { server.tryHandleFastLine(tail) }
+                if !handledFast {
+                    stageQueue.async { autoreleasepool { server.handleLine(tail) } }
+                }
+            }
+            stageQueue.sync { terminateHelper() }
         }
-    }
-    if !buffer.isEmpty, let tail = String(data: buffer, encoding: .utf8) {
-        server.handleLine(tail)
-    }
-    server.shutdown()
-    Darwin.close(rawOutFd)
-    exit(0)
-}
 
-RunLoop.main.run()
+        // AppKit runloop pumps screen configuration events for CGVirtualDisplay as well as AXObserver & NSWorkspace.
+        NSApp.run()
+    }
+}

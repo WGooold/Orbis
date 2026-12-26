@@ -283,4 +283,136 @@ describe("remote-desktop protocol contract (ADR-0120)", () => {
     });
     expect(res.type === "host.desktop.clipboard.result" && res.pasted).toBe(true);
   });
+
+  it("validates ADR-0139 Stage Core protocol messages and preserves legacy desktop compatibility", () => {
+    const startStage = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.start",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-stage-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      stageMode: "stage",
+      viewportPoints: { width: 390, height: 780, scale: 3 },
+      targetWindowId: "1024",
+    });
+    expect(startStage.type === "host.desktop.start" && startStage.stageMode).toBe("stage");
+
+    const launcherReq = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.stage.launcher.list",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-launch-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      includeThumbnails: true,
+      knownIconAppIds: ["com.apple.finder"],
+    });
+    expect(launcherReq.type === "host.desktop.stage.launcher.list" && launcherReq.knownIconAppIds).toEqual(["com.apple.finder"]);
+
+    const actionReq = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.stage.window.action",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-act-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      action: "open_app",
+      bundleId: "com.apple.Safari",
+      appName: "Safari",
+    });
+    expect(actionReq.type === "host.desktop.stage.window.action" && actionReq.action).toBe("open_app");
+
+    const textReq = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.stage.text.commit",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-txt-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      text: "你好",
+      backspacesBefore: 2,
+    });
+    expect(textReq.type === "host.desktop.stage.text.commit" && textReq.backspacesBefore).toBe(2);
+
+    const stateMsg = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.state",
+      protocolVersion: PROTOCOL_VERSION,
+      platform: "darwin",
+      policy: { enabled: true, allowInput: true },
+      permissions: { screenRecording: "granted", accessibility: "granted" },
+      displays: [],
+      supportedCodecs: ["h264"],
+      stage: {
+        mode: "stage",
+        backend: "cg_virtual_display",
+        activeWindowId: "1024",
+        activePid: 4201,
+        activeAppName: "Finder",
+        shownArea: { x: 0, y: 24, width: 780, height: 1560 },
+      },
+    });
+    expect(stateMsg.type === "host.desktop.state" && stateMsg.stage?.backend).toBe("cg_virtual_display");
+
+    const eventMsg = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.stage.event",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      eventKind: "text_focus",
+      focused: true,
+      caretNormRect: { x: 200, y: 820, width: 4, height: 32 },
+    });
+    expect(eventMsg.type === "host.desktop.stage.event" && eventMsg.eventKind).toBe("text_focus");
+
+    const scrollWithPhase = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.input",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      events: [{ kind: "mouse", action: "scroll", normX: 500, normY: 500, scrollY: -24, scrollPhase: "began" }],
+    });
+    expect(scrollWithPhase.type === "host.desktop.input" && scrollWithPhase.events[0]?.kind).toBe("mouse");
+
+    const menuListReq = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.stage.menu.list",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-menu-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      parentPath: [1],
+      query: "xinjian",
+    });
+    expect(menuListReq.type === "host.desktop.stage.menu.list" && menuListReq.parentPath).toEqual([1]);
+
+    const menuInvokeReq = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.stage.menu.invoke",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-menu-2",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      menuPath: [1, 0],
+    });
+    expect(menuInvokeReq.type === "host.desktop.stage.menu.invoke" && menuInvokeReq.menuPath).toEqual([1, 0]);
+
+    const menuStateMsg = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.stage.menu.state",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-menu-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      pid: 4201,
+      appName: "Finder",
+      parentPath: [1],
+      items: [
+        {
+          title: "新建访达窗口",
+          menuPath: [1, 0],
+          enabled: true,
+          hasSubmenu: false,
+          shortcut: "⌘N",
+          breadcrumb: "文件 › 新建访达窗口",
+        },
+      ],
+    });
+    expect(menuStateMsg.type === "host.desktop.stage.menu.state" && menuStateMsg.items[0]?.shortcut).toBe("⌘N");
+
+    const privacyEventMsg = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.stage.event",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      eventKind: "privacy_cover_changed",
+      privacyCoverActive: false,
+    });
+    expect(
+      privacyEventMsg.type === "host.desktop.stage.event" && privacyEventMsg.privacyCoverActive,
+    ).toBe(false);
+  });
 });

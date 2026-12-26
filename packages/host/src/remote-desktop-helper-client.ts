@@ -4,11 +4,18 @@ import { dirname, posix, win32 } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import {
+  HostDesktopStageEventKindSchema,
   RemoteDesktopCursorStateSchema,
   RemoteDesktopDisplaySchema,
   RemoteDesktopPermissionsSchema,
+  RemoteDesktopStageNormRectSchema,
+  RemoteDesktopStageRectSchema,
+  StageLauncherAppSchema,
+  StageLauncherWindowSchema,
+  StageMenuItemSchema,
   decodeRemoteDesktopAudioPacket,
   decodeRemoteDesktopMediaFrame,
+  type HostDesktopStageEventKind,
   type RemoteDesktopAudioPacket,
   type RemoteDesktopClipboardPasteMode,
   type RemoteDesktopCodec,
@@ -17,6 +24,15 @@ import {
   type RemoteDesktopInputEvent,
   type RemoteDesktopMediaFrame,
   type RemoteDesktopPermissions,
+  type RemoteDesktopStageBackend,
+  type RemoteDesktopStageMode,
+  type RemoteDesktopStageNormRect,
+  type RemoteDesktopStageRect,
+  type RemoteDesktopStageViewport,
+  type StageLauncherApp,
+  type StageLauncherWindow,
+  type StageMenuItem,
+  type StageWindowActionKind,
 } from "@orbis/protocol";
 
 export const DESKTOP_HELPER_MAGIC = Uint8Array.from([0x4f, 0x52, 0x48]); // "ORH"
@@ -40,7 +56,13 @@ export type DesktopHelperCommandName =
   | "clipboard"
   | "windows"
   | "inspect"
-  | "annotate";
+  | "annotate"
+  | "stage.configure"
+  | "stage.launcher.list"
+  | "stage.window.action"
+  | "stage.text.commit"
+  | "stage.menu.list"
+  | "stage.menu.invoke";
 
 export interface DesktopHelperWindowBounds {
   x: number;
@@ -321,10 +343,128 @@ export interface DesktopHelperClipboardResult {
   pasted?: boolean;
 }
 
+export interface DesktopHelperStageEvent {
+  eventKind: HostDesktopStageEventKind;
+  windowId?: string;
+  pid?: number;
+  appName?: string;
+  bundleId?: string;
+  shownArea?: RemoteDesktopStageRect;
+  focused?: boolean;
+  caretNormRect?: RemoteDesktopStageNormRect;
+  privacyCoverActive?: boolean;
+}
+
+export interface DesktopHelperStageConfigureParams {
+  stageMode: RemoteDesktopStageMode;
+  viewportPoints?: RemoteDesktopStageViewport;
+  targetWindowId?: string | null;
+  targetPid?: number;
+  displayId?: string;
+  privacyCover?: boolean;
+}
+
+export interface DesktopHelperStageConfigureResult {
+  ok: boolean;
+  mode: RemoteDesktopStageMode;
+  backend: RemoteDesktopStageBackend;
+  displayId?: string;
+  activeWindowId: string | null;
+  activePid?: number;
+  activeAppName?: string;
+  activeBundleId?: string;
+  shownArea?: RemoteDesktopStageRect;
+  privacyCoverActive?: boolean;
+  originalFrame?: RemoteDesktopStageRect;
+  wasMinimized?: boolean;
+  wasFullScreen?: boolean;
+  error?: string;
+}
+
+export interface DesktopHelperStageLauncherListParams {
+  query?: string;
+  includeThumbnails?: boolean;
+  knownIconAppIds?: string[];
+}
+
+export interface DesktopHelperStageLauncherListResult {
+  windows: StageLauncherWindow[];
+  apps: StageLauncherApp[];
+  error?: string;
+}
+
+export type DesktopHelperStageWindowActionKind = StageWindowActionKind | "restore";
+
+export interface DesktopHelperStageWindowActionParams {
+  action: DesktopHelperStageWindowActionKind;
+  windowId?: string;
+  pid?: number;
+  bundleId?: string;
+  appId?: string;
+  appName?: string;
+  viewportPoints?: RemoteDesktopStageViewport;
+  originalFrame?: RemoteDesktopStageRect;
+  wasMinimized?: boolean;
+  wasFullScreen?: boolean;
+}
+
+export interface DesktopHelperStageWindowActionResult {
+  ok: boolean;
+  action: DesktopHelperStageWindowActionKind;
+  windowId?: string;
+  pid?: number;
+  appName?: string;
+  bundleId?: string;
+  displayId?: string;
+  shownArea?: RemoteDesktopStageRect;
+  originalFrame?: RemoteDesktopStageRect;
+  wasMinimized?: boolean;
+  wasFullScreen?: boolean;
+  error?: string;
+}
+
+export interface DesktopHelperStageTextCommitParams {
+  text: string;
+  backspacesBefore?: number;
+}
+
+export interface DesktopHelperStageTextCommitResult {
+  ok: boolean;
+  insertedUtf16?: number;
+  backspaces?: number;
+  error?: string;
+}
+
+export interface DesktopHelperStageMenuListParams {
+  pid?: number;
+  parentPath?: number[];
+  query?: string;
+}
+
+export interface DesktopHelperStageMenuListResult {
+  pid?: number;
+  appName?: string;
+  parentPath?: number[];
+  items: StageMenuItem[];
+  error?: string;
+}
+
+export interface DesktopHelperStageMenuInvokeParams {
+  pid?: number;
+  menuPath: number[];
+}
+
+export interface DesktopHelperStageMenuInvokeResult {
+  ok: boolean;
+  triggeredTitle?: string;
+  error?: string;
+}
+
 export interface DesktopHelperCallbacks {
   onFrame?: (rawOrbdFrame: Uint8Array, decoded: RemoteDesktopMediaFrame) => void;
   onAudio?: (rawOrbaPacket: Uint8Array, decoded: RemoteDesktopAudioPacket) => void;
   onCursor?: (cursor: RemoteDesktopCursorState) => void;
+  onStageEvent?: (event: DesktopHelperStageEvent) => void;
   onUnexpectedExit?: (reason: string) => void;
 }
 
@@ -342,6 +482,12 @@ export interface DesktopHelperDriver {
   windows?(params: DesktopHelperWindowsParams): Promise<DesktopHelperWindowsResult>;
   inspect?(params: DesktopHelperInspectParams): Promise<DesktopHelperInspectResult>;
   annotate?(params: DesktopHelperAnnotateParams): Promise<DesktopHelperAnnotateResult>;
+  stageConfigure?(params: DesktopHelperStageConfigureParams): Promise<DesktopHelperStageConfigureResult>;
+  stageLauncherList?(params?: DesktopHelperStageLauncherListParams): Promise<DesktopHelperStageLauncherListResult>;
+  stageWindowAction?(params: DesktopHelperStageWindowActionParams): Promise<DesktopHelperStageWindowActionResult>;
+  stageTextCommit?(params: DesktopHelperStageTextCommitParams): Promise<DesktopHelperStageTextCommitResult>;
+  stageMenuList?(params?: DesktopHelperStageMenuListParams): Promise<DesktopHelperStageMenuListResult>;
+  stageMenuInvoke?(params: DesktopHelperStageMenuInvokeParams): Promise<DesktopHelperStageMenuInvokeResult>;
   setCallbacks(callbacks: DesktopHelperCallbacks): void;
   stop(): Promise<void>;
 }
@@ -641,6 +787,133 @@ function parseHelperInspectNode(raw: unknown): DesktopHelperInspectNode | undefi
     ...(bounds ? { bounds } : {}),
     ...(actions && actions.length > 0 ? { actions } : {}),
   };
+}
+
+function parseStageWindowId(raw: unknown): string | undefined {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed.length > 0 && trimmed.length <= 128 ? trimmed : undefined;
+  }
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return String(Math.round(raw));
+  }
+  return undefined;
+}
+
+function parseStagePid(raw: unknown): number | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return Math.round(raw);
+  }
+  return undefined;
+}
+
+function parseStageRect(raw: unknown): RemoteDesktopStageRect | undefined {
+  if (!isRecord(raw)) return undefined;
+  const parsed = RemoteDesktopStageRectSchema.safeParse(raw);
+  if (parsed.success) return parsed.data;
+  const bounds = parseHelperBounds(raw);
+  if (!bounds) return undefined;
+  const fallback = RemoteDesktopStageRectSchema.safeParse(bounds);
+  return fallback.success ? fallback.data : undefined;
+}
+
+function parseStageNormRect(raw: unknown): RemoteDesktopStageNormRect | undefined {
+  if (!isRecord(raw)) return undefined;
+  const parsed = RemoteDesktopStageNormRectSchema.safeParse(raw);
+  return parsed.success ? parsed.data : undefined;
+}
+
+function parseStageEvent(raw: Record<string, unknown>): DesktopHelperStageEvent | undefined {
+  const kindParsed = HostDesktopStageEventKindSchema.safeParse(raw.eventKind);
+  if (!kindParsed.success) return undefined;
+  const windowId = parseStageWindowId(raw.windowId);
+  const pid = parseStagePid(raw.pid);
+  const appName = typeof raw.appName === "string" ? raw.appName.slice(0, 256) : undefined;
+  const bundleId = typeof raw.bundleId === "string" && raw.bundleId.length > 0 ? raw.bundleId.slice(0, 256) : undefined;
+  const shownArea = parseStageRect(raw.shownArea);
+  const focused = typeof raw.focused === "boolean" ? raw.focused : undefined;
+  const caretNormRect = parseStageNormRect(raw.caretNormRect);
+  const privacyCoverActive = typeof raw.privacyCoverActive === "boolean" ? raw.privacyCoverActive : undefined;
+  return {
+    eventKind: kindParsed.data,
+    ...(windowId !== undefined ? { windowId } : {}),
+    ...(pid !== undefined ? { pid } : {}),
+    ...(appName !== undefined ? { appName } : {}),
+    ...(bundleId !== undefined ? { bundleId } : {}),
+    ...(shownArea !== undefined ? { shownArea } : {}),
+    ...(focused !== undefined ? { focused } : {}),
+    ...(caretNormRect !== undefined ? { caretNormRect } : {}),
+    ...(privacyCoverActive !== undefined ? { privacyCoverActive } : {}),
+  };
+}
+
+function parseStageMenuItem(raw: unknown): StageMenuItem | undefined {
+  if (!isRecord(raw)) return undefined;
+  const parsed = StageMenuItemSchema.safeParse(raw);
+  return parsed.success ? parsed.data : undefined;
+}
+
+function parseStageLauncherWindow(raw: unknown): StageLauncherWindow | undefined {
+  if (!isRecord(raw)) return undefined;
+  const windowId = parseStageWindowId(raw.windowId);
+  const pid = parseStagePid(raw.pid);
+  const bounds = parseStageRect(raw.bounds);
+  if (!windowId || !pid || !bounds) return undefined;
+  const candidate = {
+    windowId,
+    pid,
+    appName: typeof raw.appName === "string" ? raw.appName.slice(0, 256) : "",
+    ...(typeof raw.bundleId === "string" && raw.bundleId.length > 0 ? { bundleId: raw.bundleId.slice(0, 256) } : {}),
+    title: typeof raw.title === "string" ? raw.title.slice(0, 512) : "",
+    ...(typeof raw.displayId === "string" && raw.displayId.length > 0 ? { displayId: raw.displayId.slice(0, 128) } : {}),
+    bounds,
+    isFocused: raw.isFocused === true,
+    isMinimized: raw.isMinimized === true,
+    ...(typeof raw.isHidden === "boolean" ? { isHidden: raw.isHidden } : {}),
+    ...(typeof raw.pinyinFull === "string" && raw.pinyinFull.length > 0 ? { pinyinFull: raw.pinyinFull.slice(0, 512) } : {}),
+    ...(typeof raw.pinyinInitials === "string" && raw.pinyinInitials.length > 0 ? { pinyinInitials: raw.pinyinInitials.slice(0, 256) } : {}),
+    ...(typeof raw.iconPngBase64 === "string" && raw.iconPngBase64.length > 0 && raw.iconPngBase64.length <= 262_144
+      ? { iconPngBase64: raw.iconPngBase64 }
+      : {}),
+    ...(typeof raw.thumbnailJpegBase64 === "string" && raw.thumbnailJpegBase64.length > 0 && raw.thumbnailJpegBase64.length <= 262_144
+      ? { thumbnailJpegBase64: raw.thumbnailJpegBase64 }
+      : {}),
+  };
+  const parsed = StageLauncherWindowSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : undefined;
+}
+
+function parseStageLauncherApp(raw: unknown): StageLauncherApp | undefined {
+  if (!isRecord(raw)) return undefined;
+  const appId = typeof raw.appId === "string" && raw.appId.trim().length > 0
+    ? raw.appId.trim().slice(0, 256)
+    : typeof raw.bundleId === "string" && raw.bundleId.trim().length > 0
+      ? raw.bundleId.trim().slice(0, 256)
+      : undefined;
+  if (!appId) return undefined;
+  const pid = parseStagePid(raw.pid);
+  const windowCount = typeof raw.windowCount === "number" && Number.isFinite(raw.windowCount)
+    ? Math.max(0, Math.min(128, Math.round(raw.windowCount)))
+    : 0;
+  const dockIndex = typeof raw.dockIndex === "number" && Number.isFinite(raw.dockIndex) && raw.dockIndex >= 0
+    ? Math.min(256, Math.round(raw.dockIndex))
+    : undefined;
+  const candidate = {
+    appId,
+    appName: typeof raw.appName === "string" ? raw.appName.slice(0, 256) : appId,
+    ...(typeof raw.bundleId === "string" && raw.bundleId.length > 0 ? { bundleId: raw.bundleId.slice(0, 256) } : {}),
+    ...(pid !== undefined ? { pid } : {}),
+    isRunning: raw.isRunning === true,
+    windowCount,
+    ...(dockIndex !== undefined ? { dockIndex } : {}),
+    ...(typeof raw.pinyinFull === "string" && raw.pinyinFull.length > 0 ? { pinyinFull: raw.pinyinFull.slice(0, 512) } : {}),
+    ...(typeof raw.pinyinInitials === "string" && raw.pinyinInitials.length > 0 ? { pinyinInitials: raw.pinyinInitials.slice(0, 256) } : {}),
+    ...(typeof raw.iconPngBase64 === "string" && raw.iconPngBase64.length > 0 && raw.iconPngBase64.length <= 262_144
+      ? { iconPngBase64: raw.iconPngBase64 }
+      : {}),
+  };
+  const parsed = StageLauncherAppSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : undefined;
 }
 
 /**
@@ -1011,6 +1284,177 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
     };
   }
 
+  async stageConfigure(params: DesktopHelperStageConfigureParams): Promise<DesktopHelperStageConfigureResult> {
+    const raw = await this.#call("stage.configure", {
+      stageMode: params.stageMode,
+      ...(params.viewportPoints !== undefined ? { viewportPoints: params.viewportPoints } : {}),
+      ...(params.targetWindowId !== undefined ? { targetWindowId: params.targetWindowId } : {}),
+      ...(params.targetPid !== undefined ? { pid: params.targetPid, targetPid: params.targetPid } : {}),
+      ...(params.displayId !== undefined ? { displayId: params.displayId } : {}),
+      ...(params.privacyCover !== undefined ? { privacyCover: params.privacyCover } : {}),
+    });
+    const obj = isRecord(raw) ? raw : {};
+    const mode: RemoteDesktopStageMode =
+      obj.mode === "stage" || obj.stageMode === "stage"
+        ? "stage"
+        : obj.mode === "desktop" || obj.stageMode === "desktop"
+          ? "desktop"
+          : params.stageMode;
+    const backend: RemoteDesktopStageBackend =
+      obj.backend === "cg_virtual_display" ? "cg_virtual_display" : "desktop";
+    const activeWindowId = parseStageWindowId(obj.activeWindowId) ?? null;
+    const activePid = parseStagePid(obj.activePid);
+    const activeAppName = typeof obj.activeAppName === "string" ? obj.activeAppName.slice(0, 256) : undefined;
+    const activeBundleId = typeof obj.activeBundleId === "string" && obj.activeBundleId.length > 0
+      ? obj.activeBundleId.slice(0, 256)
+      : undefined;
+    const displayId = typeof obj.displayId === "string" && obj.displayId.length > 0 ? obj.displayId : undefined;
+    const shownArea = parseStageRect(obj.shownArea);
+    const originalFrame = parseStageRect(obj.originalFrame);
+    return {
+      ok: obj.ok !== false,
+      mode,
+      backend,
+      ...(displayId !== undefined ? { displayId } : {}),
+      activeWindowId,
+      ...(activePid !== undefined ? { activePid } : {}),
+      ...(activeAppName !== undefined ? { activeAppName } : {}),
+      ...(activeBundleId !== undefined ? { activeBundleId } : {}),
+      ...(shownArea !== undefined ? { shownArea } : {}),
+      ...(typeof obj.privacyCoverActive === "boolean" ? { privacyCoverActive: obj.privacyCoverActive } : {}),
+      ...(originalFrame !== undefined ? { originalFrame } : {}),
+      ...(typeof obj.wasMinimized === "boolean" ? { wasMinimized: obj.wasMinimized } : {}),
+      ...(typeof obj.wasFullScreen === "boolean" ? { wasFullScreen: obj.wasFullScreen } : {}),
+      ...(typeof obj.error === "string" && obj.error.length > 0 ? { error: obj.error.slice(0, 512) } : {}),
+    };
+  }
+
+  async stageLauncherList(params: DesktopHelperStageLauncherListParams = {}): Promise<DesktopHelperStageLauncherListResult> {
+    const raw = await this.#call("stage.launcher.list", {
+      ...(params.query !== undefined ? { query: params.query } : {}),
+      ...(params.includeThumbnails !== undefined ? { includeThumbnails: params.includeThumbnails } : {}),
+      ...(params.knownIconAppIds !== undefined ? { knownIconAppIds: params.knownIconAppIds } : {}),
+    });
+    const obj = isRecord(raw) ? raw : {};
+    const windows = Array.isArray(obj.windows)
+      ? obj.windows.map(parseStageLauncherWindow).filter((w): w is StageLauncherWindow => w !== undefined).slice(0, 128)
+      : [];
+    const apps = Array.isArray(obj.apps)
+      ? obj.apps.map(parseStageLauncherApp).filter((a): a is StageLauncherApp => a !== undefined).slice(0, 256)
+      : [];
+    return {
+      windows,
+      apps,
+      ...(typeof obj.error === "string" && obj.error.length > 0 ? { error: obj.error.slice(0, 512) } : {}),
+    };
+  }
+
+  async stageWindowAction(params: DesktopHelperStageWindowActionParams): Promise<DesktopHelperStageWindowActionResult> {
+    const raw = await this.#call("stage.window.action", {
+      action: params.action,
+      ...(params.windowId !== undefined ? { windowId: params.windowId } : {}),
+      ...(params.pid !== undefined ? { pid: params.pid } : {}),
+      ...(params.bundleId !== undefined ? { bundleId: params.bundleId } : {}),
+      ...(params.appId !== undefined ? { appId: params.appId } : {}),
+      ...(params.appName !== undefined ? { appName: params.appName } : {}),
+      ...(params.viewportPoints !== undefined ? { viewportPoints: params.viewportPoints } : {}),
+      ...(params.originalFrame !== undefined ? { restoreFrame: params.originalFrame, originalFrame: params.originalFrame } : {}),
+      ...(params.wasMinimized !== undefined ? { wasMinimized: params.wasMinimized } : {}),
+      ...(params.wasFullScreen !== undefined ? { wasFullScreen: params.wasFullScreen } : {}),
+    });
+    const obj = isRecord(raw) ? raw : {};
+    const windowId = parseStageWindowId(obj.windowId ?? obj.activeWindowId);
+    const pid = parseStagePid(obj.pid ?? obj.activePid);
+    const rawAppName = typeof obj.appName === "string"
+      ? obj.appName
+      : typeof obj.activeAppName === "string"
+        ? obj.activeAppName
+        : undefined;
+    const appName = rawAppName !== undefined ? rawAppName.slice(0, 256) : undefined;
+    const rawBundleId = typeof obj.bundleId === "string" && obj.bundleId.length > 0
+      ? obj.bundleId
+      : typeof obj.activeBundleId === "string" && obj.activeBundleId.length > 0
+        ? obj.activeBundleId
+        : undefined;
+    const bundleId = rawBundleId !== undefined ? rawBundleId.slice(0, 256) : undefined;
+    const displayId = typeof obj.displayId === "string" && obj.displayId.length > 0 ? obj.displayId : undefined;
+    const shownArea = parseStageRect(obj.shownArea);
+    const originalFrame = parseStageRect(obj.originalFrame);
+    return {
+      ok: obj.ok !== false,
+      action: params.action,
+      ...(windowId !== undefined ? { windowId } : {}),
+      ...(pid !== undefined ? { pid } : {}),
+      ...(appName !== undefined ? { appName } : {}),
+      ...(bundleId !== undefined ? { bundleId } : {}),
+      ...(displayId !== undefined ? { displayId } : {}),
+      ...(shownArea !== undefined ? { shownArea } : {}),
+      ...(originalFrame !== undefined ? { originalFrame } : {}),
+      ...(typeof obj.wasMinimized === "boolean" ? { wasMinimized: obj.wasMinimized } : {}),
+      ...(typeof obj.wasFullScreen === "boolean" ? { wasFullScreen: obj.wasFullScreen } : {}),
+      ...(typeof obj.error === "string" && obj.error.length > 0 ? { error: obj.error.slice(0, 512) } : {}),
+    };
+  }
+
+  async stageTextCommit(params: DesktopHelperStageTextCommitParams): Promise<DesktopHelperStageTextCommitResult> {
+    const raw = await this.#call("stage.text.commit", {
+      text: params.text,
+      ...(params.backspacesBefore !== undefined ? { backspacesBefore: params.backspacesBefore } : {}),
+    });
+    const obj = isRecord(raw) ? raw : {};
+    return {
+      ok: obj.ok !== false,
+      ...(typeof obj.insertedUtf16 === "number" && Number.isFinite(obj.insertedUtf16) && obj.insertedUtf16 >= 0
+        ? { insertedUtf16: Math.round(obj.insertedUtf16) }
+        : {}),
+      ...(typeof obj.backspaces === "number" && Number.isFinite(obj.backspaces) && obj.backspaces >= 0
+        ? { backspaces: Math.round(obj.backspaces) }
+        : {}),
+      ...(typeof obj.error === "string" && obj.error.length > 0 ? { error: obj.error.slice(0, 512) } : {}),
+    };
+  }
+
+  async stageMenuList(params: DesktopHelperStageMenuListParams = {}): Promise<DesktopHelperStageMenuListResult> {
+    const raw = await this.#call("stage.menu.list", {
+      ...(params.pid !== undefined ? { pid: params.pid } : {}),
+      ...(params.parentPath !== undefined ? { parentPath: params.parentPath } : {}),
+      ...(params.query !== undefined ? { query: params.query } : {}),
+    });
+    const obj = isRecord(raw) ? raw : {};
+    const pid = parseStagePid(obj.pid);
+    const appName = typeof obj.appName === "string" && obj.appName.length > 0 ? obj.appName.slice(0, 256) : undefined;
+    const parentPath = Array.isArray(obj.parentPath)
+      ? obj.parentPath
+          .filter((n): n is number => typeof n === "number" && Number.isInteger(n) && n >= 0 && n <= 255)
+          .slice(0, 5)
+      : undefined;
+    const items = Array.isArray(obj.items)
+      ? obj.items.map(parseStageMenuItem).filter((m): m is StageMenuItem => m !== undefined).slice(0, 256)
+      : [];
+    return {
+      ...(pid !== undefined ? { pid } : {}),
+      ...(appName !== undefined ? { appName } : {}),
+      ...(parentPath !== undefined && parentPath.length > 0 ? { parentPath } : {}),
+      items,
+      ...(typeof obj.error === "string" && obj.error.length > 0 ? { error: obj.error.slice(0, 512) } : {}),
+    };
+  }
+
+  async stageMenuInvoke(params: DesktopHelperStageMenuInvokeParams): Promise<DesktopHelperStageMenuInvokeResult> {
+    const raw = await this.#call("stage.menu.invoke", {
+      ...(params.pid !== undefined ? { pid: params.pid } : {}),
+      menuPath: params.menuPath,
+    });
+    const obj = isRecord(raw) ? raw : {};
+    return {
+      ok: obj.ok !== false,
+      ...(typeof obj.triggeredTitle === "string" && obj.triggeredTitle.length > 0
+        ? { triggeredTitle: obj.triggeredTitle.slice(0, 256) }
+        : {}),
+      ...(typeof obj.error === "string" && obj.error.length > 0 ? { error: obj.error.slice(0, 512) } : {}),
+    };
+  }
+
   async stop(): Promise<void> {
     this.#clearIdleTimer();
     this.#streamActive = false;
@@ -1183,6 +1627,14 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       const cursorParsed = RemoteDesktopCursorStateSchema.safeParse(parsed.cursor);
       if (cursorParsed.success) {
         this.#callbacks.onCursor?.(cursorParsed.data);
+      }
+      return;
+    }
+
+    if (parsed.event === "stage.event") {
+      const stageEvent = parseStageEvent(parsed);
+      if (stageEvent) {
+        this.#callbacks.onStageEvent?.(stageEvent);
       }
     }
   }

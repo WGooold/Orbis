@@ -107,6 +107,8 @@ private struct NavigationRoot: View, Equatable {
     @State private var draftCloseRequest = 0
     @State private var newSessionCwd: String?
     @State private var remoteDesktopMiniWindowOpen = false
+    @State private var stageOverlayMounted = false
+    @State private var stageOverlayVisible = false
     @Namespace private var rootTabRecessNamespace
     @StateObject private var overlay = OrbisOverlay()
     @StateObject private var externalImports = ExternalImportInboxModel()
@@ -233,6 +235,58 @@ private struct NavigationRoot: View, Equatable {
                 }
                 .animation(reduceMotion ? nil : InteractionMotion.panel, value: visibleBanner?.id)
                 .animation(reduceMotion ? nil : InteractionMotion.panel, value: facts.feedback.toast?.id)
+
+                // ADR-0139 SC-08: Full-page Stage overlay stays mounted across Stage <-> Chat
+                // toggles so the active desktop video surface and stream never tear down.
+                if stageOverlayMounted {
+                    RemoteDesktopView(
+                        onBack: {
+                            stageOverlayVisible = false
+                            stageOverlayMounted = false
+                        },
+                        onSwitchToChat: {
+                            stageOverlayVisible = false
+                        },
+                        isStageForegroundVisible: stageOverlayVisible
+                    )
+                    .opacity(stageOverlayVisible ? 1 : 0)
+                    .allowsHitTesting(stageOverlayVisible)
+                    .accessibilityHidden(!stageOverlayVisible)
+                    .zIndex(20)
+                }
+
+                if stageOverlayMounted && !stageOverlayVisible && store.remoteDesktop.activeSessionId != nil {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            Button {
+                                OrbisHaptics.selectionChanged()
+                                stageOverlayVisible = true
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "macwindow")
+                                        .font(.system(size: 13, weight: .semibold))
+                                    Text(L10n.tr("切回桌面"))
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(Color(hex: 0x101218).opacity(0.92), in: Capsule())
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75))
+                                .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("stage-return-desktop-pill")
+                            .padding(.trailing, 16)
+                            .padding(.bottom, 76)
+                        }
+                    }
+                    .transition(.scale(scale: 0.92).combined(with: .opacity))
+                    .zIndex(21)
+                }
             }
         }
         .background(OrbisPalette(scheme).base.ignoresSafeArea())
@@ -251,8 +305,8 @@ private struct NavigationRoot: View, Equatable {
         .environment(\.orbisPersistentDirectory, persistentDirectory)
         .animation(reduceMotion ? nil : InteractionMotion.panel, value: visualStyle)
         .modifier(SessionDrawerModifier(isOpen: $drawerOpen,
-                                        hasHost: !facts.pairings.isEmpty && navigation.pages.last != .remoteDesktop,
-                                        edgeSwipeEnabled: navigation.pages.isEmpty && rootTab == primaryHomeTab &&
+                                        hasHost: !facts.pairings.isEmpty && navigation.pages.last != .remoteDesktop && !stageOverlayVisible,
+                                        edgeSwipeEnabled: !stageOverlayVisible && navigation.pages.isEmpty && rootTab == primaryHomeTab &&
                                             (rootTab != .bot || botPage == .chat) && !facts.pairings.isEmpty && !facts.pairing,
                                         recessContent: effectiveBotMode,
                                         onPersistentChange: { persistentDirectory = $0 },
@@ -340,6 +394,10 @@ private struct NavigationRoot: View, Equatable {
         }
         .onChange(of: facts.selectedHostId) { _, host in
             botPage = .chat
+            if stageOverlayMounted {
+                stageOverlayVisible = false
+                stageOverlayMounted = false
+            }
             if pendingBotOpen?.hostId != host { pendingBotOpen = nil }
             resolveBotOpen()
             LiveActivityCoordinator.shared.navigationSelectionChanged()
@@ -352,7 +410,13 @@ private struct NavigationRoot: View, Equatable {
         .onChange(of: persistentDirectory) { _, visible in
             store.hostState.setCatalogVisible((drawerOpen || visible) && scenePhase == .active)
         }
-        .onChange(of: facts.pairings) { _, _ in overlay.dismissMenu() }
+        .onChange(of: facts.pairings) { _, pairings in
+            overlay.dismissMenu()
+            if pairings.isEmpty && stageOverlayMounted {
+                stageOverlayVisible = false
+                stageOverlayMounted = false
+            }
+        }
         .onChange(of: botPage) { _, next in
             guard navigation.pages.isEmpty, displayedRoot == .bot else { return }
             let chatting = next != .workbench && isEmbeddedBotSelection
@@ -802,6 +866,11 @@ private struct NavigationRoot: View, Equatable {
 
     private func openRemoteDesktop(fromChat: Bool) {
         setDrawer(false)
+        if store.supportsDesktopStage || stageOverlayMounted {
+            stageOverlayMounted = true
+            stageOverlayVisible = true
+            return
+        }
         let windowBounds = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
             .first(where: { $0.activationState == .foregroundActive })?.windows.first?.bounds

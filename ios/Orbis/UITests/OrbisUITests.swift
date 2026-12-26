@@ -8756,4 +8756,128 @@ final class OrbisUITests: XCTestCase {
         app.buttons["关闭"].firstMatch.tap()
     }
 
+    func testStageCoreLiveMacVisualAcceptance() throws {
+        guard ProcessInfo.processInfo.environment["ORBIS_RUN_LIVE_STAGE_QA"] == "1" else {
+            throw XCTSkip("Set TEST_RUNNER_ORBIS_RUN_LIVE_STAGE_QA=1 to run live Mac Stage Core visual QA.")
+        }
+        let outDir = URL(
+            fileURLWithPath: "/Volumes/WD1TB/Orbis/worktrees/stage-core/.artifacts/stage-core/live-sim-shots",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        func saveShot(_ name: String) {
+            let png = XCUIScreen.main.screenshot().pngRepresentation
+            try? png.write(to: outDir.appendingPathComponent("\(name).png"), options: .atomic)
+        }
+
+        let app = XCUIApplication()
+        app.launch()
+        defer { app.terminate() }
+
+        // 1. Wait for live Mac connection & tap Remote Desktop button on whichever root screen opened
+        let remotePred = NSPredicate(
+            format: "identifier CONTAINS %@ OR label IN %@",
+            "remote-desktop",
+            ["远程桌面", "Remote Desktop"]
+        )
+        let deadline = Date().addingTimeInterval(20)
+        var entered = false
+        while Date() < deadline {
+            let btn = app.buttons.matching(remotePred).firstMatch
+            if btn.exists && btn.isHittable {
+                saveShot("01b-uitest-entry")
+                btn.tap()
+                entered = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.35)
+        }
+        if !entered {
+            saveShot("01b-uitest-entry-missing")
+        }
+        XCTAssertTrue(entered, "应能找到并点击远程桌面入口")
+
+        // 2. Wait for StageWorkspaceView live stream (TextEdit active on Mac)
+        let stageView = app.descendants(matching: .any)["stage-workspace-view"].firstMatch
+        XCTAssertTrue(stageView.waitForExistence(timeout: 15), "连接支持 Stage Core 的本机 Mac 后应进入 StageWorkspaceView")
+        Thread.sleep(forTimeInterval: 2.2)
+        saveShot("02-stage-initial-textedit")
+
+        // 3. Switch to Trackpad mode via More sheet and move over TextEdit document to verify vector cursor + I-Beam sync
+        let moreBtn = app.buttons["更多操作"].firstMatch
+        if moreBtn.waitForExistence(timeout: 5) && moreBtn.isHittable {
+            moreBtn.tap()
+            let trackpadSeg = app.buttons["玻璃触控板"].firstMatch
+            if trackpadSeg.waitForExistence(timeout: 3) {
+                trackpadSeg.tap()
+            }
+            Thread.sleep(forTimeInterval: 0.6)
+            saveShot("03-stage-more-privacy-toggle")
+            // Toggle privacy cover ON briefly, capture, then turn OFF
+            let privacyRow = app.descendants(matching: .any)["stage-privacy-cover-toggle"].firstMatch
+            let privacySwitch = privacyRow.switches.firstMatch.exists ? privacyRow.switches.firstMatch : app.switches.element(boundBy: 1)
+            if privacySwitch.exists && privacySwitch.isHittable {
+                privacySwitch.tap()
+                Thread.sleep(forTimeInterval: 0.8)
+                saveShot("04-stage-privacy-cover-active")
+                privacySwitch.tap()
+                Thread.sleep(forTimeInterval: 0.4)
+            }
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12)).tap()
+            Thread.sleep(forTimeInterval: 0.6)
+        }
+
+        // Drag trackpad slightly over TextEdit body so macOS NSCursor updates to I-Beam and syncs back
+        let canvasStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.38))
+        let canvasEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.52, dy: 0.34))
+        canvasStart.press(forDuration: 0.02, thenDragTo: canvasEnd)
+        Thread.sleep(forTimeInterval: 0.9)
+        saveShot("05-stage-trackpad-ibeam-cursor")
+
+        // 4. Open Full Launcher via bottom app pill & switch to wide-minWidth Finder (访达)
+        let appPill = app.buttons["stage-app-pill"].firstMatch
+        if appPill.waitForExistence(timeout: 5) {
+            appPill.tap()
+            Thread.sleep(forTimeInterval: 1.2)
+            saveShot("06-stage-full-launcher")
+
+            let finderPred = NSPredicate(format: "label CONTAINS %@ OR label CONTAINS[c] %@", "访达", "Finder")
+            let finderBtn = app.buttons.matching(finderPred).firstMatch
+            if finderBtn.waitForExistence(timeout: 4) && finderBtn.isHittable {
+                finderBtn.tap()
+                Thread.sleep(forTimeInterval: 2.0)
+                saveShot("07-stage-finder-fullbleed")
+            }
+        }
+
+        // 5. Open native macOS App Menu sheet (`应用菜单`) & test Pinyin search
+        let menuBtn = app.buttons["应用菜单"].firstMatch
+        XCTAssertTrue(menuBtn.waitForExistence(timeout: 5), "底栏应出现原生应用菜单按钮")
+        menuBtn.tap()
+        let menuSheet = app.descendants(matching: .any)["stage-app-menu-sheet"].firstMatch
+        XCTAssertTrue(menuSheet.waitForExistence(timeout: 5), "点击后应弹出应用菜单面板")
+        Thread.sleep(forTimeInterval: 1.2)
+        saveShot("08-stage-app-menu-sheet")
+
+        let searchField = app.textFields["搜索菜单命令"].firstMatch
+        if searchField.waitForExistence(timeout: 3) {
+            searchField.tap()
+            searchField.typeText("xinjian")
+            Thread.sleep(forTimeInterval: 1.0)
+            saveShot("09-stage-app-menu-pinyin-search")
+        }
+
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.10)).tap()
+        Thread.sleep(forTimeInterval: 0.6)
+
+        // 6. Clean disconnect so StageLedger WAL restores Mac windows
+        if moreBtn.waitForExistence(timeout: 4) && moreBtn.isHittable {
+            moreBtn.tap()
+            let disconnectBtn = app.buttons["关闭会话"].firstMatch
+            if disconnectBtn.waitForExistence(timeout: 3) {
+                disconnectBtn.tap()
+                Thread.sleep(forTimeInterval: 0.8)
+            }
+        }
+    }
 }

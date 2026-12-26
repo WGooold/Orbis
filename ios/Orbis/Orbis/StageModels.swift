@@ -1,0 +1,825 @@
+import Foundation
+import CoreGraphics
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// ADR-0139 capability token advertising lightweight, event-driven Orbis Stage Core support.
+let hostDesktopStageFeature = "host.desktop.stage.v1"
+
+func readyAdmitsDesktopStage(_ ready: [String: Any]) -> Bool {
+    (ready["hostFeatures"] as? [String] ?? []).contains(hostDesktopStageFeature) &&
+        (ready["deviceFeatures"] as? [String] ?? []).contains(hostDesktopStageFeature)
+}
+
+// MARK: - Stage Core Protocol Types
+
+enum RemoteDesktopStageMode: String, Equatable, CaseIterable, Sendable {
+    case desktop
+    case stage
+}
+
+enum RemoteDesktopStageBackend: String, Equatable, Sendable {
+    case desktop
+    case cgVirtualDisplay = "cg_virtual_display"
+}
+
+enum StageScrollPhase: String, Equatable, Sendable {
+    case began
+    case changed
+    case ended
+    case momentum
+    case cancelled
+}
+
+struct RemoteDesktopStageViewport: Equatable, Sendable {
+    let width: Double
+    let height: Double
+    let scale: Double
+
+    init(width: Double, height: Double, scale: Double) {
+        self.width = min(8192, max(1, width.isFinite ? width : 1))
+        self.height = min(8192, max(1, height.isFinite ? height : 1))
+        self.scale = min(4, max(1, scale.isFinite ? scale : 1))
+    }
+
+    func toWireObject() -> [String: Any] {
+        [
+            "width": (width * 10).rounded() / 10,
+            "height": (height * 10).rounded() / 10,
+            "scale": (scale * 100).rounded() / 100,
+        ]
+    }
+
+    func isApproximatelyEqual(to other: RemoteDesktopStageViewport?) -> Bool {
+        guard let other else { return false }
+        return abs(width - other.width) < 1.0 &&
+            abs(height - other.height) < 1.0 &&
+            abs(scale - other.scale) < 0.05
+    }
+}
+
+struct RemoteDesktopStageRect: Equatable, Sendable {
+    let x: Double
+    let y: Double
+    let width: Double
+    let height: Double
+}
+
+struct RemoteDesktopStageNormRect: Equatable, Sendable {
+    let x: Double
+    let y: Double
+    let width: Double
+    let height: Double
+
+    var centerNormY: Double {
+        min(1000, max(0, y + height * 0.5))
+    }
+}
+
+struct RemoteDesktopStageState: Equatable, Sendable {
+    let mode: RemoteDesktopStageMode
+    let backend: RemoteDesktopStageBackend
+    let activeWindowId: String?
+    let activePid: Int?
+    let activeAppName: String?
+    let activeBundleId: String?
+    let shownArea: RemoteDesktopStageRect?
+    var privacyCoverActive: Bool? = nil
+}
+
+struct StageMenuItem: Identifiable, Equatable, Sendable {
+    var id: String { menuPath.map(String.init).joined(separator: ".") }
+    let title: String
+    let menuPath: [Int]
+    let enabled: Bool
+    let hasSubmenu: Bool
+    let isSeparator: Bool
+    let checked: Bool
+    let shortcut: String?
+    let breadcrumb: String?
+    let pinyinFull: String?
+    let pinyinInitials: String?
+
+    var pathKey: String {
+        menuPath.map(String.init).joined(separator: ".")
+    }
+}
+
+struct StageMenuStateSnapshot: Equatable, Sendable {
+    let requestId: String
+    let sessionId: String
+    let pid: Int?
+    let appName: String?
+    let parentPath: [Int]?
+    let items: [StageMenuItem]
+    let error: String?
+}
+
+struct StageMenuInvokeResult: Equatable, Sendable {
+    let requestId: String
+    let sessionId: String
+    let ok: Bool
+    let triggeredTitle: String?
+    let error: String?
+}
+
+struct StageLauncherWindow: Identifiable, Equatable, Sendable {
+    var id: String { windowId }
+    let windowId: String
+    let pid: Int
+    let appName: String
+    let bundleId: String?
+    let title: String
+    let displayId: String?
+    let bounds: RemoteDesktopStageRect
+    let isFocused: Bool
+    let isMinimized: Bool
+    let isHidden: Bool
+    let pinyinFull: String?
+    let pinyinInitials: String?
+    let iconPngBase64: String?
+    let thumbnailJpegBase64: String?
+
+    var canonicalAppKey: String {
+        if let bundleId, !bundleId.isEmpty { return bundleId }
+        return "\(appName)#\(pid)"
+    }
+}
+
+struct StageLauncherApp: Identifiable, Equatable, Sendable {
+    var id: String { appId }
+    let appId: String
+    let appName: String
+    let bundleId: String?
+    let pid: Int?
+    let isRunning: Bool
+    let windowCount: Int
+    let dockIndex: Int?
+    let pinyinFull: String?
+    let pinyinInitials: String?
+    let iconPngBase64: String?
+}
+
+enum StageWindowActionKind: String, Equatable, Sendable {
+    case focus
+    case openApp = "open_app"
+    case newWindow = "new_window"
+    case close
+}
+
+struct StageLauncherStateSnapshot: Equatable, Sendable {
+    let requestId: String
+    let sessionId: String
+    let windows: [StageLauncherWindow]
+    let apps: [StageLauncherApp]
+    let error: String?
+}
+
+struct StageWindowActionResult: Equatable, Sendable {
+    let requestId: String
+    let sessionId: String
+    let ok: Bool
+    let action: StageWindowActionKind
+    let windowId: String?
+    let pid: Int?
+    let error: String?
+}
+
+struct StageTextCommitResult: Equatable, Sendable {
+    let requestId: String
+    let sessionId: String
+    let ok: Bool
+    let insertedUtf16: Int?
+    let backspaces: Int?
+    let error: String?
+}
+
+enum StageEventKind: String, Equatable, Sendable {
+    case windowClosed = "window_closed"
+    case focusChanged = "focus_changed"
+    case layoutUpdated = "layout_updated"
+    case textFocus = "text_focus"
+    case privacyCoverChanged = "privacy_cover_changed"
+}
+
+struct StageEventMessage: Equatable, Sendable {
+    let sessionId: String
+    let eventKind: StageEventKind
+    let windowId: String?
+    let pid: Int?
+    let appName: String?
+    let bundleId: String?
+    let shownArea: RemoteDesktopStageRect?
+    let focused: Bool?
+    let caretNormRect: RemoteDesktopStageNormRect?
+    var privacyCoverActive: Bool? = nil
+}
+
+struct StageTextFocusState: Equatable, Sendable {
+    let focused: Bool
+    let caretNormRect: RemoteDesktopStageNormRect?
+}
+
+struct StageSwitchingTarget: Equatable, Sendable {
+    let appId: String?
+    let bundleId: String?
+    let appName: String
+    let windowId: String?
+    let pid: Int?
+    let iconPngBase64: String?
+}
+
+// MARK: - Wire Builders
+
+func buildHostDesktopStageLauncherListMessage(
+    protocolVersion: Int = orbisProtocolVersion,
+    requestId: String,
+    sessionId: String,
+    query: String? = nil,
+    includeThumbnails: Bool? = nil,
+    knownIconAppIds: [String]? = nil
+) -> [String: Any] {
+    var msg: [String: Any] = [
+        "type": "host.desktop.stage.launcher.list",
+        "protocolVersion": protocolVersion,
+        "requestId": String(requestId.prefix(128)),
+        "sessionId": String(sessionId.prefix(128)),
+    ]
+    if let query, !query.isEmpty {
+        msg["query"] = String(query.prefix(128))
+    }
+    if let includeThumbnails {
+        msg["includeThumbnails"] = includeThumbnails
+    }
+    if let knownIconAppIds, !knownIconAppIds.isEmpty {
+        let filtered = Array(knownIconAppIds.filter { !$0.isEmpty }.prefix(512)).map { String($0.prefix(256)) }
+        if !filtered.isEmpty {
+            msg["knownIconAppIds"] = filtered
+        }
+    }
+    return msg
+}
+
+func buildHostDesktopStageWindowActionMessage(
+    protocolVersion: Int = orbisProtocolVersion,
+    requestId: String,
+    sessionId: String,
+    action: StageWindowActionKind,
+    windowId: String? = nil,
+    pid: Int? = nil,
+    bundleId: String? = nil,
+    appId: String? = nil,
+    appName: String? = nil
+) -> [String: Any] {
+    var msg: [String: Any] = [
+        "type": "host.desktop.stage.window.action",
+        "protocolVersion": protocolVersion,
+        "requestId": String(requestId.prefix(128)),
+        "sessionId": String(sessionId.prefix(128)),
+        "action": action.rawValue,
+    ]
+    if let windowId, !windowId.isEmpty { msg["windowId"] = String(windowId.prefix(128)) }
+    if let pid, pid > 0 { msg["pid"] = pid }
+    if let bundleId, !bundleId.isEmpty { msg["bundleId"] = String(bundleId.prefix(256)) }
+    if let appId, !appId.isEmpty { msg["appId"] = String(appId.prefix(256)) }
+    if let appName, !appName.isEmpty { msg["appName"] = String(appName.prefix(256)) }
+    return msg
+}
+
+func buildHostDesktopStageTextCommitMessage(
+    protocolVersion: Int = orbisProtocolVersion,
+    requestId: String,
+    sessionId: String,
+    text: String,
+    backspacesBefore: Int? = nil
+) -> [String: Any] {
+    var msg: [String: Any] = [
+        "type": "host.desktop.stage.text.commit",
+        "protocolVersion": protocolVersion,
+        "requestId": String(requestId.prefix(128)),
+        "sessionId": String(sessionId.prefix(128)),
+        "text": text.count > 65_536 ? String(text.prefix(65_536)) : text,
+    ]
+    if let backspacesBefore, backspacesBefore > 0 {
+        msg["backspacesBefore"] = min(4096, backspacesBefore)
+    }
+    return msg
+}
+
+func buildHostDesktopStageMenuListMessage(
+    protocolVersion: Int = orbisProtocolVersion,
+    requestId: String,
+    sessionId: String,
+    pid: Int? = nil,
+    parentPath: [Int]? = nil,
+    query: String? = nil
+) -> [String: Any] {
+    var msg: [String: Any] = [
+        "type": "host.desktop.stage.menu.list",
+        "protocolVersion": protocolVersion,
+        "requestId": String(requestId.prefix(128)),
+        "sessionId": String(sessionId.prefix(128)),
+    ]
+    if let pid, pid > 0 {
+        msg["pid"] = pid
+    }
+    if let parentPath, !parentPath.isEmpty {
+        msg["parentPath"] = Array(parentPath.prefix(5)).map { min(255, max(0, $0)) }
+    }
+    if let query, !query.isEmpty {
+        msg["query"] = String(query.prefix(128))
+    }
+    return msg
+}
+
+func buildHostDesktopStageMenuInvokeMessage(
+    protocolVersion: Int = orbisProtocolVersion,
+    requestId: String,
+    sessionId: String,
+    pid: Int? = nil,
+    menuPath: [Int]
+) -> [String: Any] {
+    var msg: [String: Any] = [
+        "type": "host.desktop.stage.menu.invoke",
+        "protocolVersion": protocolVersion,
+        "requestId": String(requestId.prefix(128)),
+        "sessionId": String(sessionId.prefix(128)),
+        "menuPath": Array(menuPath.prefix(6)).map { min(255, max(0, $0)) },
+    ]
+    if let pid, pid > 0 {
+        msg["pid"] = pid
+    }
+    return msg
+}
+
+// MARK: - Wire Parsers
+
+private func stageInt(_ any: Any?) -> Int? {
+    guard let any, !(any is NSNull) else { return nil }
+    if let v = any as? Int { return v }
+    if let v = any as? Int64 { return Int(v) }
+    if let v = any as? NSNumber { return v.intValue }
+    if let v = any as? Double, v.isFinite { return Int(v) }
+    return nil
+}
+
+private func stageDouble(_ any: Any?) -> Double? {
+    guard let any, !(any is NSNull) else { return nil }
+    if let v = any as? Double, v.isFinite { return v }
+    if let v = any as? NSNumber {
+        let d = v.doubleValue
+        return d.isFinite ? d : nil
+    }
+    if let v = any as? Int { return Double(v) }
+    return nil
+}
+
+private func stageString(_ any: Any?) -> String? {
+    guard let s = any as? String, !s.isEmpty else { return nil }
+    return s
+}
+
+func parseRemoteDesktopStageRect(_ raw: [String: Any]) -> RemoteDesktopStageRect? {
+    guard let x = stageDouble(raw["x"]),
+          let y = stageDouble(raw["y"]),
+          let width = stageDouble(raw["width"]), width > 0,
+          let height = stageDouble(raw["height"]), height > 0 else {
+        return nil
+    }
+    return RemoteDesktopStageRect(x: x, y: y, width: width, height: height)
+}
+
+func parseRemoteDesktopStageNormRect(_ raw: [String: Any]) -> RemoteDesktopStageNormRect? {
+    guard let x = stageDouble(raw["x"]),
+          let y = stageDouble(raw["y"]),
+          let width = stageDouble(raw["width"]), width >= 0,
+          let height = stageDouble(raw["height"]), height >= 0 else {
+        return nil
+    }
+    return RemoteDesktopStageNormRect(
+        x: min(1000, max(0, x)),
+        y: min(1000, max(0, y)),
+        width: min(1000, max(0, width)),
+        height: min(1000, max(0, height))
+    )
+}
+
+func parseRemoteDesktopStageState(_ raw: [String: Any]) -> RemoteDesktopStageState? {
+    guard let modeRaw = raw["mode"] as? String,
+          let mode = RemoteDesktopStageMode(rawValue: modeRaw),
+          let backendRaw = raw["backend"] as? String,
+          let backend = RemoteDesktopStageBackend(rawValue: backendRaw) else {
+        return nil
+    }
+    let activeWindowId = stageString(raw["activeWindowId"])
+    let activePid = stageInt(raw["activePid"]).flatMap { $0 > 0 ? $0 : nil }
+    let activeAppName = raw["activeAppName"] as? String
+    let activeBundleId = stageString(raw["activeBundleId"])
+    let shownArea = (raw["shownArea"] as? [String: Any]).flatMap(parseRemoteDesktopStageRect)
+    let privacyCoverActive = raw["privacyCoverActive"] as? Bool
+    return RemoteDesktopStageState(
+        mode: mode,
+        backend: backend,
+        activeWindowId: activeWindowId,
+        activePid: activePid,
+        activeAppName: activeAppName,
+        activeBundleId: activeBundleId,
+        shownArea: shownArea,
+        privacyCoverActive: privacyCoverActive
+    )
+}
+
+func parseHostDesktopStageLauncherStateMessage(_ raw: [String: Any]) -> StageLauncherStateSnapshot? {
+    guard (raw["type"] as? String ?? "host.desktop.stage.launcher.state") == "host.desktop.stage.launcher.state",
+          let requestId = stageString(raw["requestId"]),
+          let sessionId = stageString(raw["sessionId"]) else {
+        return nil
+    }
+    let windows: [StageLauncherWindow] = (raw["windows"] as? [[String: Any]] ?? []).compactMap { w in
+        guard let windowId = stageString(w["windowId"]),
+              let pid = stageInt(w["pid"]), pid > 0,
+              let boundsDict = w["bounds"] as? [String: Any],
+              let bounds = parseRemoteDesktopStageRect(boundsDict) else {
+            return nil
+        }
+        return StageLauncherWindow(
+            windowId: windowId,
+            pid: pid,
+            appName: (w["appName"] as? String) ?? "",
+            bundleId: stageString(w["bundleId"]),
+            title: (w["title"] as? String) ?? "",
+            displayId: stageString(w["displayId"]),
+            bounds: bounds,
+            isFocused: w["isFocused"] as? Bool ?? false,
+            isMinimized: w["isMinimized"] as? Bool ?? false,
+            isHidden: w["isHidden"] as? Bool ?? false,
+            pinyinFull: stageString(w["pinyinFull"]),
+            pinyinInitials: stageString(w["pinyinInitials"]),
+            iconPngBase64: stageString(w["iconPngBase64"]),
+            thumbnailJpegBase64: stageString(w["thumbnailJpegBase64"])
+        )
+    }
+    let apps: [StageLauncherApp] = (raw["apps"] as? [[String: Any]] ?? []).compactMap { a in
+        guard let appId = stageString(a["appId"]) else { return nil }
+        return StageLauncherApp(
+            appId: appId,
+            appName: (a["appName"] as? String) ?? "",
+            bundleId: stageString(a["bundleId"]),
+            pid: stageInt(a["pid"]).flatMap { $0 > 0 ? $0 : nil },
+            isRunning: a["isRunning"] as? Bool ?? false,
+            windowCount: max(0, stageInt(a["windowCount"]) ?? 0),
+            dockIndex: stageInt(a["dockIndex"]).flatMap { $0 >= 0 ? $0 : nil },
+            pinyinFull: stageString(a["pinyinFull"]),
+            pinyinInitials: stageString(a["pinyinInitials"]),
+            iconPngBase64: stageString(a["iconPngBase64"])
+        )
+    }
+    return StageLauncherStateSnapshot(
+        requestId: requestId,
+        sessionId: sessionId,
+        windows: windows,
+        apps: apps,
+        error: stageString(raw["error"])
+    )
+}
+
+func parseHostDesktopStageWindowActionResultMessage(_ raw: [String: Any]) -> StageWindowActionResult? {
+    guard (raw["type"] as? String ?? "host.desktop.stage.window.action.result") == "host.desktop.stage.window.action.result",
+          let requestId = stageString(raw["requestId"]),
+          let sessionId = stageString(raw["sessionId"]),
+          let actionRaw = raw["action"] as? String,
+          let action = StageWindowActionKind(rawValue: actionRaw) else {
+        return nil
+    }
+    return StageWindowActionResult(
+        requestId: requestId,
+        sessionId: sessionId,
+        ok: raw["ok"] as? Bool ?? false,
+        action: action,
+        windowId: stageString(raw["windowId"]),
+        pid: stageInt(raw["pid"]).flatMap { $0 > 0 ? $0 : nil },
+        error: stageString(raw["error"])
+    )
+}
+
+func parseHostDesktopStageTextCommitResultMessage(_ raw: [String: Any]) -> StageTextCommitResult? {
+    guard (raw["type"] as? String ?? "host.desktop.stage.text.commit.result") == "host.desktop.stage.text.commit.result",
+          let requestId = stageString(raw["requestId"]),
+          let sessionId = stageString(raw["sessionId"]) else {
+        return nil
+    }
+    return StageTextCommitResult(
+        requestId: requestId,
+        sessionId: sessionId,
+        ok: raw["ok"] as? Bool ?? false,
+        insertedUtf16: stageInt(raw["insertedUtf16"]).flatMap { $0 >= 0 ? $0 : nil },
+        backspaces: stageInt(raw["backspaces"]).flatMap { $0 >= 0 ? $0 : nil },
+        error: stageString(raw["error"])
+    )
+}
+
+func parseHostDesktopStageMenuStateMessage(_ raw: [String: Any]) -> StageMenuStateSnapshot? {
+    guard (raw["type"] as? String ?? "host.desktop.stage.menu.state") == "host.desktop.stage.menu.state",
+          let requestId = stageString(raw["requestId"]),
+          let sessionId = stageString(raw["sessionId"]) else {
+        return nil
+    }
+    let parentPath: [Int]? = {
+        guard let arr = raw["parentPath"] as? [Any] else { return nil }
+        let nums = arr.compactMap { stageInt($0) }.filter { $0 >= 0 && $0 <= 255 }
+        return nums.isEmpty ? nil : nums
+    }()
+    let items: [StageMenuItem] = (raw["items"] as? [[String: Any]] ?? []).compactMap { item in
+        guard let pathRaw = item["menuPath"] as? [Any] else { return nil }
+        let path = pathRaw.compactMap { stageInt($0) }.filter { $0 >= 0 && $0 <= 255 }
+        guard !path.isEmpty else { return nil }
+        let title = (item["title"] as? String) ?? ""
+        return StageMenuItem(
+            title: title,
+            menuPath: path,
+            enabled: item["enabled"] as? Bool ?? true,
+            hasSubmenu: item["hasSubmenu"] as? Bool ?? false,
+            isSeparator: item["isSeparator"] as? Bool ?? false,
+            checked: item["checked"] as? Bool ?? false,
+            shortcut: stageString(item["shortcut"]),
+            breadcrumb: stageString(item["breadcrumb"]),
+            pinyinFull: stageString(item["pinyinFull"]),
+            pinyinInitials: stageString(item["pinyinInitials"])
+        )
+    }
+    return StageMenuStateSnapshot(
+        requestId: requestId,
+        sessionId: sessionId,
+        pid: stageInt(raw["pid"]).flatMap { $0 > 0 ? $0 : nil },
+        appName: stageString(raw["appName"]),
+        parentPath: parentPath,
+        items: items,
+        error: stageString(raw["error"])
+    )
+}
+
+func parseHostDesktopStageMenuInvokeResultMessage(_ raw: [String: Any]) -> StageMenuInvokeResult? {
+    guard (raw["type"] as? String ?? "host.desktop.stage.menu.invoke.result") == "host.desktop.stage.menu.invoke.result",
+          let requestId = stageString(raw["requestId"]),
+          let sessionId = stageString(raw["sessionId"]) else {
+        return nil
+    }
+    return StageMenuInvokeResult(
+        requestId: requestId,
+        sessionId: sessionId,
+        ok: raw["ok"] as? Bool ?? false,
+        triggeredTitle: stageString(raw["triggeredTitle"]),
+        error: stageString(raw["error"])
+    )
+}
+
+func parseHostDesktopStageEventMessage(_ raw: [String: Any]) -> StageEventMessage? {
+    guard (raw["type"] as? String ?? "host.desktop.stage.event") == "host.desktop.stage.event",
+          let sessionId = stageString(raw["sessionId"]),
+          let kindRaw = raw["eventKind"] as? String,
+          let eventKind = StageEventKind(rawValue: kindRaw) else {
+        return nil
+    }
+    return StageEventMessage(
+        sessionId: sessionId,
+        eventKind: eventKind,
+        windowId: stageString(raw["windowId"]),
+        pid: stageInt(raw["pid"]).flatMap { $0 > 0 ? $0 : nil },
+        appName: raw["appName"] as? String,
+        bundleId: stageString(raw["bundleId"]),
+        shownArea: (raw["shownArea"] as? [String: Any]).flatMap(parseRemoteDesktopStageRect),
+        focused: raw["focused"] as? Bool,
+        caretNormRect: (raw["caretNormRect"] as? [String: Any]).flatMap(parseRemoteDesktopStageNormRect),
+        privacyCoverActive: raw["privacyCoverActive"] as? Bool
+    )
+}
+
+// MARK: - Zero-Reflow Local Keyboard Avoidance (ADR-0139 §4.6)
+
+/// Computes a non-positive vertical pan offset (`imePanY <= 0`) to shift the Stage video
+/// canvas locally above the floating modifier bar and iOS soft keyboard without altering
+/// remote `viewportPoints` or triggering a remote window reflow.
+func computeStageImePanY(
+    canvasHeight: CGFloat,
+    keyboardHeight: CGFloat,
+    keyRowHeight: CGFloat,
+    focusNormY: Double?,
+    breathingMargin: CGFloat = 48.0
+) -> CGFloat {
+    guard canvasHeight.isFinite, canvasHeight > 0,
+          keyboardHeight.isFinite, keyboardHeight > 0,
+          let focusNormY, focusNormY.isFinite else {
+        return 0
+    }
+    let clampedNorm = CGFloat(min(1000.0, max(0.0, focusNormY)) / 1000.0)
+    let focusY = clampedNorm * canvasHeight
+    let safeKeyRow = keyRowHeight.isFinite ? max(0, keyRowHeight) : 0
+    let occludedHeight = max(0, keyboardHeight) + safeKeyRow
+    let visibleHeight = max(0, canvasHeight - occludedHeight)
+    let safeMargin = breathingMargin.isFinite ? max(0, breathingMargin) : 0
+    let effectiveMargin = min(safeMargin, visibleHeight * 0.5)
+    let targetY = max(0, visibleHeight - effectiveMargin)
+    guard focusY > targetY else {
+        return 0
+    }
+    let desiredPanY = targetY - focusY
+    let maxUpwardPan = -(occludedHeight + effectiveMargin)
+    return min(0, max(maxUpwardPan, desiredPanY))
+}
+
+// MARK: - Launcher Filtering & Grouping
+
+struct StageLauncherWindowGroup: Identifiable, Equatable, Sendable {
+    var id: String { appKey }
+    let appKey: String
+    let appName: String
+    let bundleId: String?
+    let pid: Int
+    let iconPngBase64: String?
+    let windows: [StageLauncherWindow]
+}
+
+func stageLauncherMatchesQuery(_ query: String, fields: [String?]) -> Bool {
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !trimmed.isEmpty else { return true }
+    let compactQuery = trimmed.replacingOccurrences(of: " ", with: "")
+    for field in fields {
+        guard let value = field, !value.isEmpty else { continue }
+        let lowered = value.lowercased()
+        if lowered.contains(trimmed) {
+            return true
+        }
+        if !compactQuery.isEmpty && lowered.replacingOccurrences(of: " ", with: "").contains(compactQuery) {
+            return true
+        }
+    }
+    return false
+}
+
+func filterStageLauncherWindows(_ windows: [StageLauncherWindow], query: String) -> [StageLauncherWindow] {
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return windows }
+    return windows.filter { w in
+        stageLauncherMatchesQuery(trimmed, fields: [w.appName, w.title, w.bundleId, w.pinyinFull, w.pinyinInitials])
+    }
+}
+
+func filterStageLauncherApps(_ apps: [StageLauncherApp], query: String) -> [StageLauncherApp] {
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return apps }
+    return apps.filter { a in
+        stageLauncherMatchesQuery(trimmed, fields: [a.appName, a.bundleId, a.pinyinFull, a.pinyinInitials])
+    }
+}
+
+func groupStageLauncherWindows(_ windows: [StageLauncherWindow]) -> [StageLauncherWindowGroup] {
+    var order: [String] = []
+    var buckets: [String: [StageLauncherWindow]] = [:]
+    for win in windows {
+        let key = win.canonicalAppKey
+        if buckets[key] == nil {
+            order.append(key)
+            buckets[key] = []
+        }
+        buckets[key]?.append(win)
+    }
+    return order.compactMap { key in
+        guard let list = buckets[key], let first = list.first else { return nil }
+        let icon = list.compactMap(\.iconPngBase64).first
+        return StageLauncherWindowGroup(
+            appKey: key,
+            appName: first.appName,
+            bundleId: first.bundleId,
+            pid: first.pid,
+            iconPngBase64: icon,
+            windows: list
+        )
+    }
+}
+
+func stageDockApps(from apps: [StageLauncherApp]) -> [StageLauncherApp] {
+    let docked = apps.filter { $0.dockIndex != nil }.sorted { ($0.dockIndex ?? 0) < ($1.dockIndex ?? 0) }
+    if !docked.isEmpty {
+        return docked
+    }
+    return apps.filter(\.isRunning)
+}
+
+func stageStableStringHash(_ value: String) -> UInt64 {
+    var hash: UInt64 = 14_695_981_039_346_656_037
+    for byte in value.utf8 {
+        hash ^= UInt64(byte)
+        hash &*= 1_099_511_628_211
+    }
+    return hash
+}
+
+// MARK: - Decoded Icon & Thumbnail Cache (UIKit)
+
+#if canImport(UIKit)
+@MainActor
+final class StageIconCache {
+    static let shared = StageIconCache()
+
+    private let appIconCache = NSCache<NSString, UIImage>()
+    private let thumbnailCache = NSCache<NSString, UIImage>()
+    private var appIconHashByKey: [String: UInt64] = [:]
+    private var trackedAppIds: Set<String> = []
+
+    private init() {
+        appIconCache.countLimit = 256
+        thumbnailCache.countLimit = 64
+    }
+
+    func ingest(apps: [StageLauncherApp], windows: [StageLauncherWindow]) {
+        for app in apps {
+            if let b64 = app.iconPngBase64, !b64.isEmpty {
+                storeIcon(appId: app.appId, bundleId: app.bundleId, base64: b64)
+            }
+        }
+        for win in windows {
+            if let b64 = win.iconPngBase64, !b64.isEmpty {
+                storeIcon(appId: win.bundleId ?? win.canonicalAppKey, bundleId: win.bundleId, base64: b64)
+            }
+            if let thumb = win.thumbnailJpegBase64, !thumb.isEmpty {
+                _ = thumbnailImage(windowId: win.windowId, base64: thumb)
+            }
+        }
+    }
+
+    @discardableResult
+    func storeIcon(appId: String, bundleId: String? = nil, base64: String) -> UIImage? {
+        guard !appId.isEmpty, !base64.isEmpty else { return nil }
+        let hash = stageStableStringHash(base64)
+        let primaryKey = appId as NSString
+        if appIconHashByKey[appId] == hash, let existing = appIconCache.object(forKey: primaryKey) {
+            if let bundleId, !bundleId.isEmpty, bundleId != appId {
+                appIconCache.setObject(existing, forKey: bundleId as NSString)
+                appIconHashByKey[bundleId] = hash
+            }
+            trackedAppIds.insert(appId)
+            return existing
+        }
+        guard let data = Data(base64Encoded: base64), let image = UIImage(data: data) else {
+            return appIconCache.object(forKey: primaryKey)
+        }
+        appIconCache.setObject(image, forKey: primaryKey)
+        appIconHashByKey[appId] = hash
+        trackedAppIds.insert(appId)
+        if let bundleId, !bundleId.isEmpty, bundleId != appId {
+            appIconCache.setObject(image, forKey: bundleId as NSString)
+            appIconHashByKey[bundleId] = hash
+            trackedAppIds.insert(bundleId)
+        }
+        return image
+    }
+
+    func iconImage(appId: String?, bundleId: String? = nil, base64: String? = nil) -> UIImage? {
+        let lookupKeys = [appId, bundleId].compactMap { key -> String? in
+            guard let key, !key.isEmpty else { return nil }
+            return key
+        }
+        if let base64, !base64.isEmpty {
+            let primary = lookupKeys.first ?? "hash:\(stageStableStringHash(base64))"
+            return storeIcon(appId: primary, bundleId: bundleId, base64: base64)
+        }
+        for key in lookupKeys {
+            if let cached = appIconCache.object(forKey: key as NSString) {
+                return cached
+            }
+        }
+        return nil
+    }
+
+    func thumbnailImage(windowId: String, base64: String?) -> UIImage? {
+        guard !windowId.isEmpty, let base64, !base64.isEmpty else { return nil }
+        let cacheKey = "\(windowId)#\(stageStableStringHash(base64))" as NSString
+        if let cached = thumbnailCache.object(forKey: cacheKey) {
+            return cached
+        }
+        guard let data = Data(base64Encoded: base64), let image = UIImage(data: data) else {
+            return nil
+        }
+        thumbnailCache.setObject(image, forKey: cacheKey)
+        return image
+    }
+
+    func knownAppIds() -> [String] {
+        var alive: [String] = []
+        var evicted: [String] = []
+        for id in trackedAppIds {
+            if appIconCache.object(forKey: id as NSString) != nil {
+                alive.append(id)
+            } else {
+                evicted.append(id)
+            }
+        }
+        for id in evicted {
+            trackedAppIds.remove(id)
+            appIconHashByKey.removeValue(forKey: id)
+        }
+        return alive.sorted()
+    }
+}
+#endif

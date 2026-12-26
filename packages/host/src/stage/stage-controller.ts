@@ -1,0 +1,1404 @@
+import type {
+  HostDesktopStageEventMessage,
+  HostDesktopStageLauncherListRequest,
+  HostDesktopStageLauncherStateMessage,
+  HostDesktopStageMenuInvokeRequest,
+  HostDesktopStageMenuInvokeResultMessage,
+  HostDesktopStageMenuListRequest,
+  HostDesktopStageMenuStateMessage,
+  HostDesktopStageTextCommitRequest,
+  HostDesktopStageTextCommitResultMessage,
+  HostDesktopStageWindowActionRequest,
+  HostDesktopStageWindowActionResultMessage,
+  RemoteDesktopStageBackend,
+  RemoteDesktopStageMode,
+  RemoteDesktopStageRect,
+  RemoteDesktopStageState,
+  RemoteDesktopStageViewport,
+  StageLauncherWindow,
+} from "@orbis/protocol";
+import type {
+  DesktopHelperDriver,
+  DesktopHelperStageEvent,
+} from "../remote-desktop-helper-client.js";
+import { StageLedger, type StageLedgerEntry } from "./stage-ledger.js";
+
+export const DEFAULT_OPEN_APP_WAIT_TIMEOUT_MS = 8_000;
+const DEFAULT_OPEN_APP_RECHECK_INTERVAL_MS = 250;
+const MAX_RECENT_WINDOWS = 32;
+
+export interface StageControllerCallbacks {
+  sendStageEvent: (deviceId: string, event: HostDesktopStageEventMessage) => void;
+  sendDesktopState: (deviceId: string, sessionId: string) => void;
+  onStageLayoutUpdated?: (
+    deviceId: string,
+    sessionId: string,
+    shownArea: RemoteDesktopStageRect | undefined,
+  ) => void;
+}
+
+export interface StageControllerOptions {
+  helper: DesktopHelperDriver;
+  ledger?: StageLedger;
+  ledgerPath?: string;
+  platform?: NodeJS.Platform;
+  now?: () => number;
+  openAppTimeoutMs?: number;
+  openAppRecheckIntervalMs?: number;
+  log?: (line: string) => void;
+  callbacks: StageControllerCallbacks;
+}
+
+export interface StageConfigureInput {
+  deviceId: string;
+  sessionId: string;
+  stageMode?: RemoteDesktopStageMode | undefined;
+  viewportPoints?: RemoteDesktopStageViewport | undefined;
+  targetWindowId?: string | null | undefined;
+  privacyCover?: boolean | undefined;
+}
+
+export interface StageConfigureOutcome {
+  state: RemoteDesktopStageState;
+  displayId?: string | undefined;
+  superseded?: boolean | undefined;
+  error?: string | undefined;
+}
+
+interface StageOwner {
+  deviceId: string;
+  sessionId: string;
+}
+
+interface RecentStageWindow {
+  windowId: string;
+  pid: number;
+  appName: string;
+  bundleId?: string;
+}
+
+interface PendingWindowMatch {
+  windowId: string;
+  pid?: number;
+  appName?: string;
+  bundleId?: string;
+  originalFrame?: RemoteDesktopStageRect;
+  wasMinimized?: boolean;
+}
+
+interface PendingWindowWaiter {
+  matches: (candidate: PendingWindowMatch) => boolean;
+  resolve: (match: PendingWindowMatch | undefined) => void;
+}
+
+function desktopStageState(): RemoteDesktopStageState {
+  return {
+    mode: "desktop",
+    backend: "desktop",
+    activeWindowId: null,
+  };
+}
+
+function normalizeLower(value: string | undefined): string | undefined {
+  const trimmed = value?.trim().toLowerCase();
+  return trimmed && trimmed.length > 0 ? trimmed : undefined;
+}
+
+function matchesAppIdentity(
+  candidate: { pid?: number | undefined; bundleId?: string | undefined; appName?: string | undefined },
+  query: { pid?: number | undefined; bundleId?: string | undefined; appId?: string | undefined; appName?: string | undefined },
+): boolean {
+  if (query.pid !== undefined && candidate.pid !== undefined && candidate.pid === query.pid) {
+    return true;
+  }
+  const candBundle = normalizeLower(candidate.bundleId);
+  const queryBundle = normalizeLower(query.bundleId);
+  const queryAppId = normalizeLower(query.appId);
+  if (candBundle && (candBundle === queryBundle || candBundle === queryAppId)) {
+    return true;
+  }
+  const candApp = normalizeLower(candidate.appName);
+  const queryApp = normalizeLower(query.appName);
+  if (candApp && (candApp === queryApp || candApp === queryAppId)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Lightweight, event-driven Orbis Stage Core orchestrator (ADR-0139 §3.2).
+ *
+ * - Owns a single active Stage session at a time (macOS or helper advertising `stage_core`).
+ * - Generation-based cancellation: superseded `configureStage` / `windowAction` calls abort cleanly.
+ * - Zero 350ms background polling: reacts purely to `onStageEvent` pushed from native Helper.
+ * - Crash-safe window restoration via `StageLedger` WAL on stop, mode switch, disconnect, or startup.
+ */
+export class StageController {
+  readonly #helper: DesktopHelperDriver;
+  readonly #ledger: StageLedger;
+  readonly #platform: NodeJS.Platform;
+  readonly #now: () => number;
+  readonly #openAppTimeoutMs: number;
+  readonly #openAppRecheckIntervalMs: number;
+  readonly #log: ((line: string) => void) | undefined;
+  readonly #callbacks: StageControllerCallbacks;
+
+  readonly #helperCapabilities = new Set<string>();
+  readonly #windowCache = new Map<string, StageLauncherWindow>();
+  readonly #recentWindows: RecentStageWindow[] = [];
+  readonly #pendingWaiters = new Set<PendingWindowWaiter>();
+
+  #owner: StageOwner | undefined;
+  #mode: RemoteDesktopStageMode = "desktop";
+  #backend: RemoteDesktopStageBackend = "desktop";
+  #virtualDisplayId: string | undefined;
+  #viewportPoints: RemoteDesktopStageViewport | undefined;
+  #activeWindowId: string | null = null;
+  #activePid: number | undefined;
+  #activeAppName: string | undefined;
+  #activeBundleId: string | undefined;
+  #shownArea: RemoteDesktopStageRect | undefined;
+  #privacyCoverRequested = false;
+  #privacyCoverActive = false;
+  #stageGeneration = 0;
+  #startupRecoveryDone = false;
+  #startupRecoveryPromise: Promise<void> | undefined;
+
+  constructor(options: StageControllerOptions) {
+    this.#helper = options.helper;
+    this.#ledger = options.ledger ?? new StageLedger({
+      ...(options.ledgerPath !== undefined ? { filePath: options.ledgerPath } : {}),
+      ...(options.now !== undefined ? { now: options.now } : {}),
+      ...(options.log !== undefined ? { log: options.log } : {}),
+    });
+    this.#platform = options.platform ?? process.platform;
+    this.#now = options.now ?? Date.now;
+    this.#openAppTimeoutMs = Math.max(50, options.openAppTimeoutMs ?? DEFAULT_OPEN_APP_WAIT_TIMEOUT_MS);
+    this.#openAppRecheckIntervalMs = Math.max(10, options.openAppRecheckIntervalMs ?? DEFAULT_OPEN_APP_RECHECK_INTERVAL_MS);
+    this.#log = options.log;
+    this.#callbacks = options.callbacks;
+  }
+
+  get ledger(): StageLedger {
+    return this.#ledger;
+  }
+
+  get generation(): number {
+    return this.#stageGeneration;
+  }
+
+  setHelperCapabilities(capabilities: readonly string[] | undefined): void {
+    this.#helperCapabilities.clear();
+    if (!capabilities) return;
+    for (const cap of capabilities) {
+      if (typeof cap === "string" && cap.length > 0) {
+        this.#helperCapabilities.add(cap);
+      }
+    }
+  }
+
+  isStageSupported(): boolean {
+    if (!this.#helper.stageConfigure) return false;
+    if (this.#platform === "darwin") return true;
+    return this.#helperCapabilities.has("stage_core");
+  }
+
+  isStageActiveFor(deviceId: string, sessionId?: string): boolean {
+    if (this.#mode !== "stage" || !this.#owner) return false;
+    if (this.#owner.deviceId !== deviceId) return false;
+    if (sessionId !== undefined && this.#owner.sessionId !== sessionId) return false;
+    return true;
+  }
+
+  getVirtualDisplayId(): string | undefined {
+    return this.#mode === "stage" ? this.#virtualDisplayId : undefined;
+  }
+
+  getShownArea(): RemoteDesktopStageRect | undefined {
+    return this.#mode === "stage" && this.#shownArea ? { ...this.#shownArea } : undefined;
+  }
+
+  getStageStateForSession(deviceId: string, sessionId?: string): RemoteDesktopStageState {
+    if (!this.isStageActiveFor(deviceId, sessionId)) {
+      return desktopStageState();
+    }
+    return {
+      mode: this.#mode,
+      backend: this.#backend,
+      activeWindowId: this.#activeWindowId,
+      ...(this.#activePid !== undefined ? { activePid: this.#activePid } : {}),
+      ...(this.#activeAppName !== undefined ? { activeAppName: this.#activeAppName } : {}),
+      ...(this.#activeBundleId !== undefined ? { activeBundleId: this.#activeBundleId } : {}),
+      ...(this.#shownArea !== undefined ? { shownArea: { ...this.#shownArea } } : {}),
+      privacyCoverActive: this.#privacyCoverActive,
+    };
+  }
+
+  /**
+   * Startup orphan recovery (ADR-0139 §4.7): restores windows left in `~/.orbis/stage-ledger.json`
+   * after an unexpected Host/Helper crash. Performs zero helper work when the ledger is empty (Zero-Idle Tax).
+   */
+  async recoverOrphansOnStartup(): Promise<void> {
+    if (this.#startupRecoveryDone) return;
+    this.#startupRecoveryPromise ??= this.#runStartupRecovery();
+    await this.#startupRecoveryPromise;
+  }
+
+  async #runStartupRecovery(): Promise<void> {
+    try {
+      await this.#ledger.ensureLoaded();
+      if (this.#ledger.list().length === 0) {
+        return;
+      }
+      await this.#ledger.recoverAll((entry) => this.#restoreLedgerEntry(entry));
+      await this.#helper.stageConfigure?.({ stageMode: "desktop" }).catch(() => {});
+    } catch (err) {
+      this.#log?.(`Stage startup orphan recovery failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      this.#startupRecoveryDone = true;
+    }
+  }
+
+  async configureStage(input: StageConfigureInput): Promise<StageConfigureOutcome> {
+    const gen = this.#bumpGeneration();
+    await this.#ledger.ensureLoaded();
+    if (gen !== this.#stageGeneration) {
+      return { state: this.getStageStateForSession(input.deviceId, input.sessionId), superseded: true };
+    }
+
+    const isCurrentOwner =
+      this.#owner?.deviceId === input.deviceId && this.#owner.sessionId === input.sessionId;
+    const desiredMode: RemoteDesktopStageMode =
+      input.stageMode ?? (isCurrentOwner ? this.#mode : "desktop");
+
+    if (input.viewportPoints !== undefined) {
+      this.#viewportPoints = { ...input.viewportPoints };
+    }
+    if (input.privacyCover !== undefined) {
+      this.#privacyCoverRequested = input.privacyCover;
+    }
+
+    if (desiredMode === "desktop") {
+      if (this.#mode === "stage" || this.#ledger.list().length > 0 || isCurrentOwner) {
+        await this.#recoverAndResetToDesktop(gen);
+      }
+      return { state: desktopStageState() };
+    }
+
+    if (!this.isStageSupported()) {
+      return {
+        state: desktopStageState(),
+        error: "stage_not_supported",
+      };
+    }
+
+    const effectiveTargetWindowId =
+      input.targetWindowId !== undefined
+        ? input.targetWindowId
+        : isCurrentOwner
+          ? this.#activeWindowId
+          : undefined;
+
+    // If a specific target window is known in cache, persist its original frame BEFORE moving it (WAL).
+    if (typeof effectiveTargetWindowId === "string" && effectiveTargetWindowId.length > 0) {
+      await this.#recordCachedWindowBeforeStage(effectiveTargetWindowId);
+      if (gen !== this.#stageGeneration) {
+        return { state: this.getStageStateForSession(input.deviceId, input.sessionId), superseded: true };
+      }
+    }
+
+    try {
+      const result = await this.#helper.stageConfigure!({
+        stageMode: "stage",
+        ...(this.#viewportPoints !== undefined ? { viewportPoints: this.#viewportPoints } : {}),
+        ...(effectiveTargetWindowId !== undefined ? { targetWindowId: effectiveTargetWindowId } : {}),
+        privacyCover: this.#privacyCoverRequested,
+      });
+      if (gen !== this.#stageGeneration) {
+        return { state: this.getStageStateForSession(input.deviceId, input.sessionId), superseded: true };
+      }
+      if (!result.ok || result.mode === "desktop" || result.backend === "desktop") {
+        this.#resetInMemoryState();
+        return {
+          state: desktopStageState(),
+          ...(result.error !== undefined ? { error: result.error } : {}),
+        };
+      }
+
+      this.#owner = { deviceId: input.deviceId, sessionId: input.sessionId };
+      this.#mode = "stage";
+      this.#backend = result.backend;
+      if (result.displayId !== undefined) {
+        this.#virtualDisplayId = result.displayId;
+      }
+      this.#activeWindowId = result.activeWindowId;
+      this.#activePid = result.activePid;
+      this.#activeAppName = result.activeAppName;
+      this.#activeBundleId = result.activeBundleId;
+      this.#shownArea = result.shownArea ? { ...result.shownArea } : undefined;
+      this.#privacyCoverActive = result.privacyCoverActive ?? this.#privacyCoverRequested;
+
+      if (result.activeWindowId && result.originalFrame && result.activePid) {
+        await this.#ledger.recordBeforeStage({
+          windowId: result.activeWindowId,
+          pid: result.activePid,
+          appName: result.activeAppName ?? "",
+          ...(result.activeBundleId !== undefined ? { bundleId: result.activeBundleId } : {}),
+          originalFrame: result.originalFrame,
+          ...(result.wasMinimized !== undefined ? { wasMinimized: result.wasMinimized } : {}),
+          ...(result.wasFullScreen !== undefined ? { wasFullScreen: result.wasFullScreen } : {}),
+        });
+      }
+      if (gen !== this.#stageGeneration) {
+        return { state: this.getStageStateForSession(input.deviceId, input.sessionId), superseded: true };
+      }
+      if (result.activeWindowId && result.activePid) {
+        this.#pushRecentWindow({
+          windowId: result.activeWindowId,
+          pid: result.activePid,
+          appName: result.activeAppName ?? "",
+          ...(result.activeBundleId !== undefined ? { bundleId: result.activeBundleId } : {}),
+        });
+      }
+
+      return {
+        state: this.getStageStateForSession(input.deviceId, input.sessionId),
+        displayId: this.#virtualDisplayId,
+      };
+    } catch (err) {
+      if (gen !== this.#stageGeneration) {
+        return { state: this.getStageStateForSession(input.deviceId, input.sessionId), superseded: true };
+      }
+      const message = (err instanceof Error ? err.message : String(err)).slice(0, 512);
+      this.#log?.(`Stage configure failed, falling back to desktop: ${message}`);
+      this.#resetInMemoryState();
+      return {
+        state: desktopStageState(),
+        error: message,
+      };
+    }
+  }
+
+  async handleLauncherList(
+    _deviceId: string,
+    request: HostDesktopStageLauncherListRequest,
+  ): Promise<HostDesktopStageLauncherStateMessage> {
+    if (!this.isStageSupported() || !this.#helper.stageLauncherList) {
+      return {
+        type: "host.desktop.stage.launcher.state",
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        windows: [],
+        apps: [],
+        error: "stage_not_supported",
+      };
+    }
+
+    try {
+      const result = await this.#helper.stageLauncherList({
+        ...(request.query !== undefined ? { query: request.query } : {}),
+        ...(request.includeThumbnails !== undefined ? { includeThumbnails: request.includeThumbnails } : {}),
+        ...(request.knownIconAppIds !== undefined ? { knownIconAppIds: request.knownIconAppIds } : {}),
+      });
+      this.#updateWindowCache(result.windows);
+      return {
+        type: "host.desktop.stage.launcher.state",
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        windows: result.windows,
+        apps: result.apps,
+        ...(result.error !== undefined ? { error: result.error } : {}),
+      };
+    } catch (err) {
+      return {
+        type: "host.desktop.stage.launcher.state",
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        windows: [],
+        apps: [],
+        error: (err instanceof Error ? err.message : String(err)).slice(0, 512),
+      };
+    }
+  }
+
+  async handleWindowAction(
+    deviceId: string,
+    request: HostDesktopStageWindowActionRequest,
+  ): Promise<HostDesktopStageWindowActionResultMessage> {
+    const gen = this.#bumpGeneration();
+    await this.#ledger.ensureLoaded();
+    if (gen !== this.#stageGeneration) {
+      return this.#actionError(request, "superseded");
+    }
+
+    if (!this.isStageSupported() || !this.#helper.stageWindowAction) {
+      return this.#actionError(request, "stage_not_supported");
+    }
+
+    if (request.action === "focus") {
+      return this.#handleFocusAction(deviceId, request, gen);
+    }
+    if (request.action === "open_app") {
+      return this.#handleOpenAppAction(deviceId, request, gen);
+    }
+    if (request.action === "new_window") {
+      return this.#handleNewWindowAction(deviceId, request, gen);
+    }
+    return this.#handleCloseAction(deviceId, request, gen);
+  }
+
+  async handleTextCommit(
+    _deviceId: string,
+    request: HostDesktopStageTextCommitRequest,
+  ): Promise<HostDesktopStageTextCommitResultMessage> {
+    if (!this.isStageSupported() || !this.#helper.stageTextCommit) {
+      return {
+        type: "host.desktop.stage.text.commit.result",
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        ok: false,
+        error: "stage_not_supported",
+      };
+    }
+
+    try {
+      const result = await this.#helper.stageTextCommit({
+        text: request.text,
+        ...(request.backspacesBefore !== undefined ? { backspacesBefore: request.backspacesBefore } : {}),
+      });
+      return {
+        type: "host.desktop.stage.text.commit.result",
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        ok: result.ok,
+        ...(result.insertedUtf16 !== undefined ? { insertedUtf16: result.insertedUtf16 } : {}),
+        ...(result.backspaces !== undefined ? { backspaces: result.backspaces } : {}),
+        ...(result.error !== undefined ? { error: result.error } : {}),
+      };
+    } catch (err) {
+      return {
+        type: "host.desktop.stage.text.commit.result",
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        ok: false,
+        error: (err instanceof Error ? err.message : String(err)).slice(0, 512),
+      };
+    }
+  }
+
+  async handleMenuList(
+    _deviceId: string,
+    request: HostDesktopStageMenuListRequest,
+  ): Promise<HostDesktopStageMenuStateMessage> {
+    if (!this.isStageSupported() || !this.#helper.stageMenuList) {
+      return {
+        type: "host.desktop.stage.menu.state",
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        items: [],
+        error: "stage_not_supported",
+      };
+    }
+    const targetPid = request.pid ?? this.#activePid;
+    try {
+      const result = await this.#helper.stageMenuList({
+        ...(targetPid !== undefined ? { pid: targetPid } : {}),
+        ...(request.parentPath !== undefined ? { parentPath: request.parentPath } : {}),
+        ...(request.query !== undefined ? { query: request.query } : {}),
+      });
+      return {
+        type: "host.desktop.stage.menu.state",
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        ...(result.pid !== undefined ? { pid: result.pid } : targetPid !== undefined ? { pid: targetPid } : {}),
+        ...(result.appName !== undefined
+          ? { appName: result.appName }
+          : this.#activeAppName !== undefined
+            ? { appName: this.#activeAppName }
+            : {}),
+        ...(result.parentPath !== undefined ? { parentPath: result.parentPath } : {}),
+        items: result.items,
+        ...(result.error !== undefined ? { error: result.error } : {}),
+      };
+    } catch (err) {
+      return {
+        type: "host.desktop.stage.menu.state",
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        items: [],
+        error: (err instanceof Error ? err.message : String(err)).slice(0, 512),
+      };
+    }
+  }
+
+  async handleMenuInvoke(
+    _deviceId: string,
+    request: HostDesktopStageMenuInvokeRequest,
+  ): Promise<HostDesktopStageMenuInvokeResultMessage> {
+    if (!this.isStageSupported() || !this.#helper.stageMenuInvoke) {
+      return {
+        type: "host.desktop.stage.menu.invoke.result",
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        ok: false,
+        error: "stage_not_supported",
+      };
+    }
+    const targetPid = request.pid ?? this.#activePid;
+    try {
+      const result = await this.#helper.stageMenuInvoke({
+        ...(targetPid !== undefined ? { pid: targetPid } : {}),
+        menuPath: request.menuPath,
+      });
+      return {
+        type: "host.desktop.stage.menu.invoke.result",
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        ok: result.ok,
+        ...(result.triggeredTitle !== undefined ? { triggeredTitle: result.triggeredTitle } : {}),
+        ...(result.error !== undefined ? { error: result.error } : {}),
+      };
+    } catch (err) {
+      return {
+        type: "host.desktop.stage.menu.invoke.result",
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        ok: false,
+        error: (err instanceof Error ? err.message : String(err)).slice(0, 512),
+      };
+    }
+  }
+
+  /**
+   * Event-driven handler for native `stage.event` packets pushed by Helper (`AXObserver` + `NSWorkspace`).
+   */
+  handleHelperStageEvent(event: DesktopHelperStageEvent): void {
+    if (event.eventKind === "focus_changed" && event.windowId !== undefined && this.#pendingWaiters.size > 0) {
+      this.#notifyPendingWaiters({
+        windowId: event.windowId,
+        ...(event.pid !== undefined ? { pid: event.pid } : {}),
+        ...(event.appName !== undefined ? { appName: event.appName } : {}),
+        ...(event.bundleId !== undefined ? { bundleId: event.bundleId } : {}),
+      });
+    }
+
+    const owner = this.#owner;
+    if (!owner || this.#mode !== "stage") {
+      return;
+    }
+
+    if (event.eventKind === "privacy_cover_changed") {
+      if (event.privacyCoverActive !== undefined) {
+        this.#privacyCoverActive = event.privacyCoverActive;
+        this.#privacyCoverRequested = event.privacyCoverActive;
+      }
+      this.#callbacks.sendStageEvent(owner.deviceId, {
+        type: "host.desktop.stage.event",
+        sessionId: owner.sessionId,
+        eventKind: "privacy_cover_changed",
+        privacyCoverActive: this.#privacyCoverActive,
+      });
+      this.#callbacks.sendDesktopState(owner.deviceId, owner.sessionId);
+      return;
+    }
+
+    if (event.eventKind === "text_focus") {
+      this.#callbacks.sendStageEvent(owner.deviceId, {
+        type: "host.desktop.stage.event",
+        sessionId: owner.sessionId,
+        eventKind: "text_focus",
+        ...(event.windowId !== undefined ? { windowId: event.windowId } : {}),
+        ...(event.pid !== undefined ? { pid: event.pid } : {}),
+        ...(event.focused !== undefined ? { focused: event.focused } : {}),
+        ...(event.caretNormRect !== undefined ? { caretNormRect: event.caretNormRect } : {}),
+      });
+      return;
+    }
+
+    if (event.eventKind === "layout_updated") {
+      if (
+        event.windowId !== undefined &&
+        this.#activeWindowId !== null &&
+        event.windowId !== this.#activeWindowId
+      ) {
+        return;
+      }
+      if (event.shownArea !== undefined) {
+        this.#shownArea = { ...event.shownArea };
+      }
+      this.#callbacks.onStageLayoutUpdated?.(owner.deviceId, owner.sessionId, this.#shownArea);
+      this.#callbacks.sendStageEvent(owner.deviceId, {
+        type: "host.desktop.stage.event",
+        sessionId: owner.sessionId,
+        eventKind: "layout_updated",
+        ...(event.windowId !== undefined ? { windowId: event.windowId } : {}),
+        ...(event.pid !== undefined ? { pid: event.pid } : {}),
+        ...(event.appName !== undefined ? { appName: event.appName } : {}),
+        ...(event.bundleId !== undefined ? { bundleId: event.bundleId } : {}),
+        ...(event.shownArea !== undefined ? { shownArea: event.shownArea } : {}),
+      });
+      this.#callbacks.sendDesktopState(owner.deviceId, owner.sessionId);
+      return;
+    }
+
+    if (event.eventKind === "focus_changed") {
+      if (event.windowId !== undefined) {
+        this.#notifyPendingWaiters({
+          windowId: event.windowId,
+          ...(event.pid !== undefined ? { pid: event.pid } : {}),
+          ...(event.appName !== undefined ? { appName: event.appName } : {}),
+          ...(event.bundleId !== undefined ? { bundleId: event.bundleId } : {}),
+        });
+        this.#activeWindowId = event.windowId;
+        if (event.pid !== undefined) this.#activePid = event.pid;
+        if (event.appName !== undefined) this.#activeAppName = event.appName;
+        if (event.bundleId !== undefined) this.#activeBundleId = event.bundleId;
+        if (event.shownArea !== undefined) this.#shownArea = { ...event.shownArea };
+        if (event.pid !== undefined) {
+          this.#pushRecentWindow({
+            windowId: event.windowId,
+            pid: event.pid,
+            appName: event.appName ?? this.#activeAppName ?? "",
+            ...(event.bundleId !== undefined ? { bundleId: event.bundleId } : {}),
+          });
+        }
+      }
+      this.#callbacks.sendStageEvent(owner.deviceId, {
+        type: "host.desktop.stage.event",
+        sessionId: owner.sessionId,
+        eventKind: "focus_changed",
+        ...(event.windowId !== undefined ? { windowId: event.windowId } : {}),
+        ...(event.pid !== undefined ? { pid: event.pid } : {}),
+        ...(event.appName !== undefined ? { appName: event.appName } : {}),
+        ...(event.bundleId !== undefined ? { bundleId: event.bundleId } : {}),
+        ...(event.shownArea !== undefined ? { shownArea: event.shownArea } : {}),
+      });
+      this.#callbacks.sendDesktopState(owner.deviceId, owner.sessionId);
+      return;
+    }
+
+    if (event.eventKind === "window_closed") {
+      const closedId = event.windowId ?? this.#activeWindowId ?? undefined;
+      if (closedId !== undefined) {
+        this.#removeRecentWindow(closedId);
+        this.#windowCache.delete(closedId);
+        void this.#ledger.remove(closedId).catch(() => {});
+      }
+      this.#callbacks.sendStageEvent(owner.deviceId, {
+        type: "host.desktop.stage.event",
+        sessionId: owner.sessionId,
+        eventKind: "window_closed",
+        ...(closedId !== undefined ? { windowId: closedId } : {}),
+        ...(event.pid !== undefined ? { pid: event.pid } : {}),
+        ...(event.appName !== undefined ? { appName: event.appName } : {}),
+        ...(event.bundleId !== undefined ? { bundleId: event.bundleId } : {}),
+      });
+      if (closedId === undefined || closedId === this.#activeWindowId) {
+        const gen = this.#bumpGeneration();
+        void this.#fallbackAfterActiveWindowClosed(owner, gen);
+      }
+    }
+  }
+
+  async handleSessionStopped(deviceId: string, sessionId?: string): Promise<void> {
+    if (!this.#owner || this.#owner.deviceId !== deviceId) return;
+    if (sessionId !== undefined && this.#owner.sessionId !== sessionId) return;
+    const gen = this.#bumpGeneration();
+    await this.#recoverAndResetToDesktop(gen);
+  }
+
+  async handleDeviceDisconnected(deviceId: string): Promise<void> {
+    if (!this.#owner || this.#owner.deviceId !== deviceId) return;
+    const gen = this.#bumpGeneration();
+    await this.#recoverAndResetToDesktop(gen);
+  }
+
+  async handleAllSessionsStopped(): Promise<void> {
+    const gen = this.#bumpGeneration();
+    if (this.#mode === "stage" || this.#owner !== undefined || this.#ledger.list().length > 0) {
+      await this.#recoverAndResetToDesktop(gen);
+    }
+  }
+
+  handleHelperUnexpectedExit(): void {
+    this.#bumpGeneration();
+    this.#resetInMemoryState();
+    // Best-effort auto-recovery of staged windows after a helper crash (ADR-0139 §4.7).
+    if (this.#ledger.list().length > 0) {
+      void this.#ledger
+        .recoverAll((entry) => this.#restoreLedgerEntry(entry))
+        .catch(() => {});
+    }
+  }
+
+  async close(): Promise<void> {
+    const gen = this.#bumpGeneration();
+    if (this.#mode === "stage" || this.#owner !== undefined || this.#ledger.list().length > 0) {
+      await this.#recoverAndResetToDesktop(gen);
+    }
+  }
+
+  // ── Internal Action Helpers ──
+
+  async #handleFocusAction(
+    deviceId: string,
+    request: HostDesktopStageWindowActionRequest,
+    gen: number,
+  ): Promise<HostDesktopStageWindowActionResultMessage> {
+    if (!request.windowId && !request.pid) {
+      return this.#actionError(request, "focus_requires_window_id");
+    }
+    if (request.windowId) {
+      await this.#recordCachedWindowBeforeStage(request.windowId);
+      if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+    }
+    try {
+      const res = await this.#helper.stageWindowAction!({
+        action: "focus",
+        ...(request.windowId !== undefined ? { windowId: request.windowId } : {}),
+        ...(request.pid !== undefined ? { pid: request.pid } : {}),
+        ...(request.bundleId !== undefined ? { bundleId: request.bundleId } : {}),
+        ...(request.appName !== undefined ? { appName: request.appName } : {}),
+        ...(this.#viewportPoints !== undefined ? { viewportPoints: this.#viewportPoints } : {}),
+      });
+      if (gen !== this.#stageGeneration) {
+        return this.#actionError(request, "superseded");
+      }
+      if (!res.ok) {
+        return this.#actionError(request, res.error ?? "focus_failed");
+      }
+      await this.#applyFocusedWindowResult(deviceId, request.sessionId, {
+        windowId: res.windowId ?? request.windowId,
+        pid: res.pid ?? request.pid,
+        appName: res.appName ?? request.appName,
+        bundleId: res.bundleId ?? request.bundleId,
+        displayId: res.displayId,
+        shownArea: res.shownArea,
+        originalFrame: res.originalFrame,
+        wasMinimized: res.wasMinimized,
+        wasFullScreen: res.wasFullScreen,
+      }, gen);
+      if (gen !== this.#stageGeneration) {
+        return this.#actionError(request, "superseded");
+      }
+      return {
+        type: "host.desktop.stage.window.action.result",
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        ok: true,
+        action: "focus",
+        ...(this.#activeWindowId ? { windowId: this.#activeWindowId } : {}),
+        ...(this.#activePid !== undefined ? { pid: this.#activePid } : {}),
+      };
+    } catch (err) {
+      if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+      return this.#actionError(request, (err instanceof Error ? err.message : String(err)).slice(0, 512));
+    }
+  }
+
+  async #handleOpenAppAction(
+    deviceId: string,
+    request: HostDesktopStageWindowActionRequest,
+    gen: number,
+  ): Promise<HostDesktopStageWindowActionResultMessage> {
+    // Step 1: Check existing windows for (bundleId / appName / pid / appId) first.
+    const existing = await this.#findExistingWindowForApp(request, gen);
+    if (gen !== this.#stageGeneration) {
+      return this.#actionError(request, "superseded");
+    }
+    if (existing) {
+      await this.#recordLauncherWindowBeforeStage(existing);
+      if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+      try {
+        const res = await this.#helper.stageWindowAction!({
+          action: "focus",
+          windowId: existing.windowId,
+          pid: existing.pid,
+          ...(existing.bundleId !== undefined ? { bundleId: existing.bundleId } : {}),
+          appName: existing.appName,
+          ...(this.#viewportPoints !== undefined ? { viewportPoints: this.#viewportPoints } : {}),
+        });
+        if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+        if (!res.ok) {
+          return this.#actionError(request, res.error ?? "focus_failed");
+        }
+        await this.#applyFocusedWindowResult(deviceId, request.sessionId, {
+          windowId: res.windowId ?? existing.windowId,
+          pid: res.pid ?? existing.pid,
+          appName: res.appName ?? existing.appName,
+          bundleId: res.bundleId ?? existing.bundleId,
+          displayId: res.displayId,
+          shownArea: res.shownArea,
+          originalFrame: res.originalFrame ?? existing.bounds,
+          wasMinimized: res.wasMinimized ?? existing.isMinimized,
+          wasFullScreen: res.wasFullScreen,
+        }, gen);
+        if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+        return {
+          type: "host.desktop.stage.window.action.result",
+          requestId: request.requestId,
+          sessionId: request.sessionId,
+          ok: true,
+          action: "open_app",
+          ...(this.#activeWindowId ? { windowId: this.#activeWindowId } : {}),
+          ...(this.#activePid !== undefined ? { pid: this.#activePid } : {}),
+        };
+      } catch (err) {
+        if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+        return this.#actionError(request, (err instanceof Error ? err.message : String(err)).slice(0, 512));
+      }
+    }
+
+    // Step 2: No existing standard window found -> launch the app and wait boundedly (up to 8s, cancellable).
+    try {
+      const launchRes = await this.#helper.stageWindowAction!({
+        action: "open_app",
+        ...(request.pid !== undefined ? { pid: request.pid } : {}),
+        ...(request.bundleId !== undefined ? { bundleId: request.bundleId } : {}),
+        ...(request.appId !== undefined ? { appId: request.appId } : {}),
+        ...(request.appName !== undefined ? { appName: request.appName } : {}),
+        ...(this.#viewportPoints !== undefined ? { viewportPoints: this.#viewportPoints } : {}),
+      });
+      if (gen !== this.#stageGeneration) {
+        return this.#actionError(request, "superseded");
+      }
+      if (!launchRes.ok) {
+        return this.#actionError(request, launchRes.error ?? "open_app_failed");
+      }
+
+      if (launchRes.windowId) {
+        await this.#applyFocusedWindowResult(deviceId, request.sessionId, {
+          windowId: launchRes.windowId,
+          pid: launchRes.pid ?? request.pid,
+          appName: launchRes.appName ?? request.appName,
+          bundleId: launchRes.bundleId ?? request.bundleId,
+          displayId: launchRes.displayId,
+          shownArea: launchRes.shownArea,
+          originalFrame: launchRes.originalFrame,
+          wasMinimized: launchRes.wasMinimized,
+          wasFullScreen: launchRes.wasFullScreen,
+        }, gen);
+        if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+        return {
+          type: "host.desktop.stage.window.action.result",
+          requestId: request.requestId,
+          sessionId: request.sessionId,
+          ok: true,
+          action: "open_app",
+          ...(this.#activeWindowId ? { windowId: this.#activeWindowId } : {}),
+          ...(this.#activePid !== undefined ? { pid: this.#activePid } : {}),
+        };
+      }
+
+      const matchQuery = {
+        ...(launchRes.pid !== undefined ? { pid: launchRes.pid } : request.pid !== undefined ? { pid: request.pid } : {}),
+        ...(launchRes.bundleId !== undefined ? { bundleId: launchRes.bundleId } : request.bundleId !== undefined ? { bundleId: request.bundleId } : {}),
+        ...(request.appId !== undefined ? { appId: request.appId } : {}),
+        ...(launchRes.appName !== undefined ? { appName: launchRes.appName } : request.appName !== undefined ? { appName: request.appName } : {}),
+      };
+      const appeared = await this.#waitForAppWindow(matchQuery, gen);
+      if (gen !== this.#stageGeneration) {
+        return this.#actionError(request, "superseded");
+      }
+      if (!appeared) {
+        return this.#actionError(request, "open_app_window_timeout");
+      }
+
+      if (appeared.originalFrame && appeared.pid) {
+        await this.#ledger.recordBeforeStage({
+          windowId: appeared.windowId,
+          pid: appeared.pid,
+          appName: appeared.appName ?? request.appName ?? "",
+          ...(appeared.bundleId !== undefined ? { bundleId: appeared.bundleId } : {}),
+          originalFrame: appeared.originalFrame,
+          ...(appeared.wasMinimized !== undefined ? { wasMinimized: appeared.wasMinimized } : {}),
+        });
+        if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+      }
+
+      const focusRes = await this.#helper.stageWindowAction!({
+        action: "focus",
+        windowId: appeared.windowId,
+        ...(appeared.pid !== undefined ? { pid: appeared.pid } : {}),
+        ...(appeared.bundleId !== undefined ? { bundleId: appeared.bundleId } : {}),
+        ...(appeared.appName !== undefined ? { appName: appeared.appName } : {}),
+        ...(this.#viewportPoints !== undefined ? { viewportPoints: this.#viewportPoints } : {}),
+      });
+      if (gen !== this.#stageGeneration) {
+        return this.#actionError(request, "superseded");
+      }
+      if (!focusRes.ok) {
+        return this.#actionError(request, focusRes.error ?? "focus_failed");
+      }
+      await this.#applyFocusedWindowResult(deviceId, request.sessionId, {
+        windowId: focusRes.windowId ?? appeared.windowId,
+        pid: focusRes.pid ?? appeared.pid,
+        appName: focusRes.appName ?? appeared.appName ?? request.appName,
+        bundleId: focusRes.bundleId ?? appeared.bundleId ?? request.bundleId,
+        displayId: focusRes.displayId,
+        shownArea: focusRes.shownArea,
+        originalFrame: focusRes.originalFrame ?? appeared.originalFrame,
+        wasMinimized: focusRes.wasMinimized ?? appeared.wasMinimized,
+        wasFullScreen: focusRes.wasFullScreen,
+      }, gen);
+      if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+      return {
+        type: "host.desktop.stage.window.action.result",
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        ok: true,
+        action: "open_app",
+        ...(this.#activeWindowId ? { windowId: this.#activeWindowId } : {}),
+        ...(this.#activePid !== undefined ? { pid: this.#activePid } : {}),
+      };
+    } catch (err) {
+      if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+      return this.#actionError(request, (err instanceof Error ? err.message : String(err)).slice(0, 512));
+    }
+  }
+
+  async #handleNewWindowAction(
+    deviceId: string,
+    request: HostDesktopStageWindowActionRequest,
+    gen: number,
+  ): Promise<HostDesktopStageWindowActionResultMessage> {
+    try {
+      const res = await this.#helper.stageWindowAction!({
+        action: "new_window",
+        ...(request.windowId !== undefined ? { windowId: request.windowId } : {}),
+        ...(request.pid !== undefined ? { pid: request.pid } : {}),
+        ...(request.bundleId !== undefined ? { bundleId: request.bundleId } : {}),
+        ...(request.appId !== undefined ? { appId: request.appId } : {}),
+        ...(request.appName !== undefined ? { appName: request.appName } : {}),
+        ...(this.#viewportPoints !== undefined ? { viewportPoints: this.#viewportPoints } : {}),
+      });
+      if (gen !== this.#stageGeneration) {
+        return this.#actionError(request, "superseded");
+      }
+      if (!res.ok) {
+        return this.#actionError(request, res.error ?? "new_window_failed");
+      }
+      if (res.windowId) {
+        await this.#applyFocusedWindowResult(deviceId, request.sessionId, {
+          windowId: res.windowId,
+          pid: res.pid ?? request.pid,
+          appName: res.appName ?? request.appName,
+          bundleId: res.bundleId ?? request.bundleId,
+          displayId: res.displayId,
+          shownArea: res.shownArea,
+          originalFrame: res.originalFrame,
+          wasMinimized: res.wasMinimized,
+          wasFullScreen: res.wasFullScreen,
+        }, gen);
+        if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+      }
+      return {
+        type: "host.desktop.stage.window.action.result",
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        ok: true,
+        action: "new_window",
+        ...(res.windowId !== undefined ? { windowId: res.windowId } : {}),
+        ...(res.pid !== undefined ? { pid: res.pid } : {}),
+      };
+    } catch (err) {
+      if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+      return this.#actionError(request, (err instanceof Error ? err.message : String(err)).slice(0, 512));
+    }
+  }
+
+  async #handleCloseAction(
+    deviceId: string,
+    request: HostDesktopStageWindowActionRequest,
+    gen: number,
+  ): Promise<HostDesktopStageWindowActionResultMessage> {
+    const targetWindowId = request.windowId ?? this.#activeWindowId ?? undefined;
+    if (!targetWindowId && !request.pid) {
+      return this.#actionError(request, "close_requires_window_id");
+    }
+
+    if (targetWindowId) {
+      const ledgerEntry = this.#ledger.get(targetWindowId);
+      if (ledgerEntry) {
+        await this.#restoreLedgerEntry(ledgerEntry).catch(() => {});
+        await this.#ledger.remove(targetWindowId).catch(() => {});
+        if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+      }
+    }
+
+    try {
+      const res = await this.#helper.stageWindowAction!({
+        action: "close",
+        ...(targetWindowId !== undefined ? { windowId: targetWindowId } : {}),
+        ...(request.pid !== undefined ? { pid: request.pid } : {}),
+        ...(request.bundleId !== undefined ? { bundleId: request.bundleId } : {}),
+        ...(request.appName !== undefined ? { appName: request.appName } : {}),
+      });
+      if (gen !== this.#stageGeneration) {
+        return this.#actionError(request, "superseded");
+      }
+      if (!res.ok) {
+        return this.#actionError(request, res.error ?? "close_failed");
+      }
+      if (targetWindowId) {
+        this.#removeRecentWindow(targetWindowId);
+        this.#windowCache.delete(targetWindowId);
+        if (targetWindowId === this.#activeWindowId) {
+          const owner = this.#owner ?? { deviceId, sessionId: request.sessionId };
+          await this.#fallbackAfterActiveWindowClosed(owner, gen);
+          if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+        }
+      }
+      return {
+        type: "host.desktop.stage.window.action.result",
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        ok: true,
+        action: "close",
+        ...(targetWindowId !== undefined ? { windowId: targetWindowId } : {}),
+        ...(res.pid !== undefined ? { pid: res.pid } : request.pid !== undefined ? { pid: request.pid } : {}),
+      };
+    } catch (err) {
+      if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+      return this.#actionError(request, (err instanceof Error ? err.message : String(err)).slice(0, 512));
+    }
+  }
+
+  async #applyFocusedWindowResult(
+    deviceId: string,
+    sessionId: string,
+    result: {
+      windowId?: string | undefined;
+      pid?: number | undefined;
+      appName?: string | undefined;
+      bundleId?: string | undefined;
+      displayId?: string | undefined;
+      shownArea?: RemoteDesktopStageRect | undefined;
+      originalFrame?: RemoteDesktopStageRect | undefined;
+      wasMinimized?: boolean | undefined;
+      wasFullScreen?: boolean | undefined;
+    },
+    gen: number,
+  ): Promise<void> {
+    if (gen !== this.#stageGeneration) return;
+    this.#owner = { deviceId, sessionId };
+    this.#mode = "stage";
+    this.#backend = "cg_virtual_display";
+    if (result.displayId !== undefined) {
+      this.#virtualDisplayId = result.displayId;
+    }
+    this.#activeWindowId = result.windowId ?? null;
+    this.#activePid = result.pid;
+    this.#activeAppName = result.appName;
+    this.#activeBundleId = result.bundleId;
+    this.#shownArea = result.shownArea ? { ...result.shownArea } : undefined;
+
+    if (result.windowId && result.originalFrame && result.pid) {
+      await this.#ledger.recordBeforeStage({
+        windowId: result.windowId,
+        pid: result.pid,
+        appName: result.appName ?? "",
+        ...(result.bundleId !== undefined ? { bundleId: result.bundleId } : {}),
+        originalFrame: result.originalFrame,
+        ...(result.wasMinimized !== undefined ? { wasMinimized: result.wasMinimized } : {}),
+        ...(result.wasFullScreen !== undefined ? { wasFullScreen: result.wasFullScreen } : {}),
+      });
+      if (gen !== this.#stageGeneration) return;
+    }
+
+    if (result.windowId && result.pid) {
+      this.#pushRecentWindow({
+        windowId: result.windowId,
+        pid: result.pid,
+        appName: result.appName ?? "",
+        ...(result.bundleId !== undefined ? { bundleId: result.bundleId } : {}),
+      });
+    }
+
+    this.#callbacks.onStageLayoutUpdated?.(deviceId, sessionId, this.#shownArea);
+    this.#callbacks.sendDesktopState(deviceId, sessionId);
+  }
+
+  async #fallbackAfterActiveWindowClosed(owner: StageOwner, gen: number): Promise<void> {
+    while (this.#recentWindows.length > 0) {
+      if (gen !== this.#stageGeneration || this.#mode !== "stage") return;
+      const next = this.#recentWindows[0]!;
+      try {
+        const res = await this.#helper.stageWindowAction?.({
+          action: "focus",
+          windowId: next.windowId,
+          pid: next.pid,
+          ...(next.bundleId !== undefined ? { bundleId: next.bundleId } : {}),
+          appName: next.appName,
+          ...(this.#viewportPoints !== undefined ? { viewportPoints: this.#viewportPoints } : {}),
+        });
+        if (gen !== this.#stageGeneration || this.#mode !== "stage") return;
+        if (res?.ok) {
+          await this.#applyFocusedWindowResult(owner.deviceId, owner.sessionId, {
+            windowId: res.windowId ?? next.windowId,
+            pid: res.pid ?? next.pid,
+            appName: res.appName ?? next.appName,
+            bundleId: res.bundleId ?? next.bundleId,
+            displayId: res.displayId,
+            shownArea: res.shownArea,
+            originalFrame: res.originalFrame,
+            wasMinimized: res.wasMinimized,
+            wasFullScreen: res.wasFullScreen,
+          }, gen);
+          return;
+        }
+      } catch {
+        if (gen !== this.#stageGeneration || this.#mode !== "stage") return;
+      }
+      // Candidate failed or no longer exists; drop it and try the next recent window.
+      this.#removeRecentWindow(next.windowId);
+    }
+
+    if (gen !== this.#stageGeneration || this.#mode !== "stage") return;
+    this.#activeWindowId = null;
+    this.#activePid = undefined;
+    this.#activeAppName = undefined;
+    this.#activeBundleId = undefined;
+    this.#shownArea = undefined;
+    this.#callbacks.sendDesktopState(owner.deviceId, owner.sessionId);
+  }
+
+  async #findExistingWindowForApp(
+    query: { pid?: number | undefined; bundleId?: string | undefined; appId?: string | undefined; appName?: string | undefined },
+    gen: number,
+  ): Promise<StageLauncherWindow | undefined> {
+    let candidates: StageLauncherWindow[] = [...this.#windowCache.values()];
+    if (this.#helper.stageLauncherList) {
+      try {
+        const listed = await this.#helper.stageLauncherList({ includeThumbnails: false });
+        if (gen !== this.#stageGeneration) return undefined;
+        this.#updateWindowCache(listed.windows);
+        candidates = listed.windows;
+      } catch {
+        // Fall back to cached windows if launcher listing is temporarily unavailable.
+      }
+    }
+    const matching = candidates.filter((win) => matchesAppIdentity(win, query));
+    if (matching.length === 0) return undefined;
+    return (
+      matching.find((win) => win.isFocused && !win.isMinimized) ??
+      matching.find((win) => !win.isMinimized) ??
+      matching[0]
+    );
+  }
+
+  #waitForAppWindow(
+    query: { pid?: number | undefined; bundleId?: string | undefined; appId?: string | undefined; appName?: string | undefined },
+    gen: number,
+  ): Promise<PendingWindowMatch | undefined> {
+    return new Promise<PendingWindowMatch | undefined>((resolve) => {
+      if (gen !== this.#stageGeneration) {
+        resolve(undefined);
+        return;
+      }
+
+      let settled = false;
+      let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+      let recheckTimer: ReturnType<typeof setTimeout> | undefined;
+      const deadlineAt = this.#now() + this.#openAppTimeoutMs;
+
+      const finish = (match: PendingWindowMatch | undefined) => {
+        if (settled) return;
+        settled = true;
+        if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+        if (recheckTimer !== undefined) clearTimeout(recheckTimer);
+        this.#pendingWaiters.delete(waiter);
+        resolve(match);
+      };
+
+      const waiter: PendingWindowWaiter = {
+        matches: (candidate) => matchesAppIdentity(candidate, query),
+        resolve: finish,
+      };
+      this.#pendingWaiters.add(waiter);
+
+      deadlineTimer = setTimeout(() => finish(undefined), this.#openAppTimeoutMs);
+      deadlineTimer.unref?.();
+
+      // Bounded recheck ONLY during this single `open_app` launch window in case the app opens
+      // its first window on a physical screen before AX focus moves onto the virtual display.
+      const scheduleRecheck = () => {
+        if (settled || gen !== this.#stageGeneration || !this.#helper.stageLauncherList) return;
+        const remaining = deadlineAt - this.#now();
+        if (remaining <= 0) {
+          finish(undefined);
+          return;
+        }
+        const delay = Math.min(this.#openAppRecheckIntervalMs, remaining);
+        recheckTimer = setTimeout(async () => {
+          recheckTimer = undefined;
+          if (settled || gen !== this.#stageGeneration) {
+            finish(undefined);
+            return;
+          }
+          try {
+            const listed = await this.#helper.stageLauncherList!({ includeThumbnails: false });
+            if (settled || gen !== this.#stageGeneration) {
+              finish(undefined);
+              return;
+            }
+            this.#updateWindowCache(listed.windows);
+            const found = listed.windows.find((w) => matchesAppIdentity(w, query));
+            if (found) {
+              finish({
+                windowId: found.windowId,
+                pid: found.pid,
+                appName: found.appName,
+                ...(found.bundleId !== undefined ? { bundleId: found.bundleId } : {}),
+                originalFrame: found.bounds,
+                wasMinimized: found.isMinimized,
+              });
+              return;
+            }
+          } catch {
+            // Continue waiting until deadline or event arrival.
+          }
+          scheduleRecheck();
+        }, delay);
+        recheckTimer.unref?.();
+      };
+
+      scheduleRecheck();
+    });
+  }
+
+  async #recoverAndResetToDesktop(gen: number): Promise<void> {
+    this.#resetInMemoryState();
+    await this.#ledger.recoverAll((entry) => this.#restoreLedgerEntry(entry)).catch((err) => {
+      this.#log?.(`Stage ledger recoverAll failed: ${err instanceof Error ? err.message : String(err)}`);
+    });
+    if (gen !== this.#stageGeneration) return;
+    await this.#helper.stageConfigure?.({ stageMode: "desktop" }).catch(() => {});
+  }
+
+  async #restoreLedgerEntry(entry: StageLedgerEntry): Promise<void> {
+    if (this.#helper.stageWindowAction) {
+      try {
+        const res = await this.#helper.stageWindowAction({
+          action: "restore",
+          windowId: entry.windowId,
+          pid: entry.pid,
+          ...(entry.bundleId !== undefined ? { bundleId: entry.bundleId } : {}),
+          appName: entry.appName,
+          originalFrame: entry.originalFrame,
+          ...(entry.wasMinimized !== undefined ? { wasMinimized: entry.wasMinimized } : {}),
+          ...(entry.wasFullScreen !== undefined ? { wasFullScreen: entry.wasFullScreen } : {}),
+        });
+        if (res.ok) return;
+      } catch {
+        // Fall back to generic `windows` move_resize / minimize below when helper lacks `restore`.
+      }
+    }
+
+    if (this.#helper.windows) {
+      await this.#helper.windows({
+        action: "move_resize",
+        windowId: entry.windowId,
+        pid: entry.pid,
+        bounds: { ...entry.originalFrame },
+      });
+      if (entry.wasMinimized) {
+        await this.#helper.windows({
+          action: "minimize",
+          windowId: entry.windowId,
+          pid: entry.pid,
+        });
+      }
+    }
+  }
+
+  async #recordCachedWindowBeforeStage(windowId: string): Promise<void> {
+    if (this.#ledger.get(windowId)) return;
+    const cached = this.#windowCache.get(windowId);
+    if (!cached) return;
+    await this.#recordLauncherWindowBeforeStage(cached);
+  }
+
+  async #recordLauncherWindowBeforeStage(win: StageLauncherWindow): Promise<void> {
+    await this.#ledger.recordBeforeStage({
+      windowId: win.windowId,
+      pid: win.pid,
+      appName: win.appName,
+      ...(win.bundleId !== undefined ? { bundleId: win.bundleId } : {}),
+      originalFrame: { ...win.bounds },
+      ...(win.isMinimized ? { wasMinimized: true } : {}),
+    });
+  }
+
+  #updateWindowCache(windows: readonly StageLauncherWindow[]): void {
+    this.#windowCache.clear();
+    for (const win of windows) {
+      this.#windowCache.set(win.windowId, win);
+    }
+  }
+
+  #pushRecentWindow(win: RecentStageWindow): void {
+    this.#removeRecentWindow(win.windowId);
+    this.#recentWindows.unshift(win);
+    if (this.#recentWindows.length > MAX_RECENT_WINDOWS) {
+      this.#recentWindows.length = MAX_RECENT_WINDOWS;
+    }
+  }
+
+  #removeRecentWindow(windowId: string): void {
+    const idx = this.#recentWindows.findIndex((item) => item.windowId === windowId);
+    if (idx >= 0) {
+      this.#recentWindows.splice(idx, 1);
+    }
+  }
+
+  #bumpGeneration(): number {
+    this.#stageGeneration += 1;
+    this.#cancelPendingWaiters();
+    return this.#stageGeneration;
+  }
+
+  #cancelPendingWaiters(): void {
+    for (const waiter of [...this.#pendingWaiters]) {
+      waiter.resolve(undefined);
+    }
+    this.#pendingWaiters.clear();
+  }
+
+  #notifyPendingWaiters(candidate: PendingWindowMatch): void {
+    for (const waiter of [...this.#pendingWaiters]) {
+      if (waiter.matches(candidate)) {
+        waiter.resolve(candidate);
+      }
+    }
+  }
+
+  #resetInMemoryState(): void {
+    this.#owner = undefined;
+    this.#mode = "desktop";
+    this.#backend = "desktop";
+    this.#virtualDisplayId = undefined;
+    this.#activeWindowId = null;
+    this.#activePid = undefined;
+    this.#activeAppName = undefined;
+    this.#activeBundleId = undefined;
+    this.#shownArea = undefined;
+    this.#privacyCoverRequested = false;
+    this.#privacyCoverActive = false;
+    this.#recentWindows.length = 0;
+  }
+
+  #actionError(
+    request: HostDesktopStageWindowActionRequest,
+    error: string,
+  ): HostDesktopStageWindowActionResultMessage {
+    return {
+      type: "host.desktop.stage.window.action.result",
+      requestId: request.requestId,
+      sessionId: request.sessionId,
+      ok: false,
+      action: request.action,
+      error,
+    };
+  }
+}
