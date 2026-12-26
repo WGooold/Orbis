@@ -5184,8 +5184,10 @@ final class HostConnection: ObservableObject {
             }
         case "device.path":
             guard let path = message["path"] as? String, ["lan", "p2p", "relay"].contains(path) else { return }
+            let previousPath = activePath
             activePath = path
             pathRTT = (message["rttMs"] as? NSNumber)?.doubleValue
+            transfers.handlePathTransition(from: previousPath, to: path)
             updateSyncing()
         case "runtime.git":
             guard let id = message["runtimeId"] as? String, let runtime = runtimes.first(where: { $0.runtimeId == id }),

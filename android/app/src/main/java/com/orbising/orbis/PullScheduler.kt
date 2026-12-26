@@ -77,6 +77,26 @@ internal class PullScheduler(
     }
 
     /**
+     * 直连路径（P2P / LAN）因黑洞、漫游或断网关闭并回落时，之前写进该直连通道缓冲区的
+     * 在途 `artifact.read` 请求或对应的 `artifact.piece` 分片已随旧通道丢弃，立即在新路径上补发在途范围。
+     */
+    fun onPathChanged() {
+        if (paused || outstanding.isEmpty()) return
+        val nowMs = now()
+        retryTimerStartedAt = nowMs
+        retryBackoffMs = 0L
+        for ((offset, entry) in outstanding) {
+            requestById.remove(entry.requestId)
+            val nextId = UUID.randomUUID().toString()
+            entry.requestId = nextId
+            entry.sentAt = nowMs
+            entry.retransmitted = true
+            requestById[nextId] = offset
+            send(nextId, offset, entry.length)
+        }
+    }
+
+    /**
      * 调度一拍：先补超时的洞，再按窗口请求新数据。调用方需要周期性地调它。
      */
     fun tick() {

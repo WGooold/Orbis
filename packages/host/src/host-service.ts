@@ -6328,6 +6328,7 @@ export class HostService {
       // 上传索引与 `.part` 句柄同样是脱离调用栈的写。进程退出前不等它们，下次启动就少一截
       // 可续传的状态——用户要重传的不是几个分片，是整个文件。
       await this.#uploads.flush();
+      await this.#downloads.close();
       await Promise.allSettled([...this.#providerFactsPending]);
       this.#modelLifecycle = "stopped";
       this.refreshHostFacts();

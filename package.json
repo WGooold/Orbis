@@ -15,6 +15,7 @@
     "test:watch": "vitest",
     "test:p2p": "node scripts/test-p2p-matrix.mjs",
     "test:p2p:sim": "node scripts/test-p2p-ios-simulator.mjs",
+    "test:p2p:android": "node scripts/test-p2p-android-emulator.mjs",
     "test:p2p:all": "node scripts/test-p2p-matrix.mjs --with-simulator",
     "lint": "eslint .",
     "check": "npm run typecheck && npm test",

@@ -93,6 +93,10 @@ export const KCP_CMD_WINS = 84;
 
 export const KCP_DEFAULT_SND_WND = 256;
 export const KCP_DEFAULT_RCV_WND = 256;
+/** Negotiated Session P2P send/receive window in segments (`1024 * 1140 B ≈ 1.11 MiB` wire BDP). */
+export const SESSION_P2P_KCP_WND = 1_024;
+/** Fast micro-pacer interval in ms when `needsBurstPacing()` holds unsent window-eligible segments. */
+export const SESSION_P2P_PACE_INTERVAL_MS = 2;
 export const KCP_DEFAULT_INTERVAL_MS = 10;
 export const KCP_MIN_RTO_NODELAY_MS = 30;
 export const KCP_INITIAL_RTO_MS = 120;
@@ -107,7 +111,12 @@ const KCP_PROBE_INIT_MS = 7_000;
 const KCP_PROBE_LIMIT_MS = 120_000;
 const KCP_THRESH_INIT = 16;
 const KCP_THRESH_MIN = 8;
-const KCP_CWND_FLOOR = 12;
+const KCP_CWND_FLOOR = 16;
+const KCP_MIN_BURST_SEGMENTS = 12;
+const KCP_INITIAL_BURST_SEGMENTS = 32;
+const KCP_MAX_BURST_SEGMENTS = 64;
+const KCP_MIN_RTT_WINDOW_MS = 10_000;
+const KCP_BW_WINDOW_SLOTS = 8;
 
 export interface KcpSessionOptions {
   conv: number;
@@ -174,10 +183,22 @@ export class KcpSession {
   #tsProbe = 0;
   #probeWait = 0;
   #pendingBytes = 0;
+  #unsentBytes = 0;
   #fullMssAckedBytes = 0;
   #readableBytes = 0;
   #dead = false;
   #retransmitCount = 0;
+  #minRtt = 0;
+  #minRttStamp = 0;
+  #hasBwWindow = false;
+  #bwWindowStart = 0;
+  #bwWindowBytes = 0;
+  readonly #bwSamples = new Float64Array(KCP_BW_WINDOW_SLOTS);
+  #bwSampleIdx = 0;
+  #maxBwBytesPerMs = 0;
+  #inLossRecovery = false;
+  #lossRecoveryUntilSn = 0;
+  #rtoStreak = 0;
 
   constructor(options: KcpSessionOptions) {
     const conv = options.conv >>> 0;
@@ -204,9 +225,18 @@ export class KcpSession {
     this.#outBuf = Buffer.allocUnsafe(this.mtu);
   }
 
-  /** Unacknowledged + unsent payload bytes currently buffered in KCP (`PathSink.backlog()`). */
+  /** Unacknowledged (`#sndBuf`) + unsent (`#sndQueue`) payload bytes currently held in KCP. */
   get pendingBytes(): number {
     return this.#pendingBytes;
+  }
+
+  /**
+   * Unsent payload bytes queued in `#sndQueue` awaiting promotion into the congestion/send window.
+   * Used by `SessionP2pManager` `PathSink.backlog()` so `OutboundChannelMux` keeps `ctl` head-of-line
+   * wait `<= 64 KiB` without starving KCP's in-flight BDP window (`#sndBuf`).
+   */
+  get unsentBytes(): number {
+    return this.#unsentBytes;
   }
 
   /** Oldest unacknowledged segment sequence number (`snd_una`) for head-of-line forward-progress checks. */
@@ -267,6 +297,26 @@ export class KcpSession {
   }
 
   /**
+   * `true` when `#sndQueue` still holds segments eligible to enter the open congestion/send window
+   * that were held back by per-flush burst pacing (`2ms` micro-pacer wakeup).
+   */
+  needsBurstPacing(): boolean {
+    if (this.#dead || this.#sndQueue.length === 0) return false;
+    const cwndEff = this.#effectiveCwnd();
+    return timeDiff32(this.#sndNxt, (this.#sndUna + cwndEff) >>> 0) < 0;
+  }
+
+  #effectiveCwnd(): number {
+    const base = Math.min(this.sndWnd, this.#rmtWnd);
+    return this.noCongestionControl ? base : Math.min(base, this.#cwnd);
+  }
+
+  #estimatedBdpSegments(): number {
+    if (this.#maxBwBytesPerMs <= 0 || this.#minRtt <= 0) return 0;
+    return Math.min(this.sndWnd, Math.ceil((this.#maxBwBytesPerMs * this.#minRtt) / this.mss));
+  }
+
+  /**
    * Appends ordered stream bytes to the KCP send queue (coalescing onto any partial tail segment
    * in `sndQueue`) and optionally flushes immediately when `nowMs` is supplied.
    */
@@ -282,6 +332,7 @@ export class KcpSession {
       merged.set(data.subarray(0, extend), tail.byteLength);
       this.#sndQueue[this.#sndQueue.length - 1] = merged;
       this.#pendingBytes += extend;
+      this.#unsentBytes += extend;
       offset += extend;
     }
     while (offset < data.byteLength) {
@@ -290,6 +341,7 @@ export class KcpSession {
       slice.set(data.subarray(offset, offset + size), 0);
       this.#sndQueue.push(slice);
       this.#pendingBytes += size;
+      this.#unsentBytes += size;
       offset += size;
     }
     if (nowMs !== undefined) {
@@ -322,6 +374,7 @@ export class KcpSession {
       ? packet
       : Buffer.from(packet.buffer, packet.byteOffset, packet.byteLength);
     const prevUna = this.#sndUna;
+    const pendingBefore = this.#pendingBytes;
     let acceptedAny = false;
     let offset = 0;
     const now32 = nowMs >>> 0;
@@ -356,7 +409,7 @@ export class KcpSession {
       if (cmd === KCP_CMD_ACK) {
         const rtt = timeDiff32(now32, ts);
         if (rtt >= 0 && rtt < 60_000) {
-          this.#updateRtt(rtt);
+          this.#updateRtt(rtt, now32);
         }
         this.#parseAck(sn);
         this.#parseFastAck(sn, ts);
@@ -378,14 +431,53 @@ export class KcpSession {
       offset += len;
     }
 
-    if (!this.noCongestionControl && timeDiff32(this.#sndUna, prevUna) > 0) {
-      if (this.#cwnd < this.#rmtWnd) {
+    const newlyAckedBytes = Math.max(0, pendingBefore - this.#pendingBytes);
+    if (newlyAckedBytes > 0) {
+      this.#rtoStreak = 0;
+      if (!this.#hasBwWindow) {
+        this.#hasBwWindow = true;
+        this.#bwWindowStart = now32;
+      }
+      this.#bwWindowBytes += newlyAckedBytes;
+      const winDur = timeDiff32(now32, this.#bwWindowStart);
+      const sampleTargetMs = Math.max(16, this.#minRtt || this.#rxSrtt || 20);
+      if (winDur >= sampleTargetMs) {
+        const sampleBw = this.#bwWindowBytes / Math.max(1, winDur);
+        this.#bwSamples[this.#bwSampleIdx] = sampleBw;
+        this.#bwSampleIdx = (this.#bwSampleIdx + 1) % KCP_BW_WINDOW_SLOTS;
+        let peak = 0;
+        for (let k = 0; k < KCP_BW_WINDOW_SLOTS; k += 1) {
+          if (this.#bwSamples[k]! > peak) peak = this.#bwSamples[k]!;
+        }
+        this.#maxBwBytesPerMs = peak;
+        this.#bwWindowStart = now32;
+        this.#bwWindowBytes = 0;
+      }
+    }
+
+    if (this.#inLossRecovery && timeDiff32(this.#sndUna, this.#lossRecoveryUntilSn) >= 0) {
+      this.#inLossRecovery = false;
+    }
+
+    const ackedSegments = timeDiff32(this.#sndUna, prevUna);
+    if (!this.noCongestionControl && ackedSegments > 0) {
+      // Exit exponential slow-start cleanly when standing queue delay exceeds 1.25x minRtt + 4ms
+      // so high-BDP flights settle near BDP without overflowing small home-router FIFO buffers.
+      if (
+        this.#minRtt > 0 &&
+        this.#rxSrtt > Math.floor(this.#minRtt * 1.25) + 4 &&
+        this.#cwnd < this.#ssthresh
+      ) {
+        this.#ssthresh = Math.max(KCP_THRESH_INIT, this.#cwnd);
+      }
+      const steps = Math.min(ackedSegments, this.sndWnd);
+      for (let step = 0; step < steps && this.#cwnd < this.#rmtWnd; step += 1) {
         if (this.#cwnd < this.#ssthresh) {
           this.#cwnd += 1;
           this.#incr += this.mss;
         } else {
           if (this.#incr < this.mss) this.#incr = this.mss;
-          this.#incr += Math.floor((this.mss * this.mss) / this.#incr) + Math.floor(this.mss / 16);
+          this.#incr += Math.floor((this.mss * this.mss) / this.#incr) + Math.floor(this.mss / 8);
           if ((this.#cwnd + 1) * this.mss <= this.#incr) {
             this.#cwnd = Math.ceil(this.#incr / this.mss);
           }
@@ -393,6 +485,7 @@ export class KcpSession {
         if (this.#cwnd > this.#rmtWnd) {
           this.#cwnd = this.#rmtWnd;
           this.#incr = this.#rmtWnd * this.mss;
+          break;
         }
       }
     }
@@ -469,15 +562,24 @@ export class KcpSession {
     this.#probe = 0;
 
     // 3. Move segments from sndQueue into in-flight sndBuf up to effective congestion window
-    let cwndEff = Math.min(this.sndWnd, this.#rmtWnd);
-    if (!this.noCongestionControl) {
-      cwndEff = Math.min(cwndEff, this.#cwnd);
-    }
+    //    with rate-proportional burst pacing so sudden large writes do not tail-drop router buffers.
+    const cwndEff = this.#effectiveCwnd();
+    const burstCap = this.noCongestionControl
+      ? this.sndWnd
+      : this.#maxBwBytesPerMs > 0
+        ? Math.max(
+            KCP_MIN_BURST_SEGMENTS,
+            Math.min(KCP_MAX_BURST_SEGMENTS, Math.ceil((this.#maxBwBytesPerMs * 1.35 * 2.5) / this.mss)),
+          )
+        : KCP_INITIAL_BURST_SEGMENTS;
+    let promoted = 0;
     while (
       this.#sndQueue.length > 0 &&
-      timeDiff32(this.#sndNxt, (this.#sndUna + cwndEff) >>> 0) < 0
+      timeDiff32(this.#sndNxt, (this.#sndUna + cwndEff) >>> 0) < 0 &&
+      promoted < burstCap
     ) {
       const data = this.#sndQueue.shift()!;
+      this.#unsentBytes = Math.max(0, this.#unsentBytes - data.byteLength);
       const sn = this.#sndNxt;
       this.#sndNxt = (this.#sndNxt + 1) >>> 0;
       this.#sndBuf.push({
@@ -489,10 +591,18 @@ export class KcpSession {
         xmit: 0,
         data,
       });
+      promoted += 1;
     }
 
-    // 4. Transmit new segments, fast-retransmit skipped segments, and RTO-retransmit expired segments
+    // 4. Transmit new segments, fast-retransmit skipped segments (with RACK-lite wireless reorder
+    //    grace on large flights), and RTO-retransmit expired segments.
     const resentThreshold = this.fastResend > 0 ? this.fastResend : 0xffff_ffff;
+    const inflight = Math.max(0, timeDiff32(this.#sndNxt, this.#sndUna));
+    const reorderGraceMs =
+      !this.noCongestionControl && inflight > 8 && this.#rxSrtt > 0
+        ? Math.min(16, Math.max(5, Math.max(this.#rxRttval, this.#rxSrtt >> 2)))
+        : 0;
+    const wideGapThreshold = Math.max(resentThreshold, Math.min(48, inflight >> 1));
     let fastRetransmitted = false;
     let timedOut = false;
 
@@ -511,12 +621,19 @@ export class KcpSession {
         seg.rto = Math.min(KCP_MAX_RTO_MS, seg.rto + Math.max(10, step));
         seg.resendts = (current + seg.rto) >>> 0;
         timedOut = true;
-      } else if (seg.fastack >= resentThreshold && seg.xmit <= KCP_FASTACK_LIMIT) {
+      } else if (
+        seg.fastack >= resentThreshold &&
+        seg.xmit <= KCP_FASTACK_LIMIT &&
+        (reorderGraceMs === 0 ||
+          seg.fastack >= wideGapThreshold ||
+          timeDiff32(current, seg.ts) >= this.#rxSrtt + reorderGraceMs)
+      ) {
         needSend = true;
         seg.xmit += 1;
         this.#retransmitCount += 1;
         seg.fastack = 0;
-        seg.resendts = (current + seg.rto) >>> 0;
+        const rtoMargin = Math.max(seg.rto, this.#rxSrtt + Math.max(20, this.#rxSrtt >> 1));
+        seg.resendts = (current + rtoMargin) >>> 0;
         fastRetransmitted = true;
       }
 
@@ -531,21 +648,39 @@ export class KcpSession {
 
     flushOut();
 
-    // 5. Wireless-resilient AIMD congestion window backoff (`nc = 0`):
-    //    Maintains a bounded floor (`min(sndWnd, 12)` segments = ~13.6 KiB) so 5G/Wi-Fi
-    //    random loss & jitter never collapse `cwnd` to 1 (which starves `fastack >= 2`
-    //    single-RTT fast retransmit), while `OutboundChannelMux` caps backlog at 64 KiB.
+    // 5. Wireless-resilient NewReno + 8-RTT BDP-floored congestion control (`nc = 0`):
+    //    Backs off at most once per recovery window (`#lossRecoveryUntilSn`) and floors fast-recovery
+    //    `cwnd` near the measured 8-RTT BDP (`0.85x`) so random Wi-Fi/5G loss does not collapse high-BDP
+    //    streams, while consecutive un-ACKed RTOs (`#rtoStreak >= 2`) decay bandwidth estimates cleanly.
     if (!this.noCongestionControl) {
       const floor = Math.min(this.sndWnd, KCP_CWND_FLOOR);
-      if (fastRetransmitted) {
-        const inflight = Math.max(0, timeDiff32(this.#sndNxt, this.#sndUna));
-        this.#ssthresh = Math.max(KCP_THRESH_MIN, Math.floor((inflight * 3) / 4));
-        this.#cwnd = Math.max(floor, this.#ssthresh + this.fastResend);
-        this.#incr = this.#cwnd * this.mss;
-      }
       if (timedOut) {
-        this.#ssthresh = Math.max(KCP_THRESH_MIN, Math.floor(cwndEff / 2));
-        this.#cwnd = Math.max(floor, this.#ssthresh);
+        this.#rtoStreak += 1;
+        if (this.#rtoStreak >= 2) {
+          for (let k = 0; k < KCP_BW_WINDOW_SLOTS; k += 1) {
+            this.#bwSamples[k] = this.#bwSamples[k]! * 0.5;
+          }
+          this.#maxBwBytesPerMs *= 0.5;
+          this.#ssthresh = Math.max(KCP_THRESH_MIN, floor, Math.floor(cwndEff / 2));
+          this.#cwnd = Math.min(this.sndWnd, Math.max(floor, this.#ssthresh));
+          this.#incr = this.#cwnd * this.mss;
+          this.#inLossRecovery = true;
+          this.#lossRecoveryUntilSn = this.#sndNxt;
+        } else if (!this.#inLossRecovery) {
+          this.#inLossRecovery = true;
+          this.#lossRecoveryUntilSn = this.#sndNxt;
+          const rtoBdpFloor = Math.floor(this.#estimatedBdpSegments() * 0.7);
+          this.#ssthresh = Math.max(KCP_THRESH_MIN, floor, rtoBdpFloor, Math.floor(cwndEff / 2));
+          this.#cwnd = Math.min(this.sndWnd, Math.max(floor, this.#ssthresh));
+          this.#incr = this.#cwnd * this.mss;
+        }
+      } else if (fastRetransmitted && !this.#inLossRecovery) {
+        this.#inLossRecovery = true;
+        this.#lossRecoveryUntilSn = this.#sndNxt;
+        const bdpFloor = Math.floor(this.#estimatedBdpSegments() * 0.85);
+        const target = Math.max(floor, bdpFloor, Math.floor((inflight * 3) / 4));
+        this.#ssthresh = Math.max(KCP_THRESH_MIN, target);
+        this.#cwnd = Math.min(this.sndWnd, Math.max(floor, this.#ssthresh + this.fastResend));
         this.#incr = this.#cwnd * this.mss;
       }
       if (this.#cwnd < floor) {
@@ -562,7 +697,11 @@ export class KcpSession {
     return 0;
   }
 
-  #updateRtt(rtt: number): void {
+  #updateRtt(rtt: number, now32: number): void {
+    if (this.#minRtt === 0 || rtt <= this.#minRtt || timeDiff32(now32, this.#minRttStamp) > KCP_MIN_RTT_WINDOW_MS) {
+      this.#minRtt = Math.max(1, rtt);
+      this.#minRttStamp = now32;
+    }
     if (this.#rxSrtt === 0) {
       this.#rxSrtt = rtt;
       this.#rxRttval = Math.floor(rtt / 2);
@@ -571,7 +710,7 @@ export class KcpSession {
       this.#rxRttval = Math.floor((3 * this.#rxRttval + delta) / 4);
       this.#rxSrtt = Math.max(1, Math.floor((7 * this.#rxSrtt + rtt) / 8));
     }
-    const rto = this.#rxSrtt + Math.max(this.intervalMs, 4 * this.#rxRttval);
+    const rto = this.#rxSrtt + Math.max(this.intervalMs * 2, 4 * this.#rxRttval);
     this.#rxRto = Math.min(KCP_MAX_RTO_MS, Math.max(KCP_MIN_RTO_NODELAY_MS, rto));
   }
 

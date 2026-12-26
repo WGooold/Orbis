@@ -65,6 +65,17 @@ final class PullScheduler {
     }
     func accepts(offset: Int64, length: Int) -> Bool { outstanding[offset]?.length == length }
     func contains(requestId: String) -> Bool { outstanding.values.contains { $0.requestId == requestId } }
+    func onPathChanged() {
+        guard !paused, !outstanding.isEmpty else { return }
+        let instant = now()
+        retryStarted = instant; retryBackoff = 0
+        for offset in outstanding.keys.sorted() {
+            guard var entry = outstanding[offset] else { continue }
+            entry.requestId = UUID().uuidString; entry.sentAt = instant; entry.retransmitted = true
+            outstanding[offset] = entry
+            guard send(entry.requestId, offset, entry.length) else { paused = true; return }
+        }
+    }
     func tick() {
         guard !paused else { return }
         let instant = now()
@@ -214,6 +225,7 @@ final class FileTransfers: ObservableObject {
         init(_ scheduler: PullScheduler) { self.scheduler = scheduler }
     }
     private var downloads: [String: Download] = [:]
+    private var dispatchedDownloadCommands: Set<String> = []
     private var shareDestinations: [String: URL] = [:]
     private var pullTimer: Task<Void, Never>?
     private var interactive = false
@@ -349,7 +361,7 @@ final class FileTransfers: ObservableObject {
                 tasks[index].status = "paused"; tasks[index].transferId = nil; tasks[index].commandId = nil; tasks[index].requestId = nil
             }
             timeouts.values.forEach { $0.cancel() }; timeouts = [:]
-            downloads = [:]; pullTimer?.cancel(); pullTimer = nil
+            downloads = [:]; dispatchedDownloadCommands.removeAll(); pullTimer?.cancel(); pullTimer = nil
             preparingGeneration = UUID(); preparing = false
             clearUploadErrors()
             save()
@@ -427,7 +439,7 @@ final class FileTransfers: ObservableObject {
                     var body: [String: Any] = ["type": task.sourcePath == nil ? "artifact.download" : "file.download", "offset": snapshot.durableOffset]
                     if let path = task.sourcePath { body["path"] = path } else { body["artifactId"] = task.artifactId }
                     if !self.send(["type": "runtime.command", "protocolVersion": orbisProtocolVersion, "runtimeId": task.hostId, "commandId": command, "command": body]) { self.fail(id, L10n.tr("下载请求未送达。")) }
-                    else { self.arm(id) }
+                    else { self.dispatchedDownloadCommands.insert(command); self.arm(id) }
                     self.save(taskId: id)
                 } catch { if let self, self.current(id, generation: generation) != nil { self.fail(id, error.localizedDescription) } }
             }
@@ -532,8 +544,28 @@ final class FileTransfers: ObservableObject {
             else { cancelDownloadOffer(transferId, hostId: task.hostId) }
         }
         downloads[id] = nil
+        if let oldCmd = tasks[index].commandId { dispatchedDownloadCommands.remove(oldCmd) }
         timeouts.removeValue(forKey: id)?.cancel(); tasks[index].status = "cancelled"; tasks[index].transferId = nil; tasks[index].requestId = nil; tasks[index].commandId = nil
         save(taskId: id)
+    }
+    func handlePathTransition(from previousPath: String?, to newPath: String) {
+        guard connected, let prev = previousPath, (prev == "p2p" || prev == "lan"), prev != newPath else { return }
+        let queuedIds = tasks.filter {
+            $0.hostKey == hostKey && $0.direction == "download" && $0.status == "queued" && $0.transferId == nil
+        }.map(\.id)
+        for id in queuedIds {
+            guard let task = tasks.first(where: { $0.id == id }),
+                  let command = task.commandId,
+                  dispatchedDownloadCommands.contains(command) else { continue }
+            var body: [String: Any] = ["type": task.sourcePath == nil ? "artifact.download" : "file.download", "offset": task.received]
+            if let path = task.sourcePath { body["path"] = path } else { body["artifactId"] = task.artifactId }
+            if send(["type": "runtime.command", "protocolVersion": orbisProtocolVersion, "runtimeId": task.hostId, "commandId": command, "command": body]) {
+                arm(id)
+            }
+        }
+        for download in downloads.values {
+            download.scheduler.onPathChanged()
+        }
     }
     private func cancelDownloadOffer(_ transferId: String, hostId: String) {
         _ = send(["type": "runtime.command", "protocolVersion": orbisProtocolVersion, "runtimeId": hostId,
@@ -618,6 +650,7 @@ final class FileTransfers: ObservableObject {
                 return
             }
             if let oldHash = tasks[index].sha256, oldHash != hash { fail(tasks[index].id, L10n.tr("文件内容已更改，请删除任务后重新下载。")); return }
+            dispatchedDownloadCommands.remove(commandId)
             tasks[index].transferId = transfer; tasks[index].sha256 = hash; tasks[index].size = size; tasks[index].status = "downloading"
             if tasks[index].received > size { fail(tasks[index].id, L10n.tr("本地进度与文件长度不一致。")); return }
             if let name = artifact["fileName"] as? String, !name.isEmpty { tasks[index].name = name }
@@ -776,6 +809,7 @@ final class FileTransfers: ObservableObject {
         guard !["completed", "cancelled", "paused"].contains(tasks[index].status) else { return }
         invalidateDisk(id)
         downloads[id] = nil
+        if let oldCmd = tasks[index].commandId { dispatchedDownloadCommands.remove(oldCmd) }
         timeouts.removeValue(forKey: id)?.cancel(); tasks[index].error = message; tasks[index].status = "failed"; tasks[index].commandId = nil; tasks[index].requestId = nil
         save(taskId: id)
     }

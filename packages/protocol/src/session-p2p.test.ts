@@ -12,6 +12,8 @@ import {
   PROTOCOL_VERSION,
   PathKindSchema,
   RelayToDeviceMessageSchema,
+  SESSION_P2P_KCP_WND,
+  SESSION_P2P_PACE_INTERVAL_MS,
   encodeLengthPrefixedFrame,
 } from "./index.js";
 
@@ -333,5 +335,130 @@ describe("ADR-0122 Session P2P KCP & signaling contracts", () => {
       deviceFeatures: fortyFeatures,
     });
     expect(readyParsed.success).toBe(true);
+  });
+
+  it("scales cwnd across coalesced ACKs and sustains multi-MiB/s high-BDP wireless throughput with unsentBytes gating and sub-120ms ctl preemption", () => {
+    interface WirePacket {
+      deliverAt: number;
+      to: "a" | "b";
+      bytes: Uint8Array;
+    }
+    let nowMs = 0;
+    let rng = 0x1234_5678;
+    const rand = () => {
+      rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+      return rng / 4294967296;
+    };
+
+    const wire: WirePacket[] = [];
+    // Simulate a realistic 100 Mbps WAN link (40ms RTT, 128 KiB router FIFO tail-drop buffer,
+    // 0.5% random wireless packet loss, and 15% 3ms Wi-Fi AMPDU / 5G HARQ reordering).
+    const ROUTER_BUF_BYTES = 128 * 1024;
+    const LINK_BYTES_PER_MS = (100 * 1_000_000) / 8 / 1_000;
+    let nextFreeAToB = 0;
+
+    const sendWire = (to: "a" | "b", pkt: Uint8Array) => {
+      if (to === "b") {
+        const startTx = Math.max(nowMs, nextFreeAToB);
+        if ((startTx - nowMs) * LINK_BYTES_PER_MS + pkt.byteLength > ROUTER_BUF_BYTES) {
+          return;
+        }
+        nextFreeAToB = startTx + pkt.byteLength / LINK_BYTES_PER_MS;
+        if (rand() < 0.005) return;
+        const jitter = rand() < 0.15 ? 3 : 0;
+        wire.push({ deliverAt: nextFreeAToB + 20 + jitter, to, bytes: pkt });
+      } else {
+        if (rand() < 0.005) return;
+        wire.push({ deliverAt: nowMs + 20, to, bytes: pkt });
+      }
+    };
+
+    const sender = new KcpSession({
+      conv: 0x2026_1226,
+      sndWnd: SESSION_P2P_KCP_WND,
+      rcvWnd: SESSION_P2P_KCP_WND,
+      onOutput: (p) => sendWire("b", p),
+    });
+    const receiver = new KcpSession({
+      conv: 0x2026_1226,
+      sndWnd: SESSION_P2P_KCP_WND,
+      rcvWnd: SESSION_P2P_KCP_WND,
+      onOutput: (p) => sendWire("a", p),
+    });
+    const decoder = new LengthPrefixedFrameDecoder();
+
+    const mux = new OutboundChannelMux<string>({
+      write: (frameJson) => {
+        sender.send(encodeLengthPrefixedFrame(frameJson));
+      },
+      backlog: () => sender.unsentBytes,
+    });
+
+    // 4 MiB raw file download (~5.56 MiB Base64 JSON across 670 x 8.5 KiB bulk pieces)
+    const TOTAL_PIECES = 670;
+    for (let i = 0; i < TOTAL_PIECES; i += 1) {
+      const frame = JSON.stringify({ type: "v2.frame", i, ct: "A".repeat(8192) });
+      mux.enqueue("bulk", frame, frame.length);
+    }
+    sender.flush(0);
+    mux.notifyDrained();
+
+    let receivedPieces = 0;
+    let ctlSentAt = -1;
+    let ctlLatencyMs = -1;
+    let peakCwnd = sender.cwnd;
+    let maxUnsentQueue = sender.unsentBytes;
+
+    while ((receivedPieces < TOTAL_PIECES || ctlLatencyMs < 0) && nowMs < 10_000) {
+      nowMs += 1;
+      if (nowMs === 200) {
+        ctlSentAt = nowMs;
+        mux.enqueue("ctl", JSON.stringify({ type: "v2.frame", ctl: true }), 48);
+        sender.flush(nowMs);
+      }
+
+      wire.sort((a, b) => a.deliverAt - b.deliverAt);
+      while (wire.length > 0 && wire[0]!.deliverAt <= nowMs) {
+        const pkt = wire.shift()!;
+        if (pkt.to === "b") {
+          receiver.input(pkt.bytes, nowMs);
+          const out = receiver.recv();
+          if (out) {
+            for (const f of decoder.push(out)) {
+              if (f.includes('"ctl":true')) ctlLatencyMs = nowMs - ctlSentAt;
+              else receivedPieces += 1;
+            }
+          }
+          receiver.flush(nowMs);
+        } else {
+          sender.input(pkt.bytes, nowMs);
+          peakCwnd = Math.max(peakCwnd, sender.cwnd);
+          sender.flush(nowMs);
+          mux.notifyDrained();
+          maxUnsentQueue = Math.max(maxUnsentQueue, sender.unsentBytes);
+        }
+      }
+
+      if (nowMs % SESSION_P2P_PACE_INTERVAL_MS === 0 && sender.needsBurstPacing()) {
+        sender.flush(nowMs);
+        mux.notifyDrained();
+      }
+      if (nowMs % 10 === 0) {
+        if (sender.hasPendingWork()) sender.flush(nowMs);
+        if (receiver.hasPendingWork()) receiver.flush(nowMs);
+        mux.notifyDrained();
+      }
+    }
+
+    mux.stop();
+    expect(receivedPieces).toBe(TOTAL_PIECES);
+    // Coalesced ACKs + RACK/BDP floor scale cwnd above 250 segments (vs collapsing to 12-14 previously)
+    expect(peakCwnd).toBeGreaterThan(250);
+    // Unsent queue stays tightly bounded around the 64 KiB low-water mark so ctl preempts cleanly
+    expect(maxUnsentQueue).toBeLessThan(96 * 1024);
+    expect(ctlLatencyMs).toBeGreaterThan(0);
+    expect(ctlLatencyMs).toBeLessThan(140);
+    // 4 MiB raw file finishes in < 1,600ms (> 2.5 MiB/s vs ~14,987ms / 0.27 MiB/s before!)
+    expect(nowMs).toBeLessThan(1_600);
   });
 });

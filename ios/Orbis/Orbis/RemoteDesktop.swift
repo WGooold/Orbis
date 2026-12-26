@@ -3511,13 +3511,16 @@ final class RemoteDesktopUdpClient {
         guard sock4 >= 0 else { return }
         let expectedPort4 = boundPort4
         let activeRelayUrl = relayUrlProvider?()
-        sendStunTierAsync(targets: RemoteDesktopStunCodec.chinaStunHosts, tierTag: "t0", expectedPort4: expectedPort4)
-        let fallbackTargets = RemoteDesktopStunCodec.relayStunHosts(relayUrl: activeRelayUrl)
-        guard !fallbackTargets.isEmpty else { return }
+        let relayTargets = RemoteDesktopStunCodec.relayStunHosts(relayUrl: activeRelayUrl)
+        let preferRelayFirst = relayTargets.contains { Self.isPrivateOrOverlayIpv4($0.host) }
+        let tier0Targets = preferRelayFirst ? relayTargets : RemoteDesktopStunCodec.chinaStunHosts
+        let tier1Targets = preferRelayFirst ? RemoteDesktopStunCodec.chinaStunHosts : relayTargets
+        sendStunTierAsync(targets: tier0Targets, tierTag: "t0", expectedPort4: expectedPort4)
+        guard !tier1Targets.isEmpty else { return }
         queue.asyncAfter(deadline: .now() + .milliseconds(160)) { [weak self] in
             guard let self, !self.stopped, self.sock4 >= 0, self.boundPort4 == expectedPort4 else { return }
             if self.srflxSamples.filter({ $0.serverKey.hasPrefix("t0|") }).count < 2 {
-                self.sendStunTierAsync(targets: fallbackTargets, tierTag: "t1", expectedPort4: expectedPort4)
+                self.sendStunTierAsync(targets: tier1Targets, tierTag: "t1", expectedPort4: expectedPort4)
             }
         }
     }
@@ -3632,7 +3635,6 @@ final class RemoteDesktopUdpClient {
         let sorted = rankRemoteDesktopUdpCandidates(offer.candidates, allowLoopback: true, maxCount: 16)
         candidateEndpoints = sorted.compactMap { Self.makeEndpoint(ip: $0.address, port: $0.port) }
         predictedEndpoints.removeAll()
-        guard detectedNatKind != "hard_sym" else { return }
         let publicBaseCand = sorted.last(where: { $0.family == "ipv4" && !Self.isPrivateOrOverlayIpv4($0.address) })
         let fallbackBaseCand = sorted.last(where: { $0.family == "ipv4" })
         if offer.natKind == "easy_sym",
@@ -3649,7 +3651,8 @@ final class RemoteDesktopUdpClient {
                     predictedEndpoints.append(ep)
                 }
             }
-        } else if (offer.natKind == nil || offer.natKind == "unknown" || offer.natKind == "hard_sym"),
+        } else if detectedNatKind != "hard_sym",
+                  (offer.natKind == nil || offer.natKind == "unknown" || offer.natKind == "hard_sym"),
                   let baseCand = publicBaseCand {
             var seenPorts = Set(candidateEndpoints.filter { !$0.isIPv6 && $0.address == baseCand.address }.map { Int($0.port) })
             for off in [1, 2, 3, 4, 5, 6, -1, -2] {

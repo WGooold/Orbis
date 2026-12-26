@@ -794,12 +794,18 @@ class RelayClient internal constructor(
         }
     }
 
-    fun downloadArtifact(runtimeId: String, artifactId: String, offset: Long = 0, mode: String = "pull"): String? = sendCommand(runtimeId, buildJsonObject {
+    fun downloadArtifact(
+        runtimeId: String,
+        artifactId: String,
+        offset: Long = 0,
+        mode: String = "pull",
+        commandId: String = UUID.randomUUID().toString(),
+    ): String? = sendCommand(runtimeId, buildJsonObject {
         put("type", "artifact.download")
         put("artifactId", artifactId)
         put("offset", offset)
         put("mode", mode)
-    })
+    }, commandId)
 
     fun downloadFile(runtimeId: String, path: String, offset: Long = 0, commandId: String = UUID.randomUUID().toString()): String? =
         sendCommand(runtimeId, buildJsonObject {

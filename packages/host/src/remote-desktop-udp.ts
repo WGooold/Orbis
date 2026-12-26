@@ -2422,8 +2422,7 @@ export class RemoteDesktopUdpTransport {
     if (
       this.#socket &&
       publicTargetCand &&
-      (allowLoopback || !publicTargetCand.address.startsWith("127.")) &&
-      this.#natKind !== "hard_sym"
+      (allowLoopback || !publicTargetCand.address.startsWith("127."))
     ) {
       if (remoteNat?.natKind === "easy_sym" && delta !== undefined && delta !== 0 && Math.abs(delta) <= 64) {
         for (let k = 1; k <= REMOTE_DESKTOP_CAMPUS_MAX_PREDICT_PACKETS; k += 1) {
@@ -2436,6 +2435,7 @@ export class RemoteDesktopUdpTransport {
           if (predictedTargets.length >= REMOTE_DESKTOP_CAMPUS_MAX_PREDICT_PACKETS) break;
         }
       } else if (
+        this.#natKind !== "hard_sym" &&
         (remoteNat?.natKind === "hard_sym" || remoteNat?.natKind === "unknown" || !remoteNat?.natKind) &&
         !isPrivateOrOverlayIpv4(publicTargetCand.address)
       ) {
@@ -3104,6 +3104,9 @@ export class RemoteDesktopUdpTransport {
     const relayStun = extractRelayStunServers(this.#options.relayUrl);
     if (this.#options.bindAddress === "127.0.0.1") {
       return relayStun.length > 0 ? [relayStun] : [];
+    }
+    if (relayStun.some((s) => isPrivateOrOverlayIpv4(s.host) || s.host.startsWith("127."))) {
+      return [relayStun, DEFAULT_CHINA_STUN_SERVERS];
     }
     // Tier 1: Fast domestic STUN (`3478`, bypasses Clash/Mihomo overseas rules via `GEOIP,CN,DIRECT`).
     // Tier 2: Relay non-3478 Dual-Port STUN (`34780/34781`, bypasses campus UDP 3478 blocks) + global Cloudflare STUN (`3478`) fallback for overseas/self-hosted deployments.

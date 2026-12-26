@@ -1205,4 +1205,89 @@ class SessionP2pTransportTest {
         transport.close(sendCloseNotice = false, reason = "disconnect")
         assertEquals("host.p2p.open", signalTypes.firstOrNull())
     }
+
+    @Test
+    fun highBdpCoalescedAckScalingAndUnsentBytesAccountingSustainsWirelessThroughput() {
+        data class WirePacket(val deliverAt: Long, val toB: Boolean, val bytes: ByteArray)
+        var nowMs = 0L
+        var rng = 0x12345678L
+        fun nextRand(): Double {
+            rng = (rng * 1664525L + 1013904223L) and 0xFFFFFFFFL
+            return rng.toDouble() / 4294967296.0
+        }
+
+        val wire = ArrayList<WirePacket>()
+        val sender = SessionP2pKcp(
+            conv = 0x20261226,
+            sndWnd = SESSION_P2P_KCP_WND,
+            rcvWnd = SESSION_P2P_KCP_WND,
+            onOutput = { pkt ->
+                if (nextRand() >= 0.005) {
+                    val jitter = if (nextRand() < 0.15) 3L else 0L
+                    wire.add(WirePacket(nowMs + 20L + jitter, true, pkt))
+                }
+            },
+        )
+        val receiver = SessionP2pKcp(
+            conv = 0x20261226,
+            sndWnd = SESSION_P2P_KCP_WND,
+            rcvWnd = SESSION_P2P_KCP_WND,
+            onOutput = { pkt ->
+                if (nextRand() >= 0.005) {
+                    wire.add(WirePacket(nowMs + 20L, false, pkt))
+                }
+            },
+        )
+
+        val decoder = SessionP2pFrameDecoder()
+        val totalPieces = 240
+        var enqueued = 0
+        var received = 0
+        val encodedSample = encodeSessionP2pLengthPrefixedFrame(
+            "{\"type\":\"v2.frame\",\"ct\":\"${"A".repeat(8192)}\"}",
+        )
+
+        fun pumpMux() {
+            while (enqueued < totalPieces && sender.unsentBytes <= 64 * 1024) {
+                sender.send(encodedSample)
+                enqueued += 1
+            }
+        }
+
+        pumpMux()
+        assertEquals(sender.pendingBytes, sender.unsentBytes)
+        sender.flush(0L)
+        assertTrue(sender.unsentBytes < sender.pendingBytes)
+        pumpMux()
+
+        while (received < totalPieces && nowMs < 4_000L) {
+            nowMs += 1L
+            wire.sortBy { it.deliverAt }
+            var gotInbound = false
+            var gotAck = false
+            while (wire.isNotEmpty() && wire[0].deliverAt <= nowMs) {
+                val pkt = wire.removeAt(0)
+                if (pkt.toB) {
+                    receiver.input(pkt.bytes, nowMs)
+                    gotInbound = true
+                } else {
+                    sender.input(pkt.bytes, nowMs)
+                    gotAck = true
+                }
+            }
+            if (gotInbound) {
+                val out = receiver.recv()
+                if (out != null) received += decoder.push(out).size
+                receiver.flush(nowMs)
+            }
+            if (gotAck || (nowMs % SESSION_P2P_PACE_INTERVAL_MS == 0L && sender.needsBurstPacing()) || nowMs % 10L == 0L) {
+                sender.flush(nowMs)
+                pumpMux()
+            }
+        }
+
+        assertEquals(totalPieces, received)
+        assertTrue("Expected 240 x 8.5 KiB pieces (~2 MiB) in <1500ms at 40ms RTT, took ${nowMs}ms", nowMs < 1_500L)
+        assertFalse(sender.isDeadLink)
+    }
 }

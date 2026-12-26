@@ -2341,7 +2341,14 @@ internal class RemoteDesktopUdpClient(
     }
 
     private fun launchStunProbeAsync(sock: DatagramSocket) {
-        for ((idx, entry) in CHINA_MAINLAND_STUN_HOSTS.withIndex()) {
+        val relayHosts = relayMobileStunHosts(relayUrl)
+        // When connected to a self-hosted private / Campus-L3 / Tailscale IPv4 Relay, probe the Relay's
+        // co-hosted non-3478 IPv4 STUN first so internal VLAN / NAT / SLIRP reflexive tuples are not
+        // shadowed by outer ISP public STUN replies (<160ms), falling back to public STUN if unhosted.
+        val preferRelayFirst = relayHosts.any { !it.first.contains(':') && isPrivateOrOverlayTarget(it.first) }
+        val tier0Hosts = if (preferRelayFirst) relayHosts else CHINA_MAINLAND_STUN_HOSTS
+        val tier1Hosts = if (preferRelayFirst) CHINA_MAINLAND_STUN_HOSTS else relayHosts
+        for ((idx, entry) in tier0Hosts.withIndex()) {
             val (host, port) = entry
             val baseOrder = (idx + 1) * 1000
             scope.launch(Dispatchers.IO) {
@@ -2356,13 +2363,12 @@ internal class RemoteDesktopUdpClient(
                 }
             }
         }
-        val fallbackHosts = relayMobileStunHosts(relayUrl)
-        if (fallbackHosts.isEmpty()) return
+        if (tier1Hosts.isEmpty()) return
         scope.launch(Dispatchers.IO) {
             delay(160L)
             if (closed.get() || sock.isClosed) return@launch
             if (srflxSamples.count { it.serverKey.startsWith("t0|") } < 2) {
-                for ((idx, entry) in fallbackHosts.withIndex()) {
+                for ((idx, entry) in tier1Hosts.withIndex()) {
                     val (host, port) = entry
                     val baseOrder = (101 + idx) * 1000
                     launch(Dispatchers.IO) {
@@ -2510,45 +2516,44 @@ internal class RemoteDesktopUdpClient(
                 // Campus-safe bounded linear prediction (<= 16 ports) when Host reports sequential EasySymmetric NAT4,
                 // plus bounded 8-offset adjacent prediction on public WAN `srflx` when Host NAT kind is unknown/symmetric.
                 val predictedTargets = buildList {
-                    if (detectedNatKind != "hard_sym") {
-                        val publicBase = filteredCandidates.lastOrNull {
-                            it.family == "ipv4" && !isPrivateOrOverlayTarget(it.address)
-                        }
-                        val fallbackBase = filteredCandidates.lastOrNull { it.family == "ipv4" }
-                        val delta = offer.portDelta
-                        if (
-                            offer.natKind == "easy_sym" &&
-                            delta != null &&
-                            delta != 0 &&
-                            kotlin.math.abs(delta) <= 64
-                        ) {
-                            val baseCand = publicBase ?: fallbackBase
-                            val baseAddr = baseCand?.let { runCatching { InetAddress.getByName(it.address) }.getOrNull() }
-                            if (baseCand != null && baseAddr != null) {
-                                val seenPorts = resolved
-                                    .filter { it.address == baseAddr }
-                                    .mapTo(HashSet()) { it.port }
-                                for (k in 1..16) {
-                                    val p = baseCand.port + delta * k
-                                    if (p in 1024..65_535 && seenPorts.add(p)) {
-                                        add(InetSocketAddress(baseAddr, p))
-                                    }
+                    val publicBase = filteredCandidates.lastOrNull {
+                        it.family == "ipv4" && !isPrivateOrOverlayTarget(it.address)
+                    }
+                    val fallbackBase = filteredCandidates.lastOrNull { it.family == "ipv4" }
+                    val delta = offer.portDelta
+                    if (
+                        offer.natKind == "easy_sym" &&
+                        delta != null &&
+                        delta != 0 &&
+                        kotlin.math.abs(delta) <= 64
+                    ) {
+                        val baseCand = publicBase ?: fallbackBase
+                        val baseAddr = baseCand?.let { runCatching { InetAddress.getByName(it.address) }.getOrNull() }
+                        if (baseCand != null && baseAddr != null) {
+                            val seenPorts = resolved
+                                .filter { it.address == baseAddr }
+                                .mapTo(HashSet()) { it.port }
+                            for (k in 1..16) {
+                                val p = baseCand.port + delta * k
+                                if (p in 1024..65_535 && seenPorts.add(p)) {
+                                    add(InetSocketAddress(baseAddr, p))
                                 }
                             }
-                        } else if (
-                            (offer.natKind == null || offer.natKind == "unknown" || offer.natKind == "hard_sym") &&
-                            publicBase != null
-                        ) {
-                            val baseAddr = runCatching { InetAddress.getByName(publicBase.address) }.getOrNull()
-                            if (baseAddr != null) {
-                                val seenPorts = resolved
-                                    .filter { it.address == baseAddr }
-                                    .mapTo(HashSet()) { it.port }
-                                for (off in intArrayOf(1, 2, 3, 4, 5, 6, -1, -2)) {
-                                    val p = publicBase.port + off
-                                    if (p in 1024..65_535 && seenPorts.add(p)) {
-                                        add(InetSocketAddress(baseAddr, p))
-                                    }
+                        }
+                    } else if (
+                        detectedNatKind != "hard_sym" &&
+                        (offer.natKind == null || offer.natKind == "unknown" || offer.natKind == "hard_sym") &&
+                        publicBase != null
+                    ) {
+                        val baseAddr = runCatching { InetAddress.getByName(publicBase.address) }.getOrNull()
+                        if (baseAddr != null) {
+                            val seenPorts = resolved
+                                .filter { it.address == baseAddr }
+                                .mapTo(HashSet()) { it.port }
+                            for (off in intArrayOf(1, 2, 3, 4, 5, 6, -1, -2)) {
+                                val p = publicBase.port + off
+                                if (p in 1024..65_535 && seenPorts.add(p)) {
+                                    add(InetSocketAddress(baseAddr, p))
                                 }
                             }
                         }

@@ -11,6 +11,8 @@ let sessionP2PKcpCmdPush: UInt8 = 81
 let sessionP2PKcpCmdAck: UInt8 = 82
 let sessionP2PKcpCmdWask: UInt8 = 83
 let sessionP2PKcpCmdWins: UInt8 = 84
+let sessionP2PKcpWindow: UInt32 = 1_024
+let sessionP2PPaceIntervalMs: Int = 2
 
 func readyAdmitsSessionP2P(_ ready: [String: Any]) -> Bool {
     (ready["hostFeatures"] as? [String] ?? []).contains(hostSessionP2PFeature) &&
@@ -60,8 +62,14 @@ final class SessionP2PKcp {
     private static let initialRtoMs: UInt32 = 120
     private static let maxRtoMs: UInt32 = 2_000
     private static let fastackLimit: Int = 5
+    private static let threshInit: UInt32 = 16
     private static let threshMin: UInt32 = 8
-    private static let cwndFloor: UInt32 = 12
+    private static let cwndFloor: UInt32 = 16
+    private static let minBurstSegments: Int = 12
+    private static let initialBurstSegments: Int = 32
+    private static let maxBurstSegments: Int = 64
+    private static let minRttWindowMs: Int32 = 10_000
+    private static let bwWindowSlots: Int = 8
 
     private struct SendSegment {
         let sn: UInt32
@@ -114,8 +122,20 @@ final class SessionP2PKcp {
     private var probe: UInt32 = 0
     private var tsProbe: UInt32 = 0
     private var probeWait: UInt32 = 0
+    private var minRtt: Int32 = 0
+    private var minRttStamp: UInt32 = 0
+    private var hasBwWindow = false
+    private var bwWindowStart: UInt32 = 0
+    private var bwWindowBytes: Int = 0
+    private var bwSamples = [Double](repeating: 0.0, count: bwWindowSlots)
+    private var bwSampleIdx = 0
+    private var maxBwBytesPerMs: Double = 0.0
+    private var inLossRecovery = false
+    private var lossRecoveryUntilSn: UInt32 = 0
+    private var rtoStreak = 0
 
     private(set) var pendingBytes: Int = 0
+    private(set) var unsentBytes: Int = 0
     private(set) var readableBytes: Int = 0
     private(set) var isDeadLink: Bool = false
     private(set) var retransmitCount: Int = 0
@@ -146,7 +166,7 @@ final class SessionP2PKcp {
         self.noCongestionControl = noCongestionControl
         self.onOutput = onOutput
         self.outBuf = [UInt8](repeating: 0, count: mtu)
-        self.ssthresh = max(Self.threshMin, sndWnd / 2)
+        self.ssthresh = max(Self.threshInit, sndWnd / 2)
         let initCwnd = min(32, sndWnd)
         self.cwnd = initCwnd
         self.incr = Int(initCwnd) * (mtu - sessionP2PKcpHeaderBytes)
@@ -163,6 +183,22 @@ final class SessionP2PKcp {
         )
     }
 
+    var needsBurstPacing: Bool {
+        guard !isDeadLink, !sndQueue.isEmpty else { return false }
+        return timeDiff32(sndNxt, sndUna &+ effectiveCwnd) < 0
+    }
+
+    private var effectiveCwnd: UInt32 {
+        let base = min(sndWnd, rmtWnd)
+        return noCongestionControl ? base : min(base, cwnd)
+    }
+
+    private func estimatedBdpSegments() -> UInt32 {
+        guard maxBwBytesPerMs > 0.0, minRtt > 0 else { return 0 }
+        let raw = ceil((maxBwBytesPerMs * Double(minRtt)) / Double(mss))
+        return min(sndWnd, UInt32(max(0, Int(raw))))
+    }
+
     func send(_ data: Data, nowMs: UInt32? = nil) {
         guard !data.isEmpty else { return }
         var offset = data.startIndex
@@ -174,12 +210,14 @@ final class SessionP2PKcp {
             merged.append(data[offset..<(offset + extend)])
             sndQueue[sndQueue.count - 1] = merged
             pendingBytes += extend
+            unsentBytes += extend
             offset += extend
         }
         while offset < data.endIndex {
             let size = min(mss, data.endIndex - offset)
             sndQueue.append(Data(data[offset..<(offset + size)]))
             pendingBytes += size
+            unsentBytes += size
             offset += size
         }
         if let nowMs {
@@ -207,6 +245,7 @@ final class SessionP2PKcp {
     func input(_ packet: Data, nowMs: UInt32) -> Bool {
         guard packet.count >= sessionP2PKcpHeaderBytes else { return false }
         let prevUna = sndUna
+        let pendingBefore = pendingBytes
         var acceptedAny = false
 
         let ok = packet.withUnsafeBytes { raw -> Bool in
@@ -239,7 +278,7 @@ final class SessionP2PKcp {
                 case sessionP2PKcpCmdAck:
                     let rtt = timeDiff32(nowMs, ts)
                     if rtt >= 0 && rtt < 60_000 {
-                        updateRtt(rtt)
+                        updateRtt(rtt, nowMs: nowMs)
                     }
                     parseAck(sn)
                     parseFastAck(sn: sn, ts: ts)
@@ -268,14 +307,49 @@ final class SessionP2PKcp {
         }
         guard ok && acceptedAny else { return false }
 
-        if !noCongestionControl && timeDiff32(sndUna, prevUna) > 0 {
-            if cwnd < rmtWnd {
+        let newlyAckedBytes = max(0, pendingBefore - pendingBytes)
+        if newlyAckedBytes > 0 {
+            rtoStreak = 0
+            if !hasBwWindow {
+                hasBwWindow = true
+                bwWindowStart = nowMs
+            }
+            bwWindowBytes += newlyAckedBytes
+            let winDur = Int(timeDiff32(nowMs, bwWindowStart))
+            let refRtt = minRtt > 0 ? Int(minRtt) : (rxSrtt > 0 ? Int(rxSrtt) : 20)
+            let sampleTargetMs = max(16, refRtt)
+            if winDur >= sampleTargetMs {
+                let sampleBw = Double(bwWindowBytes) / Double(max(1, winDur))
+                bwSamples[bwSampleIdx] = sampleBw
+                bwSampleIdx = (bwSampleIdx + 1) % Self.bwWindowSlots
+                var peak = 0.0
+                for sample in bwSamples where sample > peak {
+                    peak = sample
+                }
+                maxBwBytesPerMs = peak
+                bwWindowStart = nowMs
+                bwWindowBytes = 0
+            }
+        }
+
+        if inLossRecovery && timeDiff32(sndUna, lossRecoveryUntilSn) >= 0 {
+            inLossRecovery = false
+        }
+
+        let ackedSegments = timeDiff32(sndUna, prevUna)
+        if !noCongestionControl && ackedSegments > 0 {
+            if minRtt > 0 && rxSrtt > (minRtt * 5) / 4 + 4 && cwnd < ssthresh {
+                ssthresh = max(Self.threshInit, cwnd)
+            }
+            let steps = min(Int(ackedSegments), Int(sndWnd))
+            var step = 0
+            while step < steps && cwnd < rmtWnd {
                 if cwnd < ssthresh {
                     cwnd += 1
                     incr += mss
                 } else {
                     if incr < mss { incr = mss }
-                    incr += (mss * mss) / incr + (mss / 16)
+                    incr += (mss * mss) / incr + (mss / 8)
                     if Int(cwnd + 1) * mss <= incr {
                         cwnd = UInt32((incr + mss - 1) / mss)
                     }
@@ -283,7 +357,9 @@ final class SessionP2PKcp {
                 if cwnd > rmtWnd {
                     cwnd = rmtWnd
                     incr = Int(rmtWnd) * mss
+                    break
                 }
+                step += 1
             }
         }
         return true
@@ -351,12 +427,20 @@ final class SessionP2PKcp {
         }
         probe = 0
 
-        var cwndEff = min(sndWnd, rmtWnd)
-        if !noCongestionControl {
-            cwndEff = min(cwndEff, cwnd)
+        let cwndEff = effectiveCwnd
+        let burstCap: Int
+        if noCongestionControl {
+            burstCap = Int(sndWnd)
+        } else if maxBwBytesPerMs > 0.0 {
+            let scaled = Int(ceil((maxBwBytesPerMs * 1.35 * 2.5) / Double(mss)))
+            burstCap = min(Self.maxBurstSegments, max(Self.minBurstSegments, scaled))
+        } else {
+            burstCap = Self.initialBurstSegments
         }
-        while !sndQueue.isEmpty && timeDiff32(sndNxt, sndUna &+ cwndEff) < 0 {
+        var promoted = 0
+        while !sndQueue.isEmpty && timeDiff32(sndNxt, sndUna &+ cwndEff) < 0 && promoted < burstCap {
             let data = sndQueue.removeFirst()
+            unsentBytes = max(0, unsentBytes - data.count)
             let sn = sndNxt
             sndNxt &+= 1
             sndBuf.append(
@@ -368,9 +452,18 @@ final class SessionP2PKcp {
                     data: data
                 )
             )
+            promoted += 1
         }
 
         let resentThreshold = fastResend > 0 ? fastResend : Int.max
+        let inflight = max(0, Int(timeDiff32(sndNxt, sndUna)))
+        let reorderGraceMs: Int32
+        if !noCongestionControl && inflight > 8 && rxSrtt > 0 {
+            reorderGraceMs = min(16, max(5, max(rxRttval, rxSrtt >> 2)))
+        } else {
+            reorderGraceMs = 0
+        }
+        let wideGapThreshold = max(resentThreshold, min(48, inflight >> 1))
         var fastRetransmitted = false
         var timedOut = false
 
@@ -385,17 +478,23 @@ final class SessionP2PKcp {
                 needsSend = true
                 sndBuf[idx].xmit += 1
                 retransmitCount += 1
-                let step = max(intervalMs, sndBuf[idx].rto / 2)
+                let step = max(intervalMs, max(sndBuf[idx].rto / 2, rxRto / 2))
                 sndBuf[idx].rto = min(Self.maxRtoMs, sndBuf[idx].rto + step)
                 sndBuf[idx].resendts = nowMs &+ sndBuf[idx].rto
                 timedOut = true
-            } else if sndBuf[idx].fastack >= resentThreshold && sndBuf[idx].xmit <= Self.fastackLimit {
+            } else if sndBuf[idx].fastack >= resentThreshold &&
+                sndBuf[idx].xmit <= Self.fastackLimit &&
+                (reorderGraceMs == 0 ||
+                    sndBuf[idx].fastack >= wideGapThreshold ||
+                    timeDiff32(nowMs, sndBuf[idx].ts) >= rxSrtt + reorderGraceMs) {
                 needsSend = true
                 sndBuf[idx].xmit += 1
                 sndBuf[idx].fastack = 0
                 retransmitCount += 1
                 sndBuf[idx].rto = rxRto
-                sndBuf[idx].resendts = nowMs &+ sndBuf[idx].rto
+                let srttU = UInt32(max(1, rxSrtt))
+                let rtoMargin = max(sndBuf[idx].rto, srttU + max(20, srttU >> 1))
+                sndBuf[idx].resendts = nowMs &+ rtoMargin
                 fastRetransmitted = true
             }
 
@@ -412,15 +511,34 @@ final class SessionP2PKcp {
 
         if !noCongestionControl {
             let floor = min(sndWnd, Self.cwndFloor)
-            if fastRetransmitted {
-                let inflight = sndNxt &- sndUna
-                ssthresh = max(Self.threshMin, (inflight * 3) / 4)
-                cwnd = max(floor, ssthresh + UInt32(fastResend))
-                incr = Int(cwnd) * mss
-            }
             if timedOut {
-                ssthresh = max(Self.threshMin, cwndEff / 2)
-                cwnd = max(floor, ssthresh)
+                rtoStreak += 1
+                if rtoStreak >= 2 {
+                    for k in 0..<Self.bwWindowSlots {
+                        bwSamples[k] *= 0.5
+                    }
+                    maxBwBytesPerMs *= 0.5
+                    ssthresh = max(Self.threshMin, max(floor, cwndEff / 2))
+                    cwnd = min(sndWnd, max(floor, ssthresh))
+                    incr = Int(cwnd) * mss
+                    inLossRecovery = true
+                    lossRecoveryUntilSn = sndNxt
+                } else if !inLossRecovery {
+                    inLossRecovery = true
+                    lossRecoveryUntilSn = sndNxt
+                    let rtoBdpFloor = (estimatedBdpSegments() * 7) / 10
+                    ssthresh = max(Self.threshMin, max(floor, max(rtoBdpFloor, cwndEff / 2)))
+                    cwnd = min(sndWnd, max(floor, ssthresh))
+                    incr = Int(cwnd) * mss
+                }
+            } else if fastRetransmitted && !inLossRecovery {
+                inLossRecovery = true
+                lossRecoveryUntilSn = sndNxt
+                let bdpFloor = (estimatedBdpSegments() * 85) / 100
+                let inflightU = UInt32(max(0, inflight))
+                let target = max(floor, max(bdpFloor, (inflightU * 3) / 4))
+                ssthresh = max(Self.threshMin, target)
+                cwnd = min(sndWnd, max(floor, ssthresh + UInt32(fastResend)))
                 incr = Int(cwnd) * mss
             }
             if cwnd < floor {
@@ -436,7 +554,11 @@ final class SessionP2PKcp {
         return UInt16(clamping: Int(rcvWnd) - used)
     }
 
-    private func updateRtt(_ rtt: Int32) {
+    private func updateRtt(_ rtt: Int32, nowMs: UInt32) {
+        if minRtt == 0 || rtt <= minRtt || timeDiff32(nowMs, minRttStamp) > Self.minRttWindowMs {
+            minRtt = max(1, rtt)
+            minRttStamp = nowMs
+        }
         if rxSrtt == 0 {
             rxSrtt = rtt
             rxRttval = rtt / 2
@@ -445,7 +567,7 @@ final class SessionP2PKcp {
             rxRttval = (3 * rxRttval + delta) / 4
             rxSrtt = max(1, (7 * rxSrtt + rtt) / 8)
         }
-        let rto = UInt32(max(1, rxSrtt)) + max(intervalMs, UInt32(max(0, 4 * rxRttval)))
+        let rto = UInt32(max(1, rxSrtt)) + max(intervalMs * 2, UInt32(max(0, 4 * rxRttval)))
         rxRto = min(Self.maxRtoMs, max(Self.minRtoMs, rto))
     }
 
@@ -663,6 +785,278 @@ final class SessionP2POutboundStallTracker {
     }
 }
 
+/// Off-`@MainActor` KCP packet processor and pacing timer so inbound UDP bursts receive immediate
+/// background ACKs without waiting on SwiftUI main-thread rendering or JSON decoding.
+private final class SessionP2PKcpEngine: @unchecked Sendable {
+    private struct OutboundItem {
+        let wire: Data
+        let cost: Int
+        let isBulk: Bool
+    }
+
+    private let lock = NSLock()
+    private let lowWaterBytes: Int
+    private let sendDatagram: (Data) -> Void
+    private let onInboundWake: () -> Void
+    private let onFailure: (String) -> Void
+    private let timerQueue = DispatchQueue(label: "com.orbising.orbis.session-p2p-kcp", qos: .userInteractive)
+
+    private var kcp: SessionP2PKcp!
+    private let frameDecoder = SessionP2PFrameDecoder()
+    private let stallTracker = SessionP2POutboundStallTracker()
+    private var outboundQueue: [OutboundItem] = []
+    private var queuedBytes: Int = 0
+    private var inboundFramesQueue: [String] = []
+    private var inboundWakeScheduled = false
+    private var emittedBuffer: [Data] = []
+    private var timer: DispatchSourceTimer?
+    private var timerIntervalMs: Int = 0
+    private var closed = false
+
+    init(
+        conv: UInt32,
+        lowWaterBytes: Int,
+        sendDatagram: @escaping (Data) -> Void,
+        onInboundWake: @escaping () -> Void,
+        onFailure: @escaping (String) -> Void
+    ) {
+        self.lowWaterBytes = lowWaterBytes
+        self.sendDatagram = sendDatagram
+        self.onInboundWake = onInboundWake
+        self.onFailure = onFailure
+        self.kcp = SessionP2PKcp(
+            conv: conv,
+            sndWnd: sessionP2PKcpWindow,
+            rcvWnd: sessionP2PKcpWindow
+        ) { [weak self] compound in
+            self?.emittedBuffer.append(compound)
+        }
+    }
+
+    private static func monoMs32() -> UInt32 {
+        UInt32(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds / 1_000_000)
+    }
+
+    func totalBacklogBytes() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return closed ? 0 : queuedBytes + kcp.pendingBytes
+    }
+
+    func enqueueOutbound(frames: [String], isBulk: Bool, maxQueuedBytes: Int) -> String? {
+        let prepared: [OutboundItem] = frames.map { text in
+            OutboundItem(
+                wire: encodeSessionP2PLengthPrefixedFrame(text),
+                cost: text.utf8.count,
+                isBulk: isBulk
+            )
+        }
+        let totalCost = prepared.reduce(0) { $0 + $1.cost }
+
+        var emitted: [Data] = []
+        var failureReason: String?
+
+        lock.lock()
+        if !closed {
+            if queuedBytes + kcp.pendingBytes + totalCost > maxQueuedBytes {
+                failureReason = "queue_overflow"
+                cancelTimerLocked()
+            } else {
+                outboundQueue.append(contentsOf: prepared)
+                queuedBytes += totalCost
+                let fed = drainOutboundLocked()
+                if fed {
+                    kcp.flush(nowMs: Self.monoMs32())
+                    if kcp.isDeadLink {
+                        failureReason = "kcp_dead_link"
+                        cancelTimerLocked()
+                    }
+                }
+                if failureReason == nil {
+                    syncTimerLocked()
+                }
+                emitted = takeEmittedLocked()
+            }
+        }
+        lock.unlock()
+
+        for pkt in emitted {
+            sendDatagram(pkt)
+        }
+        return failureReason
+    }
+
+    func takeInboundFrames() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        inboundWakeScheduled = false
+        guard !closed, !inboundFramesQueue.isEmpty else { return [] }
+        let batch = inboundFramesQueue
+        inboundFramesQueue.removeAll(keepingCapacity: true)
+        return batch
+    }
+
+    func handleInbound(_ compound: Data) {
+        var emitted: [Data] = []
+        var shouldWakeInbound = false
+        var failureReason: String?
+
+        lock.lock()
+        if !closed {
+            let nowMs = Self.monoMs32()
+            if kcp.input(compound, nowMs: nowMs) {
+                stallTracker.noteInboundProgress(
+                    pendingBytes: kcp.pendingBytes + queuedBytes,
+                    sndUna: kcp.sndUna,
+                    nowNs: DispatchTime.now().uptimeNanoseconds
+                )
+                var decodedFrames: [String] = []
+                do {
+                    if let ordered = kcp.recv() {
+                        decodedFrames = try frameDecoder.push(ordered)
+                    }
+                } catch {
+                    failureReason = "corrupt_stream"
+                    cancelTimerLocked()
+                }
+
+                if failureReason == nil {
+                    if !decodedFrames.isEmpty {
+                        inboundFramesQueue.append(contentsOf: decodedFrames)
+                        if !inboundWakeScheduled {
+                            inboundWakeScheduled = true
+                            shouldWakeInbound = true
+                        }
+                    }
+                    _ = drainOutboundLocked()
+                    kcp.flush(nowMs: nowMs)
+                    if kcp.isDeadLink {
+                        failureReason = "kcp_dead_link"
+                        cancelTimerLocked()
+                    } else {
+                        syncTimerLocked()
+                    }
+                }
+                emitted = takeEmittedLocked()
+            }
+        }
+        lock.unlock()
+
+        for pkt in emitted {
+            sendDatagram(pkt)
+        }
+        if let failureReason {
+            onFailure(failureReason)
+        } else if shouldWakeInbound {
+            onInboundWake()
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        closed = true
+        cancelTimerLocked()
+        stallTracker.reset()
+        outboundQueue.removeAll()
+        queuedBytes = 0
+        inboundFramesQueue.removeAll()
+        inboundWakeScheduled = false
+        emittedBuffer.removeAll()
+        lock.unlock()
+    }
+
+    private func takeEmittedLocked() -> [Data] {
+        guard !emittedBuffer.isEmpty else { return [] }
+        let copy = emittedBuffer
+        emittedBuffer.removeAll(keepingCapacity: true)
+        return copy
+    }
+
+    /// Always drains non-bulk (`ctl` / `hs` / `ping`) immediately; gates `bulk` on `kcp.unsentBytes <= lowWaterBytes`.
+    private func drainOutboundLocked() -> Bool {
+        guard !closed else { return false }
+        var fed = false
+        while let ctlIdx = outboundQueue.firstIndex(where: { !$0.isBulk }) {
+            let item = outboundQueue.remove(at: ctlIdx)
+            queuedBytes -= item.cost
+            kcp.send(item.wire)
+            fed = true
+        }
+        while !outboundQueue.isEmpty && kcp.unsentBytes <= lowWaterBytes {
+            let item = outboundQueue.removeFirst()
+            queuedBytes -= item.cost
+            kcp.send(item.wire)
+            fed = true
+        }
+        return fed
+    }
+
+    private func cancelTimerLocked() {
+        if let existing = timer {
+            existing.setEventHandler {}
+            existing.cancel()
+            timer = nil
+            timerIntervalMs = 0
+        }
+    }
+
+    private func syncTimerLocked() {
+        guard !closed, kcp.hasPendingWork || !outboundQueue.isEmpty else {
+            cancelTimerLocked()
+            return
+        }
+        let desiredMs = kcp.needsBurstPacing ? sessionP2PPaceIntervalMs : Int(kcp.intervalMs)
+        if timer != nil && timerIntervalMs == desiredMs {
+            return
+        }
+        cancelTimerLocked()
+        timerIntervalMs = desiredMs
+        let src = DispatchSource.makeTimerSource(queue: timerQueue)
+        src.schedule(deadline: .now() + .milliseconds(desiredMs), repeating: .milliseconds(desiredMs))
+        src.setEventHandler { [weak self] in
+            self?.handleTimerTick()
+        }
+        timer = src
+        src.resume()
+    }
+
+    private func handleTimerTick() {
+        var emitted: [Data] = []
+        var failureReason: String?
+
+        lock.lock()
+        if !closed {
+            _ = drainOutboundLocked()
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if stallTracker.evaluate(
+                pendingBytes: kcp.pendingBytes + queuedBytes,
+                sndUna: kcp.sndUna,
+                nowNs: nowNs
+            ) == .failActiveStall {
+                failureReason = "timeout"
+                cancelTimerLocked()
+            } else {
+                kcp.flush(nowMs: Self.monoMs32())
+                if kcp.isDeadLink {
+                    failureReason = "kcp_dead_link"
+                    cancelTimerLocked()
+                } else {
+                    syncTimerLocked()
+                }
+            }
+            emitted = takeEmittedLocked()
+        }
+        lock.unlock()
+
+        for pkt in emitted {
+            sendDatagram(pkt)
+        }
+        if let failureReason {
+            onFailure(failureReason)
+        }
+    }
+}
+
 /// Foreground-on-demand Session P2P Direct Transport (`ORBU` AES-256-GCM `kind=8` + `SessionP2PKcp`, ADR-0122).
 /// Maintains its own independent `HS1..HS3` E2EE session keys, sequence counters, and `InboundFrameDecoder`.
 @MainActor
@@ -686,25 +1080,20 @@ final class P2PSessionTransport {
     private let relayUrl: String?
     private let udpClient = RemoteDesktopUdpClient()
     private let outboundEncoding = OutboundEncodingQueue()
-    private let frameDecoder = SessionP2PFrameDecoder()
 
     private var outboundGeneration = UUID()
     private var decoder = InboundFrameDecoder()
     private var handshake: DeviceHandshake?
     private var channel: E2EChannel?
-    private var kcp: SessionP2PKcp?
+    private var kcpEngine: SessionP2PKcpEngine?
     private var currentOffer: RemoteDesktopUdpOffer?
     private var closed = false
     private var openSignalingSent = false
     private var pendingPreOpenCandidates: (candidates: [RemoteDesktopUdpCandidate], natKind: String, portDelta: Int?)?
     private var handshakeStarted = false
-    private var outboundQueue: [(text: String, lane: String?)] = []
-    private var queuedBytes = 0
     private var pendingInboundFrames: [String] = []
     private var drainingInbound = false
     private var openTimeoutTask: Task<Void, Never>?
-    private var tickTask: Task<Void, Never>?
-    private let stallTracker = SessionP2POutboundStallTracker()
 
     init(hostId: String, deviceId: String, root: Data, relayUrl: String?) {
         self.hostId = hostId
@@ -739,15 +1128,31 @@ final class P2PSessionTransport {
             }
         }
         udpClient.onKcpPacket = { [weak self] packet in
-            Task { @MainActor [weak self] in
-                self?.handleInboundKcp(packet)
-            }
+            // Process KCP input and emit ACKs immediately on the UDP background queue!
+            self?.deliverInboundKcpOffMain(packet)
         }
     }
 
-    private static func monoMs32() -> UInt32 {
-        UInt32(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds / 1_000_000)
+    nonisolated private func deliverInboundKcpOffMain(_ packet: Data) {
+        // Retrieve engine reference safely on MainActor only once? No: store atomic/locked reference!
+        activeEngineBox.get()?.handleInbound(packet)
     }
+
+    private final class EngineBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var engine: SessionP2PKcpEngine?
+        func set(_ value: SessionP2PKcpEngine?) {
+            lock.lock()
+            engine = value
+            lock.unlock()
+        }
+        func get() -> SessionP2PKcpEngine? {
+            lock.lock()
+            defer { lock.unlock() }
+            return engine
+        }
+    }
+    private let activeEngineBox = EngineBox()
 
     func start() {
         guard !closed else { return }
@@ -807,10 +1212,27 @@ final class P2PSessionTransport {
             supportsDirectControl: true
         )
         currentOffer = offer
-        if kcp == nil {
-            kcp = SessionP2PKcp(conv: UInt32(convNum)) { [weak self] compound in
-                self?.udpClient.sendKcpDatagram(compound)
-            }
+        if kcpEngine == nil {
+            let client = udpClient
+            let engine = SessionP2PKcpEngine(
+                conv: UInt32(convNum),
+                lowWaterBytes: Self.lowWaterBytes,
+                sendDatagram: { compound in
+                    client.sendKcpDatagram(compound)
+                },
+                onInboundWake: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.pullAndDrainInboundFrames()
+                    }
+                },
+                onFailure: { [weak self] reason in
+                    Task { @MainActor [weak self] in
+                        self?.close(sendCloseNotice: true, reason: reason)
+                    }
+                }
+            )
+            kcpEngine = engine
+            activeEngineBox.set(engine)
         }
         udpClient.connect(offer: offer)
     }
@@ -860,17 +1282,15 @@ final class P2PSessionTransport {
         pendingPreOpenCandidates = nil
         outboundGeneration = UUID()
         openTimeoutTask?.cancel(); openTimeoutTask = nil
-        tickTask?.cancel(); tickTask = nil
-        stallTracker.reset()
+        activeEngineBox.set(nil)
+        kcpEngine?.stop()
+        kcpEngine = nil
         udpClient.stop()
         channel = nil
         handshake = nil
-        kcp = nil
         currentOffer = nil
         allowsExternalImports = false
         filePreviewFeatures = []
-        outboundQueue.removeAll()
-        queuedBytes = 0
         pendingInboundFrames.removeAll()
         decoder = InboundFrameDecoder()
 
@@ -894,8 +1314,8 @@ final class P2PSessionTransport {
         lane: String,
         keys: SessionKeys
     ) -> Bool {
-        guard !closed, let kcp else { return false }
-        let totalBacklog = queuedBytes + kcp.pendingBytes
+        guard !closed, let kcpEngine else { return false }
+        let totalBacklog = kcpEngine.totalBacklogBytes()
         guard totalBacklog < Self.maxQueuedBytes else { return false }
         let generation = outboundGeneration
         return outboundEncoding.submit(
@@ -938,35 +1358,13 @@ final class P2PSessionTransport {
     }
 
     private func enqueueEncoded(_ frames: [String], lane: String?) {
-        guard !closed, kcp != nil else { return }
-        let cost = frames.reduce(0) { $0 + $1.utf8.count }
-        guard queuedBytes + (kcp?.pendingBytes ?? 0) + cost <= Self.maxQueuedBytes else {
-            close(sendCloseNotice: true, reason: "queue_overflow")
-            return
-        }
-        for frame in frames {
-            outboundQueue.append((frame, lane))
-            queuedBytes += frame.utf8.count
-        }
-        drainOutbound()
-        ensureTickLoop()
-    }
-
-    private func drainOutbound() {
-        guard !closed, let kcp else { return }
-        var fed = false
-        while !outboundQueue.isEmpty && kcp.pendingBytes < Self.lowWaterBytes {
-            let index = outboundQueue.firstIndex { $0.lane != "bulk" } ?? 0
-            let (text, _) = outboundQueue.remove(at: index)
-            queuedBytes -= text.utf8.count
-            kcp.send(encodeSessionP2PLengthPrefixedFrame(text))
-            fed = true
-        }
-        if fed {
-            kcp.flush(nowMs: Self.monoMs32())
-            if kcp.isDeadLink {
-                close(sendCloseNotice: true, reason: "kcp_dead_link")
-            }
+        guard !closed, let kcpEngine else { return }
+        if let failureReason = kcpEngine.enqueueOutbound(
+            frames: frames,
+            isBulk: lane == "bulk",
+            maxQueuedBytes: Self.maxQueuedBytes
+        ) {
+            close(sendCloseNotice: true, reason: failureReason)
         }
     }
 
@@ -976,52 +1374,24 @@ final class P2PSessionTransport {
             close(sendCloseNotice: true, reason: "udp_inactive")
             return
         }
-        guard !handshakeStarted, kcp != nil else { return }
+        guard !handshakeStarted, kcpEngine != nil else { return }
         handshakeStarted = true
         let hs = DeviceHandshake(pskRoot: root)
         handshake = hs
         do {
             try sendHandshake(hs.hs1())
-            ensureTickLoop()
         } catch {
             close(sendCloseNotice: true, reason: "hs1_failed")
         }
     }
 
-    private func handleInboundKcp(_ compound: Data) {
-        guard !closed, let kcp else { return }
-        let nowMs = Self.monoMs32()
-        guard kcp.input(compound, nowMs: nowMs) else { return }
-        stallTracker.noteInboundProgress(
-            pendingBytes: kcp.pendingBytes + queuedBytes,
-            sndUna: kcp.sndUna,
-            nowNs: DispatchTime.now().uptimeNanoseconds
-        )
-
-        let frames: [String]
-        do {
-            if let ordered = kcp.recv() {
-                frames = try frameDecoder.push(ordered)
-            } else {
-                frames = []
-            }
-        } catch {
-            close(sendCloseNotice: true, reason: "corrupt_stream")
-            return
+    private func pullAndDrainInboundFrames() {
+        guard !closed, let kcpEngine else { return }
+        let batch = kcpEngine.takeInboundFrames()
+        if !batch.isEmpty {
+            pendingInboundFrames.append(contentsOf: batch)
         }
-
-        drainOutbound()
-        kcp.flush(nowMs: nowMs)
-        if kcp.isDeadLink {
-            close(sendCloseNotice: true, reason: "kcp_dead_link")
-            return
-        }
-        ensureTickLoop()
-
-        if !frames.isEmpty {
-            pendingInboundFrames.append(contentsOf: frames)
-            drainInboundFrames()
-        }
+        drainInboundFrames()
     }
 
     private func drainInboundFrames() {
@@ -1092,38 +1462,6 @@ final class P2PSessionTransport {
             }
         case .control:
             throw PairingError.invalidQR
-        }
-    }
-
-    private func ensureTickLoop() {
-        guard tickTask == nil, !closed, kcp != nil else { return }
-        tickTask = Task { @MainActor [weak self] in
-            defer { self?.tickTask = nil }
-            while let self, !self.closed, let kcp = self.kcp, !Task.isCancelled {
-                self.drainOutbound()
-                let nowNs = DispatchTime.now().uptimeNanoseconds
-                if self.stallTracker.evaluate(
-                    pendingBytes: kcp.pendingBytes + self.queuedBytes,
-                    sndUna: kcp.sndUna,
-                    nowNs: nowNs
-                ) == .failActiveStall {
-                    self.close(sendCloseNotice: true, reason: "timeout")
-                    return
-                }
-                kcp.flush(nowMs: Self.monoMs32())
-                if kcp.isDeadLink {
-                    self.close(sendCloseNotice: true, reason: "kcp_dead_link")
-                    return
-                }
-                if !kcp.hasPendingWork && self.outboundQueue.isEmpty {
-                    return
-                }
-                do {
-                    try await Task.sleep(nanoseconds: 10_000_000)
-                } catch {
-                    return
-                }
-            }
         }
     }
 }
