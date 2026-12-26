@@ -81,7 +81,8 @@ export class SessionSyncTasks {
     const semanticFingerprint = JSON.stringify([runtimeId, command.sessionId, command.range,
       command.knownLeafId ?? null, command.targetLeafId ?? null, command.beforeEntryId ?? null, command.maxEntries ?? SESSION_SYNC_DEFAULT_MAX_ENTRIES,
       command.knownState === undefined ? null : [command.knownState.epoch, command.knownState.seq, command.knownState.head.leafId],
-      command.historyWindow === undefined ? null : [command.historyWindow.format, command.historyWindow.maxBytes, command.historyWindow.maxDeliveries]]);
+      command.historyWindow === undefined ? null : [command.historyWindow.format, command.historyWindow.maxBytes, command.historyWindow.maxDeliveries],
+      command.processFold ?? null, command.stopAtEntryId ?? null]);
     const fingerprint = JSON.stringify([command.syncId, semanticFingerprint]);
     const existing = this.#tasks.get(key);
     const duplicateSync = [...this.#tasks.values()].find((task) => task.deviceId === deviceId &&
@@ -217,16 +218,30 @@ export class SessionSyncTasks {
       if (task.command.historyWindow) {
         const hard = task.command.historyWindow.maxBytes;
         const target = Math.min(32 * 1024, hard);
+        const anchorByParent = new Map((response.foldedSpans ?? []).map(span => [span.parentEntryId, span.anchorEntryId]));
         // Trim only the oldest prefix of this exact history range, preserving the nearest
-        // parent of beforeEntryId. The native source event was already committed unchanged.
+        // parent of beforeEntryId. Folded bookends (parentEntryId..anchorEntryId) are trimmed as
+        // an indivisible pair so a surviving anchor never loses its in-batch parent bridge.
         while (response.entries.length > 1 && payload.byteLength > target) {
-          const entries = response.entries.slice(1);
+          const oldest = response.entries[0]!;
+          const pairedAnchor = anchorByParent.get(oldest.entryId);
+          let cut = 1;
+          if (pairedAnchor !== undefined) {
+            const anchorIndex = response.entries.findIndex(entry => entry.entryId === pairedAnchor);
+            if (anchorIndex >= 0) cut = anchorIndex + 1;
+          }
+          if (cut >= response.entries.length) break;
+          const entries = response.entries.slice(cut);
           const ids = new Set(entries.map(entry => entry.entryId));
           const display = response.display && { ...response.display,
             entries: response.display.entries.filter(row => row.entryId === null || ids.has(row.entryId)) };
+          const foldedSpans = response.foldedSpans?.filter(span => ids.has(span.anchorEntryId) && ids.has(span.parentEntryId));
           const messages = new Set(display?.entries.flatMap(row => row.message ? [row.message.messageId] : []) ?? []);
-          response = { ...response, entries, ...(display ? { display } : {}),
-            turnTimings: response.turnTimings?.filter(timing => timing.messageId === undefined || ids.has(timing.messageId) || messages.has(timing.messageId)),
+          const spanTurnIds = new Set(foldedSpans?.flatMap(span => span.turnIds ?? []) ?? []);
+          const { foldedSpans: _prevSpans, ...restResponse } = response;
+          response = { ...restResponse, entries, ...(display ? { display } : {}),
+            ...(foldedSpans && foldedSpans.length > 0 ? { foldedSpans } : {}),
+            turnTimings: response.turnTimings?.filter(timing => timing.messageId === undefined || ids.has(timing.messageId) || messages.has(timing.messageId) || spanTurnIds.has(timing.turnId)),
             complete: false, hasOlder: true, rangeStatus: "older_available" };
           payload = this.#options.encodeEvent(runtimeId, response, task.deviceId);
         }

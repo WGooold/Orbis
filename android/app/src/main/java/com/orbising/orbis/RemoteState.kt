@@ -290,6 +290,8 @@ data class RemoteContent(
     val renderKind: String? = null,
     val file: MessageFileReference? = null,
     val purpose: String? = null,
+    /** ADR-0137：仅当 type == "process_summary" 时携带的过程折叠摘要。 */
+    val foldedProcess: SessionFoldedProcessSpan? = null,
 )
 
 @Serializable
@@ -533,6 +535,9 @@ data class RuntimeConversation(
     val waitingLocalInteraction: Boolean = false,
     val interactionNotices: Map<String, String> = emptyMap(),
     val systemNotice: String? = null,
+    /** ADR-0137：正在按需展开的 anchorEntryId 集合与最近一次失败原因。 */
+    val expandingProcessAnchors: Set<String> = emptySet(),
+    val processExpandErrors: Map<String, String> = emptyMap(),
 ) {
     val interactionNotice: String? get() = interactionNotices.values.distinct().takeIf { it.isNotEmpty() }?.joinToString("\n")
 }
@@ -1309,7 +1314,7 @@ internal fun RemoteState.seedCachedSessionView(runtimeId: String, graph: Session
     } else projectSessionGraph(graph.copy(cursor = SessionBranchCursor(leaf))))
         .let { if (it.error == "missing_parent") it.copy(error = null) else it }
     val (messages, overlay) = mergeProjectedWithStreaming(projection.messages, source)
-    val branch = buildSessionPath(graph.entries, leaf)
+    val branch = buildSessionPath(graph.entries, leaf, graph.foldedSpans)
     val invalidated = if (branchChanged) sessionSyncCommands.filterValues { it.runtimeId == runtimeId }.keys else emptySet()
     val history = sessionHistory[runtimeId]?.takeIf { sameBranch && it.sessionId == graph.sessionId }
     return copy(
@@ -1346,8 +1351,8 @@ private fun SessionGraph.isKnownBranchChange(previousLeafId: String?, nextLeafId
     if (nextLeafId == null) return true
     if (!entries.containsKey(nextLeafId)) return false
     if (isDescendant(nextLeafId, previousLeafId)) return false
-    val previousPath = buildSessionPath(entries, previousLeafId).map { it.entryId }.toSet()
-    val nextPath = buildSessionPath(entries, nextLeafId)
+    val previousPath = buildSessionPath(entries, previousLeafId, foldedSpans).map { it.entryId }.toSet()
+    val nextPath = buildSessionPath(entries, nextLeafId, foldedSpans)
     // Two disconnected fragments cannot prove a branch change; their missing parent may still
     // join them. A complete target chain proves divergence even if the old leaf left the window.
     return nextPath.firstOrNull()?.parentId == null || nextPath.any { it.entryId in previousPath }
@@ -1869,7 +1874,7 @@ private fun RuntimeConversation.reconcileToolActivity(messages: List<ChatMessage
 private fun canonicalRowsForDeltaProjection(
     messages: List<ChatMessage>,
     graph: SessionGraph,
-): List<ChatMessage> = messages.filter { graph.entries.containsKey(it.messageId) }
+): List<ChatMessage> = messages.filter { graph.isCanonicalProjectionMessageId(it.messageId) }
 
 /**
  * Forward projections are built from the canonical tree, which is only a bounded window of the
@@ -1886,11 +1891,97 @@ private fun mergeTemporaryOlderMessages(
     val projectedIds = projection.messages.mapTo(mutableSetOf(), ChatMessage::messageId)
     val olderTemporary = currentMessages.filter { message ->
         message.messageId !in projectedIds &&
-            !graph.entries.containsKey(message.messageId) &&
+            !graph.isCanonicalProjectionMessageId(message.messageId) &&
             !projection.messages.represents(message)
     }
     if (olderTemporary.isEmpty()) return projection
     return projection.copy(messages = olderTemporary + projection.messages)
+}
+
+internal fun RemoteState.applyExpandedProcessPage(
+    runtimeId: String,
+    sessionId: String,
+    anchorEntryId: String,
+    committedEntries: List<SessionGraphEntry>,
+    committedDisplay: DisplayBatch?,
+    turnTimings: List<TurnTiming>,
+    remainingSpan: SessionFoldedProcessSpan?,
+    sequenceKey: String? = null,
+    sequence: Long? = null,
+): RemoteState {
+    val graphKey = sessionGraphKey(runtimeId, sessionId)
+    val currentGraph = sessionGraphs[graphKey] ?: SessionGraph(sessionId)
+    val mergedEntries = LinkedHashMap(currentGraph.entries).apply {
+        committedEntries.forEach { put(it.entryId, it) }
+    }
+    val mergedDisplay = mergeDisplayEntries(currentGraph.display, committedDisplay)
+    val nextWindowStart = if (supportsDisplayProjection(committedDisplay?.projectionVersion)) {
+        committedDisplay?.windowStart ?: currentGraph.displayWindowStart
+    } else currentGraph.displayWindowStart
+    val nextDisplayVersion = committedDisplay?.projectionVersion ?: currentGraph.displayVersion
+    val updatedFolded = LinkedHashMap(currentGraph.foldedSpans).apply {
+        remove(anchorEntryId)
+        if (remainingSpan != null) put(remainingSpan.anchorEntryId, remainingSpan)
+    }.filterValues { span ->
+        val anchor = mergedEntries[span.anchorEntryId]
+        anchor == null || anchor.parentId == null || !mergedEntries.containsKey(anchor.parentId)
+    }
+    val updatedTimings = LinkedHashMap(currentGraph.turnTimings).apply {
+        turnTimings.forEach { put(it.turnId, mergeCanonicalTiming(this[it.turnId], it)) }
+    }
+    val updatedGraph = currentGraph.copy(
+        entries = mergedEntries,
+        display = mergedDisplay,
+        displayWindowStart = nextWindowStart,
+        displayVersion = nextDisplayVersion,
+        foldedSpans = updatedFolded,
+        turnTimings = updatedTimings,
+    )
+    val conv = conversations[runtimeId]
+    val nextConversations = if (conv == null) conversations else {
+        val targetMsgId = foldedProcessMessageId(anchorEntryId)
+        val anchorTimestamp = mergedDisplay[anchorEntryId]?.message?.timestamp ?: 0L
+        val inserted = buildList {
+            if (remainingSpan != null) add(foldedProcessChatMessage(remainingSpan, anchorTimestamp))
+            addAll(projectSessionEntries(committedEntries, mergedDisplay, nextWindowStart))
+        }
+        val idx = conv.messages.indexOfFirst { it.messageId == targetMsgId }
+        val existingIds = conv.messages.asSequence()
+            .filter { it.messageId != targetMsgId }
+            .mapTo(HashSet()) { it.messageId }
+        val dedupInserted = inserted.filter { it.messageId !in existingIds }
+        val updatedMessages = when {
+            idx >= 0 -> buildList(conv.messages.size + dedupInserted.size) {
+                addAll(conv.messages.subList(0, idx))
+                addAll(dedupInserted)
+                addAll(conv.messages.subList(idx + 1, conv.messages.size))
+            }
+            else -> {
+                val anchorMsgId = mergedDisplay[anchorEntryId]?.message?.messageId ?: anchorEntryId
+                val anchorIdx = conv.messages.indexOfFirst { it.messageId == anchorMsgId || it.messageId == anchorEntryId }
+                if (anchorIdx >= 0) buildList(conv.messages.size + dedupInserted.size) {
+                    addAll(conv.messages.subList(0, anchorIdx))
+                    addAll(dedupInserted)
+                    addAll(conv.messages.subList(anchorIdx, conv.messages.size))
+                } else conv.messages
+            }
+        }
+        conversations + (runtimeId to conv.copy(
+            messages = updatedMessages,
+            turnTimings = mergeTurnTimingMap(conv.turnTimings, turnTimings),
+            expandingProcessAnchors = conv.expandingProcessAnchors - anchorEntryId,
+            processExpandErrors = conv.processExpandErrors - anchorEntryId,
+            revision = conv.revision + 1,
+        ))
+    }
+    val nextSeq = if (sequenceKey != null && sequence != null) {
+        lastSequence + (sequenceKey to maxOf(lastSequence[sequenceKey] ?: -1L, sequence))
+    } else lastSequence
+    return copy(
+        sessionGraphs = sessionGraphs + (graphKey to updatedGraph),
+        conversations = nextConversations,
+        lastSequence = nextSeq,
+    )
 }
 
 private fun RuntimeConversation.bindActiveTurn(message: ChatMessage): RuntimeConversation {
@@ -3037,7 +3128,7 @@ class RelayReducer(
             }
         if (sequence <= (state.lastSequence[sequenceKey] ?: -1) && !snapshotStillOwned && eventType != "session.patch") return state
         val supportedEvents = setOf(
-            "runtime.status", "runtime.metadata", "runtime.capabilities", "session.catalog", "message.queued", "session.snapshot", "session.sync.pending", "session.entry.result", "session.patch", "message.started", "message.delta",
+            "runtime.status", "runtime.metadata", "runtime.capabilities", "session.catalog", "message.queued", "session.snapshot", "session.sync.pending", "session.entry.result", "session.process.page", "session.patch", "message.started", "message.delta",
             "message.finished", "turn.started", "turn.finished", "tool.started", "tool.updated", "tool.finished", "artifact.started",
             "artifact.failed", "interaction.requested", "interaction.snapshot",
             "interaction.resolved", "interaction.cancelled", "local_interaction.required", "command.result", "runtime.error",
@@ -3080,6 +3171,9 @@ class RelayReducer(
         var nextPendingDownloads = state.pendingDownloads
 
         when (eventType) {
+            "session.process.page" -> {
+                return state.copy(lastSequence = state.lastSequence + (sequenceKey to maxOf(state.lastSequence[sequenceKey] ?: -1L, sequence)))
+            }
             // ADR-0038 §8：按需取回的未截断条目，只用于查看/复制，不参与 canonical 投影。
             "session.entry.result" -> {
                 val entryId = event.string("entryId")
@@ -3297,7 +3391,7 @@ class RelayReducer(
                                 chatSyncError = projection.error,
                                 revision = sourceConversation.revision + 1,
                             )
-                        val branch = buildSessionPath(graph.entries, view.leafId)
+                        val branch = buildSessionPath(graph.entries, view.leafId, graph.foldedSpans)
                         val history = nextSessionHistory[runtimeId]?.takeIf { it.sessionId == view.sessionId }
                         nextSessionHistory = nextSessionHistory + (runtimeId to
                             (history?.copy(leafId = view.leafId) ?: SessionHistoryState(
@@ -3480,6 +3574,8 @@ class RelayReducer(
                     tools = emptyMap(),
                     sourceHeadLeafId = null,
                     retainedProjectionLeafId = null,
+                    expandingProcessAnchors = emptySet(),
+                    processExpandErrors = emptyMap(),
                     retiredSourceEpochs = conversation.sourceEpoch?.let {
                         conversation.retiredSourceEpochs + it
                     } ?: conversation.retiredSourceEpochs,
@@ -3487,6 +3583,7 @@ class RelayReducer(
                 val snapshotForProjection = snapshot.copy(
                     entries = committed?.entries ?: snapshot.entries,
                     display = committed?.display ?: snapshot.display,
+                    foldedSpans = if (committed != null) committed.foldedSpans else snapshot.foldedSpans,
                     cursor = SessionBranchCursor(targetLeafId),
                     targetLeafId = targetLeafId,
                 )
@@ -3600,7 +3697,7 @@ class RelayReducer(
                         runtimeId to RuntimeSessionView(runtimeId, snapshot.sessionId, viewLeafId)
                     )
                 }
-                val branch = viewLeafId?.let { buildSessionPath(graphForProjection.entries, it) }.orEmpty()
+                val branch = viewLeafId?.let { buildSessionPath(graphForProjection.entries, it, graphForProjection.foldedSpans) }.orEmpty()
                 val existingHistory = state.sessionHistory[runtimeId]
                 if (!staleTarget && (shouldMoveView || isHistory || isCatchUp)) {
                     // The canonical tree is only a bounded window. A forward response cannot know
@@ -3721,6 +3818,7 @@ class RelayReducer(
                                 snapshotForProjection.entries,
                                 graphForProjection.display,
                                 graphForProjection.displayWindowStart,
+                                graphForProjection.foldedSpans,
                             ))
                         }
                         val projectedIds = full.messages.map(ChatMessage::messageId).toSet()

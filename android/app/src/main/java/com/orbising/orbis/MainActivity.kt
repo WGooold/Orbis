@@ -304,6 +304,11 @@ class MainActivity : ComponentActivity() {
                     LocalFeedbackGeometry provides feedbackGeometry,
                     LocalToolDetailAction provides { runtime, summary, part -> model.openToolDetail(runtime, summary, part) },
                     LocalToolContentAvailable provides (state.connection == RelayConnection.ONLINE),
+                    LocalExpandFoldedProcessAction provides { runtime, span -> model.expandFoldedProcessSpan(runtime, span) },
+                    LocalFoldedProcessExpansionState provides FoldedProcessExpansionUiState(
+                        expanding = state.conversations.mapValues { it.value.expandingProcessAnchors },
+                        errors = state.conversations.mapValues { it.value.processExpandErrors },
+                    ),
                 ) {
                     Box(Modifier.fillMaxSize().orbisCeramicGrainOverlay(LocalOrbisDarkTheme.current)) {
                         RemoteApp(state, hosts, pairingError, pairingInProgress, model, homeUi,
@@ -336,11 +341,18 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+internal data class FoldedProcessExpansionUiState(
+    val expanding: Map<String, Set<String>> = emptyMap(),
+    val errors: Map<String, Map<String, String>> = emptyMap(),
+)
+
 internal val LocalToolDetailAction = staticCompositionLocalOf<(String, ToolSummary, String) -> Unit> { { _, _, _ -> } }
 internal val LocalToolContentAvailable = staticCompositionLocalOf { false }
+internal val LocalExpandFoldedProcessAction = staticCompositionLocalOf<(String, SessionFoldedProcessSpan) -> Unit> { { _, _ -> } }
+internal val LocalFoldedProcessExpansionState = staticCompositionLocalOf { FoldedProcessExpansionUiState() }
 
 @Composable
-private fun ToolDetailDialog(detail: ToolDetailView, model: RemoteViewModel, onExport: () -> Unit) {
+internal fun ToolDetailDialog(detail: ToolDetailView, model: RemoteViewModel, onExport: () -> Unit) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, detail.viewerId) {
         val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) model.closeAllToolDetails() }
@@ -6775,6 +6787,10 @@ private fun ChatActivityTrace(
     if (items.isEmpty()) return
     val openDetail = LocalToolDetailAction.current
     val canRead = LocalToolContentAvailable.current
+    val expandFolded = LocalExpandFoldedProcessAction.current
+    val expansionUiState = LocalFoldedProcessExpansionState.current
+    val expandingAnchors = expansionUiState.expanding[runtimeId].orEmpty()
+    val expandErrors = expansionUiState.errors[runtimeId].orEmpty()
     val palette = LocalOrbisPalette.current
 
     fun summaryFor(call: ChatCardTool): ToolSummary? =
@@ -6808,9 +6824,21 @@ private fun ChatActivityTrace(
     // a single thinking row keeps it expanded when the first tool call arrives and upgrades to multi-step trace.
     var expanded by rememberSaveable(cardId) { mutableStateOf(false) }
     var visible by rememberSaveable(cardId) { mutableIntStateOf(CHAT_TOOL_PAGE_SIZE) }
+    val foldedItems = items.filterIsInstance<ChatProcessItem.Folded>()
+
+    LaunchedEffect(expanded, visible, foldedItems.firstOrNull()?.span?.anchorEntryId) {
+        if (!expanded || foldedItems.isEmpty()) return@LaunchedEffect
+        val nextFolded = items.take(visible).filterIsInstance<ChatProcessItem.Folded>().firstOrNull()
+            ?: foldedItems.firstOrNull()?.takeIf { items.size - foldedItems.size < visible }
+            ?: return@LaunchedEffect
+        val anchor = nextFolded.span.anchorEntryId
+        if (anchor !in expandingAnchors && anchor !in expandErrors) {
+            expandFolded(runtimeId, nextFolded.span)
+        }
+    }
 
     // Single thinking only
-    if (items.size == 1 && items[0] is ChatProcessItem.Thinking) {
+    if (foldedItems.isEmpty() && items.size == 1 && items[0] is ChatProcessItem.Thinking) {
         CollapsedThinking(
             text = (items[0] as ChatProcessItem.Thinking).text,
             externalExpanded = expanded,
@@ -6820,7 +6848,7 @@ private fun ChatActivityTrace(
     }
 
     // Single tool only
-    if (items.size == 1 && items[0] is ChatProcessItem.Tool) {
+    if (foldedItems.isEmpty() && items.size == 1 && items[0] is ChatProcessItem.Tool) {
         val call = (items[0] as ChatProcessItem.Tool).call
         val sum = summaryFor(call)
         val desc = descriptorFor(call)
@@ -6847,39 +6875,41 @@ private fun ChatActivityTrace(
         return
     }
 
-    // Multi-step unified trace (2+ process items)
+    // Multi-step unified trace (2+ process items or folded history span)
     val tools = items.filterIsInstance<ChatProcessItem.Tool>().map { it.call }
     val descriptors = tools.map(::descriptorFor)
-    val breakdown = summarizeChatToolBreakdown(descriptors)
+    val totalToolCount = tools.size + foldedItems.sumOf { it.span.toolCount }
+    val breakdown = summarizeChatToolBreakdown(descriptors, foldedItems.map { it.span })
     val anyRunning = tools.any(::isRunning)
-    val anyFailed = tools.any(::isFailed)
-    val totalDurationMs = tools.mapNotNull { summaryFor(it)?.durationMs }.sum()
+    val anyFailed = tools.any(::isFailed) || foldedItems.any { it.span.failed }
+    val totalDurationMs = tools.mapNotNull { summaryFor(it)?.durationMs }.sum() +
+        foldedItems.sumOf { it.span.durationMs ?: 0L }
 
     data class HeaderModel(val icon: ImageVector, val primary: String, val secondary: String?, val isError: Boolean)
     val header = when {
         anyRunning -> {
             when (val last = items.last()) {
-                is ChatProcessItem.Thinking -> HeaderModel(
+                is ChatProcessItem.Thinking, is ChatProcessItem.Folded -> HeaderModel(
                     OrbisSymbols.Psychology, L10n.tr("思考中…"),
-                    if (tools.isNotEmpty()) L10n.tr("第 {0} 步", tools.size) else null, false,
+                    if (totalToolCount > 0) L10n.tr("第 {0} 步", totalToolCount) else null, false,
                 )
                 is ChatProcessItem.Tool -> HeaderModel(
                     descriptorFor(last.call).category.iconVector(),
                     descriptorFor(last.call).singleLineTitle,
-                    L10n.tr("第 {0} 步", maxOf(1, tools.size)), false,
+                    L10n.tr("第 {0} 步", maxOf(1, totalToolCount)), false,
                 )
             }
         }
         anyFailed -> HeaderModel(
             OrbisSymbols.Error,
-            L10n.tr("{0} 步操作，执行失败", maxOf(1, tools.size)),
+            L10n.tr("{0} 步操作，执行失败", maxOf(1, totalToolCount)),
             breakdown.ifEmpty { null },
             true,
         )
-        tools.isEmpty() -> HeaderModel(OrbisSymbols.Psychology, L10n.tr("思考过程"), null, false)
+        totalToolCount == 0 -> HeaderModel(OrbisSymbols.Psychology, L10n.tr("思考过程"), null, false)
         else -> HeaderModel(
             OrbisSymbols.Build,
-            L10n.tr("已完成 {0} 步操作", tools.size),
+            L10n.tr("已完成 {0} 步操作", totalToolCount),
             breakdown.ifEmpty { null },
             false,
         )
@@ -6986,6 +7016,12 @@ private fun ChatActivityTrace(
                             Box(Modifier.orbisMicroStagger(itemIndex)) {
                                 when (item) {
                                     is ChatProcessItem.Thinking -> TimelineThinkingRow(item.key, item.text)
+                                    is ChatProcessItem.Folded -> TimelineFoldedSpanRow(
+                                        span = item.span,
+                                        loading = item.span.anchorEntryId in expandingAnchors,
+                                        error = expandErrors[item.span.anchorEntryId],
+                                        onExpand = { expandFolded(runtimeId, item.span) },
+                                    )
                                     is ChatProcessItem.Tool -> {
                                         val call = item.call
                                         val sum = summaryFor(call)
@@ -7017,6 +7053,80 @@ private fun ChatActivityTrace(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun TimelineFoldedSpanRow(
+    span: SessionFoldedProcessSpan,
+    loading: Boolean,
+    error: String?,
+    onExpand: () -> Unit,
+) {
+    val palette = LocalOrbisPalette.current
+    val stepCount = maxOf(1, if (span.toolCount > 0) span.toolCount else span.thinkingCount.coerceAtLeast(span.entryCount))
+    Row(
+        Modifier.fillMaxWidth()
+            .clickable(
+                enabled = !loading,
+                interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                indication = null,
+                role = androidx.compose.ui.semantics.Role.Button,
+                onClick = onExpand,
+            )
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (loading) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(14.dp),
+                strokeWidth = 1.6.dp,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Text(
+                L10n.tr("正在加载其余 {0} 步操作…", stepCount),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        } else if (!error.isNullOrBlank()) {
+            Icon(
+                OrbisSymbols.Error,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(14.dp),
+            )
+            Text(
+                error,
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                L10n.tr("重试"),
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        } else {
+            Icon(
+                OrbisSymbols.KeyboardArrowDown,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(14.dp),
+            )
+            Text(
+                L10n.tr("继续加载前序 {0} 步操作", stepCount),
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

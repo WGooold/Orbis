@@ -4,7 +4,7 @@ import type { RuntimeCommand } from "./index.js";
 export const runtimeInputOwners = {
   user_message: "backend", "user_message.cancel": "backend", "slash.execute": "backend",
   "permissions.update": "backend", stop: "backend", "session.close": "backend", "interaction.respond": "backend",
-  "session.sync": "history", "session.snapshot.ack": "history", "session.entry.request": "history",
+  "session.sync": "history", "session.snapshot.ack": "history", "session.entry.request": "history", "session.process.read": "history",
   "session.tools.open": "tools", "session.tools.read": "tools",
   "session.tool.content.read": "tools", "session.tool.content.cancel": "tools",
   "session.changes.list": "changes", "session.changes.read": "changes",

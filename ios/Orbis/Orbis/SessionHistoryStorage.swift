@@ -228,6 +228,40 @@ actor SessionHistoryWorker {
         if cacheId == nil { try database.migrateLegacy(host: host, sessionId: sessionId) }
         return try database.entry(key: hostKeyPrefix(host), sessionId: cacheId ?? sessionId, id: entryId)?.0
     }
+    func foldedSpan(host: HostPairing, sessionId: String, cacheId: String? = nil, anchorEntryId: String) throws -> SessionFoldedProcessSpan? {
+        let database = try db()
+        if cacheId == nil { try database.migrateLegacy(host: host, sessionId: sessionId) }
+        return try database.foldedSpan(key: hostKeyPrefix(host), sessionId: cacheId ?? sessionId, anchorId: anchorEntryId)?.0
+    }
+    func cachedFoldedRange(host: HostPairing, sessionId: String, cacheId: String? = nil, anchorEntryId: String, firstEntryId: String, maxEntries: Int = 500) throws -> ([CachedSessionGraph.Entry], [String: CachedSessionGraph.Display])? {
+        let database = try db()
+        let key = hostKeyPrefix(host)
+        let storage = cacheId ?? sessionId
+        if cacheId == nil { try database.migrateLegacy(host: host, sessionId: sessionId) }
+        return try database.writeTransaction {
+            guard let found = try database.cachedFoldedRange(key: key, sessionId: storage, anchorId: anchorEntryId, firstId: firstEntryId, limit: maxEntries) else {
+                return nil
+            }
+            try database.clearFoldedSpan(key: key, session: storage, anchorId: anchorEntryId)
+            return found
+        }
+    }
+    func ingestProcessPage(host: HostPairing, sessionId: String, cacheId: String? = nil, event: [String: Any], generation: UUID,
+                           lease: SessionHistoryWriteLease? = nil) throws -> (entries: [CachedSessionGraph.Entry], display: [String: CachedSessionGraph.Display], timings: [SessionTurnTiming], remainingSpan: SessionFoldedProcessSpan?) {
+        let key = hostKeyPrefix(host)
+        try fence.check(key, generation: generation)
+        try lease?.check()
+        let database = try db()
+        let storage = cacheId ?? sessionId
+        if cacheId == nil { try database.migrateLegacy(host: host, sessionId: sessionId) }
+        return try database.ingestProcessPage(key: key, sessionId: storage, object: event, beforeCommit: {
+            self.beforeCommit?()
+            try self.fence.perform(key, generation: generation) {
+                if let lease { try lease.perform { try database.commit() } }
+                else { try database.commit() }
+            }
+        })
+    }
     /// Only canonical ancestors proven to precede the authoritative display window are
     /// excluded. Unknown IDs, including transient live-message IDs, are preserved.
     func excludedDisplayEntries(host: HostPairing, sessionId: String, entryIds: [String]) throws -> Set<String> {
@@ -310,6 +344,8 @@ private final class SessionHistoryDatabase {
         try execute("CREATE INDEX IF NOT EXISTS display_entries ON display(host,session,entry_id)", cacheable: false)
         try execute("CREATE TABLE IF NOT EXISTS timings(host TEXT NOT NULL,session TEXT NOT NULL,id TEXT NOT NULL,message_id TEXT,body BLOB NOT NULL,seq INTEGER NOT NULL,PRIMARY KEY(host,session,id))", cacheable: false)
         try execute("CREATE INDEX IF NOT EXISTS timing_messages ON timings(host,session,message_id)", cacheable: false)
+        try execute("CREATE TABLE IF NOT EXISTS folded_spans(host TEXT NOT NULL,session TEXT NOT NULL,anchor_id TEXT NOT NULL,parent_id TEXT NOT NULL,first_id TEXT NOT NULL,body BLOB NOT NULL,seq INTEGER NOT NULL,PRIMARY KEY(host,session,anchor_id))", cacheable: false)
+        try execute("CREATE INDEX IF NOT EXISTS folded_span_parents ON folded_spans(host,session,parent_id)", cacheable: false)
         try execute("CREATE TABLE IF NOT EXISTS history_access(host TEXT NOT NULL,session TEXT NOT NULL,PRIMARY KEY(host,session))", cacheable: false)
         try execute("CREATE TABLE IF NOT EXISTS retired_epochs(host TEXT NOT NULL,session TEXT NOT NULL,epoch TEXT NOT NULL,PRIMARY KEY(host,session,epoch))", cacheable: false)
         let currentVersion = (try? query("PRAGMA user_version", cacheable: false) { Int(sqlite3_column_int64($0, 0)) }.first) ?? 0
@@ -458,8 +494,50 @@ private final class SessionHistoryDatabase {
         try execute("INSERT INTO timings VALUES(?,?,?,?,?,?) ON CONFLICT(host,session,id) DO UPDATE SET message_id=excluded.message_id,body=excluded.body,seq=excluded.seq WHERE excluded.seq>=timings.seq",
             [.text(key), .text(session), .text(value.turnId), value.messageId.map(HistorySQLValue.text) ?? .null, .blob(try encoder.encode(value)), .integer(seq)])
     }
+    func foldedSpan(key: String, sessionId: String, anchorId: String) throws -> (SessionFoldedProcessSpan, Int64)? {
+        try query("SELECT body,seq FROM folded_spans WHERE host=? AND session=? AND anchor_id=?", [.text(key), .text(sessionId), .text(anchorId)]) { row in
+            (try decoder.decode(SessionFoldedProcessSpan.self, from: blob(row, 0)), sqlite3_column_int64(row, 1))
+        }.first
+    }
+    private func storeFoldedSpan(_ value: SessionFoldedProcessSpan, seq: Int64, key: String, session: String) throws {
+        try execute("INSERT INTO folded_spans VALUES(?,?,?,?,?,?,?) ON CONFLICT(host,session,anchor_id) DO UPDATE SET parent_id=excluded.parent_id,first_id=excluded.first_id,body=excluded.body,seq=excluded.seq WHERE excluded.seq>=folded_spans.seq",
+            [.text(key), .text(session), .text(value.anchorEntryId), .text(value.parentEntryId), .text(value.firstEntryId), .blob(try encoder.encode(value)), .integer(seq)])
+    }
+    func clearFoldedSpan(key: String, session: String, anchorId: String) throws {
+        invalidateReadCaches()
+        try execute("DELETE FROM folded_spans WHERE host=? AND session=? AND anchor_id=?", [.text(key), .text(session), .text(anchorId)])
+    }
+    private func retireExpandedFoldedSpans(key: String, session: String) throws {
+        try execute("DELETE FROM folded_spans WHERE host=? AND session=? AND EXISTS (SELECT 1 FROM entry_edges a JOIN entry_edges p ON p.host=a.host AND p.session=a.session AND p.id=a.parent WHERE a.host=folded_spans.host AND a.session=folded_spans.session AND a.id=folded_spans.anchor_id)",
+            [.text(key), .text(session)])
+    }
+    func cachedFoldedRange(key: String, sessionId: String, anchorId: String, firstId: String, limit: Int) throws -> ([CachedSessionGraph.Entry], [String: CachedSessionGraph.Display])? {
+        guard limit > 0, let meta = try metadata(key: key, sessionId: sessionId), supportsDisplayProjection(meta.displayVersion),
+              let anchor = try entry(key: key, sessionId: sessionId, id: anchorId)?.0,
+              var currentId = anchor.parentId else { return nil }
+        var reverse: [CachedSessionGraph.Entry] = []
+        var visited: Set<String> = []
+        var reachedFirst = false
+        while reverse.count < min(500, limit) {
+            guard visited.insert(currentId).inserted, let stored = try entry(key: key, sessionId: sessionId, id: currentId)?.0 else { return nil }
+            reverse.append(stored)
+            if stored.entryId == firstId { reachedFirst = true; break }
+            guard let nextParent = stored.parentId else { return nil }
+            currentId = nextParent
+        }
+        guard reachedFirst else { return nil }
+        let entries = Array(reverse.reversed())
+        var displayMap: [String: CachedSessionGraph.Display] = [:]
+        for item in entries {
+            guard let disp = try display(key: key, sessionId: sessionId, id: item.entryId)?.0 else { return nil }
+            displayMap[item.entryId] = disp
+        }
+        return (entries, displayMap)
+    }
+    private static let effectiveParentSelect = "COALESCE((SELECT p.id FROM entry_edges p WHERE p.host=e.host AND p.session=e.session AND p.id=e.parent),(SELECT f.parent_id FROM folded_spans f WHERE f.host=e.host AND f.session=e.session AND f.anchor_id=e.id),e.parent)"
     private func isDescendant(key: String, session: String, child: String, ancestor: String) throws -> Bool {
-        let rows = try query("WITH RECURSIVE ancestry(id,parent) AS (SELECT id,parent FROM entry_edges WHERE host=? AND session=? AND id=? UNION SELECT e.id,e.parent FROM ancestry a CROSS JOIN entry_edges e ON e.host=? AND e.session=? AND e.id=a.parent) SELECT 1 FROM ancestry WHERE id=? LIMIT 1",
+        let ep = Self.effectiveParentSelect
+        let rows = try query("WITH RECURSIVE ancestry(id,parent) AS (SELECT e.id,\(ep) FROM entry_edges e WHERE e.host=? AND e.session=? AND e.id=? UNION SELECT e.id,\(ep) FROM ancestry a CROSS JOIN entry_edges e ON e.host=? AND e.session=? AND e.id=a.parent) SELECT 1 FROM ancestry WHERE id=? LIMIT 1",
             [.text(key), .text(session), .text(child), .text(key), .text(session), .text(ancestor)]) { _ in true }
         return !rows.isEmpty
     }
@@ -517,7 +595,7 @@ private final class SessionHistoryDatabase {
                 }
                 try execute("DELETE FROM display WHERE host=? AND session=?", [.text(key), .text(sessionId)])
             }
-            if changedEpoch || changedDisplay || !incoming.entries.isEmpty || !incoming.display.isEmpty || !timings.isEmpty {
+            if changedEpoch || changedDisplay || !incoming.entries.isEmpty || !incoming.display.isEmpty || !incoming.foldedSpans.isEmpty || !timings.isEmpty {
                 invalidateReadCaches()
             }
             if activate {
@@ -536,11 +614,13 @@ private final class SessionHistoryDatabase {
             if changedEpoch {
                 guard activate else { throw SessionHistoryError.invalid(L10n.tr("历史页不能替换来源")) }
                 try execute("INSERT OR IGNORE INTO retired_epochs VALUES(?,?,?)", [.text(key), .text(sessionId), .text(previous!.epoch!)])
-                for table in ["entries", "entry_edges", "display", "timings"] { try execute("DELETE FROM \(table) WHERE host=? AND session=?", [.text(key), .text(sessionId)]) }
+                for table in ["entries", "entry_edges", "display", "timings", "folded_spans"] { try execute("DELETE FROM \(table) WHERE host=? AND session=?", [.text(key), .text(sessionId)]) }
             } else if !activate, previous?.epoch != epoch { throw SessionHistoryError.invalid(L10n.tr("历史页来源尚未确认")) }
             if activate, let previous, previous.epoch == epoch, seq < previous.sourceSeq { throw SessionHistoryError.invalid(L10n.tr("历史快照落后于已提交状态")) }
             var meta = changedEpoch || previous == nil ? SessionHistoryMetadata(epoch: epoch, sourceSeq: -1, modifiedAt: 0) : previous!
             for entry in incoming.entries.values { try storeEntry(entry, seq: seq, key: key, session: sessionId) }
+            for span in incoming.foldedSpans.values { try storeFoldedSpan(span, seq: seq, key: key, session: sessionId) }
+            try retireExpandedFoldedSpans(key: key, session: sessionId)
             try validateCycles(key: key, session: sessionId, changed: Array(incoming.entries.keys))
             if incoming.displayVersion != nil {
                 if activate, meta.window != incoming.windowStart { try execute("DELETE FROM display WHERE host=? AND session=? AND entry_id IS NULL", [.text(key), .text(sessionId)]) }
@@ -579,11 +659,76 @@ private final class SessionHistoryDatabase {
                     graph.display[id] = stored.0; graph.displayVersions[id] = stored.1; committedDisplay[id] = stored.0
                 }
             }
+            for anchorId in incoming.foldedSpans.keys {
+                if let stored = try foldedSpan(key: key, sessionId: sessionId, anchorId: anchorId) {
+                    graph.foldedSpans[anchorId] = stored.0; graph.foldedSpanVersions[anchorId] = stored.1
+                }
+            }
             let committedTimings = try timings.compactMap { value in try timing(key: key, session: sessionId, id: value.turnId)?.0 }
             try beforeCommit()
             committedPage = (pageKey, page)
             return SessionHistoryCommit(graph: graph, page: page, committedEntries: committed, committedDisplay: committedDisplay,
                 turnTimings: committedTimings, epochChanged: changedEpoch, displayChanged: changedDisplay)
+        } catch { invalidateReadCaches(); try? execute("ROLLBACK"); throw error }
+    }
+    func ingestProcessPage(key: String, sessionId: String, object: [String: Any], beforeCommit: () throws -> Void) throws -> (entries: [CachedSessionGraph.Entry], display: [String: CachedSessionGraph.Display], timings: [SessionTurnTiming], remainingSpan: SessionFoldedProcessSpan?) {
+        guard let anchorEntryId = object["anchorEntryId"] as? String, !anchorEntryId.isEmpty else {
+            throw SessionHistoryError.invalid(L10n.tr("步骤锚点无效"))
+        }
+        let source = object["source"] as? [String: Any]
+        let epoch = source?["epoch"] as? String
+        let seq = sessionInteger(source?["seq"]) ?? 0
+        var remainingSpan: SessionFoldedProcessSpan? = nil
+        if let rawRem = object["remainingSpan"] as? [String: Any] {
+            let remData = try JSONSerialization.data(withJSONObject: rawRem)
+            remainingSpan = try decoder.decode(SessionFoldedProcessSpan.self, from: remData)
+        }
+        var syntheticObject = object
+        if let rawRem = object["remainingSpan"] as? [String: Any] {
+            syntheticObject["foldedSpans"] = [rawRem]
+        }
+        let incoming = try CachedSessionGraph(sessionId: sessionId).merging(syntheticObject, activate: false)
+        let timings = try (object["turnTimings"] as? [[String: Any]] ?? []).map { raw -> SessionTurnTiming in
+            let value = try decoder.decode(SessionTurnTiming.self, from: JSONSerialization.data(withJSONObject: raw))
+            guard value.valid else { throw SessionHistoryError.invalid(L10n.tr("回合计时格式无效")) }
+            return value
+        }
+        try execute("BEGIN IMMEDIATE")
+        do {
+            let previous = try metadata(key: key, sessionId: sessionId)
+            if let epoch, let prevEpoch = previous?.epoch, prevEpoch != epoch {
+                throw SessionHistoryError.invalid(L10n.tr("历史缓存代次已经改变"))
+            }
+            invalidateReadCaches()
+            for item in incoming.entries.values { try storeEntry(item, seq: seq, key: key, session: sessionId) }
+            if remainingSpan?.anchorEntryId != anchorEntryId {
+                try execute("DELETE FROM folded_spans WHERE host=? AND session=? AND anchor_id=?", [.text(key), .text(sessionId), .text(anchorEntryId)])
+            }
+            if let remainingSpan {
+                try storeFoldedSpan(remainingSpan, seq: seq, key: key, session: sessionId)
+            }
+            try retireExpandedFoldedSpans(key: key, session: sessionId)
+            try validateCycles(key: key, session: sessionId, changed: Array(incoming.entries.keys))
+            if incoming.displayVersion != nil {
+                for value in incoming.display.values where value.entryId != nil {
+                    try storeDisplay(value, seq: seq, key: key, session: sessionId)
+                }
+            }
+            for item in timings { try storeTiming(item, seq: seq, key: key, session: sessionId) }
+            let receivedOrder = (object["entries"] as? [[String: Any]] ?? []).compactMap { $0["entryId"] as? String }
+            var committedEntries: [CachedSessionGraph.Entry] = []
+            var seen: Set<String> = []
+            for id in receivedOrder where seen.insert(id).inserted {
+                if let stored = try entry(key: key, sessionId: sessionId, id: id) { committedEntries.append(stored.0) }
+            }
+            var committedDisplay: [String: CachedSessionGraph.Display] = [:]
+            for id in incoming.display.keys {
+                if let stored = try display(key: key, sessionId: sessionId, id: id) { committedDisplay[id] = stored.0 }
+            }
+            let committedTimings = try timings.compactMap { try timing(key: key, session: sessionId, id: $0.turnId)?.0 }
+            let storedRemaining = try remainingSpan.flatMap { try foldedSpan(key: key, sessionId: sessionId, anchorId: $0.anchorEntryId)?.0 }
+            try beforeCommit()
+            return (committedEntries, committedDisplay, committedTimings, storedRemaining)
         } catch { invalidateReadCaches(); try? execute("ROLLBACK"); throw error }
     }
     private func timing(key: String, session: String, id: String) throws -> (SessionTurnTiming, Int64)? {
@@ -599,8 +744,12 @@ private final class SessionHistoryDatabase {
         graph.windowStart = meta?.window; graph.displayVersion = meta?.displayVersion
         func result(_ entries: [CachedSessionGraph.Entry], _ status: SessionHistoryRangeStatus, _ hasOlder: Bool, _ complete: Bool) throws -> SessionHistoryPage {
             var timings: [SessionTurnTiming] = []
+            var seenTimingIds: Set<String> = []
             for entry in entries {
                 if let stored = try display(key: key, sessionId: sessionId, id: entry.entryId) { graph.display[entry.entryId] = stored.0; graph.displayVersions[entry.entryId] = stored.1 }
+                if let span = try foldedSpan(key: key, sessionId: sessionId, anchorId: entry.entryId) {
+                    graph.foldedSpans[entry.entryId] = span.0; graph.foldedSpanVersions[entry.entryId] = span.1
+                }
             }
             let heads = try query("SELECT id,body,seq FROM display WHERE host=? AND session=? AND entry_id IS NULL AND anchor='head' LIMIT 32", [.text(key), .text(sessionId)]) { row in
                 (text(row, 0)!, try decoder.decode(CachedSessionGraph.Display.self, from: blob(row, 1)), sqlite3_column_int64(row, 2))
@@ -611,7 +760,13 @@ private final class SessionHistoryDatabase {
                 let matching = try query("SELECT body FROM timings WHERE host=? AND session=? AND message_id=? LIMIT 8", [.text(key), .text(sessionId), .text(id)]) {
                     try decoder.decode(SessionTurnTiming.self, from: blob($0, 0))
                 }
-                timings.append(contentsOf: matching)
+                for item in matching where seenTimingIds.insert(item.turnId).inserted { timings.append(item) }
+            }
+            let foldedTurnIds = Set(graph.foldedSpans.values.flatMap { $0.turnIds ?? [] })
+            for tid in foldedTurnIds where !seenTimingIds.contains(tid) {
+                if let item = try timing(key: key, session: sessionId, id: tid)?.0, seenTimingIds.insert(item.turnId).inserted {
+                    timings.append(item)
+                }
             }
             var excluded: Set<String> = []
             if let window = meta?.window {
@@ -638,15 +793,29 @@ private final class SessionHistoryDatabase {
         if let before {
             guard try isDescendant(key: key, session: sessionId, child: leaf, ancestor: before),
                   let boundary = try entry(key: key, sessionId: sessionId, id: before)?.0 else { return try result([], .rangeStartNotFound, false, false) }
-            next = boundary.parentId
+            if let rawParent = boundary.parentId, try entry(key: key, sessionId: sessionId, id: rawParent) == nil,
+               let bridged = try foldedSpan(key: key, sessionId: sessionId, anchorId: before)?.0.parentEntryId {
+                next = bridged
+            } else {
+                next = boundary.parentId
+            }
         }
         var rows: [CachedSessionGraph.Entry] = [], visited: Set<String> = [], status: SessionHistoryRangeStatus = .complete
         var reachedAfter = after == nil
-        while let id = next, rows.count < min(500, limit) {
+        while var id = next, rows.count < min(500, limit) {
             if id == after { reachedAfter = true; next = nil; break }
             guard visited.insert(id).inserted else { status = .cycleDetected; break }
-            guard let stored = try entry(key: key, sessionId: sessionId, id: id) else { status = rows.isEmpty && before == nil ? .leafNotFound : .missingParent; break }
-            rows.append(stored.0); graph.entries[id] = stored.0; graph.entryVersions[id] = stored.1; next = stored.0.parentId
+            var stored = try entry(key: key, sessionId: sessionId, id: id)
+            if stored == nil, let prevId = rows.last?.entryId,
+               let bridged = try foldedSpan(key: key, sessionId: sessionId, anchorId: prevId)?.0.parentEntryId,
+               bridged != id {
+                if bridged == after { reachedAfter = true; next = nil; break }
+                guard visited.insert(bridged).inserted else { status = .cycleDetected; break }
+                id = bridged
+                stored = try entry(key: key, sessionId: sessionId, id: bridged)
+            }
+            guard let found = stored else { status = rows.isEmpty && before == nil ? .leafNotFound : .missingParent; break }
+            rows.append(found.0); graph.entries[id] = found.0; graph.entryVersions[id] = found.1; next = found.0.parentId
         }
         if next == after, after != nil { reachedAfter = true; next = nil }
         if status == .complete, next != nil { status = .olderAvailable }
@@ -661,7 +830,8 @@ private final class SessionHistoryDatabase {
         // Every recursive step is written `<recursive set> CROSS JOIN entries` so SQLite keeps
         // that order and fetches each parent by primary key; left to the planner it scanned the
         // whole session through entry_parents on every step (quadratic in the session length).
-        let cte = "WITH RECURSIVE path(id,parent) AS (SELECT id,parent FROM entry_edges WHERE host=? AND session=? AND id=? UNION SELECT e.id,e.parent FROM path p CROSS JOIN entry_edges e ON e.host=? AND e.session=? AND e.id=p.parent), excluded(id,parent) AS (SELECT e.id,e.parent FROM entry_edges e WHERE e.host=? AND e.session=? AND e.id=(SELECT parent FROM entry_edges WHERE host=? AND session=? AND id=?) UNION SELECT e.id,e.parent FROM excluded x CROSS JOIN entry_edges e ON e.host=? AND e.session=? AND e.id=x.parent) "
+        let ep = Self.effectiveParentSelect
+        let cte = "WITH RECURSIVE path(id,parent) AS (SELECT e.id,\(ep) FROM entry_edges e WHERE e.host=? AND e.session=? AND e.id=? UNION SELECT e.id,\(ep) FROM path p CROSS JOIN entry_edges e ON e.host=? AND e.session=? AND e.id=p.parent), excluded(id,parent) AS (SELECT e.id,\(ep) FROM entry_edges e WHERE e.host=? AND e.session=? AND e.id=(SELECT \(ep) FROM entry_edges e WHERE e.host=? AND e.session=? AND e.id=?) UNION SELECT e.id,\(ep) FROM excluded x CROSS JOIN entry_edges e ON e.host=? AND e.session=? AND e.id=x.parent) "
         let bindings: [HistorySQLValue] = [.text(key), .text(session), .text(leaf), .text(key), .text(session), .text(key), .text(session), .text(key), .text(session), window.map(HistorySQLValue.text) ?? .null, .text(key), .text(session)]
         let missing = try query(cte + "SELECT p.parent FROM path p WHERE p.parent IS NOT NULL AND NOT EXISTS(SELECT 1 FROM entry_edges e WHERE e.host=? AND e.session=? AND e.id=p.parent) LIMIT 1", bindings + [.text(key), .text(session)]) { text($0, 0)! }.first
         if let missing {
@@ -684,12 +854,13 @@ private final class SessionHistoryDatabase {
     /// Canonical holes use canonical coverage because compaction legitimately omits display
     /// rows before its window; after the chain connects, display holes use stricter coverage.
     private func continuousLeaf(key: String, session: String, window: String?, requireDisplay: Bool) throws -> String? {
+        let ep = Self.effectiveParentSelect
         let sql = """
             WITH RECURSIVE excluded(id,parent) AS (
-                SELECT id,parent FROM entry_edges WHERE host=? AND session=? AND id=(SELECT parent FROM entry_edges WHERE host=? AND session=? AND id=?)
-                UNION SELECT e.id,e.parent FROM excluded x CROSS JOIN entry_edges e ON e.host=? AND e.session=? AND e.id=x.parent
+                SELECT e.id,\(ep) FROM entry_edges e WHERE e.host=? AND e.session=? AND e.id=(SELECT \(ep) FROM entry_edges e WHERE e.host=? AND e.session=? AND e.id=?)
+                UNION SELECT e.id,\(ep) FROM excluded x CROSS JOIN entry_edges e ON e.host=? AND e.session=? AND e.id=x.parent
             ), available(id,parent,seq) AS (
-                SELECT e.id,e.parent,e.seq FROM entry_edges e WHERE e.host=? AND e.session=? AND
+                SELECT e.id,\(ep),e.seq FROM entry_edges e WHERE e.host=? AND e.session=? AND
                     (?=0 OR EXISTS(SELECT 1 FROM display d WHERE d.host=e.host AND d.session=e.session AND d.entry_id=e.id)
                         OR EXISTS(SELECT 1 FROM excluded x WHERE x.id=e.id))
             ), continuous(id,depth,seq) AS (
@@ -719,10 +890,11 @@ private final class SessionHistoryDatabase {
             let values = Array(repeating: "(?)", count: batch.count).joined(separator: ",")
             try execute("INSERT INTO temp.display_filter_candidates(id) VALUES " + values, batch.map(HistorySQLValue.text), cacheable: false)
         }
+        let ep = Self.effectiveParentSelect
         let sql = """
             WITH RECURSIVE excluded(id,parent) AS (
-                SELECT id,parent FROM entry_edges WHERE host=? AND session=? AND id=(SELECT parent FROM entry_edges WHERE host=? AND session=? AND id=?)
-                UNION SELECT e.id,e.parent FROM excluded x CROSS JOIN entry_edges e ON e.host=? AND e.session=? AND e.id=x.parent
+                SELECT e.id,\(ep) FROM entry_edges e WHERE e.host=? AND e.session=? AND e.id=(SELECT \(ep) FROM entry_edges e WHERE e.host=? AND e.session=? AND e.id=?)
+                UNION SELECT e.id,\(ep) FROM excluded x CROSS JOIN entry_edges e ON e.host=? AND e.session=? AND e.id=x.parent
             ) SELECT x.id FROM excluded x JOIN temp.display_filter_candidates c ON c.id=x.id
             """
         let excluded = Set(try query(sql, [.text(key), .text(session), .text(key), .text(session), .text(window), .text(key), .text(session)]) { text($0, 0)! })
@@ -737,7 +909,7 @@ private final class SessionHistoryDatabase {
     }
     func branches(key: String, sessionId: String, limit: Int) throws -> [SessionHistoryBranch] {
         try readTransaction {
-            let leaves = try query("SELECT e.id,e.body FROM entries e WHERE e.host=? AND e.session=? AND NOT EXISTS(SELECT 1 FROM entry_edges child WHERE child.host=e.host AND child.session=e.session AND child.parent=e.id) ORDER BY e.seq DESC,e.id LIMIT ?",
+            let leaves = try query("SELECT e.id,e.body FROM entries e WHERE e.host=? AND e.session=? AND NOT EXISTS(SELECT 1 FROM entry_edges child WHERE child.host=e.host AND child.session=e.session AND child.parent=e.id) AND NOT EXISTS(SELECT 1 FROM folded_spans f WHERE f.host=e.host AND f.session=e.session AND f.parent_id=e.id) ORDER BY e.seq DESC,e.id LIMIT ?",
                 [.text(key), .text(sessionId), .integer(Int64(min(500, max(1, limit))))]) { row in
                     (text(row, 0)!, try decoder.decode(CachedSessionGraph.Entry.self, from: blob(row, 1)))
                 }
@@ -748,7 +920,7 @@ private final class SessionHistoryDatabase {
     func touch(key: String, session: String) throws {
         try execute("INSERT OR REPLACE INTO history_access SELECT host,session FROM sessions WHERE host=? AND session=?", [.text(key), .text(session)])
     }
-    private static let tables = ["entries", "entry_edges", "display", "timings", "sessions", "retired_epochs", "history_access"]
+    private static let tables = ["entries", "entry_edges", "display", "timings", "folded_spans", "sessions", "retired_epochs", "history_access"]
     func removeSession(key: String, session: String) throws {
         invalidateReadCaches()
         for table in Self.tables {

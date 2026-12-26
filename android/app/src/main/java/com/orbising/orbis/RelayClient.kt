@@ -948,6 +948,7 @@ class RelayClient internal constructor(
         knownState: SessionAppliedState? = null,
         commandId: String = UUID.randomUUID().toString(),
         historyPrefetch: SessionHistoryPrefetch? = null,
+        processFold: String? = null,
     ): String? = sendCommand(runtimeId, buildJsonObject {
         put("type", "session.sync")
         put("sessionId", sessionId)
@@ -957,6 +958,7 @@ class RelayClient internal constructor(
         beforeEntryId?.let { put("beforeEntryId", it) }
         maxEntries?.let { put("maxEntries", it) }
         range?.let { put("range", it) }
+        processFold?.let { put("processFold", it) }
         historyPrefetch?.let { budget -> put("historyWindow", buildJsonObject {
             put("format", "v1"); put("maxBytes", budget.nextMaxBytes); put("maxDeliveries", budget.maxAttempts)
         }) }
@@ -966,6 +968,24 @@ class RelayClient internal constructor(
             put("head", buildJsonObject { put("leafId", known.head.leafId?.let(::JsonPrimitive) ?: kotlinx.serialization.json.JsonNull) })
         }) }
     }, commandId)
+
+    fun readSessionProcess(
+        runtimeId: String,
+        sessionId: String,
+        requestId: String,
+        anchorEntryId: String,
+        firstEntryId: String,
+        targetLeafId: String? = null,
+        maxEntries: Int = 120,
+    ): String? = sendCommand(runtimeId, buildJsonObject {
+        put("type", "session.process.read")
+        put("requestId", requestId)
+        put("sessionId", sessionId)
+        put("anchorEntryId", anchorEntryId)
+        put("firstEntryId", firstEntryId)
+        targetLeafId?.let { put("targetLeafId", it) }
+        put("maxEntries", maxEntries)
+    }, commandId = requestId)
 
     fun sendUserMessage(
         runtimeId: String,

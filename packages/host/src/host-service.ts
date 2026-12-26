@@ -741,6 +741,7 @@ export class HostService {
 
   #markRuntimeOffline(runtimeId: string, reason: string): void {
     this.#sessionSync.runtimeOffline(runtimeId);
+    this.#failProcessReadsForRuntime(runtimeId, "runtime_offline");
     this.#workerControls.invalidate(runtimeId);
     this.#commandOwners.offline(runtimeId, reason);
     this.#toolInventory.closeRuntime(runtimeId);
@@ -1069,6 +1070,15 @@ export class HostService {
   readonly #multiAgentSubscriptions: MultiAgentSubscriptionManager;
   readonly #subscriptionAutoSwitch: SubscriptionAutoSwitchController;
   readonly #recentRuntimeErrors = new Map<string, { text: string; code?: string; at: number }>();
+  readonly #processReads = new Map<string, {
+    opId: string;
+    deviceId: string;
+    runtimeId: string;
+    scopeKey: string;
+    link: DeviceLink;
+    request: Extract<import("@orbis/protocol").RuntimeCommand, { type: "session.process.read" }>;
+    timer: NodeJS.Timeout;
+  }>();
   #desktopLedgerWrite: Promise<void> = Promise.resolve();
 
   private constructor(
@@ -2743,6 +2753,7 @@ export class HostService {
     this.#agentStateSubscriptions.clearDevice(deviceId);
     this.#compactStateSubscriptions.clearDevice(deviceId);
     this.#sessionSync.clearDevice(deviceId);
+    this.#clearProcessReadsForDevice(deviceId);
     this.#dropPendingLivePatches(deviceId);
     if (this.#historyInterests.has(deviceId)) {
       const current = this.#historyInterests.get(deviceId);
@@ -6264,6 +6275,7 @@ export class HostService {
       if (!this.#managedPolicy) this.#stopClaudeBridge();
       await this.#desktopLedgerWrite;
       this.#sessionSync.close();
+      this.#closeProcessReads();
       this.#agentStateSubscriptions.close();
       this.#compactStateSubscriptions.close(); this.#compactState.close();
       this.#pairing.close();
@@ -6383,6 +6395,7 @@ export class HostService {
     this.#uploads.releaseDevice(deviceId, "artifact_transport_disconnected");
     this.#uploads.forgetImportAttachments(deviceId);
     this.#sessionSync.clearDevice(deviceId);
+    this.#clearProcessReadsForDevice(deviceId);
     this.#notifications.releaseDevice(deviceId);
     this.#deviceViewFacts.forget(deviceId);
     this.#messageFileReferences.releaseDevice(deviceId);
@@ -6662,7 +6675,7 @@ export class HostService {
     if (message.type === "session.history.capabilities.request") {
       if (!this.#historyInterests.has(deviceId)) this.#historyInterests.set(deviceId, undefined);
       this.#sendToDevice(deviceId, { type: "session.history.capabilities", protocolVersion: PROTOCOL_VERSION,
-        requestId: message.requestId, format: "v1", maxPageBytes: 65536 });
+        requestId: message.requestId, format: "v1", maxPageBytes: 65536, processFold: "v1" });
       return;
     }
     if (message.type === "session.history.interest") {
@@ -7306,6 +7319,11 @@ export class HostService {
       void this.#readSessionEntry(deviceId, runtimeId, command);
       return;
     }
+    // ADR-0137：按需展开已折叠的过程片段，仅在请求设备独立通道回送，不经过 top-of-chat 历史队列。
+    if (command.type === "session.process.read") {
+      this.#readSessionProcessPage(deviceId, runtimeId, command);
+      return;
+    }
     this.#dispatchRuntimeInput(deviceId, runtimeId, commandId, command);
   }
 
@@ -7343,6 +7361,130 @@ export class HostService {
       current?.kind === "agent" && agentKeyId(current.key) === agentKeyId(scope.key) ? event : {
         type: "session.entry.result", requestId: command.requestId, entryId: command.entryId, error: "session_mismatch",
       }));
+  }
+
+  #sendProcessPageError(
+    deviceId: string,
+    runtimeId: string,
+    request: Extract<import("@orbis/protocol").RuntimeCommand, { type: "session.process.read" }>,
+    error: string,
+  ): void {
+    this.#sendToDevice(deviceId, this.#runtimeEventMessage(runtimeId, {
+      type: "session.process.page",
+      requestId: request.requestId,
+      sessionId: request.sessionId,
+      anchorEntryId: request.anchorEntryId,
+      firstEntryId: request.firstEntryId,
+      entries: [],
+      turnTimings: [],
+      complete: false,
+      error,
+    }));
+  }
+
+  #clearProcessReadsForDevice(deviceId: string): void {
+    for (const [opId, pending] of this.#processReads) {
+      if (pending.deviceId !== deviceId) continue;
+      clearTimeout(pending.timer);
+      this.#processReads.delete(opId);
+    }
+  }
+
+  #failProcessReadsForRuntime(runtimeId: string, error: string): void {
+    for (const [opId, pending] of this.#processReads) {
+      if (pending.runtimeId !== runtimeId) continue;
+      clearTimeout(pending.timer);
+      this.#processReads.delete(opId);
+      if (!this.#serviceClosed && this.#links.get(pending.deviceId) === pending.link && pending.link.active) {
+        this.#sendProcessPageError(pending.deviceId, runtimeId, pending.request, error);
+      }
+    }
+  }
+
+  #closeProcessReads(): void {
+    for (const pending of this.#processReads.values()) clearTimeout(pending.timer);
+    this.#processReads.clear();
+  }
+
+  #readSessionProcessPage(
+    deviceId: string,
+    runtimeId: string,
+    command: Extract<import("@orbis/protocol").RuntimeCommand, { type: "session.process.read" }>,
+  ): void {
+    const link = this.#links.get(deviceId);
+    if (this.#serviceClosed || !link?.active) return;
+    if (!this.#allowsDeviceRuntime(deviceId, runtimeId)) {
+      this.#sendProcessPageError(deviceId, runtimeId, command, "agent_feature_required");
+      return;
+    }
+    const scope = this.#agentFacts.scopeOf(runtimeId);
+    if (scope?.kind !== "agent" || scope.key.sessionId !== command.sessionId) {
+      this.#sendProcessPageError(deviceId, runtimeId, command, "session_mismatch");
+      return;
+    }
+    let deviceInFlight = 0;
+    for (const pending of this.#processReads.values()) {
+      if (pending.deviceId === deviceId) {
+        if (pending.request.requestId === command.requestId) return;
+        deviceInFlight += 1;
+      }
+    }
+    if (deviceInFlight >= 16 || this.#processReads.size >= 64) {
+      this.#sendProcessPageError(deviceId, runtimeId, command, "host_busy");
+      return;
+    }
+    const opId = `host-process:${randomUUID()}`;
+    const scopeIdentity = agentKeyId(scope.key);
+    const timer = setTimeout(() => {
+      const pending = this.#processReads.get(opId);
+      if (!pending) return;
+      this.#processReads.delete(opId);
+      if (!this.#serviceClosed && this.#links.get(pending.deviceId) === pending.link && pending.link.active) {
+        this.#sendProcessPageError(pending.deviceId, pending.runtimeId, pending.request, "timeout");
+      }
+    }, 15_000);
+    timer.unref?.();
+    this.#processReads.set(opId, {
+      opId,
+      deviceId,
+      runtimeId,
+      scopeKey: scopeIdentity,
+      link,
+      request: command,
+      timer,
+    });
+    const syncCommand: Extract<import("@orbis/protocol").RuntimeCommand, { type: "session.sync" }> = {
+      type: "session.sync",
+      sessionId: command.sessionId,
+      syncId: opId,
+      range: "history",
+      beforeEntryId: command.anchorEntryId,
+      stopAtEntryId: command.firstEntryId,
+      maxEntries: command.maxEntries ?? 120,
+      processFold: "expand",
+      ...(command.targetLeafId === undefined ? {} : { targetLeafId: command.targetLeafId }),
+    };
+    const backend = this.#botBackend?.isReady() && this.#botBackend.ownsRuntime(runtimeId)
+      ? this.#botBackend
+      : this.#backends.find(candidate => candidate.isReady() && candidate.ownsRuntime(runtimeId));
+    const result = backend ? backend.dispatchCommand(runtimeId, opId, syncCommand) : "offline";
+    if (result !== "handled") {
+      const pending = this.#processReads.get(opId);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.#processReads.delete(opId);
+        this.#sendProcessPageError(
+          deviceId,
+          runtimeId,
+          command,
+          result === "offline"
+            ? (this.#loopback?.runtimes.some(rt => rt.runtimeId === runtimeId) && !this.#loopback.supportsProcessFold(runtimeId)
+              ? "process_fold_unsupported"
+              : "runtime_offline")
+            : "process_fold_unsupported",
+        );
+      }
+    }
   }
 
   #dispatchRuntimeInput(deviceId: string, runtimeId: string, commandId: string, command: import("@orbis/protocol").RuntimeCommand,
@@ -8507,6 +8649,7 @@ export class HostService {
     this.#agentStateSubscriptions.clearDevice(deviceId);
     this.#compactStateSubscriptions.clearDevice(deviceId);
     this.#sessionSync.clearDevice(deviceId);
+    this.#clearProcessReadsForDevice(deviceId);
     this.#dropPendingLivePatches(deviceId);
     this.#bootstrapChats.delete(deviceId);
     this.#historyInterests.delete(deviceId);
@@ -8564,6 +8707,7 @@ export class HostService {
       this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
       this.#sessionP2pManager.handleDeviceDisconnected(deviceId);
       this.#sessionSync.clearDevice(deviceId);
+      this.#clearProcessReadsForDevice(deviceId);
       this.#dropPendingLivePatches(deviceId);
       return;
     }
@@ -8727,7 +8871,61 @@ export class HostService {
       if (displaced) this.#markRuntimeOffline(displaced.runtimeId, "replaced_by_new_runtime");
     }
     if (event.type === "session.snapshot") {
+      if (event.syncId?.startsWith("host-process:")) {
+        const pending = this.#processReads.get(event.syncId);
+        if (pending && pending.runtimeId === runtimeId) {
+          clearTimeout(pending.timer);
+          this.#processReads.delete(event.syncId);
+          if (!this.#serviceClosed && this.#links.get(pending.deviceId) === pending.link && pending.link.active) {
+            const current = this.#agentFacts.scopeOf(runtimeId);
+            if (current?.kind !== "agent" || agentKeyId(current.key) !== pending.scopeKey || event.sessionId !== pending.request.sessionId) {
+              this.#sendProcessPageError(pending.deviceId, runtimeId, pending.request, "session_mismatch");
+            } else if (event.rangeStatus !== undefined && event.rangeStatus !== "complete" && event.rangeStatus !== "older_available") {
+              this.#sendProcessPageError(pending.deviceId, runtimeId, pending.request, event.rangeStatus);
+            } else {
+              const remainingSpan = event.foldedSpans?.[0];
+              const complete = remainingSpan === undefined && event.complete !== false;
+              this.#sendToDevice(pending.deviceId, this.#runtimeEventMessage(runtimeId, {
+                type: "session.process.page",
+                requestId: pending.request.requestId,
+                sessionId: event.sessionId,
+                anchorEntryId: pending.request.anchorEntryId,
+                firstEntryId: pending.request.firstEntryId,
+                entries: event.entries,
+                ...(event.display === undefined ? {} : { display: event.display }),
+                turnTimings: event.turnTimings ?? [],
+                ...(event.source === undefined ? {} : { source: event.source }),
+                complete,
+                ...(remainingSpan === undefined ? {} : { remainingSpan }),
+              }));
+            }
+          }
+        }
+        return;
+      }
       this.#sessionSync.handleEvent(runtimeId, event, event.range === "preview" && this.#isCurrentCodexSource(runtimeId, event, codex));
+      return;
+    }
+    if (event.type === "command.result" && event.commandId.startsWith("host-process:")) {
+      const pending = this.#processReads.get(event.commandId);
+      if (pending && pending.runtimeId === runtimeId && !event.ok) {
+        clearTimeout(pending.timer);
+        this.#processReads.delete(event.commandId);
+        if (!this.#serviceClosed && this.#links.get(pending.deviceId) === pending.link && pending.link.active) {
+          this.#sendProcessPageError(pending.deviceId, runtimeId, pending.request, event.error ?? "sync_failed");
+        }
+      }
+      return;
+    }
+    if (event.type === "runtime.error" && event.commandId?.startsWith("host-process:")) {
+      const pending = this.#processReads.get(event.commandId);
+      if (pending && pending.runtimeId === runtimeId) {
+        clearTimeout(pending.timer);
+        this.#processReads.delete(event.commandId);
+        if (!this.#serviceClosed && this.#links.get(pending.deviceId) === pending.link && pending.link.active) {
+          this.#sendProcessPageError(pending.deviceId, runtimeId, pending.request, event.message || "runtime_error");
+        }
+      }
       return;
     }
     if (event.type === "session.patch") {

@@ -693,4 +693,74 @@ struct UnifiedChatCardTests {
         let retiredAliasRow = try! #require(retiredAliasPub.transcript.rows.last)
         #expect(groupTurnTiming(retiredAliasPub.transcript.timingsByRow[retiredAliasRow.id] ?? [])?.durationMs == 2_000)
     }
+
+    @Test func foldedProcessSummaryCoalescesWithBookendToolsAggregatesBreakdownAndHidesCleanly() async throws {
+        let span = SessionFoldedProcessSpan(
+            anchorEntryId: "p5-res",
+            firstEntryId: "p1-res",
+            parentEntryId: "p1-call",
+            entryCount: 8,
+            toolCount: 3,
+            thinkingCount: 2,
+            failed: true,
+            durationMs: 1_800,
+            breakdown: [
+                SessionFoldedProcessBreakdownItem(category: "read", count: 2),
+                SessionFoldedProcessBreakdownItem(category: "command", count: 1),
+            ],
+            turnIds: ["turn-folded"]
+        )
+        let messages: [ChatMessage] = [
+            ChatMessage(messageId: "u1", role: "user", content: [ChatContent(type: "text", text: "排查编译问题", toolName: nil, artifact: nil)], timestamp: 10, isError: nil),
+            ChatMessage(messageId: "p1-call", role: "assistant", content: [ChatContent(type: "tool_call", text: nil, toolName: "read_file", artifact: nil, toolCallId: "tc-1")], timestamp: 20, isError: nil),
+            foldedProcessChatMessage(span, timestamp: 90),
+            ChatMessage(messageId: "p5-call-visible", role: "assistant", content: [ChatContent(type: "tool_call", text: nil, toolName: "bash", artifact: nil, toolCallId: "tc-5")], timestamp: 95, isError: nil),
+            ChatMessage(messageId: "a1", role: "assistant", content: [ChatContent(type: "text", text: "定位完成并修复。", toolName: nil, artifact: nil)], timestamp: 100, isError: nil),
+        ]
+        let timing = SessionTurnTiming(turnId: "turn-folded", startedAt: 20, durationMs: 2_400, turnIndex: nil, messageId: "p3-omitted", outcome: "completed")
+        let worker = ChatTranscriptWorker()
+        let shownPub = await worker.publish(
+            identity: "h|rt-fold|s-fold|0|1",
+            input: ChatPublicationInput(messages: messages, timings: ["turn-folded": timing], showToolOutput: true)
+        )
+        let assistantRows = shownPub.transcript.rows.filter { !$0.isUser }
+        #expect(assistantRows.count == 1)
+        let row = assistantRows[0]
+        #expect(groupTurnTiming(shownPub.transcript.timingsByRow[row.id] ?? [])?.durationMs == 2_400)
+
+        let segments = assistantCardSegments(row.messages)
+        #expect(segments.count == 2)
+        guard case .process(_, let items) = segments[0] else {
+            Issue.record("Expected leading process segment")
+            return
+        }
+        #expect(items.count == 3)
+        if case .folded(_, let gotSpan) = items[1] {
+            #expect(gotSpan == span)
+        } else {
+            Issue.record("Expected middle process item to be .folded")
+        }
+        let visibleTools = items.compactMap { item -> ChatCardTool? in
+            if case .tool(let call) = item { return call }
+            return nil
+        }
+        let foldedSpans = items.compactMap { item -> SessionFoldedProcessSpan? in
+            if case .folded(_, let s) = item { return s }
+            return nil
+        }
+        #expect(visibleTools.count + foldedSpans.reduce(0) { $0 + $1.toolCount } == 5)
+        let descriptors = visibleTools.map { describeChatTool(rawName: $0.block.toolName) }
+        let breakdownText = summarizeChatToolBreakdown(descriptors, foldedSpans: foldedSpans)
+        #expect(breakdownText.contains("3") && breakdownText.contains("2"))
+
+        // Hiding tool output omits process_summary alongside tools & thinking while preserving prose:
+        let hiddenPub = await worker.publish(
+            identity: "h|rt-fold|s-fold|0|0",
+            input: ChatPublicationInput(messages: messages, timings: ["turn-folded": timing], showToolOutput: false)
+        )
+        let hiddenAssistant = hiddenPub.transcript.rows.filter { !$0.isUser }
+        #expect(hiddenAssistant.count == 1)
+        #expect(hiddenAssistant[0].messages.flatMap(\.content).compactMap(\.text) == ["定位完成并修复。"])
+        #expect(assistantCardContent(hiddenAssistant[0].messages).tools.isEmpty)
+    }
 }

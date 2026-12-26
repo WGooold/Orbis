@@ -144,6 +144,16 @@ internal class ChatPresentationWorker {
         val timingsByMessage = timings.values
             .filter { it.messageId != null }
             .groupBy { requireNotNull(it.messageId) }
+            .toMutableMap()
+        for (msg in base) {
+            val spanTurns = msg.content.mapNotNull { it.foldedProcess }.flatMap { it.turnIds.orEmpty() }
+            if (spanTurns.isNotEmpty()) {
+                val matched = spanTurns.mapNotNull(timings::get)
+                if (matched.isNotEmpty()) {
+                    timingsByMessage[msg.messageId] = (timingsByMessage[msg.messageId].orEmpty() + matched).distinctBy(TurnTiming::turnId)
+                }
+            }
+        }
         val byMessage = timingsByMessage.mapValues { (_, list) ->
             list.maxWith(compareBy<TurnTiming> { it.durationMs == null }.thenBy { it.startedAt })
         }

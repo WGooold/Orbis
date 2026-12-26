@@ -744,6 +744,8 @@ final class HostConnection: ObservableObject {
     private var aggregatedVoiceWorkspace = OrbisVoiceWorkspaceContext.empty
     private var lastVoiceWorkspaceFetchAt: [String: CFAbsoluteTime] = [:]
     @Published private(set) var entryPreview: EntryPreview?
+    @Published private(set) var expandingProcessAnchors: [String: Set<String>] = [:]
+    @Published private(set) var processExpandErrors: [String: [String: String]] = [:]
     @Published private(set) var historyRevision = 0
     @Published private(set) var interactions: [String: [InteractionRequest]] = [:] { didSet { homeInputRevision &+= 1 } }
     /// 回答结算后在原位短暂显示的结果（约 2.5 秒，V16）：runtimeId → 结果。
@@ -1713,6 +1715,16 @@ final class HostConnection: ObservableObject {
     private var automaticHistoryProgress: [String: SessionHistoryPrefetch] = [:]
     private var historyWindowRequestId: String?
     private var historyWindowSupported = false
+    private var processFoldSupported = false
+    private struct PendingProcessExpand {
+        let runtimeId: String
+        let sessionId: String
+        let anchorEntryId: String
+        let firstEntryId: String
+        let generation: UUID
+        let timeout: Task<Void, Never>
+    }
+    private var pendingProcessExpands: [String: PendingProcessExpand] = [:]
     private var historyWindowVisible = false
     private var historyInterest = HistoryWindowInterest()
     private var historyReconcileSchedules: [String: ReadReconcileSchedule] = [:]
@@ -2585,6 +2597,7 @@ final class HostConnection: ObservableObject {
         seedCachedHistory(runtime)
         let syncId = UUID().uuidString, commandId = "session-sync:" + UUID().uuidString
         var command: [String: Any] = ["type": "session.sync", "sessionId": sessionId, "syncId": syncId, "range": "preview", "maxEntries": 30]
+        if processFoldSupported { command["processFold"] = "fold" }
         let loadedProjection = graphs[runtime.directorySessionId ?? sessionId]?.displayVersion
         let known = loadedProjection == nil || expectedMessageDisplayVersion == nil || loadedProjection == expectedMessageDisplayVersion
             ? appliedBaselines[runtime.runtimeId] : nil
@@ -2762,6 +2775,7 @@ final class HostConnection: ObservableObject {
         }
         var body: [String: Any] = ["type": "session.sync", "sessionId": sessionId, "syncId": sync,
                                   "range": "history", "beforeEntryId": boundary, "maxEntries": prefetch?.nextMaxEntries ?? 30]
+        if processFoldSupported { body["processFold"] = "fold" }
         if let leaf { body["targetLeafId"] = leaf }
         if let prefetch { body["historyWindow"] = ["format": "v1", "maxBytes": prefetch.nextMaxBytes,
             "maxDeliveries": prefetch.maxAttempts] }
@@ -4810,6 +4824,15 @@ final class HostConnection: ObservableObject {
             }
             owned = true
         }
+        if let cid = commandId ?? requestId, let pending = pendingProcessExpands.removeValue(forKey: cid) {
+            pending.timeout.cancel()
+            expandingProcessAnchors[pending.runtimeId]?.remove(pending.anchorEntryId)
+            if pending.generation == historyGeneration,
+               runtimes.first(where: { $0.runtimeId == pending.runtimeId })?.sessionId == pending.sessionId {
+                processExpandErrors[pending.runtimeId, default: [:]][pending.anchorEntryId] = FeedbackText.reason(reason)
+            }
+            owned = true
+        }
         return owned
     }
 
@@ -4862,6 +4885,7 @@ final class HostConnection: ObservableObject {
         if channel != nil, let requestId = historyWindowRequestId, message["requestId"] as? String == requestId {
             historyWindowSupported = type == "session.history.capabilities" && message["format"] as? String == "v1" &&
                 integer(message["maxPageBytes"]) == 65536
+            processFoldSupported = historyWindowSupported && message["processFold"] as? String == "v1"
             historyWindowRequestId = nil
             sendHistoryInterest()
             return
@@ -4995,6 +5019,10 @@ final class HostConnection: ObservableObject {
             if projectionChanged { openClawBackendAdvice = nil; hostState.invalidateBackendProjection() }
             let catalogWasConnected = hostState.connected
             historyWindowSupported = false
+            processFoldSupported = false
+            for pending in pendingProcessExpands.values { pending.timeout.cancel() }
+            pendingProcessExpands.removeAll()
+            expandingProcessAnchors.removeAll()
             historyInterest = HistoryWindowInterest()
             let capabilityRequest = connectionRequestId()
             historyWindowRequestId = capabilityRequest
@@ -5910,6 +5938,10 @@ final class HostConnection: ObservableObject {
             }
             return
         }
+        if type == "session.process.page" {
+            handleSessionProcessPage(event, runtimeId: runtimeId)
+            return
+        }
         if type == "runtime.metadata", let metadata = event["metadata"] as? [String: Any],
            let index = runtimes.firstIndex(where: { $0.runtimeId == runtimeId }) {
             let previous = runtimes[index]
@@ -5939,6 +5971,15 @@ final class HostConnection: ObservableObject {
         }
         if type == "runtime.error" || (type == "command.result" && event["ok"] as? Bool == false) {
             recordConnectionEvent(type + ": " + (event["error"] as? String ?? event["message"] as? String ?? ""))
+            if let commandId = event["commandId"] as? String, let pending = pendingProcessExpands.removeValue(forKey: commandId) {
+                pending.timeout.cancel()
+                expandingProcessAnchors[pending.runtimeId]?.remove(pending.anchorEntryId)
+                if pending.generation == historyGeneration,
+                   runtimes.first(where: { $0.runtimeId == pending.runtimeId })?.sessionId == pending.sessionId {
+                    processExpandErrors[pending.runtimeId, default: [:]][pending.anchorEntryId] = FeedbackText.reason(event["error"] as? String ?? event["message"] as? String ?? L10n.tr("步骤读取请求发送失败，请重试"))
+                }
+                return
+            }
             if let commandId = event["commandId"] as? String, let syncId = pendingSyncs.first(where: { $0.value.commandId == commandId && $0.value.runtimeId == runtimeId })?.key {
                 let pending = pendingSyncs[syncId]; finishSync(syncId, readPhase: .failed)
                 if pending?.range == "history" {
@@ -6135,10 +6176,23 @@ final class HostConnection: ObservableObject {
                 rejectSnapshot(syncId, runtimeId: runtimeId, message: L10n.tr("历史范围未推进，请重试。"))
                 return
             }
+            let foldedParents: [String: String] = Dictionary(
+                (event["foldedSpans"] as? [[String: Any]] ?? []).compactMap { raw in
+                    guard let anchor = raw["anchorEntryId"] as? String, let p = raw["parentEntryId"] as? String else { return nil }
+                    return (anchor, p)
+                },
+                uniquingKeysWith: { _, last in last }
+            )
             var parent: String?
             var connected = true
             for (index, row) in entries.enumerated() {
-                if index > 0, row["parentId"] as? String != parent { connected = false }
+                if index > 0 {
+                    let rowId = row["entryId"] as? String
+                    let rowParent = row["parentId"] as? String
+                    if rowParent != parent && (rowId.flatMap { foldedParents[$0] } != parent) {
+                        connected = false
+                    }
+                }
                 parent = row["entryId"] as? String
             }
             guard let host = selectedHost, let boundary = pending.boundary,
@@ -6147,7 +6201,13 @@ final class HostConnection: ObservableObject {
                   generation == historyGeneration, recoverRead(syncId, runtime: runtime) else {
                 rejectSnapshot(syncId, runtimeId: runtimeId, message: L10n.tr("历史请求边界已经失效，请重试。")); return
             }
-            if parent != persistedBoundary.parentId { connected = false }
+            if parent != persistedBoundary.parentId {
+                let boundaryFoldedParent = try? await historyWorker.foldedSpan(host: host, sessionId: pending.sessionId,
+                    cacheId: runtime.codexCatalogId, anchorEntryId: boundary)?.parentEntryId
+                if boundaryFoldedParent == nil || parent != boundaryFoldedParent {
+                    connected = false
+                }
+            }
             guard connected else {
                 rejectSnapshot(syncId, runtimeId: runtimeId, message: L10n.tr("历史条目与请求边界不连续，请重试。"))
                 return
@@ -6270,6 +6330,173 @@ final class HostConnection: ObservableObject {
     func forgetEvictedHistory(_ evicted: [String: [String]]) {
         guard let host = selectedHost, let ids = evicted[hostKeyPrefix(host)] else { return }
         for id in ids { forgetCachedHistory(id) }
+    }
+
+    func expandFoldedProcessSpan(runtimeId: String, sessionId: String?, span: SessionFoldedProcessSpan) {
+        guard !runtimeId.isEmpty, let host = selectedHost else { return }
+        if expandingProcessAnchors[runtimeId]?.contains(span.anchorEntryId) == true { return }
+        let isOffline = selectedOfflineSession != nil && selectedRuntimeId == runtimeId
+        let runtime = isOffline ? nil : runtimes.first(where: { $0.runtimeId == runtimeId })
+        guard let resolvedSessionId = isOffline ? selectedOfflineSession?.sessionId : (runtime?.sessionId ?? sessionId) else { return }
+        let cacheId = runtime?.codexCatalogId
+        let storageId = runtime?.directorySessionId ?? resolvedSessionId
+        let generation = historyGeneration
+
+        expandingProcessAnchors[runtimeId, default: []].insert(span.anchorEntryId)
+        processExpandErrors[runtimeId]?[span.anchorEntryId] = nil
+
+        runAsyncTransaction { [weak self] in
+            guard let self else { return }
+            if let cached = try? await self.historyWorker.cachedFoldedRange(
+                host: host, sessionId: resolvedSessionId, cacheId: cacheId,
+                anchorEntryId: span.anchorEntryId, firstEntryId: span.firstEntryId
+            ), self.historyGeneration == generation {
+                self.applyExpandedProcessSlice(
+                    runtimeId: runtimeId, storageId: storageId, anchorEntryId: span.anchorEntryId,
+                    entries: cached.0, display: cached.1, timings: [], remainingSpan: nil
+                )
+                return
+            }
+            guard !isOffline, self.connection == .secured, self.historyGeneration == generation else {
+                self.expandingProcessAnchors[runtimeId]?.remove(span.anchorEntryId)
+                self.processExpandErrors[runtimeId, default: [:]][span.anchorEntryId] = L10n.tr("当前未连接电脑，无法加载未缓存步骤")
+                return
+            }
+            let requestId = UUID().uuidString
+            var command: [String: Any] = [
+                "type": "session.process.read",
+                "requestId": requestId,
+                "sessionId": resolvedSessionId,
+                "anchorEntryId": span.anchorEntryId,
+                "firstEntryId": span.firstEntryId,
+                "maxEntries": 120,
+            ]
+            if let leaf = self.sessionLeaves[runtimeId] ?? runtime?.sessionLeafId {
+                command["targetLeafId"] = leaf
+            }
+            let timeout = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                guard !Task.isCancelled, let self, let expired = self.pendingProcessExpands.removeValue(forKey: requestId) else { return }
+                self.expandingProcessAnchors[expired.runtimeId]?.remove(expired.anchorEntryId)
+                self.processExpandErrors[expired.runtimeId, default: [:]][expired.anchorEntryId] = L10n.tr("加载步骤超时，请重试")
+            }
+            self.pendingProcessExpands[requestId] = PendingProcessExpand(
+                runtimeId: runtimeId, sessionId: resolvedSessionId,
+                anchorEntryId: span.anchorEntryId, firstEntryId: span.firstEntryId,
+                generation: generation, timeout: timeout
+            )
+            if !self.sendCommand(runtimeId: runtimeId, commandId: requestId, command: command) {
+                timeout.cancel()
+                self.pendingProcessExpands.removeValue(forKey: requestId)
+                self.expandingProcessAnchors[runtimeId]?.remove(span.anchorEntryId)
+                self.processExpandErrors[runtimeId, default: [:]][span.anchorEntryId] = L10n.tr("步骤读取请求发送失败，请重试")
+            }
+        }
+    }
+
+    private func handleSessionProcessPage(_ event: [String: Any], runtimeId: String) {
+        guard let requestId = event["requestId"] as? String,
+              let pending = pendingProcessExpands.removeValue(forKey: requestId) else { return }
+        pending.timeout.cancel()
+        guard pending.runtimeId == runtimeId, pending.generation == historyGeneration,
+              event["sessionId"] as? String == pending.sessionId,
+              event["anchorEntryId"] as? String == pending.anchorEntryId else {
+            expandingProcessAnchors[pending.runtimeId]?.remove(pending.anchorEntryId)
+            return
+        }
+        if let err = event["error"] as? String, !err.isEmpty {
+            expandingProcessAnchors[runtimeId]?.remove(pending.anchorEntryId)
+            processExpandErrors[runtimeId, default: [:]][pending.anchorEntryId] = err
+            return
+        }
+        guard let host = selectedHost else {
+            expandingProcessAnchors[runtimeId]?.remove(pending.anchorEntryId)
+            return
+        }
+        let runtime = runtimes.first(where: { $0.runtimeId == runtimeId && $0.sessionId == pending.sessionId })
+        let cacheId = runtime?.codexCatalogId
+        let storageId = runtime?.directorySessionId ?? pending.sessionId
+        let generation = historyGeneration
+        let lease = historyWriteLeases[runtimeId] ?? SessionHistoryWriteLease()
+        historyWriteLeases[runtimeId] = lease
+        runAsyncTransaction { [weak self] in
+            guard let self else { return }
+            do {
+                let committed = try await self.historyWorker.ingestProcessPage(
+                    host: host, sessionId: pending.sessionId, cacheId: cacheId,
+                    event: event, generation: generation, lease: lease
+                )
+                guard self.historyGeneration == generation else { return }
+                self.applyExpandedProcessSlice(
+                    runtimeId: runtimeId, storageId: storageId, anchorEntryId: pending.anchorEntryId,
+                    entries: committed.entries, display: committed.display,
+                    timings: committed.timings, remainingSpan: committed.remainingSpan
+                )
+            } catch {
+                guard self.historyGeneration == generation else { return }
+                self.expandingProcessAnchors[runtimeId]?.remove(pending.anchorEntryId)
+                self.processExpandErrors[runtimeId, default: [:]][pending.anchorEntryId] = L10n.tr("步骤缓存写入失败")
+            }
+        }
+    }
+
+    private func applyExpandedProcessSlice(
+        runtimeId: String,
+        storageId: String,
+        anchorEntryId: String,
+        entries: [CachedSessionGraph.Entry],
+        display: [String: CachedSessionGraph.Display],
+        timings: [SessionTurnTiming],
+        remainingSpan: SessionFoldedProcessSpan?
+    ) {
+        var graph = graphs[storageId] ?? CachedSessionGraph(sessionId: storageId)
+        for item in entries { graph.entries[item.entryId] = item }
+        for (id, disp) in display { graph.display[id] = disp }
+        var spans = graph.foldedSpans
+        spans.removeValue(forKey: anchorEntryId)
+        if let remainingSpan { spans[remainingSpan.anchorEntryId] = remainingSpan }
+        graph.foldedSpans = spans.filter { id, _ in
+            guard let anchor = graph.entries[id], let rawParent = anchor.parentId else { return true }
+            return graph.entries[rawParent] == nil
+        }
+        graphs[storageId] = graph
+
+        for item in entries {
+            if let mid = display[item.entryId]?.message?.messageId {
+                displayMessageIds[runtimeId, default: [:]][item.entryId] = mid
+            }
+        }
+        for timing in timings {
+            timingsBySession[storageId, default: [:]][timing.turnId] = timing
+        }
+
+        let targetMsgId = foldedProcessMessageId(anchorEntryId)
+        let anchorTs = graph.display[anchorEntryId]?.message?.timestamp ?? 0
+        var inserted: [ChatMessage] = []
+        if let remainingSpan {
+            inserted.append(foldedProcessChatMessage(remainingSpan, timestamp: anchorTs))
+        }
+        let excluded = excludedDisplayEntries[storageId] ?? []
+        for item in entries where !excluded.contains(item.entryId) {
+            if let row = display[item.entryId] ?? graph.display[item.entryId], row.anchor != "head", let msg = row.message {
+                inserted.append(msg)
+            }
+        }
+        var current = conversations[runtimeId] ?? []
+        let existingIds = Set(current.lazy.filter { $0.messageId != targetMsgId }.map(\.messageId))
+        let dedup = inserted.filter { !existingIds.contains($0.messageId) }
+        if let idx = current.firstIndex(where: { $0.messageId == targetMsgId }) {
+            current.replaceSubrange(idx...idx, with: dedup)
+        } else {
+            let anchorMsgId = displayMessageIds[runtimeId]?[anchorEntryId] ?? anchorEntryId
+            if let anchorIdx = current.firstIndex(where: { $0.messageId == anchorMsgId || $0.messageId == anchorEntryId }) {
+                current.insert(contentsOf: dedup, at: anchorIdx)
+            }
+        }
+        conversations[runtimeId] = current
+        expandingProcessAnchors[runtimeId]?.remove(anchorEntryId)
+        processExpandErrors[runtimeId]?[anchorEntryId] = nil
+        publishMessages()
     }
 
     private func clearArchivedHistory(_ id: String, agentKind: String) {

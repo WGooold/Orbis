@@ -625,4 +625,62 @@ class UnifiedChatCardTest {
         assertEquals("entry-1", afterSnapshot.conversations.getValue("rt-bot").turnTimings["t1"]?.messageId)
         assertEquals("completed", afterSnapshot.conversations.getValue("rt-bot").turnTimings["t1"]?.outcome)
     }
+
+    @Test fun `ADR-0137 folded process summary coalesces with bookend tools aggregates exact breakdown and hides cleanly`() {
+        val span = SessionFoldedProcessSpan(
+            anchorEntryId = "p5-res",
+            firstEntryId = "p1-res",
+            parentEntryId = "p1-call",
+            entryCount = 8,
+            toolCount = 3,
+            thinkingCount = 2,
+            failed = true,
+            durationMs = 1800L,
+            breakdown = listOf(
+                SessionFoldedProcessBreakdownItem("read", 2),
+                SessionFoldedProcessBreakdownItem("command", 1),
+            ),
+            turnIds = listOf("turn-folded"),
+        )
+        val messages = listOf(
+            ChatMessage("u1", "user", listOf(RemoteContent("text", "排查编译问题")), 10L),
+            ChatMessage("p1-call", "assistant", listOf(RemoteContent("tool_call", toolCallId = "tc-1", toolName = "read_file")), 20L),
+            foldedProcessChatMessage(span, 90L),
+            ChatMessage("p5-call-visible", "assistant", listOf(RemoteContent("tool_call", toolCallId = "tc-5", toolName = "bash")), 95L),
+            ChatMessage("a1", "assistant", listOf(RemoteContent("text", "定位完成并修复。")), 100L),
+        )
+        val timings = mapOf("turn-folded" to TurnTiming("turn-folded", startedAt = 20L, durationMs = 2400L, messageId = "p3-omitted", outcome = "completed"))
+        val worker = ChatPresentationWorker()
+        val shown = worker.peekOrResolveImmediate(
+            ChatPresentationRequest(ChatPresentationIdentity("host", "rt-fold", "s-fold", 0), messages, timings, emptyMap(), emptyMap(), showToolOutput = true)
+        )
+        val assistantTurns = shown.items.filterIsInstance<ChatListItem.AssistantTurn>()
+        assertEquals(1, assistantTurns.size)
+        val turn = assistantTurns.single()
+        assertEquals(2400L, shown.cardTimingsByKey[turn.key]?.durationMs)
+
+        val segments = assistantCardSegments(turn.messages)
+        assertEquals(2, segments.size)
+        val proc = segments[0] as AssistantCardSegment.Process
+        assertEquals(3, proc.items.size)
+        assertTrue(proc.items[0] is ChatProcessItem.Tool)
+        assertEquals(span, (proc.items[1] as ChatProcessItem.Folded).span)
+        assertTrue(proc.items[2] is ChatProcessItem.Tool)
+
+        val visibleTools = proc.items.filterIsInstance<ChatProcessItem.Tool>()
+        val descriptors = visibleTools.map { describeChatTool(rawName = it.call.block.toolName) }
+        val foldedList = proc.items.filterIsInstance<ChatProcessItem.Folded>().map { it.span }
+        assertEquals(5, visibleTools.size + foldedList.sumOf { it.toolCount })
+        val summary = summarizeChatToolBreakdown(descriptors, foldedList)
+        assertTrue("Expected 3 reads and 2 commands in '$summary'", summary.contains("3") && summary.contains("2"))
+
+        // showToolOutput = false hides folded process summaries alongside tools and thinking while keeping prose + timing:
+        val hidden = worker.peekOrResolveImmediate(
+            ChatPresentationRequest(ChatPresentationIdentity("host", "rt-fold", "s-fold", 0), messages, timings, emptyMap(), emptyMap(), showToolOutput = false)
+        )
+        val hiddenTurn = hidden.items.filterIsInstance<ChatListItem.AssistantTurn>().single()
+        assertEquals(listOf("定位完成并修复。"), hiddenTurn.messages.flatMap { it.content }.mapNotNull { it.text })
+        assertTrue(assistantCardContent(hiddenTurn.messages).tools.isEmpty())
+        assertEquals(2400L, hidden.cardTimingsByKey[hiddenTurn.key]?.durationMs)
+    }
 }

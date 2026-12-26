@@ -63,5 +63,7 @@
   "改 {0} 文件": "{0} edit",
   "读 {0} 文件": "{0} read",
   "调 {0} 项": "{0} call",
-  "跑 {0} 命令": "{0} command"
+  "跑 {0} 命令": "{0} command",
+  "正在加载其余 {0} 步操作…": "Loading {0} remaining step…",
+  "继续加载前序 {0} 步操作": "Load {0} earlier step"
 }

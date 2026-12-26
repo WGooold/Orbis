@@ -409,6 +409,10 @@ private struct ChatActivityTrace: View {
         items.compactMap { if case .tool(let call) = $0 { return call } else { return nil } }
     }
 
+    private var foldedSpans: [SessionFoldedProcessSpan] {
+        items.compactMap { if case .folded(_, let span) = $0 { return span } else { return nil } }
+    }
+
     private func summary(for call: ChatCardTool) -> ToolSummary? {
         call.block.toolCallId.flatMap { results[$0]?.toolSummary } ?? call.block.summary
     }
@@ -432,10 +436,12 @@ private struct ChatActivityTrace: View {
     }
 
     private var anyRunning: Bool { tools.contains(where: isRunning) }
-    private var anyFailed: Bool { tools.contains(where: isFailed) }
+    private var anyFailed: Bool { tools.contains(where: isFailed) || foldedSpans.contains(where: \.failed) }
 
     private var totalDurationSeconds: Double? {
-        let ms = tools.compactMap { summary(for: $0)?.durationMs }.reduce(0, +)
+        let visibleMs = tools.compactMap { summary(for: $0)?.durationMs }.reduce(0, +)
+        let foldedMs = foldedSpans.compactMap(\.durationMs).reduce(0, +)
+        let ms = visibleMs + foldedMs
         return ms > 0 ? Double(ms) / 1000.0 : nil
     }
 
@@ -470,11 +476,11 @@ private struct ChatActivityTrace: View {
 
     var body: some View {
         Group {
-            if items.count == 1, case .thinking(_, let text) = items[0] {
+            if foldedSpans.isEmpty, items.count == 1, case .thinking(_, let text) = items[0] {
                 CompactDisclosure(title: L10n.tr("思考过程"), symbol: "sparkles", persistenceKey: "tool-group", externalExpanded: $localExpanded) {
                     Text(text).font(.orbisLabel()).textSelection(.enabled)
                 }
-            } else if items.count == 1, case .tool(let call) = items[0] {
+            } else if foldedSpans.isEmpty, items.count == 1, case .tool(let call) = items[0] {
                 singleToolDisclosure(call)
             } else {
                 multiStepTrace
@@ -539,14 +545,17 @@ private struct ChatActivityTrace: View {
         let expanded = persisted?.expanded ?? localExpanded
         let visibleCount = rowInteraction?.visibleTools ?? visible
         let descriptors = tools.map(descriptor(for:))
-        let breakdown = summarizeChatToolBreakdown(descriptors)
-        let toolCount = tools.count
+        let spans = foldedSpans
+        let breakdown = summarizeChatToolBreakdown(descriptors, foldedSpans: spans)
+        let toolCount = tools.count + spans.reduce(0) { $0 + $1.toolCount }
+        let expandingAnchors = readContext?.expandingProcessAnchors ?? []
+        let expandErrors = readContext?.processExpandErrors ?? [:]
 
         let headerInfo: (symbol: String, primary: String, secondary: String?, isErr: Bool) = {
             if anyRunning {
                 if let last = items.last {
                     switch last {
-                    case .thinking:
+                    case .thinking, .folded:
                         return ("sparkles", L10n.tr("思考中…"), toolCount > 0 ? L10n.tr("第 {0} 步", toolCount) : nil, false)
                     case .tool(let call):
                         return (descriptor(for: call).category.symbolName, descriptor(for: call).singleLineTitle, L10n.tr("第 {0} 步", max(1, toolCount)), false)
@@ -563,6 +572,7 @@ private struct ChatActivityTrace: View {
         }()
 
         let a11yDetail = headerInfo.secondary ?? (anyRunning ? L10n.tr("执行中") : (anyFailed ? L10n.tr("执行失败") : L10n.tr("已完成")))
+        let autoExpandTrigger = "\(expanded)|\(visibleCount)|\(spans.first?.anchorEntryId ?? "")"
 
         return VStack(alignment: .leading, spacing: 0) {
             OrbisMotionButton {
@@ -614,6 +624,13 @@ private struct ChatActivityTrace: View {
                             switch item {
                             case .thinking(let id, let text):
                                 timelineThinkingRow(id: id, text: text, palette: p)
+                            case .folded(_, let span):
+                                timelineFoldedSpanRow(
+                                    span: span,
+                                    loading: expandingAnchors.contains(span.anchorEntryId),
+                                    error: expandErrors[span.anchorEntryId],
+                                    palette: p
+                                )
                             case .tool(let call):
                                 timelineToolRow(call: call, palette: p)
                             }
@@ -636,6 +653,72 @@ private struct ChatActivityTrace: View {
         .padding(.vertical, 4)
         .neuSurface(inset: true, radius: 13, intensity: 0.4)
         .orbisAgentAuraWell(active: anyRunning, radius: 13)
+        .task(id: autoExpandTrigger) {
+            guard expanded, !spans.isEmpty, let readContext else { return }
+            let visibleFolded = items.prefix(visibleCount).compactMap { item -> SessionFoldedProcessSpan? in
+                if case .folded(_, let s) = item { return s }
+                return nil
+            }.first
+            let candidate = visibleFolded ?? (items.count - spans.count < visibleCount ? spans.first : nil)
+            guard let target = candidate else { return }
+            let anchor = target.anchorEntryId
+            if !readContext.expandingProcessAnchors.contains(anchor),
+               readContext.processExpandErrors[anchor] == nil {
+                readContext.expandFoldedProcess(target)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func timelineFoldedSpanRow(span: SessionFoldedProcessSpan, loading: Bool, error: String?, palette p: OrbisPalette) -> some View {
+        let stepCount = max(1, span.toolCount > 0 ? span.toolCount : max(span.thinkingCount, span.entryCount))
+        Button {
+            guard !loading else { return }
+            readContext?.expandFoldedProcess(span)
+        } label: {
+            HStack(spacing: 7) {
+                if loading {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .frame(width: 16, height: 16)
+                    Text(L10n.tr("正在加载其余 {0} 步操作…", stepCount))
+                        .font(.orbisCaption())
+                        .foregroundStyle(p.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } else if let error, !error.isEmpty {
+                    Image(systemName: "exclamationmark.circle")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(p.error)
+                        .frame(width: 16)
+                    Text(error)
+                        .font(.orbisCaption())
+                        .foregroundStyle(p.error)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Text(L10n.tr("重试"))
+                        .font(.orbisCaption(.semibold))
+                        .foregroundStyle(p.accent)
+                } else {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(p.accent)
+                        .frame(width: 16)
+                    Text(L10n.tr("继续加载前序 {0} 步操作", stepCount))
+                        .font(.orbisCaption())
+                        .foregroundStyle(p.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 5)
+            .padding(.horizontal, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(loading)
     }
 
     @ViewBuilder

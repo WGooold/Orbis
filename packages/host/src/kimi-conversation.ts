@@ -320,8 +320,17 @@ export class KimiConversation {
     if (this.#historyMore && request.range !== "preview" && request.range !== undefined) {
       const boundary = request.range === "history" ? request.beforeEntryId : request.knownLeafId;
       for (let i = 0; i < MAX_PAGES_PER_READ && this.#historyMore; i++) {
-        const offset = boundary ? this.#entries.findIndex(entry => entry.entryId === boundary) : -1;
-        if (offset >= (request.range === "history" ? Math.min(request.maxEntries ?? 30, 30) : 0)) break;
+        if (request.range === "history" && request.processFold === "expand" && request.stopAtEntryId) {
+          const stopIdx = this.#entries.findIndex(entry => entry.entryId === request.stopAtEntryId);
+          const beforeIdx = boundary ? this.#entries.findIndex(entry => entry.entryId === boundary) : -1;
+          if (stopIdx >= 1 && beforeIdx > stopIdx) break;
+        } else {
+          const offset = boundary ? this.#entries.findIndex(entry => entry.entryId === boundary) : -1;
+          const targetOffset = request.range === "history"
+            ? (request.processFold === "fold" ? Math.max(request.maxEntries ?? 30, 120) : Math.min(request.maxEntries ?? 30, 30))
+            : 0;
+          if (offset >= targetOffset) break;
+        }
         await this.#prepend();
         if (generation !== this.#generation) throw new Error("Kimi Code 历史来源已变化");
       }

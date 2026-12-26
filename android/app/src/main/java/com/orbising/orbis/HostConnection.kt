@@ -707,6 +707,15 @@ internal class HostConnection(
     private val automaticHistoryProgress = mutableMapOf<String, SessionHistoryPrefetch>()
     @Volatile private var historyWindowRequestId: String? = null
     @Volatile private var historyWindowSupported = false
+    @Volatile private var processFoldSupported = false
+    private data class PendingProcessExpand(
+        val runtimeId: String,
+        val sessionId: String,
+        val anchorEntryId: String,
+        val firstEntryId: String,
+        val connectionGeneration: Int,
+    )
+    private val pendingProcessExpands = java.util.concurrent.ConcurrentHashMap<String, PendingProcessExpand>()
     @Volatile private var visibleHistoryRuntimeId: String? = null
     private val historyInterest = HistoryWindowInterest()
     private val historyReconcileSchedules = java.util.concurrent.ConcurrentHashMap<String, ReadReconcileSchedule>()
@@ -4064,6 +4073,143 @@ internal class HostConnection(
     private val sentToolRequests = mutableMapOf<String, Long>()
     private var toolExportJob: Job? = null
 
+    fun expandFoldedProcessSpan(runtimeId: String, span: SessionFoldedProcessSpan) {
+        val pairedDevice = device ?: return
+        val connectionGeneration = generation
+        val initial = mutableState.value
+        val conversation = initial.conversations[runtimeId] ?: return
+        if (span.anchorEntryId in conversation.expandingProcessAnchors) return
+        val isOffline = runtimeId.startsWith("offline:")
+        val runtime = if (isOffline) null else initial.runtimes[runtimeId]
+        val sessionId = if (isOffline) runtimeId.removePrefix("offline:") else runtime?.sessionId ?: return
+        val storageId = if (isOffline) sessionId else (runtime?.codexCatalogId ?: sessionId)
+
+        updateState { state ->
+            val currentConv = state.conversations[runtimeId] ?: return@updateState state
+            state.copy(
+                conversations = state.conversations + (runtimeId to currentConv.copy(
+                    expandingProcessAnchors = currentConv.expandingProcessAnchors + span.anchorEntryId,
+                    processExpandErrors = currentConv.processExpandErrors - span.anchorEntryId,
+                    revision = currentConv.revision + 1,
+                )),
+            )
+        }
+
+        scope.launch(Dispatchers.IO) {
+            val cached = runCatching {
+                synchronized(sessionGraphStore) {
+                    sessionGraphStore.readCachedFoldedRange(
+                        pairedDevice,
+                        storageId,
+                        span.anchorEntryId,
+                        span.firstEntryId,
+                    )?.also {
+                        sessionGraphStore.upsert(
+                            pairedDevice,
+                            storageId,
+                            emptyList(),
+                            clearedFoldedAnchors = listOf(span.anchorEntryId),
+                        )
+                    }
+                }
+            }.getOrNull()
+
+            if (cached != null) {
+                val (entries, displayCache) = cached
+                val batch = displayCache.version?.let { ver ->
+                    DisplayBatch(
+                        projectionVersion = ver,
+                        entries = entries.mapNotNull { displayCache.entries[it.entryId] },
+                        windowStart = displayCache.windowStart,
+                    )
+                }
+                updateState { state ->
+                    if (device != pairedDevice) state
+                    else state.applyExpandedProcessPage(
+                        runtimeId = runtimeId,
+                        sessionId = sessionId,
+                        anchorEntryId = span.anchorEntryId,
+                        committedEntries = entries,
+                        committedDisplay = batch,
+                        turnTimings = emptyList(),
+                        remainingSpan = null,
+                    )
+                }
+                return@launch
+            }
+
+            if (isOffline || !shouldConnect || connectionGeneration != generation ||
+                mutableState.value.connection != RelayConnection.ONLINE || !mutableState.value.e2eReady) {
+                updateState { state ->
+                    val currentConv = state.conversations[runtimeId] ?: return@updateState state
+                    state.copy(
+                        conversations = state.conversations + (runtimeId to currentConv.copy(
+                            expandingProcessAnchors = currentConv.expandingProcessAnchors - span.anchorEntryId,
+                            processExpandErrors = currentConv.processExpandErrors + (
+                                span.anchorEntryId to L10n.tr("当前未连接电脑，无法加载未缓存步骤")
+                            ),
+                            revision = currentConv.revision + 1,
+                        )),
+                    )
+                }
+                return@launch
+            }
+
+            val requestId = UUID.randomUUID().toString()
+            val targetLeaf = mutableState.value.runtimeSessionViews[runtimeId]?.leafId
+                ?: mutableState.value.runtimes[runtimeId]?.sessionLeafId
+            pendingProcessExpands[requestId] = PendingProcessExpand(
+                runtimeId = runtimeId,
+                sessionId = sessionId,
+                anchorEntryId = span.anchorEntryId,
+                firstEntryId = span.firstEntryId,
+                connectionGeneration = connectionGeneration,
+            )
+            val sent = runCatching {
+                relay.readSessionProcess(
+                    runtimeId = runtimeId,
+                    sessionId = sessionId,
+                    requestId = requestId,
+                    anchorEntryId = span.anchorEntryId,
+                    firstEntryId = span.firstEntryId,
+                    targetLeafId = targetLeaf,
+                    maxEntries = 120,
+                )
+            }.getOrNull()
+            if (sent == null) {
+                pendingProcessExpands.remove(requestId)
+                updateState { state ->
+                    val currentConv = state.conversations[runtimeId] ?: return@updateState state
+                    state.copy(
+                        conversations = state.conversations + (runtimeId to currentConv.copy(
+                            expandingProcessAnchors = currentConv.expandingProcessAnchors - span.anchorEntryId,
+                            processExpandErrors = currentConv.processExpandErrors + (
+                                span.anchorEntryId to L10n.tr("步骤读取请求发送失败，请重试")
+                            ),
+                            revision = currentConv.revision + 1,
+                        )),
+                    )
+                }
+                return@launch
+            }
+            delay(20_000)
+            val expired = pendingProcessExpands.remove(requestId) ?: return@launch
+            updateState { state ->
+                val currentConv = state.conversations[expired.runtimeId] ?: return@updateState state
+                if (expired.anchorEntryId !in currentConv.expandingProcessAnchors) return@updateState state
+                state.copy(
+                    conversations = state.conversations + (expired.runtimeId to currentConv.copy(
+                        expandingProcessAnchors = currentConv.expandingProcessAnchors - expired.anchorEntryId,
+                        processExpandErrors = currentConv.processExpandErrors + (
+                            expired.anchorEntryId to L10n.tr("加载步骤超时，请重试")
+                        ),
+                        revision = currentConv.revision + 1,
+                    )),
+                )
+            }
+        }
+    }
+
     fun openToolDetail(runtimeId: String, summary: ToolSummary, part: String = summary.contents.firstOrNull { it.availability != "absent" }?.part ?: "arguments") {
         closeToolDetail()
         closeChangeViewer()
@@ -5093,6 +5239,8 @@ internal class HostConnection(
                     historyWindowSupported = incomingMessage?.get("type")?.jsonPrimitive?.contentOrNull == "session.history.capabilities" &&
                         incomingMessage?.get("format")?.jsonPrimitive?.contentOrNull == "v1" &&
                         incomingMessage?.get("maxPageBytes")?.jsonPrimitive?.intOrNull == 65536
+                    processFoldSupported = historyWindowSupported &&
+                        incomingMessage?.get("processFold")?.jsonPrimitive?.contentOrNull == "v1"
                     historyWindowRequestId = null
                     sendHistoryInterest()
                     continue
@@ -5145,6 +5293,12 @@ internal class HostConnection(
                         .onFailure { error ->
                             Log.e(RELOAD_TRACE_TAG, "frame.snapshot_failed ${error::class.simpleName}: ${error.message}")
                         }
+                } else if (sessionEvent?.get("type")?.jsonPrimitive?.contentOrNull == "session.process.page") {
+                    runCatching {
+                        handleSessionProcessPagePayload(payload, currentGeneration)
+                    }.onFailure { error ->
+                        Log.e(RELOAD_TRACE_TAG, "frame.process_page_failed ${error::class.simpleName}: ${error.message}")
+                    }
                 } else {
                     var archiveChanged = false
                     var deviceReadyArrived = false
@@ -5191,6 +5345,14 @@ internal class HostConnection(
                                     it["type"]?.jsonPrimitive?.contentOrNull == "command.result" &&
                                         it["ok"]?.jsonPrimitive?.booleanOrNull == false
                                 }
+                                val rejectedCommandId = (if (messageType == "protocol.error") message else failedCommand)
+                                    ?.get("commandId")?.jsonPrimitive?.contentOrNull
+                                val rejectedProcessExpand = rejectedCommandId?.let(pendingProcessExpands::remove)
+                                val rejectedProcessReason = if (rejectedProcessExpand != null) {
+                                    (if (messageType == "protocol.error") message?.get("message")?.jsonPrimitive?.contentOrNull
+                                    else failedCommand?.get("error")?.jsonPrimitive?.contentOrNull)
+                                        ?.takeIf { it.isNotBlank() } ?: L10n.tr("步骤读取请求发送失败，请重试")
+                                } else null
                                 val syncErrorCode = protocolCode?.takeIf { it.startsWith("session_sync_") }
                                     ?: failedCommand?.get("error")?.jsonPrimitive?.contentOrNull
                                         ?.takeIf { it.startsWith("session_sync_") }
@@ -5241,10 +5403,29 @@ internal class HostConnection(
                                     val rebased = if (latest === previous) next
                                         else incomingMessage?.let { reducer.reduce(latest, payload, it, committedBatch, channel = interactiveChannel) }
                                             ?: reducer.reduce(latest, payload, committedBatch, channel = interactiveChannel)
-                                    downloadPathToSave = rebased.lastDownloadBrowserPath?.takeIf { it != latest.lastDownloadBrowserPath }
-                                    if (artifactFailure == null) rebased else rebased.copy(
-                                        downloads = rebased.downloads.mapValues { (taskId, task) -> persistedDownloads[taskId] ?: task },
-                                        feedback = rebased.feedback,
+                                    val rebasedWithExpandRejection = if (rejectedProcessExpand != null && rejectedProcessReason != null) {
+                                        val conv = rebased.conversations[rejectedProcessExpand.runtimeId]
+                                        val activeSessionId = rebased.runtimeSessionViews[rejectedProcessExpand.runtimeId]?.sessionId
+                                            ?: rebased.runtimes[rejectedProcessExpand.runtimeId]?.sessionId
+                                        val sameOwner = currentGeneration == generation &&
+                                            rejectedProcessExpand.connectionGeneration == generation &&
+                                            activeSessionId == rejectedProcessExpand.sessionId
+                                        if (conv != null) rebased.copy(
+                                            conversations = rebased.conversations + (
+                                                rejectedProcessExpand.runtimeId to conv.copy(
+                                                    expandingProcessAnchors = conv.expandingProcessAnchors - rejectedProcessExpand.anchorEntryId,
+                                                    processExpandErrors = if (sameOwner) {
+                                                        conv.processExpandErrors + (rejectedProcessExpand.anchorEntryId to rejectedProcessReason)
+                                                    } else conv.processExpandErrors,
+                                                    revision = conv.revision + 1,
+                                                )
+                                            ),
+                                        ) else rebased
+                                    } else rebased
+                                    downloadPathToSave = rebasedWithExpandRejection.lastDownloadBrowserPath?.takeIf { it != latest.lastDownloadBrowserPath }
+                                    if (artifactFailure == null) rebasedWithExpandRejection else rebasedWithExpandRejection.copy(
+                                        downloads = rebasedWithExpandRejection.downloads.mapValues { (taskId, task) -> persistedDownloads[taskId] ?: task },
+                                        feedback = rebasedWithExpandRejection.feedback,
                                     )
                                 }
                                 downloadPathToSave?.let { path ->
@@ -5319,6 +5500,8 @@ internal class HostConnection(
                     if (deviceReadyArrived && currentGeneration == generation) {
                         catalogReads.connect()
                         historyWindowSupported = false
+                        processFoldSupported = false
+                        pendingProcessExpands.clear()
                         historyInterest.reset()
                         historyWindowRequestId = connectionRequestId()
                         relay.sendDeviceMessage(buildJsonObject {
@@ -5672,7 +5855,7 @@ internal class HostConnection(
             }
             probe?.mark("persist_end", "result=${if (persisted.isSuccess) "ok" else "failed"}")
             val persistence = persisted.getOrNull()
-            val committed = persistence?.let { CommittedSessionBatch(it.entries, it.display) }
+            val committed = persistence?.let { CommittedSessionBatch(it.entries, it.display, it.foldedSpans) }
             val persistenceError = persisted.exceptionOrNull()
             val current = mutableState.value
             val stillPending = current.sessionSyncCommands.values.any {
@@ -5868,6 +6051,7 @@ internal class HostConnection(
         val entries: List<SessionGraphEntry>,
         /** 盘上那份条目对应的显示投影，与 entries 同源；线上没给显示结果时为 null。 */
         val display: DisplayBatch? = null,
+        val foldedSpans: List<SessionFoldedProcessSpan> = emptyList(),
         val stale: Boolean = false,
     )
 
@@ -5893,8 +6077,112 @@ internal class HostConnection(
         )
         forgetEvictedHistory()
         return PersistedSessionSnapshotResult(
-            committed?.entries.orEmpty(), committed?.display, stale = committed == null,
+            committed?.entries.orEmpty(), committed?.display, committed?.foldedSpans.orEmpty(), stale = committed == null,
         )
+    }
+
+    private suspend fun handleSessionProcessPagePayload(payload: String, connectionGeneration: Int) {
+        val decoded = runCatching {
+            val outer = messageJson.parseToJsonElement(payload).jsonObject
+            val event = outer["event"]?.jsonObject ?: error("session_event_missing")
+            val page = messageJson.decodeFromJsonElement<SessionProcessPage>(event)
+            val runtimeId = outer["runtimeId"]?.jsonPrimitive?.contentOrNull ?: error("runtime_id_missing")
+            val sequence = outer["sequence"]?.jsonPrimitive?.longOrNull ?: error("sequence_missing")
+            Triple(runtimeId, page, sequence)
+        }.getOrNull() ?: return
+        val (runtimeId, page, sequence) = decoded
+        val pending = pendingProcessExpands.remove(page.requestId)
+        val pairedDevice = device ?: return
+        relayStateLock.withLock {
+            if (connectionGeneration != generation || device != pairedDevice || !shouldConnect) return@withLock
+            val seqKey = "$runtimeId\u0000msg"
+            if (pending == null || pending.runtimeId != runtimeId || pending.sessionId != page.sessionId ||
+                pending.anchorEntryId != page.anchorEntryId) {
+                updateState { state ->
+                    state.copy(lastSequence = state.lastSequence + (seqKey to maxOf(state.lastSequence[seqKey] ?: -1L, sequence)))
+                }
+                return@withLock
+            }
+            if (!page.error.isNullOrBlank()) {
+                updateState { state ->
+                    val conv = state.conversations[runtimeId]
+                    state.copy(
+                        conversations = if (conv == null) state.conversations else state.conversations + (
+                            runtimeId to conv.copy(
+                                expandingProcessAnchors = conv.expandingProcessAnchors - page.anchorEntryId,
+                                processExpandErrors = conv.processExpandErrors + (page.anchorEntryId to page.error),
+                                revision = conv.revision + 1,
+                            )
+                        ),
+                        lastSequence = state.lastSequence + (seqKey to maxOf(state.lastSequence[seqKey] ?: -1L, sequence)),
+                    )
+                }
+                return@withLock
+            }
+            val runtime = mutableState.value.runtimes[runtimeId]
+            val storage = runtime?.codexCatalogId ?: page.sessionId
+            val persisted = runCatching {
+                prepareSessionCache(pairedDevice, page.sessionId, runtime?.agentKind, runtime?.codexCatalogId)
+                synchronized(sessionGraphStore) {
+                    val cleared = if (page.remainingSpan?.anchorEntryId == page.anchorEntryId) emptyList()
+                    else listOf(page.anchorEntryId)
+                    sessionGraphStore.upsert(
+                        device = pairedDevice,
+                        sessionId = storage,
+                        entries = page.entries,
+                        turnTimings = page.turnTimings,
+                        agentKind = runtime?.agentKind,
+                        source = page.source,
+                        activateSource = false,
+                        display = page.display,
+                        foldedSpans = listOfNotNull(page.remainingSpan),
+                        clearedFoldedAnchors = cleared,
+                    )
+                    val entries = sessionGraphStore.readEntries(pairedDevice, storage, page.entries.map(SessionGraphEntry::entryId))
+                    val committedDisplay = page.display?.let { wire ->
+                        val stored = sessionGraphStore.readCommittedDisplay(pairedDevice, storage, entries.map(SessionGraphEntry::entryId))
+                        DisplayBatch(
+                            projectionVersion = wire.projectionVersion,
+                            entries = entries.mapNotNull { stored.entries[it.entryId] },
+                            windowStart = stored.windowStart ?: wire.windowStart,
+                        )
+                    }
+                    entries to committedDisplay
+                }
+            }
+            forgetEvictedHistory()
+            val committed = persisted.getOrNull()
+            if (committed == null) {
+                val err = persisted.exceptionOrNull()?.message ?: L10n.tr("步骤缓存写入失败")
+                updateState { state ->
+                    val conv = state.conversations[runtimeId]
+                    state.copy(
+                        conversations = if (conv == null) state.conversations else state.conversations + (
+                            runtimeId to conv.copy(
+                                expandingProcessAnchors = conv.expandingProcessAnchors - page.anchorEntryId,
+                                processExpandErrors = conv.processExpandErrors + (page.anchorEntryId to err),
+                                revision = conv.revision + 1,
+                            )
+                        ),
+                        lastSequence = state.lastSequence + (seqKey to maxOf(state.lastSequence[seqKey] ?: -1L, sequence)),
+                    )
+                }
+                return@withLock
+            }
+            updateState { state ->
+                state.applyExpandedProcessPage(
+                    runtimeId = runtimeId,
+                    sessionId = page.sessionId,
+                    anchorEntryId = page.anchorEntryId,
+                    committedEntries = committed.first,
+                    committedDisplay = committed.second,
+                    turnTimings = page.turnTimings,
+                    remainingSpan = page.remainingSpan,
+                    sequenceKey = seqKey,
+                    sequence = sequence,
+                )
+            }
+        }
     }
     /** 本地是否有这个会话的任何痕迹：没有叶也没有缓存代次 → 全新会话。 */
     private fun hasAnyLocalSessionData(pairedDevice: DeviceCredential, sessionId: String?): Boolean {
@@ -5917,7 +6205,8 @@ internal class HostConnection(
             var graph = SessionGraph(sessionId, cacheEpoch = sessionGraphStore.cacheEpoch(pairedDevice, storage))
             for (leaf in listOfNotNull(runtime.sessionLeafId, observedLeaf).distinct()) {
                 val range = sessionGraphStore.readBranch(pairedDevice, storage, leaf, maxEntries = previewPageSize)
-                graph = graph.merge(SessionGraphSnapshot(sessionId, "local", SessionBranchCursor(leaf), "prepend", range.entries))
+                graph = graph.merge(SessionGraphSnapshot(sessionId, "local", SessionBranchCursor(leaf), "prepend", range.entries,
+                    foldedSpans = range.foldedSpans.values.toList()))
             }
             graph = graph.merge(SessionGraphSnapshot(sessionId, "local", SessionBranchCursor(), "prepend", emptyList(),
                 turnTimings = sessionGraphStore.readTurnTimings(pairedDevice, storage)))
@@ -6136,6 +6425,7 @@ internal class HostConnection(
                 range = pending.range, commandId = commandId,
                 knownState = pending.knownState,
                 historyPrefetch = pending.historyPrefetch,
+                processFold = "fold".takeIf { processFoldSupported && pending.range in setOf("preview", "history") },
             ) }.getOrNull()
             // A temporary lack of path consumes an attempt; the bounded policy owns retry timing.
             Log.i(RELOAD_TRACE_TAG, "session.sync.send syncId=${pending.syncId} range=${pending.range} attempt=${pending.attempts} sent=${sent != null}")

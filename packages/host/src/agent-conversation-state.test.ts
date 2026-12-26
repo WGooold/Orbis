@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { RuntimeEventSchema, displayBatchFor, prepareSessionSync, selectPreparedSessionSync, type AgentExecutionState, type RemoteSessionEntry, type RuntimeEvent } from "@orbis/protocol";
+import { RuntimeEventSchema, createToolSummary, displayBatchFor, prepareSessionSync, selectPreparedSessionSync, type AgentExecutionState, type RemoteSessionEntry, type RuntimeEvent } from "@orbis/protocol";
 import { AgentConversationState } from "./agent-conversation-state.js";
 import { AgentStateFacts } from "./agent-state-facts.js";
 import { AgentStateRegistry, type StateScope } from "./agent-state-registry.js";
@@ -483,5 +483,111 @@ describe("Host conversation projection", () => {
     // 原文完整保留，逐字一致（截断只发生在发给设备的载荷上）。
     expect(JSON.stringify(full)).toContain("x".repeat(1000));
     expect(model.entry(scope, "missing")).toBeUndefined();
+  });
+
+  // ADR-0137：折叠过程快照保持 verifiedBaseline 与完整父链桥接，且绝不把带折叠缺口的快照回送给旧版客户端。
+  it("accepts folded process baselines, bridges patches across bookends, and isolates legacy vs folded recovery", () => {
+    const registry = new AgentStateRegistry();
+    const model = new AgentConversationState(registry);
+    const entries: RemoteSessionEntry[] = [
+      { entryId: "u1", parentId: null, type: "message", timestamp: "1",
+        data: { message: { messageId: "u1", role: "user", content: [{ type: "text", text: "audit repo" }], timestamp: 1 } } },
+    ];
+    let prev = "u1";
+    for (let i = 1; i <= 6; i++) {
+      const callId = `c${i}`;
+      const callEntryId = `p${i}-call`;
+      const resEntryId = `p${i}-res`;
+      entries.push({
+        entryId: callEntryId, parentId: prev, type: "message", timestamp: `${i}`,
+        data: { message: { messageId: callEntryId, role: "assistant", content: [
+          { type: "thinking", text: `step ${i}` },
+          { type: "tool_call", toolCallId: callId, toolName: "read_file", summary: createToolSummary({
+            tool: { agent: { hostId: "h", agentKind: "pi", sessionId: "s" }, toolCallId: callId },
+            toolName: "read_file", phase: "finished", order: i, contents: [], durationMs: 100,
+          }) },
+        ], timestamp: i * 10 } },
+      });
+      entries.push({
+        entryId: resEntryId, parentId: callEntryId, type: "message", timestamp: `${i}`,
+        data: { message: { messageId: resEntryId, role: "tool", toolCallId: callId, toolName: "read_file", content: [],
+          toolSummary: createToolSummary({
+            tool: { agent: { hostId: "h", agentKind: "pi", sessionId: "s" }, toolCallId: callId },
+            toolName: "read_file", phase: "finished", order: i, contents: [], durationMs: 100,
+          }), timestamp: i * 10 + 1 } },
+      });
+      prev = resEntryId;
+    }
+    entries.push({
+      entryId: "a1", parentId: prev, type: "message", timestamp: "99",
+      data: { message: { messageId: "a1", role: "assistant", content: [{ type: "text", text: "audit complete" }], timestamp: 999 } },
+    });
+
+    const prepared = prepareSessionSync(entries, "s", "a1");
+    const base = snapshot("fold-ep", 1);
+    const source = {
+      version: base.source!,
+      live: { complete: true, turn: null, messages: [], tools: [] },
+      checkpoint: { checkpointId: "fold-ep:1", head: { leafId: "a1" }, headCompleteness: "complete" as const, inventoryComplete: true },
+    };
+    const foldedPreview = selectPreparedSessionSync(
+      prepared,
+      { sessionId: "s", syncId: "fold-1", range: "preview", maxEntries: 30, processFold: "fold" },
+      [],
+      source,
+    );
+    expect(foldedPreview.entries.map(e => e.entryId)).toEqual(["u1", "p1-call", "p6-res", "a1"]);
+    expect(foldedPreview.foldedSpans).toHaveLength(1);
+
+    let sawVerifiedBaseline = false;
+    expect(model.accept(scope, foldedPreview, (_ready, verified) => {
+      sawVerifiedBaseline = verified;
+      return { changes: [], onCommitted: () => {} };
+    }, undefined, true)).toBe(true);
+    expect(sawVerifiedBaseline).toBe(true);
+    expect(model.recentTranscript(scope, 10, undefined, true)).toEqual([
+      { role: "user", text: "audit repo" },
+      { role: "assistant", text: "audit complete" },
+    ]);
+
+    // Legacy client (no processFold) must NOT receive folded gaps from recovery cache.
+    expect(model.recover(scope, { type: "session.sync", sessionId: "s", syncId: "legacy-open", range: "preview" })).toBeUndefined();
+
+    // Modern client (processFold: "fold") recovers the folded preview intact and never splits bookend pairs on small maxEntries.
+    const recoveredFolded = model.recover(scope, {
+      type: "session.sync", sessionId: "s", syncId: "modern-open", range: "preview", processFold: "fold",
+    });
+    expect(recoveredFolded?.entries.map(e => e.entryId)).toEqual(["u1", "p1-call", "p6-res", "a1"]);
+    expect(recoveredFolded?.foldedSpans).toHaveLength(1);
+
+    const tightRecovered = model.recover(scope, {
+      type: "session.sync", sessionId: "s", syncId: "modern-tight", range: "preview", maxEntries: 2, processFold: "fold",
+    });
+    // Cutting at maxEntries=2 would split (p1-call, p6-res), so pair-safe slicing trims to ["a1"] without orphaned spans.
+    expect(tightRecovered?.entries.map(e => e.entryId)).toEqual(["a1"]);
+    expect(tightRecovered?.foldedSpans).toBeUndefined();
+
+    // Conditional knownState unchanged works for both legacy and modern reconnects.
+    expect(model.recover(scope, {
+      type: "session.sync", sessionId: "s", syncId: "cond", range: "preview", processFold: "fold",
+      knownState: { epoch: "fold-ep", seq: 1, head: { leafId: "a1" } },
+    })).toMatchObject({ selection: "unchanged", entries: [] });
+
+    // A subsequent live session.patch appends cleanly without breaking the bridged canonical prefix.
+    const u2: RemoteSessionEntry = {
+      entryId: "u2", parentId: "a1", type: "message", timestamp: "100",
+      data: { message: { messageId: "u2", role: "user", content: [{ type: "text", text: "next question" }], timestamp: 1000 } },
+    };
+    const nextPatch: Extract<RuntimeEvent, { type: "session.patch" }> = {
+      type: "session.patch", sessionId: "s", source: { epoch: "fold-ep", seq: 2, ready: true }, baseSeq: 1, seq: 2,
+      checkpointId: "fold-ep:2", head: { leafId: "u2" }, headCompleteness: "complete",
+      live: source.live, entries: [u2], display: displayBatchFor([u2], new Map([...entries, u2].map(e => [e.entryId, e])), "u2"),
+    };
+    expect(model.accept(scope, nextPatch)).toBe(true);
+    expect(model.recentTranscript(scope, 10, undefined, true)).toEqual([
+      { role: "user", text: "audit repo" },
+      { role: "assistant", text: "audit complete" },
+      { role: "user", text: "next question" },
+    ]);
   });
 });

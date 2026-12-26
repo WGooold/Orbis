@@ -74,6 +74,7 @@ type LocalRuntime = {
   metadata: RuntimeMetadata;
   socket: WebSocket;
   pid?: number;
+  supportsProcessFold?: boolean;
   /**
    * 最近一次 `runtime.capabilities`（slash 命令词表）。
    *
@@ -134,6 +135,10 @@ export class HostLoopbackServer {
     return this.#runtimes.get(runtimeId)?.pid;
   }
 
+  supportsProcessFold(runtimeId: string): boolean {
+    return this.#runtimes.get(runtimeId)?.supportsProcessFold === true;
+  }
+
   /** 绑定 127.0.0.1 上的随机端口，写发现文件。 */
   async start(): Promise<LoopbackDescriptor> {
     if (this.#server !== undefined) throw new Error("loopback 服务已经在运行");
@@ -146,6 +151,7 @@ export class HostLoopbackServer {
       // Pi must know the strict metadata additions before it authenticates.
       headers.push("X-Orbis-Runtime-Model-State: 1");
       headers.push("X-Orbis-Message-Render: 1");
+      headers.push("X-Orbis-Process-Fold: 1");
     });
     const server = createServer((request, response) => {
       void this.#handleHttp(request, response);
@@ -160,7 +166,8 @@ export class HostLoopbackServer {
       const clientPid = Number.isSafeInteger(parsedPid) && parsedPid > 1 && parsedPid !== process.pid && processAlive(parsedPid)
         ? parsedPid
         : undefined;
-      wss.handleUpgrade(request, socket, head, (client) => this.#handleConnection(client, clientPid));
+      const supportsProcessFold = request.headers["x-orbis-process-fold"] === "1";
+      wss.handleUpgrade(request, socket, head, (client) => this.#handleConnection(client, clientPid, supportsProcessFold));
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -228,12 +235,23 @@ export class HostLoopbackServer {
 
   /** 向下行一条命令。目标不在线时返回 `false`，由调用方决定怎么回报设备。 */
   sendCommand(runtimeId: string, commandId: string, command: RuntimeCommand): boolean {
+    let projected = command;
+    if (!this.supportsProcessFold(runtimeId)) {
+      if (command.type === "session.process.read") return false;
+      if (command.type === "session.sync" && (command.processFold !== undefined || command.stopAtEntryId !== undefined)) {
+        if (command.processFold === "expand") return false;
+        const stripped = { ...command };
+        delete stripped.processFold;
+        delete stripped.stopAtEntryId;
+        projected = stripped;
+      }
+    }
     return this.#send(runtimeId, {
       type: "runtime.command",
       protocolVersion: PROTOCOL_VERSION,
       runtimeId,
       commandId,
-      command,
+      command: projected,
     });
   }
 
@@ -506,7 +524,7 @@ export class HostLoopbackServer {
     response.end(body);
   }
 
-  #handleConnection(socket: WebSocket, clientPid?: number): void {
+  #handleConnection(socket: WebSocket, clientPid?: number, supportsProcessFold = false): void {
     let runtimeId: string | undefined;
     // 注册之前不允许发任何东西：一条未认证的连接不该能把事件灌进设备会话。
     let authenticated = false;
@@ -575,7 +593,7 @@ export class HostLoopbackServer {
         authenticated = true;
         protocolVersion = wire!.version;
         runtimeId = message.runtime.runtimeId;
-        this.#register(socket, message.runtime, protocolVersion, clientPid);
+        this.#register(socket, message.runtime, protocolVersion, clientPid, supportsProcessFold);
         return;
       }
 
@@ -637,13 +655,13 @@ export class HostLoopbackServer {
     });
   }
 
-  #register(socket: WebSocket, metadata: RuntimeMetadata, protocolVersion: DeviceProtocolVersion, clientPid?: number): void {
+  #register(socket: WebSocket, metadata: RuntimeMetadata, protocolVersion: DeviceProtocolVersion, clientPid?: number, supportsProcessFold = false): void {
     const previous = this.#runtimes.get(metadata.runtimeId);
     if (previous !== undefined && previous.socket !== socket) {
       // 同一个 runtimeId 重新注册（典型是 `/reload`）：旧连接先让位。
       previous.socket.close(1000, "loopback 被同一 runtime 的新连接取代");
     }
-    this.#runtimes.set(metadata.runtimeId, { metadata, socket, protocolVersion, ...(clientPid === undefined ? {} : { pid: clientPid }) });
+    this.#runtimes.set(metadata.runtimeId, { metadata, socket, protocolVersion, ...(clientPid === undefined ? {} : { pid: clientPid }), ...(supportsProcessFold ? { supportsProcessFold: true } : {}) });
     socket.send(JSON.stringify({
       type: "runtime.ready",
       protocolVersion,

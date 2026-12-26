@@ -56,10 +56,20 @@ actor SessionChatProjectionWorker {
                 previous.display[id] = row
                 previous.displayVersions[id] = page.graph.displayVersions[id]
             }
+            for (anchorId, span) in page.graph.foldedSpans where (page.graph.foldedSpanVersions[anchorId] ?? -1) >= (previous.foldedSpanVersions[anchorId] ?? -1) {
+                previous.foldedSpans[anchorId] = span
+                previous.foldedSpanVersions[anchorId] = page.graph.foldedSpanVersions[anchorId]
+            }
             previous.entries = previous.entries.filter { retained.contains($0.key) }
             previous.display = previous.display.filter { $0.value.entryId.map(retained.contains) ?? true }
             previous.entryVersions = previous.entryVersions.filter { retained.contains($0.key) }
             previous.displayVersions = previous.displayVersions.filter { retained.contains($0.key) }
+            previous.foldedSpans = previous.foldedSpans.filter { anchorId, _ in
+                guard retained.contains(anchorId) else { return false }
+                guard let anchor = previous.entries[anchorId], let rawParent = anchor.parentId else { return true }
+                return previous.entries[rawParent] == nil
+            }
+            previous.foldedSpanVersions = previous.foldedSpanVersions.filter { previous.foldedSpans[$0.key] != nil }
             graph = previous
         }
         let older = graph.project(page.entries)
@@ -94,6 +104,24 @@ actor SessionChatProjectionWorker {
         }
         if let display = event["display"] as? [String: Any], let entries = display["entries"] as? [[String: Any]] {
             var batch = ChatMessageBatch(state.messages)
+            var foldedByAnchor = input.graph?.foldedSpans ?? [:]
+            if let rawSpans = event["foldedSpans"] as? [[String: Any]] {
+                for rawSpan in rawSpans {
+                    if let span: SessionFoldedProcessSpan = decode(rawSpan) {
+                        foldedByAnchor[span.anchorEntryId] = span
+                    }
+                }
+            }
+            var rawParents: [String: String?] = [:]
+            if let graphEntries = input.graph?.entries {
+                for (id, entry) in graphEntries { rawParents[id] = entry.parentId }
+            }
+            for rawEntry in (event["entries"] as? [[String: Any]] ?? []) {
+                if let id = rawEntry["entryId"] as? String {
+                    rawParents[id] = rawEntry["parentId"] as? String
+                }
+            }
+            let presentIds = Set(rawParents.keys)
             for row in entries {
                 let entry = row["entryId"] as? String
                 if let entry, row["anchor"] as? String != "head", input.excludedEntries.contains(entry) { continue }
@@ -102,6 +130,15 @@ actor SessionChatProjectionWorker {
                 if let committed { message = committed.message }
                 else { message = (row["message"] as? [String: Any]).flatMap(decode) }
                 if let entry {
+                    if let span = foldedByAnchor[entry],
+                       let rawParent = rawParents[entry] ?? nil,
+                       rawParent != span.parentEntryId,
+                       !presentIds.contains(rawParent),
+                       presentIds.contains(span.parentEntryId) {
+                        batch.upsert(foldedProcessChatMessage(span, timestamp: message?.timestamp ?? 0))
+                    } else {
+                        batch.remove(foldedProcessMessageId(entry))
+                    }
                     if let old = state.displayIds[entry], old != message?.messageId { batch.remove(old) }
                     state.displayIds[entry] = message?.messageId
                 }
@@ -174,11 +211,34 @@ struct CachedSessionGraph: Codable {
     var displayVersions: [String: Int64] = [:]
     var windowStart: String?
     var displayVersion: Int?
+    private var _foldedSpans: [String: SessionFoldedProcessSpan]? = nil
+    private var _foldedSpanVersions: [String: Int64]? = nil
+    var foldedSpans: [String: SessionFoldedProcessSpan] {
+        get { _foldedSpans ?? [:] }
+        set { _foldedSpans = newValue.isEmpty ? nil : newValue }
+    }
+    var foldedSpanVersions: [String: Int64] {
+        get { _foldedSpanVersions ?? [:] }
+        set { _foldedSpanVersions = newValue.isEmpty ? nil : newValue }
+    }
+
+    func effectiveParentId(of entry: Entry) -> String? {
+        if let raw = entry.parentId, entries[raw] != nil { return raw }
+        if let span = foldedSpans[entry.entryId], entries[span.parentEntryId] != nil { return span.parentEntryId }
+        return entry.parentId
+    }
+
+    func activeFoldedSpan(for entry: Entry, presentEntryIds: Set<String>) -> SessionFoldedProcessSpan? {
+        guard let rawParent = entry.parentId, !presentEntryIds.contains(rawParent),
+              let span = foldedSpans[entry.entryId], span.parentEntryId != rawParent,
+              presentEntryIds.contains(span.parentEntryId) else { return nil }
+        return span
+    }
 
     func path(to leaf: String?) -> [Entry] {
         var result: [Entry] = [], visited: Set<String> = [], next = leaf
         while let id = next, visited.insert(id).inserted, let entry = entries[id] {
-            result.append(entry); next = entry.parentId
+            result.append(entry); next = effectiveParentId(of: entry)
         }
         return result.reversed()
     }
@@ -188,9 +248,25 @@ struct CachedSessionGraph: Codable {
         let excluded = Set(windowIndex.map { path.prefix($0).map(\.entryId) } ?? [])
         let ids = Set(page.map(\.entryId))
         let head = display.values.filter { $0.anchor == "head" && ($0.entryId == nil || ids.contains($0.entryId!)) }.sorted { $0.displayId < $1.displayId }
-        let rows = page.filter { !excluded.contains($0.entryId) }.compactMap { display[$0.entryId] }.filter { $0.anchor != "head" }
+        let visibleEntries = page.filter { !excluded.contains($0.entryId) }
+        if foldedSpans.isEmpty {
+            let rows = visibleEntries.compactMap { display[$0.entryId] }.filter { $0.anchor != "head" }
+            var seen: Set<String> = []
+            return (head + rows).compactMap(\.message).filter { seen.insert($0.messageId).inserted }
+        }
+        let presentIds = Set(visibleEntries.map(\.entryId))
+        var bodyMessages: [ChatMessage] = []
+        for entry in visibleEntries {
+            let row = display[entry.entryId]
+            if let span = activeFoldedSpan(for: entry, presentEntryIds: presentIds) {
+                bodyMessages.append(foldedProcessChatMessage(span, timestamp: row?.message?.timestamp ?? 0))
+            }
+            if let row, row.anchor != "head", let msg = row.message {
+                bodyMessages.append(msg)
+            }
+        }
         var seen: Set<String> = []
-        return (head + rows).compactMap(\.message).filter { seen.insert($0.messageId).inserted }
+        return (head.compactMap(\.message) + bodyMessages).filter { seen.insert($0.messageId).inserted }
     }
     var messages: [ChatMessage] { project(path(to: leafId)) }
 
@@ -223,12 +299,36 @@ struct CachedSessionGraph: Codable {
         for (id, entry) in received where version >= (next.entryVersions[id] ?? -1) {
             next.entries[id] = entry; next.entryVersions[id] = version
         }
+        if let rawSpans = event["foldedSpans"] as? [[String: Any]] {
+            var spans = next.foldedSpans
+            var spanVers = next.foldedSpanVersions
+            for raw in rawSpans {
+                guard let data = try? JSONSerialization.data(withJSONObject: raw),
+                      let span = try? JSONDecoder().decode(SessionFoldedProcessSpan.self, from: data),
+                      !span.anchorEntryId.isEmpty, !span.parentEntryId.isEmpty, !span.firstEntryId.isEmpty else {
+                    throw SessionHistoryError.invalid(L10n.tr("历史折叠摘要格式无效"))
+                }
+                if version >= (spanVers[span.anchorEntryId] ?? -1) {
+                    spans[span.anchorEntryId] = span
+                    spanVers[span.anchorEntryId] = version
+                }
+            }
+            next.foldedSpans = spans
+            next.foldedSpanVersions = spanVers
+        }
+        if !next.foldedSpans.isEmpty {
+            next.foldedSpans = next.foldedSpans.filter { anchorId, _ in
+                guard let anchor = next.entries[anchorId], let rawParent = anchor.parentId else { return true }
+                return next.entries[rawParent] == nil
+            }
+            next.foldedSpanVersions = next.foldedSpanVersions.filter { next.foldedSpans[$0.key] != nil }
+        }
         var checked: Set<String> = []
         for id in received.keys {
             var current: String? = id, visiting: Set<String> = []
             while let value = current, !checked.contains(value) {
                 guard visiting.insert(value).inserted else { throw SessionHistoryError.invalid(L10n.tr("历史父节点形成循环")) }
-                current = next.entries[value]?.parentId
+                current = next.entries[value].flatMap { next.effectiveParentId(of: $0) }
             }
             checked.formUnion(visiting)
         }

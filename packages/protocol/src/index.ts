@@ -740,6 +740,47 @@ export const RuntimeTurnTimingSchema = z.strictObject({
 });
 export type RuntimeTurnTiming = z.infer<typeof RuntimeTurnTimingSchema>;
 
+export const SessionFoldedProcessCategorySchema = z.enum([
+  "read", "edit", "write", "search", "list", "command", "web", "subagent", "other",
+]);
+export type SessionFoldedProcessCategory = z.infer<typeof SessionFoldedProcessCategorySchema>;
+
+/**
+ * ADR-0137：连续纯过程区间（thinking / tool_call / toolResult）的首尾书签桥接摘要。
+ *
+ * `parentEntryId`（区间首条 `p_first`）与 `anchorEntryId`（区间尾条 `p_last`）均原样保留在
+ * `entries` 与 `display` 中；中间省略的 `firstEntryId..anchorEntryId.parent` 由本摘要精确承载
+ * 去重后的工具步数、分类明细、思考段数、失败标记与累计耗时，并在客户端未展开时提供从
+ * `anchorEntryId -> parentEntryId` 的有向无损父边桥接。
+ */
+export const SessionFoldedProcessSpanSchema = z.strictObject({
+  anchorEntryId: z.string().min(1).max(256),
+  firstEntryId: z.string().min(1).max(256),
+  parentEntryId: z.string().min(1).max(256),
+  entryCount: z.number().int().min(1).max(100_000),
+  toolCount: z.number().int().nonnegative().max(100_000),
+  thinkingCount: z.number().int().nonnegative().max(100_000),
+  failed: z.boolean(),
+  durationMs: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  breakdown: z.array(z.strictObject({
+    category: SessionFoldedProcessCategorySchema,
+    count: z.number().int().positive().max(100_000),
+  })).max(16),
+  turnIds: z.array(z.string().min(1).max(256)).max(2).optional(),
+});
+export type SessionFoldedProcessSpan = z.infer<typeof SessionFoldedProcessSpanSchema>;
+
+export const SessionProcessReadRequestSchema = z.strictObject({
+  type: z.literal("session.process.read"),
+  requestId: z.string().min(1).max(256),
+  sessionId: z.string().min(1).max(256),
+  anchorEntryId: z.string().min(1).max(256),
+  firstEntryId: z.string().min(1).max(256),
+  targetLeafId: z.string().min(1).max(256).nullable().optional(),
+  maxEntries: z.number().int().min(1).max(500).optional(),
+});
+export type SessionProcessReadRequest = z.infer<typeof SessionProcessReadRequestSchema>;
+
 /**
  * Recoverable source-side state carried by a session checkpoint.
  *
@@ -755,6 +796,22 @@ export const SessionSourceEpochSchema = z.strictObject({
   ready: z.boolean(),
 });
 export type SessionSourceEpoch = z.infer<typeof SessionSourceEpochSchema>;
+
+export const SessionProcessPageSchema = z.strictObject({
+  type: z.literal("session.process.page"),
+  requestId: z.string().min(1).max(256),
+  sessionId: z.string().min(1).max(256),
+  anchorEntryId: z.string().min(1).max(256),
+  firstEntryId: z.string().min(1).max(256),
+  entries: z.array(RemoteSessionEntrySchema).max(500),
+  display: DisplayBatchSchema.optional(),
+  turnTimings: z.array(RuntimeTurnTimingSchema).max(256).optional(),
+  source: SessionSourceEpochSchema.optional(),
+  complete: z.boolean().optional(),
+  remainingSpan: SessionFoldedProcessSpanSchema.optional(),
+  error: z.string().max(256).optional(),
+});
+export type SessionProcessPage = z.infer<typeof SessionProcessPageSchema>;
 
 /** A committed client baseline, never a received/advertised high-water mark. */
 export const SessionAppliedStateSchema = z.strictObject({
@@ -1062,6 +1119,7 @@ export const RuntimeEventSchema = z.discriminatedUnion("type", [
     error: z.string().max(256).optional(),
   }).refine(value => value.entry !== undefined || value.error !== undefined,
     { message: "An entry result must carry either the entry or an error" }),
+  SessionProcessPageSchema,
   z.strictObject({
     type: z.literal("session.snapshot"),
     sessionId: z.string().min(1).max(256),
@@ -1082,16 +1140,19 @@ export const RuntimeEventSchema = z.discriminatedUnion("type", [
     live: SessionLiveStateSchema.optional(),
     /** 适配层对本次范围内条目给出的显示投影（顺序与 `entries` 一致）。 */
     display: DisplayBatchSchema.optional(),
+    /** ADR-0137：折叠过程区间摘要与有向父边桥接（仅在协商请求 `processFold` 时返回）。 */
+    foldedSpans: z.array(SessionFoldedProcessSpanSchema).max(256).optional(),
   }).refine(snapshot => {
     if (snapshot.selection !== undefined && snapshot.range !== "preview") return false;
     if (snapshot.selection === "unchanged") {
       return snapshot.mode === "append" && snapshot.entries.length === 0 &&
+        (snapshot.foldedSpans?.length ?? 0) === 0 &&
         (snapshot.turnTimings?.length ?? 0) === 0 && snapshot.live === undefined &&
         snapshot.complete === true && snapshot.rangeStatus === "complete" &&
         snapshot.source?.ready === true && snapshot.checkpoint?.headCompleteness === "complete" &&
         snapshot.checkpoint.inventoryComplete && snapshot.checkpoint.head.leafId === snapshot.cursor.leafId;
     }
-    if (snapshot.selection === "state" && (snapshot.mode !== "append" || snapshot.entries.length !== 0)) return false;
+    if (snapshot.selection === "state" && (snapshot.mode !== "append" || snapshot.entries.length !== 0 || (snapshot.foldedSpans?.length ?? 0) !== 0)) return false;
     if (snapshot.selection === "delta" && snapshot.mode !== "append") return false;
     if (snapshot.selection === "snapshot" && snapshot.mode !== "replace") return false;
     if (snapshot.selection === "state" || snapshot.selection === "delta") {
@@ -1214,10 +1275,21 @@ export const RuntimeCommandSchema = z.discriminatedUnion("type", [
       format: z.literal("v1"), maxBytes: z.number().int().min(8192).max(65536),
       maxDeliveries: z.number().int().min(1).max(4),
     }).optional(),
+    /** ADR-0137：折叠连续过程区间（`fold`）或按需展开指定折叠区间（`expand`）。 */
+    processFold: z.enum(["fold", "expand"]).optional(),
+    /** ADR-0137：`processFold === "expand"` 时要展开到的最旧省略条目（闭区间下界）。 */
+    stopAtEntryId: z.string().min(1).max(256).optional(),
   }).refine(command => command.knownState === undefined || command.range === "preview",
     { message: "An applied baseline is only valid for preview reconciliation" })
     .refine(command => command.historyWindow === undefined || command.range === "history" && !!command.beforeEntryId && !!command.targetLeafId,
-      { message: "A reserved history window requires a fixed leaf and older boundary" }),
+      { message: "A reserved history window requires a fixed leaf and older boundary" })
+    .refine(command => command.stopAtEntryId === undefined || (command.range === "history" && !!command.beforeEntryId && command.processFold === "expand"),
+      { message: "stopAtEntryId is only valid when expanding a bounded folded history range" })
+    .refine(command => command.processFold !== "expand" || (command.range === "history" && !!command.beforeEntryId && !!command.stopAtEntryId),
+      { message: "Expanding a folded process span requires history range, beforeEntryId, and stopAtEntryId" })
+    .refine(command => command.processFold !== "fold" || command.range === undefined || command.range === "preview" || command.range === "history",
+      { message: "Process folding applies only to preview and history ranges" }),
+  SessionProcessReadRequestSchema,
   z.strictObject({
     /**
      * 设备对快照的提交回执（ADR-0037 §4）：`applied` 表示已在本地事务里提交并推进已应用版本。
@@ -1298,6 +1370,10 @@ export function isToolSummaryProjection(event: RuntimeEvent): boolean {
       (event.entries ?? []).every(entry => message(entry.data.message)) && (event.display?.entries ?? []).every(row => message(row.message));
   }
   if (event.type === "session.entry.result") return message(event.entry?.data.message);
+  if (event.type === "session.process.page") {
+    return event.entries.every(entry => message(entry.data.message)) &&
+      (event.display?.entries ?? []).every(row => message(row.message));
+  }
   return true;
 }
 export const RuntimeWireEventSchema = RuntimeEventSchema.refine(isToolSummaryProjection, "tool_summary_projection_required");
@@ -1565,7 +1641,7 @@ export const RelayToDeviceMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("session.catalog.capabilities"), protocolVersion: z.literal(PROTOCOL_VERSION), requestId: z.string().min(1).max(128), format: z.literal("v1") }),
   CatalogQueryPageSchema.safeExtend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   z.strictObject({ type: z.literal("session.history.capabilities"), protocolVersion: z.literal(PROTOCOL_VERSION), requestId: z.string().min(1).max(128),
-    format: z.literal("v1"), maxPageBytes: z.literal(65536) }),
+    format: z.literal("v1"), maxPageBytes: z.literal(65536), processFold: z.literal("v1").optional() }),
   z.strictObject({ type: z.literal("session.history.interest.result"), protocolVersion: z.literal(PROTOCOL_VERSION),
     requestId: z.string().min(1).max(128), accepted: z.boolean() }),
   TransportFieldsPageSchema,

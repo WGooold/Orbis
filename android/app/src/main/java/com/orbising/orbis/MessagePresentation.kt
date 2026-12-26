@@ -90,7 +90,7 @@ internal fun isAutonomousTurnStartMessage(messageId: String): Boolean =
         ":bot-turn" in messageId
 
 internal fun ChatMessage.hasAnyToolActivity(): Boolean =
-    role == "tool" || toolSummary != null || content.any { it.type in setOf("tool_call", "toolCall") }
+    role == "tool" || toolSummary != null || content.any { it.type in setOf("tool_call", "toolCall", "process_summary") }
 
 /**
  * Identifies non-user-separated assistant messages that start a brand-new independent turn
@@ -221,15 +221,18 @@ internal fun buildChatListItems(
     fun isToolBlock(message: ChatMessage, block: RemoteContent): Boolean =
         message.role == "tool" || block.type in setOf("tool_call", "toolCall")
 
+    fun isFoldedProcessBlock(block: RemoteContent): Boolean =
+        block.type == "process_summary" && block.foldedProcess != null
+
     fun isThinkingBlock(message: ChatMessage, block: RemoteContent): Boolean =
-        !isToolBlock(message, block) && block.type == "thinking" && !block.text.isNullOrBlank()
+        !isToolBlock(message, block) && !isFoldedProcessBlock(block) && block.type == "thinking" && !block.text.isNullOrBlank()
 
     fun isSubstantiveProseBlock(message: ChatMessage, block: RemoteContent): Boolean =
-        !isToolBlock(message, block) && block.type != "thinking" &&
+        !isToolBlock(message, block) && !isFoldedProcessBlock(block) && block.type != "thinking" &&
             (block.artifact != null || block.type == "render" || !block.text.isNullOrBlank())
 
     fun isVisibleBlock(message: ChatMessage, block: RemoteContent): Boolean =
-        if (showToolOutput) isToolBlock(message, block) || isThinkingBlock(message, block) || isSubstantiveProseBlock(message, block)
+        if (showToolOutput) isToolBlock(message, block) || isFoldedProcessBlock(block) || isThinkingBlock(message, block) || isSubstantiveProseBlock(message, block)
         else isSubstantiveProseBlock(message, block)
 
     fun append(message: ChatMessage, start: Int, end: Int) {
@@ -274,7 +277,7 @@ internal fun buildChatListItems(
         var start = 0
         message.content.forEachIndexed { index, block ->
             if (!isVisibleBlock(message, block)) return@forEachIndexed
-            val tool = isToolBlock(message, block)
+            val tool = isToolBlock(message, block) || isFoldedProcessBlock(block)
             val thinking = isThinkingBlock(message, block)
             val attachment = (block.type == "render" && block.renderKind == "file_reference") || block.type == "artifact"
             val substantiveProse = !tool && !thinking && !attachment
@@ -310,7 +313,7 @@ internal fun assistantCardContent(messages: List<ChatMessage>): AssistantCardCon
         val content = message.content.filterIndexed { index, block ->
             val tool = block.type in setOf("tool_call", "toolCall")
             if (tool) tools += ChatCardTool(message, block, index)
-            !tool
+            !tool && block.type != "process_summary"
         }
         if (content.isEmpty()) null else if (content.size == message.content.size) message else message.copy(content = content)
     }
@@ -323,6 +326,7 @@ internal sealed interface ChatProcessItem {
     data class Tool(val call: ChatCardTool) : ChatProcessItem {
         override val key: String get() = call.key
     }
+    data class Folded(override val key: String, val span: SessionFoldedProcessSpan) : ChatProcessItem
 }
 
 internal sealed interface AssistantCardSegment {
@@ -384,6 +388,13 @@ internal fun assistantCardSegments(messages: List<ChatMessage>): List<AssistantC
             when {
                 block.type in setOf("tool_call", "toolCall") -> {
                     addTool(ChatCardTool(message, block, index))
+                }
+                block.type == "process_summary" && block.foldedProcess != null -> {
+                    val span = block.foldedProcess
+                    val rawKey = "folded:${span.anchorEntryId}"
+                    val uniqueKey = if (seenProcessKeys.add(rawKey)) rawKey
+                    else "$rawKey:dup:${processItems.size}".also(seenProcessKeys::add)
+                    processItems += ChatProcessItem.Folded(uniqueKey, span)
                 }
                 block.type == "thinking" -> {
                     val text = block.text?.trim().orEmpty()
@@ -532,7 +543,10 @@ internal fun describeChatTool(
     }
 }
 
-internal fun summarizeChatToolBreakdown(descriptors: List<ChatToolDescriptor>): String {
+internal fun summarizeChatToolBreakdown(
+    descriptors: List<ChatToolDescriptor>,
+    foldedSpans: List<SessionFoldedProcessSpan> = emptyList(),
+): String {
     var reads = 0; var edits = 0; var writes = 0; var searches = 0; var commands = 0; var others = 0
     for (d in descriptors) {
         when (d.category) {
@@ -542,6 +556,18 @@ internal fun summarizeChatToolBreakdown(descriptors: List<ChatToolDescriptor>): 
             ChatToolCategory.SEARCH, ChatToolCategory.WEB -> searches++
             ChatToolCategory.COMMAND -> commands++
             ChatToolCategory.SUBAGENT, ChatToolCategory.OTHER -> others++
+        }
+    }
+    for (span in foldedSpans) {
+        for (item in span.breakdown) {
+            when (item.category) {
+                "read", "list" -> reads += item.count
+                "edit" -> edits += item.count
+                "write" -> writes += item.count
+                "search", "web" -> searches += item.count
+                "command" -> commands += item.count
+                else -> others += item.count
+            }
         }
     }
     val parts = mutableListOf<String>()
@@ -641,6 +667,7 @@ internal fun buildConversationPresentation(
 private fun ChatMessage.hasRenderableContent(): Boolean = toolSummary != null || content.any { block ->
     when (block.type) {
         "artifact" -> block.artifact != null
+        "process_summary" -> block.foldedProcess != null
         "tool_call" -> !block.toolCallId.isNullOrBlank() || !block.toolName.isNullOrBlank() ||
             block.arguments != null || !block.text.isNullOrBlank()
         else -> !block.text.isNullOrBlank()

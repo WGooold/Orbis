@@ -107,7 +107,8 @@ export class DeviceMessageRendering {
         next = this.#previews.get(event) ?? event;
         break;
       case "session.snapshot":
-      case "session.patch": {
+      case "session.patch":
+      case "session.process.page": {
         const cacheKey = JSON.stringify([deviceId, options.rich, options.codex, options.cwd ?? null]);
         const cached = this.#history.get(event)?.get(cacheKey);
         if (cached) { next = cached; break; }
@@ -127,7 +128,9 @@ export class DeviceMessageRendering {
             return rendered === row.message ? row : { ...row, message: rendered };
           }),
         };
-        const live = event.live && { ...event.live, messages: event.live.messages.map(item => ({ ...item, message: project(item.message, !item.finished) })) };
+        const live = "live" in event && event.live
+          ? { ...event.live, messages: event.live.messages.map(item => ({ ...item, message: project(item.message, !item.finished) })) }
+          : undefined;
         // Bot history also sends the original user bubbles alongside the display rows.
         // Project the device copy only; the recoverable source retains its upload paths.
         const botEntries = bot && event.entries?.map(entry => {

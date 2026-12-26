@@ -544,4 +544,50 @@ describe("SessionSyncTasks", () => {
     asyncH.manager.tick();
     expect(asyncH.dispatches).toHaveLength(3);
   });
+
+  // ADR-0137：historyWindow 字节裁剪绝不能把一对折叠书签 (parentEntryId, anchorEntryId) 从中间劈开。
+  it("trims folded bookend pairs atomically under historyWindow byte limits", () => {
+    const h = harness();
+    const command: SessionSyncRequest = {
+      ...request("fold-window", "history"),
+      targetLeafId: "e5",
+      beforeEntryId: "e5",
+      processFold: "fold",
+      historyWindow: { format: "v1", maxBytes: 4096, maxDeliveries: 1 },
+    };
+    h.manager.request("a", "runtime", "cmd-fold-win", command);
+    h.manager.tick();
+    const entries = [
+      { entryId: "p1", parentId: "u0", type: "message", timestamp: "1", data: { text: "头".repeat(600) } },
+      { entryId: "p9", parentId: "p8", type: "message", timestamp: "2", data: { text: "尾".repeat(600) } },
+      { entryId: "a1", parentId: "p9", type: "message", timestamp: "3", data: { text: "答".repeat(200) } },
+    ];
+    h.manager.handleEvent("runtime", {
+      ...snapshot(h.dispatches[0]!.id),
+      range: "history",
+      mode: "prepend",
+      cursor: { leafId: "e5" },
+      targetLeafId: "e5",
+      beforeEntryId: "e5",
+      entries,
+      foldedSpans: [{
+        anchorEntryId: "p9",
+        firstEntryId: "p2",
+        parentEntryId: "p1",
+        entryCount: 7,
+        toolCount: 4,
+        thinkingCount: 1,
+        failed: false,
+        breakdown: [{ category: "read", count: 4 }],
+      }],
+      hasOlder: true,
+    });
+    expect(h.sends).toHaveLength(1);
+    expect(h.sends[0]!.payload.byteLength).toBeLessThanOrEqual(4096);
+    const delivered = JSON.parse(h.sends[0]!.payload.toString()).event;
+    // (p1, p9) were trimmed together rather than leaving p9 orphaned without p1.
+    expect(delivered.entries.map((e: { entryId: string }) => e.entryId)).toEqual(["a1"]);
+    expect(delivered.foldedSpans).toBeUndefined();
+    expect(delivered.hasOlder).toBe(true);
+  });
 });

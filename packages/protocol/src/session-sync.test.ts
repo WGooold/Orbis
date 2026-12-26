@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  RuntimeEventSchema, selectSessionSyncSnapshot, SESSION_SYNC_PAGE_BYTES,
+  RuntimeEventSchema, RuntimeWireEventSchema, selectSessionSyncSnapshot, SESSION_SYNC_PAGE_BYTES,
   SESSION_SYNC_TARGET_PAGE_BYTES, SESSION_SYNC_WRAPPER_BYTES, SessionSyncPreparer, WIRE_ENTRY_LIMIT_BYTES,
   type RemoteSessionEntry, type RuntimeTurnTiming,
 } from "./index.js";
@@ -219,3 +219,146 @@ describe("prepared session sync cache", () => {
     expect((second.display?.entries[0]?.message?.content[0] as { text?: string } | undefined)?.text).toBe("other");
   });
 });
+
+describe("ADR-0137 folded process spans and on-demand expansion", () => {
+  const agent = { hostId: "h", agentKind: "codex" as const, sessionId: "s" };
+  const makeSummary = (toolCallId: string, toolName: string, isError = false, durationMs = 100) => ({
+    projectionVersion: 1 as const,
+    tool: { agent, toolCallId },
+    toolName,
+    phase: "finished" as const,
+    order: 0,
+    isError,
+    durationMs,
+    contents: [],
+  });
+
+  function buildMultiTurnHeavyTranscript(turnCount: number, stepsPerTurn: number): RemoteSessionEntry[] {
+    const entries: RemoteSessionEntry[] = [];
+    let parentId: string | null = null;
+    const push = (entryId: string, data: Record<string, unknown>) => {
+      entries.push({ entryId, parentId, type: "message", timestamp: "2026-12-25T00:00:00.000Z", data });
+      parentId = entryId;
+    };
+    for (let t = 1; t <= turnCount; t++) {
+      push(`u-${t}`, { message: { messageId: `u-${t}`, role: "user", timestamp: t * 1000, content: [{ type: "text", text: `question ${t}` }] } });
+      push(`a-pre-${t}`, { message: { messageId: `a-pre-${t}`, role: "assistant", timestamp: t * 1000 + 1, content: [{ type: "text", text: `checking ${t}` }] } });
+      for (let s = 1; s <= stepsPerTurn; s++) {
+        const callId = `call-${t}-${s}`;
+        const toolName = s % 3 === 1 ? "read_file" : s % 3 === 2 ? "search_files" : "bash";
+        const failed = t === turnCount && s === 3;
+        push(`p-call-${t}-${s}`, {
+          message: {
+            messageId: `p-call-${t}-${s}`,
+            role: "assistant",
+            timestamp: t * 1000 + s * 2,
+            content: [
+              ...(s % 2 === 1 ? [{ type: "thinking", text: `thinking about step ${s}` }] : []),
+              { type: "tool_call", toolCallId: callId, toolName, summary: makeSummary(callId, toolName, false, 50) },
+            ],
+          },
+        });
+        push(`p-res-${t}-${s}`, {
+          message: {
+            messageId: `p-res-${t}-${s}`,
+            role: "tool",
+            timestamp: t * 1000 + s * 2 + 1,
+            toolCallId: callId,
+            toolName,
+            isError: failed,
+            toolSummary: makeSummary(callId, toolName, failed, 120),
+            content: [],
+          },
+        });
+      }
+      push(`a-ans-${t}`, { message: { messageId: `a-ans-${t}`, role: "assistant", timestamp: t * 1000 + 900, content: [{ type: "text", text: `answer ${t}` }] } });
+    }
+    return entries;
+  }
+
+  it("keeps legacy unfolded paging unchanged when processFold is omitted and folds multi-turn runs accurately when opted in", () => {
+    const tree = buildMultiTurnHeavyTranscript(5, 20); // 5 turns * (1 user + 2 prose + 40 process entries) = 215 entries
+    const leaf = tree.at(-1)!.entryId;
+
+    const legacy = selectSessionSyncSnapshot(tree, "s", leaf, { sessionId: "s", syncId: "legacy", range: "preview", maxEntries: 30 });
+    expect(legacy.foldedSpans).toBeUndefined();
+    expect(legacy.entries.length).toBeLessThanOrEqual(30);
+    // Legacy 30-entry preview cannot even reach the user prompt of turn 5 (41 entries back).
+    expect(legacy.entries.some(e => e.entryId === "u-5")).toBe(false);
+
+    const folded = selectSessionSyncSnapshot(tree, "s", leaf, {
+      sessionId: "s", syncId: "folded", range: "preview", maxEntries: 30, processFold: "fold",
+    });
+    expect(RuntimeWireEventSchema.safeParse(folded).success).toBe(true);
+    // All 5 turns fit in a single 30-entry folded preview (5 * 5 entries = 25 entries)!
+    expect(folded.entries.length).toBe(25);
+    expect(folded.complete).toBe(true);
+    expect(folded.hasOlder).toBe(false);
+    expect(folded.foldedSpans).toHaveLength(5);
+
+    const lastSpan = folded.foldedSpans!.at(-1)!;
+    expect(lastSpan.parentEntryId).toBe("p-call-5-1");
+    expect(lastSpan.firstEntryId).toBe("p-res-5-1");
+    expect(lastSpan.anchorEntryId).toBe("p-res-5-20");
+    expect(lastSpan.entryCount).toBe(38); // 40 process entries minus 2 bookends
+    // Bookends hold call-5-1 (on p-call-5-1) and call-5-20 (on p-res-5-20); interior holds 18 distinct calls (call-5-2..call-5-19).
+    expect(lastSpan.toolCount).toBe(18);
+    // Odd steps 1..19 have 10 thinking blocks total; step 1 is on parentEntryId bookend, leaving 9 in interior (steps 3,5,7,9,11,13,15,17,19).
+    expect(lastSpan.thinkingCount).toBe(9);
+    expect(lastSpan.failed).toBe(true); // step 3 failed in turn 5
+    // Interior 18 calls * 120ms + bookend call-5-1 delta (120ms on omitted p-res-5-1 minus 50ms on p-call-5-1 = 70ms) = 2230ms.
+    // Total with bookends (50ms on p-call-5-1 + 120ms on p-res-5-20 + 2230ms) = 2400ms === 20 * 120ms!
+    expect(lastSpan.durationMs).toBe(18 * 120 + 70);
+    const breakdownTotal = lastSpan.breakdown.reduce((sum, item) => sum + item.count, 0);
+    expect(breakdownTotal).toBe(18);
+  });
+
+  it("expands a folded process span on demand and emits remainingSpan across multi-page bounds", () => {
+    const tree = buildMultiTurnHeavyTranscript(1, 20);
+    const leaf = tree.at(-1)!.entryId;
+    const folded = selectSessionSyncSnapshot(tree, "s", leaf, {
+      sessionId: "s", syncId: "folded", range: "preview", maxEntries: 30, processFold: "fold",
+    });
+    const span = folded.foldedSpans![0]!;
+
+    // Partial expansion (maxEntries: 10) returns newest 10 omitted entries + remainingSpan bridging to p-call-1-1.
+    const partial = selectSessionSyncSnapshot(tree, "s", leaf, {
+      sessionId: "s",
+      syncId: "exp-1",
+      range: "history",
+      beforeEntryId: span.anchorEntryId,
+      stopAtEntryId: span.firstEntryId,
+      maxEntries: 10,
+      processFold: "expand",
+    });
+    expect(RuntimeWireEventSchema.safeParse(partial).success).toBe(true);
+    expect(partial.entries).toHaveLength(10);
+    expect(partial.hasOlder).toBe(true);
+    expect(partial.complete).toBe(false);
+    expect(partial.foldedSpans).toHaveLength(1);
+    const remaining = partial.foldedSpans![0]!;
+    expect(remaining.anchorEntryId).toBe(partial.entries[0]!.entryId);
+    expect(remaining.firstEntryId).toBe(span.firstEntryId);
+    expect(remaining.parentEntryId).toBe(span.parentEntryId);
+    expect(remaining.entryCount).toBe(28);
+
+    // Second expansion completes the remaining 28 entries with no remainingSpan.
+    const rest = selectSessionSyncSnapshot(tree, "s", leaf, {
+      sessionId: "s",
+      syncId: "exp-2",
+      range: "history",
+      beforeEntryId: remaining.anchorEntryId,
+      stopAtEntryId: remaining.firstEntryId,
+      maxEntries: 50,
+      processFold: "expand",
+    });
+    expect(RuntimeWireEventSchema.safeParse(rest).success).toBe(true);
+    expect(rest.entries).toHaveLength(28);
+    expect(rest.entries[0]!.entryId).toBe(span.firstEntryId);
+    expect(rest.entries[0]!.parentId).toBe(span.parentEntryId);
+    expect(rest.hasOlder).toBe(false);
+    expect(rest.complete).toBe(true);
+    expect(rest.foldedSpans).toBeUndefined();
+  });
+});
+

@@ -1,6 +1,7 @@
 import type {
-  DisplayBatch, DisplayEntry, RemoteSessionEntry, RuntimeCommand, RuntimeEvent, RuntimeTurnTiming, SessionCheckpoint, SessionLiveState,
-  SessionSourceEpoch, SessionSyncRange, SessionSyncRangeStatus,
+  DisplayBatch, DisplayEntry, RemoteSessionEntry, RuntimeCommand, RuntimeEvent, RuntimeTurnTiming, SessionCheckpoint,
+  SessionFoldedProcessCategory, SessionFoldedProcessSpan, SessionLiveState, SessionSourceEpoch, SessionSyncRange,
+  SessionSyncRangeStatus, ToolSummary,
 } from "./index.js";
 import { projectDisplayEntries } from "./display-entries.js";
 import { WireTruncator } from "./wire-truncate.js";
@@ -24,6 +25,233 @@ export const SESSION_SYNC_PAGE_BYTES = 64 * 1024;
 export const SESSION_SYNC_MAX_BYTES = 1024 * 1024;
 // A runtime.event wrapper has routing fields and a runtime ID (up to 256 Unicode characters).
 export const SESSION_SYNC_WRAPPER_BYTES = 4096;
+
+const FOLDED_CATEGORY_ORDER: readonly SessionFoldedProcessCategory[] = [
+  "read", "edit", "write", "search", "list", "command", "web", "subagent", "other",
+];
+
+export function classifyFoldedToolCategory(rawName: string | undefined): SessionFoldedProcessCategory {
+  let base = (rawName ?? "").trim();
+  const colon = base.lastIndexOf(":");
+  if (colon >= 0 && colon + 1 < base.length) base = base.slice(colon + 1);
+  if (base.startsWith("mcp__")) {
+    const lastSep = base.lastIndexOf("__");
+    if (lastSep >= 0 && lastSep + 2 < base.length) base = base.slice(lastSep + 2);
+  }
+  switch (base.toLowerCase()) {
+    case "read": case "read_file": case "view_file": case "read_image": case "load_file": case "cat": case "head": case "tail":
+      return "read";
+    case "edit": case "edit_file": case "replace_file_content": case "multi_replace_file_content": case "apply_patch": case "filechange": case "patch":
+      return "edit";
+    case "write": case "write_file": case "write_to_file":
+      return "write";
+    case "search": case "search_files": case "grep": case "grep_search": case "find": case "find_by_name": case "glob":
+      return "search";
+    case "list_dir": case "list_directory": case "ls":
+      return "list";
+    case "bash": case "exec": case "commandexecution": case "run_command": case "execute_bash": case "shell": case "terminal":
+      return "command";
+    case "web_search": case "google_search": case "browse": case "fetch": case "webfetch": case "websearch":
+      return "web";
+    case "collabagenttoolcall": case "subagent": case "invoke_subagent": case "task": case "agent":
+      return "subagent";
+    default:
+      return "other";
+  }
+}
+
+function isAutonomousTurnStartEntryId(entryId: string): boolean {
+  return entryId.startsWith("bot-notice:") ||
+    entryId.startsWith("bot-entry:bot-notice:") ||
+    entryId.startsWith("bot-turn:") ||
+    entryId.includes(":bot-turn");
+}
+
+function classifyFoldableCandidate(
+  entry: RemoteSessionEntry,
+  displayRow: DisplayEntry | undefined,
+  windowStart: string | null,
+): "process" | "interior_meta" | "none" {
+  if (entry.entryId === windowStart) return "none";
+  if (entry.type === "compaction" || entry.type === "branch_summary" || entry.type === "custom_message") return "none";
+  if (isAutonomousTurnStartEntryId(entry.entryId)) return "none";
+  if (entry.data["wireTruncation"] !== undefined) return "none";
+  if (!displayRow || displayRow.anchor !== undefined) return "none";
+  if (displayRow.kind === "undisplayable") return "interior_meta";
+  if (displayRow.kind !== "message" || !displayRow.message || entry.type !== "message") return "none";
+  const msg = displayRow.message;
+  if (msg.role === "tool") {
+    return msg.toolSummary !== undefined && msg.content.length === 0 ? "process" : "none";
+  }
+  if (msg.role !== "assistant" || msg.content.length === 0) return "none";
+  const pureToolCarrier = msg.content.every(block => block.type === "tool_call");
+  if (msg.isError === true && !pureToolCarrier) return "none";
+  return msg.content.every(block =>
+    (block.type === "thinking" && block.truncated !== true) || block.type === "tool_call",
+  ) ? "process" : "none";
+}
+
+function collectEntryTimings(
+  entry: RemoteSessionEntry,
+  timingsByMessage: ReadonlyMap<string, RuntimeTurnTiming[]>,
+): RuntimeTurnTiming[] {
+  const result: RuntimeTurnTiming[] = [];
+  const message = entry.data["message"];
+  const messageId = message !== null && typeof message === "object"
+    ? (message as { messageId?: unknown }).messageId
+    : undefined;
+  for (const id of [entry.entryId, ...(typeof messageId === "string" ? [messageId] : [])]) {
+    for (const timing of timingsByMessage.get(id) ?? []) result.push(timing);
+  }
+  return result;
+}
+
+function buildFoldedProcessSpan(
+  prepared: PreparedSessionSync,
+  entries: readonly RemoteSessionEntry[],
+  parentIndex: number,
+  anchorIndex: number,
+  timingsByMessage: ReadonlyMap<string, RuntimeTurnTiming[]>,
+): { span: SessionFoldedProcessSpan; boundaryTimings: RuntimeTurnTiming[] } {
+  const parentEntry = entries[parentIndex]!;
+  const firstEntry = entries[parentIndex + 1]!;
+  const anchorEntry = entries[anchorIndex]!;
+  const bookendCalls = new Map<string, { failed: boolean; durationMs: number }>();
+
+  const recordBookend = (entry: RemoteSessionEntry): void => {
+    const msg = prepared.displayByEntryId.get(entry.entryId)?.entry.message;
+    if (!msg) return;
+    const put = (callId: string | undefined, summary: ToolSummary | undefined, fallbackFailed: boolean): void => {
+      if (!callId) return;
+      const failed = summary?.isError === true || fallbackFailed;
+      const durationMs = summary?.durationMs ?? 0;
+      const prev = bookendCalls.get(callId);
+      if (!prev) bookendCalls.set(callId, { failed, durationMs });
+      else {
+        prev.failed = prev.failed || failed;
+        prev.durationMs = Math.max(prev.durationMs, durationMs);
+      }
+    };
+    if (msg.role === "tool" && msg.toolSummary) {
+      put(msg.toolCallId || msg.toolSummary.tool.toolCallId, msg.toolSummary, msg.isError === true);
+    }
+    for (const block of msg.content) {
+      if (block.type === "tool_call") put(block.toolCallId, block.summary, false);
+    }
+  };
+  recordBookend(parentEntry);
+  recordBookend(anchorEntry);
+
+  const interiorCalls = new Map<string, { category: SessionFoldedProcessCategory; failed: boolean; durationMs: number }>();
+  const unkeyedCategories: SessionFoldedProcessCategory[] = [];
+  let unkeyedTools = 0;
+  let unkeyedFailed = false;
+  let unkeyedDurationMs = 0;
+  let extraBookendFailed = false;
+  let extraBookendDurationMs = 0;
+  let thinkingCount = 0;
+  const interiorTimings = new Map<string, RuntimeTurnTiming>();
+
+  for (let idx = parentIndex + 1; idx < anchorIndex; idx++) {
+    const entry = entries[idx]!;
+    for (const timing of collectEntryTimings(entry, timingsByMessage)) {
+      interiorTimings.set(timing.turnId, timing);
+    }
+    const msg = prepared.displayByEntryId.get(entry.entryId)?.entry.message;
+    if (!msg) continue;
+    const visitTool = (
+      callId: string | undefined,
+      toolName: string | undefined,
+      summary: ToolSummary | undefined,
+      fallbackFailed: boolean,
+    ): void => {
+      const failed = summary?.isError === true || fallbackFailed;
+      const durationMs = summary?.durationMs ?? 0;
+      const category = classifyFoldedToolCategory(summary?.toolName ?? toolName);
+      if (callId && callId.length > 0) {
+        const bookend = bookendCalls.get(callId);
+        if (bookend) {
+          if (failed && !bookend.failed) {
+            extraBookendFailed = true;
+            bookend.failed = true;
+          }
+          if (durationMs > bookend.durationMs) {
+            extraBookendDurationMs += durationMs - bookend.durationMs;
+            bookend.durationMs = durationMs;
+          }
+          return;
+        }
+        const prev = interiorCalls.get(callId);
+        if (!prev) {
+          interiorCalls.set(callId, { category, failed, durationMs });
+        } else {
+          if (summary !== undefined) prev.category = category;
+          prev.failed = prev.failed || failed;
+          prev.durationMs = Math.max(prev.durationMs, durationMs);
+        }
+      } else {
+        unkeyedTools += 1;
+        unkeyedCategories.push(category);
+        if (failed) unkeyedFailed = true;
+        unkeyedDurationMs += durationMs;
+      }
+    };
+    if (msg.role === "tool" && msg.toolSummary) {
+      visitTool(msg.toolCallId || msg.toolSummary.tool.toolCallId, msg.toolName ?? msg.toolSummary.toolName, msg.toolSummary, msg.isError === true);
+    }
+    for (const block of msg.content) {
+      if (block.type === "tool_call") {
+        visitTool(block.toolCallId, block.toolName, block.summary, false);
+      } else if (block.type === "thinking" && block.text.trim().length > 0) {
+        thinkingCount += 1;
+      }
+    }
+  }
+
+  const categoryCounts = new Map<SessionFoldedProcessCategory, number>();
+  for (const item of interiorCalls.values()) {
+    categoryCounts.set(item.category, (categoryCounts.get(item.category) ?? 0) + 1);
+  }
+  for (const cat of unkeyedCategories) {
+    categoryCounts.set(cat, (categoryCounts.get(cat) ?? 0) + 1);
+  }
+  const breakdown = FOLDED_CATEGORY_ORDER
+    .filter(category => (categoryCounts.get(category) ?? 0) > 0)
+    .map(category => ({ category, count: categoryCounts.get(category)! }));
+
+  const toolCount = interiorCalls.size + unkeyedTools;
+  const failed = extraBookendFailed || unkeyedFailed || [...interiorCalls.values()].some(item => item.failed);
+  const durationMs = extraBookendDurationMs + unkeyedDurationMs +
+    [...interiorCalls.values()].reduce((sum, item) => sum + item.durationMs, 0);
+
+  let boundaryTimings: RuntimeTurnTiming[] = [];
+  if (interiorTimings.size > 0) {
+    const all = [...interiorTimings.values()];
+    let earliest = all[0]!;
+    let latest = all[0]!;
+    for (const candidate of all) {
+      if (candidate.startedAt < earliest.startedAt) earliest = candidate;
+      if (candidate.startedAt + candidate.durationMs > latest.startedAt + latest.durationMs) latest = candidate;
+    }
+    boundaryTimings = earliest.turnId === latest.turnId ? [earliest] : [earliest, latest];
+  }
+
+  return {
+    span: {
+      anchorEntryId: anchorEntry.entryId,
+      firstEntryId: firstEntry.entryId,
+      parentEntryId: parentEntry.entryId,
+      entryCount: anchorIndex - parentIndex - 1,
+      toolCount,
+      thinkingCount,
+      failed,
+      ...(durationMs > 0 ? { durationMs } : {}),
+      breakdown,
+      ...(boundaryTimings.length > 0 ? { turnIds: boundaryTimings.map(item => item.turnId) } : {}),
+    },
+    boundaryTimings,
+  };
+}
 
 function branchPath(byId: ReadonlyMap<string, RemoteSessionEntry>, leaf: string | null): {
   path: RemoteSessionEntry[]; status: SessionSyncRangeStatus;
@@ -176,11 +404,26 @@ export function selectPreparedSessionSync(
       }
     }
   }
+  let historyBeforeIndex = -1;
+  let expandStopIndex = -1;
+  const isExpand = range === "history" && request.processFold === "expand" && request.stopAtEntryId !== undefined;
   if (range === "history") {
     const boundary = request.beforeEntryId ?? null;
     const index = boundary === null ? path.length : path.findIndex((entry) => entry.entryId === boundary);
-    candidates = status === "complete" && index >= 0 ? path.slice(0, index) : [];
-    if (status === "complete" && index < 0) rangeStatus = "range_start_not_found";
+    historyBeforeIndex = index;
+    if (isExpand) {
+      const stopIdx = path.findIndex((entry) => entry.entryId === request.stopAtEntryId);
+      expandStopIndex = stopIdx;
+      if (status === "complete" && (index < 0 || stopIdx < 1 || stopIdx >= index)) {
+        candidates = [];
+        rangeStatus = "range_start_not_found";
+      } else {
+        candidates = status === "complete" ? path.slice(stopIdx, index) : [];
+      }
+    } else {
+      candidates = status === "complete" && index >= 0 ? path.slice(0, index) : [];
+      if (status === "complete" && index < 0) rangeStatus = "range_start_not_found";
+    }
   } else if (range === "catchup" && request.knownLeafId != null) {
     const knownPath = branchPath(byId, request.knownLeafId).path;
     const knownIds = new Set(knownPath.map((entry) => entry.entryId));
@@ -193,22 +436,31 @@ export function selectPreparedSessionSync(
   // A malformed path cannot be evidence for canonical storage, even if its tail is renderable.
   if (rangeStatus !== "complete") candidates = [];
   const backwards = range !== "catchup";
+  const foldEnabled = backwards && request.processFold === "fold" && selection !== "delta" && selection !== "state";
   const timingsByMessage = new Map<string, RuntimeTurnTiming[]>();
   const unanchored: RuntimeTurnTiming[] = [];
   for (const timing of turnTimings) {
     if (timing.messageId === undefined) unanchored.push(timing);
     else timingsByMessage.set(timing.messageId, [...(timingsByMessage.get(timing.messageId) ?? []), timing]);
   }
-  let timings = new Map((selection === "state" ? [] : unanchored).map((timing) => [timing.turnId, timing]));
+  let timings = new Map((selection === "state" || isExpand ? [] : unanchored).map((timing) => [timing.turnId, timing]));
   let selected: RemoteSessionEntry[] = [];
-  const response = (page: RemoteSessionEntry[], pageTimings: ReadonlyMap<string, RuntimeTurnTiming>): SessionSyncSnapshot => {
-    const remaining = candidates.length > page.length;
-    const olderOutsideWindow = boundedPrefix && range !== "catchup" && selection !== "state" && selection !== "delta";
+  let foldedSpans: SessionFoldedProcessSpan[] = [];
+  let consumedCandidates = 0;
+  const response = (
+    page: RemoteSessionEntry[],
+    pageTimings: ReadonlyMap<string, RuntimeTurnTiming>,
+    consumed: number,
+    spans: readonly SessionFoldedProcessSpan[],
+  ): SessionSyncSnapshot => {
+    const remaining = candidates.length > consumed;
+    const olderOutsideWindow = !isExpand && boundedPrefix && range !== "catchup" && selection !== "state" && selection !== "delta";
     const display = displayFor(page);
     return {
       type: "session.snapshot", sessionId, syncId: request.syncId,
       cursor: { leafId: targetLeafId }, mode, entries: page,
       ...(display === undefined ? {} : { display }),
+      ...(spans.length > 0 ? { foldedSpans: [...spans] } : {}),
       turnTimings: [...pageTimings.values()], range, targetLeafId,
       ...(range === "history" ? { beforeEntryId: request.beforeEntryId ?? null } : {}),
       hasOlder: backwards && (remaining || olderOutsideWindow),
@@ -226,28 +478,98 @@ export function selectPreparedSessionSync(
   };
   const bytes = (snapshot: SessionSyncSnapshot): number =>
     Buffer.byteLength(JSON.stringify(snapshot), "utf8") + SESSION_SYNC_WRAPPER_BYTES;
-  let snapshot = response(selected, timings);
+  let snapshot = response(selected, timings, consumedCandidates, foldedSpans);
   if (bytes(snapshot) > SESSION_SYNC_PAGE_BYTES) throw new Error("session_metadata_too_large");
-  for (let index = 0; index < Math.min(candidates.length, maxEntries); index++) {
-    const entry = candidates[backwards ? candidates.length - 1 - index : index]!;
-    const next = backwards ? [entry, ...selected] : [...selected, entry];
-    const nextTimings = new Map(timings);
-    const message = entry.data.message;
-    const messageId = message !== null && typeof message === "object" ? (message as { messageId?: unknown }).messageId : undefined;
-    for (const id of [entry.entryId, ...(typeof messageId === "string" ? [messageId] : [])]) {
-      for (const timing of timingsByMessage.get(id) ?? []) nextTimings.set(timing.turnId, timing);
+
+  if (foldEnabled) {
+    const windowStart = displayProjection.windowStart;
+    const windowStartIndex = windowStart === null ? -1 : candidates.findIndex(entry => entry.entryId === windowStart);
+    const minFoldIndex = Math.max(0, windowStartIndex);
+    const classifications = candidates.map((entry, idx) =>
+      idx < minFoldIndex ? "none" : classifyFoldableCandidate(entry, prepared.displayByEntryId.get(entry.entryId)?.entry, windowStart),
+    );
+    let cursor = candidates.length - 1;
+    while (cursor >= 0 && selected.length < maxEntries) {
+      if (classifications[cursor] === "process" && maxEntries - selected.length >= 2) {
+        let runStart = cursor;
+        while (runStart > minFoldIndex && classifications[runStart - 1] !== "none") {
+          runStart -= 1;
+        }
+        while (runStart < cursor && classifications[runStart] !== "process") {
+          runStart += 1;
+        }
+        if (cursor - runStart + 1 >= 4) {
+          const parentEntry = candidates[runStart]!;
+          const anchorEntry = candidates[cursor]!;
+          const { span, boundaryTimings } = buildFoldedProcessSpan(prepared, candidates, runStart, cursor, timingsByMessage);
+          if (span.toolCount + span.thinkingCount >= 1 || span.entryCount >= 3) {
+            const next = [parentEntry, anchorEntry, ...selected];
+            const nextTimings = new Map(timings);
+            for (const entry of [parentEntry, anchorEntry]) {
+              for (const timing of collectEntryTimings(entry, timingsByMessage)) nextTimings.set(timing.turnId, timing);
+            }
+            for (const timing of boundaryTimings) nextTimings.set(timing.turnId, timing);
+            const nextSpans = [span, ...foldedSpans];
+            const nextConsumed = consumedCandidates + (cursor - runStart + 1);
+            const nextSnapshot = response(next, nextTimings, nextConsumed, nextSpans);
+            const size = bytes(nextSnapshot);
+            if (size <= SESSION_SYNC_PAGE_BYTES && (size <= SESSION_SYNC_TARGET_PAGE_BYTES || selected.length === 0)) {
+              selected = next;
+              timings = nextTimings;
+              foldedSpans = nextSpans;
+              consumedCandidates = nextConsumed;
+              snapshot = nextSnapshot;
+              cursor = runStart - 1;
+              if (size > SESSION_SYNC_TARGET_PAGE_BYTES) break;
+              continue;
+            }
+            if (selected.length > 0) break;
+          }
+        }
+      }
+      const entry = candidates[cursor]!;
+      const next = [entry, ...selected];
+      const nextTimings = new Map(timings);
+      for (const timing of collectEntryTimings(entry, timingsByMessage)) nextTimings.set(timing.turnId, timing);
+      const nextConsumed = consumedCandidates + 1;
+      const nextSnapshot = response(next, nextTimings, nextConsumed, foldedSpans);
+      const size = bytes(nextSnapshot);
+      if (size > SESSION_SYNC_PAGE_BYTES) {
+        if (selected.length > 0) break;
+        throw new Error("session_entry_too_large");
+      }
+      if (size > SESSION_SYNC_TARGET_PAGE_BYTES && selected.length > 0) break;
+      selected = next;
+      timings = nextTimings;
+      consumedCandidates = nextConsumed;
+      snapshot = nextSnapshot;
+      cursor -= 1;
+      if (size > SESSION_SYNC_TARGET_PAGE_BYTES) break;
     }
-    const nextSnapshot = response(next, nextTimings);
-    const size = bytes(nextSnapshot);
-    if (size > SESSION_SYNC_PAGE_BYTES) {
-      if (selected.length > 0) break;
-      throw new Error("session_entry_too_large");
+  } else {
+    for (let index = 0; index < Math.min(candidates.length, maxEntries); index++) {
+      const entry = candidates[backwards ? candidates.length - 1 - index : index]!;
+      const next = backwards ? [entry, ...selected] : [...selected, entry];
+      const nextTimings = new Map(timings);
+      for (const timing of collectEntryTimings(entry, timingsByMessage)) nextTimings.set(timing.turnId, timing);
+      const nextConsumed = consumedCandidates + 1;
+      const nextSpans = isExpand && candidates.length > nextConsumed && selected.length >= 0
+        ? [buildFoldedProcessSpan(prepared, path, expandStopIndex - 1, historyBeforeIndex - nextConsumed, timingsByMessage).span]
+        : [];
+      const nextSnapshot = response(next, nextTimings, nextConsumed, nextSpans);
+      const size = bytes(nextSnapshot);
+      if (size > SESSION_SYNC_PAGE_BYTES) {
+        if (selected.length > 0) break;
+        throw new Error("session_entry_too_large");
+      }
+      if (size > SESSION_SYNC_TARGET_PAGE_BYTES && selected.length > 0) break;
+      selected = next;
+      timings = nextTimings;
+      foldedSpans = nextSpans;
+      consumedCandidates = nextConsumed;
+      snapshot = nextSnapshot;
+      if (size > SESSION_SYNC_TARGET_PAGE_BYTES) break;
     }
-    if (size > SESSION_SYNC_TARGET_PAGE_BYTES && selected.length > 0) break;
-    selected = next;
-    timings = nextTimings;
-    snapshot = nextSnapshot;
-    if (size > SESSION_SYNC_TARGET_PAGE_BYTES) break;
   }
   // Never label a truncated suffix as a complete incremental recovery. Existing cache-hole
   // paging can fill the ancestors of a bounded recovery snapshot without changing live state.

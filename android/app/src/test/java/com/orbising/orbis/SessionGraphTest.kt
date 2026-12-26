@@ -719,6 +719,7 @@ class SessionGraphTest {
             SESSION_GRAPH_UPSERT_EDGE_SQL,
             SESSION_GRAPH_UPSERT_TIMING_SQL,
             SESSION_GRAPH_UPSERT_DISPLAY_SQL,
+            SESSION_GRAPH_UPSERT_FOLDED_SPAN_SQL,
         )
         for (sql in statements) {
             val upper = sql.uppercase()
@@ -756,18 +757,177 @@ class SessionGraphTest {
                     updated_at INTEGER NOT NULL, source_seq INTEGER NOT NULL DEFAULT -1,
                     PRIMARY KEY(session_id, turn_id)
                 );
+                CREATE TABLE session_folded_spans(
+                    session_id TEXT NOT NULL, anchor_entry_id TEXT NOT NULL,
+                    parent_entry_id TEXT NOT NULL, first_entry_id TEXT NOT NULL,
+                    payload TEXT NOT NULL, source_seq INTEGER NOT NULL DEFAULT -1,
+                    PRIMARY KEY(session_id, anchor_entry_id)
+                );
                 ${SESSION_GRAPH_UPSERT_ENTRY_SQL.replace("?", "'10'")};
                 ${SESSION_GRAPH_UPSERT_EDGE_SQL.replace("?", "'10'")};
                 ${SESSION_GRAPH_UPSERT_TIMING_SQL.replace("?", "'10'")};
+                ${SESSION_GRAPH_UPSERT_FOLDED_SPAN_SQL.replace("?", "'10'")};
                 SELECT source_seq FROM session_entries;
                 SELECT source_seq FROM session_entry_edges;
                 SELECT source_seq FROM session_turn_timings;
+                SELECT source_seq FROM session_folded_spans;
             """.trimIndent()
             val proc = ProcessBuilder(sqlite3.absolutePath, ":memory:").redirectErrorStream(true).start()
             proc.outputStream.use { it.write(script.toByteArray(Charsets.UTF_8)) }
             val out = proc.inputStream.bufferedReader().readText().trim()
             assertEquals("sqlite3 execution failed: $out", 0, proc.waitFor())
-            assertEquals(listOf("10", "10", "10"), out.lines())
+            assertEquals(listOf("10", "10", "10", "10"), out.lines())
         }
+    }
+
+    @Test
+    fun `ADR-0137 folded process spans bridge graph traversal project summary and expand cleanly`() {
+        val u1 = entry("u1", null, role = "user", text = "检查仓库")
+        val p1Call = entry("p1-call", "u1", role = "assistant", text = "p1-call")
+        // Interior p1-res..p5-call omitted from initial folded snapshot:
+        val p5Res = entry("p5-res", "p5-call", role = "toolResult", text = "p5-res")
+        val a1 = entry("a1", "p5-res", role = "assistant", text = "全部完成")
+
+        val span = SessionFoldedProcessSpan(
+            anchorEntryId = "p5-res",
+            firstEntryId = "p1-res",
+            parentEntryId = "p1-call",
+            entryCount = 8,
+            toolCount = 3,
+            thinkingCount = 1,
+            failed = false,
+            durationMs = 1400L,
+            breakdown = listOf(
+                SessionFoldedProcessBreakdownItem("read", 2),
+                SessionFoldedProcessBreakdownItem("command", 1),
+            ),
+            turnIds = listOf("turn-1"),
+        )
+        val initialDisplay = mapOf(
+            "u1" to DisplayEntry("u1", "u1", kind = "message", message = ChatMessage("u1", "user", listOf(RemoteContent("text", "检查仓库")), 10L)),
+            "p1-call" to DisplayEntry("p1-call", "p1-call", kind = "message", message = ChatMessage("p1-call", "assistant", listOf(RemoteContent("tool_call", toolCallId = "tc-1", toolName = "read_file")), 20L)),
+            "p5-res" to DisplayEntry("p5-res", "p5-res", kind = "message", message = ChatMessage("p5-res", "tool", listOf(RemoteContent("text", "ok-5")), 90L, toolCallId = "tc-5")),
+            "a1" to DisplayEntry("a1", "a1", kind = "message", message = ChatMessage("a1", "assistant", listOf(RemoteContent("text", "全部完成")), 100L)),
+        )
+        val foldedGraph = SessionGraph(
+            sessionId = "s-fold",
+            entries = listOf(u1, p1Call, p5Res, a1).associateBy(SessionGraphEntry::entryId),
+            cursor = SessionBranchCursor("a1"),
+            display = initialDisplay,
+            displayVersion = DISPLAY_PROJECTION_VERSION,
+            foldedSpans = mapOf("p5-res" to span),
+            turnTimings = mapOf("turn-1" to TurnTiming("turn-1", startedAt = 15L, durationMs = 1600L, messageId = "p3-call")),
+        )
+
+        // 1. Graph traversal & ancestry bridge across foldedSpans without reporting missing_parent:
+        val projected = projectSessionGraph(foldedGraph)
+        assertNull(projected.error)
+        assertEquals(listOf("u1", "p1-call", "folded-process:p5-res", "p5-res", "a1"), projected.messages.map(ChatMessage::messageId))
+        assertTrue(foldedGraph.isDescendant("a1", "u1"))
+        assertTrue(foldedGraph.isCanonicalProjectionMessageId("folded-process:p5-res"))
+        assertFalse(foldedGraph.isCanonicalProjectionMessageId("folded-process:unknown"))
+
+        // 2. Partial multi-page expansion updates remainingSpan in place and inserts tail steps right before p5-res:
+        val p4Call = entry("p4-call", "p3-res", role = "assistant", text = "p4-call")
+        val p4Res = entry("p4-res", "p4-call", role = "toolResult", text = "p4-res")
+        val p5Call = entry("p5-call", "p4-res", role = "assistant", text = "p5-call")
+        val remaining = span.copy(
+            anchorEntryId = "p4-call",
+            entryCount = 5,
+            toolCount = 2,
+            breakdown = listOf(SessionFoldedProcessBreakdownItem("read", 2)),
+        )
+        val state0 = RemoteState(
+            selectedRuntimeId = "rt-1",
+            runtimes = mapOf("rt-1" to RuntimeSummary("rt-1", "Pi", "/", "idle", "s-fold", sessionGraphSync = true, sessionLeafId = "a1")),
+            sessionGraphs = mapOf("s-fold" to foldedGraph),
+            conversations = mapOf("rt-1" to RuntimeConversation(
+                messages = projected.messages,
+                expandingProcessAnchors = setOf("p5-res"),
+            )),
+        )
+        val page1Display = DisplayBatch(
+            projectionVersion = DISPLAY_PROJECTION_VERSION,
+            entries = listOf(
+                DisplayEntry("p4-call", "p4-call", kind = "message", message = ChatMessage("p4-call", "assistant", listOf(RemoteContent("tool_call", toolCallId = "tc-4", toolName = "bash")), 70L)),
+                DisplayEntry("p4-res", "p4-res", kind = "message", message = ChatMessage("p4-res", "tool", listOf(RemoteContent("text", "ok-4")), 75L, toolCallId = "tc-4")),
+                DisplayEntry("p5-call", "p5-call", kind = "message", message = ChatMessage("p5-call", "assistant", listOf(RemoteContent("tool_call", toolCallId = "tc-5", toolName = "read_file")), 85L)),
+            ),
+        )
+        val state1 = state0.applyExpandedProcessPage(
+            runtimeId = "rt-1",
+            sessionId = "s-fold",
+            anchorEntryId = "p5-res",
+            committedEntries = listOf(p4Call, p4Res, p5Call),
+            committedDisplay = page1Display,
+            turnTimings = emptyList(),
+            remainingSpan = remaining,
+        )
+        assertEquals(setOf("p4-call"), state1.sessionGraphs.getValue("s-fold").foldedSpans.keys)
+        assertTrue(state1.conversations.getValue("rt-1").expandingProcessAnchors.isEmpty())
+        assertEquals(
+            listOf("u1", "p1-call", "folded-process:p4-call", "p4-call", "p4-res", "p5-call", "p5-res", "a1"),
+            state1.conversations.getValue("rt-1").messages.map(ChatMessage::messageId),
+        )
+
+        // 3. Final expansion retires folded-process:p4-call completely and leaves full contiguous chain:
+        val p1Res = entry("p1-res", "p1-call", role = "toolResult", text = "p1-res")
+        val p2Call = entry("p2-call", "p1-res", role = "assistant", text = "p2-call")
+        val p2Res = entry("p2-res", "p2-call", role = "toolResult", text = "p2-res")
+        val p3Call = entry("p3-call", "p2-res", role = "assistant", text = "p3-call")
+        val p3Res = entry("p3-res", "p3-call", role = "toolResult", text = "p3-res")
+        val page2Display = DisplayBatch(
+            projectionVersion = DISPLAY_PROJECTION_VERSION,
+            entries = listOf(
+                DisplayEntry("p1-res", "p1-res", kind = "message", message = ChatMessage("p1-res", "tool", listOf(RemoteContent("text", "ok-1")), 25L, toolCallId = "tc-1")),
+                DisplayEntry("p2-call", "p2-call", kind = "message", message = ChatMessage("p2-call", "assistant", listOf(RemoteContent("tool_call", toolCallId = "tc-2", toolName = "read_file")), 35L)),
+                DisplayEntry("p2-res", "p2-res", kind = "message", message = ChatMessage("p2-res", "tool", listOf(RemoteContent("text", "ok-2")), 40L, toolCallId = "tc-2")),
+                DisplayEntry("p3-call", "p3-call", kind = "message", message = ChatMessage("p3-call", "assistant", listOf(RemoteContent("tool_call", toolCallId = "tc-3", toolName = "read_file")), 50L)),
+                DisplayEntry("p3-res", "p3-res", kind = "message", message = ChatMessage("p3-res", "tool", listOf(RemoteContent("text", "ok-3")), 55L, toolCallId = "tc-3")),
+            ),
+        )
+        val state2 = state1.applyExpandedProcessPage(
+            runtimeId = "rt-1",
+            sessionId = "s-fold",
+            anchorEntryId = "p4-call",
+            committedEntries = listOf(p1Res, p2Call, p2Res, p3Call, p3Res),
+            committedDisplay = page2Display,
+            turnTimings = emptyList(),
+            remainingSpan = null,
+        )
+        val fullGraph = state2.sessionGraphs.getValue("s-fold")
+        assertTrue(fullGraph.foldedSpans.isEmpty())
+        val expectedFullIds = listOf("u1", "p1-call", "p1-res", "p2-call", "p2-res", "p3-call", "p3-res", "p4-call", "p4-res", "p5-call", "p5-res", "a1")
+        assertEquals(expectedFullIds, state2.conversations.getValue("rt-1").messages.map(ChatMessage::messageId))
+        assertEquals(expectedFullIds, projectSessionGraph(fullGraph).messages.map(ChatMessage::messageId))
+
+        // 4. Fallback insertion when display messageId != anchorEntryId (e.g. Codex/Claude/DSH) and placeholder row was dropped concurrently:
+        val distinctAnchorDisplay = initialDisplay + (
+            "p5-res" to DisplayEntry(
+                "disp-p5-res",
+                "p5-res",
+                kind = "message",
+                message = ChatMessage("msg-p5-res", "tool", listOf(RemoteContent("text", "ok-5")), 90L, toolCallId = "tc-5"),
+            )
+        )
+        val distinctGraph = foldedGraph.copy(display = distinctAnchorDisplay)
+        val concurrentConvMessages = projectSessionGraph(distinctGraph).messages
+            .filterNot { it.messageId == foldedProcessMessageId("p5-res") }
+        val stateDistinct = state0.copy(
+            sessionGraphs = mapOf("s-fold" to distinctGraph),
+            conversations = mapOf("rt-1" to RuntimeConversation(messages = concurrentConvMessages, expandingProcessAnchors = setOf("p5-res"))),
+        ).applyExpandedProcessPage(
+            runtimeId = "rt-1",
+            sessionId = "s-fold",
+            anchorEntryId = "p5-res",
+            committedEntries = listOf(p4Call, p4Res, p5Call),
+            committedDisplay = page1Display,
+            turnTimings = emptyList(),
+            remainingSpan = remaining,
+        )
+        assertEquals(
+            listOf("u1", "p1-call", "folded-process:p4-call", "p4-call", "p4-res", "p5-call", "msg-p5-res", "a1"),
+            stateDistinct.conversations.getValue("rt-1").messages.map(ChatMessage::messageId),
+        )
     }
 }

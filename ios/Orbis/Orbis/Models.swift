@@ -578,6 +578,40 @@ func copyableMessageText(_ text: String) -> String {
     return result
 }
 
+struct SessionFoldedProcessBreakdownItem: Codable, Hashable, Sendable {
+    let category: String
+    let count: Int
+}
+
+struct SessionFoldedProcessSpan: Codable, Hashable, Sendable {
+    let anchorEntryId: String
+    let firstEntryId: String
+    let parentEntryId: String
+    let entryCount: Int
+    let toolCount: Int
+    let thinkingCount: Int
+    let failed: Bool
+    var durationMs: Int64? = nil
+    var breakdown: [SessionFoldedProcessBreakdownItem] = []
+    var turnIds: [String]? = nil
+}
+
+let foldedProcessMessagePrefix = "folded-process:"
+
+func foldedProcessMessageId(_ anchorEntryId: String) -> String {
+    foldedProcessMessagePrefix + anchorEntryId
+}
+
+func foldedProcessChatMessage(_ span: SessionFoldedProcessSpan, timestamp: Int64 = 0) -> ChatMessage {
+    ChatMessage(
+        messageId: foldedProcessMessageId(span.anchorEntryId),
+        role: "assistant",
+        content: [ChatContent(type: "process_summary", text: nil, toolName: nil, artifact: nil, foldedProcess: span)],
+        timestamp: timestamp,
+        isError: nil
+    )
+}
+
 struct ChatContent: Codable, Hashable {
     let type: String
     let text: String?
@@ -591,6 +625,7 @@ struct ChatContent: Codable, Hashable {
     var renderKind: String? = nil
     var file: MessageFileReference? = nil
     var purpose: String? = nil
+    var foldedProcess: SessionFoldedProcessSpan? = nil
 
     var renderLabel: String {
         guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return L10n.tr("内容暂不可显示") }
@@ -600,7 +635,7 @@ struct ChatContent: Codable, Hashable {
     var visibleText: String? { type == "render" ? renderLabel : text.map(copyableMessageText) }
 
     enum CodingKeys: String, CodingKey {
-        case type, text, toolName, artifact, summary, toolCallId, truncated, originalBytes, arguments, renderKind, file, purpose
+        case type, text, toolName, artifact, summary, toolCallId, truncated, originalBytes, arguments, renderKind, file, purpose, foldedProcess
     }
 }
 
@@ -620,6 +655,7 @@ extension ChatContent {
         originalBytes = try values.decodeIfPresent(Int64.self, forKey: .originalBytes)
         // An explicit null argument is a JSON value, distinct from an absent arguments field.
         arguments = values.contains(.arguments) ? try values.decode(RemoteJSONValue.self, forKey: .arguments) : nil
+        foldedProcess = try values.decodeIfPresent(SessionFoldedProcessSpan.self, forKey: .foldedProcess)
     }
 }
 

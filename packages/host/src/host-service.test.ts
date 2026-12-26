@@ -743,8 +743,9 @@ class TestRuntime {
     token: string;
     metadata: RuntimeMetadata;
     credential?: string;
+    headers?: Record<string, string>;
   }): Promise<TestRuntime> {
-    const socket = new WebSocket(`${input.url}${LOOPBACK_PATH}`);
+    const socket = new WebSocket(`${input.url}${LOOPBACK_PATH}`, input.headers ? { headers: input.headers } : undefined);
     await new Promise<void>((resolve, reject) => {
       socket.once("open", resolve);
       socket.once("error", reject);
@@ -8187,5 +8188,292 @@ describe("Windows 混合盘符工作区归一 (E2EE Relay + HostService)", () =>
     );
     const q2 = await until(m => m.requestId === "req-win-q2");
     expect(q2.page.sessions).toHaveLength(2);
+  });
+});
+
+describe("ADR-0137 折叠过程摘要与按需展开 (E2EE Relay + HostService)", () => {
+  let relay: RelayServer | undefined;
+  let host: HostService | undefined;
+  let modernRuntime: TestRuntime | undefined;
+  let legacyRuntime: TestRuntime | undefined;
+  let modernPhone: TestDevice | undefined;
+  let legacyPhone: TestDevice | undefined;
+  let rootDir: string | undefined;
+
+  afterEach(async () => {
+    modernRuntime?.close();
+    legacyRuntime?.close();
+    modernPhone?.close();
+    legacyPhone?.close();
+    await host?.stop();
+    await relay?.close();
+    await stopRelayBusinessTransports();
+    if (rootDir) await rm(rootDir, { recursive: true, force: true });
+    modernRuntime = undefined;
+    legacyRuntime = undefined;
+    modernPhone = undefined;
+    legacyPhone = undefined;
+    host = undefined;
+    relay = undefined;
+    rootDir = undefined;
+  });
+
+  it("advertises processFold v1, isolates modern/legacy Pi & devices, and serves private multi-page session.process.page", async () => {
+    rootDir = await mkdtemp(join(tmpdir(), "orbis-fold-e2e-"));
+    const stateDir = join(rootDir, "host");
+    await mkdir(stateDir, { recursive: true });
+    relay = await createRelayServer({
+      port: 0,
+      runtimeCredentials: ["runtime-secret"],
+      adminToken: "owner-secret",
+      stateFile: join(rootDir, "relay-state.json"),
+    });
+    host = await HostService.create({
+      ...relayBusinessHostOptions(relay),
+      relayUrl: relay.url,
+      credential: "runtime-secret",
+      adminToken: "owner-secret",
+      stateDir,
+      reconnect: false,
+      lan: false,
+      probeIntervalMs: 0,
+    });
+    await host.start();
+
+    const pairPhone = async (name: string): Promise<TestDevice> => {
+      const opened = await host!.openPairingWindow();
+      const connected = await TestDevice.connect({
+        relayUrl: await relayBusinessDeviceURL(relay!.url),
+        relayHttpBase: relay!.url.replace(/^ws/u, "http"),
+        qrText: encodePairingQrText(opened.payload),
+        deviceName: name,
+      });
+      const pskRoot = await connected.device.pair(connected.payload);
+      await connected.device.openChannel("relay", pskRoot, opened.payload.hostId, opened.payload.hostId);
+      return connected.device;
+    };
+
+    const untilOn = async (device: TestDevice, predicate: (message: any) => boolean): Promise<any> => {
+      for (let i = 0; i < 150; i++) {
+        const message = await device.receiveMessage();
+        if (predicate(message)) return message;
+      }
+      throw new Error("Timed out waiting for E2EE message");
+    };
+
+    modernPhone = await pairPhone("ModernPhone");
+    await untilOn(modernPhone, m => m.type === "device.ready");
+    legacyPhone = await pairPhone("LegacyPhone");
+    await untilOn(legacyPhone, m => m.type === "device.ready");
+
+    // 1. Capabilities advertise processFold: "v1" alongside format: "v1".
+    modernPhone.sendData(JSON.stringify({
+      type: "session.history.capabilities.request",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "cap-fold",
+    }));
+    expect(await untilOn(modernPhone, m => m.requestId === "cap-fold")).toMatchObject({
+      type: "session.history.capabilities",
+      format: "v1",
+      maxPageBytes: 65536,
+      processFold: "v1",
+    });
+
+    // 2. Connect both a modern loopback Pi (X-Orbis-Process-Fold: 1) and an un-restarted legacy loopback Pi.
+    const descriptor = host.loopback!.descriptor!;
+    modernRuntime = await TestRuntime.connect({
+      url: descriptor.url,
+      token: descriptor.token,
+      headers: { "X-Orbis-Process-Fold": "1" },
+      metadata: { runtimeId: "pi-modern", sessionId: "sess-modern", name: "Pi Modern", cwd: stateDir, status: "idle" },
+    });
+    await modernRuntime.next();
+    await untilOn(modernPhone, m => m.type === "runtime.online" && m.runtime?.runtimeId === "pi-modern");
+    await untilOn(legacyPhone, m => m.type === "runtime.online" && m.runtime?.runtimeId === "pi-modern");
+
+    legacyRuntime = await TestRuntime.connect({
+      url: descriptor.url,
+      token: descriptor.token,
+      metadata: { runtimeId: "pi-legacy", sessionId: "sess-legacy", name: "Pi Legacy", cwd: stateDir, status: "idle" },
+    });
+    await legacyRuntime.next();
+    await untilOn(modernPhone, m => m.type === "runtime.online" && m.runtime?.runtimeId === "pi-legacy");
+
+    // 3. Modern phone sends processFold: "fold" to legacy loopback Pi -> Host strips processFold cleanly;
+    //    session.process.read to legacy loopback Pi -> deterministic error: "process_fold_unsupported".
+    modernPhone.sendCommand("pi-legacy", "cmd-legacy-sync", {
+      type: "session.sync",
+      sessionId: "sess-legacy",
+      syncId: "sync-legacy-1",
+      range: "preview",
+      processFold: "fold",
+    });
+    const legacySyncCmd = await legacyRuntime.next();
+    expect((legacySyncCmd.command as Record<string, unknown>).processFold).toBeUndefined();
+
+    modernPhone.sendCommand("pi-legacy", "cmd-legacy-expand", {
+      type: "session.process.read",
+      requestId: "expand-legacy",
+      sessionId: "sess-legacy",
+      anchorEntryId: "p6",
+      firstEntryId: "p2",
+    });
+    const legacyExpandErr = await untilOn(modernPhone, m => m.event?.type === "session.process.page" && m.event.requestId === "expand-legacy");
+    expect(legacyExpandErr.event).toMatchObject({
+      type: "session.process.page",
+      requestId: "expand-legacy",
+      error: "process_fold_unsupported",
+      complete: false,
+      entries: [],
+    });
+
+    // 4. Modern phone syncs modern runtime with processFold: "fold", then expands multi-page via session.process.read.
+    const allEntries = [
+      { entryId: "u1", parentId: null, type: "message", timestamp: "2026-12-25T00:00:00Z",
+        data: { message: { messageId: "u1", role: "user", timestamp: 1, content: [{ type: "text", text: "run 5 tools" }] } } },
+    ];
+    let parentId = "u1";
+    for (let i = 1; i <= 5; i++) {
+      const callId = `tc-${i}`;
+      const cId = `p${i}-call`;
+      const rId = `p${i}-res`;
+      allEntries.push({
+        entryId: cId,
+        parentId,
+        type: "message",
+        timestamp: "2026-12-25T00:00:01Z",
+        data: { message: { messageId: cId, role: "assistant", timestamp: 10 + i, content: [
+          { type: "tool_call", toolCallId: callId, toolName: "bash", summary: createToolSummary({
+            tool: { agent: { hostId: "h", agentKind: "pi", sessionId: "sess-modern" }, toolCallId: callId },
+            toolName: "bash", phase: "finished", order: i, contents: [], durationMs: 50,
+          }) },
+        ] as any } },
+      });
+      allEntries.push({
+        entryId: rId,
+        parentId: cId,
+        type: "message",
+        timestamp: "2026-12-25T00:00:01Z",
+        data: { message: { messageId: rId, role: "tool", toolCallId: callId, toolName: "bash", timestamp: 20 + i, content: [],
+          toolSummary: createToolSummary({
+            tool: { agent: { hostId: "h", agentKind: "pi", sessionId: "sess-modern" }, toolCallId: callId },
+            toolName: "bash", phase: "finished", order: i, contents: [], durationMs: 50,
+          }) } as any },
+      });
+      parentId = rId;
+    }
+    allEntries.push({
+      entryId: "a1",
+      parentId,
+      type: "message",
+      timestamp: "2026-12-25T00:00:02Z",
+      data: { message: { messageId: "a1", role: "assistant", timestamp: 100, content: [{ type: "text", text: "all 5 done" }] } },
+    });
+
+    const source = {
+      version: { epoch: "ep-m", seq: 1, ready: true },
+      live: { complete: true, turn: null, messages: [], tools: [] },
+      checkpoint: { checkpointId: "ep-m:1", head: { leafId: "a1" }, headCompleteness: "complete" as const, inventoryComplete: true },
+    };
+
+    modernPhone.sendCommand("pi-modern", "cmd-modern-preview", {
+      type: "session.sync",
+      sessionId: "sess-modern",
+      syncId: "sync-modern-1",
+      range: "preview",
+      maxEntries: 30,
+      processFold: "fold",
+    });
+    const modernPreviewReq = await modernRuntime.next();
+    expect((modernPreviewReq.command as Record<string, unknown>).processFold).toBe("fold");
+    modernRuntime.publish(1, selectSessionSyncSnapshot(allEntries, "sess-modern", "a1", modernPreviewReq.command as any, [], source));
+
+    const foldedSnap = await untilOn(modernPhone, m => m.event?.type === "session.snapshot" && m.event.syncId === "sync-modern-1");
+    expect(foldedSnap.event.entries.map((e: any) => e.entryId)).toEqual(["u1", "p1-call", "p5-res", "a1"]);
+    expect(foldedSnap.event.foldedSpans).toHaveLength(1);
+    const span = foldedSnap.event.foldedSpans[0];
+    expect(span).toMatchObject({
+      parentEntryId: "p1-call",
+      firstEntryId: "p1-res",
+      anchorEntryId: "p5-res",
+      entryCount: 8,
+      toolCount: 3,
+    });
+
+    // Legacy phone requesting preview on the SAME runtime bypasses folded baseline and receives full unfolded entries.
+    legacyPhone.sendCommand("pi-modern", "cmd-legacy-phone-preview", {
+      type: "session.sync",
+      sessionId: "sess-modern",
+      syncId: "sync-legacy-phone-1",
+      range: "preview",
+      maxEntries: 30,
+    });
+    const legacyPhoneReq = await modernRuntime.next();
+    expect((legacyPhoneReq.command as Record<string, unknown>).processFold).toBeUndefined();
+    modernRuntime.publish(2, selectSessionSyncSnapshot(allEntries, "sess-modern", "a1", legacyPhoneReq.command as any, [], source));
+    const unfoldedSnap = await untilOn(legacyPhone, m => m.event?.type === "session.snapshot" && m.event.syncId === "sync-legacy-phone-1");
+    expect(unfoldedSnap.event.entries).toHaveLength(12);
+    expect(unfoldedSnap.event.foldedSpans).toBeUndefined();
+
+    // Expand page 1 (maxEntries: 4 -> newest 4 interior entries + remainingSpan for older 4).
+    modernPhone.sendCommand("pi-modern", "cmd-expand-1", {
+      type: "session.process.read",
+      requestId: "expand-1",
+      sessionId: "sess-modern",
+      anchorEntryId: span.anchorEntryId,
+      firstEntryId: span.firstEntryId,
+      maxEntries: 4,
+    });
+    const expandReq1 = await modernRuntime.next();
+    expect(expandReq1.command).toMatchObject({
+      type: "session.sync",
+      range: "history",
+      beforeEntryId: "p5-res",
+      stopAtEntryId: "p1-res",
+      maxEntries: 4,
+      processFold: "expand",
+    });
+    modernRuntime.publish(3, selectSessionSyncSnapshot(allEntries, "sess-modern", "a1", expandReq1.command as any, [], source));
+
+    const page1 = await untilOn(modernPhone, m => m.event?.type === "session.process.page" && m.event.requestId === "expand-1");
+    expect(page1.sharedContent).toBeUndefined();
+    expect(page1.event.complete).toBe(false);
+    expect(page1.event.entries.map((e: any) => e.entryId)).toEqual(["p3-res", "p4-call", "p4-res", "p5-call"]);
+    expect(page1.event.remainingSpan).toMatchObject({
+      parentEntryId: "p1-call",
+      firstEntryId: "p1-res",
+      anchorEntryId: "p3-res",
+      entryCount: 4,
+    });
+
+    // Expand page 2 using remainingSpan -> completes the span.
+    modernPhone.sendCommand("pi-modern", "cmd-expand-2", {
+      type: "session.process.read",
+      requestId: "expand-2",
+      sessionId: "sess-modern",
+      anchorEntryId: page1.event.remainingSpan.anchorEntryId,
+      firstEntryId: page1.event.remainingSpan.firstEntryId,
+      maxEntries: 4,
+    });
+    const expandReq2 = await modernRuntime.next();
+    modernRuntime.publish(4, selectSessionSyncSnapshot(allEntries, "sess-modern", "a1", expandReq2.command as any, [], source));
+    const page2 = await untilOn(modernPhone, m => m.event?.type === "session.process.page" && m.event.requestId === "expand-2");
+    expect(page2.event.complete).toBe(true);
+    expect(page2.event.remainingSpan).toBeUndefined();
+    expect(page2.event.entries.map((e: any) => e.entryId)).toEqual(["p1-res", "p2-call", "p2-res", "p3-call"]);
+
+    // Verify legacyPhone NEVER received any private session.process.page events!
+    legacyPhone.sendData(JSON.stringify({
+      type: "session.history.capabilities.request",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "legacy-barrier",
+    }));
+    const leakedPages: unknown[] = [];
+    for (;;) {
+      const m = await legacyPhone.receiveMessage() as any;
+      if (m.event?.type === "session.process.page") leakedPages.push(m);
+      if (m.requestId === "legacy-barrier") break;
+    }
+    expect(leakedPages).toEqual([]);
   });
 });

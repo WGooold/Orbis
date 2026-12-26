@@ -705,9 +705,29 @@ export class DshWebRuntime implements AgentBackend {
         // latest tail cannot repair a hole between an old cached prefix and a reconnect tail.
         if (command.range === "catchup") {
           if (session.historyComplete !== true) await this.#refreshCatchup(session, command.knownLeafId);
+        } else if (command.range === "history" && command.processFold === "expand" && command.stopAtEntryId) {
+          const MAX_EXPAND_HISTORY_PAGES = 8;
+          for (
+            let page = 0;
+            page < MAX_EXPAND_HISTORY_PAGES &&
+            !session.historyComplete &&
+            session.entries.findIndex(entry => entry.entryId === command.stopAtEntryId) < 1;
+            page += 1
+          ) {
+            const count = session.entries.length;
+            await this.#refreshPage(
+              session,
+              HISTORY_PAGE_MESSAGES,
+              count > 0 ? webEntrySeqOrUndefined(session.entries[0]!.entryId) : undefined,
+            );
+            if (session.entries.length <= count) break;
+          }
         } else {
-          await this.#refreshPage(session, command.maxEntries,
-            command.range === "history" ? webEntrySeqOrUndefined(command.beforeEntryId) : undefined);
+          await this.#refreshPage(
+            session,
+            command.processFold === "fold" ? HISTORY_PAGE_MESSAGES : command.maxEntries,
+            command.range === "history" ? webEntrySeqOrUndefined(command.beforeEntryId) : undefined,
+          );
         }
         // 响应要带 `source.seq`，先刷掉合并窗口；否则客户端拿到的 knownState 会在窗口结束后失效
         // （ADR-0035 §15 的配套不变量）。

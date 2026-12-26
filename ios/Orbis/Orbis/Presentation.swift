@@ -788,7 +788,7 @@ func isAutonomousTurnStartMessage(_ messageId: String) -> Bool {
 
 extension ChatMessage {
     var hasAnyToolActivity: Bool {
-        role == "tool" || toolSummary != nil || content.contains { ["tool_call", "toolCall"].contains($0.type) }
+        role == "tool" || toolSummary != nil || content.contains { ["tool_call", "toolCall", "process_summary"].contains($0.type) }
     }
 }
 
@@ -963,6 +963,7 @@ func chatPresentation(_ messages: [ChatMessage], showToolOutput: Bool = true) ->
     let normalized = order.compactMap { byId[$0] }.filter { message in
         message.toolSummary != nil || message.content.contains { block in
             if block.type == "artifact" { return block.artifact != nil }
+            if block.type == "process_summary" { return block.foldedProcess != nil }
             if ["tool_call", "toolCall"].contains(block.type) { return block.toolCallId?.isEmpty == false || block.toolName?.isEmpty == false || block.arguments != nil || block.text?.isEmpty == false }
             return block.text?.isEmpty == false
         }
@@ -1130,7 +1131,10 @@ struct ChatTranscript {
                 toolText[row.id] = prepared
             }
             let completedIds = row.completedIds
-            var rowTiming = timings.filter { timing in timing.messageId.map { matchesCompleted($0, in: completedIds) } == true }
+            let foldedTurnIds = Set(row.messages.flatMap(\.content).compactMap(\.foldedProcess).flatMap { $0.turnIds ?? [] })
+            var rowTiming = timings.filter { timing in
+                foldedTurnIds.contains(timing.turnId) || timing.messageId.map { matchesCompleted($0, in: completedIds) } == true
+            }
             if row.id == tailAssistantRowId, !unboundLive.isEmpty, let minLiveStart = unboundLive.map(\.startedAt).min() {
                 let hasPriorFinished = rowTiming.contains { $0.durationMs != nil }
                 let shouldAttach: Bool
@@ -1228,14 +1232,17 @@ func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = 
     func isToolBlock(_ message: ChatMessage, _ block: ChatContent) -> Bool {
         message.role == "tool" || ["tool_call", "toolCall"].contains(block.type)
     }
+    func isFoldedProcessBlock(_ block: ChatContent) -> Bool {
+        block.type == "process_summary" && block.foldedProcess != nil
+    }
     func isThinkingBlock(_ message: ChatMessage, _ block: ChatContent) -> Bool {
-        !isToolBlock(message, block) && block.type == "thinking" && block.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        !isToolBlock(message, block) && !isFoldedProcessBlock(block) && block.type == "thinking" && block.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
     func isSubstantiveProseBlock(_ message: ChatMessage, _ block: ChatContent) -> Bool {
-        !isToolBlock(message, block) && block.type != "thinking" && (block.artifact != nil || block.type == "render" || block.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        !isToolBlock(message, block) && !isFoldedProcessBlock(block) && block.type != "thinking" && (block.artifact != nil || block.type == "render" || block.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
     }
     func isVisibleBlock(_ message: ChatMessage, _ block: ChatContent) -> Bool {
-        showToolOutput ? (isToolBlock(message, block) || isThinkingBlock(message, block) || isSubstantiveProseBlock(message, block))
+        showToolOutput ? (isToolBlock(message, block) || isFoldedProcessBlock(block) || isThinkingBlock(message, block) || isSubstantiveProseBlock(message, block))
                        : isSubstantiveProseBlock(message, block)
     }
     func append(_ message: ChatMessage, _ start: Int, _ end: Int) {
@@ -1274,7 +1281,7 @@ func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = 
         var start = 0
         for (index, block) in message.content.enumerated() {
             if !isVisibleBlock(message, block) { continue }
-            let tool = isToolBlock(message, block)
+            let tool = isToolBlock(message, block) || isFoldedProcessBlock(block)
             let thinking = isThinkingBlock(message, block)
             let attachment = (block.type == "render" && block.renderKind == "file_reference") || block.type == "artifact"
             let substantiveProse = !tool && !thinking && !attachment
@@ -1326,6 +1333,7 @@ func assistantCardContent(_ messages: [ChatMessage]) -> (prose: [ChatMessage], t
     for message in messages {
         let content = message.content.enumerated().compactMap { index, block -> ChatContent? in
             if ["tool_call", "toolCall"].contains(block.type) { tools.append(ChatCardTool(message: message, block: block, index: index)); return nil }
+            if block.type == "process_summary" { return nil }
             return block
         }
         if content.isEmpty { continue }
@@ -1340,10 +1348,12 @@ func assistantCardContent(_ messages: [ChatMessage]) -> (prose: [ChatMessage], t
 enum ChatProcessItem: Identifiable {
     case thinking(id: String, text: String)
     case tool(ChatCardTool)
+    case folded(id: String, span: SessionFoldedProcessSpan)
     var id: String {
         switch self {
         case .thinking(let id, _): return id
         case .tool(let call): return call.id
+        case .folded(let id, _): return id
         }
     }
 }
@@ -1408,6 +1418,16 @@ func assistantCardSegments(_ messages: [ChatMessage]) -> [AssistantCardSegment] 
         for (index, block) in message.content.enumerated() {
             if ["tool_call", "toolCall"].contains(block.type) {
                 addTool(ChatCardTool(message: message, block: block, index: index))
+            } else if block.type == "process_summary", let span = block.foldedProcess {
+                let rawKey = "folded:\(span.anchorEntryId)"
+                let uniqueKey: String
+                if seenProcessKeys.insert(rawKey).inserted {
+                    uniqueKey = rawKey
+                } else {
+                    uniqueKey = "\(rawKey):dup:\(processItems.count)"
+                    seenProcessKeys.insert(uniqueKey)
+                }
+                processItems.append(.folded(id: uniqueKey, span: span))
             } else if block.type == "thinking" {
                 let text = block.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 guard !text.isEmpty else { continue }
@@ -1575,7 +1595,7 @@ func describeChatTool(rawName: String?, arguments: RemoteJSONValue? = nil, input
     }
 }
 
-func summarizeChatToolBreakdown(_ descriptors: [ChatToolDescriptor]) -> String {
+func summarizeChatToolBreakdown(_ descriptors: [ChatToolDescriptor], foldedSpans: [SessionFoldedProcessSpan] = []) -> String {
     var reads = 0, edits = 0, writes = 0, searches = 0, commands = 0, others = 0
     for d in descriptors {
         switch d.category {
@@ -1585,6 +1605,18 @@ func summarizeChatToolBreakdown(_ descriptors: [ChatToolDescriptor]) -> String {
         case .search, .web: searches += 1
         case .command: commands += 1
         case .subagent, .other: others += 1
+        }
+    }
+    for span in foldedSpans {
+        for item in span.breakdown {
+            switch item.category {
+            case "read", "list": reads += item.count
+            case "edit": edits += item.count
+            case "write": writes += item.count
+            case "search", "web": searches += item.count
+            case "command": commands += item.count
+            default: others += item.count
+            }
         }
     }
     var parts: [String] = []

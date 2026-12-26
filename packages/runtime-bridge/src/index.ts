@@ -23,6 +23,7 @@ import {
   type SessionAppliedState,
   type SessionSourceEpoch,
   type SessionCheckpoint,
+  type SessionFoldedProcessSpan,
   type SessionLiveState,
   type AgentDeliveryItem,
 } from "@orbis/protocol";
@@ -33,8 +34,10 @@ export type RuntimeSessionSyncRequest = {
   knownLeafId?: string | null;
   targetLeafId?: string | null;
   beforeEntryId?: string | null;
+  stopAtEntryId?: string;
   maxEntries?: number;
   range?: SessionSyncRange;
+  processFold?: "fold" | "expand";
   knownState?: SessionAppliedState;
 };
 
@@ -44,6 +47,7 @@ export type RuntimeSessionSync = {
   mode: "replace" | "append" | "prepend";
   entries: RemoteSessionEntry[];
   display?: DisplayBatch | undefined;
+  foldedSpans?: SessionFoldedProcessSpan[] | undefined;
   turnTimings?: RuntimeTurnTiming[];
   range?: SessionSyncRange;
   targetLeafId?: string | null;
@@ -417,8 +421,8 @@ export class RuntimeBridge {
         finally { clearTimeout(timer); if (this.#toolReads.get(command.viewerId) === controller) this.#toolReads.delete(command.viewerId); }
         return;
       }
-      // 提交回执与取完整条目都由 Host 自己处理（ADR-0037 §4、ADR-0038 §8）。
-      if (command.type === "session.snapshot.ack" || command.type === "session.entry.request") {
+      // 提交回执、取完整条目与折叠过程按需分页都由 Host 自己处理（ADR-0037 §4、ADR-0038 §8、ADR-0137 §2）。
+      if (command.type === "session.snapshot.ack" || command.type === "session.entry.request" || command.type === "session.process.read") {
         this.#commandResult(commandId, true);
         return;
       }
@@ -454,6 +458,8 @@ export class RuntimeBridge {
             ...(command.maxEntries === undefined ? {} : { maxEntries: command.maxEntries }),
             ...(command.range === undefined ? {} : { range: command.range }),
             ...(command.knownState === undefined ? {} : { knownState: command.knownState }),
+            ...(command.processFold === undefined ? {} : { processFold: command.processFold }),
+            ...(command.stopAtEntryId === undefined ? {} : { stopAtEntryId: command.stopAtEntryId }),
           });
           if (sync.sessionId !== command.sessionId) {
             throw new Error(`Session sync returned ${sync.sessionId} for ${command.sessionId}`);
@@ -476,6 +482,7 @@ export class RuntimeBridge {
             mode: sync.mode,
             entries: sync.entries,
             ...(sync.display === undefined ? {} : { display: sync.display }),
+            ...(sync.foldedSpans === undefined ? {} : { foldedSpans: sync.foldedSpans }),
             ...(sync.turnTimings === undefined ? {} : { turnTimings: sync.turnTimings }),
             ...(sync.range === undefined ? {} : { range: sync.range }),
             ...(sync.targetLeafId === undefined ? {} : { targetLeafId: sync.targetLeafId }),

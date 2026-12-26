@@ -1,4 +1,4 @@
-import { type DisplayBatch, type RemoteSessionEntry, type RuntimeEvent, type RuntimeTurnTiming, type SessionBranchCursor, type SessionLiveState, type SessionSourceEpoch, type SessionSyncRequest } from "@orbis/protocol";
+import { type DisplayBatch, type RemoteSessionEntry, type RuntimeEvent, type RuntimeTurnTiming, type SessionBranchCursor, type SessionFoldedProcessSpan, type SessionLiveState, type SessionSourceEpoch, type SessionSyncRequest } from "@orbis/protocol";
 import { createHash } from "node:crypto";
 
 import { SESSION_SYNC_DEFAULT_MAX_ENTRIES, truncateWireEntry } from "@orbis/protocol";
@@ -12,7 +12,8 @@ type Patch = Extract<RuntimeEvent, { type: "session.patch" }>;
 type Current = {
   turnStart?: { turnId: string; startedAt: number; leafId: string | null };
   source: SessionSourceEpoch; head: SessionBranchCursor; live: SessionLiveState;
-  entries: RemoteSessionEntry[]; display?: DisplayBatch; timings: RuntimeTurnTiming[]; bytes: number;
+  entries: RemoteSessionEntry[]; display?: DisplayBatch; foldedSpans?: SessionFoldedProcessSpan[];
+  foldedBaseline?: boolean; timings: RuntimeTurnTiming[]; bytes: number;
 };
 export type ConversationStateOptions = { maxCurrentSessions?: number; maxCurrentBytes?: number; maxPageBytes?: number; maxPages?: number; maxPageCacheBytes?: number };
 const size = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
@@ -42,8 +43,8 @@ const bytesOfEvent = (event: { entries?: readonly unknown[] | undefined } & Reco
 };
 
 /** 当前状态的字节数：条目走缓存，live/头/版本再序列化（它们与条目总量相比很小）。 */
-const bytesOfCurrent = (current: { entries: readonly object[]; live: unknown; head: unknown; source: unknown }): number =>
-  bytesOfEntries(current.entries) + size({ live: current.live, head: current.head, source: current.source });
+const bytesOfCurrent = (current: { entries: readonly object[]; live: unknown; head: unknown; source: unknown; foldedSpans?: unknown }): number =>
+  bytesOfEntries(current.entries) + size({ live: current.live, head: current.head, source: current.source, ...(current.foldedSpans === undefined ? {} : { foldedSpans: current.foldedSpans }) });
 /** Bounded by construction: the conversation projection only keeps the newest references. */
 const MAX_ARTIFACT_REFERENCES = 256;
 const scopeKey = (scope: StateScope): string => scope.kind === "agent" ? JSON.stringify([scope.key.hostId, scope.key.agentKind, scope.key.sessionId]) : "";
@@ -178,7 +179,11 @@ export class AgentConversationState {
     const canonical = ready ? this.#canonical(sameEpoch ? old : undefined, event, head!, reject) : { entries: [], timings: [] };
     if (!canonical) return false;
     let next: Current = { source: { ...source, ready: ready === true }, head: structuredClone(head ?? old?.head ?? { leafId: null }),
-      live: structuredClone(event.live ?? old?.live ?? { complete: false, turn: null, messages: [], tools: [] }), ...canonical, bytes: 0 };
+      live: structuredClone(event.live ?? old?.live ?? { complete: false, turn: null, messages: [], tools: [] }), ...canonical,
+      foldedBaseline: ready && (event.type === "session.snapshot"
+        ? (event.foldedSpans?.length ?? 0) > 0 || (canonical.entries.length < 4 && canonical.entries[0]?.parentId == null)
+        : (old?.foldedBaseline === true && (event.entries?.length ?? 0) === 0)),
+      bytes: 0 };
     // A millisecond timestamp is not a turn boundary. Remember the canonical
     // leaf observed while this turn was open, scoped to the same source epoch.
     const turn = next.live.turn;
@@ -199,8 +204,10 @@ export class AgentConversationState {
     }
     // A bounded preview need not contain all history, but its path must actually
     // reach the advertised head before it may retire a full generation ledger.
+    const foldedParents = new Map((event.type === "session.snapshot" ? event.foldedSpans ?? [] : []).map(span => [span.anchorEntryId, span.parentEntryId]));
     const verifiedBaseline = replacement && ready && (event.entries?.at(-1)?.entryId ?? null) === head!.leafId &&
-      event.entries?.every((entry, index, entries) => index === 0 || entry.parentId === entries[index - 1]!.entryId) === true;
+      event.entries?.every((entry, index, entries) => index === 0 || entry.parentId === entries[index - 1]!.entryId ||
+        foldedParents.get(entry.entryId) === entries[index - 1]!.entryId) === true;
     const provenance = { producer: "adapter" as const, sourceId: `conversation:${scope.key.agentKind}`, sourceEpoch: source.epoch, sourceRevision: source.seq };
     // Conversation history requires a verified baseline, while a complete live
     // checkpoint is independently safe to persist during the initial handshake.
@@ -276,13 +283,15 @@ export class AgentConversationState {
     // deliberately excluded by the producer's branch projection.
     if (event.type === "session.patch" && event.head.leafId !== null) {
       const byId = new Map([...(old?.entries ?? []), ...entries].map(entry => [entry.entryId, entry]));
+      const foldedParents = new Map((old?.foldedSpans ?? []).map(span => [span.anchorEntryId, span.parentEntryId]));
       if (byId.has(event.head.leafId)) {
         const active = new Set<string>();
         let id: string | null = event.head.leafId;
         while (id !== null && byId.has(id)) {
           if (active.has(id)) return false;
           active.add(id);
-          id = byId.get(id)!.parentId;
+          const parentId: string | null = byId.get(id)!.parentId;
+          id = parentId !== null && byId.has(parentId) ? parentId : foldedParents.get(id) ?? parentId;
         }
         entries = entries.filter(entry => active.has(entry.entryId));
       }
@@ -290,9 +299,13 @@ export class AgentConversationState {
     const start = entries.findIndex(entry => entry.entryId === event.display!.windowStart);
     return entries.slice(Math.max(0, start)).every(entry => seen.has(entry.entryId));
   }
-  #canonical(old: Current | undefined, event: Snapshot | Patch, head: SessionBranchCursor, reject: (reason: string) => false): Pick<Current, "entries" | "display" | "timings"> | undefined {
+  #canonical(old: Current | undefined, event: Snapshot | Patch, head: SessionBranchCursor, reject: (reason: string) => false): Pick<Current, "entries" | "display" | "foldedSpans" | "timings"> | undefined {
     const replace = event.type === "session.snapshot" && event.mode === "replace";
     const byId = new Map((replace ? [] : old?.entries ?? []).map(entry => [entry.entryId, entry]));
+    const foldedByAnchor = new Map((replace ? [] : old?.foldedSpans ?? []).map(span => [span.anchorEntryId, span]));
+    if (event.type === "session.snapshot") {
+      for (const span of event.foldedSpans ?? []) foldedByAnchor.set(span.anchorEntryId, deepFreeze(structuredClone(span)));
+    }
     for (const entry of event.entries ?? []) {
       const previous = byId.get(entry.entryId);
       // ADR-0039 §3：按内容派生的修订号比较，两侧都是 O(1)（按对象身份缓存）。
@@ -305,12 +318,24 @@ export class AgentConversationState {
       }
       byId.set(entry.entryId, deepFreeze(entry));
     }
-    const path: RemoteSessionEntry[] = [], seen = new Set<string>(); let id = head.leafId;
+    const path: RemoteSessionEntry[] = [], activeSpans: SessionFoldedProcessSpan[] = [], seen = new Set<string>(); let id = head.leafId;
     while (id !== null && byId.has(id) && path.length < 500) {
       if (seen.has(id)) { reject("canonical_cycle"); return; }
-      seen.add(id); const entry = byId.get(id)!; path.push(entry); id = entry.parentId;
+      seen.add(id); const entry = byId.get(id)!; path.push(entry);
+      if (entry.parentId !== null && byId.has(entry.parentId)) {
+        id = entry.parentId;
+      } else {
+        const span = foldedByAnchor.get(entry.entryId);
+        if (span && byId.has(span.parentEntryId)) {
+          activeSpans.push(span);
+          id = span.parentEntryId;
+        } else {
+          id = entry.parentId;
+        }
+      }
     }
     path.reverse();
+    activeSpans.reverse();
     const version = event.display?.projectionVersion ?? old?.display?.projectionVersion;
     const rows = new Map((!replace && old?.display && old.display.projectionVersion === version ? old.display.entries : []).map(row => [row.entryId, row]));
     for (const row of event.display?.entries ?? []) rows.set(row.entryId, deepFreeze(row));
@@ -319,7 +344,7 @@ export class AgentConversationState {
     const display = version !== undefined && visiblePath.every(entry => rows.has(entry.entryId)) ? { projectionVersion: version, windowStart, entries: visiblePath.map(entry => rows.get(entry.entryId)!) } : undefined;
     const timings = new Map((replace ? [] : old?.timings ?? []).map(timing => [timing.turnId, timing]));
     if (event.type === "session.snapshot") for (const timing of event.turnTimings ?? []) timings.set(timing.turnId, structuredClone(timing));
-    return { entries: path, ...(display ? { display } : {}), timings: [...timings.values()].slice(-256) };
+    return { entries: path, ...(display ? { display } : {}), ...(activeSpans.length > 0 ? { foldedSpans: activeSpans } : {}), timings: [...timings.values()].slice(-256) };
   }
   #cache(key: string, event: Snapshot): void {
     const cacheKey = JSON.stringify([key, event.source?.epoch, event.cursor.leafId, event.range, event.beforeEntryId ?? null]);
@@ -414,11 +439,19 @@ export class AgentConversationState {
   hasBaseline(scope: StateScope): boolean { return this.#current.get(scopeKey(scope))?.source.ready === true && this.#registry.read(scope, "live")?.availability === "ready"; }
   recover(scope: StateScope, request: SessionSyncRequest): Snapshot | undefined {
     if (scope.kind !== "agent" || request.sessionId !== scope.key.sessionId) return;
+    if (request.processFold === "expand" || request.stopAtEntryId !== undefined) return;
+    const wantsFold = request.processFold === "fold";
     const key = scopeKey(scope), current = this.#current.get(key);
     if (!current?.source.ready || !this.hasBaseline(scope)) return;
     if (request.range !== "preview") {
-      for (const page of [...this.#pages.values()].reverse()) if (page.event.range === request.range && page.event.source?.epoch === current.source.epoch &&
-        page.event.cursor.leafId === (request.targetLeafId ?? current.head.leafId) && (page.event.beforeEntryId ?? null) === (request.beforeEntryId ?? null) && page.event.entries.length <= (request.maxEntries ?? SESSION_SYNC_DEFAULT_MAX_ENTRIES)) {
+      for (const page of [...this.#pages.values()].reverse()) {
+        if (page.event.range !== request.range || page.event.source?.epoch !== current.source.epoch ||
+          page.event.cursor.leafId !== (request.targetLeafId ?? current.head.leafId) ||
+          (page.event.beforeEntryId ?? null) !== (request.beforeEntryId ?? null) ||
+          page.event.entries.length > (request.maxEntries ?? SESSION_SYNC_DEFAULT_MAX_ENTRIES)) continue;
+        const pageFolded = (page.event.foldedSpans?.length ?? 0) > 0;
+        if (!wantsFold && pageFolded) continue;
+        if (wantsFold && !pageFolded && (page.event.hasOlder || page.event.entries.length >= 4)) continue;
         // Catchup depends on the caller's known branch, which old wire pages do not record.
         if (request.range === "catchup") return;
         return { ...structuredClone(page.event), syncId: request.syncId };
@@ -431,11 +464,28 @@ export class AgentConversationState {
     const unchanged = conditional && known.seq === current.source.seq;
     const base: Snapshot = { type: "session.snapshot", sessionId: request.sessionId, syncId: request.syncId, range: "preview", mode: conditional ? "append" : "replace", selection: conditional ? unchanged ? "unchanged" : "state" : "snapshot", entries: [], cursor: structuredClone(current.head), source: { ...current.source }, complete: true, hasOlder: false, rangeStatus: "complete", checkpoint: { checkpointId: `host:${current.source.epoch}:${current.source.seq}`, head: structuredClone(current.head), headCompleteness: "complete", inventoryComplete: true }, ...(unchanged ? {} : { live: structuredClone(current.live) }) };
     if (!conditional) {
+      const currentHasFoldedGaps = (current.foldedSpans?.length ?? 0) > 0;
+      if (!wantsFold && currentHasFoldedGaps) return;
+      if (wantsFold && !current.foldedBaseline) return;
       if (current.head.leafId !== null && current.entries.at(-1)?.entryId !== current.head.leafId) return;
-      const entries = current.entries.slice(-(request.maxEntries ?? SESSION_SYNC_DEFAULT_MAX_ENTRIES));
+      const maxEntries = request.maxEntries ?? SESSION_SYNC_DEFAULT_MAX_ENTRIES;
+      const foldedByAnchor = new Map((current.foldedSpans ?? []).map(span => [span.anchorEntryId, span]));
+      let startIdx = Math.max(0, current.entries.length - maxEntries);
+      if (startIdx > 0 && startIdx < current.entries.length) {
+        const first = current.entries[startIdx]!;
+        if (foldedByAnchor.get(first.entryId)?.parentEntryId === current.entries[startIdx - 1]!.entryId) {
+          startIdx += 1;
+        }
+      }
+      const entries = current.entries.slice(startIdx);
       if (entries.length > 0 && !current.display) return;
       base.entries = structuredClone(entries);
       if (current.display) base.display = { ...structuredClone(current.display), entries: structuredClone(current.display.entries.slice(-entries.length)) };
+      if (wantsFold && currentHasFoldedGaps) {
+        const entryIds = new Set(entries.map(entry => entry.entryId));
+        const spans = (current.foldedSpans ?? []).filter(span => entryIds.has(span.anchorEntryId) && entryIds.has(span.parentEntryId));
+        if (spans.length > 0) base.foldedSpans = structuredClone(spans);
+      }
       base.turnTimings = structuredClone(current.timings);
       base.hasOlder = entries[0]?.parentId != null; base.complete = !base.hasOlder;
       base.rangeStatus = base.hasOlder ? "limit_reached" : "complete";

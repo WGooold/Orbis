@@ -117,7 +117,7 @@ export function projectCompactDeviceMessage(message: object): object {
   if (envelope.type !== "runtime.event" || !isObject(envelope.event)) return envelope;
   const event = envelope.event;
   if (event.type === "command.result" && isObject(event.result)) return { ...envelope, event: { ...event, result: pick(event.result, commandResultKeys) } };
-  if (!["session.snapshot", "session.patch"].includes(String(event.type)) || !isObject(event.source) || event.source.ready !== true) return envelope;
+  if (!["session.snapshot", "session.patch", "session.process.page"].includes(String(event.type)) || !isObject(event.source) || event.source.ready !== true) return envelope;
   let projected = compactEvents.get(event);
   if (projected === undefined) {
     projected = field(event, "entries", value => array(value, item => {

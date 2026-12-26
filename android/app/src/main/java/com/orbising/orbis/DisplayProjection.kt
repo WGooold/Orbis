@@ -22,6 +22,31 @@ internal fun supportsDisplayProjection(version: Int?): Boolean =
 
 /** 锚点：渲染在显示窗口顶部（历史被改写的位置），而不是它在 canonical 路径里的位置。 */
 internal const val DISPLAY_ANCHOR_HEAD = "head"
+internal const val FOLDED_PROCESS_MESSAGE_PREFIX = "folded-process:"
+
+internal fun foldedProcessMessageId(anchorEntryId: String): String =
+    "$FOLDED_PROCESS_MESSAGE_PREFIX$anchorEntryId"
+
+internal fun foldedProcessChatMessage(
+    span: SessionFoldedProcessSpan,
+    timestamp: Long = 0L,
+): ChatMessage = ChatMessage(
+    messageId = foldedProcessMessageId(span.anchorEntryId),
+    role = "assistant",
+    content = listOf(RemoteContent(type = "process_summary", foldedProcess = span)),
+    timestamp = timestamp,
+)
+
+internal fun activeFoldedSpanFor(
+    entry: SessionGraphEntry,
+    foldedSpans: Map<String, SessionFoldedProcessSpan>,
+    presentEntryIds: Set<String>,
+): SessionFoldedProcessSpan? {
+    val rawParent = entry.parentId ?: return null
+    if (rawParent in presentEntryIds) return null
+    val span = foldedSpans[entry.entryId] ?: return null
+    return span.takeIf { it.parentEntryId != rawParent && it.parentEntryId in presentEntryIds }
+}
 
 @Serializable
 data class DisplayEntry(
@@ -69,12 +94,27 @@ internal fun applyDisplayWindow(path: List<SessionGraphEntry>, windowStart: Stri
 internal fun displayMessages(
     path: List<SessionGraphEntry>,
     display: Map<String, DisplayEntry>,
+    foldedSpans: Map<String, SessionFoldedProcessSpan> = emptyMap(),
 ): List<ChatMessage> {
-    val rows = path.mapNotNull { row -> display[row.entryId] }
-    // 摘要描述的是比它更旧的那段历史，因此排在它覆盖的内容之前；其余保持路径顺序。
-    val head = rows.filter { it.anchor == DISPLAY_ANCHOR_HEAD }
-    val body = rows.filter { it.anchor != DISPLAY_ANCHOR_HEAD }
-    return (head + body).mapNotNull(DisplayEntry::message)
+    if (foldedSpans.isEmpty()) {
+        val rows = path.mapNotNull { row -> display[row.entryId] }
+        val head = rows.filter { it.anchor == DISPLAY_ANCHOR_HEAD }
+        val body = rows.filter { it.anchor != DISPLAY_ANCHOR_HEAD }
+        return (head + body).mapNotNull(DisplayEntry::message)
+    }
+    val presentIds = path.mapTo(HashSet(path.size * 2)) { it.entryId }
+    val head = mutableListOf<ChatMessage>()
+    val body = mutableListOf<ChatMessage>()
+    for (entry in path) {
+        val activeSpan = activeFoldedSpanFor(entry, foldedSpans, presentIds)
+        val row = display[entry.entryId]
+        if (activeSpan != null) {
+            body += foldedProcessChatMessage(activeSpan, row?.message?.timestamp ?: 0L)
+        }
+        val msg = row?.message ?: continue
+        if (row.anchor == DISPLAY_ANCHOR_HEAD) head += msg else body += msg
+    }
+    return head + body
 }
 
 /** 把一批显示结果并进按 entryId 索引的显示缓存；版本不匹配的批次整批拒绝。 */

@@ -10,6 +10,7 @@ data class CommittedSessionBatch(
     val entries: List<SessionGraphEntry>,
     /** 盘上这份条目对应的显示投影；线上没给显示结果时为 null，不能把「没解释」当成「解释为空」。 */
     val display: DisplayBatch? = null,
+    val foldedSpans: List<SessionFoldedProcessSpan> = emptyList(),
 )
 
 /** The reducer and SQLite writer must agree before authority can replace a cache generation. */
@@ -166,13 +167,15 @@ internal fun ingestSessionSnapshot(
         val boundaryId = requireNotNull(pending.beforeEntryId)
         val boundary = store.readEntries(device, storage, listOf(boundaryId)).singleOrNull()
         requireNotNull(boundary) { "history_window_boundary_missing" }
+        val foldedParents = snapshot.foldedSpans.orEmpty().associate { it.anchorEntryId to it.parentEntryId }
         var parent: String? = null
         snapshot.entries.forEachIndexed { index, entry ->
-            if (index > 0) require(entry.parentId == parent) { "history_window_gap" }
+            if (index > 0) require(entry.parentId == parent || foldedParents[entry.entryId] == parent) { "history_window_gap" }
             require(entry.entryId != boundaryId) { "history_window_not_advancing" }
             parent = entry.entryId
         }
-        require(parent == boundary.parentId) { "history_window_boundary_gap" }
+        val boundaryFoldedParent = store.readFoldedSpans(device, storage, listOf(boundaryId))[boundaryId]?.parentEntryId
+        require(parent == boundary.parentId || (boundaryFoldedParent != null && parent == boundaryFoldedParent)) { "history_window_boundary_gap" }
         require(snapshot.entries.isNotEmpty() || snapshot.hasOlder == false) { "history_window_not_advancing" }
     }
     val observed = if (cacheOnly) null else
@@ -248,21 +251,24 @@ private fun ingestCanonicalPage(
     try {
         store.upsert(device, storage, snapshot.entries, observed,
             snapshot.turnTimings.orEmpty(), writeGuard = owns, agentKind = agentKind,
-            source = snapshot.source, activateSource = activateSource, display = snapshot.display)
+            source = snapshot.source, activateSource = activateSource, display = snapshot.display,
+            foldedSpans = snapshot.foldedSpans.orEmpty())
     } catch (error: SessionGraphStoreException) {
         if (error.message == "stale_snapshot") return null
         throw error
     }
     val entries = store.readEntries(device, storage, snapshot.entries.map { it.entryId })
     if (!owns()) return null
+    val entryIds = entries.map(SessionGraphEntry::entryId)
     // 显示结果同样从盘上读回来：条目被来源修正过时，只有盘上那一份才配得上它们。
     val committedDisplay = snapshot.display?.let { wire ->
-        val stored = store.readCommittedDisplay(device, storage, entries.map(SessionGraphEntry::entryId))
+        val stored = store.readCommittedDisplay(device, storage, entryIds)
         DisplayBatch(
             projectionVersion = wire.projectionVersion,
             entries = entries.mapNotNull { stored.entries[it.entryId] },
             windowStart = stored.windowStart ?: wire.windowStart,
         )
     }
-    return CommittedSessionBatch(entries, committedDisplay)
+    val committedFolded = store.readFoldedSpans(device, storage, entryIds).values.toList()
+    return CommittedSessionBatch(entries, committedDisplay, committedFolded)
 }

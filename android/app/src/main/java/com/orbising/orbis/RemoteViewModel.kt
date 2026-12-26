@@ -782,6 +782,9 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun requestFullEntry(runtimeId: String, entryId: String) =
         active()?.requestFullEntry(runtimeId, entryId)
 
+    fun expandFoldedProcessSpan(runtimeId: String, span: SessionFoldedProcessSpan) =
+        active()?.expandFoldedProcessSpan(runtimeId, span)
+
     internal fun filePreviewConnection(hostId: String?): HostConnection? = active()?.takeIf { it.hostId == hostId }
 
     fun downloadArtifact(artifact: RemoteArtifact): Boolean = active()?.downloadArtifact(artifact) == true

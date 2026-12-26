@@ -253,8 +253,12 @@ export class RelayRuntimeTransport implements RuntimeBridgeTransport {
     if (this.#closed || this.#socket !== undefined || !this.#metadata || !this.#handlers) return;
     this.#options.onConnectionStateChange?.(this.#hasConnected ? "reconnecting" : "connecting");
     const targetUrl = `${relayUrl.replace(/\/$/, "")}${this.#options.path ?? DEFAULT_RUNTIME_PATH}`;
-    const socket = isLoopbackWsUrl(targetUrl) && typeof process?.pid === "number" && process.pid > 0
-      ? new WebSocket(targetUrl, { headers: { "X-Orbis-Client-Pid": String(process.pid) } })
+    const loopbackHeaders: Record<string, string> = { "X-Orbis-Process-Fold": "1" };
+    if (typeof process?.pid === "number" && process.pid > 0) {
+      loopbackHeaders["X-Orbis-Client-Pid"] = String(process.pid);
+    }
+    const socket = isLoopbackWsUrl(targetUrl)
+      ? new WebSocket(targetUrl, { headers: loopbackHeaders })
       : new WebSocket(targetUrl);
     this.#socket = socket;
     this.#sessionTurnOutcome = false;

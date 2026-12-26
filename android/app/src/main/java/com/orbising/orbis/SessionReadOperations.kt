@@ -187,7 +187,7 @@ internal fun RemoteState.shouldContinueHiddenToolHistoryRead(
     if (!nextHistory.hasOlder || nextBoundary == previousBeforeEntryId || addedEntries.isEmpty()) return false
     if (operation.continuationEntries + addedEntries.size >= operation.maxContinuationEntries) return false
     if (operation.historyKey in pendingSyncRequests) return false
-    val projected = projectSessionEntries(addedEntries, graph.display, graph.displayWindowStart)
+    val projected = projectSessionEntries(addedEntries, graph.display, graph.displayWindowStart, graph.foldedSpans)
     return !hasVisibleNonToolMessages(projected)
 }
 
@@ -269,14 +269,14 @@ private fun RemoteState.reconcileHistoryDisplayCoverage(previous: RemoteState?):
         val graphKey = sessionGraphKey(key, history.sessionId)
         val graph = sessionGraphs[graphKey] ?: continue
         if (previous != null && history === previous.sessionHistory[key] && graph === previous.sessionGraphs[graphKey]) continue
-        val path = buildSessionPath(graph.entries, history.leafId)
+        val path = buildSessionPath(graph.entries, history.leafId, graph.foldedSpans)
         val boundary = path.indexOfFirst { it.entryId == history.oldestEntryId }
         // Older temporary pages can be outside the bounded graph; absence cannot revoke them.
         if (boundary < 0) continue
         // A compacted history can have thousands of intentionally hidden ancestors. Walking
         // the window's parent chain once per entry made every selection update quadratic.
         val excludedAncestors by lazy {
-            buildSessionPath(graph.entries, graph.displayWindowStart).asSequence()
+            buildSessionPath(graph.entries, graph.displayWindowStart, graph.foldedSpans).asSequence()
                 .map(SessionGraphEntry::entryId).filter { it != graph.displayWindowStart }.toHashSet()
         }
         val gap = path.indexOfLast { it.entryId !in graph.display && it.entryId !in excludedAncestors }
@@ -360,11 +360,17 @@ internal fun RemoteState.applyLocalHistoryRead(operationId: String, page: Sessio
     val graphKey = sessionGraphKey(operation.historyKey, operation.sessionId)
     val graph = sessionGraphs[graphKey] ?: SessionGraph(operation.sessionId)
     // 本地页自带显示结果：条目与解释同源，页面读进来就能渲染。
+    val mergedEntries = LinkedHashMap(graph.entries).apply { page.entries.forEach { putIfAbsent(it.entryId, it) } }
+    val mergedFolded = (graph.foldedSpans + page.foldedSpans).filterValues { span ->
+        val anchor = mergedEntries[span.anchorEntryId]
+        anchor == null || anchor.parentId == null || !mergedEntries.containsKey(anchor.parentId)
+    }
     val merged = graph.copy(
-        entries = LinkedHashMap(graph.entries).apply { page.entries.forEach { putIfAbsent(it.entryId, it) } },
+        entries = mergedEntries,
         display = graph.display + page.display,
         displayWindowStart = if (page.displayVersion == null) graph.displayWindowStart else page.displayWindowStart,
         displayVersion = page.displayVersion ?: graph.displayVersion,
+        foldedSpans = mergedFolded,
     )
     // Canonical coverage does not prove that the producer's display rows are cached. Keep the
     // same operation active so its worker can fetch this fixed range from the source.
@@ -380,7 +386,7 @@ internal fun RemoteState.applyLocalHistoryRead(operationId: String, page: Sessio
     val conversation = conversations[operation.historyKey]
     val viewLeaf = runtimeSessionViews[operation.historyKey]?.leafId ?: history.leafId
     val projection = if (merged.hasCompleteEntryChain(viewLeaf)) projectSessionGraph(merged.copy(cursor = SessionBranchCursor(viewLeaf)))
-        else SessionProjectionResult(projectSessionEntries(page.entries, merged.display, merged.displayWindowStart))
+        else SessionProjectionResult(projectSessionEntries(page.entries, merged.display, merged.displayWindowStart, merged.foldedSpans))
     val ids = projection.messages.map(ChatMessage::messageId).toSet()
     val nextConversations = if (conversation == null) conversations else conversations + (operation.historyKey to
         conversation.copy(messages = projection.messages + conversation.messages.filterNot { it.messageId in ids },
@@ -415,13 +421,18 @@ internal fun RemoteState.applyFirstSessionPage(operationId: String, loaded: Sess
         operation.cacheEpoch != null && operation.cacheEpoch != loaded.cacheEpoch)
         return finishHistoryRead(operationId, SessionReadPhase.SUPERSEDED)
     val compatible = existing?.takeIf { it.cacheEpoch == loaded.cacheEpoch }
+    val mergedEntries = LinkedHashMap(loaded.entries).apply { compatible?.entries?.forEach { (id, entry) ->
+        if (id !in this || (compatible.entryVersions[id] ?: Long.MAX_VALUE) >= (loaded.entryVersions[id] ?: -1)) put(id, entry)
+    } }
     val graph = loaded.copy(cursor = compatible?.cursor?.takeIf {
             appliedSessionState(operation.historyKey) != null || compatible.isDescendant(it.leafId, loaded.cursor.leafId) ||
                 (compatible.entryVersions[it.leafId] ?: -1) > (loaded.entryVersions[loaded.cursor.leafId] ?: -1)
         } ?: loaded.cursor,
-        entries = LinkedHashMap(loaded.entries).apply { compatible?.entries?.forEach { (id, entry) ->
-            if (id !in this || (compatible.entryVersions[id] ?: Long.MAX_VALUE) >= (loaded.entryVersions[id] ?: -1)) put(id, entry)
-        } },
+        entries = mergedEntries,
+        foldedSpans = (compatible?.foldedSpans.orEmpty() + loaded.foldedSpans).filterValues { span ->
+            val anchor = mergedEntries[span.anchorEntryId]
+            anchor == null || anchor.parentId == null || !mergedEntries.containsKey(anchor.parentId)
+        },
         turnTimings = LinkedHashMap(loaded.turnTimings).apply { compatible?.turnTimings?.forEach { (id, timing) ->
             if (id !in this || (compatible.timingVersions[id] ?: Long.MAX_VALUE) >= (loaded.timingVersions[id] ?: -1)) put(id, timing)
         } },
@@ -444,7 +455,7 @@ internal fun RemoteState.applyFirstSessionPage(operationId: String, loaded: Sess
     var next = finishHistoryRead(operationId, SessionReadPhase.SUCCEEDED).copy(sessionGraphs = sessionGraphs + (graphKey to graph),
         sessions = updatedSessions)
     next = if (operation.historyKey.startsWith("offline:")) {
-        val branch = buildSessionPath(graph.entries, graph.cursor.leafId)
+        val branch = buildSessionPath(graph.entries, graph.cursor.leafId, graph.foldedSpans)
         next.copy(sessionHistory = next.sessionHistory + (operation.historyKey to SessionHistoryState(operation.sessionId,
             graph.cursor.leafId, branch.firstOrNull()?.entryId, branch.firstOrNull()?.parentId != null)))
     } else next.seedCachedSessionView(operation.historyKey, graph, cachedFirstPage = true)

@@ -609,4 +609,163 @@ struct SessionHistoryTests {
         #expect(ddl.contains("WITHOUT ROWID"))
     }
 
+    @Test func foldedProcessSpansBridgePagingCoverageBranchesAndOnDemandExpansion() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let worker = SessionHistoryWorker(root: root), pairing = host(), generation = UUID()
+        worker.setGeneration(generation, host: pairing)
+
+        let spanDict: [String: Any] = [
+            "anchorEntryId": "p5-res",
+            "firstEntryId": "p1-res",
+            "parentEntryId": "p1-call",
+            "entryCount": 8,
+            "toolCount": 3,
+            "thinkingCount": 1,
+            "failed": false,
+            "durationMs": 1_200,
+            "breakdown": [["category": "read", "count": 2], ["category": "command", "count": 1]],
+            "turnIds": ["t-fold"],
+        ]
+        let cursor: [String: Any] = ["leafId": "a1"]
+        let snapshot: [String: Any] = [
+            "type": "session.snapshot",
+            "source": ["epoch": "ep-fold", "seq": 1, "ready": true],
+            "cursor": cursor,
+            "checkpoint": ["head": cursor, "headCompleteness": "complete", "inventoryComplete": true],
+            "live": ["complete": true, "messages": []],
+            "entries": [
+                row("u1", parent: nil),
+                row("p1-call", parent: "u1"),
+                row("p5-res", parent: "p5-call"),
+                row("a1", parent: "p5-res"),
+            ],
+            "display": [
+                "projectionVersion": 4,
+                "entries": [
+                    ["entryId": "u1", "message": ["messageId": "u1", "role": "user", "timestamp": 10, "content": [["type": "text", "text": "检查仓库"]]]],
+                    ["entryId": "p1-call", "message": ["messageId": "p1-call", "role": "assistant", "timestamp": 20, "content": [["type": "tool_call", "toolCallId": "tc-1", "toolName": "read_file"]]]],
+                    ["entryId": "p5-res", "message": ["messageId": "p5-res", "role": "tool", "timestamp": 90, "toolCallId": "tc-5", "content": [["type": "text", "text": "ok-5"]]]],
+                    ["entryId": "a1", "message": ["messageId": "a1", "role": "assistant", "timestamp": 100, "content": [["type": "text", "text": "全部完成"]]]],
+                ],
+            ],
+            "foldedSpans": [spanDict],
+            "turnTimings": [["turnId": "t-fold", "startedAt": 15, "durationMs": 1_500, "messageId": "p3-call"]],
+        ]
+
+        // 1. Ingest folded snapshot: full coverage holds via folded_spans effective parent without false missing_parent gap
+        let committed = try await worker.ingest(
+            host: pairing,
+            sessionId: "s-fold",
+            event: try JSONSerialization.data(withJSONObject: snapshot),
+            activate: true,
+            generation: generation
+        )
+        #expect(committed.page.targetCovered == true)
+        #expect(committed.page.coverageGap == nil)
+        #expect(committed.page.complete == true)
+        #expect(committed.page.entries.map(\.entryId) == ["u1", "p1-call", "p5-res", "a1"])
+        #expect(committed.page.turnTimings.map(\.turnId) == ["t-fold"])
+        #expect(committed.page.graph.messages.map(\.messageId) == ["u1", "p1-call", "folded-process:p5-res", "p5-res", "a1"])
+
+        // 2. Live preview worker (SessionChatProjectionWorker) also emits folded-process:p5-res before p5-res:
+        let liveWorker = SessionChatProjectionWorker()
+        let liveResolved = await liveWorker.resolve(SessionChatProjectionInput(
+            event: snapshot, graph: nil, excludedEntries: [], messages: [],
+            displayIds: [:], aliases: [:], liveIds: [], unfinishedIds: [], orders: [:]
+        ))
+        #expect(liveResolved.state.messages.map(\.messageId) == ["u1", "p1-call", "folded-process:p5-res", "p5-res", "a1"])
+
+        // 3. Branch leaf detection must NOT treat p1-call (which is bridged via folded_spans.parent_id) as a second branch leaf:
+        let branches = try await worker.branches(host: pairing, sessionId: "s-fold")
+        #expect(branches.map(\.leafId) == ["a1"])
+
+        // 4. Older paging before p5-res bridges seamlessly across folded_spans to ["u1", "p1-call"]:
+        let older = try await worker.page(host: pairing, sessionId: "s-fold", leafId: "a1", beforeEntryId: "p5-res", limit: 10)
+        #expect(older.entries.map(\.entryId) == ["u1", "p1-call"])
+        #expect(older.complete == true)
+        #expect(older.hasOlder == false)
+
+        // 5. cachedFoldedRange is nil before expansion:
+        let miss = try await worker.cachedFoldedRange(host: pairing, sessionId: "s-fold", anchorEntryId: "p5-res", firstEntryId: "p1-res")
+        #expect(miss == nil)
+
+        // 6. Multi-page expansion: page 1 expands p4-call..p5-call and leaves remainingSpan anchored at p4-call:
+        var remainingDict = spanDict
+        remainingDict["anchorEntryId"] = "p4-call"
+        remainingDict["entryCount"] = 5
+        remainingDict["toolCount"] = 2
+        let page1Event: [String: Any] = [
+            "type": "session.process.page",
+            "sessionId": "s-fold",
+            "anchorEntryId": "p5-res",
+            "firstEntryId": "p1-res",
+            "source": ["epoch": "ep-fold", "seq": 1, "ready": true],
+            "entries": [
+                row("p4-call", parent: "p3-res"),
+                row("p4-res", parent: "p4-call"),
+                row("p5-call", parent: "p4-res"),
+            ],
+            "display": [
+                "projectionVersion": 4,
+                "entries": [
+                    ["entryId": "p4-call", "message": message("p4-call")],
+                    ["entryId": "p4-res", "message": message("p4-res")],
+                    ["entryId": "p5-call", "message": message("p5-call")],
+                ],
+            ],
+            "complete": false,
+            "remainingSpan": remainingDict,
+        ]
+        let p1Out = try await worker.ingestProcessPage(host: pairing, sessionId: "s-fold", event: page1Event, generation: generation)
+        #expect(p1Out.entries.map(\.entryId) == ["p4-call", "p4-res", "p5-call"])
+        #expect(p1Out.remainingSpan?.anchorEntryId == "p4-call")
+
+        let afterPage1 = try await worker.page(host: pairing, sessionId: "s-fold", leafId: "a1", limit: 20)
+        #expect(afterPage1.targetCovered == true)
+        #expect(afterPage1.graph.foldedSpans.keys.sorted() == ["p4-call"])
+        #expect(afterPage1.graph.messages.map(\.messageId) == [
+            "u1", "p1-call", "folded-process:p4-call", "p4-call", "p4-res", "p5-call", "p5-res", "a1",
+        ])
+
+        // 7. Final expansion page: expands p1-res..p3-res, auto-retires folded_spans, and satisfies cachedFoldedRange offline:
+        let page2Event: [String: Any] = [
+            "type": "session.process.page",
+            "sessionId": "s-fold",
+            "anchorEntryId": "p4-call",
+            "firstEntryId": "p1-res",
+            "source": ["epoch": "ep-fold", "seq": 1, "ready": true],
+            "entries": [
+                row("p1-res", parent: "p1-call"),
+                row("p2-call", parent: "p1-res"),
+                row("p2-res", parent: "p2-call"),
+                row("p3-call", parent: "p2-res"),
+                row("p3-res", parent: "p3-call"),
+            ],
+            "display": [
+                "projectionVersion": 4,
+                "entries": [
+                    ["entryId": "p1-res", "message": message("p1-res")],
+                    ["entryId": "p2-call", "message": message("p2-call")],
+                    ["entryId": "p2-res", "message": message("p2-res")],
+                    ["entryId": "p3-call", "message": message("p3-call")],
+                    ["entryId": "p3-res", "message": message("p3-res")],
+                ],
+            ],
+            "complete": true,
+        ]
+        let p2Out = try await worker.ingestProcessPage(host: pairing, sessionId: "s-fold", event: page2Event, generation: generation)
+        #expect(p2Out.remainingSpan == nil)
+
+        let afterPage2 = try await worker.page(host: pairing, sessionId: "s-fold", leafId: "a1", limit: 20)
+        #expect(afterPage2.targetCovered == true)
+        #expect(afterPage2.graph.foldedSpans.isEmpty)
+        #expect(afterPage2.graph.messages.map(\.messageId) == [
+            "u1", "p1-call", "p1-res", "p2-call", "p2-res", "p3-call", "p3-res", "p4-call", "p4-res", "p5-call", "p5-res", "a1",
+        ])
+
+        let cachedHit = try await worker.cachedFoldedRange(host: pairing, sessionId: "s-fold", anchorEntryId: "p5-res", firstEntryId: "p1-res")
+        #expect(cachedHit?.0.map(\.entryId) == ["p1-res", "p2-call", "p2-res", "p3-call", "p3-res", "p4-call", "p4-res", "p5-call"])
+    }
+
 }

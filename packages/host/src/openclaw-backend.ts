@@ -685,8 +685,18 @@ export class OpenClawBackend implements AgentBackend {
         if (command.sessionId !== session.ref.id) throw new Error("OpenClaw session identity mismatch");
         if (command.range === "history" || command.range === "catchup") {
           const boundary = command.range === "history" ? command.beforeEntryId : command.knownLeafId;
+          const expandStop = command.range === "history" && command.processFold === "expand" ? command.stopAtEntryId : undefined;
           if (command.range === "catchup" && !session.source.version.ready) await this.#read(session, false);
-          for (let i = 0; i < 3 && session.earlier && (boundary ? session.entries.findIndex(entry => entry.entryId === boundary) <= 0 : false); i++) await this.#read(session, true);
+          for (
+            let i = 0;
+            i < 3 &&
+            session.earlier &&
+            ((boundary ? session.entries.findIndex(entry => entry.entryId === boundary) <= 0 : false) ||
+              (expandStop ? session.entries.findIndex(entry => entry.entryId === expandStop) < 1 : false));
+            i++
+          ) {
+            await this.#read(session, true);
+          }
         } else if (!session.source.version.ready || Date.now() - session.lastHistoryAt > 750) await this.#read(session, false);
         session.source.flushPending();
         reply(session.preparer.select({ entries: session.entries, sessionId: session.ref.id, leafId: session.entries.at(-1)?.entryId ?? null,

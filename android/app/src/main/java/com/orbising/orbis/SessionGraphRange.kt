@@ -21,6 +21,8 @@ data class SessionGraphRange(
     val displayWindowStart: String? = null,
     /** 盘上那份显示结果的投影版本；null 表示这次读取没有拿到显示状态。 */
     val displayVersion: Int? = null,
+    /** 这段范围内存活的已折叠过程摘要（按 anchorEntryId 索引）。 */
+    val foldedSpans: Map<String, SessionFoldedProcessSpan> = emptyMap(),
 )
 
 data class SessionGraphPath(
@@ -61,6 +63,13 @@ internal fun walkSessionGraphPath(
     leafId: String?,
     maxEntries: Int,
     lookup: (String) -> SessionGraphEntry?,
+): SessionGraphPath = walkSessionGraphPath(leafId, maxEntries, { null }, lookup)
+
+internal fun walkSessionGraphPath(
+    leafId: String?,
+    maxEntries: Int,
+    foldedParentOf: (String) -> String?,
+    lookup: (String) -> SessionGraphEntry?,
 ): SessionGraphPath {
     if (leafId == null) return SessionGraphPath(emptyList(), SessionGraphRangeStatus.LEAF_NOT_FOUND)
     if (maxEntries <= 0) return SessionGraphPath(emptyList(), SessionGraphRangeStatus.LIMIT_REACHED)
@@ -68,13 +77,25 @@ internal fun walkSessionGraphPath(
     val rows = mutableListOf<SessionGraphEntry>()
     val visited = mutableSetOf<String>()
     var currentId: String? = leafId
+    var lastEntryId: String? = null
     var status = SessionGraphRangeStatus.COMPLETE
     while (currentId != null && rows.size < maxEntries) {
         if (!visited.add(currentId)) {
             status = SessionGraphRangeStatus.CYCLE_DETECTED
             break
         }
-        val entry = lookup(currentId)
+        var entry = lookup(currentId)
+        if (entry == null && lastEntryId != null) {
+            val bridgedId = foldedParentOf(lastEntryId)
+            if (bridgedId != null && bridgedId != currentId) {
+                if (!visited.add(bridgedId)) {
+                    status = SessionGraphRangeStatus.CYCLE_DETECTED
+                    break
+                }
+                currentId = bridgedId
+                entry = lookup(bridgedId)
+            }
+        }
         if (entry == null) {
             status = if (rows.isEmpty()) {
                 SessionGraphRangeStatus.LEAF_NOT_FOUND
@@ -84,6 +105,7 @@ internal fun walkSessionGraphPath(
             break
         }
         rows += entry
+        lastEntryId = entry.entryId
         currentId = entry.parentId
     }
     if (status == SessionGraphRangeStatus.COMPLETE && currentId != null) {

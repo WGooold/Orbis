@@ -62,6 +62,9 @@ internal const val SESSION_GRAPH_UPSERT_TIMING_SQL =
 internal const val SESSION_GRAPH_UPSERT_DISPLAY_SQL =
     "INSERT OR REPLACE INTO session_display_entries(session_id, display_id, entry_id, payload) VALUES (?, ?, ?, ?)"
 
+internal const val SESSION_GRAPH_UPSERT_FOLDED_SPAN_SQL =
+    "INSERT OR REPLACE INTO session_folded_spans(session_id, anchor_entry_id, parent_entry_id, first_entry_id, payload, source_seq) VALUES (?, ?, ?, ?, ?, ?)"
+
 internal fun monotonicSessionSourceSeq(previousSeq: Long, incomingSource: SessionSourceEpoch?): Long =
     maxOf(previousSeq, incomingSource?.seq ?: -1L)
 
@@ -116,9 +119,13 @@ class SessionGraphStore(
         activateSource: Boolean = false,
         /** 产出方给出的显示投影：与这批条目同源，落在同一笔事务里。 */
         display: DisplayBatch? = null,
+        /** ADR-0137：与这批条目同源的折叠过程摘要。 */
+        foldedSpans: Collection<SessionFoldedProcessSpan> = emptyList(),
+        /** ADR-0137：本次按需展开后显式退休的 anchorEntryId 集合。 */
+        clearedFoldedAnchors: Collection<String> = emptyList(),
     ) {
         if (entries.isEmpty() && leafId == null && turnTimings.isEmpty() && source == null &&
-            display?.entries.isNullOrEmpty()) return
+            display?.entries.isNullOrEmpty() && foldedSpans.isEmpty() && clearedFoldedAnchors.isEmpty()) return
         require(sessionId.isNotBlank()) { "session_id_required" }
         turnTimings.forEach(::validateTurnTiming)
         if (writeGuard?.invoke() == false) throw SessionGraphStoreException(STALE_SESSION_GRAPH_WRITE)
@@ -138,7 +145,7 @@ class SessionGraphStore(
                     require(activateSource) { "source_epoch_not_accepted" }
                     for (table in listOf(
                         "session_entries", "session_entry_edges", "session_cursors", "session_turn_timings", "session_sync_progress",
-                        "session_display_entries", "session_display_windows",
+                        "session_display_entries", "session_display_windows", "session_folded_spans",
                     )) {
                         database.delete(table, "session_id = ?", arrayOf(sessionId))
                     }
@@ -248,6 +255,49 @@ class SessionGraphStore(
                 source != null && source.seq < cachedSourceSeq(entryId)
             }
             writeDisplay(graphDb, database, sessionId, display, superseded)
+            for (anchorId in clearedFoldedAnchors) {
+                if (anchorId.isNotBlank()) {
+                    database.delete(
+                        "session_folded_spans",
+                        "session_id = ? AND anchor_entry_id = ?",
+                        arrayOf(sessionId, anchorId),
+                    )
+                }
+            }
+            if (foldedSpans.isNotEmpty()) {
+                val stmt = graphDb.upsertFoldedSpanStatement(database)
+                for (span in foldedSpans) {
+                    if (span.anchorEntryId.isBlank() || span.parentEntryId.isBlank() || span.firstEntryId.isBlank()) continue
+                    if (span.anchorEntryId in superseded) continue
+                    val prevSpanSeq = storedFoldedSpanSourceSeq(database, sessionId, span.anchorEntryId)
+                    if (source != null && source.seq < prevSpanSeq) continue
+                    val effectiveSpanSeq = monotonicSessionSourceSeq(prevSpanSeq, source)
+                    stmt.clearBindings()
+                    stmt.bindString(1, sessionId)
+                    stmt.bindString(2, span.anchorEntryId)
+                    stmt.bindString(3, span.parentEntryId)
+                    stmt.bindString(4, span.firstEntryId)
+                    stmt.bindString(5, json.encodeToString(span))
+                    stmt.bindLong(6, effectiveSpanSeq)
+                    stmt.executeInsert()
+                }
+            }
+            // 一旦 anchor 的真实直系 parent_id 已落盘，对应的折叠桥接自动退休，绝不残留过期摘要。
+            database.execSQL(
+                """
+                DELETE FROM session_folded_spans
+                WHERE session_id = ?
+                  AND EXISTS (
+                      SELECT 1
+                      FROM session_entry_edges a
+                      JOIN session_entry_edges p
+                        ON p.session_id = a.session_id AND p.entry_id = a.parent_id
+                      WHERE a.session_id = session_folded_spans.session_id
+                        AND a.entry_id = session_folded_spans.anchor_entry_id
+                  )
+                """.trimIndent(),
+                arrayOf(sessionId),
+            )
             if (leafId != null) {
                 val storedLeaf = findStored(database, sessionId, leafId)
                 if (storedLeaf == null) throw SessionGraphStoreException("leaf_not_found")
@@ -293,11 +343,14 @@ class SessionGraphStore(
         if (range.entries.isEmpty()) return range
         touch(device, sessionId)
         // 本地读取把这段范围的显示结果一并带出来：范围与解释同源，调用方不必再问一次盘。
-        val display = readCommittedDisplay(device, sessionId, range.entries.map(SessionGraphEntry::entryId))
+        val entryIds = range.entries.map(SessionGraphEntry::entryId)
+        val display = readCommittedDisplay(device, sessionId, entryIds)
+        val folded = readFoldedSpans(device, sessionId, entryIds)
         return range.copy(
             display = display.entries,
             displayWindowStart = display.windowStart,
             displayVersion = display.version,
+            foldedSpans = folded,
         )
     }
 
@@ -331,10 +384,17 @@ class SessionGraphStore(
                 maxEntries = maxEntries,
             )
         }
-        val path = walkSessionGraphPath(leafId, maxEntries) { entryId ->
-            findStored(database, sessionId, entryId)
-                ?.toEntry(json)
-        }
+        val path = walkSessionGraphPath(
+            leafId,
+            maxEntries,
+            foldedParentOf = { anchorId ->
+                storedFoldedParent(database, sessionId, anchorId)
+            },
+            lookup = { entryId ->
+                findStored(database, sessionId, entryId)
+                    ?.toEntry(json)
+            },
+        )
         if (path.status != SessionGraphRangeStatus.COMPLETE &&
             startEntryId != null &&
             path.entries.none { it.entryId == startEntryId }
@@ -367,6 +427,7 @@ class SessionGraphStore(
         val selectedReverse = ArrayDeque<SessionGraphEntry>(maxEntries.coerceAtLeast(1))
         val visited = mutableSetOf<String>()
         var currentId: String? = leafId
+        var lastEntryId: String? = null
         var traversed = 0
         var foundBoundary = false
         var hasOlder = false
@@ -379,7 +440,23 @@ class SessionGraphStore(
                     status = SessionGraphRangeStatus.CYCLE_DETECTED,
                 )
             }
-            val entry = findStored(database, sessionId, currentId)?.toEntry(json) ?: return SessionGraphRange(
+            var stored = findStored(database, sessionId, currentId)?.toEntry(json)
+            if (stored == null && lastEntryId != null) {
+                val bridgedId = storedFoldedParent(database, sessionId, lastEntryId)
+                if (bridgedId != null && bridgedId != currentId) {
+                    if (!visited.add(bridgedId)) {
+                        return SessionGraphRange(
+                            entries = selectedReverse.toList().asReversed(),
+                            hasOlder = hasOlder,
+                            complete = false,
+                            status = SessionGraphRangeStatus.CYCLE_DETECTED,
+                        )
+                    }
+                    currentId = bridgedId
+                    stored = findStored(database, sessionId, bridgedId)?.toEntry(json)
+                }
+            }
+            val entry = stored ?: return SessionGraphRange(
                 entries = selectedReverse.toList().asReversed(),
                 hasOlder = foundBoundary,
                 complete = false,
@@ -400,6 +477,7 @@ class SessionGraphStore(
                         else SessionGraphRangeStatus.OLDER_AVAILABLE,
                 )
             }
+            lastEntryId = entry.entryId
             currentId = entry.parentId
             traversed += 1
         }
@@ -471,7 +549,7 @@ class SessionGraphStore(
 
     private fun deleteSession(database: SQLiteDatabase, sessionId: String) {
         for (table in listOf("session_entries", "session_entry_edges", "session_cursors", "session_turn_timings", "session_sync_progress",
-            "session_legacy_entries", "session_display_entries", "session_display_windows", "codex_canonical_rebuilds",
+            "session_legacy_entries", "session_display_entries", "session_display_windows", "session_folded_spans", "codex_canonical_rebuilds",
             "session_cache_epochs", "session_access")) {
             database.delete(table, "session_id = ?", arrayOf(sessionId))
         }
@@ -563,7 +641,7 @@ class SessionGraphStore(
                 arrayOf<Any>(archive.toString(), System.currentTimeMillis(), sessionId, format),
             )
         }
-        for (table in listOf("session_entries", "session_entry_edges", "session_turn_timings", "session_cursors", "session_sync_progress")) {
+        for (table in listOf("session_entries", "session_entry_edges", "session_turn_timings", "session_cursors", "session_sync_progress", "session_folded_spans")) {
             db.delete(table, "session_id = ?", arrayOf(sessionId))
         }
         return true
@@ -598,13 +676,18 @@ class SessionGraphStore(
         val db = database(device).readableDatabase
         // 显示结果也是持久事实的一部分：内存图里没有显示行时（离线冷启动、本地回填）就用落盘的那份。
         val stored = readDisplay(device, graph.sessionId)
+        val storedFolded = readFoldedSpans(device, graph.sessionId)
         return graph.copy(cacheEpoch = cacheEpoch(db, graph.sessionId),
             entryVersions = graph.entries.keys.associateWith { storedSourceSeq(db, graph.sessionId, it) },
             timingVersions = graph.turnTimings.keys.associateWith { storedTimingSourceSeq(db, graph.sessionId, it) },
             display = stored.entries + graph.display,
             displayWindowStart = if (graph.displayVersion == null) stored.windowStart ?: graph.displayWindowStart
                 else graph.displayWindowStart,
-            displayVersion = graph.displayVersion ?: stored.version)
+            displayVersion = graph.displayVersion ?: stored.version,
+            foldedSpans = (storedFolded + graph.foldedSpans).filterValues { span ->
+                val anchor = graph.entries[span.anchorEntryId]
+                anchor == null || anchor.parentId == null || !graph.entries.containsKey(anchor.parentId)
+            })
     }
 
     private fun cacheEpoch(db: SQLiteDatabase, sessionId: String): String? = db.rawQuery(
@@ -638,7 +721,12 @@ class SessionGraphStore(
                 arrayOf(sessionId, current),
             ).use { if (it.moveToFirst()) Pair(true, it.getStringOrNull(0)) else Pair(false, null) }
             if (!row.first) return SessionSyncGap(continuousLeaf(db, sessionId), current)
-            current = row.second ?: throw SessionGraphStoreException("coverage_inconsistent")
+            val rawParent = row.second ?: throw SessionGraphStoreException("coverage_inconsistent")
+            val hasDirect = db.rawQuery(
+                "SELECT 1 FROM session_entry_edges WHERE session_id = ? AND entry_id = ? LIMIT 1",
+                arrayOf(sessionId, rawParent),
+            ).use { it.moveToFirst() }
+            current = if (hasDirect) rawParent else storedFoldedParent(db, sessionId, current) ?: rawParent
         }
     }
 
@@ -652,6 +740,25 @@ class SessionGraphStore(
         arrayOf(sessionId, id),
     ).use { if (it.moveToFirst()) it.getStringOrNull(0) else null }
 
+    private fun storedFoldedParent(db: SQLiteDatabase, sessionId: String, anchorId: String): String? = db.rawQuery(
+        "SELECT parent_entry_id FROM session_folded_spans WHERE session_id = ? AND anchor_entry_id = ?",
+        arrayOf(sessionId, anchorId),
+    ).use { if (it.moveToFirst()) it.getStringOrNull(0) else null }
+
+    private fun storedFoldedSpanSourceSeq(db: SQLiteDatabase, sessionId: String, anchorId: String): Long = db.rawQuery(
+        "SELECT source_seq FROM session_folded_spans WHERE session_id = ? AND anchor_entry_id = ?",
+        arrayOf(sessionId, anchorId),
+    ).use { if (it.moveToFirst()) it.getLong(0) else -1L }
+
+    private fun effectiveStoredParent(db: SQLiteDatabase, sessionId: String, id: String): String? {
+        val raw = storedParent(db, sessionId, id) ?: return null
+        val exists = db.rawQuery(
+            "SELECT 1 FROM session_entry_edges WHERE session_id = ? AND entry_id = ? LIMIT 1",
+            arrayOf(sessionId, raw),
+        ).use { it.moveToFirst() }
+        return if (exists) raw else storedFoldedParent(db, sessionId, id) ?: raw
+    }
+
     private fun storedDepth(db: SQLiteDatabase, sessionId: String, id: String): Int? = db.rawQuery(
         "SELECT verified_depth FROM session_entry_edges WHERE session_id = ? AND entry_id = ?",
         arrayOf(sessionId, id),
@@ -662,7 +769,7 @@ class SessionGraphStore(
         val visited = mutableSetOf<String>()
         while (current != null && visited.add(current)) {
             if (current == ancestor) return true
-            current = storedParent(db, sessionId, current)
+            current = effectiveStoredParent(db, sessionId, current)
         }
         return false
     }
@@ -676,7 +783,7 @@ class SessionGraphStore(
         while (queue.isNotEmpty()) {
             val id = queue.removeFirst()
             if (storedDepth(db, sessionId, id) != null) continue
-            val parent = storedParent(db, sessionId, id)
+            val parent = effectiveStoredParent(db, sessionId, id)
             val depth = if (parent == null) 0 else (storedDepth(db, sessionId, parent) ?: continue) + 1
             db.execSQL(
                 "UPDATE session_entry_edges SET verified_depth = ? WHERE session_id = ? AND entry_id = ?",
@@ -689,6 +796,16 @@ class SessionGraphStore(
             if (depth > candidateDepth) { candidate = id; candidateDepth = depth }
             db.rawQuery(
                 "SELECT entry_id FROM session_entry_edges WHERE session_id = ? AND parent_id = ? AND verified_depth IS NULL",
+                arrayOf(sessionId, id),
+            ).use { while (it.moveToNext()) queue.addLast(it.getString(0)) }
+            db.rawQuery(
+                """
+                SELECT s.anchor_entry_id
+                FROM session_folded_spans s
+                JOIN session_entry_edges e
+                  ON e.session_id = s.session_id AND e.entry_id = s.anchor_entry_id
+                WHERE s.session_id = ? AND s.parent_entry_id = ? AND e.verified_depth IS NULL
+                """.trimIndent(),
                 arrayOf(sessionId, id),
             ).use { while (it.moveToNext()) queue.addLast(it.getString(0)) }
         }
@@ -875,6 +992,71 @@ class SessionGraphStore(
     }
 
     @Synchronized
+    internal fun readFoldedSpans(
+        device: DeviceCredential,
+        sessionId: String,
+        anchorEntryIds: Collection<String>? = null,
+    ): Map<String, SessionFoldedProcessSpan> {
+        if (sessionId.isBlank()) return emptyMap()
+        val ids = anchorEntryIds?.filter { it.isNotBlank() }?.distinct()
+        if (ids != null && ids.isEmpty()) return emptyMap()
+        val database = database(device).readableDatabase
+        val (selection, args) = if (ids == null) {
+            "session_id = ?" to arrayOf(sessionId)
+        } else {
+            val placeholders = ids.joinToString(",") { "?" }
+            "session_id = ? AND anchor_entry_id IN ($placeholders)" to arrayOf(sessionId, *ids.toTypedArray())
+        }
+        return database.rawQuery(
+            "SELECT payload FROM session_folded_spans WHERE $selection",
+            args,
+        ).use { cursor ->
+            buildMap {
+                while (cursor.moveToNext()) {
+                    val span = runCatching { json.decodeFromString<SessionFoldedProcessSpan>(cursor.getString(0)) }.getOrNull() ?: continue
+                    put(span.anchorEntryId, span)
+                }
+            }
+        }
+    }
+
+    /**
+     * ADR-0137：本地优先检查被折叠区间 `[firstEntryId .. anchor.parentId]` 是否已在 SQLite 完整落盘。
+     * 若全部存在且带完整显示行，直接从盘上返回而无需网络请求（离线亦可展开）。
+     */
+    @Synchronized
+    internal fun readCachedFoldedRange(
+        device: DeviceCredential,
+        sessionId: String,
+        anchorEntryId: String,
+        firstEntryId: String,
+        maxEntries: Int = 500,
+    ): Pair<List<SessionGraphEntry>, SessionDisplayCache>? {
+        if (sessionId.isBlank() || anchorEntryId.isBlank() || firstEntryId.isBlank() || maxEntries <= 0) return null
+        val database = database(device).readableDatabase
+        val anchor = findStored(database, sessionId, anchorEntryId)?.toEntry(json) ?: return null
+        var currentId = anchor.parentId ?: return null
+        val reverse = mutableListOf<SessionGraphEntry>()
+        val visited = mutableSetOf<String>()
+        var reachedFirst = false
+        while (reverse.size < maxEntries) {
+            if (!visited.add(currentId)) return null
+            val entry = findStored(database, sessionId, currentId)?.toEntry(json) ?: return null
+            reverse += entry
+            if (entry.entryId == firstEntryId) {
+                reachedFirst = true
+                break
+            }
+            currentId = entry.parentId ?: return null
+        }
+        if (!reachedFirst) return null
+        val entries = reverse.asReversed()
+        val display = readCommittedDisplay(device, sessionId, entries.map(SessionGraphEntry::entryId))
+        if (display.version == null || entries.any { it.entryId !in display.entries }) return null
+        return entries to display
+    }
+
+    @Synchronized
     fun contains(device: DeviceCredential, sessionId: String, entryId: String): Boolean =
         database(device).readableDatabase.rawQuery(
             "SELECT 1 FROM session_entry_edges WHERE session_id = ? AND entry_id = ? LIMIT 1",
@@ -1000,6 +1182,7 @@ class SessionGraphStore(
         private var cachedUpsertEdgeStmt: SQLiteStatement? = null
         private var cachedUpsertTimingStmt: SQLiteStatement? = null
         private var cachedUpsertDisplayStmt: SQLiteStatement? = null
+        private var cachedUpsertFoldedSpanStmt: SQLiteStatement? = null
 
         init {
             setWriteAheadLoggingEnabled(true)
@@ -1049,15 +1232,24 @@ class SessionGraphStore(
             ).also { cachedUpsertDisplayStmt = it }
         }
 
+        fun upsertFoldedSpanStatement(database: SQLiteDatabase): SQLiteStatement {
+            ensureStatementsFor(database)
+            return cachedUpsertFoldedSpanStmt ?: database.compileStatement(
+                SESSION_GRAPH_UPSERT_FOLDED_SPAN_SQL,
+            ).also { cachedUpsertFoldedSpanStmt = it }
+        }
+
         private fun closeStatements() {
             runCatching { cachedUpsertEntryStmt?.close() }
             runCatching { cachedUpsertEdgeStmt?.close() }
             runCatching { cachedUpsertTimingStmt?.close() }
             runCatching { cachedUpsertDisplayStmt?.close() }
+            runCatching { cachedUpsertFoldedSpanStmt?.close() }
             cachedUpsertEntryStmt = null
             cachedUpsertEdgeStmt = null
             cachedUpsertTimingStmt = null
             cachedUpsertDisplayStmt = null
+            cachedUpsertFoldedSpanStmt = null
             cachedDb = null
         }
 
@@ -1110,6 +1302,7 @@ class SessionGraphStore(
             createCacheEpochTable(database)
             createDisplayTables(database)
             createEntryEdgesTable(database)
+            createFoldedSpansTable(database)
         }
 
         override fun onUpgrade(database: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -1198,6 +1391,24 @@ class SessionGraphStore(
                     session_id, entry_id, parent_id, verified_depth, source_seq
                 ) SELECT session_id, entry_id, parent_id, verified_depth, source_seq FROM session_entries""")
             }
+            if (oldVersion < 11) {
+                createFoldedSpansTable(database)
+            }
+        }
+
+        private fun createFoldedSpansTable(database: SQLiteDatabase) {
+            database.execSQL("""CREATE TABLE IF NOT EXISTS session_folded_spans(
+                session_id TEXT NOT NULL,
+                anchor_entry_id TEXT NOT NULL,
+                parent_entry_id TEXT NOT NULL,
+                first_entry_id TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                source_seq INTEGER NOT NULL DEFAULT -1,
+                PRIMARY KEY(session_id, anchor_entry_id)
+            )""")
+            database.execSQL(
+                "CREATE INDEX IF NOT EXISTS idx_session_folded_spans_parent ON session_folded_spans(session_id, parent_entry_id)",
+            )
         }
 
         private fun createEntryEdgesTable(database: SQLiteDatabase) {
@@ -1255,7 +1466,7 @@ class SessionGraphStore(
     }
 
     private companion object {
-        const val DATABASE_VERSION = 10
+        const val DATABASE_VERSION = 11
         const val DEFAULT_MAX_ENTRIES = 2_000
         const val MAX_TRAVERSAL_ENTRIES = 100_000
         const val MAX_TITLE_SCAN_ENTRIES = 2_000

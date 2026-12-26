@@ -122,6 +122,16 @@ struct ChatSessionActions: Equatable {
     @MainActor func retryEntry(_ expected: EntryPreviewHandle) -> EntryPreviewHandle? {
         guard admitsRead else { return nil }; return connection.retryPreview(expected: expected)
     }
+    @MainActor var expandingProcessAnchors: Set<String> {
+        connection.expandingProcessAnchors[runtimeId] ?? []
+    }
+    @MainActor var processExpandErrors: [String: String] {
+        connection.processExpandErrors[runtimeId] ?? [:]
+    }
+    @MainActor func expandFoldedProcess(_ span: SessionFoldedProcessSpan) {
+        guard isCurrent else { return }
+        connection.expandFoldedProcessSpan(runtimeId: runtimeId, sessionId: sessionId, span: span)
+    }
 }
 
 // Existing detail presenters use the read portion of the same capability.
