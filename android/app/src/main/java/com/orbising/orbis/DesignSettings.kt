@@ -23,6 +23,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
@@ -208,6 +209,8 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
             }
 
             SettingsGroup(L10n.tr("外观")) { AppearancePicker() }
+
+            SettingsGroup(L10n.tr("云纹"), padding = 16.dp, tag = "settings-cloud-style-group") { CloudStyleSettingsSection() }
 
             SettingsListGroup(L10n.tr("对话"), tag = "settings-conversation-group") {
                 val showToolOutputTitle = L10n.tr("显示思考与工具调用")
@@ -929,5 +932,415 @@ internal fun AppearancePicker() {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CloudStyleSettingsSection() {
+    val style = LocalCloudStyle.current
+    val dark = LocalOrbisDarkTheme.current
+    val systemReduced = !android.animation.ValueAnimator.areAnimatorsEnabled()
+    val palette = LocalOrbisPalette.current
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        // Palette swatches + reset action
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                CloudPalette.entries.forEach { choice ->
+                    val selected = style.ink == choice
+                    val label = when (choice) {
+                        CloudPalette.Gold -> L10n.tr("黛金")
+                        CloudPalette.China -> L10n.tr("青花")
+                        CloudPalette.Cinnabar -> L10n.tr("朱砂")
+                    }
+                    val azure = CloudCards.color(CloudDye.Azure, choice, dark)
+                    val blue = CloudCards.color(CloudDye.Blue, choice, dark)
+                    val pale = CloudCards.color(CloudDye.Pale, choice, dark)
+                    val rim = CloudCards.color(CloudDye.Rim, choice, dark)
+                    Column(
+                        Modifier.widthIn(min = 52.dp)
+                            .testTag("cloud-ink-${choice.name.lowercase()}")
+                            .orbisKeyboardFocus()
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                role = Role.RadioButton,
+                            ) { AppCloudStyle.update { it.selectingInk(choice) } }
+                            .semantics { this.selected = selected },
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        NeumorphSurface(
+                            Modifier.size(46.dp),
+                            shape = CircleShape,
+                            style = if (selected) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                            shadowScale = 0.4f,
+                        ) {
+                            Box(Modifier.fillMaxSize().padding(3.dp).clip(CircleShape)) {
+                                Canvas(Modifier.fillMaxSize()) {
+                                    val sx = size.width / 100f
+                                    val sy = size.height / 100f
+                                    withTransform({ scale(sx, sy, Offset.Zero) }) {
+                                        drawRect(azure, size = Size(100f, 100f))
+                                        val upper = androidx.compose.ui.graphics.Path().apply {
+                                            moveTo(-5f, 0f); lineTo(110f, 0f); lineTo(110f, 40f)
+                                            cubicTo(48f, 19f, 37f, 86f, -5f, 65f); close()
+                                        }
+                                        drawPath(upper, blue)
+                                        val lower = androidx.compose.ui.graphics.Path().apply {
+                                            moveTo(-5f, 96f)
+                                            cubicTo(30f, 68f, 70f, 100f, 103f, 51f)
+                                            lineTo(103f, 100f); lineTo(-5f, 100f); close()
+                                        }
+                                        drawPath(lower, pale)
+                                        withTransform({
+                                            translate(-28f, 10f); scale(0.9f, 0.92f, Offset.Zero)
+                                        }) {
+                                            CloudArtwork.finial.drop(2).take(3).forEach { stroke ->
+                                                val p = androidx.compose.ui.graphics.Path().apply {
+                                                    val pts = stroke.points
+                                                    moveTo(pts[0], pts[1])
+                                                    for (i in 2 until pts.size step 6) {
+                                                        cubicTo(pts[i], pts[i + 1], pts[i + 2], pts[i + 3], pts[i + 4], pts[i + 5])
+                                                    }
+                                                }
+                                                drawPath(p, rim, style = androidx.compose.ui.graphics.drawscope.Stroke(
+                                                    stroke.width * 1.15f,
+                                                    cap = androidx.compose.ui.graphics.StrokeCap.Round,
+                                                    join = androidx.compose.ui.graphics.StrokeJoin.Round,
+                                                ))
+                                            }
+                                        }
+                                    }
+                                    if (selected) {
+                                        drawCircle(
+                                            palette.accent,
+                                            radius = size.minDimension / 2f - 1.5.dp.toPx(),
+                                            style = androidx.compose.ui.graphics.drawscope.Stroke(2.dp.toPx()),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Text(
+                            label,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+            val isDefault = style == CloudStyleSettings.Default
+            Row(
+                Modifier.heightIn(min = 40.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .testTag("cloud-style-reset")
+                    .clickable(enabled = !isDefault, role = Role.Button) { AppCloudStyle.reset() }
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    Icons.Rounded.Refresh,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                    tint = if (isDefault) palette.faint else MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    L10n.tr("重置"),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isDefault) palette.faint else MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+
+        // Finish segmented control: 釉彩 / 描线 / 浅刻
+        NeumorphSurface(
+            Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(15.dp),
+            style = NeumorphStyle.Pressed,
+            shadowScale = 0.45f,
+        ) {
+            Row(Modifier.fillMaxWidth().padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                CloudFinish.entries.forEach { choice ->
+                    val selected = style.finish == choice
+                    val label = when (choice) {
+                        CloudFinish.Paint -> L10n.tr("釉彩")
+                        CloudFinish.Line -> L10n.tr("描线")
+                        CloudFinish.Relief -> L10n.tr("浅刻")
+                    }
+                    Box(
+                        Modifier.weight(1f).heightIn(min = 38.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(if (selected) palette.material.top else Color.Transparent)
+                            .testTag("cloud-finish-${choice.name.lowercase()}")
+                            .orbisKeyboardFocus()
+                            .clickable(role = Role.RadioButton) { AppCloudStyle.update { it.selectingFinish(choice) } }
+                            .semantics { this.selected = selected },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            label,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Background pattern 4-column visual selector: 流岚 / 团云 / 暗锦 / 素底
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                L10n.tr("背景云纹"),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            val threadColor = CloudCards.color(if (style.finish == CloudFinish.Relief) CloudDye.Sub else CloudDye.Thread, style.ink, dark)
+            val giltColor = CloudCards.color(if (style.finish == CloudFinish.Relief) CloudDye.Sub else CloudDye.Gilt, style.ink, dark)
+            val pearlColor = CloudCards.color(CloudDye.Pearl, style.ink, dark)
+            val mistColor = CloudCards.color(CloudDye.Mist, style.ink, dark)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                CloudPattern.entries.forEach { choice ->
+                    val selected = style.pattern == choice
+                    val label = when (choice) {
+                        CloudPattern.Breeze -> L10n.tr("流岚")
+                        CloudPattern.Seal -> L10n.tr("团云")
+                        CloudPattern.Weave -> L10n.tr("暗锦")
+                        CloudPattern.Plain -> L10n.tr("素底")
+                    }
+                    Column(
+                        Modifier.weight(1f)
+                            .testTag("cloud-pattern-${choice.name.lowercase()}")
+                            .orbisKeyboardFocus()
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                role = Role.RadioButton,
+                            ) { AppCloudStyle.update { it.selectingPattern(choice) } }
+                            .semantics { this.selected = selected },
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        NeumorphSurface(
+                            Modifier.fillMaxWidth().height(44.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            style = if (selected) NeumorphStyle.Raised else NeumorphStyle.Pressed,
+                            shadowScale = 0.4f,
+                        ) {
+                            Canvas(Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp))) {
+                                when (choice) {
+                                    CloudPattern.Breeze -> {
+                                        val s = minOf(size.width / 100f, size.height / 64f)
+                                        withTransform({
+                                            translate((size.width - 100f * s) / 2f, (size.height - 64f * s) / 2f)
+                                            scale(s, s, Offset.Zero)
+                                        }) {
+                                            withTransform({
+                                                translate(-18f, 3f); scale(0.78f, 0.78f, Offset.Zero)
+                                            }) {
+                                                CloudArtwork.finial.drop(2).take(3).forEach { stroke ->
+                                                    val p = androidx.compose.ui.graphics.Path().apply {
+                                                        val pts = stroke.points
+                                                        moveTo(pts[0], pts[1])
+                                                        for (i in 2 until pts.size step 6) {
+                                                            cubicTo(pts[i], pts[i + 1], pts[i + 2], pts[i + 3], pts[i + 4], pts[i + 5])
+                                                        }
+                                                    }
+                                                    drawPath(p, threadColor, style = androidx.compose.ui.graphics.drawscope.Stroke(
+                                                        stroke.width * 1.15f, cap = androidx.compose.ui.graphics.StrokeCap.Round))
+                                                }
+                                            }
+                                            val gold = androidx.compose.ui.graphics.Path().apply {
+                                                moveTo(-3f, 59f); cubicTo(47f, 34f, 77f, 71f, 110f, 19f)
+                                            }
+                                            drawPath(gold, giltColor, style = androidx.compose.ui.graphics.drawscope.Stroke(
+                                                1.8f, cap = androidx.compose.ui.graphics.StrokeCap.Round))
+                                        }
+                                    }
+                                    CloudPattern.Seal -> {
+                                        val r = minOf(size.width, size.height) * 0.42f
+                                        withTransform({
+                                            translate(size.width / 2f, size.height / 2f)
+                                            scale(r / 78f, r / 78f, Offset.Zero)
+                                            rotate(-20f, Offset.Zero)
+                                        }) {
+                                            if (style.finish == CloudFinish.Paint) drawCircle(pearlColor, 78f, Offset.Zero)
+                                            drawCircle(threadColor, 78f, Offset.Zero, style = androidx.compose.ui.graphics.drawscope.Stroke(3f))
+                                            repeat(3) { idx ->
+                                                withTransform({ rotate(idx * 120f, Offset.Zero) }) {
+                                                    drawPath(CloudOrnaments.roundelArm.path, threadColor,
+                                                        style = androidx.compose.ui.graphics.drawscope.Stroke(11f, cap = androidx.compose.ui.graphics.StrokeCap.Round))
+                                                    drawPath(CloudOrnaments.roundelArm.path, if (style.finish == CloudFinish.Paint) mistColor else palette.material.base,
+                                                        style = androidx.compose.ui.graphics.drawscope.Stroke(5f, cap = androidx.compose.ui.graphics.StrokeCap.Round))
+                                                }
+                                            }
+                                            drawPath(CloudOrnaments.roundelCore.path, threadColor,
+                                                style = androidx.compose.ui.graphics.drawscope.Stroke(4f, cap = androidx.compose.ui.graphics.StrokeCap.Round))
+                                        }
+                                    }
+                                    CloudPattern.Weave -> {
+                                        val s = minOf(size.width / 100f, size.height / 64f) * 0.6f
+                                        withTransform({ scale(s, s, Offset.Zero) }) {
+                                            listOf(38f to 22f, 114f to 22f, 0f to 53f, 76f to 53f, 152f to 53f).forEach { (x, y) ->
+                                                withTransform({ translate(x, y) }) {
+                                                    drawPath(CloudOrnaments.knotBody.path, threadColor,
+                                                        style = androidx.compose.ui.graphics.drawscope.Stroke(1.8f, cap = androidx.compose.ui.graphics.StrokeCap.Round))
+                                                    drawPath(CloudOrnaments.knotDiamond.path, giltColor)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    CloudPattern.Plain -> Unit
+                                }
+                                if (selected) {
+                                    val stroke = 1.5.dp.toPx()
+                                    drawRoundRect(
+                                        palette.accent,
+                                        topLeft = Offset(stroke / 2f, stroke / 2f),
+                                        size = Size(size.width - stroke, size.height - stroke),
+                                        cornerRadius = CornerRadius(12.dp.toPx() - stroke / 2f),
+                                        style = androidx.compose.ui.graphics.drawscope.Stroke(stroke),
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            label,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Sliders: 前景 / 底纹 / 流速
+        CloudSliderRow(
+            title = L10n.tr("前景"),
+            valueText = "${style.density}%",
+            value = style.density.toFloat(),
+            range = 0f..100f,
+            enabled = true,
+            tag = "cloud-density-slider",
+            onValueChange = { v -> AppCloudStyle.update { it.settingDensity(kotlin.math.round(v).toInt()) } },
+        )
+        CloudSliderRow(
+            title = L10n.tr("底纹"),
+            valueText = if (style.pattern == CloudPattern.Plain) "—" else "${style.depth}%",
+            value = style.depth.toFloat(),
+            range = 0f..100f,
+            enabled = style.pattern != CloudPattern.Plain,
+            tag = "cloud-depth-slider",
+            onValueChange = { v -> AppCloudStyle.update { it.settingDepth(kotlin.math.round(v).toInt()) } },
+        )
+        CloudSliderRow(
+            title = L10n.tr("流速"),
+            valueText = if (systemReduced) "—" else String.format(java.util.Locale.US, "%.1f×", style.speed),
+            value = style.speed,
+            range = 0.2f..2.0f,
+            enabled = !systemReduced,
+            tag = "cloud-speed-slider",
+            onValueChange = { v -> AppCloudStyle.update { it.settingSpeed(v) } },
+        )
+
+        // Switches: 显示云纹 / 卡片角花 / 云纹动效
+        CloudToggleRow(
+            title = L10n.tr("显示云纹"),
+            checked = style.enabled,
+            enabled = true,
+            tag = "cloud-style-enabled",
+            onCheckedChange = { next -> AppCloudStyle.update { it.copy(enabled = next) } },
+        )
+        CloudToggleRow(
+            title = L10n.tr("卡片角花"),
+            checked = style.corners,
+            enabled = style.showsForeground,
+            tag = "cloud-style-corners",
+            onCheckedChange = { next -> AppCloudStyle.update { it.copy(corners = next) } },
+        )
+        CloudToggleRow(
+            title = L10n.tr("云纹动效"),
+            checked = !systemReduced && style.animated,
+            enabled = !systemReduced,
+            tag = "cloud-style-animated",
+            onCheckedChange = { next -> AppCloudStyle.update { it.copy(animated = next) } },
+        )
+    }
+}
+
+@Composable
+private fun CloudSliderRow(
+    title: String,
+    valueText: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    enabled: Boolean,
+    tag: String,
+    onValueChange: (Float) -> Unit,
+) {
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                title,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = if (enabled) MaterialTheme.colorScheme.onSurface else LocalOrbisPalette.current.faint,
+            )
+            Text(
+                valueText,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = if (enabled) MaterialTheme.colorScheme.onSurfaceVariant else LocalOrbisPalette.current.faint,
+            )
+        }
+        Slider(
+            value = value.coerceIn(range.start, range.endInclusive),
+            onValueChange = onValueChange,
+            valueRange = range,
+            enabled = enabled,
+            modifier = Modifier.fillMaxWidth().testTag(tag),
+        )
+    }
+}
+
+@Composable
+private fun CloudToggleRow(
+    title: String,
+    checked: Boolean,
+    enabled: Boolean,
+    tag: String,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 44.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            title,
+            Modifier.weight(1f),
+            style = MaterialTheme.typography.titleMedium,
+            color = if (enabled) MaterialTheme.colorScheme.onSurface else LocalOrbisPalette.current.faint,
+        )
+        NeumorphSwitch(
+            checked = checked,
+            enabled = enabled,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.testTag(tag).semantics { contentDescription = title },
+        )
     }
 }

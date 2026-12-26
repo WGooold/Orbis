@@ -405,35 +405,39 @@ internal object PorcelainMotion {
     }
 }
 
-/** Preserves continuous cloud phase across scroll pauses without reading the clock while paused. */
+/** Preserves continuous cloud phase across scroll pauses and speed changes without reading the clock while paused. */
 internal class CloudWindContinuity(private val period: Float, private val fps: Float) {
     var value: Float = 0f
         private set
     private var lastClock: Float = 0f
-    private var offset: Float = 0f
+    private var accumulated: Float = 0f
     private var wasPaused: Boolean = false
     private var initialized: Boolean = false
 
     fun seed(origin: Float) {
         if (!initialized) {
-            value = quantizeCloudWind(origin, 0f, period, fps)
+            accumulated = ((origin % period) + period) % period
+            value = quantizeCloudWind(accumulated, 0f, period, fps)
             initialized = true
         }
     }
 
-    fun sample(origin: Float, clock: () -> Float, paused: Boolean): Float {
+    fun sample(origin: Float, clock: () -> Float, paused: Boolean, speed: Float = 1f): Float {
         if (paused && initialized) {
             wasPaused = true
             return value
         }
         val rawClock = clock()
-        if (initialized && wasPaused) {
+        val rate = if (speed.isFinite()) speed.coerceAtLeast(0f) else 1f
+        if (!initialized) {
+            accumulated = ((origin + rawClock) % period + period) % period
+        } else if (!wasPaused) {
             val delta = ((rawClock - lastClock) % period + period) % period
-            offset = ((offset - delta) % period + period) % period
+            accumulated = (accumulated + delta * rate) % period
         }
         wasPaused = false
         lastClock = rawClock
-        val next = quantizeCloudWind(origin + offset, rawClock, period, fps)
+        val next = quantizeCloudWind(accumulated, 0f, period, fps)
         value = next
         initialized = true
         return next
@@ -455,17 +459,18 @@ internal class VoiceCloudEnvelope {
 
     val rippleAmplitude: Float get() = 0.28f + 0.72f * energy
 
-    fun step(target: Float, rawDt: Float) {
+    fun step(target: Float, rawDt: Float, speed: Float = 1f) {
         val dt = if (rawDt.isFinite()) rawDt.coerceIn(0f, 0.04f) else 0f
         if (dt <= 0f) return
         val clampedTarget = if (target.isFinite()) target.coerceIn(0f, 1f) else 0f
+        val rate = if (speed.isFinite()) speed.coerceIn(0.2f, 2.0f) else 1f
         val stiffness = 14f
         val damping = 7.6f
         velocity += ((clampedTarget - energy) * stiffness - velocity * damping) * dt
         energy = (energy + velocity * dt).coerceIn(0f, 1f)
-        drift = (drift + dt * (0.055f + 0.105f * energy)) % 1f
-        ripplePhase += dt * (0.55f + 1.45f * energy)
-        glazeTravel = (glazeTravel + dt * (0.16f + 0.22f * energy)) % 1f
+        drift = (drift + dt * (0.055f + 0.105f * energy) * rate) % 1f
+        ripplePhase += dt * (0.55f + 1.45f * energy) * rate
+        glazeTravel = (glazeTravel + dt * (0.16f + 0.22f * energy) * rate) % 1f
     }
 
     fun reset() {

@@ -268,4 +268,85 @@ class InteractionMotionTest {
         assertTrue(runningBatches.drop(1).all { it.size == 1 && it[0].effect == CloudCardEffect.Shine })
     }
 
+    @Test fun cloudStyleOptionsCouplingSpeedContinuityAndCraftLayerBatching() {
+        val defaults = CloudStyleSettings.Default
+        assertEquals(CloudPalette.Gold, defaults.ink)
+        assertEquals(CloudFinish.Paint, defaults.finish)
+        assertEquals(CloudPattern.Breeze, defaults.pattern)
+        assertTrue(defaults.showsForeground && defaults.showsGround && defaults.showsCorners)
+        assertEquals(62, defaults.density)
+        assertEquals(38, defaults.depth)
+        assertEquals(1.0f, defaults.speed, 0.0001f)
+
+        val clamped = CloudStyleSettings(
+            ink = CloudPalette.China,
+            finish = CloudFinish.Relief,
+            pattern = CloudPattern.Seal,
+            enabled = true,
+            corners = true,
+            animated = true,
+            density = 180,
+            depth = -10,
+            speed = 8.4f,
+        ).normalized()
+        assertEquals(100, clamped.density)
+        assertEquals(0, clamped.depth)
+        assertEquals(2.0f, clamped.speed, 0.0001f)
+        assertTrue(!clamped.showsGround)
+        assertEquals(0.69f, clamped.glazeMultiplier, 0.0001f)
+
+        val hidden = CloudStyleSettings(
+            ink = CloudPalette.Gold,
+            finish = CloudFinish.Paint,
+            pattern = CloudPattern.Plain,
+            enabled = false,
+            corners = true,
+            animated = false,
+            density = 0,
+            depth = 0,
+            speed = 0.05f,
+        ).normalized()
+        assertEquals(0.2f, hidden.speed, 0.0001f)
+        assertTrue(!hidden.showsForeground && !hidden.showsGround)
+
+        val pickedInk = hidden.selectingInk(CloudPalette.China)
+        assertEquals(CloudPalette.China, pickedInk.ink)
+        assertTrue(pickedInk.enabled)
+        assertEquals(defaults.density, pickedInk.density)
+
+        val pickedSeal = hidden.selectingPattern(CloudPattern.Seal)
+        assertEquals(CloudPattern.Seal, pickedSeal.pattern)
+        assertTrue(pickedSeal.enabled && pickedSeal.showsGround)
+        assertEquals(defaults.depth, pickedSeal.depth)
+
+        val pickedPlain = pickedSeal.selectingPattern(CloudPattern.Plain)
+        assertEquals(CloudPattern.Plain, pickedPlain.pattern)
+        assertTrue(!pickedPlain.showsGround)
+
+        val spedUp = hidden.settingSpeed(1.56f)
+        assertTrue(spedUp.animated)
+        assertEquals(1.6f, spedUp.speed, 0.0001f)
+
+        // Speed changes integrate smoothly without phase jumps.
+        val continuity = CloudWindContinuity(period = 48f, fps = 0f).apply { seed(10f) }
+        var clockValue = 0f
+        assertEquals(10f, continuity.sample(10f, { clockValue }, paused = false, speed = 1.0f), 0.0001f)
+        clockValue = 1f
+        assertEquals(11f, continuity.sample(10f, { clockValue }, paused = false, speed = 1.0f), 0.0001f)
+        clockValue = 2f
+        assertEquals(13f, continuity.sample(10f, { clockValue }, paused = false, speed = 2.0f), 0.0001f)
+        clockValue = 3f
+        assertEquals(13.5f, continuity.sample(10f, { clockValue }, paused = false, speed = 0.5f), 0.0001f)
+
+        // Line and Relief running cards merge Emboss + Still into a single static stamp.
+        val lineBatches = batchRunningCardLayers(CloudCards.lineRunning)
+        assertEquals(4, lineBatches.size)
+        assertEquals(2, lineBatches[0].size)
+        assertTrue(lineBatches.drop(1).all { it.size == 1 && it[0].effect == CloudCardEffect.Shine })
+
+        val reliefBatches = batchRunningCardLayers(CloudCards.reliefRunning)
+        assertEquals(1, reliefBatches.size)
+        assertEquals(2, reliefBatches[0].size)
+    }
+
 }

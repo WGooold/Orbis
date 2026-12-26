@@ -65,10 +65,13 @@ fun OrbisTheme(
     val colors = animateOrbisScheme(orbisMaterialColorScheme(sourceColors, resolvedDark, AppAppearance.material))
     val material = animateOrbisMaterial(palette.material)
     if (manageWindow) OrbisSystemBars(colors.surface, resolvedDark)
+    val cloudStyle = AppCloudStyle.style
     CompositionLocalProvider(
         LocalOrbisDarkTheme provides resolvedDark,
+        LocalCloudStyle provides cloudStyle,
         LocalPowerSaveMode provides rememberPowerSaveMode(),
-        LocalCloudPrints provides rememberCloudPrints(resolvedDark),
+        LocalCloudPrints provides rememberCloudPrints(resolvedDark, cloudStyle.ink, cloudStyle.finish),
+        LocalCloudOrnaments provides rememberCloudOrnaments(resolvedDark, cloudStyle.ink, cloudStyle.finish),
         LocalNeumorphColors provides material,
         LocalOrbisPalette provides palette,
         LocalContentColor provides colors.onSurface,

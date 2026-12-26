@@ -246,4 +246,65 @@ struct MotionGeometryTests {
         speaking.reset()
         #expect(speaking.energy == 0 && speaking.ripplePhase == 0)
     }
+
+    @Test("Cloud style options: defaults, clamping, smart coupling, persistence, and jump-free speed scaling")
+    func cloudStyleOptionsAndSpeedContinuity() {
+        let defaults = CloudStyleSettings.defaults
+        #expect(defaults.ink == .gold)
+        #expect(defaults.finish == .paint)
+        #expect(defaults.pattern == .breeze)
+        #expect(defaults.enabled && defaults.corners && defaults.animated)
+        #expect(defaults.density == 62 && defaults.depth == 38 && abs(defaults.speed - 1.0) < 0.0001)
+        #expect(defaults.showsForeground && defaults.showsGround && defaults.showsCorners)
+
+        // Out-of-bounds values normalize safely.
+        let clamped = CloudStyleSettings(
+            ink: .china, finish: .relief, pattern: .seal,
+            enabled: true, corners: true, animated: true,
+            density: 180, depth: -15, speed: 9.9
+        ).normalized()
+        #expect(clamped.density == 100 && clamped.depth == 0 && abs(clamped.speed - 2.0) < 0.0001)
+        #expect(!clamped.showsGround)
+        #expect(abs(clamped.glazeMultiplier - 0.69) < 0.0001)
+
+        // Smart coupling: selecting ink or non-plain pattern wakes hidden clouds and restores zeroed sliders.
+        var hidden = CloudStyleSettings(
+            ink: .gold, finish: .paint, pattern: .plain,
+            enabled: false, corners: true, animated: false,
+            density: 0, depth: 0, speed: 0.1
+        ).normalized()
+        #expect(abs(hidden.speed - 0.2) < 0.0001)
+        #expect(!hidden.showsForeground && !hidden.showsGround)
+
+        let pickedInk = hidden.selectingInk(.china)
+        #expect(pickedInk.ink == .china && pickedInk.enabled && pickedInk.density == defaults.density)
+
+        let pickedSeal = hidden.selectingPattern(.seal)
+        #expect(pickedSeal.pattern == .seal && pickedSeal.enabled && pickedSeal.depth == defaults.depth && pickedSeal.showsGround)
+
+        let pickedPlain = pickedSeal.selectingPattern(.plain)
+        #expect(pickedPlain.pattern == .plain && !pickedPlain.showsGround)
+
+        let spedUp = hidden.settingSpeed(1.56)
+        #expect(spedUp.animated && abs(spedUp.speed - 1.6) < 0.0001)
+
+        // UserDefaults persistence round-trip in an isolated suite.
+        let suiteName = "orbis.tests.cloudStyle.\(UUID().uuidString)"
+        let store = UserDefaults(suiteName: suiteName)!
+        defer { store.removePersistentDomain(forName: suiteName) }
+        let custom = CloudStyleSettings(
+            ink: .cinnabar, finish: .line, pattern: .weave,
+            enabled: true, corners: false, animated: true,
+            density: 45, depth: 70, speed: 1.4
+        )
+        custom.save(to: store)
+        #expect(CloudStyleSettings.load(from: store) == custom)
+
+        // Changing speed never jumps accumulated cloud phase backward or forward instantaneously.
+        var clock = CloudPauseClock()
+        #expect(abs(clock.sample(now: 10.0, paused: false, speed: 1.0) - 10.0) < 0.0001)
+        #expect(abs(clock.sample(now: 11.0, paused: false, speed: 1.0) - 11.0) < 0.0001)
+        #expect(abs(clock.sample(now: 12.0, paused: false, speed: 2.0) - 13.0) < 0.0001)
+        #expect(abs(clock.sample(now: 13.0, paused: false, speed: 0.5) - 13.5) < 0.0001)
+    }
 }

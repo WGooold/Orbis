@@ -273,6 +273,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         AppLocalization.configure(this)
         AppAppearance.configure(this)
+        AppCloudStyle.configure(this)
         AppChatPreferences.configure(this)
         OrbisAppModeState.ensureLoaded(this)
         AppUpdateController.configure(this)

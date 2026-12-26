@@ -703,28 +703,163 @@ enum PorcelainMotion {
     }
 }
 
-/// Preserves continuous cloud phase across scroll pauses so resuming never snaps forward.
+/// Cloud color palette, finish craft, and background pattern choices shared across mobile clients.
+enum CloudPalette: String, CaseIterable, Codable, Hashable {
+    case gold, china, cinnabar
+}
+
+enum CloudFinish: String, CaseIterable, Codable, Hashable {
+    case paint, line, relief
+}
+
+enum CloudPattern: String, CaseIterable, Codable, Hashable {
+    case breeze, seal, weave, plain
+}
+
+struct CloudStyleSettings: Equatable, Hashable, Codable {
+    var ink: CloudPalette = .gold
+    var finish: CloudFinish = .paint
+    var pattern: CloudPattern = .breeze
+    var enabled: Bool = true
+    var corners: Bool = true
+    var animated: Bool = true
+    var density: Int = 62
+    var depth: Int = 38
+    var speed: Double = 1.0
+
+    static let defaults = CloudStyleSettings()
+
+    var showsForeground: Bool { enabled && density > 0 }
+    var showsGround: Bool { enabled && depth > 0 && pattern != .plain }
+    var showsCorners: Bool { showsForeground && corners }
+    var foregroundOpacity: Double { Double(density) / 100.0 }
+    var depthScale: Double { Double(depth) / 38.0 }
+    var glazeMultiplier: Double { finish == .relief ? 0.69 : 1.0 }
+
+    func normalized() -> CloudStyleSettings {
+        var copy = self
+        copy.density = min(100, max(0, copy.density))
+        copy.depth = min(100, max(0, copy.depth))
+        let clampedSpeed = copy.speed.isFinite ? min(2.0, max(0.2, copy.speed)) : 1.0
+        copy.speed = (clampedSpeed * 10).rounded() / 10
+        return copy
+    }
+
+    func selectingInk(_ next: CloudPalette) -> CloudStyleSettings {
+        var copy = self
+        copy.ink = next
+        copy.enabled = true
+        if copy.density == 0 && (copy.depth == 0 || copy.pattern == .plain) {
+            copy.density = Self.defaults.density
+        }
+        return copy.normalized()
+    }
+
+    func selectingFinish(_ next: CloudFinish) -> CloudStyleSettings {
+        var copy = self
+        copy.finish = next
+        return copy.normalized()
+    }
+
+    func selectingPattern(_ next: CloudPattern) -> CloudStyleSettings {
+        var copy = self
+        copy.pattern = next
+        if next != .plain {
+            copy.enabled = true
+            if copy.depth == 0 { copy.depth = Self.defaults.depth }
+        }
+        return copy.normalized()
+    }
+
+    func settingDensity(_ next: Int) -> CloudStyleSettings {
+        var copy = self
+        copy.density = next
+        if next > 0 { copy.enabled = true }
+        return copy.normalized()
+    }
+
+    func settingDepth(_ next: Int) -> CloudStyleSettings {
+        var copy = self
+        copy.depth = next
+        if next > 0 { copy.enabled = true }
+        return copy.normalized()
+    }
+
+    func settingSpeed(_ next: Double) -> CloudStyleSettings {
+        var copy = self
+        copy.speed = next
+        copy.animated = true
+        return copy.normalized()
+    }
+
+    private enum Keys {
+        static let ink = "orbis.cloud.ink"
+        static let finish = "orbis.cloud.finish"
+        static let pattern = "orbis.cloud.pattern"
+        static let enabled = "orbis.cloud.enabled"
+        static let corners = "orbis.cloud.corners"
+        static let animated = "orbis.cloud.animated"
+        static let density = "orbis.cloud.density"
+        static let depth = "orbis.cloud.depth"
+        static let speed = "orbis.cloud.speed"
+    }
+
+    static func load(from store: UserDefaults = .standard) -> CloudStyleSettings {
+        var value = defaults
+        if let raw = store.string(forKey: Keys.ink), let ink = CloudPalette(rawValue: raw) { value.ink = ink }
+        if let raw = store.string(forKey: Keys.finish), let finish = CloudFinish(rawValue: raw) { value.finish = finish }
+        if let raw = store.string(forKey: Keys.pattern), let pattern = CloudPattern(rawValue: raw) { value.pattern = pattern }
+        if store.object(forKey: Keys.enabled) != nil { value.enabled = store.bool(forKey: Keys.enabled) }
+        if store.object(forKey: Keys.corners) != nil { value.corners = store.bool(forKey: Keys.corners) }
+        if store.object(forKey: Keys.animated) != nil { value.animated = store.bool(forKey: Keys.animated) }
+        if store.object(forKey: Keys.density) != nil { value.density = store.integer(forKey: Keys.density) }
+        if store.object(forKey: Keys.depth) != nil { value.depth = store.integer(forKey: Keys.depth) }
+        if store.object(forKey: Keys.speed) != nil { value.speed = store.double(forKey: Keys.speed) }
+        return value.normalized()
+    }
+
+    func save(to store: UserDefaults = .standard) {
+        let clean = normalized()
+        store.set(clean.ink.rawValue, forKey: Keys.ink)
+        store.set(clean.finish.rawValue, forKey: Keys.finish)
+        store.set(clean.pattern.rawValue, forKey: Keys.pattern)
+        store.set(clean.enabled, forKey: Keys.enabled)
+        store.set(clean.corners, forKey: Keys.corners)
+        store.set(clean.animated, forKey: Keys.animated)
+        store.set(clean.density, forKey: Keys.density)
+        store.set(clean.depth, forKey: Keys.depth)
+        store.set(clean.speed, forKey: Keys.speed)
+    }
+}
+
+/// Preserves continuous cloud phase across scroll pauses and speed adjustments so resuming never snaps.
 struct CloudPauseClock {
-    private(set) var lastActive: TimeInterval?
-    private(set) var pausedDuration: TimeInterval = 0
+    private(set) var lastTimestamp: TimeInterval?
+    private(set) var accumulated: TimeInterval = 0
     private(set) var wasPaused = false
 
     mutating func markPaused() {
         wasPaused = true
     }
 
-    mutating func sample(now: TimeInterval, paused: Bool) -> TimeInterval {
-        guard now.isFinite else { return 0 }
+    mutating func sample(now: TimeInterval, paused: Bool, speed: Double = 1.0) -> TimeInterval {
+        guard now.isFinite else { return accumulated }
         if paused {
             wasPaused = true
-            return (lastActive ?? now) - pausedDuration
+            lastTimestamp = now
+            return accumulated
         }
-        if wasPaused, let last = lastActive {
-            pausedDuration += max(0, now - last)
+        let rate = speed.isFinite ? max(0, speed) : 1.0
+        if let last = lastTimestamp {
+            if !wasPaused {
+                accumulated += max(0, now - last) * rate
+            }
+        } else {
+            accumulated = now
         }
         wasPaused = false
-        lastActive = now
-        return now - pausedDuration
+        lastTimestamp = now
+        return accumulated
     }
 }
 
@@ -738,17 +873,18 @@ struct VoiceCloudEnvelope {
 
     var rippleAmplitude: Double { 0.28 + 0.72 * energy }
 
-    mutating func step(target: Double, dt rawDt: Double) {
+    mutating func step(target: Double, dt rawDt: Double, speed: Double = 1.0) {
         let dt = min(0.04, max(0, rawDt.isFinite ? rawDt : 0))
         guard dt > 0 else { return }
         let clampedTarget = min(1, max(0, target.isFinite ? target : 0))
+        let rate = speed.isFinite ? min(2.0, max(0.2, speed)) : 1.0
         let stiffness = 14.0
         let damping = 7.6
         velocity += ((clampedTarget - energy) * stiffness - velocity * damping) * dt
         energy = min(1, max(0, energy + velocity * dt))
-        drift = (drift + dt * (0.055 + 0.105 * energy)).truncatingRemainder(dividingBy: 1)
-        ripplePhase += dt * (0.55 + 1.45 * energy)
-        glazeTravel = (glazeTravel + dt * (0.16 + 0.22 * energy)).truncatingRemainder(dividingBy: 1)
+        drift = (drift + dt * (0.055 + 0.105 * energy) * rate).truncatingRemainder(dividingBy: 1)
+        ripplePhase += dt * (0.55 + 1.45 * energy) * rate
+        glazeTravel = (glazeTravel + dt * (0.16 + 0.22 * energy) * rate).truncatingRemainder(dividingBy: 1)
     }
 
     mutating func reset() {

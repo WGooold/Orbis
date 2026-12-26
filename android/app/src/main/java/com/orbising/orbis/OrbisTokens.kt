@@ -29,6 +29,133 @@ internal object AppAppearance {
     fun selectMode(value: OrbisAppearanceMode) { mode = value; preferences?.edit()?.putString("mode", value.name)?.apply() }
 }
 
+internal enum class CloudPalette { Gold, China, Cinnabar }
+internal enum class CloudFinish { Paint, Line, Relief }
+internal enum class CloudPattern { Breeze, Seal, Weave, Plain }
+
+internal data class CloudStyleSettings(
+    val ink: CloudPalette = CloudPalette.Gold,
+    val finish: CloudFinish = CloudFinish.Paint,
+    val pattern: CloudPattern = CloudPattern.Breeze,
+    val enabled: Boolean = true,
+    val corners: Boolean = true,
+    val animated: Boolean = true,
+    val density: Int = 62,
+    val depth: Int = 38,
+    val speed: Float = 1.0f,
+) {
+    val showsForeground: Boolean get() = enabled && density > 0
+    val showsGround: Boolean get() = enabled && depth > 0 && pattern != CloudPattern.Plain
+    val showsCorners: Boolean get() = showsForeground && corners
+    val foregroundOpacity: Float get() = density / 100f
+    val depthScale: Float get() = depth / 38f
+    val glazeMultiplier: Float get() = if (finish == CloudFinish.Relief) 0.69f else 1f
+
+    fun normalized(): CloudStyleSettings {
+        val safeSpeed = if (speed.isFinite()) speed.coerceIn(0.2f, 2.0f) else 1.0f
+        val quantizedSpeed = kotlin.math.round(safeSpeed * 10f) / 10f
+        return copy(
+            density = density.coerceIn(0, 100),
+            depth = depth.coerceIn(0, 100),
+            speed = quantizedSpeed,
+        )
+    }
+
+    fun selectingInk(next: CloudPalette): CloudStyleSettings {
+        val nextDensity = if (density == 0 && (depth == 0 || pattern == CloudPattern.Plain)) Default.density else density
+        return copy(ink = next, enabled = true, density = nextDensity).normalized()
+    }
+
+    fun selectingFinish(next: CloudFinish): CloudStyleSettings = copy(finish = next).normalized()
+
+    fun selectingPattern(next: CloudPattern): CloudStyleSettings = if (next == CloudPattern.Plain) {
+        copy(pattern = next).normalized()
+    } else {
+        copy(pattern = next, enabled = true, depth = if (depth == 0) Default.depth else depth).normalized()
+    }
+
+    fun settingDensity(next: Int): CloudStyleSettings =
+        copy(density = next, enabled = if (next > 0) true else enabled).normalized()
+
+    fun settingDepth(next: Int): CloudStyleSettings =
+        copy(depth = next, enabled = if (next > 0) true else enabled).normalized()
+
+    fun settingSpeed(next: Float): CloudStyleSettings =
+        copy(speed = next, animated = true).normalized()
+
+    companion object {
+        val Default = CloudStyleSettings()
+    }
+}
+
+/** Cloud ornament preferences update live backgrounds, cards, and wells without reconnecting. */
+internal object AppCloudStyle {
+    private const val PREFERENCES = "orbis-cloud-style"
+    private const val KEY_INK = "ink"
+    private const val KEY_FINISH = "finish"
+    private const val KEY_PATTERN = "pattern"
+    private const val KEY_ENABLED = "enabled"
+    private const val KEY_CORNERS = "corners"
+    private const val KEY_ANIMATED = "animated"
+    private const val KEY_DENSITY = "density"
+    private const val KEY_DEPTH = "depth"
+    private const val KEY_SPEED = "speed"
+
+    var style by mutableStateOf(CloudStyleSettings.Default)
+        private set
+
+    private var preferences: android.content.SharedPreferences? = null
+
+    fun configure(context: Context) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+        preferences = prefs
+        val ink = CloudPalette.entries.firstOrNull { it.name.equals(prefs.getString(KEY_INK, null), ignoreCase = true) }
+            ?: CloudStyleSettings.Default.ink
+        val finish = CloudFinish.entries.firstOrNull { it.name.equals(prefs.getString(KEY_FINISH, null), ignoreCase = true) }
+            ?: CloudStyleSettings.Default.finish
+        val pattern = CloudPattern.entries.firstOrNull { it.name.equals(prefs.getString(KEY_PATTERN, null), ignoreCase = true) }
+            ?: CloudStyleSettings.Default.pattern
+        style = CloudStyleSettings(
+            ink = ink,
+            finish = finish,
+            pattern = pattern,
+            enabled = prefs.getBoolean(KEY_ENABLED, CloudStyleSettings.Default.enabled),
+            corners = prefs.getBoolean(KEY_CORNERS, CloudStyleSettings.Default.corners),
+            animated = prefs.getBoolean(KEY_ANIMATED, CloudStyleSettings.Default.animated),
+            density = prefs.getInt(KEY_DENSITY, CloudStyleSettings.Default.density),
+            depth = prefs.getInt(KEY_DEPTH, CloudStyleSettings.Default.depth),
+            speed = prefs.getFloat(KEY_SPEED, CloudStyleSettings.Default.speed),
+        ).normalized()
+    }
+
+    fun update(transform: (CloudStyleSettings) -> CloudStyleSettings) {
+        val next = transform(style).normalized()
+        style = next
+        persist(next)
+    }
+
+    fun reset() {
+        style = CloudStyleSettings.Default
+        persist(CloudStyleSettings.Default)
+    }
+
+    private fun persist(value: CloudStyleSettings) {
+        preferences?.edit()
+            ?.putString(KEY_INK, value.ink.name)
+            ?.putString(KEY_FINISH, value.finish.name)
+            ?.putString(KEY_PATTERN, value.pattern.name)
+            ?.putBoolean(KEY_ENABLED, value.enabled)
+            ?.putBoolean(KEY_CORNERS, value.corners)
+            ?.putBoolean(KEY_ANIMATED, value.animated)
+            ?.putInt(KEY_DENSITY, value.density)
+            ?.putInt(KEY_DEPTH, value.depth)
+            ?.putFloat(KEY_SPEED, value.speed)
+            ?.apply()
+    }
+}
+
+internal val LocalCloudStyle = staticCompositionLocalOf { CloudStyleSettings.Default }
+
 /** Chat display preferences update mounted transcripts in place without disturbing live connections. */
 internal object AppChatPreferences {
     const val PREFERENCES = "orbis-chat-preferences"

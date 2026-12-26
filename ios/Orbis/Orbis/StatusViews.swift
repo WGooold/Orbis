@@ -99,6 +99,7 @@ struct ConnectionStatusView: View {
                         }.frame(minHeight: 48).padding(.vertical, 4)
                     }
                     StatusSection(title: L10n.tr("外观"), verticalPadding: 16) { appearancePicker }
+                    StatusSection(title: L10n.tr("云纹"), verticalPadding: 16) { OrbisCloudStylePanel() }
                     StatusSection(title: L10n.tr("对话"), verticalPadding: 8) {
                         let showToolOutputTitle = L10n.tr("显示思考与工具调用")
                         HStack(spacing: 12) {

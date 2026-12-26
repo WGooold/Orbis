@@ -4,6 +4,7 @@ package com.orbising.orbis
 import androidx.compose.ui.graphics.Color
 
 internal enum class CloudInk { Wash, Ink, Tip, Gold, Haze, Thread, Foil, Shade, Tracer }
+internal enum class CloudDye { Thread, Azure, Gilt, Foil, Deep, Blue, Pale, Snow, Cut, Rim, Iron, Porcelain, High, Sub, Glint, Mist, Pearl, ClothWash }
 
 internal object CloudArtwork {
     const val period = 16f
@@ -37,7 +38,7 @@ internal object CloudArtwork {
     const val sheenDuration = 12f
     const val glazeDuration = 4.8f
     const val glazeWakeMs = 780
-    val day = arrayOf(
+    private val goldDay = arrayOf(
         arrayOf(0f to Color(0xFF275C69).copy(alpha = 0.72f), 0.5f to Color(0xFF5C8B92).copy(alpha = 0.48f), 1f to Color(0xFF5C8B92).copy(alpha = 0f)),
         arrayOf(0f to Color(0xFF5C8B92).copy(alpha = 0.12f), 0.29f to Color(0xFF275C69).copy(alpha = 1f), 0.6f to Color(0xFF5C8B92).copy(alpha = 0.8f), 1f to Color(0xFF5C8B92).copy(alpha = 0f)),
         arrayOf(0f to Color(0xFF5C8B92).copy(alpha = 0f), 0.5f to Color(0xFF5C8B92).copy(alpha = 0.86f), 1f to Color(0xFF275C69).copy(alpha = 1f)),
@@ -48,7 +49,18 @@ internal object CloudArtwork {
         arrayOf(0f to Color(0xFFFFFFFF).copy(alpha = 0.22f), 0.38f to Color(0xFFFFFFFF).copy(alpha = 0f), 0.9f to Color(0xFF021A33).copy(alpha = 0.18f)),
         arrayOf(0f to Color(0xFFB18950).copy(alpha = 1f), 0.32f to Color(0xFFFFF4C9).copy(alpha = 1f), 0.68f to Color(0xFFEFCB8B).copy(alpha = 1f), 1f to Color(0xFFB18950).copy(alpha = 1f)),
     )
-    val night = arrayOf(
+    private val goldReliefDay = arrayOf(
+        arrayOf(0f to Color(0xFF5C7074).copy(alpha = 0.72f), 0.5f to Color(0xFF5C7074).copy(alpha = 0.48f), 1f to Color(0xFF5C7074).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFF5C7074).copy(alpha = 0.12f), 0.29f to Color(0xFF5C7074).copy(alpha = 1f), 0.6f to Color(0xFF5C7074).copy(alpha = 0.8f), 1f to Color(0xFF5C7074).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFF5C7074).copy(alpha = 0f), 0.5f to Color(0xFF5C7074).copy(alpha = 0.86f), 1f to Color(0xFF5C7074).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFF5C7074).copy(alpha = 0f), 0.34f to Color(0xFF5C7074).copy(alpha = 1f), 0.68f to Color(0xFF5C7074).copy(alpha = 0.88f), 1f to Color(0xFF5C7074).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFF5C7074).copy(alpha = 0.39f), 0.58f to Color(0xFF5C7074).copy(alpha = 0.2f), 1f to Color(0xFF5C7074).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFF5C7074).copy(alpha = 1f), 1f to Color(0xFF5C7074).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFF5C7074).copy(alpha = 1f), 1f to Color(0xFF5C7074).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFFFFFFF).copy(alpha = 0.22f), 0.38f to Color(0xFFFFFFFF).copy(alpha = 0f), 0.9f to Color(0xFF021A33).copy(alpha = 0.18f)),
+        arrayOf(0f to Color(0xFF5C7074).copy(alpha = 1f), 0.32f to Color(0xFF5C7074).copy(alpha = 1f), 0.68f to Color(0xFF5C7074).copy(alpha = 1f), 1f to Color(0xFF5C7074).copy(alpha = 1f)),
+    )
+    private val goldNight = arrayOf(
         arrayOf(0f to Color(0xFFB2CBC9).copy(alpha = 0.72f), 0.5f to Color(0xFF5C8B92).copy(alpha = 0.48f), 1f to Color(0xFF5C8B92).copy(alpha = 0f)),
         arrayOf(0f to Color(0xFF5C8B92).copy(alpha = 0.12f), 0.29f to Color(0xFFB2CBC9).copy(alpha = 1f), 0.6f to Color(0xFF5C8B92).copy(alpha = 0.8f), 1f to Color(0xFF5C8B92).copy(alpha = 0f)),
         arrayOf(0f to Color(0xFF5C8B92).copy(alpha = 0f), 0.5f to Color(0xFF5C8B92).copy(alpha = 0.86f), 1f to Color(0xFFB2CBC9).copy(alpha = 1f)),
@@ -59,6 +71,115 @@ internal object CloudArtwork {
         arrayOf(0f to Color(0xFFFFFFFF).copy(alpha = 0.22f), 0.38f to Color(0xFFFFFFFF).copy(alpha = 0f), 0.9f to Color(0xFF021A33).copy(alpha = 0.18f)),
         arrayOf(0f to Color(0xFFFFDF99).copy(alpha = 1f), 0.32f to Color(0xFFFFFFDD).copy(alpha = 1f), 0.68f to Color(0xFFFFDF99).copy(alpha = 1f), 1f to Color(0xFFFFDF99).copy(alpha = 1f)),
     )
+    private val goldReliefNight = arrayOf(
+        arrayOf(0f to Color(0xFFBACDD2).copy(alpha = 0.72f), 0.5f to Color(0xFFBACDD2).copy(alpha = 0.48f), 1f to Color(0xFFBACDD2).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFBACDD2).copy(alpha = 0.12f), 0.29f to Color(0xFFBACDD2).copy(alpha = 1f), 0.6f to Color(0xFFBACDD2).copy(alpha = 0.8f), 1f to Color(0xFFBACDD2).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFBACDD2).copy(alpha = 0f), 0.5f to Color(0xFFBACDD2).copy(alpha = 0.86f), 1f to Color(0xFFBACDD2).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFBACDD2).copy(alpha = 0f), 0.34f to Color(0xFFBACDD2).copy(alpha = 1f), 0.68f to Color(0xFFBACDD2).copy(alpha = 0.88f), 1f to Color(0xFFBACDD2).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFBACDD2).copy(alpha = 0.39f), 0.58f to Color(0xFFBACDD2).copy(alpha = 0.2f), 1f to Color(0xFFBACDD2).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFBACDD2).copy(alpha = 1f), 1f to Color(0xFFBACDD2).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFBACDD2).copy(alpha = 1f), 1f to Color(0xFFBACDD2).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFFFFFFF).copy(alpha = 0.22f), 0.38f to Color(0xFFFFFFFF).copy(alpha = 0f), 0.9f to Color(0xFF021A33).copy(alpha = 0.18f)),
+        arrayOf(0f to Color(0xFFBACDD2).copy(alpha = 1f), 0.32f to Color(0xFFBACDD2).copy(alpha = 1f), 0.68f to Color(0xFFBACDD2).copy(alpha = 1f), 1f to Color(0xFFBACDD2).copy(alpha = 1f)),
+    )
+    private val chinaDay = arrayOf(
+        arrayOf(0f to Color(0xFF3B6CAB).copy(alpha = 0.72f), 0.5f to Color(0xFF739CCB).copy(alpha = 0.48f), 1f to Color(0xFF739CCB).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFF739CCB).copy(alpha = 0.12f), 0.29f to Color(0xFF3B6CAB).copy(alpha = 1f), 0.6f to Color(0xFF739CCB).copy(alpha = 0.8f), 1f to Color(0xFF739CCB).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFF739CCB).copy(alpha = 0f), 0.5f to Color(0xFF739CCB).copy(alpha = 0.86f), 1f to Color(0xFF3B6CAB).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFF547FB3).copy(alpha = 0f), 0.34f to Color(0xFF547FB3).copy(alpha = 1f), 0.68f to Color(0xFF547FB3).copy(alpha = 0.88f), 1f to Color(0xFF547FB3).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFF3B6CAB).copy(alpha = 0.39f), 0.58f to Color(0xFF739CCB).copy(alpha = 0.2f), 1f to Color(0xFF739CCB).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFF3B6CAB).copy(alpha = 1f), 1f to Color(0xFF3B6CAB).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFD1E4FA).copy(alpha = 1f), 1f to Color(0xFFD1E4FA).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFFFFFFF).copy(alpha = 0.22f), 0.38f to Color(0xFFFFFFFF).copy(alpha = 0f), 0.9f to Color(0xFF021A33).copy(alpha = 0.18f)),
+        arrayOf(0f to Color(0xFF547FB3).copy(alpha = 1f), 0.32f to Color(0xFFFFFFFF).copy(alpha = 1f), 0.68f to Color(0xFFD1E4FA).copy(alpha = 1f), 1f to Color(0xFF547FB3).copy(alpha = 1f)),
+    )
+    private val chinaReliefDay = arrayOf(
+        arrayOf(0f to Color(0xFF52647A).copy(alpha = 0.72f), 0.5f to Color(0xFF52647A).copy(alpha = 0.48f), 1f to Color(0xFF52647A).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFF52647A).copy(alpha = 0.12f), 0.29f to Color(0xFF52647A).copy(alpha = 1f), 0.6f to Color(0xFF52647A).copy(alpha = 0.8f), 1f to Color(0xFF52647A).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFF52647A).copy(alpha = 0f), 0.5f to Color(0xFF52647A).copy(alpha = 0.86f), 1f to Color(0xFF52647A).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFF52647A).copy(alpha = 0f), 0.34f to Color(0xFF52647A).copy(alpha = 1f), 0.68f to Color(0xFF52647A).copy(alpha = 0.88f), 1f to Color(0xFF52647A).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFF52647A).copy(alpha = 0.39f), 0.58f to Color(0xFF52647A).copy(alpha = 0.2f), 1f to Color(0xFF52647A).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFF52647A).copy(alpha = 1f), 1f to Color(0xFF52647A).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFF52647A).copy(alpha = 1f), 1f to Color(0xFF52647A).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFFFFFFF).copy(alpha = 0.22f), 0.38f to Color(0xFFFFFFFF).copy(alpha = 0f), 0.9f to Color(0xFF021A33).copy(alpha = 0.18f)),
+        arrayOf(0f to Color(0xFF52647A).copy(alpha = 1f), 0.32f to Color(0xFF52647A).copy(alpha = 1f), 0.68f to Color(0xFF52647A).copy(alpha = 1f), 1f to Color(0xFF52647A).copy(alpha = 1f)),
+    )
+    private val chinaNight = arrayOf(
+        arrayOf(0f to Color(0xFFC4D9EB).copy(alpha = 0.72f), 0.5f to Color(0xFF739CCB).copy(alpha = 0.48f), 1f to Color(0xFF739CCB).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFF739CCB).copy(alpha = 0.12f), 0.29f to Color(0xFFC4D9EB).copy(alpha = 1f), 0.6f to Color(0xFF739CCB).copy(alpha = 0.8f), 1f to Color(0xFF739CCB).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFF739CCB).copy(alpha = 0f), 0.5f to Color(0xFF739CCB).copy(alpha = 0.86f), 1f to Color(0xFFC4D9EB).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFD1E4FA).copy(alpha = 0f), 0.34f to Color(0xFFD1E4FA).copy(alpha = 1f), 0.68f to Color(0xFFD1E4FA).copy(alpha = 0.88f), 1f to Color(0xFFD1E4FA).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFC4D9EB).copy(alpha = 0.39f), 0.58f to Color(0xFF739CCB).copy(alpha = 0.2f), 1f to Color(0xFF739CCB).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFC4D9EB).copy(alpha = 1f), 1f to Color(0xFFC4D9EB).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFD1E4FA).copy(alpha = 1f), 1f to Color(0xFFD1E4FA).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFFFFFFF).copy(alpha = 0.22f), 0.38f to Color(0xFFFFFFFF).copy(alpha = 0f), 0.9f to Color(0xFF021A33).copy(alpha = 0.18f)),
+        arrayOf(0f to Color(0xFFE6FBFF).copy(alpha = 1f), 0.32f to Color(0xFFFFFFFF).copy(alpha = 1f), 0.68f to Color(0xFFE6FBFF).copy(alpha = 1f), 1f to Color(0xFFE6FBFF).copy(alpha = 1f)),
+    )
+    private val chinaReliefNight = arrayOf(
+        arrayOf(0f to Color(0xFFBACDD2).copy(alpha = 0.72f), 0.5f to Color(0xFFBACDD2).copy(alpha = 0.48f), 1f to Color(0xFFBACDD2).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFBACDD2).copy(alpha = 0.12f), 0.29f to Color(0xFFBACDD2).copy(alpha = 1f), 0.6f to Color(0xFFBACDD2).copy(alpha = 0.8f), 1f to Color(0xFFBACDD2).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFBACDD2).copy(alpha = 0f), 0.5f to Color(0xFFBACDD2).copy(alpha = 0.86f), 1f to Color(0xFFBACDD2).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFBACDD2).copy(alpha = 0f), 0.34f to Color(0xFFBACDD2).copy(alpha = 1f), 0.68f to Color(0xFFBACDD2).copy(alpha = 0.88f), 1f to Color(0xFFBACDD2).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFBACDD2).copy(alpha = 0.39f), 0.58f to Color(0xFFBACDD2).copy(alpha = 0.2f), 1f to Color(0xFFBACDD2).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFBACDD2).copy(alpha = 1f), 1f to Color(0xFFBACDD2).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFBACDD2).copy(alpha = 1f), 1f to Color(0xFFBACDD2).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFFFFFFF).copy(alpha = 0.22f), 0.38f to Color(0xFFFFFFFF).copy(alpha = 0f), 0.9f to Color(0xFF021A33).copy(alpha = 0.18f)),
+        arrayOf(0f to Color(0xFFBACDD2).copy(alpha = 1f), 0.32f to Color(0xFFBACDD2).copy(alpha = 1f), 0.68f to Color(0xFFBACDD2).copy(alpha = 1f), 1f to Color(0xFFBACDD2).copy(alpha = 1f)),
+    )
+    private val cinnabarDay = arrayOf(
+        arrayOf(0f to Color(0xFFB94A32).copy(alpha = 0.72f), 0.5f to Color(0xFFCF7964).copy(alpha = 0.48f), 1f to Color(0xFFCF7964).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFCF7964).copy(alpha = 0.12f), 0.29f to Color(0xFFB94A32).copy(alpha = 1f), 0.6f to Color(0xFFCF7964).copy(alpha = 0.8f), 1f to Color(0xFFCF7964).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFCF7964).copy(alpha = 0f), 0.5f to Color(0xFFCF7964).copy(alpha = 0.86f), 1f to Color(0xFFB94A32).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFB37A42).copy(alpha = 0f), 0.34f to Color(0xFFB37A42).copy(alpha = 1f), 0.68f to Color(0xFFB37A42).copy(alpha = 0.88f), 1f to Color(0xFFB37A42).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFB94A32).copy(alpha = 0.39f), 0.58f to Color(0xFFCF7964).copy(alpha = 0.2f), 1f to Color(0xFFCF7964).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFB94A32).copy(alpha = 1f), 1f to Color(0xFFB94A32).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFFFD591).copy(alpha = 1f), 1f to Color(0xFFFFD591).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFFFFFFF).copy(alpha = 0.22f), 0.38f to Color(0xFFFFFFFF).copy(alpha = 0f), 0.9f to Color(0xFF021A33).copy(alpha = 0.18f)),
+        arrayOf(0f to Color(0xFFB37A42).copy(alpha = 1f), 0.32f to Color(0xFFFFF2C0).copy(alpha = 1f), 0.68f to Color(0xFFFFD591).copy(alpha = 1f), 1f to Color(0xFFB37A42).copy(alpha = 1f)),
+    )
+    private val cinnabarReliefDay = arrayOf(
+        arrayOf(0f to Color(0xFF745F54).copy(alpha = 0.72f), 0.5f to Color(0xFF745F54).copy(alpha = 0.48f), 1f to Color(0xFF745F54).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFF745F54).copy(alpha = 0.12f), 0.29f to Color(0xFF745F54).copy(alpha = 1f), 0.6f to Color(0xFF745F54).copy(alpha = 0.8f), 1f to Color(0xFF745F54).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFF745F54).copy(alpha = 0f), 0.5f to Color(0xFF745F54).copy(alpha = 0.86f), 1f to Color(0xFF745F54).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFF745F54).copy(alpha = 0f), 0.34f to Color(0xFF745F54).copy(alpha = 1f), 0.68f to Color(0xFF745F54).copy(alpha = 0.88f), 1f to Color(0xFF745F54).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFF745F54).copy(alpha = 0.39f), 0.58f to Color(0xFF745F54).copy(alpha = 0.2f), 1f to Color(0xFF745F54).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFF745F54).copy(alpha = 1f), 1f to Color(0xFF745F54).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFF745F54).copy(alpha = 1f), 1f to Color(0xFF745F54).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFFFFFFF).copy(alpha = 0.22f), 0.38f to Color(0xFFFFFFFF).copy(alpha = 0f), 0.9f to Color(0xFF021A33).copy(alpha = 0.18f)),
+        arrayOf(0f to Color(0xFF745F54).copy(alpha = 1f), 0.32f to Color(0xFF745F54).copy(alpha = 1f), 0.68f to Color(0xFF745F54).copy(alpha = 1f), 1f to Color(0xFF745F54).copy(alpha = 1f)),
+    )
+    private val cinnabarNight = arrayOf(
+        arrayOf(0f to Color(0xFFEFC1A5).copy(alpha = 0.72f), 0.5f to Color(0xFFCF7964).copy(alpha = 0.48f), 1f to Color(0xFFCF7964).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFCF7964).copy(alpha = 0.12f), 0.29f to Color(0xFFEFC1A5).copy(alpha = 1f), 0.6f to Color(0xFFCF7964).copy(alpha = 0.8f), 1f to Color(0xFFCF7964).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFCF7964).copy(alpha = 0f), 0.5f to Color(0xFFCF7964).copy(alpha = 0.86f), 1f to Color(0xFFEFC1A5).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFFFD591).copy(alpha = 0f), 0.34f to Color(0xFFFFD591).copy(alpha = 1f), 0.68f to Color(0xFFFFD591).copy(alpha = 0.88f), 1f to Color(0xFFFFD591).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFEFC1A5).copy(alpha = 0.39f), 0.58f to Color(0xFFCF7964).copy(alpha = 0.2f), 1f to Color(0xFFCF7964).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFEFC1A5).copy(alpha = 1f), 1f to Color(0xFFEFC1A5).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFFFD591).copy(alpha = 1f), 1f to Color(0xFFFFD591).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFFFFFFF).copy(alpha = 0.22f), 0.38f to Color(0xFFFFFFFF).copy(alpha = 0f), 0.9f to Color(0xFF021A33).copy(alpha = 0.18f)),
+        arrayOf(0f to Color(0xFFFFEAA0).copy(alpha = 1f), 0.32f to Color(0xFFFFFFD3).copy(alpha = 1f), 0.68f to Color(0xFFFFEAA0).copy(alpha = 1f), 1f to Color(0xFFFFEAA0).copy(alpha = 1f)),
+    )
+    private val cinnabarReliefNight = arrayOf(
+        arrayOf(0f to Color(0xFFD6C6BC).copy(alpha = 0.72f), 0.5f to Color(0xFFD6C6BC).copy(alpha = 0.48f), 1f to Color(0xFFD6C6BC).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFD6C6BC).copy(alpha = 0.12f), 0.29f to Color(0xFFD6C6BC).copy(alpha = 1f), 0.6f to Color(0xFFD6C6BC).copy(alpha = 0.8f), 1f to Color(0xFFD6C6BC).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFD6C6BC).copy(alpha = 0f), 0.5f to Color(0xFFD6C6BC).copy(alpha = 0.86f), 1f to Color(0xFFD6C6BC).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFD6C6BC).copy(alpha = 0f), 0.34f to Color(0xFFD6C6BC).copy(alpha = 1f), 0.68f to Color(0xFFD6C6BC).copy(alpha = 0.88f), 1f to Color(0xFFD6C6BC).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFD6C6BC).copy(alpha = 0.39f), 0.58f to Color(0xFFD6C6BC).copy(alpha = 0.2f), 1f to Color(0xFFD6C6BC).copy(alpha = 0f)),
+        arrayOf(0f to Color(0xFFD6C6BC).copy(alpha = 1f), 1f to Color(0xFFD6C6BC).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFD6C6BC).copy(alpha = 1f), 1f to Color(0xFFD6C6BC).copy(alpha = 1f)),
+        arrayOf(0f to Color(0xFFFFFFFF).copy(alpha = 0.22f), 0.38f to Color(0xFFFFFFFF).copy(alpha = 0f), 0.9f to Color(0xFF021A33).copy(alpha = 0.18f)),
+        arrayOf(0f to Color(0xFFD6C6BC).copy(alpha = 1f), 0.32f to Color(0xFFD6C6BC).copy(alpha = 1f), 0.68f to Color(0xFFD6C6BC).copy(alpha = 1f), 1f to Color(0xFFD6C6BC).copy(alpha = 1f)),
+    )
+    val day = goldDay
+    val night = goldNight
+    fun ramps(palette: CloudPalette, finish: CloudFinish = CloudFinish.Paint, dark: Boolean): Array<Array<Pair<Float, Color>>> {
+        val relief = finish == CloudFinish.Relief
+        return when (palette) {
+            CloudPalette.Gold -> if (relief) (if (dark) goldReliefNight else goldReliefDay) else (if (dark) goldNight else goldDay)
+            CloudPalette.China -> if (relief) (if (dark) chinaReliefNight else chinaReliefDay) else (if (dark) chinaNight else chinaDay)
+            CloudPalette.Cinnabar -> if (relief) (if (dark) cinnabarReliefNight else cinnabarReliefDay) else (if (dark) cinnabarNight else cinnabarDay)
+        }
+    }
     val ripple = floatArrayOf(1.2912f, 2.2506f, 3.0911f, 3.7898f, 4.3317f, 4.7111f, 4.931f, 5.0026f, 4.9438f, 4.7779f, 4.5316f, 4.2328f, 3.9088f, 3.5837f, 3.2775f, 3.0044f, 2.7717f, 2.5799f, 2.4229f, 2.2884f, 2.1596f, 2.0162f, 1.8371f, 1.6014f, 1.2912f, 0.8931f, 0.3994f, -0.1901f, -0.8683f, -1.62f, -2.4229f, -3.2483f, -4.0629f, -4.8305f, -5.514f, -6.0782f, -6.4912f, -6.7273f, -6.7681f, -6.604f, -6.235f, -5.671f, -4.931f, -4.0427f, -3.0404f, -1.9637f, -0.8546f, 0.2439f)
     val finial = listOf(
         CloudStroke(CloudInk.Foil, 1f, 0f, 0f, floatArrayOf(127f, 11f, 136f, 11f, 143f, 18f, 143f, 27f, 143f, 36f, 136f, 43f, 127f, 43f, 118f, 43f, 111f, 36f, 111f, 27f, 111f, 18f, 118f, 11f, 127f, 11f)),
@@ -146,20 +267,20 @@ internal object CloudCards {
     const val shineLeadB = 2.3f
     const val shineLeadC = 4.1f
     const val cycle = 336f
-    val azure = Color(0xFF5C8B92) to Color(0xFF6599A1)
-    val blue = Color(0xFF275C69) to Color(0xFF2B6574)
-    val cut = Color(0xFFAD874D) to Color(0xFFBE9455)
-    val deep = Color(0xFF112E45) to Color(0xFF13334C)
-    val foil = Color(0xFFEFCB8B) to Color(0xFFFFDF99)
-    val gilt = Color(0xFFB18950) to Color(0xFFFFDF99)
-    val glint = Color(0xFFFFF4C9) to Color(0xFFFFFFDD)
-    val high = Color(0xFFFFFFFF) to Color(0xFF4F6A6F)
-    val iron = Color(0xFF8F6E3E) to Color(0xFFFFDF99)
-    val pale = Color(0xFFB2CBC9) to Color(0xFFC4DFDD)
-    val porcelain = Color(0xFFF3F6F3) to Color(0xFF20353D)
+    private val goldDyesDay = arrayOf(Color(0xFF275C69), Color(0xFF5C8B92), Color(0xFFB18950), Color(0xFFEFCB8B), Color(0xFF112E45), Color(0xFF275C69), Color(0xFFB2CBC9), Color(0xFFF9F6E8), Color(0xFFAD874D), Color(0xFFFFDDA2), Color(0xFF8F6E3E), Color(0xFFF3F6F3), Color(0xFFFFFFFF), Color(0xFF5C7074), Color(0xFFFFF4C9), Color(0xFFB0C4C3), Color(0xFFFFFFFC), Color(0xFFD8E5E3))
+    private val goldDyesNight = arrayOf(Color(0xFFC4DFDD), Color(0xFF6599A1), Color(0xFFFFDF99), Color(0xFFFFDF99), Color(0xFF13334C), Color(0xFF2B6574), Color(0xFFC4DFDD), Color(0xFFFFFFFF), Color(0xFFBE9455), Color(0xFFFFF3B2), Color(0xFFFFDF99), Color(0xFF1D3037), Color(0xFF4F6A6F), Color(0xFFCDE2E7), Color(0xFFFFFFDD), Color(0xFF355057), Color(0xFF334C56), Color(0xFF2D474E))
+    private val chinaDyesDay = arrayOf(Color(0xFF3B6CAB), Color(0xFF739CCB), Color(0xFF547FB3), Color(0xFFD1E4FA), Color(0xFF15396E), Color(0xFF3B6CAB), Color(0xFFC4D9EB), Color(0xFFF8FBFF), Color(0xFF416DA1), Color(0xFFE3F2FF), Color(0xFF3D689A), Color(0xFFEAF0F6), Color(0xFFFFFFFF), Color(0xFF52647A), Color(0xFFFFFFFF), Color(0xFFB5CBE2), Color(0xFFFCFDFF), Color(0xFFDAE7F2))
+    private val chinaDyesNight = arrayOf(Color(0xFFD8EFFF), Color(0xFF7FACDF), Color(0xFFE6FBFF), Color(0xFFE6FBFF), Color(0xFF173F79), Color(0xFF4177BC), Color(0xFFD8EFFF), Color(0xFFFFFFFF), Color(0xFF4878B1), Color(0xFFFAFFFF), Color(0xFFE6FBFF), Color(0xFF1C2B40), Color(0xFF405A7C), Color(0xFFCDE2E7), Color(0xFFFFFFFF), Color(0xFF334B6B), Color(0xFF31455F), Color(0xFF304765))
+    private val cinnabarDyesDay = arrayOf(Color(0xFFB94A32), Color(0xFFCF7964), Color(0xFFB37A42), Color(0xFFFFD591), Color(0xFF752C24), Color(0xFFB94A32), Color(0xFFEFC1A5), Color(0xFFFFF8EA), Color(0xFFA05E40), Color(0xFFFFDB98), Color(0xFFA05439), Color(0xFFF6EFE6), Color(0xFFFFFFFF), Color(0xFF745F54), Color(0xFFFFF2C0), Color(0xFFE4B8AA), Color(0xFFFFFAF2), Color(0xFFF3DCCB))
+    private val cinnabarDyesNight = arrayOf(Color(0xFFFFD4B6), Color(0xFFE4856E), Color(0xFFFFEAA0), Color(0xFFFFEAA0), Color(0xFF813028), Color(0xFFCC5137), Color(0xFFFFD4B6), Color(0xFFFFFFFF), Color(0xFFB06746), Color(0xFFFFF1A7), Color(0xFFFFEAA0), Color(0xFF352927), Color(0xFF8F6A60), Color(0xFFEBDACF), Color(0xFFFFFFD3), Color(0xFF5B3E36), Color(0xFF4A3A37), Color(0xFF563932))
+    fun color(dye: CloudDye, palette: CloudPalette = CloudPalette.Gold, dark: Boolean): Color = when (palette) {
+        CloudPalette.Gold -> (if (dark) goldDyesNight else goldDyesDay)[dye.ordinal]
+        CloudPalette.China -> (if (dark) chinaDyesNight else chinaDyesDay)[dye.ordinal]
+        CloudPalette.Cinnabar -> (if (dark) cinnabarDyesNight else cinnabarDyesDay)[dye.ordinal]
+    }
     val rim = Color(0xFFFFDDA2) to Color(0xFFFFF3B2)
-    val snow = Color(0xFFF9F6E8) to Color(0xFFFFFFFF)
-    val sub = Color(0xFF5C7074) to Color(0xFFCDE2E7)
+    val foil = Color(0xFFEFCB8B) to Color(0xFFFFDF99)
+    val glint = Color(0xFFFFF4C9) to Color(0xFFFFFFDD)
     private val bank = listOf(
         CloudCardLine(2.8f,
             floatArrayOf(-12f, 212f, 27f, 230f, 48f, 198f, 83f, 199f, 63f, 194f, 66f, 166f, 90f, 164f, 93f, 145f, 125f, 134f, 145f, 149f, 157f, 128f, 191f, 125f, 210f, 139f, 221f, 126f, 243f, 125f, 256f, 130f, 280f, 140f, 307f, 119f, 295f, 98f, 289f, 85f, 268f, 87f, 268f, 98f, 268f, 111f, 286f, 106f, 281f, 98f, 299f, 108f, 275f, 126f, 259f, 115f, 239f, 102f, 250f, 71f, 277f, 65f, 279f, 42f, 306f, 28f, 325f, 40f, 336f, 2f, 381f, -5f, 405f, 19f, 428f, 0f, 472f, 15f, 473f, 40f, 500f, 20f, 518f, 33f, 533f, 43f, 533f, 43f, 539f, 266f, 539f, 266f, 539f, 266f, -12f, 266f, -12f, 266f)
@@ -521,29 +642,244 @@ internal object CloudCards {
             alpha = 0.25f
         ))
     val running = listOf(
-        CloudCardLayer(bank, pale, cut, 0.74f, 58f, 11f, 0.36f, 0.59f, 0f, CloudCardEffect.Still, fibres),
-        CloudCardLayer(wisp, snow, cut, 1f, 31f, 56f, 0.77f, 0.65f, -14f, CloudCardEffect.Still, null),
-        CloudCardLayer(plume, blue, rim, 1f, 31f, 82f, 0.57f, 0.58f, -17f, CloudCardEffect.Still, damask),
-        CloudCardLayer(plume, deep, rim, 1f, 12f, 111f, 0.76f, 0.64f, -15f, CloudCardEffect.Still, fishscale),
-        CloudCardLayer(wisp, snow, cut, 1f, 56f, 121f, 0.67f, 0.63f, -10f, CloudCardEffect.Still, null),
-        CloudCardLayer(river, null, gilt, 1f, 0f, 0f, 1f, 1f, 0f, CloudCardEffect.Trace, null),
-        CloudCardLayer(sparkA, null, gilt, 1f, 0f, 0f, 1f, 1f, 0f, CloudCardEffect.Shine, null),
-        CloudCardLayer(sparkB, null, gilt, 1f, 0f, 0f, 1f, 1f, 0f, CloudCardEffect.Shine, null),
-        CloudCardLayer(sparkC, null, gilt, 1f, 0f, 0f, 1f, 1f, 0f, CloudCardEffect.Shine, null),
+        CloudCardLayer(bank, CloudDye.Pale, CloudDye.Cut, 0.74f, 58f, 11f, 0.36f, 0.59f, 0f, CloudCardEffect.Still, fibres),
+        CloudCardLayer(wisp, CloudDye.Snow, CloudDye.Cut, 1f, 31f, 56f, 0.77f, 0.65f, -14f, CloudCardEffect.Still, null),
+        CloudCardLayer(plume, CloudDye.Blue, CloudDye.Rim, 1f, 31f, 82f, 0.57f, 0.58f, -17f, CloudCardEffect.Still, damask),
+        CloudCardLayer(plume, CloudDye.Deep, CloudDye.Rim, 1f, 12f, 111f, 0.76f, 0.64f, -15f, CloudCardEffect.Still, fishscale),
+        CloudCardLayer(wisp, CloudDye.Snow, CloudDye.Cut, 1f, 56f, 121f, 0.67f, 0.63f, -10f, CloudCardEffect.Still, null),
+        CloudCardLayer(river, null, CloudDye.Gilt, 1f, 0f, 0f, 1f, 1f, 0f, CloudCardEffect.Trace, null),
+        CloudCardLayer(sparkA, null, CloudDye.Gilt, 1f, 0f, 0f, 1f, 1f, 0f, CloudCardEffect.Shine, null),
+        CloudCardLayer(sparkB, null, CloudDye.Gilt, 1f, 0f, 0f, 1f, 1f, 0f, CloudCardEffect.Shine, null),
+        CloudCardLayer(sparkC, null, CloudDye.Gilt, 1f, 0f, 0f, 1f, 1f, 0f, CloudCardEffect.Shine, null),
     )
     val waiting = listOf(
-        CloudCardLayer(bank, pale, iron, 0.43f, 67f, 33f, 0.35f, 0.49f, 0f, CloudCardEffect.Still, fibres),
-        CloudCardLayer(plume, snow, gilt, 1f, 12f, 84f, 0.64f, 0.56f, -13f, CloudCardEffect.Still, fibres),
-        CloudCardLayer(wisp, gilt, snow, 1f, 47f, 107f, 0.73f, 0.66f, -13f, CloudCardEffect.Still, null),
-        CloudCardLayer(wisp, porcelain, gilt, 1f, 88f, 120f, 0.62f, 0.62f, -9f, CloudCardEffect.Still, null),
-        CloudCardLayer(fleck, null, gilt, 1f, 0f, 0f, 1f, 1f, 0f, CloudCardEffect.Still, null),
+        CloudCardLayer(bank, CloudDye.Pale, CloudDye.Iron, 0.43f, 67f, 33f, 0.35f, 0.49f, 0f, CloudCardEffect.Still, fibres),
+        CloudCardLayer(plume, CloudDye.Snow, CloudDye.Gilt, 1f, 12f, 84f, 0.64f, 0.56f, -13f, CloudCardEffect.Still, fibres),
+        CloudCardLayer(wisp, CloudDye.Gilt, CloudDye.Snow, 1f, 47f, 107f, 0.73f, 0.66f, -13f, CloudCardEffect.Still, null),
+        CloudCardLayer(wisp, CloudDye.Porcelain, CloudDye.Gilt, 1f, 88f, 120f, 0.62f, 0.62f, -9f, CloudCardEffect.Still, null),
+        CloudCardLayer(fleck, null, CloudDye.Gilt, 1f, 0f, 0f, 1f, 1f, 0f, CloudCardEffect.Still, null),
     )
     val idle = listOf(
-        CloudCardLayer(plume, porcelain, azure, 0.6f, 8f, 70f, 0.65f, 0.64f, -14f, CloudCardEffect.Still, fibres),
-        CloudCardLayer(wisp, pale, azure, 0.7f, 15f, 119f, 0.93f, 0.72f, -12f, CloudCardEffect.Still, null),
+        CloudCardLayer(plume, CloudDye.Porcelain, CloudDye.Azure, 0.6f, 8f, 70f, 0.65f, 0.64f, -14f, CloudCardEffect.Still, fibres),
+        CloudCardLayer(wisp, CloudDye.Pale, CloudDye.Azure, 0.7f, 15f, 119f, 0.93f, 0.72f, -12f, CloudCardEffect.Still, null),
     )
     val carved = listOf(
-        CloudCardLayer(relief, null, high, 0.47f, -18.1f, 35.8f, 1.19f, 0.88f, 2f, CloudCardEffect.Emboss, null),
-        CloudCardLayer(relief, null, sub, 0.47f, -19f, 34f, 1.19f, 0.88f, 2f, CloudCardEffect.Still, null),
+        CloudCardLayer(relief, null, CloudDye.High, 0.47f, -18.1f, 35.8f, 1.19f, 0.88f, 2f, CloudCardEffect.Emboss, null),
+        CloudCardLayer(relief, null, CloudDye.Sub, 0.47f, -19f, 34f, 1.19f, 0.88f, 2f, CloudCardEffect.Still, null),
+    )
+    val lineRunning = listOf(
+        CloudCardLayer(relief, null, CloudDye.High, 1f, -14.1f, -6.2f, 1.08f, 1.1f, -2f, CloudCardEffect.Emboss, null),
+        CloudCardLayer(relief, null, CloudDye.Azure, 1f, -15f, -8f, 1.08f, 1.1f, -2f, CloudCardEffect.Still, null),
+        CloudCardLayer(river, null, CloudDye.Gilt, 1f, 0f, 0f, 1f, 1f, 0f, CloudCardEffect.Trace, null),
+        CloudCardLayer(sparkA, null, CloudDye.Gilt, 1f, 0f, 0f, 1f, 1f, 0f, CloudCardEffect.Shine, null),
+        CloudCardLayer(sparkB, null, CloudDye.Gilt, 1f, 0f, 0f, 1f, 1f, 0f, CloudCardEffect.Shine, null),
+        CloudCardLayer(sparkC, null, CloudDye.Gilt, 1f, 0f, 0f, 1f, 1f, 0f, CloudCardEffect.Shine, null),
+    )
+    val lineWaiting = listOf(
+        CloudCardLayer(relief, null, CloudDye.High, 1f, 1.9f, 20.8f, 1f, 0.86f, -11f, CloudCardEffect.Emboss, null),
+        CloudCardLayer(relief, null, CloudDye.Gilt, 1f, 1f, 19f, 1f, 0.86f, -11f, CloudCardEffect.Still, null),
+        CloudCardLayer(fleck, null, CloudDye.Gilt, 1f, 0f, 0f, 1f, 1f, 0f, CloudCardEffect.Still, null),
+    )
+    val lineIdle = listOf(
+        CloudCardLayer(relief, null, CloudDye.High, 0.48f, -17.1f, 6.8f, 1.16f, 1.07f, 3f, CloudCardEffect.Emboss, null),
+        CloudCardLayer(relief, null, CloudDye.Sub, 0.48f, -18f, 5f, 1.16f, 1.07f, 3f, CloudCardEffect.Still, null),
+    )
+    val reliefRunning = listOf(
+        CloudCardLayer(relief, null, CloudDye.High, 1f, -14.1f, -6.2f, 1.08f, 1.1f, -2f, CloudCardEffect.Emboss, null),
+        CloudCardLayer(relief, null, CloudDye.Sub, 1f, -15f, -8f, 1.08f, 1.1f, -2f, CloudCardEffect.Still, null),
+    )
+    val reliefWaiting = listOf(
+        CloudCardLayer(relief, null, CloudDye.High, 0.7f, 1.9f, 20.8f, 1f, 0.86f, -11f, CloudCardEffect.Emboss, null),
+        CloudCardLayer(relief, null, CloudDye.Sub, 0.7f, 1f, 19f, 1f, 0.86f, -11f, CloudCardEffect.Still, null),
+    )
+    val reliefIdle = listOf(
+        CloudCardLayer(relief, null, CloudDye.High, 0.7f, -17.1f, 6.8f, 1.16f, 1.07f, 3f, CloudCardEffect.Emboss, null),
+        CloudCardLayer(relief, null, CloudDye.Sub, 0.7f, -18f, 5f, 1.16f, 1.07f, 3f, CloudCardEffect.Still, null),
+    )
+    val reliefCarved = listOf(
+        CloudCardLayer(relief, null, CloudDye.High, 0.7f, -18.1f, 35.8f, 1.19f, 0.88f, 2f, CloudCardEffect.Emboss, null),
+        CloudCardLayer(relief, null, CloudDye.Sub, 0.7f, -19f, 34f, 1.19f, 0.88f, 2f, CloudCardEffect.Still, null),
+    )
+}
+
+internal object CloudOrnaments {
+    val roundelArm = CloudCardLine(12.4f,
+            floatArrayOf(-31f, -36f, -41f, -37f, -41f, -23f, -28f, -23f, -8f, -23f, -9f, -47f, 9f, -45f, 28f, -43f, 27f, -19f, 12f, -19f, 1f, -19f, 0f, -32f, 9f, -32f, 12f, -32f, 14f, -29f, 12f, -27f)
+        )
+    val roundelSatellite = CloudCardLine(8.4f,
+            floatArrayOf(-8f, -44f, -3f, -61f, 18f, -69f, 28f, -58f, 33f, -52f, 26f, -48f, 23f, -52f),
+            floatArrayOf(-32f, -42f, -45f, -48f, -33f, -61f, -24f, -55f, -18f, -50f, -24f, -45f, -27f, -49f)
+        )
+    val roundelFine = CloudCardLine(1.55f,
+            floatArrayOf(-20f, -31f, -19.33f, -37.67f, -21.33f, -41.33f, -26f, -42f),
+            floatArrayOf(-14f, -41f, -14f, -58f, -1f, -56f, 1f, -65f),
+            floatArrayOf(-31f, -60f, -22f, -63f, -13f, -59f, -8f, -70f),
+            floatArrayOf(-25f, -63f, -17f, -63f, -12.67f, -65.33f, -12f, -70f),
+            floatArrayOf(29f, -47f, 35f, -43f, 34.33f, -36f, 27f, -26f, 31f, -36f, 25f, -41f, 20f, -46f),
+            floatArrayOf(33f, -46f, 37.67f, -44.67f, 38f, -40.67f, 34f, -34f)
+        )
+    val roundelFill = CloudCardLine(0f,
+            floatArrayOf(-41f, -29f, -48f, -43f, -28f, -37f, -27f, -46f, -26f, -37f, -40f, -42f, -41f, -29f),
+            floatArrayOf(-1f, -20f, 1.67f, -16.67f, 5.67f, -14f, 11f, -12f, 3.67f, -11.33f, -0.33f, -14f, -1f, -20f),
+            floatArrayOf(32f, -50f, 41.33f, -48f, 42.33f, -42.33f, 35f, -33f, 40.33f, -41f, 39.33f, -46.67f, 32f, -50f)
+        )
+    val roundelCore = CloudCardLine(2.25f,
+            floatArrayOf(-10f, 9f, -5f, 18f, 12f, 15f, 13f, 1f, 14f, -13f, -5f, -17f, -10f, -6f, -15f, 4f, -4f, 12f, 4f, 6f, 11f, 0f, 2f, -8f, -3f, -3f, -6f, 0.4f, -2f, 4f, 1f, 2f),
+            floatArrayOf(-14f, -8f, -16.67f, -1.33f, -15.33f, 4f, -10f, 8f),
+            floatArrayOf(2f, -10f, 13f, -5f, 10f, 11f, -6f, 10f)
+        )
+    val knotBody = CloudCardLine(0f,
+            floatArrayOf(0f, 10f, -9f, 0f, -16f, 12f, -26f, 5f, -34f, -1f, -28f, -12f, -20f, -9f, -20f, -16f, -12f, -20f, -7f, -18f, -2.33f, -22.67f, 2.33f, -22.67f, 7f, -18f, 12f, -20f, 20f, -16f, 20f, -9f, 28f, -12f, 34f, -1f, 26f, 5f, 16f, 12f, 9f, 0f, 0f, 10f)
+        )
+    val knotHook = CloudCardLine(1.26f,
+            floatArrayOf(0f, 7f, -9f, -3f, -18f, 10f, -25f, 2f, -31f, -6f, -18f, -10f, -19f, -3f, -19f, 0f, -23f, 0f, -23f, -2f),
+            floatArrayOf(-20f, -9f, -12f, -8f, -14f, 2f, -21f, 2f),
+            floatArrayOf(-17f, -10f, -15.67f, -14.67f, -12.67f, -16.33f, -8f, -15f, -5.33f, -14.33f, -2.67f, -15.33f, 0f, -18f),
+            floatArrayOf(-14f, -7f, -12f, -20f, 7f, -10f, -4f, -5f, -7f, -4f, -9f, -8f, -6f, -8f),
+            floatArrayOf(0f, 4f, -2.67f, 1.33f, -6.67f, 0.33f, -12f, 1f, -10.67f, -3f, -11f, -6f, -13f, -8f)
+        )
+    val knotDiamond = CloudCardLine(0f,
+            floatArrayOf(-6f, 13f, -3.33f, 13f, -1.33f, 12f, 0f, 10f, 1.33f, 12f, 3.33f, 13f, 6f, 13f, 3.33f, 13.67f, 1.33f, 15.33f, 0f, 18f, -1.33f, 15.33f, -3.33f, 13.67f, -6f, 13f)
+        )
+    val sealDustCrown = listOf(
+        CloudCardLine(0f,
+            floatArrayOf(254.1f, 70f, 254.1f, 70f, 254.6f, 69.5f, 254.6f, 69.5f, 254.6f, 69.5f, 255.2f, 70f, 255.2f, 70f, 255.2f, 70f, 254.7f, 70.4f, 254.7f, 70.4f),
+            floatArrayOf(291f, 61.2f, 291f, 61.2f, 291.4f, 60.7f, 291.4f, 60.7f, 291.4f, 60.7f, 292f, 61.1f, 292f, 61.1f, 292f, 61.1f, 291.6f, 61.5f, 291.6f, 61.5f),
+            floatArrayOf(329.9f, 65.3f, 329.9f, 65.3f, 330.3f, 64.8f, 330.3f, 64.8f, 330.3f, 64.8f, 330.9f, 65.2f, 330.9f, 65.2f, 330.9f, 65.2f, 330.5f, 65.6f, 330.5f, 65.6f),
+            alpha = 0.4f
+        ),
+        CloudCardLine(0f,
+            floatArrayOf(275.7f, 68f, 275.7f, 68f, 276.1f, 67.5f, 276.1f, 67.5f, 276.1f, 67.5f, 276.7f, 67.9f, 276.7f, 67.9f, 276.7f, 67.9f, 276.3f, 68.3f, 276.3f, 68.3f),
+            floatArrayOf(282.8f, 69.9f, 282.8f, 69.9f, 285.6f, 69.4f, 285.6f, 69.4f, 285.6f, 69.4f, 286.2f, 72.2f, 286.2f, 72.2f, 286.2f, 72.2f, 283.4f, 72.6f, 283.4f, 72.6f),
+            floatArrayOf(261.9f, 37.5f, 261.9f, 37.5f, 263.7f, 37f, 263.7f, 37f, 263.7f, 37f, 264.3f, 38.8f, 264.3f, 38.8f, 264.3f, 38.8f, 262.5f, 39.2f, 262.5f, 39.2f),
+            floatArrayOf(262.7f, 57.3f, 262.7f, 57.3f, 263.1f, 56.8f, 263.1f, 56.8f, 263.1f, 56.8f, 263.7f, 57.2f, 263.7f, 57.2f, 263.7f, 57.2f, 263.3f, 57.6f, 263.3f, 57.6f),
+            alpha = 0.3f
+        ),
+        CloudCardLine(0f,
+            floatArrayOf(272.3f, 56.1f, 272.3f, 56.1f, 272.7f, 55.6f, 272.7f, 55.6f, 272.7f, 55.6f, 273.3f, 56f, 273.3f, 56f, 273.3f, 56f, 272.9f, 56.4f, 272.9f, 56.4f),
+            floatArrayOf(334.4f, 44.2f, 334.4f, 44.2f, 334.8f, 43.7f, 334.8f, 43.7f, 334.8f, 43.7f, 335.4f, 44.1f, 335.4f, 44.1f, 335.4f, 44.1f, 335f, 44.5f, 335f, 44.5f),
+            floatArrayOf(270f, 61f, 270f, 61f, 270.5f, 60.5f, 270.5f, 60.5f, 270.5f, 60.5f, 271.1f, 61f, 271.1f, 61f, 271.1f, 61f, 270.6f, 61.4f, 270.6f, 61.4f),
+            alpha = 0.5f
+        ),
+        CloudCardLine(0f,
+            floatArrayOf(302f, 48.6f, 302f, 48.6f, 302.9f, 48.1f, 302.9f, 48.1f, 302.9f, 48.1f, 303.5f, 49f, 303.5f, 49f, 303.5f, 49f, 302.6f, 49.4f, 302.6f, 49.4f),
+            alpha = 0.2f
+        ),
+        CloudCardLine(0f,
+            floatArrayOf(314.6f, 54.8f, 314.6f, 54.8f, 315f, 54.3f, 315f, 54.3f, 315f, 54.3f, 315.6f, 54.7f, 315.6f, 54.7f, 315.6f, 54.7f, 315.2f, 55.1f, 315.2f, 55.1f),
+            floatArrayOf(305.2f, 65.9f, 305.2f, 65.9f, 305.6f, 65.4f, 305.6f, 65.4f, 305.6f, 65.4f, 306.2f, 65.8f, 306.2f, 65.8f, 306.2f, 65.8f, 305.8f, 66.2f, 305.8f, 66.2f),
+            floatArrayOf(305.7f, 60.3f, 305.7f, 60.3f, 306.1f, 59.8f, 306.1f, 59.8f, 306.1f, 59.8f, 306.7f, 60.2f, 306.7f, 60.2f, 306.7f, 60.2f, 306.3f, 60.6f, 306.3f, 60.6f),
+            alpha = 0.6f
+        ),
+        CloudCardLine(0f,
+            floatArrayOf(281.4f, 60.5f, 281.4f, 60.5f, 283.7f, 60f, 283.7f, 60f, 283.7f, 60f, 284.3f, 62.3f, 284.3f, 62.3f, 284.3f, 62.3f, 282f, 62.7f, 282f, 62.7f),
+            floatArrayOf(255.8f, 51.7f, 255.8f, 51.7f, 256.3f, 51.2f, 256.3f, 51.2f, 256.3f, 51.2f, 256.9f, 51.7f, 256.9f, 51.7f, 256.9f, 51.7f, 256.4f, 52.1f, 256.4f, 52.1f),
+            alpha = 0.9f
+        ),
+        CloudCardLine(0f,
+            floatArrayOf(303.1f, 47.1f, 303.1f, 47.1f, 303.5f, 46.6f, 303.5f, 46.6f, 303.5f, 46.6f, 304.1f, 47f, 304.1f, 47f, 304.1f, 47f, 303.7f, 47.4f, 303.7f, 47.4f),
+            alpha = 0.7f
+        ),
+    )
+    val sealDustHemA = listOf(
+        CloudCardLine(0f,
+            floatArrayOf(107.2f, 42.3f, 107.2f, 42.3f, 108.5f, 41.8f, 108.5f, 41.8f, 108.5f, 41.8f, 109.1f, 43.1f, 109.1f, 43.1f, 109.1f, 43.1f, 107.8f, 43.5f, 107.8f, 43.5f),
+            floatArrayOf(144f, 71.2f, 144f, 71.2f, 144.5f, 70.7f, 144.5f, 70.7f, 144.5f, 70.7f, 145.1f, 71.2f, 145.1f, 71.2f, 145.1f, 71.2f, 144.6f, 71.6f, 144.6f, 71.6f),
+            floatArrayOf(219.5f, 28.3f, 219.5f, 28.3f, 220.3f, 27.8f, 220.3f, 27.8f, 220.3f, 27.8f, 220.9f, 28.6f, 220.9f, 28.6f, 220.9f, 28.6f, 220.1f, 29f, 220.1f, 29f),
+            floatArrayOf(231.9f, 95.2f, 231.9f, 95.2f, 232.3f, 94.7f, 232.3f, 94.7f, 232.3f, 94.7f, 232.9f, 95.1f, 232.9f, 95.1f, 232.9f, 95.1f, 232.5f, 95.5f, 232.5f, 95.5f),
+            alpha = 0.8f
+        ),
+        CloudCardLine(0f,
+            floatArrayOf(215.5f, 63.6f, 215.5f, 63.6f, 215.9f, 63.1f, 215.9f, 63.1f, 215.9f, 63.1f, 216.5f, 63.5f, 216.5f, 63.5f, 216.5f, 63.5f, 216.1f, 63.9f, 216.1f, 63.9f),
+            floatArrayOf(193f, 37.7f, 193f, 37.7f, 193.4f, 37.2f, 193.4f, 37.2f, 193.4f, 37.2f, 194f, 37.6f, 194f, 37.6f, 194f, 37.6f, 193.6f, 38f, 193.6f, 38f),
+            floatArrayOf(124f, 92.4f, 124f, 92.4f, 124.4f, 91.9f, 124.4f, 91.9f, 124.4f, 91.9f, 125f, 92.3f, 125f, 92.3f, 125f, 92.3f, 124.6f, 92.7f, 124.6f, 92.7f),
+            alpha = 0.5f
+        ),
+        CloudCardLine(0f,
+            floatArrayOf(171f, 75.9f, 171f, 75.9f, 173.1f, 75.4f, 173.1f, 75.4f, 173.1f, 75.4f, 173.7f, 77.5f, 173.7f, 77.5f, 173.7f, 77.5f, 171.6f, 77.9f, 171.6f, 77.9f),
+            floatArrayOf(145f, 90.3f, 145f, 90.3f, 146.4f, 89.8f, 146.4f, 89.8f, 146.4f, 89.8f, 147f, 91.2f, 147f, 91.2f, 147f, 91.2f, 145.6f, 91.6f, 145.6f, 91.6f),
+            alpha = 0.7f
+        ),
+        CloudCardLine(0f,
+            floatArrayOf(241.3f, 78.3f, 241.3f, 78.3f, 241.7f, 77.8f, 241.7f, 77.8f, 241.7f, 77.8f, 242.3f, 78.2f, 242.3f, 78.2f, 242.3f, 78.2f, 241.9f, 78.6f, 241.9f, 78.6f),
+            floatArrayOf(142.7f, 66.1f, 142.7f, 66.1f, 143.2f, 65.6f, 143.2f, 65.6f, 143.2f, 65.6f, 143.8f, 66.1f, 143.8f, 66.1f, 143.8f, 66.1f, 143.3f, 66.5f, 143.3f, 66.5f),
+            floatArrayOf(211.7f, 87f, 211.7f, 87f, 212.3f, 86.5f, 212.3f, 86.5f, 212.3f, 86.5f, 212.9f, 87.1f, 212.9f, 87.1f, 212.9f, 87.1f, 212.3f, 87.5f, 212.3f, 87.5f),
+            floatArrayOf(122.9f, 80.8f, 122.9f, 80.8f, 124.1f, 80.3f, 124.1f, 80.3f, 124.1f, 80.3f, 124.7f, 81.5f, 124.7f, 81.5f, 124.7f, 81.5f, 123.5f, 81.9f, 123.5f, 81.9f),
+            floatArrayOf(170.2f, 44.4f, 170.2f, 44.4f, 171.2f, 43.9f, 171.2f, 43.9f, 171.2f, 43.9f, 171.8f, 44.9f, 171.8f, 44.9f, 171.8f, 44.9f, 170.8f, 45.3f, 170.8f, 45.3f),
+            alpha = 0.9f
+        ),
+        CloudCardLine(0f,
+            floatArrayOf(199.1f, 60.9f, 199.1f, 60.9f, 200.4f, 60.4f, 200.4f, 60.4f, 200.4f, 60.4f, 201f, 61.7f, 201f, 61.7f, 201f, 61.7f, 199.7f, 62.1f, 199.7f, 62.1f),
+            floatArrayOf(107.9f, 47.9f, 107.9f, 47.9f, 109.8f, 47.4f, 109.8f, 47.4f, 109.8f, 47.4f, 110.4f, 49.3f, 110.4f, 49.3f, 110.4f, 49.3f, 108.5f, 49.7f, 108.5f, 49.7f),
+            alpha = 0.6f
+        ),
+        CloudCardLine(0f,
+            floatArrayOf(221.6f, 97.5f, 221.6f, 97.5f, 222.1f, 97f, 222.1f, 97f, 222.1f, 97f, 222.7f, 97.5f, 222.7f, 97.5f, 222.7f, 97.5f, 222.2f, 97.9f, 222.2f, 97.9f),
+            floatArrayOf(167.2f, 93.5f, 167.2f, 93.5f, 167.6f, 93f, 167.6f, 93f, 167.6f, 93f, 168.2f, 93.4f, 168.2f, 93.4f, 168.2f, 93.4f, 167.8f, 93.8f, 167.8f, 93.8f),
+            floatArrayOf(180.1f, 90.7f, 180.1f, 90.7f, 180.5f, 90.2f, 180.5f, 90.2f, 180.5f, 90.2f, 181.1f, 90.6f, 181.1f, 90.6f, 181.1f, 90.6f, 180.7f, 91f, 180.7f, 91f),
+            floatArrayOf(111.7f, 75.1f, 111.7f, 75.1f, 112.1f, 74.6f, 112.1f, 74.6f, 112.1f, 74.6f, 112.7f, 75f, 112.7f, 75f, 112.7f, 75f, 112.3f, 75.4f, 112.3f, 75.4f),
+            floatArrayOf(176.1f, 89.6f, 176.1f, 89.6f, 176.9f, 89.1f, 176.9f, 89.1f, 176.9f, 89.1f, 177.5f, 89.9f, 177.5f, 89.9f, 177.5f, 89.9f, 176.7f, 90.3f, 176.7f, 90.3f),
+            floatArrayOf(208.4f, 81.9f, 208.4f, 81.9f, 208.9f, 81.4f, 208.9f, 81.4f, 208.9f, 81.4f, 209.5f, 81.9f, 209.5f, 81.9f, 209.5f, 81.9f, 209f, 82.3f, 209f, 82.3f),
+            floatArrayOf(194.5f, 75f, 194.5f, 75f, 194.9f, 74.5f, 194.9f, 74.5f, 194.9f, 74.5f, 195.5f, 74.9f, 195.5f, 74.9f, 195.5f, 74.9f, 195.1f, 75.3f, 195.1f, 75.3f),
+            alpha = 0.3f
+        ),
+        CloudCardLine(0f,
+            floatArrayOf(154.5f, 75.2f, 154.5f, 75.2f, 154.9f, 74.7f, 154.9f, 74.7f, 154.9f, 74.7f, 155.5f, 75.1f, 155.5f, 75.1f, 155.5f, 75.1f, 155.1f, 75.5f, 155.1f, 75.5f),
+            floatArrayOf(220.8f, 37f, 220.8f, 37f, 221.3f, 36.5f, 221.3f, 36.5f, 221.3f, 36.5f, 221.9f, 37f, 221.9f, 37f, 221.9f, 37f, 221.4f, 37.4f, 221.4f, 37.4f),
+            floatArrayOf(161.5f, 54.4f, 161.5f, 54.4f, 161.9f, 53.9f, 161.9f, 53.9f, 161.9f, 53.9f, 162.5f, 54.3f, 162.5f, 54.3f, 162.5f, 54.3f, 162.1f, 54.7f, 162.1f, 54.7f),
+            floatArrayOf(172.1f, 85.9f, 172.1f, 85.9f, 173.6f, 85.4f, 173.6f, 85.4f, 173.6f, 85.4f, 174.2f, 86.9f, 174.2f, 86.9f, 174.2f, 86.9f, 172.7f, 87.3f, 172.7f, 87.3f),
+            floatArrayOf(237.5f, 69.2f, 237.5f, 69.2f, 237.9f, 68.7f, 237.9f, 68.7f, 237.9f, 68.7f, 238.5f, 69.1f, 238.5f, 69.1f, 238.5f, 69.1f, 238.1f, 69.5f, 238.1f, 69.5f),
+            alpha = 0.4f
+        ),
+        CloudCardLine(0f,
+            floatArrayOf(213.1f, 30.1f, 213.1f, 30.1f, 214.5f, 29.6f, 214.5f, 29.6f, 214.5f, 29.6f, 215.1f, 31f, 215.1f, 31f, 215.1f, 31f, 213.7f, 31.4f, 213.7f, 31.4f),
+            floatArrayOf(228.2f, 36.4f, 228.2f, 36.4f, 228.6f, 35.9f, 228.6f, 35.9f, 228.6f, 35.9f, 229.2f, 36.3f, 229.2f, 36.3f, 229.2f, 36.3f, 228.8f, 36.7f, 228.8f, 36.7f),
+            floatArrayOf(134f, 96.1f, 134f, 96.1f, 135f, 95.6f, 135f, 95.6f, 135f, 95.6f, 135.6f, 96.6f, 135.6f, 96.6f, 135.6f, 96.6f, 134.6f, 97f, 134.6f, 97f),
+            alpha = 1f
+        ),
+        CloudCardLine(0f,
+            floatArrayOf(225.8f, 46.7f, 225.8f, 46.7f, 227.2f, 46.2f, 227.2f, 46.2f, 227.2f, 46.2f, 227.8f, 47.6f, 227.8f, 47.6f, 227.8f, 47.6f, 226.4f, 48f, 226.4f, 48f),
+            alpha = 0.2f
+        ),
+    )
+    val sealDustHemB = listOf(
+        CloudCardLine(0f,
+            floatArrayOf(262.3f, 48.5f, 262.3f, 48.5f, 262.8f, 48f, 262.8f, 48f, 262.8f, 48f, 263.4f, 48.5f, 263.4f, 48.5f, 263.4f, 48.5f, 262.9f, 48.9f, 262.9f, 48.9f),
+            floatArrayOf(323.6f, 105.5f, 323.6f, 105.5f, 324f, 105f, 324f, 105f, 324f, 105f, 324.6f, 105.4f, 324.6f, 105.4f, 324.6f, 105.4f, 324.2f, 105.8f, 324.2f, 105.8f),
+            floatArrayOf(266.3f, 31.8f, 266.3f, 31.8f, 267.1f, 31.3f, 267.1f, 31.3f, 267.1f, 31.3f, 267.7f, 32.1f, 267.7f, 32.1f, 267.7f, 32.1f, 266.9f, 32.5f, 266.9f, 32.5f),
+            floatArrayOf(331.1f, 80.8f, 331.1f, 80.8f, 332.5f, 80.3f, 332.5f, 80.3f, 332.5f, 80.3f, 333.1f, 81.7f, 333.1f, 81.7f, 333.1f, 81.7f, 331.7f, 82.1f, 331.7f, 82.1f),
+            alpha = 0.4f
+        ),
+        CloudCardLine(0f,
+            floatArrayOf(264.2f, 85.6f, 264.2f, 85.6f, 264.6f, 85.1f, 264.6f, 85.1f, 264.6f, 85.1f, 265.2f, 85.5f, 265.2f, 85.5f, 265.2f, 85.5f, 264.8f, 85.9f, 264.8f, 85.9f),
+            floatArrayOf(291.7f, 50f, 291.7f, 50f, 292.1f, 49.5f, 292.1f, 49.5f, 292.1f, 49.5f, 292.7f, 49.9f, 292.7f, 49.9f, 292.7f, 49.9f, 292.3f, 50.3f, 292.3f, 50.3f),
+            floatArrayOf(327.9f, 69.3f, 327.9f, 69.3f, 328.3f, 68.8f, 328.3f, 68.8f, 328.3f, 68.8f, 328.9f, 69.2f, 328.9f, 69.2f, 328.9f, 69.2f, 328.5f, 69.6f, 328.5f, 69.6f),
+            floatArrayOf(326.8f, 91.8f, 326.8f, 91.8f, 327.2f, 91.3f, 327.2f, 91.3f, 327.2f, 91.3f, 327.8f, 91.7f, 327.8f, 91.7f, 327.8f, 91.7f, 327.4f, 92.1f, 327.4f, 92.1f),
+            floatArrayOf(279.2f, 105.3f, 279.2f, 105.3f, 282.2f, 104.8f, 282.2f, 104.8f, 282.2f, 104.8f, 282.8f, 107.8f, 282.8f, 107.8f, 282.8f, 107.8f, 279.8f, 108.2f, 279.8f, 108.2f),
+            alpha = 0.6f
+        ),
+        CloudCardLine(0f,
+            floatArrayOf(328.5f, 26.3f, 328.5f, 26.3f, 328.9f, 25.8f, 328.9f, 25.8f, 328.9f, 25.8f, 329.5f, 26.2f, 329.5f, 26.2f, 329.5f, 26.2f, 329.1f, 26.6f, 329.1f, 26.6f),
+            floatArrayOf(331.2f, 88.2f, 331.2f, 88.2f, 331.6f, 87.7f, 331.6f, 87.7f, 331.6f, 87.7f, 332.2f, 88.1f, 332.2f, 88.1f, 332.2f, 88.1f, 331.8f, 88.5f, 331.8f, 88.5f),
+            floatArrayOf(319.9f, 72.2f, 319.9f, 72.2f, 320.3f, 71.7f, 320.3f, 71.7f, 320.3f, 71.7f, 320.9f, 72.1f, 320.9f, 72.1f, 320.9f, 72.1f, 320.5f, 72.5f, 320.5f, 72.5f),
+            alpha = 0.5f
+        ),
+        CloudCardLine(0f,
+            floatArrayOf(320.8f, 92.9f, 320.8f, 92.9f, 323f, 92.4f, 323f, 92.4f, 323f, 92.4f, 323.6f, 94.6f, 323.6f, 94.6f, 323.6f, 94.6f, 321.4f, 95f, 321.4f, 95f),
+            floatArrayOf(315.2f, 32.1f, 315.2f, 32.1f, 316.4f, 31.6f, 316.4f, 31.6f, 316.4f, 31.6f, 317f, 32.8f, 317f, 32.8f, 317f, 32.8f, 315.8f, 33.2f, 315.8f, 33.2f),
+            alpha = 0.8f
+        ),
+        CloudCardLine(0f,
+            floatArrayOf(284.7f, 48.2f, 284.7f, 48.2f, 285.1f, 47.7f, 285.1f, 47.7f, 285.1f, 47.7f, 285.7f, 48.1f, 285.7f, 48.1f, 285.7f, 48.1f, 285.3f, 48.5f, 285.3f, 48.5f),
+            floatArrayOf(338.5f, 31.8f, 338.5f, 31.8f, 339f, 31.3f, 339f, 31.3f, 339f, 31.3f, 339.6f, 31.8f, 339.6f, 31.8f, 339.6f, 31.8f, 339.1f, 32.2f, 339.1f, 32.2f),
+            floatArrayOf(328.5f, 60.8f, 328.5f, 60.8f, 331.1f, 60.3f, 331.1f, 60.3f, 331.1f, 60.3f, 331.7f, 62.9f, 331.7f, 62.9f, 331.7f, 62.9f, 329.1f, 63.3f, 329.1f, 63.3f),
+            alpha = 0.7f
+        ),
+        CloudCardLine(0f,
+            floatArrayOf(276.3f, 68.8f, 276.3f, 68.8f, 276.8f, 68.3f, 276.8f, 68.3f, 276.8f, 68.3f, 277.4f, 68.8f, 277.4f, 68.8f, 277.4f, 68.8f, 276.9f, 69.2f, 276.9f, 69.2f),
+            floatArrayOf(282.6f, 39.5f, 282.6f, 39.5f, 283f, 39f, 283f, 39f, 283f, 39f, 283.6f, 39.4f, 283.6f, 39.4f, 283.6f, 39.4f, 283.2f, 39.8f, 283.2f, 39.8f),
+            floatArrayOf(287.5f, 59.6f, 287.5f, 59.6f, 289.9f, 59.1f, 289.9f, 59.1f, 289.9f, 59.1f, 290.5f, 61.5f, 290.5f, 61.5f, 290.5f, 61.5f, 288.1f, 61.9f, 288.1f, 61.9f),
+            alpha = 0.9f
+        ),
     )
 }

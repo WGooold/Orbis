@@ -51,6 +51,7 @@ import UIKit
 private struct OrbisAppearanceKey: EnvironmentKey { static let defaultValue = OrbisAppearance.mist.rawValue }
 private struct OrbisColorModeKey: EnvironmentKey { static let defaultValue = "system" }
 private struct OrbisShowToolOutputKey: EnvironmentKey { static let defaultValue = true }
+private struct OrbisCloudStyleKey: EnvironmentKey { static let defaultValue = CloudStyleSettings.defaults }
 private struct OrbisSystemVerticalBarKey: EnvironmentKey { static let defaultValue = false }
 private struct OrbisSystemRootActionsKey: EnvironmentKey { static let defaultValue = false }
 private struct OrbisPersistentDirectoryKey: EnvironmentKey { static let defaultValue = false }
@@ -67,6 +68,10 @@ extension EnvironmentValues {
     var orbisShowToolOutput: Bool {
         get { self[OrbisShowToolOutputKey.self] }
         set { self[OrbisShowToolOutputKey.self] = newValue }
+    }
+    var orbisCloudStyle: CloudStyleSettings {
+        get { self[OrbisCloudStyleKey.self] }
+        set { self[OrbisCloudStyleKey.self] = newValue }
     }
     /// True when the system places root tabs and toolbar items into a shared vertical sidebar.
     var orbisSystemVerticalBar: Bool {
@@ -94,6 +99,7 @@ struct OrbisDisplayPreferences: ViewModifier {
             .environment(\.orbisAppearance, settings.appearance)
             .environment(\.orbisColorMode, settings.colorMode)
             .environment(\.orbisShowToolOutput, settings.showToolOutput)
+            .environment(\.orbisCloudStyle, settings.cloudStyle)
     }
 }
 
@@ -2591,10 +2597,10 @@ private final class VoiceCloudBox {
     var envelope = VoiceCloudEnvelope()
     var lastTick: TimeInterval?
 
-    func advance(now: TimeInterval, target: Double) -> VoiceCloudEnvelope {
+    func advance(now: TimeInterval, target: Double, speed: Double) -> VoiceCloudEnvelope {
         let dt = lastTick.map { now - $0 } ?? (1.0 / 30.0)
         lastTick = now
-        envelope.step(target: target, dt: dt)
+        envelope.step(target: target, dt: dt, speed: speed)
         return envelope
     }
 
@@ -2607,6 +2613,7 @@ private final class VoiceCloudBox {
 private struct OrbisBottomGlazeCanvas: View {
     let radius: CGFloat
     let tint: Color
+    let palette: CloudPalette
     let dark: Bool
     let progress: Double
     let glazeOpacity: Double
@@ -2642,7 +2649,7 @@ private struct OrbisBottomGlazeCanvas: View {
                 let rx = max(48, size.width * 0.34)
                 let ry = max(14, min(size.height * 0.62, radius * 1.15 + 6))
                 let peak = dark
-                    ? CloudCards.glint.night.opacity(0.76)
+                    ? CloudCards.color(.glint, palette: palette, dark: true).opacity(0.76)
                     : Color.white.opacity(0.88)
                 let gradient = Gradient(stops: [
                     .init(color: peak, location: 0.0),
@@ -2673,6 +2680,7 @@ private struct OrbisAgentAuraWellModifier: ViewModifier {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.orbisAccent) private var pageAccent
     @Environment(\.orbisReduceMotion) private var reduced
+    @Environment(\.orbisCloudStyle) private var cloudStyle
     @OrbisVisualActive private var visualActive
     let active: Bool
     let tint: Color?
@@ -2687,9 +2695,11 @@ private struct OrbisAgentAuraWellModifier: ViewModifier {
         let resolvedTint = tint ?? pageAccent ?? OrbisPalette(scheme).accent
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         let dark = scheme == .dark
-        let animate = active && visualActive && scenePhase == .active && !reduced && contrast != .increased
-        let handoff = visualActive && !reduced ? Animation.easeOut(duration: Double(CloudFeedback.handoffMs) / 1000) : nil
-        let wakeSignal: Bool? = (!active && !voice && contrast != .increased) ? focused : nil
+        let motionAllowed = !reduced && cloudStyle.animated
+        let animate = active && visualActive && scenePhase == .active && motionAllowed && contrast != .increased
+        let handoff = visualActive && motionAllowed ? Animation.easeOut(duration: Double(CloudFeedback.handoffMs) / 1000) : nil
+        let wakeSignal: Bool? = (!active && !voice && motionAllowed && contrast != .increased) ? focused : nil
+        let riverGain = min(1.35, cloudStyle.foregroundOpacity / 0.62)
         content
             .overlay {
                 // Keep handoff animation scoped to the decorative overlay so inner composer/tool content never animates.
@@ -2697,8 +2707,8 @@ private struct OrbisAgentAuraWellModifier: ViewModifier {
                     if active {
                         TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !animate)) { context in
                             let now = context.date.timeIntervalSinceReferenceDate
-                            let elapsed = animate ? max(0, context.date.timeIntervalSince(started)) : 0
-                            let voiceState = (voice && animate) ? voiceBox.advance(now: now, target: Double(voiceLevel)) : nil
+                            let elapsed = animate ? max(0, context.date.timeIntervalSince(started)) * cloudStyle.speed : 0
+                            let voiceState = (voice && animate) ? voiceBox.advance(now: now, target: Double(voiceLevel), speed: cloudStyle.speed) : nil
                             let glazeU: Double = {
                                 guard animate else { return 0.5 }
                                 if let voiceState { return voiceState.glazeTravel }
@@ -2717,17 +2727,19 @@ private struct OrbisAgentAuraWellModifier: ViewModifier {
                                 if let voiceState {
                                     return 0.10 + 0.16 * voiceState.energy
                                 }
-                                let base = VitalityGeometry.voiceAuraOpacity(level: voiceLevel, reducedMotion: reduced)
+                                let base = VitalityGeometry.voiceAuraOpacity(level: voiceLevel, reducedMotion: !motionAllowed)
                                 if !animate { return base * 0.85 }
                                 let breathe = 0.68 + 0.32 * (0.5 + 0.5 * sin(elapsed * .pi * 2.0 / 4.2))
                                 return base * breathe
                             }()
                             ZStack {
-                                if contrast != .increased {
+                                if contrast != .increased, cloudStyle.showsForeground {
                                     if let voiceState {
                                         OrbisCloudRiverCanvas(
                                             time: 0,
                                             dark: dark,
+                                            palette: cloudStyle.ink,
+                                            finish: cloudStyle.finish,
                                             moving: true,
                                             voiceDrift: voiceState.drift,
                                             voiceRipplePhase: voiceState.ripplePhase,
@@ -2735,16 +2747,23 @@ private struct OrbisAgentAuraWellModifier: ViewModifier {
                                             voiceEnergy: voiceState.energy
                                         )
                                         .clipShape(shape)
-                                        .opacity(0.55 + 0.45 * voiceState.energy)
+                                        .opacity((0.55 + 0.45 * voiceState.energy) * riverGain)
                                     } else {
-                                        OrbisCloudRiverCanvas(time: animate ? now : 0, dark: dark, moving: animate)
-                                            .clipShape(shape)
-                                            .opacity(voice ? (0.42 + 0.58 * min(1, max(0, Double(voiceLevel)))) : 1)
+                                        OrbisCloudRiverCanvas(
+                                            time: animate ? now * cloudStyle.speed : 0,
+                                            dark: dark,
+                                            palette: cloudStyle.ink,
+                                            finish: cloudStyle.finish,
+                                            moving: animate
+                                        )
+                                        .clipShape(shape)
+                                        .opacity((voice ? (0.42 + 0.58 * min(1, max(0, Double(voiceLevel)))) : 1) * riverGain)
                                     }
                                 }
                                 OrbisBottomGlazeCanvas(
                                     radius: radius,
                                     tint: resolvedTint,
+                                    palette: cloudStyle.ink,
                                     dark: dark,
                                     progress: glazeU,
                                     glazeOpacity: glazeOpacity,
@@ -2759,6 +2778,7 @@ private struct OrbisAgentAuraWellModifier: ViewModifier {
                                 OrbisBottomGlazeCanvas(
                                     radius: radius,
                                     tint: resolvedTint,
+                                    palette: cloudStyle.ink,
                                     dark: dark,
                                     progress: PorcelainMotion.glazeProgress(phase),
                                     glazeOpacity: PorcelainMotion.glazeFade(phase) * 0.74,

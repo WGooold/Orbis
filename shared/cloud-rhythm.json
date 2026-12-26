@@ -1,13 +1,38 @@
 {
-  "pigments": {
-    "thread": ["275C69", "B2CBC9"], "azure": ["5C8B92", "5C8B92"],
-    "gilt": ["B18950", "EFCB8B"], "foil": ["EFCB8B", "EFCB8B"],
-    "deep": ["112E45", "112E45"], "blue": ["275C69", "275C69"],
-    "pale": ["B2CBC9", "B2CBC9"], "snow": ["F9F6E8", "F9F6E8"],
-    "cut": ["AD874D", "AD874D"], "rim": ["FFDDA2", "FFDDA2"],
-    "iron": ["8F6E3E", "EFCB8B"], "porcelain": ["F3F6F3", "1D3037"],
-    "high": ["FFFFFF", "486065"], "sub": ["5C7074", "BACDD2"], "glint": ["FFF4C9", "FFF4C9"],
-    "light": ["FFFFFF", "FFFFFF"], "shadow": ["021A33", "021A33"]
+  "palettes": {
+    "gold": {
+      "thread": ["275C69", "B2CBC9"], "azure": ["5C8B92", "5C8B92"],
+      "gilt": ["B18950", "EFCB8B"], "foil": ["EFCB8B", "EFCB8B"],
+      "deep": ["112E45", "112E45"], "blue": ["275C69", "275C69"],
+      "pale": ["B2CBC9", "B2CBC9"], "snow": ["F9F6E8", "F9F6E8"],
+      "cut": ["AD874D", "AD874D"], "rim": ["FFDDA2", "FFDDA2"],
+      "iron": ["8F6E3E", "EFCB8B"], "porcelain": ["F3F6F3", "1D3037"],
+      "high": ["FFFFFF", "486065"], "sub": ["5C7074", "BACDD2"], "glint": ["FFF4C9", "FFF4C9"],
+      "light": ["FFFFFF", "FFFFFF"], "shadow": ["021A33", "021A33"],
+      "mist": ["B0C4C3", "355057"], "pearl": ["FFFFFC", "334C56"], "clothWash": ["D8E5E3", "2D474E"]
+    },
+    "china": {
+      "thread": ["3B6CAB", "C4D9EB"], "azure": ["739CCB", "739CCB"],
+      "gilt": ["547FB3", "D1E4FA"], "foil": ["D1E4FA", "D1E4FA"],
+      "deep": ["15396E", "15396E"], "blue": ["3B6CAB", "3B6CAB"],
+      "pale": ["C4D9EB", "C4D9EB"], "snow": ["F8FBFF", "F8FBFF"],
+      "cut": ["416DA1", "416DA1"], "rim": ["E3F2FF", "E3F2FF"],
+      "iron": ["3D689A", "D1E4FA"], "porcelain": ["EAF0F6", "1C2B40"],
+      "high": ["FFFFFF", "3A5271"], "sub": ["52647A", "BACDD2"], "glint": ["FFFFFF", "FFFFFF"],
+      "light": ["FFFFFF", "FFFFFF"], "shadow": ["021A33", "021A33"],
+      "mist": ["B5CBE2", "334B6B"], "pearl": ["FCFDFF", "31455F"], "clothWash": ["DAE7F2", "304765"]
+    },
+    "cinnabar": {
+      "thread": ["B94A32", "EFC1A5"], "azure": ["CF7964", "CF7964"],
+      "gilt": ["B37A42", "FFD591"], "foil": ["FFD591", "FFD591"],
+      "deep": ["752C24", "752C24"], "blue": ["B94A32", "B94A32"],
+      "pale": ["EFC1A5", "EFC1A5"], "snow": ["FFF8EA", "FFF8EA"],
+      "cut": ["A05E40", "A05E40"], "rim": ["FFDB98", "FFDB98"],
+      "iron": ["A05439", "FFD591"], "porcelain": ["F6EFE6", "352927"],
+      "high": ["FFFFFF", "826057"], "sub": ["745F54", "D6C6BC"], "glint": ["FFF2C0", "FFF2C0"],
+      "light": ["FFFFFF", "FFFFFF"], "shadow": ["021A33", "021A33"],
+      "mist": ["E4B8AA", "5B3E36"], "pearl": ["FFFAF2", "4A3A37"], "clothWash": ["F3DCCB", "563932"]
+    }
   },
   "stops": {
     "wash": [[0,"thread",0.72], [0.5,"azure",0.48], [1,"azure",0]],
@@ -151,6 +176,54 @@
     "carved": [
       {"motif": "relief", "edge": "high", "transform": [-18.1, 35.8, 1.19, 0.88, 2], "alpha": 0.47, "effect": "emboss"},
       {"motif": "relief", "edge": "sub", "transform": [-19, 34, 1.19, 0.88, 2], "alpha": 0.47}
+    ],
+    "lineRunning": [
+      {"motif": "relief", "edge": "high", "transform": [-14.1, -6.2, 1.08, 1.1, -2], "alpha": 1.0, "effect": "emboss"},
+      {"motif": "relief", "edge": "azure", "transform": [-15, -8, 1.08, 1.1, -2], "alpha": 1.0},
+      {"motif": "river", "edge": "gilt", "transform": [0, 0, 1, 1, 0], "effect": "trace"},
+      {"motif": "sparkA", "edge": "gilt", "transform": [0, 0, 1, 1, 0], "effect": "shine"},
+      {"motif": "sparkB", "edge": "gilt", "transform": [0, 0, 1, 1, 0], "effect": "shine"},
+      {"motif": "sparkC", "edge": "gilt", "transform": [0, 0, 1, 1, 0], "effect": "shine"}
+    ],
+    "lineWaiting": [
+      {"motif": "relief", "edge": "high", "transform": [1.9, 20.8, 1.0, 0.86, -11], "alpha": 1.0, "effect": "emboss"},
+      {"motif": "relief", "edge": "gilt", "transform": [1, 19, 1.0, 0.86, -11], "alpha": 1.0},
+      {"motif": "fleck", "edge": "gilt", "transform": [0, 0, 1, 1, 0]}
+    ],
+    "lineIdle": [
+      {"motif": "relief", "edge": "high", "transform": [-17.1, 6.8, 1.16, 1.07, 3], "alpha": 0.48, "effect": "emboss"},
+      {"motif": "relief", "edge": "sub", "transform": [-18, 5, 1.16, 1.07, 3], "alpha": 0.48}
+    ],
+    "reliefRunning": [
+      {"motif": "relief", "edge": "high", "transform": [-14.1, -6.2, 1.08, 1.1, -2], "alpha": 1.0, "effect": "emboss"},
+      {"motif": "relief", "edge": "sub", "transform": [-15, -8, 1.08, 1.1, -2], "alpha": 1.0}
+    ],
+    "reliefWaiting": [
+      {"motif": "relief", "edge": "high", "transform": [1.9, 20.8, 1.0, 0.86, -11], "alpha": 0.7, "effect": "emboss"},
+      {"motif": "relief", "edge": "sub", "transform": [1, 19, 1.0, 0.86, -11], "alpha": 0.7}
+    ],
+    "reliefIdle": [
+      {"motif": "relief", "edge": "high", "transform": [-17.1, 6.8, 1.16, 1.07, 3], "alpha": 0.7, "effect": "emboss"},
+      {"motif": "relief", "edge": "sub", "transform": [-18, 5, 1.16, 1.07, 3], "alpha": 0.7}
+    ],
+    "reliefCarved": [
+      {"motif": "relief", "edge": "high", "transform": [-18.1, 35.8, 1.19, 0.88, 2], "alpha": 0.7, "effect": "emboss"},
+      {"motif": "relief", "edge": "sub", "transform": [-19, 34, 1.19, 0.88, 2], "alpha": 0.7}
     ]
+  },
+  "ornaments": {
+    "roundelArm": {"width": 12.4, "path": "M-31 -36C-41 -37 -41 -23 -28 -23C-8 -23 -9 -47 9 -45C28 -43 27 -19 12 -19C1 -19 0 -32 9 -32C12 -32 14 -29 12 -27"},
+    "roundelSatellite": {"width": 8.4, "path": "M-8 -44C-3 -61 18 -69 28 -58C33 -52 26 -48 23 -52M-32 -42C-45 -48 -33 -61 -24 -55C-18 -50 -24 -45 -27 -49"},
+    "roundelFine": {"width": 1.55, "path": "M-20 -31Q-19 -41 -26 -42M-14 -41C-14 -58 -1 -56 1 -65M-31 -60C-22 -63 -13 -59 -8 -70M-25 -63Q-13 -63 -12 -70M29 -47Q38 -41 27 -26C31 -36 25 -41 20 -46M33 -46Q40 -44 34 -34"},
+    "roundelFill": {"width": 0, "path": "M-41 -29C-48 -43 -28 -37 -27 -46C-26 -37 -40 -42 -41 -29ZM-1 -20Q3 -15 11 -12Q0 -11 -1 -20ZM32 -50Q46 -47 35 -33Q43 -45 32 -50Z"},
+    "roundelCore": {"width": 2.25, "path": "M-10 9C-5 18 12 15 13 1C14 -13 -5 -17 -10 -6C-15 4 -4 12 4 6C11 0 2 -8 -3 -3C-6 0.4 -2 4 1 2M-14 -8Q-18 2 -10 8M2 -10C13 -5 10 11 -6 10"},
+    "knotBody": {"width": 0, "path": "M0 10C-9 0 -16 12 -26 5C-34 -1 -28 -12 -20 -9C-20 -16 -12 -20 -7 -18Q0 -25 7 -18C12 -20 20 -16 20 -9C28 -12 34 -1 26 5C16 12 9 0 0 10Z"},
+    "knotHook": {"width": 1.26, "path": "M0 7C-9 -3 -18 10 -25 2C-31 -6 -18 -10 -19 -3C-19 0 -23 0 -23 -2M-20 -9C-12 -8 -14 2 -21 2M-17 -10Q-15 -17 -8 -15Q-4 -14 0 -18M-14 -7C-12 -20 7 -10 -4 -5C-7 -4 -9 -8 -6 -8M0 4Q-4 0 -12 1Q-10 -5 -13 -8"},
+    "knotDiamond": {"width": 0, "path": "M-6 13Q-2 13 0 10Q2 13 6 13Q2 14 0 18Q-2 14 -6 13Z"}
+  },
+  "sealDust": {
+    "crown": {"box": [254, 36, 95, 36], "count": 17, "seed": 68, "scale": 1.2},
+    "hemA": {"box": [107, 28, 135, 71], "count": 32, "seed": 222, "scale": 1.2},
+    "hemB": {"box": [262, 22, 90, 89], "count": 20, "seed": 428, "scale": 1.2}
   }
 }

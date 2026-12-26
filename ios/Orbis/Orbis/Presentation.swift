@@ -905,6 +905,7 @@ enum OrbisChatPreferences {
     @Published private(set) var appearance = ""
     @Published private(set) var colorMode = ""
     @Published private(set) var showToolOutput = OrbisChatPreferences.showToolOutput()
+    @Published private(set) var cloudStyle = CloudStyleSettings.load()
     private var observer: NSObjectProtocol?
     private init() {
         reload()
@@ -918,13 +919,24 @@ enum OrbisChatPreferences {
         OrbisChatPreferences.setShowToolOutput(enabled)
         if showToolOutput != enabled { showToolOutput = enabled }
     }
+    func updateCloudStyle(_ transform: (CloudStyleSettings) -> CloudStyleSettings) {
+        let next = transform(cloudStyle).normalized()
+        next.save()
+        if cloudStyle != next { cloudStyle = next }
+    }
+    func resetCloudStyle() {
+        CloudStyleSettings.defaults.save()
+        if cloudStyle != CloudStyleSettings.defaults { cloudStyle = CloudStyleSettings.defaults }
+    }
     private func reload() {
         let appearance = UserDefaults.standard.string(forKey: "orbis.appearance") ?? OrbisAppearance.mist.rawValue
         let colorMode = UserDefaults.standard.string(forKey: "orbis.colorMode") ?? "system"
         let showToolOutput = OrbisChatPreferences.showToolOutput()
+        let cloudStyle = CloudStyleSettings.load()
         if appearance != self.appearance { self.appearance = appearance }
         if colorMode != self.colorMode { self.colorMode = colorMode }
         if showToolOutput != self.showToolOutput { self.showToolOutput = showToolOutput }
+        if cloudStyle != self.cloudStyle { self.cloudStyle = cloudStyle }
     }
 }
 

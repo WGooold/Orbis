@@ -1528,7 +1528,8 @@ internal fun Modifier.orbisAgentAuraWell(
     voice: Boolean = false,
     focused: Boolean = false,
 ): Modifier {
-    val motion = cloudMotionEnabled()
+    val cloudStyle = LocalCloudStyle.current
+    val motion = cloudMotionEnabled() && cloudStyle.animated
     val dark = LocalOrbisDarkTheme.current
     val opacity = animateFloatAsState(if (active) 1f else 0f,
         tween(if (motion) CloudFeedback.handoffMs else 0), label = "ink-handoff")
@@ -1539,11 +1540,12 @@ internal fun Modifier.orbisAgentAuraWell(
     }
     if (!visible) return this
     // Share a single 30fps clock (48s = lcm(16s river, 12s sheen, 4.8s bottom-lip glaze)).
-    val sharedClock = if (motion && !voice && (active || opacity.value > 0f)) rememberCloudWind(period = 48f, fps = 30f) else null
+    val sharedClock = if (motion && !voice && (active || opacity.value > 0f)) rememberCloudWind(period = 48f, fps = 30f, speed = cloudStyle.speed) else null
     val river = rememberCloudRiver(flowing = !voice && (active || opacity.value > 0f), sharedTime = sharedClock)
     val voiceRiver = if (voice) rememberVoiceCloudRiver() else null
     val voiceEnvelope = remember(voice) { if (voice) VoiceCloudEnvelope() else null }
     val latestVoiceLevel = androidx.compose.runtime.rememberUpdatedState(voiceLevel)
+    val latestSpeed = androidx.compose.runtime.rememberUpdatedState(cloudStyle.speed)
     val voiceTick = remember(voice) { androidx.compose.runtime.mutableLongStateOf(0L) }
     androidx.compose.runtime.LaunchedEffect(voice, active, motion) {
         if (!voice || !active || !motion) {
@@ -1557,7 +1559,7 @@ internal fun Modifier.orbisAgentAuraWell(
                 if (lastNs == 0L) {
                     lastNs = nowNs
                     lastPublishNs = nowNs
-                    voiceEnvelope?.step(latestVoiceLevel.value, 1f / 30f)
+                    voiceEnvelope?.step(latestVoiceLevel.value, 1f / 30f, latestSpeed.value)
                     voiceTick.longValue = nowNs
                     return@withFrameNanos
                 }
@@ -1565,13 +1567,15 @@ internal fun Modifier.orbisAgentAuraWell(
                     val dt = ((nowNs - lastNs) / 1_000_000_000.0).toFloat()
                     lastNs = nowNs
                     lastPublishNs = nowNs
-                    voiceEnvelope?.step(latestVoiceLevel.value, dt)
+                    voiceEnvelope?.step(latestVoiceLevel.value, dt, latestSpeed.value)
                     voiceTick.longValue = nowNs
                 }
             }
         }
     }
     val baseTintAlpha = OrbisVitalityTokens.AuraInnerTintAlpha
+    val showsRiver = cloudStyle.showsForeground
+    val riverGain = minOf(1.35f, cloudStyle.foregroundOpacity / 0.62f)
     return drawWithCache {
         val corner = shapeCornerPx(shape, size, this)
         val bodyPath = Path().apply {
@@ -1591,7 +1595,7 @@ internal fun Modifier.orbisAgentAuraWell(
             }
         }
         val rimMaskPath = Path().apply {
-            op(bodyPath, innerPath, androidx.compose.ui.graphics.PathOperation.Difference)
+            op(bodyPath, innerPath, PathOperation.Difference)
         }
         val tintHeight = minOf(size.height * 0.55f, maxOf(16.dp.toPx(), corner * 0.95f))
         val tintTop = (size.height - tintHeight).coerceAtLeast(0f)
@@ -1603,7 +1607,7 @@ internal fun Modifier.orbisAgentAuraWell(
         )
         val rx = maxOf(48.dp.toPx(), size.width * 0.34f)
         val ry = maxOf(14.dp.toPx(), minOf(size.height * 0.62f, corner * 1.15f + 6.dp.toPx()))
-        val peak = if (dark) CloudCards.glint.second.copy(alpha = 0.76f) else Color.White.copy(alpha = 0.88f)
+        val peak = if (dark) CloudCards.color(CloudDye.Glint, cloudStyle.ink, dark = true).copy(alpha = 0.76f) else Color.White.copy(alpha = 0.88f)
         val glazeBrush = Brush.radialGradient(
             0f to peak,
             0.42f to tint.copy(alpha = if (dark) 0.52f else 0.46f),
@@ -1640,11 +1644,13 @@ internal fun Modifier.orbisAgentAuraWell(
                     else -> baseTintAlpha * (0.68f + 0.32f * (0.5f + 0.5f * kotlin.math.sin((rawTime * Math.PI * 2.0 / 4.2).toFloat())))
                 }
                 clipPath(bodyPath) {
-                    if (voice && voiceRiver != null && voiceEnvelope != null) {
-                        val voiceGain = if (motion) 0.55f + 0.45f * voiceEnvelope.energy else 0.42f + 0.58f * latestVoiceLevel.value.coerceIn(0f, 1f)
-                        voiceRiver(voiceEnvelope, alpha * voiceGain, motion)
-                    } else {
-                        river(alpha)
+                    if (showsRiver) {
+                        if (voice && voiceRiver != null && voiceEnvelope != null) {
+                            val voiceGain = if (motion) 0.55f + 0.45f * voiceEnvelope.energy else 0.42f + 0.58f * latestVoiceLevel.value.coerceIn(0f, 1f)
+                            voiceRiver(voiceEnvelope, alpha * voiceGain * riverGain, motion)
+                        } else {
+                            river(alpha * riverGain)
+                        }
                     }
                     if (bottomTintAlpha > 0.002f) {
                         drawRect(

@@ -2,6 +2,7 @@
 import SwiftUI
 
 enum CloudInk: Int { case wash, ink, tip, gold, haze, thread, foil, shade, tracer }
+enum CloudDye: Int { case thread, azure, gilt, foil, deep, blue, pale, snow, cut, rim, iron, porcelain, high, sub, glint, mist, pearl, clothWash }
 
 enum CloudArtwork {
     static let period: CGFloat = 16
@@ -35,7 +36,7 @@ enum CloudArtwork {
     static let sheenDuration: CGFloat = 12
     static let glazeDuration: CGFloat = 4.8
     static let glazeWakeMs: Int = 780
-    static let day: [Gradient] = [
+    private static let goldDay: [Gradient] = [
         Gradient(stops: [.init(color: Color(hex: 0x275C69).opacity(0.72), location: 0), .init(color: Color(hex: 0x5C8B92).opacity(0.48), location: 0.5), .init(color: Color(hex: 0x5C8B92).opacity(0), location: 1)]),
         Gradient(stops: [.init(color: Color(hex: 0x5C8B92).opacity(0.12), location: 0), .init(color: Color(hex: 0x275C69).opacity(1), location: 0.29), .init(color: Color(hex: 0x5C8B92).opacity(0.8), location: 0.6), .init(color: Color(hex: 0x5C8B92).opacity(0), location: 1)]),
         Gradient(stops: [.init(color: Color(hex: 0x5C8B92).opacity(0), location: 0), .init(color: Color(hex: 0x5C8B92).opacity(0.86), location: 0.5), .init(color: Color(hex: 0x275C69).opacity(1), location: 1)]),
@@ -46,7 +47,18 @@ enum CloudArtwork {
         Gradient(stops: [.init(color: Color(hex: 0xFFFFFF).opacity(0.22), location: 0), .init(color: Color(hex: 0xFFFFFF).opacity(0), location: 0.38), .init(color: Color(hex: 0x021A33).opacity(0.18), location: 0.9)]),
         Gradient(stops: [.init(color: Color(hex: 0xB18950).opacity(1), location: 0), .init(color: Color(hex: 0xFFF4C9).opacity(1), location: 0.32), .init(color: Color(hex: 0xEFCB8B).opacity(1), location: 0.68), .init(color: Color(hex: 0xB18950).opacity(1), location: 1)]),
     ]
-    static let night: [Gradient] = [
+    private static let goldReliefDay: [Gradient] = [
+        Gradient(stops: [.init(color: Color(hex: 0x5C7074).opacity(0.72), location: 0), .init(color: Color(hex: 0x5C7074).opacity(0.48), location: 0.5), .init(color: Color(hex: 0x5C7074).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x5C7074).opacity(0.12), location: 0), .init(color: Color(hex: 0x5C7074).opacity(1), location: 0.29), .init(color: Color(hex: 0x5C7074).opacity(0.8), location: 0.6), .init(color: Color(hex: 0x5C7074).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x5C7074).opacity(0), location: 0), .init(color: Color(hex: 0x5C7074).opacity(0.86), location: 0.5), .init(color: Color(hex: 0x5C7074).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x5C7074).opacity(0), location: 0), .init(color: Color(hex: 0x5C7074).opacity(1), location: 0.34), .init(color: Color(hex: 0x5C7074).opacity(0.88), location: 0.68), .init(color: Color(hex: 0x5C7074).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x5C7074).opacity(0.39), location: 0), .init(color: Color(hex: 0x5C7074).opacity(0.2), location: 0.58), .init(color: Color(hex: 0x5C7074).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x5C7074).opacity(1), location: 0), .init(color: Color(hex: 0x5C7074).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x5C7074).opacity(1), location: 0), .init(color: Color(hex: 0x5C7074).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xFFFFFF).opacity(0.22), location: 0), .init(color: Color(hex: 0xFFFFFF).opacity(0), location: 0.38), .init(color: Color(hex: 0x021A33).opacity(0.18), location: 0.9)]),
+        Gradient(stops: [.init(color: Color(hex: 0x5C7074).opacity(1), location: 0), .init(color: Color(hex: 0x5C7074).opacity(1), location: 0.32), .init(color: Color(hex: 0x5C7074).opacity(1), location: 0.68), .init(color: Color(hex: 0x5C7074).opacity(1), location: 1)]),
+    ]
+    private static let goldNight: [Gradient] = [
         Gradient(stops: [.init(color: Color(hex: 0xB2CBC9).opacity(0.72), location: 0), .init(color: Color(hex: 0x5C8B92).opacity(0.48), location: 0.5), .init(color: Color(hex: 0x5C8B92).opacity(0), location: 1)]),
         Gradient(stops: [.init(color: Color(hex: 0x5C8B92).opacity(0.12), location: 0), .init(color: Color(hex: 0xB2CBC9).opacity(1), location: 0.29), .init(color: Color(hex: 0x5C8B92).opacity(0.8), location: 0.6), .init(color: Color(hex: 0x5C8B92).opacity(0), location: 1)]),
         Gradient(stops: [.init(color: Color(hex: 0x5C8B92).opacity(0), location: 0), .init(color: Color(hex: 0x5C8B92).opacity(0.86), location: 0.5), .init(color: Color(hex: 0xB2CBC9).opacity(1), location: 1)]),
@@ -57,6 +69,115 @@ enum CloudArtwork {
         Gradient(stops: [.init(color: Color(hex: 0xFFFFFF).opacity(0.22), location: 0), .init(color: Color(hex: 0xFFFFFF).opacity(0), location: 0.38), .init(color: Color(hex: 0x021A33).opacity(0.18), location: 0.9)]),
         Gradient(stops: [.init(color: Color(hex: 0xFFDF99).opacity(1), location: 0), .init(color: Color(hex: 0xFFFFDD).opacity(1), location: 0.32), .init(color: Color(hex: 0xFFDF99).opacity(1), location: 0.68), .init(color: Color(hex: 0xFFDF99).opacity(1), location: 1)]),
     ]
+    private static let goldReliefNight: [Gradient] = [
+        Gradient(stops: [.init(color: Color(hex: 0xBACDD2).opacity(0.72), location: 0), .init(color: Color(hex: 0xBACDD2).opacity(0.48), location: 0.5), .init(color: Color(hex: 0xBACDD2).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xBACDD2).opacity(0.12), location: 0), .init(color: Color(hex: 0xBACDD2).opacity(1), location: 0.29), .init(color: Color(hex: 0xBACDD2).opacity(0.8), location: 0.6), .init(color: Color(hex: 0xBACDD2).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xBACDD2).opacity(0), location: 0), .init(color: Color(hex: 0xBACDD2).opacity(0.86), location: 0.5), .init(color: Color(hex: 0xBACDD2).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xBACDD2).opacity(0), location: 0), .init(color: Color(hex: 0xBACDD2).opacity(1), location: 0.34), .init(color: Color(hex: 0xBACDD2).opacity(0.88), location: 0.68), .init(color: Color(hex: 0xBACDD2).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xBACDD2).opacity(0.39), location: 0), .init(color: Color(hex: 0xBACDD2).opacity(0.2), location: 0.58), .init(color: Color(hex: 0xBACDD2).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xBACDD2).opacity(1), location: 0), .init(color: Color(hex: 0xBACDD2).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xBACDD2).opacity(1), location: 0), .init(color: Color(hex: 0xBACDD2).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xFFFFFF).opacity(0.22), location: 0), .init(color: Color(hex: 0xFFFFFF).opacity(0), location: 0.38), .init(color: Color(hex: 0x021A33).opacity(0.18), location: 0.9)]),
+        Gradient(stops: [.init(color: Color(hex: 0xBACDD2).opacity(1), location: 0), .init(color: Color(hex: 0xBACDD2).opacity(1), location: 0.32), .init(color: Color(hex: 0xBACDD2).opacity(1), location: 0.68), .init(color: Color(hex: 0xBACDD2).opacity(1), location: 1)]),
+    ]
+    private static let chinaDay: [Gradient] = [
+        Gradient(stops: [.init(color: Color(hex: 0x3B6CAB).opacity(0.72), location: 0), .init(color: Color(hex: 0x739CCB).opacity(0.48), location: 0.5), .init(color: Color(hex: 0x739CCB).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x739CCB).opacity(0.12), location: 0), .init(color: Color(hex: 0x3B6CAB).opacity(1), location: 0.29), .init(color: Color(hex: 0x739CCB).opacity(0.8), location: 0.6), .init(color: Color(hex: 0x739CCB).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x739CCB).opacity(0), location: 0), .init(color: Color(hex: 0x739CCB).opacity(0.86), location: 0.5), .init(color: Color(hex: 0x3B6CAB).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x547FB3).opacity(0), location: 0), .init(color: Color(hex: 0x547FB3).opacity(1), location: 0.34), .init(color: Color(hex: 0x547FB3).opacity(0.88), location: 0.68), .init(color: Color(hex: 0x547FB3).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x3B6CAB).opacity(0.39), location: 0), .init(color: Color(hex: 0x739CCB).opacity(0.2), location: 0.58), .init(color: Color(hex: 0x739CCB).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x3B6CAB).opacity(1), location: 0), .init(color: Color(hex: 0x3B6CAB).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xD1E4FA).opacity(1), location: 0), .init(color: Color(hex: 0xD1E4FA).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xFFFFFF).opacity(0.22), location: 0), .init(color: Color(hex: 0xFFFFFF).opacity(0), location: 0.38), .init(color: Color(hex: 0x021A33).opacity(0.18), location: 0.9)]),
+        Gradient(stops: [.init(color: Color(hex: 0x547FB3).opacity(1), location: 0), .init(color: Color(hex: 0xFFFFFF).opacity(1), location: 0.32), .init(color: Color(hex: 0xD1E4FA).opacity(1), location: 0.68), .init(color: Color(hex: 0x547FB3).opacity(1), location: 1)]),
+    ]
+    private static let chinaReliefDay: [Gradient] = [
+        Gradient(stops: [.init(color: Color(hex: 0x52647A).opacity(0.72), location: 0), .init(color: Color(hex: 0x52647A).opacity(0.48), location: 0.5), .init(color: Color(hex: 0x52647A).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x52647A).opacity(0.12), location: 0), .init(color: Color(hex: 0x52647A).opacity(1), location: 0.29), .init(color: Color(hex: 0x52647A).opacity(0.8), location: 0.6), .init(color: Color(hex: 0x52647A).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x52647A).opacity(0), location: 0), .init(color: Color(hex: 0x52647A).opacity(0.86), location: 0.5), .init(color: Color(hex: 0x52647A).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x52647A).opacity(0), location: 0), .init(color: Color(hex: 0x52647A).opacity(1), location: 0.34), .init(color: Color(hex: 0x52647A).opacity(0.88), location: 0.68), .init(color: Color(hex: 0x52647A).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x52647A).opacity(0.39), location: 0), .init(color: Color(hex: 0x52647A).opacity(0.2), location: 0.58), .init(color: Color(hex: 0x52647A).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x52647A).opacity(1), location: 0), .init(color: Color(hex: 0x52647A).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x52647A).opacity(1), location: 0), .init(color: Color(hex: 0x52647A).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xFFFFFF).opacity(0.22), location: 0), .init(color: Color(hex: 0xFFFFFF).opacity(0), location: 0.38), .init(color: Color(hex: 0x021A33).opacity(0.18), location: 0.9)]),
+        Gradient(stops: [.init(color: Color(hex: 0x52647A).opacity(1), location: 0), .init(color: Color(hex: 0x52647A).opacity(1), location: 0.32), .init(color: Color(hex: 0x52647A).opacity(1), location: 0.68), .init(color: Color(hex: 0x52647A).opacity(1), location: 1)]),
+    ]
+    private static let chinaNight: [Gradient] = [
+        Gradient(stops: [.init(color: Color(hex: 0xC4D9EB).opacity(0.72), location: 0), .init(color: Color(hex: 0x739CCB).opacity(0.48), location: 0.5), .init(color: Color(hex: 0x739CCB).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x739CCB).opacity(0.12), location: 0), .init(color: Color(hex: 0xC4D9EB).opacity(1), location: 0.29), .init(color: Color(hex: 0x739CCB).opacity(0.8), location: 0.6), .init(color: Color(hex: 0x739CCB).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x739CCB).opacity(0), location: 0), .init(color: Color(hex: 0x739CCB).opacity(0.86), location: 0.5), .init(color: Color(hex: 0xC4D9EB).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xD1E4FA).opacity(0), location: 0), .init(color: Color(hex: 0xD1E4FA).opacity(1), location: 0.34), .init(color: Color(hex: 0xD1E4FA).opacity(0.88), location: 0.68), .init(color: Color(hex: 0xD1E4FA).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xC4D9EB).opacity(0.39), location: 0), .init(color: Color(hex: 0x739CCB).opacity(0.2), location: 0.58), .init(color: Color(hex: 0x739CCB).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xC4D9EB).opacity(1), location: 0), .init(color: Color(hex: 0xC4D9EB).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xD1E4FA).opacity(1), location: 0), .init(color: Color(hex: 0xD1E4FA).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xFFFFFF).opacity(0.22), location: 0), .init(color: Color(hex: 0xFFFFFF).opacity(0), location: 0.38), .init(color: Color(hex: 0x021A33).opacity(0.18), location: 0.9)]),
+        Gradient(stops: [.init(color: Color(hex: 0xE6FBFF).opacity(1), location: 0), .init(color: Color(hex: 0xFFFFFF).opacity(1), location: 0.32), .init(color: Color(hex: 0xE6FBFF).opacity(1), location: 0.68), .init(color: Color(hex: 0xE6FBFF).opacity(1), location: 1)]),
+    ]
+    private static let chinaReliefNight: [Gradient] = [
+        Gradient(stops: [.init(color: Color(hex: 0xBACDD2).opacity(0.72), location: 0), .init(color: Color(hex: 0xBACDD2).opacity(0.48), location: 0.5), .init(color: Color(hex: 0xBACDD2).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xBACDD2).opacity(0.12), location: 0), .init(color: Color(hex: 0xBACDD2).opacity(1), location: 0.29), .init(color: Color(hex: 0xBACDD2).opacity(0.8), location: 0.6), .init(color: Color(hex: 0xBACDD2).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xBACDD2).opacity(0), location: 0), .init(color: Color(hex: 0xBACDD2).opacity(0.86), location: 0.5), .init(color: Color(hex: 0xBACDD2).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xBACDD2).opacity(0), location: 0), .init(color: Color(hex: 0xBACDD2).opacity(1), location: 0.34), .init(color: Color(hex: 0xBACDD2).opacity(0.88), location: 0.68), .init(color: Color(hex: 0xBACDD2).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xBACDD2).opacity(0.39), location: 0), .init(color: Color(hex: 0xBACDD2).opacity(0.2), location: 0.58), .init(color: Color(hex: 0xBACDD2).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xBACDD2).opacity(1), location: 0), .init(color: Color(hex: 0xBACDD2).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xBACDD2).opacity(1), location: 0), .init(color: Color(hex: 0xBACDD2).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xFFFFFF).opacity(0.22), location: 0), .init(color: Color(hex: 0xFFFFFF).opacity(0), location: 0.38), .init(color: Color(hex: 0x021A33).opacity(0.18), location: 0.9)]),
+        Gradient(stops: [.init(color: Color(hex: 0xBACDD2).opacity(1), location: 0), .init(color: Color(hex: 0xBACDD2).opacity(1), location: 0.32), .init(color: Color(hex: 0xBACDD2).opacity(1), location: 0.68), .init(color: Color(hex: 0xBACDD2).opacity(1), location: 1)]),
+    ]
+    private static let cinnabarDay: [Gradient] = [
+        Gradient(stops: [.init(color: Color(hex: 0xB94A32).opacity(0.72), location: 0), .init(color: Color(hex: 0xCF7964).opacity(0.48), location: 0.5), .init(color: Color(hex: 0xCF7964).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xCF7964).opacity(0.12), location: 0), .init(color: Color(hex: 0xB94A32).opacity(1), location: 0.29), .init(color: Color(hex: 0xCF7964).opacity(0.8), location: 0.6), .init(color: Color(hex: 0xCF7964).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xCF7964).opacity(0), location: 0), .init(color: Color(hex: 0xCF7964).opacity(0.86), location: 0.5), .init(color: Color(hex: 0xB94A32).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xB37A42).opacity(0), location: 0), .init(color: Color(hex: 0xB37A42).opacity(1), location: 0.34), .init(color: Color(hex: 0xB37A42).opacity(0.88), location: 0.68), .init(color: Color(hex: 0xB37A42).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xB94A32).opacity(0.39), location: 0), .init(color: Color(hex: 0xCF7964).opacity(0.2), location: 0.58), .init(color: Color(hex: 0xCF7964).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xB94A32).opacity(1), location: 0), .init(color: Color(hex: 0xB94A32).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xFFD591).opacity(1), location: 0), .init(color: Color(hex: 0xFFD591).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xFFFFFF).opacity(0.22), location: 0), .init(color: Color(hex: 0xFFFFFF).opacity(0), location: 0.38), .init(color: Color(hex: 0x021A33).opacity(0.18), location: 0.9)]),
+        Gradient(stops: [.init(color: Color(hex: 0xB37A42).opacity(1), location: 0), .init(color: Color(hex: 0xFFF2C0).opacity(1), location: 0.32), .init(color: Color(hex: 0xFFD591).opacity(1), location: 0.68), .init(color: Color(hex: 0xB37A42).opacity(1), location: 1)]),
+    ]
+    private static let cinnabarReliefDay: [Gradient] = [
+        Gradient(stops: [.init(color: Color(hex: 0x745F54).opacity(0.72), location: 0), .init(color: Color(hex: 0x745F54).opacity(0.48), location: 0.5), .init(color: Color(hex: 0x745F54).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x745F54).opacity(0.12), location: 0), .init(color: Color(hex: 0x745F54).opacity(1), location: 0.29), .init(color: Color(hex: 0x745F54).opacity(0.8), location: 0.6), .init(color: Color(hex: 0x745F54).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x745F54).opacity(0), location: 0), .init(color: Color(hex: 0x745F54).opacity(0.86), location: 0.5), .init(color: Color(hex: 0x745F54).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x745F54).opacity(0), location: 0), .init(color: Color(hex: 0x745F54).opacity(1), location: 0.34), .init(color: Color(hex: 0x745F54).opacity(0.88), location: 0.68), .init(color: Color(hex: 0x745F54).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x745F54).opacity(0.39), location: 0), .init(color: Color(hex: 0x745F54).opacity(0.2), location: 0.58), .init(color: Color(hex: 0x745F54).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x745F54).opacity(1), location: 0), .init(color: Color(hex: 0x745F54).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0x745F54).opacity(1), location: 0), .init(color: Color(hex: 0x745F54).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xFFFFFF).opacity(0.22), location: 0), .init(color: Color(hex: 0xFFFFFF).opacity(0), location: 0.38), .init(color: Color(hex: 0x021A33).opacity(0.18), location: 0.9)]),
+        Gradient(stops: [.init(color: Color(hex: 0x745F54).opacity(1), location: 0), .init(color: Color(hex: 0x745F54).opacity(1), location: 0.32), .init(color: Color(hex: 0x745F54).opacity(1), location: 0.68), .init(color: Color(hex: 0x745F54).opacity(1), location: 1)]),
+    ]
+    private static let cinnabarNight: [Gradient] = [
+        Gradient(stops: [.init(color: Color(hex: 0xEFC1A5).opacity(0.72), location: 0), .init(color: Color(hex: 0xCF7964).opacity(0.48), location: 0.5), .init(color: Color(hex: 0xCF7964).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xCF7964).opacity(0.12), location: 0), .init(color: Color(hex: 0xEFC1A5).opacity(1), location: 0.29), .init(color: Color(hex: 0xCF7964).opacity(0.8), location: 0.6), .init(color: Color(hex: 0xCF7964).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xCF7964).opacity(0), location: 0), .init(color: Color(hex: 0xCF7964).opacity(0.86), location: 0.5), .init(color: Color(hex: 0xEFC1A5).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xFFD591).opacity(0), location: 0), .init(color: Color(hex: 0xFFD591).opacity(1), location: 0.34), .init(color: Color(hex: 0xFFD591).opacity(0.88), location: 0.68), .init(color: Color(hex: 0xFFD591).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xEFC1A5).opacity(0.39), location: 0), .init(color: Color(hex: 0xCF7964).opacity(0.2), location: 0.58), .init(color: Color(hex: 0xCF7964).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xEFC1A5).opacity(1), location: 0), .init(color: Color(hex: 0xEFC1A5).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xFFD591).opacity(1), location: 0), .init(color: Color(hex: 0xFFD591).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xFFFFFF).opacity(0.22), location: 0), .init(color: Color(hex: 0xFFFFFF).opacity(0), location: 0.38), .init(color: Color(hex: 0x021A33).opacity(0.18), location: 0.9)]),
+        Gradient(stops: [.init(color: Color(hex: 0xFFEAA0).opacity(1), location: 0), .init(color: Color(hex: 0xFFFFD3).opacity(1), location: 0.32), .init(color: Color(hex: 0xFFEAA0).opacity(1), location: 0.68), .init(color: Color(hex: 0xFFEAA0).opacity(1), location: 1)]),
+    ]
+    private static let cinnabarReliefNight: [Gradient] = [
+        Gradient(stops: [.init(color: Color(hex: 0xD6C6BC).opacity(0.72), location: 0), .init(color: Color(hex: 0xD6C6BC).opacity(0.48), location: 0.5), .init(color: Color(hex: 0xD6C6BC).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xD6C6BC).opacity(0.12), location: 0), .init(color: Color(hex: 0xD6C6BC).opacity(1), location: 0.29), .init(color: Color(hex: 0xD6C6BC).opacity(0.8), location: 0.6), .init(color: Color(hex: 0xD6C6BC).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xD6C6BC).opacity(0), location: 0), .init(color: Color(hex: 0xD6C6BC).opacity(0.86), location: 0.5), .init(color: Color(hex: 0xD6C6BC).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xD6C6BC).opacity(0), location: 0), .init(color: Color(hex: 0xD6C6BC).opacity(1), location: 0.34), .init(color: Color(hex: 0xD6C6BC).opacity(0.88), location: 0.68), .init(color: Color(hex: 0xD6C6BC).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xD6C6BC).opacity(0.39), location: 0), .init(color: Color(hex: 0xD6C6BC).opacity(0.2), location: 0.58), .init(color: Color(hex: 0xD6C6BC).opacity(0), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xD6C6BC).opacity(1), location: 0), .init(color: Color(hex: 0xD6C6BC).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xD6C6BC).opacity(1), location: 0), .init(color: Color(hex: 0xD6C6BC).opacity(1), location: 1)]),
+        Gradient(stops: [.init(color: Color(hex: 0xFFFFFF).opacity(0.22), location: 0), .init(color: Color(hex: 0xFFFFFF).opacity(0), location: 0.38), .init(color: Color(hex: 0x021A33).opacity(0.18), location: 0.9)]),
+        Gradient(stops: [.init(color: Color(hex: 0xD6C6BC).opacity(1), location: 0), .init(color: Color(hex: 0xD6C6BC).opacity(1), location: 0.32), .init(color: Color(hex: 0xD6C6BC).opacity(1), location: 0.68), .init(color: Color(hex: 0xD6C6BC).opacity(1), location: 1)]),
+    ]
+    static let day: [Gradient] = goldDay
+    static let night: [Gradient] = goldNight
+    static func ramps(palette: CloudPalette, finish: CloudFinish = .paint, dark: Bool) -> [Gradient] {
+        let relief = finish == .relief
+        switch palette {
+        case .gold: return relief ? (dark ? goldReliefNight : goldReliefDay) : (dark ? goldNight : goldDay)
+        case .china: return relief ? (dark ? chinaReliefNight : chinaReliefDay) : (dark ? chinaNight : chinaDay)
+        case .cinnabar: return relief ? (dark ? cinnabarReliefNight : cinnabarReliefDay) : (dark ? cinnabarNight : cinnabarDay)
+        }
+    }
     static let ripple: [CGFloat] = [1.2912, 2.2506, 3.0911, 3.7898, 4.3317, 4.7111, 4.931, 5.0026, 4.9438, 4.7779, 4.5316, 4.2328, 3.9088, 3.5837, 3.2775, 3.0044, 2.7717, 2.5799, 2.4229, 2.2884, 2.1596, 2.0162, 1.8371, 1.6014, 1.2912, 0.8931, 0.3994, -0.1901, -0.8683, -1.62, -2.4229, -3.2483, -4.0629, -4.8305, -5.514, -6.0782, -6.4912, -6.7273, -6.7681, -6.604, -6.235, -5.671, -4.931, -4.0427, -3.0404, -1.9637, -0.8546, 0.2439]
     static let finial = [
         CloudStroke(.foil, 1, 0, 0, [127, 11, 136, 11, 143, 18, 143, 27, 143, 36, 136, 43, 127, 43, 118, 43, 111, 36, 111, 27, 111, 18, 118, 11, 127, 11]),
@@ -144,20 +265,22 @@ enum CloudCards {
     static let shineLeadB: Double = 2.3
     static let shineLeadC: Double = 4.1
     static let cycle: Double = 336
-    static let azure = (day: Color(hex: 0x5C8B92), night: Color(hex: 0x6599A1))
-    static let blue = (day: Color(hex: 0x275C69), night: Color(hex: 0x2B6574))
-    static let cut = (day: Color(hex: 0xAD874D), night: Color(hex: 0xBE9455))
-    static let deep = (day: Color(hex: 0x112E45), night: Color(hex: 0x13334C))
-    static let foil = (day: Color(hex: 0xEFCB8B), night: Color(hex: 0xFFDF99))
-    static let gilt = (day: Color(hex: 0xB18950), night: Color(hex: 0xFFDF99))
-    static let glint = (day: Color(hex: 0xFFF4C9), night: Color(hex: 0xFFFFDD))
-    static let high = (day: Color(hex: 0xFFFFFF), night: Color(hex: 0x4F6A6F))
-    static let iron = (day: Color(hex: 0x8F6E3E), night: Color(hex: 0xFFDF99))
-    static let pale = (day: Color(hex: 0xB2CBC9), night: Color(hex: 0xC4DFDD))
-    static let porcelain = (day: Color(hex: 0xF3F6F3), night: Color(hex: 0x20353D))
+    private static let goldDyesDay: [Color] = [Color(hex: 0x275C69), Color(hex: 0x5C8B92), Color(hex: 0xB18950), Color(hex: 0xEFCB8B), Color(hex: 0x112E45), Color(hex: 0x275C69), Color(hex: 0xB2CBC9), Color(hex: 0xF9F6E8), Color(hex: 0xAD874D), Color(hex: 0xFFDDA2), Color(hex: 0x8F6E3E), Color(hex: 0xF3F6F3), Color(hex: 0xFFFFFF), Color(hex: 0x5C7074), Color(hex: 0xFFF4C9), Color(hex: 0xB0C4C3), Color(hex: 0xFFFFFC), Color(hex: 0xD8E5E3)]
+    private static let goldDyesNight: [Color] = [Color(hex: 0xC4DFDD), Color(hex: 0x6599A1), Color(hex: 0xFFDF99), Color(hex: 0xFFDF99), Color(hex: 0x13334C), Color(hex: 0x2B6574), Color(hex: 0xC4DFDD), Color(hex: 0xFFFFFF), Color(hex: 0xBE9455), Color(hex: 0xFFF3B2), Color(hex: 0xFFDF99), Color(hex: 0x1D3037), Color(hex: 0x4F6A6F), Color(hex: 0xCDE2E7), Color(hex: 0xFFFFDD), Color(hex: 0x355057), Color(hex: 0x334C56), Color(hex: 0x2D474E)]
+    private static let chinaDyesDay: [Color] = [Color(hex: 0x3B6CAB), Color(hex: 0x739CCB), Color(hex: 0x547FB3), Color(hex: 0xD1E4FA), Color(hex: 0x15396E), Color(hex: 0x3B6CAB), Color(hex: 0xC4D9EB), Color(hex: 0xF8FBFF), Color(hex: 0x416DA1), Color(hex: 0xE3F2FF), Color(hex: 0x3D689A), Color(hex: 0xEAF0F6), Color(hex: 0xFFFFFF), Color(hex: 0x52647A), Color(hex: 0xFFFFFF), Color(hex: 0xB5CBE2), Color(hex: 0xFCFDFF), Color(hex: 0xDAE7F2)]
+    private static let chinaDyesNight: [Color] = [Color(hex: 0xD8EFFF), Color(hex: 0x7FACDF), Color(hex: 0xE6FBFF), Color(hex: 0xE6FBFF), Color(hex: 0x173F79), Color(hex: 0x4177BC), Color(hex: 0xD8EFFF), Color(hex: 0xFFFFFF), Color(hex: 0x4878B1), Color(hex: 0xFAFFFF), Color(hex: 0xE6FBFF), Color(hex: 0x1C2B40), Color(hex: 0x405A7C), Color(hex: 0xCDE2E7), Color(hex: 0xFFFFFF), Color(hex: 0x334B6B), Color(hex: 0x31455F), Color(hex: 0x304765)]
+    private static let cinnabarDyesDay: [Color] = [Color(hex: 0xB94A32), Color(hex: 0xCF7964), Color(hex: 0xB37A42), Color(hex: 0xFFD591), Color(hex: 0x752C24), Color(hex: 0xB94A32), Color(hex: 0xEFC1A5), Color(hex: 0xFFF8EA), Color(hex: 0xA05E40), Color(hex: 0xFFDB98), Color(hex: 0xA05439), Color(hex: 0xF6EFE6), Color(hex: 0xFFFFFF), Color(hex: 0x745F54), Color(hex: 0xFFF2C0), Color(hex: 0xE4B8AA), Color(hex: 0xFFFAF2), Color(hex: 0xF3DCCB)]
+    private static let cinnabarDyesNight: [Color] = [Color(hex: 0xFFD4B6), Color(hex: 0xE4856E), Color(hex: 0xFFEAA0), Color(hex: 0xFFEAA0), Color(hex: 0x813028), Color(hex: 0xCC5137), Color(hex: 0xFFD4B6), Color(hex: 0xFFFFFF), Color(hex: 0xB06746), Color(hex: 0xFFF1A7), Color(hex: 0xFFEAA0), Color(hex: 0x352927), Color(hex: 0x8F6A60), Color(hex: 0xEBDACF), Color(hex: 0xFFFFD3), Color(hex: 0x5B3E36), Color(hex: 0x4A3A37), Color(hex: 0x563932)]
+    static func color(_ dye: CloudDye, palette: CloudPalette = .gold, dark: Bool) -> Color {
+        switch palette {
+        case .gold: return (dark ? goldDyesNight : goldDyesDay)[dye.rawValue]
+        case .china: return (dark ? chinaDyesNight : chinaDyesDay)[dye.rawValue]
+        case .cinnabar: return (dark ? cinnabarDyesNight : cinnabarDyesDay)[dye.rawValue]
+        }
+    }
     static let rim = (day: Color(hex: 0xFFDDA2), night: Color(hex: 0xFFF3B2))
-    static let snow = (day: Color(hex: 0xF9F6E8), night: Color(hex: 0xFFFFFF))
-    static let sub = (day: Color(hex: 0x5C7074), night: Color(hex: 0xCDE2E7))
+    static let foil = (day: Color(hex: 0xEFCB8B), night: Color(hex: 0xFFDF99))
+    static let glint = (day: Color(hex: 0xFFF4C9), night: Color(hex: 0xFFFFDD))
     private static let bank = [
         CloudCardLine(2.8,
             [-12, 212, 27, 230, 48, 198, 83, 199, 63, 194, 66, 166, 90, 164, 93, 145, 125, 134, 145, 149, 157, 128, 191, 125, 210, 139, 221, 126, 243, 125, 256, 130, 280, 140, 307, 119, 295, 98, 289, 85, 268, 87, 268, 98, 268, 111, 286, 106, 281, 98, 299, 108, 275, 126, 259, 115, 239, 102, 250, 71, 277, 65, 279, 42, 306, 28, 325, 40, 336, 2, 381, -5, 405, 19, 428, 0, 472, 15, 473, 40, 500, 20, 518, 33, 533, 43, 533, 43, 539, 266, 539, 266, 539, 266, -12, 266, -12, 266]
@@ -519,29 +642,244 @@ enum CloudCards {
             alpha: 0.25
         ))
     static let running = [
-        CloudCardLayer(lines: bank, fill: pale, edge: cut, alpha: 0.74, x: 58, y: 11, sx: 0.36, sy: 0.59, angle: 0, effect: .still, weave: fibres),
-        CloudCardLayer(lines: wisp, fill: snow, edge: cut, alpha: 1, x: 31, y: 56, sx: 0.77, sy: 0.65, angle: -14, effect: .still, weave: nil),
-        CloudCardLayer(lines: plume, fill: blue, edge: rim, alpha: 1, x: 31, y: 82, sx: 0.57, sy: 0.58, angle: -17, effect: .still, weave: damask),
-        CloudCardLayer(lines: plume, fill: deep, edge: rim, alpha: 1, x: 12, y: 111, sx: 0.76, sy: 0.64, angle: -15, effect: .still, weave: fishscale),
-        CloudCardLayer(lines: wisp, fill: snow, edge: cut, alpha: 1, x: 56, y: 121, sx: 0.67, sy: 0.63, angle: -10, effect: .still, weave: nil),
-        CloudCardLayer(lines: river, fill: nil, edge: gilt, alpha: 1, x: 0, y: 0, sx: 1, sy: 1, angle: 0, effect: .trace, weave: nil),
-        CloudCardLayer(lines: sparkA, fill: nil, edge: gilt, alpha: 1, x: 0, y: 0, sx: 1, sy: 1, angle: 0, effect: .shine, weave: nil),
-        CloudCardLayer(lines: sparkB, fill: nil, edge: gilt, alpha: 1, x: 0, y: 0, sx: 1, sy: 1, angle: 0, effect: .shine, weave: nil),
-        CloudCardLayer(lines: sparkC, fill: nil, edge: gilt, alpha: 1, x: 0, y: 0, sx: 1, sy: 1, angle: 0, effect: .shine, weave: nil),
+        CloudCardLayer(lines: bank, fill: .pale, edge: .cut, alpha: 0.74, x: 58, y: 11, sx: 0.36, sy: 0.59, angle: 0, effect: .still, weave: fibres),
+        CloudCardLayer(lines: wisp, fill: .snow, edge: .cut, alpha: 1, x: 31, y: 56, sx: 0.77, sy: 0.65, angle: -14, effect: .still, weave: nil),
+        CloudCardLayer(lines: plume, fill: .blue, edge: .rim, alpha: 1, x: 31, y: 82, sx: 0.57, sy: 0.58, angle: -17, effect: .still, weave: damask),
+        CloudCardLayer(lines: plume, fill: .deep, edge: .rim, alpha: 1, x: 12, y: 111, sx: 0.76, sy: 0.64, angle: -15, effect: .still, weave: fishscale),
+        CloudCardLayer(lines: wisp, fill: .snow, edge: .cut, alpha: 1, x: 56, y: 121, sx: 0.67, sy: 0.63, angle: -10, effect: .still, weave: nil),
+        CloudCardLayer(lines: river, fill: nil, edge: .gilt, alpha: 1, x: 0, y: 0, sx: 1, sy: 1, angle: 0, effect: .trace, weave: nil),
+        CloudCardLayer(lines: sparkA, fill: nil, edge: .gilt, alpha: 1, x: 0, y: 0, sx: 1, sy: 1, angle: 0, effect: .shine, weave: nil),
+        CloudCardLayer(lines: sparkB, fill: nil, edge: .gilt, alpha: 1, x: 0, y: 0, sx: 1, sy: 1, angle: 0, effect: .shine, weave: nil),
+        CloudCardLayer(lines: sparkC, fill: nil, edge: .gilt, alpha: 1, x: 0, y: 0, sx: 1, sy: 1, angle: 0, effect: .shine, weave: nil),
     ]
     static let waiting = [
-        CloudCardLayer(lines: bank, fill: pale, edge: iron, alpha: 0.43, x: 67, y: 33, sx: 0.35, sy: 0.49, angle: 0, effect: .still, weave: fibres),
-        CloudCardLayer(lines: plume, fill: snow, edge: gilt, alpha: 1, x: 12, y: 84, sx: 0.64, sy: 0.56, angle: -13, effect: .still, weave: fibres),
-        CloudCardLayer(lines: wisp, fill: gilt, edge: snow, alpha: 1, x: 47, y: 107, sx: 0.73, sy: 0.66, angle: -13, effect: .still, weave: nil),
-        CloudCardLayer(lines: wisp, fill: porcelain, edge: gilt, alpha: 1, x: 88, y: 120, sx: 0.62, sy: 0.62, angle: -9, effect: .still, weave: nil),
-        CloudCardLayer(lines: fleck, fill: nil, edge: gilt, alpha: 1, x: 0, y: 0, sx: 1, sy: 1, angle: 0, effect: .still, weave: nil),
+        CloudCardLayer(lines: bank, fill: .pale, edge: .iron, alpha: 0.43, x: 67, y: 33, sx: 0.35, sy: 0.49, angle: 0, effect: .still, weave: fibres),
+        CloudCardLayer(lines: plume, fill: .snow, edge: .gilt, alpha: 1, x: 12, y: 84, sx: 0.64, sy: 0.56, angle: -13, effect: .still, weave: fibres),
+        CloudCardLayer(lines: wisp, fill: .gilt, edge: .snow, alpha: 1, x: 47, y: 107, sx: 0.73, sy: 0.66, angle: -13, effect: .still, weave: nil),
+        CloudCardLayer(lines: wisp, fill: .porcelain, edge: .gilt, alpha: 1, x: 88, y: 120, sx: 0.62, sy: 0.62, angle: -9, effect: .still, weave: nil),
+        CloudCardLayer(lines: fleck, fill: nil, edge: .gilt, alpha: 1, x: 0, y: 0, sx: 1, sy: 1, angle: 0, effect: .still, weave: nil),
     ]
     static let idle = [
-        CloudCardLayer(lines: plume, fill: porcelain, edge: azure, alpha: 0.6, x: 8, y: 70, sx: 0.65, sy: 0.64, angle: -14, effect: .still, weave: fibres),
-        CloudCardLayer(lines: wisp, fill: pale, edge: azure, alpha: 0.7, x: 15, y: 119, sx: 0.93, sy: 0.72, angle: -12, effect: .still, weave: nil),
+        CloudCardLayer(lines: plume, fill: .porcelain, edge: .azure, alpha: 0.6, x: 8, y: 70, sx: 0.65, sy: 0.64, angle: -14, effect: .still, weave: fibres),
+        CloudCardLayer(lines: wisp, fill: .pale, edge: .azure, alpha: 0.7, x: 15, y: 119, sx: 0.93, sy: 0.72, angle: -12, effect: .still, weave: nil),
     ]
     static let carved = [
-        CloudCardLayer(lines: relief, fill: nil, edge: high, alpha: 0.47, x: -18.1, y: 35.8, sx: 1.19, sy: 0.88, angle: 2, effect: .emboss, weave: nil),
-        CloudCardLayer(lines: relief, fill: nil, edge: sub, alpha: 0.47, x: -19, y: 34, sx: 1.19, sy: 0.88, angle: 2, effect: .still, weave: nil),
+        CloudCardLayer(lines: relief, fill: nil, edge: .high, alpha: 0.47, x: -18.1, y: 35.8, sx: 1.19, sy: 0.88, angle: 2, effect: .emboss, weave: nil),
+        CloudCardLayer(lines: relief, fill: nil, edge: .sub, alpha: 0.47, x: -19, y: 34, sx: 1.19, sy: 0.88, angle: 2, effect: .still, weave: nil),
+    ]
+    static let lineRunning = [
+        CloudCardLayer(lines: relief, fill: nil, edge: .high, alpha: 1, x: -14.1, y: -6.2, sx: 1.08, sy: 1.1, angle: -2, effect: .emboss, weave: nil),
+        CloudCardLayer(lines: relief, fill: nil, edge: .azure, alpha: 1, x: -15, y: -8, sx: 1.08, sy: 1.1, angle: -2, effect: .still, weave: nil),
+        CloudCardLayer(lines: river, fill: nil, edge: .gilt, alpha: 1, x: 0, y: 0, sx: 1, sy: 1, angle: 0, effect: .trace, weave: nil),
+        CloudCardLayer(lines: sparkA, fill: nil, edge: .gilt, alpha: 1, x: 0, y: 0, sx: 1, sy: 1, angle: 0, effect: .shine, weave: nil),
+        CloudCardLayer(lines: sparkB, fill: nil, edge: .gilt, alpha: 1, x: 0, y: 0, sx: 1, sy: 1, angle: 0, effect: .shine, weave: nil),
+        CloudCardLayer(lines: sparkC, fill: nil, edge: .gilt, alpha: 1, x: 0, y: 0, sx: 1, sy: 1, angle: 0, effect: .shine, weave: nil),
+    ]
+    static let lineWaiting = [
+        CloudCardLayer(lines: relief, fill: nil, edge: .high, alpha: 1, x: 1.9, y: 20.8, sx: 1, sy: 0.86, angle: -11, effect: .emboss, weave: nil),
+        CloudCardLayer(lines: relief, fill: nil, edge: .gilt, alpha: 1, x: 1, y: 19, sx: 1, sy: 0.86, angle: -11, effect: .still, weave: nil),
+        CloudCardLayer(lines: fleck, fill: nil, edge: .gilt, alpha: 1, x: 0, y: 0, sx: 1, sy: 1, angle: 0, effect: .still, weave: nil),
+    ]
+    static let lineIdle = [
+        CloudCardLayer(lines: relief, fill: nil, edge: .high, alpha: 0.48, x: -17.1, y: 6.8, sx: 1.16, sy: 1.07, angle: 3, effect: .emboss, weave: nil),
+        CloudCardLayer(lines: relief, fill: nil, edge: .sub, alpha: 0.48, x: -18, y: 5, sx: 1.16, sy: 1.07, angle: 3, effect: .still, weave: nil),
+    ]
+    static let reliefRunning = [
+        CloudCardLayer(lines: relief, fill: nil, edge: .high, alpha: 1, x: -14.1, y: -6.2, sx: 1.08, sy: 1.1, angle: -2, effect: .emboss, weave: nil),
+        CloudCardLayer(lines: relief, fill: nil, edge: .sub, alpha: 1, x: -15, y: -8, sx: 1.08, sy: 1.1, angle: -2, effect: .still, weave: nil),
+    ]
+    static let reliefWaiting = [
+        CloudCardLayer(lines: relief, fill: nil, edge: .high, alpha: 0.7, x: 1.9, y: 20.8, sx: 1, sy: 0.86, angle: -11, effect: .emboss, weave: nil),
+        CloudCardLayer(lines: relief, fill: nil, edge: .sub, alpha: 0.7, x: 1, y: 19, sx: 1, sy: 0.86, angle: -11, effect: .still, weave: nil),
+    ]
+    static let reliefIdle = [
+        CloudCardLayer(lines: relief, fill: nil, edge: .high, alpha: 0.7, x: -17.1, y: 6.8, sx: 1.16, sy: 1.07, angle: 3, effect: .emboss, weave: nil),
+        CloudCardLayer(lines: relief, fill: nil, edge: .sub, alpha: 0.7, x: -18, y: 5, sx: 1.16, sy: 1.07, angle: 3, effect: .still, weave: nil),
+    ]
+    static let reliefCarved = [
+        CloudCardLayer(lines: relief, fill: nil, edge: .high, alpha: 0.7, x: -18.1, y: 35.8, sx: 1.19, sy: 0.88, angle: 2, effect: .emboss, weave: nil),
+        CloudCardLayer(lines: relief, fill: nil, edge: .sub, alpha: 0.7, x: -19, y: 34, sx: 1.19, sy: 0.88, angle: 2, effect: .still, weave: nil),
+    ]
+}
+
+enum CloudOrnaments {
+    static let roundelArm = CloudCardLine(12.4,
+            [-31, -36, -41, -37, -41, -23, -28, -23, -8, -23, -9, -47, 9, -45, 28, -43, 27, -19, 12, -19, 1, -19, 0, -32, 9, -32, 12, -32, 14, -29, 12, -27]
+        )
+    static let roundelSatellite = CloudCardLine(8.4,
+            [-8, -44, -3, -61, 18, -69, 28, -58, 33, -52, 26, -48, 23, -52],
+            [-32, -42, -45, -48, -33, -61, -24, -55, -18, -50, -24, -45, -27, -49]
+        )
+    static let roundelFine = CloudCardLine(1.55,
+            [-20, -31, -19.33, -37.67, -21.33, -41.33, -26, -42],
+            [-14, -41, -14, -58, -1, -56, 1, -65],
+            [-31, -60, -22, -63, -13, -59, -8, -70],
+            [-25, -63, -17, -63, -12.67, -65.33, -12, -70],
+            [29, -47, 35, -43, 34.33, -36, 27, -26, 31, -36, 25, -41, 20, -46],
+            [33, -46, 37.67, -44.67, 38, -40.67, 34, -34]
+        )
+    static let roundelFill = CloudCardLine(0,
+            [-41, -29, -48, -43, -28, -37, -27, -46, -26, -37, -40, -42, -41, -29],
+            [-1, -20, 1.67, -16.67, 5.67, -14, 11, -12, 3.67, -11.33, -0.33, -14, -1, -20],
+            [32, -50, 41.33, -48, 42.33, -42.33, 35, -33, 40.33, -41, 39.33, -46.67, 32, -50]
+        )
+    static let roundelCore = CloudCardLine(2.25,
+            [-10, 9, -5, 18, 12, 15, 13, 1, 14, -13, -5, -17, -10, -6, -15, 4, -4, 12, 4, 6, 11, 0, 2, -8, -3, -3, -6, 0.4, -2, 4, 1, 2],
+            [-14, -8, -16.67, -1.33, -15.33, 4, -10, 8],
+            [2, -10, 13, -5, 10, 11, -6, 10]
+        )
+    static let knotBody = CloudCardLine(0,
+            [0, 10, -9, 0, -16, 12, -26, 5, -34, -1, -28, -12, -20, -9, -20, -16, -12, -20, -7, -18, -2.33, -22.67, 2.33, -22.67, 7, -18, 12, -20, 20, -16, 20, -9, 28, -12, 34, -1, 26, 5, 16, 12, 9, 0, 0, 10]
+        )
+    static let knotHook = CloudCardLine(1.26,
+            [0, 7, -9, -3, -18, 10, -25, 2, -31, -6, -18, -10, -19, -3, -19, 0, -23, 0, -23, -2],
+            [-20, -9, -12, -8, -14, 2, -21, 2],
+            [-17, -10, -15.67, -14.67, -12.67, -16.33, -8, -15, -5.33, -14.33, -2.67, -15.33, 0, -18],
+            [-14, -7, -12, -20, 7, -10, -4, -5, -7, -4, -9, -8, -6, -8],
+            [0, 4, -2.67, 1.33, -6.67, 0.33, -12, 1, -10.67, -3, -11, -6, -13, -8]
+        )
+    static let knotDiamond = CloudCardLine(0,
+            [-6, 13, -3.33, 13, -1.33, 12, 0, 10, 1.33, 12, 3.33, 13, 6, 13, 3.33, 13.67, 1.33, 15.33, 0, 18, -1.33, 15.33, -3.33, 13.67, -6, 13]
+        )
+    static let sealDustCrown = [
+        CloudCardLine(0,
+            [254.1, 70, 254.1, 70, 254.6, 69.5, 254.6, 69.5, 254.6, 69.5, 255.2, 70, 255.2, 70, 255.2, 70, 254.7, 70.4, 254.7, 70.4],
+            [291, 61.2, 291, 61.2, 291.4, 60.7, 291.4, 60.7, 291.4, 60.7, 292, 61.1, 292, 61.1, 292, 61.1, 291.6, 61.5, 291.6, 61.5],
+            [329.9, 65.3, 329.9, 65.3, 330.3, 64.8, 330.3, 64.8, 330.3, 64.8, 330.9, 65.2, 330.9, 65.2, 330.9, 65.2, 330.5, 65.6, 330.5, 65.6],
+            alpha: 0.4
+        ),
+        CloudCardLine(0,
+            [275.7, 68, 275.7, 68, 276.1, 67.5, 276.1, 67.5, 276.1, 67.5, 276.7, 67.9, 276.7, 67.9, 276.7, 67.9, 276.3, 68.3, 276.3, 68.3],
+            [282.8, 69.9, 282.8, 69.9, 285.6, 69.4, 285.6, 69.4, 285.6, 69.4, 286.2, 72.2, 286.2, 72.2, 286.2, 72.2, 283.4, 72.6, 283.4, 72.6],
+            [261.9, 37.5, 261.9, 37.5, 263.7, 37, 263.7, 37, 263.7, 37, 264.3, 38.8, 264.3, 38.8, 264.3, 38.8, 262.5, 39.2, 262.5, 39.2],
+            [262.7, 57.3, 262.7, 57.3, 263.1, 56.8, 263.1, 56.8, 263.1, 56.8, 263.7, 57.2, 263.7, 57.2, 263.7, 57.2, 263.3, 57.6, 263.3, 57.6],
+            alpha: 0.3
+        ),
+        CloudCardLine(0,
+            [272.3, 56.1, 272.3, 56.1, 272.7, 55.6, 272.7, 55.6, 272.7, 55.6, 273.3, 56, 273.3, 56, 273.3, 56, 272.9, 56.4, 272.9, 56.4],
+            [334.4, 44.2, 334.4, 44.2, 334.8, 43.7, 334.8, 43.7, 334.8, 43.7, 335.4, 44.1, 335.4, 44.1, 335.4, 44.1, 335, 44.5, 335, 44.5],
+            [270, 61, 270, 61, 270.5, 60.5, 270.5, 60.5, 270.5, 60.5, 271.1, 61, 271.1, 61, 271.1, 61, 270.6, 61.4, 270.6, 61.4],
+            alpha: 0.5
+        ),
+        CloudCardLine(0,
+            [302, 48.6, 302, 48.6, 302.9, 48.1, 302.9, 48.1, 302.9, 48.1, 303.5, 49, 303.5, 49, 303.5, 49, 302.6, 49.4, 302.6, 49.4],
+            alpha: 0.2
+        ),
+        CloudCardLine(0,
+            [314.6, 54.8, 314.6, 54.8, 315, 54.3, 315, 54.3, 315, 54.3, 315.6, 54.7, 315.6, 54.7, 315.6, 54.7, 315.2, 55.1, 315.2, 55.1],
+            [305.2, 65.9, 305.2, 65.9, 305.6, 65.4, 305.6, 65.4, 305.6, 65.4, 306.2, 65.8, 306.2, 65.8, 306.2, 65.8, 305.8, 66.2, 305.8, 66.2],
+            [305.7, 60.3, 305.7, 60.3, 306.1, 59.8, 306.1, 59.8, 306.1, 59.8, 306.7, 60.2, 306.7, 60.2, 306.7, 60.2, 306.3, 60.6, 306.3, 60.6],
+            alpha: 0.6
+        ),
+        CloudCardLine(0,
+            [281.4, 60.5, 281.4, 60.5, 283.7, 60, 283.7, 60, 283.7, 60, 284.3, 62.3, 284.3, 62.3, 284.3, 62.3, 282, 62.7, 282, 62.7],
+            [255.8, 51.7, 255.8, 51.7, 256.3, 51.2, 256.3, 51.2, 256.3, 51.2, 256.9, 51.7, 256.9, 51.7, 256.9, 51.7, 256.4, 52.1, 256.4, 52.1],
+            alpha: 0.9
+        ),
+        CloudCardLine(0,
+            [303.1, 47.1, 303.1, 47.1, 303.5, 46.6, 303.5, 46.6, 303.5, 46.6, 304.1, 47, 304.1, 47, 304.1, 47, 303.7, 47.4, 303.7, 47.4],
+            alpha: 0.7
+        ),
+    ]
+    static let sealDustHemA = [
+        CloudCardLine(0,
+            [107.2, 42.3, 107.2, 42.3, 108.5, 41.8, 108.5, 41.8, 108.5, 41.8, 109.1, 43.1, 109.1, 43.1, 109.1, 43.1, 107.8, 43.5, 107.8, 43.5],
+            [144, 71.2, 144, 71.2, 144.5, 70.7, 144.5, 70.7, 144.5, 70.7, 145.1, 71.2, 145.1, 71.2, 145.1, 71.2, 144.6, 71.6, 144.6, 71.6],
+            [219.5, 28.3, 219.5, 28.3, 220.3, 27.8, 220.3, 27.8, 220.3, 27.8, 220.9, 28.6, 220.9, 28.6, 220.9, 28.6, 220.1, 29, 220.1, 29],
+            [231.9, 95.2, 231.9, 95.2, 232.3, 94.7, 232.3, 94.7, 232.3, 94.7, 232.9, 95.1, 232.9, 95.1, 232.9, 95.1, 232.5, 95.5, 232.5, 95.5],
+            alpha: 0.8
+        ),
+        CloudCardLine(0,
+            [215.5, 63.6, 215.5, 63.6, 215.9, 63.1, 215.9, 63.1, 215.9, 63.1, 216.5, 63.5, 216.5, 63.5, 216.5, 63.5, 216.1, 63.9, 216.1, 63.9],
+            [193, 37.7, 193, 37.7, 193.4, 37.2, 193.4, 37.2, 193.4, 37.2, 194, 37.6, 194, 37.6, 194, 37.6, 193.6, 38, 193.6, 38],
+            [124, 92.4, 124, 92.4, 124.4, 91.9, 124.4, 91.9, 124.4, 91.9, 125, 92.3, 125, 92.3, 125, 92.3, 124.6, 92.7, 124.6, 92.7],
+            alpha: 0.5
+        ),
+        CloudCardLine(0,
+            [171, 75.9, 171, 75.9, 173.1, 75.4, 173.1, 75.4, 173.1, 75.4, 173.7, 77.5, 173.7, 77.5, 173.7, 77.5, 171.6, 77.9, 171.6, 77.9],
+            [145, 90.3, 145, 90.3, 146.4, 89.8, 146.4, 89.8, 146.4, 89.8, 147, 91.2, 147, 91.2, 147, 91.2, 145.6, 91.6, 145.6, 91.6],
+            alpha: 0.7
+        ),
+        CloudCardLine(0,
+            [241.3, 78.3, 241.3, 78.3, 241.7, 77.8, 241.7, 77.8, 241.7, 77.8, 242.3, 78.2, 242.3, 78.2, 242.3, 78.2, 241.9, 78.6, 241.9, 78.6],
+            [142.7, 66.1, 142.7, 66.1, 143.2, 65.6, 143.2, 65.6, 143.2, 65.6, 143.8, 66.1, 143.8, 66.1, 143.8, 66.1, 143.3, 66.5, 143.3, 66.5],
+            [211.7, 87, 211.7, 87, 212.3, 86.5, 212.3, 86.5, 212.3, 86.5, 212.9, 87.1, 212.9, 87.1, 212.9, 87.1, 212.3, 87.5, 212.3, 87.5],
+            [122.9, 80.8, 122.9, 80.8, 124.1, 80.3, 124.1, 80.3, 124.1, 80.3, 124.7, 81.5, 124.7, 81.5, 124.7, 81.5, 123.5, 81.9, 123.5, 81.9],
+            [170.2, 44.4, 170.2, 44.4, 171.2, 43.9, 171.2, 43.9, 171.2, 43.9, 171.8, 44.9, 171.8, 44.9, 171.8, 44.9, 170.8, 45.3, 170.8, 45.3],
+            alpha: 0.9
+        ),
+        CloudCardLine(0,
+            [199.1, 60.9, 199.1, 60.9, 200.4, 60.4, 200.4, 60.4, 200.4, 60.4, 201, 61.7, 201, 61.7, 201, 61.7, 199.7, 62.1, 199.7, 62.1],
+            [107.9, 47.9, 107.9, 47.9, 109.8, 47.4, 109.8, 47.4, 109.8, 47.4, 110.4, 49.3, 110.4, 49.3, 110.4, 49.3, 108.5, 49.7, 108.5, 49.7],
+            alpha: 0.6
+        ),
+        CloudCardLine(0,
+            [221.6, 97.5, 221.6, 97.5, 222.1, 97, 222.1, 97, 222.1, 97, 222.7, 97.5, 222.7, 97.5, 222.7, 97.5, 222.2, 97.9, 222.2, 97.9],
+            [167.2, 93.5, 167.2, 93.5, 167.6, 93, 167.6, 93, 167.6, 93, 168.2, 93.4, 168.2, 93.4, 168.2, 93.4, 167.8, 93.8, 167.8, 93.8],
+            [180.1, 90.7, 180.1, 90.7, 180.5, 90.2, 180.5, 90.2, 180.5, 90.2, 181.1, 90.6, 181.1, 90.6, 181.1, 90.6, 180.7, 91, 180.7, 91],
+            [111.7, 75.1, 111.7, 75.1, 112.1, 74.6, 112.1, 74.6, 112.1, 74.6, 112.7, 75, 112.7, 75, 112.7, 75, 112.3, 75.4, 112.3, 75.4],
+            [176.1, 89.6, 176.1, 89.6, 176.9, 89.1, 176.9, 89.1, 176.9, 89.1, 177.5, 89.9, 177.5, 89.9, 177.5, 89.9, 176.7, 90.3, 176.7, 90.3],
+            [208.4, 81.9, 208.4, 81.9, 208.9, 81.4, 208.9, 81.4, 208.9, 81.4, 209.5, 81.9, 209.5, 81.9, 209.5, 81.9, 209, 82.3, 209, 82.3],
+            [194.5, 75, 194.5, 75, 194.9, 74.5, 194.9, 74.5, 194.9, 74.5, 195.5, 74.9, 195.5, 74.9, 195.5, 74.9, 195.1, 75.3, 195.1, 75.3],
+            alpha: 0.3
+        ),
+        CloudCardLine(0,
+            [154.5, 75.2, 154.5, 75.2, 154.9, 74.7, 154.9, 74.7, 154.9, 74.7, 155.5, 75.1, 155.5, 75.1, 155.5, 75.1, 155.1, 75.5, 155.1, 75.5],
+            [220.8, 37, 220.8, 37, 221.3, 36.5, 221.3, 36.5, 221.3, 36.5, 221.9, 37, 221.9, 37, 221.9, 37, 221.4, 37.4, 221.4, 37.4],
+            [161.5, 54.4, 161.5, 54.4, 161.9, 53.9, 161.9, 53.9, 161.9, 53.9, 162.5, 54.3, 162.5, 54.3, 162.5, 54.3, 162.1, 54.7, 162.1, 54.7],
+            [172.1, 85.9, 172.1, 85.9, 173.6, 85.4, 173.6, 85.4, 173.6, 85.4, 174.2, 86.9, 174.2, 86.9, 174.2, 86.9, 172.7, 87.3, 172.7, 87.3],
+            [237.5, 69.2, 237.5, 69.2, 237.9, 68.7, 237.9, 68.7, 237.9, 68.7, 238.5, 69.1, 238.5, 69.1, 238.5, 69.1, 238.1, 69.5, 238.1, 69.5],
+            alpha: 0.4
+        ),
+        CloudCardLine(0,
+            [213.1, 30.1, 213.1, 30.1, 214.5, 29.6, 214.5, 29.6, 214.5, 29.6, 215.1, 31, 215.1, 31, 215.1, 31, 213.7, 31.4, 213.7, 31.4],
+            [228.2, 36.4, 228.2, 36.4, 228.6, 35.9, 228.6, 35.9, 228.6, 35.9, 229.2, 36.3, 229.2, 36.3, 229.2, 36.3, 228.8, 36.7, 228.8, 36.7],
+            [134, 96.1, 134, 96.1, 135, 95.6, 135, 95.6, 135, 95.6, 135.6, 96.6, 135.6, 96.6, 135.6, 96.6, 134.6, 97, 134.6, 97],
+            alpha: 1
+        ),
+        CloudCardLine(0,
+            [225.8, 46.7, 225.8, 46.7, 227.2, 46.2, 227.2, 46.2, 227.2, 46.2, 227.8, 47.6, 227.8, 47.6, 227.8, 47.6, 226.4, 48, 226.4, 48],
+            alpha: 0.2
+        ),
+    ]
+    static let sealDustHemB = [
+        CloudCardLine(0,
+            [262.3, 48.5, 262.3, 48.5, 262.8, 48, 262.8, 48, 262.8, 48, 263.4, 48.5, 263.4, 48.5, 263.4, 48.5, 262.9, 48.9, 262.9, 48.9],
+            [323.6, 105.5, 323.6, 105.5, 324, 105, 324, 105, 324, 105, 324.6, 105.4, 324.6, 105.4, 324.6, 105.4, 324.2, 105.8, 324.2, 105.8],
+            [266.3, 31.8, 266.3, 31.8, 267.1, 31.3, 267.1, 31.3, 267.1, 31.3, 267.7, 32.1, 267.7, 32.1, 267.7, 32.1, 266.9, 32.5, 266.9, 32.5],
+            [331.1, 80.8, 331.1, 80.8, 332.5, 80.3, 332.5, 80.3, 332.5, 80.3, 333.1, 81.7, 333.1, 81.7, 333.1, 81.7, 331.7, 82.1, 331.7, 82.1],
+            alpha: 0.4
+        ),
+        CloudCardLine(0,
+            [264.2, 85.6, 264.2, 85.6, 264.6, 85.1, 264.6, 85.1, 264.6, 85.1, 265.2, 85.5, 265.2, 85.5, 265.2, 85.5, 264.8, 85.9, 264.8, 85.9],
+            [291.7, 50, 291.7, 50, 292.1, 49.5, 292.1, 49.5, 292.1, 49.5, 292.7, 49.9, 292.7, 49.9, 292.7, 49.9, 292.3, 50.3, 292.3, 50.3],
+            [327.9, 69.3, 327.9, 69.3, 328.3, 68.8, 328.3, 68.8, 328.3, 68.8, 328.9, 69.2, 328.9, 69.2, 328.9, 69.2, 328.5, 69.6, 328.5, 69.6],
+            [326.8, 91.8, 326.8, 91.8, 327.2, 91.3, 327.2, 91.3, 327.2, 91.3, 327.8, 91.7, 327.8, 91.7, 327.8, 91.7, 327.4, 92.1, 327.4, 92.1],
+            [279.2, 105.3, 279.2, 105.3, 282.2, 104.8, 282.2, 104.8, 282.2, 104.8, 282.8, 107.8, 282.8, 107.8, 282.8, 107.8, 279.8, 108.2, 279.8, 108.2],
+            alpha: 0.6
+        ),
+        CloudCardLine(0,
+            [328.5, 26.3, 328.5, 26.3, 328.9, 25.8, 328.9, 25.8, 328.9, 25.8, 329.5, 26.2, 329.5, 26.2, 329.5, 26.2, 329.1, 26.6, 329.1, 26.6],
+            [331.2, 88.2, 331.2, 88.2, 331.6, 87.7, 331.6, 87.7, 331.6, 87.7, 332.2, 88.1, 332.2, 88.1, 332.2, 88.1, 331.8, 88.5, 331.8, 88.5],
+            [319.9, 72.2, 319.9, 72.2, 320.3, 71.7, 320.3, 71.7, 320.3, 71.7, 320.9, 72.1, 320.9, 72.1, 320.9, 72.1, 320.5, 72.5, 320.5, 72.5],
+            alpha: 0.5
+        ),
+        CloudCardLine(0,
+            [320.8, 92.9, 320.8, 92.9, 323, 92.4, 323, 92.4, 323, 92.4, 323.6, 94.6, 323.6, 94.6, 323.6, 94.6, 321.4, 95, 321.4, 95],
+            [315.2, 32.1, 315.2, 32.1, 316.4, 31.6, 316.4, 31.6, 316.4, 31.6, 317, 32.8, 317, 32.8, 317, 32.8, 315.8, 33.2, 315.8, 33.2],
+            alpha: 0.8
+        ),
+        CloudCardLine(0,
+            [284.7, 48.2, 284.7, 48.2, 285.1, 47.7, 285.1, 47.7, 285.1, 47.7, 285.7, 48.1, 285.7, 48.1, 285.7, 48.1, 285.3, 48.5, 285.3, 48.5],
+            [338.5, 31.8, 338.5, 31.8, 339, 31.3, 339, 31.3, 339, 31.3, 339.6, 31.8, 339.6, 31.8, 339.6, 31.8, 339.1, 32.2, 339.1, 32.2],
+            [328.5, 60.8, 328.5, 60.8, 331.1, 60.3, 331.1, 60.3, 331.1, 60.3, 331.7, 62.9, 331.7, 62.9, 331.7, 62.9, 329.1, 63.3, 329.1, 63.3],
+            alpha: 0.7
+        ),
+        CloudCardLine(0,
+            [276.3, 68.8, 276.3, 68.8, 276.8, 68.3, 276.8, 68.3, 276.8, 68.3, 277.4, 68.8, 277.4, 68.8, 277.4, 68.8, 276.9, 69.2, 276.9, 69.2],
+            [282.6, 39.5, 282.6, 39.5, 283, 39, 283, 39, 283, 39, 283.6, 39.4, 283.6, 39.4, 283.6, 39.4, 283.2, 39.8, 283.2, 39.8],
+            [287.5, 59.6, 287.5, 59.6, 289.9, 59.1, 289.9, 59.1, 289.9, 59.1, 290.5, 61.5, 290.5, 61.5, 290.5, 61.5, 288.1, 61.9, 288.1, 61.9],
+            alpha: 0.9
+        ),
     ]
 }

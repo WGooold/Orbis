@@ -52,8 +52,6 @@ struct CloudBeat<Artwork: View>: View {
         let input = active && phase == .active && !reduced ? signal : nil
         let edge = previous != nil && input != nil && previous != input && (bothEdges || input == true)
         let edgeStart = edge ? Date() : nil
-        // Keep the observer alive when the timeline replaces the resting artwork.
-        // Paint frame zero during the state change, never a flash of the final fill.
         ZStack {
             if let start, input != nil, input == previous {
                 let schedule: AnimationTimelineSchedule = minimumInterval.map { .animation(minimumInterval: $0) } ?? .animation
@@ -159,6 +157,8 @@ private final class CloudPauseBox {
 struct OrbisCloudRiverCanvas: View {
     let time: Double
     let dark: Bool
+    var palette: CloudPalette = .gold
+    var finish: CloudFinish = .paint
     var moving: Bool = true
     var voiceDrift: Double? = nil
     var voiceRipplePhase: Double? = nil
@@ -166,12 +166,14 @@ struct OrbisCloudRiverCanvas: View {
     var voiceEnergy: Double = 0
 
     var body: some View {
-        let painter = CloudPainter(dark: dark)
+        let painter = CloudPainter(palette: palette, finish: finish, dark: dark)
+        let finishAlpha: Double = finish == .relief ? 0.56 : finish == .line ? 0.72 : 1.0
         GeometryReader { proxy in
             let size = proxy.size
             let space = max(size.height * 0.52, size.height - CloudArtwork.riverTextBand)
             Canvas(rendersAsynchronously: true) { context, bounds in
                 context.scaleBy(x: bounds.width / 326, y: bounds.height / 95)
+                context.opacity *= finishAlpha
                 if let drift = voiceDrift, let ripplePhase = voiceRipplePhase {
                     painter.voiceRiver(
                         in: context,
@@ -193,7 +195,199 @@ struct OrbisCloudRiverCanvas: View {
     }
 }
 
-/// Two small paint surfaces, never an owner of gestures, accessibility or layout.
+/// Pre-rasterized roundel medallions (seal) and diagonal brocade tile (weave) per theme/palette/finish.
+private final class CloudOrnamentPrints {
+    private struct CacheKey: Hashable {
+        let scale: Int
+        let dark: Bool
+        let palette: CloudPalette
+        let finish: CloudFinish
+    }
+
+    private static let lock = NSLock()
+    private static var cache: [CacheKey: CloudOrnamentPrints] = [:]
+
+    static func shared(scale: CGFloat, dark: Bool, palette: CloudPalette, finish: CloudFinish) -> CloudOrnamentPrints {
+        let quantized = max(1, min(4, Int(scale.rounded())))
+        let key = CacheKey(scale: quantized, dark: dark, palette: palette, finish: finish)
+        lock.lock()
+        if let existing = cache[key] {
+            lock.unlock()
+            return existing
+        }
+        lock.unlock()
+        let built = CloudOrnamentPrints(scale: CGFloat(quantized), dark: dark, palette: palette, finish: finish)
+        lock.lock()
+        if let existing = cache[key] {
+            lock.unlock()
+            return existing
+        }
+        if cache.count >= 12 { cache.removeAll(keepingCapacity: true) }
+        cache[key] = built
+        lock.unlock()
+        return built
+    }
+
+    static let roundelBox: CGFloat = 164
+    static let weaveWidth: CGFloat = 76
+    static let weaveHeight: CGFloat = 62
+
+    let roundelPrimary: Image?
+    let roundelAccent: Image?
+    let weaveTile: Image?
+
+    private init(scale: CGFloat, dark: Bool, palette: CloudPalette, finish: CloudFinish) {
+        self.roundelPrimary = Self.bakeRoundel(scale: scale, dark: dark, palette: palette, finish: finish, accent: false)
+        self.roundelAccent = Self.bakeRoundel(scale: scale, dark: dark, palette: palette, finish: finish, accent: true)
+        self.weaveTile = Self.bakeWeaveTile(scale: scale, dark: dark, palette: palette, finish: finish)
+    }
+
+    private static func cgColor(_ dye: CloudDye, palette: CloudPalette, dark: Bool, alpha: CGFloat = 1) -> CGColor {
+        let base = CloudCards.color(dye, palette: palette, dark: dark)
+        return UIColor(alpha == 1 ? base : base.opacity(alpha)).cgColor
+    }
+
+    private static func bakeRoundel(scale: CGFloat, dark: Bool, palette: CloudPalette, finish: CloudFinish, accent: Bool) -> Image? {
+        let px = max(1, Int(ceil(roundelBox * scale)))
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil, width: px, height: px, bitsPerComponent: 8, bytesPerRow: 0,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        ctx.translateBy(x: 0, y: CGFloat(px))
+        ctx.scaleBy(x: scale, y: -scale)
+        ctx.translateBy(x: roundelBox / 2, y: roundelBox / 2)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+
+        let inkDye: CloudDye = finish == .relief ? .sub : (accent ? .gilt : .thread)
+        let inkColor = cgColor(inkDye, palette: palette, dark: dark)
+        let pearlColor = cgColor(.pearl, palette: palette, dark: dark)
+        let mistColor = cgColor(.mist, palette: palette, dark: dark)
+        let highColor = cgColor(.high, palette: palette, dark: dark, alpha: 0.65)
+        let paintFill = finish == .paint
+
+        func drawRoundelPass(strokeColor: CGColor, allowFill: Bool, allowCutout: Bool) {
+            let outer = CGRect(x: -78, y: -78, width: 156, height: 156)
+            if allowFill && paintFill {
+                ctx.setFillColor(pearlColor)
+                ctx.fillEllipse(in: outer)
+            }
+            ctx.setStrokeColor(strokeColor)
+            ctx.setLineWidth(1.8)
+            ctx.strokeEllipse(in: outer)
+            ctx.setLineWidth(1.0)
+            ctx.strokeEllipse(in: CGRect(x: -74.5, y: -74.5, width: 149, height: 149))
+
+            let arm = CloudOrnaments.roundelArm.path.cgPath
+            let sat = CloudOrnaments.roundelSatellite.path.cgPath
+            let fine = CloudOrnaments.roundelFine.path.cgPath
+            let fillPath = CloudOrnaments.roundelFill.path.cgPath
+            for index in 0..<3 {
+                ctx.saveGState()
+                ctx.rotate(by: CGFloat(index) * 2 * .pi / 3)
+                ctx.addPath(arm); ctx.setStrokeColor(strokeColor); ctx.setLineWidth(12.4); ctx.strokePath()
+                if allowCutout {
+                    ctx.saveGState()
+                    if !paintFill { ctx.setBlendMode(.clear) }
+                    ctx.addPath(arm); ctx.setStrokeColor(pearlColor); ctx.setLineWidth(9.2); ctx.strokePath()
+                    ctx.restoreGState()
+                }
+                ctx.addPath(arm); ctx.setStrokeColor(strokeColor); ctx.setLineWidth(4.1); ctx.strokePath()
+                if allowCutout {
+                    ctx.saveGState()
+                    if !paintFill { ctx.setBlendMode(.clear) }
+                    ctx.addPath(arm); ctx.setStrokeColor(mistColor); ctx.setLineWidth(2.0); ctx.strokePath()
+                    ctx.restoreGState()
+                }
+                ctx.addPath(sat); ctx.setStrokeColor(strokeColor); ctx.setLineWidth(8.4); ctx.strokePath()
+                if allowCutout {
+                    ctx.saveGState()
+                    if !paintFill { ctx.setBlendMode(.clear) }
+                    ctx.addPath(sat); ctx.setStrokeColor(pearlColor); ctx.setLineWidth(5.4); ctx.strokePath()
+                    ctx.restoreGState()
+                }
+                ctx.addPath(sat); ctx.setStrokeColor(strokeColor); ctx.setLineWidth(1.4); ctx.strokePath()
+                ctx.addPath(fine); ctx.setStrokeColor(strokeColor); ctx.setLineWidth(1.55); ctx.strokePath()
+                if allowFill {
+                    ctx.addPath(fillPath); ctx.setFillColor(strokeColor); ctx.fillPath()
+                }
+                ctx.restoreGState()
+            }
+            ctx.addPath(CloudOrnaments.roundelCore.path.cgPath)
+            ctx.setStrokeColor(strokeColor)
+            ctx.setLineWidth(2.25)
+            ctx.strokePath()
+        }
+
+        if finish == .relief {
+            ctx.saveGState()
+            ctx.translateBy(x: 1, y: 1)
+            drawRoundelPass(strokeColor: highColor, allowFill: false, allowCutout: false)
+            ctx.restoreGState()
+        }
+        drawRoundelPass(strokeColor: inkColor, allowFill: finish != .relief, allowCutout: true)
+
+        guard let cgImage = ctx.makeImage() else { return nil }
+        return Image(decorative: cgImage, scale: scale)
+    }
+
+    private static func bakeWeaveTile(scale: CGFloat, dark: Bool, palette: CloudPalette, finish: CloudFinish) -> Image? {
+        let pxW = max(1, Int(ceil(weaveWidth * scale)))
+        let pxH = max(1, Int(ceil(weaveHeight * scale)))
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil, width: pxW, height: pxH, bitsPerComponent: 8, bytesPerRow: 0,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        ctx.translateBy(x: 0, y: CGFloat(pxH))
+        ctx.scaleBy(x: scale, y: -scale)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+
+        let threadColor = cgColor(finish == .relief ? .sub : .thread, palette: palette, dark: dark)
+        let washColor = cgColor(.clothWash, palette: palette, dark: dark)
+        let giltColor = cgColor(finish == .relief ? .sub : .gilt, palette: palette, dark: dark)
+        let highColor = cgColor(.high, palette: palette, dark: dark, alpha: 0.65)
+        let body = CloudOrnaments.knotBody.path.cgPath
+        let hook = CloudOrnaments.knotHook.path.cgPath
+        let diamond = CloudOrnaments.knotDiamond.path.cgPath
+        let offsets: [(CGFloat, CGFloat)] = [(38, 22), (0, 53), (76, 53), (0, -9), (76, -9)]
+
+        func drawKnot(x: CGFloat, y: CGFloat, strokeColor: CGColor, drawWash: Bool, drawDiamond: Bool) {
+            ctx.saveGState()
+            ctx.translateBy(x: x, y: y)
+            if drawWash {
+                ctx.addPath(body); ctx.setFillColor(washColor); ctx.fillPath()
+            }
+            ctx.addPath(body); ctx.setStrokeColor(strokeColor); ctx.setLineWidth(1.26); ctx.strokePath()
+            ctx.addPath(hook); ctx.setStrokeColor(strokeColor); ctx.setLineWidth(1.26); ctx.strokePath()
+            ctx.saveGState()
+            ctx.scaleBy(x: -1, y: 1)
+            ctx.addPath(hook); ctx.setStrokeColor(strokeColor); ctx.setLineWidth(1.26); ctx.strokePath()
+            ctx.restoreGState()
+            if drawDiamond {
+                ctx.addPath(diamond); ctx.setFillColor(giltColor); ctx.fillPath()
+            }
+            ctx.restoreGState()
+        }
+
+        for (x, y) in offsets {
+            if finish == .relief {
+                drawKnot(x: x + 0.9, y: y + 0.9, strokeColor: highColor, drawWash: false, drawDiamond: false)
+            }
+            drawKnot(x: x, y: y, strokeColor: threadColor, drawWash: finish == .paint, drawDiamond: true)
+        }
+        guard let cgImage = ctx.makeImage() else { return nil }
+        return Image(decorative: cgImage, scale: scale)
+    }
+}
+
+/// Decorative underglaze background supporting Breeze, Seal (roundels), Weave (brocade), and Plain.
 struct OrbisCloudRhythm: View {
     enum Placement { case sessions, chat, dial, settings, river }
     let placement: Placement
@@ -209,6 +403,8 @@ struct OrbisCloudRhythm: View {
     @Environment(\.orbisReduceMotion) private var reduced
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.orbisCloudStyle) private var cloudStyle
 
     init(_ placement: Placement, pull: OrbisCloudPull? = nil, quiet: Bool = false, viewport: ChatViewportController? = nil, activity: ChatVisualActivity? = nil, flowing: Bool = true) {
         self.flowing = flowing
@@ -216,71 +412,149 @@ struct OrbisCloudRhythm: View {
     }
 
     var body: some View {
-        let still = reduced || !active || scenePhase != .active || !flowing || contrast == .increased
-        let scrolling = pull?.scrolling == true
-        let painter = CloudPainter(dark: scheme == .dark)
-        let dim = !still && (quiet || scrolling || viewport?.following == false || activity?.approval == true)
-        GeometryReader { proxy in
-            let size = proxy.size
-            let scale = min(1.35, size.width / 390, size.height / 280)
-            let dial = placement == .dial
-            let crown = min(scale, size.height / (dial ? 488 : 370))
-            let hem = min(scale * (dial ? 1 : 1.2), size.height / (dial ? 420 : 340))
-            let tug = still ? 0 : pull?.fraction ?? 0
-            let anchor = placement == .sessions ? 50 + 12 * crown + CloudArtwork.pullCrown * tug : (dial ? 83 : 93) * crown
-            let crownY = anchor - 120 * crown
-            // The next profile sits about 96pt below the gate. Let the wave emerge beneath it.
-            let dialInset = min(CloudArtwork.dialHemInset * hem, max(78 * hem, size.height / 2 - 96))
-            let bottom = dial ? dialInset : CloudArtwork.hemInset * hem - CloudArtwork.pullHem * (still ? 0 : tail)
-            let topFade = dial ? size.height * CloudArtwork.dialFadeTop : CloudArtwork.edgeTop
-            let bottomFade = dial ? size.height * CloudArtwork.dialFadeBottom : CloudArtwork.edgeBottom
-            let depth = (scheme == .dark ? 0.9 : 1) * (placement == .settings ? 0.72 : 1.0)
-            TimelineView(.animation(minimumInterval: 1.0 / 24, paused: still || scrolling)) { tick in
-                let adjusted = still ? 0 : pauseBox.clock.sample(now: tick.date.timeIntervalSinceReferenceDate, paused: scrolling)
-                let cycleTime = adjusted.truncatingRemainder(dividingBy: CloudCards.cycle)
-                let t = CGFloat(cycleTime < 0 ? cycleTime + CloudCards.cycle : cycleTime)
-                if placement == .river {
-                    // A single-line composer has less clear porcelain below its text than a voice well.
-                    let space = max(size.height * 0.52, size.height - CloudArtwork.riverTextBand)
-                    Canvas(rendersAsynchronously: true) { context, bounds in
-                        context.scaleBy(x: bounds.width / 326, y: bounds.height / 95)
-                        painter.river(in: context, time: t, moving: !still)
-                    }.frame(height: min(space, size.height * CloudArtwork.riverFraction, CloudArtwork.riverMax)).frame(maxHeight: .infinity, alignment: .bottom)
-                        .offset(y: min(10, size.height * 0.09))
-                } else {
-                    ZStack(alignment: .topLeading) {
-                        Canvas(rendersAsynchronously: true) { context, bounds in
-                            var ink = context
-                            ink.scaleBy(x: crown, y: crown)
-                            ink.translateBy(x: 0, y: -54)
-                            ink.opacity = depth * CloudArtwork.crownAlpha
-                            painter.crown(in: ink, time: t, moving: !still)
-                            painter.fade(in: context, width: bounds.width, from: -crownY, to: topFade - crownY)
-                        }
-                        .frame(width: 390 * crown, height: 292 * crown)
-                        .offset(x: size.width - 390 * crown, y: crownY)
-                        Canvas(rendersAsynchronously: true) { context, bounds in
-                            var ink = context
-                            ink.scaleBy(x: scale, y: hem)
-                            ink.opacity = depth * CloudArtwork.hemAlpha
-                            painter.hem(in: ink, time: t, moving: !still)
-                            painter.fade(in: context, width: bounds.width, from: bottom, to: bottom - bottomFade)
-                        }
-                        .frame(width: min(size.width, 450 * scale), height: 160 * hem)
-                        .offset(y: size.height - bottom)
-                    }.frame(width: size.width, height: size.height, alignment: .topLeading)
-                }
+        let shouldShow = placement == .river ? cloudStyle.showsForeground : cloudStyle.showsGround
+        if shouldShow {
+            let still = reduced || !cloudStyle.animated || !active || scenePhase != .active || !flowing || contrast == .increased
+            let scrolling = pull?.scrolling == true
+            let dark = scheme == .dark
+            let painter = CloudPainter(palette: cloudStyle.ink, finish: cloudStyle.finish, dark: dark)
+            let dim = !still && (quiet || scrolling || viewport?.following == false || activity?.approval == true)
+            GeometryReader { proxy in
+                rhythmTimeline(size: proxy.size, painter: painter, dark: dark, still: still, scrolling: scrolling)
+            }.clipped().allowsHitTesting(false).accessibilityHidden(true)
+            .modifier(CloudGlazeHandoff(scheme: scheme, still: still))
+            .opacity(dim ? Double(CloudFeedback.quietPercent) / 100 : 1)
+            .animation(still ? nil : .easeOut(duration: Double(CloudFeedback.handoffMs) / 1000), value: dim)
+            .onChange(of: scrolling) { _, isScrolling in
+                if isScrolling { pauseBox.clock.markPaused() }
             }
-        }.clipped().allowsHitTesting(false).accessibilityHidden(true)
-        .modifier(CloudGlazeHandoff(scheme: scheme, still: still))
-        .opacity(dim ? Double(CloudFeedback.quietPercent) / 100 : 1)
-        .animation(still ? nil : .easeOut(duration: Double(CloudFeedback.handoffMs) / 1000), value: dim)
-        .onChange(of: scrolling) { _, isScrolling in
-            if isScrolling { pauseBox.clock.markPaused() }
+            .onChange(of: still ? 0 : pull?.fraction ?? 0, initial: true) { _, next in
+                withAnimation(!still && next < tail ? .easeOut(duration: Double(CloudFeedback.tailMs) / 1000) : nil) { tail = next }
+            }
         }
-        .onChange(of: still ? 0 : pull?.fraction ?? 0, initial: true) { _, next in
-            // Only the bottom filament trails a release. The gesture and header remain 1:1.
-            withAnimation(!still && next < tail ? .easeOut(duration: Double(CloudFeedback.tailMs) / 1000) : nil) { tail = next }
+    }
+
+    @ViewBuilder
+    private func rhythmTimeline(size: CGSize, painter: CloudPainter, dark: Bool, still: Bool, scrolling: Bool) -> some View {
+        let scale: CGFloat = min(1.35, size.width / 390, size.height / 280)
+        let dial = placement == .dial
+        let crown: CGFloat = min(scale, size.height / (dial ? 488 : 370))
+        let hem: CGFloat = min(scale * (dial ? 1 : 1.2), size.height / (dial ? 420 : 340))
+        let tug: CGFloat = still ? 0 : pull?.fraction ?? 0
+        let anchor: CGFloat = placement == .sessions ? 50 + 12 * crown + CloudArtwork.pullCrown * tug : (dial ? 83 : 93) * crown
+        let crownY: CGFloat = anchor - 120 * crown
+        let dialInset: CGFloat = min(CloudArtwork.dialHemInset * hem, max(78 * hem, size.height / 2 - 96))
+        let bottom: CGFloat = dial ? dialInset : CloudArtwork.hemInset * hem - CloudArtwork.pullHem * (still ? 0 : tail)
+        let topFade: CGFloat = dial ? size.height * CloudArtwork.dialFadeTop : CloudArtwork.edgeTop
+        let bottomFade: CGFloat = dial ? size.height * CloudArtwork.dialFadeBottom : CloudArtwork.edgeBottom
+        let depth: CGFloat = CGFloat((dark ? 0.9 : 1.0) * (placement == .settings ? 0.72 : 1.0) * cloudStyle.depthScale * cloudStyle.glazeMultiplier)
+        TimelineView(.animation(minimumInterval: 1.0 / 24, paused: still || scrolling)) { tick in
+            let adjusted = still ? 0 : pauseBox.clock.sample(now: tick.date.timeIntervalSinceReferenceDate, paused: scrolling, speed: cloudStyle.speed)
+            let t = CGFloat(adjusted)
+            if placement == .river {
+                riverLayer(size: size, painter: painter, time: t, moving: !still)
+            } else {
+                groundLayer(
+                    size: size, painter: painter, dark: dark, time: t, moving: !still,
+                    scale: scale, crown: crown, hem: hem, crownY: crownY, bottom: bottom,
+                    tug: tug, topFade: topFade, bottomFade: bottomFade, depth: depth
+                )
+            }
+        }
+    }
+
+    private func riverLayer(size: CGSize, painter: CloudPainter, time: CGFloat, moving: Bool) -> some View {
+        let space = max(size.height * 0.52, size.height - CloudArtwork.riverTextBand)
+        let gain = cloudStyle.foregroundOpacity / 0.62
+        return Canvas(rendersAsynchronously: true) { context, bounds in
+            context.scaleBy(x: bounds.width / 326, y: bounds.height / 95)
+            context.opacity *= gain
+            painter.river(in: context, time: time, moving: moving)
+        }
+        .frame(height: min(space, size.height * CloudArtwork.riverFraction, CloudArtwork.riverMax))
+        .frame(maxHeight: .infinity, alignment: .bottom)
+        .offset(y: min(10, size.height * 0.09))
+    }
+
+    @ViewBuilder
+    private func groundLayer(
+        size: CGSize,
+        painter: CloudPainter,
+        dark: Bool,
+        time: CGFloat,
+        moving: Bool,
+        scale: CGFloat,
+        crown: CGFloat,
+        hem: CGFloat,
+        crownY: CGFloat,
+        bottom: CGFloat,
+        tug: CGFloat,
+        topFade: CGFloat,
+        bottomFade: CGFloat,
+        depth: CGFloat
+    ) -> some View {
+        switch cloudStyle.pattern {
+        case .breeze:
+            let crownOpacity = min(1.0, Double(depth * CloudArtwork.crownAlpha))
+            let hemOpacity = min(1.0, Double(depth * CloudArtwork.hemAlpha))
+            ZStack(alignment: .topLeading) {
+                Canvas(rendersAsynchronously: true) { context, bounds in
+                    var ink = context
+                    ink.scaleBy(x: crown, y: crown)
+                    ink.translateBy(x: 0, y: -54)
+                    ink.opacity = crownOpacity
+                    painter.crown(in: ink, time: time, moving: moving)
+                    painter.fade(in: context, width: bounds.width, from: -crownY, to: topFade - crownY)
+                }
+                .frame(width: 390 * crown, height: 292 * crown)
+                .offset(x: size.width - 390 * crown, y: crownY)
+                Canvas(rendersAsynchronously: true) { context, bounds in
+                    var ink = context
+                    ink.scaleBy(x: scale, y: hem)
+                    ink.opacity = hemOpacity
+                    painter.hem(in: ink, time: time, moving: moving)
+                    painter.fade(in: context, width: bounds.width, from: bottom, to: bottom - bottomFade)
+                }
+                .frame(width: min(size.width, 450 * scale), height: 160 * hem)
+                .offset(y: size.height - bottom)
+            }.frame(width: size.width, height: size.height, alignment: .topLeading)
+        case .seal:
+            let ornaments = CloudOrnamentPrints.shared(scale: displayScale, dark: dark, palette: cloudStyle.ink, finish: cloudStyle.finish)
+            let sealDepth = min(CGFloat(1), depth * CloudArtwork.hemAlpha)
+            let topOffset: CGFloat = placement == .sessions ? 50 + CloudArtwork.pullCrown * tug : CloudArtwork.pullCrown * tug
+            let bottomLift: CGFloat = CloudArtwork.pullHem * (moving ? tail : 0)
+            Canvas(rendersAsynchronously: true) { context, canvasSize in
+                painter.sealGround(
+                    in: context,
+                    bounds: CGRect(origin: .zero, size: canvasSize),
+                    ornaments: ornaments,
+                    time: time,
+                    depth: sealDepth,
+                    scale: scale,
+                    topOffset: topOffset,
+                    bottomLift: bottomLift,
+                    topFade: topFade,
+                    bottomFade: bottomFade,
+                    moving: moving
+                )
+            }
+        case .weave:
+            let ornaments = CloudOrnamentPrints.shared(scale: displayScale, dark: dark, palette: cloudStyle.ink, finish: cloudStyle.finish)
+            let weaveDepth = min(CGFloat(1), depth * CloudArtwork.hemAlpha)
+            Canvas(rendersAsynchronously: true) { context, canvasSize in
+                painter.weaveGround(
+                    in: context,
+                    bounds: CGRect(origin: .zero, size: canvasSize),
+                    ornaments: ornaments,
+                    time: time,
+                    depth: weaveDepth,
+                    topFade: topFade,
+                    bottomFade: bottomFade,
+                    moving: moving
+                )
+            }
+        case .plain:
+            EmptyView()
         }
     }
 }
@@ -305,42 +579,53 @@ struct OrbisCloudFinial: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisReduceMotion) private var reduced
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.orbisCloudStyle) private var cloudStyle
+
     var body: some View {
-        let amount = reduced || contrast == .increased ? 0 : min(1.3, max(0, pull.fraction))
-        let clamped = min(1, amount)
-        let dark = scheme == .dark
-        Canvas { context, size in
-            guard size.width > 36 else { return }
-            let s = min(size.width / 176, size.height / 72)
-            context.translateBy(x: 0, y: (size.height - 72 * s) / 2)
-            context.scaleBy(x: s, y: s)
-            context.opacity = 0.62
-            let painter = CloudPainter(dark: dark)
-            // Keep the golden sun circular while floating up, with a soft threshold halo ring.
-            if let sun = CloudArtwork.finial.first {
-                var sunCtx = context
-                sunCtx.translateBy(x: 127, y: 27 - 5 * clamped)
-                let sunScale = 1 + 0.06 * clamped
-                sunCtx.scaleBy(x: sunScale, y: sunScale)
-                sunCtx.translateBy(x: -127, y: -27)
-                if amount > 0.7 {
-                    let haloAlpha = cloudEase(Double((amount - 0.7) / 0.3)) * 0.55
-                    let halo = Path(ellipseIn: CGRect(x: 106, y: 6, width: 42, height: 42))
-                    var haloCtx = sunCtx
-                    haloCtx.opacity *= haloAlpha
-                    let foil = dark ? CloudCards.foil.night : CloudCards.foil.day
-                    haloCtx.stroke(halo, with: .color(foil), lineWidth: 1.4)
+        if cloudStyle.showsForeground {
+            let amount = reduced || !cloudStyle.animated || contrast == .increased ? 0 : min(1.3, max(0, pull.fraction))
+            let clamped = min(1, amount)
+            let dark = scheme == .dark
+            let baseOpacity = cloudStyle.foregroundOpacity * (cloudStyle.finish == .relief ? 0.72 : 1.0)
+            Canvas { context, size in
+                guard size.width > 36 else { return }
+                let s = min(size.width / 176, size.height / 72)
+                context.translateBy(x: 0, y: (size.height - 72 * s) / 2)
+                context.scaleBy(x: s, y: s)
+                context.opacity = baseOpacity
+                let painter = CloudPainter(palette: cloudStyle.ink, finish: cloudStyle.finish, dark: dark)
+                // Keep the golden sun circular while floating up, with a soft threshold halo ring.
+                if let sun = CloudArtwork.finial.first {
+                    var sunCtx = context
+                    sunCtx.translateBy(x: 127, y: 27 - 5 * clamped)
+                    let sunScale = 1 + 0.06 * clamped
+                    sunCtx.scaleBy(x: sunScale, y: sunScale)
+                    sunCtx.translateBy(x: -127, y: -27)
+                    if amount > 0.7 && cloudStyle.finish != .relief {
+                        let haloAlpha = cloudEase(Double((amount - 0.7) / 0.3)) * 0.55
+                        let halo = Path(ellipseIn: CGRect(x: 106, y: 6, width: 42, height: 42))
+                        var haloCtx = sunCtx
+                        haloCtx.opacity *= haloAlpha
+                        let foil = CloudCards.color(.foil, palette: cloudStyle.ink, dark: dark)
+                        haloCtx.stroke(halo, with: .color(foil), lineWidth: 1.4)
+                    }
+                    if cloudStyle.finish == .paint {
+                        painter.paint([sun], in: sunCtx)
+                    } else {
+                        let ring = Path(ellipseIn: CGRect(x: 111, y: 11, width: 32, height: 32))
+                        let strokeDye: CloudDye = cloudStyle.finish == .relief ? .sub : .gilt
+                        sunCtx.stroke(ring, with: .color(CloudCards.color(strokeDye, palette: cloudStyle.ink, dark: dark)), lineWidth: 1.7)
+                    }
                 }
-                painter.paint([sun], in: sunCtx)
+                // Only the cloud plume and gold ribbon stretch during pull-to-refresh.
+                var plumeCtx = context
+                plumeCtx.translateBy(x: 4 * amount, y: 58 + 2 * amount)
+                plumeCtx.scaleBy(x: 1 + 0.10 * amount, y: 1 + 0.14 * amount)
+                plumeCtx.translateBy(x: 0, y: -58)
+                painter.paint(Array(CloudArtwork.finial.dropFirst()), in: plumeCtx)
             }
-            // Only the cloud plume and gold ribbon stretch during pull-to-refresh.
-            var plumeCtx = context
-            plumeCtx.translateBy(x: 4 * amount, y: 58 + 2 * amount)
-            plumeCtx.scaleBy(x: 1 + 0.10 * amount, y: 1 + 0.14 * amount)
-            plumeCtx.translateBy(x: 0, y: -58)
-            painter.paint(Array(CloudArtwork.finial.dropFirst()), in: plumeCtx)
+            .allowsHitTesting(false).accessibilityHidden(true)
         }
-        .allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 
@@ -381,11 +666,10 @@ struct CloudWeave {
 }
 
 struct CloudCardLayer {
-    typealias Dye = (day: Color, night: Color)
     enum Effect { case still, drift, sway, trace, shine, emboss }
     let lines: [CloudCardLine]
-    let fill: Dye?
-    let edge: Dye
+    let fill: CloudDye?
+    let edge: CloudDye
     let alpha, x, y, sx, sy, angle: CGFloat
     let effect: Effect
     let weave: CloudWeave?
@@ -394,8 +678,7 @@ struct CloudCardLayer {
 private let cloudCardArt = CGSize(width: 188, height: 134)
 private let cloudThreadTravel: CGFloat = 11
 
-/// Pre-rasterized card stamps shared across every list and approval card per theme and display scale.
-/// Adjacent static layers are baked together and the 4-cubic river path is drawn directly as vector ink.
+/// Pre-rasterized card stamps shared across every list and approval card per theme, palette, finish, and scale.
 private final class CloudCardPrints {
     struct Stamp {
         let effect: CloudCardLayer.Effect
@@ -407,48 +690,76 @@ private final class CloudCardPrints {
     private struct CacheKey: Hashable {
         let scale: Int
         let dark: Bool
+        let palette: CloudPalette
+        let finish: CloudFinish
     }
 
     private static let lock = NSLock()
     private static var cache: [CacheKey: CloudCardPrints] = [:]
 
-    static func shared(scale: CGFloat, dark: Bool) -> CloudCardPrints {
+    static func shared(scale: CGFloat, dark: Bool, palette: CloudPalette = .gold, finish: CloudFinish = .paint) -> CloudCardPrints {
         let quantized = max(1, min(4, Int(scale.rounded())))
-        let key = CacheKey(scale: quantized, dark: dark)
+        let key = CacheKey(scale: quantized, dark: dark, palette: palette, finish: finish)
         lock.lock()
         if let existing = cache[key] {
             lock.unlock()
             return existing
         }
         lock.unlock()
-        let built = CloudCardPrints(scale: CGFloat(quantized), dark: dark)
+        let built = CloudCardPrints(scale: CGFloat(quantized), dark: dark, palette: palette, finish: finish)
         lock.lock()
         if let existing = cache[key] {
             lock.unlock()
             return existing
         }
+        if cache.count >= 12 { cache.removeAll(keepingCapacity: true) }
         cache[key] = built
         lock.unlock()
         return built
     }
 
+    let palette: CloudPalette
+    let finish: CloudFinish
     let idle: [Stamp]
     let carved: [Stamp]
     let waiting: [Stamp]
     let running: [Stamp]
     let traceLayer: CloudCardLayer?
 
-    private init(scale: CGFloat, dark: Bool) {
-        self.traceLayer = CloudCards.running.first { $0.effect == .trace }
-        self.idle = Self.bake(CloudCards.idle, scale: scale, dark: dark).map { [$0] } ?? []
-        self.carved = Self.bake(CloudCards.carved, scale: scale, dark: dark).map { [$0] } ?? []
-        self.waiting = Self.bake(CloudCards.waiting, scale: scale, dark: dark).map { [$0] } ?? []
+    private init(scale: CGFloat, dark: Bool, palette: CloudPalette, finish: CloudFinish) {
+        self.palette = palette
+        self.finish = finish
+        let runningSource: [CloudCardLayer]
+        let waitingSource: [CloudCardLayer]
+        let idleSource: [CloudCardLayer]
+        let carvedSource: [CloudCardLayer]
+        switch finish {
+        case .paint:
+            runningSource = CloudCards.running
+            waitingSource = CloudCards.waiting
+            idleSource = CloudCards.idle
+            carvedSource = CloudCards.carved
+        case .line:
+            runningSource = CloudCards.lineRunning
+            waitingSource = CloudCards.lineWaiting
+            idleSource = CloudCards.lineIdle
+            carvedSource = CloudCards.carved
+        case .relief:
+            runningSource = CloudCards.reliefRunning
+            waitingSource = CloudCards.reliefWaiting
+            idleSource = CloudCards.reliefIdle
+            carvedSource = CloudCards.reliefCarved
+        }
+        self.traceLayer = runningSource.first { $0.effect == .trace }
+        self.idle = Self.bake(idleSource, scale: scale, dark: dark, palette: palette).map { [$0] } ?? []
+        self.carved = Self.bake(carvedSource, scale: scale, dark: dark, palette: palette).map { [$0] } ?? []
+        self.waiting = Self.bake(waitingSource, scale: scale, dark: dark, palette: palette).map { [$0] } ?? []
         var shineOrder = 0
-        self.running = Self.batchRunning(CloudCards.running).compactMap { batch in
+        self.running = Self.batchRunning(runningSource).compactMap { batch in
             let isShine = batch.first?.effect == .shine
             let idx = isShine ? shineOrder : 0
             if isShine { shineOrder += 1 }
-            return Self.bake(batch, scale: scale, dark: dark, shineIndex: idx)
+            return Self.bake(batch, scale: scale, dark: dark, palette: palette, shineIndex: idx)
         }
     }
 
@@ -463,7 +774,7 @@ private final class CloudCardPrints {
         }
         for layer in layers {
             if layer.effect == .trace { continue }
-            if layer.effect == .still {
+            if layer.effect == .still || layer.effect == .emboss {
                 pendingStill.append(layer)
             } else {
                 flushStill()
@@ -486,12 +797,12 @@ private final class CloudCardPrints {
         return expanded.width > 0 && expanded.height > 0 ? expanded : nil
     }
 
-    private static func cgColor(_ dye: CloudCardLayer.Dye, dark: Bool, alpha: CGFloat = 1) -> CGColor {
-        let base = dark ? dye.night : dye.day
+    private static func cgColor(_ dye: CloudDye, palette: CloudPalette, dark: Bool, alpha: CGFloat = 1) -> CGColor {
+        let base = CloudCards.color(dye, palette: palette, dark: dark)
         return UIColor(alpha == 1 ? base : base.opacity(alpha)).cgColor
     }
 
-    private static func bake(_ layers: [CloudCardLayer], scale: CGFloat, dark: Bool, shineIndex: Int = 0) -> Stamp? {
+    private static func bake(_ layers: [CloudCardLayer], scale: CGFloat, dark: Bool, palette: CloudPalette, shineIndex: Int = 0) -> Stamp? {
         guard let first = layers.first else { return nil }
         let effect = first.effect
         let artRect: CGRect
@@ -515,7 +826,6 @@ private final class CloudCardPrints {
         ) else { return nil }
         ctx.setAllowsAntialiasing(true)
         ctx.setShouldAntialias(true)
-        // Flip CoreGraphics Y axis to match SwiftUI's top-left coordinate system.
         ctx.translateBy(x: 0, y: CGFloat(pxH))
         ctx.scaleBy(x: scale, y: -scale)
         ctx.translateBy(x: -artRect.minX, y: -artRect.minY)
@@ -535,7 +845,7 @@ private final class CloudCardPrints {
             let silhouette = layer.lines[0].path.cgPath
             if let fill = layer.fill {
                 ctx.addPath(silhouette)
-                ctx.setFillColor(cgColor(fill, dark: dark))
+                ctx.setFillColor(cgColor(fill, palette: palette, dark: dark))
                 ctx.fillPath()
             }
             if let weave = layer.weave {
@@ -557,7 +867,7 @@ private final class CloudCardPrints {
                 ctx.clip()
                 ctx.setAlpha(layer.alpha * weave.tile.alpha)
                 ctx.addPath(weave.path.cgPath)
-                ctx.setStrokeColor(cgColor(layer.edge, dark: dark))
+                ctx.setStrokeColor(cgColor(layer.edge, palette: palette, dark: dark))
                 ctx.setLineWidth(weave.tile.width)
                 ctx.setLineCap(.round)
                 ctx.setLineJoin(.round)
@@ -568,12 +878,12 @@ private final class CloudCardPrints {
                 let cgPath = line.path.cgPath
                 if line.width == 0 {
                     ctx.addPath(cgPath)
-                    ctx.setFillColor(cgColor(layer.edge, dark: dark, alpha: line.alpha))
+                    ctx.setFillColor(cgColor(layer.edge, palette: palette, dark: dark, alpha: line.alpha))
                     ctx.fillPath()
                 } else {
                     let width = line.width + (layer.effect == .emboss ? 1.2 : 0)
                     ctx.addPath(cgPath)
-                    ctx.setStrokeColor(cgColor(layer.edge, dark: dark))
+                    ctx.setStrokeColor(cgColor(layer.edge, palette: palette, dark: dark))
                     ctx.setLineWidth(width)
                     ctx.setLineCap(.round)
                     ctx.setLineJoin(.round)
@@ -619,26 +929,27 @@ private final class CloudCardPrints {
 
     func drawTraceBase(in layer: GraphicsContext, dark: Bool) {
         guard let traceLayer, let line = traceLayer.lines.first else { return }
-        let color = dark ? traceLayer.edge.night : traceLayer.edge.day
-        layer.stroke(line.path, with: .color(color), style: StrokeStyle(lineWidth: line.width, lineCap: .round, lineJoin: .round))
+        let color = CloudCards.color(traceLayer.edge, palette: palette, dark: dark)
+        let width = finish == .line ? 1.6 : line.width
+        layer.stroke(line.path, with: .color(color), style: StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round))
     }
 
     func drawTraceGlint(in layer: GraphicsContext, dark: Bool, time: Double, gain: Double) {
-        guard let traceLayer, let line = traceLayer.lines.first else { return }
+        guard finish != .relief, let traceLayer, let line = traceLayer.lines.first else { return }
         let raw = (time / CloudCards.trace).truncatingRemainder(dividingBy: 1)
         let u = raw < 0 ? raw + 1 : raw
         let fade = PorcelainMotion.traceFade(u) * gain
         guard fade > 0.002 else { return }
         let head = PorcelainMotion.traceHead(u)
         let b = line.path.boundingRect
-        let ramps = dark ? CloudArtwork.night : CloudArtwork.day
+        let ramps = CloudArtwork.ramps(palette: palette, finish: finish, dark: dark)
         let bodyShading = GraphicsContext.Shading.linearGradient(
             ramps[CloudInk.tracer.rawValue],
             startPoint: CGPoint(x: b.minX, y: b.minY + 0.3 * b.height),
             endPoint: CGPoint(x: b.maxX, y: b.minY + 0.7 * b.height)
         )
-        let foilColor = dark ? CloudCards.foil.night : CloudCards.foil.day
-        let glintColor = dark ? CloudCards.glint.night : CloudCards.glint.day
+        let foilColor = CloudCards.color(.foil, palette: palette, dark: dark)
+        let glintColor = CloudCards.color(.glint, palette: palette, dark: dark)
 
         func strokeTail(length: Double, width: CGFloat, alpha: Double, shading: GraphicsContext.Shading) {
             let from = max(0, min(1, head - length))
@@ -656,12 +967,12 @@ private final class CloudCardPrints {
     }
 
     func drawTraceFinish(in layer: GraphicsContext, dark: Bool, progress: Double, nib: Double) {
-        guard let traceLayer, let line = traceLayer.lines.first else { return }
+        guard finish != .relief, let traceLayer, let line = traceLayer.lines.first else { return }
         let from = PorcelainMotion.nib(nib, progress: progress)
         var c = layer
         c.opacity *= 1 - cloudEase((progress - 0.72) / 0.22)
-        let inkColor = dark ? traceLayer.edge.night : traceLayer.edge.day
-        let rimColor = dark ? CloudCards.rim.night : CloudCards.rim.day
+        let inkColor = CloudCards.color(traceLayer.edge, palette: palette, dark: dark)
+        let rimColor = CloudCards.color(.rim, palette: palette, dark: dark)
         c.stroke(line.path.trimmedPath(from: from, to: 1), with: .color(inkColor), lineWidth: 1.1)
         c.stroke(
             line.path.trimmedPath(from: from, to: min(1, from + 0.085)),
@@ -701,50 +1012,55 @@ struct OrbisCardEngraving: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.orbisReduceMotion) private var reduced
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.orbisCloudStyle) private var cloudStyle
     @OrbisVisualActive private var active
 
     var body: some View {
-        let lag = PorcelainMotion.lag(session) * Double(CloudFeedback.cardLagMs) / 1000
-        let scrolling = pull?.scrolling == true
-        let quiet = selectionInset != nil || scrolling
-        let gain = quiet ? Double(CloudFeedback.quietPercent) / 100 : 1
-        GeometryReader { proxy in
-            let size = proxy.size
-            let fraction = kind == .waiting ? 0.37 : size.width < 320 ? 0.38 : 0.41
-            let w = min(size.width * fraction, size.height * 1.9, 224)
-            let h = min(size.height, kind == .approval ? 124 : w)
-            if w > 0, h > 0, contrast != .increased {
-                CloudBeat(signal: finishSignal, duration: CloudFeedback.finishMs, minimumInterval: 1.0 / 30) { progress, edge, tickDate in
-                    if kind == .running, active, !reduced {
-                        TimelineView(.animation(minimumInterval: 1.0 / 24, paused: scrolling)) { tick in
-                            let adjusted = pauseBox.clock.sample(now: tick.date.timeIntervalSinceReferenceDate, paused: scrolling)
-                            artwork(cardHeight: size.height, time: phase(adjusted, lag: lag), moving: true, gain: gain)
+        if cloudStyle.showsCorners {
+            let lag = PorcelainMotion.lag(session) * Double(CloudFeedback.cardLagMs) / 1000
+            let scrolling = pull?.scrolling == true
+            let quiet = selectionInset != nil || scrolling
+            let gain = quiet ? Double(CloudFeedback.quietPercent) / 100 : 1
+            let canAnimate = active && !reduced && cloudStyle.animated && cloudStyle.finish != .relief
+            let cardOpacity = cloudStyle.foregroundOpacity * (kind == .approval ? 0.29 : 1) * (cloudStyle.finish == .relief ? 0.78 : 1)
+            GeometryReader { proxy in
+                let size = proxy.size
+                let fraction = kind == .waiting ? 0.37 : size.width < 320 ? 0.38 : 0.41
+                let w = min(size.width * fraction, size.height * 1.9, 224)
+                let h = min(size.height, kind == .approval ? 124 : w)
+                if w > 0, h > 0, contrast != .increased {
+                    CloudBeat(signal: finishSignal, duration: CloudFeedback.finishMs, minimumInterval: 1.0 / 30) { progress, edge, tickDate in
+                        if kind == .running, canAnimate {
+                            TimelineView(.animation(minimumInterval: 1.0 / 24, paused: scrolling)) { tick in
+                                let adjusted = pauseBox.clock.sample(now: tick.date.timeIntervalSinceReferenceDate, paused: scrolling, speed: cloudStyle.speed)
+                                artwork(cardHeight: size.height, time: phase(adjusted, lag: lag), moving: true, gain: gain)
+                            }
+                        } else if progress < 1, finishSignal == true, cloudStyle.animated, cloudStyle.finish != .relief {
+                            let start = edge ?? tickDate
+                            let startPhase = phase(pauseBox.clock.sample(now: start.timeIntervalSinceReferenceDate, paused: true, speed: cloudStyle.speed), lag: lag)
+                            let rawU = (startPhase / CloudCards.trace).truncatingRemainder(dividingBy: 1)
+                            let nib = min(0.98, max(0, PorcelainMotion.traceHead(rawU < 0 ? rawU + 1 : rawU)))
+                            let nowPhase = phase(pauseBox.clock.sample(now: tickDate.timeIntervalSinceReferenceDate, paused: false, speed: cloudStyle.speed), lag: lag)
+                            artwork(cardHeight: size.height, time: nowPhase, moving: true, finish: progress, nib: nib)
+                        } else {
+                            artwork(cardHeight: size.height, time: 0, moving: false)
                         }
-                    } else if progress < 1, finishSignal == true {
-                        let start = edge ?? tickDate
-                        let startPhase = phase(pauseBox.clock.sample(now: start.timeIntervalSinceReferenceDate, paused: true), lag: lag)
-                        let rawU = (startPhase / CloudCards.trace).truncatingRemainder(dividingBy: 1)
-                        let nib = min(0.98, max(0, PorcelainMotion.traceHead(rawU < 0 ? rawU + 1 : rawU)))
-                        let nowPhase = phase(pauseBox.clock.sample(now: tickDate.timeIntervalSinceReferenceDate, paused: false), lag: lag)
-                        artwork(cardHeight: size.height, time: nowPhase, moving: true, finish: progress, nib: nib)
-                    } else {
-                        artwork(cardHeight: size.height, time: 0, moving: false)
                     }
+                    .frame(width: w, height: h)
+                    .opacity(cardOpacity)
+                    .offset(x: size.width - w, y: size.height - h)
                 }
-                .frame(width: w, height: h)
-                .opacity(0.62 * (kind == .approval ? 0.29 : 1))
-                .offset(x: size.width - w, y: size.height - h)
             }
+            .onChange(of: scrolling) { _, isScrolling in
+                if isScrolling { pauseBox.clock.markPaused() }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: OrbisRadius.card, style: .continuous))
+            .allowsHitTesting(false).accessibilityHidden(true)
         }
-        .onChange(of: scrolling) { _, isScrolling in
-            if isScrolling { pauseBox.clock.markPaused() }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: OrbisRadius.card, style: .continuous))
-        .allowsHitTesting(false).accessibilityHidden(true)
     }
 
     private var finishSignal: Bool? {
-        guard enabled, selectionInset == nil else { return nil }
+        guard enabled, selectionInset == nil, cloudStyle.animated, cloudStyle.finish != .relief else { return nil }
         if kind == .running { return false }
         return settling && (kind == .idle || kind == .carved) ? true : nil
     }
@@ -766,7 +1082,7 @@ struct OrbisCardEngraving: View {
 
     private func artwork(cardHeight: CGFloat, time: Double, moving: Bool, finish: Double = 1, nib: Double = 0, gain: Double = 1) -> some View {
         let dark = scheme == .dark
-        let prints = CloudCardPrints.shared(scale: displayScale, dark: dark)
+        let prints = CloudCardPrints.shared(scale: displayScale, dark: dark, palette: cloudStyle.ink, finish: cloudStyle.finish)
         let layers = stamps(from: prints)
         let running = kind == .running
         let wait = kind == .waiting
@@ -800,7 +1116,6 @@ struct OrbisCardEngraving: View {
                     if moving { prints.drawTraceGlint(in: scaled, dark: dark, time: time, gain: gain) }
                 }
             }
-            // Apply corner fade and optional selection marker clearance inside the single canvas.
             let angle = CGFloat.pi * (wait ? 30 : 20) / 180
             let radius = (size.width * cos(angle) + size.height * sin(angle)) / 2
             let dx = cos(angle) * radius, dy = sin(angle) * radius
@@ -845,31 +1160,416 @@ struct OrbisDialBrocade: View {
     var agentPosition: Double = 0
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisReduceMotion) private var reduced
+    @Environment(\.orbisCloudStyle) private var cloudStyle
+
     var body: some View {
-        let ringRot = reduced ? -12.0 : -12.0 - profilePosition * g.profileStep * 0.55
-        let holeRot = reduced ? -12.0 : -12.0 + agentPosition * g.agentStep * 0.45
-        Canvas { context, _ in
-            let painter = CloudPainter(dark: scheme == .dark)
-            let band = g.radius - g.hubRadius - 30
-            let r = g.hubRadius + band / 2 + 10
-            let d = min(78, band - 12, g.centerY * 0.5)
-            if d > 28 {
-                let dy = min(r * 0.57, g.centerY - d / 2 - 4)
-                painter.brocade(in: context, x: g.centerX + sqrt(r * r - dy * dy), y: g.centerY - dy, diameter: d, rotation: ringRot)
+        if cloudStyle.showsForeground {
+            let allowTurn = !reduced && cloudStyle.animated
+            let ringRot = allowTurn ? -12.0 - profilePosition * g.profileStep * 0.55 : -12.0
+            let holeRot = allowTurn ? -12.0 + agentPosition * g.agentStep * 0.45 : -12.0
+            let alpha = min(0.55, 0.31 * (cloudStyle.foregroundOpacity / 0.62) * (cloudStyle.finish == .relief ? 0.75 : 1.0))
+            Canvas { context, _ in
+                let painter = CloudPainter(palette: cloudStyle.ink, finish: cloudStyle.finish, dark: scheme == .dark)
+                let band = g.radius - g.hubRadius - 30
+                let r = g.hubRadius + band / 2 + 10
+                let d = min(78, band - 12, g.centerY * 0.5)
+                if d > 28 {
+                    let dy = min(r * 0.57, g.centerY - d / 2 - 4)
+                    painter.brocade(in: context, x: g.centerX + sqrt(r * r - dy * dy), y: g.centerY - dy, diameter: d, rotation: ringRot, opacity: alpha)
+                }
+                let hole = g.holeRadius
+                context.clip(to: Path(ellipseIn: CGRect(x: g.centerX - hole, y: g.centerY - hole, width: hole * 2, height: hole * 2)))
+                painter.brocade(in: context, x: g.centerX + 0.62 * hole - 4, y: g.centerY, diameter: hole * 1.24, rotation: holeRot, opacity: alpha)
+            }.allowsHitTesting(false).accessibilityHidden(true)
+        }
+    }
+}
+
+/// Settings panel for all cloud style options (palette, finish, pattern, toggles, sliders, reset).
+struct OrbisCloudStylePanel: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAppearance) private var appearance
+    @Environment(\.orbisReduceMotion) private var systemReduced
+    @Environment(\.orbisCloudStyle) private var style
+
+    private var palette: OrbisPalette {
+        OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
+    }
+
+    var body: some View {
+        let dark = scheme == .dark
+        VStack(spacing: 16) {
+            // Color palette swatches + reset
+            VStack(spacing: 12) {
+                HStack {
+                    ForEach(CloudPalette.allCases, id: \.self) { choice in
+                        inkSwatch(choice, dark: dark)
+                    }
+                    Spacer(minLength: 4)
+                    OrbisMotionButton {
+                        OrbisDisplaySettings.shared.resetCloudStyle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.counterclockwise")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(L10n.tr("重置"))
+                                .font(.orbisLabel(.semibold))
+                        }
+                        .foregroundStyle(style == .defaults ? palette.faint : palette.accent)
+                        .frame(minHeight: 36)
+                        .padding(.horizontal, 8)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(style == .defaults)
+                    .accessibilityIdentifier("cloud-style-reset")
+                }
             }
-            let hole = g.holeRadius
-            context.clip(to: Path(ellipseIn: CGRect(x: g.centerX - hole, y: g.centerY - hole, width: hole * 2, height: hole * 2)))
-            painter.brocade(in: context, x: g.centerX + 0.62 * hole - 4, y: g.centerY, diameter: hole * 1.24, rotation: holeRot)
-        }.allowsHitTesting(false).accessibilityHidden(true)
+
+            // Finish segmented control: 釉彩 / 描线 / 浅刻
+            HStack(spacing: 4) {
+                ForEach(CloudFinish.allCases, id: \.self) { choice in
+                    let selected = style.finish == choice
+                    OrbisMotionButton {
+                        OrbisDisplaySettings.shared.updateCloudStyle { $0.selectingFinish(choice) }
+                    } label: {
+                        Text(finishLabel(choice))
+                            .font(.orbisLabel(selected ? .semibold : .regular))
+                            .foregroundStyle(selected ? palette.accent : palette.secondary)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 38)
+                            .background {
+                                if selected {
+                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        .fill(palette.top)
+                                        .shadow(color: palette.shadow.opacity(palette.shadeOpacity * 0.45), radius: 3, x: 1, y: 1.5)
+                                }
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("cloud-finish-\(choice.rawValue)")
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .padding(4)
+            .neuSurface(inset: true, radius: 15, intensity: 0.45, concentric: false, press: false)
+
+            // Background pattern 4-tile visual grid: 流岚 / 团云 / 暗锦 / 素底
+            VStack(alignment: .leading, spacing: 8) {
+                Text(L10n.tr("背景云纹"))
+                    .font(.orbisLabel(.semibold))
+                    .foregroundStyle(palette.secondary)
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 8) {
+                    ForEach(CloudPattern.allCases, id: \.self) { choice in
+                        patternTile(choice, dark: dark)
+                    }
+                }
+            }
+
+            // Sliders: 前景 / 底纹 / 流速
+            VStack(spacing: 12) {
+                cloudSliderRow(
+                    title: L10n.tr("前景"),
+                    valueText: "\(style.density)%",
+                    value: Binding(
+                        get: { Double(style.density) },
+                        set: { val in OrbisDisplaySettings.shared.updateCloudStyle { $0.settingDensity(Int(val.rounded())) } }
+                    ),
+                    range: 0...100,
+                    step: 1,
+                    disabled: false,
+                    identifier: "cloud-density-slider"
+                )
+                cloudSliderRow(
+                    title: L10n.tr("底纹"),
+                    valueText: style.pattern == .plain ? "—" : "\(style.depth)%",
+                    value: Binding(
+                        get: { Double(style.depth) },
+                        set: { val in OrbisDisplaySettings.shared.updateCloudStyle { $0.settingDepth(Int(val.rounded())) } }
+                    ),
+                    range: 0...100,
+                    step: 1,
+                    disabled: style.pattern == .plain,
+                    identifier: "cloud-depth-slider"
+                )
+                cloudSliderRow(
+                    title: L10n.tr("流速"),
+                    valueText: systemReduced ? "—" : String(format: "%.1f×", style.speed),
+                    value: Binding(
+                        get: { style.speed },
+                        set: { val in OrbisDisplaySettings.shared.updateCloudStyle { $0.settingSpeed(val) } }
+                    ),
+                    range: 0.2...2.0,
+                    step: 0.1,
+                    disabled: systemReduced,
+                    identifier: "cloud-speed-slider"
+                )
+            }
+
+            // Switches: 显示云纹 / 卡片角花 / 云纹动效
+            VStack(spacing: 4) {
+                cloudToggleRow(
+                    title: L10n.tr("显示云纹"),
+                    isOn: Binding(
+                        get: { style.enabled },
+                        set: { next in OrbisDisplaySettings.shared.updateCloudStyle { var s = $0; s.enabled = next; return s } }
+                    ),
+                    disabled: false,
+                    identifier: "cloud-style-enabled"
+                )
+                cloudToggleRow(
+                    title: L10n.tr("卡片角花"),
+                    isOn: Binding(
+                        get: { style.corners },
+                        set: { next in OrbisDisplaySettings.shared.updateCloudStyle { var s = $0; s.corners = next; return s } }
+                    ),
+                    disabled: !style.showsForeground,
+                    identifier: "cloud-style-corners"
+                )
+                cloudToggleRow(
+                    title: L10n.tr("云纹动效"),
+                    isOn: Binding(
+                        get: { !systemReduced && style.animated },
+                        set: { next in OrbisDisplaySettings.shared.updateCloudStyle { var s = $0; s.animated = next; return s } }
+                    ),
+                    disabled: systemReduced,
+                    identifier: "cloud-style-animated"
+                )
+            }
+        }
+    }
+
+    private func inkLabel(_ choice: CloudPalette) -> String {
+        switch choice {
+        case .gold: return L10n.tr("黛金")
+        case .china: return L10n.tr("青花")
+        case .cinnabar: return L10n.tr("朱砂")
+        }
+    }
+
+    private func finishLabel(_ choice: CloudFinish) -> String {
+        switch choice {
+        case .paint: return L10n.tr("釉彩")
+        case .line: return L10n.tr("描线")
+        case .relief: return L10n.tr("浅刻")
+        }
+    }
+
+    private func patternLabel(_ choice: CloudPattern) -> String {
+        switch choice {
+        case .breeze: return L10n.tr("流岚")
+        case .seal: return L10n.tr("团云")
+        case .weave: return L10n.tr("暗锦")
+        case .plain: return L10n.tr("素底")
+        }
+    }
+
+    private func inkSwatch(_ choice: CloudPalette, dark: Bool) -> some View {
+        let selected = style.ink == choice
+        let azure = CloudCards.color(.azure, palette: choice, dark: dark)
+        let blue = CloudCards.color(.blue, palette: choice, dark: dark)
+        let pale = CloudCards.color(.pale, palette: choice, dark: dark)
+        let rim = CloudCards.color(.rim, palette: choice, dark: dark)
+        return OrbisMotionButton {
+            OrbisDisplaySettings.shared.updateCloudStyle { $0.selectingInk(choice) }
+        } label: {
+            VStack(spacing: 6) {
+                Canvas { c, size in
+                    let sx = size.width / 100, sy = size.height / 100
+                    c.scaleBy(x: sx, y: sy)
+                    c.fill(Path(CGRect(x: 0, y: 0, width: 100, height: 100)), with: .color(azure))
+                    var upper = Path()
+                    upper.move(to: CGPoint(x: -5, y: 0))
+                    upper.addLine(to: CGPoint(x: 110, y: 0))
+                    upper.addLine(to: CGPoint(x: 110, y: 40))
+                    upper.addCurve(to: CGPoint(x: -5, y: 65), control1: CGPoint(x: 48, y: 19), control2: CGPoint(x: 37, y: 86))
+                    upper.closeSubpath()
+                    c.fill(upper, with: .color(blue))
+                    var lower = Path()
+                    lower.move(to: CGPoint(x: -5, y: 96))
+                    lower.addCurve(to: CGPoint(x: 103, y: 51), control1: CGPoint(x: 30, y: 68), control2: CGPoint(x: 70, y: 100))
+                    lower.addLine(to: CGPoint(x: 103, y: 100))
+                    lower.addLine(to: CGPoint(x: -5, y: 100))
+                    lower.closeSubpath()
+                    c.fill(lower, with: .color(pale))
+                    // Mini cloud curl preview
+                    var curl = c
+                    curl.translateBy(x: -28, y: 10)
+                    curl.scaleBy(x: 0.9, y: 0.92)
+                    for stroke in CloudArtwork.finial.dropFirst(2).prefix(3) {
+                        var p = Path()
+                        p.move(to: CGPoint(x: stroke.points[0], y: stroke.points[1]))
+                        for i in stride(from: 2, to: stroke.points.count, by: 6) {
+                            p.addCurve(
+                                to: CGPoint(x: stroke.points[i + 4], y: stroke.points[i + 5]),
+                                control1: CGPoint(x: stroke.points[i], y: stroke.points[i + 1]),
+                                control2: CGPoint(x: stroke.points[i + 2], y: stroke.points[i + 3])
+                            )
+                        }
+                        curl.stroke(p, with: .color(rim), style: StrokeStyle(lineWidth: stroke.width * 1.15, lineCap: .round, lineJoin: .round))
+                    }
+                }
+                .frame(width: 40, height: 40)
+                .clipShape(Circle())
+                .overlay {
+                    Circle().strokeBorder(selected ? palette.accent : palette.outline.opacity(0.35), lineWidth: selected ? 2.2 : 0.8)
+                }
+                .padding(3)
+                .neuSurface(inset: selected, radius: 23, intensity: 0.4, concentric: false, press: false)
+                Text(inkLabel(choice))
+                    .font(.orbisLabel(selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? palette.accent : palette.secondary)
+            }
+            .frame(minWidth: 56, minHeight: 68)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("cloud-ink-\(choice.rawValue)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func patternTile(_ choice: CloudPattern, dark: Bool) -> some View {
+        let selected = style.pattern == choice
+        let threadColor = CloudCards.color(style.finish == .relief ? .sub : .thread, palette: style.ink, dark: dark)
+        let giltColor = CloudCards.color(style.finish == .relief ? .sub : .gilt, palette: style.ink, dark: dark)
+        let pearlColor = CloudCards.color(.pearl, palette: style.ink, dark: dark)
+        let mistColor = CloudCards.color(.mist, palette: style.ink, dark: dark)
+        return OrbisMotionButton {
+            OrbisDisplaySettings.shared.updateCloudStyle { $0.selectingPattern(choice) }
+        } label: {
+            VStack(spacing: 6) {
+                Canvas { c, size in
+                    switch choice {
+                    case .breeze:
+                        let s = min(size.width / 100, size.height / 64)
+                        c.translateBy(x: (size.width - 100 * s) / 2, y: (size.height - 64 * s) / 2)
+                        c.scaleBy(x: s, y: s)
+                        var curl = c
+                        curl.translateBy(x: -18, y: 3)
+                        curl.scaleBy(x: 0.78, y: 0.78)
+                        for stroke in CloudArtwork.finial.dropFirst(2).prefix(3) {
+                            var p = Path()
+                            p.move(to: CGPoint(x: stroke.points[0], y: stroke.points[1]))
+                            for i in stride(from: 2, to: stroke.points.count, by: 6) {
+                                p.addCurve(
+                                    to: CGPoint(x: stroke.points[i + 4], y: stroke.points[i + 5]),
+                                    control1: CGPoint(x: stroke.points[i], y: stroke.points[i + 1]),
+                                    control2: CGPoint(x: stroke.points[i + 2], y: stroke.points[i + 3])
+                                )
+                            }
+                            curl.stroke(p, with: .color(threadColor), style: StrokeStyle(lineWidth: stroke.width * 1.15, lineCap: .round))
+                        }
+                        var gold = Path()
+                        gold.move(to: CGPoint(x: -3, y: 59))
+                        gold.addCurve(to: CGPoint(x: 110, y: 19), control1: CGPoint(x: 47, y: 34), control2: CGPoint(x: 77, y: 71))
+                        c.stroke(gold, with: .color(giltColor), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                    case .seal:
+                        let r = min(size.width, size.height) * 0.42
+                        c.translateBy(x: size.width / 2, y: size.height / 2)
+                        c.scaleBy(x: r / 78, y: r / 78)
+                        c.rotate(by: .degrees(-20))
+                        let circle = Path(ellipseIn: CGRect(x: -78, y: -78, width: 156, height: 156))
+                        if style.finish == .paint { c.fill(circle, with: .color(pearlColor)) }
+                        c.stroke(circle, with: .color(threadColor), lineWidth: 3)
+                        for i in 0..<3 {
+                            var arm = c
+                            arm.rotate(by: .degrees(Double(i) * 120))
+                            arm.stroke(CloudOrnaments.roundelArm.path, with: .color(threadColor), style: StrokeStyle(lineWidth: 11, lineCap: .round))
+                            arm.stroke(CloudOrnaments.roundelArm.path, with: .color(style.finish == .paint ? mistColor : palette.base), style: StrokeStyle(lineWidth: 5, lineCap: .round))
+                        }
+                        c.stroke(CloudOrnaments.roundelCore.path, with: .color(threadColor), style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                    case .weave:
+                        let s = min(size.width / 100, size.height / 64) * 0.6
+                        c.scaleBy(x: s, y: s)
+                        for (x, y) in [(38.0, 22.0), (114.0, 22.0), (0.0, 53.0), (76.0, 53.0), (152.0, 53.0)] {
+                            var k = c
+                            k.translateBy(x: x, y: y)
+                            k.stroke(CloudOrnaments.knotBody.path, with: .color(threadColor), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                            k.fill(CloudOrnaments.knotDiamond.path, with: .color(giltColor))
+                        }
+                    case .plain:
+                        break
+                    }
+                }
+                .frame(height: 44)
+                .frame(maxWidth: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .neuSurface(inset: !selected, radius: 12, intensity: 0.4, concentric: false, press: false)
+                .overlay {
+                    if selected {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(palette.accent, lineWidth: 1.5)
+                    }
+                }
+                Text(patternLabel(choice))
+                    .font(.orbisLabel(selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? palette.accent : palette.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("cloud-pattern-\(choice.rawValue)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func cloudSliderRow(
+        title: String,
+        valueText: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>,
+        step: Double,
+        disabled: Bool,
+        identifier: String
+    ) -> some View {
+        VStack(spacing: 4) {
+            HStack {
+                Text(title)
+                    .font(.orbisLabel(.semibold))
+                    .foregroundStyle(disabled ? palette.faint : palette.text)
+                Spacer(minLength: 8)
+                Text(valueText)
+                    .font(.orbisCaption(.semibold).monospacedDigit())
+                    .foregroundStyle(disabled ? palette.faint : palette.secondary)
+            }
+            Slider(value: value, in: range, step: step)
+                .tint(palette.accent)
+                .disabled(disabled)
+                .accessibilityIdentifier(identifier)
+        }
+        .opacity(disabled ? 0.55 : 1)
+    }
+
+    private func cloudToggleRow(
+        title: String,
+        isOn: Binding<Bool>,
+        disabled: Bool,
+        identifier: String
+    ) -> some View {
+        HStack(spacing: 12) {
+            Text(title)
+                .font(.orbisBody(.semibold))
+                .foregroundStyle(disabled ? palette.faint : palette.text)
+                .accessibilityHidden(true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Toggle(title, isOn: isOn)
+                .toggleStyle(NeuCompactToggleStyle(label: title))
+                .disabled(disabled)
+                .accessibilityIdentifier(identifier)
+        }
+        .frame(minHeight: 44)
+        .opacity(disabled ? 0.55 : 1)
     }
 }
 
 private struct CloudPainter {
+    let palette: CloudPalette
+    let finish: CloudFinish
     let dark: Bool
     let ramps: [Gradient]
-    init(dark: Bool) {
+
+    init(palette: CloudPalette = .gold, finish: CloudFinish = .paint, dark: Bool) {
+        self.palette = palette
+        self.finish = finish
         self.dark = dark
-        self.ramps = dark ? CloudArtwork.night : CloudArtwork.day
+        self.ramps = CloudArtwork.ramps(palette: palette, finish: finish, dark: dark)
     }
 
     private func sample(_ values: [CGFloat], _ time: CGFloat) -> CGFloat {
@@ -894,6 +1594,7 @@ private struct CloudPainter {
     }
 
     private func haze(in layer: GraphicsContext, x: CGFloat, y: CGFloat, rx: CGFloat, ry: CGFloat, opacity: CGFloat = 0.86) {
+        guard finish == .paint else { return }
         var c = layer
         c.opacity *= opacity
         c.translateBy(x: x, y: y)
@@ -902,12 +1603,12 @@ private struct CloudPainter {
         c.fill(circle, with: .radialGradient(ramps[CloudInk.haze.rawValue], center: .zero, startRadius: 0, endRadius: rx))
     }
 
-    func brocade(in layer: GraphicsContext, x: CGFloat, y: CGFloat, diameter: CGFloat, rotation: Double = -12) {
+    func brocade(in layer: GraphicsContext, x: CGFloat, y: CGFloat, diameter: CGFloat, rotation: Double = -12, opacity: CGFloat = 0.31) {
         var c = layer
         c.translateBy(x: x, y: y)
         c.scaleBy(x: diameter / 200, y: diameter / 200)
         c.rotate(by: .degrees(rotation))
-        c.opacity = 0.31
+        c.opacity = opacity
         for _ in 0..<3 {
             var arm = c
             arm.translateBy(x: -100, y: -100)
@@ -961,7 +1662,7 @@ private struct CloudPainter {
         ) { c in
             haze(in: c, x: 406, y: 211, rx: 169, ry: 134)
             paint(CloudArtwork.crown, in: c, wind: moving ? .crown : .still, time: time + 2.7)
-            if moving, let gold = CloudArtwork.crown.last {
+            if moving, finish != .relief, let gold = CloudArtwork.crown.last {
                 drawGoldSheen(gold, in: c, wind: .crown, time: time + 2.7, progress: sheenU, width: 1.45, intensity: 0.65)
             }
         }
@@ -982,7 +1683,7 @@ private struct CloudPainter {
             haze(in: c, x: 18, y: 95, rx: 151, ry: 64)
             paint(CloudArtwork.curl, in: c, wind: moving ? .bend : .still, time: time + 1.5)
             paint(CloudArtwork.trail, in: c, wind: moving ? .bend : .still, time: time + 1.5)
-            if moving, CloudArtwork.trail.count > 3 {
+            if moving, finish != .relief, CloudArtwork.trail.count > 3 {
                 drawGoldSheen(CloudArtwork.trail[3], in: c, wind: .bend, time: time + 1.5, progress: sheenU, width: 1.5, intensity: 0.68)
             }
         }
@@ -1005,7 +1706,7 @@ private struct CloudPainter {
             haze(in: c, x: 152, y: 64, rx: 148, ry: 44, opacity: 0.55)
             paint(CloudArtwork.riverHead, in: c, wind: moving ? .bend : .still, time: time + 2.5, intensity: 0.64)
             paint(CloudArtwork.riverTail, in: c, wind: moving ? .bend : .still, time: time + 2.5, intensity: 0.64)
-            if moving, let gold = CloudArtwork.riverTail.last {
+            if moving, finish != .relief, let gold = CloudArtwork.riverTail.last {
                 drawGoldSheen(gold, in: c, wind: .bend, time: time + 2.5, progress: sheenU, width: 1.75, intensity: 0.62)
             }
         }
@@ -1028,10 +1729,187 @@ private struct CloudPainter {
             haze(in: c, x: 152, y: 64, rx: 148, ry: 44, opacity: 0.62)
             paint(CloudArtwork.riverHead, in: c, wind: moving ? .bend : .still, time: rippleTime, intensity: 0.66, rippleScale: amplitude)
             paint(CloudArtwork.riverTail, in: c, wind: moving ? .bend : .still, time: rippleTime, intensity: 0.66, rippleScale: amplitude)
-            if moving, let gold = CloudArtwork.riverTail.last {
+            if moving, finish != .relief, let gold = CloudArtwork.riverTail.last {
                 drawGoldSheen(gold, in: c, wind: .bend, time: rippleTime, progress: sheenU, width: 1.8, intensity: 0.22 + 0.58 * energy, rippleScale: amplitude)
             }
         }
+    }
+
+    /// Seal (团云) background: anchored medallions turning very slowly around dead center + drifting flecks.
+    func sealGround(
+        in context: GraphicsContext,
+        bounds: CGRect,
+        ornaments: CloudOrnamentPrints,
+        time: CGFloat,
+        depth: CGFloat,
+        scale: CGFloat,
+        topOffset: CGFloat,
+        bottomLift: CGFloat,
+        topFade: CGFloat,
+        bottomFade: CGFloat,
+        moving: Bool
+    ) {
+        guard depth > 0.002 else { return }
+        let giltColor = CloudCards.color(finish == .relief ? .sub : .gilt, palette: palette, dark: dark)
+
+        func drawSeal(_ c: GraphicsContext, x: CGFloat, y: CGFloat, radius: CGFloat, baseAngle: CGFloat, period: CGFloat, phase: CGFloat, accent: Bool) {
+            guard let img = accent ? ornaments.roundelAccent : ornaments.roundelPrimary else { return }
+            let turn = moving ? unit(time + phase, period: period) * 360 : 0
+            let box = radius * (CloudOrnamentPrints.roundelBox / 78)
+            var rc = c
+            rc.translateBy(x: x, y: y)
+            rc.rotate(by: .degrees(Double(baseAngle + turn)))
+            rc.draw(img, in: CGRect(x: -box / 2, y: -box / 2, width: box, height: box))
+        }
+
+        func drawDust(_ c: GraphicsContext, lines: [CloudCardLine], phase: CGFloat) {
+            guard finish != .relief else { return }
+            let u = moving ? unit(time + phase, period: 11) : 0.45
+            let fade: CGFloat = moving
+                ? (u < 0.26 ? u / 0.26 * 0.9 : u < 0.74 ? 0.9 - (u - 0.26) / 0.48 * 0.22 : (1 - u) / 0.26 * 0.68)
+                : 0.78
+            guard fade > 0.002 else { return }
+            var dc = c
+            dc.opacity *= fade
+            dc.translateBy(x: -26 + 68 * u, y: 9 - 24 * u)
+            for line in lines {
+                var lc = dc
+                lc.opacity *= line.alpha
+                lc.fill(line.path, with: .color(giltColor))
+            }
+        }
+
+        // 1. Crown cluster (top-right)
+        var crownCtx = context
+        crownCtx.opacity *= depth * 0.70
+        crownCtx.translateBy(x: bounds.width - 390 * scale, y: topOffset)
+        crownCtx.scaleBy(x: scale, y: scale)
+        drawSeal(crownCtx, x: 310, y: 48, radius: 24, baseAngle: -14, period: 38, phase: 7.8, accent: true)
+        drawSeal(crownCtx, x: 391, y: 20, radius: 46, baseAngle: 20, period: 56, phase: 12.0, accent: false)
+        drawDust(crownCtx, lines: CloudOrnaments.sealDustCrown, phase: 3.1)
+
+        // 2. Selvage side medallions
+        let selvageTop = bounds.height * 0.12
+        let selvageH = bounds.height * 0.81
+        if selvageH > 80 {
+            context.drawLayer { sc in
+                var inner = sc
+                inner.opacity *= depth * 0.56
+                inner.translateBy(x: (bounds.width - 390 * scale) / 2, y: selvageTop)
+                inner.scaleBy(x: scale, y: selvageH / 536)
+                drawSeal(inner, x: -13, y: 112, radius: 76, baseAngle: 12, period: 56, phase: 8.0, accent: false)
+                drawSeal(inner, x: 57, y: 199, radius: 29, baseAngle: -6, period: 38, phase: 4.0, accent: true)
+                drawSeal(inner, x: 399, y: 292, radius: 67, baseAngle: -19, period: 56, phase: 13.0, accent: false)
+                drawSeal(inner, x: -8, y: 436, radius: 35, baseAngle: 12, period: 38, phase: 10.0, accent: true)
+                var mask = sc
+                mask.blendMode = .destinationIn
+                mask.fill(
+                    Path(CGRect(x: 0, y: selvageTop, width: bounds.width, height: selvageH)),
+                    with: .linearGradient(
+                        Gradient(stops: [
+                            .init(color: .clear, location: 0),
+                            .init(color: .black, location: 0.15),
+                            .init(color: .black, location: 0.83),
+                            .init(color: .clear, location: 1),
+                        ]),
+                        startPoint: CGPoint(x: 0, y: selvageTop),
+                        endPoint: CGPoint(x: 0, y: selvageTop + selvageH)
+                    )
+                )
+            }
+        }
+
+        // 3. Hem cluster (bottom)
+        var hemCtx = context
+        hemCtx.opacity *= depth
+        let hemH = 130 * scale
+        hemCtx.translateBy(x: (bounds.width - 390 * scale) / 2, y: bounds.height - hemH + bottomLift)
+        hemCtx.scaleBy(x: scale, y: scale)
+        haze(in: hemCtx, x: 75, y: 64, rx: 136, ry: 64)
+        drawSeal(hemCtx, x: 55, y: 59, radius: 53, baseAngle: -9, period: 56, phase: 3.9, accent: false)
+        drawSeal(hemCtx, x: 168, y: 84, radius: 24, baseAngle: 14, period: 38, phase: 9.1, accent: true)
+        drawSeal(hemCtx, x: 224, y: 39, radius: 9, baseAngle: -6, period: 32, phase: 2.1, accent: false)
+        drawSeal(hemCtx, x: 389, y: 47, radius: 46, baseAngle: 17, period: 56, phase: 12.6, accent: true)
+        drawSeal(hemCtx, x: 292, y: 87, radius: 16, baseAngle: 0, period: 38, phase: 3.7, accent: false)
+        drawDust(hemCtx, lines: CloudOrnaments.sealDustHemA, phase: 4.5)
+        drawDust(hemCtx, lines: CloudOrnaments.sealDustHemB, phase: 6.2)
+
+        fade(in: context, width: bounds.width, from: 0, to: topFade)
+        fade(in: context, width: bounds.width, from: bounds.height, to: bounds.height - bottomFade)
+    }
+
+    /// Weave (暗锦) background: diagonal knot brocade climbing seamlessly with soft corner masks.
+    func weaveGround(
+        in context: GraphicsContext,
+        bounds: CGRect,
+        ornaments: CloudOrnamentPrints,
+        time: CGFloat,
+        depth: CGFloat,
+        topFade: CGFloat,
+        bottomFade: CGFloat,
+        moving: Bool
+    ) {
+        guard depth > 0.002, let tile = ornaments.weaveTile else { return }
+        let u = moving ? unit(time, period: 19) : 0
+        let ox = u * CloudOrnamentPrints.weaveWidth
+        let oy = -u * CloudOrnamentPrints.weaveHeight
+        context.drawLayer { layer in
+            var tileCtx = layer
+            tileCtx.opacity *= depth
+            tileCtx.fill(
+                Path(bounds),
+                with: .tiledImage(tile, origin: CGPoint(x: ox, y: oy))
+            )
+            // Subtle one-way diagonal lustre band across the woven cloth.
+            if moving && finish != .relief {
+                let lu = unit(time + 4, period: 10)
+                let sweepAlpha = sin(.pi * lu) * 0.44
+                if sweepAlpha > 0.002 {
+                    let shift = (-1.08 + 2.16 * lu) * bounds.width
+                    let porcelain = CloudCards.color(.porcelain, palette: palette, dark: dark)
+                    var lc = layer
+                    lc.opacity *= sweepAlpha
+                    lc.fill(
+                        Path(bounds),
+                        with: .linearGradient(
+                            Gradient(stops: [
+                                .init(color: .clear, location: 0.25),
+                                .init(color: porcelain, location: 0.5),
+                                .init(color: .clear, location: 0.75),
+                            ]),
+                            startPoint: CGPoint(x: shift, y: 0),
+                            endPoint: CGPoint(x: shift + bounds.width * 0.85, y: bounds.height * 0.45)
+                        )
+                    )
+                }
+            }
+            // Keep the center clean porcelain via the four soft corner/edge radial masks.
+            var mask = layer
+            mask.blendMode = .destinationIn
+            mask.drawLayer { m in
+                func spot(cx: CGFloat, cy: CGFloat, rx: CGFloat, ry: CGFloat, peak: CGFloat) {
+                    guard rx > 1, ry > 1 else { return }
+                    var s = m
+                    s.translateBy(x: cx, y: cy)
+                    s.scaleBy(x: 1, y: ry / rx)
+                    let circle = Path(ellipseIn: CGRect(x: -rx, y: -rx, width: 2 * rx, height: 2 * rx))
+                    s.fill(circle, with: .radialGradient(
+                        Gradient(stops: [
+                            .init(color: .black.opacity(peak), location: 0),
+                            .init(color: .black.opacity(peak * 0.62), location: 0.45),
+                            .init(color: .clear, location: 1),
+                        ]),
+                        center: .zero, startRadius: 0, endRadius: rx
+                    ))
+                }
+                spot(cx: bounds.width * 0.07, cy: bounds.height, rx: bounds.width * 0.74, ry: bounds.height * 0.37, peak: 1.0)
+                spot(cx: bounds.width * 1.02, cy: bounds.height * 0.06, rx: bounds.width * 0.37, ry: bounds.height * 0.28, peak: 0.72)
+                spot(cx: 0, cy: bounds.height * 0.34, rx: bounds.width * 0.37, ry: bounds.height * 0.27, peak: 0.62)
+                spot(cx: bounds.width * 1.01, cy: bounds.height * 0.76, rx: bounds.width * 0.44, ry: bounds.height * 0.32, peak: 0.72)
+            }
+        }
+        fade(in: context, width: bounds.width, from: 0, to: topFade)
+        fade(in: context, width: bounds.width, from: bounds.height, to: bounds.height - bottomFade)
     }
 
     enum Wind { case still, bend, crown }
@@ -1073,16 +1951,25 @@ private struct CloudPainter {
         guard to - from > 0.002 else { return }
         var c = layer
         c.opacity *= alpha
-        let glintColor = dark ? CloudCards.glint.night : CloudCards.glint.day
+        let glintColor = CloudCards.color(.glint, palette: palette, dark: dark)
         c.stroke(path.trimmedPath(from: from, to: to), with: .color(glintColor), style: StrokeStyle(lineWidth: width, lineCap: .round))
     }
 
     func paint(_ strokes: [CloudStroke], in layer: GraphicsContext, wind: Wind = .still, time: CGFloat = 0, intensity: CGFloat = 1, rippleScale: CGFloat = 1) {
         guard intensity > 0.002 else { return }
         for stroke in strokes {
+            // Line & relief finishes suppress soft ink washes.
+            if finish != .paint && stroke.ink == .wash { continue }
             let effectiveOpacity = stroke.alpha * intensity
             guard effectiveOpacity > 0.002 else { continue }
             let path = buildPath(stroke, wind: wind, time: time, rippleScale: rippleScale)
+            if finish == .relief && stroke.width > 0 {
+                var hi = layer
+                hi.opacity *= effectiveOpacity * 0.55
+                hi.translateBy(x: 1, y: 1)
+                let hiColor = CloudCards.color(.high, palette: palette, dark: dark)
+                hi.stroke(path, with: .color(hiColor), style: StrokeStyle(lineWidth: stroke.width + 0.6, lineCap: .round))
+            }
             var canvas = layer
             canvas.opacity *= effectiveOpacity
             let bounds = path.boundingRect
