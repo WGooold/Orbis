@@ -1017,4 +1017,121 @@ process.stdout.write(crypto.randomUUID() + "\\n");
       await runtime.stop();
     }
   });
+
+  it("extracts structured stdout JSON errors from agentapi, wakes stale sidecar while app is open, and emits turn-failure diagnostics", async () => {
+    expect(
+      formatAgyDesktopSidecarError(
+        "Command failed: /Applications/Antigravity.app/Contents/Resources/bin/language_server agentapi send-message",
+        1,
+        undefined,
+        JSON.stringify({ response: {}, error: "--as-user can only be used by a sidecar, such as a scheduled automation" }),
+      ),
+    ).toContain("Sidecar 身份未就绪");
+    expect(
+      formatAgyDesktopSidecarError(
+        "",
+        1,
+        undefined,
+        JSON.stringify({ response: {}, error: "failed to send message: rpc error: code = NotFound desc = trajectory not found" }),
+      ),
+    ).toContain("未找到该会话");
+
+    const root = await makeTempRoot();
+    const stateDir = join(root, "state");
+    const configDir = join(root, "gemini-config");
+    const dataDir = join(root, "antigravity");
+    const binDir = join(dataDir, "bin");
+    const workspaceDir = join(root, "workspace");
+    await mkdir(binDir, { recursive: true });
+    await mkdir(workspaceDir, { recursive: true });
+
+    const fakeAgentApiJs = join(binDir, "agentapi.cjs");
+    await writeFile(
+      fakeAgentApiJs,
+      `const args = process.argv.slice(2);
+if (args[0] === "new-conversation") {
+  process.stdout.write(JSON.stringify({ response: {}, error: "rpc error: code = NotFound desc = trajectory not found: test" }) + "\\n");
+  process.exit(1);
+}
+process.stdout.write("ok\\n");
+`,
+      { mode: 0o755 },
+    );
+    const fakeAgentApi = process.platform === "win32" ? join(binDir, "agentapi.cmd") : join(binDir, "agentapi");
+    if (process.platform === "win32") {
+      await writeFile(fakeAgentApi, `@echo off\r\n"${process.execPath}" "${fakeAgentApiJs}" %*\r\n`, "utf8");
+    } else {
+      await writeFile(fakeAgentApi, `#!${process.execPath}\nrequire(${JSON.stringify(fakeAgentApiJs)});\n`, { mode: 0o755 });
+      await chmod(fakeAgentApi, 0o755);
+    }
+
+    const paths = resolveAgyDesktopPaths({ geminiConfigDir: configDir, antigravityDataDir: dataDir });
+    // Pre-install plugin so start() does not enter first-install restart detection mode.
+    await installOrUpdateAgyDesktopPlugin(paths);
+
+    const events: RuntimeEvent[] = [];
+    const diagnostics: Array<{ sessionId?: string; category: string; severity: string; message: string; detail?: Record<string, string> }> = [];
+    let launchCount = 0;
+    const runtime = new AgyDesktopRuntime({
+      stateDir,
+      paths,
+      launchTimeoutMs: 4_000,
+      detectInstall: async () => ({ installed: true, appPath: "/Applications/Antigravity.app", dataDirExists: true }),
+      isProcessRunning: async () => true,
+      launchApp: async () => { launchCount++; },
+    });
+    runtime.setEventSink(event => { events.push(event); });
+    runtime.onDiagnostic = entry => { diagnostics.push(entry); };
+
+    await runtime.start();
+    try {
+      // Simulate endpoint file disappearing while Antigravity Desktop stays open and Sidecar is offline.
+      await rm(paths.endpointFile, { force: true });
+      const bridgeScript = join(paths.pluginDir, "sidecars", "bridge", "bridge.mjs");
+      const childEnv = {
+        ...process.env,
+        ORBIS_AGY_AGENTAPI_BIN: fakeAgentApi,
+        ORBIS_AGY_DESKTOP_CONFIG_DIR: configDir,
+        ORBIS_AGY_DESKTOP_DATA_DIR: dataDir,
+      };
+
+      const act = await runtime.activate({ type: "new", cwd: workspaceDir });
+      const runtimeId = act.sessionId!;
+
+      // Spawn the bridge only after ensureSidecarReady() restores the endpoint file (simulating sidecar_manager wake-up).
+      const wakePromise = waitFor(() => existsSync(paths.endpointFile), ok => ok, 3_000).then(() => {
+        const sidecar = spawn(process.execPath, [bridgeScript], { env: childEnv, stdio: "ignore" });
+        children.push(sidecar);
+      });
+
+      expect(
+        runtime.dispatchCommand(runtimeId, "cmd-err", {
+          type: "user_message",
+          messageId: "msg-err",
+          text: "触发结构化 stdout 错误测试",
+        }),
+      ).toBe("handled");
+
+      await wakePromise;
+
+      const failedReceipt = await waitFor(
+        () =>
+          events.find(
+            (e): e is Extract<RuntimeEvent, { type: "command.result" }> =>
+              e.type === "command.result" && e.commandId === "cmd-err" && e.status === "failure",
+          ),
+        (ev): ev is Extract<RuntimeEvent, { type: "command.result" }> => Boolean(ev),
+      );
+      expect(launchCount).toBe(0);
+      expect(failedReceipt.error).toContain("未找到该会话");
+      expect(diagnostics.some(d => d.category === "backend.transport" && d.message.includes("wake sidecar"))).toBe(true);
+      expect(
+        diagnostics.some(
+          d => d.category === "command" && d.sessionId === runtimeId && d.detail?.error?.includes("未找到该会话"),
+        ),
+      ).toBe(true);
+    } finally {
+      await runtime.stop();
+    }
+  }, 15_000);
 });

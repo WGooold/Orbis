@@ -10,7 +10,7 @@ const execFileAsync = promisify(execFile);
 export const AGY_DESKTOP_PLUGIN_NAME = "orbis-agy-desktop";
 export const AGY_DESKTOP_SIDECAR_ID = `${AGY_DESKTOP_PLUGIN_NAME}/bridge`;
 const MANAGED_STAMP_FILE = ".orbis-managed.json";
-export const AGY_DESKTOP_PLUGIN_SCHEMA_VERSION = 5;
+export const AGY_DESKTOP_PLUGIN_SCHEMA_VERSION = 6;
 const PLUGIN_SCHEMA_VERSION = AGY_DESKTOP_PLUGIN_SCHEMA_VERSION;
 
 export interface AgyDesktopPaths {
@@ -1085,6 +1085,22 @@ async function postJson(endpoint, path, body, timeoutMs = 20_000) {
   }
 }
 
+function extractAgentApiError(stdout, stderr, fallbackError) {
+  const errText = typeof stderr === "string" ? stderr.trim() : "";
+  if (errText) return errText;
+  const outText = typeof stdout === "string" ? stdout.trim() : "";
+  if (outText) {
+    try {
+      const parsed = JSON.parse(outText);
+      if (parsed && typeof parsed === "object" && typeof parsed.error === "string" && parsed.error.trim()) {
+        return parsed.error.trim();
+      }
+    } catch {}
+    return outText;
+  }
+  return typeof fallbackError === "string" ? fallbackError.trim() : "";
+}
+
 async function executeCommand(cmd) {
   const bin = findAgentApi();
   if (!bin) {
@@ -1098,12 +1114,15 @@ async function executeCommand(cmd) {
     ? ["new-conversation", ...modelArgs, cmd.prompt]
     : ["send-message", "--as-user", ...modelArgs, cmd.conversationId, cmd.prompt];
   const out = await runAgentApi(bin, subArgs, cmd.cwd, workspaceBinding);
+  const effectiveErr = out.exitCode === 0
+    ? (out.stderr || "")
+    : extractAgentApiError(out.stdout, out.stderr, out.error);
   return {
     id: cmd.id,
     ok: out.exitCode === 0,
     exitCode: out.exitCode,
     stdout: out.stdout.slice(0, 16_384),
-    stderr: (out.stderr || out.error || "").slice(0, 16_384),
+    stderr: effectiveErr.slice(0, 16_384),
   };
 }
 
@@ -1139,7 +1158,34 @@ async function loop() {
     const commands = Array.isArray(poll.commands) ? poll.commands : [];
     for (const cmd of commands) {
       if (!cmd || typeof cmd.id !== "string") continue;
-      const result = await executeCommand(cmd);
+      const keepalive = setInterval(() => {
+        void postJson(
+          endpoint,
+          "/v1/sidecar/heartbeat",
+          {
+            pid: process.pid,
+            agentapiAvailable: Boolean(agentapiPath),
+            agentapiPath,
+            projectId,
+          },
+          5_000,
+        );
+      }, 10_000);
+      keepalive.unref?.();
+      let result;
+      try {
+        result = await executeCommand(cmd);
+      } catch (err) {
+        result = {
+          id: cmd.id,
+          ok: false,
+          exitCode: 1,
+          stdout: "",
+          stderr: (err instanceof Error ? err.message : String(err)).slice(0, 16_384),
+        };
+      } finally {
+        clearInterval(keepalive);
+      }
       await postJson(endpoint, "/v1/sidecar/result", result, 10_000);
     }
   }

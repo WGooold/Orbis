@@ -212,29 +212,60 @@ export interface AgyDesktopRuntimeOptions {
 
 export type AgyDesktopAccountHint = "unauthenticated" | "quota_exhausted";
 
+function extractStructuredAgentApiError(raw: string | undefined): string {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return "";
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (isObject(parsed) && typeof parsed.error === "string" && parsed.error.trim()) {
+      return parsed.error.trim();
+    }
+  } catch {
+    // Non-JSON output; fall through.
+  }
+  return "";
+}
+
 export function formatAgyDesktopSidecarError(
   stderr: string,
   exitCode: number,
   accountHint?: AgyDesktopAccountHint,
+  stdout?: string,
 ): string {
-  const trimmed = stderr.trim();
+  const stderrTrimmed = stderr.trim();
+  const stdoutError = extractStructuredAgentApiError(stdout);
+  const stderrError = extractStructuredAgentApiError(stderrTrimmed);
+  // Node execFile populates `stderr` with "Command failed: <bin> ..." when process stderr was empty.
+  const effective =
+    stdoutError ||
+    stderrError ||
+    (stderrTrimmed && !/^Command failed:\s+/u.test(stderrTrimmed) ? stderrTrimmed : "") ||
+    stdout?.trim() ||
+    stderrTrimmed;
+
   if (
     /unauthenticated|not\s+logged\s+in|please\s+log\s*in|sign[\s-]*in\s+required|login\s+required|auth(?:entication)?\s+(?:failed|expired|missing)|\b401\b/iu.test(
-      trimmed,
+      effective,
     ) ||
-    (!trimmed && accountHint === "unauthenticated")
+    (!effective && accountHint === "unauthenticated")
   ) {
     return "Antigravity Desktop 尚未登录账号，请先在电脑端 Antigravity 完成登录";
   }
   if (
     /resource_exhausted|quota\s*(?:exceeded|exhausted)|insufficient\s+quota|out\s+of\s+quota|no\s+quota|rate[\s_-]*limit|\b429\b/iu.test(
-      trimmed,
+      effective,
     ) ||
-    (!trimmed && accountHint === "quota_exhausted")
+    (!effective && accountHint === "quota_exhausted")
   ) {
     return "当前所选模型的额度已用尽，请在会话设置中切换到其他有剩余额度的模型";
   }
-  return trimmed || `agentapi 执行失败 (exit ${exitCode})`;
+  if (/--as-user\s+can\s+only\s+be\s+used\s+by\s+a\s+sidecar/iu.test(effective)) {
+    return "Antigravity Desktop Sidecar 身份未就绪，请重启一次 Antigravity App 后重试";
+  }
+  if (/trajectory\s+not\s+found|\bcode\s*=\s*NotFound\b/iu.test(effective)) {
+    return "Antigravity Desktop 中未找到该会话，请刷新会话列表或新建会话";
+  }
+  return effective || `agentapi 执行失败 (exit ${exitCode})`;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -492,6 +523,13 @@ export class AgyDesktopRuntime implements AgentBackend {
   onMetadataChange?: (metadata: RuntimeMetadata) => void;
   onOffline?: (metadata: RuntimeMetadata, reason: string) => void;
   onStatusChange?: (status: AgyDesktopAttach) => void;
+  onDiagnostic?: (entry: {
+    readonly sessionId?: string | undefined;
+    readonly category: string;
+    readonly severity: "info" | "warning" | "error";
+    readonly message: string;
+    readonly detail?: Record<string, string> | undefined;
+  }) => void;
 
   readonly toolContents: ToolContentReader = {
     read: (owner, input, signal) => this.#readToolContent(owner, input, signal),
@@ -733,10 +771,37 @@ export class AgyDesktopRuntime implements AgentBackend {
       }
     }
     if (!current.online) {
-      await this.#launchDesktopAppOnly(signal);
+      await this.#bridge.ensureEndpointFile().catch(() => {});
+      const appRunning = await this.#checkDesktopProcessRunning();
+      if (appRunning) {
+        // Antigravity Desktop is already open, but the Sidecar stopped polling (e.g., after a sidecar_manager config update).
+        // Refreshing the managed plugin config & sidecar manifest nudges sidecar_manager to relaunch bridge.mjs,
+        // whereas `open -g -a Antigravity.app` alone is a no-op for an already running macOS app.
+        this.#recordDiagnostic({
+          category: "backend.transport",
+          severity: "warning",
+          message: "Antigravity Desktop Sidecar offline while app is running; refreshing plugin config to wake sidecar",
+        });
+        try {
+          await installOrUpdateAgyDesktopPlugin(this.#paths, {
+            ...(this.#options.platform ? { platform: this.#options.platform } : {}),
+            ...(this.#install.appPath ? { appPath: this.#install.appPath } : {}),
+          });
+          await this.#bridge.ensureEndpointFile();
+        } catch (error) {
+          this.#options.log?.(
+            `Antigravity Desktop Sidecar 自动唤醒写入失败: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      } else {
+        await this.#launchDesktopAppOnly(signal);
+      }
     }
 
-    const deadline = Date.now() + Math.max(2_000, this.#options.launchTimeoutMs ?? DEFAULT_LAUNCH_TIMEOUT_MS);
+    const totalWaitMs = Math.max(2_000, this.#options.launchTimeoutMs ?? DEFAULT_LAUNCH_TIMEOUT_MS);
+    const startedAt = Date.now();
+    const deadline = startedAt + totalWaitMs;
+    let launchedFallback = false;
     while (Date.now() < deadline) {
       signal?.throwIfAborted();
       const presence = this.#bridge.sidecarPresence();
@@ -744,8 +809,23 @@ export class AgyDesktopRuntime implements AgentBackend {
       if (presence.online && !presence.agentapiAvailable) {
         throw new ActivationError("agent_unsupported", "Antigravity Desktop Sidecar 已连接，但未检测到 agentapi");
       }
+      if (!launchedFallback && !current.online && Date.now() - startedAt >= Math.min(4_000, Math.floor(totalWaitMs / 2))) {
+        launchedFallback = true;
+        if (!(await this.#checkDesktopProcessRunning())) {
+          await this.#launchDesktopAppOnly(signal).catch(() => {});
+        }
+      }
       await delay(200, undefined, signal ? { signal } : undefined);
     }
+    this.#recordDiagnostic({
+      category: "backend.transport",
+      severity: "error",
+      message: "Timed out waiting for Antigravity Desktop Sidecar connection",
+      detail: {
+        launchTimeoutMs: String(totalWaitMs),
+        installed: String(this.#install.installed),
+      },
+    });
     throw new ActivationError(
       "spawn_failed",
       "等待 Antigravity Desktop Sidecar 连接超时，请确认已打开 Antigravity App（首次启用插件需重启一次 App）",
@@ -1516,7 +1596,10 @@ export class AgyDesktopRuntime implements AgentBackend {
     } catch (error) {
       session.creatingConversation = false;
       const errMsg = error instanceof Error ? error.message : String(error);
-      this.#failDispatchedTurn(session, params, errMsg);
+      this.#failDispatchedTurn(session, params, errMsg, {
+        action: isNewConversation ? "new-conversation" : "send-message",
+        stage: "dispatch",
+      });
       return;
     }
 
@@ -1524,8 +1607,11 @@ export class AgyDesktopRuntime implements AgentBackend {
     if (this.#active.get(session.publicId) !== session || session.closing) return;
 
     if (!result.ok) {
-      const errMsg = formatAgyDesktopSidecarError(result.stderr, result.exitCode, this.#accountHint);
-      this.#failDispatchedTurn(session, params, errMsg);
+      const errMsg = formatAgyDesktopSidecarError(result.stderr, result.exitCode, this.#accountHint, result.stdout);
+      this.#failDispatchedTurn(session, params, errMsg, {
+        action: isNewConversation ? "new-conversation" : "send-message",
+        exitCode: String(result.exitCode),
+      });
       return;
     }
 
@@ -1560,7 +1646,22 @@ export class AgyDesktopRuntime implements AgentBackend {
     session: ActiveDesktopSession,
     params: { userId: string; commandId?: string | undefined; queuedItem?: QueuedPrompt | undefined },
     errorMessage: string,
+    extraDetail?: Record<string, string>,
   ): void {
+    const presence = this.#bridge.sidecarPresence();
+    this.#recordDiagnostic({
+      sessionId: session.publicId,
+      category: "command",
+      severity: "error",
+      message: "Antigravity Desktop turn dispatch failed",
+      detail: {
+        error: errorMessage.slice(0, 512),
+        nativeId: session.nativeId ?? "",
+        sidecarOnline: String(presence.online),
+        ...(presence.pid !== undefined ? { sidecarPid: String(presence.pid) } : {}),
+        ...(extraDetail ?? {}),
+      },
+    });
     const receipt = session.receipts.get(params.userId);
     if (receipt) receipt.status = "failure";
     session.source.discardLiveMessage(params.userId);
@@ -1572,6 +1673,20 @@ export class AgyDesktopRuntime implements AgentBackend {
       this.#commandResult(session, cmdId, "failure", errorMessage);
     }
     this.#markTurnFinished(session, "failed");
+  }
+
+  #recordDiagnostic(entry: {
+    readonly sessionId?: string | undefined;
+    readonly category: string;
+    readonly severity: "info" | "warning" | "error";
+    readonly message: string;
+    readonly detail?: Record<string, string> | undefined;
+  }): void {
+    const detailSuffix = entry.detail
+      ? " " + Object.entries(entry.detail).map(([k, v]) => `${k}=${v}`).join(" ")
+      : "";
+    this.#options.log?.(`[agyDesktop] ${entry.message}${detailSuffix}`);
+    this.onDiagnostic?.(entry);
   }
 
   async #discoverNewlyCreatedConversationId(

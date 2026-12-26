@@ -1735,6 +1735,18 @@ export class HostService {
       this.#invalidateCatalog();
       this.#broadcastDeviceReady(AGY_DESKTOP_KIND);
     };
+    runtime.onDiagnostic = entry => {
+      if (!isCurrent() || this.#agyDesktop !== runtime) return;
+      this.recordDiagnostic({
+        scope: entry.sessionId ? "agent" : "host",
+        agentKind: AGY_DESKTOP_KIND,
+        sessionId: entry.sessionId ?? null,
+        category: entry.category,
+        severity: entry.severity,
+        message: entry.message,
+        ...(entry.detail ? { detail: entry.detail } : {}),
+      });
+    };
   }
 
   #attachGeminiWebBackend(runtime: GeminiWebRuntimeController, isCurrent: () => boolean = () => !this.#providerFactsClosing): void {

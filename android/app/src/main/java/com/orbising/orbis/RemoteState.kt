@@ -4326,11 +4326,12 @@ class RelayReducer(
         "file_size_invalid" -> L10n.tr("电脑端文件大小无效")
         "artifact_changed" -> L10n.tr("电脑端文件已发生变化，请重新下载")
         "artifact_chunk_invalid", "artifact_size_mismatch" -> L10n.tr("文件传输数据不完整")
+        "session_sync_ack_timeout", "session_sync_lease_expired", "session_sync_expired" -> SESSION_SYNC_TIMEOUT_MESSAGE
         null, "" -> L10n.tr("命令执行失败")
         else -> geminiWebErrorText(code) ?: when {
             code.startsWith("ENOENT:") -> L10n.tr("电脑端文件不存在或已被删除")
             code.startsWith("EACCES:") || code.startsWith("EPERM:") -> L10n.tr("Orbis 无权读取电脑端文件")
-            else -> L10n.tr("命令执行失败")
+            else -> feedbackFailureText(code, L10n.tr("命令执行失败"))
         }
     }
 

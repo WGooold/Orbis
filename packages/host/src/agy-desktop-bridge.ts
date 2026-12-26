@@ -182,14 +182,19 @@ export class AgyDesktopBridgeServer {
     this.#server = server;
     this.#url = url;
     this.#started = true;
+    await this.ensureEndpointFile();
+    return url;
+  }
+
+  async ensureEndpointFile(): Promise<void> {
+    if (!this.#started || this.#stopping || !this.#url) return;
     await atomicWriteEndpoint(this.#options.endpointFile, {
       schema: 1,
-      url,
+      url: this.#url,
       token: this.#token,
       pid: process.pid,
       updatedAt: new Date().toISOString(),
     });
-    return url;
   }
 
   async stop(): Promise<void> {
