@@ -26,6 +26,7 @@ export const DESKTOP_HELPER_PACKET_FRAME = 2 as const;
 export const DESKTOP_HELPER_PACKET_AUDIO = 3 as const;
 export const DESKTOP_HELPER_MAX_PACKET_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_DESKTOP_HELPER_IDLE_TIMEOUT_MS = 15_000;
+export const DARWIN_DESKTOP_HELPER_IDLE_TIMEOUT_MS = 300_000;
 export const DEFAULT_DESKTOP_HELPER_RPC_TIMEOUT_MS = 15_000;
 
 export type DesktopHelperCommandName =
@@ -665,7 +666,11 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
 
   constructor(options: RemoteDesktopHelperClientOptions = {}) {
     this.#options = options;
-    this.#idleTimeoutMs = Math.max(10, options.idleTimeoutMs ?? DEFAULT_DESKTOP_HELPER_IDLE_TIMEOUT_MS);
+    const defaultIdleMs =
+      (options.resolveOptions?.platform ?? process.platform) === "darwin"
+        ? DARWIN_DESKTOP_HELPER_IDLE_TIMEOUT_MS
+        : DEFAULT_DESKTOP_HELPER_IDLE_TIMEOUT_MS;
+    this.#idleTimeoutMs = Math.max(10, options.idleTimeoutMs ?? defaultIdleMs);
     this.#rpcTimeoutMs = Math.max(100, options.rpcTimeoutMs ?? DEFAULT_DESKTOP_HELPER_RPC_TIMEOUT_MS);
   }
 

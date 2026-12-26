@@ -100,6 +100,7 @@ export const RemoteDesktopInputEventSchema = z.discriminatedUnion("kind", [
     deltaY: z.number().min(-16_384).max(16_384).optional(),
     scrollX: z.number().min(-16_384).max(16_384).optional(),
     scrollY: z.number().min(-16_384).max(16_384).optional(),
+    scrollPhase: z.enum(["began", "changed", "ended", "momentum", "cancelled"]).optional(),
     modifiers: z.array(z.enum(["shift", "ctrl", "alt", "meta"])).max(4).optional(),
   }),
   z.strictObject({

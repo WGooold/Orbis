@@ -2674,7 +2674,55 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
         size: 62,
       });
       expect(udp.isActive).toBe(true);
-      expect(activatedPeers).toEqual(["2409:8964:f09:a3::1:37165", "171.213.183.8:26844"]);
+      expect(activatedPeers).toEqual(["2409:8964:f09:a3::1:37165", "171.213.183.8:37165".replace(":37165", ":26844")]);
+
+      // 6. E2EE rescue keyframe (`clearMediaExpected`): disarming `noteMediaExpected()` keeps healthy UDP alive past 1600ms!
+      udp.noteMediaExpected();
+      nowMs += 400;
+      udp.clearMediaExpected();
+      nowMs += 1_300;
+      udp.deliverVirtualDatagram(makePing(6), {
+        address: "171.213.183.8",
+        family: "IPv4",
+        port: 26844,
+        size: 62,
+      });
+      expect(udp.checkLiveness()).toBe(true);
+      expect(fallbackCount).toBe(1);
+
+      // 7. Zero-frame encoder starvation with active PLI (`noteMediaExpected`): even when 0 outbound media frames
+      // enter `#unackedUdpFrames` and 62B PINGs keep arriving every 400ms, `checkLiveness()` MUST fail over at >= 1500ms
+      // WITHOUT penalizing/blacklisting the peer IP (`#firstUdpFrameSeq === null`)!
+      udp.noteMediaExpected();
+      nowMs += 800;
+      udp.deliverVirtualDatagram(makePing(7), {
+        address: "171.213.183.8",
+        family: "IPv4",
+        port: 26844,
+        size: 62,
+      });
+      expect(udp.checkLiveness()).toBe(true);
+
+      nowMs += 800;
+      udp.deliverVirtualDatagram(makePing(8), {
+        address: "171.213.183.8",
+        family: "IPv4",
+        port: 26844,
+        size: 62,
+      });
+      expect(udp.checkLiveness()).toBe(false);
+      expect(fallbackCount).toBe(2);
+      expect(udp.isActive).toBe(false);
+
+      // Because 0 UDP frames were transmitted (`#firstUdpFrameSeq === null`), the peer IP is NOT blacklisted and can re-nominate once encoder recovers!
+      nowMs += 100;
+      udp.deliverVirtualDatagram(makePing(9), {
+        address: "171.213.183.8",
+        family: "IPv4",
+        port: 26844,
+        size: 62,
+      });
+      expect(udp.isActive).toBe(true);
     } finally {
       udp.close();
     }

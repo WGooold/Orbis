@@ -1938,6 +1938,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
         return;
       }
 
+      if (session.pendingE2eeRescueKeyframeSeq === undefined) {
+        session.udp?.noteMediaExpected();
+      }
       session.consecutivePliCount += 1;
       session.needsKeyframe = true;
       this.#requestHelperKeyframe(now, session.consecutivePliCount <= 2);
@@ -1967,13 +1970,16 @@ export class RemoteDesktopManager implements DesktopMcpController {
     }
 
     session.consecutivePliCount = 0;
-    if (
+    const rescuedViaE2ee =
       session.pendingE2eeRescueKeyframeSeq !== undefined &&
-      ack.lastSeq >= session.pendingE2eeRescueKeyframeSeq
-    ) {
+      ack.lastSeq >= session.pendingE2eeRescueKeyframeSeq;
+    if (rescuedViaE2ee) {
       session.pendingE2eeRescueKeyframeSeq = undefined;
     }
     session.udp?.noteFrameAck(ack.lastSeq);
+    if (rescuedViaE2ee || ack.lastSeq > session.lastAckedSeq) {
+      session.udp?.clearMediaExpected();
+    }
 
     let measuredRttMs: number | undefined;
     const remaining: InFlightFrameEntry[] = [];
@@ -2495,6 +2501,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       session.lastKeyframeSentAtMs = now;
       if (rescueKeyframeViaE2ee) {
         session.pendingE2eeRescueKeyframeSeq = decoded.seq;
+        session.udp?.clearMediaExpected();
       }
     }
     session.sentFrames += 1;

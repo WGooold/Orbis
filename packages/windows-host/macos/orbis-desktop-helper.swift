@@ -1013,7 +1013,7 @@ private final class ShareableContentCache: @unchecked Sendable {
     private let lock = NSLock()
     private var cachedContent: SCShareableContent?
     private var cachedAtMs: UInt64 = 0
-    private let ttlMs: UInt64 = 500
+    private let ttlMs: UInt64 = 2_500
 
     func fetch(forceRefresh: Bool = false) -> SCShareableContent? {
         let now = monotonicMillis()
@@ -1103,6 +1103,51 @@ private func captureWithSCScreenshotManager(
     return box.image
 }
 
+@available(macOS 14.0, *)
+private func capturePixelBufferWithSCScreenshotManager(
+    display: DisplayInfo,
+    width: Int,
+    height: Int,
+    showCursor: Bool = false
+) -> CVPixelBuffer? {
+    guard let content = ShareableContentCache.shared.fetch(forceRefresh: false),
+          let scDisplay = content.displays.first(where: { $0.displayID == display.cgId }) else {
+        return nil
+    }
+    let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+    let config = SCStreamConfiguration()
+    config.width = max(16, width)
+    config.height = max(16, height)
+    config.pixelFormat = kCVPixelFormatType_32BGRA
+    config.showsCursor = showCursor
+
+    final class SampleBox: @unchecked Sendable {
+        var pixelBuffer: CVPixelBuffer?
+    }
+    let box = SampleBox()
+    let sem = DispatchSemaphore(value: 0)
+    SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config) { sampleBuffer, _ in
+        if let sb = sampleBuffer, CMSampleBufferDataIsReady(sb) {
+            box.pixelBuffer = CMSampleBufferGetImageBuffer(sb)
+        }
+        sem.signal()
+    }
+    _ = sem.wait(timeout: .now() + 2.0)
+    return box.pixelBuffer
+}
+
+private func captureImmediatePixelBuffer(display: DisplayInfo, width: Int, height: Int) -> CVPixelBuffer? {
+    if #available(macOS 14.0, *) {
+        if let pb = capturePixelBufferWithSCScreenshotManager(display: display, width: width, height: height, showCursor: false) {
+            return pb
+        }
+    }
+    if let img = captureScreenshotImage(display: display, localRect: nil, maxDimension: max(width, height), showCursor: false) {
+        return drawCGImageIntoPixelBuffer(img, width: width, height: height)
+    }
+    return nil
+}
+
 private func captureScreenshotImage(
     display: DisplayInfo,
     localRect: CGRect?,
@@ -1149,33 +1194,80 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
     let height: Int
     private var session: VTCompressionSession?
     private var bitrateKbps: Int
+    private var requestedMaxFps: Int
     private var maxFps: Int
+    private var lowLatencyEnabled: Bool = true
     private var frameCounter: Int64 = 0
+    private var lastRebuildAtMs: UInt64 = 0
+    private var consecutiveRebuildFailures: Int = 0
     private let onFrame: (EncodedH264Frame) -> Void
+
+    var effectiveMaxFps: Int {
+        return maxFps
+    }
+
+    /// Clamps `ExpectedFrameRate` to ITU-T H.264 Level 5.2 macroblock throughput (`2,073,600` MB/s).
+    /// Apple Silicon hardware low-latency rate control (`EnableLowLatencyRateControl = true`) strictly
+    /// rejects frames with `err = -12902` (`kVTParameterErr`, `sampleBuffer == nil`) when `mbPerFrame * fps > 2,073,600`
+    /// (e.g. `3840x2160` = `32,400` MB/frame -> max `64` fps; `2560x1440` = `14,400` MB/frame -> full `120` fps).
+    static func clampHardwareFps(width: Int, height: Int, requestedFps: Int, lowLatency: Bool) -> Int {
+        let base = max(1, min(120, requestedFps))
+        guard lowLatency else { return base }
+        let mbW = max(1, (width + 15) / 16)
+        let mbH = max(1, (height + 15) / 16)
+        let mbPerFrame = mbW * mbH
+        let level52SafeCap = max(1, min(120, 2_000_000 / mbPerFrame))
+        if mbPerFrame >= 30_000 {
+            return min(base, min(60, level52SafeCap))
+        }
+        return min(base, level52SafeCap)
+    }
 
     init?(width: Int, height: Int, bitrateKbps: Int, maxFps: Int, onFrame: @escaping (EncodedH264Frame) -> Void) {
         self.width = max(16, (width + 1) & ~1)
         self.height = max(16, (height + 1) & ~1)
         self.bitrateKbps = max(100, min(100_000, bitrateKbps))
-        self.maxFps = max(1, min(120, maxFps))
+        self.requestedMaxFps = max(1, min(120, maxFps))
+        self.maxFps = H264AnnexBEncoder.clampHardwareFps(
+            width: self.width,
+            height: self.height,
+            requestedFps: self.requestedMaxFps,
+            lowLatency: true
+        )
         self.onFrame = onFrame
 
-        let spec: [CFString: Any] = [
-            kVTVideoEncoderSpecification_EnableLowLatencyRateControl: kCFBooleanTrue as Any,
-        ]
+        guard rebuildSession(preferLowLatency: true) else {
+            return nil
+        }
+    }
+
+    @discardableResult
+    private func rebuildSession(preferLowLatency: Bool) -> Bool {
+        invalidate()
         var vtSession: VTCompressionSession?
-        var status = VTCompressionSessionCreate(
-            allocator: kCFAllocatorDefault,
-            width: Int32(self.width),
-            height: Int32(self.height),
-            codecType: kCMVideoCodecType_H264,
-            encoderSpecification: spec as CFDictionary,
-            imageBufferAttributes: nil,
-            compressedDataAllocator: nil,
-            outputCallback: nil,
-            refcon: nil,
-            compressionSessionOut: &vtSession
-        )
+        var status: OSStatus = -1
+        var usedLowLatency = false
+
+        if preferLowLatency {
+            let spec: [CFString: Any] = [
+                kVTVideoEncoderSpecification_EnableLowLatencyRateControl: kCFBooleanTrue as Any,
+            ]
+            status = VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                width: Int32(self.width),
+                height: Int32(self.height),
+                codecType: kCMVideoCodecType_H264,
+                encoderSpecification: spec as CFDictionary,
+                imageBufferAttributes: nil,
+                compressedDataAllocator: nil,
+                outputCallback: nil,
+                refcon: nil,
+                compressionSessionOut: &vtSession
+            )
+            if status == noErr && vtSession != nil {
+                usedLowLatency = true
+            }
+        }
         if status != noErr || vtSession == nil {
             status = VTCompressionSessionCreate(
                 allocator: kCFAllocatorDefault,
@@ -1189,11 +1281,13 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
                 refcon: nil,
                 compressionSessionOut: &vtSession
             )
+            usedLowLatency = false
         }
         guard status == noErr, let s = vtSession else {
-            return nil
+            return false
         }
         self.session = s
+        self.lowLatencyEnabled = usedLowLatency
 
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
@@ -1222,8 +1316,9 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
         let maxGopDur: Double = 300.0
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: maxGop as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: maxGopDur as CFNumber)
-        applyRateControl(bitrateKbps: self.bitrateKbps, maxFps: self.maxFps)
+        applyRateControl(bitrateKbps: self.bitrateKbps, maxFps: self.requestedMaxFps)
         VTCompressionSessionPrepareToEncodeFrames(s)
+        return true
     }
 
     deinit {
@@ -1233,7 +1328,13 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
     func applyRateControl(bitrateKbps: Int, maxFps: Int) {
         guard let s = session else { return }
         self.bitrateKbps = max(100, min(100_000, bitrateKbps))
-        self.maxFps = max(1, min(120, maxFps))
+        self.requestedMaxFps = max(1, min(120, maxFps))
+        self.maxFps = H264AnnexBEncoder.clampHardwareFps(
+            width: self.width,
+            height: self.height,
+            requestedFps: self.requestedMaxFps,
+            lowLatency: self.lowLatencyEnabled
+        )
         let bps = self.bitrateKbps * 1000
         let mult = self.bitrateKbps <= 3_000 ? 1.25 : 1.5
         let bytesPerSec = max(16_000, Int(Double(bps) / 8.0 * mult))
@@ -1243,12 +1344,13 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
     }
 
-    func encode(pixelBuffer: CVPixelBuffer, forceKeyframe: Bool) -> Bool {
+    private func encodeOnce(pixelBuffer: CVPixelBuffer, forceKeyframe: Bool) -> Bool {
         guard let s = session else { return false }
         let idx = frameCounter
         frameCounter += 1
-        let pts = CMTime(value: idx, timescale: CMTimeScale(max(1, maxFps)))
-        let dur = CMTime(value: 1, timescale: CMTimeScale(max(1, maxFps)))
+        let timescale = CMTimeScale(max(1, maxFps))
+        let pts = CMTime(value: idx, timescale: timescale)
+        let dur = CMTime(value: 1, timescale: timescale)
 
         var frameProps: CFDictionary? = nil
         if forceKeyframe || idx == 0 {
@@ -1261,6 +1363,10 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
         let w = self.width
         let h = self.height
         let callback = self.onFrame
+        final class EmitOutcomeBox: @unchecked Sendable {
+            var emitted = false
+        }
+        let outcome = EmitOutcomeBox()
         var flagsOut = VTEncodeInfoFlags()
         let status = VTCompressionSessionEncodeFrame(
             s,
@@ -1276,10 +1382,39 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
                   let converted = H264AnnexBEncoder.convertSampleBufferToAnnexB(sb, width: w, height: h) else {
                 return
             }
+            outcome.emitted = true
             callback(converted)
         }
-        if status == noErr {
-            VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: pts)
+        guard status == noErr else {
+            return false
+        }
+        VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: pts)
+        return outcome.emitted
+    }
+
+    func encode(pixelBuffer: CVPixelBuffer, forceKeyframe: Bool) -> Bool {
+        if encodeOnce(pixelBuffer: pixelBuffer, forceKeyframe: forceKeyframe) {
+            consecutiveRebuildFailures = 0
+            return true
+        }
+        // Hardware encoder rejected or dropped the frame asynchronously (e.g. kVTParameterErr -12902
+        // or kVTInvalidSessionErr -12903): self-heal with bounded exponential backoff (500ms -> 1s -> 2s -> 4s cap)
+        // so transient WindowServer/GPU sleep transitions never cause a rebuild storm OR permanent 0-FPS lockout.
+        let nowMs = monotonicMillis()
+        let cooldownMs = min(UInt64(4_000), UInt64(500) << min(3, max(0, consecutiveRebuildFailures)))
+        guard lastRebuildAtMs == 0 || (nowMs >= lastRebuildAtMs && nowMs - lastRebuildAtMs >= cooldownMs) else {
+            return false
+        }
+        lastRebuildAtMs = nowMs
+        consecutiveRebuildFailures += 1
+        let fallbackFps = min(60, requestedMaxFps)
+        self.requestedMaxFps = fallbackFps
+        guard rebuildSession(preferLowLatency: false) else {
+            return false
+        }
+        self.frameCounter = 0
+        if encodeOnce(pixelBuffer: pixelBuffer, forceKeyframe: true) {
+            consecutiveRebuildFailures = 0
             return true
         }
         return false
@@ -1444,6 +1579,7 @@ private final class StreamController: @unchecked Sendable {
     private var forceKeyframePending: Bool = true
     private var minFrameIntervalMs: UInt64 = 41
     private var lastEmitMs: UInt64 = 0
+    private var lastEncodeFailureAtMs: UInt64 = 0
     private var stillRefinementRemaining: Int = 0
     private var refinementGen: UInt64 = 0
 
@@ -1456,6 +1592,8 @@ private final class StreamController: @unchecked Sendable {
     private var lastCursorKey: String = ""
 
     private let audioQueue = DispatchQueue(label: "com.orbis.desktop.helper.audio", qos: .userInteractive)
+    private let snapshotQueue = DispatchQueue(label: "com.orbis.desktop.helper.snapshot", qos: .userInitiated)
+    private var snapshotGeneration: UInt64 = 0
     private var audioEnabled: Bool = true
     private var audioSeq: UInt16 = 0
     private var audioSampleRateHz: Int = 24_000
@@ -1508,6 +1646,7 @@ private final class StreamController: @unchecked Sendable {
             self.lastPixelBuffer = nil
             self.forceKeyframePending = true
             self.lastEmitMs = 0
+            self.lastEncodeFailureAtMs = 0
             self.stillRefinementRemaining = 0
             self.refinementGen &+= 1
             self.lastCursorKey = ""
@@ -1521,9 +1660,11 @@ private final class StreamController: @unchecked Sendable {
             self.targetWidth = outW
             self.targetHeight = outH
 
+            var effectiveFps = reqMaxFps
             if activeCodec == "h264" {
                 if let enc = makeEncoderLocked(width: outW, height: outH, bitrateKbps: reqBitrate, maxFps: reqMaxFps) {
                     self.h264Encoder = enc
+                    effectiveFps = enc.effectiveMaxFps
                 } else if allowJpegFallback {
                     activeCodec = "jpeg"
                     self.codec = "jpeg"
@@ -1531,11 +1672,12 @@ private final class StreamController: @unchecked Sendable {
                     return .failure(HelperError(code: "h264_encoder_init_failed"))
                 }
             }
+            self.minFrameIntervalMs = UInt64(max(1, 1000 / max(1, effectiveFps)))
 
             self.active = true
-            startCaptureBackendLocked(display: targetDisplay, width: outW, height: outH, fps: reqMaxFps)
+            startCaptureBackendLocked(display: targetDisplay, width: outW, height: outH, fps: effectiveFps)
             startCursorPollingLocked()
-            scheduleInitialFrameFallbackLocked(display: targetDisplay, width: outW, height: outH)
+            kickImmediateInitialFrameLocked(display: targetDisplay, width: outW, height: outH, requireNativeSize: false)
 
             return .success([
                 "started": true,
@@ -1556,6 +1698,7 @@ private final class StreamController: @unchecked Sendable {
 
             var targetDisplay = currentDisplay
             var needsRestartCapture = false
+            var needsResizeStream = false
 
             if let newDisplayId = params["displayId"] as? String {
                 let displays = enumerateDisplays()
@@ -1572,16 +1715,16 @@ private final class StreamController: @unchecked Sendable {
                 let clamped = max(320, min(4096, newMaxDim))
                 if clamped != maxDimension {
                     maxDimension = clamped
-                    needsRestartCapture = true
+                    needsResizeStream = true
                 }
             }
 
+            var fpsChanged = false
             if let newFps = (params["maxFps"] as? NSNumber)?.intValue {
                 let clamped = max(1, min(120, newFps))
                 if clamped != maxFps {
                     maxFps = clamped
-                    minFrameIntervalMs = UInt64(max(1, 1000 / clamped))
-                    updateCaptureFpsLocked(fps: clamped)
+                    fpsChanged = true
                 }
             }
 
@@ -1593,10 +1736,11 @@ private final class StreamController: @unchecked Sendable {
                 quality = max(15, min(95, newQuality))
             }
 
+            var audioChanged = false
             if let newAudio = params["audio"] as? Bool, newAudio != audioEnabled {
                 audioEnabled = newAudio
                 resetAudioStateLocked()
-                updateCaptureFpsLocked(fps: maxFps)
+                audioChanged = true
             }
 
             let reqKeyframe = (params["requestKeyframe"] as? Bool) ?? false
@@ -1622,19 +1766,79 @@ private final class StreamController: @unchecked Sendable {
                 self.forceKeyframePending = true
                 self.stillRefinementRemaining = 0
                 self.refinementGen &+= 1
+                var effectiveFps = maxFps
                 if codec == "h264" {
                     guard let enc = makeEncoderLocked(width: outW, height: outH, bitrateKbps: bitrateKbps, maxFps: maxFps) else {
-                        active = false
+                        stopLocked()
                         return .failure(HelperError(code: "h264_encoder_init_failed"))
                     }
                     self.h264Encoder = enc
+                    effectiveFps = enc.effectiveMaxFps
                 }
-                startCaptureBackendLocked(display: targetDisplay, width: outW, height: outH, fps: maxFps)
-                scheduleInitialFrameFallbackLocked(display: targetDisplay, width: outW, height: outH)
+                self.minFrameIntervalMs = UInt64(max(1, 1000 / max(1, effectiveFps)))
+                startCaptureBackendLocked(display: targetDisplay, width: outW, height: outH, fps: effectiveFps)
+                kickImmediateInitialFrameLocked(display: targetDisplay, width: outW, height: outH, requireNativeSize: false)
+            } else if needsResizeStream {
+                let (outW, outH) = computeScaledDimensions(
+                    srcWidth: targetDisplay.physicalWidth,
+                    srcHeight: targetDisplay.physicalHeight,
+                    maxDimension: maxDimension,
+                    forceEven: true
+                )
+                let dimsChanged = (outW != targetWidth || outH != targetHeight)
+                self.targetWidth = outW
+                self.targetHeight = outH
+                self.lastFrameHash = nil
+                self.forceKeyframePending = true
+                self.stillRefinementRemaining = 0
+                self.refinementGen &+= 1
+                var effectiveFps = maxFps
+                if codec == "h264" {
+                    if dimsChanged || h264Encoder == nil {
+                        h264Encoder?.invalidate()
+                        h264Encoder = nil
+                        guard let enc = makeEncoderLocked(width: outW, height: outH, bitrateKbps: bitrateKbps, maxFps: maxFps) else {
+                            stopLocked()
+                            return .failure(HelperError(code: "h264_encoder_init_failed"))
+                        }
+                        self.h264Encoder = enc
+                        effectiveFps = enc.effectiveMaxFps
+                    } else if let enc = h264Encoder {
+                        enc.applyRateControl(bitrateKbps: bitrateKbps, maxFps: maxFps)
+                        effectiveFps = enc.effectiveMaxFps
+                    }
+                }
+                self.minFrameIntervalMs = UInt64(max(1, 1000 / max(1, effectiveFps)))
+                // Reconfigure SCStream width/height/FPS in-place without stopping SCStream or dropping lastPixelBuffer!
+                updateCaptureFpsLocked(fps: effectiveFps)
+                if let cachedPb = lastPixelBuffer {
+                    let cachedMatchesTarget = (CVPixelBufferGetWidth(cachedPb) == outW && CVPixelBufferGetHeight(cachedPb) == outH)
+                    if codec == "h264" || cachedMatchesTarget {
+                        // VideoToolbox hardware VScaler scales cachedPb to outW x outH in one pass (<35ms IDR).
+                        processCapturedPixelBufferLocked(cachedPb)
+                        if !cachedMatchesTarget {
+                            scheduleNativeResolutionRefreshLocked(display: targetDisplay, width: outW, height: outH)
+                        }
+                    } else {
+                        // JPEG mode uses pixelBuffer's raw dimensions; capture a fresh native-size buffer directly.
+                        kickImmediateInitialFrameLocked(display: targetDisplay, width: outW, height: outH, requireNativeSize: true)
+                    }
+                } else {
+                    kickImmediateInitialFrameLocked(display: targetDisplay, width: outW, height: outH, requireNativeSize: true)
+                }
             } else {
                 h264Encoder?.applyRateControl(bitrateKbps: bitrateKbps, maxFps: maxFps)
-                if forceKeyframePending, let cachedPb = lastPixelBuffer {
-                    processCapturedPixelBufferLocked(cachedPb)
+                let effectiveFps = (codec == "h264" ? h264Encoder?.effectiveMaxFps : nil) ?? maxFps
+                self.minFrameIntervalMs = UInt64(max(1, 1000 / max(1, effectiveFps)))
+                if fpsChanged || audioChanged {
+                    updateCaptureFpsLocked(fps: effectiveFps)
+                }
+                if forceKeyframePending {
+                    if let cachedPb = lastPixelBuffer {
+                        processCapturedPixelBufferLocked(cachedPb)
+                    } else {
+                        kickImmediateInitialFrameLocked(display: targetDisplay, width: targetWidth, height: targetHeight, requireNativeSize: false)
+                    }
                 }
             }
 
@@ -1706,6 +1910,9 @@ private final class StreamController: @unchecked Sendable {
                 return
             }
             let nowMs = monotonicMillis()
+            if self.lastEncodeFailureAtMs > 0 && nowMs >= self.lastEncodeFailureAtMs && (nowMs - self.lastEncodeFailureAtMs) < 250 {
+                return
+            }
             let jitterSlackMs = max(UInt64(4), self.minFrameIntervalMs / 5)
             if !self.forceKeyframePending && (nowMs - self.lastEmitMs + jitterSlackMs < self.minFrameIntervalMs) {
                 return
@@ -1714,32 +1921,100 @@ private final class StreamController: @unchecked Sendable {
             self.forceKeyframePending = false
             self.lastEmitMs = nowMs
             let ok = self.h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: forceIdr) ?? false
-            if forceIdr && !ok {
-                self.forceKeyframePending = true
+            if ok {
+                self.lastEncodeFailureAtMs = 0
+            } else {
+                self.lastEncodeFailureAtMs = nowMs
+                if forceIdr {
+                    self.forceKeyframePending = true
+                }
             }
         }
         self.h264PacerTimer = timer
         timer.resume()
     }
 
-    private func scheduleInitialFrameFallbackLocked(display: DisplayInfo, width: Int, height: Int) {
+    private func kickImmediateInitialFrameLocked(display: DisplayInfo, width: Int, height: Int, requireNativeSize: Bool) {
+        snapshotGeneration &+= 1
+        let expectedGen = snapshotGeneration
         let startSeq = self.seq
-        queue.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self] in
-            guard let self = self,
-                  self.active,
-                  self.seq == startSeq,
-                  self.display?.cgId == display.cgId else {
+        snapshotQueue.async { [weak self] in
+            guard let pb = captureImmediatePixelBuffer(display: display, width: width, height: height) else {
                 return
             }
-            if let img = captureScreenshotImage(display: display, localRect: nil, maxDimension: max(width, height)),
-               let pb = drawCGImageIntoPixelBuffer(img, width: width, height: height) {
+            self?.queue.async { [weak self] in
+                guard let self = self,
+                      self.active,
+                      self.snapshotGeneration == expectedGen,
+                      self.display?.cgId == display.cgId,
+                      self.targetWidth == width,
+                      self.targetHeight == height else {
+                    return
+                }
+                if !requireNativeSize && self.seq != startSeq {
+                    return
+                }
+                if requireNativeSize,
+                   let cur = self.lastPixelBuffer,
+                   CVPixelBufferGetWidth(cur) == width,
+                   CVPixelBufferGetHeight(cur) == height,
+                   self.seq != startSeq {
+                    return
+                }
                 self.processCapturedPixelBufferLocked(pb)
+            }
+        }
+    }
+
+    private func scheduleNativeResolutionRefreshLocked(display: DisplayInfo, width: Int, height: Int) {
+        snapshotGeneration &+= 1
+        let expectedGen = snapshotGeneration
+        queue.asyncAfter(deadline: .now() + .milliseconds(45)) { [weak self] in
+            guard let self = self,
+                  self.active,
+                  self.snapshotGeneration == expectedGen,
+                  self.display?.cgId == display.cgId,
+                  self.targetWidth == width,
+                  self.targetHeight == height else {
+                return
+            }
+            if let cur = self.lastPixelBuffer,
+               CVPixelBufferGetWidth(cur) == width,
+               CVPixelBufferGetHeight(cur) == height {
+                return
+            }
+            self.snapshotQueue.async { [weak self] in
+                guard let pb = captureImmediatePixelBuffer(display: display, width: width, height: height) else {
+                    return
+                }
+                self?.queue.async { [weak self] in
+                    guard let self = self,
+                          self.active,
+                          self.snapshotGeneration == expectedGen,
+                          self.display?.cgId == display.cgId,
+                          self.targetWidth == width,
+                          self.targetHeight == height else {
+                        return
+                    }
+                    if let cur = self.lastPixelBuffer,
+                       CVPixelBufferGetWidth(cur) == width,
+                       CVPixelBufferGetHeight(cur) == height {
+                        return
+                    }
+                    self.forceKeyframePending = true
+                    self.processCapturedPixelBufferLocked(pb)
+                }
             }
         }
     }
 
     @available(macOS 12.3, *)
     private func startSCStreamLocked(display: DisplayInfo, width: Int, height: Int, fps: Int) -> Bool {
+        guard let content = ShareableContentCache.shared.fetch(forceRefresh: false)
+                ?? ShareableContentCache.shared.fetch(forceRefresh: true),
+              let scDisplay = content.displays.first(where: { $0.displayID == display.cgId }) else {
+            return false
+        }
         final class SetupBox: @unchecked Sendable {
             var stream: SCStream?
             var bridge: SCStreamOutputBridge?
@@ -1748,59 +2023,50 @@ private final class StreamController: @unchecked Sendable {
         let box = SetupBox()
         let sem = DispatchSemaphore(value: 0)
 
-        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, err in
-            guard let self = self,
-                  err == nil,
-                  let content = content,
-                  let scDisplay = content.displays.first(where: { $0.displayID == display.cgId }) else {
-                sem.signal()
-                return
-            }
-            let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
-            let config = SCStreamConfiguration()
-            config.width = width
-            config.height = height
-            config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
-            config.pixelFormat = kCVPixelFormatType_32BGRA
-            config.queueDepth = 4
-            config.showsCursor = false
-            if #available(macOS 13.0, *) {
-                config.capturesAudio = self.audioEnabled
-                config.sampleRate = 24_000
-                config.channelCount = 2
-                config.excludesCurrentProcessAudio = false
-            }
+        let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+        let config = SCStreamConfiguration()
+        config.width = width
+        config.height = height
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.queueDepth = 4
+        config.showsCursor = false
+        if #available(macOS 13.0, *) {
+            config.capturesAudio = self.audioEnabled
+            config.sampleRate = 24_000
+            config.channelCount = 2
+            config.excludesCurrentProcessAudio = false
+        }
 
-            let bridge = SCStreamOutputBridge(
-                onScreenSample: { [weak self] sampleBuffer in
-                    guard let self = self,
-                          let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-                    self.queue.async {
-                        guard self.active else { return }
-                        self.processCapturedPixelBufferLocked(pb)
-                    }
-                },
-                onAudioSample: { [weak self] sampleBuffer in
-                    self?.processCapturedAudioSampleBuffer(sampleBuffer)
+        let bridge = SCStreamOutputBridge(
+            onScreenSample: { [weak self] sampleBuffer in
+                guard let self = self,
+                      let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+                self.queue.async {
+                    guard self.active else { return }
+                    self.processCapturedPixelBufferLocked(pb)
                 }
-            )
-            let stream = SCStream(filter: filter, configuration: config, delegate: bridge)
-            do {
-                try stream.addStreamOutput(bridge, type: .screen, sampleHandlerQueue: self.queue)
-                if #available(macOS 13.0, *) {
-                    try? stream.addStreamOutput(bridge, type: .audio, sampleHandlerQueue: self.audioQueue)
+            },
+            onAudioSample: { [weak self] sampleBuffer in
+                self?.processCapturedAudioSampleBuffer(sampleBuffer)
+            }
+        )
+        let stream = SCStream(filter: filter, configuration: config, delegate: bridge)
+        do {
+            try stream.addStreamOutput(bridge, type: .screen, sampleHandlerQueue: self.queue)
+            if #available(macOS 13.0, *) {
+                try? stream.addStreamOutput(bridge, type: .audio, sampleHandlerQueue: self.audioQueue)
+            }
+            stream.startCapture { startErr in
+                if startErr == nil {
+                    box.stream = stream
+                    box.bridge = bridge
+                    box.ok = true
                 }
-                stream.startCapture { startErr in
-                    if startErr == nil {
-                        box.stream = stream
-                        box.bridge = bridge
-                        box.ok = true
-                    }
-                    sem.signal()
-                }
-            } catch {
                 sem.signal()
             }
+        } catch {
+            sem.signal()
         }
         _ = sem.wait(timeout: .now() + 4.0)
         if box.ok, let stream = box.stream, let bridge = box.bridge {
@@ -1817,8 +2083,11 @@ private final class StreamController: @unchecked Sendable {
         timer.schedule(deadline: .now(), repeating: .milliseconds(intervalMs))
         timer.setEventHandler { [weak self] in
             guard let self = self, self.active else { return }
-            guard let img = CGDisplayCreateImage(display.cgId),
-                  let pb = drawCGImageIntoPixelBuffer(img, width: width, height: height) else {
+            let curDisp = self.display ?? display
+            let curW = max(16, self.targetWidth > 0 ? self.targetWidth : width)
+            let curH = max(16, self.targetHeight > 0 ? self.targetHeight : height)
+            guard let img = CGDisplayCreateImage(curDisp.cgId),
+                  let pb = drawCGImageIntoPixelBuffer(img, width: curW, height: curH) else {
                 return
             }
             self.processCapturedPixelBufferLocked(pb)
@@ -2044,14 +2313,23 @@ private final class StreamController: @unchecked Sendable {
         }
 
         if codec == "h264" {
+            if lastEncodeFailureAtMs > 0 && nowMs >= lastEncodeFailureAtMs && (nowMs - lastEncodeFailureAtMs) < 250 {
+                lastPixelBuffer = pb
+                return
+            }
             // Pure IOSurface -> VideoToolbox zero-copy path (no CPU CVPixelBufferLockBaseAddress readback!)
             lastPixelBuffer = pb
             lastEmitMs = nowMs
             let forceIdr = forceKeyframePending
             forceKeyframePending = false
             let ok = h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: forceIdr) ?? false
-            if forceIdr && !ok {
-                forceKeyframePending = true
+            if ok {
+                lastEncodeFailureAtMs = 0
+            } else {
+                lastEncodeFailureAtMs = nowMs
+                if forceIdr {
+                    forceKeyframePending = true
+                }
             }
             return
         }
@@ -2145,6 +2423,8 @@ private final class StreamController: @unchecked Sendable {
 
     private func stopLocked() {
         active = false
+        snapshotGeneration &+= 1
+        lastEncodeFailureAtMs = 0
         if let ct = cursorTimer {
             ct.cancel()
             cursorTimer = nil
@@ -3855,10 +4135,31 @@ private func runSelfTestEncode() -> Int32 {
         return 10
     }
 
+    // Verify 4K high-refresh (3840x2160 @ 120fps requested) low-latency H.264 Level 5.2 clamping & VScaler IDR
+    var uhdEmitted: [EncodedH264Frame] = []
+    guard let uhdEncoder = H264AnnexBEncoder(width: 3840, height: 2160, bitrateKbps: 40_000, maxFps: 120, onFrame: { frame in
+        uhdEmitted.append(frame)
+    }),
+    uhdEncoder.effectiveMaxFps <= 60,
+    uhdEncoder.encode(pixelBuffer: pb0, forceKeyframe: true),
+    uhdEncoder.encode(pixelBuffer: pb1, forceKeyframe: false) else {
+        fputs("4K@120 low-latency H.264 Level 5.2 self-test failed (err=-12902 regression)\n", stderr)
+        return 11
+    }
+    uhdEncoder.invalidate()
+    guard uhdEmitted.count == 2,
+          uhdEmitted[0].keyframe,
+          uhdEmitted[0].nalTypes.contains(5),
+          !uhdEmitted[1].keyframe else {
+        fputs("4K@120 emitted frame count/keyframe check failed: \(uhdEmitted.count)\n", stderr)
+        return 12
+    }
+
     let report: [String: Any] = [
         "ok": true,
         "platform": "darwin",
         "codec": "h264",
+        "uhdEffectiveMaxFps": uhdEncoder.effectiveMaxFps,
         "audioOrbaBytes": orba.count,
         "width": w,
         "height": h,
@@ -4798,6 +5099,32 @@ NSApp.setActivationPolicy(.prohibited)
 
 private let packetWriter = PacketWriter(fd: rawOutFd)
 private let server = HelperServer(writer: packetWriter)
+
+// Pre-warm VideoToolbox trust/CMIO anchors and ShareableContentCache asynchronously on boot so the
+// first stream.start never blocks 750-1100ms on cold SecTrustCopyAppleTrustAnchors / SCShareableContent IPC.
+DispatchQueue.global(qos: .utility).async {
+    var warmSession: VTCompressionSession?
+    let spec: [CFString: Any] = [
+        kVTVideoEncoderSpecification_EnableLowLatencyRateControl: kCFBooleanTrue as Any,
+    ]
+    if VTCompressionSessionCreate(
+        allocator: kCFAllocatorDefault,
+        width: 128,
+        height: 128,
+        codecType: kCMVideoCodecType_H264,
+        encoderSpecification: spec as CFDictionary,
+        imageBufferAttributes: nil,
+        compressedDataAllocator: nil,
+        outputCallback: nil,
+        refcon: nil,
+        compressionSessionOut: &warmSession
+    ) == noErr, let s = warmSession {
+        VTCompressionSessionInvalidate(s)
+    }
+    if #available(macOS 12.3, *), CGPreflightScreenCaptureAccess() {
+        _ = ShareableContentCache.shared.fetch(forceRefresh: true)
+    }
+}
 
 private let stdinQueue = DispatchQueue(label: "com.orbis.desktop.helper.stdin", qos: .userInitiated)
 stdinQueue.async {
