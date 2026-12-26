@@ -591,7 +591,7 @@ void HostController::finishBridge(int code) {
     m_nextBridgeFrame = 0;
     m_agentVersionRequirements.clear();
     ++m_agyBridgeGeneration; m_agySetup.clear(); m_agyVaultPath.clear(); emit agySetupChanged();
-    m_codexAccounts.clear(); m_claudeAccounts.clear(); m_accountSwitching = false; emit accountsChanged();
+    m_codexAccounts.clear(); m_claudeAccounts.clear(); m_optimisticAccountSelects.clear(); m_accountSwitching = false; emit accountsChanged();
     m_claudeLogin.clear(); emit claudeLoginChanged();
     m_agentEnablement.clear(); m_agentChoices.clear(); m_agentReview.reset(); m_agentInFlight.reset(); m_agentWriteId = -1; m_agentChoiceRecheck = false; m_agentReadPending = false;
     emit agentEnablementChanged();
@@ -694,6 +694,7 @@ static QPair<QString, QString> activityFor(const QString &method, const QJsonObj
     if (method == "hermes.remote.save") return { "hermesRemote", "正在保存 Hermes SSH 配置" };
     if (method == "rename") return { "host", "正在保存电脑名称" };
     if (method.startsWith("provider.")) {
+        if (method.startsWith("provider.accounts.") || method.startsWith("provider.autoSwitch.")) return {};
         if (method == "provider.save") return { "provider", "正在保存供应商" };
         if (method == "provider.saveCodexPreferences") return { "provider", "正在保存通用配置" };
         if (method == "provider.default") return { "provider", "正在设置默认供应商" };
@@ -885,6 +886,15 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
                 emit botConnectorTestChanged();
             } else if (method == "provider.accounts.select" || method == "agy.accounts.select") {
                 m_accountSwitching = false;
+                if (m_optimisticAccountSelects.contains(id)) {
+                    const auto rollback = m_optimisticAccountSelects.take(id);
+                    if (rollback.kind == "codex") m_codexAccounts = rollback.previousAccounts;
+                    else if (rollback.kind == "claude") m_claudeAccounts = rollback.previousAccounts;
+                    else if (rollback.kind == "agy") {
+                        m_agySetup = rollback.previousAccounts;
+                        emit agySetupChanged();
+                    }
+                }
                 emit accountsChanged();
                 setMessage(line.value("error").toString());
             } else if (method == "provider.claude.login.start") {
@@ -901,6 +911,7 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
         }
         else {
             m_optimisticBotScheduleToggles.remove(id);
+            m_optimisticAccountSelects.remove(id);
             if (callback) callback(line.value("result"));
         }
         runSettled();
@@ -2259,11 +2270,29 @@ void HostController::loadAccounts(const QString &kind) {
     });
 }
 void HostController::selectAccount(const QString &kind, const QString &accountId) {
-    if (!m_bridgeReady || m_accountSwitching) return;
+    if (!m_bridgeReady) return;
     if (kind == "agy") { selectAgyAccount(accountId); return; }
     if (kind != "codex" && kind != "claude") return;
-    m_accountSwitching = true;
+    auto &state = (kind == "codex") ? m_codexAccounts : m_claudeAccounts;
+    const QVariantMap previous = state;
+    // Optimistic 0ms active-account update so desktop clicks feel instantaneous without gray-out locking.
+    state.insert("activeMode", accountId.isEmpty() ? QStringLiteral("native") : QStringLiteral("managed"));
+    state.insert("activeAccountId", accountId.isEmpty() ? QVariant() : QVariant(accountId));
+    QString nextProviderId = accountId.isEmpty() ? state.value("nativeProviderId").toString() : QString();
+    QVariantList updatedAccounts;
+    for (const auto &entry : state.value("accounts").toList()) {
+        auto map = entry.toMap();
+        const bool isTarget = !accountId.isEmpty() && map.value("id").toString() == accountId;
+        map.insert("active", isTarget);
+        if (isTarget && !map.value("providerId").toString().isEmpty()) {
+            nextProviderId = map.value("providerId").toString();
+        }
+        updatedAccounts.append(map);
+    }
+    state.insert("accounts", updatedAccounts);
+    if (!nextProviderId.isEmpty()) state.insert("activeProviderId", nextProviderId);
     emit accountsChanged();
+
     QJsonObject params{{"kind", kind}};
     if (!accountId.isEmpty()) params.insert("accountId", accountId);
     const auto id = command("provider.accounts.select", params, [this, kind](const QJsonValue &value) {
@@ -2279,7 +2308,13 @@ void HostController::selectAccount(const QString &kind, const QString &accountId
         emit accountsChanged();
         setMessage(kind == "codex" ? "已切换 Codex 账号" : "已切换 Claude 账号");
     });
-    if (id < 0) { m_accountSwitching = false; emit accountsChanged(); }
+    if (id < 0) {
+        state = previous;
+        m_accountSwitching = false;
+        emit accountsChanged();
+    } else {
+        m_optimisticAccountSelects.insert(id, {kind, previous});
+    }
 }
 void HostController::renameAccount(const QString &kind, const QString &accountId, const QString &displayName) {
     if (!m_bridgeReady || accountId.isEmpty()) return;
@@ -2423,10 +2458,22 @@ void HostController::saveAgyAccountCredential(const QString &key, const QString 
     if (id < 0) finishAgySetup({}, "unavailable");
 }
 void HostController::selectAgyAccount(const QString &accountId) {
-    if (!m_bridgeReady || m_accountSwitching || accountId.trimmed().isEmpty()) return;
-    m_accountSwitching = true;
+    if (!m_bridgeReady || accountId.trimmed().isEmpty()) return;
+    const QVariantMap previousAgy = m_agySetup;
+    // Optimistic 0ms active-account update on the AGY dock without graying out the UI.
+    m_agySetup.insert("activeAccountId", accountId);
+    if (m_agySetup.value("source").toString() == "none") m_agySetup.insert("source", QStringLiteral("saved"));
+    QVariantList updatedAccounts;
+    for (const auto &entry : m_agySetup.value("accounts").toList()) {
+        auto map = entry.toMap();
+        map.insert("active", map.value("id").toString() == accountId);
+        updatedAccounts.append(map);
+    }
+    m_agySetup.insert("accounts", updatedAccounts);
+    emit agySetupChanged();
     emit accountsChanged();
-    const auto doSelect = [this, accountId] {
+
+    const auto doSelect = [this, accountId, previousAgy] {
         const auto id = command("agy.accounts.select", {{"accountId", accountId}}, [this](const QJsonValue &value) {
             m_accountSwitching = false;
             if (value.isObject()) {
@@ -2438,11 +2485,18 @@ void HostController::selectAgyAccount(const QString &accountId) {
                 emit accountsChanged();
             }
         });
-        if (id < 0) { m_accountSwitching = false; emit accountsChanged(); }
+        if (id < 0) {
+            m_agySetup = previousAgy;
+            m_accountSwitching = false;
+            emit agySetupChanged();
+            emit accountsChanged();
+        } else {
+            m_optimisticAccountSelects.insert(id, {QStringLiteral("agy"), previousAgy});
+        }
     };
     // Check if the target account uses a vault API key and hydrate it into Host memory before switching.
     bool needsVaultKey = false;
-    for (const auto &entry : m_agySetup.value("accounts").toList()) {
+    for (const auto &entry : previousAgy.value("accounts").toList()) {
         const auto map = entry.toMap();
         if (map.value("id").toString() == accountId && map.value("hasVaultKey").toBool()) needsVaultKey = true;
     }
@@ -2450,10 +2504,16 @@ void HostController::selectAgyAccount(const QString &accountId) {
     const auto path = m_agyVaultPath;
     const auto generation = m_agyBridgeGeneration;
     auto *watcher = new QFutureWatcher<QString>(this);
-    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, generation, accountId, doSelect] {
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, generation, accountId, previousAgy, doSelect] {
         const auto key = watcher->result();
         watcher->deleteLater();
-        if (generation != m_agyBridgeGeneration || !m_bridgeReady || m_exiting) { m_accountSwitching = false; emit accountsChanged(); return; }
+        if (generation != m_agyBridgeGeneration || !m_bridgeReady || m_exiting) {
+            m_agySetup = previousAgy;
+            m_accountSwitching = false;
+            emit agySetupChanged();
+            emit accountsChanged();
+            return;
+        }
         if (key.isEmpty()) { doSelect(); return; }
         command("agy.accounts.setKey", {{"accountId", accountId}, {"apiKey", key}}, [doSelect](const QJsonValue &) { doSelect(); });
     });

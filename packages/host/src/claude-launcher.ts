@@ -42,7 +42,19 @@ export interface ClaudeLauncher {
   /** A reason the Host cannot open a terminal window here, or undefined when it can. */
   unavailable(): Promise<string | undefined>;
   launch(request: ClaudeLaunchRequest): Promise<void>;
+  /** Stages an in-window reload script for an already-open Orbis Terminal session if supported. */
+  prepareInPlaceReload?(request: { cwd: string; resume: string; launchId: string }): Promise<boolean>;
   sessionConfiguration?(cwd: string): Promise<import("@orbis/protocol").SessionConfigurationCatalog>;
+}
+
+export function claudeReloadPaths(stateDir: string, launchId: string, platform: NodeJS.Platform = process.platform) {
+  const scripts = join(stateDir, "tmp");
+  const ext = platform === "win32" ? "cmd" : "sh";
+  return {
+    reloadableFile: join(scripts, `claude-${launchId}.reloadable`),
+    reloadScript: join(scripts, `claude-${launchId}.reload.${ext}`),
+    reloadRunScript: join(scripts, `claude-${launchId}.reload.run.${ext}`),
+  };
 }
 
 export type ClaudeLauncherOptions = {
@@ -233,11 +245,12 @@ export class TerminalClaudeLauncher implements ClaudeLauncher {
     const command = await claudeCommandForEntry(claude, launchEnv, platform);
     const launchArgs = [...command.prefixArgs, ...args];
     const configDir = config.directory;
+    const reload = claudeReloadPaths(this.#options.stateDir, request.launchId, platform);
     const run = this.#options.run ?? spawnDetached;
     if (platform === "darwin") {
       const script = join(scripts, `claude-${request.launchId}.command`);
       const startedFile = `${script}.started`;
-      await writeFile(script, posixScript({ cwd: request.cwd, claude: command.command, args: launchArgs, launchId: request.launchId, stateDir: this.#options.stateDir, configDir, settingsFile, startedFile, env: launchEnv }), { mode: 0o700, flag: "wx" });
+      await writeFile(script, posixScript({ cwd: request.cwd, claude: command.command, args: launchArgs, launchId: request.launchId, stateDir: this.#options.stateDir, configDir, settingsFile, startedFile, reloadableFile: reload.reloadableFile, reloadScript: reload.reloadScript, reloadRunScript: reload.reloadRunScript, env: launchEnv }), { mode: 0o700, flag: "wx" });
       await chmod(script, 0o700);
       try {
         request.requireCurrent?.();
@@ -248,12 +261,13 @@ export class TerminalClaudeLauncher implements ClaudeLauncher {
       catch (error) {
         await unlink(script).catch(() => undefined);
         if (settingsFile) await unlink(settingsFile).catch(() => undefined);
+        await unlink(reload.reloadableFile).catch(() => undefined);
         throw error;
       } finally { await unlink(startedFile).catch(() => undefined); }
       return;
     }
     const script = join(scripts, `claude-${request.launchId}.cmd`);
-    await writeFile(script, windowsScript({ cwd: request.cwd, claude: command.command, args: launchArgs, launchId: request.launchId, stateDir: this.#options.stateDir, configDir, settingsFile, env: launchEnv }));
+    await writeFile(script, windowsScript({ cwd: request.cwd, claude: command.command, args: launchArgs, launchId: request.launchId, stateDir: this.#options.stateDir, configDir, settingsFile, reloadableFile: reload.reloadableFile, reloadScript: reload.reloadScript, reloadRunScript: reload.reloadRunScript, env: launchEnv }));
     try {
       const window = windowsClaudeConsole(script, request.cwd, env);
       request.requireCurrent?.();
@@ -266,12 +280,104 @@ export class TerminalClaudeLauncher implements ClaudeLauncher {
     } catch (error) {
       await unlink(script).catch(() => undefined);
       if (settingsFile) await unlink(settingsFile).catch(() => undefined);
+      await unlink(reload.reloadableFile).catch(() => undefined);
       throw error;
     }
     } catch (error) {
       if (terminalAttempted) throw error;
       throw new ClaudeStartupBlocked(error instanceof Error ? error.message : String(error), { cause: error });
     }
+  }
+
+  async prepareInPlaceReload(request: { cwd: string; resume: string; launchId: string }): Promise<boolean> {
+    const platform = this.#options.platform ?? process.platform;
+    if (platform !== "darwin" && platform !== "win32") return false;
+    const reload = claudeReloadPaths(this.#options.stateDir, request.launchId, platform);
+    if (!await stat(reload.reloadableFile).then(info => info.isFile(), () => false)) return false;
+    const claude = await this.#claude();
+    if (claude === undefined) return false;
+    if (!await stat(request.cwd).then(info => info.isDirectory(), () => false)) return false;
+    const env = this.#options.env ?? process.env;
+    const resolvedConfigDir = await this.#resolveConfigDir();
+    const config = claudeLaunchConfig(resolvedConfigDir, env, this.#options.home);
+    const launchEnv = { ...env };
+    if (config.directory === undefined) delete launchEnv.CLAUDE_CONFIG_DIR;
+    else launchEnv.CLAUDE_CONFIG_DIR = config.directory;
+    const startup = await claudeStartupSettings({
+      cwd: request.cwd,
+      configDir: resolvedConfigDir,
+      env,
+      platform,
+      managedSettingsPath: claudeManagedSettingsPath(platform, env),
+    });
+    const args = ["--resume", request.resume, ...startup.args];
+    if (await claudeNeedsManualPermissionFallback({
+      cwd: request.cwd,
+      configDir: resolvedConfigDir,
+      env: launchEnv,
+      platform,
+      managedSettingsPath: claudeManagedSettingsPath(platform, env),
+    })) {
+      args.push("--permission-mode", "manual");
+    }
+    if (!startup.installed) {
+      const pluginDir = this.#options.pluginDir ?? defaultClaudePluginDir();
+      try { await access(join(pluginDir, ".claude-plugin", "plugin.json")); }
+      catch { return false; }
+      args.push("--plugin-dir", pluginDir);
+    }
+    await checkClaudeAuthentication(claude, request.cwd, launchEnv);
+    await trustClaudeWorkspace({
+      cwd: request.cwd,
+      configFile: config.file,
+      env,
+      ...(this.#options.home === undefined ? {} : { home: this.#options.home }),
+    });
+    const scripts = join(this.#options.stateDir, "tmp");
+    await mkdir(scripts, { recursive: true, mode: 0o700 });
+    const reloadId = `${request.launchId}-r${Date.now().toString(36)}`;
+    const settingsFile = startup.args.length === 0 ? undefined : join(scripts, `claude-${reloadId}.settings.json`);
+    if (settingsFile !== undefined) {
+      await writeFile(settingsFile, startup.args[1]!, { mode: 0o600 });
+      args[args.indexOf("--settings") + 1] = settingsFile;
+    }
+    const command = await claudeCommandForEntry(claude, launchEnv, platform);
+    const launchArgs = [...command.prefixArgs, ...args];
+    const tmpScript = `${reload.reloadScript}.tmp`;
+    if (platform === "darwin") {
+      await writeFile(
+        tmpScript,
+        posixScript({
+          cwd: request.cwd,
+          claude: command.command,
+          args: launchArgs,
+          launchId: request.launchId,
+          stateDir: this.#options.stateDir,
+          configDir: config.directory,
+          settingsFile,
+          env: launchEnv,
+        }),
+        { mode: 0o700 },
+      );
+      await chmod(tmpScript, 0o700);
+    } else {
+      await writeFile(
+        tmpScript,
+        windowsScript({
+          cwd: request.cwd,
+          claude: command.command,
+          args: launchArgs,
+          launchId: request.launchId,
+          stateDir: this.#options.stateDir,
+          configDir: config.directory,
+          settingsFile,
+          env: launchEnv,
+        }),
+      );
+    }
+    const { rename } = await import("node:fs/promises");
+    await rename(tmpScript, reload.reloadScript);
+    return true;
   }
 
   #claude(): Promise<string | undefined> {
@@ -282,7 +388,20 @@ export class TerminalClaudeLauncher implements ClaudeLauncher {
 
 }
 
-type ScriptInput = { cwd: string; claude: string; args: readonly string[]; launchId: string; stateDir: string; configDir?: string | undefined; settingsFile?: string | undefined; startedFile?: string | undefined; env?: NodeJS.ProcessEnv };
+type ScriptInput = {
+  cwd: string;
+  claude: string;
+  args: readonly string[];
+  launchId: string;
+  stateDir: string;
+  configDir?: string | undefined;
+  settingsFile?: string | undefined;
+  startedFile?: string | undefined;
+  reloadableFile?: string | undefined;
+  reloadScript?: string | undefined;
+  reloadRunScript?: string | undefined;
+  env?: NodeJS.ProcessEnv;
+};
 
 /** Terminal runs it in the person's login shell; it removes itself before handing over to Claude. */
 export function posixScript(input: ScriptInput): string {
@@ -293,6 +412,29 @@ export function posixScript(input: ScriptInput): string {
     ...(input.configDir === undefined ? {} : { CLAUDE_CONFIG_DIR: input.configDir }) } : undefined;
   const invocation = [...(qa ? ["/usr/bin/env", "-i", ...Object.entries(qa).map(([key, value]) => `${key}=${value}`)] : []),
     input.claude, ...input.args].map(quote).join(" ");
+  const hasReloadLoop = Boolean(input.reloadableFile && input.reloadScript && input.reloadRunScript);
+  const cleanupTargets = [
+    ...(input.settingsFile === undefined ? [] : [input.settingsFile]),
+    ...(hasReloadLoop ? [input.reloadableFile!, input.reloadScript!, input.reloadRunScript!] : []),
+  ];
+  const tailLines = !hasReloadLoop
+    ? (input.settingsFile === undefined
+        ? [`exec ${invocation}`]
+        : [`trap ${quote(`rm -f -- ${quote(input.settingsFile)}`)} EXIT`, invocation, "result=$?", 'exit "$result"'])
+    : [
+        `trap ${quote(`rm -f -- ${cleanupTargets.map(quote).join(" ")}`)} EXIT`,
+        `/usr/bin/touch -- ${quote(input.reloadableFile!)} 2>/dev/null || true`,
+        invocation,
+        "result=$?",
+        `while [ -f ${quote(input.reloadScript!)} ]; do`,
+        `  mv -f -- ${quote(input.reloadScript!)} ${quote(input.reloadRunScript!)} || break`,
+        "  printf '\\033[2J\\033[H'",
+        `  /bin/sh ${quote(input.reloadRunScript!)}`,
+        "  result=$?",
+        `  rm -f -- ${quote(input.reloadRunScript!)}`,
+        "done",
+        'exit "$result"',
+      ];
   return [
     "#!/bin/sh",
     `cd -- ${quote(input.cwd)} || exit 1`,
@@ -303,8 +445,7 @@ export function posixScript(input: ScriptInput): string {
     ...(input.configDir === undefined ? ["unset CLAUDE_CONFIG_DIR"] : [`export CLAUDE_CONFIG_DIR=${quote(input.configDir)}`]),
     ...(input.startedFile === undefined ? [] : ["[ -t 0 ] || exit 1", `/usr/bin/touch -- ${quote(input.startedFile)} || exit 1`]),
     "rm -f -- \"$0\"",
-    ...(input.settingsFile === undefined ? [`exec ${invocation}`]
-      : [`trap ${quote(`rm -f -- ${quote(input.settingsFile)}`)} EXIT`, invocation, "result=$?", 'exit "$result"']),
+    ...tailLines,
     "",
   ].join("\n");
 }
@@ -314,6 +455,28 @@ export function windowsScript(input: ScriptInput): string {
   const quote = (value: string): string => `"${value.replaceAll("%", "%%")}"`;
   const invocation = agentPowerShellScript({ command: input.claude, prefixArgs: [] }, input.args, input.env);
   const encoded = Buffer.from(invocation + "; exit $LASTEXITCODE", "utf16le").toString("base64");
+  const hasReloadLoop = Boolean(input.reloadableFile && input.reloadScript && input.reloadRunScript);
+  const runLine = /\.(?:cmd|bat|ps1)$/iu.test(input.claude)
+    ? `powershell.exe -NoProfile -NonInteractive -EncodedCommand ${encoded}`
+    : [input.claude, ...input.args].map(quote).join(" ");
+  const reloadLines = !hasReloadLoop
+    ? (input.settingsFile === undefined ? [] : ['set "ORBIS_CLAUDE_EXIT=%ERRORLEVEL%"', `del /q ${quote(input.settingsFile)}`, "exit /b %ORBIS_CLAUDE_EXIT%"])
+    : [
+        'set "ORBIS_CLAUDE_EXIT=%ERRORLEVEL%"',
+        ":orbis_reload_loop",
+        `if not exist ${quote(input.reloadScript!)} goto :orbis_reload_done`,
+        `move /y ${quote(input.reloadScript!)} ${quote(input.reloadRunScript!)} >nul 2>nul || goto :orbis_reload_done`,
+        "cls",
+        `call ${quote(input.reloadRunScript!)}`,
+        'set "ORBIS_CLAUDE_EXIT=%ERRORLEVEL%"',
+        `del /q ${quote(input.reloadRunScript!)} >nul 2>nul`,
+        "goto :orbis_reload_loop",
+        ":orbis_reload_done",
+        ...(input.settingsFile === undefined ? [] : [`del /q ${quote(input.settingsFile)} >nul 2>nul`]),
+        `del /q ${quote(input.reloadableFile!)} ${quote(input.reloadScript!)} ${quote(input.reloadRunScript!)} >nul 2>nul`,
+        `del /q "%~f0" >nul 2>nul`,
+        "exit /b %ORBIS_CLAUDE_EXIT%",
+      ];
   return [
     "@echo off",
     `cd /d ${quote(input.cwd)} || exit /b 1`,
@@ -321,10 +484,10 @@ export function windowsScript(input: ScriptInput): string {
     `set ${quote(`ORBIS_STATE_DIR=${input.stateDir}`)}`,
     ...Object.entries(CLAUDE_STARTUP_ENV).map(([key, value]) => `set ${quote(`${key}=${value}`)}`),
     `set ${quote(`CLAUDE_CONFIG_DIR=${input.configDir ?? ""}`)}`,
+    ...(hasReloadLoop ? [`type nul > ${quote(input.reloadableFile!)} 2>nul`] : []),
     // A child interpreter returns to this script, so .cmd wrappers cannot skip cleanup.
-    /\.(?:cmd|bat|ps1)$/iu.test(input.claude) ? `powershell.exe -NoProfile -NonInteractive -EncodedCommand ${encoded}`
-      : [input.claude, ...input.args].map(quote).join(" "),
-    ...(input.settingsFile === undefined ? [] : ['set "ORBIS_CLAUDE_EXIT=%ERRORLEVEL%"', `del /q ${quote(input.settingsFile)}`, "exit /b %ORBIS_CLAUDE_EXIT%"]),
+    runLine,
+    ...reloadLines,
     "",
   ].join("\r\n");
 }

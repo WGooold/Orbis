@@ -194,10 +194,10 @@ export class CodexOAuthAccounts {
     }
     this.#access.set(account.id, { value: tokens.access_token, expiresAt: this.#expires(tokens.access_token) });
   }
-  async auth(id?: string): Promise<{ accountId: string; auth: Obj }> {
+  async auth(id?: string, forceRefresh = false): Promise<{ accountId: string; auth: Obj }> {
     const store = await this.#load(); const account = store.accounts.find(a => a.id === (id || store.defaultId));
     if (!account) throw new ProviderError("绑定的 OAuth 账号不可用，请添加账号并重新选择");
-    let cached = this.#access.get(account.id);
+    let cached = forceRefresh ? undefined : this.#access.get(account.id);
     if (!cached || cached.expiresAt - this.now() < 60_000) {
       const response = await this.#post("/oauth/token", new URLSearchParams({ grant_type: "refresh_token", refresh_token: account.refreshToken, client_id: clientId, scope: "openid profile email" }));
       if (!response.ok) { await response.body?.cancel(); throw new ProviderError(response.status === 400 || response.status === 401 ? "OAuth 登录已失效，请重新登录该账号" : `刷新 OAuth 登录失败（HTTP ${response.status}）`); }

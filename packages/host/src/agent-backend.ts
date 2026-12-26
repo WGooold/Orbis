@@ -25,7 +25,7 @@ import { ActivationError, type SessionSpawner } from "./spawner.js";
 import { readFileExchange } from "./bot-session-exchange.js";
 import { matchesTranscriptRow, parseTranscriptRow, readBotJsonl, transcriptMessage, type NativeTranscript } from "./bot-transcript.js";
 import { sameWorkspaceCwd } from "./workspace-path.js";
-import { ClaudeTranscriptProjection } from "./claude-transcript.js";
+import { ClaudeTranscriptProjection, claudeConfigDir } from "./claude-transcript.js";
 import { defaultPiSessionsRoot, listPiSessions, localHostname, readPiSessionEntry } from "./sessions.js";
 import { piArchiveRoot, SessionArchiveError, setPiSessionArchived } from "./session-archive.js";
 import type { ClaudeArchiveStore, ClaudeSessionCatalog } from "./claude-catalog.js";
@@ -673,6 +673,37 @@ export class ClaudeBackend implements AgentBackend {
 
   findLaunch(launchId: string, expectedSessionId: string): RuntimeMetadata | undefined {
     return this.#options.modsBridge.findLaunch(launchId, expectedSessionId);
+  }
+
+  /**
+   * Reloads idle Orbis-launched Claude Terminal sessions in-place inside their existing
+   * Terminal window when the active Claude account's `CLAUDE_CONFIG_DIR` changes, avoiding
+   * closing or popping up new Terminal windows on the user's desktop.
+   */
+  async reloadAccountInPlace(targetConfigDir?: string, onlyRuntimeId?: string): Promise<boolean> {
+    const prepare = this.#options.launcher?.prepareInPlaceReload;
+    if (!prepare) return false;
+    const desired = claudeConfigDir(targetConfigDir);
+    const ids = onlyRuntimeId ? [onlyRuntimeId] : this.#options.runtimeIds();
+    let anyReloaded = false;
+    for (const runtimeId of ids) {
+      const info = this.#options.modsBridge.sessionReloadInfo(runtimeId);
+      if (!info || !info.launchId || !info.hasProcess || !info.idle) continue;
+      if (info.configDir === desired) continue;
+      if (this.#options.bridge.pendingRequests(runtimeId).length > 0) continue;
+      const staged = await prepare.call(this.#options.launcher, {
+        cwd: info.cwd,
+        resume: info.sessionId,
+        launchId: info.launchId,
+      }).catch(() => false);
+      if (!staged) continue;
+      const next = await this.#options.modsBridge.reloadSessionInPlace(
+        runtimeId,
+        this.#options.launchTimeoutMs ?? 20_000,
+      );
+      if (next) anyReloaded = true;
+    }
+    return anyReloaded;
   }
 
   async #launch(request: { cwd: string; resume?: string; sessionId?: string; launchId?: string; configuration?: SessionConfigurationValues; requireCurrent?: () => void }): Promise<RuntimeMetadata> {

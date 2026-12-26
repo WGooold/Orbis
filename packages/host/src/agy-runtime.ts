@@ -136,6 +136,7 @@ type Active = {
   workerFirstPending?: boolean;
   options: AgyOptions; configuring: boolean; configRevision: number; context?: RuntimeMetadata["contextUsage"];
   profile: SessionProfile;
+  mcpServers?: readonly unknown[];
   managed?: ManagedSessionHooks;
 };
 
@@ -186,6 +187,9 @@ export class AgyRuntime implements AgentBackend {
   readonly #activations = new Map<string, Promise<BackendActivation>>();
   #opening: Promise<void> | undefined;
   #cleanup: Promise<void> | undefined;
+  #reloadingAccount = false;
+  #pendingAccountReload = false;
+  #accountReloadTask: Promise<void> | undefined;
   #stopping = false;
   #client: AgyConnection | undefined;
   #connectedAt = 0;
@@ -210,10 +214,10 @@ export class AgyRuntime implements AgentBackend {
   ) {}
   get catalogComplete(): boolean { return this.#catalogComplete; }
   get pid(): number | undefined { return this.#client?.pid ?? this.#openingPid; }
-  get isStarting(): boolean { return this.#opening !== undefined && !this.#stopping; }
-  get profileLocked(): boolean { return this.#profileLocked && !this.#client && !this.#stopping; }
-  get reason(): string { return this.#opening ? "starting" : this.#reason; }
-  isReady(): boolean { return this.#client !== undefined && !this.#stopping; }
+  get isStarting(): boolean { return this.#opening !== undefined && !this.#reloadingAccount && !this.#stopping; }
+  get profileLocked(): boolean { return this.#profileLocked && !this.#client && !this.#reloadingAccount && !this.#stopping; }
+  get reason(): string { return (this.#opening && !this.#reloadingAccount) ? "starting" : this.#reason; }
+  isReady(): boolean { return (this.#client !== undefined || this.#reloadingAccount) && !this.#stopping; }
   ownsRuntime(id: string): boolean {
     const session = this.#active.get(id);
     return session !== undefined && !session.managed;
@@ -282,9 +286,151 @@ export class AgyRuntime implements AgentBackend {
   async stop(): Promise<void> {
     this.revoke();
     await this.#opening;
+    await this.#accountReloadTask;
     const client = this.#client;
     this.#disconnect("Antigravity CLI 已停止");
     await (client?.stop() ?? this.#cleanup);
+  }
+
+  #hasBusySession(): boolean {
+    if (this.#admittedActivations > 0) return true;
+    for (const session of this.#active.values()) {
+      if (session.turn !== undefined || session.configuring || session.workerMutationPending || session.closing) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Seamlessly hot-swaps the underlying Antigravity ACP client to newly selected account
+   * credentials while keeping `isReady() === true` and preserving all reloadable active sessions
+   * in-place without emitting `runtime.offline` or duplicating session history.
+   * If a turn is currently running, defers the swap until the turn finishes cleanly.
+   */
+  async reloadAccountInPlace(): Promise<void> {
+    if (this.#stopping) return;
+    if (!this.#client && !this.#reloadingAccount) {
+      if (this.#opening) {
+        await this.#opening;
+        if (!this.#client || this.#stopping) return;
+      } else {
+        await this.start();
+        return;
+      }
+    }
+    if (this.#hasBusySession()) {
+      this.#pendingAccountReload = true;
+      return;
+    }
+    if (this.#accountReloadTask) {
+      this.#pendingAccountReload = true;
+      return this.#accountReloadTask;
+    }
+    const run = async (): Promise<void> => {
+      this.#pendingAccountReload = false;
+      this.#reloadingAccount = true;
+      const oldClient = this.#client;
+      if (oldClient) {
+        oldClient.onExit = undefined;
+        oldClient.onNotification = undefined;
+        oldClient.onRequest = undefined;
+      }
+      const currentClient = (): AgyConnection | undefined => this.#client;
+      this.#client = undefined;
+      try {
+        await oldClient?.stop().catch(() => {});
+        if (this.#stopping) return;
+        await this.#open();
+        const nextClient = currentClient();
+        if (!nextClient || this.#stopping) {
+          this.#reloadingAccount = false;
+          this.#disconnect(this.#reason);
+          return;
+        }
+        for (const [id, session] of [...this.#active.entries()]) {
+          if (this.#stopping || currentClient() !== nextClient) break;
+          if (session.closing) continue;
+          const prevModel = session.options.model?.current;
+          const prevThinking = session.options.thinking?.current;
+          const replay: Replay = { profile: session.profile, messages: [], tools: new Map(), bytes: 0, overflow: false };
+          this.#loading.set(session.nativeId, replay);
+          let reloaded = false;
+          try {
+            const loaded = record(await nextClient.request("session/load", {
+              sessionId: session.nativeId,
+              cwd: session.row.cwd,
+              mcpServers: session.mcpServers ?? [],
+            }, 30_000));
+            if (currentClient() === nextClient && !this.#stopping) {
+              const parsed = agyOptions(loaded.configOptions) ?? replay.options;
+              if (parsed) {
+                session.configRevision++;
+                session.options = parsed;
+              }
+              reloaded = true;
+            }
+          } catch {
+            reloaded = false;
+          } finally {
+            this.#loading.delete(session.nativeId);
+          }
+          if (!reloaded) {
+            if (currentClient() !== nextClient || this.#stopping) break;
+            const staleTasks = session.tasks.stale();
+            session.tasks.dispose();
+            session.approvals.clear("disconnected");
+            this.#declineQueue(session);
+            session.source.flushPending();
+            this.#send(session, { type: "execution.tasks", tasks: staleTasks });
+            this.#active.delete(id);
+            this.#nativeToPublic.delete(session.nativeId);
+            if (session.managed) {
+              session.managed.onDisconnect?.("Antigravity 账号已切换");
+            } else {
+              this.onOffline?.(this.#metadata(session), "Antigravity 账号已切换");
+            }
+            continue;
+          }
+          // Re-apply previous model/thinking choices on the newly loaded session if supported.
+          for (const [setting, desired] of [["model", prevModel], ["thinking", prevThinking]] as const) {
+            if (!desired) continue;
+            const opt = session.options[setting];
+            if (!opt || opt.current === desired || !opt.choices.some(c => c.value === desired)) continue;
+            try {
+              const res = record(await nextClient.request("session/set_config_option", {
+                sessionId: session.nativeId,
+                configId: opt.id,
+                value: desired,
+              }, 15_000));
+              if (currentClient() === nextClient && this.#active.get(id) === session) {
+                const parsed = agyOptions(res.configOptions);
+                if (parsed) {
+                  session.configRevision++;
+                  session.options = parsed;
+                }
+              }
+            } catch {
+              // Keep the new account's default option if the prior model is unavailable on this tier.
+            }
+          }
+          this.#publish(session);
+          this.#announceSession(session, nextClient);
+        }
+        this.#catalogComplete = false;
+        this.onCatalogChange?.();
+      } finally {
+        this.#reloadingAccount = false;
+      }
+      if (!this.#stopping && this.#pendingAccountReload && !this.#hasBusySession()) {
+        await run();
+      }
+    };
+    const task = run().finally(() => {
+      if (this.#accountReloadTask === task) this.#accountReloadTask = undefined;
+    });
+    this.#accountReloadTask = task;
+    return task;
   }
 
   #disconnect(disconnectReason?: string): void {
@@ -334,6 +480,7 @@ export class AgyRuntime implements AgentBackend {
    * without duplicating ACP client logic.
    */
   async openManagedSession(options: AgyManagedSessionOptions): Promise<ManagedSessionHandle> {
+    if (this.#accountReloadTask) await this.#accountReloadTask;
     const client = this.#client;
     if (!client || this.#stopping) throw new ActivationError("spawn_failed", this.#reason);
     await this.#checkDirectory(options.cwd);
@@ -487,6 +634,7 @@ export class AgyRuntime implements AgentBackend {
       configRevision: 0,
       context: replay.context,
       profile: options.profile,
+      mcpServers,
       managed,
     };
     this.#active.set(id, session);
@@ -523,7 +671,7 @@ export class AgyRuntime implements AgentBackend {
     this.#publish(session);
     this.#announceSession(session, client);
 
-    const isAlive = () => this.#client === client && this.#active.get(id) === session && !this.#stopping && !session.closing;
+    const isAlive = () => this.isReady() && this.#active.get(id) === session && !session.closing;
     const nativeSessionId = publicId(nativeId);
 
     return {
@@ -539,9 +687,11 @@ export class AgyRuntime implements AgentBackend {
         if (!isAlive()) return "offline";
         return this.dispatchCommand(id, commandId, command);
       },
-      submitPrompt: (request: ManagedSessionPromptRequest): Promise<ManagedSessionTurnOutcome> => {
-        if (!isAlive()) {
-          return Promise.resolve({ ok: false, text: "", outcome: "error", errorMessage: this.#reason || "Antigravity CLI 已断开" });
+      submitPrompt: async (request: ManagedSessionPromptRequest): Promise<ManagedSessionTurnOutcome> => {
+        if (this.#accountReloadTask) await this.#accountReloadTask;
+        const activeClient = this.#client;
+        if (!isAlive() || !activeClient) {
+          return { ok: false, text: "", outcome: "error", errorMessage: this.#reason || "Antigravity CLI 已断开" };
         }
         const promptParts: AgyPromptPart[] = [{ type: "text", text: request.promptText }];
         for (const img of request.images ?? []) {
@@ -570,7 +720,7 @@ export class AgyRuntime implements AgentBackend {
             settle,
           };
           const cmdId = request.commandId ?? `managed:${randomUUID()}`;
-          this.#submit(session, client, cmdId, command, undefined, undefined, managedPrompt);
+          this.#submit(session, activeClient, cmdId, command, undefined, undefined, managedPrompt);
         });
       },
       appendNotice: (message: ChatMessage) => {
@@ -582,30 +732,34 @@ export class AgyRuntime implements AgentBackend {
         this.#publish(session);
       },
       announce: () => {
-        if (isAlive()) this.#announceSession(session, client);
+        const activeClient = this.#client;
+        if (isAlive() && activeClient) this.#announceSession(session, activeClient);
       },
       syncNotifications: () => {
         if (isAlive()) this.syncNotifications(id);
       },
       stop: async () => {
-        if (!isAlive() || !session.turn) return;
-        this.#cancelTurn(session, client);
+        const activeClient = this.#client;
+        if (!isAlive() || !activeClient || !session.turn) return;
+        this.#cancelTurn(session, activeClient);
       },
       close: async () => {
+        if (this.#accountReloadTask) await this.#accountReloadTask;
         if (this.#active.get(id) !== session) return;
+        const activeClient = this.#client;
         session.closing = true;
         session.approvals.clear("owner_closed");
         session.tasks.dispose();
-        if (session.turn) {
-          this.#cancelTurn(session, client);
+        if (session.turn && activeClient) {
+          this.#cancelTurn(session, activeClient);
           this.#finish(session, "cancelled");
         }
         this.#declineQueue(session);
         session.source.flushPending();
         this.#active.delete(id);
         this.#nativeToPublic.delete(nativeId!);
-        if (this.#client === client && !this.#stopping && client.supportsClose) {
-          await client.request("session/close", { sessionId: nativeId! }, 5_000).catch(() => {});
+        if (activeClient && this.#client === activeClient && !this.#stopping && activeClient.supportsClose) {
+          await activeClient.request("session/close", { sessionId: nativeId! }, 5_000).catch(() => {});
         }
         session.closing = false;
       },
@@ -614,6 +768,7 @@ export class AgyRuntime implements AgentBackend {
 
   async catalog(archived = false): Promise<AgentSessionSummary[]> {
     if (archived) return [];
+    if (this.#accountReloadTask) await this.#accountReloadTask;
     const client = this.#client;
     if (!client || this.#stopping) throw new Error(this.#reason || "Antigravity CLI 已断开");
     return this.#listing ??= this.#list(client).finally(() => { this.#listing = undefined; });
@@ -728,6 +883,7 @@ export class AgyRuntime implements AgentBackend {
   }
 
   async #activate(target: AgentActivateTarget, context?: AgentActivateContext): Promise<BackendActivation> {
+    if (this.#accountReloadTask) await this.#accountReloadTask;
     const client = this.#client;
     if (!client || this.#stopping) throw new ActivationError("agent_unsupported", this.#reason);
     const approvalMode = chosenConfiguration(context?.configuration);
@@ -1068,7 +1224,31 @@ export class AgyRuntime implements AgentBackend {
 
   dispatchCommand(runtimeId: string, commandId: string, command: RuntimeCommand): CommandDispatch {
     const session = this.#active.get(runtimeId), client = this.#client;
-    if (!session || !client || this.#stopping) return "offline";
+    if (!session || this.#stopping) return "offline";
+    if (!client) {
+      if (this.#accountReloadTask) {
+        if (command.type === "session.sync") {
+          if (command.sessionId !== runtimeId) { this.#result(session, commandId, "failure", "session_mismatch"); return "handled"; }
+          session.source.flushPending();
+          this.#send(session, session.preparer.select({ entries: session.entries, sessionId: runtimeId,
+            leafId: session.entries.at(-1)?.entryId ?? null, request: command, source: session.source.published() }));
+          this.#send(session, { type: "delivery.snapshot", items: [...session.deliveries.values()].map(({ queueId, text, delivery, state, error }) => ({ queueId, text, delivery, state, ...(error ? { error } : {}) })), complete: session.deliveries.size < 96 });
+          this.syncNotifications(runtimeId);
+          this.#send(session, { type: "execution.tasks", tasks: session.tasks.snapshot() });
+          this.#result(session, commandId, "success");
+          return "handled";
+        }
+        void this.#accountReloadTask.then(() => {
+          if (!this.#stopping && this.#active.get(runtimeId) === session && this.#client) {
+            this.dispatchCommand(runtimeId, commandId, command);
+          } else {
+            this.#result(session, commandId, "unconfirmed", "Antigravity CLI 连接已变化");
+          }
+        });
+        return "handled";
+      }
+      return "offline";
+    }
     if (session.closing && command.type !== "session.sync") { this.#result(session, commandId, "failure", "session_closing"); return "handled"; }
     switch (command.type) {
       case "slash.execute":
@@ -1440,14 +1620,27 @@ export class AgyRuntime implements AgentBackend {
       outcome: status === "success" ? "completed" : status === "cancelled" ? "aborted" : "error",
       ...(status === "failure" || status === "unconfirmed" ? { errorMessage: detail } : {}),
     });
-    if (status === "unconfirmed" || status === "failure") this.#declineQueue(session);
-    else queueMicrotask(() => {
-      const client = this.#client;
-      if (!client || session.turn || session.closing || this.#active.get(session.row.sessionId) !== session) return;
-      if (session.bytes >= maxProjectionBytes || session.entries.length >= 20_000) { this.#declineQueue(session); return; }
-      const item = session.queue.shift();
-      if (item) void this.#prompt(session, client, item.id, item.command, undefined, item, undefined, undefined, item.managedPrompt);
-    });
+    if (status === "unconfirmed" || status === "failure") {
+      this.#declineQueue(session);
+      if (this.#pendingAccountReload && !this.#hasBusySession()) {
+        this.#pendingAccountReload = false;
+        void this.reloadAccountInPlace();
+      }
+    } else {
+      const drainNext = () => {
+        const client = this.#client;
+        if (!client || session.turn || session.closing || this.#active.get(session.row.sessionId) !== session) return;
+        if (session.bytes >= maxProjectionBytes || session.entries.length >= 20_000) { this.#declineQueue(session); return; }
+        const item = session.queue.shift();
+        if (item) void this.#prompt(session, client, item.id, item.command, undefined, item, undefined, undefined, item.managedPrompt);
+      };
+      if (this.#pendingAccountReload && !this.#hasBusySession()) {
+        this.#pendingAccountReload = false;
+        void this.reloadAccountInPlace().then(drainNext);
+      } else {
+        queueMicrotask(drainNext);
+      }
+    }
   }
 
   #toolSummary(sessionId: string, nativeId: string, update: JsonObject, order: number, previous?: ToolSummary, turnId?: string): ToolSummary {

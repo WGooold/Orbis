@@ -173,6 +173,7 @@ async function runHostUntilShutdown(
     ...(config.kimiCodeEnabled || kimiCodeFlag ? { [kimiKind]: true } : {}) });
   const providers = new ProviderManager(stateDir, undefined, {
     beforeApply: async (kind, hotSwitch) => { if (!hotSwitch) service?.assertProviderLaunchGateReady(kind); },
+    hotCodexAuth: async (auth) => (await service?.applyCodexHotAuth(auth)) ?? false,
     afterApply: async (kind, hotSwitch) => { if (!hotSwitch) await service?.reloadProviderConfiguration(kind, await providers.environment(kind), true); },
   });
 

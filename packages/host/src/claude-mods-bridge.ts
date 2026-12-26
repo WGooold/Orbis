@@ -122,6 +122,7 @@ type Session = {
   launchId?: string;
   process?: ClaudeProcessIdentity;
   closing?: Promise<void>;
+  reloadingAccount?: boolean;
   runtime: RuntimeMetadata;
   instanceId: string;
   claudeVersion: string;
@@ -306,7 +307,9 @@ export class ClaudeModsBridge {
       this.#abandonCommands(runtimeId, previous);
       if (retained === undefined) {
         previous.history.close();
-        this.#options.onRuntimeOffline?.(runtimeId, "replaced_by_new_bridge");
+        if (!previous.reloadingAccount) {
+          this.#options.onRuntimeOffline?.(runtimeId, "replaced_by_new_bridge");
+        }
       }
     }
     const generation = randomUUID();
@@ -697,6 +700,67 @@ export class ClaudeModsBridge {
 
   generationOf(runtimeId: string): string | undefined { return this.#sessions.get(runtimeId)?.generation; }
 
+  /**
+   * Returns launch/config metadata for an online session so the Host can determine
+   * whether an Orbis-launched Terminal window needs an in-place account reload.
+   */
+  sessionReloadInfo(runtimeId: string): {
+    sessionId: string;
+    cwd: string;
+    configDir: string;
+    launchId?: string;
+    hasProcess: boolean;
+    idle: boolean;
+  } | undefined {
+    const session = this.#sessions.get(runtimeId);
+    const sessionId = session?.runtime.sessionId;
+    if (!session || !sessionId) return undefined;
+    const idle =
+      session.runtime.status === "idle" &&
+      session.activeTurn === undefined &&
+      session.compaction !== "running" &&
+      session.commands.size === 0 &&
+      session.closing === undefined &&
+      agentTasksAllowQuit(session.tasks) &&
+      (this.#options.pendingInteractions?.(runtimeId) ?? 0) === 0;
+    return {
+      sessionId,
+      cwd: session.runtime.cwd,
+      configDir: session.history.configDir,
+      ...(session.launchId === undefined ? {} : { launchId: session.launchId }),
+      hasProcess: session.process !== undefined,
+      idle,
+    };
+  }
+
+  /**
+   * Terminates only the inner Claude TUI process after `prepareInPlaceReload` has staged
+   * the next account's reload script, suppressing transient `onRuntimeOffline` while the
+   * same Terminal window immediately relaunches `claude --resume <sid>` in-place.
+   */
+  async reloadSessionInPlace(runtimeId: string, timeoutMs = 20_000): Promise<RuntimeMetadata | undefined> {
+    const session = this.#sessions.get(runtimeId);
+    const sessionId = session?.runtime.sessionId;
+    if (!session || !sessionId || !session.launchId || !session.process || session.closing !== undefined) {
+      return undefined;
+    }
+    session.reloadingAccount = true;
+    const reconnected = this.waitForLaunch(session.launchId, timeoutMs, sessionId);
+    try {
+      await this.#processControl.terminate(session.process, () => this.#sessions.get(runtimeId) === session);
+    } catch {
+      session.reloadingAccount = false;
+      this.cancelLaunch(session.launchId);
+      return undefined;
+    }
+    const next = await reconnected;
+    if (!next && this.#sessions.get(runtimeId) === session) {
+      session.reloadingAccount = false;
+      this.disconnect(runtimeId, session.generation, "account_reload_timeout");
+    }
+    return next;
+  }
+
   /** Keep the row online until the exact native process exits. Confirmation waives activity, not identity. */
   async quit(runtimeId: string, request?: { closeGeneration?: string | undefined; confirmed: boolean }): Promise<void> {
     const session = this.#sessions.get(runtimeId);
@@ -720,6 +784,7 @@ export class ClaudeModsBridge {
   expireStale(now = Date.now(), leaseMs = 15_000): number {
     let expired = 0;
     for (const [runtimeId, session] of this.#sessions) {
+      if (session.reloadingAccount) continue;
       if (session.tasks.availability === "ready" && now - session.tasksCheckedAt > 5_000) {
         session.tasks = { ...session.tasks, availability: "unknown" };
         this.#options.onEvent?.(runtimeId, { type: "execution.tasks", tasks: session.tasks });

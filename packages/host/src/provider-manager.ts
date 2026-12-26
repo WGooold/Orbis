@@ -9,6 +9,7 @@ import { backfillClaude, claudeOfficial, prepareClaude, validateClaudeConfig } f
 import { claudeSubscriptionCredentials, codexSubscriptionCredentials, querySubscriptionQuota } from "./subscription-quota.js";
 import { ProviderError } from "./provider-error.js";
 import { backfillCodex, codexEnvOverridesOfficial, codexHasNativeSetup, codexOfficial, defaultCodexPreferences, extractCodexCommon, prepareCodex, type CodexPreferences } from "./provider-codex.js";
+import { normalizeTomlTables } from "./provider-toml.js";
 import { validateUsageScript, type UsageScript } from "./provider-usage.js";
 import { backfillCatalog, catalogFilename, catalogSpecs, managedCatalogPath, prepareCatalog } from "./provider-catalog.js";
 import { CodexOAuthAccounts, managedAuthMarker, tokenClaims, type CodexNativeLoginInfo, type ManagedAuthMarker, type OAuthAccount } from "./provider-oauth.js";
@@ -59,12 +60,41 @@ export type ManagedSubscriptionCandidate = {
   planType?: string;
   needsSignIn?: boolean;
 };
+export type CodexHotAuth =
+  | { type: "chatgptAuthTokens"; accessToken: string; chatgptAccountId: string; chatgptPlanType: string | null }
+  | { type: "apiKey"; apiKey: string };
 type Store = { version: 1; providers: ProviderProfile[]; current: Partial<Record<AgentKind, string>>; codexPreferences?: CodexPreferences; managedAuth?: ManagedAuthMarker; proxyPreferences?: ProxyPreferences; proxyToken?: string; proxyTakeover?: ProxyTakeover };
 type FileChange = { path: string; before: string | null; after: string | null };
 export type ProviderPaths = { codex: string; pi: string; dsh: string; claude?: string } & Partial<Record<NativeProviderKind, string>>;
 /** `liveEdit` 表示这次 apply 改的是当前已经在用的那个供应商，而不是切换到另一个。 */
-export type ProviderHooks = { beforeApply?: (kind: AgentKind, hotSwitch: boolean, liveEdit: boolean) => Promise<void>; afterApply?: (kind: AgentKind, hotSwitch: boolean, liveEdit: boolean) => Promise<void>; proxyStatus?: () => void };
+export type ProviderHooks = {
+  beforeApply?: (kind: AgentKind, hotSwitch: boolean, liveEdit: boolean) => Promise<void>;
+  afterApply?: (kind: AgentKind, hotSwitch: boolean, liveEdit: boolean) => Promise<void>;
+  hotCodexAuth?: (auth: CodexHotAuth) => Promise<boolean>;
+  proxyStatus?: () => void;
+};
 const object = (value: unknown): value is ObjectValue => value !== null && typeof value === "object" && !Array.isArray(value);
+export function extractCodexHotAuth(auth: unknown): CodexHotAuth | null {
+  if (!object(auth)) return null;
+  const tokens = object(auth.tokens) ? auth.tokens : undefined;
+  const accessToken = typeof tokens?.access_token === "string" ? tokens.access_token.trim() : "";
+  const idToken = typeof tokens?.id_token === "string" ? tokens.id_token.trim() : "";
+  const claims = idToken ? tokenClaims(idToken) : {};
+  const authClaims = object(claims["https://api.openai.com/auth"]) ? claims["https://api.openai.com/auth"] : {};
+  const chatgptAccountId = (typeof tokens?.account_id === "string" && tokens.account_id.trim())
+    || (typeof authClaims.chatgpt_account_id === "string" && authClaims.chatgpt_account_id.trim())
+    || (typeof claims.chatgpt_account_id === "string" && claims.chatgpt_account_id.trim())
+    || "";
+  if (auth.auth_mode !== "apikey" && accessToken && chatgptAccountId) {
+    const planRaw = (typeof authClaims.chatgpt_plan_type === "string" && authClaims.chatgpt_plan_type.trim())
+      || (typeof claims.chatgpt_plan_type === "string" && claims.chatgpt_plan_type.trim())
+      || null;
+    return { type: "chatgptAuthTokens", accessToken, chatgptAccountId, chatgptPlanType: planRaw };
+  }
+  const apiKey = typeof auth.OPENAI_API_KEY === "string" ? auth.OPENAI_API_KEY.trim() : "";
+  if (apiKey) return { type: "apiKey", apiKey };
+  return null;
+}
 const json = (value: unknown): string => JSON.stringify(value, null, 2) + "\n";
 const kinds = ["pi", "codex", "dsh", "claude"] as const;
 /** Several providers live side by side in the Agent's own file, keyed by their identifier. */
@@ -208,6 +238,7 @@ export class ProviderManager {
     this.#claudeOauth = new ClaudeOAuthAccounts(stateDir, Date.now, options.claudeLoginRunner);
     this.#proxy = new CodexProxy(() => this.#run(() => this.#proxySnapshot()), hooks.proxyStatus);
   }
+  get hasAfterApplyHook(): boolean { return Boolean(this.#hooks.afterApply); }
   #run<T>(work: () => Promise<T>): Promise<T> {
     const next = this.#queue.then(async () => {
       await mkdir(dirname(this.#file), { recursive: true });
@@ -737,6 +768,37 @@ export class ProviderManager {
         throw new ProviderError("此备用 Codex 配置未保存可用的官方订阅登录凭据");
       }
       return querySubscriptionQuota("codex", profile.config.auth, options);
+    });
+  }
+
+  /**
+   * Refreshes and returns in-process hot-auth credentials for the currently selected official Codex account.
+   */
+  freshCodexHotAuth(forceRefresh = false): Promise<CodexHotAuth | null> {
+    return this.#run(async () => {
+      const store = await this.#load();
+      const live = await this.#live("codex");
+      const active = store.providers.find(p => p.kind === "codex" && p.id === store.current.codex);
+      if (active?.authBinding?.authProvider === "codex_oauth") {
+        const managed = await this.#oauth.auth(active.authBinding.accountId, forceRefresh);
+        store.managedAuth = managedAuthMarker(managed.accountId, managed.auth);
+        const authPath = join(this.paths.codex, "auth.json");
+        const nextAuthText = json(managed.auth);
+        await atomicWrite(authPath, nextAuthText);
+        this.#revisions.set(authPath, nextAuthText);
+        await atomicWrite(this.#file, json(store));
+        return extractCodexHotAuth(managed.auth);
+      }
+      if (!active || codexOfficial(active.config)) {
+        const doc = parseToml(String(live.config ?? ""));
+        const credentials = await codexSubscriptionCredentials(
+          this.paths.codex,
+          doc.cli_auth_credentials_store,
+          live.auth,
+        ).catch(() => live.auth);
+        return extractCodexHotAuth(credentials);
+      }
+      return null;
     });
   }
 
@@ -1360,7 +1422,10 @@ export class ProviderManager {
     if (autoEnablingProxy) store.proxyPreferences = { ...(store.proxyPreferences ?? defaultProxyPreferences()), enabled: true };
     const takeover = profile.kind === "codex" && store.proxyPreferences?.enabled === true && !codexOfficial(profile.config) && !this.#suspending;
     const hotSwitch = !!(takeover && store.proxyTakeover && this.#proxy.running);
-    await this.#hooks.beforeApply?.(profile.kind, hotSwitch, liveEdit);
+    const hotAuthCandidate = profile.kind === "codex" && enabled && !this.#suspending && !takeover && !store.proxyTakeover
+      && this.#hooks.hotCodexAuth !== undefined && codexOfficial(profile.config) && codexOfficial(live);
+    await this.#hooks.beforeApply?.(profile.kind, hotSwitch || hotAuthCandidate, liveEdit);
+    let resolvedHotAuth: CodexHotAuth | null = null;
     const desired: { path: string; after: string | null }[] = [];
     if (isNativeProviderKind(profile.kind)) {
       const kind = profile.kind, path = nativeProviderFile(kind, this.paths[kind]);
@@ -1412,6 +1477,20 @@ export class ProviderManager {
       desired.push({ path: join(this.paths.codex, catalogFilename), after: projection.catalog === null ? null : json(projection.catalog) });
       if (Object.hasOwn(prepared, "auth")) desired.push({ path: join(this.paths.codex, "auth.json"), after: prepared.auth === null ? null : json(prepared.auth) });
       desired.push({ path: join(this.paths.codex, "config.toml"), after: projection.config });
+      if (hotAuthCandidate && projection.catalog === null
+        && normalizeTomlTables(projection.config).trim() === normalizeTomlTables(String(live.config ?? "")).trim()) {
+        const authSource = Object.hasOwn(prepared, "auth") ? prepared.auth : live.auth;
+        resolvedHotAuth = extractCodexHotAuth(authSource);
+        if (!resolvedHotAuth && !profile.authBinding) {
+          const doc = parseToml(projection.config);
+          const nativeCreds = await codexSubscriptionCredentials(
+            this.paths.codex,
+            doc.cli_auth_credentials_store,
+            authSource,
+          ).catch(() => null);
+          resolvedHotAuth = extractCodexHotAuth(nativeCreds);
+        }
+      }
       store.current.codex = profile.id;
     } else if (profile.kind === "claude") {
       const outgoing = (await this.#load()).providers.find(p => p.kind === "claude" && p.id === store.current.claude)?.config;
@@ -1436,7 +1515,10 @@ export class ProviderManager {
         if (await read(change.path) !== change.before) throw new ProviderError("配置已被外部修改，请刷新后重试");
         await atomicWrite(change.path, change.after);
       }
-      await this.#hooks.afterApply?.(profile.kind, hotSwitch, liveEdit);
+      const hotAuthApplied = resolvedHotAuth !== null && this.#hooks.hotCodexAuth !== undefined
+        ? await this.#hooks.hotCodexAuth(resolvedHotAuth).catch(() => false)
+        : false;
+      await this.#hooks.afterApply?.(profile.kind, hotSwitch || hotAuthApplied, liveEdit);
       await rm(this.#journal);
       this.#takeoverActive = !!store.proxyTakeover;
       if (profile.kind === "codex" && !store.proxyTakeover) await this.#proxy.stop();

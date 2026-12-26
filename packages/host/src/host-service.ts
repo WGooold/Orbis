@@ -248,7 +248,7 @@ import { browseDirectory, listPiSessions } from "./sessions.js";
 import { ActivationError, SessionSpawner, resolvePiCommand } from "./spawner.js";
 import { ClaudeStartupBlocked } from "./claude-startup.js";
 import { SessionArchiveError } from "./session-archive.js";
-import { ProviderManager, ProviderError } from "./provider-manager.js";
+import { ProviderManager, ProviderError, type CodexHotAuth } from "./provider-manager.js";
 import { SessionConfigurationStore, SessionConfigurationError, validateSessionConfiguration } from "./session-configuration-store.js";
 import { parseProviderRequest, providerResult, type ProviderRequest } from "./provider-messages.js";
 import type { UsageSnapshot } from "./provider-usage-cache.js";
@@ -1372,7 +1372,10 @@ export class HostService {
         configDirs: () => [claudeConfig],
         catalog: new ClaudeSessionCatalog(),
         archive: new ClaudeArchiveStore(join(stateDir, "claude-archive.json")),
-        launcher: claudeOptions.launcher ?? new TerminalClaudeLauncher({ stateDir, configDir: claudeConfig }),
+        launcher: claudeOptions.launcher ?? new TerminalClaudeLauncher({
+          stateDir,
+          configDir: () => options.providers ? options.providers.activeClaudeConfigDir() : claudeConfig,
+        }),
       }),
       onCommandResult: (runtimeId, event) => this.#publishRuntimeEvent(runtimeId, event),
       onEvent: (runtimeId, event) => this.#publishRuntimeEvent(runtimeId, event, this.#claudeBackend),
@@ -1538,6 +1541,26 @@ export class HostService {
 
   refreshAgyConnection(): Promise<void> {
     return this.#providerFactsClosing ? Promise.resolve() : this.#managedAgents.restart(AGY_KIND);
+  }
+
+  /**
+   * Hot-swaps the active Antigravity account in-place without tearing down the managed
+   * `AgyRuntime` instance, dropping `agy` from launchable agents, or disconnecting active sessions.
+   */
+  async hotSwitchAgyAccount(): Promise<void> {
+    if (this.#providerFactsClosing || this.#serviceClosed) return;
+    const runtime = this.#agy;
+    const lease = this.#managedAgents.lease(AGY_KIND);
+    if (!lease?.isCurrent() || this.#disabledSources.has(AGY_KIND)) return;
+    if (!runtime || (!runtime.isReady() && !runtime.isStarting)) {
+      await this.refreshAgyConnection();
+      return;
+    }
+    clearTimeout(this.#agyRetry); this.#agyRetry = undefined;
+    await runtime.reloadAccountInPlace();
+    this.#options.botManager?.invalidateModels();
+    void this.#botBackend?.refreshAllBots();
+    this.#invalidateCatalog();
   }
 
   /** Recompute AGY launchability/backend facts and notify negotiated phones after Host-local setup changes. */
@@ -1986,6 +2009,11 @@ export class HostService {
   #attachCodexBackend(codex: CodexRuntime): void {
     if (this.#backends.includes(codex)) return;
     if (this.#toolContentStore) codex.setToolContentStore(this.#toolContentStore, this.#identity.hostId);
+    codex.setHotAuthRefresher(async ({ reason }) => {
+      if (!this.#options.providers) return null;
+      const auth = await this.#options.providers.freshCodexHotAuth(reason === "unauthorized");
+      return auth?.type === "chatgptAuthTokens" ? auth : null;
+    });
     codex.beforeFileChangeTurn = runtimeId => this.#fileChangeTurns.begin(runtimeId).catch(() => undefined);
     codex.fileChangeTurnFailed = runtimeId => this.#fileChangeTurns.finish(runtimeId, { outcome: "failed", force: true }).catch(() => undefined);
     codex.onFileChangeEvidence = (runtimeId, evidence) => { void this.#fileChangeTurns.observeNative(runtimeId, evidence).catch(() => undefined); };
@@ -2187,6 +2215,7 @@ export class HostService {
   detachCodexRuntime(runtime: CodexRuntime): void {
     const index = this.#backends.indexOf(runtime);
     if (index < 0 || runtime.kind !== "codex") return;
+    runtime.setHotAuthRefresher(undefined);
     runtime.setEventSink(() => {});
     runtime.onMetadataChange = undefined;
     runtime.onCatalogChange = undefined;
@@ -2214,6 +2243,7 @@ export class HostService {
   detachCodexDesktopRuntime(runtime: CodexRuntime): void {
     const index = this.#backends.indexOf(runtime);
     if (index < 0 || runtime.kind !== "codexDesktop") return;
+    runtime.setHotAuthRefresher(undefined);
     runtime.setEventSink(() => {});
     runtime.onMetadataChange = undefined;
     runtime.onCatalogChange = undefined;
@@ -2394,6 +2424,44 @@ export class HostService {
     if (this.#providerGate.busy(providerGroup(kind))) throw new ProviderError("有会话正在启动，请等启动完成后再切换供应商");
   }
 
+  /**
+   * Pushes updated official ChatGPT OAuth or API-key credentials in-process to all live
+   * Codex backends (`codex` and `codexDesktop`) without stopping `codex app-server` or
+   * closing `Codex Desktop`.
+   */
+  async applyCodexHotAuth(auth: CodexHotAuth): Promise<boolean> {
+    const targets = new Set<CodexRuntime>();
+    if (!this.#disabledSources.has("codex") && this.#options.codexRuntime) {
+      targets.add(this.#options.codexRuntime);
+    }
+    if (!this.#disabledSources.has("codexDesktop")) {
+      for (const backend of this.#backends) {
+        if (backend instanceof CodexRuntime && backend.kind === "codexDesktop") {
+          targets.add(backend);
+        }
+      }
+    }
+    if (targets.size === 0) {
+      this.#options.botManager?.invalidateModels();
+      void this.#botBackend?.refreshAllBots();
+      this.#invalidateCatalog();
+      return true;
+    }
+    const list = [...targets];
+    const results = await Promise.allSettled(list.map(rt => rt.applyHotAuth(auth)));
+    const codexIdx = this.#options.codexRuntime ? list.indexOf(this.#options.codexRuntime) : -1;
+    if (codexIdx >= 0) {
+      const res = results[codexIdx]!;
+      if (res.status !== "fulfilled" || !res.value) return false;
+    } else if (!results.some(r => r.status === "fulfilled" && r.value)) {
+      return false;
+    }
+    this.#options.botManager?.invalidateModels();
+    void this.#botBackend?.refreshAllBots();
+    this.#invalidateCatalog();
+    return true;
+  }
+
   async reloadProviderConfiguration(kind: AgentKind, env: NodeJS.ProcessEnv, live = false): Promise<void> {
     if (kind === "codex" && !this.#disabledSources.has("codex")) {
       try {
@@ -2403,6 +2471,11 @@ export class HostService {
           this.#broadcastDeviceReady();
         }
       }
+    }
+    if (kind === "claude" && !this.#disabledSources.has("claude") && this.#options.providers) {
+      void this.#options.providers.activeClaudeConfigDir()
+        .then(dir => this.#claudeBackend.reloadAccountInPlace(dir))
+        .catch(() => undefined);
     }
     if (kind === "dsh" && !this.#disabledSources.has("dsh")) {
       try { await this.#dsh.dsh.runtime?.reloadProviderConfiguration(env, live); }
@@ -5267,11 +5340,20 @@ export class HostService {
         const switched = await this.changeProvider(agentKind, () =>
           manager.switchSubscriptionTarget(agentKind, trimmedAccount),
         );
-        await this.reloadProviderConfiguration(
-          agentKind,
-          await manager.environment(agentKind),
-          true,
-        );
+        if (!manager.hasAfterApplyHook) {
+          let hotApplied = false;
+          if (agentKind === "codex") {
+            const hotAuth = await manager.freshCodexHotAuth().catch(() => null);
+            if (hotAuth) hotApplied = await this.applyCodexHotAuth(hotAuth).catch(() => false);
+          }
+          if (!hotApplied) {
+            await this.reloadProviderConfiguration(
+              agentKind,
+              await manager.environment(agentKind),
+              true,
+            );
+          }
+        }
         this.announceProviderChange(agentKind);
         void this.refreshProviderFacts();
         return {
@@ -9201,8 +9283,23 @@ export class HostService {
     if (this.#providerFactsClosing || this.#serviceClosed) return false;
     const continuationText = "请从刚才中断的位置继续。";
     const live = this.#runtimesSnapshot().find((r) => r.runtimeId === input.runtimeId);
-    // If the runtime stayed alive in-process (e.g. OpenCode / Pi / Hermes / Codex hot-route), send directly
-    if (live && live.status === "idle" && input.agentKind !== "claude" && input.agentKind !== "agy") {
+    // For Claude sessions launched via Orbis's reloadable Terminal wrapper, swap CLAUDE_CONFIG_DIR
+    // in-place inside the existing Terminal window before sending continuation.
+    if (input.agentKind === "claude" && live && this.#options.providers) {
+      const nextDir = await this.#options.providers.activeClaudeConfigDir().catch(() => undefined);
+      if (nextDir) {
+        const reloaded = await this.#claudeBackend.reloadAccountInPlace(nextDir, input.runtimeId).catch(() => false);
+        if (reloaded) {
+          const refreshed = this.#runtimesSnapshot().find((r) => r.runtimeId === input.runtimeId);
+          if (refreshed && refreshed.status === "idle") {
+            const sentAfterReload = await this.#botSendPrompt(input.runtimeId, continuationText);
+            if (sentAfterReload) return true;
+          }
+        }
+      }
+    }
+    // If the runtime stayed alive in-process (OpenCode / Pi / Hermes / Codex / CodexDesktop / AGY hot-route), send directly
+    if (live && live.status === "idle" && input.agentKind !== "claude") {
       const sentDirect = await this.#botSendPrompt(input.runtimeId, continuationText);
       if (sentDirect) return true;
     }

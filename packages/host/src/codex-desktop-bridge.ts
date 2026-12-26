@@ -206,7 +206,12 @@ export async function runBridge(options: BridgeOptions): Promise<number> {
   let refresh: CodexDesktopRefreshBridge | undefined;
   let control: CodexAppServer | undefined;
   try {
-    control = await CodexAppServer.createExternal({ endpoint: url, clientName: "orbis-desktop-refresh" });
+    // Passive observer client: ignore server requests so it never races -32601 against the GUI or Host.
+    control = await CodexAppServer.createExternal({
+      endpoint: url,
+      clientName: "orbis-desktop-refresh",
+      onServerRequest: () => {},
+    });
     const server = control;
     refresh = new CodexDesktopRefreshBridge((method, params) => server.request(method, params, 0));
     descriptor.refresh = await refresh.listen();
@@ -266,9 +271,21 @@ function pump(context: PumpContext): Promise<number> {
         if (line.length > 0 && socket.readyState === WebSocket.OPEN) { refresh?.guiRequest(line); socket.send(line); }
       }
     };
+    const isHostManagedAuthRefresh = (raw: string): boolean => {
+      if (!raw.includes("account/chatgptAuthTokens/refresh")) return false;
+      try {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        return parsed.method === "account/chatgptAuthTokens/refresh" && parsed.id !== undefined && parsed.id !== null;
+      } catch {
+        return false;
+      }
+    };
     const onMessage = (data: WebSocket.RawData): void => {
       if (stopping) return;
       const line = data.toString();
+      // Host-injected chatgptAuthTokens refresh requests are answered by Orbis Host on its own WS leg;
+      // suppress forwarding to Desktop GUI stdio so the GUI never races a -32601 rejection first.
+      if (isHostManagedAuthRefresh(line)) return;
       const flushed = output.write(`${line}\n`, error => {
         if (error == null) refresh?.guiResponse(line);
         else shutdown(`写回桌面版失败：${error.message}`, 0);

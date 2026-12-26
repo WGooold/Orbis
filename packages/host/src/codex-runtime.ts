@@ -81,6 +81,7 @@ import type {
 import { clipTranscriptText, transcriptMessage, type NativeTranscript, type TranscriptMessage } from "./bot-transcript.js";
 import { codexTranscriptItem, isCodexSubagentSource, projectCodexRollout, readCodexRolloutTranscript } from "./codex-bot-transcript.js";
 import { sameWorkspaceCwd } from "./workspace-path.js";
+import type { CodexHotAuth } from "./provider-manager.js";
 import { CODEX_DESKTOP_RUNTIME_ID, CODEX_RUNTIME_ID, CodexAppServer, CodexRequestError, isDesktopAppServer, type CodexCommand, type CodexServerRequest } from "./codex-daemon.js";
 import { describeError } from "./describe-error.js";
 import { openWindowsConsole, type WindowsConsoleRequest } from "./windows-console.js";
@@ -548,6 +549,13 @@ export class CodexRuntime implements AgentBackend {
   #toolHostId = "local";
   readonly #toolInventories = new Map<string, ToolInventorySource>();
   readonly #profile: SessionProfile;
+  #hotAuthRefresher: ((params: { reason: string | null; previousAccountId: string | null }) => Promise<{ accessToken: string; chatgptAccountId: string; chatgptPlanType: string | null } | null>) | undefined;
+
+  setHotAuthRefresher(
+    refresher: ((params: { reason: string | null; previousAccountId: string | null }) => Promise<{ accessToken: string; chatgptAccountId: string; chatgptPlanType: string | null } | null>) | undefined,
+  ): void {
+    this.#hotAuthRefresher = refresher;
+  }
 
   get pid(): number | undefined { return this.#server.pid; }
 
@@ -812,6 +820,22 @@ export class CodexRuntime implements AgentBackend {
     if (this.#activating > 0 || this.#permissionUpdates.size > 0 || [...this.#threads.values()].some(thread => this.#statusOf(thread) !== "idle" || thread.queue.length > 0)) {
       throw new Error("Codex 正在工作或等待审批，请结束当前任务后切换供应商");
     }
+  }
+
+  /**
+   * Hot-swaps official ChatGPT OAuth or API-key credentials in-process inside the live
+   * `codex app-server` (including `Codex Desktop`'s shared app-server) without stopping
+   * any process, disconnecting attached TUIs, or closing active threads.
+   */
+  async applyHotAuth(auth: CodexHotAuth): Promise<boolean> {
+    this.#modelListCache = undefined;
+    this.#modelListInFlight = undefined;
+    this.#modelListFailedAt = undefined;
+    if (this.#stopping) return false;
+    if (!this.#started) return true;
+    await this.#server.request("account/login/start", auth, 10_000);
+    void this.#loadModelList().catch(() => undefined);
+    return true;
   }
 
   reloadProviderConfiguration(current = (): boolean => true): Promise<void> {
@@ -5448,6 +5472,31 @@ export class CodexRuntime implements AgentBackend {
   // ── 审批（spec §7.4：不回会挂死 turn） ───────────────────────────────────────
 
   #handleServerRequest(request: CodexServerRequest): void {
+    if (request.method === "account/chatgptAuthTokens/refresh") {
+      const refresher = this.#hotAuthRefresher;
+      if (!refresher) {
+        request.fail("No managed ChatGPT auth refresher configured");
+        return;
+      }
+      const params = object(request.params);
+      const reason = typeof params.reason === "string" ? params.reason : null;
+      const previousAccountId = typeof params.previousAccountId === "string" ? params.previousAccountId : null;
+      void refresher({ reason, previousAccountId }).then(
+        (tokens) => {
+          if (tokens) {
+            request.respond({
+              accessToken: tokens.accessToken,
+              chatgptAccountId: tokens.chatgptAccountId,
+              chatgptPlanType: tokens.chatgptPlanType,
+            });
+          } else {
+            request.fail("Unable to refresh ChatGPT auth tokens");
+          }
+        },
+        (error) => request.fail(describeError(error)),
+      );
+      return;
+    }
     const params = object(request.params);
     const thread = typeof params.threadId === "string" ? this.#threads.get(params.threadId) : undefined;
     const decline = codexDecline(request.method);

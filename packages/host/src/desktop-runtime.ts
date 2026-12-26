@@ -456,6 +456,7 @@ export class DesktopRuntime {
       beforeApply: async (kind, hotSwitch) => {
         if (!hotSwitch) this.#service?.assertProviderLaunchGateReady(kind);
       },
+      hotCodexAuth: async (auth) => (await this.#service?.applyCodexHotAuth(auth)) ?? false,
       afterApply: async (kind, hotSwitch) => {
         this.#bot.invalidateModels();
         if (!hotSwitch) await this.#service?.reloadProviderConfiguration(kind, await this.#providers.environment(kind), true);
@@ -899,11 +900,11 @@ export class DesktopRuntime {
     const wasConfigured = this.#agyHasCredential();
     await this.#syncAgyFromActiveAccount(result.accounts);
     this.#agyVerified = true;
-    await this.#service?.refreshAgyConnection();
+    void this.#service?.hotSwitchAgyAccount();
     await this.#noteManualAccountSelection("agy");
     if (wasConfigured !== this.#agyHasCredential()) this.#service?.notifyAgyAvailabilityChanged();
     this.#service?.announceProviderChange("agy");
-    await this.#service?.refreshProviderFacts();
+    void this.#service?.refreshProviderFacts();
     this.#emit({ event: "providersChanged", kind: "agy" });
     return this.agySetupInfo();
   }

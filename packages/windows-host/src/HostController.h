@@ -752,6 +752,11 @@ private:
     bool m_botConnectorTestBusy = false;
     QVariantMap m_botConnectorTestResult;
     QString m_lastGeneratedWebhookSecret;
+    struct OptimisticAccountSelect {
+        QString kind;
+        QVariantMap previousAccounts;
+    };
+    QHash<int, OptimisticAccountSelect> m_optimisticAccountSelects;
     struct OptimisticBotScheduleToggle {
         QString botId;
         QString scheduleId;
