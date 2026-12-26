@@ -70,18 +70,28 @@ export type GeminiWebBridgeProgress = {
   readonly responseText: string;
   readonly chatUrl: string;
 };
+export type GeminiWebBridgeProgressControl = {
+  readonly mcpBusy?: boolean | undefined;
+  readonly mode?: GeminiWebMode | undefined;
+};
 export type GeminiWebPassiveTurn = {
   readonly chatUrl: string;
   readonly userText: string;
   readonly thinkingText: string;
   readonly responseText: string;
-  readonly phase?: "progress" | "completed" | undefined;
+  readonly phase?: "progress" | "completed" | "cancelled" | undefined;
+  readonly cancelReason?: string | undefined;
   readonly turnKey?: string | undefined;
   readonly liveObserved?: boolean | undefined;
   readonly cwd?: string | undefined;
   readonly mode?: GeminiWebMode | undefined;
   readonly model?: string | undefined;
   readonly modelLabel?: string | undefined;
+};
+export type GeminiWebPassiveTurnControl = {
+  readonly deferCompletion?: boolean | undefined;
+  readonly mcpBusy?: boolean | undefined;
+  readonly mode?: GeminiWebMode | undefined;
 };
 export type GeminiWebExtensionHeartbeat = {
   readonly at: number;
@@ -100,8 +110,8 @@ export type GeminiWebBridgeOptions = {
   readonly stateDir: string;
   readonly port?: number | undefined;
   readonly onHeartbeat?: ((heartbeat: GeminiWebExtensionHeartbeat | undefined) => void) | undefined;
-  readonly onProgress?: ((progress: GeminiWebBridgeProgress) => void) | undefined;
-  readonly onPassiveTurn?: ((turn: GeminiWebPassiveTurn) => void | Promise<void>) | undefined;
+  readonly onProgress?: ((progress: GeminiWebBridgeProgress) => GeminiWebBridgeProgressControl | void) | undefined;
+  readonly onPassiveTurn?: ((turn: GeminiWebPassiveTurn) => GeminiWebPassiveTurnControl | void | Promise<GeminiWebPassiveTurnControl | void>) | undefined;
   readonly onGetWebContext?: ((chatUrl: string) => Promise<GeminiWebPageContextSnapshot>) | undefined;
   readonly onUpdateWebContext?: ((update: GeminiWebPageContextUpdate) => Promise<GeminiWebPageContextSnapshot>) | undefined;
   readonly onDeleteWebChats?: ((chatIds: readonly string[], chatUrl: string) => Promise<GeminiWebPageContextSnapshot>) | undefined;
@@ -117,6 +127,7 @@ type MutableTask = {
   input: GeminiWebBridgeTaskInput;
   status: TaskStatus;
   createdAt: number;
+  hardDeadlineAt: number;
   settledAt?: number | undefined;
   cancelRequested: boolean;
   thinkingText: string;
@@ -616,8 +627,10 @@ export class GeminiWebBridge {
     const result = new Promise<GeminiWebBridgeTaskResult>(resolve => { resolveResult = resolve; });
     const timeoutMs = Number.isSafeInteger(input.timeoutMs) ? Math.min(1_800_000, Math.max(1000, input.timeoutMs!)) : 300_000;
     const normalizedInput = { ...input, timeoutMs };
+    const now = Date.now();
+    const hardCeilingMs = Math.max(timeoutMs * 6, 3_600_000);
     const task: MutableTask = {
-      id, input: normalizedInput, status: "queued", createdAt: Date.now(), cancelRequested: false,
+      id, input: normalizedInput, status: "queued", createdAt: now, hardDeadlineAt: now + hardCeilingMs, cancelRequested: false,
       thinkingText: "", responseText: "", chatUrl: input.chatUrl ?? "", artifacts: [], resolve: resolveResult, result, resultResolved: false,
       timer: undefined,
     };
@@ -659,6 +672,29 @@ export class GeminiWebBridge {
   findTask(id: string): Readonly<{ status: TaskStatus; cancelRequested: boolean }> | undefined {
     const task = this.#tasks.get(id);
     return task ? { status: task.status, cancelRequested: task.cancelRequested } : undefined;
+  }
+
+  touchTask(id: string): void {
+    const task = this.#tasks.get(id);
+    if (!task || task.status !== "running" || task.cancelRequested) return;
+    this.#armRunningTaskTimer(task);
+  }
+
+  #armRunningTaskTimer(task: MutableTask): void {
+    if (task.status !== "running") return;
+    clearTimeout(task.timer);
+    const baseTimeoutMs = task.input.timeoutMs ?? 300_000;
+    const runningGraceMs = Math.min(15_000, Math.max(1_000, Math.floor(baseTimeoutMs * 0.5)));
+    const remainingHardMs = Math.max(1_000, task.hardDeadlineAt - Date.now());
+    const delayMs = Math.min(remainingHardMs, baseTimeoutMs + runningGraceMs);
+    task.timer = setTimeout(() => {
+      if (task.status === "running") {
+        task.cancelRequested = true;
+        this.#pendingCancels.set(task.id, Date.now() + 15_000);
+        this.#settle(task, "failed", { errorCode: "task_timeout", errorMessage: "Gemini Web task timed out" });
+      }
+    }, delayMs);
+    task.timer.unref();
   }
 
   queueControlSync(sync: Omit<GeminiWebControlSync, "id">): GeminiWebControlSync | undefined {
@@ -964,16 +1000,7 @@ export class GeminiWebBridge {
         if (task) {
           this.#pendingWarmup = undefined;
           task.status = "running";
-          clearTimeout(task.timer);
-          const runningGraceMs = Math.min(15_000, Math.max(1_000, Math.floor((task.input.timeoutMs ?? 300_000) * 0.5)));
-          task.timer = setTimeout(() => {
-            if (task.status === "running") {
-              task.cancelRequested = true;
-              this.#pendingCancels.set(task.id, Date.now() + 15_000);
-              this.#settle(task, "failed", { errorCode: "task_timeout", errorMessage: "Gemini Web task timed out" });
-            }
-          }, (task.input.timeoutMs ?? 300_000) + runningGraceMs);
-          task.timer.unref();
+          this.#armRunningTaskTimer(task);
         }
         let warmupUrl: string | undefined;
         if (hasGeminiTab) {
@@ -1051,11 +1078,21 @@ export class GeminiWebBridge {
             reply(res, 400, { error: "invalid_progress" }, origin);
             return;
           }
+          const textAdvanced = thinkingText !== task.thinkingText || responseText !== task.responseText;
+          const waitingInteractive = stage === "approving_mcp" || stage === "awaiting_mcp_confirmation";
           task.thinkingText = thinkingText;
           task.responseText = responseText;
           if (chatUrl) task.chatUrl = chatUrl;
-          this.#options.onProgress?.({ taskId: task.id, stage, thinkingText, responseText, chatUrl: task.chatUrl });
-          reply(res, 200, { ok: true, cancelRequested: task.cancelRequested }, origin);
+          const control = this.#options.onProgress?.({ taskId: task.id, stage, thinkingText, responseText, chatUrl: task.chatUrl });
+          if ((textAdvanced || waitingInteractive || control?.mcpBusy === true) && !task.cancelRequested) {
+            this.#armRunningTaskTimer(task);
+          }
+          reply(res, 200, {
+            ok: true,
+            cancelRequested: task.cancelRequested,
+            ...(control?.mcpBusy ? { mcpBusy: true } : {}),
+            ...(control?.mode ? { mode: control.mode } : {}),
+          }, origin);
           return;
         }
         if (action === "finish") {
@@ -1117,16 +1154,19 @@ export class GeminiWebBridge {
         const chatUrl = text(body.chatUrl, 4096), userText = text(body.userText, 100_000);
         const thinkingText = text(body.thinkingText, 500_000), responseText = text(body.responseText, 500_000);
         const rawPhase = body.phase;
-        if (rawPhase !== undefined && rawPhase !== "progress" && rawPhase !== "completed") {
+        if (rawPhase !== undefined && rawPhase !== "progress" && rawPhase !== "completed" && rawPhase !== "cancelled") {
           reply(res, 400, { error: "invalid_passive_turn" }, origin);
           return;
         }
-        const phase: "progress" | "completed" = rawPhase === "progress" ? "progress" : "completed";
-        const validResponse = phase === "progress" ? responseText !== undefined : Boolean(responseText?.trim());
+        const phase: "progress" | "completed" | "cancelled" =
+          rawPhase === "progress" || rawPhase === "cancelled" ? rawPhase : "completed";
+        const validResponse = phase === "completed" ? Boolean(responseText?.trim()) : responseText !== undefined;
         if (!chatUrl || !GEMINI_CHAT_URL.test(chatUrl) || !userText?.trim() || thinkingText === undefined || !validResponse) {
           reply(res, 400, { error: "invalid_passive_turn" }, origin);
           return;
         }
+        const rawCancelReason = text(body.cancelReason, 256)?.trim();
+        const cancelReason = rawCancelReason && !/[\r\n\0]/u.test(rawCancelReason) ? rawCancelReason : undefined;
         const rawTurnKey = text(body.turnKey, 128)?.trim();
         const turnKey = rawTurnKey && !/[\r\n\0]/u.test(rawTurnKey) ? rawTurnKey : undefined;
         const liveObserved = typeof body.liveObserved === "boolean" ? body.liveObserved : undefined;
@@ -1137,12 +1177,14 @@ export class GeminiWebBridge {
         const model = rawModel && !/[\r\n\0]/u.test(rawModel) ? rawModel : undefined;
         const rawModelLabel = text(body.modelLabel, 64)?.trim();
         const modelLabel = rawModelLabel && !/[\r\n\0]/u.test(rawModelLabel) ? rawModelLabel : undefined;
-        await this.#options.onPassiveTurn?.({
+        if (this.#heartbeat) this.#heartbeat = { ...this.#heartbeat, at: Date.now() };
+        const passiveControl = await this.#options.onPassiveTurn?.({
           chatUrl,
           userText,
           thinkingText,
           responseText: responseText ?? "",
           phase,
+          ...(cancelReason !== undefined ? { cancelReason } : {}),
           ...(turnKey !== undefined ? { turnKey } : {}),
           ...(liveObserved !== undefined ? { liveObserved } : {}),
           ...(cwd !== undefined ? { cwd } : {}),
@@ -1150,7 +1192,12 @@ export class GeminiWebBridge {
           ...(model !== undefined ? { model } : {}),
           ...(modelLabel !== undefined ? { modelLabel } : {}),
         });
-        reply(res, 200, { ok: true }, origin);
+        reply(res, 200, {
+          ok: true,
+          ...(passiveControl?.deferCompletion ? { deferCompletion: true } : {}),
+          ...(passiveControl?.mcpBusy ? { mcpBusy: true } : {}),
+          ...(passiveControl?.mode ? { mode: passiveControl.mode } : {}),
+        }, origin);
         return;
       }
       reply(res, 404, { error: "not_found" }, origin);

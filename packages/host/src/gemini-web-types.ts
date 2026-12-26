@@ -161,6 +161,8 @@ export type GeminiWebRuntimeOptions = {
   readonly autoLaunchChrome?: boolean | undefined;
   readonly extensionWaitTimeoutMs?: number | undefined;
   readonly taskTimeoutMs?: number | undefined;
+  readonly passiveWatchdogMs?: number | undefined;
+  readonly mcpPostToolGraceMs?: number | undefined;
   readonly hasRemoteDevice?: (() => boolean) | undefined;
   readonly log?: ((line: string) => void) | undefined;
   readonly launchChromeTab?: ((
