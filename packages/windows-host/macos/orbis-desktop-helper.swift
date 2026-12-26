@@ -4197,18 +4197,52 @@ private final class HelperServer: @unchecked Sendable {
         return "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    private static func isTerminalOrFinderFrontmost() -> Bool {
-        let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased() ?? ""
-        if bundle.isEmpty { return false }
-        if bundle == "com.apple.finder" ||
-            bundle == "com.apple.terminal" ||
-            bundle == "com.googlecode.iterm2" {
-            return true
+    private enum MacPasteTarget {
+        case finder
+        case terminal
+        case openPanel
+        case richApp
+    }
+
+    private static func detectMacPasteTarget() -> MacPasteTarget {
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let bundle = frontApp?.bundleIdentifier?.lowercased() ?? ""
+        if bundle == "com.apple.finder" {
+            return .finder
         }
-        for token in ["warp", "ghostty", "kitty", "alacritty", "wezterm", "hyper", "tabby"] {
-            if bundle.contains(token) { return true }
+        if !bundle.isEmpty {
+            if bundle == "com.apple.terminal" || bundle == "com.googlecode.iterm2" {
+                return .terminal
+            }
+            for token in ["warp", "ghostty", "kitty", "alacritty", "wezterm", "hyper", "tabby"] {
+                if bundle.contains(token) {
+                    return .terminal
+                }
+            }
         }
-        return false
+        if AXIsProcessTrusted(), let pid = frontApp?.processIdentifier, pid > 0 {
+            let appAx = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appAx, 0.04)
+            var focusedWinRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appAx, kAXFocusedWindowAttribute as CFString, &focusedWinRef) == .success,
+               let winObj = focusedWinRef {
+                let winAx = winObj as! AXUIElement
+                let winIdent = (axCopyString(winAx, kAXIdentifierAttribute as String) ?? "").lowercased()
+                if winIdent == "open-panel" {
+                    return .openPanel
+                }
+                for child in axCopyChildren(winAx) {
+                    let role = axCopyString(child, kAXRoleAttribute as String) ?? ""
+                    if role == "AXSheet" {
+                        let sheetIdent = (axCopyString(child, kAXIdentifierAttribute as String) ?? "").lowercased()
+                        if sheetIdent == "open-panel" {
+                            return .openPanel
+                        }
+                    }
+                }
+            }
+        }
+        return .richApp
     }
 
     private static func decodeImagePasteboardData(from fileURL: URL) -> (png: Data, tiff: Data?)? {
@@ -4251,7 +4285,9 @@ private final class HelperServer: @unchecked Sendable {
             }
         }
         guard let finalPng = pngData, !finalPng.isEmpty else { return nil }
-        let tiffData = NSBitmapImageRep(cgImage: cgImage).tiffRepresentation
+        let tiffData: Data? = max(cgImage.width, cgImage.height) <= 4096
+            ? NSBitmapImageRep(cgImage: cgImage).tiffRepresentation
+            : nil
         return (png: finalPng, tiff: tiffData)
     }
 
@@ -4296,31 +4332,48 @@ private final class HelperServer: @unchecked Sendable {
             }
             let wantPaste = (params["paste"] as? Bool) ?? true
             let pasteMode = ((params["pasteMode"] as? String) ?? "auto").lowercased()
+            let pasteTarget: MacPasteTarget = runOnMainSync {
+                Self.detectMacPasteTarget()
+            }
 
             let preDecodedImage: (png: Data, tiff: Data?)? =
-                (pasteMode != "path_text" && urls.count == 1)
+                (pasteMode != "path_text" && urls.count == 1 && pasteTarget != .finder && pasteTarget != .openPanel)
                 ? Self.decodeImagePasteboardData(from: urls[0])
                 : nil
+
+            let useOpenPanelGoToPath = (wantPaste && pasteMode == "auto" && pasteTarget == .openPanel)
 
             let wroteOk: Bool = runOnMainSync {
                 let pb = NSPasteboard.general
                 pb.clearContents()
+                if useOpenPanelGoToPath {
+                    // NSOpenPanel Cmd+Shift+G expects a raw POSIX path without shell single-quotes.
+                    return pb.setString(urls[0].path, forType: .string)
+                }
                 if pasteMode == "path_text" {
                     let formatted = urls.map { Self.shellQuotePathIfNeeded($0.path) }.joined(separator: " ")
                     return pb.setString(formatted, forType: .string)
                 }
-                if let img = preDecodedImage, !Self.isTerminalOrFinderFrontmost() {
+                if pasteTarget == .terminal {
+                    let formatted = urls.map { Self.shellQuotePathIfNeeded($0.path) }.joined(separator: " ")
+                    let item = NSPasteboardItem()
+                    item.setString(formatted, forType: .string)
+                    if urls.count == 1 {
+                        item.setString(urls[0].absoluteString, forType: .fileURL)
+                        if let img = preDecodedImage {
+                            item.setData(img.png, forType: .png)
+                        }
+                    }
+                    return pb.writeObjects([item])
+                }
+                if let img = preDecodedImage, pasteTarget != .finder {
                     let item = NSPasteboardItem()
                     item.setData(img.png, forType: .png)
                     if let tiff = img.tiff {
                         item.setData(tiff, forType: .tiff)
                     }
-                    let ok = pb.writeObjects([item])
-                    if ok {
-                        pb.addTypes([.fileURL], owner: nil)
-                        (urls[0] as NSURL).write(to: pb)
-                    }
-                    return ok
+                    item.setString(urls[0].absoluteString, forType: .fileURL)
+                    return pb.writeObjects([item])
                 }
                 return pb.writeObjects(urls.map { $0 as NSURL })
             }
@@ -4331,10 +4384,7 @@ private final class HelperServer: @unchecked Sendable {
 
             var didPaste = false
             if wantPaste && pasteMode != "clipboard_only" {
-                Thread.sleep(forTimeInterval: 0.02)
-                let pasteEvents: [[String: Any]] = [
-                    ["kind": "key", "action": "press", "key": "v", "modifiers": ["meta"]],
-                ]
+                Thread.sleep(forTimeInterval: 0.025)
                 let pasteRes: Result<Int, HelperError> = inputQueue.sync {
                     self.coalescedMoveLock.lock()
                     let flushedMove = self.pendingCoalescedMove
@@ -4343,14 +4393,41 @@ private final class HelperServer: @unchecked Sendable {
                     if let flushedMove {
                         _ = self.inputInjector.apply(events: [flushedMove])
                     }
-                    return self.inputInjector.apply(events: pasteEvents)
+                    if useOpenPanelGoToPath {
+                        let openGoRes = self.inputInjector.apply(events: [
+                            ["kind": "key", "action": "press", "key": "g", "modifiers": ["meta", "shift"]],
+                        ])
+                        if case .failure(let err) = openGoRes {
+                            return .failure(err)
+                        }
+                        Thread.sleep(forTimeInterval: 0.12)
+                        let pastePathRes = self.inputInjector.apply(events: [
+                            ["kind": "key", "action": "press", "key": "v", "modifiers": ["meta"]],
+                        ])
+                        if case .failure(let err) = pastePathRes {
+                            return .failure(err)
+                        }
+                        Thread.sleep(forTimeInterval: 0.06)
+                        return self.inputInjector.apply(events: [
+                            ["kind": "key", "action": "press", "key": "Enter"],
+                        ])
+                    }
+                    return self.inputInjector.apply(events: [
+                        ["kind": "key", "action": "press", "key": "v", "modifiers": ["meta"]],
+                    ])
                 }
                 switch pasteRes {
                 case .success:
                     didPaste = true
                 case .failure(let err):
-                    writer.sendError(id: id, error: err.code)
-                    return
+                    if err.code == "accessibility_denied" {
+                        // Files are already staged on disk and written to NSPasteboard; succeed with pasted=false
+                        // so the user can still press Cmd+V manually instead of losing the completed upload.
+                        didPaste = false
+                    } else {
+                        writer.sendError(id: id, error: err.code)
+                        return
+                    }
                 }
             }
             writer.sendOk(id: id, result: [

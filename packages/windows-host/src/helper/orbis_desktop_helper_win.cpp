@@ -5074,7 +5074,9 @@ bool writeClipboardUtf8(const std::string& text) {
 enum class WinPasteTarget {
     RichApp,
     FileDialogPathEdit,
+    FileDialogNeedFocus,
     LegacyConsoleText,
+    ModernTerminalText,
     FileDropPreferred,
 };
 
@@ -5095,10 +5097,12 @@ WinPasteTarget detectWinForegroundPasteTarget() {
     if (fgCls == L"consolewindowclass") {
         return WinPasteTarget::LegacyConsoleText;
     }
-    if (fgCls == L"cabinetwclass" || fgCls == L"explorewclass" ||
-        fgCls == L"progman" || fgCls == L"workerw" ||
-        fgCls == L"cascadia_hosting_window_class" ||
+    if (fgCls == L"cascadia_hosting_window_class" ||
         fgCls == L"virtualconsoleclass" || fgCls == L"mintty") {
+        return WinPasteTarget::ModernTerminalText;
+    }
+    if (fgCls == L"cabinetwclass" || fgCls == L"explorewclass" ||
+        fgCls == L"progman" || fgCls == L"workerw") {
         return WinPasteTarget::FileDropPreferred;
     }
     if (fgCls == L"#32770") {
@@ -5110,6 +5114,12 @@ WinPasteTarget detectWinForegroundPasteTarget() {
             if (focusCls == L"edit" || focusCls == L"comboboxex32" || focusCls == L"combobox") {
                 return WinPasteTarget::FileDialogPathEdit;
             }
+        }
+        // Standard Win32 GetOpenFileNameW / Vista+ IFileDialog hosts cmb13 (0x047c), edt1 (0x0480), or DUIViewWndClassName.
+        if (GetDlgItem(fg, 0x047c) != nullptr ||
+            GetDlgItem(fg, 0x0480) != nullptr ||
+            FindWindowExW(fg, nullptr, L"DUIViewWndClassName", nullptr) != nullptr) {
+            return WinPasteTarget::FileDialogNeedFocus;
         }
     }
     return WinPasteTarget::RichApp;
@@ -5292,32 +5302,8 @@ bool setClipboardGlobalBytes(UINT format, const void* data, size_t size) {
     return true;
 }
 
-bool writeClipboardImageWin(const std::vector<uint8_t>& pngBytes, const std::vector<uint8_t>& dibBytes) {
-    syncThreadInputDesktop();
-    if (!openClipboardWithRetry()) return false;
-    if (!EmptyClipboard()) {
-        CloseClipboard();
-        return false;
-    }
-    bool ok = false;
-    if (!pngBytes.empty()) {
-        const UINT pngFmt = RegisterClipboardFormatW(L"PNG");
-        if (pngFmt != 0 && setClipboardGlobalBytes(pngFmt, pngBytes.data(), pngBytes.size())) {
-            ok = true;
-        }
-    }
-    if (!dibBytes.empty()) {
-        if (setClipboardGlobalBytes(CF_DIB, dibBytes.data(), dibBytes.size())) {
-            ok = true;
-        }
-    }
-    CloseClipboard();
-    return ok;
-}
-
-bool writeClipboardHdropWin(const std::vector<std::wstring>& widePaths) {
-    if (widePaths.empty()) return false;
-    syncThreadInputDesktop();
+std::vector<uint8_t> buildHdropBytesWin(const std::vector<std::wstring>& widePaths) {
+    if (widePaths.empty()) return {};
     size_t totalWchars = 1; // Final trailing NUL of double-NUL list
     for (const auto& p : widePaths) {
         totalWchars += p.size() + 1;
@@ -5333,6 +5319,58 @@ bool writeClipboardHdropWin(const std::vector<std::wstring>& widePaths) {
         cursor += p.size() + 1;
     }
     *cursor = L'\0';
+    return buf;
+}
+
+bool writeClipboardImageWin(
+    const std::vector<uint8_t>& pngBytes,
+    const std::vector<uint8_t>& dibBytes,
+    const std::vector<std::wstring>* optionalHdropPaths = nullptr,
+    const std::string* optionalUtf8Text = nullptr) {
+    syncThreadInputDesktop();
+    if (!openClipboardWithRetry()) return false;
+    if (!EmptyClipboard()) {
+        CloseClipboard();
+        return false;
+    }
+    bool ok = false;
+    if (optionalUtf8Text != nullptr) {
+        const std::wstring wide = utf8ToWide(*optionalUtf8Text);
+        const size_t textBytes = (wide.size() + 1) * sizeof(wchar_t);
+        if (setClipboardGlobalBytes(CF_UNICODETEXT, wide.c_str(), textBytes)) {
+            ok = true;
+        }
+    }
+    if (!pngBytes.empty()) {
+        const UINT pngFmt = RegisterClipboardFormatW(L"PNG");
+        if (pngFmt != 0 && setClipboardGlobalBytes(pngFmt, pngBytes.data(), pngBytes.size())) {
+            ok = true;
+        }
+    }
+    if (!dibBytes.empty()) {
+        if (setClipboardGlobalBytes(CF_DIB, dibBytes.data(), dibBytes.size())) {
+            ok = true;
+        }
+    }
+    if (optionalHdropPaths != nullptr && !optionalHdropPaths->empty()) {
+        const auto hdropBuf = buildHdropBytesWin(*optionalHdropPaths);
+        if (!hdropBuf.empty() && setClipboardGlobalBytes(CF_HDROP, hdropBuf.data(), hdropBuf.size())) {
+            ok = true;
+            const UINT effectFmt = RegisterClipboardFormatW(L"Preferred DropEffect");
+            if (effectFmt != 0) {
+                const DWORD copyEffect = DROPEFFECT_COPY;
+                setClipboardGlobalBytes(effectFmt, &copyEffect, sizeof(DWORD));
+            }
+        }
+    }
+    CloseClipboard();
+    return ok;
+}
+
+bool writeClipboardHdropWin(const std::vector<std::wstring>& widePaths) {
+    const auto buf = buildHdropBytesWin(widePaths);
+    if (buf.empty()) return false;
+    syncThreadInputDesktop();
 
     if (!openClipboardWithRetry()) return false;
     if (!EmptyClipboard()) {
@@ -7406,20 +7444,33 @@ private:
             for (char& c : pasteMode) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
             const WinPasteTarget fgTarget = detectWinForegroundPasteTarget();
+            const bool isFileDialogTarget =
+                (fgTarget == WinPasteTarget::FileDialogPathEdit ||
+                 fgTarget == WinPasteTarget::FileDialogNeedFocus);
+            const bool isTerminalTarget =
+                (fgTarget == WinPasteTarget::LegacyConsoleText ||
+                 fgTarget == WinPasteTarget::ModernTerminalText);
+
             bool wroteOk = false;
             if (pasteMode == "path_text" ||
-                (pasteMode == "auto" && (fgTarget == WinPasteTarget::FileDialogPathEdit ||
-                                         fgTarget == WinPasteTarget::LegacyConsoleText))) {
-                const std::string formatted = formatWinPathsForTextPaste(
-                    utf8Paths,
-                    fgTarget == WinPasteTarget::FileDialogPathEdit);
-                wroteOk = writeClipboardUtf8(formatted);
+                (pasteMode == "auto" && (isFileDialogTarget || isTerminalTarget))) {
+                const std::string formatted = formatWinPathsForTextPaste(utf8Paths, isFileDialogTarget);
+                if (pasteMode == "auto" && fgTarget == WinPasteTarget::ModernTerminalText && widePaths.size() == 1) {
+                    std::vector<uint8_t> pngBytes;
+                    std::vector<uint8_t> dibBytes;
+                    if (decodeImageForWinClipboard(widePaths[0], pngBytes, dibBytes)) {
+                        wroteOk = writeClipboardImageWin(pngBytes, dibBytes, nullptr, &formatted);
+                    }
+                }
+                if (!wroteOk) {
+                    wroteOk = writeClipboardUtf8(formatted);
+                }
             } else {
                 if (widePaths.size() == 1 && fgTarget != WinPasteTarget::FileDropPreferred) {
                     std::vector<uint8_t> pngBytes;
                     std::vector<uint8_t> dibBytes;
                     if (decodeImageForWinClipboard(widePaths[0], pngBytes, dibBytes)) {
-                        wroteOk = writeClipboardImageWin(pngBytes, dibBytes);
+                        wroteOk = writeClipboardImageWin(pngBytes, dibBytes, nullptr, nullptr);
                     }
                 }
                 if (!wroteOk) {
@@ -7434,7 +7485,24 @@ private:
 
             bool didPaste = false;
             if (wantPaste && pasteMode != "clipboard_only") {
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                if (pasteMode == "auto" && fgTarget == WinPasteTarget::FileDialogNeedFocus) {
+                    // Focus the standard File Open dialog's File name box (Alt+N) before Ctrl+V so pasting
+                    // never copies the file into the currently browsed folder list view.
+                    JsonValue::Array altMods;
+                    altMods.emplace_back("alt");
+                    JsonValue::Object focusEv;
+                    focusEv["kind"] = "key";
+                    focusEv["action"] = "press";
+                    focusEv["key"] = "n";
+                    focusEv["modifiers"] = JsonValue(std::move(altMods));
+                    JsonValue::Array focusArr;
+                    focusArr.emplace_back(std::move(focusEv));
+                    int focusApplied = 0;
+                    std::string focusErr;
+                    inputWorker_.executeSync(JsonValue(std::move(focusArr)), focusApplied, focusErr);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(35));
+                }
                 JsonValue::Array mods;
                 mods.emplace_back("ctrl");
                 JsonValue::Object keyEv;

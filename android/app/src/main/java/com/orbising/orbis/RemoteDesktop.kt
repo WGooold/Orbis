@@ -4585,12 +4585,17 @@ internal class RemoteDesktopController(
     ) {
         @Volatile var uploadId: String? = null
         @Volatile var lastActivityMs: Long = System.currentTimeMillis()
+        @Volatile var lastSentOffset: Long = -1L
+        @Volatile var lastSentLength: Int = 0
+        @Volatile var lastSentAtMs: Long = 0L
         val reading = AtomicBoolean(false)
         val result = CompletableDeferred<Result<String>>()
     }
 
     @Volatile private var activeFileUpload: ActiveDesktopFileUpload? = null
     @Volatile private var fileInputBatchJob: Job? = null
+    @Volatile var lastFileInputPasted: Boolean = true
+        private set
     private data class PendingMouseMove(
         val displayId: String?,
         val normX: Double,
@@ -5824,6 +5829,34 @@ internal class RemoteDesktopController(
         }
     }
 
+    private fun sanitizeDesktopWireFileName(raw: String): String {
+        val cleaned = raw
+            .replace(Regex("[<>:\"/\\\\|?*\\x00-\\x1F\\x7F]"), "_")
+            .trim()
+            .trimEnd('.', ' ')
+            .let { if (it.isBlank() || it == "." || it == "..") "orbis-input.dat" else it }
+        if (cleaned.toByteArray(Charsets.UTF_8).size <= 200) return cleaned
+        val dot = cleaned.lastIndexOf('.')
+        val suffix = if (dot > 0) {
+            val cand = cleaned.substring(dot)
+            if (cand.toByteArray(Charsets.UTF_8).size <= 32) cand else ""
+        } else {
+            ""
+        }
+        val stemSrc = if (suffix.isNotEmpty()) cleaned.substring(0, cleaned.length - suffix.length) else cleaned
+        val suffixBytes = suffix.toByteArray(Charsets.UTF_8).size
+        val sb = StringBuilder()
+        var usedBytes = 0
+        for (ch in stemSrc) {
+            val cb = ch.toString().toByteArray(Charsets.UTF_8).size
+            if (usedBytes + cb + suffixBytes > 200) break
+            sb.append(ch)
+            usedBytes += cb
+        }
+        val finalStem = if (sb.isEmpty()) "file" else sb.toString()
+        return finalStem + suffix
+    }
+
     private fun computeSha256Hex(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
         file.inputStream().buffered(64 * 1024).use { stream ->
@@ -5932,11 +5965,12 @@ internal class RemoteDesktopController(
                     if (!isActive || liveUi.sessionId != sid || !liveUi.controlEnabled || !isReady()) {
                         throw IllegalStateException(L10n.tr("远程桌面未连接"))
                     }
+                    val safeWireName = sanitizeDesktopWireFileName(entry.staged.displayName)
                     val reqId = "host-desktop:upload:" + UUID.randomUUID().toString()
                     val upload = ActiveDesktopFileUpload(
                         requestId = reqId,
                         file = entry.staged.file,
-                        displayName = entry.staged.displayName,
+                        displayName = safeWireName,
                         size = entry.size,
                         sha256 = entry.sha256,
                         priorBatchBytes = completedBytes,
@@ -5946,7 +5980,7 @@ internal class RemoteDesktopController(
                     mutableUi.update {
                         it.copy(
                             fileInputBusy = true,
-                            fileInputLabel = entry.staged.displayName,
+                            fileInputLabel = safeWireName,
                             fileInputProgress = (completedBytes.toFloat() / totalBytes.coerceAtLeast(1L).toFloat()).coerceIn(0f, 0.99f),
                         )
                     }
@@ -5958,7 +5992,7 @@ internal class RemoteDesktopController(
                         put("requestId", reqId)
                         put("runtimeId", REMOTE_DESKTOP_BINARY_RUNTIME_ID)
                         put("directory", targetDir)
-                        put("fileName", entry.staged.displayName)
+                        put("fileName", safeWireName)
                         put("size", entry.size)
                         put("sha256", entry.sha256)
                         entry.staged.mimeType?.takeIf { it.isNotBlank() }?.let { put("mimeType", it) }
@@ -6075,12 +6109,22 @@ internal class RemoteDesktopController(
                 val offset = (message["offset"] as? JsonPrimitive)?.longOrNull ?: return true
                 val length = (message["length"] as? JsonPrimitive)?.intOrNull ?: return true
                 if (assigned == null || uid != assigned || offset !in 0L..upload.size ||
-                    length <= 0 || length.toLong() > upload.size - offset ||
-                    !upload.reading.compareAndSet(false, true)
+                    length <= 0 || length.toLong() > upload.size - offset
                 ) {
                     return true
                 }
-                upload.lastActivityMs = System.currentTimeMillis()
+                val nowMs = System.currentTimeMillis()
+                if (upload.lastSentOffset == offset &&
+                    upload.lastSentLength == length &&
+                    (nowMs - upload.lastSentAtMs) in 0L..1_499L
+                ) {
+                    // Suppress early duplicate read while the prior 1 MiB chunk is still draining in the 4 MiB transport queue.
+                    return true
+                }
+                if (!upload.reading.compareAndSet(false, true)) {
+                    return true
+                }
+                upload.lastActivityMs = nowMs
                 scope.launch(ioDispatcher) {
                     try {
                         if (activeFileUpload !== upload || upload.result.isCompleted) return@launch
@@ -6091,9 +6135,12 @@ internal class RemoteDesktopController(
                         }
                         if (activeFileUpload === upload && !upload.result.isCompleted) {
                             if (!sendUploadChunk(assigned, offset, buf)) {
-                                upload.result.complete(Result.failure(IllegalStateException(L10n.tr("文件输入失败"))))
+                                // ADR-0012: transient queue backpressure or path transition is non-fatal; Host will re-request this offset.
                                 return@launch
                             }
+                            upload.lastSentOffset = offset
+                            upload.lastSentLength = length
+                            upload.lastSentAtMs = System.currentTimeMillis()
                             val pct = ((upload.priorBatchBytes + offset + length).toFloat() / upload.totalBatchBytes.toFloat()).coerceIn(0f, 0.99f)
                             mutableUi.update { if (it.fileInputBusy) it.copy(fileInputProgress = pct) else it }
                         }
@@ -6325,6 +6372,9 @@ internal class RemoteDesktopController(
                     dispatchClipboardCallback { readCb(result) }
                 }
                 if (writeCb != null) {
+                    if (res.ok) {
+                        lastFileInputPasted = (res.pasted != false)
+                    }
                     val result = if (res.ok) {
                         Result.success(Unit)
                     } else {

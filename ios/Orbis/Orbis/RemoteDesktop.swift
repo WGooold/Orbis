@@ -5148,6 +5148,9 @@ final class RemoteDesktopController: ObservableObject {
         var uploadId: String?
         var lastActivityAt: Date = Date()
         var isReadingChunk = false
+        var lastSentOffset: Int64 = -1
+        var lastSentLength: Int = 0
+        var lastSentAt: Date = .distantPast
         var continuation: CheckedContinuation<Result<String, Error>, Never>?
         var settledResult: Result<String, Error>?
 
@@ -5182,6 +5185,7 @@ final class RemoteDesktopController: ObservableObject {
     private var activeFileUpload: ActiveDesktopFileUpload?
     private var fileInputTask: Task<Void, Never>?
     private var pendingFilePasteCompletions: [String: (Result<[String], Error>) -> Void] = [:]
+    private(set) var lastFileInputPasted = true
     private var canUseDirectUdpControl: Bool {
         udpDirectActive && (stateSnapshot?.udpOffer?.supportsDirectControl == true)
     }
@@ -6088,13 +6092,47 @@ final class RemoteDesktopController: ObservableObject {
         fileInputProgress = nil
     }
 
+    private nonisolated static func sanitizeDesktopWireFileName(_ raw: String) -> String {
+        var scalars: [UnicodeScalar] = []
+        scalars.reserveCapacity(raw.unicodeScalars.count)
+        for s in raw.unicodeScalars {
+            if s.value < 0x20 || s.value == 0x7F || s == "/" || s == "\\" || s == ":" {
+                scalars.append("_")
+            } else {
+                scalars.append(s)
+            }
+        }
+        var cleaned = String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasSuffix(".") || cleaned.hasSuffix(" ") {
+            cleaned.removeLast()
+        }
+        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+            cleaned = "orbis-input.dat"
+        }
+        if cleaned.utf8.count <= 200 {
+            return cleaned
+        }
+        let ns = cleaned as NSString
+        let ext = ns.pathExtension
+        let suffix = (!ext.isEmpty && ext.utf8.count <= 31) ? ".\(ext)" : ""
+        let stemSource = suffix.isEmpty ? cleaned : ns.deletingPathExtension
+        var stem = ""
+        for ch in stemSource {
+            if (stem.utf8.count + String(ch).utf8.count + suffix.utf8.count) > 200 {
+                break
+            }
+            stem.append(ch)
+        }
+        return (stem.isEmpty ? "file" : stem) + suffix
+    }
+
     private nonisolated static func prepareStagedFileOnDisk(
         item: RemoteDesktopStagedInputFile,
         isWindowsHost: Bool
     ) throws -> (url: URL, name: String, mime: String?, size: Int64, sha256: String, extraCleanup: URL?) {
         let ext = item.fileURL.pathExtension.lowercased()
         var workingURL = item.fileURL
-        var workingName = item.displayName
+        var workingName = sanitizeDesktopWireFileName(item.displayName)
         var workingMime = item.mimeType
         var extraCleanup: URL? = nil
 
@@ -6116,7 +6154,7 @@ final class RemoteDesktopController: ObservableObject {
                 let orientedImage = maxDim > 0 ? CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) : nil
                 if let cg = orientedImage ?? rawImage {
                     let stem = (workingName as NSString).deletingPathExtension
-                    let pngName = (stem.isEmpty ? "photo" : stem) + ".png"
+                    let pngName = sanitizeDesktopWireFileName((stem.isEmpty ? "photo" : stem) + ".png")
                     let outURL = FileManager.default.temporaryDirectory
                         .appendingPathComponent("orbis-rd-win-\(UUID().uuidString)-\(pngName)")
                     if let dest = CGImageDestinationCreateWithURL(outURL as CFURL, UTType.png.identifier as CFString, 1, nil) {
@@ -6179,7 +6217,9 @@ final class RemoteDesktopController: ObservableObject {
             }
         }
         let allInputCleanups = files.flatMap(\.cleanupURLs)
-        guard controlEnabled, let sessionId = activeSessionId else {
+        let policyBlocksInput = (stateSnapshot?.policy.enabled == false) || (stateSnapshot?.policy.allowInput == false)
+        let readyNow = isReady?() ?? true
+        if userRequestedViewOnly || policyBlocksInput || (!screenMounted && (!controlEnabled || activeSessionId == nil || !readyNow)) {
             cleanupInputFiles(allInputCleanups)
             let err = NSError(domain: "OrbisRemoteDesktop", code: 3, userInfo: [NSLocalizedDescriptionKey: L10n.tr("请先开启操控模式")])
             showClipboardNotice(err.localizedDescription)
@@ -6197,7 +6237,6 @@ final class RemoteDesktopController: ObservableObject {
             cancelFileInput(sendCancel: true)
         }
 
-        let isWin = (stateSnapshot?.platform == "win32")
         fileInputBusy = true
         fileInputLabel = bounded[0].displayName
         fileInputProgress = 0.0
@@ -6210,6 +6249,34 @@ final class RemoteDesktopController: ObservableObject {
             }
             guard let self else { return }
             do {
+                var resolvedSessionId = self.activeSessionId
+                if resolvedSessionId == nil || !self.controlEnabled || !(self.isReady?() ?? true) {
+                    let deadline = Date().addingTimeInterval(12.0)
+                    while Date() < deadline {
+                        try Task.checkCancellation()
+                        if self.userRequestedViewOnly || self.stateSnapshot?.policy.allowInput == false || self.stateSnapshot?.policy.enabled == false {
+                            throw NSError(domain: "OrbisRemoteDesktop", code: 3, userInfo: [NSLocalizedDescriptionKey: L10n.tr("请先开启操控模式")])
+                        }
+                        if (self.isReady?() ?? true) && self.activeSessionId == nil && !self.isStarting && self.screenMounted {
+                            _ = self.startSession()
+                        }
+                        if (self.isReady?() ?? true),
+                           let sid = self.activeSessionId,
+                           self.controlEnabled,
+                           (self.isStreaming || self.stateSnapshot?.activeSessionId == sid) {
+                            resolvedSessionId = sid
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(100))
+                    }
+                }
+                guard let sessionId = resolvedSessionId ?? self.activeSessionId,
+                      self.controlEnabled,
+                      (self.isReady?() ?? true) else {
+                    throw NSError(domain: "OrbisRemoteDesktop", code: 3, userInfo: [NSLocalizedDescriptionKey: L10n.tr("请先开启操控模式")])
+                }
+
+                let isWin = (self.stateSnapshot?.platform == "win32")
                 let prepared = try await Task.detached(priority: .userInitiated) {
                     var list: [(url: URL, name: String, mime: String?, size: Int64, sha256: String, extraCleanup: URL?)] = []
                     for item in bounded {
@@ -6366,8 +6433,15 @@ final class RemoteDesktopController: ObservableObject {
                   !active.isReadingChunk else {
                 return true
             }
+            let now = Date()
+            if active.lastSentOffset == offset,
+               active.lastSentLength == length,
+               now.timeIntervalSince(active.lastSentAt) < 1.5 {
+                // Suppress early duplicate read while the prior 1 MiB chunk is still draining in the 4 MiB transport queue.
+                return true
+            }
             active.isReadingChunk = true
-            active.lastActivityAt = Date()
+            active.lastActivityAt = now
             let fileURL = active.fileURL
             Task { @MainActor [weak self, weak active] in
                 defer { active?.isReadingChunk = false }
@@ -6384,9 +6458,12 @@ final class RemoteDesktopController: ObservableObject {
                         bytes: slice
                     ).encoded()
                     guard self.sendBinary?(encoded) == true else {
-                        active.finish(.failure(NSError(domain: "OrbisRemoteDesktop", code: 10, userInfo: [NSLocalizedDescriptionKey: L10n.tr("文件输入失败")])))
+                        // ADR-0012: transient queue backpressure or path transition is non-fatal; Host will re-request this offset.
                         return
                     }
+                    active.lastSentOffset = offset
+                    active.lastSentLength = length
+                    active.lastSentAt = Date()
                     self.fileInputProgress = min(0.99, Double(active.priorBatchBytes + offset + Int64(length)) / Double(active.totalBatchBytes))
                 } catch {
                     active.finish(.failure(error))
@@ -6599,8 +6676,12 @@ final class RemoteDesktopController: ObservableObject {
         } else if action == "write" {
             showClipboardNotice(L10n.tr("已写入电脑剪贴板"))
         } else if action == "write_files" || action == "write_files_path" {
+            let didPaste = (result.pasted != false)
+            lastFileInputPasted = didPaste
             let notice: String
-            if action == "write_files_path" {
+            if !didPaste {
+                notice = L10n.tr("已写入电脑剪贴板")
+            } else if action == "write_files_path" {
                 notice = L10n.tr("已输入文件路径到电脑")
             } else if result.paths.count > 1 {
                 notice = L10n.tr("已输入 {0} 个文件到电脑", result.paths.count)

@@ -40,8 +40,15 @@ const PROGRESS_INTERVAL_MS = 500;
 const MAX_INDEX_ENTRIES = 500;
 /** 拉取检查频率 40Hz：每 25ms 检查，仍保持每条上传最多一个在途 read（ADR-0012）。 */
 const PULL_TICK_MS = 25;
-/** read 发出后多久没等到数据就重发同一个 read（数据应答丢了/手机流被占）。 */
-const REREQUEST_MS = 1_000;
+/** 小分片最小重拉间隔；1 MiB 大分片按体积线性放宽至 3.5s，避免 4–12 Mbps 移动上行未发完即触发重复 1.5 MiB 重传塞爆 4 MiB 队列。 */
+const MIN_REREQUEST_MS = 1_000;
+const MAX_REREQUEST_MS = 3_500;
+
+function rerequestDelayMs(length: number, overrideMs?: number): number {
+  if (overrideMs !== undefined) return Math.max(25, overrideMs);
+  const scaled = MIN_REREQUEST_MS + Math.round((Math.max(0, length) / ARTIFACT_CHUNK_BYTES) * (MAX_REREQUEST_MS - MIN_REREQUEST_MS));
+  return Math.min(MAX_REREQUEST_MS, Math.max(MIN_REREQUEST_MS, scaled));
+}
 
 type UploadInit = Extract<DeviceE2ePayload, { type: "file.upload.init" }>;
 
@@ -58,6 +65,7 @@ export type HostUploadServiceOptions = {
   progressThresholdBytes?: number;
   progressIntervalMs?: number;
   idleTimeoutMs?: number;
+  rerequestMs?: number;
 };
 
 /**
@@ -571,7 +579,7 @@ export class HostUploadService {
         continue;
       }
       const outstanding = active.outstanding;
-      if (outstanding !== undefined && now - outstanding.sentAt < REREQUEST_MS) continue;
+      if (outstanding !== undefined && now - outstanding.sentAt < rerequestDelayMs(outstanding.length, this.#options.rerequestMs)) continue;
       const length = Math.min(ARTIFACT_CHUNK_BYTES, active.size - active.durableBytes);
       active.outstanding = { offset: active.durableBytes, length, sentAt: now };
       this.#options.publishMessage(active.deviceId, {

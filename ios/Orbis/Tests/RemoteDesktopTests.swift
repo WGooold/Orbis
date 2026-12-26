@@ -1587,6 +1587,111 @@ struct RemoteDesktopTests {
             }
         }
         ctrl.stopSession()
+
+        // Verify transient sendBinary=false backpressure recovery, duplicate read deduplication, and mounted session auto-resume
+        var rejectNextChunkOnce = true
+        var chunkSendAttempts = 0
+        ctrl.setScreenMounted(true)
+        let origSendBinary = ctrl.sendBinary
+        ctrl.sendBinary = { payload in
+            chunkSendAttempts += 1
+            if rejectNextChunkOnce {
+                rejectNextChunkOnce = false
+                return false
+            }
+            return origSendBinary?(payload) ?? false
+        }
+        let origSend = ctrl.send
+        ctrl.send = { msg in
+            let type = msg["type"] as? String ?? ""
+            if type == "host.desktop.start", let resumedSid = msg["sessionId"] as? String {
+                Task { @MainActor in
+                    ctrl.consumeState([
+                        "type": "host.desktop.state",
+                        "protocolVersion": orbisProtocolVersion,
+                        "platform": "darwin",
+                        "policy": ["enabled": true, "allowInput": true],
+                        "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+                        "displays": [],
+                        "supportedCodecs": ["h264"],
+                        "activeSessionId": resumedSid,
+                        "controlEnabled": true,
+                        "uploadDirectory": "/Users/orbis/Downloads/Orbis",
+                    ])
+                }
+                return true
+            }
+            if type == "file.upload.init",
+               let reqId = msg["requestId"] as? String,
+               let fileName = msg["fileName"] as? String,
+               let size = (msg["size"] as? NSNumber)?.intValue {
+                let uid = "up-resumed-1"
+                Task { @MainActor in
+                    _ = ctrl.consumeUploadMessage([
+                        "type": "file.upload.ready",
+                        "protocolVersion": orbisProtocolVersion,
+                        "requestId": reqId,
+                        "uploadId": uid,
+                        "chunkSize": 1024 * 1024,
+                        "receivedBytes": 0,
+                    ])
+                    // First read hits transient sendBinary == false backpressure (must not abort upload!)
+                    _ = ctrl.consumeUploadMessage([
+                        "type": "file.upload.read",
+                        "protocolVersion": orbisProtocolVersion,
+                        "uploadId": uid,
+                        "offset": 0,
+                        "length": size,
+                    ])
+                    try? await Task.sleep(for: .milliseconds(30))
+                    // Second read succeeds after backpressure clears
+                    _ = ctrl.consumeUploadMessage([
+                        "type": "file.upload.read",
+                        "protocolVersion": orbisProtocolVersion,
+                        "uploadId": uid,
+                        "offset": 0,
+                        "length": size,
+                    ])
+                    try? await Task.sleep(for: .milliseconds(30))
+                    // Immediate duplicate read within 1.5s is deduplicated so queue isn't flooded
+                    _ = ctrl.consumeUploadMessage([
+                        "type": "file.upload.read",
+                        "protocolVersion": orbisProtocolVersion,
+                        "uploadId": uid,
+                        "offset": 0,
+                        "length": size,
+                    ])
+                    try? await Task.sleep(for: .milliseconds(20))
+                    _ = ctrl.consumeUploadMessage([
+                        "type": "file.upload.finished",
+                        "protocolVersion": orbisProtocolVersion,
+                        "uploadId": uid,
+                        "path": "/Users/orbis/Downloads/Orbis/\(fileName)",
+                        "fileName": fileName,
+                        "size": size,
+                    ])
+                }
+                return true
+            }
+            return origSend?(msg) ?? false
+        }
+
+        let resumeFileURL = tempDir.appendingPathComponent("resumed.txt")
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        try Data("resumed-after-picker".utf8).write(to: resumeFileURL)
+        sentChunks.removeAll()
+        let resumedPaths: [String] = try await withCheckedThrowingContinuation { cont in
+            ctrl.sendFilesToRemoteInput(
+                [RemoteDesktopStagedInputFile(fileURL: resumeFileURL, displayName: "resumed.txt", cleanupURLs: [resumeFileURL])],
+                pasteMode: "auto"
+            ) { res in
+                cont.resume(with: res)
+            }
+        }
+        #expect(resumedPaths == ["/Users/orbis/Downloads/Orbis/resumed.txt"])
+        #expect(chunkSendAttempts == 2)
+        #expect(sentChunks.count == 1)
+        ctrl.stopSession()
     }
 
     @Test @MainActor

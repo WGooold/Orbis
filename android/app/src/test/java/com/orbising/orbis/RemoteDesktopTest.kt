@@ -4,6 +4,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
@@ -1655,6 +1656,135 @@ class RemoteDesktopTest {
         } finally {
             tempImg.delete()
             tempDoc.delete()
+            controller.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun fileInputRecoversFromTransientBackpressureAndDeduplicatesRapidRerequests() = kotlinx.coroutines.runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var chunkAttempts = 0
+        var deliveredChunks = 0
+        lateinit var controller: RemoteDesktopController
+
+        var pendingMeta: Triple<String, Long, String>? = null
+        controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-backpressure",
+            isReady = { true },
+            sendControl = { msg ->
+                val type = msg["type"]?.jsonPrimitive?.content
+                if (type == "file.upload.init") {
+                    val reqId = msg["requestId"]!!.jsonPrimitive.content
+                    val fileName = msg["fileName"]!!.jsonPrimitive.content
+                    val size = msg["size"]!!.jsonPrimitive.long
+                    val sha = msg["sha256"]!!.jsonPrimitive.content
+                    val uid = "upload-bp-1"
+                    pendingMeta = Triple(fileName, size, sha)
+                    controller.consumeControlMessage(buildJsonObject {
+                        put("type", "file.upload.ready")
+                        put("protocolVersion", PROTOCOL_VERSION)
+                        put("requestId", reqId)
+                        put("uploadId", uid)
+                        put("chunkSize", 1024 * 1024)
+                        put("receivedBytes", 0)
+                    })
+                    // 1st read will hit sendUploadChunk == false (backpressure/path handover): must NOT abort upload
+                    controller.consumeControlMessage(buildJsonObject {
+                        put("type", "file.upload.read")
+                        put("protocolVersion", PROTOCOL_VERSION)
+                        put("uploadId", uid)
+                        put("offset", 0)
+                        put("length", size.toInt())
+                    })
+                } else if (type == "host.desktop.clipboard" && msg["action"]?.jsonPrimitive?.content == "write_files") {
+                    controller.consumeControlMessage(buildJsonObject {
+                        put("type", "host.desktop.clipboard.result")
+                        put("protocolVersion", PROTOCOL_VERSION)
+                        put("requestId", msg["requestId"]!!.jsonPrimitive.content)
+                        put("sessionId", msg["sessionId"]!!.jsonPrimitive.content)
+                        put("ok", true)
+                        put("paths", msg["paths"]!!)
+                        put("pasted", false)
+                    })
+                }
+                true
+            },
+            sendUploadChunk = { uid, _, bytes ->
+                chunkAttempts += 1
+                if (chunkAttempts == 1) {
+                    // Schedule Host's re-request after this read coroutine finishes its finally { reading.set(false) }
+                    scope.launch {
+                        controller.consumeControlMessage(buildJsonObject {
+                            put("type", "file.upload.read")
+                            put("protocolVersion", PROTOCOL_VERSION)
+                            put("uploadId", uid)
+                            put("offset", 0)
+                            put("length", bytes.size)
+                        })
+                    }
+                    false
+                } else {
+                    deliveredChunks += 1
+                    scope.launch {
+                        // Immediate duplicate read (<1.5s) after successful send must be deduplicated
+                        controller.consumeControlMessage(buildJsonObject {
+                            put("type", "file.upload.read")
+                            put("protocolVersion", PROTOCOL_VERSION)
+                            put("uploadId", uid)
+                            put("offset", 0)
+                            put("length", bytes.size)
+                        })
+                        val (fileName, size, sha) = pendingMeta!!
+                        controller.consumeControlMessage(buildJsonObject {
+                            put("type", "file.upload.finished")
+                            put("protocolVersion", PROTOCOL_VERSION)
+                            put("uploadId", uid)
+                            put("path", "/Users/orbis/Downloads/Orbis/$fileName")
+                            put("fileName", fileName)
+                            put("size", size)
+                            put("sha256", sha)
+                        })
+                    }
+                    true
+                }
+            },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+        )
+
+        val tempFile = java.io.File.createTempFile("rd-bp-", ".bin")
+        try {
+            tempFile.writeBytes(ByteArray(4096) { (it % 251).toByte() })
+            controller.onScreenStarted()
+            val sid = controller.uiState.value.sessionId!!
+            controller.consumeControlMessage(buildJsonObject {
+                put("type", "host.desktop.state")
+                put("protocolVersion", PROTOCOL_VERSION)
+                put("platform", "darwin")
+                put("policy", buildJsonObject { put("enabled", true); put("allowInput", true) })
+                put("permissions", buildJsonObject { put("screenRecording", "granted"); put("accessibility", "granted") })
+                put("displays", buildJsonArray {})
+                put("activeSessionId", sid)
+                put("controlEnabled", true)
+                put("uploadDirectory", "/Users/orbis/Downloads/Orbis")
+            })
+
+            var outcome: Result<List<String>>? = null
+            controller.sendFilesToRemoteInput(
+                files = listOf(RemoteDesktopStagedInputFile(tempFile, "bp.bin", "application/octet-stream")),
+                pasteMode = "auto",
+            ) { res ->
+                outcome = res
+            }
+
+            assertEquals(listOf("/Users/orbis/Downloads/Orbis/bp.bin"), outcome?.getOrThrow())
+            assertEquals(2, chunkAttempts)
+            assertEquals(1, deliveredChunks)
+            assertFalse("pasted=false from Host must be recorded on controller", controller.lastFileInputPasted)
+        } finally {
+            tempFile.delete()
             controller.close()
             scope.cancel()
         }

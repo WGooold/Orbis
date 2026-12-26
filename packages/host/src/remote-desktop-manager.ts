@@ -800,6 +800,16 @@ export class RemoteDesktopManager implements DesktopMcpController {
   #closed = false;
   #globalGeneration = 0;
   readonly #deviceGenerations = new Map<string, number>();
+  readonly #inFlightStarts = new Map<
+    string,
+    {
+      sessionId: string;
+      deviceGen: number;
+      globalGen: number;
+      requestedControl: boolean;
+      promise: Promise<void>;
+    }
+  >();
 
   #bumpDeviceGeneration(deviceId: string): number {
     const next = (this.#deviceGenerations.get(deviceId) ?? 0) + 1;
@@ -918,8 +928,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
   }
 
   /**
-   * Verifies that `deviceId` currently holds an active, control-enabled Remote Desktop
-   * session permitted by Host policy to upload and paste files/images into the desktop.
+   * Verifies that `deviceId` currently holds an active (or actively starting),
+   * control-enabled Remote Desktop session permitted by Host policy to upload
+   * and paste files/images into the desktop.
    */
   canAcceptDeviceFileInput(deviceId: string): { ok: true } | { ok: false; error: string } {
     if (!this.#policy.enabled) {
@@ -929,13 +940,25 @@ export class RemoteDesktopManager implements DesktopMcpController {
       return { ok: false, error: "Remote desktop input is disabled by Host policy." };
     }
     const session = this.#sessions.get(deviceId);
-    if (!session) {
-      return { ok: false, error: "No active remote desktop session for this device." };
+    if (session) {
+      if (!session.controlEnabled) {
+        return { ok: false, error: "Remote desktop session is in view-only mode; file input is denied." };
+      }
+      return { ok: true };
     }
-    if (!session.controlEnabled) {
-      return { ok: false, error: "Remote desktop session is in view-only mode; file input is denied." };
+    const inFlight = this.#inFlightStarts.get(deviceId);
+    if (inFlight && this.#isStartCurrent(deviceId, inFlight.deviceGen, inFlight.globalGen)) {
+      const pendingKey = `${deviceId}|${inFlight.sessionId}`;
+      const starting = this.#startingSessions.get(pendingKey);
+      const effectiveControl = starting
+        ? starting.controlEnabled
+        : Boolean(inFlight.requestedControl && this.#policy.allowInput);
+      if (!effectiveControl) {
+        return { ok: false, error: "Remote desktop session is in view-only mode; file input is denied." };
+      }
+      return { ok: true };
     }
-    return { ok: true };
+    return { ok: false, error: "No active remote desktop session for this device." };
   }
 
   async ensureLoaded(): Promise<void> {
@@ -1215,7 +1238,12 @@ export class RemoteDesktopManager implements DesktopMcpController {
     if (this.#policy.enabled) {
       probeError = await this.#probeHelperSafe();
     }
-    const existing = this.#sessions.get(deviceId);
+    const inFlight = this.#inFlightStarts.get(deviceId);
+    const existing =
+      this.#sessions.get(deviceId) ??
+      (inFlight && this.#isStartCurrent(deviceId, inFlight.deviceGen, inFlight.globalGen)
+        ? this.#startingSessions.get(`${deviceId}|${inFlight.sessionId}`)
+        : undefined);
     existing?.udp?.refreshCandidates();
     if (existing && existing.transportMode !== "udp_p2p" && existing.remoteUdpCandidates?.length) {
       existing.udp?.punchCandidates(existing.remoteUdpCandidates, {
@@ -1236,6 +1264,26 @@ export class RemoteDesktopManager implements DesktopMcpController {
     this.#preStartConfigures.delete(pendingKey);
     this.#pendingStartConfigures.set(pendingKey, [...preQueued]);
 
+    let initialRequestedControl = request.controlEnabled ?? true;
+    for (const cfg of preQueued) {
+      if (cfg.controlEnabled !== undefined) {
+        initialRequestedControl = Boolean(cfg.controlEnabled);
+      }
+    }
+
+    let resolveStart!: () => void;
+    const startPromise = new Promise<void>((resolve) => {
+      resolveStart = resolve;
+    });
+    const inFlightEntry = {
+      sessionId: request.sessionId,
+      deviceGen,
+      globalGen,
+      requestedControl: initialRequestedControl,
+      promise: startPromise,
+    };
+    this.#inFlightStarts.set(deviceId, inFlightEntry);
+
     try {
       await this.#handleStartInner(deviceId, request, deviceGen, globalGen, pendingKey);
     } finally {
@@ -1243,6 +1291,10 @@ export class RemoteDesktopManager implements DesktopMcpController {
       if (this.#startingSessions.get(pendingKey)?.sessionId === request.sessionId) {
         this.#startingSessions.delete(pendingKey);
       }
+      if (this.#inFlightStarts.get(deviceId) === inFlightEntry) {
+        this.#inFlightStarts.delete(deviceId);
+      }
+      resolveStart();
     }
   }
 
@@ -1669,6 +1721,10 @@ export class RemoteDesktopManager implements DesktopMcpController {
       const pendingQueue = this.#pendingStartConfigures.get(pendingKey);
       if (pendingQueue) {
         pendingQueue.push(request);
+        const inFlight = this.#inFlightStarts.get(deviceId);
+        if (inFlight && inFlight.sessionId === request.sessionId && request.controlEnabled !== undefined) {
+          inFlight.requestedControl = Boolean(request.controlEnabled);
+        }
         const starting = this.#startingSessions.get(pendingKey);
         if (starting && starting.sessionId === request.sessionId) {
           if (request.udpNatKind !== undefined) starting.remoteUdpNatKind = request.udpNatKind;
@@ -2094,7 +2150,18 @@ export class RemoteDesktopManager implements DesktopMcpController {
   }
 
   async #handleClipboard(deviceId: string, request: HostDesktopClipboardRequest): Promise<void> {
-    const session = this.#sessions.get(deviceId);
+    let session = this.#sessions.get(deviceId);
+    if (!session || session.sessionId !== request.sessionId) {
+      const inFlight = this.#inFlightStarts.get(deviceId);
+      if (
+        inFlight &&
+        inFlight.sessionId === request.sessionId &&
+        this.#isStartCurrent(deviceId, inFlight.deviceGen, inFlight.globalGen)
+      ) {
+        await inFlight.promise;
+        session = this.#sessions.get(deviceId);
+      }
+    }
     const deny = (error: string) => {
       this.#sendToDevice(deviceId, {
         type: "host.desktop.clipboard.result",

@@ -2467,6 +2467,88 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
     }
   });
 
+  it("admits file.upload.init and awaits in-flight session start for write_files while helper.startStream is still launching", async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), "orbis-rd-start-race-"));
+    const uploadDir = join(tmpRoot, "desktop-uploads");
+    await mkdir(uploadDir, { recursive: true });
+    const stagedImg = join(uploadDir, "picker-return.png");
+    await writeFile(stagedImg, "fake-png-bytes", "utf8");
+
+    let releaseStartStream!: () => void;
+    let startStreamEntered = false;
+    const startStreamGate = new Promise<void>((resolve) => {
+      releaseStartStream = resolve;
+    });
+
+    class SlowStartHelper extends MockDesktopHelperDriver {
+      override async startStream(params: DesktopHelperStreamStartParams): Promise<DesktopHelperStreamStartResult> {
+        startStreamEntered = true;
+        await startStreamGate;
+        return super.startStream(params);
+      }
+    }
+
+    const helper = new SlowStartHelper();
+    const sent: RelayToDeviceMessage[] = [];
+    const manager = new RemoteDesktopManager({
+      stateDir: tmpRoot,
+      uploadDir,
+      helper,
+      udpOptions: false,
+      sendMessage: (_did, msg) => sent.push(msg),
+      publishBinary: () => true,
+      canSendBulk: () => true,
+    });
+
+    try {
+      const sessionId = "orbis-desktop:picker-resume-race";
+      const startPromise = manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-start-race",
+        sessionId,
+        quality: "auto",
+        controlEnabled: true,
+      });
+
+      while (!startStreamEntered) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      // While startStream is still awaiting native capture initialization, file.upload.init admission must succeed!
+      expect(manager.canAcceptDeviceFileInput("dev-1")).toEqual({ ok: true });
+
+      // Concurrent write_files arriving just before startStream finishes must wait for session commit rather than failing.
+      const clipPromise = manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.clipboard",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "clip-during-start",
+        sessionId,
+        action: "write_files",
+        paths: [stagedImg],
+        paste: true,
+        pasteMode: "auto",
+      });
+
+      releaseStartStream();
+      await Promise.all([startPromise, clipPromise]);
+
+      const clipReply = sent.find(
+        (m) => m.type === "host.desktop.clipboard.result" && m.requestId === "clip-during-start",
+      );
+      expect(clipReply).toMatchObject({
+        type: "host.desktop.clipboard.result",
+        ok: true,
+        pasted: true,
+      });
+      expect(helper.receivedFileClipboards).toHaveLength(1);
+    } finally {
+      releaseStartStream();
+      await manager.close();
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
   it("caps LAN E2EE TCP fallback profile and penalizes asymmetric media-blackhole UDP peers to prevent 400ms oscillation loops", async () => {
     expect(
       selectDesktopStreamProfile({

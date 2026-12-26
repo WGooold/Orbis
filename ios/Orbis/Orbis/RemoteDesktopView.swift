@@ -1951,9 +1951,11 @@ private struct RemoteDesktopSessionContent: View {
                 }
                 desktop.sendFilesToRemoteInput(staged, pasteMode: pasteMode) { res in
                     if case .success(let paths) = res {
-                        let msg = pasteMode == "path_text"
-                            ? L10n.tr("已输入文件路径到电脑")
-                            : (paths.count > 1 ? L10n.tr("已输入 {0} 个文件到电脑", paths.count) : L10n.tr("已输入到电脑"))
+                        let msg = !desktop.lastFileInputPasted
+                            ? L10n.tr("已写入电脑剪贴板")
+                            : (pasteMode == "path_text"
+                                ? L10n.tr("已输入文件路径到电脑")
+                                : (paths.count > 1 ? L10n.tr("已输入 {0} 个文件到电脑", paths.count) : L10n.tr("已输入到电脑")))
                         showTransientToast(msg)
                     }
                 }
@@ -1994,9 +1996,11 @@ private struct RemoteDesktopSessionContent: View {
                 }
                 desktop.sendFilesToRemoteInput(staged, pasteMode: pasteMode) { res in
                     if case .success(let paths) = res {
-                        let msg = pasteMode == "path_text"
-                            ? L10n.tr("已输入文件路径到电脑")
-                            : (paths.count > 1 ? L10n.tr("已输入 {0} 个文件到电脑", paths.count) : L10n.tr("已输入到电脑"))
+                        let msg = !desktop.lastFileInputPasted
+                            ? L10n.tr("已写入电脑剪贴板")
+                            : (pasteMode == "path_text"
+                                ? L10n.tr("已输入文件路径到电脑")
+                                : (paths.count > 1 ? L10n.tr("已输入 {0} 个文件到电脑", paths.count) : L10n.tr("已输入到电脑")))
                         showTransientToast(msg)
                     }
                 }
@@ -2026,7 +2030,7 @@ private struct RemoteDesktopSessionContent: View {
                         pasteMode: "auto"
                     ) { res in
                         if case .success = res {
-                            showTransientToast(L10n.tr("已输入到电脑"))
+                            showTransientToast(desktop.lastFileInputPasted ? L10n.tr("已输入到电脑") : L10n.tr("已写入电脑剪贴板"))
                         }
                     }
                 }

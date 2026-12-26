@@ -1258,6 +1258,7 @@ internal fun RemoteDesktopScreen(
                     res.onSuccess { paths ->
                         inlineBanner = null
                         val msg = when {
+                            !controller.lastFileInputPasted && pasteMode != "clipboard_only" -> L10n.tr("已写入电脑剪贴板")
                             pasteMode == "path_text" -> L10n.tr("已输入文件路径到电脑")
                             paths.size > 1 -> L10n.tr("已输入 {0} 个文件到电脑", paths.size)
                             else -> L10n.tr("已输入到电脑")
@@ -3395,7 +3396,7 @@ internal fun RemoteDesktopScreen(
                                 controller?.sendFilesToRemoteInput(listOf(staged), pasteMode = "auto") { res ->
                                     res.onSuccess {
                                         inlineBanner = null
-                                        val msg = L10n.tr("已输入到电脑")
+                                        val msg = if (controller.lastFileInputPasted) L10n.tr("已输入到电脑") else L10n.tr("已写入电脑剪贴板")
                                         transientModeToast = msg
                                         onFeedback?.invoke(msg)
                                     }.onFailure { err ->
