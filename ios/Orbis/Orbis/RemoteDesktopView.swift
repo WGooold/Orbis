@@ -359,9 +359,7 @@ private struct RemoteDesktopSessionContent: View {
                         hudRailDimmed = false
                         try? await Task.sleep(for: .milliseconds(3500))
                         guard !Task.isCancelled else { return }
-                        withAnimation(.easeInOut(duration: 0.26)) {
-                            hudRailDimmed = true
-                        }
+                        hudRailDimmed = true
                     } else {
                         hudRailDimmed = false
                     }
@@ -1494,6 +1492,7 @@ private struct RemoteDesktopSessionContent: View {
         )
         .shadow(color: .black.opacity(0.32), radius: 10, y: 4)
         .opacity(dimmed ? 0.42 : 1.0)
+        .animation(reduced ? nil : .easeOut(duration: dimmed ? 0.32 : 0.12), value: dimmed)
         .simultaneousGesture(
             DragGesture(minimumDistance: 6, coordinateSpace: .global)
                 .onChanged { value in

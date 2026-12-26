@@ -36,6 +36,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 internal class LocalSessionDraft(agent: String = "codex", cwd: String = "", text: String = "") {
     val agent = mutableStateOf(agent)
@@ -142,10 +143,10 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
     LaunchedEffect(open) {
         if (open) {
             pressed = true; appearance.snapTo(0f)
-            delay(InteractionMotion.duration(200).toLong())
+            delay(InteractionMotion.duration(CloudFeedback.riseMs).toLong())
             pressed = false
-            delay(InteractionMotion.duration(120).toLong())
-            appearance.animateTo(1f, tween(InteractionMotion.duration(InteractionMotion.State)))
+            launch { appearance.animateTo(1f, tween(InteractionMotion.duration(InteractionMotion.State))) }
+            delay(InteractionMotion.duration(CloudFeedback.focusMs).toLong())
             if (!importMode) focus.requestFocus()
         } else {
             appearance.animateTo(0f, tween(InteractionMotion.duration(InteractionMotion.State)))

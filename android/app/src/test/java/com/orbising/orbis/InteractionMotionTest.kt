@@ -42,8 +42,8 @@ class InteractionMotionTest {
 
     @Test fun sendStartsQuicklyAndContinuouslySlowsToAStopWithoutBouncing() {
         val source = Offset(160f, 620f); val target = Offset(260f, 410f)
-        for ((start, duration) in listOf(0f to 0.25f, 0.25f to 0.75f)) {
-            val points = (0..20).map { InteractionMotion.sendPoint(source, target, start + duration * it / 20) }
+        run { // PW05: continuous even at the former 25% elbow.
+            val points = (0..20).map { InteractionMotion.sendPoint(source, target, it / 20f) }
             val distances = points.zipWithNext().map { (a, b) -> (b-a).getDistance() }
             distances.zipWithNext().forEach { (before, after) -> assertTrue(after <= before + 0.001f) }
             assertTrue(distances.first() > distances.last() * 100)
@@ -59,8 +59,8 @@ class InteractionMotionTest {
         for (target in listOf(Rect(80f, 490f, 320f, 554f), Rect(44f, 180f, 320f, 580f))) {
             assertEquals(source, InteractionMotion.sendFrame(source, target, 0f))
             val right = InteractionMotion.sendFrame(source, target, 70f / InteractionMotion.Send)
-            assertTrue(right.center.x >= source.center.x + 24)
-            assertEquals(source.center.y, right.center.y, 0.001f)
+            assertTrue(right.center.x >= source.center.x + 20)
+            assertTrue(right.center.y < source.center.y && right.center.y > target.bottom - 36)
             val arrival = InteractionMotion.sendFrame(source, target, InteractionMotion.SendArrival)
             assertEquals(target.bottomRight, arrival.bottomRight)
             assertTrue(arrival.width < target.width && arrival.height < target.height)
@@ -89,11 +89,12 @@ class InteractionMotionTest {
         assertEquals(Offset(0f, 126f), InteractionMotion.touchOrigin(Offset(-20f, 400f), size))
     }
 
-    @Test fun sendMovesRightBeforeUpWithoutOvershooting() {
+    @Test fun sendCurvesRightAndUpWithoutOvershooting() {
         val source = Offset(160f, 620f); val target = Offset(260f, 410f)
         val samples = (0..100).map { InteractionMotion.sendPoint(source, target, it / 100f) }
         assertEquals(source, samples.first()); assertEquals(target, samples.last())
-        assertEquals(Offset(260f, 620f), samples[25])
+        assertTrue(samples[25].x in 240f..260f && samples[25].y in 490f..530f)
+        assertTrue(kotlin.math.abs(samples[26].y - 2 * samples[25].y + samples[24].y) < 0.2f)
         samples.zipWithNext().forEach { (a, b) ->
             assertTrue(b.x >= a.x && b.y <= a.y)
             assertTrue(b.x <= target.x && b.y >= target.y)
@@ -101,9 +102,73 @@ class InteractionMotionTest {
         assertEquals(source, InteractionMotion.sendPoint(source, target, -1f))
         assertEquals(target, InteractionMotion.sendPoint(source, target, 2f))
         val leftTarget = Offset(120f, 410f)
-        assertEquals(Offset(source.x + 24f, source.y), InteractionMotion.sendPoint(source, leftTarget, 0.25f))
+        val lead = InteractionMotion.sendPoint(source, leftTarget, 0.07f)
+        assertTrue(lead.x > source.x && lead.y < source.y)
         assertEquals(leftTarget, InteractionMotion.sendPoint(source, leftTarget, 1f))
     }
+    /** PW02–03: cycle seams, staggered cards and the last running nib stay continuous. */
+    @Test fun windAndTraceContinueForward() {
+        val wind = (0..320).map { PorcelainMotion.wind(it / 10f, 16f, CloudFeedback.gustPercent) }
+        assertTrue(wind.zipWithNext().all { (a, b) -> b > a })
+        assertEquals(16f, wind[160], 0.001f)
+        assertEquals(wind[1], wind[161] - 16f, 0.001f)
+        assertTrue(PorcelainMotion.lag("session-a") != PorcelainMotion.lag("session-b"))
+        for (start in listOf(0f, 0.43f, 0.99f)) {
+            val nib = (0..100).map { PorcelainMotion.nib(start, it / 100f) }
+            assertEquals(start, nib.first(), 0.0001f)
+            assertEquals(1f, nib.last(), 0.0001f)
+            assertTrue(nib.zipWithNext().all { (a, b) -> b >= a })
+        }
+    }
+
+    /** PW04: the composer yields to the actual work, speech, approval or streamed prose. */
+    @Test fun inkHandoffHasOneOwner() {
+        for (bits in 0..31) {
+            val owner = chatInk(bits and 1 != 0, bits and 2 != 0, bits and 4 != 0, bits and 8 != 0, bits and 16 != 0)
+            assertEquals(when (bits) { 1 -> ChatInk.Waiting; 9 -> ChatInk.Tool; else -> ChatInk.Quiet }, owner)
+        }
+    }
+
+    /** Cloud frame pacing: 24fps quantization stays inside [0, period) and merges adjacent static layers. */
+    @Test fun cloudWindQuantizationAndRunningLayerBatching() {
+        val a = quantizeCloudWind(origin = 15.9f, clock = 0.21f, period = 16f, fps = 24f)
+        val b = quantizeCloudWind(origin = 15.9f, clock = 0.22f, period = 16f, fps = 24f)
+        assertTrue(a in 0f..<16f)
+        assertEquals(a, b, 0.0001f)
+        val negativeWrap = quantizeCloudWind(origin = 0f, clock = -0.1f, period = 16f, fps = 24f)
+        assertTrue(negativeWrap in 0f..<16f)
+
+        // Three 20fps slots advance on distinct 1/60s frames, never all on the same frame.
+        val transitions = (0..2).map { slot ->
+            val values = (0..11).map { frame -> staggerCloudCardTime(frame / 60f + 0.001f, slot) }
+            values.zipWithNext().mapIndexedNotNull { idx, (prev, next) -> if (next != prev) idx else null }.toSet()
+        }
+        assertTrue(transitions[0].intersect(transitions[1]).isEmpty())
+        assertTrue(transitions[1].intersect(transitions[2]).isEmpty())
+        assertTrue(transitions[0].intersect(transitions[2]).isEmpty())
+
+        val runningOrder = listOf(
+            CloudCardEffect.Still,
+            CloudCardEffect.Drift,
+            CloudCardEffect.Sway,
+            CloudCardEffect.Still,
+            CloudCardEffect.Still,
+            CloudCardEffect.Trace,
+            CloudCardEffect.Shine,
+        )
+        val batches = batchRunningEffects(runningOrder) { it }
+        assertEquals(
+            listOf(
+                listOf(CloudCardEffect.Still),
+                listOf(CloudCardEffect.Drift),
+                listOf(CloudCardEffect.Sway),
+                listOf(CloudCardEffect.Still, CloudCardEffect.Still),
+                listOf(CloudCardEffect.Shine),
+            ),
+            batches,
+        )
+    }
+
     @Test fun edgeBackAlwaysLeavesBothSidesVisibleAndMirrorsOnlyItsBias() {
         for (width in listOf(320f, 393f, 800f)) for (p in listOf(0f, 0.2f, 0.65f, 1f)) {
             val inset = width * InteractionMotion.EdgeShrink * p / 2

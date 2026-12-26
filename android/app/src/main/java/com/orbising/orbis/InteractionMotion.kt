@@ -102,13 +102,13 @@ internal object InteractionMotion {
         if (p < SendArrival) {
             val travel = p / SendArrival
             val center = sendPoint(source.center, landing.center, travel, 24f * density)
-            val narrow = sendEaseOut(travel / 0.25f)
+            val narrow = sendEaseOut(travel / 0.48f)
             val size = Size(source.width + (compact.width - source.width) * narrow,
                 source.height + (compact.height - source.height) * narrow)
             return Rect(center - Offset(size.width / 2, size.height / 2), size)
         }
         val t = (p - SendArrival) / (1 - SendArrival)
-        val eased = sendEaseOut(t)
+        val eased = t * t * (3 - 2 * t)
         val size = Size(compact.width + (target.width - compact.width) * eased,
             compact.height + (target.height - compact.height) * eased)
         return Rect(target.bottomRight - Offset(size.width, size.height), size)
@@ -129,10 +129,10 @@ internal object InteractionMotion {
     )
     fun revealRadius(origin: Offset, size: Size) = hypot(max(origin.x, size.width - origin.x), max(origin.y, size.height - origin.y))
     fun sendPoint(from: Offset, to: Offset, progress: Float, minimumRight: Float = 24f): Offset {
-        val p = progress.coerceIn(0f, 1f)
-        val bend = Offset(max(from.x + minimumRight, to.x), from.y)
-        return if (p < 0.25f) from + (bend - from) * sendEaseOut(p / 0.25f)
-        else bend + (to - bend) * sendEaseOut((p - 0.25f) / 0.75f)
+        // PW05. One quadratic, with a single eased clock and no pause at 25%.
+        val t = sendEaseOut(progress)
+        val control = Offset(max(from.x + minimumRight, to.x), from.y + (to.y - from.y) * 0.35f)
+        return from + (control - from) * (2 * t * (1 - t)) + (to - from) * (t * t)
     }
 }
 
@@ -359,3 +359,19 @@ internal fun androidx.compose.foundation.lazy.LazyItemScope.collectionMotion(): 
     placementSpec = tween(InteractionMotion.duration(InteractionMotion.Panel)),
     fadeOutSpec = tween(InteractionMotion.duration(InteractionMotion.State)),
 )
+
+/** ADR-0138 PW02–03. Identical UTF-16 phase across platforms and stable across list moves. */
+internal object PorcelainMotion {
+    fun lag(id: String): Float {
+        val seed = id.fold(0) { n, c -> (n * 31 + c.code) % 997 }
+        return (seed * 617 % 997) / 997f
+    }
+    fun wind(time: Float, period: Float, gust: Int): Float {
+        val rate = (2 * Math.PI / period).toFloat()
+        return time - sin(time * rate) * (gust / 100f) / rate
+    }
+    fun nib(start: Float, progress: Float): Float {
+        val t = (progress / 0.9f).coerceIn(0f, 1f)
+        return start + (1f - start) * t * t * (3f - 2f * t)
+    }
+}

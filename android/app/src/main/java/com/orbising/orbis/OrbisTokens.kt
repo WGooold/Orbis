@@ -102,7 +102,7 @@ internal object OrbisVitalityTokens {
     const val OrbitOrganicMs = 1400
     const val MicroStaggerStepMs = 18L
     const val MicroStaggerMaxItems = 6
-    const val SwipeLatchPopScale = 1.15f
+    const val SwipeLatchPopScale = 1.065f
     const val CeramicGrainLightAlpha = 0.018f
     const val CeramicGrainDarkAlpha = 0.022f
     const val FrostedLightAlpha = 0.78f

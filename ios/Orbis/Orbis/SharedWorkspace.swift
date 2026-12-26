@@ -1523,6 +1523,8 @@ private struct WorkspaceQuickPill: Identifiable, Equatable {
 
 /// Zero-config full-disk File Workspace (Phone half/full bottom sheet + iPad right split-pane + immersive preview & quick-chat).
 struct SharedWorkspaceSheetView: View {
+    @Environment(\.orbisReduceMotion) private var reducedMotion
+    @OrbisVisualActive private var visualActive
     @ObservedObject var connection: HostConnection
     @ObservedObject private var transfers: FileTransfers
     let agentKind: String?
@@ -2153,11 +2155,11 @@ struct SharedWorkspaceSheetView: View {
                                 .buttonStyle(NeuButtonStyle(selected: selected, radius: 12))
                                 .overlay {
                                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .stroke(accent.opacity(isNewlyPinned ? 0.65 : 0), lineWidth: 1.5)
-                                        .animation(.easeOut(duration: isNewlyPinned ? 0.18 : 0.42), value: isNewlyPinned)
+                                        .stroke(accent.opacity(isNewlyPinned ? 0.4 : 0), lineWidth: 1.5)
+                                        .animation(reducedMotion ? nil : .easeOut(duration: isNewlyPinned ? 0.18 : 0.42), value: isNewlyPinned)
                                 }
-                                .scaleEffect(isNewlyPinned ? 1.05 : 1.0)
-                                .animation(.spring(response: 0.34, dampingFraction: 0.56), value: isNewlyPinned)
+                                .scaleEffect(isNewlyPinned && !reducedMotion && visualActive ? 1.015 : 1.0)
+                                .animation(reducedMotion ? nil : .spring(response: 0.3, dampingFraction: 0.82), value: isNewlyPinned)
                                 .frame(minHeight: 48)
                                 .id(pill.id)
                                 .transition(.asymmetric(insertion: .scale(scale: 0.82).combined(with: .opacity), removal: .scale(scale: 0.82).combined(with: .opacity)))
@@ -3507,10 +3509,10 @@ struct SharedWorkspaceSheetView: View {
             recentlyFavoritedPath = path
             favoriteScrollTrigger += 1
             showTransientFeedback(L10n.tr("已收藏「{0}」到快捷栏", folderName))
-            if path == currentPath {
-                starPopScale = 1.32
-                starPopRotation = -22
-                withAnimation(.spring(response: 0.36, dampingFraction: 0.52)) {
+            if path == currentPath && !reducedMotion && visualActive {
+                starPopScale = 1.09
+                starPopRotation = -6
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
                     starPopScale = 1.0
                     starPopRotation = 0
                 }
@@ -3527,8 +3529,8 @@ struct SharedWorkspaceSheetView: View {
                 recentlyFavoritedPath = nil
             }
             showTransientFeedback(L10n.tr("已取消收藏「{0}」", folderName))
-            if path == currentPath {
-                starPopScale = 0.84
+            if path == currentPath && !reducedMotion && visualActive {
+                starPopScale = 0.95
                 withAnimation(.spring(response: 0.32, dampingFraction: 0.62)) {
                     starPopScale = 1.0
                 }

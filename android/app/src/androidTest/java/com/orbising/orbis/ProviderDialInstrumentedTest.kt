@@ -84,6 +84,32 @@ class ProviderDialInstrumentedTest {
         } }
         return compose.onNodeWithTag("provider-dual-dial")
     }
+    /** PW01: sample the actual enabling interval, not only the settled profile. */
+    @Test fun enablingNeverPaintsTheNameplateAndProfileTogether() {
+        fun snapshot(enabled: Boolean): RemoteState {
+            val rows = listOf(AgentEnablementRow("codex", "Codex CLI", enabled))
+            val revision = if (enabled) 6L else 5L
+            return ready().copy(agentEnablementAvailable = true, agentEnablementRevision = revision,
+                agentEnablementRows = rows, agentDial = AgentDialSync(cached = AgentDialSnapshot(revision, rows), synchronized = true))
+        }
+        val state = mutableStateOf(snapshot(false))
+        show(state)
+        compose.onNodeWithTag("provider-nameplate").assertExists()
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.runOnIdle { state.value = snapshot(true) }
+            repeat(24) {
+                compose.mainClock.advanceTimeByFrame()
+                if (it == 2 || it == 8 || it == 14 || it == 23) capture("plate-$it")
+                // Both layers used to paint the same Agent title over one another.
+                compose.onAllNodesWithText("Codex CLI", useUnmergedTree = true).assertCountEquals(1)
+            }
+            compose.onNodeWithTag("provider-nameplate").assertDoesNotExist()
+            compose.onNodeWithText("本机配置", useUnmergedTree = true).assertExists()
+            assertTrue(changes.isEmpty())
+        } finally { compose.mainClock.autoAdvance = true }
+    }
+
     private fun pinGeometry(dial: SemanticsNodeInteraction): DualDialGeometry {
         val bounds = dial.fetchSemanticsNode().boundsInRoot
         return with(compose.density) { DualDialGeometry.measure(bounds.width.toDp().value, bounds.height.toDp().value) }
@@ -114,12 +140,15 @@ class ProviderDialInstrumentedTest {
     @Test fun heldPinFollowsTheFingerAlongTheWholeGroove() {
         val dial = managedDial(AgentEnablementRow("codex", "Codex CLI", true), AgentEnablementRow("openclaw", "OpenClaw", true))
         val g = pinGeometry(dial)
+        capture("managed-pin")
         val socket = with(compose.density) { androidx.compose.ui.geometry.Offset((g.pinStart + g.pinTravel).dp.toPx(), g.cy.dp.toPx()) }
         val travel = with(compose.density) { g.pinTravel.dp.toPx() }
         dial.performTouchInput { down(socket); moveTo(socket + androidx.compose.ui.geometry.Offset(-travel * 0.9f, 0f), 250) }
-        val pin = compose.onNodeWithTag("provider-agent-codex").fetchSemanticsNode().boundsInRoot.center.x
+        val pin = compose.onNodeWithTag("provider-agent-codex").fetchSemanticsNode().boundsInRoot.center
+        // The moving cap stays on the socket axis, independent of the decorative dial layers.
+        assertEquals(dial.fetchSemanticsNode().boundsInRoot.center.y, pin.y, with(compose.density) { 1.dp.toPx() })
         val expected = with(compose.density) { (g.pinStart + g.pinTravel * 0.1f).dp.toPx() }
-        assertEquals(expected, pin, with(compose.density) { 2.dp.toPx() })
+        assertEquals(expected, pin.x, with(compose.density) { 2.dp.toPx() })
         dial.performTouchInput { up() }
         compose.runOnIdle { assertEquals(listOf(Triple("codex", false, null)), enablementChanges) }
     }

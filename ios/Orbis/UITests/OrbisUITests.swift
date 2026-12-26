@@ -4138,8 +4138,11 @@ final class OrbisUITests: XCTestCase {
             XCTAssertEqual(number("fromY"), submittedFrom.midY, accuracy: 20,
                            "Flight starts at the visible composer, including with the keyboard open")
             if progress == 70.0 / 440 {
-                XCTAssertGreaterThanOrEqual(number("x"), number("fromX") + 23.99)
-                XCTAssertEqual(number("y"), number("fromY"), accuracy: 1)
+                // PW05: the preview is already ascending while travelling right.
+                let dx = number("toRight") - min(number("fromWidth"), number("toWidth")) * 0.43 - number("fromX")
+                let t = 1 - pow(0.75, 3.0)
+                XCTAssertEqual(number("x"), number("fromX") + 2 * t * (1 - t) * max(24, dx) + t * t * dx, accuracy: 2)
+                XCTAssertLessThan(number("y"), number("fromY"))
             } else {
                 XCTAssertLessThan(number("y"), number("fromY"))
             }

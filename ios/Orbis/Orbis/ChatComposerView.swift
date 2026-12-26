@@ -455,9 +455,8 @@ struct ChatComposerView: View, Equatable {
                 }
                 .neuSurface(inset: true, radius: 24, intensity: 0.45, concentric: false, press: false)
                 .orbisAgentAuraWell(
-                    active: runtime.status == "running" || voiceInput.isListening,
+                    active: !voiceInput.isListening && model.visualActivity.ink == .waiting,
                     tint: accent,
-                    voiceLevel: voiceInput.isListening ? CGFloat(voiceInput.audioLevel) : 0,
                     radius: 24
                 )
                 .overlay(
@@ -520,9 +519,8 @@ struct ChatComposerView: View, Equatable {
                         .frame(minHeight: 56)
                         .orbisField(focused: focused)
                         .orbisAgentAuraWell(
-                            active: runtime.status == "running" || voiceInput.isListening,
+                            active: !voiceInput.isListening && model.visualActivity.ink == .waiting,
                             tint: accent,
-                            voiceLevel: voiceInput.isListening ? CGFloat(voiceInput.audioLevel) : 0,
                             radius: OrbisRadius.control
                         )
                         .orbisAnchor(sendFlight.composer)
@@ -614,6 +612,8 @@ struct ChatComposerView: View, Equatable {
             .onChange(of: scenePhase) { _, phase in
                 if phase != .active && voiceInput.isListening { finishVoiceInput() }
             }
+            .onChange(of: voiceInput.isListening, initial: true) { _, recording in model.visualActivity.recording = recording }
+            .onDisappear { model.visualActivity.recording = false }
             .onChange(of: runtime.status) { _, status in if status != "running" { deliveryChoices = false } }
     }
 
@@ -761,8 +761,9 @@ struct ChatComposerView: View, Equatable {
                         .padding(.vertical, 10)
                         .neuSurface(inset: true, radius: 16, intensity: 0.55)
                         .orbisAgentAuraWell(
-                            active: true,
+                            active: voiceInput.isListening,
                             tint: activeTone,
+                            voice: true,
                             voiceLevel: effectiveVoiceLevel,
                             radius: 16
                         )

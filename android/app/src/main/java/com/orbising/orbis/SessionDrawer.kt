@@ -334,6 +334,7 @@ internal fun SessionDrawer(
     onNextCatalogPage: (String?) -> Unit = {},
     onCatalogQuery: (String?, CatalogQuery) -> Unit = { _, _ -> },
     isOpen: Boolean = true,
+    drawerState: androidx.compose.material3.DrawerState? = null,
     preparedCatalog: List<CachedHostGroup>? = null,
     permanent: Boolean = false,
     onResumeCodex: (String, String, String) -> Unit = { host, session, _ -> onOpenSession(host, session) },
@@ -510,7 +511,13 @@ internal fun SessionDrawer(
         )
     }
 
-    DrawerPanel(modifier = Modifier.width(if (permanent) 320.dp else drawerWidth), permanent = permanent) {
+    val panel = Modifier.width(if (permanent) 320.dp else drawerWidth)
+    val shell = if (permanent) panel else panel.porcelainSeam(trailing = true) {
+        // A closed sheet still exists offscreen: do not let its shadow leak onto the list.
+        val offset = drawerState?.currentOffset ?: 0f
+        if (offset.isFinite()) (size.width + offset) / (CloudFeedback.edgeWidth * 4).dp.toPx() else 0f
+    }
+    DrawerPanel(modifier = shell, permanent = permanent) {
         Column(
             Modifier.fillMaxSize()
                 .imePadding()
@@ -786,7 +793,7 @@ internal fun SessionDrawer(
 private fun DrawerPanel(modifier: Modifier = Modifier, permanent: Boolean = false, content: @Composable () -> Unit) {
     OrbisMaterialTheme {
         if (permanent) Box(modifier.fillMaxHeight().statusBarsPadding().background(MaterialTheme.colorScheme.surface).testTag("drawer-panel")) { content() }
-        else         ModalDrawerSheet(
+        else ModalDrawerSheet(
             modifier = modifier.background(MaterialTheme.colorScheme.background, MaterialTheme.shapes.extraLarge).testTag("drawer-panel"),
             drawerShape = MaterialTheme.shapes.extraLarge,
             drawerTonalElevation = 0.dp,

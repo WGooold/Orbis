@@ -206,14 +206,14 @@ enum MotionGeometry {
             let travel = p / sendArrival
             let center = sendPoint(from: CGPoint(x: source.midX, y: source.midY),
                                    to: CGPoint(x: landing.midX, y: landing.midY), progress: travel)
-            let narrow = sendEaseOut(travel / 0.25)
+            let narrow = sendEaseOut(travel / 0.48)
             let size = CGSize(width: source.width + (compact.width - source.width) * narrow,
                               height: source.height + (compact.height - source.height) * narrow)
             return CGRect(x: center.x - size.width / 2, y: center.y - size.height / 2,
                           width: size.width, height: size.height)
         }
         let t = (p - sendArrival) / (1 - sendArrival)
-        let eased = sendEaseOut(t)
+        let eased = t * t * (3 - 2 * t)
         let size = CGSize(width: compact.width + (target.width - compact.width) * eased,
                           height: compact.height + (target.height - compact.height) * eased)
         return CGRect(x: target.maxX - size.width, y: target.maxY - size.height,
@@ -230,14 +230,13 @@ enum MotionGeometry {
     }
 
     static func sendPoint(from: CGPoint, to: CGPoint, progress: CGFloat) -> CGPoint {
-        let p = min(1, max(0, progress))
-        let bend = CGPoint(x: max(from.x + 24, to.x), y: from.y)
-        if p < 0.25 {
-            let t = sendEaseOut(p / 0.25)
-            return CGPoint(x: from.x + (bend.x - from.x) * t, y: from.y)
-        }
-        let t = sendEaseOut((p - 0.25) / 0.75)
-        return CGPoint(x: bend.x + (to.x - bend.x) * t, y: from.y + (to.y - from.y) * t)
+        // PW05. One quadratic with a right-biased tangent, no stop at the old elbow.
+        let t = sendEaseOut(progress)
+        let x = max(from.x + 24, to.x)
+        let y = from.y + (to.y - from.y) * 0.35
+        let bend = 2 * t * (1 - t)
+        return CGPoint(x: from.x + (x - from.x) * bend + (to.x - from.x) * t * t,
+                       y: from.y + (y - from.y) * bend + (to.y - from.y) * t * t)
     }
 }
 
@@ -612,7 +611,7 @@ enum VitalityGeometry {
     static let orbitOrganicDuration: TimeInterval = 1.4
     static let microStaggerStep: TimeInterval = 0.018
     static let microStaggerMaxItems: Int = 6
-    static let latchPopScale: CGFloat = 1.15
+    static let latchPopScale: CGFloat = 1.065
     static let ceramicGrainLightOpacity: Double = 0.018
     static let ceramicGrainDarkOpacity: Double = 0.022
     static let frostedLightOpacity: Double = 0.78
@@ -647,5 +646,24 @@ enum VitalityGeometry {
         guard !reducedMotion, level.isFinite else { return 1.0 }
         let clamped = min(1.0, max(0.0, level))
         return 0.88 + clamped * 0.30
+    }
+}
+
+/// ADR-0138 PW02–03. Same UTF-16 phase on both clients; no dependence on list order.
+enum PorcelainMotion {
+    static func lag(_ id: String) -> Double {
+        let seed = id.utf16.reduce(0) { ($0 * 31 + Int($1)) % 997 }
+        return Double(seed * 617 % 997) / 997
+    }
+
+    /// A monotone clock with slow and quick stretches. No pause or reversal at the seam.
+    static func wind(_ time: Double, period: Double, gust: Int) -> Double {
+        let rate = 2 * Double.pi / period
+        return time - sin(time * rate) * (Double(gust) / 100) / rate
+    }
+
+    static func nib(_ start: Double, progress: Double) -> Double {
+        let t = min(1, max(0, progress / 0.9))
+        return start + (1 - start) * t * t * (3 - 2 * t)
     }
 }

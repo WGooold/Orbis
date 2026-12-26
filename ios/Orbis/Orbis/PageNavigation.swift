@@ -475,12 +475,39 @@ private struct PageExpansionClip: ViewModifier {
     }
 }
 
+/// Interpolate only the seam, never the content or its hit-test region.
+struct PorcelainSeam: View, Animatable {
+    var distance: CGFloat
+    var trailing = false
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisReduceMotion) private var reduced
+    var animatableData: CGFloat {
+        get { distance }
+        set { distance = newValue }
+    }
+
+    var body: some View {
+        let palette = OrbisPalette(scheme)
+        let span = CGFloat(CloudFeedback.edgeWidth)
+        LinearGradient(colors: [palette.shadow.opacity(0.19), .clear],
+                       startPoint: trailing ? .leading : .trailing, endPoint: trailing ? .trailing : .leading)
+            .frame(width: span)
+            .overlay(alignment: trailing ? .leading : .trailing) { palette.light.opacity(0.56).frame(width: 1) }
+            .offset(x: trailing ? span - 1 : 1 - span)
+            .opacity(reduced ? 0 : min(1, max(0, distance / (span * 4))))
+            .allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
 private struct PageSlideMotion: ViewModifier {
     let motion: OrbisPageMotion
     let moving: Bool
 
     func body(content: Content) -> some View {
-        content.modifier(PageSlideEffect(offset: moving ? motion.offset : 0))
+        let distance = moving ? motion.offset : 0
+        content.overlay(alignment: .leading) {
+            PorcelainSeam(distance: motion.origin == nil ? distance : 0)
+        }.modifier(PageSlideEffect(offset: distance))
     }
 }
 

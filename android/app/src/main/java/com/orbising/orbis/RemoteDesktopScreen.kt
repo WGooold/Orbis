@@ -7798,7 +7798,7 @@ private fun ImmersiveEdgeQuickRail(
     val currentSide by rememberUpdatedState(dockSide)
     val railAlpha by animateFloatAsState(
         targetValue = if (dimmed) 0.42f else 1f,
-        animationSpec = tween(260),
+        animationSpec = tween(InteractionMotion.duration(if (dimmed) 320 else 120)),
         label = "immersiveQuickRailAlpha",
     )
 

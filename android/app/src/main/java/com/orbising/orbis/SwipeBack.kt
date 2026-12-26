@@ -346,6 +346,8 @@ internal fun SwipeBackLayer(
                 // On commit the compressed page leaves before the source becomes interactive.
                 alpha = 1f
             } else translationX = if (shapeOrigin == null && entering && !entranceStarted) size.width else position().coerceAtLeast(0f)
+        }.porcelainSeam {
+            if (edgeBack || shapeOrigin != null) 0f else (progress() * 8f).coerceAtMost(1f)
         }.drawWithContent {
             if (shapeOrigin != null && shapeProgress.value < 1f) {
                 val p = shapeProgress.value

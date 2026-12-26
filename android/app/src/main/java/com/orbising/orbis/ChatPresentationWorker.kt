@@ -46,6 +46,7 @@ internal class ChatPresentationProjection(
     val hasSourceMessages: Boolean = false,
     val allTurnIdsByMessage: Map<String, Set<String>> = emptyMap(),
     val cardTimingsByKey: Map<String, TurnTiming> = emptyMap(),
+    val hasVisibleToolWork: Boolean = false,
 ) {
     val identity get() = input.identity
     // Cached rows may stay visible during refresh, but their error/empty result
@@ -226,6 +227,8 @@ internal class ChatPresentationWorker {
             if (request.showToolOutput) request.tools else emptyMap(),
             orphan, base, request.pending.keys, source?.error,
             hasSourceMessages = merged.isNotEmpty(),
+            hasVisibleToolWork = request.showToolOutput && hasRunningTool &&
+                request.tools.values.any { it.state != "finished" && it.state != "cancelled" },
             allTurnIdsByMessage = allTurnIds,
             cardTimingsByKey = cardTimings,
         )

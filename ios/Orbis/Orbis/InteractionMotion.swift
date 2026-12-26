@@ -211,7 +211,7 @@ enum InteractionMotion {
         .asymmetric(insertion: .offset(y: -12).combined(with: .opacity).animation(panel), removal: .opacity.animation(exit))
     }
     static var notice: AnyTransition {
-        .asymmetric(insertion: .offset(y: 12).combined(with: .opacity).animation(panel),
+        .asymmetric(insertion: .offset(y: 6).combined(with: .opacity).animation(panel),
                     removal: .opacity.animation(exit))
     }
 }
@@ -316,8 +316,9 @@ struct OrbisReplyCard: ViewModifier {
                 transaction.disablesAnimations = true
                 withTransaction(transaction) {
                     ChatSchedulingTrace.replyHeightRetargeted(Double(measurement.size.height), animated: animate)
+                    let growthDuration = height.isAnimating(at: now) ? 0.11 : MotionGeometry.replyGrowthDuration
                     height.retarget(measurement.size.height, at: now, animated: animate,
-                        duration: first ? MotionGeometry.replyArrivalDuration : MotionGeometry.replyGrowthDuration,
+                        duration: first ? MotionGeometry.replyArrivalDuration : growthDuration,
                         initial: appearance.entering ? 0 : nil)
                     if measurement.reduced || catchingUp { opacity.retarget(1, at: now, animated: false, duration: 0) }
                     animating = height.isAnimating(at: now) || opacity.isAnimating(at: now)
@@ -428,9 +429,10 @@ struct OrbisCopyGlyph: View {
     var body: some View {
         ZStack {
             Image(systemName: symbol).foregroundStyle(normalColor ?? .primary)
-                .opacity(copied ? 0 : 1).scaleEffect(copied ? 0.6 : 1)
+                .opacity(copied ? 0 : 1).scaleEffect(copied ? 0.9 : 1)
             Image(systemName: "checkmark").fontWeight(.bold).foregroundStyle(successColor ?? .primary)
-                .opacity(copied ? 1 : 0).scaleEffect(copied ? 1 : 0.5)
+                .opacity(copied ? 1 : 0).scaleEffect(copied ? 1 : 0.9)
+                .mask { Rectangle().scaleEffect(x: copied ? 1 : 0, anchor: .leading) }
         }
         .font(.system(size: size, weight: .medium))
         .frame(width: size, height: size)
@@ -808,7 +810,7 @@ private struct NativeSendVisualContent: View {
     var previewMetrics: String {
         guard let item = items.last else { return "count=0" }
         let frame = MotionGeometry.sendFrame(from: item.source, to: item.target, progress: item.progress)
-        return "count=\(items.count);id=\(item.id);lands=\(item.landsOnRow);p=\(item.progress);x=\(frame.midX);y=\(frame.midY);width=\(frame.width);height=\(frame.height);right=\(frame.maxX);bottom=\(frame.maxY);clipTop=\(viewport.frame.minY);fromX=\(item.source.midX);fromY=\(item.source.midY);toX=\(item.target.midX);toY=\(item.target.midY);toWidth=\(item.target.width);toHeight=\(item.target.height);toRight=\(item.target.maxX);toBottom=\(item.target.maxY)"
+        return "count=\(items.count);id=\(item.id);lands=\(item.landsOnRow);p=\(item.progress);x=\(frame.midX);y=\(frame.midY);width=\(frame.width);height=\(frame.height);right=\(frame.maxX);bottom=\(frame.maxY);clipTop=\(viewport.frame.minY);fromX=\(item.source.midX);fromWidth=\(item.source.width);fromY=\(item.source.midY);toX=\(item.target.midX);toY=\(item.target.midY);toWidth=\(item.target.width);toHeight=\(item.target.height);toRight=\(item.target.maxX);toBottom=\(item.target.maxY)"
     }
     #endif
 
@@ -841,7 +843,8 @@ private struct NativeSendVisualContent: View {
             #endif
             // The real row stays hidden until its full-size visual has finished unfolding.
             // Completion follows the rendered animation, rather than a competing wall-clock timer.
-            withAnimation(InteractionMotion.send, completionCriteria: .removed) {
+            let feel = self.items.count > 1 ? 0.70 : (self.items[index].target.height <= 88 ? 0.86 : 1)
+            withAnimation(InteractionMotion.send.speed(1 / feel), completionCriteria: .removed) {
                 self.items[index].progress = 1
             } completion: { [weak self] in
                 guard let self, self.work.permits(generation) else { return }

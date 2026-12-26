@@ -100,7 +100,7 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
         })
     }) { padding ->
         Column(
-            Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState())
+            Modifier.fillMaxSize().padding(padding).cloudRhythm(CloudPlacement.Settings).verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(24.dp),
         ) {

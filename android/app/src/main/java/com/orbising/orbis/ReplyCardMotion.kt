@@ -3,7 +3,7 @@ package com.orbising.orbis
 import android.animation.ValueAnimator
 import android.os.SystemClock
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.*
@@ -84,9 +84,16 @@ internal fun GrowingReplyCard(
     val reduced = !ValueAnimator.areAnimatorsEnabled()
     val animate = measurement?.animate == true && !reduced
     val arrivalHeight = remember(id, measured.width > 0) { measured.height }
-    val height by animateFloatAsState(measured.height.toFloat(),
-        if (animate) tween(if (entering && measured.height == arrivalHeight) InteractionMotion.ReplyArrival else InteractionMotion.ReplyGrowth,
-            easing = InteractionMotion.ReplyEase) else snap(), label = "reply-height")
+    val heightMotion = remember(id) { Animatable(0f) }
+    LaunchedEffect(measured.height, animate) {
+        val duration = when {
+            entering && measured.height == arrivalHeight -> InteractionMotion.ReplyArrival
+            heightMotion.value < heightMotion.targetValue -> 110
+            else -> InteractionMotion.ReplyGrowth
+        }
+        if (animate) heightMotion.animateTo(measured.height.toFloat(), tween(duration,
+            easing = InteractionMotion.ReplyEase)) else heightMotion.snapTo(measured.height.toFloat())
+    }
     val alpha by animateFloatAsState(if (appeared || reduced) 1f else 0f,
         tween(if (reduced) 0 else InteractionMotion.ReplyArrival, easing = InteractionMotion.ReplyEase), label = "reply-arrival")
     LaunchedEffect(id) { appeared = true }
@@ -97,7 +104,7 @@ internal fun GrowingReplyCard(
             // Decide with the content and its new measurement together. Publishing the text
             // first would consume the append before measuring it, or flash the full height.
             val grow = policy.update(natural, parts, live, reduced, entering)
-            val displayed = if (grow) height.roundToInt() else child.height
+            val displayed = if (grow) heightMotion.value.roundToInt() else child.height
             val next = ReplyCardMeasurement(natural, parts, live, grow)
             if (measurement != next) measurement = next
             layout(child.width, constraints.constrainHeight(displayed.coerceAtLeast(0))) {

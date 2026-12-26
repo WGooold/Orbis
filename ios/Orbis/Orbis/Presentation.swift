@@ -1021,6 +1021,7 @@ func desktopAttachTitle(_ state: String?) -> String {
 /// of those inputs, never per view update (Android remembers the same projection by its inputs);
 /// rebuilding it on every scroll frame kept the main thread busy on long sessions.
 struct ChatTranscript {
+    let hasVisibleToolWork: Bool
     let rows: [ChatRow]
     let firstMessageId: String?
     let rowIndex: [String: Int]
@@ -1043,6 +1044,7 @@ struct ChatTranscript {
          previous: ChatTranscript? = nil, excludedQuestions: Set<String> = [],
          showToolOutput: Bool = true, hasRunningTool: Bool = false,
          prepareToolText: (ChatContent, ChatMessage?) -> PreparedChatToolText = { PreparedChatToolText(content: $0, result: $1) }) {
+        hasVisibleToolWork = showToolOutput && hasRunningTool
         let presentation = chatPresentation(messages, showToolOutput: showToolOutput)
         let timings = turnTimings.values.sorted { ($0.startedAt, $0.turnId) < ($1.startedAt, $1.turnId) }
         let turnIds = Dictionary(timings.compactMap { timing in timing.messageId.map { ($0, timing.turnId) } }, uniquingKeysWith: { _, last in last })

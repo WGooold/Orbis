@@ -14,6 +14,7 @@ import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import kotlinx.serialization.Serializable
@@ -101,6 +102,9 @@ internal fun InteractionWorkspace(
     }
     // 收起中的请求仍保留草稿：被拒绝后面板回到原位，答案还在。
     LaunchedEffect(allIds) { drafts.keys.retainAll(allIds) }
+    // Observe even the empty state; mounting a chat with an existing approval must not replay it.
+    val arrival = rememberCloudBeat(if (cloudMotionEnabled() && connected) inline && requests.singleOrNull()?.kind == "confirm" else null,
+        CloudFeedback.handoffMs)
     val request = requests.find { it.requestId == selectedId } ?: requests.firstOrNull() ?: run {
         InteractionStatusView(status)
         return
@@ -110,7 +114,10 @@ internal fun InteractionWorkspace(
         InteractionPanel(
             request, request.responseCommandId in pendingCommands, respondConfirm = { respondConfirm(request, it) },
             respondValue = { respondValue(request, it) }, respondValues = { respondValues(request, it) },
-            modifier = Modifier.fillMaxWidth(), connected = connected,
+            modifier = Modifier.fillMaxWidth().graphicsLayer {
+                val p = cloudEase(arrival?.value ?: 1f)
+                translationY = 5.dp.toPx() * (1f - p)
+            }, connected = connected,
             error = request.responseError,
             draftState = draft, compact = true, availabilityHint = availabilityHint,
         )

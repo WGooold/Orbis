@@ -661,6 +661,8 @@ fun NeumorphSurface(
     flat: Boolean = false,
     /** The outer edge is over a dimmed backdrop, not part of the same raised material. */
     floatsOverModal: Boolean = false,
+    /** The tab strip paints a moving recess beneath its flat selected key. */
+    recessBelow: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val active = enabled && LocalMotionActionsEnabled.current
@@ -711,7 +713,11 @@ fun NeumorphSurface(
     } else Modifier
     val layer = parent?.let { if (flat && currentStyle == NeumorphStyle.Raised) it.layer else nestedSurfaceLayer(it.layer, currentStyle == NeumorphStyle.Pressed) }
         ?: if (currentStyle == NeumorphStyle.Pressed) 0 else 1
-    val bodyColor = if (parent != null) colors.layer(layer) else colors.base
+    val bodyColor = when {
+        flat && recessBelow && !pressed -> Color.Transparent
+        parent != null -> colors.layer(layer)
+        else -> colors.base
+    }
     val corner = (resolvedShape as? RoundedCornerShape)?.topStart?.let { size ->
         with(LocalDensity.current) { size.toPx(Size(1000f, 1000f), this).toDp() }
     }
@@ -948,10 +954,33 @@ internal fun AgentIconRecess(modifier: Modifier = Modifier, shape: Shape = Remot
         .neumorphShadows(shape, NeumorphStyle.Pressed, colors, scale, paints))
 }
 
+/** PW07: the seam rides its own page rather than moving or measuring either neighbour. */
+@Composable
+internal fun Modifier.porcelainSeam(trailing: Boolean = false, reveal: DrawScope.() -> Float): Modifier {
+    if (!cloudMotionEnabled()) return this
+    val colors = rememberNeumorphColors()
+    return drawWithCache {
+        val span = CloudFeedback.edgeWidth.dp.toPx()
+        val x = if (trailing) size.width else 0f
+        val end = if (trailing) x + span else -span
+        val shadow = Brush.horizontalGradient(listOf(colors.darkShadow, Color.Transparent), x, end)
+        onDrawWithContent {
+            drawContent()
+            val alpha = reveal().coerceIn(0f, 1f)
+            if (alpha > 0f) {
+                drawRect(shadow, Offset(minOf(x, end), 0f), Size(span, size.height), alpha * 0.19f)
+                drawRect(colors.lightShadow, Offset(if (trailing) x - density else x, 0f), Size(density, size.height), alpha * 0.56f)
+            }
+        }
+    }
+}
+
 /** Always reserve this slot. The entire card toggles selection; the marker adds no second hit target. */
 @Composable
-internal fun OrbisSelectionIndicator(selected: Boolean, selecting: Boolean) {
-    val visibility by animateFloatAsState(if (selecting) 1f else 0f, tween(InteractionMotion.duration(InteractionMotion.State)), label = "selectionMarker")
+internal fun OrbisSelectionIndicator(selected: Boolean, selecting: Boolean, distance: Int = 0) {
+    val wait = if (selecting) distance.coerceIn(0, 4) * CloudFeedback.selectionStepMs else 0
+    val visibility by animateFloatAsState(if (selecting) 1f else 0f,
+        tween(InteractionMotion.duration(InteractionMotion.State), delayMillis = InteractionMotion.duration(wait)), label = "selectionMarker")
     val progress by animateFloatAsState(if (selected) 1f else 0f, tween(InteractionMotion.duration(InteractionMotion.State)), label = "selectionCheck")
     val accent = MaterialTheme.colorScheme.primary
     Box(
@@ -1279,13 +1308,16 @@ fun NeumorphSwitch(
         ),
         label = "latch-switch-thumb",
     )
-    val dotColor = if (enabled && checked) tint else LocalOrbisPalette.current.faint
-    val socketColor = if (enabled && checked) tint else hairline
-    val socketWidth = if (enabled && checked) 1.5.dp else 1.dp
+    val travel = ((thumbOffset.value - 3f) / 30f).coerceIn(0f, 1f)
+    val ink = if (enabled) cloudEase(travel) else 0f
+    val dotColor = androidx.compose.ui.graphics.lerp(LocalOrbisPalette.current.faint, tint, ink)
+    val socketColor = androidx.compose.ui.graphics.lerp(hairline, tint, ink)
+    val socketWidth = (1f + 0.5f * ink).dp
     val onOffDescription = if (checked) L10n.tr("开") else L10n.tr("关")
     val down = pressed && enabled
-    val highlightShift = if (down) 2.dp else (-2).dp
-    val shadeShift = if (down) (-2).dp else 2.dp
+    val relief = (2f + 1.6f * travel * (1f - travel)).dp
+    val highlightShift = if (down) relief else -relief
+    val shadeShift = -highlightShift
     Box(
         modifier
             .sizeIn(minWidth = 60.dp, minHeight = RemoteUi.TouchTarget)
@@ -1473,6 +1505,14 @@ internal fun OrbisFrostedFloaterSurface(
     }
 }
 
+internal enum class ChatInk { Quiet, Tool, Waiting }
+internal val LocalChatInk = androidx.compose.runtime.compositionLocalOf { ChatInk.Quiet }
+internal fun chatInk(running: Boolean, approval: Boolean, streaming: Boolean, tool: Boolean, recording: Boolean) = when {
+    !running || approval || streaming || recording -> ChatInk.Quiet
+    tool -> ChatInk.Tool
+    else -> ChatInk.Waiting
+}
+
 /**
  * VITALITY-03: Inner-wall living-ink seepage for active recessed wells (running tool trace, active
  * composer, voice capture). Strictly clipped inside the well perimeter; zero animation when inactive.
@@ -1483,27 +1523,19 @@ internal fun Modifier.orbisAgentAuraWell(
     tint: Color = MaterialTheme.colorScheme.primary,
     shape: Shape = RoundedCornerShape(14.dp),
     voiceLevel: Float = 0f,
+    voice: Boolean = false,
 ): Modifier {
-    if (!active) return this
-    val motionEnabled = ValueAnimator.areAnimatorsEnabled()
-    val unitProgress = if (motionEnabled) {
-        val transition = rememberInfiniteTransition(label = "orbis-aura-well")
-        val p by transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(OrbisVitalityTokens.AuraCycleMs, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "aura-phase",
-        )
-        p
-    } else {
-        0.375f
-    }
-    val angleDeg = if (motionEnabled) OrbisVitalityTokens.organicAuraDegrees(unitProgress) else 135f
-    val wallAlpha = if (voiceLevel > 0.01f) {
-        OrbisVitalityTokens.voiceAuraAlpha(voiceLevel, motionEnabled)
+    val motion = cloudMotionEnabled()
+    val opacity = animateFloatAsState(if (active) 1f else 0f,
+        tween(if (motion) CloudFeedback.handoffMs else 0), label = "ink-handoff")
+    // Only cross composition on the visible/hidden boundary; draw phase reads fade frames.
+    val visible by remember(active, opacity) { androidx.compose.runtime.derivedStateOf { active || opacity.value > 0f } }
+    if (!visible) return this
+    // Share a single 30fps clock (176s = lcm(16s wind, 2.2s aura)) for both river and rim.
+    val sharedClock = if (motion && !voice) rememberCloudWind(period = 176f, fps = 30f) else null
+    val river = rememberCloudRiver(flowing = !voice, sharedTime = sharedClock)
+    val wallAlpha = if (voice) {
+        OrbisVitalityTokens.voiceAuraAlpha(voiceLevel, motion)
     } else {
         OrbisVitalityTokens.AuraInnerTintAlpha
     }
@@ -1514,38 +1546,54 @@ internal fun Modifier.orbisAgentAuraWell(
         }
         val ringStroke = 1.6.dp.toPx()
         val glowStroke = 4.2.dp.toPx()
+        val glowStyle = Stroke(width = glowStroke)
+        val ringStyle = Stroke(width = ringStroke)
+        val glowTopLeft = Offset(glowStroke / 2f, glowStroke / 2f)
+        val ringTopLeft = Offset(ringStroke / 2f, ringStroke / 2f)
+        val glowSize = Size((size.width - glowStroke).coerceAtLeast(0f), (size.height - glowStroke).coerceAtLeast(0f))
+        val ringSize = Size((size.width - ringStroke).coerceAtLeast(0f), (size.height - ringStroke).coerceAtLeast(0f))
+        val glowCorner = CornerRadius((corner - glowStroke / 2f).coerceAtLeast(0f))
+        val ringCorner = CornerRadius((corner - ringStroke / 2f).coerceAtLeast(0f))
+        val auraStops = arrayOf(
+            0f to tint.copy(alpha = wallAlpha),
+            0.55f to tint.copy(alpha = wallAlpha * 0.35f),
+            1f to Color.Transparent,
+        )
+        val auraCycleSeconds = OrbisVitalityTokens.AuraCycleMs / 1000f
         onDrawWithContent {
             drawContent()
-            if (size.width <= glowStroke || size.height <= glowStroke) return@onDrawWithContent
+            val alpha = opacity.value
+            if (alpha <= 0f || size.width <= glowStroke || size.height <= glowStroke) return@onDrawWithContent
+            val angleDeg = sharedClock?.let {
+                OrbisVitalityTokens.organicAuraDegrees((it.value / auraCycleSeconds) % 1f)
+            } ?: 135f
             val rad = Math.toRadians(angleDeg.toDouble())
             val cx = size.width / 2f
             val cy = size.height / 2f
-            val rx = size.width / 2f
-            val ry = size.height / 2f
-            val start = Offset(cx + kotlin.math.cos(rad).toFloat() * rx, cy + kotlin.math.sin(rad).toFloat() * ry)
-            val end = Offset(cx - kotlin.math.cos(rad).toFloat() * rx, cy - kotlin.math.sin(rad).toFloat() * ry)
+            val dx = kotlin.math.cos(rad).toFloat() * cx
+            val dy = kotlin.math.sin(rad).toFloat() * cy
             val wallBrush = Brush.linearGradient(
-                0f to tint.copy(alpha = wallAlpha),
-                0.55f to tint.copy(alpha = wallAlpha * 0.35f),
-                1f to Color.Transparent,
-                start = start,
-                end = end,
+                *auraStops,
+                start = Offset(cx + dx, cy + dy),
+                end = Offset(cx - dx, cy - dy),
             )
             clipPath(bodyPath) {
+                river(alpha * if (voice && motion) 0.24f + 0.76f * voiceLevel.coerceIn(0f, 1f) else 1f)
                 drawRoundRect(
                     brush = wallBrush,
-                    topLeft = Offset(glowStroke / 2f, glowStroke / 2f),
-                    size = Size(size.width - glowStroke, size.height - glowStroke),
-                    cornerRadius = CornerRadius((corner - glowStroke / 2f).coerceAtLeast(0f)),
-                    alpha = 0.45f,
-                    style = Stroke(width = glowStroke),
+                    topLeft = glowTopLeft,
+                    size = glowSize,
+                    cornerRadius = glowCorner,
+                    alpha = 0.45f * alpha,
+                    style = glowStyle,
                 )
                 drawRoundRect(
                     brush = wallBrush,
-                    topLeft = Offset(ringStroke / 2f, ringStroke / 2f),
-                    size = Size(size.width - ringStroke, size.height - ringStroke),
-                    cornerRadius = CornerRadius((corner - ringStroke / 2f).coerceAtLeast(0f)),
-                    style = Stroke(width = ringStroke),
+                    topLeft = ringTopLeft,
+                    size = ringSize,
+                    cornerRadius = ringCorner,
+                    alpha = alpha,
+                    style = ringStyle,
                 )
             }
         }
@@ -1567,12 +1615,12 @@ internal fun Modifier.orbisMicroStagger(
     LaunchedEffect(index) {
         val waitMs = OrbisVitalityTokens.staggerDelayMillis(index, true)
         if (waitMs > 0L) kotlinx.coroutines.delay(waitMs)
-        progress.animateTo(1f, InteractionMotion.keycapSpring())
+        progress.animateTo(1f, tween(InteractionMotion.State, easing = InteractionMotion.GlyphEase))
     }
     return graphicsLayer {
         val p = progress.value
         alpha = p.coerceIn(0f, 1f)
-        translationY = (1f - p) * 6.dp.toPx()
+        translationY = (1f - p) * 3.dp.toPx()
     }
 }
 

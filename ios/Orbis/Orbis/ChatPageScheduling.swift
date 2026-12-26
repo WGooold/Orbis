@@ -111,6 +111,17 @@ enum ChatPagePhase: Equatable {
 /// read its phase; static rows do not acquire a visibility dependency.
 @MainActor @Observable
 final class ChatVisualActivity {
+    // PW04: publish only discrete focus changes, never the stream or microphone samples.
+    enum Ink: Equatable { case waiting, tool, quiet }
+    private var workInk: Ink = .quiet
+    private(set) var approval = false
+    var recording = false
+    var ink: Ink { recording ? .quiet : workInk }
+    func handoff(running: Bool, approval: Bool, streaming: Bool, tool: Bool) {
+        let next: Ink = !running || approval || streaming ? .quiet : (tool ? .tool : .waiting)
+        if next != workInk { workInk = next }
+        if self.approval != approval { self.approval = approval }
+    }
     private(set) var phase: ChatPagePhase = .active
     private(set) var active = true
     func set(_ phase: ChatPagePhase) {

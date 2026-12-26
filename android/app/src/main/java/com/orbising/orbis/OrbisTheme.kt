@@ -67,6 +67,8 @@ fun OrbisTheme(
     if (manageWindow) OrbisSystemBars(colors.surface, resolvedDark)
     CompositionLocalProvider(
         LocalOrbisDarkTheme provides resolvedDark,
+        LocalPowerSaveMode provides rememberPowerSaveMode(),
+        LocalCloudPrints provides rememberCloudPrints(resolvedDark),
         LocalNeumorphColors provides material,
         LocalOrbisPalette provides palette,
         LocalContentColor provides colors.onSurface,

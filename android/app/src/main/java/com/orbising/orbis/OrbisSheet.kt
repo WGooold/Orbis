@@ -214,7 +214,7 @@ internal fun OrbisBottomSheet(
                     OrbisModalSurface(modifier = Modifier.align(Alignment.BottomCenter).widthIn(max = 720.dp).fillMaxWidth()
                         .then(heightModifier).then(modifier).graphicsLayer {
                             alpha = appearance.value
-                            translationY = with(density) { 24.dp.toPx() } * (1 - appearance.value) + drag.value
+                            translationY = with(density) { 14.dp.toPx() } * (1 - appearance.value) + drag.value
                         }.pointerInput(Unit) {
                             awaitPointerEventScope {
                                 while (true) {
@@ -240,7 +240,7 @@ internal fun OrbisBottomSheet(
 @Composable
 private fun DefaultSheetGrip() {
     val dragging = LocalSheetDragging.current
-    val width by animateDpAsState(targetValue = if (dragging) 56.dp else 40.dp, animationSpec = tween(180), label = "sheet-grip-width")
+    val width by animateDpAsState(targetValue = if (dragging) 48.dp else 40.dp, animationSpec = tween(InteractionMotion.duration(CloudFeedback.handoffMs), easing = InteractionMotion.GlyphEase), label = "sheet-grip-width")
     val color by animateColorAsState(
         targetValue = if (dragging) MaterialTheme.colorScheme.primary.copy(alpha = 0.72f) else MaterialTheme.colorScheme.outlineVariant,
         animationSpec = tween(180),

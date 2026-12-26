@@ -71,7 +71,8 @@ internal class MessageSendFlightState(private val scope: CoroutineScope) {
                 flight.target = it; flight.landsOnRow = true
             }
             flight.awaitingTarget = false
-            flight.progress.animateTo(1f, tween(InteractionMotion.Send, easing = androidx.compose.animation.core.LinearEasing))
+            val feel = if (flights.size > 1) 0.70f else if (flight.target.height <= 88 * density) 0.86f else 1f
+            flight.progress.animateTo(1f, tween((InteractionMotion.Send * feel).toInt(), easing = androidx.compose.animation.core.LinearEasing))
             flights.remove(flight); jobs.remove(flight.id)
         }
     }

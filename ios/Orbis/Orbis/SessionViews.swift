@@ -885,11 +885,11 @@ struct SessionDraftView: View {
                 if currentPath == nil && onImportSubmit == nil { owner.browseDirectory() }
             }
             .task {
-                if !reduced { try? await Task.sleep(for: .milliseconds(200)) }
+                if !reduced { try? await Task.sleep(for: .milliseconds(CloudFeedback.riseMs)) }
                 guard !Task.isCancelled, !cancelling else { return }
                 withAnimation(reduced ? nil : InteractionMotion.selection) { risen = true }
-                if !reduced { try? await Task.sleep(for: .milliseconds(120)) }
-                if onImportSubmit == nil && !cancelling && visible && scenePhase == .active { focused = true }
+                if !reduced { try? await Task.sleep(for: .milliseconds(CloudFeedback.focusMs)) }
+                if !Task.isCancelled && onImportSubmit == nil && !cancelling && visible && scenePhase == .active { focused = true }
             }
             // PERF-12: the native editor persists committed text without publishing each IME mark.
             .onChange(of: agent) { _, next in

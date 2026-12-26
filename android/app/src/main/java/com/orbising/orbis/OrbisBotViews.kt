@@ -289,7 +289,7 @@ private fun OrbisBotDispatchPoolSection(
     val norm = normalizeDispatchPoolConfig(draft, pool.agents)
     val enabledKinds = norm.enabledAgents.orEmpty()
     val loopMs = InteractionMotion.duration(InteractionMotion.Loop)
-    val refreshAngle = if (refreshing && loopMs > 0) {
+    val refreshAngle = if (refreshing && loopMs > 0 && cloudMotionEnabled()) {
         val spin = rememberInfiniteTransition(label = "dispatchPoolRefreshSpin")
         val deg by spin.animateFloat(
             initialValue = 0f,
@@ -782,7 +782,7 @@ internal fun OrbisBotCharacterAvatar(
         "failed" -> palette.danger
         else -> palette.faint
     }
-    val shouldAnimate = animated && !treatment.offline && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+    val shouldAnimate = animated && !treatment.offline && cloudMotionEnabled() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
     val context = LocalContext.current
     val rawRes = botAvatarAnimatedRawRes(avatarId)
     var animatedDrawable by remember(rawRes, shouldAnimate) { mutableStateOf<AnimatedImageDrawable?>(null) }
@@ -884,7 +884,8 @@ internal fun OrbisBotStatusDot(status: String, palette: OrbisPalette) {
     }
     val hollow = status == "idle" || status == "offline"
     Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {
-        Canvas(Modifier.size(8.dp)) {
+        if (status == "running") NeumorphStatusDot(dotColor, pulsing = true)
+        else Canvas(Modifier.size(8.dp)) {
             if (hollow) {
                 val stroke = OrbisIconLegibility.statusStroke.toPx()
                 drawCircle(palette.controlOutline, radius = (size.minDimension - stroke) / 2, style = Stroke(stroke))

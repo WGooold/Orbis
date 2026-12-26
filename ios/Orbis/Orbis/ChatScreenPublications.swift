@@ -399,8 +399,13 @@ final class ChatScreenModel {
         workspace = regions.workspace
         sourceOwner = ObjectIdentifier(store.activeConnection)
         pageIdentity = snapshot.identity
+        handoff(initial)
         viewport.commit(transcript)
         observe(store.activeConnection)
+    }
+    private func handoff(_ facts: ChatScreenSnapshot) {
+        visualActivity.handoff(running: facts.runtime?.status == "running", approval: !facts.requests.isEmpty,
+            streaming: !facts.streaming.isEmpty, tool: facts.transcript.hasVisibleToolWork)
     }
     private func observe(_ source: HostConnection) {
         observations.removeAll()
@@ -516,6 +521,7 @@ final class ChatScreenModel {
         let regions = Regions(snapshot: next, target: nav.target)
         actionTarget = nav.target
         snapshot = next
+        handoff(next)
         if canReadTranscript != next.canSend { canReadTranscript = next.canSend }
         // Explicit equality keeps this contract independent of the macro/toolchain.
         // PERF-10 / ADR-0082 R5: the root re-renders every mounted page. While pages move

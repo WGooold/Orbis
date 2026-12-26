@@ -74,6 +74,7 @@ struct ChatView: View {
     let onReturnToNewSession: () -> Void
     let onRemoteDesktop: (() -> Void)?
     let customTopBar: AnyView?
+    @State private var cloudPull = OrbisCloudPull()
     @State private var sendFlight = MessageSendFlight()
     @State private var downloadFlight = DownloadFlight()
     @State private var acceptedSends = PassthroughSubject<Set<String>, Never>()
@@ -143,6 +144,8 @@ struct ChatView: View {
                     ChatTranscriptRegion(model: model, actions: actions, mountToken: mountToken,
                                          setComposerFocused: { composerFocus.focused = $0 }, sendFlight: sendFlight,
                                          acceptedSends: acceptedSends, onBack: onBack, onReturnToNewSession: onReturnToNewSession).id(mountToken)
+                        .cloudScroll(cloudPull)
+                        .orbisCloudRhythm(.chat, pull: cloudPull, viewport: model.viewport, activity: model.visualActivity)
                     ChatComposerView(model: model, actions: actions, fallbackRuntime: fallbackRuntime,
                                      composerFocus: composerFocus, sendFlight: sendFlight, onHistory: onHistory,
                                      onAcceptedSend: { acceptedSends.send($0) }).equatable()
