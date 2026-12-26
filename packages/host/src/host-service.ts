@@ -1328,7 +1328,7 @@ export class HostService {
       acceptEditsApprovalGeneration: runtimeId => this.#claudeModsBridge.acceptEditsApprovalGeneration(runtimeId),
       onRuntimeOnline: runtime => this.#registerClaudeRuntime(runtime),
       onRuntimeOffline: (runtimeId, reason) => this.#unregisterClaudeRuntime(runtimeId, reason),
-      onEvent: (runtimeId, event) => this.#publishRuntimeEvent(runtimeId, event),
+      onEvent: (runtimeId, event) => this.#publishRuntimeEvent(runtimeId, event, this.#claudeBackend),
     });
     this.#claudeModsBridge = new ClaudeModsBridge({
       hostId: () => this.#identity.hostId,
@@ -1344,7 +1344,7 @@ export class HostService {
         this.#claudeBridge.cancelRaced(runtimeId);
         this.#unregisterClaudeRuntime(runtimeId, reason);
       },
-      onEvent: (runtimeId, event) => this.#publishRuntimeEvent(runtimeId, event),
+      onEvent: (runtimeId, event) => this.#publishRuntimeEvent(runtimeId, event, this.#claudeBackend),
       onWorkerEvidence: (runtimeId, claude) => {
         if (claude.type === "failure" && claude.authentication) {
           this.#notifications.outcome(runtimeId, { code: "claude.authentication", occurrenceId: claude.turnId ?? randomUUID(),
@@ -1374,7 +1374,7 @@ export class HostService {
         launcher: claudeOptions.launcher ?? new TerminalClaudeLauncher({ stateDir, configDir: claudeConfig }),
       }),
       onCommandResult: (runtimeId, event) => this.#publishRuntimeEvent(runtimeId, event),
-      onEvent: (runtimeId, event) => this.#publishRuntimeEvent(runtimeId, event),
+      onEvent: (runtimeId, event) => this.#publishRuntimeEvent(runtimeId, event, this.#claudeBackend),
       ...(options.log === undefined ? {} : { log: options.log }) });
     this.#piToolContents = new PiToolContentReader({
       send: (runtimeId, commandId, command) => this.#loopback?.sendCommand(runtimeId, commandId, command) ?? false,
@@ -1414,7 +1414,7 @@ export class HostService {
             .catch(() => undefined);
         },
       });
-      botBackend.setEventSink((event, runtimeId) => this.#publishRuntimeEvent(runtimeId, event));
+      botBackend.setEventSink((event, runtimeId) => this.#publishRuntimeEvent(runtimeId, event, botBackend));
       botBackend.onMetadataChange = (metadata) => {
         if (this.#providerFactsClosing || this.#serviceClosed) return;
         const { runtimeId, sessionId } = metadata;
@@ -1579,7 +1579,7 @@ export class HostService {
     this.#backends.push(runtime);
     lease.signal.addEventListener("abort", () => runtime.revoke(), { once: true });
     const current = () => lease.isCurrent() && this.#agy === runtime && !this.#providerFactsClosing;
-    runtime.setEventSink((event, id) => { if (current()) this.#publishRuntimeEvent(id, event); });
+    runtime.setEventSink((event, id) => { if (current()) this.#publishRuntimeEvent(id, event, runtime); });
     runtime.onCatalogChange = () => { if (current()) this.#invalidateCatalog(); };
     runtime.onMetadataChange = metadata => {
       if (!current()) return;
@@ -1715,7 +1715,7 @@ export class HostService {
     this.#agyDesktop = runtime;
     if (!this.#backends.includes(runtime)) this.#backends.push(runtime);
     if (this.#toolContentStore) runtime.setToolContentStore(this.#toolContentStore, this.#identity.hostId);
-    runtime.setEventSink((event, id) => { if (isCurrent() && this.#agyDesktop === runtime) this.#publishRuntimeEvent(id, event); });
+    runtime.setEventSink((event, id) => { if (isCurrent() && this.#agyDesktop === runtime) this.#publishRuntimeEvent(id, event, runtime); });
     runtime.onCatalogChange = () => { if (isCurrent() && this.#agyDesktop === runtime) this.#invalidateCatalog(); };
     runtime.onMetadataChange = metadata => {
       if (!isCurrent() || this.#agyDesktop !== runtime) return;
@@ -1753,7 +1753,7 @@ export class HostService {
     this.#geminiWeb = runtime;
     if (!this.#backends.includes(runtime)) this.#backends.push(runtime);
     if (this.#toolContentStore) runtime.setToolContentStore(this.#toolContentStore, this.#identity.hostId);
-    runtime.setEventSink((event, id) => { if (isCurrent() && this.#geminiWeb === runtime) this.#publishRuntimeEvent(id, event); });
+    runtime.setEventSink((event, id) => { if (isCurrent() && this.#geminiWeb === runtime) this.#publishRuntimeEvent(id, event, runtime); });
     runtime.onCatalogChange = () => { if (isCurrent() && this.#geminiWeb === runtime) this.#invalidateCatalog(); };
     runtime.onArchiveChange = (sessionId, archived) => {
       if (!isCurrent() || this.#geminiWeb !== runtime) return;
@@ -1894,7 +1894,7 @@ export class HostService {
   #attachKimiBackend(runtime: KimiRuntime, current = (): boolean => true): void {
     this.#backends.push(runtime);
     if (this.#toolContentStore) runtime.setToolContentStore(this.#toolContentStore, this.#identity.hostId);
-    runtime.setEventSink((event, id) => { if (current()) this.#publishRuntimeEvent(id, event); });
+    runtime.setEventSink((event, id) => { if (current()) this.#publishRuntimeEvent(id, event, runtime); });
     runtime.onCatalogChange = () => { if (current()) this.#invalidateCatalog(); };
     runtime.onReadyChange = () => {
       this.#desktopPresence.delete(runtime);
@@ -1958,7 +1958,7 @@ export class HostService {
           this.#agentFacts.observe(runtimeId, event);
           this.#broadcastDeviceMessage({ type: "runtime.online", runtime: event.metadata });
         }
-        this.#publishRuntimeEvent(runtimeId, event);
+        this.#publishRuntimeEvent(runtimeId, event, backend);
       });
     }
     this.#invalidateCatalog();
@@ -2039,7 +2039,7 @@ export class HostService {
         ...(event.persistedMessageId ? { anchorEntryId: event.persistedMessageId } : {}),
       }).catch(() => undefined);
     };
-    dsh.setEventSink((event, runtimeId) => this.#publishRuntimeEvent(runtimeId, event));
+    dsh.setEventSink((event, runtimeId) => this.#publishRuntimeEvent(runtimeId, event, dsh));
     dsh.onCatalogChange = () => this.#invalidateCatalog();
     dsh.onArchiveChange = (sessionId, archived) => {
       this.#invalidateCatalog();
@@ -2086,7 +2086,7 @@ export class HostService {
       hostId: this.#identity.hostId,
       onRuntimeOnline: runtime => { if (admitted()) this.#registerOpenCodeRuntime(runtime); },
       onRuntimeOffline: (runtimeId, reason) => this.#unregisterOpenCodeRuntime(runtimeId, reason),
-      onEvent: (runtimeId, event) => { if (admitted()) this.#publishRuntimeEvent(runtimeId, event); },
+      onEvent: (runtimeId, event) => { if (admitted()) this.#publishRuntimeEvent(runtimeId, event, backend); },
       onCatalogChange: () => { if (admitted()) this.#invalidateCatalog(); },
       onAvailabilityChange: () => { if (admitted()) this.#broadcastDeviceReady(OPENCODE_KIND); },
     });
@@ -6220,7 +6220,7 @@ export class HostService {
           this.#notifications.end(runtimeId); this.#markRuntimeOffline(runtimeId, reason);
           this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId, reason });
         },
-        event: (runtimeId, event) => { if (current()) this.#publishRuntimeEvent(runtimeId, event); },
+        event: (runtimeId, event) => { if (current()) this.#publishRuntimeEvent(runtimeId, event, backend); },
         ...(this.#options.log ? { log: this.#options.log } : {}),
       });
       if (!active()) { await backend.stop(); return; }
@@ -8877,14 +8877,25 @@ export class HostService {
       sequence: this.#nextEventSequence(runtimeId, channelForDeviceMessage({ type: "runtime.event", event })), event };
   }
 
-  #isCurrentCodexSource(runtimeId: string, event: Extract<RuntimeEvent, { type: "session.patch" | "session.snapshot" }>,
-    producer?: CodexRuntime): boolean {
-    if (!producer || !event.source || this.#backends.find(backend => backend.isReady() && backend.ownsRuntime(runtimeId)) !== producer) return false;
+  #isCurrentConversationSource(
+    runtimeId: string,
+    event: Extract<RuntimeEvent, { type: "session.patch" | "session.snapshot" }>,
+    producer?: Pick<AgentBackend, "isReady" | "ownsRuntime" | "conversationSource">,
+  ): boolean {
+    if (!producer?.conversationSource || !event.source) return false;
+    const owner = this.#botBackend?.isReady() && this.#botBackend.ownsRuntime(runtimeId)
+      ? this.#botBackend
+      : this.#backends.find(backend => backend.isReady() && backend.ownsRuntime(runtimeId));
+    if (owner !== producer) return false;
     const current = producer.conversationSource(runtimeId, event.sessionId);
     return current?.epoch === event.source.epoch && current.seq === event.source.seq && current.ready === event.source.ready;
   }
 
-  #publishRuntimeEvent(runtimeId: string, event: RuntimeEvent, codex?: CodexRuntime): void {
+  #publishRuntimeEvent(
+    runtimeId: string,
+    event: RuntimeEvent,
+    producer?: Pick<AgentBackend, "isReady" | "ownsRuntime" | "conversationSource">,
+  ): void {
     if (event.type === "runtime.capabilities") {
       event = { ...event, capabilities: boundRuntimeCapabilities(event.capabilities) };
     }
@@ -8941,7 +8952,7 @@ export class HostService {
         }
         return;
       }
-      this.#sessionSync.handleEvent(runtimeId, event, event.range === "preview" && this.#isCurrentCodexSource(runtimeId, event, codex));
+      this.#sessionSync.handleEvent(runtimeId, event, event.range === "preview" && this.#isCurrentConversationSource(runtimeId, event, producer));
       return;
     }
     if (event.type === "command.result" && event.commandId.startsWith("host-process:")) {
@@ -8971,7 +8982,7 @@ export class HostService {
       let rejectionReason: string | undefined;
       if (!this.#acceptConversation(runtimeId, event, reason => { rejectionReason = reason; })) {
         if (rejectionReason?.startsWith("registry_source_epoch_limit:") &&
-          this.#isCurrentCodexSource(runtimeId, event, codex)) {
+          this.#isCurrentConversationSource(runtimeId, event, producer)) {
           // Don't serve the old cached preview after a confirmed native boundary.
           // Forward only the existing unknown boundary, never a rejected ready patch.
           const scope = this.#agentFacts.scopeOf(runtimeId);

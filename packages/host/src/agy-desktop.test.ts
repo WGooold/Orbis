@@ -27,7 +27,11 @@ import {
   findAgyDesktopCatalogRecordFromDb,
   readAgyDesktopCatalogFromDb,
 } from "./agy-desktop-catalog.js";
-import { agyDesktopToolPartContent, readAndProjectAgyDesktopTranscript } from "./agy-desktop-transcript.js";
+import {
+  agyDesktopToolPartContent,
+  projectAgyDesktopTranscriptText,
+  readAndProjectAgyDesktopTranscript,
+} from "./agy-desktop-transcript.js";
 import { AgyDesktopRuntime, formatAgyDesktopSidecarError } from "./agy-desktop-runtime.js";
 import { AGY_APPROVAL_SETTING } from "./agy-permissions.js";
 import { allowsAgent, deviceAgentView } from "./device-agent-visibility.js";
@@ -1157,6 +1161,202 @@ process.stdout.write("ok\\n");
           d => d.category === "command" && d.sessionId === runtimeId && d.detail?.error?.includes("未找到该会话"),
         ),
       ).toBe(true);
+    } finally {
+      await runtime.stop();
+    }
+  }, 15_000);
+
+  // Regression: in-flight PLANNER_RESPONSE tool calls without paired GENERIC outputs must stay in live.messages
+  // instead of mutating canonical entries on completion, preventing 64+ sourceEpoch rotations in long AGY turns.
+  it("keeps unpaired trailing tool calls in live messages during active turns so 70+ tool completions never rotate sourceEpoch", async () => {
+    const root = await makeTempRoot();
+    const stateDir = join(root, "state");
+    const configDir = join(root, "gemini-config");
+    const dataDir = join(root, "antigravity");
+    const convId = "1732bcf8-3b4b-4699-9db8-a4ef7fd23b4c";
+    const workspaceDir = join(root, "workspace");
+    const logsDir = join(dataDir, "brain", convId, ".system_generated", "logs");
+    const transcriptPath = join(logsDir, "transcript_full.jsonl");
+    await mkdir(logsDir, { recursive: true });
+    await mkdir(workspaceDir, { recursive: true });
+
+    // Unit check: holdPendingTools keeps unpaired trailing tools + trailing content behind pending tools + RUNNING step in liveMessages.
+    const runningStepProjection = projectAgyDesktopTranscriptText({
+      text: [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", status: "DONE", created_at: "2026-12-26T15:51:15Z", content: "<USER_REQUEST>\n检查云纹分支\n</USER_REQUEST>" }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-26T15:51:16Z",
+          thinking: "分析中",
+          tool_calls: [
+            { id: "c0", name: "read_file", args: { Path: "/a" } },
+            { id: "c1", name: "run_command", args: { CommandLine: "git status" } },
+          ],
+          content: "正在检查两个目标",
+        }),
+        JSON.stringify({ step_index: 2, type: "GENERIC", status: "DONE", created_at: "2026-12-26T15:51:17Z", content: "file-a" }),
+      ].join("\n") + "\n",
+      sessionId: `agy-desktop:${convId}`,
+      hostId: "host-1",
+      toolContentReadable: true,
+      holdPendingTools: true,
+    });
+    expect(runningStepProjection.entries.map(e => e.entryId)).toEqual([
+      "agy-desktop-entry:s0:u",
+      "agy-desktop-entry:s1:th:0",
+      "agy-desktop-entry:s1:tc:0",
+    ]);
+    expect(runningStepProjection.liveMessages.map(m => m.role)).toEqual(["tool", "assistant"]);
+    expect(runningStepProjection.liveMessages[0]?.toolSummary?.phase).toBe("running");
+    expect(runningStepProjection.liveMessages[0]?.toolSummary?.entryId).toBeUndefined();
+    expect(runningStepProjection.tools.size).toBe(2);
+
+    // Runtime end-to-end check: 70 sequential PLANNER_RESPONSE -> delayed GENERIC steps stay on 1 sourceEpoch.
+    const paths = resolveAgyDesktopPaths({ geminiConfigDir: configDir, antigravityDataDir: dataDir });
+    await installOrUpdateAgyDesktopPlugin(paths);
+    const events: RuntimeEvent[] = [];
+    const runtime = new AgyDesktopRuntime({
+      stateDir,
+      paths,
+      transcriptPollMs: 60_000,
+      detectInstall: async () => ({ installed: true, appPath: "/Applications/Antigravity.app", dataDirExists: true }),
+      isProcessRunning: async () => true,
+      launchApp: async () => {},
+    });
+    runtime.setEventSink(event => { events.push(event); });
+    await runtime.start();
+    try {
+      const endpoint = JSON.parse(await readFile(paths.endpointFile, "utf8")) as { url: string; token: string };
+      const postHook = async (payload: Record<string, unknown>) => {
+        const res = await fetch(`${endpoint.url}/v1/hook`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${endpoint.token}`, "content-type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        expect(res.status).toBe(200);
+      };
+
+      const lines: string[] = [
+        JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: "2026-12-26T15:51:15Z",
+          content: "<USER_REQUEST>\n修复云纹分支\n</USER_REQUEST>",
+        }),
+      ];
+      await writeFile(transcriptPath, lines.join("\n") + "\n", "utf8");
+      await postHook({
+        hookEventName: "PreInvocation",
+        conversationId: convId,
+        workspacePaths: [workspaceDir],
+        transcriptPath,
+        lastUserInput: "修复云纹分支",
+      });
+      const runtimeId = `agy-desktop:${convId}`;
+      expect(runtime.ownsRuntime(runtimeId)).toBe(true);
+
+      let stepIndex = 1;
+      for (let i = 0; i < 70; i++) {
+        const plannerIdx = stepIndex++;
+        const genericIdx = stepIndex++;
+        lines.push(JSON.stringify({
+          step_index: plannerIdx,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: new Date(1798300000000 + plannerIdx * 1000).toISOString(),
+          tool_calls: [{ id: `call-${i}`, name: "run_command", args: { CommandLine: `echo ${i}` } }],
+        }));
+        await writeFile(transcriptPath, lines.join("\n") + "\n", "utf8");
+        await postHook({
+          hookEventName: "PostInvocation",
+          conversationId: convId,
+          workspacePaths: [workspaceDir],
+          transcriptPath,
+        });
+
+        // Before GENERIC arrives, the running tool is published in live.messages (not canonical entries).
+        if (i === 0) {
+          const syncEventsBefore = events.length;
+          expect(runtime.dispatchCommand(runtimeId, "sync-live", {
+            type: "session.sync",
+            sessionId: runtimeId,
+            syncId: "sync-live",
+            range: "preview",
+            maxEntries: 20,
+          })).toBe("handled");
+          const liveSnap = events.slice(syncEventsBefore).find(
+            (e): e is Extract<RuntimeEvent, { type: "session.snapshot" }> => e.type === "session.snapshot" && e.syncId === "sync-live",
+          );
+          expect(liveSnap?.entries.map(e => e.entryId)).toEqual(["agy-desktop-entry:s0:u"]);
+          expect(liveSnap?.live?.messages.some(m => m.message.role === "tool" && m.message.toolSummary?.phase === "running")).toBe(true);
+        }
+
+        lines.push(JSON.stringify({
+          step_index: genericIdx,
+          type: "GENERIC",
+          status: "DONE",
+          created_at: new Date(1798300000000 + genericIdx * 1000).toISOString(),
+          content: `output-${i}`,
+        }));
+        await writeFile(transcriptPath, lines.join("\n") + "\n", "utf8");
+        await postHook({
+          hookEventName: "PostToolUse",
+          conversationId: convId,
+          workspacePaths: [workspaceDir],
+          transcriptPath,
+        });
+      }
+
+      // Add one trailing tool call that never gets a GENERIC step before Stop, and verify Stop flushes it to canonical entries.
+      const danglingPlannerIdx = stepIndex++;
+      lines.push(JSON.stringify({
+        step_index: danglingPlannerIdx,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: new Date(1798300000000 + danglingPlannerIdx * 1000).toISOString(),
+        tool_calls: [{ id: "call-dangling", name: "run_command", args: { CommandLine: "sleep 1" } }],
+      }));
+      await writeFile(transcriptPath, lines.join("\n") + "\n", "utf8");
+      await postHook({
+        hookEventName: "PostInvocation",
+        conversationId: convId,
+        workspacePaths: [workspaceDir],
+        transcriptPath,
+      });
+      await postHook({
+        hookEventName: "Stop",
+        conversationId: convId,
+        workspacePaths: [workspaceDir],
+        transcriptPath,
+        fullyIdle: true,
+      });
+
+      const snapStart = events.length;
+      expect(runtime.dispatchCommand(runtimeId, "sync-final", {
+        type: "session.sync",
+        sessionId: runtimeId,
+        syncId: "sync-final",
+        range: "preview",
+        maxEntries: 100,
+      })).toBe("handled");
+      const finalSnap = events.slice(snapStart).find(
+        (e): e is Extract<RuntimeEvent, { type: "session.snapshot" }> => e.type === "session.snapshot" && e.syncId === "sync-final",
+      );
+      expect(finalSnap?.source?.ready).toBe(true);
+      expect(finalSnap?.live?.messages ?? []).toHaveLength(0);
+      expect(finalSnap?.entries.at(-1)?.entryId).toBe(`agy-desktop-entry:s${danglingPlannerIdx}:tc:0`);
+      expect(finalSnap?.hasOlder).toBe(true);
+      expect((await runtime.catalog()).find(row => row.sessionId === runtimeId)?.messageCount).toBe(72); // 1 USER_INPUT + 70 completed tools + 1 flushed dangling tool
+
+      const patchEpochs = new Set(
+        events
+          .filter((e): e is Extract<RuntimeEvent, { type: "session.patch" }> => e.type === "session.patch")
+          .map(e => e.source.epoch),
+      );
+      expect(patchEpochs.size).toBe(1);
     } finally {
       await runtime.stop();
     }

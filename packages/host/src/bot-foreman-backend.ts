@@ -23,6 +23,7 @@ import {
   type RuntimeMetadata,
   type RuntimePermissions,
   type RuntimeSlashCommand,
+  type SessionSourceEpoch,
 } from "@orbis/protocol";
 import { ToolContentReadError, type ToolContentReader, type ToolContentStore } from "@orbis/runtime-bridge";
 import type { CommandDispatch } from "./agent-backend.js";
@@ -311,6 +312,13 @@ export class BotForemanBackend {
 
   ownsRuntime(runtimeId: string): boolean {
     return isBotRuntimeId(runtimeId);
+  }
+
+  conversationSource(runtimeId: string, sessionId: string): SessionSourceEpoch | undefined {
+    if (this.#stopped || runtimeId !== sessionId) return undefined;
+    const session = this.#active.get(runtimeId);
+    if (!session || session.managed) return undefined;
+    return session.source.published().version;
   }
 
   setEventSink(sink: (event: RuntimeEvent, runtimeId: string) => void): void {

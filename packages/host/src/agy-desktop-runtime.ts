@@ -26,6 +26,7 @@ import {
   type RuntimeModelInfo,
   type RuntimeSlashCommand,
   type SessionConfigurationCatalog,
+  type SessionSourceEpoch,
   type ToolContentPage,
   type ToolContentReadRequest,
 } from "@orbis/protocol";
@@ -161,6 +162,7 @@ interface ActiveDesktopSession {
   nativeId?: string | undefined;
   row: AgentSessionSummary;
   entries: RemoteSessionEntry[];
+  liveTranscriptMessages: Map<string, string>;
   tools: Map<string, AgyDesktopToolRecord>;
   readonly source: RecoverableSessionSource;
   readonly preparer: SessionSyncPreparer;
@@ -187,7 +189,9 @@ interface ActiveDesktopSession {
   turnStopping: boolean;
   creatingConversation: boolean;
   syncingTranscript: boolean;
+  syncingTranscriptPromise?: Promise<void> | undefined;
   resyncRequested: boolean;
+  resyncFlushPending: boolean;
   sourceRevision: number;
   closing: boolean;
 }
@@ -644,6 +648,14 @@ export class AgyDesktopRuntime implements AgentBackend {
 
   ownsRuntime(runtimeId: string): boolean {
     return this.#active.has(runtimeId);
+  }
+
+  /** Host-local authority check; never inferred from the snapshot's own source fields. */
+  conversationSource(runtimeId: string, sessionId: string): SessionSourceEpoch | undefined {
+    if (!this.#started || this.#stopping) return undefined;
+    const session = this.#active.get(runtimeId);
+    if (!session || session.closing || session.publicId !== sessionId) return undefined;
+    return session.source.published().version;
   }
 
   directoryEntries(): RuntimeMetadata[] {
@@ -1148,6 +1160,7 @@ export class AgyDesktopRuntime implements AgentBackend {
             leafId: session.entries.at(-1)?.entryId ?? null,
             request: command,
             source: session.source.published(),
+            revision: session.sourceRevision,
           }),
         );
         this.#announceSession(session);
@@ -1246,6 +1259,7 @@ export class AgyDesktopRuntime implements AgentBackend {
       ...(params.nativeId ? { nativeId: params.nativeId } : {}),
       row: { ...params.row },
       entries: [],
+      liveTranscriptMessages: new Map(),
       tools: new Map(),
       source,
       preparer: new SessionSyncPreparer(),
@@ -1277,6 +1291,7 @@ export class AgyDesktopRuntime implements AgentBackend {
       creatingConversation: false,
       syncingTranscript: false,
       resyncRequested: false,
+      resyncFlushPending: false,
       sourceRevision: 0,
       closing: false,
     };
@@ -1827,6 +1842,11 @@ export class AgyDesktopRuntime implements AgentBackend {
     this.#publishMetadata(session);
     this.onCatalogChange?.();
 
+    // Flush any pending live transcript tools/messages that never received a GENERIC step before turn end.
+    if (session.liveTranscriptMessages.size > 0 && session.nativeId && !session.closing) {
+      void this.#syncTranscript(session, { holdPendingTools: false });
+    }
+
     // Drain any remaining mid-turn steers (that missed PreInvocation) or queued followUp messages!
     if (outcome !== "failed" && !wasStopping && session.nativeId) {
       const nextQueued = session.pendingSteers.shift() ?? session.followUpQueue.shift();
@@ -1968,8 +1988,9 @@ export class AgyDesktopRuntime implements AgentBackend {
       case "Stop": {
         if (!isSubagent) {
           session.pendingQuestionnaireInjections.length = 0;
-          await this.#syncTranscript(session);
-          if (input.fullyIdle !== false && !input.continuationActive) {
+          const willFinish = input.fullyIdle !== false && !input.continuationActive;
+          await this.#syncTranscript(session, willFinish ? { holdPendingTools: false } : undefined);
+          if (willFinish) {
             const outcome = input.terminationReason === "ERROR" || Boolean(input.error)
               ? "failed"
               : session.turnStopping
@@ -2496,109 +2517,169 @@ export class AgyDesktopRuntime implements AgentBackend {
     }
   }
 
-  async #syncTranscript(session: ActiveDesktopSession): Promise<void> {
+  async #syncTranscript(
+    session: ActiveDesktopSession,
+    options?: { holdPendingTools?: boolean | undefined },
+  ): Promise<void> {
     if (!session.nativeId || session.closing) return;
-    if (session.syncingTranscript) {
+    if (session.syncingTranscriptPromise) {
       session.resyncRequested = true;
+      if (options?.holdPendingTools === false) session.resyncFlushPending = true;
+      await session.syncingTranscriptPromise;
       return;
     }
-    session.syncingTranscript = true;
-    try {
-      do {
-        session.resyncRequested = false;
-        const projected = await readAndProjectAgyDesktopTranscript({
-          antigravityDataDir: this.#paths.antigravityDataDir,
-          nativeId: session.nativeId,
-          sessionId: session.publicId,
-          hostId: this.#hostId,
-          toolContentReadable: Boolean(this.#toolStore),
-          explicitTranscriptPath: session.transcriptPath,
-          reconcileUserMessage: (stepIndex, cleanText) => {
-            const already = session.matchedSteps.get(stepIndex);
-            if (already) return already;
-            const norm = normalizeUserMatchText(cleanText);
-            const candidate = session.optimisticSends.find(
-              item => item.matchedStepIndex === undefined && item.normalizedText === norm,
-            );
-            if (!candidate) return undefined;
-            candidate.matchedStepIndex = stepIndex;
-            const binding = {
-              messageId: candidate.messageId,
-              ...(candidate.clientMessageId ? { clientMessageId: candidate.clientMessageId } : {}),
-            };
-            session.matchedSteps.set(stepIndex, binding);
-            return binding;
-          },
-        });
+    let nextHold = options?.holdPendingTools;
+    const run = (async () => {
+      try {
+        do {
+          session.resyncRequested = false;
+          const flushPending = session.resyncFlushPending;
+          session.resyncFlushPending = false;
+          const holdPendingTools = flushPending ? false : (nextHold ?? session.turnActive);
+          nextHold = undefined;
+          const projected = await readAndProjectAgyDesktopTranscript({
+            antigravityDataDir: this.#paths.antigravityDataDir,
+            nativeId: session.nativeId!,
+            sessionId: session.publicId,
+            hostId: this.#hostId,
+            toolContentReadable: Boolean(this.#toolStore),
+            holdPendingTools,
+            explicitTranscriptPath: session.transcriptPath,
+            reconcileUserMessage: (stepIndex, cleanText) => {
+              const already = session.matchedSteps.get(stepIndex);
+              if (already) return already;
+              const norm = normalizeUserMatchText(cleanText);
+              const candidate = session.optimisticSends.find(
+                item => item.matchedStepIndex === undefined && item.normalizedText === norm,
+              );
+              if (!candidate) return undefined;
+              candidate.matchedStepIndex = stepIndex;
+              const binding = {
+                messageId: candidate.messageId,
+                ...(candidate.clientMessageId ? { clientMessageId: candidate.clientMessageId } : {}),
+              };
+              session.matchedSteps.set(stepIndex, binding);
+              return binding;
+            },
+          });
 
-        if (this.#active.get(session.publicId) !== session || session.closing) return;
+          if (this.#active.get(session.publicId) !== session || session.closing) return;
 
-        let metadataChanged = false;
-        if (projected.model) {
-          const resolvedModel = this.#resolveModelInfo(projected.model);
-          if (resolvedModel.id !== session.model?.id || resolvedModel.name !== session.model?.name) {
-            session.model = resolvedModel;
+          let metadataChanged = false;
+          if (projected.model) {
+            const resolvedModel = this.#resolveModelInfo(projected.model);
+            if (resolvedModel.id !== session.model?.id || resolvedModel.name !== session.model?.name) {
+              session.model = resolvedModel;
+              metadataChanged = true;
+            }
+          }
+          if (
+            projected.contextUsage &&
+            (projected.contextUsage.tokens !== session.contextUsage?.tokens ||
+              projected.contextUsage.contextWindow !== session.contextUsage?.contextWindow)
+          ) {
+            session.contextUsage = projected.contextUsage;
             metadataChanged = true;
           }
-        }
-        if (
-          projected.contextUsage &&
-          (projected.contextUsage.tokens !== session.contextUsage?.tokens ||
-            projected.contextUsage.contextWindow !== session.contextUsage?.contextWindow)
-        ) {
-          session.contextUsage = projected.contextUsage;
-          metadataChanged = true;
-        }
-        if (!session.row.name && projected.title) {
-          session.row.name = projected.title;
-          metadataChanged = true;
-        }
+          if (!session.row.name && projected.title) {
+            session.row.name = projected.title;
+            metadataChanged = true;
+          }
 
-        const prevLeaf = session.entries.at(-1)?.entryId ?? null;
-        const nextLeaf = projected.entries.at(-1)?.entryId ?? null;
-        const entriesChanged =
-          projected.entries.length !== session.entries.length ||
-          prevLeaf !== nextLeaf ||
-          this.#didTailEntryContentChange(session.entries, projected.entries);
-
-        session.tools = projected.tools;
-        if (entriesChanged) {
-          session.sourceRevision++;
-          session.entries = projected.entries;
-          session.row.messageCount = projected.entries.length;
-          session.row.modifiedAt = Date.now();
-          session.source.transaction(() => {
-            for (const opt of session.optimisticSends) {
-              if (opt.matchedStepIndex !== undefined) {
-                session.source.discardLiveMessage(opt.messageId);
-              }
+          const merged = this.#mergeCanonicalEntries(session.entries, projected.entries);
+          const nextLeaf = merged.entries.at(-1)?.entryId ?? null;
+          const nextLiveMap = new Map<string, string>();
+          const toUpsert: ChatMessage[] = [];
+          for (const msg of projected.liveMessages) {
+            const sig = JSON.stringify(msg);
+            nextLiveMap.set(msg.messageId, sig);
+            if (session.liveTranscriptMessages.get(msg.messageId) !== sig) {
+              toUpsert.push(msg);
             }
-            session.source.reconcile(session.entries, nextLeaf);
-            session.source.setAvailability(true, true);
-          });
-          metadataChanged = true;
-        } else if (session.entries.length === 0) {
-          session.source.transaction(() => {
-            session.source.reconcile([], null);
-            session.source.setAvailability(true, true);
-          });
-        }
+          }
+          const toDiscard: string[] = [];
+          for (const prevId of session.liveTranscriptMessages.keys()) {
+            if (!nextLiveMap.has(prevId)) toDiscard.push(prevId);
+          }
+          const liveChanged = toUpsert.length > 0 || toDiscard.length > 0;
 
-        if (metadataChanged) {
-          this.#publishMetadata(session);
-        }
-      } while (session.resyncRequested);
-    } finally {
-      session.syncingTranscript = false;
-    }
+          session.tools = projected.tools;
+          if (merged.changed || liveChanged) {
+            if (merged.changed) {
+              session.sourceRevision++;
+              session.entries = merged.entries;
+              session.row.messageCount = merged.entries.length;
+              session.row.modifiedAt = Date.now();
+              metadataChanged = true;
+            }
+            session.liveTranscriptMessages = nextLiveMap;
+            session.source.transaction(() => {
+              if (merged.changed) {
+                for (const opt of session.optimisticSends) {
+                  if (opt.matchedStepIndex !== undefined) {
+                    session.source.discardLiveMessage(opt.messageId);
+                  }
+                }
+                session.source.reconcile(session.entries, nextLeaf);
+              }
+              for (const id of toDiscard) {
+                session.source.discardLiveMessage(id);
+              }
+              for (const msg of toUpsert) {
+                session.source.upsertMessage({ message: msg, finished: false, contentComplete: true });
+              }
+              session.source.setAvailability(true, true);
+            });
+          } else if (session.entries.length === 0 && session.liveTranscriptMessages.size === 0) {
+            session.source.transaction(() => {
+              session.source.reconcile([], null);
+              session.source.setAvailability(true, true);
+            });
+          }
+
+          if (metadataChanged) {
+            this.#publishMetadata(session);
+          }
+        } while (session.resyncRequested);
+      } finally {
+        session.syncingTranscriptPromise = undefined;
+        session.syncingTranscript = false;
+      }
+    })();
+    session.syncingTranscript = true;
+    session.syncingTranscriptPromise = run;
+    await run;
   }
 
-  #didTailEntryContentChange(prev: readonly RemoteSessionEntry[], next: readonly RemoteSessionEntry[]): boolean {
-    if (prev.length === 0 || next.length === 0) return prev.length !== next.length;
-    const a = prev.at(-1)!;
-    const b = next.at(-1)!;
-    if (a.entryId !== b.entryId) return true;
-    return JSON.stringify(a.data) !== JSON.stringify(b.data);
+  /**
+   * Preserves existing immutable entry object references across polls (ADR-0035 §2)
+   * so `RecoverableSessionSource.reconcile` skips O(N) fingerprinting on unchanged
+   * prefixes while still detecting edits anywhere in the entry list.
+   */
+  #mergeCanonicalEntries(
+    prev: readonly RemoteSessionEntry[],
+    next: readonly RemoteSessionEntry[],
+  ): { entries: RemoteSessionEntry[]; changed: boolean } {
+    let changed = prev.length !== next.length;
+    const merged: RemoteSessionEntry[] = new Array(next.length);
+    for (let i = 0; i < next.length; i++) {
+      const incoming = next[i]!;
+      const existing = prev[i];
+      if (
+        existing !== undefined &&
+        existing.entryId === incoming.entryId &&
+        existing.parentId === incoming.parentId &&
+        existing.type === incoming.type &&
+        existing.timestamp === incoming.timestamp &&
+        JSON.stringify(existing.data) === JSON.stringify(incoming.data)
+      ) {
+        merged[i] = existing;
+      } else {
+        merged[i] = incoming;
+        changed = true;
+      }
+    }
+    return { entries: changed ? merged : (prev as RemoteSessionEntry[]), changed };
   }
 
   async #readToolContent(owner: string, input: ToolContentReadRequest, signal?: AbortSignal): Promise<ToolContentPage> {

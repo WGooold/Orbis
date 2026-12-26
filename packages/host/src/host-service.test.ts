@@ -4978,6 +4978,169 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     }
   });
 
+  // Regression: generalized AgentBackend.conversationSource allows non-Codex runtimes (e.g. AgyDesktopRuntime)
+  // to recover via verified preview baseline after 65+ genuine sourceEpoch rotations instead of returning
+  // permanent session_sync_model_rejected ("电脑端未能完成请求，请重试").
+  it("recovers an AgyDesktopRuntime session after 65 sourceEpoch rotations via verified preview baseline", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-agy-epoch-cap-"));
+    relay = await startRelayLocal(stateDir);
+    const configDir = join(stateDir, "gemini-config");
+    const dataDir = join(stateDir, "antigravity");
+    const workspaceDir = join(stateDir, "workspace");
+    const convId = "1732bcf8-3b4b-4699-9db8-a4ef7fd23b4c";
+    const sessionId = `agy-desktop:${convId}`;
+    const logsDir = join(dataDir, "brain", convId, ".system_generated", "logs");
+    const transcriptPath = join(logsDir, "transcript_full.jsonl");
+    await mkdir(logsDir, { recursive: true });
+    await mkdir(workspaceDir, { recursive: true });
+    const paths = resolveAgyDesktopPaths({ geminiConfigDir: configDir, antigravityDataDir: dataDir });
+    const { installOrUpdateAgyDesktopPlugin } = await import("./agy-desktop-plugin.js");
+    await installOrUpdateAgyDesktopPlugin(paths);
+
+    const writeTranscript = async (version: number, extraLine?: string) => {
+      const lines = [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", status: "DONE", created_at: "2026-12-26T15:51:15Z", content: "<USER_REQUEST>\n修复云纹分支\n</USER_REQUEST>" }),
+        JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-12-26T15:51:16Z", content: `verified version ${version}` }),
+        ...(extraLine ? [extraLine] : []),
+      ];
+      await writeFile(transcriptPath, lines.join("\n") + "\n", "utf8");
+    };
+    await writeTranscript(0);
+
+    const agyDesktop = new AgyDesktopRuntime({
+      stateDir: join(stateDir, "agy-state"),
+      paths,
+      transcriptPollMs: 60_000,
+      detectInstall: async () => ({ installed: true, appPath: "/Applications/Antigravity.app", dataDirExists: true }),
+      isProcessRunning: async () => true,
+      launchApp: async () => {},
+    });
+    await agyDesktop.start();
+    host = await HostService.create({
+      relayUrl: relay.url,
+      ...relayBusinessHostOptions(relay.url),
+      credential: "runtime-secret",
+      adminToken: "owner-secret",
+      stateDir,
+      sessionsRoot: join(stateDir, "pi-sessions"),
+      reconnect: false,
+      lan: false,
+      agyDesktopRuntime: agyDesktop,
+    });
+    try {
+      await host.start();
+      const endpoint = JSON.parse(await readFile(paths.endpointFile, "utf8")) as { url: string; token: string };
+      const postHook = async (hookEventName: string) => {
+        const res = await fetch(`${endpoint.url}/v1/hook`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${endpoint.token}`, "content-type": "application/json" },
+          body: JSON.stringify({ hookEventName, conversationId: convId, workspacePaths: [workspaceDir], transcriptPath }),
+        });
+        expect(res.status).toBe(200);
+      };
+
+      const opened = await host.openPairingWindow();
+      const connected = await TestDevice.connect({
+        relayUrl: await relayBusinessDeviceURL(relay.url),
+        relayHttpBase: relay.url.replace(/^ws/u, "http"),
+        qrText: encodePairingQrText(opened.payload),
+        deviceName: "AgyEpochCapPhone",
+      });
+      device = connected.device;
+      const pskRoot = await device.pair(connected.payload);
+      await device.openChannel("relay", pskRoot, opened.payload.hostId, opened.payload.hostId);
+      const waitReady = async () => {
+        for (let i = 0; i < 60; i++) {
+          const msg = await device!.receiveMessage() as { type?: string };
+          if (msg.type === "device.ready") return;
+        }
+        throw new Error("Missing device.ready");
+      };
+      await waitReady();
+      device.sendData(JSON.stringify({
+        type: "device.features",
+        protocolVersion: PROTOCOL_VERSION,
+        features: [DEVICE_FEATURE_AGY_DESKTOP],
+      }));
+
+      await postHook("PreInvocation");
+      await postHook("PostInvocation");
+
+      const receive = async <Event extends RuntimeEvent>(label: string, matches: (event: RuntimeEvent) => event is Event): Promise<Event> => {
+        const deadline = Date.now() + 3_000;
+        for (let index = 0; index < 120; index++) {
+          const incoming = await device!.nextIncoming(Math.max(1, deadline - Date.now()))
+            .catch(cause => { throw new Error(`No AGY Desktop session event: ${label}`, { cause }); });
+          if (!("payload" in incoming)) throw new Error("Expected a secured AGY Desktop session event");
+          const message = JSON.parse(incoming.payload.toString()) as { type: string; runtimeId?: string; event?: RuntimeEvent };
+          if (message.type === "protocol.error") throw new Error(JSON.stringify(message));
+          if (message.runtimeId === sessionId && message.event && matches(message.event)) return message.event;
+        }
+        throw new Error(`No AGY Desktop session event: ${label}`);
+      };
+      type Snapshot = Extract<RuntimeEvent, { type: "session.snapshot" }>;
+      type Patch = Extract<RuntimeEvent, { type: "session.patch" }>;
+      const boundaryAfter = (priorEpoch: string) => receive("unverified source boundary", (event): event is Patch =>
+        event.type === "session.patch" && !event.source.ready && event.source.epoch !== priorEpoch);
+      const load = async (id: string, range: "preview" | "history") => {
+        device!.sendCommand(sessionId, id, {
+          type: "session.sync",
+          sessionId,
+          syncId: id,
+          range,
+          maxEntries: 1,
+          ...(range === "history" ? { beforeEntryId: "agy-desktop-entry:s1:a:0", targetLeafId: "agy-desktop-entry:s1:a:0" } : {}),
+        });
+        const reply = await receive(id, (event): event is Snapshot => event.type === "session.snapshot" && event.syncId === id);
+        device!.sendCommand(sessionId, `${id}-ack`, { type: "session.snapshot.ack", syncId: id, result: "applied" });
+        return reply;
+      };
+
+      let previous = await load("agy-preview-0", "preview");
+      expect(previous).toMatchObject({ selection: "snapshot", entries: [{ entryId: "agy-desktop-entry:s1:a:0" }] });
+
+      // Force 65 genuine canonical rewrites (exceeding maxRetiredEpochsPerEntry = 64).
+      for (let version = 1; version <= 65; version++) {
+        const priorEpoch = previous.source!.epoch;
+        await writeTranscript(version);
+        await postHook("PostInvocation");
+        await boundaryAfter(priorEpoch);
+        previous = await load(`agy-preview-${version}`, "preview");
+        expect(previous).toMatchObject({
+          source: { ready: true },
+          hasOlder: true,
+          entries: [{ entryId: "agy-desktop-entry:s1:a:0", data: { message: { content: [{ text: `verified version ${version}` }] } } }],
+        });
+        expect(previous.source!.epoch).not.toBe(priorEpoch);
+      }
+
+      // Confirm history paging and subsequent live incremental appends both work after rolling past the 64-epoch cap.
+      expect(host.readDiagnostics({ category: "recovery", sessionId }).records).toEqual(expect.arrayContaining([
+        expect.objectContaining({ detail: expect.objectContaining({ reason: "registry_source_epoch_limit:history" }) }),
+      ]));
+      const history = await load("agy-after-cap-history", "history");
+      expect(history).toMatchObject({
+        range: "history",
+        source: { epoch: previous.source!.epoch, ready: true },
+        entries: [{ entryId: "agy-desktop-entry:s0:u" }],
+      });
+
+      await writeTranscript(
+        65,
+        JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-12-26T15:52:00Z", content: "post-cap append" }),
+      );
+      await postHook("PostInvocation");
+      const appended = await receive("post-cap patch", (event): event is Patch =>
+        event.type === "session.patch" && event.head.leafId === "agy-desktop-entry:s2:a:0");
+      expect(appended).toMatchObject({
+        source: { epoch: previous.source!.epoch, ready: true },
+        entries: [{ entryId: "agy-desktop-entry:s2:a:0", parentId: "agy-desktop-entry:s1:a:0" }],
+      });
+    } finally {
+      await agyDesktop.stop();
+    }
+  }, 20_000);
+
   // S51 / SC73: the durable snapshot precedes native create; lost receipts and
   // failed configuration recover the same native identity without a second start.
   it.each(["codex", "codexDesktop"] as const)("recovers configured %s launch by exact identity after a lost receipt and configuration refusal", async kind => {

@@ -369,7 +369,7 @@ export class RecoverableSessionSource {
       }
       if (corrected || removed || (this.#head !== null && ancestor !== this.#head)) {
         this.#epoch = randomUUID();
-        this.#seq = 0;
+        this.#seq = 1;
         // A ready patch cannot establish a new cache epoch. Publish unknown before recovery.
         const ready = this.#ready;
         this.#ready = false;
@@ -378,7 +378,6 @@ export class RecoverableSessionSource {
         this.#publish({ type: "session.patch", sessionId: this.#sessionId, source: { epoch: this.#epoch, seq: 1, ready: false },
           baseSeq: 0, seq: 1, checkpointId: `${this.#epoch}:1`, head: { leafId: null },
           headCompleteness: "unknown", live: handshakeLive });
-        this.#seq = 1;
         this.#ready = ready;
         this.#dirty = true;
       }

@@ -37,6 +37,12 @@ export interface AgyDesktopToolRecord {
 
 export interface AgyDesktopProjectedTranscript {
   readonly entries: RemoteSessionEntry[];
+  /**
+   * Unsettled trailing tool calls / in-progress planner output kept in `live.messages`
+   * until their paired `GENERIC` result step arrives (or the turn settles), so canonical
+   * entries remain strictly append-only and never churn `sourceEpoch`.
+   */
+  readonly liveMessages: ChatMessage[];
   readonly tools: Map<string, AgyDesktopToolRecord>;
   readonly model?: RuntimeModelInfo | undefined;
   readonly contextUsage?: RuntimeContextUsage | undefined;
@@ -306,6 +312,7 @@ export function projectAgyDesktopTranscriptText(options: {
   sessionId: string;
   hostId: string;
   toolContentReadable: boolean;
+  holdPendingTools?: boolean | undefined;
   reconcileUserMessage?: ReconcileUserMessageHook | undefined;
 }): AgyDesktopProjectedTranscript {
   const stepMap = new Map<number, ParsedTranscriptStep>();
@@ -361,11 +368,21 @@ export function projectAgyDesktopTranscriptText(options: {
   }
 
   const entries: RemoteSessionEntry[] = [];
+  const liveMessages: ChatMessage[] = [];
   const tools = new Map<string, AgyDesktopToolRecord>();
   let latestModel: RuntimeModelInfo | undefined;
   let latestContextUsage: RuntimeContextUsage | undefined;
   let derivedTitle: string | undefined;
   let toolOrder = 0;
+
+  let lastBoundaryStepPos = -1;
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    const t = ordered[i]!.type;
+    if (t === "PLANNER_RESPONSE" || t === "USER_INPUT") {
+      lastBoundaryStepPos = i;
+      break;
+    }
+  }
 
   const pushEntry = (entryId: string, message: ChatMessage) => {
     entries.push({
@@ -377,7 +394,8 @@ export function projectAgyDesktopTranscriptText(options: {
     });
   };
 
-  for (const step of ordered) {
+  for (let stepPos = 0; stepPos < ordered.length; stepPos++) {
+    const step = ordered[stepPos]!;
     const ts = step.createdAtMs;
 
     if (step.type === "USER_INPUT") {
@@ -405,6 +423,10 @@ export function projectAgyDesktopTranscriptText(options: {
     }
 
     if (step.type === "PLANNER_RESPONSE") {
+      const isTrailingActiveStep = options.holdPendingTools === true && stepPos === lastBoundaryStepPos;
+      const stepInProgress = isTrailingActiveStep && step.status === "RUNNING";
+      let hasPendingTool = stepInProgress;
+
       if (typeof step.raw.model === "string" && step.raw.model.trim()) {
         latestModel = formatModelDisplayName(step.raw.model);
       }
@@ -428,12 +450,14 @@ export function projectAgyDesktopTranscriptText(options: {
         segments.forEach((seg, segIdx) => {
           const entryId = `agy-desktop-entry:s${step.stepIndex}:th:${segIdx}`;
           const messageId = `agy-desktop-msg:s${step.stepIndex}:th:${segIdx}`;
-          pushEntry(entryId, {
+          const message: ChatMessage = {
             messageId,
             role: "assistant",
             content: [{ type: "thinking", text: seg }],
             timestamp: ts,
-          });
+          };
+          if (stepInProgress) liveMessages.push(message);
+          else pushEntry(entryId, message);
         });
       }
 
@@ -455,10 +479,11 @@ export function projectAgyDesktopTranscriptText(options: {
         const inputSummary = summarizeToolInput(toolName, normalizedArgs);
 
         const genericResult = pairedGenericByCallKey.get(`${step.stepIndex}:${callIdx}`);
+        const deferToLive = stepInProgress || (isTrailingActiveStep && genericResult === undefined);
+        if (deferToLive) hasPendingTool = true;
+
         const phase: ToolSummary["phase"] = !genericResult
-          ? step.status === "RUNNING"
-            ? "running"
-            : "running"
+          ? "running"
           : genericResult.status === "RUNNING"
             ? "running"
             : genericResult.status === "CANCELLED"
@@ -506,7 +531,7 @@ export function projectAgyDesktopTranscriptText(options: {
           toolName,
           phase,
           order: currentOrder,
-          entryId,
+          ...(deferToLive ? {} : { entryId }),
           messageId: toolCallId,
           ...(isError !== undefined ? { isError } : {}),
           ...(inputSummary ? { inputSummary } : {}),
@@ -527,7 +552,7 @@ export function projectAgyDesktopTranscriptText(options: {
           summary,
         });
 
-        pushEntry(entryId, {
+        const message: ChatMessage = {
           messageId: toolCallId,
           role: "tool",
           toolCallId,
@@ -536,7 +561,9 @@ export function projectAgyDesktopTranscriptText(options: {
           content: [],
           toolSummary: summary,
           timestamp: genericResult?.createdAtMs || ts,
-        });
+        };
+        if (deferToLive) liveMessages.push(message);
+        else pushEntry(entryId, message);
       }
 
       // 3. Assistant visible reply text
@@ -546,12 +573,14 @@ export function projectAgyDesktopTranscriptText(options: {
         segments.forEach((seg, segIdx) => {
           const entryId = `agy-desktop-entry:s${step.stepIndex}:a:${segIdx}`;
           const messageId = `agy-desktop-msg:s${step.stepIndex}:a:${segIdx}`;
-          pushEntry(entryId, {
+          const message: ChatMessage = {
             messageId,
             role: "assistant",
             content: [{ type: "text", text: seg }],
             timestamp: ts,
-          });
+          };
+          if (hasPendingTool) liveMessages.push(message);
+          else pushEntry(entryId, message);
         });
       }
     }
@@ -560,6 +589,7 @@ export function projectAgyDesktopTranscriptText(options: {
   const last = ordered.at(-1);
   return {
     entries,
+    liveMessages,
     tools,
     ...(latestModel ? { model: latestModel } : {}),
     ...(latestContextUsage ? { contextUsage: latestContextUsage } : {}),
@@ -575,6 +605,7 @@ export async function readAndProjectAgyDesktopTranscript(options: {
   sessionId: string;
   hostId: string;
   toolContentReadable: boolean;
+  holdPendingTools?: boolean | undefined;
   explicitTranscriptPath?: string | undefined;
   reconcileUserMessage?: ReconcileUserMessageHook | undefined;
 }): Promise<AgyDesktopProjectedTranscript> {
@@ -586,6 +617,7 @@ export async function readAndProjectAgyDesktopTranscript(options: {
   if (!transcriptPath) {
     return {
       entries: [],
+      liveMessages: [],
       tools: new Map(),
       maxStepIndex: -1,
     };
@@ -596,6 +628,7 @@ export async function readAndProjectAgyDesktopTranscript(options: {
     sessionId: options.sessionId,
     hostId: options.hostId,
     toolContentReadable: options.toolContentReadable,
+    holdPendingTools: options.holdPendingTools,
     reconcileUserMessage: options.reconcileUserMessage,
   });
 }

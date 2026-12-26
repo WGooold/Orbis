@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { KimiInteractions } from "./kimi-interactions.js";
 import { KimiInput, KimiPromptJournal } from "./kimi-input.js";
 import WebSocket from "ws";
-import type { AgentKey, AgentSessionSummary, RemoteSessionEntry, RuntimeCommand, RuntimeEvent, RuntimeMetadata, SessionConfigurationCatalog } from "@orbis/protocol";
+import type { AgentKey, AgentSessionSummary, RemoteSessionEntry, RuntimeCommand, RuntimeEvent, RuntimeMetadata, SessionConfigurationCatalog, SessionSourceEpoch } from "@orbis/protocol";
 import { ToolActivityProducer, ToolContentReadError, type ToolContentReader, type ToolContentStore } from "@orbis/runtime-bridge";
 import { KimiConversation, kimiObject, type KimiFrame } from "./kimi-conversation.js";
 import type { AgentBackend, AgentActivateTarget, AgentActivateContext, BackendActivation, CommandDispatch, NativeRunningSession } from "./agent-backend.js";
@@ -227,6 +227,12 @@ export class KimiRuntime implements AgentBackend {
   }
   isReady(): boolean { return this.#connection?.socket.readyState === WebSocket.OPEN; }
   ownsRuntime(id: string): boolean { return this.#active.has(id); }
+  conversationSource(runtimeId: string, sessionId: string): SessionSourceEpoch | undefined {
+    if (!this.isReady()) return undefined;
+    const item = this.#active.get(runtimeId);
+    if (!item || item.closing || item.id !== sessionId) return undefined;
+    return item.conversation?.sourceVersion;
+  }
   directoryEntries(): RuntimeMetadata[] { return [...this.#active.values()].filter(item => item.subscribed).map(item => this.#metadata(item)); }
   #metadata(item: Active): RuntimeMetadata {
     const model = item.native.agent_config.model;

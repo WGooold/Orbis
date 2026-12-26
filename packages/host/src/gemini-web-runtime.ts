@@ -22,6 +22,7 @@ import {
   type ToolContentLocator,
   type ToolContentPage,
   type ToolContentReadRequest,
+  type SessionSourceEpoch,
   type ToolSummary,
 } from "@orbis/protocol";
 import { ToolContentReadError, type ToolContentReader, type ToolContentStore } from "@orbis/runtime-bridge";
@@ -424,6 +425,11 @@ export class GeminiWebRuntime implements AgentBackend {
   isReady(): boolean { return this.#started && !this.#stopping; }
   canLaunch(): boolean { return this.isReady(); }
   ownsRuntime(runtimeId: string): boolean { return this.#active.has(runtimeId); }
+  conversationSource(runtimeId: string, sessionId: string): SessionSourceEpoch | undefined {
+    if (!this.isReady()) return undefined;
+    const active = this.#active.get(runtimeId);
+    return active && active.session.sessionId === sessionId ? active.source.published().version : undefined;
+  }
   directoryEntries(): RuntimeMetadata[] {
     if (!this.isReady()) return [];
     return [...this.#active.values()].map(active => this.#metadata(active));

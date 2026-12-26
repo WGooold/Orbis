@@ -10,7 +10,7 @@ import {
   type AgentTaskInventory, type AgentDeliveryItem, type AgentSessionSummary, type ChatMessage, type InteractionRequest, type RemoteSessionEntry,
   type RuntimeCapabilities, type RuntimeCommand, type RuntimeEvent, type RuntimeMetadata,
   type ToolContentLocator,
-  type SessionConfigurationCatalog, type SessionConfigurationValues,
+  type SessionConfigurationCatalog, type SessionConfigurationValues, type SessionSourceEpoch,
   type TurnConfiguration,
 } from "@orbis/protocol";
 import type { AgentActivateTarget, AgentActivateContext, AgentBackend, BackendActivation, CommandDispatch } from "./agent-backend.js";
@@ -363,6 +363,11 @@ export class DshWebRuntime implements AgentBackend {
     if (codes.has("dsh.recovery") && !session.following) this.#discovery.retry();
   }
   ownsRuntime(runtimeId: string): boolean { return this.#sessions.has(runtimeId); }
+  conversationSource(runtimeId: string, sessionId: string): SessionSourceEpoch | undefined {
+    const session = this.#sessions.get(runtimeId);
+    return this.#ready && session && !session.closing && this.#publicId(session.id) === sessionId
+      ? session.source.published().version : undefined;
+  }
   async readSessionEntry(runtimeId: string, sessionId: string, entryId: string): Promise<RemoteSessionEntry | undefined> {
     const session = this.#sessions.get(runtimeId);
     return session && !session.closing && this.#publicId(session.id) === sessionId

@@ -18,7 +18,7 @@ import type { WorkerSelection, WorkerBinding } from "./bot-worker-selection.js";
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { basename, isAbsolute, join } from "node:path";
-import type { AgentKind, AgentSessionSummary, RemoteSessionEntry, RuntimeCommand, RuntimeEvent, RuntimeMetadata, SpawnMode, SessionConfigurationCatalog, SessionConfigurationValues } from "@orbis/protocol";
+import type { AgentKind, AgentSessionSummary, RemoteSessionEntry, RuntimeCommand, RuntimeEvent, RuntimeMetadata, SpawnMode, SessionConfigurationCatalog, SessionConfigurationValues, SessionSourceEpoch } from "@orbis/protocol";
 import { ToolContentReadError, type ToolContentReader, type ToolContentStore } from "@orbis/runtime-bridge";
 
 import { ActivationError, type SessionSpawner } from "./spawner.js";
@@ -99,6 +99,8 @@ export interface AgentBackend {
   mcpAlways?(runtimeId: string, requestId: string): import("./codex-interactions.js").CodexMcpAlways | undefined;
   /** 该 runtimeId 是否归本后端（命令路由的归属判定，一次命中）。 */
   ownsRuntime(runtimeId: string): boolean;
+  /** Host-local authority check; never inferred from the snapshot's own source fields. */
+  conversationSource?(runtimeId: string, sessionId: string): SessionSourceEpoch | undefined;
   /** Reconcile a backend-owned notification inventory without issuing a chat command. */
   syncNotifications?(runtimeId: string): void;
   /** 本后端名下的会话目录（§7.5）。失败抛错，由上层聚合（单后端失败不拖垮整个列表）。 */
@@ -377,6 +379,10 @@ export class ClaudeBackend implements AgentBackend {
   }
 
   ownsRuntime(runtimeId: string): boolean { return runtimeId.startsWith("claude:") && this.#options.runtimeIds().includes(runtimeId); }
+
+  conversationSource(runtimeId: string, sessionId: string): SessionSourceEpoch | undefined {
+    return this.ownsRuntime(runtimeId) ? this.#options.modsBridge.conversationSource(runtimeId, sessionId) : undefined;
+  }
 
   async catalog(archived = false): Promise<AgentSessionSummary[]> {
     const catalog = this.#options.catalog;

@@ -15,6 +15,7 @@ import {
   type RemoteContent,
   type RuntimeCommandStatus,
   type RuntimeSlashCommand,
+  type SessionSourceEpoch,
   type ToolContentPage,
   type ToolContentReadRequest,
 } from "@orbis/protocol";
@@ -429,6 +430,12 @@ export class ClaudeModsBridge {
     if (!session || session.runtime.sessionId !== sessionId) return undefined;
     await session.history.refresh();
     return this.#sessions.get(runtimeId) === session ? session.history.source.entry(entryId) : undefined;
+  }
+
+  conversationSource(runtimeId: string, sessionId: string): SessionSourceEpoch | undefined {
+    const session = this.#sessions.get(runtimeId);
+    if (!session || session.closing !== undefined || session.runtime.sessionId !== sessionId) return undefined;
+    return session.history.source.published().version;
   }
 
   sendCommand(runtimeId: string, commandId: string, command: ClaudeModsCommand): ClaudeModsCommandResult {

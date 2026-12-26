@@ -4,7 +4,7 @@ import { stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import {
   RecoverableSessionSource, SessionSyncPreparer, RUNTIME_CLOSE_CAPABILITY, WIRE_LIVE_LIMIT_BYTES, createToolSummary, type AgentSessionSummary, type ChatMessage,
-  type RemoteSessionEntry, type RuntimeCommand, type RuntimeEvent, type RuntimeMetadata, type ToolSummary,
+  type RemoteSessionEntry, type RuntimeCommand, type RuntimeEvent, type RuntimeMetadata, type SessionSourceEpoch, type ToolSummary,
 } from "@orbis/protocol";
 import { AcpResponseError, AcpUnconfirmedError, record, type AcpRequest, type JsonObject } from "./acp-client.js";
 import type { AgentActivateContext, AgentActivateTarget, AgentBackend, BackendActivation, CommandDispatch } from "./agent-backend.js";
@@ -217,6 +217,12 @@ export class AgyRuntime implements AgentBackend {
   ownsRuntime(id: string): boolean {
     const session = this.#active.get(id);
     return session !== undefined && !session.managed;
+  }
+  conversationSource(runtimeId: string, sessionId: string): SessionSourceEpoch | undefined {
+    if (!this.isReady()) return undefined;
+    const session = this.#active.get(runtimeId);
+    if (!session || session.managed || session.closing || session.row.sessionId !== sessionId) return undefined;
+    return session.source.published().version;
   }
   setEventSink(sink: (event: RuntimeEvent, runtimeId: string) => void): void { this.#sink = sink; }
 
