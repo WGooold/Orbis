@@ -1,10 +1,15 @@
 import { AgyRuntime } from "./agy-runtime.js";
+import { AgyDesktopRuntime } from "./agy-desktop-runtime.js";
+import { readAgyConversationAnnotation } from "./agy-desktop-catalog.js";
+import { installOrUpdateAgyDesktopPlugin, resolveAgyDesktopPaths } from "./agy-desktop-plugin.js";
 import type { AcpConnection } from "./acp-client.js";
 import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createModels, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
@@ -20,6 +25,8 @@ import {
 } from "@orbis/e2e";
 import {
   DEVICE_FEATURE_AGY,
+  DEVICE_FEATURE_AGY_DESKTOP,
+  DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE,
   DEVICE_FEATURE_MESSAGE_RENDER,
   DEVICE_FEATURE_OPENCODE,
   EnvelopeReassembler,
@@ -731,6 +738,199 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     } finally {
       write.mockRestore();
       attach.mockRestore();
+      bot.dispose();
+    }
+  });
+
+  // BOT-ARCHIVE-02: Orbis Bot archives/restores offline AgyDesktop sessions, reads archived transcripts,
+  // broadcasts session.archive.changed to negotiated phones, and skips Desktop-busy / open / out-of-scope rows.
+  it("archives, restores, and reads agyDesktop sessions via Orbis Bot while blocking busy or out-of-scope conversations", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-bot-agydesktop-archive-"));
+    tempDirs.push(root);
+    const stateDir = join(root, "host");
+    const cwd = join(root, "project");
+    const outside = join(root, "outside");
+    const configDir = join(root, "gemini-config");
+    const dataDir = join(root, "antigravity");
+    await Promise.all([
+      mkdir(stateDir, { recursive: true }),
+      mkdir(cwd, { recursive: true }),
+      mkdir(outside, { recursive: true }),
+      mkdir(join(dataDir, "annotations"), { recursive: true }),
+    ]);
+
+    const convIdle = "aaaaaaaa-1111-4111-8111-111111111111";
+    const convOpen = "bbbbbbbb-2222-4222-8222-222222222222";
+    const convDesktopBusy = "cccccccc-3333-4333-8333-333333333333";
+    const convOutside = "dddddddd-4444-4444-8444-444444444444";
+
+    const db = new DatabaseSync(join(dataDir, "conversation_summaries.db"));
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        step_count INTEGER,
+        last_modified_time TEXT,
+        workspace_uris TEXT,
+        status TEXT,
+        source TEXT,
+        project_id TEXT,
+        parent_conversation_id TEXT,
+        nesting_depth INTEGER,
+        not_fully_idle INTEGER,
+        killed INTEGER,
+        last_user_input_time TEXT
+      );
+    `);
+    const ins = db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    const wsIn = JSON.stringify([pathToFileURL(cwd).href]);
+    const wsOut = JSON.stringify([pathToFileURL(outside).href]);
+    ins.run(convIdle, "Agy Idle Task", "", 4, "2026-12-26T12:00:00Z", wsIn, "CASCADE_RUN_STATUS_IDLE", "", "", "", 0, 0, 0, "2026-12-26T11:55:00Z");
+    ins.run(convOpen, "Agy Open View", "", 2, "2026-12-26T12:01:00Z", wsIn, "CASCADE_RUN_STATUS_IDLE", "", "", "", 0, 0, 0, "2026-12-26T11:56:00Z");
+    ins.run(convDesktopBusy, "Agy Desktop Running", "", 2, "2026-12-26T12:02:00Z", wsIn, "CASCADE_RUN_STATUS_RUNNING", "", "", "", 0, 1, 0, "2026-12-26T11:57:00Z");
+    ins.run(convOutside, "Agy Outside Scope", "", 2, "2026-12-26T12:03:00Z", wsOut, "CASCADE_RUN_STATUS_IDLE", "", "", "", 0, 0, 0, "2026-12-26T11:58:00Z");
+    db.close();
+
+    for (const [cid, q, a] of [
+      [convIdle, "桌面任务请求", "桌面任务回复"],
+      [convOutside, "越界机密请求", "越界机密回复"],
+    ] as const) {
+      const logDir = join(dataDir, "brain", cid, ".system_generated", "logs");
+      await mkdir(logDir, { recursive: true });
+      await writeFile(
+        join(logDir, "transcript_full.jsonl"),
+        [
+          JSON.stringify({ step_index: 0, type: "USER_INPUT", status: "DONE", created_at: "2026-12-26T11:55:00Z", content: q }),
+          JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-12-26T11:55:10Z", content: a }),
+        ].join("\n") + "\n",
+      );
+    }
+
+    const paths = resolveAgyDesktopPaths({ geminiConfigDir: configDir, antigravityDataDir: dataDir });
+    await installOrUpdateAgyDesktopPlugin(paths);
+    const agyDesktop = new AgyDesktopRuntime({
+      stateDir,
+      paths,
+      detectInstall: async () => ({ installed: true, appPath: "/Applications/Antigravity.app", dataDirExists: true }),
+      isProcessRunning: async () => true,
+      launchApp: async () => {},
+    });
+    await agyDesktop.start();
+
+    const { faux, resolver } = makeFauxResolver();
+    const bot = new BotManager(stateDir, { modelResolver: resolver });
+    await bot.configure({ projectDirs: [cwd] });
+    const identity = await loadOrCreateHostIdentity({ dir: stateDir });
+    const psk = randomBytes(32);
+    await saveDeviceStore(stateDir, {
+      version: 1,
+      devices: [{
+        deviceId: "agy-archive-phone",
+        devicePub: toBase64Url(generateX25519KeyPair().publicRaw),
+        pskRoot: toBase64Url(psk),
+        label: "Phone",
+        createdAt: 1,
+        revoked: false,
+      }],
+    });
+    activeHost = await HostService.create({
+      relayUrl: "ws://127.0.0.1:9",
+      credential: "c",
+      stateDir,
+      agyDesktopRuntime: agyDesktop,
+      openClaw: false,
+      loopback: false,
+      lan: false,
+      reconnect: false,
+      botManager: bot,
+    });
+    await activeHost.start();
+
+    const phone = new MemoryPhone("agy-archive-phone", identity.hostId, psk);
+    await phone.openHandshake();
+    await phone.waitFor(m => m.type === "device.ready");
+    phone.send({
+      type: "device.features",
+      features: [DEVICE_FEATURE_AGY_DESKTOP, DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE],
+    });
+    await phone.waitFor(
+      m => m.type === "device.ready" && Array.isArray(m.deviceFeatures) && m.deviceFeatures.includes(DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE),
+    );
+
+    // Open convOpen so it is online in AgyDesktopRuntime and protected from silent Bot archiving.
+    await agyDesktop.activate({ type: "resume", sessionId: `agy-desktop:${convOpen}` });
+
+    const invoke = async (name: string, args: Parameters<typeof fauxToolCall>[1]) => {
+      let result: unknown;
+      faux.setResponses([fauxAssistantMessage([fauxToolCall(name, args)]), context => {
+        const last = context.messages.at(-1);
+        if (last?.role === "toolResult" && last.content[0]?.type === "text") result = JSON.parse(last.content[0].text);
+        return fauxAssistantMessage([fauxText("ok")]);
+      }]);
+      await bot.open({ prompt: name });
+      await vi.waitFor(() => expect(result).toBeDefined(), { timeout: 4000 });
+      return result;
+    };
+
+    const agyTarget = (cid: string) => ({ agentKind: "agyDesktop", sessionId: `agy-desktop:${cid}` });
+    try {
+      // Out-of-scope agyDesktop conversation cannot be read or archived by Bot.
+      const blockedRead = await invoke("read_session", agyTarget(convOutside));
+      expect(blockedRead).toMatchObject({ error: expect.any(String) });
+      expect(JSON.stringify(blockedRead)).not.toContain("越界机密");
+
+      const archiveRes = await invoke("set_sessions_archived", {
+        archived: true,
+        sessions: [
+          agyTarget(convOutside),
+          agyTarget(convOpen),
+          agyTarget(convDesktopBusy),
+          agyTarget(convIdle),
+          agyTarget(convIdle),
+        ],
+      });
+      expect(archiveRes).toMatchObject({
+        results: [
+          { sessionId: `agy-desktop:${convOutside}`, status: "skipped" },
+          { sessionId: `agy-desktop:${convOpen}`, status: "skipped" },
+          { sessionId: `agy-desktop:${convDesktopBusy}`, status: "skipped" },
+          { sessionId: `agy-desktop:${convIdle}`, status: "changed" },
+          { sessionId: `agy-desktop:${convIdle}`, status: "unchanged" },
+        ],
+      });
+      expect(readAgyConversationAnnotation(dataDir, convIdle).archived).toBe(true);
+      expect(await phone.waitFor(m => m.type === "session.archive.changed")).toMatchObject({
+        sessionId: `agy-desktop:${convIdle}`,
+        agentKind: "agyDesktop",
+        archived: true,
+      });
+
+      // Bot can search and read the archived agyDesktop session.
+      expect(await invoke("search_history", { archived: true, agentKind: "agyDesktop" })).toMatchObject({
+        sessions: [expect.objectContaining({ sessionId: `agy-desktop:${convIdle}`, archived: true })],
+      });
+      expect(await invoke("read_session", agyTarget(convIdle))).toMatchObject({
+        session: { sessionId: `agy-desktop:${convIdle}`, agentKind: "agyDesktop", archived: true },
+        messages: [
+          { role: "user", text: "桌面任务请求" },
+          { role: "assistant", text: "桌面任务回复" },
+        ],
+      });
+
+      // Restore via Bot and confirm phone receives session.archive.changed(false).
+      expect(
+        await invoke("set_sessions_archived", { archived: false, sessions: [agyTarget(convIdle)] }),
+      ).toMatchObject({
+        results: [{ sessionId: `agy-desktop:${convIdle}`, status: "changed" }],
+      });
+      expect(readAgyConversationAnnotation(dataDir, convIdle).archived).toBe(false);
+      expect(await phone.waitFor(m => m.type === "session.archive.changed" && m.archived === false)).toMatchObject({
+        sessionId: `agy-desktop:${convIdle}`,
+        agentKind: "agyDesktop",
+      });
+    } finally {
+      await agyDesktop.stop();
       bot.dispose();
     }
   });

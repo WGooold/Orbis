@@ -361,6 +361,7 @@ final class OrbisStore: ObservableObject {
     var openClawNegotiated: Bool { activeConnection.openClawNegotiated }
     var agyNegotiated: Bool { activeConnection.agyNegotiated }
     var agyDesktopNegotiated: Bool { activeConnection.agyDesktopNegotiated }
+    var agyDesktopArchiveNegotiated: Bool { activeConnection.agyDesktopArchiveNegotiated }
     var geminiWebNegotiated: Bool { activeConnection.geminiWebNegotiated }
     func supportsSessionConfiguration(for agent: String) -> Bool { activeConnection.supportsSessionConfiguration(for: agent) }
     var sessionConfiguration: SessionConfigurationSnapshot? { activeConnection.sessionConfiguration }

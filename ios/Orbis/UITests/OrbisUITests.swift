@@ -6162,6 +6162,55 @@ final class OrbisUITests: XCTestCase {
         XCTAssertTrue(second.exists)
     }
 
+    func testDrawerAgyDesktopArchiveGatedByFeatureNegotiationAndSupportsRestore() {
+        // 1. Legacy v0.1.36 Host without `agent.agyDesktop.archive`: agyDesktop row (session-5) blocks archive.
+        let legacyApp = launch("drawer", arguments: [
+            "--preview-reduce-motion",
+            "--preview-drawer-layout",
+            "--preview-windows-drive-case",
+            "--preview-agy-desktop-legacy-no-archive",
+        ])
+        let legacyDeskRow = legacyApp.buttons["drawer-session-session-5"]
+        XCTAssertTrue(legacyDeskRow.waitForExistence(timeout: 8))
+        legacyDeskRow.press(forDuration: 0.8)
+        XCTAssertTrue(legacyApp.staticTexts["已选择 1 项"].waitForExistence(timeout: 3))
+        XCTAssertTrue(legacyApp.staticTexts["不支持归档"].exists)
+        XCTAssertFalse(legacyApp.buttons["归档选中会话"].isEnabled)
+        legacyApp.terminate()
+
+        // 2. Upgraded Host with `agent.agyDesktop.archive`: agy CLI (session-4) blocks archive, while agyDesktop (session-5) archives & restores.
+        let app = launch("drawer", arguments: [
+            "--preview-reduce-motion",
+            "--preview-drawer-layout",
+            "--preview-windows-drive-case",
+            "--preview-agy-desktop-archive",
+        ])
+        let agyCliRow = app.buttons["drawer-session-session-4"]
+        let agyDeskRow = app.buttons["drawer-session-session-5"]
+        XCTAssertTrue(agyDeskRow.waitForExistence(timeout: 8))
+        agyCliRow.press(forDuration: 0.8)
+        XCTAssertTrue(app.staticTexts["不支持归档"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["归档选中会话"].isEnabled)
+        agyDeskRow.tap()
+        XCTAssertTrue(app.staticTexts["已选择 2 项"].exists)
+        XCTAssertFalse(app.buttons["归档选中会话"].isEnabled)
+        agyCliRow.tap()
+        XCTAssertTrue(app.staticTexts["已选择 1 项"].exists)
+        XCTAssertTrue(app.buttons["归档选中会话"].isEnabled)
+        app.buttons["归档选中会话"].tap()
+        XCTAssertFalse(agyDeskRow.exists)
+
+        let archiveToggle = app.buttons["drawer-archive-toggle"]
+        archiveToggle.tap()
+        XCTAssertTrue(agyDeskRow.waitForExistence(timeout: 3))
+        agyDeskRow.press(forDuration: 0.8)
+        XCTAssertTrue(app.buttons["恢复选中会话"].isEnabled)
+        app.buttons["恢复选中会话"].tap()
+        XCTAssertTrue(app.staticTexts["没有已归档的会话"].waitForExistence(timeout: 3))
+        archiveToggle.tap()
+        XCTAssertTrue(agyDeskRow.waitForExistence(timeout: 3))
+    }
+
     func testDrawerSelectionClearsOnCancelSearchAndClose() {
         let app = launch("drawer", dark: true)
         let session = app.buttons["drawer-session-session-4"]

@@ -667,6 +667,7 @@ data class RemoteState(
     val openClawNegotiated: Boolean = false,
     val agyNegotiated: Boolean = false,
     val agyDesktopNegotiated: Boolean = false,
+    val agyDesktopArchiveNegotiated: Boolean = false,
     val geminiWebNegotiated: Boolean = false,
     val prefersAutoSessionSpawn: Boolean = false,
     val sessionConfiguration: SessionConfigurationState = SessionConfigurationState(),
@@ -2581,8 +2582,10 @@ class RelayReducer(
                 val openClawNegotiated = readyAdmitsOpenClaw(message)
                 val agyNegotiated = readyAdmitsAgy(message)
                 val agyDesktopNegotiated = readyAdmitsAgyDesktop(message)
+                val agyDesktopArchiveNegotiated = readyAdmitsAgyDesktopArchive(message)
                 val unifiedCodexHistory = readyAdmitsCodexHistory(message)
                 val projectionChanged = state.agyNegotiated != agyNegotiated || state.agyDesktopNegotiated != agyDesktopNegotiated ||
+                    state.agyDesktopArchiveNegotiated != agyDesktopArchiveNegotiated ||
                     state.geminiWebNegotiated != geminiWebNegotiated || state.openClawNegotiated != openClawNegotiated || state.unifiedCodexHistory != unifiedCodexHistory
                 // 「这台电脑支持哪些 agent」只有 Host 说得准。中继那条种子 device.ready 发的是
                 // 显式 `null`（它不知道装没装 codex）；任何一种"不知道"都保持原判（未知 = 不限制）。
@@ -2694,6 +2697,7 @@ class RelayReducer(
                     openClawNegotiated = openClawNegotiated,
                     agyNegotiated = agyNegotiated,
                     agyDesktopNegotiated = agyDesktopNegotiated,
+                    agyDesktopArchiveNegotiated = agyDesktopArchiveNegotiated,
                     geminiWebNegotiated = geminiWebNegotiated,
                     unifiedCodexHistory = unifiedCodexHistory,
                     runtimeCloseNegotiated = readyAdmitsRuntimeClose(message),

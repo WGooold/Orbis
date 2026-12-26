@@ -578,6 +578,7 @@ func deviceAgentFeatures(_ ready: [String: Any], includeExtensions: Bool = mobil
         "agent.opencode",
         agyFeature,
         agyDesktopFeature,
+        agyDesktopArchiveFeature,
         geminiWebFeature,
         "agent.enablement.v1",
         agentDialReviewFeature,
@@ -619,6 +620,13 @@ let agyDesktopFeature = "agent.agyDesktop"
 func readyAdmitsAgyDesktop(_ ready: [String: Any]) -> Bool {
     (ready["hostFeatures"] as? [String] ?? []).contains(agyDesktopFeature) &&
         (ready["deviceFeatures"] as? [String] ?? []).contains(agyDesktopFeature)
+}
+
+let agyDesktopArchiveFeature = "agent.agyDesktop.archive"
+func readyAdmitsAgyDesktopArchive(_ ready: [String: Any]) -> Bool {
+    readyAdmitsAgyDesktop(ready) &&
+        (ready["hostFeatures"] as? [String] ?? []).contains(agyDesktopArchiveFeature) &&
+        (ready["deviceFeatures"] as? [String] ?? []).contains(agyDesktopArchiveFeature)
 }
 
 let geminiWebFeature = "agent.geminiWeb"

@@ -368,7 +368,11 @@ struct SessionDrawerView: View, Equatable {
         guard store.connection == .secured else { return L10n.tr("连接电脑后可操作") }
         guard let kind = session.agentKind else { return L10n.tr("尚未获取会话类型") }
         if kind == "openclaw", !store.openClawNegotiated { return L10n.tr("连接电脑后可操作") }
-        guard kind != "hermes", kind != "agy", kind != "agyDesktop" else { return L10n.tr("不支持归档") }
+        if kind == "agyDesktop" || session.sessionId.hasPrefix("agy-desktop:") {
+            if !store.agyDesktopNegotiated { return L10n.tr("连接电脑后可操作") }
+            guard store.agyDesktopArchiveNegotiated else { return L10n.tr("不支持归档") }
+        }
+        guard kind != "hermes", kind != "agy", !session.sessionId.hasPrefix("agy:") else { return L10n.tr("不支持归档") }
         guard !store.isArchiving(session.sessionId) else { return L10n.tr("处理中…") }
         guard session.archived != true else { return nil }
         let runtimes = store.runtimes.filter { $0.directorySessionId == session.sessionId || $0.sessionId == session.sessionId }

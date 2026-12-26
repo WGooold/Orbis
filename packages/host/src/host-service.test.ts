@@ -46,6 +46,7 @@ import {
   DEVICE_FEATURE_MESSAGE_RENDER,
   DEVICE_FEATURE_AGY,
   DEVICE_FEATURE_AGY_DESKTOP,
+  DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE,
   DEVICE_FEATURE_COMPACT_BOOTSTRAP,
   DEVICE_FEATURE_CLAUDE_SEND_NOW,
   DEVICE_FEATURE_EXPLICIT_TUI,
@@ -8510,15 +8511,24 @@ describe("Windows 混合盘符工作区归一 (E2EE Relay + HostService)", () =>
 
     const ready = await until(m => m.type === "device.ready");
     const hostFeatures: string[] = Array.isArray(ready.hostFeatures) ? ready.hostFeatures : [];
+    expect(hostFeatures).toContain(DEVICE_FEATURE_AGY_DESKTOP);
+    expect(hostFeatures).toContain(DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE);
     phone.sendData(
       JSON.stringify({
         type: "device.features",
         protocolVersion: PROTOCOL_VERSION,
         features: [
           DEVICE_FEATURE_AGY_DESKTOP,
+          DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE,
           CODEX_UNIFIED_HISTORY,
         ].filter(f => hostFeatures.includes(f)),
       }),
+    );
+    const ackedReady = await until(
+      m => m.type === "device.ready" && Array.isArray(m.deviceFeatures) && m.deviceFeatures.includes(DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE),
+    );
+    expect(ackedReady.deviceFeatures).toEqual(
+      expect.arrayContaining([DEVICE_FEATURE_AGY_DESKTOP, DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE]),
     );
 
     // 1. Live online runtime reporting lowercase drive `d:\Projects\OrbisApp\` is stamped with uppercase `D:\Projects\OrbisApp`
@@ -8579,6 +8589,54 @@ describe("Windows 混合盘符工作区归一 (E2EE Relay + HostService)", () =>
     );
     const q2 = await until(m => m.requestId === "req-win-q2");
     expect(q2.page.sessions).toHaveLength(2);
+
+    // 5. E2EE `session.archive` archives & restores `agyDesktop` session and reflects immediately in `session.catalog.query`
+    const agyPublicId = listReply.sessions.find((s: any) => s.agentKind === "agyDesktop")!.sessionId as string;
+    phone.sendData(
+      JSON.stringify({
+        type: "session.archive",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-agy-archive",
+        agentKind: "agyDesktop",
+        sessionId: agyPublicId,
+        archived: true,
+      }),
+    );
+    expect(await until(m => m.type === "session.archive.changed" && m.requestId === "req-agy-archive")).toMatchObject({
+      agentKind: "agyDesktop",
+      sessionId: agyPublicId,
+      archived: true,
+    });
+
+    phone.sendData(
+      JSON.stringify({
+        type: "session.catalog.query",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-agy-archived-page",
+        format: "v1",
+        query: { text: "", agentKind: "agyDesktop", archived: true, provider: "all" },
+        cursor: null,
+        limit: 20,
+      }),
+    );
+    const archivedPage = await until(m => m.requestId === "req-agy-archived-page");
+    expect(archivedPage.page.sessions.map((s: any) => s.sessionId)).toEqual([agyPublicId]);
+
+    phone.sendData(
+      JSON.stringify({
+        type: "session.archive",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-agy-unarchive",
+        agentKind: "agyDesktop",
+        sessionId: agyPublicId,
+        archived: false,
+      }),
+    );
+    expect(await until(m => m.type === "session.archive.changed" && m.requestId === "req-agy-unarchive")).toMatchObject({
+      agentKind: "agyDesktop",
+      sessionId: agyPublicId,
+      archived: false,
+    });
   });
 });
 

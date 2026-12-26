@@ -97,6 +97,7 @@ import {
   DEVICE_FEATURE_OPENCODE,
   DEVICE_FEATURE_AGY,
   DEVICE_FEATURE_AGY_DESKTOP,
+  DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE,
   DEVICE_FEATURE_GEMINI_WEB,
   DEVICE_FEATURE_KIMI_CODE,
   DEVICE_FEATURE_KIMI_CODE_DESKTOP,
@@ -1717,6 +1718,11 @@ export class HostService {
     if (this.#toolContentStore) runtime.setToolContentStore(this.#toolContentStore, this.#identity.hostId);
     runtime.setEventSink((event, id) => { if (isCurrent() && this.#agyDesktop === runtime) this.#publishRuntimeEvent(id, event, runtime); });
     runtime.onCatalogChange = () => { if (isCurrent() && this.#agyDesktop === runtime) this.#invalidateCatalog(); };
+    runtime.onArchiveChange = (sessionId, archived) => {
+      if (!isCurrent() || this.#agyDesktop !== runtime) return;
+      this.#invalidateCatalog();
+      this.#publishSessionArchive(runtime, sessionId, archived);
+    };
     runtime.onMetadataChange = metadata => {
       if (!isCurrent() || this.#agyDesktop !== runtime) return;
       const { runtimeId, sessionId } = metadata;
@@ -3312,7 +3318,7 @@ export class HostService {
         DEVICE_FEATURE_HERMES,
         DEVICE_FEATURE_OPENCODE,
         ...(this.#options.createAgyRuntime ? [DEVICE_FEATURE_AGY] : []),
-        ...(this.#agyDesktopConfigured() ? [DEVICE_FEATURE_AGY_DESKTOP] : []),
+        ...(this.#agyDesktopConfigured() ? [DEVICE_FEATURE_AGY_DESKTOP, DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE] : []),
         ...(this.#geminiWebConfigured() ? [DEVICE_FEATURE_GEMINI_WEB] : []),
         DEVICE_FEATURE_COMPACT_BOOTSTRAP,
         "session.catalog.scope.v1",
@@ -3324,7 +3330,7 @@ export class HostService {
         ...(this.#kimi[KIMI_DESKTOP_KIND] || this.#options.createKimiCodeRuntime && this.#options.kimiCodeDesktopSupported === true ? [DEVICE_FEATURE_KIMI_CODE_DESKTOP] : []),
       ],
       sessionConfiguration: 1,
-      ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_GEMINI_WEB) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || features.has(HOST_FEATURE_SESSION_P2P) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && (features.has(HOST_FEATURE_BOT) || features.has(HOST_FEATURE_BOT_DISPATCH_POOL) || features.has(HOST_FEATURE_BOT_CONNECTORS) || features.has(HOST_FEATURE_BOT_SCHEDULES)))) ? { deviceFeatures: [...features] } : {}),
+      ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE) || features.has(DEVICE_FEATURE_GEMINI_WEB) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || features.has(HOST_FEATURE_SESSION_P2P) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && (features.has(HOST_FEATURE_BOT) || features.has(HOST_FEATURE_BOT_DISPATCH_POOL) || features.has(HOST_FEATURE_BOT_CONNECTORS) || features.has(HOST_FEATURE_BOT_SCHEDULES)))) ? { deviceFeatures: [...features] } : {}),
     };
   }
 
@@ -6588,10 +6594,12 @@ export class HostService {
         !!previous?.has(DEVICE_FEATURE_AGY) !== message.features.includes(DEVICE_FEATURE_AGY) ||
         !!previous?.has(DEVICE_FEATURE_AGY_DESKTOP) !== message.features.includes(DEVICE_FEATURE_AGY_DESKTOP) ||
         !!previous?.has(DEVICE_FEATURE_GEMINI_WEB) !== message.features.includes(DEVICE_FEATURE_GEMINI_WEB));
+      const agyDesktopArchiveChanged = !!previous?.has(DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE) !== message.features.includes(DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE);
       this.#deviceFeatures.set(deviceId, new Set(message.features.filter(feature =>
         (feature !== HOST_FEATURE_BOT_SCHEDULES || this.#options.botManager !== undefined) &&
         (feature !== DEVICE_FEATURE_AGY || this.#options.createAgyRuntime !== undefined) &&
         (feature !== DEVICE_FEATURE_AGY_DESKTOP || this.#agyDesktopConfigured()) &&
+        (feature !== DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE || this.#agyDesktopConfigured()) &&
         (feature !== DEVICE_FEATURE_GEMINI_WEB || this.#geminiWebConfigured()) &&
         (feature !== DEVICE_FEATURE_KIMI_CODE || this.#kimi[KIMI_KIND] !== undefined || this.#options.createKimiCodeRuntime !== undefined) &&
         (feature !== DEVICE_FEATURE_KIMI_CODE_DESKTOP || this.#kimi[KIMI_DESKTOP_KIND] !== undefined || this.#options.createKimiCodeRuntime !== undefined && this.#options.kimiCodeDesktopSupported === true))));
@@ -6603,7 +6611,7 @@ export class HostService {
         this.#historyInterests.set(deviceId, null);
       }
       const after = this.#agentView(deviceId);
-      if (before === after && !managementChanged && !extensionsChanged && !botChanged && !remoteDesktopChanged && !sessionP2pChanged && !codexViewChanged && !closeChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW)) return;
+      if (before === after && !managementChanged && !extensionsChanged && !botChanged && !remoteDesktopChanged && !sessionP2pChanged && !codexViewChanged && !closeChanged && !agyDesktopArchiveChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW)) return;
       if (codexViewChanged) this.#invalidateCatalog();
       this.#resetAgentView(deviceId);
       this.#sendToDevice(deviceId, { type: "device.ready", ...this.#deviceReadyPayload(deviceId) });
@@ -8224,6 +8232,8 @@ export class HostService {
       identities.add(native);
       identities.add(this.#codexHistory.id(backend.historyStore, native));
       for (const runtime of this.#codexRuntimes(backend.historyStore)) identities.add(runtime.legacySessionIdFor(native));
+    } else if (backend instanceof AgyDesktopRuntime) {
+      for (const aliasId of backend.knownSessionIdentities(sessionId)) identities.add(aliasId);
     }
     return identities;
   }
@@ -8245,7 +8255,7 @@ export class HostService {
     const manager = this.#options.botManager;
     const backend = this.#backends.find(b => b.kind === agentKind);
     // Only these adapters can recheck native identity and busy state at the write boundary.
-    if (!manager || !backend || !(backend instanceof PiBackend || backend instanceof ClaudeBackend || backend instanceof CodexRuntime || backend.kind === GEMINI_WEB_KIND)) {
+    if (!manager || !backend || !(backend instanceof PiBackend || backend instanceof ClaudeBackend || backend instanceof CodexRuntime || backend instanceof AgyDesktopRuntime || backend.kind === GEMINI_WEB_KIND)) {
       return skip("后端不支持安全核验归档");
     }
     if (isBotRuntimeId(sessionId) || isCodexHistoryId(sessionId as unknown)) return skip("不是普通会话目录身份");

@@ -980,10 +980,10 @@ private fun DrawerSessionRow(row: CachedSessionRow, runtimeStatus: String?, runt
 
 internal fun RemoteState.canArchiveSessionKind(agentKind: String?, sessionId: String): Boolean {
     if (agentKind == null) return false
-    if (agentKind in setOf("hermes", AGY_KIND, AGY_DESKTOP_KIND) ||
-        sessionId.startsWith("$AGY_KIND:") ||
-        sessionId.startsWith("agy-desktop:")
-    ) return false
+    if (agentKind in setOf("hermes", AGY_KIND) || sessionId.startsWith("$AGY_KIND:")) return false
+    if (agentKind == AGY_DESKTOP_KIND || sessionId.startsWith("agy-desktop:")) {
+        return agyDesktopNegotiated && agyDesktopArchiveNegotiated
+    }
     if (isCodexCatalogId(sessionId) && !unifiedCodexHistory) return false
     if (!supportsKimiCode(agentKind, sessionId)) return false
     if (agentKind == "openclaw" && !openClawNegotiated) return false
@@ -993,6 +993,7 @@ internal fun RemoteState.canArchiveSessionKind(agentKind: String?, sessionId: St
 internal fun drawerArchiveUnavailableReason(row: CachedSessionRow, state: RemoteState): String? = when {
     !state.e2eReady -> L10n.tr("连接电脑后可操作")
     row.agentKind == "openclaw" && !state.openClawNegotiated -> L10n.tr("连接电脑后可操作")
+    (row.agentKind == AGY_DESKTOP_KIND || row.sessionId.startsWith("agy-desktop:")) && !state.agyDesktopNegotiated -> L10n.tr("连接电脑后可操作")
     row.catalogEntry?.agentKind == null -> L10n.tr("尚未获取会话类型")
     row.sessionId in state.archivingSessionIds -> L10n.tr("处理中…")
     !state.canArchiveSessionKind(row.agentKind, row.sessionId) -> L10n.tr("不支持归档")
