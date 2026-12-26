@@ -24,7 +24,8 @@ internal enum class RemoteDesktopStageMode(val wireValue: String) {
 
 internal enum class RemoteDesktopStageBackend(val wireValue: String) {
     Desktop("desktop"),
-    CgVirtualDisplay("cg_virtual_display");
+    CgVirtualDisplay("cg_virtual_display"),
+    WinIddVirtualDisplay("win_idd_virtual_display");
 
     companion object {
         fun fromWire(raw: String?): RemoteDesktopStageBackend =
@@ -36,11 +37,33 @@ internal enum class StageWindowActionKind(val wireValue: String) {
     Focus("focus"),
     OpenApp("open_app"),
     NewWindow("new_window"),
-    Close("close");
+    Close("close"),
+    SnapSecondary("snap_secondary"),
+    UnsnapSecondary("unsnap_secondary");
 
     companion object {
         fun fromWire(raw: String?): StageWindowActionKind? =
             entries.firstOrNull { it.wireValue == raw }
+    }
+}
+
+internal data class RemoteDesktopTouchPoint(
+    val id: Int,
+    val normX: Double,
+    val normY: Double,
+    val pressure: Double? = null,
+    val tiltX: Int? = null,
+    val tiltY: Int? = null,
+    val pointerType: String? = null,
+) {
+    fun toJsonObject(): JsonObject = buildJsonObject {
+        put("id", id.coerceIn(0, 15))
+        put("normX", normX.coerceIn(0.0, 1000.0))
+        put("normY", normY.coerceIn(0.0, 1000.0))
+        pressure?.takeIf { it.isFinite() }?.let { put("pressure", it.coerceIn(0.0, 1.0)) }
+        tiltX?.let { put("tiltX", it.coerceIn(-90, 90)) }
+        tiltY?.let { put("tiltY", it.coerceIn(-90, 90)) }
+        pointerType?.takeIf { it == "touch" || it == "pen" }?.let { put("pointerType", it) }
     }
 }
 
@@ -102,6 +125,13 @@ internal data class RemoteDesktopStageStateUi(
     val activeBundleId: String? = null,
     val shownArea: RemoteDesktopStageRect? = null,
     val privacyCoverActive: Boolean? = null,
+    val secondaryWindowId: String? = null,
+    val secondaryPid: Int? = null,
+    val secondaryAppName: String? = null,
+    val splitRatio: Double? = null,
+    val dpiScalePercent: Int? = null,
+    val refreshRate: Int? = null,
+    val nativeTouch: Boolean? = null,
 )
 
 internal data class StageMenuItemUi(
@@ -275,6 +305,7 @@ internal fun buildHostDesktopStageWindowActionPayload(
     bundleId: String? = null,
     appId: String? = null,
     appName: String? = null,
+    splitRatio: Double? = null,
     protocolVersion: Int = PROTOCOL_VERSION,
 ): JsonObject = buildJsonObject {
     put("type", "host.desktop.stage.window.action")
@@ -287,6 +318,7 @@ internal fun buildHostDesktopStageWindowActionPayload(
     bundleId?.takeIf { it.isNotBlank() }?.let { put("bundleId", it.take(256)) }
     appId?.takeIf { it.isNotBlank() }?.let { put("appId", it.take(256)) }
     appName?.takeIf { it.isNotBlank() }?.let { put("appName", it.take(256)) }
+    splitRatio?.takeIf { it.isFinite() }?.let { put("splitRatio", it.coerceIn(0.2, 0.8)) }
 }
 
 internal fun buildHostDesktopStageTextCommitPayload(
@@ -385,6 +417,13 @@ internal fun parseRemoteDesktopStageState(obj: JsonObject?): RemoteDesktopStageS
         activeBundleId = obj.stageStr("activeBundleId")?.takeIf { it.isNotBlank() },
         shownArea = parseRemoteDesktopStageRect(obj["shownArea"] as? JsonObject),
         privacyCoverActive = obj.stageBool("privacyCoverActive"),
+        secondaryWindowId = obj.stageStr("secondaryWindowId")?.takeIf { it.isNotBlank() },
+        secondaryPid = obj.stageInt("secondaryPid")?.takeIf { it > 0 },
+        secondaryAppName = obj.stageStr("secondaryAppName")?.takeIf { it.isNotBlank() },
+        splitRatio = obj.stageDouble("splitRatio")?.takeIf { it in 0.2..0.8 },
+        dpiScalePercent = obj.stageInt("dpiScalePercent")?.takeIf { it in 100..500 },
+        refreshRate = obj.stageInt("refreshRate")?.takeIf { it in 30..240 },
+        nativeTouch = obj.stageBool("nativeTouch"),
     )
 }
 

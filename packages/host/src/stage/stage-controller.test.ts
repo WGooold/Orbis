@@ -1023,4 +1023,165 @@ describe("RemoteDesktopManager Stage bridge", () => {
 
     await manager.close();
   });
+
+  it("supports ADR-0141 Windows Super-Stage win_idd_virtual_display, 120Hz metadata, and crash-safe vertical snap split", async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), "orbis-win-stage-"));
+    const ledgerPath = join(tmpDir, "stage-ledger.json");
+    const restoredIds: string[] = [];
+    const sentStates: RemoteDesktopStageState[] = [];
+
+    const winHelper: DesktopHelperDriver = {
+      setCallbacks() {},
+      async probe() {
+        return {
+          displays: [SAMPLE_DISPLAY],
+          permissions: { screenRecording: "granted", accessibility: "granted" },
+          supportedCodecs: ["h264"],
+          capabilities: ["stage_core", "win_idd_super_stage"],
+        };
+      },
+      async screenshot() {
+        throw new Error("unused");
+      },
+      async startStream() {
+        return { displayId: "display-idd-1", codec: "h264", width: 1178, height: 2400 };
+      },
+      async configureStream() {},
+      async stopStream() {},
+      async sendInput() {},
+      async clipboard() {
+        return {};
+      },
+      async close() {},
+      async stageConfigure(params) {
+        if (params.stageMode === "desktop") {
+          return { ok: true, mode: "desktop", backend: "desktop", activeWindowId: null };
+        }
+        return {
+          ok: true,
+          mode: "stage",
+          backend: "win_idd_virtual_display",
+          displayId: "display-idd-1",
+          activeWindowId: "hwnd-101",
+          activePid: 4100,
+          activeAppName: "Code",
+          dpiScalePercent: 225,
+          refreshRate: params.targetFps ?? 120,
+          nativeTouch: true,
+          shownArea: { x: 3840, y: 0, width: 1178, height: 2400 },
+          originalFrame: { x: 100, y: 120, width: 1400, height: 900 },
+          wasMinimized: false,
+        };
+      },
+      async stageWindowAction(params) {
+        if (params.action === "restore") {
+          if (params.windowId) restoredIds.push(params.windowId);
+          return { ok: true, action: "restore", windowId: params.windowId };
+        }
+        if (params.action === "snap_secondary") {
+          return {
+            ok: true,
+            action: "snap_secondary",
+            backend: "win_idd_virtual_display",
+            secondaryWindowId: params.windowId ?? "hwnd-202",
+            secondaryPid: params.pid ?? 5200,
+            secondaryAppName: params.appName ?? "WindowsTerminal",
+            splitRatio: params.splitRatio ?? 0.5,
+            originalFrame: { x: 240, y: 200, width: 1100, height: 700 },
+            shownArea: { x: 3840, y: 0, width: 1178, height: 2400 },
+          };
+        }
+        if (params.action === "unsnap_secondary") {
+          return {
+            ok: true,
+            action: "unsnap_secondary",
+            backend: "win_idd_virtual_display",
+            secondaryWindowId: null,
+            shownArea: { x: 3840, y: 0, width: 1178, height: 2400 },
+          };
+        }
+        return {
+          ok: true,
+          action: params.action,
+          windowId: params.windowId ?? "hwnd-303",
+          pid: params.pid ?? 6300,
+          appName: params.appName ?? "Explorer",
+          displayId: "display-idd-1",
+          shownArea: { x: 3840, y: 0, width: 1178, height: 2400 },
+          originalFrame: { x: 80, y: 80, width: 1200, height: 800 },
+        };
+      },
+    };
+
+    const ctrl = new StageController({
+      helper: winHelper,
+      ledgerPath,
+      platform: "win32",
+      callbacks: {
+        sendStageEvent() {},
+        sendDesktopState(devId, sessId) {
+          sentStates.push(ctrl.getStageStateForSession(devId, sessId));
+        },
+      },
+    });
+
+    expect(ctrl.isStageSupported()).toBe(true);
+    const configured = await ctrl.configureStage({
+      deviceId: "dev-win",
+      sessionId: "orbis-desktop:win-stage-session-01",
+      stageMode: "stage",
+      viewportPoints: { width: 393, height: 800, scale: 3 },
+      targetFps: 120,
+    });
+    expect(configured.state).toMatchObject({
+      mode: "stage",
+      backend: "win_idd_virtual_display",
+      activeWindowId: "hwnd-101",
+      dpiScalePercent: 225,
+      refreshRate: 120,
+      nativeTouch: true,
+    });
+    expect(ctrl.getStageRefreshHz()).toBe(120);
+
+    // Focus switch preserves win_idd_virtual_display even when helper omits `backend` on action result.
+    const focused = await ctrl.handleWindowAction("dev-win", {
+      type: "host.desktop.stage.window.action",
+      requestId: "win-focus-1",
+      sessionId: "orbis-desktop:win-stage-session-01",
+      action: "focus",
+      windowId: "hwnd-303",
+      pid: 6300,
+      appName: "Explorer",
+    });
+    expect(focused.ok).toBe(true);
+    expect(ctrl.getStageStateForSession("dev-win", "orbis-desktop:win-stage-session-01").backend).toBe(
+      "win_idd_virtual_display",
+    );
+
+    // Vertical snap split records secondary window in WAL and exposes split state.
+    const snapped = await ctrl.handleWindowAction("dev-win", {
+      type: "host.desktop.stage.window.action",
+      requestId: "win-snap-1",
+      sessionId: "orbis-desktop:win-stage-session-01",
+      action: "snap_secondary",
+      windowId: "hwnd-202",
+      pid: 5200,
+      appName: "WindowsTerminal",
+      splitRatio: 0.45,
+    });
+    expect(snapped.ok).toBe(true);
+    expect(ctrl.getStageStateForSession("dev-win", "orbis-desktop:win-stage-session-01")).toMatchObject({
+      backend: "win_idd_virtual_display",
+      activeWindowId: "hwnd-303",
+      secondaryWindowId: "hwnd-202",
+      secondaryAppName: "WindowsTerminal",
+      splitRatio: 0.45,
+    });
+
+    // Stopping session restores all staged primary + snapped secondary windows cleanly from WAL.
+    await ctrl.handleSessionStopped("dev-win", "orbis-desktop:win-stage-session-01");
+    expect(restoredIds).toEqual(expect.arrayContaining(["hwnd-101", "hwnd-303", "hwnd-202"]));
+    expect(ctrl.ledger.list()).toHaveLength(0);
+    await rm(tmpDir, { recursive: true, force: true });
+  });
 });

@@ -4251,6 +4251,103 @@ internal fun RemoteDesktopViewport(
                     val wheelGainY = (if (currentIsMacHost) 36.0 else 120.0) / oneWheelNotchPx
                     val wheelGainX = (if (currentIsMacHost) 36.0 else -120.0) / oneWheelNotchPx
 
+                    // Native multi-touch / stylus forwarding for Windows Super-Stage (`win_idd_virtual_display` PT_TOUCH / PT_PEN)
+                    if (stageMode &&
+                        initialUi.supportsNativeStageTouch &&
+                        initialUi.controlEnabled &&
+                        currentController != null &&
+                        initialUi.pointerMode == RemoteDesktopPointerMode.DirectTouch &&
+                        !currentWheelModeLocked &&
+                        !initialUi.dragLocked &&
+                        zoomScale <= 1.01f
+                    ) {
+                        val activeCtrl = currentController!!
+                        val displayId = initialUi.activeDisplay?.id
+                        val slotByPointerId = LinkedHashMap<Long, Int>()
+                        fun slotFor(rawId: Long): Int = slotByPointerId.getOrPut(rawId) {
+                            (0 until 10).firstOrNull { !slotByPointerId.containsValue(it) } ?: (slotByPointerId.size % 10)
+                        }
+                        fun toTouchPoint(change: androidx.compose.ui.input.pointer.PointerInputChange, slot: Int): RemoteDesktopTouchPoint {
+                            val (nx, ny) = mapViewportPointToNormalized(
+                                change.position.x,
+                                change.position.y,
+                                vw,
+                                vh,
+                                currentFitRect,
+                                zoomScale,
+                                panX,
+                                panY + currentExtraPanY,
+                            )
+                            val isPen = change.type == androidx.compose.ui.input.pointer.PointerType.Stylus ||
+                                change.type == androidx.compose.ui.input.pointer.PointerType.Eraser
+                            return RemoteDesktopTouchPoint(
+                                id = slot,
+                                normX = nx.toDouble(),
+                                normY = ny.toDouble(),
+                                pressure = change.pressure.toDouble().takeIf { it.isFinite() && it > 0.0 },
+                                pointerType = if (isPen) "pen" else "touch",
+                            )
+                        }
+
+                        val firstSlot = slotFor(down.id.value)
+                        val firstPt = toTouchPoint(down, firstSlot)
+                        onTapNormPosition?.invoke(firstPt.normX.toFloat(), firstPt.normY.toFloat())
+                        down.consume()
+                        activeCtrl.sendTouchInput("down", listOf(firstPt), displayId)
+
+                        var completedCleanly = false
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val newlyDown = ArrayList<RemoteDesktopTouchPoint>()
+                                val movedOrHeld = ArrayList<RemoteDesktopTouchPoint>()
+                                val lifted = ArrayList<RemoteDesktopTouchPoint>()
+                                var anyMoved = false
+
+                                for (ch in event.changes) {
+                                    val rawId = ch.id.value
+                                    if (ch.pressed && !ch.previousPressed) {
+                                        val s = slotFor(rawId)
+                                        newlyDown.add(toTouchPoint(ch, s))
+                                    } else if (ch.pressed) {
+                                        val s = slotFor(rawId)
+                                        if (ch.positionChange() != Offset.Zero) anyMoved = true
+                                        movedOrHeld.add(toTouchPoint(ch, s))
+                                    } else if (!ch.pressed && ch.previousPressed) {
+                                        val s = slotByPointerId.remove(rawId)
+                                        if (s != null) {
+                                            lifted.add(toTouchPoint(ch, s))
+                                        }
+                                    }
+                                    ch.consume()
+                                }
+
+                                if (newlyDown.isNotEmpty()) {
+                                    activeCtrl.sendTouchInput("down", newlyDown, displayId)
+                                }
+                                if (anyMoved && movedOrHeld.isNotEmpty()) {
+                                    activeCtrl.sendTouchInput("move", movedOrHeld + newlyDown, displayId)
+                                }
+                                if (lifted.isNotEmpty()) {
+                                    activeCtrl.sendTouchInput("up", lifted, displayId)
+                                }
+                                if (slotByPointerId.isEmpty() || event.changes.none { it.pressed }) {
+                                    completedCleanly = true
+                                    break
+                                }
+                            }
+                        } finally {
+                            if (!completedCleanly && slotByPointerId.isNotEmpty()) {
+                                val cancelPts = slotByPointerId.values.map { slot ->
+                                    RemoteDesktopTouchPoint(id = slot, normX = localNormX.toDouble(), normY = localNormY.toDouble())
+                                }
+                                slotByPointerId.clear()
+                                activeCtrl.sendTouchInput("cancel", cancelPts, displayId)
+                            }
+                        }
+                        return@awaitEachGesture
+                    }
+
                     // Dedicated 1-finger Wheel Scroll mode ("滚轮" toggle) for effortless one-handed scrolling
                     if (currentWheelModeLocked && initialUi.controlEnabled && currentController != null) {
                         lastSingleTapUpMs = 0L

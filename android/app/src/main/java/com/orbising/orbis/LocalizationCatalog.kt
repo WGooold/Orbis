@@ -352,6 +352,7 @@ internal object LocalizationCatalog {
         "下一页" to "Next page",
         "下一项" to "Next item",
         "下一题" to "Next question",
+        "下半屏贴靠" to "Snap to bottom half",
         "下拉加载历史" to "Pull for earlier messages",
         "下方向键" to "Down arrow",
         "下次运行 {0}" to "Next {0}",
@@ -481,9 +482,9 @@ internal object LocalizationCatalog {
         "仅记录 Codex 文件工具变更" to "Only Codex file tool changes are recorded",
         "仅记录部分范围" to "Only part of the scope is recorded",
         "仅输入文件路径" to "Insert file path",
-        "仅限低风险的单次只读请求" to "Only individual low-risk, read-only requests",
     )
     private fun part3(): Map<String, String> = mapOf(
+        "仅限低风险的单次只读请求" to "Only individual low-risk, read-only requests",
         "仅限本人" to "Owner only",
         "今天 HH:mm" to "'Today' HH:mm",
         "从 Pi 配置移除；Host 中的卡片和配置仍保留。" to "Remove from Pi configuration; the Host card and configuration are kept.",
@@ -633,9 +634,9 @@ internal object LocalizationCatalog {
         "偏好与准则" to "Preferences and rules",
         "偏好与规则" to "Preferences & rules",
         "停止" to "Stop",
-        "停止协作组" to "Stop group",
     )
     private fun part4(): Map<String, String> = mapOf(
+        "停止协作组" to "Stop group",
         "停止后将在下次打开会话时按需启动。" to "Will start on demand the next time a session is opened.",
         "停止并关闭" to "Stop and close",
         "停止生成" to "Stop generating",
@@ -785,9 +786,9 @@ internal object LocalizationCatalog {
         "切换为网格" to "Switch to grid view",
         "切换会让正在进行的回复短暂停顿，连上后自动继续。" to "The current response may pause briefly and resume after reconnection.",
         "切换到 {0}" to "Switch to {0}",
-        "切换到 {0} 并重连" to "Switch to {0} and reconnect",
     )
     private fun part5(): Map<String, String> = mapOf(
+        "切换到 {0} 并重连" to "Switch to {0} and reconnect",
         "切换到按住说话" to "Switch to Hold to Talk",
         "切换到普通模式" to "Switch to Classic mode",
         "切换到此文件后读取差异" to "Switch to this file to load its diff",
@@ -937,9 +938,9 @@ internal object LocalizationCatalog {
         "历史页来源尚未确认" to "History page source is unconfirmed",
         "历史页缺少显示结果，请更新并重启电脑端会话后重试" to "History page has no presentation data. Update and restart the session on the computer, then try again.",
         "历史首屏尚未就绪" to "Initial history page is not ready",
-        "压缩 Codex 会话上下文" to "Compact the Codex session context",
     )
     private fun part6(): Map<String, String> = mapOf(
+        "压缩 Codex 会话上下文" to "Compact the Codex session context",
         "压缩中" to "Compacting",
         "压缩中 {0}" to "Compacting {0}",
         "压缩中 · {0}" to "Compacting · {0}",
@@ -1089,9 +1090,9 @@ internal object LocalizationCatalog {
         "启用此渠道" to "Enable this channel",
         "周" to "Week",
         "周一" to "Mon",
-        "周三" to "Wed",
     )
     private fun part7(): Map<String, String> = mapOf(
+        "周三" to "Wed",
         "周二" to "Tue",
         "周五" to "Fri",
         "周六" to "Sat",
@@ -1241,9 +1242,9 @@ internal object LocalizationCatalog {
         "审查中" to "Reviewing",
         "审查已达轮次上限 · {0}" to "Review round limit reached · {0}",
         "审查打回上限 {0} 轮" to "Max {0} rework rounds",
-        "审查未通过，已保留现场" to "Review did not pass. Work has been preserved.",
     )
     private fun part8(): Map<String, String> = mapOf(
+        "审查未通过，已保留现场" to "Review did not pass. Work has been preserved.",
         "审查达上限  {0}" to "Review limit reached  {0}",
         "审查闭环" to "Review Loop",
         "审查闭环  第 {0}/{1} 轮" to "Review Loop  Round {0}/{1}",
@@ -1393,9 +1394,9 @@ internal object LocalizationCatalog {
         "已发送到当前对话" to "Sent to current chat",
         "已发送到电脑" to "Sent to computer",
         "已发送到电脑剪贴板" to "Sent to computer clipboard",
-        "已取消" to "Cancelled",
     )
     private fun part9(): Map<String, String> = mapOf(
+        "已取消" to "Cancelled",
         "已取消收藏「{0}」" to "Unpinned \"{0}\"",
         "已取消输入文件" to "File input cancelled",
         "已合回结项" to "Merged and settled",
@@ -1466,6 +1467,7 @@ internal object LocalizationCatalog {
         "已读取内容达到 2 MiB 缓存上限，可清空已读内容后继续" to "Loaded content reached the 2 MiB cache limit. Clear it to continue.",
         "已读取差异达到 2 MiB 显示上限" to "Loaded diff reached the 2 MiB display limit",
         "已读取至 {0}" to "Loaded through {0}",
+        "已贴靠下半屏" to "Snapped to bottom half",
         "已跟踪及非忽略文件" to "Tracked and non-ignored files",
         "已跳过" to "Skipped",
         "已输入 {0} 个文件到电脑" to "Inserted {0} files on computer",
@@ -1474,6 +1476,7 @@ internal object LocalizationCatalog {
         "已达到此文件 8 MiB 阅读上限，已加载内容仍可查看。" to "Reached this file's 8 MiB reading limit. Loaded content is still available.",
         "已过期" to "Expired",
         "已连接" to "Connected",
+        "已退出上下分屏" to "Exited split view",
         "已送入上下文" to "Added to context",
         "已送达" to "Delivered",
         "已选" to "Selected",
@@ -1543,11 +1546,11 @@ internal object LocalizationCatalog {
         "当前 Git 工作分支" to "Current Git branch",
         "当前 provider" to "Current provider",
         "当前 provider 筛选" to "Current provider filter",
+    )
+    private fun part10(): Map<String, String> = mapOf(
         "当前 provider（尚未获取）" to "Current provider (not loaded)",
         "当前 {0} 个底层运行会话" to "{0} active underlying sessions",
         "当前 {0} 没有匹配的可选项" to "No matching options for {0}",
-    )
-    private fun part10(): Map<String, String> = mapOf(
         "当前不可修改" to "Unavailable to change",
         "当前不可用" to "Currently unavailable",
         "当前会话" to "Current session",
@@ -1695,11 +1698,11 @@ internal object LocalizationCatalog {
         "打开会话" to "Open session",
         "打开会话目录" to "Open session drawer",
         "打开原会话" to "Open session",
+    )
+    private fun part11(): Map<String, String> = mapOf(
         "打开图片" to "Open image",
         "打开小窗聊天" to "Open floating chat",
         "打开工作台" to "Open workbench",
-    )
-    private fun part11(): Map<String, String> = mapOf(
         "打开拓扑画布" to "Open Topology",
         "打开目录" to "Open folder",
         "打开网页" to "Open webpage",
@@ -1847,11 +1850,11 @@ internal object LocalizationCatalog {
         "整理中" to "Organizing",
         "文件" to "File",
         "文件下载参数无效，请更新电脑端。" to "Invalid file download parameters. Update the Host.",
+    )
+    private fun part12(): Map<String, String> = mapOf(
         "文件下载失败：{0}" to "File download failed: {0}",
         "文件下载请求未发送：中继服务器当前离线" to "File download not sent: relay is offline",
         "文件下载请求未发送：当前离线" to "Download request not sent: offline",
-    )
-    private fun part12(): Map<String, String> = mapOf(
         "文件传输失败。" to "File transfer failed.",
         "文件传输数据不完整" to "Incomplete file transfer data",
         "文件内容已更改，请删除任务后重新下载。" to "File content changed. Delete this task and download again.",
@@ -1999,11 +2002,11 @@ internal object LocalizationCatalog {
         "暂无运行记录" to "No runs yet",
         "暂时无法读取此轮文件变化。" to "This turn's file changes are temporarily unavailable.",
         "暂时无法读取轮次差异，请稍后重试" to "This turn's diff is temporarily unavailable. Try again shortly.",
+    )
+    private fun part13(): Map<String, String> = mapOf(
         "暂时无法连接电脑，请检查网络并确认电脑上的 Orbis Host 已打开" to "Could not connect to the computer. Check the network and make sure Orbis Host is running.",
         "暂未配置外部渠道。添加飞书、企微、钉钉或邮箱后，无需打开 Orbis 也能随时协作。" to "No work channels configured yet. Add Feishu, WeCom, DingTalk, or Email to collaborate without opening Orbis.",
         "暗锦" to "Brocade",
-    )
-    private fun part13(): Map<String, String> = mapOf(
         "更多" to "More",
         "更多工具" to "More tools",
         "更多操作" to "More actions",
@@ -2151,11 +2154,11 @@ internal object LocalizationCatalog {
         "来源未报告" to "Not reported by source",
         "来自：{0}" to "From: {0}",
         "松开 上屏（右滑回车）" to "Release to Type (Slide Right + Enter)",
+    )
+    private fun part14(): Map<String, String> = mapOf(
         "松开 取消" to "Release to Cancel",
         "松开 结束" to "Release to Finish",
         "松开取消" to "Release to cancel",
-    )
-    private fun part14(): Map<String, String> = mapOf(
         "松开手指即取消" to "Release Finger to Cancel",
         "松手 发送" to "Release to Send",
         "松手 并回车" to "Release + Enter",
@@ -2303,11 +2306,11 @@ internal object LocalizationCatalog {
         "正在整理语音" to "Finishing speech recognition",
         "正在更新供应商" to "Updating providers",
         "正在查询" to "Querying",
+    )
+    private fun part15(): Map<String, String> = mapOf(
         "正在查询官方额度" to "Checking official quota",
         "正在查询配额" to "Checking quota",
         "正在校验" to "Verifying",
-    )
-    private fun part15(): Map<String, String> = mapOf(
         "正在校验安装包…" to "Verifying installer…",
         "正在核对子任务状态，以下为最后已知信息" to "Checking subtask status. Showing the last known information.",
         "正在检查…" to "Checking…",
@@ -2455,11 +2458,11 @@ internal object LocalizationCatalog {
         "添加到 Pi 配置，可与其他供应商同时启用。" to "Add to Pi configuration. Multiple providers can be enabled together.",
         "添加到此 Bot 的负责目录" to "Add to this Bot’s assigned folders",
         "添加工作渠道" to "Add work channel",
+    )
+    private fun part16(): Map<String, String> = mapOf(
         "添加当前目录" to "Add current folder",
         "添加所选目录" to "Add selected folder",
         "添加渠道" to "Add channel",
-    )
-    private fun part16(): Map<String, String> = mapOf(
         "添加电脑" to "Add computer",
         "添加目录" to "Add folder",
         "添加说明…" to "Add a note…",
@@ -2607,11 +2610,11 @@ internal object LocalizationCatalog {
         "电脑连接信息已变化，请重新配对" to "Your computer's connection information has changed. Pair again.",
         "电脑键盘" to "PC keyboard",
         "电脑，当前 {0}" to "Computer, currently {0}",
+    )
+    private fun part17(): Map<String, String> = mapOf(
         "画质" to "Quality",
         "画质档位" to "Quality",
         "留空则按模板或顺序自动命名" to "Leave blank to auto-name",
-    )
-    private fun part17(): Map<String, String> = mapOf(
         "留空则按首个项目目录自动命名" to "Leave empty to name after the first folder",
         "留空将自动生成" to "Auto-generated if left blank",
         "监听" to "Monitor",
@@ -2759,11 +2762,11 @@ internal object LocalizationCatalog {
         "绑定项目关联文件夹，独立把控上下文与记忆" to "Bind project folders to isolate context and memory",
         "绑定飞书、企微、钉钉、Slack、邮箱或 Webhook，随时从工作软件直接找 Bot。" to "Connect Feishu, WeCom, DingTalk, Slack, Email, or Webhook to reach your Bot directly from work apps.",
         "结束" to "End",
+    )
+    private fun part18(): Map<String, String> = mapOf(
         "结束 {0}？" to "Stop {0}?",
         "结束会话 {0}？" to "End session {0}?",
         "结束全部受管会话？" to "End all managed sessions?",
-    )
-    private fun part18(): Map<String, String> = mapOf(
         "结束后台任务后重试，或更新电脑端 Orbis。" to "Try again after the background tasks end, or update Orbis on your computer.",
         "结束已选" to "End Selected",
         "结束已选的 {0} 个进程？" to "End {0} selected processes?",
@@ -2911,11 +2914,11 @@ internal object LocalizationCatalog {
         "该 Session 没有可用的本地历史缓存" to "No local history cache for this session",
         "该会话没有可用的本地历史缓存" to "No local history cache is available for this session",
         "该协作组已结项" to "This collaboration group is settled",
+    )
+    private fun part19(): Map<String, String> = mapOf(
         "该历史窗口已关闭" to "This history window is closed",
         "该工具所属会话当前未连接，无法读取未缓存的详情" to "This tool's session is disconnected. Uncached details cannot be loaded.",
         "该节点没有可预览的消息内容。" to "No message content to preview at this node.",
-    )
-    private fun part19(): Map<String, String> = mapOf(
         "详情所属会话已变化，请重新打开" to "The details' session changed. Reopen them.",
         "详情所属会话已变化，请重新打开。" to "The details' session changed. Reopen them.",
         "详情范围或版本无效" to "Invalid details range or version",
@@ -3063,11 +3066,11 @@ internal object LocalizationCatalog {
         "过大" to "Too large",
         "运行" to "Run",
         "运行中" to "Running",
+    )
+    private fun part20(): Map<String, String> = mapOf(
         "运行中 {0}" to "Running {0}",
         "运行中 · {0}" to "Running · {0}",
         "运行中 · {0} 个子任务" to "Running · {0} subtasks",
-    )
-    private fun part20(): Map<String, String> = mapOf(
         "运行中 · 子任务待核对" to "Running · subtasks need checking",
         "运行中也可修改，生效范围由电脑端确认" to "You can change settings while running; the computer confirms when they take effect.",
         "运行中，{0}" to "Running, {0}",
@@ -3176,6 +3179,7 @@ internal object LocalizationCatalog {
         "退出 Codex（关闭电脑上的 TUI 窗口）" to "Quit Codex (close the TUI window on the computer)",
         "退出 {0} 个手机视图？" to "Leave {0} mobile views?",
         "退出全屏" to "Exit full screen",
+        "退出分屏" to "Exit split view",
         "退出多选" to "Exit selection",
         "退出应用" to "Quit app",
         "退出手机视图？" to "Leave this view?",
@@ -3214,12 +3218,12 @@ internal object LocalizationCatalog {
         "选用" to "Select",
         "逐次确认" to "Ask each time",
         "通知状态待核对" to "Notification status needs checking",
+    )
+    private fun part21(): Map<String, String> = mapOf(
         "邮箱" to "Email",
         "邮箱地址" to "Email address",
         "邮箱服务商" to "Email provider",
         "部分会话暂不支持远程关闭，或可用命令尚未就绪，请稍后重试。" to "Some sessions cannot be closed remotely, or commands are not ready. Try again shortly.",
-    )
-    private fun part21(): Map<String, String> = mapOf(
         "部分历史未加载" to "Earlier history not loaded",
         "部分状态" to "Partial status",
         "配对 Relay 后可设置" to "Pair with a Relay to configure this.",
@@ -3366,12 +3370,12 @@ internal object LocalizationCatalog {
         "默认关闭：Bot 仅在收件箱草稿箱生成草稿，由你确认后再发送。" to "Off by default: the Bot only saves drafts in your mailbox for you to review and send.",
         "默认工人" to "Default worker",
         "默认深度" to "Default reasoning",
+    )
+    private fun part22(): Map<String, String> = mapOf(
         "默认采用系统语音识别与工作区代码词对齐（零费用、零本地模型体积）。自定义云语音使用独立密钥，绝不复用对话 Agent 凭据。" to "Uses system speech recognition and workspace code-symbol alignment by default (free, zero local model size). Custom Cloud Voice uses a separate key and never reuses chat Agent credentials.",
         "默认（需要时询问）" to "Default (ask when needed)",
         "黛金" to "Ink & gold",
         "（" to " (",
-    )
-    private fun part22(): Map<String, String> = mapOf(
         "（{0}）" to " ({0})",
         "（上传已取消）" to " (upload cancelled)",
         "（当前）" to " (current)",

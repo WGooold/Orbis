@@ -3325,7 +3325,7 @@ export class HostService {
         HOST_FEATURE_RESOURCES,
         HOST_FEATURE_SHARED_WORKSPACE,
         HOST_FEATURE_REMOTE_DESKTOP,
-        ...(process.platform === "darwin" || this.#remoteDesktopManager.isStageSupported() ? [HOST_FEATURE_DESKTOP_STAGE] : []),
+        ...(process.platform === "darwin" || process.platform === "win32" || this.#remoteDesktopManager.isStageSupported() ? [HOST_FEATURE_DESKTOP_STAGE] : []),
         HOST_FEATURE_SESSION_P2P,
         ...(this.#options.preferAutoSessionSpawn === true ? [HOST_FEATURE_SESSION_SPAWN_AUTO] : []),
         DEVICE_FEATURE_EXPLICIT_TUI,
@@ -6600,7 +6600,7 @@ export class HostService {
       if (previous?.has(HOST_FEATURE_REMOTE_DESKTOP) && !message.features.includes(HOST_FEATURE_REMOTE_DESKTOP)) {
         this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
       }
-      const stageCapableHost = process.platform === "darwin" || this.#remoteDesktopManager.isStageSupported();
+      const stageCapableHost = process.platform === "darwin" || process.platform === "win32" || this.#remoteDesktopManager.isStageSupported();
       const nextDesktopStage = stageCapableHost && message.features.includes(HOST_FEATURE_DESKTOP_STAGE);
       const desktopStageChanged = !!previous?.has(HOST_FEATURE_DESKTOP_STAGE) !== nextDesktopStage;
       if (previous?.has(HOST_FEATURE_DESKTOP_STAGE) && !nextDesktopStage) {

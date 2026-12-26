@@ -1025,6 +1025,14 @@ export class RemoteDesktopManager implements DesktopMcpController {
     return this.#transport?.hasDeviceFeature?.(deviceId, HOST_FEATURE_DESKTOP_STAGE) === true;
   }
 
+  #effectiveDisplayRefreshHz(deviceId: string, session: ActiveDesktopSession): number | undefined {
+    if (this.#stageController.isStageActiveFor(deviceId, session.sessionId)) {
+      const stageHz = this.#stageController.getStageRefreshHz();
+      if (stageHz !== undefined) return stageHz;
+    }
+    return this.#pickDisplay(session.displayId)?.refreshHz;
+  }
+
   get policy(): RemoteDesktopFullPolicy {
     return { ...this.#policy };
   }
@@ -1312,7 +1320,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       explicitMaxDimension: session.explicitMaxDimension,
       explicitMaxFps: session.explicitMaxFps,
       clientMaxFps: session.clientMaxFps,
-      hostDisplayRefreshHz: this.#pickDisplay(session.displayId)?.refreshHz,
+      hostDisplayRefreshHz: this.#effectiveDisplayRefreshHz(deviceId, session),
     });
     session.ceilingProfile = profile;
     session.currentMaxDimension = profile.maxDimension;
@@ -1599,6 +1607,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
         viewportPoints: session.stageViewportPoints,
         targetWindowId: session.stageTargetWindowId,
         privacyCover: session.stagePrivacyCover,
+        targetFps: session.explicitMaxFps ?? session.clientMaxFps ?? 120,
       });
       if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
         await this.#stageController.handleSessionStopped(deviceId, session.sessionId).catch(() => {});
@@ -1635,7 +1644,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
               explicitMaxDimension: session.explicitMaxDimension,
               explicitMaxFps: session.explicitMaxFps,
               clientMaxFps: session.clientMaxFps,
-              hostDisplayRefreshHz: this.#pickDisplay(session.displayId)?.refreshHz,
+              hostDisplayRefreshHz: this.#effectiveDisplayRefreshHz(deviceId, session),
             });
             session.ceilingProfile = directProfile;
             session.currentMaxDimension = directProfile.maxDimension;
@@ -1717,7 +1726,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
               explicitMaxDimension: session.explicitMaxDimension,
               explicitMaxFps: session.explicitMaxFps,
               clientMaxFps: session.clientMaxFps,
-              hostDisplayRefreshHz: this.#pickDisplay(session.displayId)?.refreshHz,
+              hostDisplayRefreshHz: this.#effectiveDisplayRefreshHz(deviceId, session),
             });
             session.ceilingProfile = fallbackProfile;
             session.currentMaxDimension = fallbackProfile.maxDimension;
@@ -1992,6 +2001,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
         viewportPoints: request.viewportPoints,
         targetWindowId: request.targetWindowId,
         privacyCover: request.privacyCover,
+        targetFps: request.maxFps ?? request.clientMaxFps ?? session.explicitMaxFps ?? session.clientMaxFps ?? 120,
       });
       if (!stageOutcome.superseded) {
         session.stageMode = stageOutcome.state.mode;
@@ -2090,7 +2100,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
         explicitMaxDimension: session.explicitMaxDimension,
         explicitMaxFps: session.explicitMaxFps,
         clientMaxFps: session.clientMaxFps,
-        hostDisplayRefreshHz: this.#pickDisplay(session.displayId)?.refreshHz,
+        hostDisplayRefreshHz: this.#effectiveDisplayRefreshHz(deviceId, session),
       });
       session.ceilingProfile = profile;
       session.currentMaxDimension = profile.maxDimension;
@@ -2346,6 +2356,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
         } else if (ev.action === "up" || ev.action === "click" || ev.action === "double_click") {
           session.heldMouseButtons.delete(btn);
         }
+      } else if (ev.kind === "touch") {
+        session.lastClientPointerAtMs = now;
       }
     }
 
@@ -2354,6 +2366,12 @@ export class RemoteDesktopManager implements DesktopMcpController {
     const stageDisplayId = stageActive ? (this.#stageController.getVirtualDisplayId() ?? session.displayId) : undefined;
     const defaultDisplay = stageActive ? undefined : this.#pickDisplay(session.displayId);
     const enrichedEvents: DesktopHelperEnrichedInputEvent[] = request.events.map((event) => {
+      if (event.kind === "touch") {
+        return {
+          ...event,
+          ...(stageDisplayId ? { displayId: stageDisplayId } : event.displayId ? {} : { displayId: session.displayId }),
+        };
+      }
       if (event.kind !== "mouse") return event;
       if (stageActive) {
         if (stageShownArea && event.normX !== undefined && event.normY !== undefined) {

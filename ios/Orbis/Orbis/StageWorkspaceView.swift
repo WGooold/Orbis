@@ -221,6 +221,11 @@ struct StageWorkspaceView: View {
                                     withAnimation(.easeOut(duration: 0.2)) { launcherState = .closed }
                                     desktop.focusStageWindow(win)
                                 },
+                                onSnapSecondaryWindow: { win in
+                                    OrbisHaptics.commit()
+                                    withAnimation(.easeOut(duration: 0.2)) { launcherState = .closed }
+                                    _ = desktop.snapSecondaryStageWindow(win)
+                                },
                                 onCloseWindow: { win in
                                     OrbisHaptics.selectionChanged()
                                     desktop.closeStageWindow(win)
@@ -255,6 +260,7 @@ struct StageWorkspaceView: View {
                 }
             }
             .ignoresSafeArea(.keyboard, edges: .bottom)
+            .ignoresSafeArea(.container, edges: .horizontal)
 
             // Floating single-row modifier & arrow bar OUTSIDE `.ignoresSafeArea(.keyboard)`
             // so it rides flush above the iOS soft keyboard.
@@ -291,6 +297,11 @@ struct StageWorkspaceView: View {
                         OrbisHaptics.selectionChanged()
                         withAnimation(.easeOut(duration: 0.2)) { launcherState = .closed }
                         desktop.focusStageWindow(win)
+                    },
+                    onSnapSecondaryWindow: { win in
+                        OrbisHaptics.commit()
+                        withAnimation(.easeOut(duration: 0.2)) { launcherState = .closed }
+                        _ = desktop.snapSecondaryStageWindow(win)
                     },
                     onCloseWindow: { win in
                         OrbisHaptics.selectionChanged()
@@ -395,7 +406,7 @@ struct StageWorkspaceView: View {
                             size: 22,
                             cornerRadius: 6
                         )
-                        Text(desktop.currentStageAppName)
+                        Text(desktop.currentStageDisplayTitle)
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(Color.white)
                             .lineLimit(1)
@@ -411,6 +422,18 @@ struct StageWorkspaceView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(L10n.tr("应用与窗口"))
                 .accessibilityIdentifier("stage-app-pill")
+
+                if desktop.hasStageSecondaryWindow {
+                    stageCircleBarButton(
+                        symbol: "rectangle.compress.vertical",
+                        label: L10n.tr("退出分屏"),
+                        active: true,
+                        disabled: !desktop.controlEnabled
+                    ) {
+                        OrbisHaptics.commit()
+                        _ = desktop.unsnapSecondaryStageWindow()
+                    }
+                }
 
                 stageCircleBarButton(
                     symbol: "menubar.rectangle",
@@ -885,6 +908,14 @@ private struct StageMoreSheet: View {
                 .padding(.vertical, 10)
                 .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .accessibilityIdentifier("stage-privacy-cover-toggle")
+            }
+
+            // 3c. Windows Vertical Snap Split exit button when active
+            if desktop.hasStageSecondaryWindow {
+                actionButton(symbol: "rectangle.compress.vertical", title: L10n.tr("退出分屏"), disabled: !desktop.controlEnabled) {
+                    _ = desktop.unsnapSecondaryStageWindow()
+                    onDismiss()
+                }
             }
 
             // 4. Quality preset

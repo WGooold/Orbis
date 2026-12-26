@@ -243,6 +243,9 @@ begin
       ExitCode := -1;
       if not Exec(HelperExe, '--install-service', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
         Log(Format('Could not register OrbisDesktopService (exit=%d).', [ExitCode]));
+      ExitCode := -1;
+      if not Exec(HelperExe, '--install-stage-driver --quiet', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+        Log(Format('Could not pre-register Orbis Stage virtual display driver (exit=%d).', [ExitCode]));
     end;
     Exec(ExpandConstant('{sys}\netsh.exe'),
       'advfirewall firewall delete rule name="Orbis Host UDP P2P" program="' + RuntimeRoot + '\node\node.exe"',
@@ -262,6 +265,8 @@ begin
   RuntimeRoot := ExpandConstant('{app}\runtime');
   HelperExe := ExpandConstant('{app}\orbis-desktop-helper.exe');
   if (IsAdminInstallMode or IsAdmin) and FileExists(HelperExe) then begin
+    ExitCode := 0;
+    Exec(HelperExe, '--uninstall-stage-driver --quiet', '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
     ExitCode := 0;
     Exec(HelperExe, '--uninstall-service', '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
   end;

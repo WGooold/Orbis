@@ -482,4 +482,80 @@ class StageCoreTest {
             ),
         )
     }
+
+    @Test
+    fun windowsSuperStageParsingTouchAndSnapSplit() {
+        val parsed = parseRemoteDesktopStageState(
+            buildJsonObject {
+                put("mode", "stage")
+                put("backend", "win_idd_virtual_display")
+                put("activeWindowId", "hwnd-0x1024")
+                put("activePid", 4320)
+                put("activeAppName", "Chrome")
+                put("secondaryWindowId", "hwnd-0x2048")
+                put("secondaryPid", 5120)
+                put("secondaryAppName", "Notepad")
+                put("splitRatio", 0.5)
+                put("dpiScalePercent", 225)
+                put("refreshRate", 120)
+                put("nativeTouch", true)
+            },
+        )
+        assertNotNull(parsed)
+        assertEquals(RemoteDesktopStageBackend.WinIddVirtualDisplay, parsed!!.backend)
+        assertEquals("hwnd-0x2048", parsed.secondaryWindowId)
+        assertEquals("Notepad", parsed.secondaryAppName)
+        assertEquals(0.5, parsed.splitRatio)
+        assertEquals(225, parsed.dpiScalePercent)
+        assertEquals(120, parsed.refreshRate)
+        assertEquals(true, parsed.nativeTouch)
+
+        val winUi = RemoteDesktopUiState(
+            stageNegotiated = true,
+            stageMode = RemoteDesktopStageMode.Stage,
+            hostState = HostDesktopStateUi(
+                platform = "win32",
+                stage = parsed,
+            ),
+        )
+        assertTrue(winUi.isStageSupported)
+        assertTrue(winUi.isStageModeActive)
+        assertTrue(winUi.supportsNativeStageTouch)
+        assertTrue(winUi.supportsStageSnapSplit)
+        assertTrue(winUi.hasStageSecondaryWindow)
+        assertEquals("Chrome + Notepad", winUi.activeStageDisplayTitle)
+
+        val snapPayload = buildHostDesktopStageWindowActionPayload(
+            sessionId = "orbis-desktop:win-1",
+            action = StageWindowActionKind.SnapSecondary,
+            requestId = "req-snap-1",
+            windowId = "hwnd-0x2048",
+            pid = 5120,
+            appName = "Notepad",
+            splitRatio = 0.5,
+        )
+        assertEquals("snap_secondary", snapPayload["action"]?.jsonPrimitive?.content)
+        assertEquals("hwnd-0x2048", snapPayload["windowId"]?.jsonPrimitive?.content)
+        assertEquals(0.5, snapPayload["splitRatio"]?.jsonPrimitive?.content?.toDouble())
+
+        val touchPayload = buildHostDesktopInputPayload(
+            sessionId = "orbis-desktop:win-1",
+            events = listOf(
+                RemoteDesktopInputEvent.Touch(
+                    action = "down",
+                    displayId = "sudovda-stage-1",
+                    touches = listOf(
+                        RemoteDesktopTouchPoint(id = 0, normX = 220.0, normY = 380.0, pressure = 0.6, pointerType = "touch"),
+                        RemoteDesktopTouchPoint(id = 1, normX = 720.0, normY = 640.0, pressure = 0.85, tiltX = 10, tiltY = -6, pointerType = "pen"),
+                    ),
+                ),
+            ),
+        )
+        assertEquals("host.desktop.input", touchPayload["type"]?.jsonPrimitive?.content)
+        val firstEvent = (touchPayload["events"] as kotlinx.serialization.json.JsonArray).first() as kotlinx.serialization.json.JsonObject
+        assertEquals("touch", firstEvent["kind"]?.jsonPrimitive?.content)
+        assertEquals("down", firstEvent["action"]?.jsonPrimitive?.content)
+        val touches = firstEvent["touches"] as kotlinx.serialization.json.JsonArray
+        assertEquals(2, touches.size)
+    }
 }

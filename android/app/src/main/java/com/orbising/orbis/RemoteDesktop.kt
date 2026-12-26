@@ -237,6 +237,21 @@ internal sealed interface RemoteDesktopInputEvent {
             put("text", text.take(4096))
         }
     }
+
+    data class Touch(
+        val action: String,
+        val displayId: String? = null,
+        val touches: List<RemoteDesktopTouchPoint>,
+    ) : RemoteDesktopInputEvent {
+        override fun toJsonObject(): JsonObject = buildJsonObject {
+            put("kind", "touch")
+            put("action", action)
+            displayId?.takeIf { it.isNotBlank() }?.let { put("displayId", it) }
+            put("touches", buildJsonArray {
+                touches.take(10).forEach { add(it.toJsonObject()) }
+            })
+        }
+    }
 }
 
 private val ALLOWED_WIRE_MODIFIERS = setOf("shift", "ctrl", "alt", "meta")
@@ -4354,10 +4369,35 @@ internal data class RemoteDesktopUiState(
     val stageLauncherRequestedOpen: Boolean = false,
 ) {
     val isStageSupported: Boolean
-        get() = stageNegotiated && (hostState == null || hostState.platform == "darwin")
+        get() = stageNegotiated && (hostState == null || hostState.platform == "darwin" || hostState.platform == "win32")
 
     val isStageModeActive: Boolean
         get() = isStageSupported && stageMode == RemoteDesktopStageMode.Stage
+
+    val supportsNativeStageTouch: Boolean
+        get() = isStageModeActive && (
+            hostState?.stage?.nativeTouch == true ||
+                hostState?.stage?.backend == RemoteDesktopStageBackend.WinIddVirtualDisplay
+            )
+
+    val supportsStageSnapSplit: Boolean
+        get() = isStageModeActive && (
+            hostState?.platform == "win32" ||
+                hostState?.stage?.backend == RemoteDesktopStageBackend.WinIddVirtualDisplay
+            )
+
+    val hasStageSecondaryWindow: Boolean
+        get() = !hostState?.stage?.secondaryWindowId.isNullOrBlank()
+
+    val activeStageDisplayTitle: String?
+        get() {
+            val primary = activeStageAppName ?: return null
+            val secName = hostState?.stage?.secondaryAppName?.takeIf { it.isNotBlank() }
+                ?: hostState?.stage?.secondaryWindowId?.let { wid ->
+                    stageLauncher.windows.firstOrNull { it.windowId == wid }?.appName?.takeIf { it.isNotBlank() }
+                }
+            return if (secName != null) "$primary + $secName" else primary
+        }
 
     val activeStageWindowId: String?
         get() = hostState?.stage?.activeWindowId ?: stageTargetWindowId
@@ -4906,13 +4946,17 @@ internal class RemoteDesktopController(
         bundleId: String? = null,
         appId: String? = null,
         appName: String? = null,
+        splitRatio: Double? = null,
     ) {
         val cur = mutableUi.value
         val sid = cur.sessionId ?: return
         if (!cur.stageNegotiated || !isReady()) return
         val reqId = connectionRequestId()
         trackedRequestIds.add(reqId)
-        if (action == StageWindowActionKind.Focus || action == StageWindowActionKind.OpenApp || action == StageWindowActionKind.NewWindow) {
+        val triggersSwitchOverlay = action == StageWindowActionKind.Focus ||
+            action == StageWindowActionKind.OpenApp ||
+            action == StageWindowActionKind.NewWindow
+        if (triggersSwitchOverlay) {
             val lookupIcon = lookupCachedStageIcon(appId, bundleId, appName)
             stageSwitchConfirmedForFrame = false
             stageSwitchingTimeoutJob?.cancel()
@@ -4947,11 +4991,12 @@ internal class RemoteDesktopController(
                 bundleId = bundleId,
                 appId = appId,
                 appName = appName,
+                splitRatio = splitRatio,
             ),
         )
         if (!sent) {
             trackedRequestIds.remove(reqId)
-            if (action != StageWindowActionKind.Close) {
+            if (triggersSwitchOverlay) {
                 stageSwitchingTimeoutJob?.cancel()
                 stageSwitchingTimeoutJob = null
                 stageSwitchConfirmedForFrame = false
@@ -6073,6 +6118,29 @@ internal class RemoteDesktopController(
         }
     }
 
+    fun sendTouchInput(
+        action: String,
+        touches: List<RemoteDesktopTouchPoint>,
+        displayId: String? = null,
+    ) {
+        val current = mutableUi.value
+        val sid = current.sessionId ?: return
+        if (!current.controlEnabled || touches.isEmpty() || !isReady()) return
+        touches.firstOrNull()?.let { first ->
+            noteLocalCursorActivity(first.normX.toFloat(), first.normY.toFloat())
+        }
+        val ev = RemoteDesktopInputEvent.Touch(
+            action = action,
+            displayId = displayId,
+            touches = touches.take(10),
+        )
+        dispatchRealtimeControl(
+            payload = buildHostDesktopInputPayload(sessionId = sid, events = listOf(ev)),
+            reliable = action != "move",
+            coalescableKey = if (action == "move") "touch_move" else null,
+        )
+    }
+
     fun sendKeyPress(
         key: String,
         extraModifiers: List<RemoteDesktopModifier> = emptyList(),
@@ -6968,6 +7036,32 @@ internal class RemoteDesktopController(
                         StageWindowActionKind.Close -> {
                             requestStageLauncher(includeThumbnails = true)
                         }
+                        StageWindowActionKind.SnapSecondary -> {
+                            mutableUi.update { it.copy(stageNotice = L10n.tr("已贴靠下半屏")) }
+                            requestStageLauncher(includeThumbnails = false)
+                        }
+                        StageWindowActionKind.UnsnapSecondary -> {
+                            mutableUi.update { current ->
+                                val prevHost = current.hostState
+                                val prevStage = prevHost?.stage
+                                current.copy(
+                                    hostState = if (prevHost != null && prevStage != null) {
+                                        prevHost.copy(
+                                            stage = prevStage.copy(
+                                                secondaryWindowId = null,
+                                                secondaryPid = null,
+                                                secondaryAppName = null,
+                                                splitRatio = null,
+                                            ),
+                                        )
+                                    } else {
+                                        prevHost
+                                    },
+                                    stageNotice = L10n.tr("已退出上下分屏"),
+                                )
+                            }
+                            requestStageLauncher(includeThumbnails = false)
+                        }
                         StageWindowActionKind.Focus,
                         StageWindowActionKind.OpenApp,
                         StageWindowActionKind.NewWindow,
@@ -7060,6 +7154,8 @@ internal class RemoteDesktopController(
                         mutableUi.update { current ->
                             val isActiveClosed = ev.windowId != null &&
                                 (ev.windowId == current.stageTargetWindowId || ev.windowId == current.hostState?.stage?.activeWindowId)
+                            val isSecondaryClosed = ev.windowId != null &&
+                                ev.windowId == current.hostState?.stage?.secondaryWindowId
                             if (isActiveClosed) {
                                 shouldOpenLauncher = true
                             }
@@ -7068,9 +7164,28 @@ internal class RemoteDesktopController(
                             } else {
                                 current.stageLauncher.windows
                             }
+                            val prevHost = current.hostState
+                            val prevStage = prevHost?.stage
+                            val nextHost = if (isSecondaryClosed && prevHost != null && prevStage != null) {
+                                prevHost.copy(
+                                    stage = prevStage.copy(
+                                        secondaryWindowId = null,
+                                        secondaryPid = null,
+                                        secondaryAppName = null,
+                                        splitRatio = null,
+                                    ),
+                                )
+                            } else {
+                                prevHost
+                            }
                             current.copy(
+                                hostState = nextHost,
                                 stageSwitchingTarget = if (isActiveClosed) null else current.stageSwitchingTarget,
-                                stageNotice = if (isActiveClosed) L10n.tr("窗口已关闭") else current.stageNotice,
+                                stageNotice = when {
+                                    isActiveClosed -> L10n.tr("窗口已关闭")
+                                    isSecondaryClosed -> L10n.tr("已退出上下分屏")
+                                    else -> current.stageNotice
+                                },
                                 stageLauncherRequestedOpen = if (isActiveClosed) true else current.stageLauncherRequestedOpen,
                                 stageLauncher = current.stageLauncher.copy(windows = remainingWindows),
                             )
@@ -7093,7 +7208,11 @@ internal class RemoteDesktopController(
                             } else {
                                 RemoteDesktopStageStateUi(
                                     mode = current.stageMode,
-                                    backend = RemoteDesktopStageBackend.CgVirtualDisplay,
+                                    backend = if (prevHost?.platform == "win32") {
+                                        RemoteDesktopStageBackend.WinIddVirtualDisplay
+                                    } else {
+                                        RemoteDesktopStageBackend.CgVirtualDisplay
+                                    },
                                     activeWindowId = ev.windowId,
                                     activePid = ev.pid,
                                     activeAppName = ev.appName,

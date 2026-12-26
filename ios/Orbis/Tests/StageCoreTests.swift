@@ -562,4 +562,74 @@ struct StageCoreTests {
         ])
         #expect(store.remoteDesktop.cursorState?.shape == .ibeam)
     }
+
+    @Test("ADR-0141 Windows Super-Stage: win_idd_virtual_display, multi-touch wire serialization, and vertical snap split")
+    func windowsSuperStageParsingTouchAndSnapSplit() async throws {
+        let parsed = try #require(parseRemoteDesktopStageState([
+            "mode": "stage",
+            "backend": "win_idd_virtual_display",
+            "activeWindowId": "hwnd-0x1024",
+            "activePid": 4320,
+            "activeAppName": "Chrome",
+            "secondaryWindowId": "hwnd-0x2048",
+            "secondaryPid": 5120,
+            "secondaryAppName": "Notepad",
+            "splitRatio": 0.5,
+            "dpiScalePercent": 225,
+            "refreshRate": 120,
+            "nativeTouch": true,
+            "shownArea": ["x": 0.0, "y": 0.0, "width": 1179.0, "height": 2358.0],
+        ]))
+        #expect(parsed.backend == .winIddVirtualDisplay)
+        #expect(parsed.backend.isWindowsSuperStage)
+        #expect(parsed.secondaryWindowId == "hwnd-0x2048")
+        #expect(parsed.secondaryAppName == "Notepad")
+        #expect(parsed.splitRatio == 0.5)
+        #expect(parsed.dpiScalePercent == 225)
+        #expect(parsed.refreshRate == 120)
+        #expect(parsed.nativeTouch == true)
+
+        let snapMsg = buildHostDesktopStageWindowActionMessage(
+            requestId: "req-snap-1",
+            sessionId: "orbis-desktop:win-1",
+            action: .snapSecondary,
+            windowId: "hwnd-0x2048",
+            pid: 5120,
+            appName: "Notepad",
+            splitRatio: 0.5
+        )
+        #expect(snapMsg["action"] as? String == "snap_secondary")
+        #expect(snapMsg["windowId"] as? String == "hwnd-0x2048")
+        #expect(snapMsg["splitRatio"] as? Double == 0.5)
+
+        let unsnapMsg = buildHostDesktopStageWindowActionMessage(
+            requestId: "req-unsnap-1",
+            sessionId: "orbis-desktop:win-1",
+            action: .unsnapSecondary
+        )
+        #expect(unsnapMsg["action"] as? String == "unsnap_secondary")
+
+        let touchInput = buildHostDesktopInputMessage(
+            sessionId: "orbis-desktop:win-1",
+            events: [
+                .touch(
+                    action: "down",
+                    displayId: "sudovda-stage-1",
+                    touches: [
+                        RemoteDesktopTouchPoint(id: 0, normX: 250.0, normY: 400.0, pressure: 0.65, pointerType: "touch"),
+                        RemoteDesktopTouchPoint(id: 1, normX: 750.0, normY: 600.0, pressure: 0.8, tiltX: 12, tiltY: -8, pointerType: "pen"),
+                    ]
+                ),
+            ]
+        )
+        let wireEvents = try #require(touchInput["events"] as? [[String: Any]])
+        #expect(wireEvents.count == 1)
+        #expect(wireEvents[0]["kind"] as? String == "touch")
+        #expect(wireEvents[0]["action"] as? String == "down")
+        let wireTouches = try #require(wireEvents[0]["touches"] as? [[String: Any]])
+        #expect(wireTouches.count == 2)
+        #expect(wireTouches[0]["id"] as? Int == 0)
+        #expect(wireTouches[1]["pointerType"] as? String == "pen")
+        #expect(wireTouches[1]["tiltX"] as? Int == 12)
+    }
 }

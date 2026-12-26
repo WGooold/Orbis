@@ -200,9 +200,11 @@ internal fun StageAppIcon(
 private fun StageWindowThumbnailCard(
     window: StageLauncherWindowUi,
     isActive: Boolean,
+    isSecondary: Boolean = false,
     width: Dp,
     height: Dp,
     onSelect: () -> Unit,
+    onSnapSecondary: (() -> Unit)? = null,
     onClose: () -> Unit,
 ) {
     var thumb by remember(window.windowId, window.thumbnailJpegBase64) {
@@ -284,25 +286,49 @@ private fun StageWindowThumbnailCard(
             }
         }
 
-        // Quick close window button (top-end)
-        Box(
+        // Quick snap-bottom & close window buttons (top-end)
+        Row(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(4.dp)
-                .size(24.dp)
-                .clip(CircleShape)
-                .background(Color(0xB80A0B0F))
-                .clickable(role = Role.Button, onClick = onClose)
-                .semantics { contentDescription = L10n.tr("关闭窗口") }
-                .testTag("stage-window-close-${window.windowId}"),
-            contentAlignment = Alignment.Center,
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                imageVector = OrbisSymbols.Close,
-                contentDescription = null,
-                tint = Color.White.copy(alpha = 0.88f),
-                modifier = Modifier.size(12.dp),
-            )
+            if (onSnapSecondary != null && !isActive && !isSecondary) {
+                Box(
+                    modifier = Modifier
+                        .size(24.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xB80A0B0F))
+                        .clickable(role = Role.Button, onClick = onSnapSecondary)
+                        .semantics { contentDescription = L10n.tr("下半屏贴靠") }
+                        .testTag("stage-window-snap-${window.windowId}"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "⬓",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                        color = Color.White.copy(alpha = 0.92f),
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xB80A0B0F))
+                    .clickable(role = Role.Button, onClick = onClose)
+                    .semantics { contentDescription = L10n.tr("关闭窗口") }
+                    .testTag("stage-window-close-${window.windowId}"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = OrbisSymbols.Close,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.88f),
+                    modifier = Modifier.size(12.dp),
+                )
+            }
         }
     }
 }
@@ -315,7 +341,10 @@ private fun StageWindowThumbnailCard(
 internal fun StageQuickSwitcherSheet(
     launcher: StageLauncherStateUi,
     activeWindowId: String?,
+    secondaryWindowId: String? = null,
+    canSnapSecondary: Boolean = false,
     onSelectWindow: (StageLauncherWindowUi) -> Unit,
+    onSnapSecondaryWindow: ((StageLauncherWindowUi) -> Unit)? = null,
     onCloseWindow: (StageLauncherWindowUi) -> Unit,
     onOpenApp: (StageLauncherAppUi) -> Unit,
     onExpandFull: () -> Unit,
@@ -455,9 +484,15 @@ internal fun StageQuickSwitcherSheet(
                         StageWindowThumbnailCard(
                             window = win,
                             isActive = win.windowId == activeWindowId,
+                            isSecondary = win.windowId == secondaryWindowId,
                             width = 138.dp,
                             height = 92.dp,
                             onSelect = { onSelectWindow(win) },
+                            onSnapSecondary = if (canSnapSecondary && onSnapSecondaryWindow != null) {
+                                { onSnapSecondaryWindow(win) }
+                            } else {
+                                null
+                            },
                             onClose = { onCloseWindow(win) },
                         )
                     }
@@ -524,7 +559,10 @@ private fun StageDockIconCell(
 internal fun StageLauncherSheet(
     launcher: StageLauncherStateUi,
     activeWindowId: String?,
+    secondaryWindowId: String? = null,
+    canSnapSecondary: Boolean = false,
     onSelectWindow: (StageLauncherWindowUi) -> Unit,
+    onSnapSecondaryWindow: ((StageLauncherWindowUi) -> Unit)? = null,
     onCloseWindow: (StageLauncherWindowUi) -> Unit,
     onNewWindowForApp: (bundleId: String?, appId: String?, appName: String) -> Unit,
     onOpenApp: (StageLauncherAppUi) -> Unit,
@@ -732,9 +770,15 @@ internal fun StageLauncherSheet(
                                     StageWindowThumbnailCard(
                                         window = win,
                                         isActive = win.windowId == activeWindowId,
+                                        isSecondary = win.windowId == secondaryWindowId,
                                         width = 156.dp,
                                         height = 108.dp,
                                         onSelect = { onSelectWindow(win) },
+                                        onSnapSecondary = if (canSnapSecondary && onSnapSecondaryWindow != null) {
+                                            { onSnapSecondaryWindow(win) }
+                                        } else {
+                                            null
+                                        },
                                         onClose = { onCloseWindow(win) },
                                     )
                                 }

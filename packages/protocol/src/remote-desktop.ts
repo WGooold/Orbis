@@ -92,6 +92,16 @@ export const RemoteDesktopCursorStateSchema = z.strictObject({
 });
 export type RemoteDesktopCursorState = z.infer<typeof RemoteDesktopCursorStateSchema>;
 
+export const RemoteDesktopTouchPointSchema = z.strictObject({
+  id: z.number().int().min(0).max(31),
+  normX: z.number().min(0).max(1000),
+  normY: z.number().min(0).max(1000),
+  pressure: z.number().min(0).max(1).optional(),
+  tiltX: z.number().min(-90).max(90).optional(),
+  tiltY: z.number().min(-90).max(90).optional(),
+});
+export type RemoteDesktopTouchPoint = z.infer<typeof RemoteDesktopTouchPointSchema>;
+
 export const RemoteDesktopInputEventSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     kind: z.literal("mouse"),
@@ -108,6 +118,13 @@ export const RemoteDesktopInputEventSchema = z.discriminatedUnion("kind", [
     scrollY: z.number().min(-16_384).max(16_384).optional(),
     scrollPhase: z.enum(["began", "changed", "ended", "momentum", "cancelled"]).optional(),
     modifiers: z.array(z.enum(["shift", "ctrl", "alt", "meta"])).max(4).optional(),
+  }),
+  z.strictObject({
+    kind: z.literal("touch"),
+    action: z.enum(["down", "move", "up", "cancel"]),
+    pointerType: z.enum(["touch", "pen"]).optional(),
+    displayId: z.string().min(1).max(128).optional(),
+    points: z.array(RemoteDesktopTouchPointSchema).min(1).max(10),
   }),
   z.strictObject({
     kind: z.literal("key"),

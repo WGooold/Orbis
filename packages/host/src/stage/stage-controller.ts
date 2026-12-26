@@ -56,6 +56,7 @@ export interface StageConfigureInput {
   viewportPoints?: RemoteDesktopStageViewport | undefined;
   targetWindowId?: string | null | undefined;
   privacyCover?: boolean | undefined;
+  targetFps?: number | undefined;
 }
 
 export interface StageConfigureOutcome {
@@ -157,6 +158,13 @@ export class StageController {
   #activePid: number | undefined;
   #activeAppName: string | undefined;
   #activeBundleId: string | undefined;
+  #secondaryWindowId: string | null = null;
+  #secondaryPid: number | undefined;
+  #secondaryAppName: string | undefined;
+  #splitRatio: number | undefined;
+  #dpiScalePercent: number | undefined;
+  #refreshRate: number | undefined;
+  #nativeTouch: boolean | undefined;
   #shownArea: RemoteDesktopStageRect | undefined;
   #privacyCoverRequested = false;
   #privacyCoverActive = false;
@@ -199,7 +207,7 @@ export class StageController {
 
   isStageSupported(): boolean {
     if (!this.#helper.stageConfigure) return false;
-    if (this.#platform === "darwin") return true;
+    if (this.#platform === "darwin" || this.#platform === "win32") return true;
     return this.#helperCapabilities.has("stage_core");
   }
 
@@ -218,6 +226,10 @@ export class StageController {
     return this.#mode === "stage" && this.#shownArea ? { ...this.#shownArea } : undefined;
   }
 
+  getStageRefreshHz(): number | undefined {
+    return this.#mode === "stage" ? this.#refreshRate : undefined;
+  }
+
   getStageStateForSession(deviceId: string, sessionId?: string): RemoteDesktopStageState {
     if (!this.isStageActiveFor(deviceId, sessionId)) {
       return desktopStageState();
@@ -229,6 +241,13 @@ export class StageController {
       ...(this.#activePid !== undefined ? { activePid: this.#activePid } : {}),
       ...(this.#activeAppName !== undefined ? { activeAppName: this.#activeAppName } : {}),
       ...(this.#activeBundleId !== undefined ? { activeBundleId: this.#activeBundleId } : {}),
+      ...(this.#secondaryWindowId !== null ? { secondaryWindowId: this.#secondaryWindowId } : {}),
+      ...(this.#secondaryPid !== undefined ? { secondaryPid: this.#secondaryPid } : {}),
+      ...(this.#secondaryAppName !== undefined ? { secondaryAppName: this.#secondaryAppName } : {}),
+      ...(this.#splitRatio !== undefined ? { splitRatio: this.#splitRatio } : {}),
+      ...(this.#dpiScalePercent !== undefined ? { dpiScalePercent: this.#dpiScalePercent } : {}),
+      ...(this.#refreshRate !== undefined ? { refreshRate: this.#refreshRate } : {}),
+      ...(this.#nativeTouch !== undefined ? { nativeTouch: this.#nativeTouch } : {}),
       ...(this.#shownArea !== undefined ? { shownArea: { ...this.#shownArea } } : {}),
       privacyCoverActive: this.#privacyCoverActive,
     };
@@ -313,6 +332,7 @@ export class StageController {
         ...(this.#viewportPoints !== undefined ? { viewportPoints: this.#viewportPoints } : {}),
         ...(effectiveTargetWindowId !== undefined ? { targetWindowId: effectiveTargetWindowId } : {}),
         privacyCover: this.#privacyCoverRequested,
+        ...(input.targetFps !== undefined ? { targetFps: input.targetFps } : {}),
       });
       if (gen !== this.#stageGeneration) {
         return { state: this.getStageStateForSession(input.deviceId, input.sessionId), superseded: true };
@@ -335,6 +355,13 @@ export class StageController {
       this.#activePid = result.activePid;
       this.#activeAppName = result.activeAppName;
       this.#activeBundleId = result.activeBundleId;
+      this.#secondaryWindowId = result.secondaryWindowId ?? null;
+      this.#secondaryPid = result.secondaryPid;
+      this.#secondaryAppName = result.secondaryAppName;
+      this.#splitRatio = result.splitRatio;
+      this.#dpiScalePercent = result.dpiScalePercent;
+      this.#refreshRate = result.refreshRate;
+      this.#nativeTouch = result.nativeTouch;
       this.#shownArea = result.shownArea ? { ...result.shownArea } : undefined;
       this.#privacyCoverActive = result.privacyCoverActive ?? this.#privacyCoverRequested;
 
@@ -443,6 +470,9 @@ export class StageController {
     }
     if (request.action === "new_window") {
       return this.#handleNewWindowAction(deviceId, request, gen);
+    }
+    if (request.action === "snap_secondary" || request.action === "unsnap_secondary") {
+      return this.#handleSnapSecondaryAction(deviceId, request, gen);
     }
     return this.#handleCloseAction(deviceId, request, gen);
   }
@@ -626,6 +656,16 @@ export class StageController {
       if (event.shownArea !== undefined) {
         this.#shownArea = { ...event.shownArea };
       }
+      if (event.secondaryWindowId !== undefined) {
+        this.#secondaryWindowId = event.secondaryWindowId;
+        this.#secondaryPid = event.secondaryWindowId === null ? undefined : event.secondaryPid;
+        this.#secondaryAppName = event.secondaryWindowId === null ? undefined : event.secondaryAppName;
+      }
+      if (event.splitRatio !== undefined) {
+        this.#splitRatio = event.splitRatio;
+      } else if (this.#secondaryWindowId === null) {
+        this.#splitRatio = undefined;
+      }
       this.#callbacks.onStageLayoutUpdated?.(owner.deviceId, owner.sessionId, this.#shownArea);
       this.#callbacks.sendStageEvent(owner.deviceId, {
         type: "host.desktop.stage.event",
@@ -679,6 +719,23 @@ export class StageController {
 
     if (event.eventKind === "window_closed") {
       const closedId = event.windowId ?? this.#activeWindowId ?? undefined;
+      if (closedId !== undefined && closedId === this.#secondaryWindowId) {
+        this.#secondaryWindowId = null;
+        this.#secondaryPid = undefined;
+        this.#secondaryAppName = undefined;
+        this.#splitRatio = undefined;
+        this.#windowCache.delete(closedId);
+        void this.#ledger.remove(closedId).catch(() => {});
+        this.#callbacks.sendStageEvent(owner.deviceId, {
+          type: "host.desktop.stage.event",
+          sessionId: owner.sessionId,
+          eventKind: "window_closed",
+          windowId: closedId,
+          secondaryWindowId: null,
+        });
+        this.#callbacks.sendDesktopState(owner.deviceId, owner.sessionId);
+        return;
+      }
       if (closedId !== undefined) {
         this.#removeRecentWindow(closedId);
         this.#windowCache.delete(closedId);
@@ -1064,6 +1121,82 @@ export class StageController {
     }
   }
 
+  async #handleSnapSecondaryAction(
+    deviceId: string,
+    request: HostDesktopStageWindowActionRequest,
+    gen: number,
+  ): Promise<HostDesktopStageWindowActionResultMessage> {
+    if (request.action === "snap_secondary" && request.windowId) {
+      await this.#recordCachedWindowBeforeStage(request.windowId);
+      if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+    }
+    const prevSecondaryId = this.#secondaryWindowId;
+    try {
+      const res = await this.#helper.stageWindowAction!({
+        action: request.action,
+        ...(request.windowId !== undefined ? { windowId: request.windowId } : {}),
+        ...(request.pid !== undefined ? { pid: request.pid } : {}),
+        ...(request.bundleId !== undefined ? { bundleId: request.bundleId } : {}),
+        ...(request.appId !== undefined ? { appId: request.appId } : {}),
+        ...(request.appName !== undefined ? { appName: request.appName } : {}),
+        ...(request.splitRatio !== undefined ? { splitRatio: request.splitRatio } : {}),
+        ...(this.#viewportPoints !== undefined ? { viewportPoints: this.#viewportPoints } : {}),
+      });
+      if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+      if (!res.ok) {
+        return this.#actionError(request, res.error ?? "snap_secondary_failed");
+      }
+      if (request.action === "snap_secondary") {
+        const secId = res.secondaryWindowId ?? request.windowId ?? null;
+        this.#secondaryWindowId = secId;
+        this.#secondaryPid = res.secondaryPid ?? request.pid;
+        this.#secondaryAppName = res.secondaryAppName ?? request.appName;
+        this.#splitRatio = res.splitRatio ?? request.splitRatio ?? 0.5;
+        if (secId && res.originalFrame && (res.secondaryPid ?? request.pid)) {
+          await this.#ledger.recordBeforeStage({
+            windowId: secId,
+            pid: (res.secondaryPid ?? request.pid)!,
+            appName: this.#secondaryAppName ?? "",
+            originalFrame: res.originalFrame,
+            ...(res.wasMinimized !== undefined ? { wasMinimized: res.wasMinimized } : {}),
+            ...(res.wasFullScreen !== undefined ? { wasFullScreen: res.wasFullScreen } : {}),
+          });
+          if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+        }
+      } else {
+        if (prevSecondaryId) {
+          const entry = this.#ledger.get(prevSecondaryId);
+          if (entry && prevSecondaryId !== this.#activeWindowId) {
+            await this.#restoreLedgerEntry(entry).catch(() => {});
+            await this.#ledger.remove(prevSecondaryId).catch(() => {});
+            if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+          }
+        }
+        this.#secondaryWindowId = null;
+        this.#secondaryPid = undefined;
+        this.#secondaryAppName = undefined;
+        this.#splitRatio = undefined;
+      }
+      if (res.shownArea) {
+        this.#shownArea = { ...res.shownArea };
+      }
+      this.#callbacks.onStageLayoutUpdated?.(deviceId, request.sessionId, this.#shownArea);
+      this.#callbacks.sendDesktopState(deviceId, request.sessionId);
+      return {
+        type: "host.desktop.stage.window.action.result",
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        ok: true,
+        action: request.action,
+        ...(this.#secondaryWindowId ? { windowId: this.#secondaryWindowId } : this.#activeWindowId ? { windowId: this.#activeWindowId } : {}),
+        ...(this.#secondaryPid !== undefined ? { pid: this.#secondaryPid } : this.#activePid !== undefined ? { pid: this.#activePid } : {}),
+      };
+    } catch (err) {
+      if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+      return this.#actionError(request, (err instanceof Error ? err.message : String(err)).slice(0, 512));
+    }
+  }
+
   async #applyFocusedWindowResult(
     deviceId: string,
     sessionId: string,
@@ -1072,6 +1205,14 @@ export class StageController {
       pid?: number | undefined;
       appName?: string | undefined;
       bundleId?: string | undefined;
+      backend?: RemoteDesktopStageBackend | undefined;
+      secondaryWindowId?: string | null | undefined;
+      secondaryPid?: number | undefined;
+      secondaryAppName?: string | undefined;
+      splitRatio?: number | undefined;
+      dpiScalePercent?: number | undefined;
+      refreshRate?: number | undefined;
+      nativeTouch?: boolean | undefined;
       displayId?: string | undefined;
       shownArea?: RemoteDesktopStageRect | undefined;
       originalFrame?: RemoteDesktopStageRect | undefined;
@@ -1083,7 +1224,11 @@ export class StageController {
     if (gen !== this.#stageGeneration) return;
     this.#owner = { deviceId, sessionId };
     this.#mode = "stage";
-    this.#backend = "cg_virtual_display";
+    if (result.backend && result.backend !== "desktop") {
+      this.#backend = result.backend;
+    } else if (this.#backend === "desktop") {
+      this.#backend = this.#platform === "win32" ? "win_idd_virtual_display" : "cg_virtual_display";
+    }
     if (result.displayId !== undefined) {
       this.#virtualDisplayId = result.displayId;
     }
@@ -1091,6 +1236,15 @@ export class StageController {
     this.#activePid = result.pid;
     this.#activeAppName = result.appName;
     this.#activeBundleId = result.bundleId;
+    if (result.secondaryWindowId !== undefined) {
+      this.#secondaryWindowId = result.secondaryWindowId;
+      this.#secondaryPid = result.secondaryWindowId === null ? undefined : result.secondaryPid;
+      this.#secondaryAppName = result.secondaryWindowId === null ? undefined : result.secondaryAppName;
+      this.#splitRatio = result.secondaryWindowId === null ? undefined : result.splitRatio;
+    }
+    if (result.dpiScalePercent !== undefined) this.#dpiScalePercent = result.dpiScalePercent;
+    if (result.refreshRate !== undefined) this.#refreshRate = result.refreshRate;
+    if (result.nativeTouch !== undefined) this.#nativeTouch = result.nativeTouch;
     this.#shownArea = result.shownArea ? { ...result.shownArea } : undefined;
 
     if (result.windowId && result.originalFrame && result.pid) {
@@ -1382,6 +1536,13 @@ export class StageController {
     this.#activePid = undefined;
     this.#activeAppName = undefined;
     this.#activeBundleId = undefined;
+    this.#secondaryWindowId = null;
+    this.#secondaryPid = undefined;
+    this.#secondaryAppName = undefined;
+    this.#splitRatio = undefined;
+    this.#dpiScalePercent = undefined;
+    this.#refreshRate = undefined;
+    this.#nativeTouch = undefined;
     this.#shownArea = undefined;
     this.#privacyCoverRequested = false;
     this.#privacyCoverActive = false;

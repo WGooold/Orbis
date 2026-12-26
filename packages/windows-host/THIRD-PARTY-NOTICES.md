@@ -12,4 +12,6 @@ Agent identity marks in `src/qml/AgentMarks.js` and `src/assets/agents/` use the
 
 Windows MinGW runtime licenses are in `licenses/mingw/`. Node.js and its bundled npm retain their license files under `runtime/node/`. JavaScript dependency names, exact versions and license identifiers are listed in `runtime/DEPENDENCIES.json`; each redistributed package retains its upstream license files. On macOS the runtime is under `Contents/Resources/`.
 
+Windows Stage virtual display support (`drivers/sudovda/`) bundles unmodified `SudoVDA` `1.10.9.289` (`SudoVDA.dll`, `SudoVDA.inf`, `sudovda.cat`, https://github.com/SudoMaker/SudoVDA), an Indirect Display Driver (`IddCx`) by SudoMaker based on Microsoft's Indirect Display Driver sample (https://github.com/microsoft/Windows-driver-samples), distributed under MIT / CC0 and the Microsoft Public License (MS-PL); see `drivers/sudovda/README.md`.
+
 Orbis sources and build instructions: https://github.com/WGooold/Orbis. Orbis original code is MIT licensed; see the included LICENSE. Third-party terms remain unchanged. You may replace the dynamically linked Qt libraries and rebuild/relink this application, including for debugging modifications to those libraries.

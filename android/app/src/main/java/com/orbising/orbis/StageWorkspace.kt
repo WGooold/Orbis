@@ -781,12 +781,17 @@ internal fun StageWorkspace(
         if (!isLandscape && !imeOpen) {
             StagePortraitBottomBar(
                 appKey = ui.activeStageAppId,
-                appName = ui.activeStageAppName ?: L10n.tr("应用与窗口"),
+                appName = ui.activeStageDisplayTitle ?: ui.activeStageAppName ?: L10n.tr("应用与窗口"),
                 iconPngBase64 = ui.activeStageIconBase64,
                 controlEnabled = ui.controlEnabled,
+                hasSecondarySplit = ui.hasStageSecondaryWindow,
                 showChatButton = onSwitchToChat != null,
                 onPullQuickPeek = { openLauncher(StageLauncherPresentation.QuickPeek) },
                 onOpenFullLauncher = { openLauncher(StageLauncherPresentation.Full) },
+                onUnsnapSecondary = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    controller?.performStageWindowAction(action = StageWindowActionKind.UnsnapSecondary)
+                },
                 onOpenMenu = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     controller?.requestStageMenu()
@@ -947,6 +952,8 @@ internal fun StageWorkspace(
                 StageQuickSwitcherSheet(
                     launcher = ui.stageLauncher,
                     activeWindowId = ui.activeStageWindowId,
+                    secondaryWindowId = ui.hostState?.stage?.secondaryWindowId,
+                    canSnapSecondary = ui.supportsStageSnapSplit && ui.activeStageWindowId != null && ui.controlEnabled,
                     onSelectWindow = { win ->
                         launcherPresentation = StageLauncherPresentation.Hidden
                         controller?.performStageWindowAction(
@@ -955,6 +962,17 @@ internal fun StageWorkspace(
                             pid = win.pid,
                             bundleId = win.bundleId,
                             appName = win.appName,
+                        )
+                    },
+                    onSnapSecondaryWindow = { win ->
+                        launcherPresentation = StageLauncherPresentation.Hidden
+                        controller?.performStageWindowAction(
+                            action = StageWindowActionKind.SnapSecondary,
+                            windowId = win.windowId,
+                            pid = win.pid,
+                            bundleId = win.bundleId,
+                            appName = win.appName,
+                            splitRatio = 0.5,
                         )
                     },
                     onCloseWindow = { win ->
@@ -984,6 +1002,8 @@ internal fun StageWorkspace(
                 StageLauncherSheet(
                     launcher = ui.stageLauncher,
                     activeWindowId = ui.activeStageWindowId,
+                    secondaryWindowId = ui.hostState?.stage?.secondaryWindowId,
+                    canSnapSecondary = ui.supportsStageSnapSplit && ui.activeStageWindowId != null && ui.controlEnabled,
                     onSelectWindow = { win ->
                         launcherPresentation = StageLauncherPresentation.Hidden
                         controller?.performStageWindowAction(
@@ -992,6 +1012,17 @@ internal fun StageWorkspace(
                             pid = win.pid,
                             bundleId = win.bundleId,
                             appName = win.appName,
+                        )
+                    },
+                    onSnapSecondaryWindow = { win ->
+                        launcherPresentation = StageLauncherPresentation.Hidden
+                        controller?.performStageWindowAction(
+                            action = StageWindowActionKind.SnapSecondary,
+                            windowId = win.windowId,
+                            pid = win.pid,
+                            bundleId = win.bundleId,
+                            appName = win.appName,
+                            splitRatio = 0.5,
                         )
                     },
                     onCloseWindow = { win ->
@@ -1049,6 +1080,15 @@ internal fun StageWorkspace(
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     controller?.setStagePrivacyCover(next)
                 },
+                onUnsnapSecondary = if (ui.hasStageSecondaryWindow && ui.controlEnabled) {
+                    {
+                        moreSheetOpen = false
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        controller?.performStageWindowAction(action = StageWindowActionKind.UnsnapSecondary)
+                    }
+                } else {
+                    null
+                },
                 onSelectQuality = { preset ->
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     controller?.selectQuality(preset)
@@ -1103,9 +1143,11 @@ private fun StagePortraitBottomBar(
     appName: String,
     iconPngBase64: String?,
     controlEnabled: Boolean,
+    hasSecondarySplit: Boolean = false,
     showChatButton: Boolean,
     onPullQuickPeek: () -> Unit,
     onOpenFullLauncher: () -> Unit,
+    onUnsnapSecondary: (() -> Unit)? = null,
     onOpenMenu: () -> Unit,
     onToggleKeyboard: () -> Unit,
     onSwitchToChat: () -> Unit,
@@ -1194,6 +1236,15 @@ private fun StagePortraitBottomBar(
                     contentDescription = null,
                     tint = StageWorkspaceTokens.TextMuted,
                     modifier = Modifier.size(16.dp),
+                )
+            }
+
+            if (controlEnabled && hasSecondarySplit && onUnsnapSecondary != null) {
+                StageBarIconButton(
+                    icon = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = L10n.tr("退出分屏"),
+                    onClick = onUnsnapSecondary,
+                    modifier = Modifier.testTag("stage-bottom-unsnap"),
                 )
             }
 
@@ -1543,6 +1594,7 @@ private fun StageMoreSheet(
     onSelectPointerMode: (RemoteDesktopPointerMode) -> Unit,
     onToggleAudio: () -> Unit,
     onTogglePrivacyCover: (Boolean) -> Unit,
+    onUnsnapSecondary: (() -> Unit)? = null,
     onSelectQuality: (RemoteDesktopQualityPreset) -> Unit,
     onOpenClipboard: () -> Unit,
     onQuickPasteClipboard: () -> Unit,
@@ -1676,6 +1728,26 @@ private fun StageMoreSheet(
                     Switch(
                         checked = ui.stagePrivacyCover,
                         onCheckedChange = onTogglePrivacyCover,
+                    )
+                }
+            }
+
+            if (onUnsnapSecondary != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color.White.copy(alpha = 0.10f))
+                        .clickable(role = Role.Button, onClick = onUnsnapSecondary)
+                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                        .testTag("stage-more-unsnap"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    Text(
+                        text = L10n.tr("退出分屏"),
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = StageWorkspaceTokens.TextPrimary,
                     )
                 }
             }

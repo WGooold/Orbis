@@ -49,8 +49,10 @@ struct StageAppIconBadge: View {
 private struct StageWindowThumbnailCard: View {
     let window: StageLauncherWindow
     let isActive: Bool
+    var isSecondary: Bool = false
     let compact: Bool
     let onSelect: () -> Void
+    var onSnapSecondary: (() -> Void)? = nil
     let onClose: () -> Void
 
     private var cardWidth: CGFloat { compact ? 136 : 164 }
@@ -89,17 +91,32 @@ private struct StageWindowThumbnailCard: View {
                 }
                 .buttonStyle(.plain)
 
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(Color.white.opacity(0.92))
-                        .frame(width: 24, height: 24)
-                        .background(Color.black.opacity(0.62), in: Circle())
-                        .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6))
+                HStack(spacing: 5) {
+                    if let onSnapSecondary, !isActive, !isSecondary {
+                        Button(action: onSnapSecondary) {
+                            Image(systemName: "rectangle.split.1x2")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(Color.white.opacity(0.94))
+                                .frame(width: 24, height: 24)
+                                .background(Color.black.opacity(0.62), in: Circle())
+                                .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.6))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.tr("下半屏贴靠"))
+                    }
+
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(Color.white.opacity(0.92))
+                            .frame(width: 24, height: 24)
+                            .background(Color.black.opacity(0.62), in: Circle())
+                            .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.tr("关闭窗口"))
                 }
-                .buttonStyle(.plain)
                 .padding(6)
-                .accessibilityLabel(L10n.tr("关闭窗口"))
             }
 
             Button(action: onSelect) {
@@ -142,6 +159,7 @@ private struct StageWindowThumbnailCard: View {
 struct StageQuickPeekView: View {
     @ObservedObject var desktop: RemoteDesktopController
     let onSelectWindow: (StageLauncherWindow) -> Void
+    var onSnapSecondaryWindow: ((StageLauncherWindow) -> Void)? = nil
     let onCloseWindow: (StageLauncherWindow) -> Void
     let onSelectApp: (StageLauncherApp) -> Void
     let onExpandFull: () -> Void
@@ -153,6 +171,8 @@ struct StageQuickPeekView: View {
         let windows = desktop.stageLauncherWindows
         let dockApps = stageDockApps(from: desktop.stageLauncherApps)
         let activeWindowId = desktop.stageState?.activeWindowId
+        let secondaryWindowId = desktop.stageState?.secondaryWindowId
+        let canSnapSplit = desktop.supportsStageSnapSplit && activeWindowId != nil && desktop.controlEnabled
 
         VStack(spacing: 12) {
             Capsule()
@@ -200,8 +220,12 @@ struct StageQuickPeekView: View {
                                 StageWindowThumbnailCard(
                                     window: window,
                                     isActive: window.windowId == activeWindowId || window.isFocused,
+                                    isSecondary: window.windowId == secondaryWindowId,
                                     compact: true,
                                     onSelect: { onSelectWindow(window) },
+                                    onSnapSecondary: (canSnapSplit && onSnapSecondaryWindow != nil)
+                                        ? { onSnapSecondaryWindow?(window) }
+                                        : nil,
                                     onClose: { onCloseWindow(window) }
                                 )
                             }
@@ -296,6 +320,7 @@ struct StageQuickPeekView: View {
 struct StageLauncherView: View {
     @ObservedObject var desktop: RemoteDesktopController
     let onSelectWindow: (StageLauncherWindow) -> Void
+    var onSnapSecondaryWindow: ((StageLauncherWindow) -> Void)? = nil
     let onCloseWindow: (StageLauncherWindow) -> Void
     let onNewWindow: (StageLauncherWindowGroup) -> Void
     let onSelectApp: (StageLauncherApp) -> Void
@@ -313,6 +338,8 @@ struct StageLauncherView: View {
         let filteredApps = filterStageLauncherApps(desktop.stageLauncherApps, query: trimmedQuery)
         let dockApps = trimmedQuery.isEmpty ? stageDockApps(from: filteredApps) : []
         let activeWindowId = desktop.stageState?.activeWindowId
+        let secondaryWindowId = desktop.stageState?.secondaryWindowId
+        let canSnapSplit = desktop.supportsStageSnapSplit && activeWindowId != nil && desktop.controlEnabled
 
         VStack(spacing: 0) {
             // Top bar
@@ -402,8 +429,12 @@ struct StageLauncherView: View {
                                                         StageWindowThumbnailCard(
                                                             window: window,
                                                             isActive: window.windowId == activeWindowId || window.isFocused,
+                                                            isSecondary: window.windowId == secondaryWindowId,
                                                             compact: false,
                                                             onSelect: { onSelectWindow(window) },
+                                                            onSnapSecondary: (canSnapSplit && onSnapSecondaryWindow != nil)
+                                                                ? { onSnapSecondaryWindow?(window) }
+                                                                : nil,
                                                             onClose: { onCloseWindow(window) }
                                                         )
                                                     }

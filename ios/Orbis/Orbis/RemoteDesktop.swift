@@ -315,6 +315,11 @@ enum RemoteDesktopInputEvent: Equatable, Sendable {
         modifiers: [RemoteDesktopModifier] = []
     )
     case text(String)
+    case touch(
+        action: String,
+        displayId: String? = nil,
+        touches: [RemoteDesktopTouchPoint]
+    )
 
     private static func orderedModifiers(_ list: [RemoteDesktopModifier]) -> [String] {
         guard !list.isEmpty else { return [] }
@@ -357,6 +362,17 @@ enum RemoteDesktopInputEvent: Equatable, Sendable {
                 "kind": "text",
                 "text": value,
             ]
+
+        case let .touch(action, displayId, touches):
+            var out: [String: Any] = [
+                "kind": "touch",
+                "action": action,
+                "touches": Array(touches.prefix(10)).map { $0.toWireObject() },
+            ]
+            if let displayId, !displayId.isEmpty {
+                out["displayId"] = String(displayId.prefix(128))
+            }
+            return out
         }
     }
 }
@@ -5146,6 +5162,35 @@ final class RemoteDesktopController: ObservableObject {
         supportsDesktopStage && (stageState?.mode ?? desiredStageMode) == .stage
     }
 
+    var supportsNativeStageTouch: Bool {
+        isStageModeActive && (stageState?.nativeTouch == true || stageState?.backend == .winIddVirtualDisplay)
+    }
+
+    var supportsStageSnapSplit: Bool {
+        isStageModeActive && (stateSnapshot?.platform == "win32" || stageState?.backend == .winIddVirtualDisplay)
+    }
+
+    var hasStageSecondaryWindow: Bool {
+        !(stageState?.secondaryWindowId ?? "").isEmpty
+    }
+
+    var currentStageDisplayTitle: String {
+        let primary = currentStageAppName
+        if let secondary = stageState?.secondaryAppName, !secondary.isEmpty {
+            return "\(primary) + \(secondary)"
+        }
+        if let secId = stageState?.secondaryWindowId, !secId.isEmpty,
+           let matched = stageLauncherWindows.first(where: { $0.windowId == secId }),
+           !matched.appName.isEmpty {
+            return "\(primary) + \(matched.appName)"
+        }
+        return primary
+    }
+
+    private var defaultStageVirtualBackend: RemoteDesktopStageBackend {
+        stateSnapshot?.platform == "win32" ? .winIddVirtualDisplay : .cgVirtualDisplay
+    }
+
     var activeStageWindow: StageLauncherWindow? {
         if let activeId = stageState?.activeWindowId,
            let match = stageLauncherWindows.first(where: { $0.windowId == activeId }) {
@@ -6100,6 +6145,10 @@ final class RemoteDesktopController: ObservableObject {
         dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: action != "move")
     }
 
+    private var pendingTouchMovePoints: [RemoteDesktopTouchPoint]?
+    private var lastTouchMoveSentNs: UInt64 = 0
+    private var touchMoveFlushTask: Task<Void, Never>?
+
     func sendDirectTap(normX: Double, normY: Double, button: String = "left", doubleClick: Bool = false) {
         guard controlEnabled, let sessionId = activeSessionId else { return }
         let clampedX = RemoteDesktopInputGeometry.clampNorm(normX)
@@ -6117,6 +6166,56 @@ final class RemoteDesktopController: ObservableObject {
             modifiers: mods
         )
         dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: true)
+    }
+
+    func sendTouchInput(action: String, touches: [RemoteDesktopTouchPoint]) {
+        guard controlEnabled, let sessionId = activeSessionId, !touches.isEmpty else { return }
+        if let first = touches.first {
+            localCursorNormX = RemoteDesktopInputGeometry.clampNorm(first.normX)
+            localCursorNormY = RemoteDesktopInputGeometry.clampNorm(first.normY)
+            lastLocalMoveNs = DispatchTime.now().uptimeNanoseconds
+        }
+        if action == "move" {
+            pendingTouchMovePoints = Array(touches.prefix(10))
+            let now = DispatchTime.now().uptimeNanoseconds
+            let intervalNs: UInt64 = canUseDirectUdpControl ? 8_000_000 : 12_000_000
+            if now - lastTouchMoveSentNs >= intervalNs {
+                flushPendingTouchMove()
+            } else if touchMoveFlushTask == nil {
+                let sleepMs: Int = canUseDirectUdpControl ? 8 : 12
+                touchMoveFlushTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(sleepMs))
+                    guard !Task.isCancelled else { return }
+                    self?.touchMoveFlushTask = nil
+                    self?.flushPendingTouchMove()
+                }
+            }
+            return
+        }
+        touchMoveFlushTask?.cancel()
+        touchMoveFlushTask = nil
+        pendingTouchMovePoints = nil
+        let ev: RemoteDesktopInputEvent = .touch(
+            action: action,
+            displayId: activeDisplay?.id,
+            touches: Array(touches.prefix(10))
+        )
+        dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: true)
+    }
+
+    private func flushPendingTouchMove() {
+        guard controlEnabled, let sessionId = activeSessionId, let pts = pendingTouchMovePoints, !pts.isEmpty else {
+            pendingTouchMovePoints = nil
+            return
+        }
+        pendingTouchMovePoints = nil
+        lastTouchMoveSentNs = DispatchTime.now().uptimeNanoseconds
+        let ev: RemoteDesktopInputEvent = .touch(
+            action: "move",
+            displayId: activeDisplay?.id,
+            touches: pts
+        )
+        dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: false)
     }
 
     func sendKeyPress(_ key: String, explicitModifiers: [RemoteDesktopModifier]? = nil) {
@@ -7008,14 +7107,23 @@ final class RemoteDesktopController: ObservableObject {
             stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
         }
         if let existing = stageState {
+            let next = existing
             stageState = RemoteDesktopStageState(
                 mode: mode,
-                backend: mode == .stage ? existing.backend : .desktop,
+                backend: mode == .stage ? (existing.backend == .desktop ? defaultStageVirtualBackend : existing.backend) : .desktop,
                 activeWindowId: existing.activeWindowId,
                 activePid: existing.activePid,
                 activeAppName: existing.activeAppName,
                 activeBundleId: existing.activeBundleId,
-                shownArea: existing.shownArea
+                shownArea: existing.shownArea,
+                privacyCoverActive: existing.privacyCoverActive,
+                secondaryWindowId: mode == .stage ? next.secondaryWindowId : nil,
+                secondaryPid: mode == .stage ? next.secondaryPid : nil,
+                secondaryAppName: mode == .stage ? next.secondaryAppName : nil,
+                splitRatio: mode == .stage ? next.splitRatio : nil,
+                dpiScalePercent: next.dpiScalePercent,
+                refreshRate: next.refreshRate,
+                nativeTouch: next.nativeTouch
             )
         }
         guard let sessionId = activeSessionId else { return }
@@ -7250,6 +7358,38 @@ final class RemoteDesktopController: ObservableObject {
         return send?(payload) ?? false
     }
 
+    @discardableResult
+    func snapSecondaryStageWindow(_ window: StageLauncherWindow, splitRatio: Double = 0.5) -> Bool {
+        guard supportsDesktopStage, let sessionId = activeSessionId else { return false }
+        let reqId = "host-desktop:stage:action:" + UUID().uuidString
+        latestStageActionRequestId = reqId
+        let payload = buildHostDesktopStageWindowActionMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            action: .snapSecondary,
+            windowId: window.windowId,
+            pid: window.pid,
+            bundleId: window.bundleId,
+            appId: window.bundleId,
+            appName: window.appName,
+            splitRatio: splitRatio
+        )
+        return send?(payload) ?? false
+    }
+
+    @discardableResult
+    func unsnapSecondaryStageWindow() -> Bool {
+        guard supportsDesktopStage, let sessionId = activeSessionId else { return false }
+        let reqId = "host-desktop:stage:action:" + UUID().uuidString
+        latestStageActionRequestId = reqId
+        let payload = buildHostDesktopStageWindowActionMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            action: .unsnapSecondary
+        )
+        return send?(payload) ?? false
+    }
+
     func setStagePrivacyCover(_ enabled: Bool) {
         guard supportsDesktopStage else { return }
         stagePrivacyCover = enabled
@@ -7406,6 +7546,19 @@ final class RemoteDesktopController: ObservableObject {
                 if let winId = result.windowId {
                     stageLauncherWindows.removeAll { $0.windowId == winId }
                 }
+            case .snapSecondary:
+                showStageNotice(L10n.tr("已贴靠下半屏"))
+                _ = requestStageLauncherList(includeThumbnails: false)
+            case .unsnapSecondary:
+                if var prev = stageState {
+                    prev.secondaryWindowId = nil
+                    prev.secondaryPid = nil
+                    prev.secondaryAppName = nil
+                    prev.splitRatio = nil
+                    stageState = prev
+                }
+                showStageNotice(L10n.tr("已退出上下分屏"))
+                _ = requestStageLauncherList(includeThumbnails: false)
             }
         } else {
             if isLatestAction {
@@ -7442,18 +7595,33 @@ final class RemoteDesktopController: ObservableObject {
                     let prev = stageState
                     stageState = RemoteDesktopStageState(
                         mode: prev?.mode ?? .stage,
-                        backend: prev?.backend ?? .cgVirtualDisplay,
+                        backend: prev?.backend ?? defaultStageVirtualBackend,
                         activeWindowId: nil,
                         activePid: nil,
                         activeAppName: nil,
                         activeBundleId: nil,
-                        shownArea: prev?.shownArea
+                        shownArea: prev?.shownArea,
+                        privacyCoverActive: prev?.privacyCoverActive,
+                        secondaryWindowId: nil,
+                        secondaryPid: nil,
+                        secondaryAppName: nil,
+                        splitRatio: nil,
+                        dpiScalePercent: prev?.dpiScalePercent,
+                        refreshRate: prev?.refreshRate,
+                        nativeTouch: prev?.nativeTouch
                     )
                     stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
                     stageTextResetToken &+= 1
                     showStageNotice(L10n.tr("窗口已关闭"))
                     stageRequestedLauncherOpenToken &+= 1
                     _ = requestStageLauncherList(includeThumbnails: true)
+                } else if stageState?.secondaryWindowId == closedId, var prev = stageState {
+                    prev.secondaryWindowId = nil
+                    prev.secondaryPid = nil
+                    prev.secondaryAppName = nil
+                    prev.splitRatio = nil
+                    stageState = prev
+                    showStageNotice(L10n.tr("已退出上下分屏"))
                 }
             }
         case .focusChanged:
@@ -7466,13 +7634,20 @@ final class RemoteDesktopController: ObservableObject {
             }
             stageState = RemoteDesktopStageState(
                 mode: prev?.mode ?? .stage,
-                backend: prev?.backend ?? .cgVirtualDisplay,
+                backend: prev?.backend ?? defaultStageVirtualBackend,
                 activeWindowId: event.windowId ?? prev?.activeWindowId,
                 activePid: event.pid ?? prev?.activePid,
                 activeAppName: event.appName ?? prev?.activeAppName,
                 activeBundleId: event.bundleId ?? prev?.activeBundleId,
                 shownArea: event.shownArea ?? prev?.shownArea,
-                privacyCoverActive: prev?.privacyCoverActive
+                privacyCoverActive: prev?.privacyCoverActive,
+                secondaryWindowId: prev?.secondaryWindowId,
+                secondaryPid: prev?.secondaryPid,
+                secondaryAppName: prev?.secondaryAppName,
+                splitRatio: prev?.splitRatio,
+                dpiScalePercent: prev?.dpiScalePercent,
+                refreshRate: prev?.refreshRate,
+                nativeTouch: prev?.nativeTouch
             )
             stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
             stageTextResetToken &+= 1
@@ -7487,12 +7662,20 @@ final class RemoteDesktopController: ObservableObject {
                 let prev = stageState
                 stageState = RemoteDesktopStageState(
                     mode: prev?.mode ?? .stage,
-                    backend: prev?.backend ?? .cgVirtualDisplay,
+                    backend: prev?.backend ?? defaultStageVirtualBackend,
                     activeWindowId: event.windowId ?? prev?.activeWindowId,
                     activePid: event.pid ?? prev?.activePid,
                     activeAppName: event.appName ?? prev?.activeAppName,
                     activeBundleId: event.bundleId ?? prev?.activeBundleId,
-                    shownArea: area
+                    shownArea: area,
+                    privacyCoverActive: prev?.privacyCoverActive,
+                    secondaryWindowId: prev?.secondaryWindowId,
+                    secondaryPid: prev?.secondaryPid,
+                    secondaryAppName: prev?.secondaryAppName,
+                    splitRatio: prev?.splitRatio,
+                    dpiScalePercent: prev?.dpiScalePercent,
+                    refreshRate: prev?.refreshRate,
+                    nativeTouch: prev?.nativeTouch
                 )
             }
         case .textFocus:
