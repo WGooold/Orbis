@@ -31,6 +31,16 @@ export class AgentStateSubscriptions {
   #projected<T extends { value: unknown }>(deviceId: string, scope: StateScope, domain: string, state: T, request: AgentStateRequest): T {
     return this.project === undefined || state.value === null ? state : { ...state, value: this.project(deviceId, scope, domain, state.value, request.includeArchived === false) };
   }
+  canRegister(deviceId: string, scope: StateScope, request: AgentStateRequest): boolean {
+    if (request.subscribe !== true) return true;
+    const key = JSON.stringify([deviceId, scopeId(scope)]);
+    if (scope.kind !== "agent" || this.#entries.has(key)) return true;
+    const replaced = request.runtimeId !== undefined
+      ? [...this.#entries].filter(([entryKey, entry]) => entryKey !== key && entry.deviceId === deviceId &&
+        entry.scope.kind === "agent" && entry.request.runtimeId === request.runtimeId)
+      : [];
+    return [...this.#entries.values()].filter(entry => entry.deviceId === deviceId && entry.scope.kind === "agent").length - replaced.length < MAX_AGENT_SUBSCRIPTIONS_PER_DEVICE;
+  }
   register(deviceId: string, scope: StateScope, request: AgentStateRequest): boolean {
     const key = JSON.stringify([deviceId, scopeId(scope)]);
     if (request.subscribe === false) { this.#entries.delete(key); return true; }
@@ -40,8 +50,7 @@ export class AgentStateSubscriptions {
       ? [...this.#entries].filter(([entryKey, entry]) => entryKey !== key && entry.deviceId === deviceId &&
         entry.scope.kind === "agent" && entry.request.runtimeId === request.runtimeId)
       : [];
-    if (scope.kind === "agent" && !this.#entries.has(key) &&
-        [...this.#entries.values()].filter(entry => entry.deviceId === deviceId && entry.scope.kind === "agent").length - replaced.length >= MAX_AGENT_SUBSCRIPTIONS_PER_DEVICE) return false;
+    if (!this.canRegister(deviceId, scope, request)) return false;
     for (const [entryKey] of replaced) this.#entries.delete(entryKey);
     this.#entries.set(key, { deviceId, scope: structuredClone(scope), request: structuredClone(request), changed: new Set(), baseline: new Map(request.stateFormat === "compact-v2" ? this.registry.snapshot(scope).filter(({ domain }) => !request.domains || request.domains.includes(domain)).map(({ domain, state }) => [domain, this.#projected(deviceId, scope, domain, state, request)]) : []) });
     return true;

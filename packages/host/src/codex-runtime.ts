@@ -6044,6 +6044,11 @@ export class CodexRuntime implements AgentBackend {
     return [...this.#threads.keys()];
   }
 
+  isThreadActive(threadId: string): boolean {
+    const thread = this.#threads.get(threadId);
+    return thread !== undefined && !thread.closing;
+  }
+
   #publishDelivery(thread: ThreadState): void {
     const items = [...thread.queueResults.values()].map(({ queueId, text, delivery, state, error }) => ({ queueId, text: text.slice(0, 4096), delivery, state, ...(error ? { error: error.slice(0, 4000) } : {}) }));
     this.#emit(thread.id, { type: "delivery.snapshot", complete: items.length <= 256, items: items.slice(-256) });
@@ -6721,9 +6726,13 @@ function codexObservedThreadName(thread: Record<string, unknown>): string | unde
  * role 用 Pi 的词表：工具类统一写成 `toolResult`，APP 的节点分类与动作判定两边才能共用
  * 同一套分支。
  */
-function codexTreeOptions(thread: ThreadState): RuntimeSlashCommandOption[] {
+export const CODEX_TREE_MAX_ENTRIES = 1_000;
+
+export function codexTreeOptions(thread: { readonly entries: readonly RemoteSessionEntry[] }, limit = CODEX_TREE_MAX_ENTRIES): RuntimeSlashCommandOption[] {
+  if (limit <= 0) return [];
   const lastId = thread.entries.at(-1)?.entryId;
-  return thread.entries.map((entry): RuntimeSlashCommandOption => {
+  const window = thread.entries.length > limit ? thread.entries.slice(-limit) : thread.entries;
+  return window.map((entry): RuntimeSlashCommandOption => {
     const message = entryMessage(entry);
     const toolName = message?.content.flatMap((part) => part.type === "tool_call" ? [part.toolName] : [])[0];
     // 工具调用（commandExecution/fileChange/mcpToolCall）在会话气泡里是 assistant，但在

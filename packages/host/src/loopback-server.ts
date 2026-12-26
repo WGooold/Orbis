@@ -31,6 +31,7 @@ import {
 } from "@orbis/protocol";
 import WebSocket, { WebSocketServer } from "ws";
 import type { ClaudeModsPoll } from "./claude-mods-bridge.js";
+import { boundRuntimeCapabilities } from "./bound-runtime-capabilities.js";
 import { processAlive } from "./codex-desktop-endpoint.js";
 import { normalizeDeviceRequest, convertDeviceBinary, type DeviceProtocolVersion } from "./device-protocol.js";
 
@@ -618,6 +619,9 @@ export class HostLoopbackServer {
 
       switch (message.type) {
         case "runtime.event": {
+          const event = message.event.type === "runtime.capabilities"
+            ? { ...message.event, capabilities: boundRuntimeCapabilities(message.event.capabilities) }
+            : message.event;
           const current = this.#runtimes.get(activeRuntimeId);
           if (current !== undefined) {
             // 这份目录是 Host 对「本机有哪些 runtime」的唯一副本，手机每次重连都整份重播。
@@ -625,16 +629,16 @@ export class HostLoopbackServer {
             // 采样自「run 仍活跃」，状态是 running；紧接着 agent_settled 发的 idle 是状态事件。
             // 只认 metadata 的话缓存就永远停在 running——手机每次重连都收到一份「运行中」的
             // 目录，而 Pi 空闲时不再有事件能纠正它（中继侧缓存就是这么做的，两边对齐）。
-            if (message.event.type === "runtime.metadata") {
-              current.metadata = message.event.metadata;
-            } else if (message.event.type === "runtime.status") {
-              current.metadata = { ...current.metadata, status: message.event.status };
-            } else if (message.event.type === "runtime.capabilities") {
+            if (event.type === "runtime.metadata") {
+              current.metadata = event.metadata;
+            } else if (event.type === "runtime.status") {
+              current.metadata = { ...current.metadata, status: event.status };
+            } else if (event.type === "runtime.capabilities") {
               // 词表也要落缓存：手机重连后目录重播不会带它，没有缓存就只能等下一次 turn 结束。
-              current.capabilities = message.event;
+              current.capabilities = event;
             }
           }
-          this.#options.onRuntimeEvent?.(activeRuntimeId, message.sequence, message.event);
+          this.#options.onRuntimeEvent?.(activeRuntimeId, message.sequence, event);
           return;
         }
         default:

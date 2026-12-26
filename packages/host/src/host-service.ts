@@ -200,6 +200,7 @@ import { SessionP2pManager, isHostP2pDeviceRequest, type SessionP2pManagerOption
 import { FieldTrafficMeter } from "./field-traffic-meter.js";
 import { SessionWireContent } from "./session-wire-content.js";
 import { encodeDeviceMessage, omitRuntimeSendNow, projectCompactDeviceMessage, type DeviceMessageProjectionOptions } from "./device-message-projection.js";
+import { boundRuntimeCapabilities } from "./bound-runtime-capabilities.js";
 import { CompactStateModel } from "./compact-state-model.js";
 import { HostUploadService, hostUploadIndexPath } from "./artifact-upload.js";
 import type { AgentActivateContext, AgentBackend, BackendActivation, NativeRunningSession } from "./agent-backend.js";
@@ -1022,6 +1023,7 @@ export class HostService {
   // overtake it. Keep references until device.features or the legacy deadline.
   readonly #bootstrapChats = new Map<string, Map<string, ((legacy: boolean) => void)[]>>();
   readonly #bootstrapReplays = new Map<string, { timer: ReturnType<typeof setTimeout>; menu: boolean }>();
+  readonly #reconcilingCompactCapabilities = new Set<string>();
   readonly #notificationChecks = new Map<string, number>();
   #persistChain: Promise<void> = Promise.resolve();
   /**
@@ -1973,7 +1975,15 @@ export class HostService {
     codex.seedDesktopThreads(this.#desktopOwnedIds);
     codex.setEventSink((event, threadId) => {
       const runtimeId = threadId === undefined ? codex.runtimeId : codex.runtimeIdFor(threadId);
-      if (this.#backends.includes(codex)) this.#publishRuntimeEvent(runtimeId, event, codex);
+      if (!this.#backends.includes(codex)) return;
+      if (threadId !== undefined
+        && (event.type === "notification.source" || event.type === "runtime.metadata")
+        && codex.ownsRuntime(runtimeId)
+        && codex.isThreadActive(threadId)
+        && (!this.#notifications.has(runtimeId) || this.#notifications.needsAttach(runtimeId))) {
+        this.#notifications.attach(runtimeId, codex.legacySessionIdFor(threadId));
+      }
+      this.#publishRuntimeEvent(runtimeId, event, codex);
     });
     codex.onCatalogChange = () => this.#invalidateCatalog();
     codex.onMetadataChange = () => {
@@ -2488,30 +2498,42 @@ export class HostService {
       }, "ctl");
       return;
     }
+    const subscriptions = compact ? this.#compactStateSubscriptions : this.#agentStateSubscriptions;
+    if (!subscriptions.canRegister(deviceId, scope, request)) {
+      this.#sendToDevice(deviceId, { type: "protocol.error", code: "model_subscription_limit", message: "模型订阅已达上限" });
+      return;
+    }
     if (scope.kind === "agent" && request.runtimeId !== undefined && this.#agentFacts.needsReconcile(request.runtimeId, request.domains)) {
       const runtimeId = request.runtimeId;
-      // Recover unconfirmed requested facts only. Ordinary reads use the committed
-      // model; backend watchers continue native reconciliation independently.
-      this.#loopback?.sendResync(runtimeId, "model_reconcile");
-      for (const backend of this.#backends) if (backend instanceof CodexRuntime && backend.ownsRuntime(runtimeId)) {
-        // announce takes a native thread ID; desktop session IDs carry a public namespace.
-        const threadId = backend.activeThreadIds().find(id => backend.runtimeIdFor(id) === runtimeId);
-        if (threadId !== undefined) backend.announce(threadId);
+      const suppressCompactCapabilities = compact && request.subscribe === true
+        && (request.domains === undefined || request.domains.includes("capabilities"));
+      const suppressKey = suppressCompactCapabilities ? `${deviceId}\u0000${runtimeId}` : undefined;
+      if (suppressKey !== undefined) this.#reconcilingCompactCapabilities.add(suppressKey);
+      try {
+        // Recover unconfirmed requested facts only. Ordinary reads use the committed
+        // model; backend watchers continue native reconciliation independently.
+        this.#loopback?.sendResync(runtimeId, "model_reconcile");
+        for (const backend of this.#backends) if (backend instanceof CodexRuntime && backend.ownsRuntime(runtimeId)) {
+          // announce takes a native thread ID; desktop session IDs carry a public namespace.
+          const threadId = backend.activeThreadIds().find(id => backend.runtimeIdFor(id) === runtimeId);
+          if (threadId !== undefined) backend.announce(threadId);
+        }
+        for (const kind of DSH_KINDS) if (this.#dsh[kind].runtime?.ownsRuntime(runtimeId)) this.#dsh[kind].runtime!.announce();
+        for (const runtime of Object.values(this.#kimi)) if (runtime?.ownsRuntime(runtimeId)) runtime.announce();
+        if (this.#claudeBackend.ownsRuntime(runtimeId)) this.#claudeBackend.announce(runtimeId);
+        if (this.#openClaw?.ownsRuntime(runtimeId)) this.#openClaw.announce(runtimeId);
+        if (this.#agy?.ownsRuntime(runtimeId)) this.#agy.announce(runtimeId);
+        if (this.#agyDesktop?.ownsRuntime(runtimeId)) this.#agyDesktop.announce(runtimeId);
+        if (this.#geminiWeb?.ownsRuntime(runtimeId)) this.#geminiWeb.announce(runtimeId);
+        if (this.#hermes?.backend?.ownsRuntime(runtimeId)) this.#hermes.backend.announce(runtimeId);
+        if (this.#openCodeBackend?.ownsRuntime(runtimeId)) this.#openCodeBackend.announce(runtimeId);
+        if (this.#botBackend?.ownsRuntime(runtimeId)) this.#botBackend.announce(runtimeId);
+      } finally {
+        if (suppressKey !== undefined) this.#reconcilingCompactCapabilities.delete(suppressKey);
       }
-      for (const kind of DSH_KINDS) if (this.#dsh[kind].runtime?.ownsRuntime(runtimeId)) this.#dsh[kind].runtime!.announce();
-      for (const runtime of Object.values(this.#kimi)) if (runtime?.ownsRuntime(runtimeId)) runtime.announce();
-      if (this.#claudeBackend.ownsRuntime(runtimeId)) this.#claudeBackend.announce(runtimeId);
-      if (this.#openClaw?.ownsRuntime(runtimeId)) this.#openClaw.announce(runtimeId);
-      if (this.#agy?.ownsRuntime(runtimeId)) this.#agy.announce(runtimeId);
-      if (this.#agyDesktop?.ownsRuntime(runtimeId)) this.#agyDesktop.announce(runtimeId);
-      if (this.#geminiWeb?.ownsRuntime(runtimeId)) this.#geminiWeb.announce(runtimeId);
-      if (this.#hermes?.backend?.ownsRuntime(runtimeId)) this.#hermes.backend.announce(runtimeId);
-      if (this.#openCodeBackend?.ownsRuntime(runtimeId)) this.#openCodeBackend.announce(runtimeId);
-      if (this.#botBackend?.ownsRuntime(runtimeId)) this.#botBackend.announce(runtimeId);
     }
     if (request.runtimeId && request.domains?.includes("records")) this.#agentFacts.refreshRecords(request.runtimeId);
     const registry = compact ? this.#compactState.ensure(scope) : this.#agentStateRegistry;
-    const subscriptions = compact ? this.#compactStateSubscriptions : this.#agentStateSubscriptions;
     if (request.subscribe !== undefined) (compact ? this.#agentStateSubscriptions : this.#compactStateSubscriptions).register(deviceId, scope, { ...request, subscribe: false });
     if (!subscriptions.register(deviceId, scope, request)) {
       this.#sendToDevice(deviceId, { type: "protocol.error", code: "model_subscription_limit", message: "模型订阅已达上限" });
@@ -8850,6 +8872,9 @@ export class HostService {
   }
 
   #publishRuntimeEvent(runtimeId: string, event: RuntimeEvent, codex?: CodexRuntime): void {
+    if (event.type === "runtime.capabilities") {
+      event = { ...event, capabilities: boundRuntimeCapabilities(event.capabilities) };
+    }
     if (this.#isCodexRuntime(runtimeId)) this.#deviceMessageRendering.observe(runtimeId, event);
     if (!isKimiId(runtimeId) && !isAgyId(runtimeId) && !runtimeId.startsWith(OPENCLAW_PREFIX)) this.#fileChangeTurns.observe(runtimeId, event);
     if (event.type === "tool.activity") {
@@ -9412,7 +9437,8 @@ export class HostService {
     }
     if (message.type === "runtime.event" && message.event.type === "runtime.capabilities") {
       for (const deviceId of this.#links.keys()) {
-        if (this.#compactStateSubscriptions.owns(deviceId, message.runtimeId, "capabilities")) continue;
+        if (this.#compactStateSubscriptions.owns(deviceId, message.runtimeId, "capabilities")
+          || this.#reconcilingCompactCapabilities.has(`${deviceId}\u0000${message.runtimeId}`)) continue;
         this.#sendToDevice(deviceId, message);
       }
       return;

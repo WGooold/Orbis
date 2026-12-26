@@ -18,7 +18,7 @@ import { BOT_FOREMAN_SESSION_FEATURES } from "./session-profile.js";
 import { AgentStateFacts } from "./agent-state-facts.js";
 import { AgentStateRegistry } from "./agent-state-registry.js";
 import { CODEX_RUNTIME_ID, CodexAppServer, CodexRequestError, type CodexServerRequest } from "./codex-daemon.js";
-import { CODEX_WRITER_BUSY, CodexRuntime, codexHeadWindowLaunch, type CodexRuntimeOptions } from "./codex-runtime.js";
+import { CODEX_TREE_MAX_ENTRIES, CODEX_WRITER_BUSY, CodexRuntime, codexHeadWindowLaunch, codexTreeOptions, type CodexRuntimeOptions } from "./codex-runtime.js";
 import type { CodexTerminalConnectionInput } from "./codex-terminal-connection.js";
 
 function makeHarness(options?: {
@@ -3129,6 +3129,33 @@ describe("CodexRuntime", () => {
       value: "a2",
       tree: { parentId: "u2", role: "assistant", defaultHidden: false, isCurrent: true },
     });
+  });
+
+  it("capabilities：超长会话的 /tree 选项被截断为尾部窗口，保留窗口首条真实 parentId 供手机展示 olderUnread", async () => {
+    const h = makeHarness();
+    h.runtime.markStarted();
+    const totalTurns = 600; // 600 turns * 3 entries (u + c + c:result + a = 4 entries) = 2400 entries > CODEX_TREE_MAX_ENTRIES
+    const turns = Array.from({ length: totalTurns }, (_, idx) => ({
+      id: `turn-${idx}`,
+      status: "completed",
+      items: [
+        { type: "userMessage", id: `u-${idx}`, content: [{ type: "text", text: `问题 ${idx}` }] },
+        { type: "commandExecution", id: `c-${idx}`, command: "echo ok", aggregatedOutput: "ok", exitCode: 0, status: "completed" },
+        { type: "agentMessage", id: `a-${idx}`, text: `回答 ${idx}` },
+      ],
+    }));
+    await activateWithTurns(h, turns);
+
+    const tree = h.runtime.capabilities().commands.find((command) => command.name === "tree");
+    const options = tree?.argument?.options ?? [];
+    expect(options).toHaveLength(CODEX_TREE_MAX_ENTRIES);
+    expect(options[0]?.tree?.parentId).not.toBeNull();
+    expect(options.at(-1)).toMatchObject({
+      value: `a-${totalTurns - 1}`,
+      tree: { isCurrent: true, isOnActivePath: true },
+    });
+    expect(codexTreeOptions({ entries: [] })).toEqual([]);
+    expect(codexTreeOptions({ entries: [{ entryId: "e-1", parentId: null, type: "message", timestamp: "2026-12-26T00:00:00Z", data: {} }] }, 0)).toEqual([]);
   });
 
   it("slash.execute /tree <用户消息>：原地 revert 到该轮之前，并回传原文（编辑这条消息并重新开始）", async () => {

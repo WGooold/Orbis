@@ -2984,6 +2984,234 @@ describe("host end-to-end over relay", () => {
     expect(failed.event).toMatchObject({ commandId: "stale-option", ok: false, error: "stale_menu_options" });
   });
 
+  it("bounds >4.6 MB /tree capabilities and attaches TUI notifications early so resuming a huge Codex session never drops or loops Relay E2EE", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-huge-tree-e2e-"));
+    relay = await startRelay(stateDir);
+    const hostLogs: string[] = [];
+    let selectTerminalThread: ((thread: Record<string, unknown>) => void) | undefined;
+    let selectedThreadId = "01a2b172-9b61-77e0-83cf-9f73b5ed965b";
+
+    // Build a 4,500-turn (~18,000-entry, >4.64 MiB raw tree if unbounded) Codex thread whose last turn failed
+    const hugeThreadId = "01a20d29-7277-7dc2-8d98-03c7b241ab84";
+    const hugeTurns = Array.from({ length: 4_500 }, (_, i) => ({
+      id: `turn-${i}`,
+      status: i === 4_499 ? "failed" : "completed",
+      ...(i === 4_499 ? { error: { message: "previous provider timeout" } } : {}),
+      items: [
+        { id: `u-${i}`, type: "userMessage", content: [{ type: "text", text: `第 ${i} 轮排查输入与日志上下文` }] },
+        { id: `c-${i}`, type: "commandExecution", command: "npm test", aggregatedOutput: "pass", exitCode: 0, status: "completed" },
+        { id: `a-${i}`, type: "agentMessage", text: `第 ${i} 轮回复摘要与下一步操作结论` },
+      ],
+    }));
+
+    const codexServer = {
+      endpoint: "ws://127.0.0.1:19940",
+      codexCommand: { command: "codex", prefixArgs: [] },
+      request: vi.fn(async (method: string, params?: Record<string, unknown>) => {
+        if (method === "config/read") return { config: {} };
+        if (method === "config/batchWrite") return { status: "ok" };
+        if (method === "model/list") return { data: [{ id: "gpt-5.4", isDefault: true }] };
+        if (method === "thread/resume") {
+          const tid = String(params?.threadId ?? selectedThreadId);
+          return {
+            model: "gpt-5.4",
+            modelProvider: "openai",
+            sandbox: { type: "workspaceWrite" },
+            approvalPolicy: "on-request",
+            thread: { id: tid, cwd: stateDir, status: { type: "idle" } },
+          };
+        }
+        if (method === "thread/turns/list") {
+          const tid = String(params?.threadId ?? "");
+          return { data: tid === hugeThreadId ? hugeTurns : [] };
+        }
+        return { data: [] };
+      }),
+    } as unknown as CodexAppServer;
+
+    const codexRuntime = new CodexRuntime({
+      server: codexServer,
+      rolloutRoot: stateDir,
+      onEvent: () => {},
+      createTerminalConnection: async ({ onThread }) => {
+        selectTerminalThread = onThread;
+        return {
+          endpoint: "ws://127.0.0.1:19941/terminal",
+          get selectedThreadId() { return selectedThreadId; },
+          selectionPending: false,
+          acquireClose: () => () => {},
+          close: async () => {},
+        };
+      },
+      pollTuiProcesses: async () => new Set(["ws://127.0.0.1:19941/terminal"]),
+    });
+
+    host = await HostService.create({
+      relayUrl: relay.url,
+      ...relayBusinessHostOptions(relay.url),
+      credential: "runtime-secret",
+      adminToken: "owner-secret",
+      stateDir,
+      codexRuntime,
+      reconnect: false,
+      lan: false,
+      log: line => hostLogs.push(line),
+    });
+    await host.start();
+    codexRuntime.markStarted();
+
+    const paired = await pairDevice({ relay, host });
+    device = paired.device;
+    await device.openChannel("relay", paired.pskRoot, paired.payload.hostId, paired.payload.hostId);
+    await readMatching(device, message => message.type === "device.path");
+    device.sendData(JSON.stringify({
+      type: "device.features",
+      protocolVersion: PROTOCOL_VERSION,
+      features: [DEVICE_FEATURE_COMPACT_BOOTSTRAP],
+    }));
+
+    // 1. Open TUI on initial short thread, then simulate TUI `/resume` switching to the 18,000-entry thread
+    await codexRuntime.prepareTerminalLaunch(stateDir);
+    selectTerminalThread!({ id: selectedThreadId, cwd: stateDir });
+    await readMatching(device, message => message.type === "runtime.online" && (message.runtime as { sessionId?: string })?.sessionId === selectedThreadId);
+
+    selectedThreadId = hugeThreadId;
+    selectTerminalThread!({ id: hugeThreadId, cwd: stateDir });
+    await readMatching(device, message => message.type === "runtime.online" && (message.runtime as { sessionId?: string })?.sessionId === hugeThreadId);
+
+    // Must never hit ctl/msg queue admission rejection or unverified notification rejection
+    expect(hostLogs.filter(line => line.includes("出站队列达到上限"))).toEqual([]);
+    expect(hostLogs.filter(line => line.includes("通知来源尚未核对或被拒绝"))).toEqual([]);
+
+    // Phone reads compact-v2 capabilities without E2EE reset or duplicate legacy menu blast
+    device.sendData(JSON.stringify({
+      type: "agent.state.request",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "huge-codex-caps",
+      scope: "agent",
+      runtimeId: `codex:${hugeThreadId}`,
+      stateFormat: "compact-v2",
+      domains: ["capabilities"],
+      subscribe: true,
+    }));
+    const codexSnap = await readMatching(device, message => message.requestId === "huge-codex-caps");
+    const codexTreeRef = (codexSnap.domains as Array<{ availability: string; value: { tree: { argument: { optionCatalog: { id: string; count: number } } } } }>)[0]!;
+    expect(codexTreeRef.availability).toBe("ready");
+    expect(codexTreeRef.value.tree.argument.optionCatalog.count).toBe(1_000);
+
+    // 2. Also verify an external loopback (Pi) runtime publishing an un-truncated 20,000-option (>5.2 MB) capabilities payload
+    const descriptor = host.loopback!.descriptor!;
+    runtime = await TestRuntime.connect({
+      url: descriptor.url,
+      token: descriptor.token,
+      metadata: { runtimeId: "pi-huge-tree", sessionId: "pi-huge", name: "Pi", cwd: stateDir, status: "idle" },
+    });
+    await runtime.next();
+    await readMatching(device, message => message.type === "runtime.online" && (message.runtime as { runtimeId?: string })?.runtimeId === "pi-huge-tree");
+
+    const hugePiOptions = Array.from({ length: 20_000 }, (_, i) => ({
+      value: `pi-entry-${i}`,
+      label: `Pi 第 ${i} 步历史节点详情摘要：验证五兆以上菜单词表不会击穿注册表或控制通道`,
+      tree: {
+        parentId: i === 0 ? null : `pi-entry-${i - 1}`,
+        entryType: "message",
+        role: i % 2 === 0 ? "user" : "assistant",
+        defaultHidden: false,
+        isCurrent: i === 19_999,
+        isOnActivePath: true,
+      },
+    }));
+    runtime.publish(1, {
+      type: "runtime.capabilities",
+      capabilities: { commands: [{ name: "tree", source: "builtin", argument: { kind: "tree", required: true, options: hugePiOptions } }] },
+    });
+
+    device.sendData(JSON.stringify({
+      type: "agent.state.request",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "huge-pi-caps",
+      scope: "agent",
+      runtimeId: "pi-huge-tree",
+      stateFormat: "compact-v2",
+      domains: ["capabilities"],
+      subscribe: true,
+    }));
+    const piSnap = await readMatching(device, message =>
+      message.type === "agent.state.snapshot"
+      && message.runtimeId === "pi-huge-tree"
+      && (message.domains as Array<{ domain?: string; availability?: string }> | undefined)?.some(
+        d => d.domain === "capabilities" && d.availability === "ready",
+      ) === true);
+    const piTreeDomain = (piSnap.domains as Array<{ domain: string; availability: string; value: { tree: { argument: { optionCatalog: { id: string; count: number } } } } }>)
+      .find(d => d.domain === "capabilities")!;
+    expect(piTreeDomain.availability).toBe("ready");
+    expect(piTreeDomain.value.tree.argument.optionCatalog.count).toBeGreaterThan(0);
+    expect(piTreeDomain.value.tree.argument.optionCatalog.count).toBeLessThanOrEqual(2_000);
+
+    // 3. Reconnect/rehandshake the compact-v2 phone while both huge sessions remain active
+    device = await device.reopenRelay(paired.pskRoot, paired.payload.hostId);
+    await readMatching(device, message => message.type === "device.path");
+    device.sendData(JSON.stringify({
+      type: "device.features",
+      protocolVersion: PROTOCOL_VERSION,
+      features: [DEVICE_FEATURE_COMPACT_BOOTSTRAP],
+    }));
+    device.sendData(JSON.stringify({
+      type: "agent.state.request",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "reconnect-codex-caps",
+      scope: "agent",
+      runtimeId: `codex:${hugeThreadId}`,
+      stateFormat: "compact-v2",
+      domains: ["capabilities"],
+      subscribe: true,
+    }));
+    const reconnectedSnap = await readMatching(device, message => message.requestId === "reconnect-codex-caps");
+    const reconnectedCatalog = (reconnectedSnap.domains as Array<{ availability: string; value: { tree: { argument: { optionCatalog: { id: string; count: number } } } } }>)[0]!.value.tree.argument.optionCatalog;
+    expect(reconnectedCatalog.count).toBe(1_000);
+
+    device.sendData(JSON.stringify({
+      type: "agent.menu.options.read",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "reconnect-codex-tree-page1",
+      runtimeId: `codex:${hugeThreadId}`,
+      commandName: "tree",
+      catalogId: reconnectedCatalog.id,
+      cursor: null,
+    }));
+    const firstTreePage = await readMatching(device, message => message.requestId === "reconnect-codex-tree-page1");
+    expect(firstTreePage.error).toBeUndefined();
+    const firstPageOptions = firstTreePage.options as Array<{ tree?: { parentId?: string | null } }>;
+    expect(firstPageOptions.length).toBeGreaterThan(0);
+    expect(firstPageOptions[0]?.tree?.parentId).not.toBeNull();
+
+    // 4. Connect a legacy non-compact phone (no device.features) so #scheduleBootstrapReplay replays raw runtime.capabilities on ctl
+    const legacyPaired = await pairDevice({ relay, host, deviceName: "LegacyPhone" });
+    const legacyDevice = legacyPaired.device;
+    try {
+      await legacyDevice.openChannel("relay", legacyPaired.pskRoot, legacyPaired.payload.hostId, legacyPaired.payload.hostId);
+      const legacyCodexCaps = await readMatching(
+        legacyDevice,
+        message => message.type === "runtime.event"
+          && message.runtimeId === `codex:${hugeThreadId}`
+          && (message.event as { type?: string } | undefined)?.type === "runtime.capabilities",
+      );
+      expect(Buffer.byteLength(JSON.stringify(legacyCodexCaps), "utf8")).toBeLessThanOrEqual(1024 * 1024 + 4096);
+      const legacyPiCaps = await readMatching(
+        legacyDevice,
+        message => message.type === "runtime.event"
+          && message.runtimeId === "pi-huge-tree"
+          && (message.event as { type?: string } | undefined)?.type === "runtime.capabilities",
+      );
+      expect(Buffer.byteLength(JSON.stringify(legacyPiCaps), "utf8")).toBeLessThanOrEqual(1024 * 1024 + 4096);
+    } finally {
+      legacyDevice.close();
+    }
+
+    expect(hostLogs.filter(line => line.includes("出站队列达到上限"))).toEqual([]);
+    expect(hostLogs.filter(line => line.includes("通知来源尚未核对或被拒绝"))).toEqual([]);
+  });
+
   // FT-G04-WIRE: representation is explicitly selected per read and old clients
   // keep the full identity. Token updates cannot invalidate compact identity.
   it("FT-G04 versions static identity independently over the encrypted link", async () => {
