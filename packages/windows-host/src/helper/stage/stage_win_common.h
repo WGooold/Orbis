@@ -385,6 +385,7 @@ StageLauncherListResult queryStageLauncherWin(
     const std::vector<std::string>& knownIconAppIds);
 
 bool extractProcessAppNameAndPath(uint32_t pid, std::string& outAppName, std::string& outExePath);
+bool resolveEffectiveWindowProcess(HWND hwnd, uint32_t& outPid, std::string& outAppName, std::string& outExePath);
 HWND parseStageHwnd(const std::string& windowId);
 std::string formatStageHwnd(HWND hwnd);
 bool isStandardStageCandidateWindow(HWND hwnd, bool allowMinimized);

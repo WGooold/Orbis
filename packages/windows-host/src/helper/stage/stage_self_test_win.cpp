@@ -34,7 +34,17 @@ struct SelfTestFixture {
             self->invokedMenuCmd.store(LOWORD(wParam));
             return 0;
         }
-        if ((msg == WM_POINTERDOWN || msg == WM_LBUTTONDOWN) && self) {
+        if ((msg == WM_SETFOCUS || msg == WM_USER + 998) && self && self->editWnd) {
+            SetFocus(self->editWnd);
+            return 0;
+        }
+        if (msg == WM_POINTERDOWN || msg == WM_POINTERUPDATE || msg == WM_POINTERUP) {
+            if (msg == WM_POINTERDOWN && self) {
+                self->pointerDownCount.fetch_add(1);
+            }
+            return 0;
+        }
+        if (msg == WM_LBUTTONDOWN && self) {
             self->pointerDownCount.fetch_add(1);
         }
         return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -245,7 +255,9 @@ int runSelfTestStageWin() {
         }
 
         // Verify atomic CJK + backspace text.commit into EDIT control!
-        SetFocus(fx.editWnd);
+        Sleep(60);
+        StageCoordinatorWin::instance().ensureStageKeyboardTargetActiveFast();
+        SendMessageW(fx.primaryWnd, WM_USER + 998, 0, 0);
         SendMessageW(fx.editWnd, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"abc"));
         SendMessageW(fx.editWnd, EM_SETSEL, 3, 3);
         int ins = 0, bs = 0;
@@ -256,10 +268,16 @@ int runSelfTestStageWin() {
             fx.stop();
             return 1;
         }
-        Sleep(80);
-        wchar_t editBuf[128]{};
-        GetWindowTextW(fx.editWnd, editBuf, 127);
-        const std::string gotUtf8 = stageWideToUtf8(editBuf);
+        std::string gotUtf8;
+        for (int attempt = 0; attempt < 40; ++attempt) {
+            Sleep(15);
+            wchar_t editBuf[128]{};
+            GetWindowTextW(fx.editWnd, editBuf, 127);
+            gotUtf8 = stageWideToUtf8(editBuf);
+            if (gotUtf8 == "a你好Stage") {
+                break;
+            }
+        }
         if (gotUtf8 != "a你好Stage") {
             std::fprintf(stderr, "[self-test-stage-win] FAIL #9b: expected 'a你好Stage', got '%s'\n", gotUtf8.c_str());
             StageCoordinatorWin::instance().shutdown();

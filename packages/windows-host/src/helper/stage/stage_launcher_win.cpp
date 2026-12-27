@@ -270,44 +270,153 @@ struct ShortcutEntry {
     int dockIndex = -1;
 };
 
-std::wstring resolveShortcutTargetPath(const std::wstring& lnkPath) {
+void replacePrefixCaseInsensitive(std::wstring& str, const std::wstring& prefix, const std::wstring& replacement) {
+    if (prefix.empty() || str.size() < prefix.size()) return;
+    if (_wcsnicmp(str.c_str(), prefix.c_str(), prefix.size()) == 0) {
+        str = replacement + str.substr(prefix.size());
+    }
+}
+
+std::wstring rewriteSystemProfileToInteractiveUser(std::wstring raw, const std::wstring& userProfile) {
+    if (raw.empty() || userProfile.empty()) return raw;
+    replacePrefixCaseInsensitive(raw, L"%LOCALAPPDATA%", userProfile + L"\\AppData\\Local");
+    replacePrefixCaseInsensitive(raw, L"%APPDATA%", userProfile + L"\\AppData\\Roaming");
+    replacePrefixCaseInsensitive(raw, L"%USERPROFILE%", userProfile);
+
+    wchar_t sysDir[MAX_PATH]{};
+    if (GetSystemDirectoryW(sysDir, MAX_PATH) > 0) {
+        const std::wstring sysProf = std::wstring(sysDir) + L"\\config\\systemprofile";
+        replacePrefixCaseInsensitive(raw, sysProf, userProfile);
+    }
+    wchar_t winDir[MAX_PATH]{};
+    if (GetWindowsDirectoryW(winDir, MAX_PATH) > 0) {
+        const std::wstring sysProf64 = std::wstring(winDir) + L"\\System32\\config\\systemprofile";
+        const std::wstring sysProf32 = std::wstring(winDir) + L"\\SysWOW64\\config\\systemprofile";
+        replacePrefixCaseInsensitive(raw, sysProf64, userProfile);
+        replacePrefixCaseInsensitive(raw, sysProf32, userProfile);
+    }
+    return raw;
+}
+
+bool isNonAppShortcutLabel(const std::string& dispName) {
+    const std::string l = stageToLowerAscii(dispName);
+    if (l.empty()) return true;
+    if (l == "orbis host" || l == "orbishost" || l == "tailscale" || l == "run") return true;
+    if (l.find("uninstall") != std::string::npos || dispName.find("卸载") != std::string::npos) return true;
+    if (l.rfind("documentation", 0) == 0 || l.rfind("sample ", 0) == 0 || l.rfind("tools for ", 0) == 0) return true;
+    if (l.rfind("report a problem", 0) == 0) return true;
+    if (l.find("release notes") != std::string::npos ||
+        l.find("manuals") != std::string::npos ||
+        l.find("revision history") != std::string::npos ||
+        l.find(" example scripts") != std::string::npos ||
+        (l.size() >= 4 && l.substr(l.size() - 4) == " faq")) {
+        return true;
+    }
+    return false;
+}
+
+bool resolveShortcutTargetPath(
+    const std::wstring& lnkPath,
+    const std::string& dispName,
+    bool isPinnedDock,
+    const std::wstring& userProfile,
+    std::wstring& outResolvedTarget) {
+    outResolvedTarget.clear();
+    const std::string lowerDisp = stageToLowerAscii(dispName);
+    if (lowerDisp == "file explorer" || dispName == "文件资源管理器") {
+        wchar_t winDir[MAX_PATH]{};
+        if (GetWindowsDirectoryW(winDir, MAX_PATH) > 0) {
+            outResolvedTarget = std::wstring(winDir) + L"\\explorer.exe";
+            return true;
+        }
+    }
+
     IShellLinkW* psl = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, reinterpret_cast<void**>(&psl))) || !psl) {
-        return {};
+        return true;
     }
     std::wstring target;
+    std::wstring args;
     IPersistFile* ppf = nullptr;
     if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&ppf))) && ppf) {
         if (SUCCEEDED(ppf->Load(lnkPath.c_str(), STGM_READ))) {
             wchar_t pathBuf[MAX_PATH]{};
             if (SUCCEEDED(psl->GetPath(pathBuf, MAX_PATH, nullptr, SLGP_RAWPATH)) && pathBuf[0] != L'\0') {
+                std::wstring pre = rewriteSystemProfileToInteractiveUser(pathBuf, userProfile);
                 wchar_t expanded[MAX_PATH]{};
-                if (ExpandEnvironmentStringsW(pathBuf, expanded, MAX_PATH) > 0 && expanded[0] != L'\0') {
-                    target = expanded;
+                if (ExpandEnvironmentStringsW(pre.c_str(), expanded, MAX_PATH) > 0 && expanded[0] != L'\0') {
+                    target = rewriteSystemProfileToInteractiveUser(expanded, userProfile);
                 } else {
-                    target = pathBuf;
+                    target = std::move(pre);
                 }
+            }
+            wchar_t argBuf[MAX_PATH]{};
+            if (SUCCEEDED(psl->GetArguments(argBuf, MAX_PATH)) && argBuf[0] != L'\0') {
+                args = argBuf;
+                while (!args.empty() && (args.front() == L' ' || args.front() == L'\t')) args.erase(args.begin());
             }
         }
         ppf->Release();
     }
     psl->Release();
-    return target;
+
+    if (target.empty()) {
+        // UWP / Shell IDList shortcut without filesystem path: allow if pinned or standard name
+        return true;
+    }
+
+    const DWORD attrs = GetFileAttributesW(target.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return false; // Folder shortcut (e.g. "Inno Setup Example Scripts")
+    }
+
+    const std::string targetUtf8 = stageWideToUtf8(target);
+    const size_t dot = targetUtf8.find_last_of('.');
+    const std::string ext = (dot != std::string::npos) ? stageToLowerAscii(targetUtf8.substr(dot)) : "";
+    if (ext == ".url" || ext == ".chm" || ext == ".htm" || ext == ".html" ||
+        ext == ".txt" || ext == ".pdf" || ext == ".md" || ext == ".msc") {
+        return false;
+    }
+
+    const std::string stem = stageToLowerAscii(cleanStemName(targetUtf8));
+    if (stem == "orbishost" || stem == "orbis-desktop-helper" || stem == "tailscale-ipn" ||
+        stem == "hh" || stem == "msiexec" || stem == "mmc") {
+        return false;
+    }
+
+    // Never let wrapper shortcuts with arguments (e.g. "Windows Software Development Kit.lnk" -> "explorer.exe <dir>")
+    // claim the canonical `explorer.exe` / `cmd.exe` / `powershell.exe` executable key!
+    if (!args.empty() &&
+        (stem == "explorer" || stem == "cmd" || stem == "powershell" || stem == "pwsh" || stem == "rundll32")) {
+        if (!isPinnedDock && stem == "explorer") {
+            return false;
+        }
+        outResolvedTarget.clear(); // Launch via .lnk so its arguments stay intact without hijacking canonical exe
+        return true;
+    }
+
+    outResolvedTarget = std::move(target);
+    return true;
 }
 
-void collectShortcutsInDir(const std::wstring& dir, bool isPinnedDock, int maxDepth, std::vector<ShortcutEntry>& out) {
-    if (dir.empty() || maxDepth < 0 || out.size() >= 120) return;
+void collectShortcutsInDir(
+    const std::wstring& dir,
+    bool isPinnedDock,
+    int maxDepth,
+    const std::wstring& userProfile,
+    std::vector<ShortcutEntry>& out) {
+    if (dir.empty() || maxDepth < 0 || out.size() >= 140) return;
     WIN32_FIND_DATAW fd{};
     HANDLE hFind = FindFirstFileW((dir + L"\\*").c_str(), &fd);
     if (hFind == INVALID_HANDLE_VALUE) return;
 
     int dockCounter = 0;
     do {
-        if ( std::wcscmp(fd.cFileName, L".") == 0 || std::wcscmp(fd.cFileName, L"..") == 0) continue;
+        if (std::wcscmp(fd.cFileName, L".") == 0 || std::wcscmp(fd.cFileName, L"..") == 0) continue;
         const std::wstring full = dir + L"\\" + fd.cFileName;
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
             if (!isPinnedDock && maxDepth > 0) {
-                collectShortcutsInDir(full, false, maxDepth - 1, out);
+                collectShortcutsInDir(full, false, maxDepth - 1, userProfile, out);
             }
             continue;
         }
@@ -317,19 +426,22 @@ void collectShortcutsInDir(const std::wstring& dir, bool isPinnedDock, int maxDe
         if (_wcsicmp(ext.c_str(), L".lnk") != 0) continue;
 
         const std::string dispName = cleanStemName(stageWideToUtf8(fname));
-        const std::string lowerDisp = stageToLowerAscii(dispName);
-        if (lowerDisp.find("uninstall") != std::string::npos ||
-            dispName.find("卸载") != std::string::npos) {
+        if (!isPinnedDock && isNonAppShortcutLabel(dispName)) {
+            continue;
+        }
+
+        std::wstring resolved;
+        if (!resolveShortcutTargetPath(full, dispName, isPinnedDock, userProfile, resolved)) {
             continue;
         }
 
         ShortcutEntry entry{};
         entry.lnkPath = full;
         entry.displayName = dispName;
-        entry.resolvedTarget = resolveShortcutTargetPath(full);
+        entry.resolvedTarget = std::move(resolved);
         entry.dockIndex = isPinnedDock ? dockCounter++ : -1;
         out.push_back(std::move(entry));
-        if (out.size() >= 120) break;
+        if (out.size() >= 140) break;
     } while (FindNextFileW(hFind, &fd));
 
     FindClose(hFind);
@@ -365,6 +477,61 @@ bool extractProcessAppNameAndPath(uint32_t pid, std::string& outAppName, std::st
     }
     CloseHandle(hProc);
     return !outAppName.empty();
+}
+
+bool resolveEffectiveWindowProcess(HWND hwnd, uint32_t& outPid, std::string& outAppName, std::string& outExePath) {
+    outPid = 0;
+    outAppName.clear();
+    outExePath.clear();
+    if (!hwnd || !IsWindow(hwnd)) return false;
+
+    DWORD topPid = 0;
+    GetWindowThreadProcessId(hwnd, &topPid);
+    outPid = topPid;
+
+    wchar_t clsName[128]{};
+    GetClassNameW(hwnd, clsName, 127);
+    if (_wcsicmp(clsName, L"ApplicationFrameWindow") == 0) {
+        HWND core = FindWindowExW(hwnd, nullptr, L"Windows.UI.Core.CoreWindow", nullptr);
+        DWORD childPid = 0;
+        if (core) {
+            GetWindowThreadProcessId(core, &childPid);
+        }
+        if (childPid == 0 || childPid == topPid) {
+            struct ChildCtx {
+                DWORD framePid;
+                DWORD foundPid = 0;
+            } cctx{topPid, 0};
+            EnumChildWindows(
+                hwnd,
+                [](HWND ch, LPARAM lp) -> BOOL {
+                    auto* c = reinterpret_cast<ChildCtx*>(lp);
+                    DWORD p = 0;
+                    GetWindowThreadProcessId(ch, &p);
+                    if (p != 0 && p != c->framePid) {
+                        c->foundPid = p;
+                        return FALSE;
+                    }
+                    return TRUE;
+                },
+                reinterpret_cast<LPARAM>(&cctx));
+            if (cctx.foundPid != 0) childPid = cctx.foundPid;
+        }
+        if (childPid != 0 && childPid != topPid) {
+            outPid = childPid;
+        }
+    }
+
+    extractProcessAppNameAndPath(outPid, outAppName, outExePath);
+    if (_wcsicmp(clsName, L"ApplicationFrameWindow") == 0 &&
+        (outAppName.empty() || stageToLowerAscii(outAppName) == "applicationframehost")) {
+        wchar_t titleBuf[256]{};
+        const int tLen = GetWindowTextW(hwnd, titleBuf, 255);
+        if (tLen > 0) {
+            outAppName = stageWideToUtf8(std::wstring(titleBuf, tLen));
+        }
+    }
+    return outPid != 0;
 }
 
 HWND parseStageHwnd(const std::string& windowId) {
@@ -419,6 +586,13 @@ bool isStandardStageCandidateWindow(HWND hwnd, bool allowMinimized) {
         return false;
     }
 
+    if (_wcsicmp(clsName, L"ApplicationFrameWindow") == 0) {
+        // Filter empty suspended UWP frame hosts that have no hosted CoreWindow / child content
+        if (GetWindow(hwnd, GW_CHILD) == nullptr || GetWindowTextLengthW(hwnd) == 0) {
+            return false;
+        }
+    }
+
     const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     if ((exStyle & WS_EX_TOOLWINDOW) != 0 && (exStyle & WS_EX_APPWINDOW) == 0) return false;
     if ((exStyle & WS_EX_NOACTIVATE) != 0 && (exStyle & WS_EX_APPWINDOW) == 0) return false;
@@ -426,7 +600,7 @@ bool isStandardStageCandidateWindow(HWND hwnd, bool allowMinimized) {
 
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == 0 || pid == GetCurrentProcessId()) return false;
+    if (pid == 0 || (pid == GetCurrentProcessId() && _wcsicmp(clsName, L"OrbisStageWinSelfTestClass") != 0)) return false;
 
     const bool iconic = IsIconic(hwnd) != FALSE;
     if (iconic) return allowMinimized;
@@ -479,11 +653,13 @@ StageLauncherListResult queryStageLauncherWin(
 
     int thumbCaptured = 0;
     for (HWND hwnd : ectx.hwnds) {
-        DWORD pid = 0;
-        GetWindowThreadProcessId(hwnd, &pid);
+        uint32_t pid = 0;
         std::string appName;
         std::string exePath;
-        extractProcessAppNameAndPath(pid, appName, exePath);
+        resolveEffectiveWindowProcess(hwnd, pid, appName, exePath);
+        if (stageToLowerAscii(appName) == "orbishost") {
+            continue;
+        }
 
         wchar_t titleBuf[512]{};
         const int tLen = GetWindowTextW(hwnd, titleBuf, 511);
@@ -553,21 +729,51 @@ StageLauncherListResult queryStageLauncherWin(
     if (!userProfile.empty()) {
         const std::wstring pinnedDir =
             userProfile + L"\\AppData\\Roaming\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar";
-        collectShortcutsInDir(pinnedDir, true, 0, shortcuts);
+        collectShortcutsInDir(pinnedDir, true, 0, userProfile, shortcuts);
         const std::wstring userStartDir =
             userProfile + L"\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs";
-        collectShortcutsInDir(userStartDir, false, 2, shortcuts);
+        collectShortcutsInDir(userStartDir, false, 2, userProfile, shortcuts);
     }
     wchar_t commonPrograms[MAX_PATH]{};
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_PROGRAMS, nullptr, 0, commonPrograms)) && commonPrograms[0] != L'\0') {
-        collectShortcutsInDir(commonPrograms, false, 2, shortcuts);
+        collectShortcutsInDir(commonPrograms, false, 2, userProfile, shortcuts);
+    }
+
+    // Add built-in Windows 11 MSIX / System everyday apps (registered in shell:AppsFolder rather than Start Menu .lnk)
+    if (!userProfile.empty()) {
+        wchar_t sysDir[MAX_PATH]{};
+        GetSystemDirectoryW(sysDir, MAX_PATH);
+        wchar_t winDir[MAX_PATH]{};
+        GetWindowsDirectoryW(winDir, MAX_PATH);
+        struct BuiltInCandidate {
+            std::string displayName;
+            std::wstring launchTarget;
+            std::wstring probeFile;
+        };
+        const std::vector<BuiltInCandidate> builtIns = {
+            {"Windows Terminal", userProfile + L"\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe", userProfile + L"\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe"},
+            {"Calculator", std::wstring(sysDir) + L"\\calc.exe", std::wstring(sysDir) + L"\\calc.exe"},
+            {"Paint", userProfile + L"\\AppData\\Local\\Microsoft\\WindowsApps\\mspaint.exe", userProfile + L"\\AppData\\Local\\Microsoft\\WindowsApps\\mspaint.exe"},
+            {"Settings", L"ms-settings:", std::wstring(winDir) + L"\\ImmersiveControlPanel\\SystemSettings.exe"},
+        };
+        for (const auto& bi : builtIns) {
+            if (GetFileAttributesW(bi.probeFile.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                ShortcutEntry se{};
+                se.lnkPath = bi.probeFile;
+                se.displayName = bi.displayName;
+                se.resolvedTarget = bi.launchTarget;
+                se.dockIndex = -1;
+                shortcuts.push_back(std::move(se));
+            }
+        }
     }
 
     std::set<std::string> emittedAppKeys;
 
     // 1. Pinned Taskbar items & Start Menu shortcuts matched against running processes
     for (const auto& sc : shortcuts) {
-        const std::wstring iconSource = !sc.resolvedTarget.empty() ? sc.resolvedTarget : sc.lnkPath;
+        const bool isUriTarget = (!sc.resolvedTarget.empty() && sc.resolvedTarget.find(L':') != std::wstring::npos && sc.resolvedTarget.find(L'\\') == std::wstring::npos);
+        const std::wstring iconSource = (!sc.resolvedTarget.empty() && !isUriTarget) ? sc.resolvedTarget : sc.lnkPath;
         const std::string appId = !sc.resolvedTarget.empty()
             ? stageWideToUtf8(sc.resolvedTarget)
             : stageWideToUtf8(sc.lnkPath);

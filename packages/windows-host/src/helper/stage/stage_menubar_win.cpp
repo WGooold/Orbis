@@ -20,24 +20,28 @@ HWND resolveMenuTargetHwnd(uint32_t requestedPid, uint32_t& outPid, std::string&
 
     HWND primary = StageCoordinatorWin::instance().activePrimaryHwnd();
     if (primary && IsWindow(primary)) {
-        DWORD pPid = 0;
-        GetWindowThreadProcessId(primary, &pPid);
-        if (requestedPid == 0 || requestedPid == pPid) {
-            outPid = pPid;
-            std::string exe;
-            extractProcessAppNameAndPath(pPid, outAppName, exe);
+        DWORD rawPid = 0;
+        GetWindowThreadProcessId(primary, &rawPid);
+        uint32_t effPid = 0;
+        std::string appName, exe;
+        resolveEffectiveWindowProcess(primary, effPid, appName, exe);
+        if (requestedPid == 0 || requestedPid == effPid || requestedPid == rawPid) {
+            outPid = effPid ? effPid : rawPid;
+            outAppName = std::move(appName);
             return primary;
         }
     }
 
     HWND secondary = StageCoordinatorWin::instance().activeSecondaryHwnd();
     if (secondary && IsWindow(secondary)) {
-        DWORD sPid = 0;
-        GetWindowThreadProcessId(secondary, &sPid);
-        if (requestedPid == sPid) {
-            outPid = sPid;
-            std::string exe;
-            extractProcessAppNameAndPath(sPid, outAppName, exe);
+        DWORD rawPid = 0;
+        GetWindowThreadProcessId(secondary, &rawPid);
+        uint32_t effPid = 0;
+        std::string appName, exe;
+        resolveEffectiveWindowProcess(secondary, effPid, appName, exe);
+        if (requestedPid == effPid || requestedPid == rawPid) {
+            outPid = effPid ? effPid : rawPid;
+            outAppName = std::move(appName);
             return secondary;
         }
     }
@@ -46,23 +50,30 @@ HWND resolveMenuTargetHwnd(uint32_t requestedPid, uint32_t& outPid, std::string&
         struct FindCtx {
             DWORD pid;
             HWND found = nullptr;
-        } ctx{requestedPid, nullptr};
+            uint32_t effPid = 0;
+            std::string appName;
+        } ctx{requestedPid, nullptr, 0, {}};
         EnumWindows(
             [](HWND hwnd, LPARAM lp) -> BOOL {
                 auto* c = reinterpret_cast<FindCtx*>(lp);
-                DWORD pid = 0;
-                GetWindowThreadProcessId(hwnd, &pid);
-                if (pid == c->pid && isStandardStageCandidateWindow(hwnd, true)) {
+                if (!isStandardStageCandidateWindow(hwnd, true)) return TRUE;
+                DWORD rawPid = 0;
+                GetWindowThreadProcessId(hwnd, &rawPid);
+                uint32_t effPid = 0;
+                std::string appName, exe;
+                resolveEffectiveWindowProcess(hwnd, effPid, appName, exe);
+                if (rawPid == c->pid || effPid == c->pid) {
                     c->found = hwnd;
+                    c->effPid = effPid ? effPid : rawPid;
+                    c->appName = std::move(appName);
                     return FALSE;
                 }
                 return TRUE;
             },
             reinterpret_cast<LPARAM>(&ctx));
         if (ctx.found) {
-            outPid = requestedPid;
-            std::string exe;
-            extractProcessAppNameAndPath(requestedPid, outAppName, exe);
+            outPid = ctx.effPid;
+            outAppName = std::move(ctx.appName);
             return ctx.found;
         }
     }
@@ -240,15 +251,38 @@ IUIAutomationElement* findDrawnUiaMenuBar(IUIAutomation* uia, HWND hwnd) {
                 ++visited;
                 CONTROLTYPEID ct = 0;
                 child->get_CurrentControlType(&ct);
-                if (ct == UIA_MenuBarControlTypeId && cur.parentType != UIA_TitleBarControlTypeId) {
+                // WinUI 3 / Qt expose UIA_MenuBarControlTypeId; .NET WPF `<Menu IsMainMenu="True">` exposes UIA_MenuControlTypeId!
+                if ((ct == UIA_MenuBarControlTypeId || ct == UIA_MenuControlTypeId) &&
+                    cur.parentType != UIA_TitleBarControlTypeId) {
                     BSTR autoId = nullptr;
                     child->get_CurrentAutomationId(&autoId);
                     const bool isSysMenu = autoId && _wcsicmp(autoId, L"SystemMenuBar") == 0;
                     if (autoId) SysFreeString(autoId);
                     if (!isSysMenu) {
-                        child->AddRef();
-                        foundBar = child;
-                        break;
+                        bool hasMenuItemChild = (ct == UIA_MenuBarControlTypeId);
+                        if (!hasMenuItemChild) {
+                            IUIAutomationElement* sub = nullptr;
+                            if (SUCCEEDED(walker->GetFirstChildElement(child, &sub))) {
+                                while (sub) {
+                                    CONTROLTYPEID sct = 0;
+                                    sub->get_CurrentControlType(&sct);
+                                    if (sct == UIA_MenuItemControlTypeId) {
+                                        hasMenuItemChild = true;
+                                        sub->Release();
+                                        break;
+                                    }
+                                    IUIAutomationElement* nextSub = nullptr;
+                                    walker->GetNextSiblingElement(sub, &nextSub);
+                                    sub->Release();
+                                    sub = nextSub;
+                                }
+                            }
+                        }
+                        if (hasMenuItemChild) {
+                            child->AddRef();
+                            foundBar = child;
+                            break;
+                        }
                     }
                 }
                 if (cur.depth + 1 < 6 && ct != UIA_DocumentControlTypeId) {

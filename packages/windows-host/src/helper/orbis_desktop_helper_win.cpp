@@ -7996,7 +7996,8 @@ private:
         int srcPhysW = disp->physicalWidth;
         int srcPhysH = disp->physicalHeight;
 
-        if (const auto* reg = params.find("region"); reg && reg->isObject()) {
+        const auto* reg = params.find("region");
+        if (reg && reg->isObject()) {
             const auto* rx = reg->find("x");
             const auto* ry = reg->find("y");
             const auto* rw = reg->find("width");
@@ -8018,6 +8019,16 @@ private:
                 srcPhysY = disp->physTop + static_cast<int>(std::lround(ly * disp->scaleFactor));
                 srcPhysW = std::max(1, static_cast<int>(std::lround(lw * disp->scaleFactor)));
                 srcPhysH = std::max(1, static_cast<int>(std::lround(lh * disp->scaleFactor)));
+            }
+        } else if (orbis_stage_win::StageCoordinatorWin::instance().isStageActive() &&
+                   (orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualMonitor(disp->hMonitor) ||
+                    orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualDisplayId(disp->id))) {
+            if (const auto shown = orbis_stage_win::StageCoordinatorWin::instance().activePhysicalShownArea();
+                shown.has_value() && shown->valid()) {
+                srcPhysX = shown->x;
+                srcPhysY = shown->y;
+                srcPhysW = shown->width;
+                srcPhysH = shown->height;
             }
         }
 

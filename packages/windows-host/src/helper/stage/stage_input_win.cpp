@@ -567,6 +567,9 @@ bool StageInputManagerWin::commitTextAtomic(
 
     StageCoordinatorWin::instance().noteRemoteInteraction();
     StageCoordinatorWin::instance().ensureStageKeyboardTargetActiveFast();
+    if (HWND fg = GetForegroundWindow(); fg && IsWindow(fg)) {
+        ensureAsciiImeClosedFast(fg);
+    }
 
     std::vector<INPUT> inputs;
     inputs.reserve(static_cast<size_t>(bsCount) * 2 + utf16.size() * 2);
