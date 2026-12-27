@@ -1601,6 +1601,7 @@ export class HostService {
       })
       .catch(() => undefined);
     this.#backends.push(runtime);
+    if (this.#toolContentStore) runtime.setToolContentStore?.(this.#toolContentStore, this.#identity.hostId);
     lease.signal.addEventListener("abort", () => runtime.revoke(), { once: true });
     const current = () => lease.isCurrent() && this.#agy === runtime && !this.#providerFactsClosing;
     runtime.setEventSink((event, id) => { if (current()) this.#publishRuntimeEvent(id, event, runtime); });
@@ -1619,6 +1620,7 @@ export class HostService {
       this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId: metadata.runtimeId, reason });
     };
     let connected = false;
+    let reconnectRetries = 0;
     let lockRetries = 0;
     runtime.onReadyChange = () => {
       if (!current()) return;
@@ -1629,17 +1631,20 @@ export class HostService {
       if (runtime.isReady()) {
         clearTimeout(this.#agyRetry); this.#agyRetry = undefined;
         connected = true;
+        reconnectRetries = 0;
         lockRetries = 0;
         void this.#botBackend?.refreshAllBots();
         return;
       }
       if (runtime.isStarting) return;
-      // One transport-only reconnect after losing a previously verified backend, or bounded
-      // recovery after transient profile-lock contention. Never reload a turn or repeat a send.
-      if (connected) {
-        connected = false;
+      // Bounded transport-only reconnect backoff (1s, 2s, 4s) after losing a previously verified
+      // backend, or bounded recovery after transient profile-lock contention. Never reload a turn or repeat a send.
+      if (connected && reconnectRetries < 3) {
+        const delayMs = 1_000 * (2 ** reconnectRetries);
+        reconnectRetries += 1;
+        if (reconnectRetries >= 3) connected = false;
         clearTimeout(this.#agyRetry);
-        this.#agyRetry = setTimeout(() => { if (current()) void runtime.start(); }, 1_000);
+        this.#agyRetry = setTimeout(() => { if (current()) void runtime.start(); }, delayMs);
         this.#agyRetry.unref();
       } else if (runtime.profileLocked && lockRetries < 2) {
         lockRetries += 1;
@@ -8115,7 +8120,7 @@ export class HostService {
         const requireCurrent = () => { if (!current()) throw new AgentLaunchRevoked(); };
         requireCurrent();
         const activated = await backend.activate({ type: "new", cwd: message.cwd }, {
-          deviceId, launchId: message.launchId, requireCurrent, spawnMode: backend.kind === OPENCLAW_KIND || backend.kind === AGY_KIND || backend.kind === AGY_DESKTOP_KIND || backend.kind === GEMINI_WEB_KIND ? "headless" : message.spawnMode ?? (isKimiKind(backend.kind) ? "auto" : "tui"), configuration: message.values,
+          deviceId, launchId: message.launchId, requireCurrent, spawnMode: backend.kind === OPENCLAW_KIND || backend.kind === AGY_DESKTOP_KIND || backend.kind === GEMINI_WEB_KIND ? "headless" : message.spawnMode ?? (isKimiKind(backend.kind) || backend.kind === AGY_KIND ? "auto" : "tui"), configuration: message.values,
           legacyCodexSpawn: message.spawnMode === undefined || !this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_EXPLICIT_TUI),
           ...(begun.record.nativeLaunchMarker === undefined ? {} : { nativeLaunchMarker: begun.record.nativeLaunchMarker }),
           ...(begun.record.expectedSessionId === undefined ? {} : { expectedSessionId: begun.record.expectedSessionId }),
@@ -8226,9 +8231,9 @@ export class HostService {
         const result = await this.#sessionLanes.run([sessionLane(sessionId)], () => backend.activate({ type: "resume", sessionId }, {
           deviceId,
           requireCurrent,
-          spawnMode: backend.kind === OPENCLAW_KIND || backend.kind === AGY_KIND || backend.kind === AGY_DESKTOP_KIND || backend.kind === GEMINI_WEB_KIND
+          spawnMode: backend.kind === OPENCLAW_KIND || backend.kind === AGY_DESKTOP_KIND || backend.kind === GEMINI_WEB_KIND
             ? "headless"
-            : record.spawnMode ?? "tui",
+            : record.spawnMode ?? (backend.kind === AGY_KIND ? "auto" : "tui"),
           legacyCodexSpawn: true,
           ...(record.phase === "ready" ? {} : { configuration: record.values }),
         }));
@@ -9310,9 +9315,11 @@ export class HostService {
     if (!current() || this.#disabledSources.has(input.agentKind)) return false;
     const backend = await this.#configuredBackend(input.agentKind, current);
     const spawnMode =
-      backend.kind === OPENCLAW_KIND || backend.kind === AGY_KIND || backend.kind === AGY_DESKTOP_KIND || backend.kind === GEMINI_WEB_KIND
+      backend.kind === OPENCLAW_KIND || backend.kind === AGY_DESKTOP_KIND || backend.kind === GEMINI_WEB_KIND
         ? ("headless" as const)
-        : ("tui" as const);
+        : backend.kind === AGY_KIND
+          ? ("auto" as const)
+          : ("tui" as const);
     const act = await this.#sessionLanes.run([sessionLane(sid)], () =>
       backend.activate(
         {

@@ -1,5 +1,5 @@
 import type { AgentKind } from "@orbis/protocol";
-import { AGY_VERSION } from "./agy-client.js";
+import { AGY_HUB_MIN_VERSION } from "./agy-client.js";
 import { CLAUDE_MIN_VERSION } from "./claude-version.js";
 import { KIMI_DESKTOP_MIN_VERSION, KIMI_WEB_MIN_VERSION } from "./kimi-web-client.js";
 import { OPENCLAW_LAUNCH_VERSION } from "./openclaw-local-launch.js";
@@ -25,7 +25,7 @@ export const agentVersionRequirements = {
   opencode: { kind: "minimum", version: OPENCODE_MIN_VERSION },
   hermes: { kind: "reference", version: "0.22.5" }, // ADR-0087: local Gateway command baseline.
   openclaw: { kind: "localLaunchMinimum", version: OPENCLAW_LAUNCH_VERSION }, // Existing Gateways negotiate protocol and capabilities.
-  agy: { kind: "minimum", version: AGY_VERSION }, // Reported in the ACP handshake.
+  agy: { kind: "minimum", version: AGY_HUB_MIN_VERSION }, // Shared cli-server + Terminal TUI real-time sync minimum.
   agyDesktop: { kind: "unknown" }, // ADR-0121: platform-dependent Antigravity Desktop app and Sidecar/Hooks plugin.
   geminiWeb: { kind: "unknown" }, // ADR-0135: logged-in Chrome Gemini Web bridge; service version is not a CLI baseline.
 } as const satisfies Record<AgentKind, AgentVersionRequirement>;

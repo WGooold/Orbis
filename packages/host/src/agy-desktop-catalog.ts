@@ -532,9 +532,30 @@ export function decodeAgyWorkspaceUri(uriOrPath: string): string | undefined {
   return undefined;
 }
 
+function extractAgyWorkspaceUriString(item: unknown): string | undefined {
+  if (typeof item === "string") return item;
+  if (item && typeof item === "object" && !Array.isArray(item)) {
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.workspaceFolderAbsoluteUri === "string" && rec.workspaceFolderAbsoluteUri.trim()) {
+      return rec.workspaceFolderAbsoluteUri;
+    }
+    if (typeof rec.gitRootAbsoluteUri === "string" && rec.gitRootAbsoluteUri.trim()) {
+      return rec.gitRootAbsoluteUri;
+    }
+    if (typeof rec.folderUri === "string" && rec.folderUri.trim()) {
+      return rec.folderUri;
+    }
+    if (typeof rec.uri === "string" && rec.uri.trim()) {
+      return rec.uri;
+    }
+  }
+  return undefined;
+}
+
 export function parseAgyWorkspaceUris(raw: unknown): string[] {
   if (Array.isArray(raw)) {
     return raw
+      .map(extractAgyWorkspaceUriString)
       .filter((item): item is string => typeof item === "string")
       .map(decodeAgyWorkspaceUri)
       .filter((item): item is string => Boolean(item));
@@ -546,6 +567,7 @@ export function parseAgyWorkspaceUris(raw: unknown): string[] {
       const parsed = JSON.parse(trimmed) as unknown;
       if (Array.isArray(parsed)) {
         return parsed
+          .map(extractAgyWorkspaceUriString)
           .filter((item): item is string => typeof item === "string")
           .map(decodeAgyWorkspaceUri)
           .filter((item): item is string => Boolean(item));

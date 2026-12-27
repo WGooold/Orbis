@@ -1723,7 +1723,7 @@ export class AgyDesktopRuntime implements AgentBackend {
   async #listLiveHubCandidates(): Promise<Array<{ httpPort: number; csrfToken: string }>> {
     const daemonDir = join(this.#paths.antigravityDataDir, "daemon");
     const files = (await readdir(daemonDir).catch(() => [] as string[]))
-      .filter(name => name.startsWith("hub_") && name.endsWith(".json"));
+      .filter(name => (name.startsWith("hub_") || name.startsWith("ls_")) && name.endsWith(".json"));
     const withStats = await Promise.all(
       files.map(async name => {
         const full = join(daemonDir, name);

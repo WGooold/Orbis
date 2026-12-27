@@ -7,12 +7,27 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { ProviderSummary } from "./provider-manager.js";
-import { agyAuthIssue, agyProfile, agyUsesGoogle, DEFAULT_AGY_AUTH, parseAgyAuthConfig, type AgyAuthConfig, type AgyAuthMethod } from "./agy-auth.js";
+import {
+  AGY_ACP_TOKEN_FILE,
+  AGY_HUB_TOKEN_FILE,
+  AGY_UNIFIED_TOKEN_FILE,
+  agyAuthIssue,
+  agyProfile,
+  agyUnifiedTokenPath,
+  agyUsesGoogle,
+  DEFAULT_AGY_AUTH,
+  parseAgyAuthConfig,
+  removeAgyProfileOAuthTokens,
+  syncAgyProfileOAuthTokens,
+  writeAgyProfileOAuthTokens,
+  type AgyAuthConfig,
+  type AgyAuthMethod,
+} from "./agy-auth.js";
 import { writeAgySettings } from "./agy-client.js";
 import { ProviderError } from "./provider-error.js";
 import { proxyFetch, responseJson } from "./provider-network.js";
 
-const TOKEN_FILE = "antigravity-oauth-token";
+const TOKEN_FILE = AGY_ACP_TOKEN_FILE;
 const MAX_CREDENTIAL_BYTES = 64 * 1024;
 const USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo";
 
@@ -31,6 +46,7 @@ export type AgyParsedToken = {
   accessToken: string;
   refreshToken: string | null;
   identity: AgyGoogleIdentity | null;
+  fallbackEmail?: string;
 };
 
 export type AgyStoredAccount = {
@@ -100,12 +116,18 @@ export function parseAgyTokenCredential(contents: string): AgyParsedToken | null
   if (!accessToken) return null;
   const authMethod = typeof root.auth_method === "string" ? root.auth_method : "";
   const refreshToken = text(token.refresh_token) || null;
+  const jwtIdentity = decodeJwtIdentity(root.id_token ?? token.id_token);
+  const idTokenEmail = text(root.id_token_email) || null;
+  const identity: AgyGoogleIdentity | null = jwtIdentity
+    ? { subject: jwtIdentity.subject, email: jwtIdentity.email ?? idTokenEmail }
+    : null;
   return {
     contents,
     authMethod,
     accessToken,
     refreshToken,
-    identity: decodeJwtIdentity(root.id_token ?? token.id_token),
+    identity,
+    ...(idTokenEmail ? { fallbackEmail: idTokenEmail } : {}),
   };
 }
 
@@ -132,9 +154,6 @@ export function agyMethodDefaultLabel(method: AgyAuthMethod, gcpProject?: string
 }
 
 export function agyInstanceIdForAccount(account: Pick<AgyStoredAccount, "id" | "authMethod">): string {
-  // Personal Google accounts share the primary profile dir (swapping their token file cleanly so
-  // session history in `brain/` remains intact across switches, mirroring Orca). Enterprise uses
-  // per-account profile isolation so multiple enterprise logins never overwrite each other.
   if (account.authMethod === "oauth-business" && account.id !== "default") {
     return `orbis:agy:enterprise:${account.id}`;
   }
@@ -160,15 +179,18 @@ async function readTextIfExists(path: string): Promise<string | null> {
 export class AgyAccountManager {
   readonly #file: string;
   readonly #accountsDir: string;
+  readonly #userCliDir: string | null;
   #queue: Promise<unknown> = Promise.resolve();
 
   constructor(
     readonly stateDir: string,
     readonly now = Date.now,
     readonly lookupIdentity: (accessToken: string) => Promise<AgyGoogleIdentity | null> = fetchAgyGoogleIdentity,
+    options?: { readonly userCliDir?: string | null | undefined },
   ) {
     this.#file = join(stateDir, "agy-accounts.json");
     this.#accountsDir = join(stateDir, "providers", "antigravity", "accounts");
+    this.#userCliDir = options?.userCliDir ?? null;
   }
 
   #run<T>(work: () => Promise<T>): Promise<T> {
@@ -197,25 +219,68 @@ export class AgyAccountManager {
     return join(this.#accountsDir, accountId, TOKEN_FILE);
   }
 
-  #livePersonalTokenPath(): string {
-    const profile = agyProfile(this.stateDir, "oauth-personal", "orbis:agy:default");
-    return join(profile.geminiDir, profile.appDataDir, TOKEN_FILE);
+  #livePersonalProfile() {
+    return agyProfile(this.stateDir, "oauth-personal", "orbis:agy:default");
   }
 
-  async #reconcileLivePersonalToken(store: Store): Promise<void> {
+  #livePersonalBotProfile() {
+    return agyProfile(this.stateDir, "oauth-personal", "orbis:agy:default:bot-acp");
+  }
+
+  async #readLivePersonalToken(): Promise<string | null> {
+    const profileToken = await syncAgyProfileOAuthTokens(this.#livePersonalProfile());
+    if (!this.#userCliDir) return profileToken;
+    const unifiedPath = agyUnifiedTokenPath(this.#userCliDir);
+    const unifiedRaw = await readTextIfExists(unifiedPath).catch(() => null);
+    if (!unifiedRaw || !parseAgyTokenCredential(unifiedRaw)) return profileToken;
+    if (!profileToken) return unifiedRaw;
+    try {
+      const [uStat, pStat] = await Promise.all([
+        stat(unifiedPath),
+        stat(join(this.#livePersonalProfile().geminiDir, AGY_HUB_TOKEN_FILE)),
+      ]);
+      return uStat.mtimeMs >= pStat.mtimeMs ? unifiedRaw : profileToken;
+    } catch {
+      return unifiedRaw;
+    }
+  }
+
+  async #mirrorToUserCliUnifiedToken(contents: string): Promise<void> {
+    if (!this.#userCliDir) return;
+    await atomicWritePrivate(agyUnifiedTokenPath(this.#userCliDir), contents).catch(() => {});
+  }
+
+  async #reconcileLivePersonalToken(store: Store, persistStoreIfDirty = false): Promise<void> {
     const active = store.accounts.find(a => a.id === store.activeAccountId);
     if (!active || active.authMethod !== "oauth-personal") return;
-    const raw = await readTextIfExists(this.#livePersonalTokenPath());
+    const raw = await this.#readLivePersonalToken();
     if (!raw) return;
     const parsed = parseAgyTokenCredential(raw);
     if (!parsed) return;
-    if (active.subject && parsed.identity?.subject && parsed.identity.subject !== active.subject) return;
-    await atomicWritePrivate(this.#savedTokenPath(active.id), parsed.contents);
-    if (!active.email && parsed.identity?.email) {
-      active.email = parsed.identity.email;
-      if (active.label === "Google 账号") active.label = parsed.identity.email;
+    let resolvedIdentity = parsed.identity;
+    if (!resolvedIdentity && (active.subject || active.email)) {
+      resolvedIdentity = await this.lookupIdentity(parsed.accessToken).catch(() => null);
     }
-    if (!active.subject && parsed.identity?.subject) active.subject = parsed.identity.subject;
+    if (active.subject) {
+      if (!resolvedIdentity?.subject || resolvedIdentity.subject !== active.subject) return;
+    } else if (active.email) {
+      if (!resolvedIdentity?.email || resolvedIdentity.email.toLowerCase() !== active.email.toLowerCase()) return;
+    }
+    await atomicWritePrivate(this.#savedTokenPath(active.id), parsed.contents);
+    let dirty = false;
+    if (!active.email && resolvedIdentity?.email) {
+      active.email = resolvedIdentity.email;
+      if (active.label === "Google 账号") active.label = resolvedIdentity.email;
+      dirty = true;
+    }
+    if (!active.subject && resolvedIdentity?.subject) {
+      active.subject = resolvedIdentity.subject;
+      dirty = true;
+    }
+    if (dirty && persistStoreIfDirty) {
+      active.updatedAt = this.now();
+      await this.#save(store);
+    }
   }
 
   /** Adopt an existing single-slot AGY login transparently on first load. */
@@ -223,21 +288,23 @@ export class AgyAccountManager {
     return this.#run(async () => {
       const store = await this.#load();
       if (store.accounts.length > 0) return this.#summarize(store);
-      const liveRaw = await readTextIfExists(this.#livePersonalTokenPath());
+      const liveRaw = await this.#readLivePersonalToken();
       const liveParsed = liveRaw ? parseAgyTokenCredential(liveRaw) : null;
       const timestamp = this.now();
       if (liveParsed && (!legacyAuth || legacyAuth.authMethod === "oauth-personal")) {
         const identity = liveParsed.identity ?? (await this.lookupIdentity(liveParsed.accessToken).catch(() => null));
+        const resolvedEmail = identity?.email || liveParsed.fallbackEmail || undefined;
         const account: AgyStoredAccount = {
           id: "default",
           authMethod: "oauth-personal",
-          label: identity?.email || "Google 账号",
-          ...(identity?.email ? { email: identity.email } : {}),
+          label: resolvedEmail || "Google 账号",
+          ...(resolvedEmail ? { email: resolvedEmail } : {}),
           ...(identity?.subject ? { subject: identity.subject } : {}),
           createdAt: timestamp,
           updatedAt: timestamp,
         };
         await atomicWritePrivate(this.#savedTokenPath(account.id), liveParsed.contents);
+        await writeAgyProfileOAuthTokens(this.#livePersonalProfile(), liveParsed.contents).catch(() => {});
         store.accounts.push(account);
         store.activeAccountId = account.id;
         await this.#save(store);
@@ -285,25 +352,46 @@ export class AgyAccountManager {
   /** Save a completed Google Personal login from an isolated staging directory (or default profile). */
   savePersonalFromProfile(profileGeminiDir: string, appDataDir = "antigravity-acp", options: { targetId?: string; activate?: boolean; label?: string } = {}): Promise<{ account: AgyAccountSummary; accounts: AgyAccountSummary[] }> {
     return this.#run(async () => {
-      const raw = await readTextIfExists(join(profileGeminiDir, appDataDir, TOKEN_FILE));
+      const raw =
+        (await syncAgyProfileOAuthTokens({ geminiDir: profileGeminiDir, appDataDir }).catch(() => null)) ??
+        (await readTextIfExists(join(profileGeminiDir, appDataDir, AGY_UNIFIED_TOKEN_FILE))) ??
+        (await readTextIfExists(join(profileGeminiDir, appDataDir, TOKEN_FILE))) ??
+        (await readTextIfExists(join(profileGeminiDir, AGY_HUB_TOKEN_FILE)));
       const parsed = raw ? parseAgyTokenCredential(raw) : null;
       if (!parsed) throw new ProviderError("未读取到有效的 Antigravity Google 登录凭据");
       const identity = parsed.identity ?? (await this.lookupIdentity(parsed.accessToken));
       const store = await this.#load();
-      await this.#reconcileLivePersonalToken(store);
+
+      const liveProfile = this.#livePersonalProfile();
+      if (profileGeminiDir !== liveProfile.geminiDir) {
+        await this.#reconcileLivePersonalToken(store);
+      }
 
       const sameBySubject = identity?.subject ? store.accounts.find(a => a.authMethod === "oauth-personal" && a.subject === identity.subject) : undefined;
       const sameByEmail = !sameBySubject && identity?.email ? store.accounts.find(a => a.authMethod === "oauth-personal" && a.email?.toLowerCase() === identity.email?.toLowerCase()) : undefined;
       const target = options.targetId ? store.accounts.find(a => a.id === options.targetId) : undefined;
       if (options.targetId && !target) throw new ProviderError("待重新登录的账号不存在");
-      if (target && sameBySubject && sameBySubject.id !== target.id) {
-        throw new ProviderError("登录的 Google 账号与所选账号不一致，请直接添加新账号");
+      if (target) {
+        const subjectConflict = Boolean(
+          (sameBySubject && sameBySubject.id !== target.id) ||
+          (target.subject && identity?.subject && target.subject !== identity.subject),
+        );
+        const emailConflict = Boolean(
+          !target.subject &&
+          target.email &&
+          identity?.email &&
+          target.email.toLowerCase() !== identity.email.toLowerCase(),
+        );
+        if (subjectConflict || emailConflict) {
+          throw new ProviderError("登录的 Google 账号与所选账号不一致，请直接添加新账号");
+        }
       }
 
       const existing = target ?? sameBySubject ?? sameByEmail;
+      const existingIdx = existing ? store.accounts.findIndex(a => a.id === existing.id) : -1;
       const id = existing?.id ?? (store.accounts.length === 0 ? "default" : randomUUID());
       const timestamp = this.now();
-      const email = identity?.email ?? existing?.email;
+      const email = identity?.email ?? parsed.fallbackEmail ?? existing?.email;
       const subject = identity?.subject ?? existing?.subject;
       const defaultLabel = email || `Google 账号 ${store.accounts.filter(a => a.authMethod === "oauth-personal").length + 1}`;
       const label = text(options.label) || (existing?.label && existing.label !== "Google 账号" ? existing.label : defaultLabel);
@@ -318,14 +406,15 @@ export class AgyAccountManager {
       };
 
       await atomicWritePrivate(this.#savedTokenPath(id), parsed.contents);
-      if (existing) Object.assign(existing, record);
+      if (existingIdx >= 0) store.accounts[existingIdx] = record;
       else store.accounts.push(record);
 
       const shouldActivate = options.activate === true || store.activeAccountId === null || store.activeAccountId === id;
       if (shouldActivate) {
-        await atomicWritePrivate(this.#livePersonalTokenPath(), parsed.contents);
-        const activeProfile = agyProfile(this.stateDir, "oauth-personal", "orbis:agy:default");
-        await writeAgySettings(activeProfile, { ...DEFAULT_AGY_AUTH, authMethod: "oauth-personal" });
+        await writeAgyProfileOAuthTokens(liveProfile, parsed.contents);
+        await writeAgyProfileOAuthTokens(this.#livePersonalBotProfile(), parsed.contents).catch(() => {});
+        await this.#mirrorToUserCliUnifiedToken(parsed.contents);
+        await writeAgySettings(liveProfile, { ...DEFAULT_AGY_AUTH, authMethod: "oauth-personal" });
         store.activeAccountId = id;
       }
       await this.#save(store);
@@ -347,7 +436,8 @@ export class AgyAccountManager {
     return this.#run(async () => {
       const store = await this.#load();
       await this.#reconcileLivePersonalToken(store);
-      const existing = input.id ? store.accounts.find(a => a.id === input.id) : undefined;
+      const existingIdx = input.id ? store.accounts.findIndex(a => a.id === input.id) : -1;
+      const existing = existingIdx >= 0 ? store.accounts[existingIdx] : undefined;
       const id = existing?.id ?? (input.id && /^[a-zA-Z0-9_-]{1,128}$/.test(input.id) ? input.id : (store.accounts.length === 0 ? "default" : randomUUID()));
       const gcpProject = text(input.gcpProject);
       const gcpLocation = text(input.gcpLocation);
@@ -370,7 +460,7 @@ export class AgyAccountManager {
         createdAt: existing?.createdAt ?? timestamp,
         updatedAt: timestamp,
       };
-      if (existing) Object.assign(existing, record);
+      if (existingIdx >= 0) store.accounts[existingIdx] = record;
       else store.accounts.push(record);
       if (input.activate === true || store.activeAccountId === null) store.activeAccountId = id;
       await this.#save(store);
@@ -392,8 +482,10 @@ export class AgyAccountManager {
         if (!savedToken || !parseAgyTokenCredential(savedToken)) {
           throw new ProviderError("此 Google 账号凭据已缺失，请重新登录");
         }
-        await atomicWritePrivate(this.#livePersonalTokenPath(), savedToken);
-        const activeProfile = agyProfile(this.stateDir, "oauth-personal", "orbis:agy:default");
+        const activeProfile = this.#livePersonalProfile();
+        await writeAgyProfileOAuthTokens(activeProfile, savedToken);
+        await writeAgyProfileOAuthTokens(this.#livePersonalBotProfile(), savedToken).catch(() => {});
+        await this.#mirrorToUserCliUnifiedToken(savedToken);
         await writeAgySettings(activeProfile, { ...DEFAULT_AGY_AUTH, authMethod: "oauth-personal" });
       }
       store.activeAccountId = id;
@@ -427,18 +519,28 @@ export class AgyAccountManager {
         throw new ProviderError("请先切换到其他账号，再移除当前使用中的账号");
       }
       store.accounts = store.accounts.filter(a => a.id !== id);
-      await rm(join(this.#accountsDir, id), { recursive: true, force: true }).catch(() => {});
-      if (target.authMethod === "oauth-business" && target.id !== "default") {
-        const entProfile = agyProfile(this.stateDir, "oauth-business", agyInstanceIdForAccount(target));
-        await rm(entProfile.directory, { recursive: true, force: true }).catch(() => {});
-      }
       if (wasActive) {
         store.activeAccountId = null;
-        if (target.authMethod === "oauth-personal") {
-          await rm(this.#livePersonalTokenPath(), { force: true }).catch(() => {});
-        }
       }
       await this.#save(store);
+
+      await rm(join(this.#accountsDir, id), { recursive: true, force: true }).catch(() => {});
+      if (target.authMethod === "oauth-business" && target.id !== "default") {
+        const baseInstance = agyInstanceIdForAccount(target);
+        const entProfile = agyProfile(this.stateDir, "oauth-business", baseInstance);
+        const entBotProfile = agyProfile(this.stateDir, "oauth-business", `${baseInstance}:bot-acp`);
+        await Promise.all([
+          rm(entProfile.directory, { recursive: true, force: true }).catch(() => {}),
+          rm(entBotProfile.directory, { recursive: true, force: true }).catch(() => {}),
+        ]);
+      }
+      if (wasActive && target.authMethod === "oauth-personal") {
+        await Promise.all([
+          removeAgyProfileOAuthTokens(this.#livePersonalProfile()),
+          removeAgyProfileOAuthTokens(this.#livePersonalBotProfile()),
+          ...(this.#userCliDir ? [rm(agyUnifiedTokenPath(this.#userCliDir), { force: true }).catch(() => {})] : []),
+        ]);
+      }
       const accounts = this.#summarize(store);
       return {
         accounts,
@@ -457,15 +559,11 @@ export class AgyAccountManager {
     return raw !== null && parseAgyTokenCredential(raw) !== null;
   }
 
-  /**
-   * Lists all stored AGY accounts alongside read-only quota query targets so standby personal/enterprise
-   * Google accounts can be queried without mutating `#livePersonalTokenPath()`.
-   */
   listQuotaTargets(legacyAuth?: AgyAuthConfig, legacyVerified = false): Promise<AgyAccountQuotaTarget[]> {
     return this.#run(async () => {
-      let store = await this.#load();
+      const store = await this.#load();
       if (store.accounts.length === 0 && (legacyAuth || legacyVerified)) {
-        const liveRaw = await readTextIfExists(this.#livePersonalTokenPath());
+        const liveRaw = await this.#readLivePersonalToken();
         const liveParsed = liveRaw ? parseAgyTokenCredential(liveRaw) : null;
         const timestamp = this.now();
         if (liveParsed && (!legacyAuth || legacyAuth.authMethod === "oauth-personal")) {
@@ -499,9 +597,8 @@ export class AgyAccountManager {
           await this.#save(store);
         }
       } else {
-        await this.#reconcileLivePersonalToken(store);
+        await this.#reconcileLivePersonalToken(store, true);
       }
-      store = await this.#load();
       const summaries = this.#summarize(store);
       return summaries.map((account) => ({
         account,

@@ -154,7 +154,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
           opencode: { kind: "minimum", version: "2.3.2" },
           hermes: { kind: "reference", version: "0.22.5" },
           openclaw: { kind: "localLaunchMinimum", version: "2026.11.5" },
-          agy: { kind: "minimum", version: "1.5.17" }
+          agy: { kind: "minimum", version: "1.6.2" }
         },
         kimiCodeSupported: true,
         kimiDesktopSupported: true,
@@ -228,7 +228,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
     setTimeout(() => out({ id, result: { enabled: params.enabled } }), 100);
     return;
   }
-  if (method === "openAgent" && params.kind === "opencode" && params.mode === "tui") {
+  if (method === "openAgent" && (params.kind === "opencode" || params.kind === "agy") && params.mode === "tui") {
     out({ id, result: {} });
     return;
   }
@@ -405,7 +405,7 @@ private slots:
             {"kimiCodeDesktop", "内嵌服务最低 v2.6.2"},
 #endif
             {"opencode", "最低支持 v2.3.2"}, {"hermes", "最低版本未确认 · 接入参考 v0.22.5"},
-            {"openclaw", "本机启动最低 v2026.11.5；已有网关按协议接入"}, {"agy", "最低支持 v1.5.17"}
+            {"openclaw", "本机启动最低 v2026.11.5；已有网关按协议接入"}, {"agy", "最低支持 v1.6.2"}
         };
         for (const auto &[kind, expected] : requirements) {
             QVERIFY(QMetaObject::invokeMethod(window, "goAgent", Q_ARG(QVariant, kind)));
@@ -510,7 +510,8 @@ private slots:
         QVERIFY(!detail->isEnabled());
         QVERIFY(holdStart.remove());
         QTRY_COMPARE(status->property("text").toString(), QString(kind == "kimiCode" ? "已接入" : "可用"));
-        if (kind == "opencode") {
+        if (kind == "opencode" || kind == "agy") {
+            const QString agentLabel = kind == "opencode" ? QString("OpenCode") : QString("Antigravity CLI");
             QTRY_VERIFY(detail->isVisible() && detail->isEnabled());
             QCOMPARE(detail->property("text").toString(), QString("打开终端"));
             QVERIFY(!detail->property("loading").toBool());
@@ -525,7 +526,7 @@ private slots:
                 const int beforeCancelId = controller.m_nextId;
                 QString pickerTitle;
                 QVERIFY(clickWithWorkspacePicker(action, {}, pickerTitle));
-                QCOMPARE(pickerTitle, QString("选择 OpenCode 工作区"));
+                QCOMPARE(pickerTitle, QString("选择 %1 工作区").arg(agentLabel));
                 // Closing the modal picker on Windows reactivates page 0 and may trigger background resources.read;
                 // verify that cancelling never dispatches openAgent.
                 for (int id = beforeCancelId; id < controller.m_nextId; ++id) {
@@ -535,7 +536,7 @@ private slots:
                 pickerTitle.clear();
                 const int beforeAcceptId = controller.m_nextId;
                 QVERIFY(clickWithWorkspacePicker(action, workspace, pickerTitle));
-                QCOMPARE(pickerTitle, QString("选择 OpenCode 工作区"));
+                QCOMPARE(pickerTitle, QString("选择 %1 工作区").arg(agentLabel));
                 int openAgentId = -1;
                 for (int id = beforeAcceptId; id < controller.m_nextId; ++id) {
                     if (controller.m_methods.value(id) == QString("openAgent")) {
@@ -545,16 +546,16 @@ private slots:
                 }
                 QVERIFY2(openAgentId >= 0, "Accepting workspace picker must dispatch openAgent");
                 QCOMPARE(controller.m_requestParams.value(openAgentId),
-                         (QJsonObject{{"kind", "opencode"}, {"mode", "tui"}, {"cwd", workspace}}));
+                         (QJsonObject{{"kind", kind}, {"mode", "tui"}, {"cwd", workspace}}));
                 QVERIFY(!action->isEnabled());
                 QTRY_VERIFY(!controller.busy());
-                QTRY_COMPARE(controller.message(), QString("已打开 OpenCode 终端界面。请在新窗口中继续操作。"));
+                QTRY_COMPARE(controller.message(), QString("已打开 %1 终端界面。请在新窗口中继续操作。").arg(agentLabel));
             }
 
             auto disabledAgents = QJsonArray::fromVariantList(controller.agentEnablement().value("agents").toList());
             for (qsizetype i = 0; i < disabledAgents.size(); ++i) {
                 auto agent = disabledAgents.at(i).toObject();
-                if (agent.value("kind") != "opencode") continue;
+                if (agent.value("kind") != kind) continue;
                 agent.insert("enabled", false);
                 disabledAgents.replace(i, agent);
             }
@@ -592,7 +593,7 @@ private slots:
             {"kind", "agy"}, {"label", "Antigravity CLI"}, {"enabled", false}
         }}}});
         controller.m_desiredRunning = false;
-        controller.finishAgySetup({{"source", "none"}, {"installed", false}, {"requiredVersion", "1.5.17"}});
+        controller.finishAgySetup({{"source", "none"}, {"installed", false}, {"requiredVersion", "1.6.2"}});
         QVERIFY(QMetaObject::invokeMethod(window, "goAgent", Q_ARG(QVariant, QString("agy"))));
         auto *field = findVisualItem(window->contentItem(), "agyApiKey");
         auto *save = findVisualItem(window->contentItem(), "agySaveCredential");
@@ -626,11 +627,11 @@ private slots:
         QCOMPARE(field->property("echoMode").toInt(), 2); // TextInput.Password
         auto *agyCard = findVisualItem(window->contentItem(), "agySetupCard");
         QVERIFY(agyCard);
-        controller.finishAgySetup({{"source", "none"}, {"installed", true}, {"requiredVersion", "1.5.17"}}, "profileBusy");
+        controller.finishAgySetup({{"source", "none"}, {"installed", true}, {"requiredVersion", "1.6.2"}}, "profileBusy");
         QCOMPARE(agyCard->property("credentialMessage").toString(), QString("Antigravity CLI 专用目录正被占用，请关闭其他实例后重试。"));
-        controller.finishAgySetup({{"source", "none"}, {"installed", true}, {"requiredVersion", "1.5.17"}}, "loginStartFailed");
+        controller.finishAgySetup({{"source", "none"}, {"installed", true}, {"requiredVersion", "1.6.2"}}, "loginStartFailed");
         QCOMPARE(agyCard->property("credentialMessage").toString(), QString("无法启动 Google 登录，请检查本机 Antigravity CLI 后重试。"));
-        controller.finishAgySetup({{"source", "none"}, {"installed", false}, {"requiredVersion", "1.5.17"}});
+        controller.finishAgySetup({{"source", "none"}, {"installed", false}, {"requiredVersion", "1.6.2"}});
         field->setProperty("text", "fixture-only-not-a-key");
         QVERIFY(save->isEnabled());
         QVERIFY(QMetaObject::invokeMethod(save, "clicked"));
@@ -2160,7 +2161,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         agentVersionRequirements: {
           codex: { kind: "reference", version: "0.167.0" },
           claude: { kind: "minimum", version: "2.1.287" },
-          agy: { kind: "minimum", version: "1.5.17" }
+          agy: { kind: "minimum", version: "1.6.2" }
         },
         agySetup: { source: "saved", installed: true, authMethod: "oauth-personal", verification: "verified", activeAccountId: agyActive, accounts: agyAccounts() },
         autoSwitch: autoSwitchState

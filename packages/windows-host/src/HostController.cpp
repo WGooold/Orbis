@@ -3428,6 +3428,7 @@ static QString terminalAgentLabel(const QString &kind) {
     if (kind == "pi") return "Pi";
     if (kind == "claude") return "Claude Code";
     if (kind == "opencode") return "OpenCode";
+    if (kind == "agy") return "Antigravity CLI";
     return "Codex";
 }
 QString HostController::selectWorkspace(const QString &kind) {
@@ -3552,7 +3553,7 @@ void HostController::openAgent(const QString &kind) {
 }
 void HostController::openAgentTui(const QString &kind) {
     const auto canOpen = [&] {
-        if (kind != "opencode") return m_bridgeReady && !busy();
+        if (kind != "opencode" && kind != "agy") return m_bridgeReady && !busy();
         return agentChoicesAvailable() && agentEnabled(kind) && m_desiredRunning &&
             std::any_of(m_backends.cbegin(), m_backends.cend(), [&](const QVariant &value) {
                 const auto backend = value.toMap();
@@ -3561,10 +3562,10 @@ void HostController::openAgentTui(const QString &kind) {
     };
     if (!canOpen()) return;
     QJsonObject params{{"kind", kind}, {"mode", "tui"}};
-    if (kind == "pi" || kind == "codex" || kind == "claude" || kind == "opencode") {
+    if (kind == "pi" || kind == "codex" || kind == "claude" || kind == "opencode" || kind == "agy") {
         const auto cwd = selectWorkspace(kind);
-        // The modal picker processes bridge events; OpenCode may no longer be ready after selection.
-        if (cwd.isEmpty() || (kind == "opencode" && !canOpen())) return;
+        // The modal picker processes bridge events; OpenCode / Antigravity CLI may no longer be ready after selection.
+        if (cwd.isEmpty() || ((kind == "opencode" || kind == "agy") && !canOpen())) return;
         params.insert("cwd", cwd);
     }
     command("openAgent", params, [this, kind](const QJsonValue &) {

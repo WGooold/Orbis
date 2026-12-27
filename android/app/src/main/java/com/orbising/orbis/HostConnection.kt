@@ -3487,7 +3487,7 @@ internal class HostConnection(
             }
             if (mutableState.value.supportsSessionConfiguration(kind)) {
                 if (!validateNewSessionTarget(expectedHost)) return@synchronized null
-                return@synchronized createConfiguredSession(kind, cwd, spawnMode = "headless".takeIf { kind == AGY_KIND || kind == AGY_DESKTOP_KIND || kind == GEMINI_WEB_KIND }, firstMessage = text)
+                return@synchronized createConfiguredSession(kind, cwd, spawnMode = "headless".takeIf { kind == AGY_DESKTOP_KIND || kind == GEMINI_WEB_KIND }, firstMessage = text)
             }
             if (!createSession(kind, cwd, expectedHost)) return@synchronized null
             FirstSessionSubmission(sendMessage(text))

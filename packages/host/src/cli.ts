@@ -32,7 +32,7 @@ import { HostService } from "./host-service.js";
 import { BotManager } from "./bot-manager.js";
 import { createLocalKimiRuntime } from "./kimi-runtime.js";
 import { createOpenClawLocalLauncher } from "./openclaw-local-launch.js";
-import { findAgy, openAgyProfile } from "./agy-client.js";
+import { findAgy, openAgyBackend } from "./agy-client.js";
 import { agyEnvironmentKey } from "./agy-credential.js";
 import { AgyRuntime } from "./agy-runtime.js";
 import { AgyDesktopRuntime } from "./agy-desktop-runtime.js";
@@ -217,7 +217,7 @@ async function runHostUntilShutdown(
       ...(agyEnabled ? {
         agyCredentialConfigured: () => agyEnvironmentKey() !== undefined,
         agyCliAvailable: () => agyInstalled,
-        createAgyRuntime: (hostId: string) => new AgyRuntime(signal => openAgyProfile(stateDir, signal, { key: agyEnvironmentKey() }), hostId, agySubmissionFence(stateDir)),
+        createAgyRuntime: (hostId: string) => new AgyRuntime(signal => openAgyBackend(stateDir, signal, { key: agyEnvironmentKey() }), hostId, agySubmissionFence(stateDir)),
       } : {}),
       ...(profile.launchDesktopAgents ? {
         createAgyDesktopRuntime: () => new AgyDesktopRuntime({

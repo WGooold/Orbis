@@ -49,9 +49,9 @@ export function classifyFoldedToolCategory(rawName: string | undefined): Session
       return "search";
     case "list_dir": case "list_directory": case "ls":
       return "list";
-    case "bash": case "exec": case "commandexecution": case "run_command": case "execute_bash": case "shell": case "terminal":
+    case "bash": case "exec": case "commandexecution": case "run_command": case "execute_bash": case "shell": case "shell_exec": case "command_status": case "terminal":
       return "command";
-    case "web_search": case "google_search": case "browse": case "fetch": case "webfetch": case "websearch":
+    case "web_search": case "search_web": case "google_search": case "browse": case "read_url_content": case "fetch": case "webfetch": case "websearch":
       return "web";
     case "collabagenttoolcall": case "subagent": case "invoke_subagent": case "task": case "agent":
       return "subagent";

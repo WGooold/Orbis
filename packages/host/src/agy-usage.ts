@@ -1,9 +1,8 @@
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { readFile, stat } from "node:fs/promises";
 import { promisify } from "node:util";
 import type { SubscriptionQuota, SubscriptionQuotaPool, SubscriptionQuotaWindow } from "@orbis/protocol";
-import { agyProfile } from "./agy-auth.js";
+import { agyAcpTokenPath, agyHubTokenPath, agyProfile, parseAgyOAuthTokenMetadata, tokensHaveConflictingIdentity, type AgyOAuthTokenMetadata } from "./agy-auth.js";
 import type { AgyAuthConfig } from "./agy-auth.js";
 import { ProviderError } from "./provider-error.js";
 import { proxyFetch, responseJson } from "./provider-network.js";
@@ -115,34 +114,85 @@ async function readAccessToken(
   allowKeyringFallback = true,
 ): Promise<string> {
   const profile = agyProfile(stateDir, auth.authMethod, instanceId);
-  const tokenPath = explicitTokenFilePath || join(profile.geminiDir, profile.appDataDir, "antigravity-oauth-token");
-  let source: string | undefined;
-  try { source = await readFile(tokenPath, "utf8"); }
-  catch (error) {
-    if (!missing(error)) throw new ProviderError("无法读取 Antigravity CLI 登录状态，请稍后重试");
+  const candidatePaths = explicitTokenFilePath
+    ? [explicitTokenFilePath]
+    : [agyAcpTokenPath(profile), agyHubTokenPath(profile)];
+  const parsedCandidates: { meta: AgyOAuthTokenMetadata; mtimeMs: number }[] = [];
+  let sawParseError = false;
+  let sawExpired = false;
+  for (const tokenPath of candidatePaths) {
+    let raw: string | undefined;
+    let mtimeMs = 0;
+    try {
+      const [fileRaw, info] = await Promise.all([readFile(tokenPath, "utf8"), stat(tokenPath)]);
+      raw = fileRaw;
+      mtimeMs = info.mtimeMs;
+    } catch (error) {
+      if (!missing(error)) throw new ProviderError("无法读取 Antigravity CLI 登录状态，请稍后重试");
+      continue;
+    }
+    const meta = parseAgyOAuthTokenMetadata(raw);
+    raw = undefined;
+    if (!meta.valid) {
+      sawParseError = true;
+      continue;
+    }
+    parsedCandidates.push({ meta, mtimeMs });
   }
+  if (parsedCandidates.length > 0) {
+    let ordered = parsedCandidates;
+    if (
+      parsedCandidates.length === 2 &&
+      tokensHaveConflictingIdentity(parsedCandidates[0]!.meta, parsedCandidates[1]!.meta)
+    ) {
+      // Cross-account files: strictly prefer the most recently written credential (`mtimeMs`);
+      // never fall back to a stale account's unexpired token if the active account's token expired.
+      const newest = parsedCandidates[0]!.mtimeMs >= parsedCandidates[1]!.mtimeMs
+        ? parsedCandidates[0]!
+        : parsedCandidates[1]!;
+      ordered = [newest];
+    } else {
+      ordered = [...parsedCandidates].sort((a, b) => {
+        if (a.meta.expiryMs !== null && b.meta.expiryMs !== null && a.meta.expiryMs !== b.meta.expiryMs) {
+          return b.meta.expiryMs - a.meta.expiryMs;
+        }
+        if (a.meta.expiryMs !== null && b.meta.expiryMs === null) return -1;
+        if (a.meta.expiryMs === null && b.meta.expiryMs !== null) return 1;
+        return b.mtimeMs - a.mtimeMs;
+      });
+    }
+    for (const item of ordered) {
+      if (item.meta.hasExpiryField && (item.meta.expiryMs === null || item.meta.expiryMs <= now + 60_000)) {
+        sawExpired = true;
+        continue;
+      }
+      return item.meta.accessToken;
+    }
+  }
+  let source: string | undefined;
   // The personal CLI code flow is forced to its private profile file. Enterprise ACP may use the
   // native keyring when active, which is read in place and never copied into Orbis storage.
-  if (!source && auth.authMethod === "oauth-business") {
+  if (auth.authMethod === "oauth-business") {
     if (!allowKeyringFallback) {
       throw new ProviderError("非当前激活的企业账号使用系统凭据库存储，需切换激活后方可查询配额");
     }
     source = await readAgyKeyringSecret();
   }
-  if (!source) throw new ProviderError("未找到 Google 账号登录，请先在 Host 登录 Antigravity");
-  let token: JsonObject;
-  try { token = object(JSON.parse(source)); }
-  catch { throw new ProviderError("Antigravity CLI 登录状态无法识别，请重新登录"); }
-  const credentials = object(!Object.hasOwn(token, "token") && !Object.hasOwn(token, "auth_method") ? token : token.token);
-  const accessToken = text(credentials.access_token);
-  const expiry = typeof credentials.expiry === "string" ? Date.parse(credentials.expiry) : NaN;
-  if (!accessToken || (typeof credentials.expiry === "string" && (!Number.isFinite(expiry) || expiry <= now + 60_000))) {
-    throw new ProviderError("Antigravity 登录已过期，请在 Host 重新登录后重试");
+  if (!source) {
+    if (sawExpired) throw new ProviderError("Antigravity 登录已过期，请在 Host 重新登录后重试");
+    if (sawParseError) throw new ProviderError("Antigravity CLI 登录状态无法识别，请重新登录");
+    throw new ProviderError("未找到 Google 账号登录，请先在 Host 登录 Antigravity");
   }
+  const meta = parseAgyOAuthTokenMetadata(source);
   // Avoid retaining the CLI's serialized refresh credential beyond parsing the access token.
   source = undefined;
-  token = {};
-  return accessToken;
+  if (!meta.valid) {
+    throw new ProviderError("Antigravity CLI 登录状态无法识别，请重新登录");
+  }
+  if (meta.hasExpiryField && (meta.expiryMs === null || meta.expiryMs <= now + 60_000)) {
+    throw new ProviderError("Antigravity 登录已过期，请在 Host 重新登录后重试");
+  }
+  return meta.accessToken;
 }
 
 function bucketWindow(bucket: JsonObject): SubscriptionQuotaWindow | undefined {

@@ -58,8 +58,9 @@ import { HostResourceManager, type ResourceSharedServiceSource } from "./resourc
 import { TokenUsageStore, type TokenUsageReadOptions, type TokenUsageSnapshot } from "./token-usage.js";
 import { readOpenClawDesktopSettings, saveOpenClawDesktopSettings } from "./openclaw-gateway.js";
 import { createOpenClawLocalLauncher } from "./openclaw-local-launch.js";
-import { AGY_VERSION, AgyCliIncompatibleError, AgyCliMissingError, AgyProfileLockedError, findAgy, openAgyProfile, verifyAgyConnection } from "./agy-client.js";
-import { agyAuthIssue, agyProfile, agyUsesGoogle, DEFAULT_AGY_AUTH, parseAgyAuthConfig, type AgyAuthConfig } from "./agy-auth.js";
+import { AGY_HUB_MIN_VERSION, AgyCliIncompatibleError, AgyCliMissingError, AgyProfileLockedError, findAgy, openAgyBackend, openAgyProfile, readAgyCliServerSshAuthMode, resolveAgy, stopAgyCliServer, verifyAgyConnection } from "./agy-client.js";
+import { openAgyTerminalWindow, resolveUserAgyCliDir } from "./agy-terminal.js";
+import { agyAuthIssue, agyProfile, agyUnifiedTokenPath, agyUsesGoogle, DEFAULT_AGY_AUTH, parseAgyAuthConfig, type AgyAuthConfig } from "./agy-auth.js";
 import { AgyAccountManager, agyInstanceIdForAccount, type AgyAccountSummary } from "./agy-accounts.js";
 import { signInAgyEnterprise, signOutAgyGoogle, startAgyPersonalLogin, type AgyCodeLogin } from "./agy-login.js";
 import { agyEnvironmentKey } from "./agy-credential.js";
@@ -270,6 +271,7 @@ export class DesktopRuntime {
   #agyActiveAccountId: string | null = null;
   readonly #agyApiKeys = new Map<string, string>();
   readonly #agyAccounts: AgyAccountManager;
+  readonly #agyUsesNativeCliDir: boolean;
   #agyLogin: AgyLoginAttempt | undefined;
   readonly #agySetupAbort = new AbortController();
   #agySetupCleanup: Promise<void> | undefined;
@@ -347,7 +349,10 @@ export class DesktopRuntime {
     this.#emit = emit;
     this.#qa = qa;
     this.#stateDir = resolveStateDir(stateDir);
-    this.#agyAccounts = new AgyAccountManager(this.#stateDir);
+    this.#agyUsesNativeCliDir = !qa && stateDir === undefined && !process.env.ORBIS_AGY_ENTRY;
+    this.#agyAccounts = new AgyAccountManager(this.#stateDir, Date.now, undefined, {
+      userCliDir: this.#agyUsesNativeCliDir ? resolveUserAgyCliDir() : null,
+    });
     this.#offlineAutoSwitch = new SubscriptionAutoSwitchController({
       stateDir: this.#stateDir,
       listCandidates: async () => [],
@@ -652,13 +657,16 @@ export class DesktopRuntime {
         this.#agyActiveAccountId = active.id;
         if (active.authMethod === "oauth-personal" && await this.#agyAccounts.hasSavedPersonalToken(active.id)) {
           this.#agyAuth = { ...DEFAULT_AGY_AUTH, authMethod: "oauth-personal" };
+          if (this.#agyUsesNativeCliDir && !this.#agyVerified) {
+            this.#agyVerified = true;
+          }
         }
       }
     }
     const { authMethod, gcpProject, gcpLocation } = this.#agyAuthConfig();
     const source = this.#qa ? "unsupported" : this.#agyEnvironmentKey() ? "environment" : this.#agyVerified ? "saved" : "none";
     return {
-      source, authMethod, gcpProject, gcpLocation, requiredVersion: AGY_VERSION,
+      source, authMethod, gcpProject, gcpLocation, requiredVersion: AGY_HUB_MIN_VERSION,
       installed: await this.#refreshAgyInstalled(),
       desktopInstalled: !this.#qa && (await detectAgyDesktopInstall()).installed,
       accounts,
@@ -854,7 +862,13 @@ export class DesktopRuntime {
     if (this.#agyLogin) throw new Error("请先取消进行中的登录");
     await this.#requireAgyDisabled();
     const auth = this.#agyAuth;
+    if (this.#agyUsesNativeCliDir) {
+      await resolveAgy(process.env).then(cli => stopAgyCliServer({ cli, signal: this.#agySetupAbort.signal })).catch(() => {});
+    }
     await signOutAgyGoogle(this.#stateDir, auth, { signal: this.#agySetupAbort.signal, instanceId: this.#agyInstanceId() });
+    if (this.#agyUsesNativeCliDir && auth.authMethod === "oauth-personal") {
+      await rm(agyUnifiedTokenPath(resolveUserAgyCliDir()), { force: true }).catch(() => {});
+    }
     if (this.#agyActiveAccountId) {
       await this.#agyAccounts.remove(this.#agyActiveAccountId).catch(() => {});
       this.#agyActiveAccountId = null;
@@ -900,6 +914,9 @@ export class DesktopRuntime {
     const wasConfigured = this.#agyHasCredential();
     await this.#syncAgyFromActiveAccount(result.accounts);
     this.#agyVerified = true;
+    if (this.#agyUsesNativeCliDir && result.changed) {
+      await resolveAgy(process.env).then(cli => stopAgyCliServer({ cli, signal: this.#agySetupAbort.signal })).catch(() => {});
+    }
     void this.#service?.hotSwitchAgyAccount();
     await this.#noteManualAccountSelection("agy");
     if (wasConfigured !== this.#agyHasCredential()) this.#service?.notifyAgyAvailabilityChanged();
@@ -928,6 +945,9 @@ export class DesktopRuntime {
       this.#agyActiveAccountId = null;
       this.#agyVerified = false;
       this.#agyAuth = { ...DEFAULT_AGY_AUTH };
+      if (this.#agyUsesNativeCliDir) {
+        await resolveAgy(process.env).then(cli => stopAgyCliServer({ cli, signal: this.#agySetupAbort.signal })).catch(() => {});
+      }
       await this.#service?.refreshAgyConnection();
       if (wasConfigured !== this.#agyHasCredential()) this.#service?.notifyAgyAvailabilityChanged();
     }
@@ -1725,7 +1745,7 @@ export class DesktopRuntime {
               await awaitWithSignal(this.#agyVerification, signal);
               signal.throwIfAborted();
             }
-            return openAgyProfile(this.#stateDir, signal, { auth: this.#agyAuthConfig(), instanceId: this.#agyInstanceId() });
+            return openAgyBackend(this.#stateDir, signal, { auth: this.#agyAuthConfig(), instanceId: this.#agyInstanceId() });
           }, hostId, agySubmissionFence(this.#stateDir)),
           createAgyDesktopRuntime: () => {
             const rt = new AgyDesktopRuntime({
@@ -3222,6 +3242,33 @@ export class DesktopRuntime {
     const lease = source.success ? this.#agentEnablement.lease(source.data) : undefined;
     const requireCurrent = () => { if (!lease?.isCurrent()) throw new Error("此 Agent 已停用"); };
     if (mode !== "setup" && mode !== "tui") throw new Error("未知打开方式");
+    if (kind === "agy" && mode === "tui") {
+      if (process.platform !== "darwin" && process.platform !== "win32") throw new Error("当前系统不支持从 Host 打开 Antigravity 终端");
+      const settings = this.#desired, service = this.#service;
+      if (!settings || !service) throw new Error("请先启动 Host，再打开 Antigravity 终端");
+      const requireHandoffCurrent = () => {
+        requireCurrent();
+        if (this.#desired !== settings || this.#service !== service) throw new Error("Host 已暂停，已取消打开 Antigravity 终端");
+      };
+      const workingDirectory = await terminalWorkspace(cwd);
+      requireHandoffCurrent();
+      await service.startAgy();
+      requireHandoffCurrent();
+      const cli = await resolveAgy(process.env);
+      requireHandoffCurrent();
+      const cliDir = resolveUserAgyCliDir();
+      const useSshFileAuth = await readAgyCliServerSshAuthMode(this.#stateDir, cliDir);
+      requireHandoffCurrent();
+      await openAgyTerminalWindow({
+        stateDir: this.#stateDir,
+        cliDir,
+        cwd: workingDirectory,
+        cli,
+        useSshFileAuth,
+        requireCurrent: requireHandoffCurrent,
+      });
+      return;
+    }
     if (kind === "opencode" && mode === "tui") {
       if (process.platform !== "darwin" && process.platform !== "win32") throw new Error("当前系统不支持从 Host 打开 OpenCode 终端");
       const settings = this.#desired, service = this.#service;

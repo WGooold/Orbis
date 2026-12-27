@@ -689,7 +689,7 @@ final class HostConnection: ObservableObject {
         guard creation == .created else { return false }
         var payload: [String: Any] = ["type": "session.launch", "protocolVersion": orbisProtocolVersion, "requestId": id, "launchId": id,
             "agentKind": agent, "cwd": cwd, "binding": config.binding, "revision": config.revision, "values": agent == "openclaw" ? SessionConfigurationValues().payload : sessionConfigurationValues.payload,
-            "spawnMode": agent == "openclaw" || agent == "agy" || agent == "agyDesktop" || agent == "geminiWeb" ? "headless" : kimiSpawnMode(agent, otherwise: defaultSessionSpawnMode)]
+            "spawnMode": agent == "openclaw" || agent == "agyDesktop" || agent == "geminiWeb" ? "headless" : kimiSpawnMode(agent, otherwise: defaultSessionSpawnMode)]
         if unifiedCodexHistory, ["codex", "codexDesktop"].contains(agent) {
             payload["codexLaunchMode"] = agent == "codexDesktop" ? "desktop" : "terminal"
         }
@@ -1348,7 +1348,7 @@ final class HostConnection: ObservableObject {
             if let configuration {
                 wire["agentKind"] = launch.agent; wire["cwd"] = launch.cwd; wire["binding"] = configuration.binding
                 wire["revision"] = configuration.revision; wire["values"] = configuration.values.payload
-                wire["spawnMode"] = ["openclaw", "agy", "agyDesktop", kimiCodeKind, kimiCodeDesktopKind].contains(launch.agent) ? "headless" : defaultSessionSpawnMode
+                wire["spawnMode"] = ["openclaw", "agyDesktop", kimiCodeKind, kimiCodeDesktopKind].contains(launch.agent) ? "headless" : defaultSessionSpawnMode
             }
             if !transport.send(wire) { finishExternalLaunch(.unconfirmed) }
         }
@@ -3319,7 +3319,6 @@ final class HostConnection: ObservableObject {
         if unified && (mode == nil || !modes.contains(mode!)) { return }
         let headlessResume = kimi != nil ||
             kind == "agyDesktop" || session.sessionId.hasPrefix("agy-desktop:") ||
-            kind == "agy" || session.sessionId.hasPrefix("agy:") ||
             kind == "openclaw" || session.sessionId.hasPrefix("openclaw:")
         activateTarget(target, sessionId: session.sessionId, spawnMode: headlessResume ? "headless" : nil, codexLaunchMode: mode)
     }
@@ -3476,9 +3475,8 @@ final class HostConnection: ObservableObject {
         var target: [String: Any] = launch.target
         if let kind { target["agentKind"] = kind }
         launching = nil
-        let headlessRetry = [kimiCodeKind, kimiCodeDesktopKind, "agyDesktop", "agy", "openclaw", "geminiWeb"].contains(kind ?? "") ||
+        let headlessRetry = [kimiCodeKind, kimiCodeDesktopKind, "agyDesktop", "openclaw", "geminiWeb"].contains(kind ?? "") ||
             launch.resumed?.hasPrefix("agy-desktop:") == true ||
-            launch.resumed?.hasPrefix("agy:") == true ||
             launch.resumed?.hasPrefix("openclaw:") == true ||
             launch.resumed?.hasPrefix("gemini-web:") == true
         activateTarget(target, sessionId: launch.resumed ?? "new", spawnMode: headlessRetry ? "headless" : launch.spawnModeOverride,
@@ -3653,7 +3651,10 @@ final class HostConnection: ObservableObject {
     /// ADR-0049 §6.4 `archive`：卡片立即移到目标列表；回执、断线、期限与核对全部交给账本。
     @discardableResult
     func archive(_ session: SessionSummary, archived: Bool) -> Bool {
-        guard session.agentKind != "hermes", session.agentKind != "agy", !session.sessionId.hasPrefix("agy:") else { return false }
+        guard session.agentKind != "hermes" else { return false }
+        if session.agentKind == "agy" || session.sessionId.hasPrefix("agy:") {
+            guard agyNegotiated else { return false }
+        }
         if session.agentKind == "agyDesktop" || session.sessionId.hasPrefix("agy-desktop:") {
             guard agyDesktopNegotiated && agyDesktopArchiveNegotiated else { return false }
         }

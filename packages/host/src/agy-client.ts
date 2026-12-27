@@ -1,22 +1,51 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { access, mkdir, mkdtemp, open, readFile, rm, stat, unlink, writeFile, type FileHandle } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { AcpCleanupError, AcpClient, AcpResponseError, record, type AcpConnection } from "./acp-client.js";
-import { cliPathDirs } from "./agent-command.js";
+import { agentInvocation, cliPathDirs } from "./agent-command.js";
 import { meetsMinimumAgentVersion } from "./agent-installation.js";
 import { agyKey, agyKeyFailure, verifyAgyKey, type AgyKeyCheck } from "./agy-credential.js";
-import { agyAuthIssue, agyProfile, agyUsesGoogle, parseAgyAuthConfig, type AgyAuthConfig, type AgyAuthMethod } from "./agy-auth.js";
+import {
+  agyAuthIssue,
+  agyProfile,
+  agyUsesGoogle,
+  parseAgyAuthConfig,
+  removeAgyProfileOAuthTokens,
+  syncAgyProfileOAuthTokens,
+  writeAgyProfileOAuthTokens,
+  type AgyAuthConfig,
+  type AgyAuthMethod,
+} from "./agy-auth.js";
+import {
+  agyHubArgs,
+  connectExternalAgyHubService,
+  connectOrLaunchAgyCliServer,
+  launchManagedAgyHubService,
+  readAgyCliServerSshAuthMode,
+  stopAgyCliServer,
+  type AgyHubFetch,
+  type AgyHubServiceConnection,
+} from "./agy-hub-service.js";
 import type { PiCommand } from "./spawner.js";
 
+const execFileAsync = promisify(execFile);
+
 export const AGY_VERSION = "1.5.17";
+export const AGY_HUB_MIN_VERSION = "1.6.2";
+export { agyHubArgs, connectOrLaunchAgyCliServer, launchManagedAgyHubService, readAgyCliServerSshAuthMode, stopAgyCliServer };
+export type AgyTransportMode = "auto" | "cli-server" | "hub";
 export type AgyProfile = ReturnType<typeof agyProfile>;
 export interface AgyConnection extends AcpConnection {
   readonly brainDir?: string | undefined;
 }
+export type AgyBackendConnection = AgyConnection | AgyHubServiceConnection;
 export type AgyProcessOptions = {
   env?: NodeJS.ProcessEnv; cli?: PiCommand; signal?: AbortSignal; verify?: typeof verifyAgyKey;
+  hubFetcher?: AgyHubFetch;
   onAuthorizationUrl?: (url: string) => void;
 };
 
@@ -273,6 +302,7 @@ export async function writeAgySettings(profile: AgyProfile, auth: AgyAuthConfig)
 /** Headless service; only the explicit local setup flow may start browser authentication. */
 export async function openAgyProfile(stateDir: string, signal: AbortSignal, options: AgyProcessOptions & {
   key?: unknown; auth?: AgyAuthConfig; instanceId?: string;
+  beforeConnect?: ((profile: AgyProfile) => Promise<void>) | undefined;
 }): Promise<AgyConnection> {
   signal.throwIfAborted();
   const auth = parseAgyAuthConfig(options.auth ?? options.key);
@@ -292,6 +322,13 @@ export async function openAgyProfile(stateDir: string, signal: AbortSignal, opti
   try {
     owner = await lockAgyProfile(profile, signal);
     await writeAgySettings(profile, auth);
+    if (options.beforeConnect) {
+      await options.beforeConnect(profile);
+      signal.throwIfAborted();
+    }
+    if (auth.authMethod === "oauth-personal") {
+      await syncAgyProfileOAuthTokens(profile).catch(() => {});
+    }
     client = await connectAgy({ cli, env: agyEnvironment(env, profile, auth), cwd: profile.directory,
       geminiDir: profile.geminiDir, appDataDir: profile.appDataDir, authMethod: auth.authMethod, signal });
     const unlockedOwner = owner;
@@ -324,6 +361,207 @@ export async function openAgyProfile(stateDir: string, signal: AbortSignal, opti
   }
 }
 
+const cachedCliVersions = new Map<string, string>();
+
+export function resolveAgyTransportMode(env: NodeJS.ProcessEnv = process.env): AgyTransportMode {
+  const raw = env.ORBIS_AGY_TRANSPORT?.trim().toLowerCase();
+  if (!raw || raw === "auto" || raw === "cli-server" || raw === "server") return "cli-server";
+  if (raw === "hub") return "hub";
+  if (raw === "acp") {
+    throw new AgyCliIncompatibleError("Antigravity CLI 终端实时同步已移除 ACP 模式；请升级至 Antigravity CLI 1.6.2+");
+  }
+  throw new Error("ORBIS_AGY_TRANSPORT 仅支持 auto、cli-server 或 hub");
+}
+
+async function probeAgyCliVersionDetailed(
+  cli: PiCommand,
+  env: NodeJS.ProcessEnv = process.env,
+  signal?: AbortSignal,
+): Promise<{ version?: string | undefined; probeFailed: boolean }> {
+  signal?.throwIfAborted();
+  let cacheKey: string | undefined;
+  if (cli.prefixArgs.length === 0) {
+    const info = await stat(cli.command).catch(() => undefined);
+    if (info) {
+      cacheKey = `${cli.command}\0${info.mtimeMs}\0${info.size}`;
+      const hit = cachedCliVersions.get(cacheKey);
+      if (hit) return { version: hit, probeFailed: false };
+    }
+  }
+  try {
+    const invocation = agentInvocation(cli, ["--version"], env);
+    const timeoutSignal = AbortSignal.timeout(3_000);
+    const combined = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+    const { stdout, stderr } = await execFileAsync(invocation.command, invocation.args, {
+      env,
+      windowsHide: true,
+      timeout: 3_000,
+      maxBuffer: 64 * 1024,
+      signal: combined,
+    });
+    const text = `${stdout}\n${stderr}`;
+    const match = /\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/u.exec(text);
+    const version = match?.[1];
+    if (version && cacheKey) {
+      if (cachedCliVersions.size >= 32) cachedCliVersions.clear();
+      cachedCliVersions.set(cacheKey, version);
+    }
+    return { ...(version ? { version } : {}), probeFailed: !version };
+  } catch {
+    signal?.throwIfAborted();
+    return { probeFailed: true };
+  }
+}
+
+export async function probeAgyCliVersion(
+  cli: PiCommand,
+  env: NodeJS.ProcessEnv = process.env,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const res = await probeAgyCliVersionDetailed(cli, env, signal);
+  return res.version;
+}
+
+/**
+ * Antigravity CLI (`AgentKind = "agy"`) C/S opener:
+ * - Default (`cli-server`): attaches to or launches the shared local CLI server (`agy server start`)
+ *   in `<HOME>/.gemini/antigravity-cli`, sharing live memory state bidirectionally with terminal `agy` TUIs.
+ * - Explicit `ORBIS_AGY_SERVER_URL` / `ORBIS_AGY_HUB_URL`: attaches to an explicit local Connect-RPC endpoint.
+ * - Explicit `ORBIS_AGY_TRANSPORT=hub`: launches a managed isolated `agy --hub` WebUI server.
+ * User-facing ACP fallback has been removed; requires Google OAuth and `agy >= 1.6.2`.
+ */
+export async function openAgyBackend(
+  stateDir: string,
+  signal: AbortSignal,
+  options: AgyProcessOptions & { key?: unknown; auth?: AgyAuthConfig; instanceId?: string },
+): Promise<AgyBackendConnection> {
+  signal.throwIfAborted();
+  const auth = parseAgyAuthConfig(options.auth ?? options.key);
+  if (!auth) throw new Error(agyKeyFailure("invalid"));
+  const issue = agyAuthIssue(auth);
+  if (issue) throw new Error(issue);
+
+  const env = options.env ?? process.env;
+  const transport = resolveAgyTransportMode(env);
+  const externalHubUrl = env.ORBIS_AGY_SERVER_URL?.trim() || env.ORBIS_AGY_HUB_URL?.trim();
+
+  if (!agyUsesGoogle(auth.authMethod)) {
+    throw new AgyCliIncompatibleError(
+      "Antigravity CLI 实时终端同步仅支持 Google 账号（OAuth）登录；请在电脑端运行 agy login 或在 Host 登录 Google 账号",
+    );
+  }
+
+  const baseInstanceId = options.instanceId ?? "orbis:agy:default";
+  const primaryProfile = agyProfile(stateDir, auth.authMethod, baseInstanceId);
+  const botInstanceId = `${baseInstanceId}:bot-acp`;
+  const openBotAcpConnection = async (botSignal: AbortSignal): Promise<AgyConnection> => {
+    return openAgyProfile(stateDir, botSignal, {
+      ...options,
+      auth,
+      instanceId: botInstanceId,
+      beforeConnect:
+        auth.authMethod === "oauth-personal"
+          ? async botProfile => {
+              const latestToken = await syncAgyProfileOAuthTokens(primaryProfile);
+              if (latestToken) {
+                await writeAgyProfileOAuthTokens(botProfile, latestToken);
+              } else {
+                await removeAgyProfileOAuthTokens(botProfile);
+              }
+            }
+          : undefined,
+    });
+  };
+
+  if (externalHubUrl) {
+    return connectExternalAgyHubService({
+      stateDir,
+      hubUrl: externalHubUrl,
+      expectedAuth: auth,
+      env,
+      signal,
+      fetcher: options.hubFetcher,
+      onCredentialRejected: () => new AgyCredentialRejectedError(),
+      openBotAcpConnection,
+    });
+  }
+
+  const cli = options.cli ?? await resolveAgy(env);
+  const versionProbe = await probeAgyCliVersionDetailed(cli, env, signal);
+  signal.throwIfAborted();
+  if (!versionProbe.version || !meetsMinimumAgentVersion(versionProbe.version, AGY_HUB_MIN_VERSION)) {
+    throw new AgyCliIncompatibleError(
+      versionProbe.version
+        ? `Antigravity CLI 实时终端同步需要 ${AGY_HUB_MIN_VERSION} 或更新版本（当前 ${versionProbe.version}）；请运行 agy update 升级`
+        : "无法探测 Antigravity CLI 版本；请检查 CLI 可执行文件是否正常响应 --version",
+    );
+  }
+
+  if (transport === "cli-server") {
+    try {
+      return await connectOrLaunchAgyCliServer({
+        stateDir,
+        auth,
+        cli,
+        env,
+        fallbackProfile: primaryProfile,
+        signal,
+        fetcher: options.hubFetcher,
+        onCredentialRejected: () => new AgyCredentialRejectedError(),
+        openBotAcpConnection,
+      });
+    } catch (error) {
+      if (
+        error instanceof AgyProfileLockedError ||
+        error instanceof AgyCliMissingError ||
+        error instanceof AgyCliIncompatibleError ||
+        error instanceof AcpCleanupError ||
+        error instanceof AgyCredentialRejectedError
+      ) {
+        throw error;
+      }
+      signal.throwIfAborted();
+      throw error;
+    }
+  }
+
+  let owner: Awaited<ReturnType<typeof lockAgyProfile>> | undefined;
+  let handedOff = false;
+  try {
+    const childEnv = agyEnvironment(env, primaryProfile, auth);
+    owner = await lockAgyProfile(primaryProfile, signal);
+    await writeAgySettings(primaryProfile, auth);
+    handedOff = true;
+    return await launchManagedAgyHubService({
+      profile: primaryProfile,
+      auth,
+      cli,
+      childEnv,
+      owner,
+      signal,
+      fetcher: options.hubFetcher,
+      onCredentialRejected: () => new AgyCredentialRejectedError(),
+      openBotAcpConnection,
+    });
+  } catch (error) {
+    if (!handedOff) await owner?.close().catch(() => {});
+    if (
+      error instanceof AgyProfileLockedError ||
+      error instanceof AgyCliMissingError ||
+      error instanceof AgyCliIncompatibleError ||
+      error instanceof AcpCleanupError ||
+      error instanceof AgyCredentialRejectedError
+    ) {
+      throw error;
+    }
+    signal.throwIfAborted();
+    if (error instanceof Error && error.name !== "AbortError" && "code" in error) {
+      throw new Error("Antigravity CLI 专用目录或进程不可用");
+    }
+    throw error;
+  }
+}
+
 /** Verify a candidate without touching the active profile. Google sign-in is verified in its own native profile. */
 export async function verifyAgyConnection(value: unknown, options: AgyProcessOptions & { stateDir?: string; instanceId?: string } = {}): Promise<AgyKeyCheck> {
   const auth = parseAgyAuthConfig(value);
@@ -334,6 +572,78 @@ export async function verifyAgyConnection(value: unknown, options: AgyProcessOpt
     const verification = await (options.verify ?? verifyAgyKey)(auth.apiKey, options.signal);
     options.signal?.throwIfAborted();
     if (verification !== "verified") return verification;
+  }
+  const env = options.env ?? process.env;
+  let transportMode: AgyTransportMode;
+  try {
+    transportMode = resolveAgyTransportMode(env);
+  } catch {
+    return "invalid";
+  }
+  const externalUrl = env.ORBIS_AGY_SERVER_URL?.trim() || env.ORBIS_AGY_HUB_URL?.trim();
+  if (google && externalUrl) {
+    const signal = options.signal ?? new AbortController().signal;
+    let hub: AgyHubServiceConnection | undefined;
+    try {
+      hub = await connectExternalAgyHubService({
+        stateDir: options.stateDir!,
+        hubUrl: externalUrl,
+        expectedAuth: auth,
+        env,
+        signal,
+        fetcher: options.hubFetcher,
+        onCredentialRejected: () => new AgyCredentialRejectedError(),
+      });
+      signal.throwIfAborted();
+      return "verified";
+    } catch (error) {
+      signal.throwIfAborted();
+      return error instanceof AgyCredentialRejectedError ? "rejected" : "unavailable";
+    } finally {
+      await hub?.stop().catch(() => {});
+    }
+  }
+  if (google && !options.instanceId?.startsWith("orbis:agy:staging:") && transportMode === "cli-server") {
+    const signal = options.signal ?? new AbortController().signal;
+    let cliCandidate: PiCommand | undefined;
+    try {
+      cliCandidate = options.cli ?? await resolveAgy(env);
+    } catch (err) {
+      if (err instanceof AgyCliMissingError) return "cliMissing";
+    }
+    if (cliCandidate) {
+      const versionProbe = await probeAgyCliVersionDetailed(cliCandidate, env, signal);
+      signal.throwIfAborted();
+      if (versionProbe.version && !meetsMinimumAgentVersion(versionProbe.version, AGY_HUB_MIN_VERSION)) {
+        return "cliIncompatible";
+      }
+      if (versionProbe.version) {
+        let srv: AgyHubServiceConnection | undefined;
+        try {
+          srv = await connectOrLaunchAgyCliServer({
+            stateDir: options.stateDir!,
+            auth,
+            cli: cliCandidate,
+            env,
+            fallbackProfile: agyProfile(options.stateDir!, auth.authMethod, options.instanceId),
+            signal,
+            fetcher: options.hubFetcher,
+            onCredentialRejected: () => new AgyCredentialRejectedError(),
+          });
+          signal.throwIfAborted();
+          return "verified";
+        } catch (error) {
+          signal.throwIfAborted();
+          return error instanceof AgyCredentialRejectedError ? "rejected"
+            : error instanceof AgyProfileLockedError ? "profileBusy"
+            : error instanceof AgyCliMissingError ? "cliMissing"
+            : error instanceof AgyCliIncompatibleError ? "cliIncompatible"
+            : "unavailable";
+        } finally {
+          await srv?.stop().catch(() => {});
+        }
+      }
+    }
   }
   const temp = google ? undefined : await mkdtemp(join(tmpdir(), "orbis-agy-auth-check-"));
   const directory = temp ?? options.stateDir!;

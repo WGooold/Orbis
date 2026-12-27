@@ -8756,4 +8756,179 @@ final class OrbisUITests: XCTestCase {
         app.buttons["关闭"].firstMatch.tap()
     }
 
+    func testAgyTerminalTuiLiveBidirectionalSync() throws {
+        guard let qrB64 = ProcessInfo.processInfo.environment["ORBIS_AGY_LIVE_PAIRING_QR_B64"], !qrB64.isEmpty else {
+            throw XCTSkip("Requires ORBIS_AGY_LIVE_PAIRING_QR_B64 live AGY Terminal TUI harness")
+        }
+        let expectedRuntimeId = ProcessInfo.processInfo.environment["ORBIS_AGY_LIVE_RUNTIME_ID"] ?? ""
+        let expectedWorkDir = ProcessInfo.processInfo.environment["ORBIS_AGY_LIVE_WORKDIR"] ?? ""
+        let shotsDir = ProcessInfo.processInfo.environment["ORBIS_AGY_LIVE_SHOTS_DIR"] ?? "/tmp/orbis-agy-live-shots"
+        try? FileManager.default.createDirectory(atPath: shotsDir, withIntermediateDirectories: true)
+
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+
+        func saveShot(_ name: String, app: XCUIApplication) {
+            settle()
+            Thread.sleep(forTimeInterval: 0.5)
+            capture(name, app: app)
+            let data = XCUIScreen.main.screenshot().pngRepresentation
+            try? data.write(to: URL(fileURLWithPath: "\(shotsDir)/\(name).png"))
+        }
+
+        func waitChatIdle(_ app: XCUIApplication, timeout: TimeInterval = 45) -> Bool {
+            let chatTitle = app.descendants(matching: .any)["chat-title"].firstMatch
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if chatTitle.exists && chatTitle.label.contains("空闲") {
+                    return true
+                }
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+            return chatTitle.exists && chatTitle.label.contains("空闲")
+        }
+
+        let app = XCUIApplication()
+        app.launchArguments = ["--preview-reset-design", "--preview-reduce-motion"]
+        app.launchEnvironment["ORBIS_DEBUG_AUTOPAIR_QR_B64"] = qrB64
+        app.launch()
+        defer { app.terminate() }
+
+        // 1. Pair over E2EE with real RelayServer + HostService + shared agy cli-server
+        let newSession = app.buttons["home-new-session"]
+        XCTAssertTrue(newSession.waitForExistence(timeout: 35), "配对后应进入远控首页")
+
+        // 2. Verify the session started in macOS Terminal TUI (`agy`) passively auto-attached on Home!
+        let card: XCUIElement
+        if !expectedRuntimeId.isEmpty {
+            card = app.buttons["home-runtime-\(expectedRuntimeId)"].firstMatch
+        } else {
+            card = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "home-runtime-agy:")).firstMatch
+        }
+        XCTAssertTrue(card.waitForExistence(timeout: 30), "电脑终端裸敲 agy 发起的会话应自动同步出现在手机端首页在线卡片")
+        saveShot("01-ios-agy-home-passive-tui", app: app)
+
+        // 3. Tap into the live Terminal TUI session and verify Turn 1 assistant reply ("5555", distinct from user prompt "1234 + 4321") rendered on iPhone
+        card.tap()
+        let composer = app.descendants(matching: .any)["chat-composer"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 25), "点击首页在线卡片应进入 Antigravity CLI 实时聊天页")
+
+        let fromTermPred = NSPredicate(format: "label CONTAINS %@", "5555")
+        let fromTermElem = app.descendants(matching: .any).matching(fromTermPred).firstMatch
+        XCTAssertTrue(fromTermElem.waitForExistence(timeout: 30), "在电脑终端 TUI 中进行的对话回复 5555 应实时同步到手机聊天页")
+        XCTAssertTrue(waitChatIdle(app, timeout: 20), "首轮终端对话同步后应处于空闲态")
+        saveShot("02-ios-agy-chat-from-terminal", app: app)
+
+        // 4. Send Turn 2 from iPhone -> verify distinct assistant reply ("3825") AND turn completion ("空闲")
+        composer.tap()
+        Thread.sleep(forTimeInterval: 0.3)
+        composer.typeText("2468 + 1357 等于多少？请只回复四位数字")
+        Thread.sleep(forTimeInterval: 0.3)
+        let sendBtn = app.buttons["发送消息"].firstMatch
+        XCTAssertTrue(waitUntilEnabled(sendBtn, timeout: 10), "输入消息后发送按钮应可点击")
+        sendBtn.tap()
+
+        let toTermPred = NSPredicate(format: "label CONTAINS %@", "3825")
+        let toTermElem = app.descendants(matching: .any).matching(toTermPred).firstMatch
+        XCTAssertTrue(toTermElem.waitForExistence(timeout: 75), "手机端发送的消息助手回复 3825 应实时流式展示（并同步到打开的终端 TUI）")
+        XCTAssertTrue(waitChatIdle(app, timeout: 30), "手机端第二轮回复完成后聊天顶栏应回到空闲状态")
+        Thread.sleep(forTimeInterval: 0.6)
+        saveShot("03-ios-agy-chat-phone-to-terminal", app: app)
+
+        // 5. Return to Home -> Tap + (New Session) -> Select Antigravity CLI -> Launch new TUI session (opens real macOS Terminal.app window!)
+        let backBtn = app.buttons["返回"].firstMatch
+        XCTAssertTrue(backBtn.waitForExistence(timeout: 10), "聊天页顶栏应有返回按钮")
+        backBtn.tap()
+        XCTAssertTrue(newSession.waitForExistence(timeout: 15), "返回后应回到远控首页")
+        newSession.tap()
+
+        let draftAgy = app.buttons["draft-agent-agy"]
+        XCTAssertTrue(draftAgy.waitForExistence(timeout: 15), "新建会话面板应包含 Antigravity CLI")
+        XCTAssertTrue(waitUntilEnabled(draftAgy, timeout: 15), "Antigravity CLI 启动能力确认后应可点击")
+        let selectDeadline = Date().addingTimeInterval(10)
+        while !draftAgy.isSelected && Date() < selectDeadline {
+            draftAgy.tap()
+            Thread.sleep(forTimeInterval: 0.35)
+        }
+        XCTAssertTrue(draftAgy.isSelected, "应选中 Antigravity CLI")
+
+        let draftDir = app.buttons["draft-directory"]
+        XCTAssertTrue(draftDir.waitForExistence(timeout: 8))
+        if (!expectedWorkDir.isEmpty && !draftDir.label.contains(expectedWorkDir)) || draftDir.label.contains("选择工作目录") {
+            draftDir.tap()
+            let pickDir = app.buttons["选择这个目录"]
+            XCTAssertTrue(pickDir.waitForExistence(timeout: 10), "应打开远程工作目录选择器")
+            if !expectedWorkDir.isEmpty {
+                let pathField = app.textFields["session-directory-path"]
+                if pathField.waitForExistence(timeout: 5) {
+                    let currentVal = (pathField.value as? String) ?? ""
+                    if currentVal != expectedWorkDir {
+                        pathField.tap()
+                        Thread.sleep(forTimeInterval: 0.35)
+                        if (pathField.value(forKey: "hasKeyboardFocus") as? Bool) != true {
+                            pathField.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.5)).tap()
+                            Thread.sleep(forTimeInterval: 0.35)
+                        }
+                        if !currentVal.isEmpty && currentVal != "电脑路径" && currentVal != "电脑根目录" {
+                            pathField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: currentVal.count + 8))
+                        }
+                        pathField.typeText(expectedWorkDir)
+                        Thread.sleep(forTimeInterval: 0.25)
+                        let jumpBtn = app.buttons["session-directory-jump"]
+                        if jumpBtn.waitForExistence(timeout: 4) && jumpBtn.isEnabled {
+                            jumpBtn.tap()
+                        } else {
+                            pathField.typeText("\n")
+                        }
+                    }
+                }
+            }
+            XCTAssertTrue(waitUntilEnabled(pickDir, timeout: 12), "远程工作目录读取完成后应允许选择")
+            pickDir.tap()
+            XCTAssertTrue(pickDir.waitForNonExistence(timeout: 8))
+        }
+
+        let draftSend = app.buttons["draft-send"]
+        XCTAssertTrue(waitUntilEnabled(draftSend, timeout: 15), "Antigravity CLI 配置加载完成后应允许创建会话")
+        draftSend.tap()
+
+        let newComposer = app.descendants(matching: .any)["chat-composer"].firstMatch
+        XCTAssertTrue(newComposer.waitForExistence(timeout: 35), "手机端新建 Antigravity CLI 会话后应弹出电脑终端并进入聊天页")
+        newComposer.tap()
+        Thread.sleep(forTimeInterval: 0.3)
+        newComposer.typeText("3333 + 4444 等于多少？请只回复四位数字")
+        Thread.sleep(forTimeInterval: 0.3)
+        let sendNewBtn = app.buttons["发送消息"].firstMatch
+        XCTAssertTrue(waitUntilEnabled(sendNewBtn, timeout: 10))
+        sendNewBtn.tap()
+
+        let newWinPred = NSPredicate(format: "label CONTAINS %@", "7777")
+        let newWinElem = app.descendants(matching: .any).matching(newWinPred).firstMatch
+        XCTAssertTrue(newWinElem.waitForExistence(timeout: 75), "手机端新建会话的首轮助手回复 7777 应流式展示")
+        XCTAssertTrue(waitChatIdle(app, timeout: 30), "新建会话回复完成后顶栏应回到空闲状态")
+        Thread.sleep(forTimeInterval: 0.6)
+        saveShot("04-ios-agy-phone-new-session-tui", app: app)
+
+        // 6. Open Session Configuration -> verify Model, Thinking, Archive, Close Session -> Close Session from iPhone!
+        let chatTitle = app.descendants(matching: .any)["chat-title"].firstMatch
+        XCTAssertTrue(chatTitle.waitForExistence(timeout: 10))
+        chatTitle.tap()
+
+        let modelBtn = app.buttons["session-config-model"].firstMatch
+        let archiveBtn = app.buttons["session-config-archive"].firstMatch
+        let closeBtn = app.buttons["session-config-close"].firstMatch
+        XCTAssertTrue(modelBtn.waitForExistence(timeout: 10), "会话配置面板应展示模型切换入口")
+        XCTAssertTrue(archiveBtn.exists, "会话配置面板应展示归档会话入口")
+        XCTAssertTrue(closeBtn.exists && closeBtn.isEnabled, "会话配置面板应展示可点击的关闭会话入口")
+        saveShot("05-ios-agy-session-config", app: app)
+
+        closeBtn.tap()
+        let confirmClose = app.buttons["关闭会话"].firstMatch
+        if confirmClose.waitForExistence(timeout: 2) && confirmClose.isHittable {
+            confirmClose.tap()
+        }
+        XCTAssertTrue(newSession.waitForExistence(timeout: 20), "手机端关闭会话后应退出聊天页回到首页并同步关闭电脑端终端 TUI")
+        saveShot("06-ios-agy-after-remote-close", app: app)
+    }
+
 }

@@ -232,37 +232,67 @@ if (process.argv.includes('--login')) {
   });
 
   // Startup race: HostController triggers retryAgyCredential() and start() concurrently on boot.
-  // Google OAuth verification must serialize with openAgyProfile() so AGY neither self-locks nor stays offline.
-  it.skipIf(process.platform === "win32")("serializes concurrent startup Google credential verification with managed AGY connection", async () => {
+  // Shared CLI server startup must serialize cleanly so AGY neither self-locks nor stays offline.
+  it.skipIf(process.platform === "win32")("serializes concurrent startup Google credential verification with shared AGY CLI server connection", async () => {
     vi.stubEnv("ORBIS_AGY_ENABLED", undefined);
     const root = await mkdtemp(join(tmpdir(), "orbis-desktop-agy-startup-race-"));
+    const fakeHome = join(root, "fake-home");
     const cli = join(root, "agy-fixture");
-    const profile = agyProfile(root, "oauth-personal");
-    await mkdir(profile.geminiDir, { recursive: true });
-    await writeFile(join(profile.geminiDir, "fixture-signed-in"), "ok");
+    await mkdir(join(fakeHome, ".gemini", "antigravity-cli"), { recursive: true });
     await writeFile(join(root, "agent-enablement.json"), JSON.stringify({ version: 1, revision: 1, choices: { agy: true } }));
     await writeFile(cli, `#!${process.execPath}
 const fs = require('node:fs');
 const path = require('node:path');
-const stdin = require('node:readline').createInterface({ input: process.stdin });
-const marker = path.join(process.env.GEMINI_HOME, 'fixture-signed-in');
-stdin.on('line', line => {
-  const { id, method } = JSON.parse(line);
-  const send = result => console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
-  if (method === 'initialize') send({ protocolVersion: 1, agentInfo: { version: '1.5.17' },
-    agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } }, authMethods: [{ id: 'oauth-personal' }] });
-  else if (method === 'session/list' && fs.existsSync(marker)) setTimeout(() => send({ sessions: [] }), 250);
-  else console.log(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32000, message: 'authentication required' } }));
-});
+const http = require('node:http');
+const { spawn } = require('node:child_process');
+const args = process.argv.slice(2);
+const daemonDir = path.join(process.env.HOME, '.gemini', 'antigravity-cli', 'daemon');
+const srvJson = path.join(daemonDir, 'cli-server.json');
+if (args.includes('--version')) { console.log('1.6.4'); process.exit(0); }
+if (args[0] === 'server' && args[1] === 'stop') {
+  if (fs.existsSync(srvJson)) {
+    try { process.kill(JSON.parse(fs.readFileSync(srvJson, 'utf8')).pid, 'SIGTERM'); } catch {}
+    try { fs.unlinkSync(srvJson); } catch {}
+  }
+  process.exit(0);
+}
+if (args[0] === 'server' && args[1] === 'start') {
+  const child = spawn(process.execPath, [__filename, '__daemon__'], { env: process.env, detached: true, stdio: 'ignore' });
+  child.unref();
+  const deadline = Date.now() + 5000;
+  const poll = () => {
+    if (fs.existsSync(srvJson)) setTimeout(() => process.exit(0), 120);
+    else if (Date.now() > deadline) process.exit(1);
+    else setTimeout(poll, 30);
+  };
+  poll();
+  return;
+}
+if (args[0] === '__daemon__') {
+  fs.mkdirSync(daemonDir, { recursive: true });
+  const csrfToken = 'race-csrf';
+  const srv = http.createServer((req, res) => {
+    if (req.headers['x-codeium-csrf-token'] !== csrfToken) { res.writeHead(403); res.end(); return; }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if (req.url.endsWith('/GetServerConfiguration')) res.end(JSON.stringify({ config: { appDataDir: 'antigravity-cli' } }));
+    else if (req.url.endsWith('/GetUserStatus')) res.end(JSON.stringify({ userStatus: { email: 'race@example.com', cascadeModelConfigData: { clientModelConfigs: [{ modelId: 'gemini-4-neon-high', label: 'Gemini 4 Neon' }] } } }));
+    else if (req.url.endsWith('/GetAllCascadeTrajectories')) res.end(JSON.stringify({ trajectorySummaries: {} }));
+    else res.end('{}');
+  });
+  srv.listen(0, '127.0.0.1', () => {
+    const port = srv.address().port;
+    fs.writeFileSync(srvJson, JSON.stringify({ pid: process.pid, port, csrfToken, version: '1.6.4' }));
+  });
+  process.on('SIGTERM', () => { try { fs.unlinkSync(srvJson); } catch {} srv.close(() => process.exit(0)); });
+}
 `, { mode: 0o700 });
+    vi.stubEnv("HOME", fakeHome);
     vi.stubEnv("ORBIS_AGY_ENTRY", cli);
     const credential = "orbis_host_" + "A".repeat(43);
     const relay = await createRelayServer({ runtimeCredentials: [credential] });
     const runtime = new DesktopRuntime(() => {}, root, { pi: join(root, "pi"), codex: join(root, "codex"), dsh: join(root, "dsh") });
     try {
       await runtime.initialize({ agyAuth: { authMethod: "oauth-personal" } });
-      // Start retryAgyCredential() first so it acquires owner.lock before HostService creates #agy,
-      // then start Host concurrently just like HostController on boot.
       const verifyPromise = runtime.retryAgyCredential();
       const startPromise = runtime.start({
         relayUrl: relay.url, credential, lanPort: 0, codexEnabled: false, dshEnabled: false,
@@ -284,33 +314,23 @@ stdin.on('line', line => {
     } finally {
       await runtime.close();
       await relay.close();
+      const { execFileSync } = await import("node:child_process");
+      try { execFileSync(cli, ["server", "stop"], { env: { ...process.env, HOME: fakeHome } }); } catch {}
       vi.unstubAllEnvs();
       await rm(root, { recursive: true, force: true });
     }
   });
 
-  // Non-Google ADC startup: initialize() already carries the saved project/location while #agyVerified is false.
-  // Applying the verified ADC auth with unchanged config fields must still refresh launchability and reconnect AGY.
-  it.skipIf(process.platform === "win32")("reconnects and publishes AGY launchability when applyAgyCredential verifies unchanged ADC settings", async () => {
+  // Non-OAuth user-facing AGY mode is rejected cleanly without ACP fallback, keeping AGY non-ready.
+  it.skipIf(process.platform === "win32")("rejects legacy non-OAuth ADC runtime mode without ACP fallback and keeps AGY offline", async () => {
     vi.stubEnv("ORBIS_AGY_ENABLED", undefined);
     const root = await mkdtemp(join(tmpdir(), "orbis-desktop-agy-adc-"));
     const cli = join(root, "agy-fixture");
-    const allowFile = join(root, "allow-adc");
     await writeFile(join(root, "agent-enablement.json"), JSON.stringify({ version: 1, revision: 1, choices: { agy: true } }));
     await writeFile(cli, `#!${process.execPath}
-const fs = require('node:fs');
-const stdin = require('node:readline').createInterface({ input: process.stdin });
-stdin.on('line', line => {
-  const { id, method } = JSON.parse(line);
-  const send = result => console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
-  if (method === 'initialize') send({ protocolVersion: 1, agentInfo: { version: '1.5.17' },
-    agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } }, authMethods: [{ id: 'agent-platform' }] });
-  else if (method === 'authenticate') {
-    if (fs.existsSync(${JSON.stringify(allowFile)})) send({});
-    else console.log(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32000, message: 'adc not ready yet' } }));
-  } else if (method === 'session/list') send({ sessions: [] });
-  else console.log(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601, message: 'unknown' } }));
-});
+const args = process.argv.slice(2);
+if (args.includes('--version')) { console.log('1.6.4'); process.exit(0); }
+process.exit(1);
 `, { mode: 0o700 });
     vi.stubEnv("ORBIS_AGY_ENTRY", cli);
     const credential = "orbis_host_" + "A".repeat(43);
@@ -323,7 +343,6 @@ stdin.on('line', line => {
         relayUrl: relay.url, credential, lanPort: 0, codexEnabled: false, dshEnabled: false,
         piIntegrationEnabled: false, claudeIntegrationEnabled: false,
       });
-      // Initial start fails before ADC is verified, and AGY is not advertised as launchable yet.
       await vi.waitFor(async () => {
         const state = await runtime.readState(["backends"]);
         const backends = state?.domains.find(d => d.domain === "backends")?.value as {
@@ -332,21 +351,6 @@ stdin.on('line', line => {
         } | undefined;
         expect(backends?.backends).toContainEqual(expect.objectContaining({ kind: "agy", ready: false, launchable: false }));
         expect(backends?.launchableAgents).not.toContain("agy");
-      }, { timeout: 10_000 });
-
-      // Once ADC passes verification and applyAgyCredential runs with identical fields, AGY becomes launchable and connects.
-      await writeFile(allowFile, "ok");
-      await runtime.applyAgyCredential(adcAuth);
-      await vi.waitFor(async () => {
-        const state = await runtime.readState(["backends"]);
-        const backends = state?.domains.find(d => d.domain === "backends")?.value as {
-          backends: Array<{ kind: string; ready: boolean; launchable: boolean }>;
-          agents: string[];
-          launchableAgents: string[];
-        } | undefined;
-        expect(backends?.launchableAgents).toContain("agy");
-        expect(backends?.agents).toContain("agy");
-        expect(backends?.backends).toContainEqual(expect.objectContaining({ kind: "agy", ready: true, launchable: true }));
       }, { timeout: 10_000 });
     } finally {
       await runtime.close();

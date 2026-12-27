@@ -245,7 +245,7 @@ ApplicationWindow {
         : overviewAgents.some(agent => agent.data && (agent.installed === false || agent.broken)) && !overviewAgents.some(agent => agent.installed && !agent.broken) ? "install" : "open"
     function backendFor(kind) { return host.backends.find(function(backend) { return backend.kind === kind }) }
     function openCodeTerminalAvailable(kind) {
-        return kind === "opencode" && host.desiredRunning && window.backendFor(kind)?.ready === true
+        return (kind === "opencode" || kind === "agy") && host.desiredRunning && window.backendFor(kind)?.ready === true
     }
     readonly property bool kimiStartAvailable: host.kimiCodeAvailable && host.kimiCodeEnabled && host.desiredRunning
         && window.backendFor("kimiCode")?.launchable === true && window.backendFor("kimiCode")?.ready !== true
@@ -334,7 +334,7 @@ ApplicationWindow {
     // Unknown installation is not an install verdict: keep the action descriptive but disabled until detection settles.
     function overviewAgentActionText(agent, installable) {
         if (agent.kind === "geminiWeb") return window.geminiWebActionText()
-        if (agent.kind === "opencode" && window.openCodeTerminalAvailable(agent.kind)) return "打开终端"
+        if ((agent.kind === "opencode" || agent.kind === "agy") && window.openCodeTerminalAvailable(agent.kind)) return "打开终端"
         if (window.startActionVisible(agent.kind)) return window.startingAgent(agent.kind) ? "正在启动" : "启动"
         if (agent.kind === "openclaw") return "配置"
         if (agent.installed === false) return installable ? (agent.broken ? "修复" : "安装") : "打开"
@@ -344,7 +344,7 @@ ApplicationWindow {
     }
     function overviewAgentActionEnabled(agent, installable) {
         if (agent.kind === "geminiWeb") return host.bridgeReady && host.desiredRunning && (window.geminiWebState() === "waitingExtension" ? !!host.geminiWeb.extensionPath : !host.busy)
-        if (agent.kind === "opencode") return window.canEditAgent
+        if (agent.kind === "opencode" || agent.kind === "agy") return window.canEditAgent
             && (window.openCodeTerminalAvailable(agent.kind) || (window.startActionVisible(agent.kind) && !window.startingAgent(agent.kind)))
         if (window.startActionVisible(agent.kind)) return host.bridgeReady && !host.busy && !window.startingAgent(agent.kind)
         return host.bridgeReady && !host.busy && (agent.installed === true || (agent.installed === false && installable))
@@ -382,7 +382,7 @@ ApplicationWindow {
         if (kind === "geminiWeb") {
             if (window.geminiWebState() === "waitingExtension") window.openGeminiWebSetupDialog()
             else host.openAgent("geminiWeb")
-        } else if (kind === "opencode") {
+        } else if (kind === "opencode" || kind === "agy") {
             if (!window.canEditAgent || !window.agentEnabled(kind)) return
             if (window.openCodeTerminalAvailable(kind)) host.openAgentTui(kind)
             else if (window.startActionVisible(kind) && !window.startingAgent(kind)) host.openAgent(kind)
@@ -4015,7 +4015,7 @@ ApplicationWindow {
                                                     : !detailActionBar.localStart ? "打开" : window.startingAgent(window.detailKind) ? "正在启动" : "启动"
                                                 primary: window.detailKind === "geminiWeb" && window.geminiWebState() === "waitingExtension"
                                                 visible: detailActionBar.hasOpenAction
-                                                enabled: !!window.detailFacts && (window.detailKind === "opencode" || window.detailKind === "geminiWeb"
+                                                enabled: !!window.detailFacts && (window.detailKind === "opencode" || window.detailKind === "agy" || window.detailKind === "geminiWeb"
                                                     ? window.overviewAgentActionEnabled(window.detailFacts, false)
                                                     : window.canEditAgent && (detailActionBar.localStart
                                                         ? !window.startingAgent(window.detailKind) : window.detailFacts.installed === true))

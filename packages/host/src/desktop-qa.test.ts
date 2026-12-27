@@ -71,7 +71,7 @@ describe("QA-ACT-02 isolated desktop bridge", () => {
         kimiCodeDesktop: { kind: "embeddedServiceMinimum", version: process.platform === "win32" ? "2.8.1" : "2.6.2" },
         opencode: { kind: "minimum", version: "2.3.2" },
         openclaw: { kind: "localLaunchMinimum", version: "2026.11.5" },
-        agy: { kind: "minimum", version: "1.5.17" },
+        agy: { kind: "minimum", version: "1.6.2" },
       });
       expect(result.agentEnablement.agents.some(row => !row.enabled)).toBe(true);
       for (const row of result.agentEnablement.agents) expect(Object.keys(row).sort()).toEqual(["enabled", "kind", "label"]);

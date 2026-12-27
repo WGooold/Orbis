@@ -49,14 +49,14 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
     return out({ id, result: { status: "applied", snapshot } });
   }
   if (method === "agy.setup.verify") { const auth = params.auth || {}; return out({ id, result: { verification: /^fixture-valid-/.test(auth.apiKey || "") ? "verified" : "rejected" } }); }
-  if (method === "agy.setup.apply") { const auth = params.auth || {}; return out({ id, result: { source: params.auth ? "saved" : "none", authMethod: auth.authMethod || "oauth-personal", installed: true, requiredVersion: "1.5.17" } }); }
+  if (method === "agy.setup.apply") { const auth = params.auth || {}; return out({ id, result: { source: params.auth ? "saved" : "none", authMethod: auth.authMethod || "oauth-personal", installed: true, requiredVersion: "1.6.2" } }); }
   if (method === "agy.setup.retry") return out({ id, result: { source: "saved", verification: "rejected" } });
   if (method === "agy.setup.login.start") {
     if (params.auth?.authMethod === "oauth-business") {
       const authorizationUrl = "https:\/\/accounts.google.com/o/oauth2/v2/auth?state=fixture&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A49152%2F";
       out({ event: "agyLoginUrl", authMethod: "oauth-business", authorizationUrl });
       return setTimeout(() => out({ id, result: { source: "saved", authMethod: "oauth-business", gcpProject: params.auth.gcpProject,
-        gcpLocation: params.auth.gcpLocation, installed: true, requiredVersion: "1.5.17", verification: "verified" } }), 200);
+        gcpLocation: params.auth.gcpLocation, installed: true, requiredVersion: "1.6.2", verification: "verified" } }), 200);
     }
     return out({ id, result: { authorizationUrl: "https:\/\/accounts.google.com/o/oauth2/auth?state=fixture" } });
   }

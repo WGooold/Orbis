@@ -372,7 +372,10 @@ struct SessionDrawerView: View, Equatable {
             if !store.agyDesktopNegotiated { return L10n.tr("连接电脑后可操作") }
             guard store.agyDesktopArchiveNegotiated else { return L10n.tr("不支持归档") }
         }
-        guard kind != "hermes", kind != "agy", !session.sessionId.hasPrefix("agy:") else { return L10n.tr("不支持归档") }
+        if kind == "agy" || session.sessionId.hasPrefix("agy:") {
+            guard store.agyNegotiated else { return L10n.tr("不支持归档") }
+        }
+        guard kind != "hermes" else { return L10n.tr("不支持归档") }
         guard !store.isArchiving(session.sessionId) else { return L10n.tr("处理中…") }
         guard session.archived != true else { return nil }
         let runtimes = store.runtimes.filter { $0.directorySessionId == session.sessionId || $0.sessionId == session.sessionId }

@@ -980,7 +980,8 @@ private fun DrawerSessionRow(row: CachedSessionRow, runtimeStatus: String?, runt
 
 internal fun RemoteState.canArchiveSessionKind(agentKind: String?, sessionId: String): Boolean {
     if (agentKind == null) return false
-    if (agentKind in setOf("hermes", AGY_KIND) || sessionId.startsWith("$AGY_KIND:")) return false
+    if (agentKind == "hermes") return false
+    if (agentKind == AGY_KIND || sessionId.startsWith("$AGY_KIND:")) return agyNegotiated
     if (agentKind == AGY_DESKTOP_KIND || sessionId.startsWith("agy-desktop:")) {
         return agyDesktopNegotiated && agyDesktopArchiveNegotiated
     }

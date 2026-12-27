@@ -1,9 +1,17 @@
 import { spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
 import { setTimeout as delay } from "node:timers/promises";
 import { AcpCleanupError, record } from "./acp-client.js";
 import { agentInvocation, stopAgentProcess } from "./agent-command.js";
-import { agyProfile, agyUsesGoogle, type AgyAuthConfig } from "./agy-auth.js";
+import {
+  agyAcpTokenPath,
+  agyProfile,
+  agyUsesGoogle,
+  removeAgyProfileOAuthTokens,
+  writeAgyProfileOAuthTokens,
+  type AgyAuthConfig,
+} from "./agy-auth.js";
 import { agyEnvironment, agyLoginArgs, connectAgy, lockAgyProfile, resolveAgy, writeAgySettings, type AgyProcessOptions } from "./agy-client.js";
 
 const MAX_LINE = 16_384;
@@ -66,7 +74,18 @@ export async function startAgyPersonalLogin(stateDir: string, auth: AgyAuthConfi
 
   let finished = false;
   const exit = new Promise<number | null>(resolve => child.once("close", code => { finished = true; resolve(code); }));
-  const cleaned = exit.then(owner.close);
+  const cleaned = exit.then(async code => {
+    if (code === 0) {
+      // `agy acp --login` writes `antigravity-oauth-token`; mirror that exact fresh credential to
+      // `jetski-standalone-oauth-token` rather than running `syncAgyProfileOAuthTokens` (which could
+      // let a pre-existing Hub token with a longer expiry overwrite the brand-new login).
+      const freshAcpRaw = await readFile(agyAcpTokenPath(profile), "utf8").catch(() => "");
+      if (freshAcpRaw.trim()) {
+        await writeAgyProfileOAuthTokens(profile, freshAcpRaw).catch(() => {});
+      }
+    }
+    await owner.close();
+  });
   // Failures are observed by complete/cancel; early exits must not create an unhandled rejection.
   void cleaned.catch(() => {});
   let stopping: Promise<void> | undefined;
@@ -199,9 +218,16 @@ export async function signInAgyEnterprise(stateDir: string, auth: AgyAuthConfig,
 
 export async function signOutAgyGoogle(stateDir: string, auth: AgyAuthConfig, options: AgyProcessOptions & { instanceId?: string }): Promise<void> {
   if (!agyUsesGoogle(auth.authMethod)) throw new Error("当前不是 Google 登录方式");
+  const baseInstanceId = options.instanceId ?? "orbis:agy:default";
   await withNativeAgyProfile(stateDir, auth, options, false, async client => {
     if (!client.supportsLogout) throw new Error("Antigravity CLI 未提供退出登录能力");
     await client.request("logout", {}, 15_000);
     options.signal?.throwIfAborted();
   });
+  // ACP `logout` deletes `antigravity-oauth-token`, so also clear `jetski-standalone-oauth-token`
+  // on both the primary profile and any isolated `:bot-acp` profile to prevent resurrection.
+  await Promise.all([
+    removeAgyProfileOAuthTokens(agyProfile(stateDir, auth.authMethod, baseInstanceId)),
+    removeAgyProfileOAuthTokens(agyProfile(stateDir, auth.authMethod, `${baseInstanceId}:bot-acp`)),
+  ]);
 }
