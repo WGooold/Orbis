@@ -6748,18 +6748,29 @@ internal fun AssistantTurnCard(
     val motionParts = remember(messages) { messages.flatMap { message -> message.content.mapIndexed { index, block ->
         ReplyCardPart("${message.messageId}:$index:${block.type}", block.text.orEmpty())
     } } }
-    val content = remember(messages) { assistantCardContent(messages) }
     val segments = remember(messages) { assistantCardSegments(messages) }
-    GrowingReplyCard(cardId, motionParts, messages.any { it.messageId in streamingMessageIds }, replyArrivals) {
+    val proseMessages = remember(segments) {
+        segments.filterIsInstance<AssistantCardSegment.Prose>().flatMap { it.messages }
+    }
+    val replyCopyText = remember(copyMessages, messages, segments) {
+        if (copyMessages === messages) assistantCardReplyCopyText(messages, segments)
+        else assistantCardReplyCopyText(copyMessages)
+    }
+    val cardStreaming = messages.any { it.messageId in streamingMessageIds }
+    val turnLive = cardStreaming || (turnTiming != null && turnTiming.durationMs == null)
+    val processTailLive = remember(messages, turnLive) {
+        turnLive && assistantCardEndsWithProcessItem(messages)
+    }
+    GrowingReplyCard(cardId, motionParts, cardStreaming, replyArrivals) {
         Column(Modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 AgentLabel(LocalAgentBrand.current)
                 Spacer(Modifier.weight(1f))
                 turnTiming?.let { TurnStartLabel(it.startedAt) }
                 // 整段回复的复制入口，与 iOS 卡片右上角一致。
-                if (copyMessages.any { message -> message.content.any { it.type == "render" || it.type == "text" && !it.text.isNullOrBlank() } }) {
+                if (replyCopyText.isNotEmpty()) {
                     CopyIconButton(L10n.tr("复制回复"), size = 30.dp) {
-                        copyMessages.flatMap { message -> message.content.mapNotNull(RemoteContent::replyCopyText) }.joinToString("\n\n")
+                        replyCopyText
                     }
                 }
             }
@@ -6772,6 +6783,7 @@ internal fun AssistantTurnCard(
                             items = segment.items,
                             activities = toolActivities,
                             results = toolResults,
+                            processTailLive = processTailLive,
                         )
                         is AssistantCardSegment.Prose -> Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             segment.messages.forEach { message ->
@@ -6795,8 +6807,8 @@ internal fun AssistantTurnCard(
                 }
             }
             if (openInWorkspace != null) {
-                val groups = remember(content.prose, streamingMessageIds, workspaceCwd) {
-                    assistantCardWorkspaceDirectoryGroups(content.prose, streamingMessageIds, workspaceCwd)
+                val groups = remember(proseMessages, streamingMessageIds, workspaceCwd) {
+                    assistantCardWorkspaceDirectoryGroups(proseMessages, streamingMessageIds, workspaceCwd)
                 }
                 if (groups.isNotEmpty()) WorkspaceDirectoryCards(groups) { openInWorkspace(it, false) }
             }
@@ -6825,6 +6837,7 @@ private fun ChatActivityTrace(
     items: List<ChatProcessItem>,
     activities: Map<String, ToolActivity>,
     results: Map<String, ChatMessage>,
+    processTailLive: Boolean = false,
 ) {
     if (items.isEmpty()) return
     val openDetail = LocalToolDetailAction.current
@@ -6919,47 +6932,25 @@ private fun ChatActivityTrace(
 
     // Multi-step unified trace (2+ process items or folded history span)
     val tools = items.filterIsInstance<ChatProcessItem.Tool>().map { it.call }
-    val descriptors = tools.map(::descriptorFor)
-    val totalToolCount = tools.size + foldedItems.sumOf { it.span.toolCount }
-    val breakdown = summarizeChatToolBreakdown(descriptors, foldedItems.map { it.span })
-    val anyRunning = tools.any(::isRunning)
-    val anyFailed = tools.any(::isFailed) || foldedItems.any { it.span.failed }
     val totalDurationMs = tools.mapNotNull { summaryFor(it)?.durationMs }.sum() +
         foldedItems.sumOf { it.span.durationMs ?: 0L }
-
-    data class HeaderModel(val icon: ImageVector, val primary: String, val secondary: String?, val isError: Boolean)
-    val header = when {
-        anyRunning -> {
-            when (val last = items.last()) {
-                is ChatProcessItem.Thinking, is ChatProcessItem.Folded -> HeaderModel(
-                    OrbisSymbols.Psychology, L10n.tr("思考中…"),
-                    if (totalToolCount > 0) L10n.tr("第 {0} 步", totalToolCount) else null, false,
-                )
-                is ChatProcessItem.Tool -> HeaderModel(
-                    descriptorFor(last.call).category.iconVector(),
-                    descriptorFor(last.call).singleLineTitle,
-                    L10n.tr("第 {0} 步", maxOf(1, totalToolCount)), false,
-                )
-            }
-        }
-        anyFailed -> HeaderModel(
-            OrbisSymbols.Error,
-            L10n.tr("{0} 步操作，执行失败", maxOf(1, totalToolCount)),
-            breakdown.ifEmpty { null },
-            true,
-        )
-        totalToolCount == 0 -> HeaderModel(OrbisSymbols.Psychology, L10n.tr("思考过程"), null, false)
-        else -> HeaderModel(
-            OrbisSymbols.Build,
-            L10n.tr("已完成 {0} 步操作", totalToolCount),
-            breakdown.ifEmpty { null },
-            false,
-        )
+    val headerSpec = computeChatActivityHeader(
+        items = items,
+        processTailLive = processTailLive,
+        descriptorFor = ::descriptorFor,
+        isRunning = ::isRunning,
+        isFailed = ::isFailed,
+    )
+    val headerIcon = when (headerSpec.kind) {
+        ChatActivityHeaderKind.RUNNING_TOOL -> descriptorFor(requireNotNull(headerSpec.runningTool)).category.iconVector()
+        ChatActivityHeaderKind.THINKING_LIVE, ChatActivityHeaderKind.COMPLETED_THINKING -> OrbisSymbols.Psychology
+        ChatActivityHeaderKind.FAILED -> OrbisSymbols.Error
+        ChatActivityHeaderKind.COMPLETED_TOOLS -> OrbisSymbols.Build
     }
 
-    val a11yDetail = header.secondary ?: when {
-        anyRunning -> L10n.tr("执行中")
-        anyFailed -> L10n.tr("执行失败")
+    val a11yDetail = headerSpec.secondary ?: when {
+        headerSpec.isActive -> L10n.tr("执行中")
+        headerSpec.isError -> L10n.tr("执行失败")
         else -> L10n.tr("已完成")
     }
 
@@ -6967,7 +6958,7 @@ private fun ChatActivityTrace(
         modifier = Modifier
             .fillMaxWidth()
             .orbisAgentAuraWell(
-                active = anyRunning && LocalChatInk.current == ChatInk.Tool,
+                active = headerSpec.isActive && LocalChatInk.current == ChatInk.Tool,
                 tint = MaterialTheme.colorScheme.primary,
                 shape = RoundedCornerShape(14.dp),
             ),
@@ -6984,7 +6975,7 @@ private fun ChatActivityTrace(
                         contentDescription = L10n.tr(
                             "{0}{1}，{2}",
                             if (expanded) L10n.tr("收起") else L10n.tr("展开"),
-                            header.primary,
+                            headerSpec.primary,
                             a11yDetail,
                         )
                     }
@@ -6999,25 +6990,25 @@ private fun ChatActivityTrace(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Icon(
-                    header.icon,
+                    headerIcon,
                     contentDescription = null,
                     tint = when {
-                        header.isError -> MaterialTheme.colorScheme.error
-                        anyRunning -> MaterialTheme.colorScheme.primary
+                        headerSpec.isError -> MaterialTheme.colorScheme.error
+                        headerSpec.isActive -> MaterialTheme.colorScheme.primary
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
                     modifier = Modifier.size(16.dp),
                 )
                 Text(
-                    header.primary,
+                    headerSpec.primary,
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
-                    color = if (header.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                    color = if (headerSpec.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                 )
-                if (!header.secondary.isNullOrBlank()) {
+                if (!headerSpec.secondary.isNullOrBlank()) {
                     Text(
-                        header.secondary,
+                        headerSpec.secondary,
                         modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -7058,6 +7049,7 @@ private fun ChatActivityTrace(
                             Box(Modifier.orbisMicroStagger(itemIndex)) {
                                 when (item) {
                                     is ChatProcessItem.Thinking -> TimelineThinkingRow(item.key, item.text)
+                                    is ChatProcessItem.Commentary -> TimelineCommentaryRow(item.text)
                                     is ChatProcessItem.Folded -> TimelineFoldedSpanRow(
                                         span = item.span,
                                         loading = item.span.anchorEntryId in expandingAnchors,
@@ -7168,6 +7160,32 @@ private fun TimelineFoldedSpanRow(
                 color = palette.muted,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TimelineCommentaryRow(text: String) {
+    val palette = LocalOrbisPalette.current
+    val displayText = remember(text) { copyableMessageText(text).trim() }
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Icon(
+            OrbisSymbols.ChatBubble,
+            contentDescription = null,
+            tint = palette.faint,
+            modifier = Modifier.padding(top = 2.dp).size(14.dp),
+        )
+        SelectionContainer(modifier = Modifier.weight(1f)) {
+            Text(
+                displayText,
+                modifier = Modifier.fillMaxWidth(),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface,
             )
         }
     }

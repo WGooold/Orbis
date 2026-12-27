@@ -34,15 +34,21 @@ struct UnifiedChatCardTests {
         let segments = assistantCardSegments(rows[0].messages)
         #expect(segments.count == 2)
         if case .process(_, let items) = segments[0] {
-            #expect(items.count == 5)
+            #expect(items.count == 7)
+            let commentaryTexts = items.compactMap { item -> String? in
+                if case .commentary(_, let text) = item { return text }
+                return nil
+            }
+            #expect(commentaryTexts == ["inspect", "adjust"])
         } else {
             Issue.record("Expected unified leading process segment")
         }
         if case .prose(_, let proseMsgs) = segments[1] {
-            #expect(proseMsgs.flatMap(\.content).compactMap(\.text) == ["inspect", "adjust", "done"])
+            #expect(proseMsgs.flatMap(\.content).compactMap(\.text) == ["done"])
         } else {
             Issue.record("Expected unified prose segment")
         }
+        #expect(rows[0].plainText == "done")
         let timing = SessionTurnTiming(turnId: "outer", startedAt: 0, durationMs: 100, turnIndex: nil, messageId: "bundled")
         let transcript = ChatTranscript(messages: bundled, turnTimings: ["outer": timing])
         #expect(transcript.timingsByRow.keys.sorted() == [rows[0].id])
@@ -391,24 +397,28 @@ struct UnifiedChatCardTests {
         let segments = assistantCardSegments(rows[0].messages)
         #expect(segments.count == 2)
         if case .process(_, let items) = segments[0] {
-            #expect(items.count == 18)
+            #expect(items.count == 19)
             let toolItems = items.filter { if case .tool = $0 { return true } else { return false } }
             let thinkingItems = items.filter { if case .thinking = $0 { return true } else { return false } }
+            let commentaryItems = items.compactMap { item -> String? in
+                if case .commentary(_, let text) = item { return text }
+                return nil
+            }
             #expect(toolItems.count == 16 && thinkingItems.count == 2)
+            #expect(commentaryItems == ["我先看这五张参考图和 Orbis 现有界面，再做一份能直接点按体验的交互稿。"])
         } else {
             Issue.record("Expected single leading process capsule")
         }
         if case .prose(_, let proseMsgs) = segments[1] {
-            #expect(proseMsgs.map(\.messageId) == ["m-preamble", "m-final"])
+            #expect(proseMsgs.map(\.messageId) == ["m-final"])
             #expect(proseMsgs.flatMap(\.content).compactMap(\.text) == [
-                "我先看这五张参考图和 Orbis 现有界面，再做一份能直接点按体验的交互稿。",
                 "交互稿已完成并验证通过。",
             ])
         } else {
             Issue.record("Expected single prose segment")
         }
-        // Copy action must include only visible prose (matching Android replyCopyText), never thinking or tool call lines.
-        #expect(rows[0].plainText == "我先看这五张参考图和 Orbis 现有界面，再做一份能直接点按体验的交互稿。\n\n交互稿已完成并验证通过。")
+        // Copy action must include only visible final prose (matching Android replyCopyText), excluding pre-tool commentary, thinking, or tool call lines.
+        #expect(rows[0].plainText == "交互稿已完成并验证通过。")
 
         // Duplicate toolCallId across transient live + persisted messages deduplicates cleanly and keeps the richer summary.
         let summary = ToolSummary(
@@ -461,12 +471,13 @@ struct UnifiedChatCardTests {
         let turns2 = rows2.filter { !$0.isUser }
         #expect(turns2.count == 1 && turns2[0].id == "p1")
         let segments = assistantCardSegments(turns2[0].messages)
-        #expect(segments.count == 2)
+        #expect(segments.count == 1)
         if case .process(_, let items) = segments[0] {
-            #expect(items.count == 5)
+            #expect(items.count == 6)
         } else {
-            Issue.record("Expected 5 unified process items")
+            Issue.record("Expected 6 unified process items including mid-stream commentary")
         }
+        #expect(turns2[0].plainText == "先检查现有布局。")
     }
 
     // ADR-0136 §4: an unrepresented role="tool" message with isError=true stays inside the turn's
@@ -498,9 +509,9 @@ struct UnifiedChatCardTests {
         let segments = assistantCardSegments(rows[0].messages)
         #expect(segments.count == 2)
         if case .process(_, let items) = segments[0] {
-            #expect(items.count == 2)
+            #expect(items.count == 3)
         } else {
-            Issue.record("Expected unified process segment containing thinking + failed tool")
+            Issue.record("Expected unified process segment containing thinking + commentary + failed tool")
         }
     }
 
@@ -762,5 +773,170 @@ struct UnifiedChatCardTests {
         #expect(hiddenAssistant.count == 1)
         #expect(hiddenAssistant[0].messages.flatMap(\.content).compactMap(\.text) == ["定位完成并修复。"])
         #expect(assistantCardContent(hiddenAssistant[0].messages).tools.isEmpty)
+    }
+
+    @Test func chattyPreToolCommentaryFoldsIntoTraceTimelineWithoutSplittingCardsOrSwallowingDeliverables() {
+        func msg(_ id: String, _ content: [ChatContent]) -> ChatMessage {
+            ChatMessage(messageId: id, role: "assistant", content: content, timestamp: 1, isError: nil)
+        }
+        // 1. 12-step chatty loop (Claude Code style): 12 transitional lines before 12 tools + final answer
+        // never triggers chatCardProseLimit = 4 splits and keeps card prose 100% pure conclusion.
+        let chattySteps: [ChatMessage] = (1...12).flatMap { step in
+            [
+                msg("c-\(step)", [ChatContent(type: "text", text: "第 \(step) 步：检查子模块 \(step) 的实现与调用链。", toolName: nil, artifact: nil)]),
+                msg("t-\(step)", [ChatContent(type: "tool_call", text: nil, toolName: "read_file", artifact: nil, toolCallId: "call-\(step)")]),
+            ]
+        }
+        let finalAnswer = msg("final", [ChatContent(type: "text", text: "全部 12 个子模块排查完毕，构建恢复正常。", toolName: nil, artifact: nil)])
+        let chattyRows = chatRows(chattySteps + [finalAnswer], showToolOutput: true)
+        #expect(chattyRows.count == 1)
+        let chattySegments = assistantCardSegments(chattyRows[0].messages)
+        #expect(chattySegments.count == 2)
+        if case .process(_, let items) = chattySegments[0] {
+            #expect(items.count == 24)
+            if case .commentary(_, let firstText) = items[0], case .tool = items[1], case .commentary(_, let lastText) = items[22] {
+                #expect(firstText == "第 1 步：检查子模块 1 的实现与调用链。")
+                #expect(lastText == "第 12 步：检查子模块 12 的实现与调用链。")
+            } else {
+                Issue.record("Expected alternating commentary and tool items in chronological order")
+            }
+        } else {
+            Issue.record("Expected single leading process segment")
+        }
+        if case .prose(_, let proseMsgs) = chattySegments[1] {
+            #expect(proseMsgs.flatMap(\.content).compactMap(\.text) == ["全部 12 个子模块排查完毕，构建恢复正常。"])
+        } else {
+            Issue.record("Expected single concluding prose segment")
+        }
+        #expect(chattyRows[0].plainText == "全部 12 个子模块排查完毕，构建恢复正常。")
+
+        // 2. Streaming frame-by-frame continuity: card ID stays stable as text transitions from live prose to commentary.
+        let f1 = chatRows([msg("s1", [ChatContent(type: "text", text: "先读取配置。", toolName: nil, artifact: nil)])])
+        #expect(f1.count == 1 && f1[0].id == "s1")
+        if case .prose = assistantCardSegments(f1[0].messages)[0] {} else {
+            Issue.record("Expected initial text before tool arrival to render as prose")
+        }
+
+        let f2 = chatRows([
+            msg("s1", [ChatContent(type: "text", text: "先读取配置。", toolName: nil, artifact: nil)]),
+            msg("s2", [ChatContent(type: "tool_call", text: nil, toolName: "read", artifact: nil, toolCallId: "tc-1")]),
+        ], previous: f1)
+        #expect(f2.count == 1 && f2[0].id == "s1")
+        if case .process(_, let f2Items) = assistantCardSegments(f2[0].messages)[0] {
+            #expect(f2Items.count == 2)
+        } else {
+            Issue.record("Expected text followed by tool to fold into process trace")
+        }
+        #expect(f2[0].plainText == "先读取配置。")
+
+        // 3. Substantive deliverables (intro before code fence, heading, table, >200 scalars, truncated, 4 KiB agy-hub continuation tail)
+        // stay on the card surface as Prose even when followed by a trailing tool call.
+        let introBeforeCode = msg("intro", [ChatContent(type: "text", text: "下面是修复后的完整代码：", toolName: nil, artifact: nil)])
+        let codeBlock = msg("code", [ChatContent(type: "text", text: "```swift\nlet fixed = true\n```", toolName: nil, artifact: nil)])
+        let headingBlock = msg("heading", [ChatContent(type: "text", text: "## 阶段核查结论\n一切正常", toolName: nil, artifact: nil)])
+        let tableBlock = msg("table", [ChatContent(type: "text", text: "| 项 | 状态 |\n| --- | --- |\n| A | OK |", toolName: nil, artifact: nil)])
+        let longBlock = msg("long", [ChatContent(type: "text", text: String(repeating: "长", count: 205), toolName: nil, artifact: nil)])
+        let truncBlock = msg("trunc", [ChatContent(type: "text", text: "截断短预览", toolName: nil, artifact: nil, truncated: true, originalBytes: 8192)])
+        let agySeg0 = msg("agy-hub-msg:s1:a:0", [ChatContent(type: "text", text: String(repeating: "段", count: 220), toolName: nil, artifact: nil)])
+        let agySeg1 = msg("agy-hub-msg:s1:a:1", [ChatContent(type: "text", text: "续接尾段不应被吸进胶囊。", toolName: nil, artifact: nil)])
+        let trailingTool = msg("cleanup", [ChatContent(type: "tool_call", text: nil, toolName: "bash", artifact: nil, toolCallId: "tc-clean")])
+
+        let delivSegments = assistantCardSegments([introBeforeCode, codeBlock, headingBlock, tableBlock, longBlock, truncBlock, agySeg0, agySeg1, trailingTool])
+        #expect(delivSegments.count == 2)
+        if case .process(_, let delivProc) = delivSegments[0] {
+            #expect(delivProc.count == 1)
+        } else {
+            Issue.record("Expected only the trailing tool in process segment")
+        }
+        if case .prose(_, let delivProse) = delivSegments[1] {
+            #expect(delivProse.map(\.messageId) == ["intro", "code", "heading", "table", "long", "trunc", "agy-hub-msg:s1:a:0", "agy-hub-msg:s1:a:1"])
+        } else {
+            Issue.record("Expected all substantive deliverables to remain in prose segment")
+        }
+
+        // 4. Live header subtitle across sequential streaming phases A/B/C and settled transition D once final prose arrives.
+        let seqA = [
+            msg("ca", [ChatContent(type: "text", text: "正在检查项目配置", toolName: nil, artifact: nil)]),
+            msg("ta", [ChatContent(type: "thinking", text: "读取配置结构", toolName: nil, artifact: nil)]),
+        ]
+        #expect(assistantCardEndsWithProcessItem(seqA))
+        if case .process(_, let segA) = assistantCardSegments(seqA)[0] {
+            let headA = computeChatActivityHeader(items: segA, processTailLive: true, descriptorFor: { describeChatTool(rawName: $0.block.toolName) }, isRunning: { _ in false }, isFailed: { _ in false })
+            #expect(headA.kind == .thinkingLive && headA.secondary == "正在检查项目配置")
+        } else {
+            Issue.record("Expected process segment for seqA")
+        }
+
+        let runningRead = msg("tb", [ChatContent(type: "tool_call", text: nil, toolName: "read_file", artifact: nil, toolCallId: "rb-1", arguments: .object(["path": .string("/repo/config.ts")]))])
+        let seqB = [seqA[0], runningRead]
+        if case .process(_, let segB) = assistantCardSegments(seqB)[0] {
+            let headB = computeChatActivityHeader(items: segB, processTailLive: true, descriptorFor: { describeChatTool(rawName: $0.block.toolName, arguments: $0.block.arguments) }, isRunning: { _ in true }, isFailed: { _ in false })
+            #expect(headB.kind == .runningTool && headB.secondary?.contains("正在检查项目配置") == true)
+        } else {
+            Issue.record("Expected process segment for seqB")
+        }
+
+        let seqC = seqB + [
+            msg("cc", [ChatContent(type: "text", text: "定位到原因，现在执行单测", toolName: nil, artifact: nil)]),
+            msg("tc", [ChatContent(type: "thinking", text: "运行测试验证", toolName: nil, artifact: nil)]),
+        ]
+        if case .process(_, let segC) = assistantCardSegments(seqC)[0] {
+            let headC = computeChatActivityHeader(items: segC, processTailLive: true, descriptorFor: { describeChatTool(rawName: $0.block.toolName, arguments: $0.block.arguments) }, isRunning: { _ in false }, isFailed: { _ in false })
+            #expect(headC.kind == .thinkingLive && headC.secondary?.contains("定位到原因，现在执行单测") == true)
+        } else {
+            Issue.record("Expected process segment for seqC")
+        }
+
+        let seqD = seqC + [msg("cd", [ChatContent(type: "text", text: "单测通过，问题已修复。", toolName: nil, artifact: nil)])]
+        #expect(!assistantCardEndsWithProcessItem(seqD))
+        if case .process(_, let segD) = assistantCardSegments(seqD)[0] {
+            let headD = computeChatActivityHeader(items: segD, processTailLive: false, descriptorFor: { describeChatTool(rawName: $0.block.toolName, arguments: $0.block.arguments) }, isRunning: { _ in false }, isFailed: { _ in false })
+            #expect(headD.kind == .completedTools)
+        } else {
+            Issue.record("Expected process segment for seqD")
+        }
+
+        // 5. Hidden tool-only autonomous turn never leaks orphan completedIds backward or forward when showToolOutput == false.
+        let u1 = ChatMessage(messageId: "u1", role: "user", content: [ChatContent(type: "text", text: "开启巡检", toolName: nil, artifact: nil)], timestamp: 1, isError: nil)
+        let autonomousRows = chatRows([
+            u1,
+            msg("a1", [ChatContent(type: "text", text: "早安巡检已完成。", toolName: nil, artifact: nil)]),
+            msg("bot-turn:2", [ChatContent(type: "tool_call", text: nil, toolName: "bash", artifact: nil, toolCallId: "bg-1")]),
+            msg("bot-turn:3", [ChatContent(type: "text", text: "晚间汇报正常。", toolName: nil, artifact: nil)]),
+        ], showToolOutput: false).filter { !$0.isUser }
+        #expect(autonomousRows.count == 2)
+        #expect(autonomousRows[0].completedIds == ["a1"])
+        #expect(autonomousRows[1].completedIds == ["bot-turn:3"])
+
+        // 6. Raw role=="tool" messages stay inside Process and never leak into Prose or copy text.
+        var rawToolMsg = ChatMessage(
+            messageId: "t-raw",
+            role: "tool",
+            content: [ChatContent(type: "text", text: "BUILD SUCCESSFUL", toolName: nil, artifact: nil)],
+            timestamp: 2,
+            isError: nil
+        )
+        rawToolMsg.toolCallId = "raw-1"
+        rawToolMsg.toolName = "bash"
+        let rawToolTurn = [
+            msg("c-raw", [ChatContent(type: "text", text: "正在读取构建输出", toolName: nil, artifact: nil)]),
+            rawToolMsg,
+            msg("f-raw", [ChatContent(type: "text", text: "构建结果已确认无误。", toolName: nil, artifact: nil)]),
+        ]
+        let rawSegments = assistantCardSegments(rawToolTurn)
+        #expect(rawSegments.count == 2)
+        if case .process(_, let procItems) = rawSegments[0],
+           case .prose(_, let proseMsgs) = rawSegments[1] {
+            #expect(procItems.count == 2)
+            if case .commentary = procItems[0], case .tool = procItems[1] {
+                // expected
+            } else {
+                Issue.record("Expected [Commentary, Tool] for raw role==tool sequence")
+            }
+            #expect(proseMsgs.map(\.messageId) == ["f-raw"])
+            #expect(assistantCardReplyCopyText(rawToolTurn, precomputedSegments: rawSegments) == "构建结果已确认无误。")
+        } else {
+            Issue.record("Expected [Process, Prose] segments for raw role==tool sequence")
+        }
     }
 }

@@ -4777,7 +4777,8 @@ final class OrbisUITests: XCTestCase {
                        "Card must not expose a separate standalone '思考过程' bar outside the unified capsule")
         XCTAssertTrue(group.label.contains("已完成 3 步操作"), "Unexpected trace label: \(group.label)")
         XCTAssertTrue(group.label.contains("读 1 文件"), "Unexpected breakdown label: \(group.label)")
-        XCTAssertTrue(app.staticTexts["我先看现有目录结构与分组逻辑，再做统一收敛。"].exists)
+        XCTAssertFalse(app.staticTexts["我先看现有目录结构与分组逻辑，再做统一收敛。"].exists,
+                       "Pre-tool commentary must fold into the collapsed trace capsule rather than cluttering card prose")
         let reply = app.staticTexts["源文件检查完成。展开工具可查看摘要和按需读取完整输出。"]
         XCTAssertTrue(reply.exists)
         capture("compact-trace-collapsed-ios", app: app)
@@ -4785,6 +4786,8 @@ final class OrbisUITests: XCTestCase {
         group.tap()
         let readRow = app.buttons["read，已完成"]
         XCTAssertTrue(readRow.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.staticTexts["我先看现有目录结构与分组逻辑，再做统一收敛。"].waitForExistence(timeout: 3),
+                      "Expanded timeline must render pre-tool commentary in chronological order")
         let thinkingRow = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "先定位入口与类型定义。")).firstMatch
         XCTAssertTrue(thinkingRow.exists, "Timeline must keep thinking steps inline inside the unified trace")
         capture("compact-trace-expanded-ios", app: app)

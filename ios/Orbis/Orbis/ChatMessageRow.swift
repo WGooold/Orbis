@@ -145,16 +145,18 @@ struct ChatMessageRow: View, Equatable {
                             MessageContentView(message: message, toolResults: toolResults, streaming: false, readContext: readContext)
                         }
                     } else {
-                        let content = assistantCardContent(row.messages)
                         let segments = assistantCardSegments(row.messages)
-                        let proseTruncatedIds = Set(segments.flatMap { segment -> [String] in
-                            guard case .prose(_, let proseMessages) = segment else { return [] }
-                            return proseMessages.filter { $0.content.contains { $0.truncated == true } }.map(\.messageId)
-                        })
+                        let turnLive = !streamingMessageIds.isEmpty || timings.contains { $0.durationMs == nil }
+                        let processTailLive = turnLive && assistantCardEndsWithProcessItem(row.messages)
+                        let proseMessages = segments.compactMap { segment -> [ChatMessage]? in
+                            if case .prose(_, let messages) = segment { return messages }
+                            return nil
+                        }.flatMap { $0 }
+                        let proseTruncatedIds = Set(proseMessages.filter { $0.content.contains { $0.truncated == true } }.map(\.messageId))
                         ForEach(segments) { segment in
                             switch segment {
                             case .process(_, let items):
-                                ChatActivityTrace(items: items, results: toolResults, prepared: toolText, readContext: readContext)
+                                ChatActivityTrace(items: items, results: toolResults, prepared: toolText, readContext: readContext, processTailLive: processTailLive)
                             case .prose(_, let messages):
                                 ForEach(messages) { message in
                                     MessageContentView(message: message, toolResults: toolResults, streaming: streamingMessageIds.contains(message.messageId), readContext: readContext)
@@ -164,7 +166,7 @@ struct ChatMessageRow: View, Equatable {
                         ForEach(truncatedNonProseMessages(in: row.messages, excluding: proseTruncatedIds)) { truncatedMessage in
                             TruncatedMessageContent(message: truncatedMessage, readContext: readContext)
                         }
-                        workspaceDirectoryCards(content.prose)
+                        workspaceDirectoryCards(proseMessages)
                     }
                     if row.isUser && !uploads.isEmpty { PendingAttachments(tasks: uploads) }
                     if !row.isUser, let changes {
@@ -400,6 +402,7 @@ private struct ChatActivityTrace: View {
     let results: [String: ChatMessage]
     let prepared: [String: PreparedChatToolText]
     let readContext: ChatReadContext?
+    var processTailLive = false
     @State private var localExpanded = false
     @State private var visible = chatToolPageSize
     @State private var localDisclosures: Set<String> = []
@@ -545,34 +548,18 @@ private struct ChatActivityTrace: View {
         let persisted = rowInteraction?.disclosure("tool-group")
         let expanded = persisted?.expanded ?? localExpanded
         let visibleCount = rowInteraction?.visibleTools ?? visible
-        let descriptors = tools.map(descriptor(for:))
         let spans = foldedSpans
-        let breakdown = summarizeChatToolBreakdown(descriptors, foldedSpans: spans)
-        let toolCount = tools.count + spans.reduce(0) { $0 + $1.toolCount }
         let expandingAnchors = readContext?.expandingProcessAnchors ?? []
         let expandErrors = readContext?.processExpandErrors ?? [:]
+        let headerSpec = computeChatActivityHeader(
+            items: items,
+            processTailLive: processTailLive,
+            descriptorFor: descriptor(for:),
+            isRunning: isRunning,
+            isFailed: isFailed
+        )
 
-        let headerInfo: (symbol: String, primary: String, secondary: String?, isErr: Bool) = {
-            if anyRunning {
-                if let last = items.last {
-                    switch last {
-                    case .thinking, .folded:
-                        return ("sparkles", L10n.tr("思考中…"), toolCount > 0 ? L10n.tr("第 {0} 步", toolCount) : nil, false)
-                    case .tool(let call):
-                        return (descriptor(for: call).category.symbolName, descriptor(for: call).singleLineTitle, L10n.tr("第 {0} 步", max(1, toolCount)), false)
-                    }
-                }
-            }
-            if anyFailed {
-                return ("exclamationmark.circle", L10n.tr("{0} 步操作，执行失败", max(1, toolCount)), breakdown.isEmpty ? nil : breakdown, true)
-            }
-            if toolCount == 0 {
-                return ("sparkles", L10n.tr("思考过程"), nil, false)
-            }
-            return ("wrench.and.screwdriver", L10n.tr("已完成 {0} 步操作", toolCount), breakdown.isEmpty ? nil : breakdown, false)
-        }()
-
-        let a11yDetail = headerInfo.secondary ?? (anyRunning ? L10n.tr("执行中") : (anyFailed ? L10n.tr("执行失败") : L10n.tr("已完成")))
+        let a11yDetail = headerSpec.secondary ?? (headerSpec.isActive ? L10n.tr("执行中") : (headerSpec.isError ? L10n.tr("执行失败") : L10n.tr("已完成")))
         let autoExpandTrigger = "\(expanded)|\(visibleCount)|\(spans.first?.anchorEntryId ?? "")"
 
         return VStack(alignment: .leading, spacing: 0) {
@@ -582,16 +569,16 @@ private struct ChatActivityTrace: View {
                 else { localExpanded.toggle() }
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: headerInfo.symbol)
+                    Image(systemName: headerSpec.symbol)
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(headerInfo.isErr ? p.error : (anyRunning ? p.accent : p.secondary))
+                        .foregroundStyle(headerSpec.isError ? p.error : (headerSpec.isActive ? p.accent : p.secondary))
                         .frame(width: 16)
-                    Text(headerInfo.primary)
+                    Text(headerSpec.primary)
                         .fontWeight(.semibold)
-                        .foregroundStyle(headerInfo.isErr ? p.error : p.text)
+                        .foregroundStyle(headerSpec.isError ? p.error : p.text)
                         .lineLimit(1)
                         .layoutPriority(1)
-                    if let sec = headerInfo.secondary, !sec.isEmpty {
+                    if let sec = headerSpec.secondary, !sec.isEmpty {
                         Text(sec)
                             .foregroundStyle(p.secondary)
                             .lineLimit(1)
@@ -615,7 +602,7 @@ private struct ChatActivityTrace: View {
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("chat-tool-group")
-            .accessibilityLabel("\(expanded ? L10n.tr("收起") : L10n.tr("展开"))\(headerInfo.primary)，\(a11yDetail)")
+            .accessibilityLabel("\(expanded ? L10n.tr("收起") : L10n.tr("展开"))\(headerSpec.primary)，\(a11yDetail)")
 
             OrbisCollapse(expanded: expanded) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -625,6 +612,8 @@ private struct ChatActivityTrace: View {
                             switch item {
                             case .thinking(let id, let text):
                                 timelineThinkingRow(id: id, text: text, palette: p)
+                            case .commentary(_, let text):
+                                timelineCommentaryRow(text: text, palette: p)
                             case .folded(_, let span):
                                 timelineFoldedSpanRow(
                                     span: span,
@@ -653,7 +642,7 @@ private struct ChatActivityTrace: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 4)
         .neuSurface(inset: true, radius: 13, intensity: 0.4)
-        .orbisAgentAuraWell(active: anyRunning && activity?.ink == .tool, radius: 13)
+        .orbisAgentAuraWell(active: headerSpec.isActive && activity?.ink == .tool, radius: 13)
         .task(id: autoExpandTrigger) {
             guard expanded, !spans.isEmpty, let readContext else { return }
             let visibleFolded = items.prefix(visibleCount).compactMap { item -> SessionFoldedProcessSpan? in
@@ -720,6 +709,25 @@ private struct ChatActivityTrace: View {
         }
         .buttonStyle(.plain)
         .disabled(loading)
+    }
+
+    @ViewBuilder
+    private func timelineCommentaryRow(text: String, palette p: OrbisPalette) -> some View {
+        let displayText = copyableMessageText(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: "text.bubble")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(p.faint)
+                .frame(width: 16)
+                .padding(.top, 2)
+            Text(displayText)
+                .font(.orbisCaption())
+                .foregroundStyle(p.text)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.vertical, 5)
+        .padding(.horizontal, 4)
     }
 
     @ViewBuilder

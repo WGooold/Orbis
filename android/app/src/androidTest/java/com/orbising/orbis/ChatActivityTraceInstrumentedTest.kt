@@ -107,17 +107,18 @@ class ChatActivityTraceInstrumentedTest {
             }
             compose.waitForIdle()
 
-            // 1. ADR-0136: 1 unified trace capsule + preamble + concluding prose in 1 single card, zero separate "思考过程" bars.
+            // 1. ADR-0136: 1 unified trace capsule + pure concluding prose in 1 single card; pre-tool commentary stays inside capsule until expanded.
             compose.onAllNodesWithTag("chat-tool-group").assertCountEquals(1)
             compose.onAllNodesWithText("思考过程", substring = true).assertCountEquals(0)
             compose.onNodeWithText("已完成 3 步操作", substring = true).assertIsDisplayed()
-            compose.onNodeWithText("我先看现有界面与分组边界，再把思考和工具收进同一个胶囊。").assertIsDisplayed()
+            compose.onNodeWithText("我先看现有界面与分组边界，再把思考和工具收进同一个胶囊。").assertDoesNotExist()
             compose.onNodeWithText("已完成统一活动轨迹改造，关闭开关时中间思考块也会一并隐藏。").assertIsDisplayed()
             capture("compact-trace-collapsed-android")
 
-            // 2. Expand into flat 1-level semantic timeline (showing inline thinking + semantic tool titles).
+            // 2. Expand into flat 1-level semantic timeline (showing inline thinking + pre-tool commentary + semantic tool titles).
             compose.onNodeWithTag("chat-tool-group").performClick()
             compose.waitForIdle()
+            compose.onNodeWithText("我先看现有界面与分组边界，再把思考和工具收进同一个胶囊。").assertIsDisplayed()
             compose.onNodeWithText("Presentation.swift", substring = true).assertIsDisplayed()
             compose.onNodeWithText("MessagePresentation.kt", substring = true).assertIsDisplayed()
             compose.onNodeWithText("先核对双端 chatRows 的分组边界。", substring = true).assertIsDisplayed()

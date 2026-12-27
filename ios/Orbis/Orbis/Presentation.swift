@@ -773,7 +773,129 @@ struct ChatQuestion: Equatable {
 // Message packing is a transport detail. Prose has a shared block budget; tools page locally.
 let chatCardProseLimit = 4
 let chatToolPageSize = 8
+let chatCommentaryMaxCodePoints = 200
+let chatCommentaryMaxLines = 4
 func chatViewportRows(_ rows: [ChatRow], previous: [ChatRow] = []) -> [ChatRow] { rows }
+
+private func parseSplitAssistantSegmentId(_ messageId: String) -> (prefix: String, index: Int)? {
+    let prefixes = ["agy-desktop-msg:s", "agy-hub-msg:s"]
+    guard let matchedPrefix = prefixes.first(where: { messageId.hasPrefix($0) }) else { return nil }
+    let rest = messageId.dropFirst(matchedPrefix.count)
+    guard let markerRange = rest.range(of: ":a:") else { return nil }
+    let stepDigits = rest[..<markerRange.lowerBound]
+    let segDigits = rest[markerRange.upperBound...]
+    guard !stepDigits.isEmpty, stepDigits.allSatisfy(\.isNumber),
+          !segDigits.isEmpty, segDigits.allSatisfy(\.isNumber),
+          let segIndex = Int(segDigits) else { return nil }
+    return ("\(matchedPrefix)\(stepDigits):a:", segIndex)
+}
+
+func isSplitAssistantContinuation(previous: ChatMessage?, current: ChatMessage) -> Bool {
+    guard let previous, previous.role == "assistant", current.role == "assistant",
+          let prev = parseSplitAssistantSegmentId(previous.messageId),
+          let curr = parseSplitAssistantSegmentId(current.messageId) else { return false }
+    return prev.prefix == curr.prefix && curr.index == prev.index + 1
+}
+
+private func isContinuationTailMessageId(_ messageId: String) -> Bool {
+    guard let parsed = parseSplitAssistantSegmentId(messageId) else { return false }
+    return parsed.index > 0
+}
+
+private func isMarkdownHeadingLine(_ line: String) -> Bool {
+    var hashes = 0
+    var idx = line.startIndex
+    while idx < line.endIndex && hashes <= 6 && line[idx] == "#" {
+        hashes += 1
+        idx = line.index(after: idx)
+    }
+    return (1...6).contains(hashes) && idx < line.endIndex && line[idx].isWhitespace
+}
+
+private func isMarkdownTableDelimiterLine(_ line: String) -> Bool {
+    guard line.contains("|"), line.contains("-") else { return false }
+    return line.allSatisfy { $0 == "|" || $0 == "-" || $0 == ":" || $0 == " " || $0 == "\t" }
+}
+
+func isLightweightCommentaryText(_ rawText: String?) -> Bool {
+    let trimmed = rawText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !trimmed.isEmpty else { return false }
+    if trimmed.unicodeScalars.count > chatCommentaryMaxCodePoints { return false }
+    if trimmed.contains("```") || trimmed.contains("~~~") { return false }
+    let nonEmptyLines = trimmed.split(whereSeparator: { $0 == "\n" || $0 == "\r" })
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    if nonEmptyLines.isEmpty || nonEmptyLines.count > chatCommentaryMaxLines { return false }
+    if nonEmptyLines.contains(where: isMarkdownHeadingLine) { return false }
+    if nonEmptyLines.contains(where: isMarkdownTableDelimiterLine) { return false }
+    return true
+}
+
+func isLightweightCommentaryCandidate(_ message: ChatMessage, _ block: ChatContent) -> Bool {
+    message.role == "assistant" &&
+        message.isError != true &&
+        !isContinuationTailMessageId(message.messageId) &&
+        block.type == "text" &&
+        block.truncated != true &&
+        block.artifact == nil &&
+        isLightweightCommentaryText(block.text)
+}
+
+private func packBlockCoord(_ messageIndex: Int, _ blockIndex: Int) -> Int64 {
+    (Int64(messageIndex) << 32) | (Int64(blockIndex) & 0xffffffff)
+}
+
+private func precomputeCommentaryCoords(
+    _ messages: [ChatMessage],
+    startIndex: Int,
+    endIndex: Int,
+    showToolOutput: Bool
+) -> Set<Int64> {
+    guard showToolOutput, startIndex < endIndex else { return [] }
+    func isTool(_ message: ChatMessage, _ block: ChatContent) -> Bool {
+        message.role == "tool" || ["tool_call", "toolCall"].contains(block.type)
+    }
+    func isFolded(_ block: ChatContent) -> Bool {
+        block.type == "process_summary" && block.foldedProcess != nil
+    }
+    func isThinking(_ message: ChatMessage, _ block: ChatContent) -> Bool {
+        !isTool(message, block) && !isFolded(block) && block.type == "thinking" &&
+            block.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+    func isProse(_ message: ChatMessage, _ block: ChatContent) -> Bool {
+        !isTool(message, block) && !isFolded(block) && block.type != "thinking" &&
+            (block.artifact != nil || block.type == "render" ||
+             block.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+    }
+    func isVisible(_ message: ChatMessage, _ block: ChatContent) -> Bool {
+        isTool(message, block) || isFolded(block) || isThinking(message, block) || isProse(message, block)
+    }
+
+    var coords = Set<Int64>()
+    var nextNonCandidateIsProcess = false
+    for msgIndex in stride(from: endIndex - 1, through: startIndex, by: -1) {
+        let msg = messages[msgIndex]
+        let hasSyntheticTool = msg.toolSummary != nil && !msg.content.contains { isTool(msg, $0) }
+        for blockIndex in msg.content.indices.reversed() {
+            let block = msg.content[blockIndex]
+            guard isVisible(msg, block) else { continue }
+            let isProcess = isTool(msg, block) || isFolded(block) || isThinking(msg, block)
+            if isProcess {
+                nextNonCandidateIsProcess = true
+            } else if isLightweightCommentaryCandidate(msg, block) {
+                if nextNonCandidateIsProcess {
+                    coords.insert(packBlockCoord(msgIndex, blockIndex))
+                }
+            } else {
+                nextNonCandidateIsProcess = false
+            }
+        }
+        if hasSyntheticTool {
+            nextNonCandidateIsProcess = true
+        }
+    }
+    return coords
+}
 
 /// Timings describe the native work ending in this card, independently of visual boundaries.
 /// If several native turns end here (e.g. Pi / Claude / DSH multi-step tool loops), the interval
@@ -1235,7 +1357,7 @@ func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = 
                 usedCardIds.insert(resolvedId)
             }
             row.cardId = resolvedId; row.completedMessageIds = allCompleted
-            row.copyText = pending.flatMap { $0.content.compactMap(\.replyCopyText) }.joined(separator: "\n\n")
+            row.copyText = assistantCardReplyCopyText(pending)
             rows.append(row)
         }
         pending = []; completed = []; cardId = nil; cardIdFromPrevious = false; proseCount = 0
@@ -1290,35 +1412,72 @@ func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = 
         }
         if end == message.content.count { completed.insert(message.messageId) }
     }
-    for message in messages {
-        if message.role == "user" { flush(); drainOrphanCompletedToLastRow(); orphanCompleted = []; rows.append(ChatRow(messages: [message])); continue }
+    func isStandaloneBoundary(_ message: ChatMessage) -> Bool {
+        if message.role == "user" { return true }
         let isPureToolCarrier = message.role == "tool" || (!message.content.isEmpty && message.content.allSatisfy { isToolBlock(message, $0) })
-        if !["assistant", "tool"].contains(message.role) || (message.isError == true && !isPureToolCarrier) {
-            flush(); append(message, 0, message.content.count); flush(); continue
-        }
-        if !pending.isEmpty, message.role == "assistant",
-           (isAutonomousTurnStartMessage(message.messageId) || independentTurnStartIds.contains(message.messageId)) {
+        return !["assistant", "tool"].contains(message.role) || (message.isError == true && !isPureToolCarrier)
+    }
+    var cursor = 0
+    while cursor < messages.count {
+        let head = messages[cursor]
+        if head.role == "user" {
             flush()
+            drainOrphanCompletedToLastRow()
+            orphanCompleted = []
+            rows.append(ChatRow(messages: [head]))
+            cursor += 1
+            continue
         }
-        var start = 0
-        for (index, block) in message.content.enumerated() {
-            if !isVisibleBlock(message, block) { continue }
-            let tool = isToolBlock(message, block) || isFoldedProcessBlock(block)
-            let thinking = isThinkingBlock(message, block)
-            let attachment = (block.type == "render" && block.renderKind == "file_reference") || block.type == "artifact"
-            let substantiveProse = !tool && !thinking && !attachment
-            let blockKey = partId(message, index)
-            let knownProseStart = substantiveProse && proseCount > 0 && starts.contains(blockKey)
-            if knownProseStart || (substantiveProse && proseCount >= chatCardProseLimit) {
-                if start < index { append(message, start, index) }
-                flush(); start = index
-            }
-            considerCardId(blockKey)
-            if substantiveProse {
-                proseCount += 1
-            }
+        if isStandaloneBoundary(head) {
+            flush()
+            append(head, 0, head.content.count)
+            flush()
+            cursor += 1
+            continue
         }
-        append(message, start, message.content.count)
+        var sliceEnd = cursor + 1
+        while sliceEnd < messages.count && !isStandaloneBoundary(messages[sliceEnd]) {
+            let candidate = messages[sliceEnd]
+            if candidate.role == "assistant",
+               (isAutonomousTurnStartMessage(candidate.messageId) || independentTurnStartIds.contains(candidate.messageId)) {
+                break
+            }
+            sliceEnd += 1
+        }
+        let rowsBeforeSlice = rows.count
+        let commentaryCoords = precomputeCommentaryCoords(messages, startIndex: cursor, endIndex: sliceEnd, showToolOutput: showToolOutput)
+        for msgIndex in cursor..<sliceEnd {
+            let message = messages[msgIndex]
+            let isContinuationSegment = isSplitAssistantContinuation(previous: pending.last, current: message)
+            var start = 0
+            for (index, block) in message.content.enumerated() {
+                if !isVisibleBlock(message, block) { continue }
+                let tool = isToolBlock(message, block) || isFoldedProcessBlock(block)
+                let thinking = isThinkingBlock(message, block)
+                let attachment = (block.type == "render" && block.renderKind == "file_reference") || block.type == "artifact"
+                let commentary = commentaryCoords.contains(packBlockCoord(msgIndex, index))
+                let substantiveProse = !tool && !thinking && !attachment && !commentary
+                let blockKey = partId(message, index)
+                let knownProseStart = !isContinuationSegment && substantiveProse && proseCount > 0 && starts.contains(blockKey)
+                if knownProseStart || (!isContinuationSegment && substantiveProse && proseCount >= chatCardProseLimit) {
+                    if start < index { append(message, start, index) }
+                    flush()
+                    start = index
+                }
+                considerCardId(blockKey)
+                if substantiveProse && !isContinuationSegment {
+                    proseCount += 1
+                }
+            }
+            append(message, start, message.content.count)
+        }
+        flush()
+        if rows.count > rowsBeforeSlice {
+            drainOrphanCompletedToLastRow()
+        } else {
+            orphanCompleted = []
+        }
+        cursor = sliceEnd
     }
     flush()
     drainOrphanCompletedToLastRow()
@@ -1369,11 +1528,13 @@ func assistantCardContent(_ messages: [ChatMessage]) -> (prose: [ChatMessage], t
 
 enum ChatProcessItem: Identifiable {
     case thinking(id: String, text: String)
+    case commentary(id: String, text: String)
     case tool(ChatCardTool)
     case folded(id: String, span: SessionFoldedProcessSpan)
     var id: String {
         switch self {
         case .thinking(let id, _): return id
+        case .commentary(let id, _): return id
         case .tool(let call): return call.id
         case .folded(let id, _): return id
         }
@@ -1391,10 +1552,11 @@ enum AssistantCardSegment: Identifiable {
     }
 }
 
-/// ADR-0136 §2: merges all thinking and tool items across the card into one leading Process
-/// capsule above all prose messages, eliminating separate scattered "思考过程" bars and deduplicating
-/// process keys across transient live/persisted snapshots.
+/// ADR-0136 §2: merges all thinking, pre-tool lightweight commentary, and tool items across the card
+/// into one leading Process capsule above final/substantive prose messages, keeping chatty progress
+/// narration inside the chronological trace timeline.
 func assistantCardSegments(_ messages: [ChatMessage]) -> [AssistantCardSegment] {
+    let commentaryCoords = precomputeCommentaryCoords(messages, startIndex: 0, endIndex: messages.count, showToolOutput: true)
     var processItems: [ChatProcessItem] = []
     var proseMessages: [ChatMessage] = []
     var seenProseIds = Set<String>()
@@ -1430,10 +1592,53 @@ func assistantCardSegments(_ messages: [ChatMessage]) -> [AssistantCardSegment] 
         }
     }
 
-    for message in messages {
-        if let summary = message.toolSummary, !message.content.contains(where: { ["tool_call", "toolCall"].contains($0.type) }) {
-            let synthetic = ChatContent(type: "tool_call", text: nil, toolName: message.toolName ?? summary.toolName,
-                                        artifact: nil, summary: summary, toolCallId: message.toolCallId ?? summary.tool?.toolCallId)
+    for (msgIndex, message) in messages.enumerated() {
+        if message.role == "tool" {
+            let toolCalls = message.content.enumerated().compactMap { index, block -> ChatCardTool? in
+                guard ["tool_call", "toolCall"].contains(block.type) else { return nil }
+                return ChatCardTool(message: message, block: block, index: index)
+            }
+            if !toolCalls.isEmpty {
+                for call in toolCalls { addTool(call) }
+            } else if let summary = message.toolSummary {
+                let synthetic = ChatContent(
+                    type: "tool_call",
+                    text: nil,
+                    toolName: message.toolName ?? summary.toolName,
+                    artifact: nil,
+                    summary: summary,
+                    toolCallId: message.toolCallId ?? summary.tool?.toolCallId
+                )
+                addTool(ChatCardTool(message: message, block: synthetic, index: 0))
+            } else if !message.content.isEmpty {
+                let nonBlank = message.content.compactMap { block -> String? in
+                    guard let t = block.text,
+                          !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        return nil
+                    }
+                    return t
+                }.joined(separator: "\n")
+                let synthetic = ChatContent(
+                    type: "tool_call",
+                    text: nonBlank.isEmpty ? nil : nonBlank,
+                    toolName: message.toolName,
+                    artifact: nil,
+                    toolCallId: message.toolCallId
+                )
+                addTool(ChatCardTool(message: message, block: synthetic, index: 0))
+            }
+            continue
+        }
+        if let summary = message.toolSummary,
+           !message.content.contains(where: { ["tool_call", "toolCall"].contains($0.type) }) {
+            let synthetic = ChatContent(
+                type: "tool_call",
+                text: nil,
+                toolName: message.toolName ?? summary.toolName,
+                artifact: nil,
+                summary: summary,
+                toolCallId: message.toolCallId ?? summary.tool?.toolCallId
+            )
             addTool(ChatCardTool(message: message, block: synthetic, index: 0))
         }
         var currentProseBlocks: [ChatContent] = []
@@ -1462,6 +1667,18 @@ func assistantCardSegments(_ messages: [ChatMessage]) -> [AssistantCardSegment] 
                     seenProcessKeys.insert(uniqueKey)
                 }
                 processItems.append(.thinking(id: uniqueKey, text: block.text ?? text))
+            } else if commentaryCoords.contains(packBlockCoord(msgIndex, index)) {
+                let text = block.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !text.isEmpty else { continue }
+                let rawKey = "\(message.messageId):commentary:\(index)"
+                let uniqueKey: String
+                if seenProcessKeys.insert(rawKey).inserted {
+                    uniqueKey = rawKey
+                } else {
+                    uniqueKey = "\(rawKey):dup:\(processItems.count)"
+                    seenProcessKeys.insert(uniqueKey)
+                }
+                processItems.append(.commentary(id: uniqueKey, text: block.text ?? text))
             } else {
                 currentProseBlocks.append(block)
             }
@@ -1491,6 +1708,154 @@ func assistantCardSegments(_ messages: [ChatMessage]) -> [AssistantCardSegment] 
         segments.append(.prose(id: "body", messages: proseMessages))
     }
     return segments
+}
+
+func assistantCardEndsWithProcessItem(_ messages: [ChatMessage]) -> Bool {
+    let commentaryCoords = precomputeCommentaryCoords(messages, startIndex: 0, endIndex: messages.count, showToolOutput: true)
+    for msgIndex in messages.indices.reversed() {
+        let msg = messages[msgIndex]
+        for blockIndex in msg.content.indices.reversed() {
+            let block = msg.content[blockIndex]
+            let isTool = msg.role == "tool" || ["tool_call", "toolCall"].contains(block.type)
+            let isFolded = block.type == "process_summary" && block.foldedProcess != nil
+            let isThinking = !isTool && !isFolded && block.type == "thinking" &&
+                block.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            let isCommentary = commentaryCoords.contains(packBlockCoord(msgIndex, blockIndex))
+            if isTool || isFolded || isThinking || isCommentary { return true }
+            let isProse = block.artifact != nil || block.type == "render" ||
+                block.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            if isProse { return false }
+        }
+        if msg.toolSummary != nil { return true }
+    }
+    return false
+}
+
+enum ChatActivityHeaderKind: Equatable {
+    case runningTool
+    case thinkingLive
+    case failed
+    case completedThinking
+    case completedTools
+}
+
+struct ChatActivityHeaderSpec: Equatable {
+    let kind: ChatActivityHeaderKind
+    let symbol: String
+    let primary: String
+    let secondary: String?
+    let isError: Bool
+    let isActive: Bool
+}
+
+func computeChatActivityHeader(
+    items: [ChatProcessItem],
+    processTailLive: Bool,
+    descriptorFor: (ChatCardTool) -> ChatToolDescriptor,
+    isRunning: (ChatCardTool) -> Bool,
+    isFailed: (ChatCardTool) -> Bool
+) -> ChatActivityHeaderSpec {
+    let tools: [ChatCardTool] = items.compactMap {
+        if case .tool(let call) = $0 { return call }
+        return nil
+    }
+    let foldedSpans: [SessionFoldedProcessSpan] = items.compactMap {
+        if case .folded(_, let span) = $0 { return span }
+        return nil
+    }
+    let descriptors = tools.map(descriptorFor)
+    let toolCount = tools.count + foldedSpans.reduce(0) { $0 + $1.toolCount }
+    let breakdown = summarizeChatToolBreakdown(descriptors, foldedSpans: foldedSpans)
+    let runningTool = tools.last(where: isRunning)
+    let anyFailed = tools.contains(where: isFailed) || foldedSpans.contains(where: \.failed)
+    let latestCommentary: String? = items.reversed().compactMap { item -> String? in
+        guard case .commentary(_, let text) = item else { return nil }
+        return singleLineClipped(copyableMessageText(text), limit: 44)
+    }.first
+    let lastIsTool: Bool = {
+        guard let last = items.last else { return false }
+        if case .tool = last { return true }
+        return false
+    }()
+    let trailingNonToolActive = processTailLive && !lastIsTool
+
+    if let runningTool {
+        let desc = descriptorFor(runningTool)
+        let stepLabel = L10n.tr("第 {0} 步", max(1, toolCount))
+        let secondary = (latestCommentary?.isEmpty == false) ? "\(stepLabel) · \(latestCommentary!)" : stepLabel
+        return ChatActivityHeaderSpec(
+            kind: .runningTool,
+            symbol: desc.category.symbolName,
+            primary: desc.singleLineTitle,
+            secondary: secondary,
+            isError: false,
+            isActive: true
+        )
+    }
+    if trailingNonToolActive {
+        let stepLabel = toolCount > 0 ? L10n.tr("第 {0} 步", toolCount) : nil
+        let secondary: String?
+        if let stepLabel, let latestCommentary, !latestCommentary.isEmpty {
+            secondary = "\(stepLabel) · \(latestCommentary)"
+        } else if let latestCommentary, !latestCommentary.isEmpty {
+            secondary = latestCommentary
+        } else {
+            secondary = stepLabel
+        }
+        return ChatActivityHeaderSpec(
+            kind: .thinkingLive,
+            symbol: "sparkles",
+            primary: L10n.tr("思考中…"),
+            secondary: secondary,
+            isError: false,
+            isActive: true
+        )
+    }
+    if anyFailed {
+        return ChatActivityHeaderSpec(
+            kind: .failed,
+            symbol: "exclamationmark.circle",
+            primary: L10n.tr("{0} 步操作，执行失败", max(1, toolCount)),
+            secondary: breakdown.isEmpty ? nil : breakdown,
+            isError: true,
+            isActive: false
+        )
+    }
+    if toolCount == 0 {
+        return ChatActivityHeaderSpec(
+            kind: .completedThinking,
+            symbol: "sparkles",
+            primary: L10n.tr("思考过程"),
+            secondary: nil,
+            isError: false,
+            isActive: false
+        )
+    }
+    return ChatActivityHeaderSpec(
+        kind: .completedTools,
+        symbol: "wrench.and.screwdriver",
+        primary: L10n.tr("已完成 {0} 步操作", toolCount),
+        secondary: breakdown.isEmpty ? nil : breakdown,
+        isError: false,
+        isActive: false
+    )
+}
+
+func assistantCardReplyCopyText(_ messages: [ChatMessage], precomputedSegments: [AssistantCardSegment]? = nil) -> String {
+    let segments = precomputedSegments ?? assistantCardSegments(messages)
+    let proseText = segments.compactMap { segment -> [ChatMessage]? in
+        if case .prose(_, let msgs) = segment { return msgs }
+        return nil
+    }.flatMap { $0 }.flatMap { $0.content.compactMap(\.replyCopyText) }.joined(separator: "\n\n")
+    if !proseText.isEmpty { return proseText }
+    return segments.compactMap { segment -> [ChatProcessItem]? in
+        if case .process(_, let items) = segment { return items }
+        return nil
+    }.flatMap { $0 }.compactMap { item -> String? in
+        guard case .commentary(_, let text) = item else { return nil }
+        let cleaned = copyableMessageText(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? nil : cleaned
+    }.joined(separator: "\n\n")
 }
 
 enum ChatToolCategory: Equatable {
@@ -1582,7 +1947,7 @@ private func concisePathTarget(_ raw: String?) -> String? {
     return last.isEmpty ? normalized : last
 }
 
-private func singleLineClipped(_ raw: String?, limit: Int = 48) -> String? {
+func singleLineClipped(_ raw: String?, limit: Int = 48) -> String? {
     guard let value = raw?.components(separatedBy: .newlines).map({ $0.trimmingCharacters(in: .whitespaces) }).first(where: { !$0.isEmpty }) else {
         return nil
     }

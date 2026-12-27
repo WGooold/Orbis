@@ -30,6 +30,8 @@ internal enum class ContentPresentation(val startsCollapsed: Boolean) {
 
 internal const val CHAT_CARD_PROSE_LIMIT = 4
 internal const val CHAT_TOOL_PAGE_SIZE = 8
+internal const val CHAT_COMMENTARY_MAX_CODE_POINTS = 200
+internal const val CHAT_COMMENTARY_MAX_LINES = 4
 
 internal fun contentPresentation(role: String, contentType: String): ContentPresentation = when {
     role == "tool" -> ContentPresentation.TOOL
@@ -139,7 +141,7 @@ internal fun detectIndependentTurnStartIds(
  * all thinking + tool items inside the card merge into one unified leading activity capsule.
  */
 @Suppress("UNUSED_PARAMETER")
-private val SPLIT_ASSISTANT_SEGMENT_REGEX = Regex("""^(agy-desktop-msg:s\d+:a:)(\d+)$""")
+private val SPLIT_ASSISTANT_SEGMENT_REGEX = Regex("""^(agy-(?:desktop|hub)-msg:s\d+:a:)(\d+)$""")
 
 internal fun isSplitAssistantContinuation(previous: ChatMessage?, current: ChatMessage): Boolean {
     if (previous == null || previous.role != "assistant" || current.role != "assistant") return false
@@ -148,6 +150,94 @@ internal fun isSplitAssistantContinuation(previous: ChatMessage?, current: ChatM
     val prevIdx = prevMatch.groupValues[2].toIntOrNull() ?: return false
     val currIdx = currMatch.groupValues[2].toIntOrNull() ?: return false
     return prevMatch.groupValues[1] == currMatch.groupValues[1] && currIdx == prevIdx + 1
+}
+
+private fun isContinuationTailMessageId(messageId: String): Boolean {
+    val match = SPLIT_ASSISTANT_SEGMENT_REGEX.matchEntire(messageId) ?: return false
+    val index = match.groupValues[2].toIntOrNull() ?: return false
+    return index > 0
+}
+
+private fun isMarkdownHeadingLine(line: String): Boolean {
+    var hashes = 0
+    while (hashes < line.length && hashes <= 6 && line[hashes] == '#') {
+        hashes++
+    }
+    return hashes in 1..6 && hashes < line.length && line[hashes].isWhitespace()
+}
+
+private fun isMarkdownTableDelimiterLine(line: String): Boolean {
+    if (!line.contains('|') || !line.contains('-')) return false
+    return line.all { it == '|' || it == '-' || it == ':' || it == ' ' || it == '\t' }
+}
+
+internal fun isLightweightCommentaryText(rawText: String?): Boolean {
+    val trimmed = rawText?.trim().orEmpty()
+    if (trimmed.isEmpty()) return false
+    if (trimmed.codePointCount(0, trimmed.length) > CHAT_COMMENTARY_MAX_CODE_POINTS) return false
+    if ("```" in trimmed || "~~~" in trimmed) return false
+    val nonEmptyLines = trimmed.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+    if (nonEmptyLines.isEmpty() || nonEmptyLines.size > CHAT_COMMENTARY_MAX_LINES) return false
+    if (nonEmptyLines.any(::isMarkdownHeadingLine)) return false
+    if (nonEmptyLines.any(::isMarkdownTableDelimiterLine)) return false
+    return true
+}
+
+internal fun isLightweightCommentaryCandidate(message: ChatMessage, block: RemoteContent): Boolean =
+    message.role == "assistant" &&
+        message.isError != true &&
+        !isContinuationTailMessageId(message.messageId) &&
+        block.type == "text" &&
+        block.truncated != true &&
+        block.artifact == null &&
+        isLightweightCommentaryText(block.text)
+
+private fun packBlockCoord(messageIndex: Int, blockIndex: Int): Long =
+    (messageIndex.toLong() shl 32) or (blockIndex.toLong() and 0xffffffffL)
+
+private fun precomputeCommentaryCoords(
+    messages: List<ChatMessage>,
+    startIndex: Int,
+    endIndex: Int,
+    showToolOutput: Boolean,
+): Set<Long> {
+    if (!showToolOutput || startIndex >= endIndex) return emptySet()
+    fun isTool(message: ChatMessage, block: RemoteContent): Boolean =
+        message.role == "tool" || block.type in setOf("tool_call", "toolCall")
+    fun isFolded(block: RemoteContent): Boolean =
+        block.type == "process_summary" && block.foldedProcess != null
+    fun isThinking(message: ChatMessage, block: RemoteContent): Boolean =
+        !isTool(message, block) && !isFolded(block) && block.type == "thinking" && !block.text.isNullOrBlank()
+    fun isProse(message: ChatMessage, block: RemoteContent): Boolean =
+        !isTool(message, block) && !isFolded(block) && block.type != "thinking" &&
+            (block.artifact != null || block.type == "render" || !block.text.isNullOrBlank())
+    fun isVisible(message: ChatMessage, block: RemoteContent): Boolean =
+        isTool(message, block) || isFolded(block) || isThinking(message, block) || isProse(message, block)
+
+    val coords = hashSetOf<Long>()
+    var nextNonCandidateIsProcess = false
+    for (msgIndex in (endIndex - 1) downTo startIndex) {
+        val msg = messages[msgIndex]
+        val hasSyntheticTool = msg.toolSummary != null && msg.content.none { isTool(msg, it) }
+        for (blockIndex in msg.content.indices.reversed()) {
+            val block = msg.content[blockIndex]
+            if (!isVisible(msg, block)) continue
+            val isProcess = isTool(msg, block) || isFolded(block) || isThinking(msg, block)
+            if (isProcess) {
+                nextNonCandidateIsProcess = true
+            } else if (isLightweightCommentaryCandidate(msg, block)) {
+                if (nextNonCandidateIsProcess) {
+                    coords += packBlockCoord(msgIndex, blockIndex)
+                }
+            } else {
+                nextNonCandidateIsProcess = false
+            }
+        }
+        if (hasSyntheticTool) {
+            nextNonCandidateIsProcess = true
+        }
+    }
+    return coords
 }
 
 internal fun buildChatListItems(
@@ -262,50 +352,76 @@ internal fun buildChatListItems(
         if (end == message.content.size) completed += message.messageId
     }
 
-    for (message in messages) {
-        if (message.role == "user") {
+    fun isStandaloneBoundary(message: ChatMessage): Boolean {
+        if (message.role == "user") return true
+        val isPureToolCarrier = message.role == "tool" ||
+            (message.content.isNotEmpty() && message.content.all { isToolBlock(message, it) })
+        return message.role !in setOf("assistant", "tool") || (message.isError == true && !isPureToolCarrier)
+    }
+
+    var cursor = 0
+    while (cursor < messages.size) {
+        val head = messages[cursor]
+        if (head.role == "user") {
             flushAssistantMessages()
             drainOrphanCompletedToLastTurn()
             orphanCompleted.clear()
-            val cached = reusableUsers[message.messageId]
-            items += if (cached != null && cached.message === message) cached else ChatListItem.UserMessage(message)
+            val cached = reusableUsers[head.messageId]
+            items += if (cached != null && cached.message === head) cached else ChatListItem.UserMessage(head)
+            cursor++
             continue
         }
-        val isPureToolCarrier = message.role == "tool" ||
-            (message.content.isNotEmpty() && message.content.all { isToolBlock(message, it) })
-        if (message.role !in setOf("assistant", "tool") || (message.isError == true && !isPureToolCarrier)) {
+        if (isStandaloneBoundary(head)) {
             flushAssistantMessages()
-            append(message, 0, message.content.size)
+            append(head, 0, head.content.size)
             flushAssistantMessages()
+            cursor++
             continue
         }
-        if (assistantMessages.isNotEmpty() &&
-            message.role == "assistant" &&
-            (isAutonomousTurnStartMessage(message.messageId) || message.messageId in independentTurnStartIds)
-        ) {
-            flushAssistantMessages()
-        }
-        val isContinuationSegment = isSplitAssistantContinuation(assistantMessages.lastOrNull(), message)
-        var start = 0
-        message.content.forEachIndexed { index, block ->
-            if (!isVisibleBlock(message, block)) return@forEachIndexed
-            val tool = isToolBlock(message, block) || isFoldedProcessBlock(block)
-            val thinking = isThinkingBlock(message, block)
-            val attachment = (block.type == "render" && block.renderKind == "file_reference") || block.type == "artifact"
-            val substantiveProse = !tool && !thinking && !attachment
-            val blockKey = partKey(message, index)
-            val knownProseStart = !isContinuationSegment && substantiveProse && proseCount > 0 && blockKey in previousKeys
-            if (knownProseStart || (!isContinuationSegment && substantiveProse && proseCount >= CHAT_CARD_PROSE_LIMIT)) {
-                if (start < index) append(message, start, index)
-                flushAssistantMessages()
-                start = index
+        var sliceEnd = cursor + 1
+        while (sliceEnd < messages.size && !isStandaloneBoundary(messages[sliceEnd])) {
+            val candidate = messages[sliceEnd]
+            if (candidate.role == "assistant" &&
+                (isAutonomousTurnStartMessage(candidate.messageId) || candidate.messageId in independentTurnStartIds)
+            ) {
+                break
             }
-            considerCardKey(blockKey)
-            if (substantiveProse && !isContinuationSegment) {
-                proseCount++
-            }
+            sliceEnd++
         }
-        append(message, start, message.content.size)
+        val itemsBeforeSlice = items.size
+        val commentaryCoords = precomputeCommentaryCoords(messages, cursor, sliceEnd, showToolOutput)
+        for (msgIndex in cursor until sliceEnd) {
+            val message = messages[msgIndex]
+            val isContinuationSegment = isSplitAssistantContinuation(assistantMessages.lastOrNull(), message)
+            var start = 0
+            message.content.forEachIndexed { index, block ->
+                if (!isVisibleBlock(message, block)) return@forEachIndexed
+                val tool = isToolBlock(message, block) || isFoldedProcessBlock(block)
+                val thinking = isThinkingBlock(message, block)
+                val attachment = (block.type == "render" && block.renderKind == "file_reference") || block.type == "artifact"
+                val commentary = packBlockCoord(msgIndex, index) in commentaryCoords
+                val substantiveProse = !tool && !thinking && !attachment && !commentary
+                val blockKey = partKey(message, index)
+                val knownProseStart = !isContinuationSegment && substantiveProse && proseCount > 0 && blockKey in previousKeys
+                if (knownProseStart || (!isContinuationSegment && substantiveProse && proseCount >= CHAT_CARD_PROSE_LIMIT)) {
+                    if (start < index) append(message, start, index)
+                    flushAssistantMessages()
+                    start = index
+                }
+                considerCardKey(blockKey)
+                if (substantiveProse && !isContinuationSegment) {
+                    proseCount++
+                }
+            }
+            append(message, start, message.content.size)
+        }
+        flushAssistantMessages()
+        if (items.size > itemsBeforeSlice) {
+            drainOrphanCompletedToLastTurn()
+        } else {
+            orphanCompleted.clear()
+        }
+        cursor = sliceEnd
     }
     flushAssistantMessages()
     drainOrphanCompletedToLastTurn()
@@ -335,6 +451,7 @@ internal fun assistantCardContent(messages: List<ChatMessage>): AssistantCardCon
 internal sealed interface ChatProcessItem {
     val key: String
     data class Thinking(override val key: String, val text: String) : ChatProcessItem
+    data class Commentary(override val key: String, val text: String) : ChatProcessItem
     data class Tool(val call: ChatCardTool) : ChatProcessItem {
         override val key: String get() = call.key
     }
@@ -348,11 +465,12 @@ internal sealed interface AssistantCardSegment {
 }
 
 /**
- * ADR-0136 §2: merges all thinking and tool items across the entire card into one leading Process
- * capsule above all prose messages, eliminating separate scattered "思考过程" bars and deduplicating
- * process keys across transient live/persisted snapshots.
+ * ADR-0136 §2: merges all thinking, pre-tool lightweight commentary, and tool items across the
+ * entire card into one leading Process capsule above final/substantive prose messages, keeping
+ * chatty intermediate progress narration inside the chronological trace timeline.
  */
 internal fun assistantCardSegments(messages: List<ChatMessage>): List<AssistantCardSegment> {
+    val commentaryCoords = precomputeCommentaryCoords(messages, 0, messages.size, showToolOutput = true)
     val processItems = mutableListOf<ChatProcessItem>()
     val proseMessages = mutableListOf<ChatMessage>()
     val seenProseIds = hashSetOf<String>()
@@ -384,8 +502,41 @@ internal fun assistantCardSegments(messages: List<ChatMessage>): List<AssistantC
         }
     }
 
-    for (message in messages) {
+    messages.forEachIndexed { msgIndex, message ->
         val summary = message.toolSummary
+        if (message.role == "tool") {
+            val toolCalls = message.content.mapIndexedNotNull { index, block ->
+                if (block.type in setOf("tool_call", "toolCall")) {
+                    ChatCardTool(message, block, index)
+                } else {
+                    null
+                }
+            }
+            if (toolCalls.isNotEmpty()) {
+                toolCalls.forEach(::addTool)
+            } else if (summary != null) {
+                val synthetic = RemoteContent(
+                    type = "tool_call",
+                    toolCallId = message.toolCallId ?: summary.tool.toolCallId,
+                    toolName = message.toolName ?: summary.toolName,
+                    summary = summary,
+                )
+                addTool(ChatCardTool(message, synthetic, 0))
+            } else if (message.content.isNotEmpty()) {
+                val rawText = message.content
+                    .mapNotNull { it.text?.takeIf(String::isNotBlank) }
+                    .joinToString("\n")
+                    .ifEmpty { null }
+                val synthetic = RemoteContent(
+                    type = "tool_call",
+                    text = rawText,
+                    toolCallId = message.toolCallId,
+                    toolName = message.toolName,
+                )
+                addTool(ChatCardTool(message, synthetic, 0))
+            }
+            return@forEachIndexed
+        }
         if (summary != null && message.content.none { it.type in setOf("tool_call", "toolCall") }) {
             val synthetic = RemoteContent(
                 type = "tool_call",
@@ -417,6 +568,15 @@ internal fun assistantCardSegments(messages: List<ChatMessage>): List<AssistantC
                         processItems += ChatProcessItem.Thinking(uniqueKey, block.text ?: text)
                     }
                 }
+                packBlockCoord(msgIndex, index) in commentaryCoords -> {
+                    val text = block.text?.trim().orEmpty()
+                    if (text.isNotEmpty()) {
+                        val rawKey = "${message.messageId}:commentary:$index"
+                        val uniqueKey = if (seenProcessKeys.add(rawKey)) rawKey
+                        else "$rawKey:dup:${processItems.size}".also(seenProcessKeys::add)
+                        processItems += ChatProcessItem.Commentary(uniqueKey, block.text ?: text)
+                    }
+                }
                 else -> {
                     currentProseBlocks += block
                 }
@@ -444,6 +604,134 @@ internal fun assistantCardSegments(messages: List<ChatMessage>): List<AssistantC
         segments += AssistantCardSegment.Prose("prose", proseMessages)
     }
     return segments
+}
+
+internal fun assistantCardEndsWithProcessItem(messages: List<ChatMessage>): Boolean {
+    val commentaryCoords = precomputeCommentaryCoords(messages, 0, messages.size, showToolOutput = true)
+    for (msgIndex in messages.indices.reversed()) {
+        val msg = messages[msgIndex]
+        for (blockIndex in msg.content.indices.reversed()) {
+            val block = msg.content[blockIndex]
+            val isTool = msg.role == "tool" || block.type in setOf("tool_call", "toolCall")
+            val isFolded = block.type == "process_summary" && block.foldedProcess != null
+            val isThinking = !isTool && !isFolded && block.type == "thinking" && !block.text.isNullOrBlank()
+            val isCommentary = packBlockCoord(msgIndex, blockIndex) in commentaryCoords
+            if (isTool || isFolded || isThinking || isCommentary) return true
+            val isProse = block.artifact != null || block.type == "render" || !block.text.isNullOrBlank()
+            if (isProse) return false
+        }
+        if (msg.toolSummary != null) return true
+    }
+    return false
+}
+
+internal enum class ChatActivityHeaderKind {
+    RUNNING_TOOL,
+    THINKING_LIVE,
+    FAILED,
+    COMPLETED_THINKING,
+    COMPLETED_TOOLS,
+}
+
+internal data class ChatActivityHeaderSpec(
+    val kind: ChatActivityHeaderKind,
+    val runningTool: ChatCardTool? = null,
+    val primary: String,
+    val secondary: String?,
+    val isError: Boolean,
+    val isActive: Boolean,
+)
+
+internal fun computeChatActivityHeader(
+    items: List<ChatProcessItem>,
+    processTailLive: Boolean,
+    descriptorFor: (ChatCardTool) -> ChatToolDescriptor,
+    isRunning: (ChatCardTool) -> Boolean,
+    isFailed: (ChatCardTool) -> Boolean,
+): ChatActivityHeaderSpec {
+    val tools = items.filterIsInstance<ChatProcessItem.Tool>().map { it.call }
+    val foldedSpans = items.filterIsInstance<ChatProcessItem.Folded>().map { it.span }
+    val descriptors = tools.map(descriptorFor)
+    val totalToolCount = tools.size + foldedSpans.sumOf { it.toolCount }
+    val breakdown = summarizeChatToolBreakdown(descriptors, foldedSpans)
+    val runningTool = tools.lastOrNull(isRunning)
+    val anyFailed = tools.any(isFailed) || foldedSpans.any { it.failed }
+    val latestCommentary = items.filterIsInstance<ChatProcessItem.Commentary>()
+        .lastOrNull()
+        ?.let { singleLineClipped(copyableMessageText(it.text), 44) }
+    val trailingNonToolActive = processTailLive && items.lastOrNull() !is ChatProcessItem.Tool
+
+    if (runningTool != null) {
+        val stepLabel = L10n.tr("第 {0} 步", maxOf(1, totalToolCount))
+        val secondary = if (!latestCommentary.isNullOrEmpty()) "$stepLabel · $latestCommentary" else stepLabel
+        return ChatActivityHeaderSpec(
+            kind = ChatActivityHeaderKind.RUNNING_TOOL,
+            runningTool = runningTool,
+            primary = descriptorFor(runningTool).singleLineTitle,
+            secondary = secondary,
+            isError = false,
+            isActive = true,
+        )
+    }
+    if (trailingNonToolActive) {
+        val stepLabel = if (totalToolCount > 0) L10n.tr("第 {0} 步", totalToolCount) else null
+        val secondary = when {
+            stepLabel != null && !latestCommentary.isNullOrEmpty() -> "$stepLabel · $latestCommentary"
+            !latestCommentary.isNullOrEmpty() -> latestCommentary
+            else -> stepLabel
+        }
+        return ChatActivityHeaderSpec(
+            kind = ChatActivityHeaderKind.THINKING_LIVE,
+            primary = L10n.tr("思考中…"),
+            secondary = secondary,
+            isError = false,
+            isActive = true,
+        )
+    }
+    if (anyFailed) {
+        return ChatActivityHeaderSpec(
+            kind = ChatActivityHeaderKind.FAILED,
+            primary = L10n.tr("{0} 步操作，执行失败", maxOf(1, totalToolCount)),
+            secondary = breakdown.ifEmpty { null },
+            isError = true,
+            isActive = false,
+        )
+    }
+    if (totalToolCount == 0) {
+        return ChatActivityHeaderSpec(
+            kind = ChatActivityHeaderKind.COMPLETED_THINKING,
+            primary = L10n.tr("思考过程"),
+            secondary = null,
+            isError = false,
+            isActive = false,
+        )
+    }
+    return ChatActivityHeaderSpec(
+        kind = ChatActivityHeaderKind.COMPLETED_TOOLS,
+        primary = L10n.tr("已完成 {0} 步操作", totalToolCount),
+        secondary = breakdown.ifEmpty { null },
+        isError = false,
+        isActive = false,
+    )
+}
+
+internal fun assistantCardReplyCopyText(
+    messages: List<ChatMessage>,
+    precomputedSegments: List<AssistantCardSegment>? = null,
+): String {
+    val segments = precomputedSegments ?: assistantCardSegments(messages)
+    val proseText = segments
+        .filterIsInstance<AssistantCardSegment.Prose>()
+        .flatMap { it.messages }
+        .flatMap { it.content.mapNotNull(RemoteContent::replyCopyText) }
+        .joinToString("\n\n")
+    if (proseText.isNotEmpty()) return proseText
+    return segments
+        .filterIsInstance<AssistantCardSegment.Process>()
+        .flatMap { it.items }
+        .filterIsInstance<ChatProcessItem.Commentary>()
+        .mapNotNull { copyableMessageText(it.text).trim().takeIf(String::isNotEmpty) }
+        .joinToString("\n\n")
 }
 
 internal enum class ChatToolCategory {
@@ -519,7 +807,7 @@ private fun concisePathTarget(raw: String?): String? {
     return normalized.substringAfterLast('/').ifEmpty { normalized }
 }
 
-private fun singleLineClipped(raw: String?, limit: Int = 48): String? {
+internal fun singleLineClipped(raw: String?, limit: Int = 48): String? {
     val first = raw?.lineSequence()?.map { it.trim() }?.firstOrNull { it.isNotEmpty() } ?: return null
     return if (first.length <= limit) first else first.take(limit - 1) + "…"
 }
