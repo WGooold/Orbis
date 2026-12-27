@@ -873,7 +873,7 @@ private fun StageWorkspaceContent(
     }
 
     // Porcelain-framed Stage bed reserve (shared by layout padding and IME avoidance offset math)
-    val bottomBarReserve = if (!isLandscape) 68.dp else 0.dp
+    val bottomBarReserve = if (!isLandscape) 78.dp else 0.dp
 
     // Zero-reflow local keyboard avoidance offset (never changes remote viewportPoints).
     // Subtract the Stage bed's own bottom inset (navigationBars + bottomBarReserve) so we don't

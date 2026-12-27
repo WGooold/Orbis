@@ -466,7 +466,7 @@ struct StageWorkspaceView: View {
                         if !isLandscape {
                             portraitBottomBar(p: p)
                                 .padding(.horizontal, 12)
-                                .padding(.top, 2)
+                                .padding(.top, 8)
                                 .padding(.bottom, max(6, geo.safeAreaInsets.bottom > 0 ? 4 : 8))
                                 .opacity(keyboardActive ? 0 : 1)
                                 .allowsHitTesting(!keyboardActive)
