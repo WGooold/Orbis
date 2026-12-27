@@ -337,9 +337,9 @@ struct StageCoreTests {
         let panPortrait = computeStageImePanY(canvasHeight: 800, keyboardHeight: 300, keyRowHeight: 44, focusNormY: 750)
         #expect(abs(panPortrait - (-192)) < 0.01)
 
-        // Bottom-most input (normY = 1000 -> y = 800) shifts to y = 408 => panY = -392
+        // Bottom-most input (normY = 1000 -> y = 800) clamps flush to modifier bar top (-344 -> y = 456)
         let panBottom = computeStageImePanY(canvasHeight: 800, keyboardHeight: 300, keyRowHeight: 44, focusNormY: 1000)
-        #expect(abs(panBottom - (-392)) < 0.01)
+        #expect(abs(panBottom - (-344)) < 0.01)
 
         // Cramped landscape viewport never pushes caret above top edge (y >= 0)
         let panCramped = computeStageImePanY(canvasHeight: 300, keyboardHeight: 220, keyRowHeight: 40, focusNormY: 900)

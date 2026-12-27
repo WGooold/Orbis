@@ -830,7 +830,7 @@ internal fun computeStageImePanY(
     if (focusY <= targetMaxFocusY) return 0f
 
     val desiredShift = targetMaxFocusY - focusY // negative
-    val maxUpwardShift = (imeBottomPx + safeKeyRow + safeMargin * 0.5f)
+    val maxUpwardShift = (imeBottomPx + safeKeyRow)
         .coerceAtMost(canvasHeightPx * 0.82f)
         .coerceAtLeast(0f)
     return desiredShift.coerceIn(-maxUpwardShift, 0f)

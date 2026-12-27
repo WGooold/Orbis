@@ -687,7 +687,7 @@ func computeStageImePanY(
         return 0
     }
     let desiredPanY = targetY - focusY
-    let maxUpwardPan = -(occludedHeight + effectiveMargin)
+    let maxUpwardPan = -occludedHeight
     return min(0, max(maxUpwardPan, desiredPanY))
 }
 
