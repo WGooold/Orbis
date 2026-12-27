@@ -1670,6 +1670,7 @@ enum LocalizationCatalog {
         "执行模式": "Execution mode",
         "执行状态": "Execution status",
         "扩展": "Extension",
+        "扩展可更新": "Extension update available",
         "扩展设置尚未确认，请重试": "Extension settings are unconfirmed. Try again.",
         "扩展配置已在其他设备或桌面端更新，请刷新后重试": "Extension settings changed on another device or on the computer. Refresh and try again.",
         "扩展配置已在其他设备更新，请确认后重试": "Extension settings changed on another device. Review and retry.",

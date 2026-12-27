@@ -637,6 +637,26 @@ private func agentVariantTitle(_ kind: String) -> String {
 
 /// A local draft is the first step of creating a session. Nothing is sent to the
 /// computer until starting explicitly, with an optional first sentence through the existing ledgers.
+private func isBotInternalDraftWorkspacePath(_ rawPath: String?) -> Bool {
+    guard let trimmed = rawPath?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+        return false
+    }
+    return trimmed.range(
+        of: #"[\\/]\.orbis(?:-[^\\/]+)?[\\/]bots?(?:[\\/]|$)"#,
+        options: [.regularExpression, .caseInsensitive]
+    ) != nil
+}
+
+private func isEligibleUserDraftRuntime(_ runtime: RuntimeMetadata) -> Bool {
+    !runtime.cwd.isEmpty &&
+        runtime.botRole == nil &&
+        runtime.runtimeId != "orbis-bot" &&
+        !runtime.runtimeId.hasPrefix("orbis-bot:") &&
+        runtime.sessionId != "orbis-bot" &&
+        !(runtime.sessionId?.hasPrefix("orbis-bot:") ?? false) &&
+        !isBotInternalDraftWorkspacePath(runtime.cwd)
+}
+
 struct SessionDraftView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisReduceMotion) private var reduced
@@ -875,15 +895,26 @@ struct SessionDraftView: View {
                 if onImportSubmit == nil {
                     text = owner.draft(for: draftRuntime)
                     let rememberedPath = owner.draft(for: pathRuntime)
-                    if presetCwd == nil && !rememberedPath.isEmpty { path = rememberedPath }
+                    if presetCwd == nil {
+                        if !rememberedPath.isEmpty && !isBotInternalDraftWorkspacePath(rememberedPath) {
+                            path = rememberedPath
+                        } else if isBotInternalDraftWorkspacePath(path) {
+                            path = nil
+                        }
+                    }
                     let returnedDraft = owner.takeReturnedLaunchDraft()
                     if presetCwd == nil, text.isEmpty, let draft = returnedDraft {
-                        path = draft.cwd
+                        if !isBotInternalDraftWorkspacePath(draft.cwd) { path = draft.cwd }
                         if allowed.contains(draft.agentKind) { agent = draft.agentKind }
                         text = draft.text
                         owner.editDraft(text, for: draftRuntime)
                     }
-                    if currentPath == nil { path = owner.selectedRuntime?.cwd ?? owner.sessions.first?.cwd }
+                    if currentPath == nil || (presetCwd == nil && isBotInternalDraftWorkspacePath(currentPath)) {
+                        let fallbackRuntimeCwd = owner.selectedRuntime.flatMap { isEligibleUserDraftRuntime($0) ? $0.cwd : nil }
+                            ?? owner.runtimes.first(where: isEligibleUserDraftRuntime)?.cwd
+                        let fallbackSessionCwd = owner.sessions.first(where: { !$0.cwd.isEmpty && !isBotInternalDraftWorkspacePath($0.cwd) })?.cwd
+                        path = fallbackRuntimeCwd ?? fallbackSessionCwd
+                    }
                 }
                 reconcileAgent(preferLaunchable: true)
                 if currentPath == nil && onImportSubmit == nil { owner.browseDirectory() }

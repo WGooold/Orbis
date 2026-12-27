@@ -2384,9 +2384,14 @@ class HostBotTest {
         val modelCmd = RuntimeSlashCommand(name = "model", description = "Switch model", source = "builtin")
         val treeCmd = RuntimeSlashCommand(name = "tree", description = "History tree", source = "builtin")
 
-        // Normal sessions always use the standard history tree page.
+        // Normal sessions always use the standard history tree page, while linear-only geminiWeb uses linear transcript search.
         assertFalse(usesLinearTranscriptHistory(isBotMainChat = false, commands = null))
         assertFalse(usesLinearTranscriptHistory(isBotMainChat = false, commands = listOf(modelCmd)))
+        assertTrue(usesLinearTranscriptHistory(isBotMainChat = false, commands = listOf(modelCmd), agentKind = GEMINI_WEB_KIND))
+        assertFalse(usesLinearTranscriptHistory(isBotMainChat = false, commands = listOf(modelCmd, treeCmd), agentKind = GEMINI_WEB_KIND))
+        assertTrue(isBotInternalWorkspacePath("C:\\Users\\wgooold\\.orbis\\bot\\home"))
+        assertTrue(isBotInternalWorkspacePath("/Users/dev/.orbis/bots/alpha/home"))
+        assertFalse(isBotInternalWorkspacePath("C:\\Users\\wgooold\\Projects\\demo"))
         // Bot main chat defaults to linear transcript when /tree is not advertised, and unlocks tree when advertised.
         assertTrue(usesLinearTranscriptHistory(isBotMainChat = true, commands = null))
         assertTrue(usesLinearTranscriptHistory(isBotMainChat = true, commands = listOf(modelCmd)))

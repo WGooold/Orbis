@@ -152,7 +152,7 @@ internal fun ProviderDialScreen(state: RemoteState, hosts: List<HostSnapshot>, o
             val errorReason = when {
                 kind == "codexDesktop" && on && connected && sourceStatus.tone == "error" -> state.codexDesktop?.reason
                 kind == AGY_DESKTOP_KIND && on && connected && (sourceStatus.tone == "error" || state.agyDesktop?.reason?.contains("首次启用插件") == true) -> state.agyDesktop?.reason
-                kind == GEMINI_WEB_KIND && on && connected && state.geminiWeb?.state in setOf("waitingExtension", "blocked", "error") -> state.geminiWeb?.reason
+                kind == GEMINI_WEB_KIND && on && connected && (state.geminiWeb?.state in setOf("waitingExtension", "blocked", "error") || state.geminiWeb?.extensionOutdated == true) -> state.geminiWeb?.reason
                 unauthenticatedReason != null -> unauthenticatedReason
                 else -> null
             }

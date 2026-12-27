@@ -124,6 +124,8 @@ class AgentDialStateTest {
         val row = AgentEnablementRow(GEMINI_WEB_KIND, "Gemini Web", enabled = true)
         val state = RemoteState(e2eReady = true, geminiWebNegotiated = true)
         assertEquals(AgentDialStatus("已连接", "success"), state.copy(geminiWeb = GeminiWebAttach("attached", "connected")).dialSourceStatus(GEMINI_WEB_KIND, row, online = true))
+        assertEquals(AgentDialStatus("扩展可更新", "warning"), state.copy(geminiWeb = GeminiWebAttach("attached", "已连接 Chrome Gemini 网页（扩展 v1.5.1 可更新至 v1.6.4）")).dialSourceStatus(GEMINI_WEB_KIND, row, online = true))
+        assertEquals(AgentDialStatus("扩展可更新", "warning"), state.copy(geminiWeb = GeminiWebAttach("waitingExtension", "检测到 Chrome 扩展可更新（v1.5.1 → v1.6.4）")).dialSourceStatus(GEMINI_WEB_KIND, row, online = true))
         assertEquals(AgentDialStatus("桥已就绪", "success"), state.copy(geminiWeb = GeminiWebAttach("noGeminiTab", "no tab")).dialSourceStatus(GEMINI_WEB_KIND, row, online = true))
         assertEquals(AgentDialStatus("待加载扩展", "warning"), state.copy(geminiWeb = GeminiWebAttach("waitingExtension", "extension missing")).dialSourceStatus(GEMINI_WEB_KIND, row, online = true))
         assertEquals(AgentDialStatus("需网页验证", "warning"), state.copy(geminiWeb = GeminiWebAttach("blocked", "sign in")).dialSourceStatus(GEMINI_WEB_KIND, row, online = true))

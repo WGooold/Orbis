@@ -1719,6 +1719,7 @@ internal object LocalizationCatalog {
         "执行模式" to "Execution mode",
         "执行状态" to "Execution status",
         "扩展" to "Extension",
+        "扩展可更新" to "Extension update available",
         "扩展设置尚未确认，请重试" to "Extension settings are unconfirmed. Try again.",
         "扩展配置已在其他设备或桌面端更新，请刷新后重试" to "Extension settings changed on another device or on the computer. Refresh and try again.",
         "扩展配置已在其他设备更新，请确认后重试" to "Extension settings changed on another device. Review and retry.",
@@ -1849,9 +1850,9 @@ internal object LocalizationCatalog {
         "数据" to "Data",
         "整理中" to "Organizing",
         "文件" to "File",
-        "文件下载参数无效，请更新电脑端。" to "Invalid file download parameters. Update the Host.",
     )
     private fun part12(): Map<String, String> = mapOf(
+        "文件下载参数无效，请更新电脑端。" to "Invalid file download parameters. Update the Host.",
         "文件下载失败：{0}" to "File download failed: {0}",
         "文件下载请求未发送：中继服务器当前离线" to "File download not sent: relay is offline",
         "文件下载请求未发送：当前离线" to "Download request not sent: offline",
@@ -2001,9 +2002,9 @@ internal object LocalizationCatalog {
         "暂无资源采样数据" to "No resource snapshot yet",
         "暂无运行记录" to "No runs yet",
         "暂时无法读取此轮文件变化。" to "This turn's file changes are temporarily unavailable.",
-        "暂时无法读取轮次差异，请稍后重试" to "This turn's diff is temporarily unavailable. Try again shortly.",
     )
     private fun part13(): Map<String, String> = mapOf(
+        "暂时无法读取轮次差异，请稍后重试" to "This turn's diff is temporarily unavailable. Try again shortly.",
         "暂时无法连接电脑，请检查网络并确认电脑上的 Orbis Host 已打开" to "Could not connect to the computer. Check the network and make sure Orbis Host is running.",
         "暂未配置外部渠道。添加飞书、企微、钉钉或邮箱后，无需打开 Orbis 也能随时协作。" to "No work channels configured yet. Add Feishu, WeCom, DingTalk, or Email to collaborate without opening Orbis.",
         "暗锦" to "Brocade",
@@ -2153,9 +2154,9 @@ internal object LocalizationCatalog {
         "来源暂时无法提供这部分内容。" to "Source cannot currently provide this content.",
         "来源未报告" to "Not reported by source",
         "来自：{0}" to "From: {0}",
-        "松开 上屏（右滑回车）" to "Release to Type (Slide Right + Enter)",
     )
     private fun part14(): Map<String, String> = mapOf(
+        "松开 上屏（右滑回车）" to "Release to Type (Slide Right + Enter)",
         "松开 取消" to "Release to Cancel",
         "松开 结束" to "Release to Finish",
         "松开取消" to "Release to cancel",
@@ -2305,9 +2306,9 @@ internal object LocalizationCatalog {
         "正在思考" to "Thinking",
         "正在打包导出…" to "Preparing export…",
         "正在打开 {0}…" to "Opening {0}…",
-        "正在打开安装程序…" to "Opening installer…",
     )
     private fun part15(): Map<String, String> = mapOf(
+        "正在打开安装程序…" to "Opening installer…",
         "正在提交…" to "Submitting…",
         "正在整理语音" to "Finishing speech recognition",
         "正在更新供应商" to "Updating providers",
@@ -2457,9 +2458,9 @@ internal object LocalizationCatalog {
         "消息身份冲突，请重新发送" to "Message identity conflict. Send again.",
         "消息队列" to "Message queue",
         "深入" to "High",
-        "深度未确认" to "Reasoning unconfirmed",
     )
     private fun part16(): Map<String, String> = mapOf(
+        "深度未确认" to "Reasoning unconfirmed",
         "深色" to "Dark",
         "添加到 Pi 配置，可与其他供应商同时启用。" to "Add to Pi configuration. Multiple providers can be enabled together.",
         "添加到此 Bot 的负责目录" to "Add to this Bot’s assigned folders",
@@ -2609,9 +2610,9 @@ internal object LocalizationCatalog {
         "电脑端读取繁忙，请稍后重试" to "Computer is busy reading. Try again shortly.",
         "电脑端读取繁忙，请稍后重试。" to "Computer is busy reading. Try again shortly.",
         "电脑端默认" to "Computer default",
-        "电脑路径" to "Computer path",
     )
     private fun part17(): Map<String, String> = mapOf(
+        "电脑路径" to "Computer path",
         "电脑运行会话 {0} 个" to "{0} active computer sessions",
         "电脑连接信息已变化，请重新配对" to "Your computer's connection information has changed. Pair again.",
         "电脑键盘" to "PC keyboard",
@@ -2761,9 +2762,9 @@ internal object LocalizationCatalog {
         "组合键" to "Shortcuts",
         "终端与孤儿进程" to "Terminals & Orphans",
         "终端中断" to "Interrupt (^C)",
-        "终端启动" to "Open in Terminal",
     )
     private fun part18(): Map<String, String> = mapOf(
+        "终端启动" to "Open in Terminal",
         "经典" to "Classic",
         "绑定项目关联文件夹，独立把控上下文与记忆" to "Bind project folders to isolate context and memory",
         "绑定飞书、企微、钉钉、Slack、邮箱或 Webhook，随时从工作软件直接找 Bot。" to "Connect Feishu, WeCom, DingTalk, Slack, Email, or Webhook to reach your Bot directly from work apps.",
@@ -2913,9 +2914,9 @@ internal object LocalizationCatalog {
         "设置附带 MCP（当前 {0}）" to "Set attached MCP (current: {0})",
         "识别语言：中文" to "Recognition language: Chinese",
         "识别语言：英语" to "Recognition language: English",
-        "识别语言：跟随系统" to "Recognition language: System",
     )
     private fun part19(): Map<String, String> = mapOf(
+        "识别语言：跟随系统" to "Recognition language: System",
         "诊断记录" to "Diagnostics",
         "该 Session 当前由在线 Runtime 打开，请从 Runtime 列表进入" to "This session is open in an online runtime. Open it from the runtime list.",
         "该 Session 没有可用的本地历史缓存" to "No local history cache for this session",
@@ -3065,9 +3066,9 @@ internal object LocalizationCatalog {
         "输入独立云语音 API Key" to "Enter dedicated Cloud Voice API Key",
         "输入电脑目录路径" to "Enter folder path on computer",
         "输入补充说明" to "Add a note",
-        "输入路径跳转" to "Go to path",
     )
     private fun part20(): Map<String, String> = mapOf(
+        "输入路径跳转" to "Go to path",
         "输入针对此文件的问题…" to "Ask a question about this file…",
         "输出" to "Output",
         "过大" to "Too large",
@@ -3217,9 +3218,9 @@ internal object LocalizationCatalog {
         "选择电脑" to "Select computer",
         "选择电脑上的文件" to "Select a file on the computer",
         "选择电脑上的文件或目录" to "Select a file or folder on the computer",
-        "选择电脑目录（可多选）…" to "Select computer folders (multi-select)…",
     )
     private fun part21(): Map<String, String> = mapOf(
+        "选择电脑目录（可多选）…" to "Select computer folders (multi-select)…",
         "选择负责目录" to "Select assigned folders",
         "选择这个目录" to "Choose this directory",
         "选用" to "Select",
@@ -3369,9 +3370,9 @@ internal object LocalizationCatalog {
         "高级与权限设置" to "Advanced & access policy",
         "高级设置" to "Advanced settings",
         "高风险命令与关键决策仍需手动确认" to "High-risk commands and key decisions still require confirmation",
-        "高风险命令与架构分叉仍交由你拍板" to "High-risk commands and architectural choices still require your decision",
     )
     private fun part22(): Map<String, String> = mapOf(
+        "高风险命令与架构分叉仍交由你拍板" to "High-risk commands and architectural choices still require your decision",
         "默认" to "Default",
         "默认使用首个目录名" to "Defaults to first folder name",
         "默认关闭：Bot 仅在收件箱草稿箱生成草稿，由你确认后再发送。" to "Off by default: the Bot only saves drafts in your mailbox for you to review and send.",

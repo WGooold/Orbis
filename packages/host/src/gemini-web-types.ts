@@ -46,7 +46,37 @@ export type GeminiWebPageContextSnapshot = {
   readonly knownChatIds?: readonly string[] | undefined;
   readonly lastUserText?: string | undefined;
   readonly lastAssistantText?: string | undefined;
+  readonly expectedExtensionVersion?: string | undefined;
 };
+
+export type GeminiWebExtensionUpdateInfo = {
+  readonly outdated: boolean;
+  readonly installedVersion?: string | undefined;
+  readonly expectedVersion: string;
+  readonly browserKind?: GeminiWebBrowserKind | undefined;
+};
+
+export function isGeminiWebExtensionOutdated(
+  installedVersion: string | undefined,
+  expectedVersion: string,
+): boolean {
+  const parseParts = (raw: string | undefined): readonly number[] | undefined => {
+    const cleaned = (raw ?? "").trim().replace(/^v/iu, "");
+    if (!/^\d+(?:\.\d+){0,3}$/u.test(cleaned)) return undefined;
+    return cleaned.split(".").map(part => Number.parseInt(part, 10));
+  };
+  const current = parseParts(installedVersion);
+  const expected = parseParts(expectedVersion);
+  if (!current || !expected) return false;
+  const len = Math.max(current.length, expected.length);
+  for (let idx = 0; idx < len; idx += 1) {
+    const left = current[idx] ?? 0;
+    const right = expected[idx] ?? 0;
+    if (left < right) return true;
+    if (left > right) return false;
+  }
+  return false;
+}
 
 export type GeminiWebPageContextUpdate = {
   readonly chatUrl?: string | undefined;
@@ -193,7 +223,10 @@ export interface GeminiWebRuntimeController extends AgentBackend {
   announce(runtimeId?: string): void;
   recordGeminiMcpToolCall(event: GeminiMcpToolCallEvent): void;
   openGeminiWebTab(preferredBrowser?: GeminiWebBrowserKind, targetUrl?: string): Promise<void>;
-  openExtensionSetup?(preferredBrowser?: GeminiWebBrowserKind): Promise<GeminiWebBrowserKind | undefined>;
+  openExtensionSetup?(preferredBrowser?: GeminiWebBrowserKind, options?: { readonly update?: boolean | undefined }): Promise<GeminiWebBrowserKind | undefined>;
+  updateExtension?(preferredBrowser?: GeminiWebBrowserKind): Promise<GeminiWebBrowserKind | undefined>;
+  requestExtensionReload?(): void;
+  extensionUpdateInfo?(): GeminiWebExtensionUpdateInfo;
   connectedBrowserKind?(): GeminiWebBrowserKind | undefined;
   pairedBrowserKind?(): GeminiWebBrowserKind | undefined;
   extensionDirectory(): string;

@@ -2763,7 +2763,11 @@ internal fun ChatScreen(
     // Capability-driven history mode (ADR-0115 Phase 5): a Bot main chat defaults to linear
     // transcript search when the backend profile omits /tree, and unlocks HistoryTreePage automatically
     // if /tree is advertised in runtime capabilities.
-    val useLinearHistory = usesLinearTranscriptHistory(isBotMainChat, state.capabilities[runtimeId]?.commands)
+    val useLinearHistory = usesLinearTranscriptHistory(
+        isBotMainChat = isBotMainChat,
+        commands = state.capabilities[runtimeId]?.commands,
+        agentKind = runtime?.agentKind ?: GEMINI_WEB_KIND.takeIf { runtimeId.startsWith("gemini-web:") },
+    )
     val optionCommand = when {
         historyOpen -> "tree".takeUnless { useLinearHistory }
         modelConfigurationOpen -> modelConfigurationSetting
@@ -6538,7 +6542,8 @@ private fun ComposerContextNotice(status: ComposerStatus) {
 internal fun usesLinearTranscriptHistory(
     isBotMainChat: Boolean,
     commands: List<RuntimeSlashCommand>?,
-): Boolean = isBotMainChat && commands?.none { it.name == "tree" } != false
+    agentKind: String? = null,
+): Boolean = (isBotMainChat || agentKind == GEMINI_WEB_KIND) && commands?.none { it.name == "tree" } != false
 
 /**
  * 会话列表顶部状态行：展示读取进度与截断消息的「完整内容」入口。

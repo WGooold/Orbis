@@ -743,7 +743,7 @@ struct AgentProvidersView: View {
         }
         if k == "geminiWeb" {
             guard owner.geminiWebNegotiated else { return ("等待接入", palette.secondary) }
-            if let status = geminiWebDialStatus(owner.geminiWeb?.state) {
+            if let status = geminiWebDialStatus(owner.geminiWeb?.state, reason: owner.geminiWeb?.reason) {
                 let color = status.tone == "success" ? palette.success : status.tone == "warning" ? palette.warning : palette.error
                 return (status.label, color)
             }
@@ -867,6 +867,8 @@ struct AgentProvidersView: View {
             owner.codexDesktop?.reason
         } else if kind == "agyDesktop" && powered && online && (sourceStatus.1 == palette.error || owner.agyDesktop?.reason.contains("首次启用插件") == true) {
             owner.agyDesktop?.reason
+        } else if kind == "geminiWeb" && powered && online && (["waitingExtension", "blocked", "error"].contains(owner.geminiWeb?.state) || owner.geminiWeb?.extensionOutdated == true) {
+            owner.geminiWeb?.reason
         } else { unauthenticatedReason }
         let pinRests = Dictionary(uniqueKeysWithValues: kinds.map { k in
             (k, ProviderDialGeometry.pinRest(pendingTarget: owner.agentDialChoice(k)?.target, enabled: rows.first { $0.id == k }?.enabled == true))

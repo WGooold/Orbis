@@ -92,6 +92,7 @@ data class GeminiWebAttach(
     val valid: Boolean get() = state in setOf("disabled", "waitingExtension", "noGeminiTab", "attached", "blocked", "error") &&
         reason.isNotBlank() && reason.length <= 256 && (extensionPath?.length ?: 0) <= 1_024 &&
         (port == null || port in 1..65_535) && (activeTabs == null || activeTabs in 0..256)
+    val extensionOutdated: Boolean get() = reason.contains("可更新")
 }
 
 @Serializable

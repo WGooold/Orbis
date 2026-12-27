@@ -167,6 +167,9 @@ internal fun RemoteState.dialSourceStatus(kind: String, row: AgentEnablementRow?
     }
     if (kind == GEMINI_WEB_KIND) {
         if (!geminiWebNegotiated) return AgentDialStatus("等待接入")
+        if (geminiWeb?.extensionOutdated == true && geminiWeb.state in setOf("attached", "noGeminiTab", "waitingExtension")) {
+            return AgentDialStatus("扩展可更新", "warning")
+        }
         when (geminiWeb?.state) {
             "attached" -> return AgentDialStatus("已连接", "success")
             "noGeminiTab" -> return AgentDialStatus("桥已就绪", "success")

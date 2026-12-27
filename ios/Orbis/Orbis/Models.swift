@@ -513,6 +513,10 @@ struct GeminiWebAttach: Codable, Hashable {
             (port.map { (1...65_535).contains($0) } ?? true) &&
             (activeTabs.map { (0...256).contains($0) } ?? true)
     }
+
+    var extensionOutdated: Bool {
+        reason.contains("可更新")
+    }
 }
 
 struct SessionSummary: Codable, Hashable, Identifiable {

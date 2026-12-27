@@ -7799,11 +7799,11 @@ export class HostService {
     const botOwned = await this.#seedBotOwnedTargets();
     const isInsideBotHome = (cwd: string | undefined): boolean =>
       Boolean(cwd && botOwned.homeDirs.some((dir) => isWorkspaceSubpathOrSame(cwd, dir)));
-    const isHiddenBotSession = (entry: { sessionId: string; cwd?: string }): boolean =>
+    const isHiddenBotSession = (entry: { sessionId: string; agentKind?: AgentKind; cwd?: string }): boolean =>
       isBotRuntimeId(entry.sessionId) ||
       botOwned.sessionIds.has(entry.sessionId) ||
       botOwned.runtimeIds.has(entry.sessionId) ||
-      isInsideBotHome(entry.cwd);
+      (entry.agentKind !== GEMINI_WEB_KIND && isInsideBotHome(entry.cwd));
     const rawVisible = sessions.filter(entry =>
       (entry.agentKind !== "codex" || !desktopIds.has(entry.sessionId)) &&
       !isHiddenBotSession(entry)

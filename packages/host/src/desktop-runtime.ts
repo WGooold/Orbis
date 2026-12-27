@@ -3356,8 +3356,9 @@ export class DesktopRuntime {
   ): void {
     const connectedBrowser = rt.connectedBrowserKind?.();
     const pairedBrowser = rt.pairedBrowserKind?.();
+    const updateInfo = rt.extensionUpdateInfo?.();
     const detected = this.#geminiWebBrowsers;
-    const preferredBrowser = connectedBrowser ?? pairedBrowser ?? detected?.preferredBrowser;
+    const preferredBrowser = connectedBrowser ?? updateInfo?.browserKind ?? pairedBrowser ?? detected?.preferredBrowser;
     this.#emit({
       event: "geminiWeb",
       status: {
@@ -3365,6 +3366,11 @@ export class DesktopRuntime {
         ...(connectedBrowser ? { connectedBrowser } : {}),
         ...(preferredBrowser ? { preferredBrowser } : {}),
         ...(detected ? { browsers: detected.browsers } : {}),
+        ...(updateInfo ? {
+          extensionOutdated: updateInfo.outdated,
+          expectedExtensionVersion: updateInfo.expectedVersion,
+          ...(updateInfo.installedVersion ? { installedExtensionVersion: updateInfo.installedVersion } : {}),
+        } : {}),
       },
     });
     if (!detected && !this.#geminiWebBrowsersPending) {
@@ -3406,8 +3412,42 @@ export class DesktopRuntime {
     }
     const cleaned = typeof rawBrowser === "string" ? rawBrowser.trim().toLowerCase() : "";
     const requested = isGeminiWebBrowserKind(cleaned) ? cleaned : undefined;
-    const target = requested ?? runtime.connectedBrowserKind?.() ?? runtime.pairedBrowserKind?.() ?? detected.preferredBrowser;
+    const updateInfo = runtime.extensionUpdateInfo?.();
+    const target = requested ?? runtime.connectedBrowserKind?.() ?? updateInfo?.browserKind ?? runtime.pairedBrowserKind?.() ?? detected.preferredBrowser;
+    if (updateInfo?.outdated && runtime.updateExtension) {
+      const updated = await runtime.updateExtension(target);
+      return geminiWebBrowserDescriptor(updated ?? target);
+    }
     const launched = await runtime.openExtensionSetup(target);
+    return geminiWebBrowserDescriptor(launched ?? target);
+  }
+
+  async updateGeminiWebExtension(rawBrowser?: string): Promise<GeminiWebBrowserDescriptor> {
+    if (this.#qa) throw new Error("QA Host 不打开正式 Agent 会话");
+    await this.#requireAgentEnabled("geminiWeb");
+    const lease = this.#agentEnablement.lease("geminiWeb");
+    const settings = this.#desired;
+    const generation = this.#lifecycleGeneration;
+    const runtime = this.#geminiWebRuntime;
+    if (!settings || (!runtime?.updateExtension && !runtime?.openExtensionSetup)) {
+      throw new Error("请先启动 Host，再更新 Gemini Web 浏览器扩展");
+    }
+    const detected = await detectInstalledChromiumBrowsers();
+    if (!lease?.isCurrent()) throw new Error("Gemini Web 已停用");
+    if (this.#desired !== settings || this.#lifecycleGeneration !== generation || this.#geminiWebRuntime !== runtime) {
+      throw new Error("Host 已暂停，已取消更新浏览器扩展");
+    }
+    this.#geminiWebBrowsers = detected;
+    const cleaned = typeof rawBrowser === "string" ? rawBrowser.trim().toLowerCase() : "";
+    const requested = isGeminiWebBrowserKind(cleaned) ? cleaned : undefined;
+    const updateInfo = runtime.extensionUpdateInfo?.();
+    const target = requested ?? runtime.connectedBrowserKind?.() ?? updateInfo?.browserKind ?? runtime.pairedBrowserKind?.() ?? detected.preferredBrowser;
+    const launched = runtime.updateExtension
+      ? await runtime.updateExtension(target)
+      : await runtime.openExtensionSetup!(target, { update: true });
+    if (this.#agentEnablement.allows("geminiWeb")) {
+      this.#emitDesktopGeminiWebStatus(runtime, runtime.status());
+    }
     return geminiWebBrowserDescriptor(launched ?? target);
   }
 

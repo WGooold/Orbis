@@ -1,8 +1,8 @@
 import { execFile, spawn } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
-import { access, readdir } from "node:fs/promises";
+import { access, readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, posix as posixPath, resolve, win32 as win32Path } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -92,8 +92,14 @@ export type BrowserEnvironmentDeps = {
   readonly homeDir?: string | undefined;
   readonly pathExists?: ((candidate: string) => Promise<boolean>) | undefined;
   readonly listDir?: ((directory: string) => Promise<readonly string[]>) | undefined;
+  readonly readTextFile?: ((filePath: string) => Promise<string | undefined>) | undefined;
   readonly runCommand?: ((file: string, args: readonly string[], timeoutMs: number) => Promise<string>) | undefined;
   readonly execLauncher?: ((file: string, args: readonly string[], options: BrowserLaunchOptions) => Promise<void>) | undefined;
+};
+
+export type RegisteredGeminiWebExtensionInfo = {
+  readonly browserKind: GeminiWebBrowserKind;
+  readonly registeredVersion: string;
 };
 
 type ResolvedBrowserTarget = {
@@ -500,6 +506,132 @@ export async function detectInstalledChromiumBrowsers(
 ): Promise<GeminiWebBrowserDetection> {
   const snapshot = await inspectChromiumEnvironment(deps);
   return snapshot.detection;
+}
+
+const MAX_PREFS_FILE_BYTES = 8 * 1024 * 1024;
+const PROFILE_CANDIDATES: readonly string[] = [
+  "Default",
+  "Profile 1",
+  "Profile 2",
+  "Profile 3",
+  "Profile 4",
+];
+
+async function defaultReadPrefsFile(filePath: string): Promise<string | undefined> {
+  try {
+    const info = await stat(filePath);
+    if (!info.isFile() || info.size <= 0 || info.size > MAX_PREFS_FILE_BYTES) return undefined;
+    return await readFile(filePath, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeExtensionComparisonPath(rawPath: string, platform: NodeJS.Platform): string {
+  const trimmed = rawPath.trim().replace(/[\\/]+$/u, "");
+  if (!trimmed) return "";
+  const normalized = platform === "win32"
+    ? trimmed.replace(/\//gu, "\\")
+    : resolve(trimmed);
+  return platform === "win32" || platform === "darwin"
+    ? normalized.toLowerCase()
+    : normalized;
+}
+
+function browserUserDataRoots(
+  platform: NodeJS.Platform,
+  home: string,
+  env: NodeJS.ProcessEnv,
+): ReadonlyArray<readonly [GeminiWebBrowserKind, string]> {
+  if (platform === "win32") {
+    const localAppData = env.LOCALAPPDATA || win32Path.join(home, "AppData", "Local");
+    return [
+      ["chrome", win32Path.join(localAppData, "Google", "Chrome", "User Data")],
+      ["edge", win32Path.join(localAppData, "Microsoft", "Edge", "User Data")],
+      ["brave", win32Path.join(localAppData, "BraveSoftware", "Brave-Browser", "User Data")],
+      ["chromium", win32Path.join(localAppData, "Chromium", "User Data")],
+    ];
+  }
+  if (platform === "darwin") {
+    const appSupport = posixPath.join(home, "Library", "Application Support");
+    return [
+      ["chrome", posixPath.join(appSupport, "Google", "Chrome")],
+      ["edge", posixPath.join(appSupport, "Microsoft Edge")],
+      ["arc", posixPath.join(appSupport, "Arc", "User Data")],
+      ["brave", posixPath.join(appSupport, "BraveSoftware", "Brave-Browser")],
+      ["chromium", posixPath.join(appSupport, "Chromium")],
+    ];
+  }
+  const configRoot = env.XDG_CONFIG_HOME || posixPath.join(home, ".config");
+  return [
+    ["chrome", posixPath.join(configRoot, "google-chrome")],
+    ["edge", posixPath.join(configRoot, "microsoft-edge")],
+    ["brave", posixPath.join(configRoot, "BraveSoftware", "Brave-Browser")],
+    ["chromium", posixPath.join(configRoot, "chromium")],
+  ];
+}
+
+export async function inspectRegisteredGeminiWebExtension(
+  extensionDir: string,
+  options: {
+    readonly preferredBrowser?: GeminiWebBrowserKind | undefined;
+    readonly deps?: BrowserEnvironmentDeps | undefined;
+  } = {},
+): Promise<RegisteredGeminiWebExtensionInfo | undefined> {
+  const deps = options.deps ?? {};
+  const platform = deps.platform ?? process.platform;
+  const home = deps.homeDir ?? homedir();
+  const env = deps.env ?? process.env;
+  const exists = deps.pathExists ?? defaultPathExists;
+  const readPrefs = deps.readTextFile ?? defaultReadPrefsFile;
+  const wantedPath = normalizeExtensionComparisonPath(extensionDir, platform);
+  if (!wantedPath) return undefined;
+
+  const allRoots = browserUserDataRoots(platform, home, env);
+  const preferred = options.preferredBrowser;
+  const orderedRoots = preferred
+    ? [
+        ...allRoots.filter(([kind]) => kind === preferred),
+        ...allRoots.filter(([kind]) => kind !== preferred),
+      ]
+    : allRoots;
+
+  const pathMod = platform === "win32" ? win32Path : posixPath;
+  for (const [browserKind, userDataRoot] of orderedRoots) {
+    if (!await exists(userDataRoot)) continue;
+    for (const profileName of PROFILE_CANDIDATES) {
+      for (const fileName of ["Secure Preferences", "Preferences"]) {
+        const prefsPath = pathMod.join(userDataRoot, profileName, fileName);
+        const raw = await readPrefs(prefsPath);
+        if (!raw || !raw.includes("chrome-extension")) continue;
+        try {
+          const parsed = JSON.parse(raw) as {
+            extensions?: { settings?: Record<string, Record<string, unknown>> };
+          };
+          const settings = parsed.extensions?.settings;
+          if (!settings || typeof settings !== "object") continue;
+          for (const entry of Object.values(settings)) {
+            if (!entry || typeof entry !== "object") continue;
+            if (entry.state === 0) continue;
+            const rawEntryPath = typeof entry.path === "string" ? entry.path : "";
+            if (!rawEntryPath) continue;
+            if (normalizeExtensionComparisonPath(rawEntryPath, platform) !== wantedPath) continue;
+            const swInfo = entry.service_worker_registration_info as Record<string, unknown> | undefined;
+            const manifestInfo = entry.manifest as Record<string, unknown> | undefined;
+            const swVer = typeof swInfo?.version === "string" ? swInfo.version.trim() : "";
+            const manifestVer = typeof manifestInfo?.version === "string" ? manifestInfo.version.trim() : "";
+            const registeredVersion = swVer || manifestVer;
+            if (registeredVersion) {
+              return { browserKind, registeredVersion };
+            }
+          }
+        } catch {
+          // Ignore unreadable or partially written browser preference files.
+        }
+      }
+    }
+  }
+  return undefined;
 }
 
 function validateGeminiWebBrowserTargetUrl(rawUrl: string, allowLocalSetupUrl: boolean): string {

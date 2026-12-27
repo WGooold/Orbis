@@ -37,6 +37,9 @@ final class AgentIdentityTests: XCTestCase {
         XCTAssertTrue(runtime.viewOnlyClose)
 
         XCTAssertEqual(geminiWebDialStatus("attached")?.label, "已连接")
+        XCTAssertEqual(geminiWebDialStatus("attached", reason: "已连接 Chrome Gemini 网页（扩展 v1.5.1 可更新至 v1.6.4）")?.label, "扩展可更新")
+        XCTAssertEqual(geminiWebDialStatus("attached", reason: "已连接 Chrome Gemini 网页（扩展 v1.5.1 可更新至 v1.6.4）")?.tone, "warning")
+        XCTAssertEqual(geminiWebDialStatus("waitingExtension", reason: "检测到 Chrome 扩展可更新（v1.5.1 → v1.6.4）")?.label, "扩展可更新")
         XCTAssertEqual(geminiWebDialStatus("noGeminiTab")?.label, "桥已就绪")
         XCTAssertEqual(geminiWebDialStatus("waitingExtension")?.tone, "warning")
         XCTAssertEqual(geminiWebDialStatus("blocked")?.label, "需网页登录/验证")

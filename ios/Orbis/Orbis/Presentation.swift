@@ -643,7 +643,10 @@ func supportsGeminiWeb(kind: String?, runtimeId: String? = nil, negotiated: Bool
     !isGeminiWebAgent(kind: kind, runtimeId: runtimeId) || negotiated
 }
 
-func geminiWebDialStatus(_ state: String?) -> (label: String, tone: String)? {
+func geminiWebDialStatus(_ state: String?, reason: String? = nil) -> (label: String, tone: String)? {
+    if reason?.contains("可更新") == true, ["attached", "noGeminiTab", "waitingExtension"].contains(state) {
+        return ("扩展可更新", "warning")
+    }
     switch state {
     case "attached": return ("已连接", "success")
     case "noGeminiTab": return ("桥已就绪", "success")

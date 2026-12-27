@@ -11,13 +11,14 @@ import {
 } from "./gemini-web-browser.js";
 import { GEMINI_WEB_EXTENSION_VERSION } from "./gemini-web-extension.js";
 import { GEMINI_BOUND_URL_RE } from "./gemini-web-store.js";
-import type {
-  GeminiWebControlSync,
-  GeminiWebDirectoryBrowseResult,
-  GeminiWebMode,
-  GeminiWebModelChoice,
-  GeminiWebPageContextSnapshot,
-  GeminiWebPageContextUpdate,
+import {
+  isGeminiWebExtensionOutdated,
+  type GeminiWebControlSync,
+  type GeminiWebDirectoryBrowseResult,
+  type GeminiWebMode,
+  type GeminiWebModelChoice,
+  type GeminiWebPageContextSnapshot,
+  type GeminiWebPageContextUpdate,
 } from "./gemini-web-types.js";
 
 const MAX_JSON_BYTES = 1024 * 1024;
@@ -234,13 +235,18 @@ function reply(res: ServerResponse, status: number, body: unknown, origin?: stri
   });
   res.end(payload);
 }
-function renderSetupGuideHtml(requestedBrowser: GeminiWebBrowserKind | undefined): string {
+function renderSetupGuideHtml(
+  requestedBrowser: GeminiWebBrowserKind | undefined,
+  updateRequested = false,
+): string {
   const initial = geminiWebBrowserDescriptor(requestedBrowser);
   const initialJson = JSON.stringify({
     kind: initial.kind,
     label: initial.label,
     extensionsUrl: initial.extensionsUrl,
     explicit: requestedBrowser !== undefined,
+    updateRequested,
+    expectedVersion: GEMINI_WEB_EXTENSION_VERSION,
   });
   return `<!doctype html>
 <html lang="zh-CN">
@@ -378,12 +384,21 @@ button.primary,a.btn.primary{background:var(--accent);border-color:var(--accent)
       const res = await fetch("/api/setup-status", { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
-      if (data && data.connected) {
-        const banner = document.getElementById("banner");
+      const banner = document.getElementById("banner");
+      const statusEl = document.getElementById("statusText");
+      const extUrl = document.getElementById("extUrl").textContent || "chrome://extensions";
+      if (data && data.connected && data.extensionOutdated) {
+        banner.classList.remove("ok");
+        statusEl.textContent = "检测到旧版浏览器扩展（v" + (data.extensionVersion || "?") + " → v" + (data.expectedExtensionVersion || init.expectedVersion) + "）：正在自动更新，若未自动刷新请打开 " + extUrl + " 点击刷新图标（⟳）";
+        document.getElementById("openGemini").style.display = "none";
+      } else if (data && data.connected) {
         banner.classList.add("ok");
-        document.getElementById("statusText").textContent = "浏览器扩展已成功连接 Orbis Host";
+        const verSuffix = data.extensionVersion ? "（v" + data.extensionVersion + "）" : "";
+        statusEl.textContent = "浏览器扩展已成功连接 Orbis Host" + verSuffix;
         document.getElementById("openGemini").style.display = "inline-flex";
         return;
+      } else if (init.updateRequested) {
+        statusEl.textContent = "正在唤醒浏览器并更新扩展至 v" + init.expectedVersion + "（也可打开 " + extUrl + " 点击刷新图标 ⟳）…";
       }
     } catch (_) {}
     setTimeout(pollStatus, 700);
@@ -442,6 +457,7 @@ export class GeminiWebBridge {
   #persistedBrowserKind: GeminiWebBrowserKind | undefined;
   #persistBrowserChain: Promise<void> = Promise.resolve();
   #pendingWarmup: { url: string; expiresAt: number } | undefined;
+  #pendingForceReloadUntil = 0;
   #contextRevision = 1;
   #stopped = false;
 
@@ -541,6 +557,7 @@ export class GeminiWebBridge {
   async stop(): Promise<void> {
     this.#stopped = true;
     this.#pendingWarmup = undefined;
+    this.#pendingForceReloadUntil = 0;
     for (const task of this.#tasks.values()) {
       if (task.status === "queued" || task.status === "running") this.#settle(task, "cancelled", { errorCode: "host_stopped", errorMessage: "Gemini Web bridge stopped" });
     }
@@ -560,6 +577,11 @@ export class GeminiWebBridge {
   bumpContextRevision(): number {
     this.#contextRevision += 1;
     return this.#contextRevision;
+  }
+
+  requestExtensionReload(): void {
+    if (this.#stopped) return;
+    this.#pendingForceReloadUntil = Date.now() + 30_000;
   }
 
   requestTabWarmup(rawUrl = "https://gemini.google.com/app"): void {
@@ -829,7 +851,8 @@ export class GeminiWebBridge {
         if (parsedPublic.pathname === "/setup") {
           const browserParam = (parsedPublic.searchParams.get("browser") ?? "").trim().toLowerCase();
           const requestedBrowser = isGeminiWebBrowserKind(browserParam) ? browserParam : undefined;
-          const html = renderSetupGuideHtml(requestedBrowser);
+          const updateRequested = parsedPublic.searchParams.get("update") === "1";
+          const html = renderSetupGuideHtml(requestedBrowser, updateRequested);
           res.writeHead(200, {
             "content-type": "text/html; charset=utf-8",
             "content-length": String(Buffer.byteLength(html)),
@@ -842,11 +865,17 @@ export class GeminiWebBridge {
           return;
         }
         const hb = this.extensionHeartbeat;
+        const extensionOutdated = hb
+          ? isGeminiWebExtensionOutdated(hb.extensionVersion, GEMINI_WEB_EXTENSION_VERSION)
+          : false;
         const payload = JSON.stringify({
           ok: true,
           connected: hb !== undefined,
           hasGeminiTab: hb?.hasGeminiTab === true,
           browserKind: hb?.browserKind ?? null,
+          extensionVersion: hb?.extensionVersion || null,
+          expectedExtensionVersion: GEMINI_WEB_EXTENSION_VERSION,
+          extensionOutdated,
         });
         res.writeHead(200, {
           "content-type": "application/json; charset=utf-8",
@@ -867,6 +896,9 @@ export class GeminiWebBridge {
       if (url.username || url.password || url.hostname !== "127.0.0.1") { req.socket.destroy(); return; }
       if (req.method === "GET" && url.pathname === "/api/status") {
         const hb = this.extensionHeartbeat;
+        const extensionOutdated = hb
+          ? isGeminiWebExtensionOutdated(hb.extensionVersion, GEMINI_WEB_EXTENSION_VERSION)
+          : false;
         reply(res, 200, {
           ok: true,
           service: "gemini-web-bridge",
@@ -875,6 +907,7 @@ export class GeminiWebBridge {
           expectedExtensionVersion: GEMINI_WEB_EXTENSION_VERSION,
           ...(hb ? {
             extensionVersion: hb.extensionVersion,
+            extensionOutdated,
             activeTabs: hb.activeTabs,
             activeModel: hb.activeModel ?? null,
             availableModels: hb.availableModels ?? [],
@@ -1019,6 +1052,11 @@ export class GeminiWebBridge {
         const controlSync = !task && this.#controlSyncQueue.length > 0
           ? this.#controlSyncQueue.shift()!
           : null;
+        let forceReload = false;
+        if (!task && this.#pendingForceReloadUntil > Date.now()) {
+          forceReload = true;
+          this.#pendingForceReloadUntil = 0;
+        }
         reply(res, 200, {
           task: task ? {
             id: task.id, sessionUuid: task.input.sessionUuid, prompt: task.input.prompt,
@@ -1034,6 +1072,7 @@ export class GeminiWebBridge {
           controlSync,
           contextRevision: this.#contextRevision,
           expectedExtensionVersion: GEMINI_WEB_EXTENSION_VERSION,
+          ...(forceReload ? { forceReload: true } : {}),
           ...(warmupUrl ? { warmupUrl } : {}),
         }, origin);
         return;
