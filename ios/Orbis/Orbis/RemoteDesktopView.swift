@@ -335,12 +335,21 @@ private struct RemoteDesktopSessionContent: View {
             if !previewMode {
                 desktop.setScreenMounted(true)
             }
-            if !desktop.isStageModeActive && isStageForegroundVisible && immersiveRequested && !previewMode && !isPadDevice {
+            if !desktop.prefersStageOrientation && isStageForegroundVisible && immersiveRequested && !previewMode && !isPadDevice {
                 requestOrientation(.landscape)
+            } else if desktop.prefersStageOrientation && isStageForegroundVisible && !previewMode {
+                requestOrientation(.allButUpsideDown)
             }
         }
         .onChange(of: desktop.isStageModeActive) { _, nextStage in
-            if nextStage {
+            if nextStage || desktop.prefersStageOrientation {
+                requestOrientation(.allButUpsideDown)
+            } else if isStageForegroundVisible && immersiveRequested && !previewMode && !isPadDevice {
+                requestOrientation(.landscape)
+            }
+        }
+        .onChange(of: desktop.prefersStageOrientation) { _, nextPrefersStage in
+            if nextPrefersStage {
                 requestOrientation(.allButUpsideDown)
             } else if isStageForegroundVisible && immersiveRequested && !previewMode && !isPadDevice {
                 requestOrientation(.landscape)
@@ -350,7 +359,9 @@ private struct RemoteDesktopSessionContent: View {
             if !visible {
                 dismissSystemKeyboard()
                 requestOrientation(.allButUpsideDown)
-            } else if !desktop.isStageModeActive && immersiveRequested && !previewMode && !isPadDevice {
+            } else if desktop.prefersStageOrientation && !previewMode {
+                requestOrientation(.allButUpsideDown)
+            } else if !desktop.prefersStageOrientation && immersiveRequested && !previewMode && !isPadDevice {
                 requestOrientation(.landscape)
             }
         }
@@ -410,10 +421,10 @@ private struct RemoteDesktopSessionContent: View {
             if nextPhase != .active {
                 hudAutoHideTask?.cancel()
             }
-            if nextPhase == .active, !desktop.isStageModeActive, isStageForegroundVisible, immersiveRequested, !previewMode, !isPadDevice {
+            if nextPhase == .active, !desktop.prefersStageOrientation, isStageForegroundVisible, immersiveRequested, !previewMode, !isPadDevice {
                 requestOrientation(.landscape)
                 DispatchQueue.main.async {
-                    if !desktop.isStageModeActive && isStageForegroundVisible && immersiveRequested && !previewMode && !isPadDevice {
+                    if !desktop.prefersStageOrientation && isStageForegroundVisible && immersiveRequested && !previewMode && !isPadDevice {
                         requestOrientation(.landscape)
                     }
                 }

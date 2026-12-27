@@ -634,7 +634,8 @@ internal fun RemoteApp(
             remoteDesktopSuspendedToChat = false
             return
         }
-        val stageWillBeActive = model.remoteDesktopFor(state.hostId)?.uiState?.value?.isStageModeActive == true
+        val existingDesktopUi = model.remoteDesktopFor(state.hostId)?.uiState?.value
+        val stageWillBeActive = existingDesktopUi?.let { it.isStageModeActive || it.prefersStageOrientation } ?: true
         val inTinyMultiWindow = rootHostActivity?.isInMultiWindowMode == true &&
             rootConfig.screenWidthDp < 460 && rootConfig.screenHeightDp < 520
         remoteDesktopImmersive = true

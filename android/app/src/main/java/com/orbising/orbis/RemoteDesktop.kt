@@ -4375,6 +4375,16 @@ internal data class RemoteDesktopUiState(
     val isStageModeActive: Boolean
         get() = isStageSupported && stageMode == RemoteDesktopStageMode.Stage
 
+    /**
+     * Keeps device orientation free (`UNSPECIFIED`, seamless portrait & landscape) whenever
+     * Stage ("一窗一屏") is the active or default desired mode — including during initial
+     * connection/feature negotiation so entering Remote Desktop never forces a 90° landscape spin.
+     */
+    val prefersStageOrientation: Boolean
+        get() = stageMode == RemoteDesktopStageMode.Stage &&
+            (hostState == null || hostState.platform == "darwin" || hostState.platform == "win32") &&
+            (stageNegotiated || !streaming)
+
     val supportsNativeStageTouch: Boolean
         get() = isStageModeActive && (
             hostState?.stage?.nativeTouch == true ||
@@ -4772,22 +4782,66 @@ internal class RemoteDesktopController(
     private var stageSwitchingTimeoutJob: Job? = null
     private var stageSwitchingOverlayDelayJob: Job? = null
     private var latestStageWindowActionReqId: String? = null
+    @Volatile private var pendingStageModeReqId: String? = null
+    @Volatile private var pendingStageModeDeadlineMs: Long = 0L
     @Volatile private var stageSwitchConfirmedForFrame = false
     @Volatile private var userPickedPointerMode = false
+    @Volatile private var userPickedStageMode = false
     private val stageIconBase64Cache = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val stageKnownIconAppIds = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
 
     fun setStageFeatureNegotiated(negotiated: Boolean) {
+        var upgradeSid: String? = null
         mutableUi.update { current ->
-            if (current.stageNegotiated == negotiated) current
-            else current.copy(
-                stageNegotiated = negotiated,
-                pointerMode = if (negotiated && !userPickedPointerMode && current.sessionId == null) {
-                    RemoteDesktopPointerMode.DirectTouch
-                } else {
-                    current.pointerMode
-                },
+            val hostAllowsStage = current.hostState == null ||
+                current.hostState.platform == "darwin" ||
+                current.hostState.platform == "win32"
+            val nextMode = if (negotiated && !userPickedStageMode && hostAllowsStage) {
+                RemoteDesktopStageMode.Stage
+            } else {
+                current.stageMode
+            }
+            if (
+                negotiated &&
+                hostAllowsStage &&
+                nextMode == RemoteDesktopStageMode.Stage &&
+                current.sessionId != null &&
+                startDispatchedSessionId == current.sessionId &&
+                pendingStageModeReqId == null &&
+                current.hostState?.stage?.mode != RemoteDesktopStageMode.Stage
+            ) {
+                upgradeSid = current.sessionId
+            }
+            if (current.stageNegotiated == negotiated && current.stageMode == nextMode) {
+                current
+            } else {
+                current.copy(
+                    stageNegotiated = negotiated,
+                    stageMode = nextMode,
+                    pointerMode = if (negotiated && nextMode == RemoteDesktopStageMode.Stage && !userPickedPointerMode) {
+                        RemoteDesktopPointerMode.DirectTouch
+                    } else {
+                        current.pointerMode
+                    },
+                )
+            }
+        }
+        val sid = upgradeSid
+        if (sid != null && isReady()) {
+            val reqId = connectionRequestId()
+            pendingStageModeReqId = reqId
+            pendingStageModeDeadlineMs = clockMs() + 6_000L
+            trackedRequestIds.add(reqId)
+            sendControlOffMainThread(
+                buildHostDesktopConfigurePayload(
+                    sessionId = sid,
+                    requestId = reqId,
+                    stageMode = RemoteDesktopStageMode.Stage,
+                    viewportPoints = stageViewportPoints,
+                    requestKeyframe = true,
+                ),
             )
+            requestStageLauncher(includeThumbnails = true)
         }
     }
 
@@ -4826,6 +4880,7 @@ internal class RemoteDesktopController(
     fun setStageMode(mode: RemoteDesktopStageMode) {
         val cur = mutableUi.value
         if (!cur.isStageSupported && mode == RemoteDesktopStageMode.Stage) return
+        userPickedStageMode = true
         stageSwitchingTimeoutJob?.cancel()
         stageSwitchingTimeoutJob = null
         stageSwitchingOverlayDelayJob?.cancel()
@@ -4848,6 +4903,8 @@ internal class RemoteDesktopController(
         val sid = cur.sessionId
         if (sid != null && startDispatchedSessionId == sid && isReady() && cur.stageNegotiated) {
             val reqId = connectionRequestId()
+            pendingStageModeReqId = reqId
+            pendingStageModeDeadlineMs = clockMs() + 6_000L
             trackedRequestIds.add(reqId)
             sendControlOffMainThread(
                 buildHostDesktopConfigurePayload(
@@ -5564,6 +5621,10 @@ internal class RemoteDesktopController(
             val stateReqId = connectionRequestId()
             val startReqId = connectionRequestId()
             startRequestId = startReqId
+            if (effectiveStageMode != null) {
+                pendingStageModeReqId = startReqId
+                pendingStageModeDeadlineMs = clockMs() + 6_000L
+            }
             trackedRequestIds.add(stateReqId)
             trackedRequestIds.add(startReqId)
             pendingStateReadSentAtMs[stateReqId] = SystemClock.elapsedRealtime()
@@ -5627,12 +5688,15 @@ internal class RemoteDesktopController(
         stageViewportDebounceJob = null
         stageSwitchingTimeoutJob?.cancel()
         stageSwitchingTimeoutJob = null
+        pendingStageModeReqId = null
+        pendingStageModeDeadlineMs = 0L
         stageSwitchConfirmedForFrame = false
         val prevSessionId: String?
         synchronized(lock) {
             if (!preservePreferences) {
                 userRequestedViewOnly = false
                 userPickedPointerMode = false
+                userPickedStageMode = false
             }
             prevSessionId = mutableUi.value.sessionId
             if (prevSessionId != null) {
@@ -6744,6 +6808,12 @@ internal class RemoteDesktopController(
                 val offer = parsed.udpOffer
                 val currentSid = mutableUi.value.sessionId
                 val matchesActiveSession = currentSid != null && (parsed.activeSessionId == null || parsed.activeSessionId == currentSid)
+                val isAuthoritativeSessionState = currentSid != null && parsed.activeSessionId == currentSid
+                val nowWallMs = clockMs()
+                val pendingModeReq = pendingStageModeReqId
+                if (pendingModeReq != null && (parsed.requestId == pendingModeReq || nowWallMs >= pendingStageModeDeadlineMs)) {
+                    pendingStageModeReqId = null
+                }
                 mutableUi.update { current ->
                     val nextControl = !userRequestedViewOnly && parsed.policy.allowInput
                     val nextDisplay = current.selectedDisplayId
@@ -6772,11 +6842,14 @@ internal class RemoteDesktopController(
                     audioPlayer.setEnabled(nextAudio)
                     featureRetryCount = 0
                     val parsedStage = parsed.stage
+                    if (pendingStageModeReqId != null && parsedStage?.mode == current.stageMode) {
+                        pendingStageModeReqId = null
+                    }
+                    val stageModeLockedByPending = pendingStageModeReqId != null && nowWallMs < pendingStageModeDeadlineMs
                     val nextStageMode = when {
-                        parsed.platform != "darwin" -> RemoteDesktopStageMode.Desktop
-                        parsedStage != null &&
-                            parsedStage.mode == RemoteDesktopStageMode.Desktop &&
-                            parsedStage.backend == RemoteDesktopStageBackend.Desktop -> RemoteDesktopStageMode.Desktop
+                        parsed.platform != "darwin" && parsed.platform != "win32" -> RemoteDesktopStageMode.Desktop
+                        stageModeLockedByPending -> current.stageMode
+                        isAuthoritativeSessionState && parsedStage != null -> parsedStage.mode
                         else -> current.stageMode
                     }
                     val nextStageTargetWindowId = parsedStage?.activeWindowId ?: current.stageTargetWindowId

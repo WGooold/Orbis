@@ -637,4 +637,108 @@ struct StageCoreTests {
         #expect(wireTouches[1]["pointerType"] as? String == "pen")
         #expect(wireTouches[1]["tiltX"] as? Int == 12)
     }
+
+    @Test("RemoteDesktopController preserves Stage Mode on win32 across pre-start state.read and in-flight RTT reads")
+    @MainActor
+    func controllerPreservesWin32StageModeAcrossReadsAndToggles() throws {
+        var sent: [[String: Any]] = []
+        let desktop = RemoteDesktopController()
+        desktop.isReady = { true }
+        desktop.send = { msg in
+            sent.append(msg)
+            return true
+        }
+        desktop.setSupportsDesktopStage(true)
+        #expect(desktop.isStageModeActive)
+
+        // Pre-start host.desktop.state.read from win32 (activeSessionId = nil, stage.mode = desktop)
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": 1,
+            "requestId": "pre-start-read",
+            "platform": "win32",
+            "policy": ["enabled": true, "allowInput": true, "mcpMode": "observe"],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "DISPLAY1", "name": "Main", "width": 2560, "height": 1440, "scaleFactor": 1.0, "isPrimary": true]],
+            "supportedCodecs": ["h264"],
+            "stage": ["mode": "desktop", "backend": "desktop", "activeWindowId": NSNull()],
+        ])
+        #expect(desktop.isStageModeActive)
+
+        desktop.setScreenMounted(true)
+        #expect(desktop.startSession())
+        let sid = try #require(desktop.activeSessionId)
+        let startMsg = try #require(sent.last { ($0["type"] as? String) == "host.desktop.start" })
+        #expect(startMsg["stageMode"] as? String == "stage")
+
+        // Stale RTT read arriving before start ack must not flip Stage back to Desktop
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": 1,
+            "requestId": "rtt-stale-1",
+            "platform": "win32",
+            "policy": ["enabled": true, "allowInput": true, "mcpMode": "observe"],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "DISPLAY1", "name": "Main", "width": 2560, "height": 1440, "scaleFactor": 1.0, "isPrimary": true]],
+            "supportedCodecs": ["h264"],
+            "activeSessionId": sid,
+            "stage": ["mode": "desktop", "backend": "desktop", "activeWindowId": NSNull()],
+        ])
+        #expect(desktop.isStageModeActive)
+
+        // Start ack with win_idd_virtual_display settles cleanly in Stage mode
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": 1,
+            "requestId": startMsg["requestId"] as? String ?? "",
+            "platform": "win32",
+            "policy": ["enabled": true, "allowInput": true, "mcpMode": "observe"],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "sudovda-stage-1", "name": "Stage", "width": 1179, "height": 2556, "scaleFactor": 2.25, "isPrimary": false]],
+            "supportedCodecs": ["h264"],
+            "activeSessionId": sid,
+            "activeDisplayId": "sudovda-stage-1",
+            "stage": [
+                "mode": "stage",
+                "backend": "win_idd_virtual_display",
+                "activeWindowId": "132512",
+                "activePid": 12580,
+                "activeAppName": "Gemini",
+                "refreshRate": 120,
+                "nativeTouch": true,
+            ],
+        ])
+        #expect(desktop.isStageModeActive)
+        #expect(desktop.supportsNativeStageTouch)
+        #expect(desktop.supportsStageSnapSplit)
+        desktop.stopSession(sendStop: false)
+    }
+
+    @Test("RemoteDesktopController defaults to Stage orientation without landscape spin and auto-upgrades late negotiation")
+    @MainActor
+    func controllerDefaultsToStageOrientationAndUpgradesLateNegotiation() throws {
+        var sent: [[String: Any]] = []
+        let desktop = RemoteDesktopController()
+        desktop.isReady = { true }
+        desktop.send = { msg in
+            sent.append(msg)
+            return true
+        }
+        // Before feature negotiation completes, prefersStageOrientation is already true (no forced landscape spin)
+        #expect(desktop.prefersStageOrientation)
+        desktop.updateStageViewport(width: 852, height: 393, scale: 3)
+        desktop.setScreenMounted(true)
+        #expect(desktop.startSession())
+        let sid = try #require(desktop.activeSessionId)
+
+        // Late negotiation arrives after startSession -> automatically sends configure(stageMode: .stage)
+        desktop.setSupportsDesktopStage(true)
+        #expect(desktop.isStageModeActive)
+        #expect(desktop.prefersStageOrientation)
+        let upgradeMsg = try #require(sent.last {
+            ($0["type"] as? String) == "host.desktop.configure" && ($0["stageMode"] as? String) == "stage"
+        })
+        #expect(upgradeMsg["sessionId"] as? String == sid)
+        desktop.exitScreen()
+    }
 }

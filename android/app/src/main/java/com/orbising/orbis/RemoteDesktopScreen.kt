@@ -1173,8 +1173,9 @@ internal fun RemoteDesktopScreen(
     }
 
     val isStageActive = ui.isStageModeActive
-    LaunchedEffect(hostActivity, isImmersive, isLargeScreenDevice, isSquareFoldable, isStageActive, stageActiveVisible) {
-        if (!stageActiveVisible || isStageActive) {
+    val prefersStageOrientation = ui.prefersStageOrientation
+    LaunchedEffect(hostActivity, isImmersive, isLargeScreenDevice, isSquareFoldable, isStageActive, prefersStageOrientation, stageActiveVisible) {
+        if (!stageActiveVisible || isStageActive || prefersStageOrientation) {
             hostActivity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         } else if (isImmersive) {
             // Unfolded ~1:1 square foldables enter edge-to-edge fullscreen in the user's current grip

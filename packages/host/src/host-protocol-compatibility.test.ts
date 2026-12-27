@@ -899,7 +899,7 @@ describe("unchanged legacy device behavior against a compatible Host", () => {
     const legacyReady = await legacy.take("device.ready");
     const hostFeatures = legacyReady.hostFeatures as string[];
     expect(hostFeatures).toContain(HOST_FEATURE_REMOTE_DESKTOP);
-    if (process.platform === "darwin") {
+    if (process.platform === "darwin" || process.platform === "win32") {
       expect(hostFeatures).toContain(HOST_FEATURE_DESKTOP_STAGE);
     }
 
@@ -930,7 +930,7 @@ describe("unchanged legacy device behavior against a compatible Host", () => {
       features: [HOST_FEATURE_REMOTE_DESKTOP, HOST_FEATURE_DESKTOP_STAGE],
     });
     const modernFeaturesReady = await modern.take("device.ready");
-    if (process.platform === "darwin") {
+    if (process.platform === "darwin" || process.platform === "win32") {
       expect(modernFeaturesReady.deviceFeatures).toEqual(
         expect.arrayContaining([HOST_FEATURE_REMOTE_DESKTOP, HOST_FEATURE_DESKTOP_STAGE]),
       );

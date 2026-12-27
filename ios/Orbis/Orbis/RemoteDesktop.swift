@@ -5158,9 +5158,26 @@ final class RemoteDesktopController: ObservableObject {
     @Published private(set) var stageMenuChildrenByPathKey: [String: [StageMenuItem]] = [:]
     @Published private(set) var stageMenuSearchItems: [StageMenuItem] = []
     @Published private(set) var stageMenuLoading = false
+    private var pendingStageModeRequestId: String?
+    private var pendingStageModeDeadlineNs: UInt64 = 0
+    private var userPickedStageMode = false
 
     var isStageModeActive: Bool {
         supportsDesktopStage && (stageState?.mode ?? desiredStageMode) == .stage
+    }
+
+    /// Keeps iPhone/iPad orientation unlocked (`.allButUpsideDown`, seamless portrait & landscape)
+    /// whenever Stage ("一窗一屏") is the default or selected mode — including during initial connection
+    /// and feature negotiation so entering Remote Desktop never triggers a forced 90° landscape spin.
+    var prefersStageOrientation: Bool {
+        guard desiredStageMode == .stage else { return false }
+        if let plat = stateSnapshot?.platform, plat != "darwin" && plat != "win32" {
+            return false
+        }
+        if !supportsDesktopStage && isStreaming {
+            return false
+        }
+        return true
     }
 
     var supportsNativeStageTouch: Bool {
@@ -5691,6 +5708,13 @@ final class RemoteDesktopController: ObservableObject {
 
         let reqId = "host-desktop:start:" + UUID().uuidString
         let useStage = supportsDesktopStage && desiredStageMode == .stage
+        if useStage {
+            pendingStageModeRequestId = reqId
+            pendingStageModeDeadlineNs = DispatchTime.now().uptimeNanoseconds &+ 6_000_000_000
+        } else {
+            pendingStageModeRequestId = nil
+            pendingStageModeDeadlineNs = 0
+        }
         let initialViewport = useStage ? lastStageViewport : nil
         let initialTargetWindow = useStage ? stageState?.activeWindowId : nil
         let payload = buildHostDesktopStartMessage(
@@ -5771,6 +5795,8 @@ final class RemoteDesktopController: ObservableObject {
         stageViewportConfigureTask = nil
         stageNoticeTask?.cancel()
         stageNoticeTask = nil
+        pendingStageModeRequestId = nil
+        pendingStageModeDeadlineNs = 0
         clearStageSwitchingState()
         stageLauncherLoading = false
         latestStageLauncherRequestId = nil
@@ -5808,6 +5834,8 @@ final class RemoteDesktopController: ObservableObject {
     func exitScreen() {
         setScreenMounted(false)
         featureRetryCount = 0
+        userPickedStageMode = false
+        desiredStageMode = .stage
         stopSession(sendStop: true, preserveViewOnlyPreference: false)
     }
 
@@ -6787,8 +6815,24 @@ final class RemoteDesktopController: ObservableObject {
         }
         stateSnapshot = snapshot
         if supportsDesktopStage {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if let pendingReq = pendingStageModeRequestId,
+               snapshot.requestId == pendingReq
+                || snapshot.stage?.mode == desiredStageMode
+                || nowNs >= pendingStageModeDeadlineNs {
+                pendingStageModeRequestId = nil
+                pendingStageModeDeadlineNs = 0
+            }
+            let stageModeLockedByPending = pendingStageModeRequestId != nil && nowNs < pendingStageModeDeadlineNs
+            let isAuthoritativeSession = activeSessionId != nil && snapshot.activeSessionId == activeSessionId
             let prevPid = stageState?.activePid
-            stageState = snapshot.stage
+            if !stageModeLockedByPending {
+                if isAuthoritativeSession || snapshot.stage?.mode == .stage {
+                    stageState = snapshot.stage
+                } else if activeSessionId == nil && desiredStageMode == .desktop {
+                    stageState = snapshot.stage
+                }
+            }
             if let cover = snapshot.stage?.privacyCoverActive {
                 stagePrivacyCover = cover
             } else if snapshot.stage?.mode == .desktop {
@@ -7075,12 +7119,42 @@ final class RemoteDesktopController: ObservableObject {
     func setSupportsDesktopStage(_ supported: Bool) {
         guard supportsDesktopStage != supported else { return }
         supportsDesktopStage = supported
+        if supported, !userPickedStageMode {
+            let hostAllowsStage = stateSnapshot == nil ||
+                stateSnapshot?.platform == "darwin" ||
+                stateSnapshot?.platform == "win32"
+            if hostAllowsStage {
+                desiredStageMode = .stage
+            }
+        }
         if supported, desiredStageMode == .stage, !userPickedPointerMode {
             pointerMode = .direct
         } else if !supported, !userPickedPointerMode {
             pointerMode = .trackpad
         }
+        if supported,
+           desiredStageMode == .stage,
+           let sessionId = activeSessionId,
+           startDispatchedSessionId == sessionId,
+           pendingStageModeRequestId == nil,
+           stageState?.mode != .stage {
+            let viewport = lastStageViewport
+            lastSentStageViewport = viewport
+            let reqId = "host-desktop:cfg:stage-mode:" + UUID().uuidString
+            pendingStageModeRequestId = reqId
+            pendingStageModeDeadlineNs = DispatchTime.now().uptimeNanoseconds &+ 6_000_000_000
+            _ = send?(buildHostDesktopConfigureMessage(
+                requestId: reqId,
+                sessionId: sessionId,
+                requestKeyframe: true,
+                stageMode: .stage,
+                viewportPoints: viewport
+            ))
+            requestStageLauncherList(includeThumbnails: true)
+        }
         if !supported {
+            pendingStageModeRequestId = nil
+            pendingStageModeDeadlineNs = 0
             stageState = nil
             stageLauncherWindows = []
             stageLauncherApps = []
@@ -7123,6 +7197,7 @@ final class RemoteDesktopController: ObservableObject {
 
     func setStageMode(_ mode: RemoteDesktopStageMode) {
         guard supportsDesktopStage else { return }
+        userPickedStageMode = true
         desiredStageMode = mode
         if !userPickedPointerMode {
             pointerMode = mode == .stage ? .direct : .trackpad
@@ -7158,6 +7233,8 @@ final class RemoteDesktopController: ObservableObject {
             lastSentStageViewport = viewport
         }
         let reqId = "host-desktop:cfg:stage-mode:" + UUID().uuidString
+        pendingStageModeRequestId = reqId
+        pendingStageModeDeadlineNs = DispatchTime.now().uptimeNanoseconds &+ 6_000_000_000
         _ = send?(buildHostDesktopConfigureMessage(
             requestId: reqId,
             sessionId: sessionId,

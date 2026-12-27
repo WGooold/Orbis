@@ -1,5 +1,9 @@
 package com.orbising.orbis
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -557,5 +561,201 @@ class StageCoreTest {
         assertEquals("down", firstEvent["action"]?.jsonPrimitive?.content)
         val touches = firstEvent["touches"] as kotlinx.serialization.json.JsonArray
         assertEquals(2, touches.size)
+    }
+
+    @Test
+    fun controllerPreservesStageModeOnWin32HostAcrossPreStartReadAndToggle() {
+        val sent = java.util.Collections.synchronizedList(ArrayList<JsonObject>())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-win-stage",
+            sendControl = { msg ->
+                sent.add(msg)
+                true
+            },
+            isReady = { true },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+        )
+        try {
+            controller.setStageFeatureNegotiated(true)
+            assertEquals(RemoteDesktopStageMode.Stage, controller.uiState.value.stageMode)
+
+            // Pre-session host.desktop.state.read from win32 (activeSessionId = null, stage.mode = desktop)
+            // must NOT clobber the user's Stage preference to Desktop before host.desktop.start runs.
+            val preStartState = json.parseToJsonElement(
+                """
+                {
+                  "type": "host.desktop.state",
+                  "protocolVersion": 19,
+                  "requestId": "req-pre-read",
+                  "platform": "win32",
+                  "policy": { "enabled": true, "allowInput": true, "mcpMode": "observe" },
+                  "permissions": { "screenRecording": "granted", "accessibility": "granted" },
+                  "displays": [{ "id": "DISPLAY1", "name": "Main", "width": 2560, "height": 1440, "scaleFactor": 1.0, "isPrimary": true }],
+                  "supportedCodecs": ["h264"],
+                  "activeSessionId": null,
+                  "activeDisplayId": null,
+                  "activeCodec": null,
+                  "stage": { "mode": "desktop", "backend": "desktop", "activeWindowId": null }
+                }
+                """.trimIndent(),
+            ).jsonObject
+            controller.consumeControlMessage(preStartState)
+            assertEquals(RemoteDesktopStageMode.Stage, controller.uiState.value.stageMode)
+            assertTrue(controller.uiState.value.isStageSupported)
+            assertTrue(controller.uiState.value.isStageModeActive)
+
+            controller.onScreenStarted()
+            val sid = controller.uiState.value.sessionId
+            assertNotNull(sid)
+            val deadline = System.currentTimeMillis() + 1_500L
+            while (System.currentTimeMillis() < deadline &&
+                synchronized(sent) { sent.none { it["type"]?.jsonPrimitive?.content == "host.desktop.start" } }
+            ) {
+                Thread.sleep(20L)
+            }
+            val startMsg = synchronized(sent) {
+                sent.lastOrNull { it["type"]?.jsonPrimitive?.content == "host.desktop.start" }
+            }
+            assertNotNull(startMsg)
+            assertEquals("stage", startMsg!!["stageMode"]?.jsonPrimitive?.content)
+
+            val winStageAck = json.parseToJsonElement(
+                """
+                {
+                  "type": "host.desktop.state",
+                  "protocolVersion": 19,
+                  "requestId": "${startMsg["requestId"]!!.jsonPrimitive.content}",
+                  "platform": "win32",
+                  "policy": { "enabled": true, "allowInput": true, "mcpMode": "observe" },
+                  "permissions": { "screenRecording": "granted", "accessibility": "granted" },
+                  "displays": [{ "id": "sudovda-stage-1", "name": "Stage", "width": 1179, "height": 2556, "scaleFactor": 2.25, "isPrimary": false }],
+                  "supportedCodecs": ["h264"],
+                  "activeSessionId": "$sid",
+                  "activeDisplayId": "sudovda-stage-1",
+                  "activeCodec": "h264",
+                  "stage": {
+                    "mode": "stage",
+                    "backend": "win_idd_virtual_display",
+                    "activeWindowId": "132512",
+                    "activePid": 12580,
+                    "activeAppName": "Gemini",
+                    "refreshRate": 120,
+                    "nativeTouch": true
+                  }
+                }
+                """.trimIndent(),
+            ).jsonObject
+            controller.consumeControlMessage(winStageAck)
+            assertEquals(RemoteDesktopStageMode.Stage, controller.uiState.value.stageMode)
+            assertTrue(controller.uiState.value.isStageModeActive)
+            assertTrue(controller.uiState.value.supportsNativeStageTouch)
+
+            // Toggle Desktop -> Stage and simulate an older RTT state.read arriving before configure ack.
+            controller.setStageMode(RemoteDesktopStageMode.Desktop)
+            val toDesktopReq = sent.last { it["type"]?.jsonPrimitive?.content == "host.desktop.configure" }
+            controller.consumeControlMessage(
+                json.parseToJsonElement(
+                    """
+                    {
+                      "type": "host.desktop.state",
+                      "protocolVersion": 19,
+                      "requestId": "${toDesktopReq["requestId"]!!.jsonPrimitive.content}",
+                      "platform": "win32",
+                      "policy": { "enabled": true, "allowInput": true, "mcpMode": "observe" },
+                      "permissions": { "screenRecording": "granted", "accessibility": "granted" },
+                      "displays": [{ "id": "DISPLAY1", "name": "Main", "width": 2560, "height": 1440, "scaleFactor": 1.0, "isPrimary": true }],
+                      "supportedCodecs": ["h264"],
+                      "activeSessionId": "$sid",
+                      "activeDisplayId": "DISPLAY1",
+                      "activeCodec": "h264",
+                      "stage": { "mode": "desktop", "backend": "desktop", "activeWindowId": null }
+                    }
+                    """.trimIndent(),
+                ).jsonObject,
+            )
+            assertEquals(RemoteDesktopStageMode.Desktop, controller.uiState.value.stageMode)
+
+            controller.setStageMode(RemoteDesktopStageMode.Stage)
+            assertEquals(RemoteDesktopStageMode.Stage, controller.uiState.value.stageMode)
+            val staleRttRead = json.parseToJsonElement(
+                """
+                {
+                  "type": "host.desktop.state",
+                  "protocolVersion": 19,
+                  "requestId": "rtt-ping-stale",
+                  "platform": "win32",
+                  "policy": { "enabled": true, "allowInput": true, "mcpMode": "observe" },
+                  "permissions": { "screenRecording": "granted", "accessibility": "granted" },
+                  "displays": [{ "id": "DISPLAY1", "name": "Main", "width": 2560, "height": 1440, "scaleFactor": 1.0, "isPrimary": true }],
+                  "supportedCodecs": ["h264"],
+                  "activeSessionId": "$sid",
+                  "activeDisplayId": "DISPLAY1",
+                  "activeCodec": "h264",
+                  "stage": { "mode": "desktop", "backend": "desktop", "activeWindowId": null }
+                }
+                """.trimIndent(),
+            ).jsonObject
+            controller.consumeControlMessage(staleRttRead)
+            assertEquals(RemoteDesktopStageMode.Stage, controller.uiState.value.stageMode)
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun prefersStageOrientationByDefaultAcrossPortraitAndLandscapeAndAutoUpgradesOnLateNegotiation() {
+        val initialUi = RemoteDesktopUiState()
+        assertEquals(RemoteDesktopStageMode.Stage, initialUi.stageMode)
+        assertTrue(initialUi.prefersStageOrientation)
+
+        val linuxUi = initialUi.copy(hostState = HostDesktopStateUi(platform = "linux"))
+        assertFalse(linuxUi.prefersStageOrientation)
+
+        val sent = java.util.Collections.synchronizedList(ArrayList<JsonObject>())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-late-stage",
+            sendControl = { msg ->
+                sent.add(msg)
+                true
+            },
+            isReady = { true },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+        )
+        try {
+            // Start session BEFORE stageNegotiated arrives -> prefersStageOrientation stays true (zero 90° spin!)
+            assertTrue(controller.uiState.value.prefersStageOrientation)
+            controller.updateStageViewport(393f, 852f, 3f)
+            controller.onScreenStarted()
+            val sid = controller.uiState.value.sessionId
+            assertNotNull(sid)
+            val deadline = System.currentTimeMillis() + 1_500L
+            while (System.currentTimeMillis() < deadline &&
+                synchronized(sent) { sent.none { it["type"]?.jsonPrimitive?.content == "host.desktop.start" } }
+            ) {
+                Thread.sleep(20L)
+            }
+
+            // Late feature negotiation arrives -> automatically configures active session into Stage mode!
+            controller.setStageFeatureNegotiated(true)
+            assertTrue(controller.uiState.value.isStageModeActive)
+            assertTrue(controller.uiState.value.prefersStageOrientation)
+            val upgradeCfg = synchronized(sent) {
+                sent.firstOrNull {
+                    it["type"]?.jsonPrimitive?.content == "host.desktop.configure" &&
+                        it["stageMode"]?.jsonPrimitive?.content == "stage"
+                }
+            }
+            assertNotNull(upgradeCfg)
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
     }
 }
