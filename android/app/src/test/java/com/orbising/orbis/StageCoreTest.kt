@@ -1141,13 +1141,13 @@ class StageCoreTest {
     }
 
     @Test
-    fun polarRadialFanResolvesPortraitLandscapeOuterPasteAndDeadZone() {
-        // Dead-zone cancel (< 32dp)
-        val dead = resolveStageRadialFanHit(dxDp = 0f, dyDp = -20f, isLandscape = false)
+    fun polarRadialDialResolvesBoundedSectorsClampedCenterAndStrictOutsideCancel() {
+        // Center hub dead-zone (< 36dp) cancels
+        val dead = resolveStageRadialFanHit(dxDp = 0f, dyDp = -22f, isLandscape = false)
         assertTrue(dead.inDeadZone)
+        assertFalse(dead.isOutside)
         assertNull(dead.action)
 
-        // Portrait 5 inner sectors (-150°, -120°, -90°, -60°, -30° at radius 75dp)
         fun polarHit(deg: Float, radius: Float, landscape: Boolean): StageRadialFanHit {
             val rad = Math.toRadians(deg.toDouble())
             return resolveStageRadialFanHit(
@@ -1156,36 +1156,56 @@ class StageCoreTest {
                 isLandscape = landscape,
             )
         }
-        assertEquals(StageRadialFanAction.Undo, polarHit(-150f, 75f, false).action)
-        assertEquals(StageRadialFanAction.CopySync, polarHit(-120f, 75f, false).action)
-        assertEquals(StageRadialFanAction.Paste, polarHit(-90f, 75f, false).action)
-        assertEquals(StageRadialFanAction.RightClick, polarHit(-60f, 75f, false).action)
-        assertEquals(StageRadialFanAction.MiddleClick, polarHit(-30f, 75f, false).action)
 
-        // Portrait outer 2nd-ring arc (>= 124dp straight up -> PasteFromPhone)
-        assertEquals(StageRadialFanAction.PasteFromPhone, polarHit(-90f, 142f, false).action)
-        // Downward drag behind bottom bar cancels
+        // Portrait 5 inner sectors (-150°, -120°, -90°, -60°, -30° at radius 78dp)
+        assertEquals(StageRadialFanAction.Undo, polarHit(-150f, 78f, false).action)
+        assertEquals(StageRadialFanAction.CopySync, polarHit(-120f, 78f, false).action)
+        assertEquals(StageRadialFanAction.Paste, polarHit(-90f, 78f, false).action)
+        assertEquals(StageRadialFanAction.RightClick, polarHit(-60f, 78f, false).action)
+        assertEquals(StageRadialFanAction.MiddleClick, polarHit(-30f, 78f, false).action)
+        // Portrait outer 2nd-ring crown (126..174dp inside ±35°) -> PasteFromPhone
+        assertEquals(StageRadialFanAction.PasteFromPhone, polarHit(-90f, 150f, false).action)
+
+        // Strict outside cancel: moving past outer radius (no infinite ray-line selection!)
+        val pastUndoOuter = polarHit(-150f, 138f, false)
+        assertNull(pastUndoOuter.action)
+        assertTrue(pastUndoOuter.isOutside)
+        val pastCrownOuter = polarHit(-90f, 188f, false)
+        assertNull(pastCrownOuter.action)
+        assertTrue(pastCrownOuter.isOutside)
         assertNull(polarHit(90f, 80f, false).action)
 
         // Landscape 5 inner sectors (top-to-bottom leftward: 240°, 210°, 180°, 150°, 120°)
-        assertEquals(StageRadialFanAction.Undo, polarHit(240f, 75f, true).action)
-        assertEquals(StageRadialFanAction.CopySync, polarHit(210f, 75f, true).action)
-        assertEquals(StageRadialFanAction.Paste, polarHit(180f, 75f, true).action)
-        assertEquals(StageRadialFanAction.RightClick, polarHit(150f, 75f, true).action)
-        assertEquals(StageRadialFanAction.MiddleClick, polarHit(120f, 75f, true).action)
-        assertEquals(StageRadialFanAction.PasteFromPhone, polarHit(180f, 145f, true).action)
+        assertEquals(StageRadialFanAction.Undo, polarHit(240f, 78f, true).action)
+        assertEquals(StageRadialFanAction.CopySync, polarHit(210f, 78f, true).action)
+        assertEquals(StageRadialFanAction.Paste, polarHit(180f, 78f, true).action)
+        assertEquals(StageRadialFanAction.RightClick, polarHit(150f, 78f, true).action)
+        assertEquals(StageRadialFanAction.MiddleClick, polarHit(120f, 78f, true).action)
+        assertEquals(StageRadialFanAction.PasteFromPhone, polarHit(180f, 150f, true).action)
+        assertNull(polarHit(240f, 138f, true).action)
+        assertNull(polarHit(180f, 188f, true).action)
         assertNull(polarHit(0f, 80f, true).action)
 
-        // Center clamping keeps outer wedges inside narrow 360dp viewport
+        // Clamped visual dial center aligns 1:1 with workspace touch hit-testing
         val (cx, cy) = clampStageRadialFanCenter(
-            anchorXDp = 268f,
+            anchorXDp = 290f,
             anchorYDp = 768f,
             viewportWidthDp = 360f,
             viewportHeightDp = 780f,
             isLandscape = false,
         )
-        assertEquals(224f, cx, 0.01f)
-        assertEquals(740f, cy, 0.01f)
+        assertEquals(220f, cx, 0.01f)
+        assertEquals(738f, cy, 0.01f)
+        val clampedPasteHit = resolveStageRadialFanTouchHit(
+            anchorXDp = 290f,
+            anchorYDp = 768f,
+            fingerXDp = cx,
+            fingerYDp = cy - 78f,
+            viewportWidthDp = 360f,
+            viewportHeightDp = 780f,
+            isLandscape = false,
+        )
+        assertEquals(StageRadialFanAction.Paste, clampedPasteHit.action)
     }
 
     @Test

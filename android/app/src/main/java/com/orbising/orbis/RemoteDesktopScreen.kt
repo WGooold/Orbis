@@ -4373,6 +4373,8 @@ internal fun RemoteDesktopViewport(
     val currentOnConsumeArmedMouseButton by rememberUpdatedState(onConsumeArmedMouseButton)
     val doubleTapRadiusPx = with(density) { 36.dp.toPx() }
     val trackpadMoveSlopPx = with(density) { 4.5.dp.toPx() }
+    val directHoldSlopPx = with(density) { 14.dp.toPx() }
+    val longPressDragSlopPx = with(density) { 12.dp.toPx() }
     val pinchSlopPx = with(density) { 14.dp.toPx() }
     val scrollLatchPx = with(density) { 7.dp.toPx() }
     val oneWheelNotchPx = with(density) { 18.dp.toPx() }.coerceAtLeast(1f)
@@ -4605,8 +4607,12 @@ internal fun RemoteDesktopViewport(
                     val wheelGainY = (if (currentIsMacHost) 36.0 else 120.0) / oneWheelNotchPx
                     val wheelGainX = (if (currentIsMacHost) 36.0 else -120.0) / oneWheelNotchPx
 
-                    // Native multi-touch / stylus forwarding for Windows Super-Stage (`win_idd_virtual_display` PT_TOUCH / PT_PEN)
-                    if (currentStageMode &&
+                    // Native stylus forwarding for Windows Super-Stage (`win_idd_virtual_display` PT_PEN);
+                    // finger touches run through the unified Stage gesture recognizer for reliable scroll, drag-select & right-click.
+                    val isStylusDown = down.type == androidx.compose.ui.input.pointer.PointerType.Stylus ||
+                        down.type == androidx.compose.ui.input.pointer.PointerType.Eraser
+                    if (isStylusDown &&
+                        currentStageMode &&
                         initialUi.supportsNativeStageTouch &&
                         initialUi.controlEnabled &&
                         currentController != null &&
@@ -4911,14 +4917,15 @@ internal fun RemoteDesktopViewport(
                         return@awaitEachGesture
                     }
 
-                    val preMoveSlop = if (
-                        initialUi.controlEnabled &&
-                        (initialUi.pointerMode == RemoteDesktopPointerMode.Trackpad || isSecondTapCandidate || initialUi.dragLocked)
-                    ) {
-                        minOf(touchSlop, trackpadMoveSlopPx)
-                    } else {
-                        touchSlop
+                    val preMoveSlop = when {
+                        initialUi.controlEnabled && (isSecondTapCandidate || initialUi.dragLocked) ->
+                            minOf(touchSlop, trackpadMoveSlopPx)
+                        initialUi.controlEnabled && initialUi.pointerMode == RemoteDesktopPointerMode.Trackpad ->
+                            maxOf(touchSlop, trackpadMoveSlopPx)
+                        else ->
+                            maxOf(touchSlop, directHoldSlopPx)
                     }
+                    val postHoldDragSlop = maxOf(touchSlop, longPressDragSlopPx)
                     var multiTouch = false
                     var movedPastSlop = false
                     var upBeforeMove = false
@@ -4927,8 +4934,10 @@ internal fun RemoteDesktopViewport(
                     var initialMoveDelta = Offset.Zero
                     var initialMovePosition = startPos
 
-                    // Stage 1 (260ms): distinguish quick tap / immediate cursor glide / multi-touch vs press-hold-drag
-                    val stage1Done = withTimeoutOrNull(260L) {
+                    // Single-tier 300ms hold threshold:
+                    // - Move > preMoveSlop before 300ms -> immediate Stage scroll / Trackpad move / double-tap-drag
+                    // - Hold >= 300ms (1 crisp haptic): lift within 12dp -> Right-Click; slide > 12dp -> Left-Button Drag / Select
+                    val preHoldDone = withTimeoutOrNull(300L) {
                         while (true) {
                             val event = awaitPointerEvent()
                             val pressed = event.changes.filter { it.pressed }
@@ -4954,63 +4963,37 @@ internal fun RemoteDesktopViewport(
                         Unit
                     }
 
-                    // Stage 2: finger held stationary >= 260ms -> arm Left-Button Drag on slide, or Right-Click on stationary lift >= 480ms
-                    if (stage1Done == null && !isSecondTapCandidate && !initialUi.dragLocked) {
+                    if (preHoldDone == null && !isSecondTapCandidate && !initialUi.dragLocked) {
                         if (currentUi.controlEnabled && currentController != null) {
-                            holdDragArmed = true
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         }
-                        val stage2Done = withTimeoutOrNull(220L) {
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val pressed = event.changes.filter { it.pressed }
-                                if (pressed.isEmpty()) {
-                                    upBeforeMove = true
-                                    break
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.isEmpty()) {
+                                upBeforeMove = true
+                                if (currentUi.controlEnabled && currentController != null) {
+                                    rightClickArmed = true
                                 }
-                                if (pressed.size >= 2) {
-                                    multiTouch = true
-                                    break
-                                }
-                                val p = pressed.first()
-                                val dx = p.position.x - startPos.x
-                                val dy = p.position.y - startPos.y
-                                if (hypot(dx, dy) > preMoveSlop) {
-                                    movedPastSlop = true
-                                    initialMoveDelta = Offset(dx, dy)
-                                    initialMovePosition = p.position
-                                    p.consume()
-                                    break
-                                }
+                                break
                             }
-                            Unit
-                        }
-                        if (stage2Done == null) {
-                            if (currentUi.controlEnabled && currentController != null) {
-                                rightClickArmed = true
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            if (pressed.size >= 2) {
+                                multiTouch = true
+                                break
                             }
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val pressed = event.changes.filter { it.pressed }
-                                if (pressed.isEmpty()) {
-                                    upBeforeMove = true
-                                    break
+                            val p = pressed.first()
+                            val dx = p.position.x - startPos.x
+                            val dy = p.position.y - startPos.y
+                            if (hypot(dx, dy) > postHoldDragSlop) {
+                                movedPastSlop = true
+                                if (currentUi.controlEnabled && currentController != null) {
+                                    holdDragArmed = true
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 }
-                                if (pressed.size >= 2) {
-                                    multiTouch = true
-                                    break
-                                }
-                                val p = pressed.first()
-                                val dx = p.position.x - startPos.x
-                                val dy = p.position.y - startPos.y
-                                if (hypot(dx, dy) > preMoveSlop) {
-                                    movedPastSlop = true
-                                    initialMoveDelta = Offset(dx, dy)
-                                    initialMovePosition = p.position
-                                    p.consume()
-                                    break
-                                }
+                                initialMoveDelta = Offset(dx, dy)
+                                initialMovePosition = p.position
+                                p.consume()
+                                break
                             }
                         }
                     }
@@ -5532,6 +5515,7 @@ internal fun RemoteDesktopViewport(
                             updateLocalPointer(localNormX, localNormY)
                             localNormX to localNormY
                         }
+                        currentOnTapNormPosition?.invoke(downNormX, downNormY)
                         activeCtrl.sendInputEvents(
                             listOf(
                                 RemoteDesktopInputEvent.Mouse(

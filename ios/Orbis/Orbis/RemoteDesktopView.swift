@@ -4941,12 +4941,9 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     private var isDragging = false
     private var dragMode: RemoteDesktopPointerMode?
 
-    private var longPressStartTime: TimeInterval = 0
     private var longPressStartPoint: CGPoint = .zero
     private var longPressLastPoint: CGPoint = .zero
     private var longPressDragging = false
-    private var longPressRightConfirmedHapticFired = false
-    private var longPressRightArmTask: Task<Void, Never>?
 
     private var pendingScrollX: Double = 0
     private var pendingScrollY: Double = 0
@@ -4960,16 +4957,11 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     private var directDragEdgeTask: Task<Void, Never>?
     private var activeDirectDragPoint: CGPoint?
     private var activeNativeTouchSlots: [ObjectIdentifier: Int] = [:]
-    private var nativeTouchStartUptime: TimeInterval = 0
-    private var nativeTouchStartPoints: [ObjectIdentifier: CGPoint] = [:]
-    private var nativeTouchExceededSlop = false
-    private var nativeTouchThreeFingerIntercepted = false
-    private var nativeTouchThreeFingerCentroid: CGPoint = .zero
     private let cursorFollowMargin: CGFloat = 48.0
     private let directEdgeZone: CGFloat = 42.0
     private let directEdgeMaxStep: CGFloat = 11.0
 
-    private var shouldUseNativeTouchStream: Bool {
+    private var canForwardNativeStylusStream: Bool {
         controlEnabled
             && isStageMode
             && pointerMode == .direct
@@ -4978,6 +4970,10 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             && armedMouseButton == nil
             && scale <= 1.01
             && (controller?.supportsNativeStageTouch == true)
+    }
+
+    private static func isStylusTouch(_ touch: UITouch) -> Bool {
+        touch.type == .pencil || touch.type == .stylus
     }
 
     override init(frame: CGRect) {
@@ -5065,8 +5061,6 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func cancelInFlightGesturesOnDeactivate() {
-        longPressRightArmTask?.cancel()
-        longPressRightArmTask = nil
         scrollFlingTask?.cancel()
         scrollFlingTask = nil
         scrollCoalesceTask?.cancel()
@@ -5077,15 +5071,11 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         isDragging = false
         dragMode = nil
         longPressDragging = false
-        longPressRightConfirmedHapticFired = false
         isOneFingerStageScrolling = false
         scrollAnchorNormX = nil
         scrollAnchorNormY = nil
         pendingScrollX = 0
         pendingScrollY = 0
-        nativeTouchStartPoints.removeAll()
-        nativeTouchExceededSlop = false
-        nativeTouchThreeFingerIntercepted = false
         if !activeNativeTouchSlots.isEmpty {
             let cancelPoints = activeNativeTouchSlots.values.sorted().map { slot in
                 RemoteDesktopTouchPoint(id: slot, normX: cursorNormX, normY: cursorNormY)
@@ -5165,8 +5155,6 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     func unbind() {
-        longPressRightArmTask?.cancel()
-        longPressRightArmTask = nil
         scrollFlingTask?.cancel()
         scrollFlingTask = nil
         scrollCoalesceTask?.cancel()
@@ -5239,42 +5227,10 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             scrollFlingTask = nil
             controller?.sendTrackpadScroll(deltaX: 0, deltaY: 0, scrollPhase: .cancelled)
         }
-        if nativeTouchThreeFingerIntercepted {
-            for touch in touches {
-                nativeTouchStartPoints[ObjectIdentifier(touch)] = touch.location(in: self)
-            }
-            return
-        }
-        if shouldUseNativeTouchStream || !activeNativeTouchSlots.isEmpty {
-            let now = ProcessInfo.processInfo.systemUptime
-            if activeNativeTouchSlots.isEmpty && nativeTouchStartPoints.isEmpty {
-                nativeTouchStartUptime = now
-                nativeTouchExceededSlop = false
-                nativeTouchThreeFingerIntercepted = false
-            }
-            for touch in touches {
-                nativeTouchStartPoints[ObjectIdentifier(touch)] = touch.location(in: self)
-            }
-            let totalTouches = (event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count)
-                ?? (activeNativeTouchSlots.count + touches.count)
-            if totalTouches >= 3 && !nativeTouchExceededSlop && (now - nativeTouchStartUptime) <= 0.18 {
-                nativeTouchThreeFingerIntercepted = true
-                let liveTouches = event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled } ?? touches
-                let count = CGFloat(max(1, liveTouches.count))
-                let sumX = liveTouches.reduce(CGFloat(0)) { $0 + $1.location(in: self).x }
-                let sumY = liveTouches.reduce(CGFloat(0)) { $0 + $1.location(in: self).y }
-                nativeTouchThreeFingerCentroid = CGPoint(x: sumX / count, y: sumY / count)
-                if !activeNativeTouchSlots.isEmpty {
-                    let cancelPts = activeNativeTouchSlots.values.sorted().map { slot in
-                        RemoteDesktopTouchPoint(id: slot, normX: cursorNormX, normY: cursorNormY)
-                    }
-                    activeNativeTouchSlots.removeAll()
-                    controller?.sendTouchInput(action: "cancel", touches: cancelPts)
-                }
-                return
-            }
+        let stylusTouches = touches.filter(Self.isStylusTouch)
+        if (canForwardNativeStylusStream && !stylusTouches.isEmpty) || !activeNativeTouchSlots.isEmpty {
             var pts: [RemoteDesktopTouchPoint] = []
-            for touch in touches {
+            for touch in stylusTouches {
                 let slot = allocateTouchSlot(for: touch)
                 if let pt = buildNativeTouchPoint(for: touch, slot: slot) {
                     pts.append(pt)
@@ -5285,66 +5241,33 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             }
             if !pts.isEmpty {
                 controller?.sendTouchInput(action: "down", touches: pts)
+                return
             }
-            return
         }
         super.touchesBegan(touches, with: event)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if nativeTouchThreeFingerIntercepted || !activeNativeTouchSlots.isEmpty {
-            for touch in touches {
-                let loc = touch.location(in: self)
-                if let start = nativeTouchStartPoints[ObjectIdentifier(touch)],
-                   hypot(loc.x - start.x, loc.y - start.y) > 10.0 {
-                    nativeTouchExceededSlop = true
-                }
-            }
-        }
-        if nativeTouchThreeFingerIntercepted {
-            return
-        }
         if !activeNativeTouchSlots.isEmpty {
-            let allActive = event?.allTouches?.filter { activeNativeTouchSlots[ObjectIdentifier($0)] != nil } ?? touches
-            var pts: [RemoteDesktopTouchPoint] = []
-            for touch in allActive {
-                guard let slot = activeNativeTouchSlots[ObjectIdentifier(touch)],
-                      let pt = buildNativeTouchPoint(for: touch, slot: slot) else { continue }
-                pts.append(pt)
+            let movedStylus = touches.contains { activeNativeTouchSlots[ObjectIdentifier($0)] != nil }
+            if movedStylus {
+                let allActive = event?.allTouches?.filter { activeNativeTouchSlots[ObjectIdentifier($0)] != nil } ?? touches
+                var pts: [RemoteDesktopTouchPoint] = []
+                for touch in allActive {
+                    guard let slot = activeNativeTouchSlots[ObjectIdentifier(touch)],
+                          let pt = buildNativeTouchPoint(for: touch, slot: slot) else { continue }
+                    pts.append(pt)
+                }
+                if !pts.isEmpty {
+                    controller?.sendTouchInput(action: "move", touches: pts)
+                }
+                return
             }
-            if !pts.isEmpty {
-                controller?.sendTouchInput(action: "move", touches: pts)
-            }
-            return
         }
         super.touchesMoved(touches, with: event)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        for touch in touches {
-            nativeTouchStartPoints.removeValue(forKey: ObjectIdentifier(touch))
-        }
-        if nativeTouchThreeFingerIntercepted {
-            let remaining = event?.allTouches?.contains(where: {
-                !touches.contains($0) && $0.phase != .ended && $0.phase != .cancelled
-            }) ?? false
-            if !remaining {
-                let elapsed = ProcessInfo.processInfo.systemUptime - nativeTouchStartUptime
-                let shouldClick = !nativeTouchExceededSlop && elapsed <= 0.32 && controlEnabled
-                let centroid = nativeTouchThreeFingerCentroid
-                nativeTouchThreeFingerIntercepted = false
-                nativeTouchExceededSlop = false
-                nativeTouchStartPoints.removeAll()
-                if shouldClick {
-                    let contentPoint = viewPointToContentPoint(centroid)
-                    if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
-                        OrbisHaptics.selectionChanged()
-                        controller?.sendDirectTap(normX: norm.normX, normY: norm.normY, button: "middle")
-                    }
-                }
-            }
-            return
-        }
         if !activeNativeTouchSlots.isEmpty {
             var pts: [RemoteDesktopTouchPoint] = []
             for touch in touches {
@@ -5358,31 +5281,13 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             }
             if !pts.isEmpty {
                 controller?.sendTouchInput(action: "up", touches: pts)
+                return
             }
-            if activeNativeTouchSlots.isEmpty {
-                nativeTouchStartPoints.removeAll()
-                nativeTouchExceededSlop = false
-            }
-            return
         }
         super.touchesEnded(touches, with: event)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        for touch in touches {
-            nativeTouchStartPoints.removeValue(forKey: ObjectIdentifier(touch))
-        }
-        if nativeTouchThreeFingerIntercepted {
-            let remaining = event?.allTouches?.contains(where: {
-                !touches.contains($0) && $0.phase != .ended && $0.phase != .cancelled
-            }) ?? false
-            if !remaining {
-                nativeTouchThreeFingerIntercepted = false
-                nativeTouchExceededSlop = false
-                nativeTouchStartPoints.removeAll()
-            }
-            return
-        }
         if !activeNativeTouchSlots.isEmpty {
             var pts: [RemoteDesktopTouchPoint] = []
             for touch in touches {
@@ -5396,21 +5301,24 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             }
             if !pts.isEmpty {
                 controller?.sendTouchInput(action: "cancel", touches: pts)
+                return
             }
-            if activeNativeTouchSlots.isEmpty {
-                nativeTouchStartPoints.removeAll()
-                nativeTouchExceededSlop = false
-            }
-            return
         }
         super.touchesCancelled(touches, with: event)
     }
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        if shouldUseNativeTouchStream || !activeNativeTouchSlots.isEmpty || nativeTouchThreeFingerIntercepted {
+        if !activeNativeTouchSlots.isEmpty {
             return false
         }
         return super.gestureRecognizerShouldBegin(gestureRecognizer)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if canForwardNativeStylusStream && Self.isStylusTouch(touch) {
+            return false
+        }
+        return true
     }
 
     func syncState(
@@ -5707,8 +5615,8 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         addGestureRecognizer(threeFingerTap)
 
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
-        longPress.minimumPressDuration = 0.26
-        longPress.allowableMovement = 8
+        longPress.minimumPressDuration = 0.30
+        longPress.allowableMovement = 14
         longPress.numberOfTouchesRequired = 1
         longPress.delegate = self
         addGestureRecognizer(longPress)
@@ -5947,9 +5855,9 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                         let dist = hypot(loc.x - lastSingleTapLocation.x, loc.y - lastSingleTapLocation.y)
                         let isDoubleTapDrag = (now - lastSingleTapTime) <= 0.38 && dist <= 36
                         let contentPoint = viewPointToContentPoint(loc)
-                        if isStageMode && !shouldUseNativeTouchStream && !isDoubleTapDrag {
+                        if isStageMode && activeNativeTouchSlots.isEmpty && !isDoubleTapDrag {
                             // In Stage 1:1 Direct Touch mode, 1-finger swipe scrolls naturally (like native mobile Safari/lists),
-                            // while press-and-hold (0.26s) or double-tap-drag performs 1:1 left-button drag.
+                            // while press-and-hold (0.30s) or double-tap-drag performs 1:1 left-button drag.
                             scrollFlingTask?.cancel()
                             scrollFlingTask = nil
                             scrollCoalesceTask?.cancel()
@@ -6173,33 +6081,25 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         let loc = recognizer.location(in: self)
         switch recognizer.state {
         case .began:
-            longPressStartTime = ProcessInfo.processInfo.systemUptime
             longPressStartPoint = loc
             longPressLastPoint = loc
             longPressDragging = false
-            longPressRightConfirmedHapticFired = false
-            OrbisHaptics.selectionChanged()
-            longPressRightArmTask?.cancel()
-            longPressRightArmTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(220))
-                guard !Task.isCancelled, let self, !self.longPressDragging, self.controlEnabled else { return }
-                self.longPressRightConfirmedHapticFired = true
-                OrbisHaptics.commit()
-            }
+            OrbisHaptics.commit()
         case .changed:
             let totalMove = hypot(loc.x - longPressStartPoint.x, loc.y - longPressStartPoint.y)
-            if !longPressDragging && totalMove >= 4.5 {
-                longPressRightArmTask?.cancel()
-                longPressRightArmTask = nil
+            if !longPressDragging && totalMove >= 12.0 {
                 longPressDragging = true
                 cursorView.dragging = true
+                OrbisHaptics.selectionChanged()
                 if !dragLocked {
                     switch pointerMode {
                     case .trackpad:
+                        onStageDirectTapNormY?(cursorNormY)
                         controller?.sendMouseDragEvent(action: "down", button: "left")
                     case .direct:
                         let contentPoint = viewPointToContentPoint(longPressStartPoint)
                         if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
+                            onStageDirectTapNormY?(norm.normY)
                             controller?.sendMouseDragEvent(action: "down", button: "left", normX: norm.normX, normY: norm.normY)
                         }
                     }
@@ -6228,8 +6128,6 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                 }
             }
         case .ended, .cancelled, .failed:
-            longPressRightArmTask?.cancel()
-            longPressRightArmTask = nil
             stopDirectEdgeAutoPan()
             if longPressDragging {
                 longPressDragging = false
@@ -6247,18 +6145,28 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                     }
                 }
             } else if recognizer.state == .ended {
-                let heldSeconds = ProcessInfo.processInfo.systemUptime - longPressStartTime
-                let button = heldSeconds >= 0.48 ? "right" : "left"
-                if button == "right" && !longPressRightConfirmedHapticFired {
-                    OrbisHaptics.commit()
+                if dragLocked {
+                    OrbisHaptics.selectionChanged()
+                    lastSingleTapTime = 0
+                    controller?.setDragLocked(false)
+                    return
                 }
-                longPressRightConfirmedHapticFired = false
+                let button: String
+                if let armed = armedMouseButton {
+                    onConsumeArmedMouseButton?()
+                    button = armed
+                } else {
+                    button = "right"
+                }
+                lastSingleTapTime = 0
                 switch pointerMode {
                 case .trackpad:
+                    onStageDirectTapNormY?(cursorNormY)
                     controller?.sendTrackpadClick(button: button)
                 case .direct:
-                    let contentPoint = viewPointToContentPoint(loc)
+                    let contentPoint = viewPointToContentPoint(longPressStartPoint)
                     guard let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) else { return }
+                    onStageDirectTapNormY?(norm.normY)
                     controller?.sendDirectTap(normX: norm.normX, normY: norm.normY, button: button)
                 }
             }

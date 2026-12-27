@@ -803,10 +803,11 @@ struct StageCoreTests {
         #expect(StageDockStore.load(hostId: "host-mac-1", defaults: defaults) == StageDockCustomState())
     }
 
-    @Test("Polar radial fan on [⌨] resolves portrait/landscape wedges, outer phone-paste arc, and dead-zone cancel")
-    func polarRadialFanHitTestingAndClamping() {
-        let dead = resolveStageRadialFanHit(dxPt: 0, dyPt: -20, isLandscape: false)
+    @Test("Tactile Porcelain radial dial on [⌨] resolves bounded sectors, clamped center, and strict outside cancel")
+    func polarRadialDialHitTestingAndClamping() {
+        let dead = resolveStageRadialFanHit(dxPt: 0, dyPt: -22, isLandscape: false)
         #expect(dead.inDeadZone)
+        #expect(!dead.isOutside)
         #expect(dead.action == nil)
 
         func polarHit(_ deg: CGFloat, _ radius: CGFloat, landscape: Bool) -> StageRadialFanHit {
@@ -818,31 +819,48 @@ struct StageCoreTests {
             )
         }
 
-        // Portrait upward 5 wedges
-        #expect(polarHit(-150, 75, landscape: false).action == .undo)
-        #expect(polarHit(-120, 75, landscape: false).action == .copySync)
-        #expect(polarHit(-90, 75, landscape: false).action == .paste)
-        #expect(polarHit(-60, 75, landscape: false).action == .rightClick)
-        #expect(polarHit(-30, 75, landscape: false).action == .middleClick)
-        #expect(polarHit(-90, 142, landscape: false).action == .pasteFromPhone)
+        // Portrait upward 5 inner wedges + outer 2nd-ring crown
+        #expect(polarHit(-150, 78, landscape: false).action == .undo)
+        #expect(polarHit(-120, 78, landscape: false).action == .copySync)
+        #expect(polarHit(-90, 78, landscape: false).action == .paste)
+        #expect(polarHit(-60, 78, landscape: false).action == .rightClick)
+        #expect(polarHit(-30, 78, landscape: false).action == .middleClick)
+        #expect(polarHit(-90, 150, landscape: false).action == .pasteFromPhone)
+
+        // Moving past outer arc strictly cancels (no ray-line extension!)
+        let pastUndo = polarHit(-150, 138, landscape: false)
+        #expect(pastUndo.action == nil)
+        #expect(pastUndo.isOutside)
+        let pastCrown = polarHit(-90, 188, landscape: false)
+        #expect(pastCrown.action == nil)
+        #expect(pastCrown.isOutside)
         #expect(polarHit(90, 80, landscape: false).action == nil)
 
-        // Landscape leftward 5 wedges (top-to-bottom)
-        #expect(polarHit(240, 75, landscape: true).action == .undo)
-        #expect(polarHit(210, 75, landscape: true).action == .copySync)
-        #expect(polarHit(180, 75, landscape: true).action == .paste)
-        #expect(polarHit(150, 75, landscape: true).action == .rightClick)
-        #expect(polarHit(120, 75, landscape: true).action == .middleClick)
-        #expect(polarHit(180, 145, landscape: true).action == .pasteFromPhone)
+        // Landscape leftward 5 wedges + outer crown + outside cancel
+        #expect(polarHit(240, 78, landscape: true).action == .undo)
+        #expect(polarHit(210, 78, landscape: true).action == .copySync)
+        #expect(polarHit(180, 78, landscape: true).action == .paste)
+        #expect(polarHit(150, 78, landscape: true).action == .rightClick)
+        #expect(polarHit(120, 78, landscape: true).action == .middleClick)
+        #expect(polarHit(180, 150, landscape: true).action == .pasteFromPhone)
+        #expect(polarHit(240, 138, landscape: true).action == nil)
+        #expect(polarHit(180, 188, landscape: true).action == nil)
         #expect(polarHit(0, 80, landscape: true).action == nil)
 
         let clamped = clampStageRadialFanCenter(
-            anchor: CGPoint(x: 268, y: 768),
+            anchor: CGPoint(x: 290, y: 768),
             viewportSize: CGSize(width: 360, height: 780),
             isLandscape: false
         )
-        #expect(abs(clamped.x - 224) < 0.01)
-        #expect(abs(clamped.y - 740) < 0.01)
+        #expect(abs(clamped.x - 220) < 0.01)
+        #expect(abs(clamped.y - 738) < 0.01)
+        let touchHit = resolveStageRadialFanTouchHit(
+            anchor: CGPoint(x: 290, y: 768),
+            fingerPoint: CGPoint(x: clamped.x, y: clamped.y - 78),
+            viewportSize: CGSize(width: 360, height: 780),
+            isLandscape: false
+        )
+        #expect(touchHit.action == .paste)
     }
 
     @Test("Desktop notifications feature negotiation, bidirectional Settings toggle sync, push delivery, and tap target")

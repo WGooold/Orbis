@@ -836,11 +836,12 @@ internal fun computeStageImePanY(
     return desiredShift.coerceIn(-maxUpwardShift, 0f)
 }
 
-// ── Polar Radial Shortcut Fan on [⌨] (Hold & Slide Gesture) ──
+// ── Tactile Porcelain Polar Radial Dial on [⌨] (Hold & Slide Point-in-Sector Gesture) ──
 
-internal const val STAGE_RADIAL_DEAD_ZONE_DP = 32f
-internal const val STAGE_RADIAL_INNER_MAX_DP = 124f
-internal const val STAGE_RADIAL_OUTER_MAX_DP = 166f
+internal const val STAGE_RADIAL_DEAD_ZONE_DP = 36f
+internal const val STAGE_RADIAL_INNER_MAX_DP = 122f
+internal const val STAGE_RADIAL_OUTER_MIN_DP = 126f
+internal const val STAGE_RADIAL_OUTER_MAX_DP = 174f
 internal const val STAGE_RADIAL_OUTER_CONE_HALF_DEG = 35f
 
 internal enum class StageRadialFanAction {
@@ -865,6 +866,7 @@ internal data class StageRadialSectorSpec(
 internal data class StageRadialFanHit(
     val action: StageRadialFanAction?,
     val inDeadZone: Boolean,
+    val isOutside: Boolean,
     val distanceDp: Float,
     val angleDeg: Float,
 )
@@ -892,7 +894,7 @@ internal fun stageRadialInnerSectors(isLandscape: Boolean): List<StageRadialSect
 }
 
 internal fun stageRadialOuterPasteSector(isLandscape: Boolean): StageRadialSectorSpec {
-    val r0 = STAGE_RADIAL_INNER_MAX_DP + 3f
+    val r0 = STAGE_RADIAL_OUTER_MIN_DP
     val r1 = STAGE_RADIAL_OUTER_MAX_DP
     val start = if (!isLandscape) -125f else 145f
     return StageRadialSectorSpec(
@@ -912,14 +914,41 @@ private fun normalizeStageSignedDeg(deg: Float): Float {
 }
 
 /**
- * Resolves a thumb displacement `(dxDp, dyDp)` from the `[⌨]` press origin into a polar fan hit.
+ * Clamps the visual center `(anchorXDp, anchorYDp)` of the radial dial inside `(viewportWidthDp, viewportHeightDp)`
+ * so outer porcelain wedges and Frosted Jade chassis never clip off narrow phone edges.
+ */
+internal fun clampStageRadialFanCenter(
+    anchorXDp: Float,
+    anchorYDp: Float,
+    viewportWidthDp: Float,
+    viewportHeightDp: Float,
+    isLandscape: Boolean,
+): Pair<Float, Float> {
+    if (viewportWidthDp <= 0f || viewportHeightDp <= 0f) {
+        return anchorXDp to anchorYDp
+    }
+    return if (!isLandscape) {
+        val minX = minOf(viewportWidthDp * 0.5f, 140f)
+        val maxX = maxOf(viewportWidthDp * 0.5f, viewportWidthDp - 140f)
+        val minY = minOf(viewportHeightDp * 0.5f, 192f)
+        val maxY = maxOf(viewportHeightDp * 0.5f, viewportHeightDp - 42f)
+        anchorXDp.coerceIn(minX, maxX) to anchorYDp.coerceIn(minY, maxY)
+    } else {
+        val minX = minOf(viewportWidthDp * 0.5f, 192f)
+        val maxX = maxOf(viewportWidthDp * 0.5f, viewportWidthDp - 42f)
+        val minY = minOf(viewportHeightDp * 0.5f, 140f)
+        val maxY = maxOf(viewportHeightDp * 0.5f, viewportHeightDp - 140f)
+        anchorXDp.coerceIn(minX, maxX) to anchorYDp.coerceIn(minY, maxY)
+    }
+}
+
+/**
+ * Strict bounded point-in-sector hit-test relative to the clamped visual dial center `(dxDp, dyDp)`.
  *
- * - Inside `32dp`: `inDeadZone = true`, `action = null` (release to cancel).
- * - Portrait (`!isLandscape`): 5 wedges (`30°` each = `150°`) centered straight up (`-90°`),
- *   ordered left-to-right (`Undo`, `CopySync`, `Paste`, `RightClick`, `MiddleClick`).
- * - Landscape (`isLandscape`): 5 wedges (`30°` each = `150°`) centered straight left (`180°`),
- *   ordered top-to-bottom (`Undo`, `CopySync`, `Paste`, `RightClick`, `MiddleClick`).
- * - Dragging past `124dp` inside the middle `±35°` paste cone promotes to `PasteFromPhone`.
+ * - Inside center well (`< 36dp`): `inDeadZone = true`, `action = null` (cancel).
+ * - Outside angular span (`|slotOffsetDeg| > 75°`): `isOutside = true`, `action = null` (cancel).
+ * - Beyond outer boundary (`> 122dp` outside `±35°`, or `> 174dp` inside `±35°`):
+ *   `isOutside = true`, `action = null` (cancel — NO infinite ray-line projection!).
  */
 internal fun resolveStageRadialFanHit(
     dxDp: Float,
@@ -927,7 +956,13 @@ internal fun resolveStageRadialFanHit(
     isLandscape: Boolean,
 ): StageRadialFanHit {
     if (!dxDp.isFinite() || !dyDp.isFinite()) {
-        return StageRadialFanHit(action = null, inDeadZone = true, distanceDp = 0f, angleDeg = 0f)
+        return StageRadialFanHit(
+            action = null,
+            inDeadZone = true,
+            isOutside = false,
+            distanceDp = 0f,
+            angleDeg = 0f,
+        )
     }
     val dist = kotlin.math.hypot(dxDp, dyDp)
     val rawDeg = Math.toDegrees(kotlin.math.atan2(dyDp.toDouble(), dxDp.toDouble())).toFloat()
@@ -935,6 +970,7 @@ internal fun resolveStageRadialFanHit(
         return StageRadialFanHit(
             action = null,
             inDeadZone = true,
+            isOutside = false,
             distanceDp = dist,
             angleDeg = rawDeg,
         )
@@ -944,20 +980,40 @@ internal fun resolveStageRadialFanHit(
     } else {
         normalizeStageSignedDeg(180f - rawDeg)
     }
-    if (kotlin.math.abs(slotOffsetDeg) > 83f) {
+    if (kotlin.math.abs(slotOffsetDeg) > 75f) {
         return StageRadialFanHit(
             action = null,
             inDeadZone = false,
+            isOutside = true,
             distanceDp = dist,
             angleDeg = rawDeg,
         )
     }
-    if (dist >= STAGE_RADIAL_INNER_MAX_DP &&
-        kotlin.math.abs(slotOffsetDeg) <= STAGE_RADIAL_OUTER_CONE_HALF_DEG
-    ) {
+    val inOuterCone = kotlin.math.abs(slotOffsetDeg) <= STAGE_RADIAL_OUTER_CONE_HALF_DEG
+    val seamMidDp = (STAGE_RADIAL_INNER_MAX_DP + STAGE_RADIAL_OUTER_MIN_DP) * 0.5f
+    if (inOuterCone && dist > seamMidDp) {
+        if (dist > STAGE_RADIAL_OUTER_MAX_DP) {
+            return StageRadialFanHit(
+                action = null,
+                inDeadZone = false,
+                isOutside = true,
+                distanceDp = dist,
+                angleDeg = rawDeg,
+            )
+        }
         return StageRadialFanHit(
             action = StageRadialFanAction.PasteFromPhone,
             inDeadZone = false,
+            isOutside = false,
+            distanceDp = dist,
+            angleDeg = rawDeg,
+        )
+    }
+    if (dist > STAGE_RADIAL_INNER_MAX_DP) {
+        return StageRadialFanHit(
+            action = null,
+            inDeadZone = false,
+            isOutside = true,
             distanceDp = dist,
             angleDeg = rawDeg,
         )
@@ -974,37 +1030,34 @@ internal fun resolveStageRadialFanHit(
     return StageRadialFanHit(
         action = action,
         inDeadZone = false,
+        isOutside = false,
         distanceDp = dist,
         angleDeg = rawDeg,
     )
 }
 
 /**
- * Clamps the visual center `(anchorXDp, anchorYDp)` of the radial fan inside `(viewportWidthDp, viewportHeightDp)`
- * so outer wedges and labels never clip off narrow phone edges.
+ * Resolves a live workspace-coordinate touch point `(fingerXDp, fingerYDp)` against the clamped visual dial center.
  */
-internal fun clampStageRadialFanCenter(
+internal fun resolveStageRadialFanTouchHit(
     anchorXDp: Float,
     anchorYDp: Float,
+    fingerXDp: Float,
+    fingerYDp: Float,
     viewportWidthDp: Float,
     viewportHeightDp: Float,
     isLandscape: Boolean,
-): Pair<Float, Float> {
-    if (viewportWidthDp <= 0f || viewportHeightDp <= 0f) {
-        return anchorXDp to anchorYDp
-    }
-    return if (!isLandscape) {
-        val minX = minOf(viewportWidthDp * 0.5f, 136f)
-        val maxX = maxOf(viewportWidthDp * 0.5f, viewportWidthDp - 136f)
-        val minY = minOf(viewportHeightDp * 0.5f, 184f)
-        val maxY = maxOf(viewportHeightDp * 0.5f, viewportHeightDp - 40f)
-        anchorXDp.coerceIn(minX, maxX) to anchorYDp.coerceIn(minY, maxY)
-    } else {
-        val minX = minOf(viewportWidthDp * 0.5f, 184f)
-        val maxX = maxOf(viewportWidthDp * 0.5f, viewportWidthDp - 40f)
-        val minY = minOf(viewportHeightDp * 0.5f, 136f)
-        val maxY = maxOf(viewportHeightDp * 0.5f, viewportHeightDp - 136f)
-        anchorXDp.coerceIn(minX, maxX) to anchorYDp.coerceIn(minY, maxY)
-    }
+): StageRadialFanHit {
+    val (cx, cy) = clampStageRadialFanCenter(
+        anchorXDp = anchorXDp,
+        anchorYDp = anchorYDp,
+        viewportWidthDp = viewportWidthDp,
+        viewportHeightDp = viewportHeightDp,
+        isLandscape = isLandscape,
+    )
+    return resolveStageRadialFanHit(
+        dxDp = fingerXDp - cx,
+        dyDp = fingerYDp - cy,
+        isLandscape = isLandscape,
+    )
 }
-

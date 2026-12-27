@@ -2953,6 +2953,7 @@ private final class InputInjector: @unchecked Sendable {
     private let lock = NSRecursiveLock()
     private var heldButtons: Set<String> = []
     private var heldKeys: Set<CGKeyCode> = []
+    private var lastPointerLocation: CGPoint? = nil
     private var lastInjectedAtMs: UInt64 = 0
     private var lastBackgroundPid: pid_t = 0
     private var leaseGeneration: UInt64 = 0
@@ -3260,6 +3261,15 @@ private final class InputInjector: @unchecked Sendable {
         if clickState > 0 {
             event.setIntegerValueField(.mouseEventClickState, value: clickState)
         }
+        if targetPid == nil {
+            if let prev = lastPointerLocation {
+                let dx = Int64((point.x - prev.x).rounded())
+                let dy = Int64((point.y - prev.y).rounded())
+                event.setIntegerValueField(.mouseEventDeltaX, value: dx)
+                event.setIntegerValueField(.mouseEventDeltaY, value: dy)
+            }
+            lastPointerLocation = point
+        }
         if let pid = targetPid, pid > 0 {
             event.postToPid(pid)
         } else {
@@ -3319,6 +3329,7 @@ private final class InputInjector: @unchecked Sendable {
                 StageRuntime.shared.recordSyntheticCursorWarp()
                 CGWarpMouseCursorPosition(pt)
                 CGAssociateMouseAndMouseCursorPosition(1)
+                lastPointerLocation = pt
                 postMouseEvent(source: source, type: .mouseMoved, point: pt, button: .left, clickState: 0, flags: flags)
                 usleep(4_000)
                 StageInput.shared.ensureTargetActiveFastIfNeeded(target: stageTarget)
@@ -3340,16 +3351,26 @@ private final class InputInjector: @unchecked Sendable {
                 return .success(true)
             }
             let moveType: CGEventType
+            let moveBtn: CGMouseButton
+            let moveClickState: Int64
             if heldButtons.contains("left") {
                 moveType = .leftMouseDragged
+                moveBtn = .left
+                moveClickState = 1
             } else if heldButtons.contains("right") {
                 moveType = .rightMouseDragged
+                moveBtn = .right
+                moveClickState = 1
             } else if heldButtons.contains("middle") {
                 moveType = .otherMouseDragged
+                moveBtn = .center
+                moveClickState = 1
             } else {
                 moveType = .mouseMoved
+                moveBtn = btn
+                moveClickState = 0
             }
-            postMouseEvent(source: source, type: moveType, point: pt, button: btn, clickState: 0, flags: flags)
+            postMouseEvent(source: source, type: moveType, point: pt, button: moveBtn, clickState: moveClickState, flags: flags)
             return .success(true)
         case "down":
             if !isBackground {

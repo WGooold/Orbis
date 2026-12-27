@@ -241,11 +241,11 @@ struct StageWorkspaceView: View {
     @State private var localActionToastTask: Task<Void, Never>? = nil
     @State private var radialFanOpen = false
     @State private var radialAnchorPt: CGPoint = .zero
-    @State private var radialDragDelta: CGSize = .zero
-    @State private var radialEverLeftDeadZone = false
+    @State private var radialEverEngaged = false
     @State private var radialHit = StageRadialFanHit(
         action: nil,
         inDeadZone: true,
+        isOutside: false,
         distancePt: 0,
         angleDeg: 0
     )
@@ -464,7 +464,7 @@ struct StageWorkspaceView: View {
                         .ignoresSafeArea(.container, edges: isLandscape ? .all : .horizontal)
 
                         if !isLandscape {
-                            portraitBottomBar(p: p)
+                            portraitBottomBar(p: p, viewportSize: geo.size)
                                 .padding(.horizontal, 12)
                                 .padding(.top, 8)
                                 .padding(.bottom, max(6, geo.safeAreaInsets.bottom > 0 ? 4 : 8))
@@ -475,7 +475,7 @@ struct StageWorkspaceView: View {
                     }
 
                     if isLandscape && !keyboardActive && launcherState == .closed {
-                        landscapeRightRailOverlay(p: p, isLandscape: isLandscape)
+                        landscapeRightRailOverlay(p: p, isLandscape: isLandscape, viewportSize: geo.size)
                     }
 
                     // Single-shot armed Right / Middle click banner (DirectTouch precision override)
@@ -562,9 +562,8 @@ struct StageWorkspaceView: View {
                             palette: p,
                             center: clampedCenter,
                             viewportSize: geo.size,
-                            dragDelta: radialDragDelta,
                             hit: radialHit,
-                            everLeftDeadZone: radialEverLeftDeadZone,
+                            everEngaged: radialEverEngaged,
                             isLandscape: isLandscape,
                             isMacHost: isMacHost
                         )
@@ -659,12 +658,14 @@ struct StageWorkspaceView: View {
                     if !enabled {
                         armedMouseButton = nil
                         radialFanOpen = false
+                        radialEverEngaged = false
                     }
                 }
                 .onChange(of: isForegroundVisible) { _, visible in
                     if !visible {
                         armedMouseButton = nil
                         radialFanOpen = false
+                        radialEverEngaged = false
                     }
                 }
             }
@@ -828,7 +829,7 @@ struct StageWorkspaceView: View {
 
     // MARK: - Portrait Bottom Floating Frosted Jade Bar
 
-    private func portraitBottomBar(p: OrbisPalette) -> some View {
+    private func portraitBottomBar(p: OrbisPalette, viewportSize: CGSize) -> some View {
         let hasSplit = desktop.hasStageSecondaryWindow
         let discSize: CGFloat = hasSplit ? 34 : 36
         let itemSpacing: CGFloat = hasSplit ? 5 : 7
@@ -910,8 +911,13 @@ struct StageWorkspaceView: View {
                     menuSheetOpen = true
                 }
 
-                stageKeyboardRadialButton(p: p, size: discSize, isLandscape: false)
-                    .accessibilityIdentifier("stage-bottom-keyboard")
+                stageKeyboardRadialButton(
+                    p: p,
+                    size: discSize,
+                    isLandscape: false,
+                    viewportSize: viewportSize
+                )
+                .accessibilityIdentifier("stage-bottom-keyboard")
 
                 OrbisMenuButton(
                     accessibilityLabel: L10n.tr("输入图片或文件"),
@@ -1058,7 +1064,12 @@ struct StageWorkspaceView: View {
         .accessibilityAddTraits(.isSelected)
     }
 
-    private func stageKeyboardRadialButton(p: OrbisPalette, size: CGFloat, isLandscape: Bool) -> some View {
+    private func stageKeyboardRadialButton(
+        p: OrbisPalette,
+        size: CGFloat,
+        isLandscape: Bool,
+        viewportSize: CGSize
+    ) -> some View {
         StageKeyboardRadialGestureView(
             active: !isLandscape && keyboardActive,
             disabled: !desktop.controlEnabled,
@@ -1067,19 +1078,32 @@ struct StageWorkspaceView: View {
                 OrbisHaptics.selectionChanged()
                 keyboardFocused.toggle()
             },
-            onFanOpen: { center in
+            onFanOpen: { center, fingerPt in
                 radialAnchorPt = center
-                radialDragDelta = .zero
-                radialEverLeftDeadZone = false
-                radialHit = StageRadialFanHit(action: nil, inDeadZone: true, distancePt: 0, angleDeg: 0)
+                let initialHit = resolveStageRadialFanTouchHit(
+                    anchor: center,
+                    fingerPoint: fingerPt,
+                    viewportSize: viewportSize,
+                    isLandscape: isLandscape
+                )
+                radialEverEngaged = initialHit.action != nil || !initialHit.inDeadZone
+                radialHit = initialHit
                 radialFanOpen = true
-                OrbisHaptics.selectionChanged()
+                if initialHit.action == .pasteFromPhone {
+                    OrbisHaptics.commit()
+                } else {
+                    OrbisHaptics.selectionChanged()
+                }
             },
-            onFanDrag: { dx, dy in
-                radialDragDelta = CGSize(width: dx, height: dy)
-                let nextHit = resolveStageRadialFanHit(dxPt: dx, dyPt: dy, isLandscape: isLandscape)
-                if !nextHit.inDeadZone {
-                    radialEverLeftDeadZone = true
+            onFanDrag: { fingerPt in
+                let nextHit = resolveStageRadialFanTouchHit(
+                    anchor: radialAnchorPt,
+                    fingerPoint: fingerPt,
+                    viewportSize: viewportSize,
+                    isLandscape: isLandscape
+                )
+                if nextHit.action != nil || !nextHit.inDeadZone {
+                    radialEverEngaged = true
                 }
                 if nextHit.action != radialHit.action {
                     if nextHit.action == .pasteFromPhone {
@@ -1090,24 +1114,33 @@ struct StageWorkspaceView: View {
                 }
                 radialHit = nextHit
             },
-            onFanRelease: { dx, dy in
-                let finalHit = resolveStageRadialFanHit(dxPt: dx, dyPt: dy, isLandscape: isLandscape)
+            onFanRelease: { fingerPt in
+                let finalHit = resolveStageRadialFanTouchHit(
+                    anchor: radialAnchorPt,
+                    fingerPoint: fingerPt,
+                    viewportSize: viewportSize,
+                    isLandscape: isLandscape
+                )
                 radialFanOpen = false
-                radialEverLeftDeadZone = false
+                radialEverEngaged = false
                 if let action = finalHit.action {
                     triggerRadialFanAction(action)
                 }
             },
             onFanCancel: {
                 radialFanOpen = false
-                radialEverLeftDeadZone = false
+                radialEverEngaged = false
             }
         )
     }
 
     // MARK: - Landscape Compact Right Vertical Frosted Jade Rail
 
-    private func landscapeRightRailOverlay(p: OrbisPalette, isLandscape: Bool) -> some View {
+    private func landscapeRightRailOverlay(
+        p: OrbisPalette,
+        isLandscape: Bool,
+        viewportSize: CGSize
+    ) -> some View {
         HStack {
             Spacer()
             if landscapeRailHidden {
@@ -1138,8 +1171,13 @@ struct StageWorkspaceView: View {
                         desktop.requestStageMenuList()
                         menuSheetOpen = true
                     }
-                    stageKeyboardRadialButton(p: p, size: 34, isLandscape: isLandscape)
-                        .accessibilityIdentifier("stage-rail-keyboard")
+                    stageKeyboardRadialButton(
+                        p: p,
+                        size: 34,
+                        isLandscape: isLandscape,
+                        viewportSize: viewportSize
+                    )
+                    .accessibilityIdentifier("stage-rail-keyboard")
                     OrbisMenuButton(
                         accessibilityLabel: L10n.tr("输入图片或文件"),
                         items: fileInputMenuItems
@@ -2095,9 +2133,9 @@ private struct StageKeyboardRadialGestureView: View {
     let disabled: Bool
     let size: CGFloat
     let onShortTap: () -> Void
-    let onFanOpen: (CGPoint) -> Void
-    let onFanDrag: (CGFloat, CGFloat) -> Void
-    let onFanRelease: (CGFloat, CGFloat) -> Void
+    let onFanOpen: (CGPoint, CGPoint) -> Void
+    let onFanDrag: (CGPoint) -> Void
+    let onFanRelease: (CGPoint) -> Void
     let onFanCancel: () -> Void
 
     @GestureState private var gestureLive = false
@@ -2105,106 +2143,132 @@ private struct StageKeyboardRadialGestureView: View {
     @State private var fanOpened = false
     @State private var pressStartTime: TimeInterval = 0
     @State private var anchorCenter: CGPoint = .zero
+    @State private var lastFingerPt: CGPoint = .zero
     @State private var holdOpenTask: Task<Void, Never>?
 
     var body: some View {
         let p = stagePorcelainPalette(scheme)
         let engaged = !disabled && (active || isPressing)
 
-        Image(systemName: "keyboard")
-            .font(.system(size: size >= 36 ? 14.5 : 14, weight: .semibold))
-            .foregroundStyle(disabled ? p.faint : (engaged ? p.accent : p.secondary))
-            .frame(width: size, height: size)
-            .stagePorcelainSurface(Circle(), palette: p, inset: engaged, intensity: disabled ? 0 : 0.42)
-            .scaleEffect(isPressing && !disabled && !reduced ? 0.94 : 1.0)
-            .animation(
-                reduced ? nil : (isPressing ? InteractionMotion.glyphPress : InteractionMotion.glyphRelease),
-                value: isPressing
+        // Outer unscaled container owns GeometryReader + workspace-coordinate DragGesture
+        // so press scale (0.94) never distorts anchorCenter or touch hit-testing.
+        ZStack {
+            Image(systemName: "keyboard")
+                .font(.system(size: size >= 36 ? 14.5 : 14, weight: .semibold))
+                .foregroundStyle(disabled ? p.faint : (engaged ? p.accent : p.secondary))
+                .frame(width: size, height: size)
+                .stagePorcelainSurface(
+                    Circle(),
+                    palette: p,
+                    inset: engaged,
+                    intensity: disabled ? 0 : 0.42
+                )
+                .scaleEffect(isPressing && !disabled && !reduced ? 0.94 : 1.0)
+                .animation(
+                    reduced ? nil : (isPressing ? InteractionMotion.glyphPress : InteractionMotion.glyphRelease),
+                    value: isPressing
+                )
+        }
+        .frame(width: size, height: size)
+        .background(
+            GeometryReader { btnGeo in
+                let frame = btnGeo.frame(in: .named(stageWorkspaceCoordSpaceName))
+                let mid = CGPoint(x: frame.midX, y: frame.midY)
+                Color.clear
+                    .onAppear { anchorCenter = mid }
+                    .onChange(of: mid) { _, next in anchorCenter = next }
+            }
+        )
+        .contentShape(Circle())
+        .highPriorityGesture(
+            DragGesture(
+                minimumDistance: 0,
+                coordinateSpace: .named(stageWorkspaceCoordSpaceName)
             )
-            .background(
-                GeometryReader { btnGeo in
-                    let frame = btnGeo.frame(in: .named(stageWorkspaceCoordSpaceName))
-                    let mid = CGPoint(x: frame.midX, y: frame.midY)
-                    Color.clear
-                        .onAppear { anchorCenter = mid }
-                        .onChange(of: mid) { _, next in anchorCenter = next }
-                }
-            )
-            .contentShape(Circle())
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 0)
-                    .updating($gestureLive) { _, state, _ in
-                        state = true
+            .updating($gestureLive) { _, state, _ in
+                state = true
+            }
+            .onChanged { value in
+                guard !disabled else { return }
+                let fingerPt = value.location
+                lastFingerPt = fingerPt
+                let dx = value.translation.width
+                let dy = value.translation.height
+                if !isPressing {
+                    isPressing = true
+                    fanOpened = false
+                    pressStartTime = ProcessInfo.processInfo.systemUptime
+                    let capturedAnchor = anchorCenter
+                    holdOpenTask?.cancel()
+                    holdOpenTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(165))
+                        guard !Task.isCancelled, isPressing, !fanOpened else { return }
+                        fanOpened = true
+                        onFanOpen(capturedAnchor, lastFingerPt)
                     }
-                    .onChanged { value in
-                        guard !disabled else { return }
-                        let dx = value.translation.width
-                        let dy = value.translation.height
-                        if !isPressing {
-                            isPressing = true
-                            fanOpened = false
-                            pressStartTime = ProcessInfo.processInfo.systemUptime
-                            let capturedAnchor = anchorCenter
-                            holdOpenTask?.cancel()
-                            holdOpenTask = Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(165))
-                                guard !Task.isCancelled, isPressing, !fanOpened else { return }
-                                fanOpened = true
-                                onFanOpen(capturedAnchor)
-                            }
-                        } else {
-                            let dist = hypot(dx, dy)
-                            if !fanOpened && dist >= 12 {
-                                holdOpenTask?.cancel()
-                                holdOpenTask = nil
-                                fanOpened = true
-                                onFanOpen(anchorCenter)
-                            }
-                            if fanOpened {
-                                onFanDrag(dx, dy)
-                            }
-                        }
-                    }
-                    .onEnded { value in
+                } else {
+                    let dist = hypot(dx, dy)
+                    if !fanOpened && dist >= 12 {
                         holdOpenTask?.cancel()
                         holdOpenTask = nil
-                        guard isPressing else { return }
-                        let wasOpen = fanOpened
-                        let elapsed = ProcessInfo.processInfo.systemUptime - pressStartTime
-                        isPressing = false
-                        fanOpened = false
-                        if wasOpen {
-                            onFanRelease(value.translation.width, value.translation.height)
-                        } else if elapsed < 0.30 {
-                            onShortTap()
-                        }
-                    }
-            )
-            .onChange(of: gestureLive) { _, live in
-                if !live && isPressing {
-                    holdOpenTask?.cancel()
-                    holdOpenTask = nil
-                    let wasOpen = fanOpened
-                    isPressing = false
-                    fanOpened = false
-                    if wasOpen {
-                        onFanCancel()
+                        fanOpened = true
+                        onFanOpen(anchorCenter, fingerPt)
+                    } else if fanOpened {
+                        onFanDrag(fingerPt)
                     }
                 }
             }
-            .onDisappear {
+            .onEnded { value in
                 holdOpenTask?.cancel()
                 holdOpenTask = nil
-                if isPressing {
-                    let wasOpen = fanOpened
-                    isPressing = false
-                    fanOpened = false
-                    if wasOpen {
-                        onFanCancel()
-                    }
+                guard isPressing else { return }
+                let wasOpen = fanOpened
+                let elapsed = ProcessInfo.processInfo.systemUptime - pressStartTime
+                isPressing = false
+                fanOpened = false
+                if wasOpen {
+                    onFanRelease(value.location)
+                } else if elapsed < 0.30 {
+                    onShortTap()
                 }
             }
-            .accessibilityLabel(L10n.tr("键盘"))
+        )
+        .onChange(of: gestureLive) { _, live in
+            if !live && isPressing {
+                holdOpenTask?.cancel()
+                holdOpenTask = nil
+                let wasOpen = fanOpened
+                isPressing = false
+                fanOpened = false
+                if wasOpen {
+                    onFanCancel()
+                }
+            }
+        }
+        .onDisappear {
+            holdOpenTask?.cancel()
+            holdOpenTask = nil
+            if isPressing {
+                let wasOpen = fanOpened
+                isPressing = false
+                fanOpened = false
+                if wasOpen {
+                    onFanCancel()
+                }
+            }
+        }
+        .accessibilityLabel(L10n.tr("键盘"))
+    }
+}
+
+private func stageRadialActionSymbol(_ action: StageRadialFanAction) -> String {
+    switch action {
+    case .undo: return "arrow.uturn.backward"
+    case .copySync: return "doc.on.doc"
+    case .paste: return "doc.on.clipboard"
+    case .pasteFromPhone: return "arrow.up.doc.on.clipboard"
+    case .rightClick: return "computermouse"
+    case .middleClick: return "circle.grid.cross"
     }
 }
 
@@ -2234,34 +2298,155 @@ private func stageRadialActionBadge(
     }
 }
 
-private struct StageAnnularWedgeShape: Shape {
+private func buildStageRoundedAnnularSectorPath(
+    center: CGPoint,
+    innerRadius: CGFloat,
+    outerRadius: CGFloat,
+    startDeg: CGFloat,
+    sweepDeg: CGFloat,
+    cornerRadius: CGFloat
+) -> Path {
+    let rIn = max(1, innerRadius)
+    let rOut = max(rIn + 2, outerRadius)
+    let sw = max(2, sweepDeg)
+    let s0 = Double(startDeg)
+    let s1 = Double(startDeg + sw)
+    let swRad = Double(sw) * Double.pi / 180.0
+    let maxCorner = max(0, min(Double(rOut - rIn) * 0.28, Double(rIn) * swRad * 0.28))
+    let rc = min(Double(max(0, cornerRadius)), maxCorner)
+    if rc < 0.8 {
+        var path = Path()
+        path.addArc(
+            center: center,
+            radius: rOut,
+            startAngle: .degrees(s0),
+            endAngle: .degrees(s1),
+            clockwise: false
+        )
+        path.addArc(
+            center: center,
+            radius: rIn,
+            startAngle: .degrees(s1),
+            endAngle: .degrees(s0),
+            clockwise: true
+        )
+        path.closeSubpath()
+        return path
+    }
+
+    let dOutRad = asin(min(0.95, max(-0.95, rc / (Double(rOut) - rc))))
+    let dInRad = asin(min(0.95, max(-0.95, rc / (Double(rIn) + rc))))
+    let dOutDeg = dOutRad * 180.0 / Double.pi
+    let dInDeg = dInRad * 180.0 / Double.pi
+    let rcCG = CGFloat(rc)
+
+    func arcCenter(_ radius: CGFloat, _ deg: Double) -> CGPoint {
+        let rad = deg * Double.pi / 180.0
+        return CGPoint(
+            x: center.x + CGFloat(cos(rad)) * radius,
+            y: center.y + CGFloat(sin(rad)) * radius
+        )
+    }
+
+    var path = Path()
+    path.addArc(
+        center: arcCenter(rOut - rcCG, s0 + dOutDeg),
+        radius: rcCG,
+        startAngle: .degrees(s0 - 90.0),
+        endAngle: .degrees(s0 + dOutDeg),
+        clockwise: false
+    )
+    path.addArc(
+        center: center,
+        radius: rOut,
+        startAngle: .degrees(s0 + dOutDeg),
+        endAngle: .degrees(s1 - dOutDeg),
+        clockwise: false
+    )
+    path.addArc(
+        center: arcCenter(rOut - rcCG, s1 - dOutDeg),
+        radius: rcCG,
+        startAngle: .degrees(s1 - dOutDeg),
+        endAngle: .degrees(s1 + 90.0),
+        clockwise: false
+    )
+    path.addArc(
+        center: arcCenter(rIn + rcCG, s1 - dInDeg),
+        radius: rcCG,
+        startAngle: .degrees(s1 + 90.0),
+        endAngle: .degrees(s1 - dInDeg + 180.0),
+        clockwise: false
+    )
+    path.addArc(
+        center: center,
+        radius: rIn,
+        startAngle: .degrees(s1 - dInDeg),
+        endAngle: .degrees(s0 + dInDeg),
+        clockwise: true
+    )
+    path.addArc(
+        center: arcCenter(rIn + rcCG, s0 + dInDeg),
+        radius: rcCG,
+        startAngle: .degrees(s0 + dInDeg + 180.0),
+        endAngle: .degrees(s0 + 270.0),
+        clockwise: false
+    )
+    path.closeSubpath()
+    return path
+}
+
+private struct StageRoundedAnnularWedgeShape: Shape {
     let center: CGPoint
     let innerRadius: CGFloat
     let outerRadius: CGFloat
     let startDeg: CGFloat
     let sweepDeg: CGFloat
+    var gapDeg: CGFloat = 3.2
+    var cornerRadius: CGFloat = 7.5
 
     func path(in _: CGRect) -> Path {
-        let gapDeg: CGFloat = 1.6
-        let sDeg = Double(startDeg + gapDeg * 0.5)
-        let eDeg = Double(startDeg + max(1, sweepDeg - gapDeg * 0.5))
-        var path = Path()
-        path.addArc(
+        buildStageRoundedAnnularSectorPath(
             center: center,
-            radius: outerRadius,
-            startAngle: .degrees(sDeg),
-            endAngle: .degrees(eDeg),
-            clockwise: false
+            innerRadius: innerRadius,
+            outerRadius: outerRadius,
+            startDeg: startDeg + gapDeg * 0.5,
+            sweepDeg: max(2, sweepDeg - gapDeg),
+            cornerRadius: cornerRadius
         )
-        path.addArc(
+    }
+}
+
+private struct StageRadialDialChassisShape: Shape {
+    let center: CGPoint
+    let isLandscape: Bool
+
+    func path(in _: CGRect) -> Path {
+        let hubR: CGFloat = 35
+        let hubRect = CGRect(
+            x: center.x - hubR,
+            y: center.y - hubR,
+            width: hubR * 2,
+            height: hubR * 2
+        )
+        let hubCG = CGPath(ellipseIn: hubRect, transform: nil)
+        let fanBed = buildStageRoundedAnnularSectorPath(
             center: center,
-            radius: innerRadius,
-            startAngle: .degrees(eDeg),
-            endAngle: .degrees(sDeg),
-            clockwise: true
-        )
-        path.closeSubpath()
-        return path
+            innerRadius: 24,
+            outerRadius: stageRadialInnerMaxPt + 7,
+            startDeg: isLandscape ? 100 : -170,
+            sweepDeg: 160,
+            cornerRadius: 14
+        ).cgPath
+        let crownBed = buildStageRoundedAnnularSectorPath(
+            center: center,
+            innerRadius: stageRadialInnerMaxPt - 8,
+            outerRadius: stageRadialOuterMaxPt + 7,
+            startDeg: isLandscape ? 141 : -129,
+            sweepDeg: 78,
+            cornerRadius: 14
+        ).cgPath
+        let unioned = hubCG.union(fanBed).union(crownBed)
+        return Path(unioned)
     }
 }
 
@@ -2270,22 +2455,110 @@ private struct StageKeyboardRadialFanOverlay: View {
     let palette: OrbisPalette
     let center: CGPoint
     let viewportSize: CGSize
-    let dragDelta: CGSize
     let hit: StageRadialFanHit
-    let everLeftDeadZone: Bool
+    let everEngaged: Bool
     let isLandscape: Bool
     let isMacHost: Bool
 
     @State private var bloomed = false
 
     @ViewBuilder
-    private func porcelainWedgeView(
-        shape: StageAnnularWedgeShape,
-        selected: Bool,
-        idleAlpha: Double,
-        emphasized: Bool = false
+    private func porcelainSectorKeycapView(
+        shape: StageRoundedAnnularWedgeShape,
+        selected: Bool
     ) -> some View {
-        let glazeRim = LinearGradient(
+        let raisedDepth: CGFloat = 0.52
+        let pressedDepth: CGFloat = 0.56
+        let raisedOffset = 3.6 * raisedDepth
+        let raisedRadius = 4.0 * raisedDepth
+        let pressedOffset = 3.6 * pressedDepth
+        let pressedRadius = 4.2 * pressedDepth
+
+        if selected {
+            // ADR-0125 Tactile Porcelain Pressed state: real dual inner recess shadows on palette.base,
+            // ZERO colored blue fill and ZERO neon accent border ("一块底板与「彩色只上墨」").
+            shape
+                .fill(
+                    palette.base
+                        .shadow(.inner(
+                            color: palette.shadow.opacity(min(1, palette.shadeOpacity * Double(pressedDepth))),
+                            radius: pressedRadius,
+                            x: pressedOffset,
+                            y: pressedOffset
+                        ))
+                        .shadow(.inner(
+                            color: palette.light.opacity(min(1, palette.highlightOpacity * Double(pressedDepth))),
+                            radius: pressedRadius,
+                            x: -pressedOffset,
+                            y: -pressedOffset
+                        ))
+                )
+                .overlay {
+                    shape.stroke(
+                        palette.outline.opacity(palette.dark ? 0.36 : 0.46),
+                        lineWidth: 0.65
+                    )
+                }
+        } else {
+            // ADR-0125 Tactile Porcelain Raised state: dual outer light/dark shadows + 135° glaze rim.
+            shape
+                .fill(palette.base)
+                .overlay {
+                    shape.stroke(
+                        LinearGradient(
+                            stops: [
+                                .init(
+                                    color: palette.light.opacity(
+                                        VitalityGeometry.specularRimOpacity
+                                            * palette.highlightOpacity
+                                            * Double(raisedDepth)
+                                    ),
+                                    location: 0.0
+                                ),
+                                .init(
+                                    color: palette.light.opacity(
+                                        0.18 * palette.highlightOpacity * Double(raisedDepth)
+                                    ),
+                                    location: 0.42
+                                ),
+                                .init(color: .clear, location: 0.64),
+                                .init(
+                                    color: palette.shadow.opacity(
+                                        0.22 * palette.shadeOpacity * Double(raisedDepth)
+                                    ),
+                                    location: 1.0
+                                ),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.85
+                    )
+                }
+                .shadow(
+                    color: palette.shadow.opacity(min(1, palette.shadeOpacity * Double(raisedDepth))),
+                    radius: raisedRadius,
+                    x: raisedOffset,
+                    y: raisedOffset
+                )
+                .shadow(
+                    color: palette.light.opacity(min(1, palette.highlightOpacity * Double(raisedDepth))),
+                    radius: raisedRadius,
+                    x: -raisedOffset,
+                    y: -raisedOffset
+                )
+        }
+    }
+
+    var body: some View {
+        let innerSectors = stageRadialInnerSectors(isLandscape: isLandscape)
+        let outerSector = stageRadialOuterPasteSector(isLandscape: isLandscape)
+        let frostAlpha = palette.dark
+            ? VitalityGeometry.frostedDarkOpacity
+            : VitalityGeometry.frostedLightOpacity
+        let outerSelected = hit.action == .pasteFromPhone
+        let chassisShape = StageRadialDialChassisShape(center: center, isLandscape: isLandscape)
+        let chassisRim = LinearGradient(
             stops: [
                 .init(color: palette.light.opacity(palette.dark ? 0.48 : 0.78), location: 0.0),
                 .init(color: palette.outline.opacity(0.42), location: 0.52),
@@ -2294,162 +2567,121 @@ private struct StageKeyboardRadialFanOverlay: View {
             startPoint: .topLeading,
             endPoint: .bottomTrailing
         )
-        let recessedBevel = LinearGradient(
-            stops: [
-                .init(color: palette.shadow.opacity(palette.dark ? 0.38 : 0.18), location: 0.0),
-                .init(color: .clear, location: 0.55),
-                .init(color: palette.light.opacity(palette.dark ? 0.22 : 0.52), location: 1.0),
-            ],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
-        if selected {
-            // VITALITY-02/03: Depressed porcelain keycap (insetBase == palette.base) + subtle Living Ink aura; NEVER solid accent block
-            shape
-                .fill(palette.base)
-                .overlay { shape.fill(recessedBevel) }
-                .overlay { shape.fill(palette.accent.opacity(palette.dark ? 0.18 : 0.13)) }
-                .overlay {
-                    shape.stroke(
-                        palette.accent.opacity(palette.dark ? 0.68 : 0.58),
-                        lineWidth: 1.35
-                    )
-                }
-        } else {
-            // VITALITY-05 Frosted Jade + VITALITY-01 135° glaze rim
-            shape
-                .fill(.ultraThinMaterial)
-                .overlay { shape.fill(palette.top.opacity(idleAlpha)) }
-                .overlay {
-                    if emphasized {
-                        shape.stroke(palette.accent.opacity(0.36), lineWidth: 1.1)
-                    } else {
-                        shape.stroke(glazeRim, lineWidth: 0.95)
-                    }
-                }
-        }
-    }
-
-    var body: some View {
-        let innerSectors = stageRadialInnerSectors(isLandscape: isLandscape)
-        let outerSector = stageRadialOuterPasteSector(isLandscape: isLandscape)
-        let frostAlpha = palette.dark ? VitalityGeometry.frostedDarkOpacity : VitalityGeometry.frostedLightOpacity
-        let outerIdleAlpha = palette.dark ? 0.68 : 0.64
-        let outerSelected = hit.action == .pasteFromPhone
-        let pasteNear = hit.action == .paste
         let anchorUnit = UnitPoint(
             x: viewportSize.width > 1 ? min(1, max(0, center.x / viewportSize.width)) : 0.5,
             y: viewportSize.height > 1 ? min(1, max(0, center.y / viewportSize.height)) : 0.85
         )
 
         ZStack(alignment: .topLeading) {
-            palette.scrim.opacity(palette.dark ? 0.32 : 0.14)
+            palette.scrim.opacity(palette.dark ? 0.30 : 0.13)
                 .ignoresSafeArea()
 
             ZStack(alignment: .topLeading) {
-                // Outer 2nd-ring arc ("手机粘入")
-                let outerShape = StageAnnularWedgeShape(
+                // 1. Unified Frosted Jade Dial Housing (VITALITY-05)
+                chassisShape
+                    .fill(.ultraThinMaterial)
+                    .overlay { chassisShape.fill(palette.top.opacity(frostAlpha)) }
+                    .overlay { chassisShape.stroke(chassisRim, lineWidth: 0.95) }
+                    .shadow(
+                        color: palette.scrim.opacity(palette.dark ? 0.42 : 0.18),
+                        radius: 13,
+                        x: 0,
+                        y: 5
+                    )
+
+                // 2. Outer 2nd-ring Tactile Porcelain crown keycap ("手机粘入")
+                let outerShape = StageRoundedAnnularWedgeShape(
                     center: center,
                     innerRadius: outerSector.innerRadiusPt,
                     outerRadius: outerSector.outerRadiusPt,
                     startDeg: outerSector.startDeg,
                     sweepDeg: outerSector.sweepDeg
                 )
-                porcelainWedgeView(
-                    shape: outerShape,
-                    selected: outerSelected,
-                    idleAlpha: pasteNear ? frostAlpha : outerIdleAlpha,
-                    emphasized: pasteNear
-                )
+                porcelainSectorKeycapView(shape: outerShape, selected: outerSelected)
 
-                // 5 inner wedges (30° each)
+                // 3. 5 inner Tactile Porcelain sector keycaps (30° each)
                 ForEach(Array(innerSectors.enumerated()), id: \.offset) { _, spec in
-                    let selected = hit.action == spec.action
-                    let shape = StageAnnularWedgeShape(
+                    let shape = StageRoundedAnnularWedgeShape(
                         center: center,
                         innerRadius: spec.innerRadiusPt,
                         outerRadius: spec.outerRadiusPt,
                         startDeg: spec.startDeg,
                         sweepDeg: spec.sweepDeg
                     )
-                    porcelainWedgeView(
+                    porcelainSectorKeycapView(
                         shape: shape,
-                        selected: selected,
-                        idleAlpha: frostAlpha
+                        selected: hit.action == spec.action
                     )
                 }
 
-                // Center dead-zone recessed porcelain well (⌨ or danger-ink ✕ on cancel return)
-                let showCancel = everLeftDeadZone && hit.inDeadZone
+                // 4. Center recessed porcelain hub well (⌨ at rest, danger-ink ✕ on cancel)
+                let showCancel = everEngaged && hit.action == nil
                 Image(systemName: showCancel ? "xmark" : "keyboard")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(showCancel ? palette.error : palette.secondary)
-                    .frame(width: 50, height: 50)
+                    .frame(width: 48, height: 48)
                     .stagePorcelainSurface(Circle(), palette: palette, inset: true, intensity: 0.48)
-                    .overlay {
-                        if showCancel {
-                            Circle()
-                                .strokeBorder(palette.error.opacity(0.50), lineWidth: 0.9)
-                        }
-                    }
                     .position(center)
 
-                // Live thumb trajectory ray & Living Ink indicator bead (zero hardcoded Color.white)
-                let rawDist = hypot(dragDelta.width, dragDelta.height)
-                if rawDist > 4 {
-                    let clampedDist = min(stageRadialOuterMaxPt - 4, rawDist)
-                    let ratio = clampedDist / rawDist
-                    let tip = CGPoint(
-                        x: center.x + dragDelta.width * ratio,
-                        y: center.y + dragDelta.height * ratio
-                    )
-                    Path { path in
-                        path.move(to: center)
-                        path.addLine(to: tip)
-                    }
-                    .stroke(
-                        hit.action != nil ? palette.accent.opacity(0.46) : palette.secondary.opacity(0.36),
-                        style: StrokeStyle(lineWidth: 1.6, lineCap: .round)
-                    )
-                    Circle()
-                        .fill(hit.action != nil ? palette.accent : palette.secondary)
-                        .frame(width: 9, height: 9)
-                        .overlay(
-                            Circle()
-                                .strokeBorder(palette.top, lineWidth: 1.3)
-                        )
-                        .position(tip)
-                }
-
-                // Outer 2nd-ring label ("手机粘入") — color only on ink
+                // 5. Outer 2nd-ring crown label ("手机粘入") — color strictly on ink
                 let outerMidRad = Double(outerSector.midDeg) * Double.pi / 180.0
                 let outerLabelR = (outerSector.innerRadiusPt + outerSector.outerRadiusPt) * 0.5
-                Text(L10n.tr("手机粘入"))
-                    .font(.system(size: 10.5, weight: outerSelected ? .bold : .semibold))
-                    .foregroundStyle((outerSelected || pasteNear) ? palette.accent : palette.secondary)
-                    .lineLimit(1)
+                if !isLandscape {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: stageRadialActionSymbol(.pasteFromPhone))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(outerSelected ? palette.accent : palette.secondary)
+                        Text(L10n.tr("手机粘入"))
+                            .font(.system(size: 10.5, weight: outerSelected ? .bold : .semibold))
+                            .foregroundStyle(outerSelected ? palette.accent : palette.text)
+                            .lineLimit(1)
+                    }
                     .position(
                         x: center.x + CGFloat(cos(outerMidRad)) * outerLabelR,
                         y: center.y + CGFloat(sin(outerMidRad)) * outerLabelR
                     )
+                } else {
+                    VStack(spacing: 2) {
+                        Image(systemName: stageRadialActionSymbol(.pasteFromPhone))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(outerSelected ? palette.accent : palette.secondary)
+                        Text(L10n.tr("手机粘入"))
+                            .font(.system(size: 9.5, weight: outerSelected ? .bold : .semibold))
+                            .foregroundStyle(outerSelected ? palette.accent : palette.text)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .frame(width: 34)
+                    }
+                    .position(
+                        x: center.x + CGFloat(cos(outerMidRad)) * outerLabelR,
+                        y: center.y + CGFloat(sin(outerMidRad)) * outerLabelR
+                    )
+                }
 
-                // 5 inner wedge labels — color only on ink
+                // 6. 5 inner sector keycap labels — color strictly on ink
                 ForEach(Array(innerSectors.enumerated()), id: \.offset) { _, spec in
                     let selected = hit.action == spec.action
                     let midRad = Double(spec.midDeg) * Double.pi / 180.0
                     let labelR = (spec.innerRadiusPt + spec.outerRadiusPt) * 0.5 + 2
                     let badge = stageRadialActionBadge(spec.action, isMacHost: isMacHost)
-                    VStack(spacing: 1) {
+                    VStack(spacing: 1.5) {
+                        HStack(spacing: 2.5) {
+                            Image(systemName: stageRadialActionSymbol(spec.action))
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(selected ? palette.accent : palette.secondary)
+                            if let badge {
+                                Text(badge)
+                                    .font(.system(size: 8.8, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(
+                                        selected ? palette.accent.opacity(0.88) : palette.secondary
+                                    )
+                                    .lineLimit(1)
+                            }
+                        }
                         Text(stageRadialActionTitle(spec.action))
                             .font(.system(size: 11, weight: selected ? .bold : .semibold))
                             .foregroundStyle(selected ? palette.accent : palette.text)
                             .lineLimit(1)
-                        if let badge {
-                            Text(badge)
-                                .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                .foregroundStyle(selected ? palette.accent.opacity(0.86) : palette.secondary)
-                                .lineLimit(1)
-                        }
                     }
                     .position(
                         x: center.x + CGFloat(cos(midRad)) * labelR,
@@ -2457,13 +2689,7 @@ private struct StageKeyboardRadialFanOverlay: View {
                     )
                 }
             }
-            .shadow(
-                color: palette.scrim.opacity(palette.dark ? 0.34 : 0.14),
-                radius: 12,
-                x: 0,
-                y: 5
-            )
-            .scaleEffect(reduced || bloomed ? 1.0 : 0.88, anchor: anchorUnit)
+            .scaleEffect(reduced || bloomed ? 1.0 : 0.90, anchor: anchorUnit)
             .onAppear {
                 if reduced {
                     bloomed = true
@@ -2474,10 +2700,16 @@ private struct StageKeyboardRadialFanOverlay: View {
                 }
             }
 
-            // Floating Frosted Jade callout pill outside the fan apex
+            // 7. Floating Frosted Jade status pill outside the dial apex
             let calloutText: String? = {
-                if let action = hit.action { return stageRadialActionTitle(action) }
-                if everLeftDeadZone { return L10n.tr("退回圆心取消") }
+                if let action = hit.action {
+                    let title = stageRadialActionTitle(action)
+                    if let badge = stageRadialActionBadge(action, isMacHost: isMacHost) {
+                        return "\(title)  \(badge)"
+                    }
+                    return title
+                }
+                if everEngaged { return L10n.tr("松手取消") }
                 return nil
             }()
             if let calloutText {

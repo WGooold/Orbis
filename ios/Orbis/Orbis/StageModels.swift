@@ -903,11 +903,12 @@ func stageStableStringHash(_ value: String) -> UInt64 {
     return hash
 }
 
-// MARK: - Polar Radial Shortcut Fan on [⌨] (Hold & Slide Gesture)
+// MARK: - Tactile Porcelain Polar Radial Dial on [⌨] (Hold & Slide Point-in-Sector Gesture)
 
-let stageRadialDeadZonePt: CGFloat = 32
-let stageRadialInnerMaxPt: CGFloat = 124
-let stageRadialOuterMaxPt: CGFloat = 166
+let stageRadialDeadZonePt: CGFloat = 36
+let stageRadialInnerMaxPt: CGFloat = 122
+let stageRadialOuterMinPt: CGFloat = 126
+let stageRadialOuterMaxPt: CGFloat = 174
 let stageRadialOuterConeHalfDeg: CGFloat = 35
 
 enum StageRadialFanAction: String, Equatable, Sendable, CaseIterable {
@@ -932,6 +933,7 @@ struct StageRadialSectorSpec: Equatable, Sendable {
 struct StageRadialFanHit: Equatable, Sendable {
     let action: StageRadialFanAction?
     let inDeadZone: Bool
+    let isOutside: Bool
     let distancePt: CGFloat
     let angleDeg: CGFloat
 }
@@ -958,7 +960,7 @@ func stageRadialInnerSectors(isLandscape: Bool) -> [StageRadialSectorSpec] {
 }
 
 func stageRadialOuterPasteSector(isLandscape: Bool) -> StageRadialSectorSpec {
-    let r0 = stageRadialInnerMaxPt + 3
+    let r0 = stageRadialOuterMinPt
     let r1 = stageRadialOuterMaxPt
     let start: CGFloat = isLandscape ? 145 : -125
     return StageRadialSectorSpec(
@@ -977,29 +979,96 @@ private func normalizeStageSignedDeg(_ deg: CGFloat) -> CGFloat {
     return d
 }
 
+func clampStageRadialFanCenter(
+    anchor: CGPoint,
+    viewportSize: CGSize,
+    isLandscape: Bool
+) -> CGPoint {
+    guard viewportSize.width > 0, viewportSize.height > 0 else {
+        return anchor
+    }
+    if !isLandscape {
+        let minX = min(viewportSize.width * 0.5, 140)
+        let maxX = max(viewportSize.width * 0.5, viewportSize.width - 140)
+        let minY = min(viewportSize.height * 0.5, 192)
+        let maxY = max(viewportSize.height * 0.5, viewportSize.height - 42)
+        return CGPoint(
+            x: min(maxX, max(minX, anchor.x)),
+            y: min(maxY, max(minY, anchor.y))
+        )
+    }
+    let minX = min(viewportSize.width * 0.5, 192)
+    let maxX = max(viewportSize.width * 0.5, viewportSize.width - 42)
+    let minY = min(viewportSize.height * 0.5, 140)
+    let maxY = max(viewportSize.height * 0.5, viewportSize.height - 140)
+    return CGPoint(
+        x: min(maxX, max(minX, anchor.x)),
+        y: min(maxY, max(minY, anchor.y))
+    )
+}
+
 func resolveStageRadialFanHit(
     dxPt: CGFloat,
     dyPt: CGFloat,
     isLandscape: Bool
 ) -> StageRadialFanHit {
     guard dxPt.isFinite, dyPt.isFinite else {
-        return StageRadialFanHit(action: nil, inDeadZone: true, distancePt: 0, angleDeg: 0)
+        return StageRadialFanHit(
+            action: nil,
+            inDeadZone: true,
+            isOutside: false,
+            distancePt: 0,
+            angleDeg: 0
+        )
     }
     let dist = hypot(dxPt, dyPt)
     let rawDeg = CGFloat(atan2(Double(dyPt), Double(dxPt)) * 180.0 / Double.pi)
     if dist < stageRadialDeadZonePt {
-        return StageRadialFanHit(action: nil, inDeadZone: true, distancePt: dist, angleDeg: rawDeg)
+        return StageRadialFanHit(
+            action: nil,
+            inDeadZone: true,
+            isOutside: false,
+            distancePt: dist,
+            angleDeg: rawDeg
+        )
     }
     let slotOffsetDeg: CGFloat = isLandscape
         ? normalizeStageSignedDeg(180 - rawDeg)
         : normalizeStageSignedDeg(rawDeg + 90)
-    if abs(slotOffsetDeg) > 83 {
-        return StageRadialFanHit(action: nil, inDeadZone: false, distancePt: dist, angleDeg: rawDeg)
+    if abs(slotOffsetDeg) > 75 {
+        return StageRadialFanHit(
+            action: nil,
+            inDeadZone: false,
+            isOutside: true,
+            distancePt: dist,
+            angleDeg: rawDeg
+        )
     }
-    if dist >= stageRadialInnerMaxPt && abs(slotOffsetDeg) <= stageRadialOuterConeHalfDeg {
+    let inOuterCone = abs(slotOffsetDeg) <= stageRadialOuterConeHalfDeg
+    let seamMidPt = (stageRadialInnerMaxPt + stageRadialOuterMinPt) * 0.5
+    if inOuterCone && dist > seamMidPt {
+        if dist > stageRadialOuterMaxPt {
+            return StageRadialFanHit(
+                action: nil,
+                inDeadZone: false,
+                isOutside: true,
+                distancePt: dist,
+                angleDeg: rawDeg
+            )
+        }
         return StageRadialFanHit(
             action: .pasteFromPhone,
             inDeadZone: false,
+            isOutside: false,
+            distancePt: dist,
+            angleDeg: rawDeg
+        )
+    }
+    if dist > stageRadialInnerMaxPt {
+        return StageRadialFanHit(
+            action: nil,
+            inDeadZone: false,
+            isOutside: true,
             distancePt: dist,
             angleDeg: rawDeg
         )
@@ -1014,34 +1083,30 @@ func resolveStageRadialFanHit(
     case 3: action = .rightClick
     default: action = .middleClick
     }
-    return StageRadialFanHit(action: action, inDeadZone: false, distancePt: dist, angleDeg: rawDeg)
+    return StageRadialFanHit(
+        action: action,
+        inDeadZone: false,
+        isOutside: false,
+        distancePt: dist,
+        angleDeg: rawDeg
+    )
 }
 
-func clampStageRadialFanCenter(
+func resolveStageRadialFanTouchHit(
     anchor: CGPoint,
+    fingerPoint: CGPoint,
     viewportSize: CGSize,
     isLandscape: Bool
-) -> CGPoint {
-    guard viewportSize.width > 0, viewportSize.height > 0 else {
-        return anchor
-    }
-    if !isLandscape {
-        let minX = min(viewportSize.width * 0.5, 136)
-        let maxX = max(viewportSize.width * 0.5, viewportSize.width - 136)
-        let minY = min(viewportSize.height * 0.5, 184)
-        let maxY = max(viewportSize.height * 0.5, viewportSize.height - 40)
-        return CGPoint(
-            x: min(maxX, max(minX, anchor.x)),
-            y: min(maxY, max(minY, anchor.y))
-        )
-    }
-    let minX = min(viewportSize.width * 0.5, 184)
-    let maxX = max(viewportSize.width * 0.5, viewportSize.width - 40)
-    let minY = min(viewportSize.height * 0.5, 136)
-    let maxY = max(viewportSize.height * 0.5, viewportSize.height - 136)
-    return CGPoint(
-        x: min(maxX, max(minX, anchor.x)),
-        y: min(maxY, max(minY, anchor.y))
+) -> StageRadialFanHit {
+    let clampedCenter = clampStageRadialFanCenter(
+        anchor: anchor,
+        viewportSize: viewportSize,
+        isLandscape: isLandscape
+    )
+    return resolveStageRadialFanHit(
+        dxPt: fingerPoint.x - clampedCenter.x,
+        dyPt: fingerPoint.y - clampedCenter.y,
+        isLandscape: isLandscape
     )
 }
 
