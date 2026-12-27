@@ -693,7 +693,25 @@ export class StageController {
         if (event.pid !== undefined) this.#activePid = event.pid;
         if (event.appName !== undefined) this.#activeAppName = event.appName;
         if (event.bundleId !== undefined) this.#activeBundleId = event.bundleId;
-        if (event.shownArea !== undefined) this.#shownArea = { ...event.shownArea };
+        if (event.shownArea !== undefined) {
+          this.#shownArea = { ...event.shownArea };
+          this.#callbacks.onStageLayoutUpdated?.(owner.deviceId, owner.sessionId, this.#shownArea);
+        }
+        if (event.originalFrame !== undefined && event.pid !== undefined) {
+          void this.#ledger.recordBeforeStage({
+            windowId: event.windowId,
+            pid: event.pid,
+            appName: event.appName ?? this.#activeAppName ?? "",
+            ...(event.bundleId !== undefined
+              ? { bundleId: event.bundleId }
+              : this.#activeBundleId !== undefined
+                ? { bundleId: this.#activeBundleId }
+                : {}),
+            originalFrame: event.originalFrame,
+            ...(event.wasMinimized !== undefined ? { wasMinimized: event.wasMinimized } : {}),
+            ...(event.wasFullScreen !== undefined ? { wasFullScreen: event.wasFullScreen } : {}),
+          }).catch(() => {});
+        }
         if (event.pid !== undefined) {
           this.#pushRecentWindow({
             windowId: event.windowId,
@@ -876,34 +894,37 @@ export class StageController {
           ...(this.#viewportPoints !== undefined ? { viewportPoints: this.#viewportPoints } : {}),
         });
         if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
-        if (!res.ok) {
-          return this.#actionError(request, res.error ?? "focus_failed");
+        if (res.ok) {
+          await this.#applyFocusedWindowResult(deviceId, request.sessionId, {
+            windowId: res.windowId ?? existing.windowId,
+            pid: res.pid ?? existing.pid,
+            appName: res.appName ?? existing.appName,
+            bundleId: res.bundleId ?? existing.bundleId,
+            displayId: res.displayId,
+            shownArea: res.shownArea,
+            originalFrame: res.originalFrame ?? existing.bounds,
+            wasMinimized: res.wasMinimized ?? existing.isMinimized,
+            wasFullScreen: res.wasFullScreen,
+          }, gen);
+          if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+          return {
+            type: "host.desktop.stage.window.action.result",
+            requestId: request.requestId,
+            sessionId: request.sessionId,
+            ok: true,
+            action: "open_app",
+            ...(this.#activeWindowId ? { windowId: this.#activeWindowId } : {}),
+            ...(this.#activePid !== undefined ? { pid: this.#activePid } : {}),
+          };
         }
-        await this.#applyFocusedWindowResult(deviceId, request.sessionId, {
-          windowId: res.windowId ?? existing.windowId,
-          pid: res.pid ?? existing.pid,
-          appName: res.appName ?? existing.appName,
-          bundleId: res.bundleId ?? existing.bundleId,
-          displayId: res.displayId,
-          shownArea: res.shownArea,
-          originalFrame: res.originalFrame ?? existing.bounds,
-          wasMinimized: res.wasMinimized ?? existing.isMinimized,
-          wasFullScreen: res.wasFullScreen,
-        }, gen);
+      } catch {
         if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
-        return {
-          type: "host.desktop.stage.window.action.result",
-          requestId: request.requestId,
-          sessionId: request.sessionId,
-          ok: true,
-          action: "open_app",
-          ...(this.#activeWindowId ? { windowId: this.#activeWindowId } : {}),
-          ...(this.#activePid !== undefined ? { pid: this.#activePid } : {}),
-        };
-      } catch (err) {
-        if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
-        return this.#actionError(request, (err instanceof Error ? err.message : String(err)).slice(0, 512));
       }
+      // Cached window disappeared or rejected focus; evict stale cache entry and fall through to `open_app` reopen.
+      this.#windowCache.delete(existing.windowId);
+      this.#removeRecentWindow(existing.windowId);
+      await this.#ledger.remove(existing.windowId).catch(() => {});
+      if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
     }
 
     // Step 2: No existing standard window found -> launch the app and wait boundedly (up to 8s, cancellable).

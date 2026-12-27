@@ -5,9 +5,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <thread>
+#include <unordered_map>
 
 namespace orbis_stage_win {
 
@@ -136,11 +139,19 @@ struct StageInputInternal {
     ORBIS_HSYNTHETICPOINTERDEVICE penDev = nullptr;
     std::array<ActiveTouchSlot, kMaxTouchSlots> slots{};
 
+    std::mutex cursorPinMu;
+    std::condition_variable cursorPinCv;
+    bool cursorPinStarted = false;
+    uint64_t cursorPinSeq = 0;
+    uint64_t cursorPinDoneSeq = 0;
+    POINT cursorPinTarget{0, 0};
+
     std::mutex kbdMu;
     bool holdingAscii = false;
     HKL savedHkl = nullptr;
     HWND heldHwnd = nullptr;
     HKL englishHkl = nullptr;
+    std::unordered_map<uintptr_t, LRESULT> savedImeOpenByHwnd;
 
     ~StageInputInternal() {
         const auto& api = getSyntheticPointerApi();
@@ -149,9 +160,78 @@ struct StageInputInternal {
     }
 };
 
+using ImmGetDefaultIMEWndFn = HWND(WINAPI*)(HWND);
+
+ImmGetDefaultIMEWndFn getImmDefaultImeWndFn() {
+    static const ImmGetDefaultIMEWndFn fn = []() -> ImmGetDefaultIMEWndFn {
+        HMODULE mod = LoadLibraryW(L"imm32.dll");
+        if (!mod) return nullptr;
+        return reinterpret_cast<ImmGetDefaultIMEWndFn>(
+            reinterpret_cast<void*>(GetProcAddress(mod, "ImmGetDefaultIMEWnd")));
+    }();
+    return fn;
+}
+
+#ifndef WM_IME_CONTROL
+#define WM_IME_CONTROL 0x0283
+#endif
+#ifndef IMC_GETOPENSTATUS
+#define IMC_GETOPENSTATUS 0x0005
+#endif
+#ifndef IMC_SETOPENSTATUS
+#define IMC_SETOPENSTATUS 0x0006
+#endif
+
+void closeWindowImeConversionLocked(StageInputInternal& st, HWND target) {
+    if (!target || !IsWindow(target)) return;
+    auto immFn = getImmDefaultImeWndFn();
+    if (!immFn) return;
+    HWND imeWnd = immFn(target);
+    if (!imeWnd || !IsWindow(imeWnd)) return;
+
+    DWORD_PTR curOpen = 0;
+    if (SendMessageTimeoutW(imeWnd, WM_IME_CONTROL, IMC_GETOPENSTATUS, 0, SMTO_ABORTIFHUNG, 15, &curOpen)) {
+        const uintptr_t key = reinterpret_cast<uintptr_t>(target);
+        if (st.savedImeOpenByHwnd.find(key) == st.savedImeOpenByHwnd.end()) {
+            st.savedImeOpenByHwnd[key] = static_cast<LRESULT>(curOpen);
+        }
+        if (curOpen != 0) {
+            DWORD_PTR dummy = 0;
+            SendMessageTimeoutW(imeWnd, WM_IME_CONTROL, IMC_SETOPENSTATUS, 0, SMTO_ABORTIFHUNG, 15, &dummy);
+        }
+    }
+}
+
 StageInputInternal& inputState() {
     static StageInputInternal s;
     return s;
+}
+
+void scheduleAsyncCursorPin(POINT pt) {
+    auto& st = inputState();
+    std::lock_guard<std::mutex> lock(st.cursorPinMu);
+    if (!st.cursorPinStarted) {
+        st.cursorPinStarted = true;
+        std::thread([]() {
+            auto& s = inputState();
+            while (true) {
+                uint64_t seq = 0;
+                POINT target{};
+                {
+                    std::unique_lock<std::mutex> lk(s.cursorPinMu);
+                    s.cursorPinCv.wait(lk, [&]() { return s.cursorPinDoneSeq != s.cursorPinSeq; });
+                    seq = s.cursorPinSeq;
+                    target = s.cursorPinTarget;
+                    s.cursorPinDoneSeq = seq;
+                }
+                Sleep(10);
+                SetCursorPos(target.x, target.y);
+            }
+        }).detach();
+    }
+    st.cursorPinTarget = pt;
+    ++st.cursorPinSeq;
+    st.cursorPinCv.notify_one();
 }
 
 POINT mapNormToPhysRect(double normX, double normY, const StageRect& area) {
@@ -428,6 +508,10 @@ bool StageInputManagerWin::injectMultiTouch(
           savedCursorPos.y >= physShownArea.y &&
           savedCursorPos.y < physShownArea.y + physShownArea.height);
 
+    if (action == "down" || action == "up") {
+        StageCoordinatorWin::instance().noteRemoteInteraction();
+    }
+
     if (!api.inject(st.touchDev, frame.data(), static_cast<UINT32>(frame.size()))) {
         const DWORD err = GetLastError();
         // Reset slots on desync so subsequent gestures start fresh
@@ -438,8 +522,7 @@ bool StageInputManagerWin::injectMultiTouch(
     if (hadSavedCursor) {
         SetCursorPos(savedCursorPos.x, savedCursorPos.y);
         if ((frame[0].touchInfo.pointerInfo.pointerFlags & kPtrFlagUp) != 0) {
-            Sleep(12);
-            SetCursorPos(savedCursorPos.x, savedCursorPos.y);
+            scheduleAsyncCursorPin(savedCursorPos);
         }
     }
     return true;
@@ -482,11 +565,8 @@ bool StageInputManagerWin::commitTextAtomic(
     const int bsCount = std::clamp(backspacesBefore, 0, 4096);
     const std::wstring utf16 = stageUtf8ToWide(utf8Text);
 
-    if (HWND primary = StageCoordinatorWin::instance().activePrimaryHwnd()) {
-        if (GetForegroundWindow() != primary && GetForegroundWindow() != StageCoordinatorWin::instance().activeSecondaryHwnd()) {
-            SetForegroundWindow(primary);
-        }
-    }
+    StageCoordinatorWin::instance().noteRemoteInteraction();
+    StageCoordinatorWin::instance().ensureStageKeyboardTargetActiveFast();
 
     std::vector<INPUT> inputs;
     inputs.reserve(static_cast<size_t>(bsCount) * 2 + utf16.size() * 2);
@@ -555,7 +635,6 @@ void StageInputManagerWin::holdAsciiKeyboardForWindow(HWND hwnd) {
     if (!st.englishHkl) {
         st.englishHkl = LoadKeyboardLayoutW(L"00000409", KLF_NOTELLSHELL);
     }
-    if (!st.englishHkl) return;
 
     const DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
     const HKL curHkl = GetKeyboardLayout(tid);
@@ -566,12 +645,40 @@ void StageInputManagerWin::holdAsciiKeyboardForWindow(HWND hwnd) {
     }
     st.heldHwnd = hwnd;
 
-    const WORD langId = LOWORD(reinterpret_cast<uintptr_t>(curHkl));
-    if (langId != 0x0409) {
-        PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(st.englishHkl));
-        GUITHREADINFO gti{};
-        gti.cbSize = sizeof(gti);
-        if (tid != 0 && GetGUIThreadInfo(tid, &gti) && gti.hwndFocus && gti.hwndFocus != hwnd) {
+    closeWindowImeConversionLocked(st, hwnd);
+    GUITHREADINFO gti{};
+    gti.cbSize = sizeof(gti);
+    const bool hasGti = (tid != 0 && GetGUIThreadInfo(tid, &gti));
+    if (hasGti && gti.hwndFocus && gti.hwndFocus != hwnd) {
+        closeWindowImeConversionLocked(st, gti.hwndFocus);
+    }
+
+    if (st.englishHkl) {
+        const WORD langId = LOWORD(reinterpret_cast<uintptr_t>(curHkl));
+        if (langId != 0x0409) {
+            PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(st.englishHkl));
+            if (hasGti && gti.hwndFocus && gti.hwndFocus != hwnd) {
+                PostMessageW(gti.hwndFocus, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(st.englishHkl));
+            }
+        }
+    }
+}
+
+void StageInputManagerWin::ensureAsciiImeClosedFast(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) hwnd = GetForegroundWindow();
+    if (!hwnd || !IsWindow(hwnd)) return;
+    auto& st = inputState();
+    std::lock_guard<std::mutex> lock(st.kbdMu);
+    if (!st.holdingAscii) return;
+
+    closeWindowImeConversionLocked(st, hwnd);
+    const DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
+    GUITHREADINFO gti{};
+    gti.cbSize = sizeof(gti);
+    if (tid != 0 && GetGUIThreadInfo(tid, &gti) && gti.hwndFocus && gti.hwndFocus != hwnd) {
+        closeWindowImeConversionLocked(st, gti.hwndFocus);
+        const DWORD focusTid = GetWindowThreadProcessId(gti.hwndFocus, nullptr);
+        if (st.englishHkl && LOWORD(reinterpret_cast<uintptr_t>(GetKeyboardLayout(focusTid))) != 0x0409) {
             PostMessageW(gti.hwndFocus, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(st.englishHkl));
         }
     }
@@ -580,6 +687,19 @@ void StageInputManagerWin::holdAsciiKeyboardForWindow(HWND hwnd) {
 void StageInputManagerWin::restoreHeldKeyboardLayout() {
     auto& st = inputState();
     std::lock_guard<std::mutex> lock(st.kbdMu);
+    if (auto immFn = getImmDefaultImeWndFn()) {
+        for (const auto& [rawKey, prevOpen] : st.savedImeOpenByHwnd) {
+            HWND w = reinterpret_cast<HWND>(rawKey);
+            if (w && IsWindow(w) && prevOpen != 0) {
+                if (HWND imeWnd = immFn(w); imeWnd && IsWindow(imeWnd)) {
+                    DWORD_PTR dummy = 0;
+                    SendMessageTimeoutW(imeWnd, WM_IME_CONTROL, IMC_SETOPENSTATUS, static_cast<LPARAM>(prevOpen), SMTO_ABORTIFHUNG, 15, &dummy);
+                }
+            }
+        }
+    }
+    st.savedImeOpenByHwnd.clear();
+
     if (st.holdingAscii && st.savedHkl) {
         if (st.heldHwnd && IsWindow(st.heldHwnd)) {
             PostMessageW(st.heldHwnd, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(st.savedHkl));

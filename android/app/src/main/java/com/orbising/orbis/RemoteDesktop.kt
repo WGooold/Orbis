@@ -4361,6 +4361,7 @@ internal data class RemoteDesktopUiState(
     val stageMode: RemoteDesktopStageMode = RemoteDesktopStageMode.Stage,
     val stageTargetWindowId: String? = null,
     val stageSwitchingTarget: StageSwitchingTargetUi? = null,
+    val stageSwitchingOverlayVisible: Boolean = false,
     val stageLauncher: StageLauncherStateUi = StageLauncherStateUi(),
     val stageMenu: StageMenuStateUi = StageMenuStateUi(),
     val stagePrivacyCover: Boolean = false,
@@ -4769,6 +4770,7 @@ internal class RemoteDesktopController(
     @Volatile private var stageViewportPoints: RemoteDesktopStageViewport? = null
     private var stageViewportDebounceJob: Job? = null
     private var stageSwitchingTimeoutJob: Job? = null
+    private var stageSwitchingOverlayDelayJob: Job? = null
     @Volatile private var stageSwitchConfirmedForFrame = false
     @Volatile private var userPickedPointerMode = false
     private val stageIconBase64Cache = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -4825,11 +4827,14 @@ internal class RemoteDesktopController(
         if (!cur.isStageSupported && mode == RemoteDesktopStageMode.Stage) return
         stageSwitchingTimeoutJob?.cancel()
         stageSwitchingTimeoutJob = null
+        stageSwitchingOverlayDelayJob?.cancel()
+        stageSwitchingOverlayDelayJob = null
         stageSwitchConfirmedForFrame = false
         mutableUi.update { current ->
             current.copy(
                 stageMode = mode,
                 stageSwitchingTarget = null,
+                stageSwitchingOverlayVisible = false,
                 stageTextFocus = StageTextFocusUi(),
                 stageLauncherRequestedOpen = false,
                 pointerMode = if (mode == RemoteDesktopStageMode.Stage && !userPickedPointerMode) {
@@ -4960,11 +4965,13 @@ internal class RemoteDesktopController(
             val lookupIcon = lookupCachedStageIcon(appId, bundleId, appName)
             stageSwitchConfirmedForFrame = false
             stageSwitchingTimeoutJob?.cancel()
+            stageSwitchingOverlayDelayJob?.cancel()
             mutableUi.update { current ->
                 current.copy(
                     stageTargetWindowId = windowId ?: current.stageTargetWindowId,
                     stageLauncherRequestedOpen = false,
                     stageTextFocus = StageTextFocusUi(),
+                    stageSwitchingOverlayVisible = false,
                     stageSwitchingTarget = StageSwitchingTargetUi(
                         appId = appId ?: bundleId,
                         bundleId = bundleId,
@@ -4975,10 +4982,22 @@ internal class RemoteDesktopController(
                     ),
                 )
             }
+            stageSwitchingOverlayDelayJob = scope.launch {
+                delay(220L)
+                mutableUi.update { current ->
+                    if (current.stageSwitchingTarget != null) current.copy(stageSwitchingOverlayVisible = true) else current
+                }
+            }
             stageSwitchingTimeoutJob = scope.launch {
                 delay(3_500L)
                 stageSwitchConfirmedForFrame = false
-                mutableUi.update { if (it.stageSwitchingTarget != null) it.copy(stageSwitchingTarget = null) else it }
+                mutableUi.update {
+                    if (it.stageSwitchingTarget != null) {
+                        it.copy(stageSwitchingTarget = null, stageSwitchingOverlayVisible = false)
+                    } else {
+                        it
+                    }
+                }
             }
         }
         val sent = sendControlOffMainThread(
@@ -4999,8 +5018,10 @@ internal class RemoteDesktopController(
             if (triggersSwitchOverlay) {
                 stageSwitchingTimeoutJob?.cancel()
                 stageSwitchingTimeoutJob = null
+                stageSwitchingOverlayDelayJob?.cancel()
+                stageSwitchingOverlayDelayJob = null
                 stageSwitchConfirmedForFrame = false
-                mutableUi.update { it.copy(stageSwitchingTarget = null) }
+                mutableUi.update { it.copy(stageSwitchingTarget = null, stageSwitchingOverlayVisible = false) }
             }
         }
     }
@@ -5199,9 +5220,11 @@ internal class RemoteDesktopController(
                     stageSwitchConfirmedForFrame = false
                     stageSwitchingTimeoutJob?.cancel()
                     stageSwitchingTimeoutJob = null
+                    stageSwitchingOverlayDelayJob?.cancel()
+                    stageSwitchingOverlayDelayJob = null
                     mutableUi.update { current ->
                         if (current.sessionId == sid && current.stageSwitchingTarget != null) {
-                            current.copy(stageSwitchingTarget = null)
+                            current.copy(stageSwitchingTarget = null, stageSwitchingOverlayVisible = false)
                         } else {
                             current
                         }
@@ -6965,12 +6988,15 @@ internal class RemoteDesktopController(
                     telemetryJob?.cancel()
                     telemetryJob = null
                 }
+                stageSwitchingOverlayDelayJob?.cancel()
+                stageSwitchingOverlayDelayJob = null
                 mutableUi.update {
                     it.copy(
                         sessionId = if (isStartReq) null else it.sessionId,
                         connecting = false,
                         clipboardBusy = false,
                         stageSwitchingTarget = null,
+                        stageSwitchingOverlayVisible = false,
                         stageLauncher = it.stageLauncher.copy(loading = false),
                         error = errMsg,
                     )
@@ -7021,10 +7047,13 @@ internal class RemoteDesktopController(
                 if (!res.ok) {
                     stageSwitchingTimeoutJob?.cancel()
                     stageSwitchingTimeoutJob = null
+                    stageSwitchingOverlayDelayJob?.cancel()
+                    stageSwitchingOverlayDelayJob = null
                     stageSwitchConfirmedForFrame = false
                     mutableUi.update { current ->
                         current.copy(
                             stageSwitchingTarget = null,
+                            stageSwitchingOverlayVisible = false,
                             stageNotice = res.error ?: L10n.tr("窗口已关闭"),
                         )
                     }
@@ -7181,6 +7210,7 @@ internal class RemoteDesktopController(
                             current.copy(
                                 hostState = nextHost,
                                 stageSwitchingTarget = if (isActiveClosed) null else current.stageSwitchingTarget,
+                                stageSwitchingOverlayVisible = if (isActiveClosed) false else current.stageSwitchingOverlayVisible,
                                 stageNotice = when {
                                     isActiveClosed -> L10n.tr("窗口已关闭")
                                     isSecondaryClosed -> L10n.tr("已退出上下分屏")

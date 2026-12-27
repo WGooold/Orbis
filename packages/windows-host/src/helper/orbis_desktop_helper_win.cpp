@@ -3371,6 +3371,8 @@ public:
         }
 
         stop();
+        uint32_t curPid = 0;
+        bool curStage = false;
         {
             std::lock_guard<std::mutex> lock(cfgMu_);
             display_ = *disp;
@@ -3385,13 +3387,16 @@ public:
             configGeneration_ = 1;
             appliedGeneration_ = 0;
             forceKeyframe_ = true;
+            pendingFreshCaptureKeyframe_ = true;
             seq_ = 0;
             audioEnabled_ = reqAudio;
+            curPid = stagePrimaryPid_;
+            curStage = stageActive_;
         }
 
         running_.store(true);
         worker_ = std::thread(&StreamController::runLoop, this);
-        reconcileAudioBackend(reqAudio, stagePrimaryPid_);
+        reconcileAudioBackend(reqAudio, curPid, curStage);
 
         JsonValue::Object res;
         res["started"] = true;
@@ -3465,7 +3470,7 @@ public:
         }
 
         if (audioToggle.has_value()) {
-            reconcileAudioBackend(*audioToggle, stagePrimaryPid_);
+            reconcileAudioBackend(*audioToggle, stagePrimaryPid_, stageActive_);
         }
 
         JsonValue::Object res;
@@ -3484,9 +3489,12 @@ public:
         uint32_t primaryPid,
         uint32_t /*secondaryPid*/) {
         bool curAudioEnabled = false;
+        bool curStageActive = false;
         {
             std::lock_guard<std::mutex> lock(cfgMu_);
-            stagePrimaryPid_ = primaryPid;
+            stageActive_ = !displayId.empty();
+            stagePrimaryPid_ = stageActive_ ? primaryPid : 0;
+            curStageActive = stageActive_;
             if (localCrop.has_value() && localCrop->valid()) {
                 stageCropRect_ = RECT{
                     localCrop->x,
@@ -3499,20 +3507,31 @@ public:
             }
 
             if (running_.load() && !displayId.empty()) {
-                auto displays = enumerateDisplaysCached(true);
-                if (const DisplayInfo* resolved = resolveDisplay(displayId, displays)) {
-                    const bool dispChanged = (resolved->id != display_.id);
-                    display_ = *resolved;
-                    const int srcW = stageCropRect_.has_value() ? (stageCropRect_->right - stageCropRect_->left) : display_.physicalWidth;
-                    const int srcH = stageCropRect_.has_value() ? (stageCropRect_->bottom - stageCropRect_->top) : display_.physicalHeight;
-                    auto [outW, outH] = computeScaledDimensions(srcW, srcH, maxDimension_, true);
-                    if (dispChanged || outW != targetWidth_ || outH != targetHeight_) {
-                        targetWidth_ = outW;
-                        targetHeight_ = outH;
-                        ++configGeneration_;
+                bool dispChanged = (displayId != display_.id);
+                if (dispChanged) {
+                    auto displays = enumerateDisplaysCached(false);
+                    const DisplayInfo* resolved = resolveDisplay(displayId, displays);
+                    if (!resolved) {
+                        displays = enumerateDisplaysCached(true);
+                        resolved = resolveDisplay(displayId, displays);
                     }
-                    forceKeyframe_ = true;
+                    if (resolved) {
+                        display_ = *resolved;
+                    } else {
+                        dispChanged = false;
+                    }
                 }
+                const int srcW = stageCropRect_.has_value() ? (stageCropRect_->right - stageCropRect_->left) : display_.physicalWidth;
+                const int srcH = stageCropRect_.has_value() ? (stageCropRect_->bottom - stageCropRect_->top) : display_.physicalHeight;
+                auto [outW, outH] = computeScaledDimensions(srcW, srcH, maxDimension_, true);
+                if (dispChanged || outW != targetWidth_ || outH != targetHeight_) {
+                    targetWidth_ = outW;
+                    targetHeight_ = outH;
+                    ++configGeneration_;
+                }
+                forceKeyframe_ = true;
+                pendingFreshCaptureKeyframe_ = true;
+                postSwitchBoostUntilMs_ = monotonicMillis() + 180;
             } else if (running_.load() && displayId.empty()) {
                 // Exiting Stage: reset crop & request fresh keyframe
                 auto [outW, outH] = computeScaledDimensions(display_.physicalWidth, display_.physicalHeight, maxDimension_, true);
@@ -3522,10 +3541,11 @@ public:
                     ++configGeneration_;
                 }
                 forceKeyframe_ = true;
+                pendingFreshCaptureKeyframe_ = true;
             }
             curAudioEnabled = running_.load() && audioEnabled_;
         }
-        reconcileAudioBackend(curAudioEnabled, primaryPid);
+        reconcileAudioBackend(curAudioEnabled, curStageActive ? primaryPid : 0, curStageActive);
     }
 
     void stop() {
@@ -3556,24 +3576,37 @@ private:
     uint64_t configGeneration_ = 0;
     uint64_t appliedGeneration_ = 0;
     bool forceKeyframe_ = true;
+    bool pendingFreshCaptureKeyframe_ = false;
+    uint64_t postSwitchBoostUntilMs_ = 0;
     bool audioEnabled_ = true;
+    bool stageActive_ = false;
     uint32_t stagePrimaryPid_ = 0;
     std::optional<RECT> stageCropRect_;
     uint32_t seq_ = 0;
 
-    void reconcileAudioBackend(bool enabled, uint32_t targetPid) {
+    void reconcileAudioBackend(bool enabled, uint32_t targetPid, bool stageActive) {
         if (!enabled) {
-            orbis_stage_win::StageProcessAudioWin::instance().stop();
+            orbis_stage_win::StageProcessAudioWin::instance().setTargetProcessAsync(0);
             audioCapturer_.setEnabled(false);
             return;
         }
-        if (targetPid > 0 && orbis_stage_win::StageCoordinatorWin::instance().isStageActive()) {
-            if (orbis_stage_win::StageProcessAudioWin::instance().startForProcess(targetPid)) {
-                audioCapturer_.setEnabled(false);
-                return;
-            }
+        if (targetPid > 0 && stageActive && orbis_stage_win::StageProcessAudioWin::isSupportedOnCurrentOs()) {
+            audioCapturer_.setEnabled(false);
+            orbis_stage_win::StageProcessAudioWin::instance().setTargetProcessAsync(targetPid, [this]() {
+                if (running_.load()) {
+                    bool shouldFallback = false;
+                    {
+                        std::lock_guard<std::mutex> lock(cfgMu_);
+                        shouldFallback = audioEnabled_;
+                    }
+                    if (shouldFallback) {
+                        audioCapturer_.setEnabled(true);
+                    }
+                }
+            });
+            return;
         }
-        orbis_stage_win::StageProcessAudioWin::instance().stop();
+        orbis_stage_win::StageProcessAudioWin::instance().setTargetProcessAsync(0);
         audioCapturer_.setEnabled(true);
     }
 
@@ -3675,6 +3708,8 @@ private:
             std::optional<RECT> stageCrop;
             bool needRebuild = false;
             bool forceKeyframe = false;
+            bool pendingFreshIdr = false;
+            bool inSwitchBoost = false;
             {
                 std::lock_guard<std::mutex> lock(cfgMu_);
                 disp = display_;
@@ -3693,6 +3728,8 @@ private:
                     forceKeyframe = true;
                     forceKeyframe_ = false;
                 }
+                pendingFreshIdr = pendingFreshCaptureKeyframe_;
+                inSwitchBoost = (monotonicMillis() < postSwitchBoostUntilMs_);
             }
 
             if (needRebuild) {
@@ -3799,10 +3836,16 @@ private:
                 bool attemptedEncode = false;
                 if (st == CaptureStatus::FrameReady && gpuTex) {
                     hasEverCaptured = true;
-                    stillRefinementRemaining = forceKeyframe ? 3 : 6;
+                    const bool emitIdr = forceKeyframe || pendingFreshIdr;
+                    if (pendingFreshIdr) {
+                        std::lock_guard<std::mutex> lock(cfgMu_);
+                        pendingFreshCaptureKeyframe_ = false;
+                    }
+                    stillRefinementRemaining = emitIdr ? 4 : 6;
                     lastRefinementMs = monotonicMillis();
                     attemptedEncode = true;
-                    encoded = h264->encodeTexture(gpuTex, dxgi, forceKeyframe, stageCrop);
+                    encoded = h264->encodeTexture(gpuTex, dxgi, emitIdr, stageCrop);
+                    forceKeyframe = emitIdr;
                 } else if (!hasEverCaptured) {
                     // Completely motionless desktop on frame 0: grab 1 initial GDI snapshot to seed IDR immediately
                     const int gx = stageCrop ? (disp.physLeft + stageCrop->left) : disp.physLeft;
@@ -3826,11 +3869,11 @@ private:
                     }
                 } else if (h264->isHardware() && dxgi.lastGpuTexture() != nullptr) {
                     // Constant-cadence VRAM P_SKIP pacing (<0.2ms GPU, ~300-800B slice, 0% CPU):
-                    // run full cadence during the 6-frame static refinement window, then pace idle motionless
-                    // P_SKIP keepalives at <= 30fps when target fps > 60 so 120Hz idle GPU power stays near zero!
-                    if (stillRefinementRemaining > 0) {
-                        --stillRefinementRemaining;
-                        isStaticRefinement = true;
+                    // run full cadence during the 6-frame static refinement window (or 180ms post-switch boost),
+                    // then pace idle motionless P_SKIP keepalives at <= 30fps when target fps > 60.
+                    if (stillRefinementRemaining > 0 || inSwitchBoost) {
+                        if (stillRefinementRemaining > 0) --stillRefinementRemaining;
+                        isStaticRefinement = !inSwitchBoost;
                         lastRefinementMs = monotonicMillis();
                         attemptedEncode = true;
                         encoded = h264->encodeTexture(dxgi.lastGpuTexture(), dxgi, false, stageCrop);
@@ -5018,12 +5061,16 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
             }
             bool preservePhysCursor = false;
             if (targetsStageDisplay && (action == "click" || action == "double_click")) {
+                orbis_stage_win::StageCoordinatorWin::instance().noteRemoteInteraction();
                 HMONITOR curMon = MonitorFromPoint(cur, MONITOR_DEFAULTTONULL);
                 if (curMon && !orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualMonitor(curMon)) {
                     preservePhysCursor = true;
                 }
                 orbis_stage_win::StageCoordinatorWin::instance().ensureStageTargetActiveFast(hitPt);
-            } else if (targetsStageDisplay && (action == "down" || action == "scroll")) {
+            } else if (targetsStageDisplay && (action == "down" || action == "drag" || action == "scroll")) {
+                if (action != "scroll") {
+                    orbis_stage_win::StageCoordinatorWin::instance().noteRemoteInteraction();
+                }
                 orbis_stage_win::StageCoordinatorWin::instance().ensureStageTargetActiveFast(hitPt);
             }
             sendInputWithDesktopRetry(batch);
@@ -5032,6 +5079,7 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
             }
             if (targetsStageDisplay) {
                 orbis_stage_win::StageObserverManagerWin::instance().sampleAndEmitCursorIfChanged();
+                orbis_stage_win::StageObserverManagerWin::instance().scheduleDelayedCursorSample(18);
             }
             ++outApplied;
         } else if (kind == "key") {
@@ -5082,6 +5130,11 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                 }
                 continue;
             }
+            if (orbis_stage_win::StageCoordinatorWin::instance().isStageActive()) {
+                orbis_stage_win::StageCoordinatorWin::instance().noteRemoteInteraction();
+                orbis_stage_win::StageCoordinatorWin::instance().ensureStageKeyboardTargetActiveFast();
+                orbis_stage_win::StageInputManagerWin::instance().ensureAsciiImeClosedFast(GetForegroundWindow());
+            }
             if (isDualUipiBlocked(nullptr)) {
                 outError = "uipi_permission_denied";
                 return false;
@@ -5104,6 +5157,7 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
             if (key.empty()) continue;
             auto mods = parseModifiers(ev.find("modifiers"));
             if (auto mapped = mapWinVirtualKey(key)) {
+                const bool hadExplicitMods = !mods.empty();
                 if (mapped->needsShift) {
                     bool hasShift = false;
                     for (const auto& [vk, _] : mods) {
@@ -5119,6 +5173,7 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                     }
                     appendVkInput(batch, mapped->vk, mapped->extended, false);
                     trackHeldKeyDown(mapped->vk, mapped->extended);
+                    sendInputWithDesktopRetry(batch);
                 } else if (action == "up") {
                     appendVkInput(batch, mapped->vk, mapped->extended, true);
                     trackHeldKeyUp(mapped->vk);
@@ -5126,17 +5181,29 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                         appendVkInput(batch, it->first, it->second, true);
                         trackHeldKeyUp(it->first);
                     }
+                    sendInputWithDesktopRetry(batch);
                 } else if (action == "press") {
+                    const bool splitDownUp =
+                        hadExplicitMods ||
+                        mapped->vk == VK_ESCAPE ||
+                        mapped->vk == VK_RETURN ||
+                        mapped->vk == VK_TAB ||
+                        (mapped->vk >= VK_F1 && mapped->vk <= VK_F24);
                     for (const auto& [vk, ext] : mods) appendVkInput(batch, vk, ext, false);
                     appendVkInput(batch, mapped->vk, mapped->extended, false);
+                    if (splitDownUp) {
+                        sendInputWithDesktopRetry(batch);
+                        batch.clear();
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    }
                     appendVkInput(batch, mapped->vk, mapped->extended, true);
                     for (auto it = mods.rbegin(); it != mods.rend(); ++it) {
                         appendVkInput(batch, it->first, it->second, true);
                     }
+                    sendInputWithDesktopRetry(batch);
                 } else {
                     continue;
                 }
-                sendInputWithDesktopRetry(batch);
                 ++outApplied;
             } else if (mods.empty() && action == "press") {
                 injectUnicodeText(key);
@@ -5174,6 +5241,10 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                 }
                 if (!wide.empty()) ++outApplied;
                 continue;
+            }
+            if (orbis_stage_win::StageCoordinatorWin::instance().isStageActive()) {
+                orbis_stage_win::StageCoordinatorWin::instance().noteRemoteInteraction();
+                orbis_stage_win::StageCoordinatorWin::instance().ensureStageKeyboardTargetActiveFast();
             }
             if (isDualUipiBlocked(nullptr)) {
                 outError = "uipi_permission_denied";
@@ -6069,6 +6140,7 @@ bool launchTargetAsInteractiveUser(const std::wstring& target, bool isUrl) {
 
     std::wstring appPath;
     std::wstring cmdLine;
+    DWORD extraFlags = 0;
     if (isUrl) {
         for (wchar_t ch : target) {
             if (ch == L' ' || ch == L'\t') {
@@ -6081,19 +6153,39 @@ bool launchTargetAsInteractiveUser(const std::wstring& target, bool isUrl) {
         cmdLine = L"\"" + appPath + L"\" url.dll,FileProtocolHandler " + target;
     } else {
         const DWORD attrs = GetFileAttributesW(target.c_str());
-        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        bool isDirectStandaloneExe = false;
+        if (attrs != INVALID_FILE_ATTRIBUTES &&
+            (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+            (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+            target.size() >= 5) {
+            const std::wstring ext = target.substr(target.size() - 4);
+            if (_wcsicmp(ext.c_str(), L".exe") == 0) {
+                std::wstring lowerT = target;
+                for (wchar_t& wc : lowerT) wc = static_cast<wchar_t>(std::towlower(wc));
+                // Avoid System32 MSIX stub launch failures (mspaint/calc/notepad) under CreateProcessAsUserW;
+                // run them via interactive ShellExecute (`start "" "<target>"`) just like .lnk & WindowsApps aliases.
+                if (lowerT.find(L"\\windowsapps\\") == std::wstring::npos &&
+                    lowerT.find(L"\\mspaint.exe") == std::wstring::npos &&
+                    lowerT.find(L"\\calc.exe") == std::wstring::npos) {
+                    isDirectStandaloneExe = true;
+                }
+            }
+        }
+
+        if (isDirectStandaloneExe) {
             appPath = target;
             cmdLine = L"\"" + target + L"\"";
         } else {
-            wchar_t resolvedBuf[MAX_PATH]{};
-            const DWORD found = SearchPathW(nullptr, target.c_str(), L".exe", MAX_PATH, resolvedBuf, nullptr);
-            if (found > 0 && found < MAX_PATH) {
-                appPath = resolvedBuf;
-                cmdLine = L"\"" + appPath + L"\"";
-            } else {
-                appPath = std::wstring(winDir) + L"\\explorer.exe";
-                cmdLine = L"\"" + appPath + L"\" \"" + target + L"\"";
+            for (wchar_t ch : target) {
+                if (ch == L'&' || ch == L'|' || ch == L'<' || ch == L'>' || ch == L'^' || ch == L'%') {
+                    if (envBlock && sDestroyEnv) sDestroyEnv(envBlock);
+                    CloseHandle(hUserPrimary);
+                    return false;
+                }
             }
+            appPath = std::wstring(sysDir) + L"\\cmd.exe";
+            cmdLine = L"\"" + appPath + L"\" /d /s /c \"start \"\" \"" + target + L"\"\"";
+            extraFlags = CREATE_NO_WINDOW;
         }
     }
 
@@ -6102,7 +6194,7 @@ bool launchTargetAsInteractiveUser(const std::wstring& target, bool isUrl) {
     si.cb = sizeof(si);
     si.lpDesktop = desktopName;
     PROCESS_INFORMATION pi{};
-    const DWORD flags = (envBlock ? CREATE_UNICODE_ENVIRONMENT : 0);
+    const DWORD flags = (envBlock ? CREATE_UNICODE_ENVIRONMENT : 0) | extraFlags;
     const BOOL ok = CreateProcessAsUserW(
         hUserPrimary,
         appPath.empty() ? nullptr : appPath.c_str(),
@@ -7387,6 +7479,9 @@ public:
             if (!ev.secondaryAppName.empty()) obj["secondaryAppName"] = ev.secondaryAppName;
             if (ev.splitRatio.has_value()) obj["splitRatio"] = *ev.splitRatio;
             if (ev.shownArea.has_value()) obj["shownArea"] = stageRectToJson(*ev.shownArea);
+            if (ev.originalFrame.has_value()) obj["originalFrame"] = stageRectToJson(*ev.originalFrame);
+            if (ev.wasMinimized.has_value()) obj["wasMinimized"] = *ev.wasMinimized;
+            if (ev.wasFullScreen.has_value()) obj["wasFullScreen"] = *ev.wasFullScreen;
             if (ev.focused.has_value()) obj["focused"] = *ev.focused;
             if (ev.caretNormRect.has_value()) {
                 JsonValue::Object cr;

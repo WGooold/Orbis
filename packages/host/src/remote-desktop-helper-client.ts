@@ -354,6 +354,9 @@ export interface DesktopHelperStageEvent {
   secondaryAppName?: string;
   splitRatio?: number;
   shownArea?: RemoteDesktopStageRect;
+  originalFrame?: RemoteDesktopStageRect;
+  wasMinimized?: boolean;
+  wasFullScreen?: boolean;
   focused?: boolean;
   caretNormRect?: RemoteDesktopStageNormRect;
   privacyCoverActive?: boolean;
@@ -863,6 +866,9 @@ function parseStageEvent(raw: Record<string, unknown>): DesktopHelperStageEvent 
     ? Math.min(0.75, Math.max(0.25, raw.splitRatio))
     : undefined;
   const shownArea = parseStageRect(raw.shownArea);
+  const originalFrame = parseStageRect(raw.originalFrame);
+  const wasMinimized = typeof raw.wasMinimized === "boolean" ? raw.wasMinimized : undefined;
+  const wasFullScreen = typeof raw.wasFullScreen === "boolean" ? raw.wasFullScreen : undefined;
   const focused = typeof raw.focused === "boolean" ? raw.focused : undefined;
   const caretNormRect = parseStageNormRect(raw.caretNormRect);
   const privacyCoverActive = typeof raw.privacyCoverActive === "boolean" ? raw.privacyCoverActive : undefined;
@@ -877,6 +883,9 @@ function parseStageEvent(raw: Record<string, unknown>): DesktopHelperStageEvent 
     ...(secondaryAppName !== undefined ? { secondaryAppName } : {}),
     ...(splitRatio !== undefined ? { splitRatio } : {}),
     ...(shownArea !== undefined ? { shownArea } : {}),
+    ...(originalFrame !== undefined ? { originalFrame } : {}),
+    ...(wasMinimized !== undefined ? { wasMinimized } : {}),
+    ...(wasFullScreen !== undefined ? { wasFullScreen } : {}),
     ...(focused !== undefined ? { focused } : {}),
     ...(caretNormRect !== undefined ? { caretNormRect } : {}),
     ...(privacyCoverActive !== undefined ? { privacyCoverActive } : {}),

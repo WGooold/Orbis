@@ -913,6 +913,7 @@ enum OrbisChatPreferences {
     @Published private(set) var appearance = ""
     @Published private(set) var colorMode = ""
     @Published private(set) var showToolOutput = OrbisChatPreferences.showToolOutput()
+    @Published var stageForegroundVisible = false
     @Published private(set) var cloudStyle = CloudStyleSettings.load()
     private var observer: NSObjectProtocol?
     private init() {

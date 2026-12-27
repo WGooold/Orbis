@@ -78,6 +78,8 @@ struct StageWorkspaceView: View {
 
     var body: some View {
         ZStack {
+            StageGlassTokens.canvasBackground.ignoresSafeArea(.all)
+
             // Full-bleed Stage canvas placed inside `.ignoresSafeArea(.keyboard)` so
             // opening/closing the soft keyboard NEVER changes `viewportPoints`.
             GeometryReader { geo in
@@ -85,7 +87,7 @@ struct StageWorkspaceView: View {
                 let bottomChromeInset = geo.safeAreaInsets.bottom + (isLandscape ? 0 : 62)
 
                 ZStack {
-                    StageGlassTokens.canvasBackground.ignoresSafeArea()
+                    StageGlassTokens.canvasBackground
 
                     StageDirectImeProxy(
                         isFocused: Binding(
@@ -135,7 +137,7 @@ struct StageWorkspaceView: View {
                                 }
                             )
 
-                            if let target = desktop.stageSwitchingTarget {
+                            if let target = desktop.stageSwitchingTarget, desktop.stageSwitchingOverlayVisible {
                                 switchingOverlay(target: target)
                             } else if !desktop.hasReceivedFrame {
                                 connectingOverlay
@@ -172,6 +174,7 @@ struct StageWorkspaceView: View {
                                     }
                             }
                         )
+                        .ignoresSafeArea(.container, edges: isLandscape ? .all : .horizontal)
 
                         if !isLandscape {
                             portraitBottomBar
@@ -331,6 +334,7 @@ struct StageWorkspaceView: View {
             }
         }
         .statusBarHidden(false)
+        .preferredColorScheme(.dark)
         .sheet(isPresented: $moreSheetOpen) {
             StageMoreSheet(
                 desktop: desktop,

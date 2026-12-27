@@ -727,10 +727,10 @@ internal fun StageWorkspace(
                 )
             }
 
-            // Switching overlay: centered 72dp app icon + small spinner + "正在打开 {0}…", keeping outer bar visible
+            // Switching overlay: debounced by 220ms so fast window hot-switches cut cleanly without a dark flash
             val switching = ui.stageSwitchingTarget
             AnimatedVisibility(
-                visible = switching != null,
+                visible = switching != null && ui.stageSwitchingOverlayVisible,
                 enter = fadeIn(),
                 exit = fadeOut(),
             ) {

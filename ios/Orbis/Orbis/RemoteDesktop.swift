@@ -5146,6 +5146,7 @@ final class RemoteDesktopController: ObservableObject {
     @Published private(set) var stageLauncherApps: [StageLauncherApp] = []
     @Published private(set) var stageLauncherLoading = false
     @Published private(set) var stageSwitchingTarget: StageSwitchingTarget?
+    @Published private(set) var stageSwitchingOverlayVisible = false
     @Published private(set) var stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
     @Published private(set) var stageLastTapNormY: Double?
     @Published private(set) var stageNotice: String?
@@ -5232,9 +5233,11 @@ final class RemoteDesktopController: ObservableObject {
     private var stageViewportConfigureTask: Task<Void, Never>?
     private var stageNoticeTask: Task<Void, Never>?
     private var stageSwitchingTimeoutTask: Task<Void, Never>?
+    private var stageSwitchingOverlayDelayTask: Task<Void, Never>?
     private var stageSwitchingFrameRevealTask: Task<Void, Never>?
     private var stageSwitchingMinFrameCount: Int = 0
     private var stageSwitchingStateConfirmed = false
+    private var userPickedPointerMode = false
     private var lastSentStageViewport: RemoteDesktopStageViewport?
 
     /// Non-published latest decoded frame so 24fps frames bypass SwiftUI view-tree diffing.
@@ -5974,6 +5977,7 @@ final class RemoteDesktopController: ObservableObject {
     }
 
     func setPointerMode(_ mode: RemoteDesktopPointerMode) {
+        userPickedPointerMode = true
         if pointerMode != mode && dragLocked {
             setDragLocked(false)
         }
@@ -6098,17 +6102,25 @@ final class RemoteDesktopController: ObservableObject {
         dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [clickEv]), reliable: true)
     }
 
-    func sendTrackpadScroll(deltaX: Double, deltaY: Double, scrollPhase: StageScrollPhase? = nil) {
+    func sendTrackpadScroll(
+        deltaX: Double,
+        deltaY: Double,
+        scrollPhase: StageScrollPhase? = nil,
+        normX: Double? = nil,
+        normY: Double? = nil
+    ) {
         guard controlEnabled, let sessionId = activeSessionId else { return }
         let clampedX = RemoteDesktopInputGeometry.clampDelta(deltaX)
         let clampedY = RemoteDesktopInputGeometry.clampDelta(deltaY)
         let isTerminalPhase = scrollPhase == .ended || scrollPhase == .cancelled
         guard isTerminalPhase || abs(clampedX) >= 0.25 || abs(clampedY) >= 0.25 else { return }
+        let targetNormX = normX.map(RemoteDesktopInputGeometry.clampNorm) ?? localCursorNormX
+        let targetNormY = normY.map(RemoteDesktopInputGeometry.clampNorm) ?? localCursorNormY
         let ev: RemoteDesktopInputEvent = .mouse(
             action: "scroll",
             displayId: activeDisplay?.id,
-            normX: localCursorNormX,
-            normY: localCursorNormY,
+            normX: targetNormX,
+            normY: targetNormY,
             scrollX: clampedX,
             scrollY: clampedY,
             scrollPhase: scrollPhase,
@@ -7058,6 +7070,11 @@ final class RemoteDesktopController: ObservableObject {
     func setSupportsDesktopStage(_ supported: Bool) {
         guard supportsDesktopStage != supported else { return }
         supportsDesktopStage = supported
+        if supported, desiredStageMode == .stage, !userPickedPointerMode {
+            pointerMode = .direct
+        } else if !supported, !userPickedPointerMode {
+            pointerMode = .trackpad
+        }
         if !supported {
             stageState = nil
             stageLauncherWindows = []
@@ -7102,6 +7119,9 @@ final class RemoteDesktopController: ObservableObject {
     func setStageMode(_ mode: RemoteDesktopStageMode) {
         guard supportsDesktopStage else { return }
         desiredStageMode = mode
+        if !userPickedPointerMode {
+            pointerMode = mode == .stage ? .direct : .trackpad
+        }
         if mode == .desktop {
             clearStageSwitchingState()
             stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
@@ -7195,12 +7215,20 @@ final class RemoteDesktopController: ObservableObject {
 
     private func beginStageSwitching(_ target: StageSwitchingTarget) {
         stageSwitchingTimeoutTask?.cancel()
+        stageSwitchingOverlayDelayTask?.cancel()
         stageSwitchingFrameRevealTask?.cancel()
         stageSwitchingTarget = target
+        stageSwitchingOverlayVisible = false
         stageSwitchingStateConfirmed = false
         stageSwitchingMinFrameCount = decodedFrameCount
         stageTextResetToken &+= 1
         stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
+        // Debounce dark scrim by 220ms so fast window hot-switches (14–80ms) cut cleanly without a spinner flash.
+        stageSwitchingOverlayDelayTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled, let self, self.stageSwitchingTarget != nil else { return }
+            self.stageSwitchingOverlayVisible = true
+        }
         stageSwitchingTimeoutTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(8))
             guard !Task.isCancelled else { return }
@@ -7242,9 +7270,12 @@ final class RemoteDesktopController: ObservableObject {
     private func clearStageSwitchingState() {
         stageSwitchingTimeoutTask?.cancel()
         stageSwitchingTimeoutTask = nil
+        stageSwitchingOverlayDelayTask?.cancel()
+        stageSwitchingOverlayDelayTask = nil
         stageSwitchingFrameRevealTask?.cancel()
         stageSwitchingFrameRevealTask = nil
         stageSwitchingTarget = nil
+        stageSwitchingOverlayVisible = false
         stageSwitchingStateConfirmed = false
     }
 

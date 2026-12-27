@@ -235,58 +235,6 @@ private struct NavigationRoot: View, Equatable {
                 }
                 .animation(reduceMotion ? nil : InteractionMotion.panel, value: visibleBanner?.id)
                 .animation(reduceMotion ? nil : InteractionMotion.panel, value: facts.feedback.toast?.id)
-
-                // ADR-0139 SC-08: Full-page Stage overlay stays mounted across Stage <-> Chat
-                // toggles so the active desktop video surface and stream never tear down.
-                if stageOverlayMounted {
-                    RemoteDesktopView(
-                        onBack: {
-                            stageOverlayVisible = false
-                            stageOverlayMounted = false
-                        },
-                        onSwitchToChat: {
-                            stageOverlayVisible = false
-                        },
-                        isStageForegroundVisible: stageOverlayVisible
-                    )
-                    .opacity(stageOverlayVisible ? 1 : 0)
-                    .allowsHitTesting(stageOverlayVisible)
-                    .accessibilityHidden(!stageOverlayVisible)
-                    .zIndex(20)
-                }
-
-                if stageOverlayMounted && !stageOverlayVisible && store.remoteDesktop.activeSessionId != nil {
-                    VStack {
-                        Spacer()
-                        HStack {
-                            Spacer()
-                            Button {
-                                OrbisHaptics.selectionChanged()
-                                stageOverlayVisible = true
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "macwindow")
-                                        .font(.system(size: 13, weight: .semibold))
-                                    Text(L10n.tr("切回桌面"))
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .lineLimit(1)
-                                }
-                                .foregroundStyle(Color.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                .background(Color(hex: 0x101218).opacity(0.92), in: Capsule())
-                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75))
-                                .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("stage-return-desktop-pill")
-                            .padding(.trailing, 16)
-                            .padding(.bottom, 76)
-                        }
-                    }
-                    .transition(.scale(scale: 0.92).combined(with: .opacity))
-                    .zIndex(21)
-                }
             }
         }
         .background(OrbisPalette(scheme).base.ignoresSafeArea())
@@ -313,13 +261,89 @@ private struct NavigationRoot: View, Equatable {
                                         onClosedChange: { foldClosed = $0 }) {
             drawer
         })
+        .overlay {
+            // ADR-0139 SC-08: Mounted outside SessionDrawerModifier so Stage fills full screen
+            // edge-to-edge in both portrait and landscape with zero FOLD-04 safe-area margins.
+            if stageOverlayMounted {
+                ZStack {
+                    Color(hex: 0x050506).ignoresSafeArea(.all)
+                    RemoteDesktopView(
+                        onBack: {
+                            stageOverlayVisible = false
+                            stageOverlayMounted = false
+                        },
+                        onSwitchToChat: {
+                            stageOverlayVisible = false
+                        },
+                        isStageForegroundVisible: stageOverlayVisible
+                    )
+                }
+                .environment(\.orbisImportInbox, externalImports)
+                .environmentObject(facts.source.transfers)
+                .environment(\.orbisFileActions, facts.source.transfers)
+                .environmentObject(facts.source.toolInventories)
+                .environmentObject(facts.source.hostState)
+                .environmentObject(facts.source.notifications)
+                .environmentObject(facts.source.agentState)
+                .preferredColorScheme(stageOverlayVisible ? .dark : nil)
+                .opacity(stageOverlayVisible ? 1 : 0)
+                .allowsHitTesting(stageOverlayVisible)
+                .accessibilityHidden(!stageOverlayVisible)
+            }
+        }
+        .overlay {
+            if stageOverlayMounted && !stageOverlayVisible && store.remoteDesktop.activeSessionId != nil {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Button {
+                            OrbisHaptics.selectionChanged()
+                            stageOverlayVisible = true
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "macwindow")
+                                    .font(.system(size: 13, weight: .semibold))
+                                Text(L10n.tr("切回桌面"))
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(Color(hex: 0x101218).opacity(0.92), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75))
+                            .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("stage-return-desktop-pill")
+                        .padding(.trailing, 16)
+                        .padding(.bottom, 108)
+                    }
+                }
+                .transition(.scale(scale: 0.92).combined(with: .opacity))
+            }
+        }
         .orbisCeramicGrain()
         .orbisWindowBackdrop(color: resolvedBackdropColor)
         .modifier(VerticalBarObserver(hasVerticalEdge: $hasVerticalEdge))
+        .onChange(of: stageOverlayMounted && stageOverlayVisible, initial: true) { _, active in
+            if OrbisDisplaySettings.shared.stageForegroundVisible != active {
+                OrbisDisplaySettings.shared.stageForegroundVisible = active
+            }
+        }
+        .onDisappear {
+            if OrbisDisplaySettings.shared.stageForegroundVisible {
+                OrbisDisplaySettings.shared.stageForegroundVisible = false
+            }
+        }
     }
 
     private var resolvedBackdropColor: UIColor {
-        UIColor(OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: visualStyle) ?? .mist).base)
+        if stageOverlayMounted && stageOverlayVisible {
+            return UIColor(red: 5.0 / 255.0, green: 5.0 / 255.0, blue: 6.0 / 255.0, alpha: 1.0)
+        }
+        return UIColor(OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: visualStyle) ?? .mist).base)
     }
 
     private var rootWithNotices: some View {

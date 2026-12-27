@@ -299,7 +299,7 @@ std::vector<IUIAutomationElement*> getUiaMenuChildren(IUIAutomation* uia, IUIAut
     return out;
 }
 
-StageMenuItemInfo buildUiaStageMenuItem(IUIAutomationElement* el, const std::vector<int>& path, const std::string& parentCrumb) {
+StageMenuItemInfo buildUiaStageMenuItem(IUIAutomation* uia, IUIAutomationElement* el, const std::vector<int>& path, const std::string& parentCrumb) {
     StageMenuItemInfo info{};
     info.menuPath = path;
     CONTROLTYPEID ct = 0;
@@ -321,6 +321,44 @@ StageMenuItemInfo buildUiaStageMenuItem(IUIAutomationElement* el, const std::vec
             SysFreeString(bAcc);
         }
     }
+    // WinUI 3 MenuFlyoutItem often renders the shortcut as a secondary TextBlock child ("Ctrl+N")
+    if (uia && (info.shortcut.empty() || info.title.empty())) {
+        IUIAutomationTreeWalker* walker = nullptr;
+        if (SUCCEEDED(uia->get_ControlViewWalker(&walker)) && walker) {
+            IUIAutomationElement* ch = nullptr;
+            if (SUCCEEDED(walker->GetFirstChildElement(el, &ch))) {
+                int idx = 0;
+                while (ch && idx < 6) {
+                    ++idx;
+                    CONTROLTYPEID cct = 0;
+                    ch->get_CurrentControlType(&cct);
+                    if (cct == UIA_TextControlTypeId) {
+                        BSTR tb = nullptr;
+                        if (SUCCEEDED(ch->get_CurrentName(&tb)) && tb && tb[0] != L'\0') {
+                            const std::string txt = stageWideToUtf8(tb);
+                            if (info.title.empty()) {
+                                info.title = txt;
+                            } else if (info.shortcut.empty() && txt != info.title &&
+                                       (txt.find("Ctrl") != std::string::npos ||
+                                        txt.find("Alt") != std::string::npos ||
+                                        txt.find("Shift") != std::string::npos ||
+                                        (txt.size() <= 6 && txt[0] == 'F'))) {
+                                info.shortcut = txt;
+                            }
+                        }
+                        if (tb) SysFreeString(tb);
+                    }
+                    IUIAutomationElement* next = nullptr;
+                    walker->GetNextSiblingElement(ch, &next);
+                    ch->Release();
+                    ch = next;
+                }
+                if (ch) ch->Release();
+            }
+            walker->Release();
+        }
+    }
+
     BOOL en = TRUE;
     if (SUCCEEDED(el->get_CurrentIsEnabled(&en))) {
         info.enabled = (en != FALSE);
@@ -357,6 +395,233 @@ StageMenuItemInfo buildUiaStageMenuItem(IUIAutomationElement* el, const std::vec
     return info;
 }
 
+void releaseUiaElements(std::vector<IUIAutomationElement*>& els) {
+    for (auto* el : els) {
+        if (el) el->Release();
+    }
+    els.clear();
+}
+
+void collapseUiaMenuItemSafe(IUIAutomationElement* el) {
+    if (!el) return;
+    IUIAutomationExpandCollapsePattern* exp = nullptr;
+    if (SUCCEEDED(el->GetCurrentPatternAs(
+            UIA_ExpandCollapsePatternId,
+            __uuidof(IUIAutomationExpandCollapsePattern),
+            reinterpret_cast<void**>(&exp))) &&
+        exp) {
+        exp->Collapse();
+        exp->Release();
+    }
+}
+
+// Searches `searchRoot` (excluding `menuBarToSkip`) for the deepest visible opened `UIA_MenuControlTypeId` flyout
+std::vector<IUIAutomationElement*> findOpenMenuFlyoutChildrenInRoot(
+    IUIAutomation* uia,
+    IUIAutomationElement* searchRoot,
+    IUIAutomationElement* menuBarToSkip,
+    const std::vector<IUIAutomationElement*>& prevFlyoutMenus) {
+    std::vector<IUIAutomationElement*> bestChildren;
+    if (!uia || !searchRoot) return bestChildren;
+
+    IUIAutomationTreeWalker* walker = nullptr;
+    if (FAILED(uia->get_ControlViewWalker(&walker)) || !walker) return bestChildren;
+
+    struct QNode {
+        IUIAutomationElement* el;
+        int depth;
+    };
+    std::deque<QNode> q;
+    searchRoot->AddRef();
+    q.push_back(QNode{searchRoot, 0});
+
+    int visited = 0;
+    while (!q.empty() && visited < 450) {
+        QNode cur = q.front();
+        q.pop_front();
+
+        IUIAutomationElement* child = nullptr;
+        if (SUCCEEDED(walker->GetFirstChildElement(cur.el, &child))) {
+            while (child && visited < 450) {
+                ++visited;
+                BOOL sameAsBar = FALSE;
+                if (menuBarToSkip && SUCCEEDED(uia->CompareElements(child, menuBarToSkip, &sameAsBar)) && sameAsBar) {
+                    IUIAutomationElement* next = nullptr;
+                    walker->GetNextSiblingElement(child, &next);
+                    child->Release();
+                    child = next;
+                    continue;
+                }
+
+                CONTROLTYPEID ct = 0;
+                child->get_CurrentControlType(&ct);
+                BOOL offscreen = FALSE;
+                child->get_CurrentIsOffscreen(&offscreen);
+
+                if (ct == UIA_MenuControlTypeId && !offscreen) {
+                    bool alreadySeen = false;
+                    for (auto* prev : prevFlyoutMenus) {
+                        BOOL samePrev = FALSE;
+                        if (prev && SUCCEEDED(uia->CompareElements(child, prev, &samePrev)) && samePrev) {
+                            alreadySeen = true;
+                            break;
+                        }
+                    }
+                    if (!alreadySeen) {
+                        auto cand = getUiaMenuChildren(uia, child);
+                        if (!cand.empty()) {
+                            releaseUiaElements(bestChildren);
+                            bestChildren = std::move(cand);
+                        }
+                    }
+                }
+
+                if (cur.depth + 1 < 7 && ct != UIA_DocumentControlTypeId) {
+                    child->AddRef();
+                    q.push_back(QNode{child, cur.depth + 1});
+                }
+
+                IUIAutomationElement* next = nullptr;
+                walker->GetNextSiblingElement(child, &next);
+                child->Release();
+                child = next;
+            }
+            if (child) child->Release();
+        }
+        cur.el->Release();
+    }
+
+    for (auto& rem : q) {
+        if (rem.el) rem.el->Release();
+    }
+    walker->Release();
+    return bestChildren;
+}
+
+// Expands `parentItem` and locates its materialized submenu items across:
+// 1. Direct children / nested Menu under `parentItem` (WPF / Qt)
+// 2. XAML PopupRoot inside `hwnd` (WinUI 3 XAML Islands / Win11 Notepad)
+// 3. Top-level windowed popups belonging to `pid` (WinUI 3 WindowedPopup / Electron)
+std::vector<IUIAutomationElement*> expandAndGetUiaSubmenuChildren(
+    IUIAutomation* uia,
+    HWND rootHwnd,
+    uint32_t pid,
+    IUIAutomationElement* menuBar,
+    IUIAutomationElement* parentItem,
+    std::vector<IUIAutomationElement*>& ioSeenFlyoutContainers) {
+    if (!uia || !parentItem) return {};
+
+    // Ensure the window is active so WinUI 3 XAML allows MenuBarItem flyout expansion
+    if (rootHwnd && GetForegroundWindow() != rootHwnd) {
+        BringWindowToTop(rootHwnd);
+        SetForegroundWindow(rootHwnd);
+    }
+
+    bool expanded = false;
+    IUIAutomationExpandCollapsePattern* exp = nullptr;
+    if (SUCCEEDED(parentItem->GetCurrentPatternAs(
+            UIA_ExpandCollapsePatternId,
+            __uuidof(IUIAutomationExpandCollapsePattern),
+            reinterpret_cast<void**>(&exp))) &&
+        exp) {
+        if (SUCCEEDED(exp->Expand())) {
+            expanded = true;
+        }
+        exp->Release();
+    }
+    if (!expanded) {
+        IUIAutomationInvokePattern* inv = nullptr;
+        if (SUCCEEDED(parentItem->GetCurrentPatternAs(
+                UIA_InvokePatternId,
+                __uuidof(IUIAutomationInvokePattern),
+                reinterpret_cast<void**>(&inv))) &&
+            inv) {
+            if (SUCCEEDED(inv->Invoke())) {
+                expanded = true;
+            }
+            inv->Release();
+        }
+    }
+
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (attempt > 0) {
+            // Re-assert Expand() in case a previous sibling MenuFlyout was finishing its close animation on attempt 0
+            IUIAutomationExpandCollapsePattern* retryExp = nullptr;
+            if (SUCCEEDED(parentItem->GetCurrentPatternAs(
+                    UIA_ExpandCollapsePatternId,
+                    __uuidof(IUIAutomationExpandCollapsePattern),
+                    reinterpret_cast<void**>(&retryExp))) &&
+                retryExp) {
+                ExpandCollapseState ecs = ExpandCollapseState_Expanded;
+                if (SUCCEEDED(retryExp->get_CurrentExpandCollapseState(&ecs)) &&
+                    ecs == ExpandCollapseState_Collapsed) {
+                    retryExp->Expand();
+                }
+                retryExp->Release();
+            }
+        }
+        Sleep(attempt == 0 ? 16 : 20);
+
+        // 1. Direct children or nested Menu under `parentItem`
+        auto direct = getUiaMenuChildren(uia, parentItem);
+        if (!direct.empty()) return direct;
+
+        auto inItem = findOpenMenuFlyoutChildrenInRoot(uia, parentItem, menuBar, ioSeenFlyoutContainers);
+        if (!inItem.empty()) return inItem;
+
+        // 2. XAML PopupRoot inside `rootHwnd`
+        if (rootHwnd) {
+            IUIAutomationElement* winRoot = nullptr;
+            if (SUCCEEDED(uia->ElementFromHandle(rootHwnd, &winRoot)) && winRoot) {
+                auto inWin = findOpenMenuFlyoutChildrenInRoot(uia, winRoot, menuBar, ioSeenFlyoutContainers);
+                winRoot->Release();
+                if (!inWin.empty()) return inWin;
+            }
+        }
+
+        // 3. Top-level windowed popup belonging to `pid` (skipping standard sibling document windows!)
+        if (pid > 0) {
+            struct PopCtx {
+                DWORD pid;
+                HWND mainHwnd;
+                std::vector<HWND> popups;
+            } pctx{pid, rootHwnd, {}};
+            EnumWindows(
+                [](HWND w, LPARAM lp) -> BOOL {
+                    auto* c = reinterpret_cast<PopCtx*>(lp);
+                    if (w == c->mainHwnd || !IsWindowVisible(w)) return TRUE;
+                    DWORD p = 0;
+                    GetWindowThreadProcessId(w, &p);
+                    if (p != c->pid) return TRUE;
+                    // Never scan full sibling document windows (e.g. 15 other open Notepad/Edge windows);
+                    // menu flyouts are WS_POPUP or owned by mainHwnd!
+                    const LONG_PTR style = GetWindowLongPtrW(w, GWL_STYLE);
+                    const bool isPopupOrOwned = ((style & WS_POPUP) != 0) || (GetWindow(w, GW_OWNER) == c->mainHwnd);
+                    if (isPopupOrOwned && !isStandardStageCandidateWindow(w, false)) {
+                        c->popups.push_back(w);
+                    }
+                    return TRUE;
+                },
+                reinterpret_cast<LPARAM>(&pctx));
+
+            for (HWND pop : pctx.popups) {
+                IUIAutomationElement* popRoot = nullptr;
+                if (SUCCEEDED(uia->ElementFromHandle(pop, &popRoot)) && popRoot) {
+                    auto directPop = getUiaMenuChildren(uia, popRoot);
+                    if (!directPop.empty()) {
+                        popRoot->Release();
+                        return directPop;
+                    }
+                    auto inPop = findOpenMenuFlyoutChildrenInRoot(uia, popRoot, menuBar, ioSeenFlyoutContainers);
+                    popRoot->Release();
+                    if (!inPop.empty()) return inPop;
+                }
+            }
+        }
+    }
+    return {};
+}
+
 } // namespace
 
 StageMenuListOutput queryStageMenuWin(
@@ -370,6 +635,10 @@ StageMenuListOutput queryStageMenuWin(
 
     HWND hwnd = resolveMenuTargetHwnd(requestedPid, out.pid, out.appName);
     if (!hwnd) {
+        return out;
+    }
+    if (!IsWindowEnabled(hwnd)) {
+        out.error = "window_disabled_by_modal_dialog";
         return out;
     }
 
@@ -422,19 +691,103 @@ StageMenuListOutput queryStageMenuWin(
             reinterpret_cast<void**>(&uia))) &&
         uia) {
         if (IUIAutomationElement* bar = findDrawnUiaMenuBar(uia, hwnd)) {
-            if (parentPath.empty()) {
-                auto topEls = getUiaMenuChildren(uia, bar);
-                for (size_t i = 0; i < topEls.size(); ++i) {
-                    StageMenuItemInfo item = buildUiaStageMenuItem(topEls[i], {static_cast<int>(i)}, "");
-                    topEls[i]->Release();
-                    if (item.isSeparator || !item.title.empty()) {
-                        if (lowerQ.empty() ||
-                            stageToLowerAscii(item.title).find(lowerQ) != std::string::npos ||
-                            item.pinyinFull.find(lowerQ) != std::string::npos ||
-                            item.pinyinInitials.find(lowerQ) != std::string::npos) {
-                            out.items.push_back(std::move(item));
+            auto curEls = getUiaMenuChildren(uia, bar);
+            if (!lowerQ.empty() && parentPath.empty()) {
+                // Global search across top-level UIA menu bar + 1st-level submenus
+                for (size_t i = 0; i < curEls.size(); ++i) {
+                    StageMenuItemInfo topInfo = buildUiaStageMenuItem(uia, curEls[i], {static_cast<int>(i)}, "");
+                    if (topInfo.hasSubmenu) {
+                        std::vector<IUIAutomationElement*> seen;
+                        auto subEls = expandAndGetUiaSubmenuChildren(uia, hwnd, out.pid, bar, curEls[i], seen);
+                        for (size_t j = 0; j < subEls.size(); ++j) {
+                            StageMenuItemInfo subInfo = buildUiaStageMenuItem(
+                                uia,
+                                subEls[j],
+                                {static_cast<int>(i), static_cast<int>(j)},
+                                topInfo.breadcrumb);
+                            if (!subInfo.isSeparator && !subInfo.title.empty()) {
+                                if (stageToLowerAscii(subInfo.title).find(lowerQ) != std::string::npos ||
+                                    stageToLowerAscii(subInfo.breadcrumb).find(lowerQ) != std::string::npos ||
+                                    subInfo.pinyinFull.find(lowerQ) != std::string::npos ||
+                                    subInfo.pinyinInitials.find(lowerQ) != std::string::npos) {
+                                    out.items.push_back(std::move(subInfo));
+                                }
+                            }
+                        }
+                        releaseUiaElements(subEls);
+                        collapseUiaMenuItemSafe(curEls[i]);
+                    } else if (!topInfo.isSeparator && !topInfo.title.empty()) {
+                        if (stageToLowerAscii(topInfo.title).find(lowerQ) != std::string::npos ||
+                            topInfo.pinyinFull.find(lowerQ) != std::string::npos ||
+                            topInfo.pinyinInitials.find(lowerQ) != std::string::npos) {
+                            out.items.push_back(std::move(topInfo));
                         }
                     }
+                }
+                releaseUiaElements(curEls);
+            } else {
+                std::string crumb;
+                std::vector<IUIAutomationElement*> expandedChain;
+                std::vector<IUIAutomationElement*> seenFlyouts;
+                bool pathValid = true;
+
+                for (size_t d = 0; d < parentPath.size(); ++d) {
+                    const int idx = parentPath[d];
+                    if (idx < 0 || static_cast<size_t>(idx) >= curEls.size()) {
+                        pathValid = false;
+                        break;
+                    }
+                    IUIAutomationElement* stepEl = curEls[static_cast<size_t>(idx)];
+                    std::vector<int> prefix(parentPath.begin(), parentPath.begin() + static_cast<ptrdiff_t>(d + 1));
+                    StageMenuItemInfo stepInfo = buildUiaStageMenuItem(uia, stepEl, prefix, crumb);
+                    crumb = stepInfo.breadcrumb;
+
+                    IUIAutomationElement* flyoutParent = nullptr;
+                    if (d > 0) {
+                        IUIAutomationTreeWalker* w = nullptr;
+                        if (SUCCEEDED(uia->get_ControlViewWalker(&w)) && w) {
+                            w->GetParentElement(stepEl, &flyoutParent);
+                            w->Release();
+                        }
+                        if (flyoutParent) seenFlyouts.push_back(flyoutParent);
+                    }
+
+                    stepEl->AddRef();
+                    expandedChain.push_back(stepEl);
+                    auto nextEls = expandAndGetUiaSubmenuChildren(uia, hwnd, out.pid, bar, stepEl, seenFlyouts);
+                    releaseUiaElements(curEls);
+                    curEls = std::move(nextEls);
+                    if (curEls.empty()) {
+                        pathValid = false;
+                        break;
+                    }
+                }
+
+                if (pathValid) {
+                    for (size_t i = 0; i < curEls.size() && out.items.size() < 200; ++i) {
+                        std::vector<int> itemPath = parentPath;
+                        itemPath.push_back(static_cast<int>(i));
+                        StageMenuItemInfo item = buildUiaStageMenuItem(uia, curEls[i], itemPath, crumb);
+                        if (item.isSeparator || !item.title.empty()) {
+                            if (lowerQ.empty() ||
+                                stageToLowerAscii(item.title).find(lowerQ) != std::string::npos ||
+                                item.pinyinFull.find(lowerQ) != std::string::npos ||
+                                item.pinyinInitials.find(lowerQ) != std::string::npos) {
+                                out.items.push_back(std::move(item));
+                            }
+                        }
+                    }
+                }
+
+                releaseUiaElements(curEls);
+                releaseUiaElements(seenFlyouts);
+                if (!expandedChain.empty()) {
+                    for (auto it = expandedChain.rbegin(); it != expandedChain.rend(); ++it) {
+                        collapseUiaMenuItemSafe(*it);
+                        (*it)->Release();
+                    }
+                    // Let WinUI 3 XAML finish unmounting the flyout Popup before returning
+                    Sleep(22);
                 }
             }
             bar->Release();
@@ -459,6 +812,12 @@ StageMenuInvokeOutput invokeStageMenuWin(uint32_t requestedPid, const std::vecto
         out.error = "menu_target_window_not_found";
         return out;
     }
+    if (!IsWindowEnabled(hwnd)) {
+        out.error = "window_disabled_by_modal_dialog";
+        return out;
+    }
+
+    StageCoordinatorWin::instance().noteRemoteInteraction();
 
     HMENU curMenu = GetMenu(hwnd);
     if (curMenu && GetMenuItemCount(curMenu) > 0) {
@@ -502,38 +861,108 @@ StageMenuInvokeOutput invokeStageMenuWin(uint32_t requestedPid, const std::vecto
             reinterpret_cast<void**>(&uia))) &&
         uia) {
         if (IUIAutomationElement* bar = findDrawnUiaMenuBar(uia, hwnd)) {
-            auto topEls = getUiaMenuChildren(uia, bar);
-            const int topIdx = menuPath[0];
-            if (topIdx >= 0 && static_cast<size_t>(topIdx) < topEls.size()) {
-                IUIAutomationElement* target = topEls[static_cast<size_t>(topIdx)];
-                StageMenuItemInfo info = buildUiaStageMenuItem(target, {topIdx}, "");
-                IUIAutomationInvokePattern* inv = nullptr;
-                if (SUCCEEDED(target->GetCurrentPatternAs(
-                        UIA_InvokePatternId,
-                        __uuidof(IUIAutomationInvokePattern),
-                        reinterpret_cast<void**>(&inv))) &&
-                    inv) {
-                    if (SUCCEEDED(inv->Invoke())) {
-                        out.ok = true;
-                        out.triggeredTitle = info.title;
+            auto curEls = getUiaMenuChildren(uia, bar);
+            std::string crumb;
+            std::vector<IUIAutomationElement*> expandedChain;
+            std::vector<IUIAutomationElement*> seenFlyouts;
+            bool pathValid = true;
+
+            for (size_t d = 0; d + 1 < menuPath.size(); ++d) {
+                const int idx = menuPath[d];
+                if (idx < 0 || static_cast<size_t>(idx) >= curEls.size()) {
+                    pathValid = false;
+                    out.error = "menu_item_not_found";
+                    break;
+                }
+                IUIAutomationElement* stepEl = curEls[static_cast<size_t>(idx)];
+                std::vector<int> prefix(menuPath.begin(), menuPath.begin() + static_cast<ptrdiff_t>(d + 1));
+                StageMenuItemInfo stepInfo = buildUiaStageMenuItem(uia, stepEl, prefix, crumb);
+                crumb = stepInfo.breadcrumb;
+
+                if (d > 0) {
+                    IUIAutomationTreeWalker* w = nullptr;
+                    IUIAutomationElement* flyoutParent = nullptr;
+                    if (SUCCEEDED(uia->get_ControlViewWalker(&w)) && w) {
+                        w->GetParentElement(stepEl, &flyoutParent);
+                        w->Release();
                     }
-                    inv->Release();
-                } else {
-                    IUIAutomationExpandCollapsePattern* exp = nullptr;
-                    if (SUCCEEDED(target->GetCurrentPatternAs(
-                            UIA_ExpandCollapsePatternId,
-                            __uuidof(IUIAutomationExpandCollapsePattern),
-                            reinterpret_cast<void**>(&exp))) &&
-                        exp) {
-                        if (SUCCEEDED(exp->Expand())) {
-                            out.ok = true;
-                            out.triggeredTitle = info.title;
-                        }
-                        exp->Release();
-                    }
+                    if (flyoutParent) seenFlyouts.push_back(flyoutParent);
+                }
+
+                stepEl->AddRef();
+                expandedChain.push_back(stepEl);
+                auto nextEls = expandAndGetUiaSubmenuChildren(uia, hwnd, pid, bar, stepEl, seenFlyouts);
+                releaseUiaElements(curEls);
+                curEls = std::move(nextEls);
+                if (curEls.empty()) {
+                    pathValid = false;
+                    out.error = "menu_submenu_missing";
+                    break;
                 }
             }
-            for (auto* el : topEls) el->Release();
+
+            if (pathValid) {
+                const int leafIdx = menuPath.back();
+                if (leafIdx >= 0 && static_cast<size_t>(leafIdx) < curEls.size()) {
+                    IUIAutomationElement* target = curEls[static_cast<size_t>(leafIdx)];
+                    StageMenuItemInfo info = buildUiaStageMenuItem(uia, target, menuPath, crumb);
+                    if (!info.enabled || info.isSeparator) {
+                        out.error = "menu_item_not_invokable";
+                    } else {
+                        IUIAutomationInvokePattern* inv = nullptr;
+                        if (SUCCEEDED(target->GetCurrentPatternAs(
+                                UIA_InvokePatternId,
+                                __uuidof(IUIAutomationInvokePattern),
+                                reinterpret_cast<void**>(&inv))) &&
+                            inv) {
+                            if (SUCCEEDED(inv->Invoke())) {
+                                out.ok = true;
+                                out.triggeredTitle = info.title;
+                            }
+                            inv->Release();
+                        }
+                        if (!out.ok) {
+                            IUIAutomationTogglePattern* tog = nullptr;
+                            if (SUCCEEDED(target->GetCurrentPatternAs(
+                                    UIA_TogglePatternId,
+                                    __uuidof(IUIAutomationTogglePattern),
+                                    reinterpret_cast<void**>(&tog))) &&
+                                tog) {
+                                if (SUCCEEDED(tog->Toggle())) {
+                                    out.ok = true;
+                                    out.triggeredTitle = info.title;
+                                }
+                                tog->Release();
+                            }
+                        }
+                        if (!out.ok) {
+                            IUIAutomationExpandCollapsePattern* exp = nullptr;
+                            if (SUCCEEDED(target->GetCurrentPatternAs(
+                                    UIA_ExpandCollapsePatternId,
+                                    __uuidof(IUIAutomationExpandCollapsePattern),
+                                    reinterpret_cast<void**>(&exp))) &&
+                                exp) {
+                                if (SUCCEEDED(exp->Expand())) {
+                                    out.ok = true;
+                                    out.triggeredTitle = info.title;
+                                }
+                                exp->Release();
+                            }
+                        }
+                    }
+                } else {
+                    out.error = "menu_item_not_found";
+                }
+            }
+
+            releaseUiaElements(curEls);
+            releaseUiaElements(seenFlyouts);
+            for (auto it = expandedChain.rbegin(); it != expandedChain.rend(); ++it) {
+                if (!out.ok) {
+                    collapseUiaMenuItemSafe(*it);
+                }
+                (*it)->Release();
+            }
             bar->Release();
         }
         uia->Release();

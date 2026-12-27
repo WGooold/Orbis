@@ -45,7 +45,24 @@ struct CoordinatorState {
     std::string secondaryAppName;
     double splitRatio = 0.5;
 
+    HWND lastActivePaneHwnd = nullptr;
+    std::atomic<uint64_t> lastRemoteInteractionMs{0};
+    uint64_t lastRemoteLaunchMs = 0;
+    std::string pendingLaunchStemLower;
+
     std::unordered_map<uintptr_t, SavedWinPlacementRecord> savedPlacements;
+};
+
+struct PendingSubsystemSync {
+    bool shouldSync = false;
+    StageHostBridge bridge{};
+    StageDisplaySnapshot display{};
+    StageRect physShownArea{};
+    std::optional<StageRect> localCrop;
+    HWND primaryHwnd = nullptr;
+    uint32_t primaryPid = 0;
+    HWND secondaryHwnd = nullptr;
+    uint32_t secondaryPid = 0;
 };
 
 CoordinatorState& coordState() {
@@ -55,6 +72,11 @@ CoordinatorState& coordState() {
 
 void unlockForegroundAndActivate(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
+    if (!IsWindowEnabled(hwnd)) {
+        if (HWND popup = GetWindow(hwnd, GW_ENABLEDPOPUP); popup && IsWindow(popup) && popup != hwnd) {
+            hwnd = popup;
+        }
+    }
     if (GetForegroundWindow() == hwnd) return;
     INPUT unlock{};
     unlock.type = INPUT_KEYBOARD;
@@ -230,32 +252,56 @@ StageRect layoutStagedWindowsOnDisplayLocked(CoordinatorState& st) {
     }
 
     // Single-window Super-Stage mode:
-    // 1. Standard resizable/maximizable window -> native `SW_MAXIMIZE` (0ms sharp corners, 0 DWM shadow, 0 black bars!).
+    // 1. Standard resizable/maximizable window -> full-bleed on `work` (0 DWM shadow, 0 black bars!).
     if (isWindowResizableOrMaximizable(st.primaryHwnd)) {
-        if (IsIconic(st.primaryHwnd) || IsZoomed(st.primaryHwnd)) {
-            ShowWindow(st.primaryHwnd, SW_RESTORE);
+        const HMONITOR curMon = MonitorFromWindow(st.primaryHwnd, MONITOR_DEFAULTTONULL);
+        if (curMon && curMon == st.display.hMonitor && !IsIconic(st.primaryHwnd)) {
+            const StageRect curVis = getWindowVisibleBoundsPhys(st.primaryHwnd);
+            if (curVis.valid() &&
+                std::abs(curVis.x - work.x) <= 4 &&
+                std::abs(curVis.y - work.y) <= 4 &&
+                std::abs(curVis.width - work.width) <= 4 &&
+                std::abs(curVis.height - work.height) <= 4) {
+                // Fast-path (<3ms): already positioned full-bleed on our virtual Stage monitor
+                // (either via SW_MAXIMIZE or placeWindowExactVisiblePhys)! Zero resize/relayout passes!
+                SetWindowPos(st.primaryHwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                unlockForegroundAndActivate(st.primaryHwnd);
+                st.physShownArea = StageRect{work.x, work.y, work.width & ~1, work.height & ~1};
+                return st.physShownArea;
+            }
         }
-        // Move center onto the virtual display first so `SW_MAXIMIZE` targets our virtual monitor
-        const int initW = std::min(work.width, std::max(320, work.width - 40));
-        const int initH = std::min(work.height, std::max(240, work.height - 40));
-        SetWindowPos(
-            st.primaryHwnd,
-            HWND_TOP,
-            work.x + (work.width - initW) / 2,
-            work.y + (work.height - initH) / 2,
-            initW,
-            initH,
-            SWP_SHOWWINDOW);
 
-        if ((GetWindowLongPtrW(st.primaryHwnd, GWL_STYLE) & WS_MAXIMIZEBOX) != 0) {
+        const StageRect dispWorkArea = st.display.physicalWorkRect();
+        const bool workMatchesFullMonitor =
+            std::abs(dispWorkArea.x - work.x) <= 4 &&
+            std::abs(dispWorkArea.y - work.y) <= 4 &&
+            std::abs(dispWorkArea.width - work.width) <= 4 &&
+            std::abs(dispWorkArea.height - work.height) <= 4;
+
+        if (workMatchesFullMonitor && (GetWindowLongPtrW(st.primaryHwnd, GWL_STYLE) & WS_MAXIMIZEBOX) != 0) {
+            if (IsIconic(st.primaryHwnd) || IsZoomed(st.primaryHwnd)) {
+                ShowWindow(st.primaryHwnd, SW_RESTORE);
+            }
+            // Move center onto the virtual display first so `SW_MAXIMIZE` targets our virtual monitor
+            const int initW = std::min(work.width, std::max(320, work.width - 40));
+            const int initH = std::min(work.height, std::max(240, work.height - 40));
+            SetWindowPos(
+                st.primaryHwnd,
+                HWND_TOP,
+                work.x + (work.width - initW) / 2,
+                work.y + (work.height - initH) / 2,
+                initW,
+                initH,
+                SWP_SHOWWINDOW);
+
             ShowWindow(st.primaryHwnd, SW_MAXIMIZE);
-            // If Explorer's secondary taskbar still reserved rcWork margin before hiding, expand to full monitor rect.
             const StageRect maxVis = getWindowVisibleBoundsPhys(st.primaryHwnd);
             if (maxVis.valid() && (std::abs(maxVis.width - work.width) > 4 || std::abs(maxVis.height - work.height) > 4)) {
                 ShowWindow(st.primaryHwnd, SW_RESTORE);
                 placeWindowExactVisiblePhys(st.primaryHwnd, work, true);
             }
         } else {
+            // Secondary taskbar rcWork differs from full monitor rect: size directly to `work` in 1 step!
             placeWindowExactVisiblePhys(st.primaryHwnd, work, true);
         }
         unlockForegroundAndActivate(st.primaryHwnd);
@@ -347,54 +393,72 @@ HWND pickInitialStageWindow(const std::optional<std::string>& targetWindowId, ui
     return first;
 }
 
-void syncSubsystemsLocked(CoordinatorState& st) {
-    if (!st.active || !st.display.active) return;
+PendingSubsystemSync prepareSubsystemSyncLocked(const CoordinatorState& st) {
+    PendingSubsystemSync out{};
+    if (!st.active || !st.display.active) return out;
+    out.shouldSync = true;
+    out.bridge = st.bridge;
+    out.display = st.display;
+    out.physShownArea = st.physShownArea;
+    out.primaryHwnd = st.primaryHwnd;
+    out.primaryPid = st.primaryPid;
+    out.secondaryHwnd = st.secondaryHwnd;
+    out.secondaryPid = st.secondaryPid;
 
-    std::optional<StageRect> localCrop;
     const StageRect mon = st.display.physicalMonitorRect();
     if (st.physShownArea.valid() &&
         (st.physShownArea.x != mon.x ||
          st.physShownArea.y != mon.y ||
          std::abs(st.physShownArea.width - mon.width) > 2 ||
          std::abs(st.physShownArea.height - mon.height) > 2)) {
-        localCrop = StageRect{
+        out.localCrop = StageRect{
             std::max(0, st.physShownArea.x - mon.x),
             std::max(0, st.physShownArea.y - mon.y),
             st.physShownArea.width,
             st.physShownArea.height,
         };
     }
+    return out;
+}
 
-    if (st.bridge.updateStreamStageTarget) {
-        st.bridge.updateStreamStageTarget(
-            st.display.displayId,
-            localCrop,
-            st.primaryPid,
-            st.secondaryPid);
+void applySubsystemSyncUnlocked(const PendingSubsystemSync& sync) {
+    if (!sync.shouldSync) return;
+
+    if (sync.bridge.updateStreamStageTarget) {
+        sync.bridge.updateStreamStageTarget(
+            sync.display.displayId,
+            sync.localCrop,
+            sync.primaryPid,
+            sync.secondaryPid);
     }
 
-    if (st.primaryHwnd) {
-        StageInputManagerWin::instance().holdAsciiKeyboardForWindow(st.primaryHwnd);
+    if (sync.primaryHwnd) {
+        StageInputManagerWin::instance().holdAsciiKeyboardForWindow(sync.primaryHwnd);
+    }
+    if (sync.secondaryHwnd) {
+        StageInputManagerWin::instance().holdAsciiKeyboardForWindow(sync.secondaryHwnd);
     }
 
     StageObserverManagerWin::instance().startObserving(
-        st.primaryHwnd,
-        st.primaryPid,
-        st.secondaryHwnd,
-        st.secondaryPid,
-        st.display,
-        st.physShownArea);
+        sync.primaryHwnd,
+        sync.primaryPid,
+        sync.secondaryHwnd,
+        sync.secondaryPid,
+        sync.display,
+        sync.physShownArea);
 }
 
-void teardownAllStageLocked(CoordinatorState& st) {
-    StageObserverManagerWin::instance().stopObserving();
-    StageProcessAudioWin::instance().stop();
-    StageInputManagerWin::instance().releaseAllTouchContacts();
-    StageInputManagerWin::instance().restoreHeldKeyboardLayout();
-    StagePrivacyCoverManagerWin::instance().teardown();
+struct PendingTeardownWork {
+    StageHostBridge bridge{};
+    std::vector<SavedWinPlacementRecord> records;
+};
 
+PendingTeardownWork detachTeardownStateLocked(CoordinatorState& st) {
+    PendingTeardownWork work{};
+    work.bridge = st.bridge;
+    work.records.reserve(st.savedPlacements.size());
     for (const auto& [_, rec] : st.savedPlacements) {
-        restoreSavedWindowRecord(rec, std::nullopt, std::nullopt, std::nullopt);
+        work.records.push_back(rec);
     }
     st.savedPlacements.clear();
 
@@ -407,13 +471,42 @@ void teardownAllStageLocked(CoordinatorState& st) {
     st.secondaryPid = 0;
     st.secondaryAppName.clear();
     st.splitRatio = 0.5;
+    st.lastActivePaneHwnd = nullptr;
+    st.lastRemoteLaunchMs = 0;
+    st.pendingLaunchStemLower.clear();
     st.physShownArea = StageRect{};
     st.display = StageDisplaySnapshot{};
+    return work;
+}
 
-    if (st.bridge.updateStreamStageTarget) {
-        st.bridge.updateStreamStageTarget("", std::nullopt, 0, 0);
+void executeTeardownUnlocked(const PendingTeardownWork& work) {
+    StageObserverManagerWin::instance().stopObserving();
+    StageProcessAudioWin::instance().stop();
+    StageInputManagerWin::instance().releaseAllTouchContacts();
+    StageInputManagerWin::instance().restoreHeldKeyboardLayout();
+    StagePrivacyCoverManagerWin::instance().teardown();
+
+    for (const auto& rec : work.records) {
+        restoreSavedWindowRecord(rec, std::nullopt, std::nullopt, std::nullopt);
+    }
+
+    if (work.bridge.updateStreamStageTarget) {
+        work.bridge.updateStreamStageTarget("", std::nullopt, 0, 0);
     }
     StageDisplayManagerWin::instance().teardown();
+}
+
+std::string normalizeAppStemLower(const std::string& raw) {
+    const size_t slash = raw.find_last_of("\\/");
+    std::string base = (slash != std::string::npos) ? raw.substr(slash + 1) : raw;
+    const size_t dot = base.find_last_of('.');
+    if (dot != std::string::npos && dot > 0) {
+        const std::string ext = stageToLowerAscii(base.substr(dot));
+        if (ext == ".exe" || ext == ".lnk" || ext == ".app") {
+            base = base.substr(0, dot);
+        }
+    }
+    return stageToLowerAscii(base);
 }
 
 } // namespace
@@ -476,6 +569,10 @@ uint32_t StageCoordinatorWin::activeSecondaryPid() const {
     return st.secondaryPid;
 }
 
+void StageCoordinatorWin::noteRemoteInteraction() {
+    coordState().lastRemoteInteractionMs.store(stageMonotonicMs(), std::memory_order_relaxed);
+}
+
 void StageCoordinatorWin::ensureStageTargetActiveFast(POINT physPt) {
     HWND toActivate = nullptr;
     {
@@ -492,20 +589,82 @@ void StageCoordinatorWin::ensureStageTargetActiveFast(POINT physPt) {
         } else {
             toActivate = st.primaryHwnd;
         }
+        if (toActivate) {
+            st.lastActivePaneHwnd = toActivate;
+        }
     }
     if (!toActivate || !IsWindow(toActivate)) return;
     HWND fg = GetForegroundWindow();
     if (fg == toActivate) return;
-    // Allow clicks into owned popups/dialogs/context menus of the target process without stealing focus back to root!
-    if (fg) {
+    // Allow clicks into owned modal dialogs/popups/context menus or windows on our virtual monitor,
+    // without accidentally treating a sibling document window on physical DISPLAY1 as active!
+    if (fg && IsWindow(fg)) {
+        HWND rootOwner = GetAncestor(fg, GA_ROOTOWNER);
+        if (rootOwner == toActivate) {
+            return;
+        }
+        HMONITOR fgMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+        if (fgMon && StageDisplayManagerWin::instance().isOurVirtualMonitor(fgMon)) {
+            return;
+        }
         DWORD fgPid = 0, targetPid = 0;
         GetWindowThreadProcessId(fg, &fgPid);
         GetWindowThreadProcessId(toActivate, &targetPid);
-        if (fgPid != 0 && fgPid == targetPid) {
+        if (fgPid != 0 && fgPid == targetPid && !isStandardStageCandidateWindow(fg, false)) {
             return;
         }
     }
     unlockForegroundAndActivate(toActivate);
+}
+
+void StageCoordinatorWin::ensureStageKeyboardTargetActiveFast() {
+    HWND primary = nullptr;
+    uint32_t primaryPid = 0;
+    HWND secondary = nullptr;
+    uint32_t secondaryPid = 0;
+    HWND preferred = nullptr;
+    {
+        auto& st = coordState();
+        std::lock_guard<std::mutex> lock(st.mu);
+        if (!st.active) return;
+        primary = st.primaryHwnd;
+        primaryPid = st.primaryPid;
+        secondary = st.secondaryHwnd;
+        secondaryPid = st.secondaryPid;
+        preferred = (st.lastActivePaneHwnd &&
+                     (st.lastActivePaneHwnd == st.primaryHwnd || st.lastActivePaneHwnd == st.secondaryHwnd))
+            ? st.lastActivePaneHwnd
+            : st.primaryHwnd;
+    }
+    if (!preferred || !IsWindow(preferred)) {
+        preferred = (primary && IsWindow(primary)) ? primary : secondary;
+    }
+    if (!preferred || !IsWindow(preferred)) return;
+
+    HWND fg = GetForegroundWindow();
+    if (fg && IsWindow(fg)) {
+        if (fg == primary || fg == secondary) {
+            if (IsWindowEnabled(fg)) return;
+            // Disabled because a modal dialog (e.g. Ctrl+O File Open) is open — fall through to activate GW_ENABLEDPOPUP!
+        } else {
+            HWND rootOwner = GetAncestor(fg, GA_ROOTOWNER);
+            if (rootOwner && (rootOwner == primary || rootOwner == secondary)) {
+                return;
+            }
+            HMONITOR fgMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+            if (fgMon && StageDisplayManagerWin::instance().isOurVirtualMonitor(fgMon)) {
+                return;
+            }
+            DWORD fgPid = 0;
+            GetWindowThreadProcessId(fg, &fgPid);
+            if (fgPid != 0 &&
+                (fgPid == primaryPid || (secondaryPid != 0 && fgPid == secondaryPid)) &&
+                !isStandardStageCandidateWindow(fg, false)) {
+                return;
+            }
+        }
+    }
+    unlockForegroundAndActivate(preferred);
 }
 
 StageConfigureResponse StageCoordinatorWin::configure(const StageConfigureRequest& req) {
@@ -514,7 +673,9 @@ StageConfigureResponse StageCoordinatorWin::configure(const StageConfigureReques
 
     StageConfigureResponse resp{};
     if (req.stageMode == "desktop") {
-        teardownAllStageLocked(st);
+        const auto td = detachTeardownStateLocked(st);
+        lock.unlock();
+        executeTeardownUnlocked(td);
         resp.ok = true;
         resp.mode = "desktop";
         resp.backend = "desktop";
@@ -552,7 +713,9 @@ StageConfigureResponse StageCoordinatorWin::configure(const StageConfigureReques
             minLogicalWidthHint,
             dispSnap,
             dispErr)) {
-        teardownAllStageLocked(st);
+        const auto td = detachTeardownStateLocked(st);
+        lock.unlock();
+        executeTeardownUnlocked(td);
         resp.ok = false;
         resp.mode = "desktop";
         resp.backend = "desktop";
@@ -565,12 +728,14 @@ StageConfigureResponse StageCoordinatorWin::configure(const StageConfigureReques
 
     if (candidate && IsWindow(candidate)) {
         st.primaryHwnd = candidate;
+        st.lastActivePaneHwnd = candidate;
         DWORD pid = 0;
         GetWindowThreadProcessId(candidate, &pid);
         st.primaryPid = pid;
         extractProcessAppNameAndPath(pid, st.primaryAppName, st.primaryBundleId);
     } else {
         st.primaryHwnd = nullptr;
+        st.lastActivePaneHwnd = nullptr;
         st.primaryPid = 0;
         st.primaryAppName.clear();
         st.primaryBundleId.clear();
@@ -578,7 +743,7 @@ StageConfigureResponse StageCoordinatorWin::configure(const StageConfigureReques
 
     layoutStagedWindowsOnDisplayLocked(st);
     const bool coverActive = StagePrivacyCoverManagerWin::instance().setEnabled(req.privacyCover);
-    syncSubsystemsLocked(st);
+    const auto sync = prepareSubsystemSyncLocked(st);
 
     resp.ok = true;
     resp.mode = "stage";
@@ -604,6 +769,8 @@ StageConfigureResponse StageCoordinatorWin::configure(const StageConfigureReques
         resp.wasMinimized = savedRec->wasMinimized;
         resp.wasFullScreen = savedRec->wasZoomed;
     }
+    lock.unlock();
+    applySubsystemSyncUnlocked(sync);
     return resp;
 }
 
@@ -643,20 +810,25 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
         DWORD pid = 0;
         GetWindowThreadProcessId(target, &pid);
         st.savedPlacements.erase(reinterpret_cast<uintptr_t>(target));
+        PendingSubsystemSync closeSync{};
         if (target == st.secondaryHwnd) {
             st.secondaryHwnd = nullptr;
             st.secondaryPid = 0;
             st.secondaryAppName.clear();
+            if (st.lastActivePaneHwnd == target) st.lastActivePaneHwnd = st.primaryHwnd;
             if (st.active) {
                 layoutStagedWindowsOnDisplayLocked(st);
-                syncSubsystemsLocked(st);
+                closeSync = prepareSubsystemSyncLocked(st);
             }
         } else if (target == st.primaryHwnd) {
             st.primaryHwnd = nullptr;
             st.primaryPid = 0;
             st.primaryAppName.clear();
             st.primaryBundleId.clear();
+            if (st.lastActivePaneHwnd == target) st.lastActivePaneHwnd = st.secondaryHwnd;
         }
+        lock.unlock();
+        applySubsystemSyncUnlocked(closeSync);
         PostMessageW(target, WM_CLOSE, 0, 0);
         resp.ok = true;
         resp.windowId = formatStageHwnd(target);
@@ -690,8 +862,9 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
         st.secondaryPid = 0;
         st.secondaryAppName.clear();
         st.splitRatio = 0.5;
+        st.lastActivePaneHwnd = st.primaryHwnd;
         layoutStagedWindowsOnDisplayLocked(st);
-        syncSubsystemsLocked(st);
+        const auto sync = prepareSubsystemSyncLocked(st);
 
         resp.ok = true;
         resp.backend = "win_idd_virtual_display";
@@ -700,6 +873,8 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
         resp.secondaryWindowId = std::string{}; // null
         resp.displayId = st.display.displayId;
         resp.shownArea = st.physShownArea;
+        lock.unlock();
+        applySubsystemSyncUnlocked(sync);
         return resp;
     }
 
@@ -720,7 +895,7 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
         st.splitRatio = std::clamp(req.splitRatio.value_or(0.5), 0.25, 0.75);
 
         layoutStagedWindowsOnDisplayLocked(st);
-        syncSubsystemsLocked(st);
+        const auto sync = prepareSubsystemSyncLocked(st);
 
         resp.ok = true;
         resp.backend = "win_idd_virtual_display";
@@ -735,6 +910,8 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
         resp.originalFrame = savedSec.rawRect;
         resp.wasMinimized = savedSec.wasMinimized;
         resp.wasFullScreen = savedSec.wasZoomed;
+        lock.unlock();
+        applySubsystemSyncUnlocked(sync);
         return resp;
     }
 
@@ -747,6 +924,11 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
             resp.error = "missing_app_target";
             return resp;
         }
+        const uint64_t nowMs = stageMonotonicMs();
+        st.lastRemoteInteractionMs.store(nowMs, std::memory_order_relaxed);
+        st.lastRemoteLaunchMs = nowMs;
+        st.pendingLaunchStemLower = normalizeAppStemLower(!req.appName.empty() ? req.appName : targetSpec);
+        const std::string curDispId = st.display.displayId;
         const auto launchFn = st.bridge.launchInteractiveTarget;
         lock.unlock();
         bool launched = false;
@@ -762,7 +944,7 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
         resp.backend = "win_idd_virtual_display";
         resp.appName = req.appName;
         resp.bundleId = targetSpec;
-        resp.displayId = activeDisplay().displayId;
+        resp.displayId = curDispId;
         return resp;
     }
 
@@ -781,15 +963,21 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
         st.secondaryAppName.clear();
     }
 
+    HWND prevPrimary = st.primaryHwnd;
+    if (prevPrimary && prevPrimary != target && prevPrimary != st.secondaryHwnd && IsWindow(prevPrimary)) {
+        SetWindowPos(prevPrimary, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
     const auto savedRec = recordBeforeStagedLocked(st, target);
     st.primaryHwnd = target;
+    st.lastActivePaneHwnd = target;
     DWORD pid = 0;
     GetWindowThreadProcessId(target, &pid);
     st.primaryPid = pid;
     extractProcessAppNameAndPath(pid, st.primaryAppName, st.primaryBundleId);
 
     layoutStagedWindowsOnDisplayLocked(st);
-    syncSubsystemsLocked(st);
+    const auto sync = prepareSubsystemSyncLocked(st);
 
     resp.ok = true;
     resp.backend = "win_idd_virtual_display";
@@ -811,11 +999,14 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
     resp.originalFrame = savedRec.rawRect;
     resp.wasMinimized = savedRec.wasMinimized;
     resp.wasFullScreen = savedRec.wasZoomed;
+    lock.unlock();
+    applySubsystemSyncUnlocked(sync);
     return resp;
 }
 
 void StageCoordinatorWin::onObserverWindowClosed(HWND closedHwnd) {
     StageEventPayload ev{};
+    PendingSubsystemSync sync{};
     bool shouldEmit = false;
     {
         auto& st = coordState();
@@ -833,8 +1024,9 @@ void StageCoordinatorWin::onObserverWindowClosed(HWND closedHwnd) {
             st.secondaryPid = 0;
             st.secondaryAppName.clear();
             st.splitRatio = 0.5;
+            st.lastActivePaneHwnd = st.primaryHwnd;
             layoutStagedWindowsOnDisplayLocked(st);
-            syncSubsystemsLocked(st);
+            sync = prepareSubsystemSyncLocked(st);
             shouldEmit = true;
         } else if (closedHwnd == st.primaryHwnd) {
             ev.eventKind = "window_closed";
@@ -846,9 +1038,11 @@ void StageCoordinatorWin::onObserverWindowClosed(HWND closedHwnd) {
             st.primaryPid = 0;
             st.primaryAppName.clear();
             st.primaryBundleId.clear();
+            st.lastActivePaneHwnd = st.secondaryHwnd;
             shouldEmit = true;
         }
     }
+    applySubsystemSyncUnlocked(sync);
     if (shouldEmit) {
         if (const auto& br = bridge(); br.emitStageEvent) {
             br.emitStageEvent(ev);
@@ -858,6 +1052,7 @@ void StageCoordinatorWin::onObserverWindowClosed(HWND closedHwnd) {
 
 void StageCoordinatorWin::onObserverLocationChanged(HWND movedHwnd) {
     StageEventPayload ev{};
+    PendingSubsystemSync sync{};
     bool changed = false;
     {
         auto& st = coordState();
@@ -867,7 +1062,7 @@ void StageCoordinatorWin::onObserverLocationChanged(HWND movedHwnd) {
         const StageRect prev = st.physShownArea;
         const StageRect next = layoutStagedWindowsOnDisplayLocked(st);
         if (next != prev) {
-            syncSubsystemsLocked(st);
+            sync = prepareSubsystemSyncLocked(st);
             ev.eventKind = "layout_updated";
             ev.windowId = formatStageHwnd(st.primaryHwnd);
             ev.pid = st.primaryPid;
@@ -877,6 +1072,7 @@ void StageCoordinatorWin::onObserverLocationChanged(HWND movedHwnd) {
             changed = true;
         }
     }
+    applySubsystemSyncUnlocked(sync);
     if (changed) {
         if (const auto& br = bridge(); br.emitStageEvent) {
             br.emitStageEvent(ev);
@@ -884,34 +1080,83 @@ void StageCoordinatorWin::onObserverLocationChanged(HWND movedHwnd) {
     }
 }
 
-void StageCoordinatorWin::onObserverForegroundChanged(HWND fgHwnd) {
-    if (!fgHwnd || !IsWindow(fgHwnd)) return;
+namespace {
+
+bool tryAdoptObserverWindow(HWND candHwnd, bool isForegroundEvent) {
+    if (!candHwnd || !IsWindow(candHwnd)) return false;
     StageEventPayload ev{};
+    PendingSubsystemSync sync{};
     bool switched = false;
     {
         auto& st = coordState();
         std::lock_guard<std::mutex> lock(st.mu);
-        if (!st.active || !st.display.active) return;
-        if (fgHwnd == st.primaryHwnd || fgHwnd == st.secondaryHwnd) return;
+        if (!st.active || !st.display.active) return false;
+        if (candHwnd == st.primaryHwnd || candHwnd == st.secondaryHwnd) return false;
+        if (!isStandardStageCandidateWindow(candHwnd, false)) return false;
 
-        // CRITICAL INVARIANT: Physical monitor interactions NEVER hijack the mobile Stage!
-        // Only adopt a new foreground standard window if it opened ON our virtual Stage monitor.
-        HMONITOR mon = MonitorFromWindow(fgHwnd, MONITOR_DEFAULTTONULL);
-        if (!mon || !StageDisplayManagerWin::instance().isOurVirtualMonitor(mon)) {
-            return;
-        }
-        if (!isStandardStageCandidateWindow(fgHwnd, false)) {
-            return;
+        HMONITOR mon = MonitorFromWindow(candHwnd, MONITOR_DEFAULTTONULL);
+        const bool alreadyOnStageMon = (mon && StageDisplayManagerWin::instance().isOurVirtualMonitor(mon));
+
+        if (!alreadyOnStageMon) {
+            // Physical monitor interactions NEVER hijack the mobile Stage!
+            // Only pull a cross-monitor window onto Stage if it is a newly spawned standard window
+            // triggered by a recent remote Stage shortcut/menu/click (`<= 3.5s`) or Launcher `open_app`/`new_window` (`<= 8s`).
+            const uint64_t nowMs = stageMonotonicMs();
+            const uint64_t lastRemote = st.lastRemoteInteractionMs.load(std::memory_order_relaxed);
+            const uint64_t sinceRemoteMs = (lastRemote > 0 && nowMs >= lastRemote) ? (nowMs - lastRemote) : 999999;
+            const uint64_t sinceLaunchMs = (st.lastRemoteLaunchMs > 0 && nowMs >= st.lastRemoteLaunchMs) ? (nowMs - st.lastRemoteLaunchMs) : 999999;
+
+            const bool wasPreviouslyStaged =
+                st.savedPlacements.find(reinterpret_cast<uintptr_t>(candHwnd)) != st.savedPlacements.end();
+
+            DWORD candPid = 0;
+            GetWindowThreadProcessId(candHwnd, &candPid);
+            std::string candApp, candExe;
+            extractProcessAppNameAndPath(candPid, candApp, candExe);
+            const std::string candStem = normalizeAppStemLower(!candApp.empty() ? candApp : candExe);
+            const std::string primStem = normalizeAppStemLower(st.primaryAppName);
+
+            const bool matchesPendingLaunch =
+                sinceLaunchMs <= 8000 &&
+                !st.pendingLaunchStemLower.empty() &&
+                !candStem.empty() &&
+                (candStem.find(st.pendingLaunchStemLower) != std::string::npos ||
+                 st.pendingLaunchStemLower.find(candStem) != std::string::npos);
+
+            const bool sameAppRemoteSpawn =
+                !wasPreviouslyStaged &&
+                (sinceRemoteMs <= 3500 || sinceLaunchMs <= 8000) &&
+                (candPid == st.primaryPid ||
+                 (st.secondaryPid != 0 && candPid == st.secondaryPid) ||
+                 (!candStem.empty() && candStem == primStem));
+
+            const bool crossAppRemoteSpawn =
+                !wasPreviouslyStaged &&
+                sinceRemoteMs <= 2600 &&
+                (isForegroundEvent || GetForegroundWindow() == candHwnd);
+
+            if (!matchesPendingLaunch && !sameAppRemoteSpawn && !crossAppRemoteSpawn) {
+                return false;
+            }
         }
 
-        recordBeforeStagedLocked(st, fgHwnd);
-        st.primaryHwnd = fgHwnd;
+        HWND prevPrimary = st.primaryHwnd;
+        if (prevPrimary && prevPrimary != candHwnd && prevPrimary != st.secondaryHwnd && IsWindow(prevPrimary)) {
+            SetWindowPos(prevPrimary, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+
+        const auto savedRec = recordBeforeStagedLocked(st, candHwnd);
+        st.primaryHwnd = candHwnd;
+        st.lastActivePaneHwnd = candHwnd;
         DWORD pid = 0;
-        GetWindowThreadProcessId(fgHwnd, &pid);
+        GetWindowThreadProcessId(candHwnd, &pid);
         st.primaryPid = pid;
         extractProcessAppNameAndPath(pid, st.primaryAppName, st.primaryBundleId);
+        st.lastRemoteLaunchMs = 0;
+        st.pendingLaunchStemLower.clear();
+
         layoutStagedWindowsOnDisplayLocked(st);
-        syncSubsystemsLocked(st);
+        sync = prepareSubsystemSyncLocked(st);
 
         ev.eventKind = "focus_changed";
         ev.windowId = formatStageHwnd(st.primaryHwnd);
@@ -919,20 +1164,43 @@ void StageCoordinatorWin::onObserverForegroundChanged(HWND fgHwnd) {
         ev.appName = st.primaryAppName;
         ev.bundleId = st.primaryBundleId;
         ev.shownArea = st.physShownArea;
+        ev.originalFrame = savedRec.rawRect;
+        ev.wasMinimized = savedRec.wasMinimized;
+        ev.wasFullScreen = savedRec.wasZoomed;
         switched = true;
     }
+    applySubsystemSyncUnlocked(sync);
     if (switched) {
-        if (const auto& br = bridge(); br.emitStageEvent) {
+        if (const auto& br = StageCoordinatorWin::instance().bridge(); br.emitStageEvent) {
             br.emitStageEvent(ev);
         }
     }
+    return switched;
+}
+
+} // namespace
+
+void StageCoordinatorWin::onObserverForegroundChanged(HWND fgHwnd) {
+    tryAdoptObserverWindow(fgHwnd, true);
+}
+
+void StageCoordinatorWin::onObserverWindowShown(HWND shownHwnd) {
+    tryAdoptObserverWindow(shownHwnd, false);
 }
 
 void StageCoordinatorWin::shutdown() {
-    auto& st = coordState();
-    std::lock_guard<std::mutex> lock(st.mu);
-    if (st.active || !st.savedPlacements.empty()) {
-        teardownAllStageLocked(st);
+    PendingTeardownWork td;
+    bool hadWork = false;
+    {
+        auto& st = coordState();
+        std::lock_guard<std::mutex> lock(st.mu);
+        if (st.active || !st.savedPlacements.empty()) {
+            td = detachTeardownStateLocked(st);
+            hadWork = true;
+        }
+    }
+    if (hadWork) {
+        executeTeardownUnlocked(td);
     }
 }
 

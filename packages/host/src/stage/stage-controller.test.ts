@@ -672,6 +672,48 @@ describe("StageController", () => {
     ]);
     expect(freshHelper.stageConfigureCalls.at(-1)).toEqual({ stageMode: "desktop" });
     expect(freshCtrl.ledger.list()).toEqual([]);
+
+    // Auto-adopted focus_changed from shortcut/menu new-window/link-open persists originalFrame to WAL ledger & notifies layout
+    const layoutUpdates: Array<RemoteDesktopStageRect | undefined> = [];
+    const autoHelper = new MockStageHelper();
+    const autoCtrl = new StageController({
+      helper: autoHelper,
+      ledgerPath: await makeLedgerPath(),
+      platform: "win32",
+      callbacks: {
+        sendStageEvent: () => {},
+        sendDesktopState: () => {},
+        onStageLayoutUpdated: (_d, _s, rect) => layoutUpdates.push(rect),
+      },
+    });
+    await autoCtrl.configureStage({
+      deviceId: "dev-1",
+      sessionId,
+      stageMode: "stage",
+      viewportPoints: { width: 393, height: 852, scale: 3 },
+      targetFps: 120,
+    });
+    autoCtrl.handleHelperStageEvent({
+      eventKind: "focus_changed",
+      windowId: "hwnd-spawned-999",
+      pid: 777,
+      appName: "Notepad",
+      bundleId: "C:\\Windows\\System32\\notepad.exe",
+      shownArea: { x: 3840, y: 0, width: 1080, height: 2340 },
+      originalFrame: { x: 140, y: 120, width: 920, height: 640 },
+      wasMinimized: false,
+      wasFullScreen: false,
+    });
+    await vi.waitFor(() =>
+      expect(autoCtrl.ledger.get("hwnd-spawned-999")?.originalFrame).toEqual({
+        x: 140,
+        y: 120,
+        width: 920,
+        height: 640,
+      }),
+    );
+    expect(layoutUpdates.at(-1)).toEqual({ x: 3840, y: 0, width: 1080, height: 2340 });
+    expect(autoCtrl.getStageStateForSession("dev-1", sessionId).activeWindowId).toBe("hwnd-spawned-999");
   });
 });
 

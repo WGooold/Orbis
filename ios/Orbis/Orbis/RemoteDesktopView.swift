@@ -4718,6 +4718,9 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
 
     private var pendingScrollX: Double = 0
     private var pendingScrollY: Double = 0
+    private var scrollAnchorNormX: Double? = nil
+    private var scrollAnchorNormY: Double? = nil
+    private var isOneFingerStageScrolling = false
     private var scrollFlingTask: Task<Void, Never>?
     private var directDragEdgeTask: Task<Void, Never>?
     private var activeDirectDragPoint: CGPoint?
@@ -4828,6 +4831,9 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         isDragging = false
         dragMode = nil
         longPressDragging = false
+        isOneFingerStageScrolling = false
+        scrollAnchorNormX = nil
+        scrollAnchorNormY = nil
         pendingScrollX = 0
         pendingScrollY = 0
         if !activeNativeTouchSlots.isEmpty {
@@ -5379,12 +5385,24 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             if resolvedPhase == .began {
                 scrollSentBegan = true
             }
-            controller?.sendTrackpadScroll(deltaX: Double(sendX), deltaY: Double(sendY), scrollPhase: resolvedPhase)
+            controller?.sendTrackpadScroll(
+                deltaX: Double(sendX),
+                deltaY: Double(sendY),
+                scrollPhase: resolvedPhase,
+                normX: scrollAnchorNormX,
+                normY: scrollAnchorNormY
+            )
         } else if flushRemainder {
             pendingScrollX = 0
             pendingScrollY = 0
             if let phase, (phase == .ended || phase == .cancelled), scrollSentBegan {
-                controller?.sendTrackpadScroll(deltaX: 0, deltaY: 0, scrollPhase: phase)
+                controller?.sendTrackpadScroll(
+                    deltaX: 0,
+                    deltaY: 0,
+                    scrollPhase: phase,
+                    normX: scrollAnchorNormX,
+                    normY: scrollAnchorNormY
+                )
             }
         }
     }
@@ -5395,6 +5413,8 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         guard controlEnabled, speed >= 240 else { return }
         let gainX = wheelGainX
         let gainY = wheelGainY
+        let anchorX = scrollAnchorNormX
+        let anchorY = scrollAnchorNormY
         scrollFlingTask = Task { @MainActor [weak self] in
             var vx = Double(velocityPtsPerSec.x) * 0.016
             var vy = Double(velocityPtsPerSec.y) * 0.016
@@ -5412,13 +5432,25 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                     remX -= Double(sx)
                     remY -= Double(sy)
                     sentMomentum = true
-                    self.controller?.sendTrackpadScroll(deltaX: Double(sx), deltaY: Double(sy), scrollPhase: .momentum)
+                    self.controller?.sendTrackpadScroll(
+                        deltaX: Double(sx),
+                        deltaY: Double(sy),
+                        scrollPhase: .momentum,
+                        normX: anchorX,
+                        normY: anchorY
+                    )
                 }
                 vx *= 0.88
                 vy *= 0.88
             }
             if !Task.isCancelled, sentMomentum, let self, self.controlEnabled {
-                self.controller?.sendTrackpadScroll(deltaX: 0, deltaY: 0, scrollPhase: .ended)
+                self.controller?.sendTrackpadScroll(
+                    deltaX: 0,
+                    deltaY: 0,
+                    scrollPhase: .ended,
+                    normX: anchorX,
+                    normY: anchorY
+                )
             }
             self?.scrollFlingTask = nil
         }
@@ -5505,6 +5537,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         switch recognizer.state {
         case .began:
             lastPanPoint = loc
+            isOneFingerStageScrolling = false
             if controlEnabled && !dragLocked {
                 switch pointerMode {
                 case .trackpad:
@@ -5519,8 +5552,26 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                     }
                 case .direct:
                     if scale <= 1.02 {
+                        let now = ProcessInfo.processInfo.systemUptime
+                        let dist = hypot(loc.x - lastSingleTapLocation.x, loc.y - lastSingleTapLocation.y)
+                        let isDoubleTapDrag = (now - lastSingleTapTime) <= 0.38 && dist <= 36
                         let contentPoint = viewPointToContentPoint(loc)
-                        if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
+                        if isStageMode && !shouldUseNativeTouchStream && !isDoubleTapDrag {
+                            scrollFlingTask?.cancel()
+                            scrollFlingTask = nil
+                            scrollSentBegan = false
+                            pendingScrollX = 0
+                            pendingScrollY = 0
+                            if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
+                                scrollAnchorNormX = norm.normX
+                                scrollAnchorNormY = norm.normY
+                            } else {
+                                scrollAnchorNormX = nil
+                                scrollAnchorNormY = nil
+                            }
+                            isOneFingerStageScrolling = true
+                        } else if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
+                            lastSingleTapTime = 0
                             isDragging = true
                             dragMode = .direct
                             cursorView.dragging = true
@@ -5534,7 +5585,9 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             let dy = loc.y - lastPanPoint.y
             lastPanPoint = loc
 
-            if controlEnabled && pointerMode == .direct && (isDragging || dragLocked) {
+            if isOneFingerStageScrolling && controlEnabled {
+                emitAccumulatedScroll(dxPts: dx, dyPts: dy)
+            } else if controlEnabled && pointerMode == .direct && (isDragging || dragLocked) {
                 updateDirectEdgeAutoPan(touchPoint: loc)
                 let contentPoint = viewPointToContentPoint(loc)
                 if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
@@ -5557,7 +5610,19 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             }
         case .ended, .cancelled, .failed:
             stopDirectEdgeAutoPan()
-            if isDragging {
+            if isOneFingerStageScrolling {
+                isOneFingerStageScrolling = false
+                if recognizer.state == .ended && controlEnabled {
+                    emitAccumulatedScroll(dxPts: 0, dyPts: 0, phase: .ended, flushRemainder: true)
+                    scrollSentBegan = false
+                    startScrollInertia(velocityPtsPerSec: recognizer.velocity(in: self))
+                } else {
+                    emitAccumulatedScroll(dxPts: 0, dyPts: 0, phase: .cancelled, flushRemainder: true)
+                    scrollSentBegan = false
+                    pendingScrollX = 0
+                    pendingScrollY = 0
+                }
+            } else if isDragging {
                 let mode = dragMode
                 isDragging = false
                 dragMode = nil

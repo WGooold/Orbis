@@ -16,8 +16,11 @@ namespace {
 
 constexpr UINT kWmObsUpdateTarget = WM_USER + 201;
 constexpr UINT kWmObsStop = WM_USER + 202;
+constexpr UINT kWmObsScheduleCursor = WM_USER + 203;
 constexpr UINT_PTR kTimerTextFocus = 1;
 constexpr UINT_PTR kTimerLocation = 2;
+constexpr UINT_PTR kTimerCursorSample = 3;
+constexpr UINT_PTR kTimerAdoptCheck = 4;
 
 struct ObserverTargetConfig {
     bool active = false;
@@ -33,6 +36,7 @@ struct ObserverInternal {
     std::mutex mu;
     ObserverTargetConfig target{};
     HWND pendingLocationHwnd = nullptr;
+    HWND pendingAdoptHwnd = nullptr;
 
     std::thread staThread;
     DWORD staThreadId = 0;
@@ -227,8 +231,23 @@ void CALLBACK stageWinEventProc(
         return;
     }
 
+    if (event == EVENT_OBJECT_SHOW && idObject == OBJID_WINDOW && GetParent(hwnd) == nullptr) {
+        StageCoordinatorWin::instance().onObserverWindowShown(hwnd);
+        {
+            std::lock_guard<std::mutex> lock(st.mu);
+            st.pendingAdoptHwnd = hwnd;
+        }
+        SetTimer(msgWnd, kTimerAdoptCheck, 75, nullptr);
+        return;
+    }
+
     if (event == EVENT_SYSTEM_FOREGROUND) {
         StageCoordinatorWin::instance().onObserverForegroundChanged(hwnd);
+        {
+            std::lock_guard<std::mutex> lock(st.mu);
+            st.pendingAdoptHwnd = hwnd;
+        }
+        SetTimer(msgWnd, kTimerAdoptCheck, 75, nullptr);
         SetTimer(msgWnd, kTimerTextFocus, 55, nullptr);
         return;
     }
@@ -258,6 +277,13 @@ void CALLBACK stageWinEventProc(
     }
 
     if (event == EVENT_OBJECT_FOCUS || event == EVENT_OBJECT_TEXTSELECTIONCHANGED) {
+        if (event == EVENT_OBJECT_FOCUS) {
+            DWORD evPid = 0;
+            GetWindowThreadProcessId(hwnd, &evPid);
+            if (evPid != 0 && (evPid == cfg.primaryPid || (cfg.secondaryPid != 0 && evPid == cfg.secondaryPid))) {
+                StageInputManagerWin::instance().ensureAsciiImeClosedFast(GetForegroundWindow());
+            }
+        }
         SetTimer(msgWnd, kTimerTextFocus, 50, nullptr);
     }
 }
@@ -319,7 +345,7 @@ void ensureObserverStaThreadStarted() {
 
         HWINEVENTHOOK hDestroy = SetWinEventHook(
             EVENT_OBJECT_DESTROY,
-            EVENT_OBJECT_DESTROY,
+            EVENT_OBJECT_SHOW,
             nullptr,
             stageWinEventProc,
             0,
@@ -355,6 +381,11 @@ void ensureObserverStaThreadStarted() {
                 SetTimer(hwnd, kTimerTextFocus, 60, nullptr);
                 continue;
             }
+            if (msg.message == kWmObsScheduleCursor) {
+                const UINT delayMs = std::clamp<UINT>(static_cast<UINT>(msg.wParam), 8, 250);
+                SetTimer(hwnd, kTimerCursorSample, delayMs, nullptr);
+                continue;
+            }
             if (msg.message == WM_TIMER && msg.hwnd == hwnd) {
                 KillTimer(hwnd, msg.wParam);
                 if (msg.wParam == kTimerTextFocus) {
@@ -368,6 +399,18 @@ void ensureObserverStaThreadStarted() {
                     }
                     if (targetHwnd) {
                         StageCoordinatorWin::instance().onObserverLocationChanged(targetHwnd);
+                    }
+                } else if (msg.wParam == kTimerCursorSample) {
+                    StageObserverManagerWin::instance().sampleAndEmitCursorIfChanged();
+                } else if (msg.wParam == kTimerAdoptCheck) {
+                    HWND adoptHwnd = nullptr;
+                    {
+                        std::lock_guard<std::mutex> lock(s.mu);
+                        adoptHwnd = s.pendingAdoptHwnd;
+                        s.pendingAdoptHwnd = nullptr;
+                    }
+                    if (adoptHwnd && IsWindow(adoptHwnd)) {
+                        StageCoordinatorWin::instance().onObserverWindowShown(adoptHwnd);
                     }
                 }
                 continue;
@@ -429,6 +472,7 @@ void StageObserverManagerWin::stopObserving() {
         std::lock_guard<std::mutex> lock(st.mu);
         st.target = ObserverTargetConfig{};
         st.pendingLocationHwnd = nullptr;
+        st.pendingAdoptHwnd = nullptr;
     }
     if (st.running.load() && st.staThreadId != 0) {
         PostThreadMessageW(st.staThreadId, kWmObsStop, 0, 0);
@@ -441,6 +485,13 @@ void StageObserverManagerWin::stopObserving() {
         std::lock_guard<std::mutex> lock(st.cursorMu);
         st.lastCursorShape.clear();
         st.lastCursorDisplayId.clear();
+    }
+}
+
+void StageObserverManagerWin::scheduleDelayedCursorSample(UINT delayMs) {
+    auto& st = obsState();
+    if (st.running.load() && st.staThreadId != 0) {
+        PostThreadMessageW(st.staThreadId, kWmObsScheduleCursor, static_cast<WPARAM>(delayMs), 0);
     }
 }
 

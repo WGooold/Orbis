@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -205,11 +206,38 @@ struct ProcessAudioInternal {
     std::atomic<uint32_t> targetPid{0};
     HANDLE stopEvent = nullptr;
     std::thread worker;
+
+    std::mutex asyncMu;
+    std::condition_variable asyncCv;
+    bool asyncThreadStarted = false;
+    bool asyncBusy = false;
+    uint32_t desiredPid = 0;
+    uint64_t desiredSeq = 0;
+    uint64_t appliedSeq = 0;
+    std::function<void()> fallbackCb;
+    std::thread asyncWorker;
 };
 
 ProcessAudioInternal& procAudState() {
     static ProcessAudioInternal s;
     return s;
+}
+
+void stopActiveWorkerSync() {
+    auto& st = procAudState();
+    std::lock_guard<std::mutex> lock(st.mu);
+    st.running.store(false);
+    st.targetPid.store(0);
+    if (st.stopEvent) {
+        SetEvent(st.stopEvent);
+    }
+    if (st.worker.joinable()) {
+        st.worker.join();
+    }
+    if (st.stopEvent) {
+        CloseHandle(st.stopEvent);
+        st.stopEvent = nullptr;
+    }
 }
 
 } // namespace
@@ -225,7 +253,7 @@ bool StageProcessAudioWin::isSupportedOnCurrentOs() {
 
 bool StageProcessAudioWin::startForProcess(uint32_t pid) {
     if (pid == 0 || !isSupportedOnCurrentOs()) {
-        stop();
+        stopActiveWorkerSync();
         return false;
     }
 
@@ -236,7 +264,7 @@ bool StageProcessAudioWin::startForProcess(uint32_t pid) {
             return true;
         }
     }
-    stop();
+    stopActiveWorkerSync();
 
     std::lock_guard<std::mutex> lock(st.mu);
     HANDLE stopEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -408,21 +436,84 @@ bool StageProcessAudioWin::startForProcess(uint32_t pid) {
     return true;
 }
 
+void ensureAsyncAudioReconcilerStarted() {
+    auto& st = procAudState();
+    if (st.asyncThreadStarted) return;
+    st.asyncThreadStarted = true;
+    st.asyncWorker = std::thread([]() {
+        auto& s = procAudState();
+        while (true) {
+            uint32_t nextPid = 0;
+            uint64_t seq = 0;
+            std::function<void()> fb;
+            {
+                std::unique_lock<std::mutex> lock(s.asyncMu);
+                s.asyncCv.wait(lock, [&]() { return s.appliedSeq != s.desiredSeq; });
+                nextPid = s.desiredPid;
+                seq = s.desiredSeq;
+                fb = s.fallbackCb;
+                s.appliedSeq = seq;
+                s.asyncBusy = true;
+            }
+
+            if (nextPid == 0) {
+                stopActiveWorkerSync();
+            } else {
+                const bool ok = StageProcessAudioWin::instance().startForProcess(nextPid);
+                if (!ok && fb) {
+                    bool stillCurrent = false;
+                    {
+                        std::lock_guard<std::mutex> lock(s.asyncMu);
+                        stillCurrent = (s.desiredSeq == seq && s.desiredPid == nextPid);
+                    }
+                    if (stillCurrent) {
+                        fb();
+                    }
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(s.asyncMu);
+                if (s.appliedSeq == s.desiredSeq) {
+                    s.asyncBusy = false;
+                    s.asyncCv.notify_all();
+                }
+            }
+        }
+    });
+    st.asyncWorker.detach();
+}
+
+void StageProcessAudioWin::setTargetProcessAsync(uint32_t pid, std::function<void()> onAsyncFallbackNeeded) {
+    auto& st = procAudState();
+    std::lock_guard<std::mutex> lock(st.asyncMu);
+    ensureAsyncAudioReconcilerStarted();
+    if (st.desiredPid == pid && st.appliedSeq == st.desiredSeq && !st.asyncBusy &&
+        ((pid == 0 && !st.running.load()) || (pid > 0 && st.running.load() && st.targetPid.load() == pid))) {
+        return;
+    }
+    st.desiredPid = pid;
+    st.fallbackCb = std::move(onAsyncFallbackNeeded);
+    ++st.desiredSeq;
+    st.asyncCv.notify_all();
+}
+
 void StageProcessAudioWin::stop() {
     auto& st = procAudState();
-    std::lock_guard<std::mutex> lock(st.mu);
-    st.running.store(false);
-    st.targetPid.store(0);
-    if (st.stopEvent) {
-        SetEvent(st.stopEvent);
+    {
+        std::unique_lock<std::mutex> lock(st.asyncMu);
+        if (st.asyncThreadStarted) {
+            st.desiredPid = 0;
+            st.fallbackCb = nullptr;
+            ++st.desiredSeq;
+            const uint64_t targetSeq = st.desiredSeq;
+            st.asyncCv.notify_all();
+            st.asyncCv.wait_for(lock, std::chrono::milliseconds(600), [&]() {
+                return st.appliedSeq >= targetSeq && !st.asyncBusy;
+            });
+        }
     }
-    if (st.worker.joinable()) {
-        st.worker.join();
-    }
-    if (st.stopEvent) {
-        CloseHandle(st.stopEvent);
-        st.stopEvent = nullptr;
-    }
+    stopActiveWorkerSync();
 }
 
 bool StageProcessAudioWin::isActive() const {

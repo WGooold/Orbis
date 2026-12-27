@@ -161,6 +161,9 @@ struct StageEventPayload {
     std::string secondaryAppName;
     std::optional<double> splitRatio;
     std::optional<StageRect> shownArea;
+    std::optional<StageRect> originalFrame;
+    std::optional<bool> wasMinimized;
+    std::optional<bool> wasFullScreen;
     std::optional<bool> focused;
     std::optional<StageNormRect> caretNormRect;
     std::optional<bool> privacyCoverActive;
@@ -311,6 +314,7 @@ public:
         std::string& outError);
 
     void holdAsciiKeyboardForWindow(HWND hwnd);
+    void ensureAsciiImeClosedFast(HWND hwnd);
     void restoreHeldKeyboardLayout();
     void recoverStaleKeyboardJournal();
 
@@ -332,6 +336,7 @@ public:
         const StageRect& physShownArea);
     void stopObserving();
     void sampleAndEmitCursorIfChanged();
+    void scheduleDelayedCursorSample(UINT delayMs = 18);
 
 private:
     StageObserverManagerWin() = default;
@@ -344,6 +349,7 @@ public:
 
     static bool isSupportedOnCurrentOs();
     bool startForProcess(uint32_t targetPid);
+    void setTargetProcessAsync(uint32_t targetPid, std::function<void()> onAsyncFallbackNeeded = {});
     void stop();
     bool isActive() const;
     uint32_t activePid() const;
@@ -420,12 +426,15 @@ public:
     HWND activeSecondaryHwnd() const;
     uint32_t activeSecondaryPid() const;
     void ensureStageTargetActiveFast(POINT physPt);
+    void ensureStageKeyboardTargetActiveFast();
+    void noteRemoteInteraction();
 
     StageConfigureResponse configure(const StageConfigureRequest& req);
     StageWindowActionResponse windowAction(const StageWindowActionRequest& req);
     void onObserverWindowClosed(HWND closedHwnd);
     void onObserverLocationChanged(HWND movedHwnd);
     void onObserverForegroundChanged(HWND fgHwnd);
+    void onObserverWindowShown(HWND shownHwnd);
     void shutdown();
 
 private:
