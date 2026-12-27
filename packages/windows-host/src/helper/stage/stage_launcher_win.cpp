@@ -799,13 +799,14 @@ StageLauncherListResult queryStageLauncherWin(
             app.pid = runIt->second.pid;
             app.windowCount = runIt->second.windowCount;
         } else {
-            // Secondary match by stem name (e.g., shortcut points to launcher stub while child exe is open)
+            // Secondary match by stem name (e.g., Squirrel stub `Gemini.exe` vs running `app-1.29.3\Gemini.exe`)
             const std::string scStem = stageToLowerAscii(cleanStemName(appId));
             for (const auto& [rKey, rVal] : runningByKey) {
                 if (!scStem.empty() && stageToLowerAscii(rVal.appName) == scStem) {
                     app.isRunning = true;
                     app.pid = rVal.pid;
                     app.windowCount = rVal.windowCount;
+                    emittedAppKeys.insert(rKey);
                     break;
                 }
             }

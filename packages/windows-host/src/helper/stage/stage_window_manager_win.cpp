@@ -36,7 +36,7 @@ struct CoordinatorState {
     int targetFps = 120;
     StageDisplaySnapshot display{};
     StageRect physShownArea{};
-    bool loweredDpiForFixedWindow = false;
+    int sessionMinLogicalWidth = 0;
 
     HWND primaryHwnd = nullptr;
     uint32_t primaryPid = 0;
@@ -128,11 +128,8 @@ void pushOtherStagedWindowsToBottom(CoordinatorState& st, HWND keep1, HWND keep2
     }
 }
 
-int queryFixedWindowRequiredLogicalWidth(HWND hwnd) {
-    if (!hwnd || !IsWindow(hwnd)) return 0;
-    const StageRect vis = getWindowVisibleBoundsPhys(hwnd);
-    if (!vis.valid()) return 0;
-    double curScale = 1.0;
+double queryWindowMonitorScale(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return 1.0;
     if (HMONITOR curMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL); curMon) {
         static HMODULE sShcore = LoadLibraryW(L"shcore.dll");
         using GetDpiFn = HRESULT(WINAPI*)(HMONITOR, MONITOR_DPI_TYPE, UINT*, UINT*);
@@ -141,9 +138,17 @@ int queryFixedWindowRequiredLogicalWidth(HWND hwnd) {
             : nullptr;
         UINT dx = 96, dy = 96;
         if (sGetDpi && SUCCEEDED(sGetDpi(curMon, MDT_EFFECTIVE_DPI, &dx, &dy)) && dx > 0) {
-            curScale = static_cast<double>(dx) / 96.0;
+            return static_cast<double>(dx) / 96.0;
         }
     }
+    return 1.0;
+}
+
+int queryFixedWindowRequiredLogicalWidth(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return 0;
+    const StageRect vis = getWindowVisibleBoundsPhys(hwnd);
+    if (!vis.valid()) return 0;
+    const double curScale = queryWindowMonitorScale(hwnd);
     return static_cast<int>(std::ceil(static_cast<double>(vis.width) / std::max(1.0, curScale))) + 16;
 }
 
@@ -164,6 +169,17 @@ int queryWindowMinTrackWidthPhys(HWND hwnd) {
         return std::max<int>(0, mmi.ptMinTrackSize.x);
     }
     return 0;
+}
+
+int queryWindowRequiredMinLogicalWidth(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return 0;
+    if (!isWindowResizableOrMaximizable(hwnd)) {
+        return queryFixedWindowRequiredLogicalWidth(hwnd);
+    }
+    const int minPhys = queryWindowMinTrackWidthPhys(hwnd);
+    if (minPhys <= 360) return 0;
+    const double curScale = queryWindowMonitorScale(hwnd);
+    return static_cast<int>(std::ceil(static_cast<double>(minPhys) / std::max(1.0, curScale))) + 8;
 }
 
 // Positions `hwnd` so its *visible* DWM frame (`DWMWA_EXTENDED_FRAME_BOUNDS`) lands pixel-exact
@@ -555,7 +571,7 @@ PendingTeardownWork detachTeardownStateLocked(CoordinatorState& st) {
     st.lastActivePaneHwnd = nullptr;
     st.lastRemoteLaunchMs = 0;
     st.suppressObserverAdoptUntilMs = 0;
-    st.loweredDpiForFixedWindow = false;
+    st.sessionMinLogicalWidth = 0;
     st.pendingLaunchStemLower.clear();
     st.physShownArea = StageRect{};
     st.display = StageDisplaySnapshot{};
@@ -767,6 +783,10 @@ StageConfigureResponse StageCoordinatorWin::configure(const StageConfigureReques
     }
 
     if (req.viewportPoints.has_value()) {
+        if (std::abs(req.viewportPoints->width - st.viewport.width) > 1.0 ||
+            std::abs(req.viewportPoints->height - st.viewport.height) > 1.0) {
+            st.sessionMinLogicalWidth = 0;
+        }
         st.viewport = *req.viewportPoints;
     }
     if (req.targetFps > 0) {
@@ -779,20 +799,11 @@ StageConfigureResponse StageCoordinatorWin::configure(const StageConfigureReques
     }
 
     std::optional<SavedWinPlacementRecord> savedRec;
-    int minLogicalWidthHint = 0;
     if (candidate && IsWindow(candidate)) {
         savedRec = recordBeforeStagedLocked(st, candidate);
-        if (!isWindowResizableOrMaximizable(candidate)) {
-            minLogicalWidthHint = queryFixedWindowRequiredLogicalWidth(candidate);
-            st.loweredDpiForFixedWindow = (minLogicalWidthHint > 0);
-        } else {
-            const int minPhys = queryWindowMinTrackWidthPhys(candidate);
-            if (minPhys > 360) {
-                minLogicalWidthHint = static_cast<int>(std::lround(minPhys / 1.5));
-            }
-            st.loweredDpiForFixedWindow = false;
-        }
+        st.sessionMinLogicalWidth = std::max(st.sessionMinLogicalWidth, queryWindowRequiredMinLogicalWidth(candidate));
     }
+    const int minLogicalWidthHint = st.sessionMinLogicalWidth;
 
     StageDisplaySnapshot dispSnap{};
     std::string dispErr;
@@ -1060,17 +1071,13 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
         pushWindowToBottom(prevPrimary);
     }
 
-    if (!isWindowResizableOrMaximizable(target)) {
-        const int reqLogicalW = queryFixedWindowRequiredLogicalWidth(target);
-        if (reqLogicalW > 0) {
-            std::string dispErr;
-            StageDisplayManagerWin::instance().ensureDisplay(st.viewport, st.targetFps, reqLogicalW, st.display, dispErr);
-            st.loweredDpiForFixedWindow = true;
-        }
-    } else if (st.loweredDpiForFixedWindow) {
+    const int reqLogicalW = queryWindowRequiredMinLogicalWidth(target);
+    const int curDispLogicalW = static_cast<int>(
+        std::floor(static_cast<double>(st.display.physWidth) / std::max(1.0, st.display.scaleFactor)));
+    if (reqLogicalW > st.sessionMinLogicalWidth && reqLogicalW > curDispLogicalW && curDispLogicalW > 0) {
+        st.sessionMinLogicalWidth = reqLogicalW;
         std::string dispErr;
-        StageDisplayManagerWin::instance().ensureDisplay(st.viewport, st.targetFps, 0, st.display, dispErr);
-        st.loweredDpiForFixedWindow = false;
+        StageDisplayManagerWin::instance().ensureDisplay(st.viewport, st.targetFps, st.sessionMinLogicalWidth, st.display, dispErr);
     }
 
     const auto savedRec = recordBeforeStagedLocked(st, target);

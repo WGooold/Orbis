@@ -3397,6 +3397,20 @@ public:
         running_.store(true);
         worker_ = std::thread(&StreamController::runLoop, this);
         reconcileAudioBackend(reqAudio, curPid, curStage);
+        auto nudgeStageWindowRepaint = [](HWND p) {
+            if (!p || !IsWindow(p)) return;
+            RECT cl{};
+            if (GetClientRect(p, &cl) && cl.right > cl.left && cl.bottom > cl.top) {
+                DWORD_PTR dummy = 0;
+                const WPARAM wp = IsZoomed(p) ? SIZE_MAXIMIZED : SIZE_RESTORED;
+                SendMessageTimeoutW(p, WM_SIZE, wp, MAKELPARAM(cl.right - cl.left, std::max<LONG>(1, cl.bottom - cl.top - 1)), SMTO_ABORTIFHUNG, 25, &dummy);
+                SendMessageTimeoutW(p, WM_SIZE, wp, MAKELPARAM(cl.right - cl.left, cl.bottom - cl.top), SMTO_ABORTIFHUNG, 25, &dummy);
+            }
+            RedrawWindow(p, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+        };
+        if (curStage) {
+            nudgeStageWindowRepaint(orbis_stage_win::StageCoordinatorWin::instance().activePrimaryHwnd());
+        }
 
         JsonValue::Object res;
         res["started"] = true;
@@ -3546,6 +3560,12 @@ public:
             curAudioEnabled = running_.load() && audioEnabled_;
         }
         reconcileAudioBackend(curAudioEnabled, curStageActive ? primaryPid : 0, curStageActive);
+        if (curStageActive) {
+            if (HWND p = orbis_stage_win::StageCoordinatorWin::instance().activePrimaryHwnd(); p && IsWindow(p)) {
+                SetWindowPos(p, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                RedrawWindow(p, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+            }
+        }
     }
 
     void stop() {
@@ -8054,16 +8074,34 @@ private:
         // in ~6ms — avoiding ephemeral DuplicateOutput black-frame / VSync timeout races on static desktops
         // while preserving WDA_EXCLUDEFROMCAPTURE overlay invisibility — with DXGI fallback for exclusive D3D surfaces.
         captured = captureGdiBitBlt(srcPhysX, srcPhysY, srcPhysW, srcPhysH, outW, outH, bgra, true);
+        for (int retry = 0; retry < 3 && (!captured || isBgraNearlyAllZero(bgra)); ++retry) {
+            if (HWND p = orbis_stage_win::StageCoordinatorWin::instance().activePrimaryHwnd(); p && IsWindow(p)) {
+                SetWindowPos(p, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                RedrawWindow(p, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+            } else {
+                InvalidateRect(nullptr, nullptr, FALSE);
+            }
+            Sleep(120);
+            captured = captureGdiBitBlt(srcPhysX, srcPhysY, srcPhysW, srcPhysH, outW, outH, bgra, true);
+        }
         if ((!captured || isBgraNearlyAllZero(bgra)) &&
             srcPhysX == disp->physLeft && srcPhysY == disp->physTop &&
             srcPhysW == disp->physicalWidth && srcPhysH == disp->physicalHeight) {
             DxgiDuplicator dxgi;
             if (dxgi.init(disp->hMonitor)) {
+                if (HWND p = orbis_stage_win::StageCoordinatorWin::instance().activePrimaryHwnd(); p && IsWindow(p)) {
+                    RedrawWindow(p, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+                } else {
+                    InvalidateRect(nullptr, nullptr, FALSE);
+                }
                 std::vector<uint8_t> dxgiBgra;
-                if (dxgi.captureScaled(80, outW, outH, false, dxgiBgra) == CaptureStatus::FrameReady &&
-                    !isBgraNearlyAllZero(dxgiBgra)) {
-                    bgra = std::move(dxgiBgra);
-                    captured = true;
+                for (int attempt = 0; attempt < 3; ++attempt) {
+                    if (dxgi.captureScaled(150, outW, outH, false, dxgiBgra) == CaptureStatus::FrameReady &&
+                        !isBgraNearlyAllZero(dxgiBgra)) {
+                        bgra = std::move(dxgiBgra);
+                        captured = true;
+                        break;
+                    }
                 }
             }
         }

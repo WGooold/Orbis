@@ -562,6 +562,16 @@ void StageDisplayManagerWin::hideVirtualDisplaySecondaryTaskbars(HMONITOR virtua
             st.hiddenSecondaryTrays.insert(tray);
         }
     }
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(virtualMon, &mi) &&
+        (mi.rcWork.left != mi.rcMonitor.left ||
+         mi.rcWork.top != mi.rcMonitor.top ||
+         mi.rcWork.right != mi.rcMonitor.right ||
+         mi.rcWork.bottom != mi.rcMonitor.bottom)) {
+        RECT fullMon = mi.rcMonitor;
+        SystemParametersInfoW(SPI_SETWORKAREA, 0, &fullMon, 0);
+    }
 }
 
 void StageDisplayManagerWin::restoreSecondaryTaskbars() {
