@@ -1188,35 +1188,51 @@ internal fun RemoteApp(
                                 }
                             }
                             if (remoteDesktopOpen && remoteDesktopSuspendedToChat) {
-                                Row(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .statusBarsPadding()
-                                        .padding(top = 56.dp, end = 12.dp)
-                                        .zIndex(3f)
-                                        .clip(CircleShape)
-                                        .background(androidx.compose.ui.graphics.Color(0xEE101218))
-                                        .border(0.85.dp, androidx.compose.ui.graphics.Color.White.copy(alpha = 0.16f), CircleShape)
-                                        .clickable(role = androidx.compose.ui.semantics.Role.Button) {
-                                            remoteDesktopSuspendedToChat = false
-                                        }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                                        .testTag("stage-return-to-desktop-pill"),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                val pillDark = LocalOrbisDarkTheme.current
+                                val pillPalette = remember(pillDark) { orbisPalette(dark = pillDark, appearance = OrbisMaterial.Mist) }
+                                CompositionLocalProvider(
+                                    LocalOrbisPalette provides pillPalette,
+                                    LocalNeumorphColors provides pillPalette.material,
+                                    LocalOrbisSurface provides null,
                                 ) {
-                                    StageAppIcon(
-                                        appKey = activeDesktopUi.activeStageAppId,
-                                        appName = activeDesktopUi.activeStageAppName ?: L10n.tr("切回桌面"),
-                                        iconPngBase64 = activeDesktopUi.activeStageIconBase64,
-                                        size = 18.dp,
-                                    )
-                                    Text(
-                                        text = L10n.tr("切回桌面"),
-                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                        color = androidx.compose.ui.graphics.Color.White,
-                                        maxLines = 1,
-                                    )
+                                    OrbisFrostedFloaterSurface(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .statusBarsPadding()
+                                            .padding(top = 56.dp, end = 12.dp)
+                                            .zIndex(3f),
+                                        shape = CircleShape,
+                                        shadowScale = 0.65f,
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .clickable(role = androidx.compose.ui.semantics.Role.Button) {
+                                                    remoteDesktopSuspendedToChat = false
+                                                }
+                                                .padding(start = 10.dp, end = 14.dp, top = 7.dp, bottom = 7.dp)
+                                                .testTag("stage-return-to-desktop-pill"),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                        ) {
+                                            NeumorphStatusDot(
+                                                tint = pillPalette.success,
+                                                pulsing = activeDesktopUi.connecting && !activeDesktopUi.streaming,
+                                                idle = !activeDesktopUi.streaming && !activeDesktopUi.connecting,
+                                            )
+                                            StageAppIcon(
+                                                appKey = activeDesktopUi.activeStageAppId,
+                                                appName = activeDesktopUi.activeStageAppName ?: L10n.tr("切回桌面"),
+                                                iconPngBase64 = activeDesktopUi.activeStageIconBase64,
+                                                size = 18.dp,
+                                            )
+                                            Text(
+                                                text = L10n.tr("切回桌面"),
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = pillPalette.ink,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }

@@ -202,26 +202,31 @@ Host 侧新增独立的 `StageController`（位于 `packages/host/src/stage/`）
 
 ## 6. 移动端工作区与交互规范（Android & iOS 统一）
 
-采用极简、内容绝对优先的 Pinnace 空间语法，**仅聚焦直板手机竖屏与横屏**，避免过度分支：
+采用与 Orbis 主工作台一致的 **活瓷与磨砂玉（Tactile Porcelain & Frosted Jade）** 空间语法（遵循 `docs/design/orbis-design-system.md` v1.5、`ADR-0125` `VITALITY-01`–`05`、`ADR-0109` 机械门栓开关与 `CAPSULE-OPTICAL-01` 同心胶囊几何），**统一使用单一瓷白雾蓝材质的浅色 / 深色双态（`light` / `dark`），跟随应用主题切换，取消独立深黑锁死皮肤与多材质四套色板约束**，仅聚焦直板手机竖屏与横屏，基准交互稿见 `docs/design/orbis-stage-core-prototype.html`：
 
 ```text
-直板竖屏（操作态）                    底栏轻拉（半开快切）                  完整启动器
-╭──────────────────────╮            ╭──────────────────────╮            窗口
-│                      │            │   上方保留当前画面    │            [图标] 应用名 (2)
-│   远端应用 1:1 画布   │            ╰──────────────────────╯            [缩略图]  [缩略图]
-│  （深黑底，贴近边缘）  │                       ━                       程序坞
-│                      │            最近窗口 [缩略] [缩略] →             [图标][图标][图标][图标]
-╰──────────────────────╯            程序坞   [标][标][标][标] →          全部应用（4列网格）
-          ━                                                             [⌕ 搜索应用和窗口]
-[图标 应用名 ⌃] [⌨] [💬] [•••]
+直板竖屏（瓷材画布床 + 磨砂玉底栏）          底栏轻拉（半开快切）                  完整启动器（实心瓷面板）
+╭──────────────────────╮            ╭──────────────────────╮            窗口（当前窗凹陷 + 绿点）
+│  ╭────────────────╮  │            │   上方保留当前画面    │            [图标] 应用名  2     [+]
+│  │ 远端应用 1:1   │  │            ╰──────────────────────╯            [凹陷当前卡] [凸起卡]
+│  │   无虚假窗框   │  │                       ━  (凹槽把手)            程序坞（凹陷瓷托盘）
+│  ╰────────────────╯  │            最近窗口 [缩略] [缩略] →             [标][标][标][标] [+]
+╰──────────────────────╯            程序坞托盘 [标][标][标][标] →        全部应用（4 列网格）
+           ━                                                            [⌕ 凹陷搜索槽（拼音/首字母）]
+[图标 应用名 ⌃] [≡] [⌨] [📎] [🎙] [•••]
 ```
 
-- **直板竖屏**：画布上方贴近安全区；底部仅留一条悬浮毛玻璃胶囊（把手 + 当前应用图标/名称 + 键盘按钮 + 整页切对话按钮 + 更多圆钮）。
-- **直板横屏**：画布居中铺满，右侧单列紧凑工具条（启动器、键盘、触控板切换、复制/粘贴、切对话、全屏隐藏、更多）。
-- **两段式上拉启动器**：底栏短拉（约 30% 高度）露出单行最近窗口 + 程序坞，松手即可单手切窗；继续上拉或点击应用胶囊展开完整启动器（按应用分组窗口 + Dock + 全部应用网格 + 底部拇指区搜索框）。半开与全开共享内存缓存与已解码图标，零重复拉取。
-- **切窗过渡**：点击目标应用后，画布居中立即展示目标大图标与轻加载指示，底栏同步切为目标应用身份；收到新窗口首帧后直接切入画面，不把旧窗口残帧误当成新应用。
-- **更多面板**：仅保留必要控制——显示模式切换（`一窗一屏` / `完整桌面`）、指针模式（`直点触控` / `玻璃触控板`）、系统声音开关、画质档位、剪贴板读写与断开会话。
-- **无额外解释性文案**：遵循仓库 UI 规范，界面不堆砌说明文字；错误仅在底部避开底栏位置展示 2 秒轻提示。
+- **直板竖屏**：
+  - 根底板为 `surface-base`（叠加静态素瓷微噪点），远端 1:1 窗口嵌入 `inset-sm` 瓷材画布床（约 `18–20pt/dp` 同心圆角裁切，无虚假桌面标题栏），上下预留系统安全区与底栏高度；Windows Super-Stage 纵向双窗分屏时在底栏显式露出「退出分屏」圆钮。
+  - 底部悬浮控制栏采用 `VITALITY-05` **磨砂玉材质**（`surface-top @ 0.78` / 深色 `0.82` + 背景模糊 + `1px` 顶边高光釉边 + 外轮廓挖空投影），上方居中放置 `inset-sm` 凹陷上拉把手；内部依次为瓷材应用身份胶囊（`[图标 应用名 ⌃]`，按 `CAPSULE-OPTICAL-01` 做图文边距补偿）、条件显示的「退出分屏」、原生「应用菜单」、软键盘、「图片/文件输入」、「按住说话语音输入」、条件显示的「虚拟麦克风激活关闭钮」及「更多」圆钮。
+  - 语音实时听写草稿居中悬浮于画布上方，以轻磨砂玉胶囊承托（取消上滑态切换 `danger` 墨色），确保在亮色与暗色桌面窗口上均清晰可读。
+- **直板横屏**：远端画布居中铺满并预留右侧悬浮磨砂玉单列控制轨空间（应用启动器、应用菜单、键盘、图片/文件输入、按住语音、条件虚拟麦克风、触控/触控板切换、收起控制轨、更多）；收起后画布释放右侧空间，边缘仅留磨砂玉窄拉耳。
+- **三态上拉启动器（`Hidden ↔ QuickPeek ↔ Full`）**：实心 `surface-base` 底部面板（上方两角 `radius-xl: 32`，带色 `scrim` 遮罩）+ `inset-sm` 凹陷把手 + 磨砂玉档位提示胶囊。半开露出单行最近窗口卡与 `inset-sm` 凹陷程序坞托盘；全开按应用分组展示窗口缩略卡（当前活跃窗下沉 `inset-md` + `accent` 标题 + `success` 点，其余 `raised-md`，卡角分屏/关闭小钮为磨砂玉圆钮）、可编辑自定义程序坞（`+` 新增/移除/重置）、4 列全部应用网格与底部拇指区 `inset-md` 拼音搜索槽。半开与全开共享内存缓存与已解码图标，零重复拉取。
+- **原生应用菜单浮层（`StageAppMenuSheet`）**：实心 `surface-base` 瓷材面板；顶栏由应用图标、应用名与 `surface-lift`「应用菜单」徽标构成（不使用 `·` 分隔符）；下方为 `inset-md` 拼音搜索槽、横向瓷材顶层菜单胶囊（选中下沉 `inset-sm` + `accent` 墨色）与面包屑返回胶囊；菜单行装入平置 `surface-lift` 分组卡，`hairline` 细分隔，勾选态 `accent`、禁用项 `ink-faint`、快捷键等宽 `ink-muted`。
+- **切窗与连接过渡**：采用半透磨砂白瓷遮罩，居中展示凸起瓷座内的目标应用大图标、`StatusDot` 有机绕行弧与 `ink-muted` 短状态文案，底栏同步更新目标应用身份；收到新窗口首帧后直接切入画面，避免旧窗口残帧闪烁或黑屏跳变。
+- **更多控制面板（`StageMoreSheet`）**：实心 `surface-base` 瓷材面板；「显示模式（`一窗一屏` / `完整桌面`）」「指针模式（`直点触控` / `玻璃触控板`）」「画面质量（`自动` / `清晰` / `流畅`）」采用 `VITALITY-02` 共享凹槽滑移分段控件；「电脑声音」「物理屏隐私黑屏」「虚拟麦克风」置于平置 `surface-lift` 分组卡并统一使用 **ADR-0109 机械门栓胶囊开关**（`NeumorphSwitch` / `NeuCompactToggleStyle`）；操作行包含「退出分屏（分屏态）」「剪贴板」「切到对话」；底部「关闭会话 / 断开」采用瓷材按钮 + `danger` 墨色文字图标，严禁红色背景填充块。
+- **软键盘瓷键帽修饰键条与切回桌面胶囊**：系统软键盘上方常驻 `surface-base` 瓷键帽条（单次预备下沉 `inset-sm` + `accent`、长按锁定加深 `inset-md` + 底部 `accent` 锁定条、组词预览用磨砂玉胶囊）；切回对话页期间，主界面边缘悬浮磨砂玉「切回桌面」胶囊（`StatusDot` + 当前应用图标 + `ink` 短文案），一键返回而不中断视频流。
+- **无额外解释性文案**：遵循仓库 UI 规范，界面不堆砌说明文字、不使用 `·` 分隔符；轻提示以磨砂玉胶囊悬浮在底栏上方 2 秒后自动退场。
 
 ---
 
@@ -278,3 +283,12 @@ Host 侧新增独立的 `StageController`（位于 `packages/host/src/stage/`）
 | **自动验证** | 已通过 | `generate-mobile-localizations.py --check`（3,294 条）通过；`npx tsc -b tsconfig.json` 零错误；Vitest 套件全部通过（含 `remote-desktop-stage` 协议、`stage-ledger`、`stage-controller`、`host-protocol-compatibility` `v0.1.36` 回归与 `remote-desktop-helper.native.test.ts` 多文件编译、`--self-test-stage` #1–#10、`--self-test-encode` 和 ORH IPC 集成）；Android Gradle `:app:testDebugUnitTest --tests 'com.orbising.orbis.StageCoreTest'` 通过；iOS SwiftPM `StageCoreTests|RemoteDesktopTests` **21/21** 通过且 `xcodebuild` iOS Simulator 编译通过。 |
 | **部署与模拟器实机联调验收** | 已通过 | 已通过 `macos-dev-sign.py` 完成 140/140 代码对象开发者证书签名，覆盖安装至 `/Applications/OrbisHost.app`（`codesign --verify --deep --strict` 通过）；在 `Orbis iOS Standard 2` 模拟器直连本机真实 `Finder`（宽最小宽度桌面应用）与 `TextEdit` 完成端到端截图目视验收（`.artifacts/stage-core/live-sim-shots/01..10.png`）：竖屏/横屏四边零黑边零灰边、首进自动接管最前标准窗口、原生菜单栏浮层（顶栏胶囊、`✓` 勾选态、`⌃⌥⇧⌘` 快捷键角标、`xinjian`/`baocun` 拼音检索）、`NSCursor` `ibeam` 光标形状同步、物理屏隐私黑屏开关及断开后 WAL 无损归位均通过验证。 |
 | **用户验收** | 待验收 | 尚待安装新构建的 Android / iOS 客户端后，在真实手机上对 Finder、Safari/Chrome、终端、VS Code 与备忘录完成 `SC-01`–`SC-10` 端到端手感验收（切窗速度、动态下拉/右键菜单可点性、软键盘本地避让、中英文输入与退出无损归位）。 |
+
+### 2026-12-27 活瓷与磨砂玉 UI 统一（单材质明暗双态）
+
+| 层级 | 状态 | 证据与边界 |
+|---|---|---|
+| **实现** | 已完成 | 移除「雾蓝 + 灰绿 = 四套颜色」强制规范，收敛为单一瓷白雾蓝明暗双态（`docs/design/orbis-design-system.md` v1.5、`docs/design/orbis-stage-core-prototype.html`、`ADR-0125`、`ADR-0139` §6）。iOS（`OrbisApp.swift`、`ContentView.swift`、`StageWorkspaceView.swift`、`StageLauncherView.swift`）与 Android（`MainActivity.kt`、`StageWorkspace.kt`、`StageLauncherSheet.kt`）统一移除深黑锁死与 Material3/原生默认开关，落地瓷材画布床、磨砂玉底栏/侧轨/浮层、三态上拉启动器（凹陷活跃窗卡、凹陷程序坞托盘、凹陷搜索槽）、`VITALITY-02` 滑移凹槽分段器、`ADR-0109` 机械门栓开关、无 `·` 分隔应用菜单分组卡、瓷键帽修饰键条及磨砂玉「切回桌面」胶囊。 |
+| **自动验证** | 已通过 | 静态校验确认 Stage Core 四核心文件零硬编码深黑锁死、零 Material3 `Switch`、零菜单 `·` 分隔符且全部无障碍/测试标识完整保留；iOS SwiftPM `StageCoreTests\|RemoteDesktopTests` **25/25** 通过（`.artifacts/stage-porcelain/swift-tests.log/`）；iOS Simulator Debug `xcodebuild` 编译通过且本轮改动文件零错误零告警（`.artifacts/stage-porcelain/ios-sim-build.log/`）；Android Gradle `:app:testDebugUnitTest --tests 'com.orbising.orbis.StageCoreTest'` 编译与 **16/16** 单测通过（`.artifacts/stage-porcelain/android-tests-clean/`）。（`generate-mobile-localizations.py --check` 未新增缺译键；分支既有未提交改动中 `RemoteDesktopView.swift` 含待补翻译键 `'拍照上传'`。） |
+| **部署** | 未执行 | 本轮仅更新移动端 UI 与设计文档，未重新打包或覆盖安装真机 App / Host。 |
+| **用户验收** | 待验收 | 待安装新构建的 Android / iOS 客户端后，在真实手机浅色与深色模式下完成 Stage Core 画布承托、磨砂玉底栏/横屏侧轨、三态启动器、更多面板滑移分段与门栓开关、应用菜单及键盘瓷键帽的视觉与手感验收。 |

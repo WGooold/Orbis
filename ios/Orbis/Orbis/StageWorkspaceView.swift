@@ -8,20 +8,197 @@ private enum StageLauncherPresentation: Equatable {
     case full
 }
 
-private enum StageGlassTokens {
-    static let canvasBackground = Color(hex: 0x050506)
-    static let barFill = Color(red: 18.0 / 255.0, green: 20.0 / 255.0, blue: 26.0 / 255.0).opacity(0.88)
-    static let barBorder = Color.white.opacity(0.16)
-    static let keyFill = Color.white.opacity(0.11)
-    static let keyActiveFill = Color.white.opacity(0.28)
-    static let sheetBackground = Color(hex: 0x101218)
-    static let danger = Color(hex: 0xEF4444)
+// MARK: - Shared Stage Core Tactile Porcelain & Frosted Jade Helpers (v1.5 / ADR-0125 / ADR-0139)
+
+/// Single-material Mist Porcelain Light/Dark palette for Stage Core.
+func stagePorcelainPalette(_ scheme: ColorScheme) -> OrbisPalette {
+    OrbisPalette(scheme, appearance: .mist)
 }
 
-/// Pinnace-clean Stage Core workspace (ADR-0139):
-/// - Near-black canvas, zero fake window chrome, zero explanatory copy.
-/// - Portrait: full-bleed 1:1 canvas + bottom floating glass bar with two-stage pull-up launcher.
-/// - Landscape: full-bleed canvas + compact right vertical rail (hideable).
+private struct StagePorcelainSurfaceShape<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let palette: OrbisPalette
+    let inset: Bool
+    let intensity: CGFloat
+    let fillColor: Color?
+
+    func body(content: Content) -> some View {
+        let fill = fillColor ?? palette.base
+        let depth = max(0, min(1, intensity))
+        let offset = 3.6 * depth
+        let radius = 4.2 * depth
+
+        content.background {
+            if inset {
+                shape
+                    .fill(
+                        fill
+                            .shadow(.inner(color: palette.shadow.opacity(min(1, palette.shadeOpacity * depth)), radius: radius, x: offset, y: offset))
+                            .shadow(.inner(color: palette.light.opacity(min(1, palette.highlightOpacity * depth)), radius: radius, x: -offset, y: -offset))
+                    )
+                    .overlay {
+                        shape.strokeBorder(palette.outline.opacity(palette.dark ? 0.34 : 0.42), lineWidth: 0.6)
+                    }
+            } else if depth > 0.01 {
+                shape
+                    .fill(fill)
+                    .overlay {
+                        shape.strokeBorder(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: palette.light.opacity(VitalityGeometry.specularRimOpacity * palette.highlightOpacity * Double(depth)), location: 0.0),
+                                    .init(color: palette.light.opacity(0.18 * palette.highlightOpacity * Double(depth)), location: 0.40),
+                                    .init(color: .clear, location: 0.62),
+                                    .init(color: palette.shadow.opacity(0.22 * palette.shadeOpacity * Double(depth)), location: 1.0),
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 0.85
+                        )
+                    }
+                    .shadow(color: palette.shadow.opacity(min(1, palette.shadeOpacity * depth)), radius: radius, x: offset, y: offset)
+                    .shadow(color: palette.light.opacity(min(1, palette.highlightOpacity * depth)), radius: radius, x: -offset, y: -offset)
+            } else {
+                shape
+                    .fill(fill)
+                    .overlay {
+                        shape.strokeBorder(palette.outline.opacity(0.75), lineWidth: 0.8)
+                    }
+            }
+        }
+    }
+}
+
+private struct StageFrostedFloaterShape<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let palette: OrbisPalette
+    let shadowScale: CGFloat
+
+    func body(content: Content) -> some View {
+        let fillAlpha = palette.dark ? VitalityGeometry.frostedDarkOpacity : VitalityGeometry.frostedLightOpacity
+        content.background {
+            shape
+                .fill(.ultraThinMaterial)
+                .overlay { shape.fill(palette.top.opacity(fillAlpha)) }
+                .overlay {
+                    shape.strokeBorder(
+                        LinearGradient(
+                            stops: [
+                                .init(color: palette.light.opacity(palette.dark ? 0.48 : 0.78), location: 0.0),
+                                .init(color: palette.outline.opacity(0.42), location: 0.52),
+                                .init(color: palette.shadow.opacity(palette.dark ? 0.32 : 0.20), location: 1.0),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.9
+                    )
+                }
+                .shadow(
+                    color: palette.scrim.opacity((palette.dark ? 0.48 : 0.20) * Double(shadowScale)),
+                    radius: 14 * shadowScale,
+                    x: 0,
+                    y: 6 * shadowScale
+                )
+        }
+    }
+}
+
+struct StagePorcelainButtonStyle<S: InsettableShape>: ButtonStyle {
+    @Environment(\.orbisReduceMotion) private var reduced
+    @Environment(\.isEnabled) private var enabled
+    let shape: S
+    let palette: OrbisPalette
+    var selected: Bool = false
+    var intensity: CGFloat = 0.45
+    var fillColor: Color? = nil
+
+    func makeBody(configuration: Configuration) -> some View {
+        let depressed = enabled && (selected || configuration.isPressed)
+        configuration.label
+            .scaleEffect(enabled && configuration.isPressed ? 0.94 : 1.0)
+            .opacity(enabled && configuration.isPressed ? 0.84 : 1.0)
+            .modifier(
+                StagePorcelainSurfaceShape(
+                    shape: shape,
+                    palette: palette,
+                    inset: depressed,
+                    intensity: enabled ? intensity : 0,
+                    fillColor: fillColor
+                )
+            )
+            .contentShape(shape)
+            .animation(
+                reduced ? nil : (configuration.isPressed ? InteractionMotion.glyphPress : InteractionMotion.glyphRelease),
+                value: configuration.isPressed
+            )
+            .animation(reduced ? nil : InteractionMotion.selection, value: selected)
+    }
+}
+
+struct StageRecessedGrip: View {
+    let palette: OrbisPalette
+    var width: CGFloat = 36
+    var height: CGFloat = 5
+    var emphasized: Bool = false
+
+    var body: some View {
+        Capsule()
+            .fill(
+                (emphasized ? palette.accent.opacity(palette.dark ? 0.36 : 0.24) : palette.base)
+                    .shadow(.inner(color: palette.shadow.opacity(palette.shadeOpacity), radius: 2.0, x: 1.2, y: 1.4))
+                    .shadow(.inner(color: palette.light.opacity(palette.highlightOpacity), radius: 1.8, x: -1.2, y: -1.2))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        emphasized ? palette.accent.opacity(0.55) : palette.outline.opacity(0.45),
+                        lineWidth: 0.6
+                    )
+            )
+            .frame(width: width, height: height)
+    }
+}
+
+extension View {
+    func stagePorcelainSurface<S: InsettableShape>(
+        _ shape: S,
+        palette: OrbisPalette,
+        inset: Bool = false,
+        intensity: CGFloat = 0.55,
+        fillColor: Color? = nil
+    ) -> some View {
+        modifier(
+            StagePorcelainSurfaceShape(
+                shape: shape,
+                palette: palette,
+                inset: inset,
+                intensity: intensity,
+                fillColor: fillColor
+            )
+        )
+    }
+
+    func stageFrostedCapsule(palette: OrbisPalette, shadowScale: CGFloat = 0.85) -> some View {
+        modifier(StageFrostedFloaterShape(shape: Capsule(), palette: palette, shadowScale: shadowScale))
+    }
+
+    func stageFrostedRounded(radius: CGFloat, palette: OrbisPalette, shadowScale: CGFloat = 0.85) -> some View {
+        modifier(
+            StageFrostedFloaterShape(
+                shape: RoundedRectangle(cornerRadius: radius, style: .continuous),
+                palette: palette,
+                shadowScale: shadowScale
+            )
+        )
+    }
+}
+
+/// Tactile Porcelain & Frosted Jade Stage Core workspace (ADR-0139 / ADR-0125 / Design System v1.5):
+/// - Single-material Mist Porcelain Light/Dark bed, zero fake window chrome, zero explanatory copy.
+/// - Portrait: porcelain-framed 1:1 canvas + Frosted Jade floating bar with 3-detent pull-up launcher.
+/// - Landscape: full-bleed porcelain-framed canvas + compact Frosted Jade right vertical rail (hideable).
 /// - Zero-reflow local keyboard avoidance: `viewportPoints` always reports full canvas without
 ///   subtracting soft keyboard height, while `imePanY` shifts the video & touch matrix locally.
 struct StageWorkspaceView: View {
@@ -40,6 +217,8 @@ struct StageWorkspaceView: View {
     let onSwitchToChat: () -> Void
     let onDisconnect: () -> Void
 
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisReduceMotion) private var reduced
     @Environment(\.displayScale) private var displayScale
     @State private var zoomScale: CGFloat = 1.0
     @State private var resetZoomToken: Int = 0
@@ -57,6 +236,10 @@ struct StageWorkspaceView: View {
     @State private var menuSheetOpen = false
     @State private var canvasViewportSize: CGSize = .zero
     @State private var canvasBottomChromeInset: CGFloat = 0
+
+    private var palette: OrbisPalette {
+        stagePorcelainPalette(scheme)
+    }
 
     private var isMacHost: Bool {
         (desktop.stateSnapshot?.platform ?? "darwin") == "darwin"
@@ -94,17 +277,21 @@ struct StageWorkspaceView: View {
     }
 
     var body: some View {
-        ZStack {
-            StageGlassTokens.canvasBackground.ignoresSafeArea(.all)
+        let p = palette
 
-            // Full-bleed Stage canvas placed inside `.ignoresSafeArea(.keyboard)` so
+        ZStack {
+            p.base.ignoresSafeArea(.all)
+
+            // Porcelain-framed Stage canvas placed inside `.ignoresSafeArea(.keyboard)` so
             // opening/closing the soft keyboard NEVER changes `viewportPoints`.
             GeometryReader { geo in
                 let isLandscape = geo.size.width > geo.size.height
-                let bottomChromeInset = geo.safeAreaInsets.bottom + (isLandscape ? 0 : 62)
+                let bottomChromeInset = geo.safeAreaInsets.bottom + (isLandscape ? 0 : 66)
+                let bedCorner: CGFloat = isLandscape ? 12 : 18
+                let bedShape = RoundedRectangle(cornerRadius: bedCorner, style: .continuous)
 
                 ZStack {
-                    StageGlassTokens.canvasBackground
+                    p.base
 
                     StageDirectImeProxy(
                         isFocused: Binding(
@@ -155,29 +342,43 @@ struct StageWorkspaceView: View {
                             )
 
                             if let target = desktop.stageSwitchingTarget, desktop.stageSwitchingOverlayVisible {
-                                switchingOverlay(target: target)
+                                switchingOverlay(target: target, p: p)
                             } else if !desktop.hasReceivedFrame {
-                                connectingOverlay
+                                connectingOverlay(p: p)
                             }
 
                             if !desktop.controlEnabled {
                                 VStack {
                                     HStack {
                                         Text(L10n.tr("仅查看"))
-                                            .font(.system(size: 11, weight: .semibold))
-                                            .foregroundStyle(Color.white.opacity(0.86))
+                                            .font(.orbisCaption(.semibold))
+                                            .foregroundStyle(p.secondary)
                                             .padding(.horizontal, 10)
                                             .padding(.vertical, 5)
-                                            .background(StageGlassTokens.barFill, in: Capsule())
-                                            .overlay(Capsule().strokeBorder(StageGlassTokens.barBorder, lineWidth: 0.6))
+                                            .stageFrostedCapsule(palette: p, shadowScale: 0.45)
                                         Spacer()
                                     }
-                                    .padding(.horizontal, 14)
+                                    .padding(.horizontal, 12)
                                     .padding(.top, 10)
                                     Spacer()
                                 }
                                 .allowsHitTesting(false)
                             }
+                        }
+                        .clipShape(bedShape)
+                        .overlay {
+                            bedShape.strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        p.shadow.opacity(p.dark ? 0.55 : 0.34),
+                                        p.light.opacity(p.dark ? 0.32 : 0.72),
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 1.0
+                            )
+                            .allowsHitTesting(false)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(
@@ -191,12 +392,15 @@ struct StageWorkspaceView: View {
                                     }
                             }
                         )
+                        .padding(.horizontal, isLandscape ? 4 : 4)
+                        .padding(.top, isLandscape ? 4 : 2)
+                        .padding(.bottom, isLandscape ? 4 : 2)
                         .ignoresSafeArea(.container, edges: isLandscape ? .all : .horizontal)
 
                         if !isLandscape {
-                            portraitBottomBar
-                                .padding(.horizontal, 14)
-                                .padding(.top, 4)
+                            portraitBottomBar(p: p)
+                                .padding(.horizontal, 12)
+                                .padding(.top, 2)
                                 .padding(.bottom, max(6, geo.safeAreaInsets.bottom > 0 ? 4 : 8))
                                 .opacity(keyboardActive ? 0 : 1)
                                 .allowsHitTesting(!keyboardActive)
@@ -205,10 +409,10 @@ struct StageWorkspaceView: View {
                     }
 
                     if isLandscape && !keyboardActive && launcherState == .closed {
-                        landscapeRightRailOverlay
+                        landscapeRightRailOverlay(p: p)
                     }
 
-                    // Plain center-screen live voice draft (zero decoration, zero extra buttons; gesture cancel preserved)
+                    // Minimal center-screen live voice draft over Frosted Jade pill for Light & Dark legibility
                     if voiceActive {
                         let draftText: String = {
                             if voiceHoldCancelArmed { return L10n.tr("松手取消") }
@@ -217,11 +421,13 @@ struct StageWorkspaceView: View {
                             return L10n.tr("正在聆听…")
                         }()
                         Text(draftText)
-                            .font(.system(size: 18, weight: .medium))
-                            .foregroundStyle(voiceHoldCancelArmed ? Color(red: 1.0, green: 0.42, blue: 0.42) : Color.white)
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(voiceHoldCancelArmed ? p.error : p.text)
                             .multilineTextAlignment(.center)
                             .lineLimit(6)
-                            .shadow(color: Color.black.opacity(0.72), radius: 6, x: 0, y: 1.5)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 12)
+                            .stageFrostedRounded(radius: 18, palette: p, shadowScale: 0.75)
                             .padding(.horizontal, 28)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                             .allowsHitTesting(false)
@@ -232,14 +438,13 @@ struct StageWorkspaceView: View {
                         VStack {
                             Spacer()
                             Text(toast)
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(Color.white)
+                                .font(.orbisLabel(.medium))
+                                .foregroundStyle(p.text)
                                 .lineLimit(2)
                                 .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(StageGlassTokens.barFill, in: Capsule())
-                                .overlay(Capsule().strokeBorder(StageGlassTokens.barBorder, lineWidth: 0.75))
-                                .padding(.bottom, isLandscape ? 18 : 74)
+                                .padding(.vertical, 9)
+                                .stageFrostedCapsule(palette: p, shadowScale: 0.65)
+                                .padding(.bottom, isLandscape ? 18 : 78)
                         }
                         .allowsHitTesting(false)
                         .transition(.opacity)
@@ -263,10 +468,10 @@ struct StageWorkspaceView: View {
                         }() : nil
 
                         ZStack(alignment: .bottom) {
-                            Color.black.opacity(0.36 * Double(min(1.0, interactiveProgress)))
+                            p.scrim.opacity(0.34 * Double(min(1.0, interactiveProgress)))
                                 .ignoresSafeArea()
                                 .onTapGesture {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                    withAnimation(reduced ? nil : InteractionMotion.panel) {
                                         launcherState = .closed
                                     }
                                 }
@@ -277,12 +482,12 @@ struct StageWorkspaceView: View {
                                 isStrongDetent: pullDetentStage >= 2,
                                 onSelectWindow: { win in
                                     OrbisHaptics.selectionChanged()
-                                    withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) { launcherState = .closed }
+                                    withAnimation(reduced ? nil : InteractionMotion.dismiss) { launcherState = .closed }
                                     desktop.focusStageWindow(win)
                                 },
                                 onSnapSecondaryWindow: { win in
                                     OrbisHaptics.commit()
-                                    withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) { launcherState = .closed }
+                                    withAnimation(reduced ? nil : InteractionMotion.dismiss) { launcherState = .closed }
                                     _ = desktop.snapSecondaryStageWindow(win)
                                 },
                                 onCloseWindow: { win in
@@ -291,7 +496,7 @@ struct StageWorkspaceView: View {
                                 },
                                 onSelectApp: { app in
                                     OrbisHaptics.selectionChanged()
-                                    withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) { launcherState = .closed }
+                                    withAnimation(reduced ? nil : InteractionMotion.dismiss) { launcherState = .closed }
                                     desktop.openStageApp(app)
                                 },
                                 onToggleDockApp: { app in
@@ -300,26 +505,26 @@ struct StageWorkspaceView: View {
                                 },
                                 onStartEditDock: {
                                     openFullLauncherInDockEdit = true
-                                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                                    withAnimation(reduced ? nil : .spring(response: 0.30, dampingFraction: 0.86)) {
                                         launcherState = .full
                                     }
                                 },
                                 onExpandFull: {
                                     OrbisHaptics.commit()
                                     openFullLauncherInDockEdit = false
-                                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                                    withAnimation(reduced ? nil : .spring(response: 0.30, dampingFraction: 0.86)) {
                                         launcherState = .full
                                     }
                                 },
                                 onDismiss: {
-                                    withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
+                                    withAnimation(reduced ? nil : InteractionMotion.dismiss) {
                                         launcherState = .closed
                                     }
                                 }
                             )
                             .offset(y: previewTranslateY)
                             .scaleEffect(
-                                pullDetentStage >= 2 && isPullingBottomBar ? 1.015 : 1.0,
+                                !reduced && pullDetentStage >= 2 && isPullingBottomBar ? 1.012 : 1.0,
                                 anchor: .bottom
                             )
                             .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -338,7 +543,7 @@ struct StageWorkspaceView: View {
             .ignoresSafeArea(.keyboard, edges: .bottom)
             .ignoresSafeArea(.container, edges: .horizontal)
 
-            // Floating single-row modifier & arrow bar OUTSIDE `.ignoresSafeArea(.keyboard)`
+            // Floating single-row porcelain keycap modifier & arrow bar OUTSIDE `.ignoresSafeArea(.keyboard)`
             // so it rides flush above the iOS soft keyboard.
             if keyboardActive && desktop.controlEnabled && launcherState == .closed {
                 VStack(spacing: 0) {
@@ -346,19 +551,18 @@ struct StageWorkspaceView: View {
                     if !composingPreview.isEmpty {
                         HStack {
                             Text(composingPreview)
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(Color.white)
+                                .font(.orbisLabel(.semibold))
+                                .foregroundStyle(p.accent)
                                 .lineLimit(1)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 5)
-                                .background(StageGlassTokens.barFill, in: Capsule())
-                                .overlay(Capsule().strokeBorder(StageGlassTokens.barBorder, lineWidth: 0.6))
+                                .stageFrostedCapsule(palette: p, shadowScale: 0.5)
                             Spacer()
                         }
                         .padding(.horizontal, 10)
                         .padding(.bottom, 6)
                     }
-                    stageModifierKeyBar
+                    stageModifierKeyBar(p: p)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -374,13 +578,13 @@ struct StageWorkspaceView: View {
                     onSelectWindow: { win in
                         OrbisHaptics.selectionChanged()
                         openFullLauncherInDockEdit = false
-                        withAnimation(.easeOut(duration: 0.2)) { launcherState = .closed }
+                        withAnimation(reduced ? nil : InteractionMotion.dismiss) { launcherState = .closed }
                         desktop.focusStageWindow(win)
                     },
                     onSnapSecondaryWindow: { win in
                         OrbisHaptics.commit()
                         openFullLauncherInDockEdit = false
-                        withAnimation(.easeOut(duration: 0.2)) { launcherState = .closed }
+                        withAnimation(reduced ? nil : InteractionMotion.dismiss) { launcherState = .closed }
                         _ = desktop.snapSecondaryStageWindow(win)
                     },
                     onCloseWindow: { win in
@@ -390,7 +594,7 @@ struct StageWorkspaceView: View {
                     onNewWindow: { group in
                         OrbisHaptics.selectionChanged()
                         openFullLauncherInDockEdit = false
-                        withAnimation(.easeOut(duration: 0.2)) { launcherState = .closed }
+                        withAnimation(reduced ? nil : InteractionMotion.dismiss) { launcherState = .closed }
                         desktop.openNewStageWindow(
                             bundleId: group.bundleId,
                             appId: group.bundleId,
@@ -401,7 +605,7 @@ struct StageWorkspaceView: View {
                     onSelectApp: { app in
                         OrbisHaptics.selectionChanged()
                         openFullLauncherInDockEdit = false
-                        withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) { launcherState = .closed }
+                        withAnimation(reduced ? nil : InteractionMotion.dismiss) { launcherState = .closed }
                         desktop.openStageApp(app)
                     },
                     onToggleDockApp: { app in
@@ -414,19 +618,19 @@ struct StageWorkspaceView: View {
                     onCollapseToQuickPeek: {
                         OrbisHaptics.selectionChanged()
                         openFullLauncherInDockEdit = false
-                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) { launcherState = .quickPeek }
+                        withAnimation(reduced ? nil : .spring(response: 0.30, dampingFraction: 0.86)) { launcherState = .quickPeek }
                     },
                     onDismiss: {
                         openFullLauncherInDockEdit = false
-                        withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) { launcherState = .closed }
+                        withAnimation(reduced ? nil : InteractionMotion.dismiss) { launcherState = .closed }
                     }
                 )
                 .transition(.move(edge: .bottom).combined(with: .opacity))
                 .zIndex(12)
             }
         }
+        .environment(\.orbisAppearance, OrbisAppearance.mist.rawValue)
         .statusBarHidden(false)
-        .preferredColorScheme(.dark)
         .sheet(isPresented: $moreSheetOpen) {
             StageMoreSheet(
                 desktop: desktop,
@@ -443,6 +647,7 @@ struct StageWorkspaceView: View {
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
+            .presentationBackground(p.base)
         }
         .sheet(isPresented: $menuSheetOpen) {
             StageAppMenuSheet(
@@ -451,6 +656,7 @@ struct StageWorkspaceView: View {
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
+            .presentationBackground(p.base)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
             updateKeyboardHeight(from: note, hiding: false)
@@ -484,7 +690,7 @@ struct StageWorkspaceView: View {
         }
         .onChange(of: desktop.stageRequestedLauncherOpenToken) { _, _ in
             guard isForegroundVisible else { return }
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+            withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
                 launcherState = .full
             }
         }
@@ -492,28 +698,35 @@ struct StageWorkspaceView: View {
         .accessibilityIdentifier("stage-workspace-view")
     }
 
-    // MARK: - Portrait Bottom Floating Glass Bar
+    // MARK: - Portrait Bottom Floating Frosted Jade Bar
 
-    private var portraitBottomBar: some View {
-        VStack(spacing: 5) {
-            Capsule()
-                .fill(Color.white.opacity(isPullingBottomBar ? 0.86 : 0.28))
-                .frame(width: isPullingBottomBar ? 44 : 34, height: 4)
-                .onTapGesture {
-                    OrbisHaptics.selectionChanged()
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                        launcherState = .quickPeek
-                    }
+    private func portraitBottomBar(p: OrbisPalette) -> some View {
+        let hasSplit = desktop.hasStageSecondaryWindow
+        let discSize: CGFloat = hasSplit ? 34 : 36
+        let itemSpacing: CGFloat = hasSplit ? 5 : 7
+
+        return VStack(spacing: 5) {
+            StageRecessedGrip(
+                palette: p,
+                width: isPullingBottomBar ? 46 : 36,
+                height: 5,
+                emphasized: isPullingBottomBar && pullDetentStage >= 2
+            )
+            .onTapGesture {
+                OrbisHaptics.selectionChanged()
+                withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
+                    launcherState = .quickPeek
                 }
+            }
 
-            HStack(spacing: 8) {
+            HStack(spacing: itemSpacing) {
                 Button {
                     OrbisHaptics.selectionChanged()
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
                         launcherState = .full
                     }
                 } label: {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 7) {
                         StageAppIconBadge(
                             appId: desktop.currentStageAppId,
                             bundleId: desktop.currentStageBundleId,
@@ -523,26 +736,30 @@ struct StageWorkspaceView: View {
                             cornerRadius: 6
                         )
                         Text(desktop.currentStageDisplayTitle)
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(Color.white)
+                            .font(.orbisLabel(.semibold))
+                            .foregroundStyle(p.text)
                             .lineLimit(1)
+                        Spacer(minLength: 0)
                         Image(systemName: "chevron.up")
                             .font(.system(size: 10.5, weight: .bold))
-                            .foregroundStyle(Color.white.opacity(0.66))
+                            .foregroundStyle(p.secondary)
                     }
-                    .padding(.horizontal, 12)
+                    // CAPSULE-OPTICAL-01: concentric icon-side padding (9pt), wider text/chevron side (12pt)
+                    .padding(.leading, 9)
+                    .padding(.trailing, 12)
                     .frame(height: 40)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.white.opacity(0.08), in: Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(StagePorcelainButtonStyle(shape: Capsule(), palette: p, selected: false, intensity: 0.4))
                 .accessibilityLabel(L10n.tr("应用与窗口"))
                 .accessibilityIdentifier("stage-app-pill")
 
-                if desktop.hasStageSecondaryWindow {
+                if hasSplit {
                     stageCircleBarButton(
+                        p: p,
                         symbol: "rectangle.compress.vertical",
                         label: L10n.tr("退出分屏"),
+                        size: discSize,
                         active: true,
                         disabled: !desktop.controlEnabled
                     ) {
@@ -552,8 +769,10 @@ struct StageWorkspaceView: View {
                 }
 
                 stageCircleBarButton(
+                    p: p,
                     symbol: "menubar.rectangle",
                     label: L10n.tr("应用菜单"),
+                    size: discSize,
                     active: menuSheetOpen,
                     disabled: !desktop.controlEnabled
                 ) {
@@ -564,8 +783,10 @@ struct StageWorkspaceView: View {
                 }
 
                 stageCircleBarButton(
+                    p: p,
                     symbol: "keyboard",
                     label: L10n.tr("键盘"),
+                    size: discSize,
                     active: keyboardActive,
                     disabled: !desktop.controlEnabled
                 ) {
@@ -577,22 +798,25 @@ struct StageWorkspaceView: View {
                     accessibilityLabel: L10n.tr("输入图片或文件"),
                     items: fileInputMenuItems
                 ) {
+                    let fileDisabled = !desktop.controlEnabled || desktop.fileInputBusy
                     Image(systemName: "paperclip")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity((!desktop.controlEnabled || desktop.fileInputBusy) ? 0.34 : 0.92))
-                        .frame(width: 36, height: 36)
-                        .background(StageGlassTokens.keyFill, in: Circle())
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(fileDisabled ? p.faint : p.secondary)
+                        .frame(width: discSize, height: discSize)
+                        .stagePorcelainSurface(Circle(), palette: p, inset: false, intensity: fileDisabled ? 0 : 0.4)
                 }
                 .disabled(!desktop.controlEnabled || desktop.fileInputBusy)
                 .accessibilityLabel(L10n.tr("输入图片或文件"))
                 .accessibilityIdentifier("stage-bottom-file-input")
 
-                stageVoiceHoldButton(anchor: .bottomDock, size: 36)
+                stageVoiceHoldButton(anchor: .bottomDock, size: discSize)
                     .accessibilityIdentifier("stage-bottom-voice")
 
                 stageCircleBarButton(
+                    p: p,
                     symbol: "ellipsis",
                     label: L10n.tr("更多操作"),
+                    size: discSize,
                     active: moreSheetOpen
                 ) {
                     OrbisHaptics.selectionChanged()
@@ -601,8 +825,7 @@ struct StageWorkspaceView: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
-            .background(StageGlassTokens.barFill, in: Capsule())
-            .overlay(Capsule().strokeBorder(StageGlassTokens.barBorder, lineWidth: 0.75))
+            .stageFrostedCapsule(palette: p, shadowScale: 0.9)
         }
         .opacity(isPullingBottomBar ? max(0.0, 1.0 - Double(-pullDragOffset) / 96.0) : 1.0)
         .offset(y: min(0, pullDragOffset * 0.22))
@@ -642,7 +865,7 @@ struct StageWorkspaceView: View {
                     let dy = max(0, -value.translation.height)
                     let predicted = max(0, -value.predictedEndTranslation.height)
                     let stageAtRelease = pullDetentStage
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                    withAnimation(reduced ? nil : .spring(response: 0.30, dampingFraction: 0.86)) {
                         isPullingBottomBar = false
                         pullDragOffset = 0
                         pullDetentStage = 0
@@ -659,20 +882,22 @@ struct StageWorkspaceView: View {
     }
 
     private func stageCircleBarButton(
+        p: OrbisPalette,
         symbol: String,
         label: String,
+        size: CGFloat = 36,
         active: Bool,
+        tint: Color? = nil,
         disabled: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 14.5, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(disabled ? 0.34 : 0.92))
-                .frame(width: 36, height: 36)
-                .background(active ? StageGlassTokens.keyActiveFill : StageGlassTokens.keyFill, in: Circle())
+                .foregroundStyle(disabled ? p.faint : (active ? (tint ?? p.accent) : p.secondary))
+                .frame(width: size, height: size)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StagePorcelainButtonStyle(shape: Circle(), palette: p, selected: active, intensity: 0.4))
         .disabled(disabled)
         .accessibilityLabel(label)
     }
@@ -689,90 +914,91 @@ struct StageWorkspaceView: View {
         )
     }
 
-    // MARK: - Landscape Compact Right Vertical Rail
+    // MARK: - Landscape Compact Right Vertical Frosted Jade Rail
 
-    private var landscapeRightRailOverlay: some View {
+    private func landscapeRightRailOverlay(p: OrbisPalette) -> some View {
         HStack {
             Spacer()
             if landscapeRailHidden {
                 Button {
                     OrbisHaptics.selectionChanged()
-                    withAnimation(.easeOut(duration: 0.2)) {
+                    withAnimation(reduced ? nil : .easeOut(duration: 0.2)) {
                         landscapeRailHidden = false
                     }
                 } label: {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(Color.white.opacity(0.84))
-                        .frame(width: 24, height: 52)
-                        .background(StageGlassTokens.barFill, in: Capsule())
-                        .overlay(Capsule().strokeBorder(StageGlassTokens.barBorder, lineWidth: 0.7))
+                        .foregroundStyle(p.secondary)
+                        .frame(width: 24, height: 54)
+                        .stageFrostedCapsule(palette: p, shadowScale: 0.65)
                 }
                 .buttonStyle(.plain)
                 .padding(.trailing, 4)
                 .accessibilityLabel(L10n.tr("显示工具栏"))
             } else {
                 VStack(spacing: 6) {
-                    railButton(symbol: "square.grid.2x2", label: L10n.tr("应用与窗口")) {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    railButton(p: p, symbol: "square.grid.2x2", label: L10n.tr("应用与窗口")) {
+                        withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
                             launcherState = .full
                         }
                     }
-                    railButton(symbol: "menubar.rectangle", label: L10n.tr("应用菜单"), active: menuSheetOpen, disabled: !desktop.controlEnabled) {
+                    railButton(p: p, symbol: "menubar.rectangle", label: L10n.tr("应用菜单"), active: menuSheetOpen, disabled: !desktop.controlEnabled) {
                         keyboardFocused = false
                         desktop.requestStageMenuList()
                         menuSheetOpen = true
                     }
-                    railButton(symbol: "keyboard", label: L10n.tr("键盘"), disabled: !desktop.controlEnabled) {
+                    railButton(p: p, symbol: "keyboard", label: L10n.tr("键盘"), active: keyboardActive, disabled: !desktop.controlEnabled) {
                         keyboardFocused.toggle()
                     }
                     OrbisMenuButton(
                         accessibilityLabel: L10n.tr("输入图片或文件"),
                         items: fileInputMenuItems
                     ) {
+                        let fileDisabled = !desktop.controlEnabled || desktop.fileInputBusy
                         Image(systemName: "paperclip")
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .foregroundStyle(Color.white.opacity((!desktop.controlEnabled || desktop.fileInputBusy) ? 0.34 : 0.90))
-                            .frame(width: 36, height: 36)
-                            .background(Color.clear, in: Circle())
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(fileDisabled ? p.faint : p.secondary)
+                            .frame(width: 34, height: 34)
+                            .stagePorcelainSurface(Circle(), palette: p, inset: false, intensity: fileDisabled ? 0 : 0.4)
                     }
                     .disabled(!desktop.controlEnabled || desktop.fileInputBusy)
                     .accessibilityLabel(L10n.tr("输入图片或文件"))
                     .accessibilityIdentifier("stage-rail-file-input")
-                    stageVoiceHoldButton(anchor: .rightEdge, size: 36)
+                    stageVoiceHoldButton(anchor: .rightEdge, size: 34)
                         .accessibilityIdentifier("stage-rail-voice")
                     railButton(
+                        p: p,
                         symbol: desktop.pointerMode == .direct ? "hand.tap" : "rectangle.and.hand.point.up.left",
                         label: desktop.pointerMode == .direct ? L10n.tr("直点触控") : L10n.tr("玻璃触控板"),
                         active: desktop.pointerMode == .trackpad
                     ) {
                         desktop.setPointerMode(desktop.pointerMode == .direct ? .trackpad : .direct)
                     }
-                    railButton(symbol: "doc.on.doc", label: L10n.tr("复制")) {
+                    railButton(p: p, symbol: "doc.on.doc", label: L10n.tr("复制")) {
                         _ = desktop.readHostClipboard()
                     }
-                    railButton(symbol: "doc.on.clipboard", label: L10n.tr("粘贴"), disabled: !desktop.controlEnabled) {
+                    railButton(p: p, symbol: "doc.on.clipboard", label: L10n.tr("粘贴"), disabled: !desktop.controlEnabled) {
                         _ = desktop.writeHostClipboardFromSystem()
                     }
-                    railButton(symbol: "chevron.right.to.line", label: L10n.tr("收起工具栏")) {
-                        withAnimation(.easeOut(duration: 0.2)) {
+                    railButton(p: p, symbol: "chevron.right.to.line", label: L10n.tr("收起工具栏")) {
+                        withAnimation(reduced ? nil : .easeOut(duration: 0.2)) {
                             landscapeRailHidden = true
                         }
                     }
-                    railButton(symbol: "ellipsis", label: L10n.tr("更多操作")) {
+                    railButton(p: p, symbol: "ellipsis", label: L10n.tr("更多操作"), active: moreSheetOpen) {
                         moreSheetOpen = true
                     }
                 }
                 .padding(.vertical, 8)
                 .padding(.horizontal, 6)
-                .background(StageGlassTokens.barFill, in: Capsule())
-                .overlay(Capsule().strokeBorder(StageGlassTokens.barBorder, lineWidth: 0.75))
+                .stageFrostedCapsule(palette: p, shadowScale: 0.85)
                 .padding(.trailing, 8)
             }
         }
     }
 
     private func railButton(
+        p: OrbisPalette,
         symbol: String,
         label: String,
         active: Bool = false,
@@ -784,46 +1010,46 @@ struct StageWorkspaceView: View {
             action()
         } label: {
             Image(systemName: symbol)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(disabled ? 0.34 : 0.92))
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(disabled ? p.faint : (active ? p.accent : p.secondary))
                 .frame(width: 34, height: 34)
-                .background(active ? StageGlassTokens.keyActiveFill : Color.clear, in: Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StagePorcelainButtonStyle(shape: Circle(), palette: p, selected: active, intensity: 0.4))
         .disabled(disabled)
         .accessibilityLabel(label)
     }
 
-    // MARK: - Single-Row Floating Modifier & Arrow Bar
+    // MARK: - Single-Row Porcelain Keycap Modifier & Arrow Bar
 
-    private var stageModifierKeyBar: some View {
-        HStack(spacing: 4) {
+    private func stageModifierKeyBar(p: OrbisPalette) -> some View {
+        HStack(spacing: 5) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 5) {
-                    stageKeycap(title: "Esc", accessibility: "Escape") {
+                HStack(spacing: 6) {
+                    stageKeycap(p: p, title: "Esc", accessibility: "Escape") {
                         desktop.sendKeyPress("Escape")
                     }
-                    stageKeycap(title: "Tab", accessibility: "Tab") {
+                    stageKeycap(p: p, title: "Tab", accessibility: "Tab") {
                         desktop.sendKeyPress("Tab")
                     }
-                    stageModifierCap(.ctrl)
-                    stageModifierCap(.alt)
-                    stageModifierCap(.meta)
-                    stageModifierCap(.shift)
-                    stageKeycap(title: "←", accessibility: L10n.tr("左方向键")) {
+                    stageModifierCap(p: p, .ctrl)
+                    stageModifierCap(p: p, .alt)
+                    stageModifierCap(p: p, .meta)
+                    stageModifierCap(p: p, .shift)
+                    stageKeycap(p: p, title: "←", accessibility: L10n.tr("左方向键")) {
                         desktop.sendKeyPress("ArrowLeft")
                     }
-                    stageKeycap(title: "↓", accessibility: L10n.tr("下方向键")) {
+                    stageKeycap(p: p, title: "↓", accessibility: L10n.tr("下方向键")) {
                         desktop.sendKeyPress("ArrowDown")
                     }
-                    stageKeycap(title: "↑", accessibility: L10n.tr("上方向键")) {
+                    stageKeycap(p: p, title: "↑", accessibility: L10n.tr("上方向键")) {
                         desktop.sendKeyPress("ArrowUp")
                     }
-                    stageKeycap(title: "→", accessibility: L10n.tr("右方向键")) {
+                    stageKeycap(p: p, title: "→", accessibility: L10n.tr("右方向键")) {
                         desktop.sendKeyPress("ArrowRight")
                     }
                 }
-                .padding(.horizontal, 6)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
             }
 
             Button {
@@ -832,45 +1058,53 @@ struct StageWorkspaceView: View {
             } label: {
                 Image(systemName: "keyboard.chevron.compact.down")
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.88))
-                    .frame(width: 36, height: 32)
-                    .background(StageGlassTokens.keyFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .foregroundStyle(p.secondary)
+                    .frame(width: 38, height: 32)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(
+                StagePorcelainButtonStyle(
+                    shape: RoundedRectangle(cornerRadius: 8, style: .continuous),
+                    palette: p,
+                    selected: false,
+                    intensity: 0.4
+                )
+            )
             .accessibilityLabel(L10n.tr("收起键盘"))
             .accessibilityIdentifier("stage-keyboard-dismiss")
-            .padding(.trailing, 6)
+            .padding(.trailing, 8)
         }
-        .frame(height: 42)
-        .background(StageGlassTokens.barFill)
+        .frame(height: 44)
+        .background(p.base)
         .overlay(alignment: .top) {
             Rectangle()
-                .fill(StageGlassTokens.barBorder)
-                .frame(height: 0.5)
+                .fill(p.outline)
+                .frame(height: 0.65)
         }
     }
 
-    private func stageKeycap(title: String, accessibility: String, action: @escaping () -> Void) -> some View {
+    private func stageKeycap(p: OrbisPalette, title: String, accessibility: String, action: @escaping () -> Void) -> some View {
         Button {
             OrbisHaptics.selectionChanged()
             action()
         } label: {
             Text(title)
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.92))
+                .font(.orbisCaption(.semibold))
+                .foregroundStyle(p.text)
                 .padding(.horizontal, 10)
                 .frame(minWidth: 34, minHeight: 32)
-                .background(StageGlassTokens.keyFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.6)
-                )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(
+            StagePorcelainButtonStyle(
+                shape: RoundedRectangle(cornerRadius: 8, style: .continuous),
+                palette: p,
+                selected: false,
+                intensity: 0.4
+            )
+        )
         .accessibilityLabel(accessibility)
     }
 
-    private func stageModifierCap(_ modifier: RemoteDesktopModifier) -> some View {
+    private func stageModifierCap(p: OrbisPalette, _ modifier: RemoteDesktopModifier) -> some View {
         let armed = desktop.stickyModifiers.isArmed(modifier)
         let locked = desktop.stickyModifiers.isLocked(modifier)
         let label = modifier.keycapLabel(platform: platform)
@@ -878,17 +1112,16 @@ struct StageWorkspaceView: View {
 
         return ZStack(alignment: .bottom) {
             Text(label)
-                .font(.system(size: 12, weight: armed ? .bold : .semibold))
-                .foregroundStyle(armed ? Color.black : Color.white.opacity(0.92))
+                .font(.orbisCaption(armed ? .semibold : .medium))
+                .foregroundStyle(armed ? p.accent : p.text)
                 .padding(.horizontal, 9)
                 .frame(minWidth: 36, minHeight: 32)
-                .background(armed ? Color.white : StageGlassTokens.keyFill, in: shape)
-                .overlay(shape.strokeBorder(armed ? Color.white : Color.white.opacity(0.14), lineWidth: 0.6))
+                .stagePorcelainSurface(shape, palette: p, inset: armed, intensity: locked ? 0.65 : 0.42)
             if locked {
                 Capsule()
-                    .fill(Color.black.opacity(0.75))
-                    .frame(width: 12, height: 2.5)
-                    .padding(.bottom, 2)
+                    .fill(p.accent)
+                    .frame(width: 14, height: 2.5)
+                    .padding(.bottom, 2.5)
             }
         }
         .contentShape(shape)
@@ -904,11 +1137,13 @@ struct StageWorkspaceView: View {
         .accessibilityAddTraits(armed ? [.isButton, .isSelected] : .isButton)
     }
 
-    // MARK: - Overlays
+    // MARK: - Translucent Frosted Porcelain Overlays
 
-    private func switchingOverlay(target: StageSwitchingTarget) -> some View {
+    private func switchingOverlay(target: StageSwitchingTarget, p: OrbisPalette) -> some View {
         ZStack {
-            StageGlassTokens.canvasBackground.opacity(0.78)
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .overlay(p.base.opacity(p.dark ? 0.84 : 0.86))
             VStack(spacing: 16) {
                 StageAppIconBadge(
                     appId: target.appId,
@@ -918,41 +1153,50 @@ struct StageWorkspaceView: View {
                     size: 72,
                     cornerRadius: 18
                 )
-                ProgressView()
-                    .tint(Color.white.opacity(0.9))
-                Text(L10n.tr("正在打开 {0}…", target.appName))
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.86))
-                    .lineLimit(1)
+                .padding(10)
+                .stagePorcelainSurface(
+                    RoundedRectangle(cornerRadius: 26, style: .continuous),
+                    palette: p,
+                    inset: false,
+                    intensity: 0.65
+                )
+
+                HStack(spacing: 8) {
+                    OrbisStatusDot(tone: p.accent, working: true)
+                    Text(L10n.tr("正在打开 {0}…", target.appName))
+                        .font(.orbisBody(.medium))
+                        .foregroundStyle(p.secondary)
+                        .lineLimit(1)
+                }
             }
             .padding(24)
         }
         .transition(.opacity)
     }
 
-    private var connectingOverlay: some View {
+    private func connectingOverlay(p: OrbisPalette) -> some View {
         ZStack {
-            StageGlassTokens.canvasBackground.opacity(0.82)
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .overlay(p.base.opacity(p.dark ? 0.86 : 0.88))
             VStack(spacing: 14) {
                 if desktop.isStarting {
-                    ProgressView()
-                        .tint(Color.white.opacity(0.9))
+                    OrbisStatusDot(tone: p.accent, working: true)
                     Text(L10n.tr("正在切换…"))
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.76))
+                        .font(.orbisLabel(.medium))
+                        .foregroundStyle(p.secondary)
                 } else if desktop.activeSessionId == nil {
                     Button {
                         OrbisHaptics.selectionChanged()
                         _ = desktop.startSession()
                     } label: {
                         Text(L10n.tr("重新连接"))
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(Color.black)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 10)
-                            .background(Color.white, in: Capsule())
+                            .font(.orbisBody(.semibold))
+                            .foregroundStyle(p.accent)
+                            .padding(.horizontal, 22)
+                            .frame(minHeight: 44)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(StagePorcelainButtonStyle(shape: Capsule(), palette: p, selected: false, intensity: 0.6))
                 }
             }
         }
@@ -974,7 +1218,7 @@ struct StageWorkspaceView: View {
         if hiding {
             let hadVisibleSoftwareKeyboard = keyboardVisibleHeight > 1
             composingPreview = ""
-            withAnimation(.easeOut(duration: 0.2)) {
+            withAnimation(reduced ? nil : .easeOut(duration: 0.2)) {
                 keyboardVisibleHeight = 0
                 if hadVisibleSoftwareKeyboard && keyboardFocused {
                     keyboardFocused = false
@@ -991,13 +1235,70 @@ struct StageWorkspaceView: View {
             ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         let screenHeight = windowScene?.screen.bounds.height ?? UIScreen.main.bounds.height
         let overlap = max(0, screenHeight - endFrame.minY)
-        withAnimation(.easeOut(duration: 0.22)) {
+        withAnimation(reduced ? nil : .easeOut(duration: 0.22)) {
             keyboardVisibleHeight = overlap
         }
     }
 }
 
-// MARK: - Lean Stage More Sheet
+// MARK: - VITALITY-02 Sliding-Recess Porcelain Segmented Control
+
+private struct StageSlidingSegmentedOption<ID: Hashable>: Identifiable {
+    let id: ID
+    let title: String
+}
+
+private struct StageSlidingSegmentedControl<ID: Hashable>: View {
+    @Environment(\.orbisReduceMotion) private var reduced
+    let palette: OrbisPalette
+    let options: [StageSlidingSegmentedOption<ID>]
+    let selection: ID
+    let onSelect: (ID) -> Void
+
+    @Namespace private var recessNamespace
+
+    var body: some View {
+        let trackShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let slotShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+
+        HStack(spacing: 4) {
+            ForEach(options) { option in
+                let isSelected = option.id == selection
+                Button {
+                    guard !isSelected else { return }
+                    OrbisHaptics.selectionChanged()
+                    withAnimation(reduced ? nil : InteractionMotion.glyphRelease) {
+                        onSelect(option.id)
+                    }
+                } label: {
+                    Text(option.title)
+                        .font(.orbisLabel(isSelected ? .semibold : .regular))
+                        .foregroundStyle(isSelected ? palette.accent : palette.secondary)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .background {
+                            if isSelected {
+                                slotShape
+                                    .fill(
+                                        palette.base
+                                            .shadow(.inner(color: palette.shadow.opacity(palette.shadeOpacity * 0.72), radius: 2.5, x: 2.0, y: 2.0))
+                                            .shadow(.inner(color: palette.light.opacity(palette.highlightOpacity * 0.72), radius: 2.5, x: -2.0, y: -2.0))
+                                    )
+                                    .matchedGeometryEffect(id: "stage-sliding-recess", in: recessNamespace)
+                            }
+                        }
+                        .contentShape(slotShape)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(4)
+        .stagePorcelainSurface(trackShape, palette: palette, inset: false, intensity: 0.45)
+    }
+}
+
+// MARK: - Porcelain Stage More Sheet (ADR-0109 Latch Switches + VITALITY-02 Segmented)
 
 private struct StageMoreSheet: View {
     @ObservedObject var desktop: RemoteDesktopController
@@ -1005,194 +1306,220 @@ private struct StageMoreSheet: View {
     let onDismiss: () -> Void
     let onDisconnect: () -> Void
 
+    @Environment(\.colorScheme) private var scheme
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            // 1. Display mode
-            VStack(alignment: .leading, spacing: 8) {
-                Text(L10n.tr("显示模式"))
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.6))
-                HStack(spacing: 8) {
-                    segmentButton(
-                        title: L10n.tr("一窗一屏"),
-                        selected: desktop.isStageModeActive
-                    ) {
-                        desktop.setStageMode(.stage)
+        let p = stagePorcelainPalette(scheme)
+        let cardShape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                // 1. Display mode
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(L10n.tr("显示模式"))
+                        .font(.orbisLabel(.semibold))
+                        .foregroundStyle(p.secondary)
+                        .padding(.horizontal, 4)
+                    StageSlidingSegmentedControl(
+                        palette: p,
+                        options: [
+                            StageSlidingSegmentedOption(id: true, title: L10n.tr("一窗一屏")),
+                            StageSlidingSegmentedOption(id: false, title: L10n.tr("完整桌面")),
+                        ],
+                        selection: desktop.isStageModeActive
+                    ) { isStage in
+                        desktop.setStageMode(isStage ? .stage : .desktop)
                         onDismiss()
                     }
-                    segmentButton(
-                        title: L10n.tr("完整桌面"),
-                        selected: !desktop.isStageModeActive
-                    ) {
-                        desktop.setStageMode(.desktop)
-                        onDismiss()
+                }
+
+                // 2. Pointer mode
+                StageSlidingSegmentedControl(
+                    palette: p,
+                    options: [
+                        StageSlidingSegmentedOption(id: RemoteDesktopPointerMode.direct, title: L10n.tr("直点触控")),
+                        StageSlidingSegmentedOption(id: RemoteDesktopPointerMode.trackpad, title: L10n.tr("玻璃触控板")),
+                    ],
+                    selection: desktop.pointerMode
+                ) { nextMode in
+                    desktop.setPointerMode(nextMode)
+                }
+
+                // 3. Quality preset
+                StageSlidingSegmentedControl(
+                    palette: p,
+                    options: RemoteDesktopQualityPreset.allCases.map {
+                        StageSlidingSegmentedOption(id: $0, title: $0.localizedTitle)
+                    },
+                    selection: desktop.quality
+                ) { preset in
+                    desktop.setQuality(preset)
+                }
+
+                // 4. Grouped mechanical bolt latch switches (ADR-0109)
+                VStack(spacing: 0) {
+                    HStack(spacing: 12) {
+                        Image(systemName: desktop.audioEnabled ? "speaker.wave.2" : "speaker.slash")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(desktop.audioEnabled ? p.accent : p.secondary)
+                            .frame(width: 22)
+                        Text(desktop.audioEnabled ? L10n.tr("开启电脑声音") : L10n.tr("静音电脑声音"))
+                            .font(.orbisBody(.medium))
+                            .foregroundStyle(p.text)
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        Toggle("", isOn: Binding(
+                            get: { desktop.audioEnabled },
+                            set: { desktop.setAudioEnabled($0) }
+                        ))
+                        .toggleStyle(NeuCompactToggleStyle(label: desktop.audioEnabled ? L10n.tr("开启电脑声音") : L10n.tr("静音电脑声音")))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 4)
+
+                    if desktop.isStageModeActive {
+                        Rectangle()
+                            .fill(p.outline.opacity(0.65))
+                            .frame(height: 0.65)
+                            .padding(.horizontal, 14)
+
+                        HStack(spacing: 12) {
+                            Image(systemName: "eye.slash")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(desktop.stagePrivacyCover ? p.accent : p.secondary)
+                                .frame(width: 22)
+                            Text(L10n.tr("物理屏隐私黑屏"))
+                                .font(.orbisBody(.medium))
+                                .foregroundStyle(p.text)
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                            Toggle("", isOn: Binding(
+                                get: { desktop.stagePrivacyCover },
+                                set: { desktop.setStagePrivacyCover($0) }
+                            ))
+                            .toggleStyle(NeuCompactToggleStyle(label: L10n.tr("物理屏隐私黑屏")))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 4)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("stage-privacy-cover-toggle")
                     }
                 }
-            }
+                .background(p.lift, in: cardShape)
+                .overlay(cardShape.strokeBorder(p.outline.opacity(0.45), lineWidth: 0.6))
 
-            // 2. Pointer mode
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    segmentButton(
-                        title: L10n.tr("直点触控"),
-                        selected: desktop.pointerMode == .direct
-                    ) {
-                        desktop.setPointerMode(.direct)
+                // 5. Actions (Exit split / Clipboard / Switch to Chat)
+                VStack(spacing: 10) {
+                    if desktop.hasStageSecondaryWindow {
+                        actionButton(
+                            p: p,
+                            symbol: "rectangle.compress.vertical",
+                            title: L10n.tr("退出分屏"),
+                            disabled: !desktop.controlEnabled
+                        ) {
+                            _ = desktop.unsnapSecondaryStageWindow()
+                            onDismiss()
+                        }
                     }
-                    segmentButton(
-                        title: L10n.tr("玻璃触控板"),
-                        selected: desktop.pointerMode == .trackpad
-                    ) {
-                        desktop.setPointerMode(.trackpad)
+
+                    HStack(spacing: 10) {
+                        actionButton(p: p, symbol: "doc.on.doc", title: L10n.tr("读取电脑剪贴板")) {
+                            _ = desktop.readHostClipboard()
+                            onDismiss()
+                        }
+                        actionButton(
+                            p: p,
+                            symbol: "doc.on.clipboard",
+                            title: L10n.tr("发送手机剪贴板"),
+                            disabled: !desktop.controlEnabled
+                        ) {
+                            _ = desktop.writeHostClipboardFromSystem()
+                            onDismiss()
+                        }
                     }
-                }
-            }
 
-            // 3. Audio toggle
-            HStack {
-                Image(systemName: desktop.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.86))
-                Text(desktop.audioEnabled ? L10n.tr("开启电脑声音") : L10n.tr("静音电脑声音"))
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(Color.white)
-                Spacer()
-                Toggle("", isOn: Binding(
-                    get: { desktop.audioEnabled },
-                    set: { desktop.setAudioEnabled($0) }
-                ))
-                .labelsHidden()
-                .tint(Color.white.opacity(0.45))
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-            // 3b. Mac physical screen privacy black curtain toggle
-            if desktop.isStageModeActive {
-                HStack {
-                    Image(systemName: desktop.stagePrivacyCover ? "eye.slash.fill" : "eye.slash")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.86))
-                    Text(L10n.tr("物理屏隐私黑屏"))
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(Color.white)
-                    Spacer()
-                    Toggle("", isOn: Binding(
-                        get: { desktop.stagePrivacyCover },
-                        set: { desktop.setStagePrivacyCover($0) }
-                    ))
-                    .labelsHidden()
-                    .tint(Color.white.opacity(0.45))
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .accessibilityIdentifier("stage-privacy-cover-toggle")
-            }
-
-            // 3c. Windows Vertical Snap Split exit button when active
-            if desktop.hasStageSecondaryWindow {
-                actionButton(symbol: "rectangle.compress.vertical", title: L10n.tr("退出分屏"), disabled: !desktop.controlEnabled) {
-                    _ = desktop.unsnapSecondaryStageWindow()
-                    onDismiss()
-                }
-            }
-
-            // 4. Quality preset
-            HStack(spacing: 8) {
-                ForEach(RemoteDesktopQualityPreset.allCases, id: \.self) { preset in
-                    segmentButton(
-                        title: preset.localizedTitle,
-                        selected: desktop.quality == preset
-                    ) {
-                        desktop.setQuality(preset)
+                    actionButton(p: p, symbol: "bubble.left", title: L10n.tr("切到对话")) {
+                        onSwitchToChat()
                     }
                 }
-            }
 
-            // 5. Clipboard
-            HStack(spacing: 8) {
-                actionButton(symbol: "doc.on.doc", title: L10n.tr("读取电脑剪贴板")) {
-                    _ = desktop.readHostClipboard()
-                    onDismiss()
+                // 6. Disconnect — color on ink only, porcelain material preserved
+                Button {
+                    OrbisHaptics.commit()
+                    onDisconnect()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "power")
+                            .font(.system(size: 14.5, weight: .semibold))
+                        Text(L10n.tr("关闭会话"))
+                            .font(.orbisBody(.semibold))
+                    }
+                    .foregroundStyle(p.error)
+                    .frame(maxWidth: .infinity, minHeight: 48)
                 }
-                actionButton(symbol: "doc.on.clipboard", title: L10n.tr("发送手机剪贴板"), disabled: !desktop.controlEnabled) {
-                    _ = desktop.writeHostClipboardFromSystem()
-                    onDismiss()
-                }
-            }
-
-            // 5b. Switch to Chat
-            actionButton(symbol: "bubble.left", title: L10n.tr("切到对话")) {
-                onSwitchToChat()
-            }
-
-            // 6. Disconnect
-            Button {
-                OrbisHaptics.commit()
-                onDisconnect()
-            } label: {
-                Text(L10n.tr("关闭会话"))
-                    .font(.system(size: 14.5, weight: .semibold))
-                    .foregroundStyle(StageGlassTokens.danger)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(StageGlassTokens.danger.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(StageGlassTokens.sheetBackground.ignoresSafeArea())
-        .preferredColorScheme(.dark)
-    }
-
-    private func segmentButton(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button {
-            OrbisHaptics.selectionChanged()
-            action()
-        } label: {
-            Text(title)
-                .font(.system(size: 13.5, weight: selected ? .semibold : .medium))
-                .foregroundStyle(selected ? Color.black : Color.white.opacity(0.86))
-                .frame(maxWidth: .infinity, minHeight: 40)
-                .background(
-                    selected ? Color.white : Color.white.opacity(0.09),
-                    in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .buttonStyle(
+                    StagePorcelainButtonStyle(
+                        shape: RoundedRectangle(cornerRadius: 16, style: .continuous),
+                        palette: p,
+                        selected: false,
+                        intensity: 0.55
+                    )
                 )
+            }
+            .padding(20)
         }
-        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(p.base.ignoresSafeArea())
+        .environment(\.orbisAppearance, OrbisAppearance.mist.rawValue)
     }
 
-    private func actionButton(symbol: String, title: String, disabled: Bool = false, action: @escaping () -> Void) -> some View {
+    private func actionButton(
+        p: OrbisPalette,
+        symbol: String,
+        title: String,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
         Button {
             OrbisHaptics.selectionChanged()
             action()
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 7) {
                 Image(systemName: symbol)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(disabled ? p.faint : p.secondary)
                 Text(title)
-                    .font(.system(size: 13.5, weight: .medium))
+                    .font(.orbisLabel(.semibold))
+                    .foregroundStyle(disabled ? p.faint : p.text)
+                    .lineLimit(1)
             }
-            .foregroundStyle(Color.white.opacity(disabled ? 0.35 : 0.9))
-            .frame(maxWidth: .infinity, minHeight: 40)
-            .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: 44)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(
+            StagePorcelainButtonStyle(
+                shape: RoundedRectangle(cornerRadius: 14, style: .continuous),
+                palette: p,
+                selected: false,
+                intensity: 0.4,
+                fillColor: p.lift
+            )
+        )
         .disabled(disabled)
     }
 }
 
-// MARK: - Frosted Native macOS App Menu Sheet (ADR-0139 High-Feel AXMenuBar)
+// MARK: - Porcelain Native macOS/Windows App Menu Sheet (ADR-0139 AXMenuBar / UIA)
 
 private struct StageAppMenuSheet: View {
     @ObservedObject var desktop: RemoteDesktopController
     let onDismiss: () -> Void
 
+    @Environment(\.colorScheme) private var scheme
     @State private var searchQuery: String = ""
     @State private var selectedRootPath: [Int]? = nil
     @State private var drillPathStack: [(title: String, path: [Int])] = []
+    @FocusState private var searchFocused: Bool
 
     private var activeParentPath: [Int]? {
         if let deepest = drillPathStack.last {
@@ -1211,9 +1538,31 @@ private struct StageAppMenuSheet: View {
         return desktop.stageMenuChildrenByPathKey[key] ?? []
     }
 
+    private var groupedMenuSections: [[StageMenuItem]] {
+        var sections: [[StageMenuItem]] = []
+        var current: [StageMenuItem] = []
+        for item in displayedItems {
+            if item.isSeparator {
+                if !current.isEmpty {
+                    sections.append(current)
+                    current = []
+                }
+            } else {
+                current.append(item)
+            }
+        }
+        if !current.isEmpty {
+            sections.append(current)
+        }
+        return sections
+    }
+
     var body: some View {
+        let p = stagePorcelainPalette(scheme)
+        let searchShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+
         VStack(alignment: .leading, spacing: 12) {
-            // Header: App icon + App name + Menu label
+            // Header: App icon + App name + surface-lift badge (no dot separator per Orbis copy rule)
             HStack(spacing: 10) {
                 StageAppIconBadge(
                     appId: desktop.currentStageAppId,
@@ -1224,45 +1573,58 @@ private struct StageAppMenuSheet: View {
                     cornerRadius: 7
                 )
                 Text(desktop.currentStageAppName)
-                    .font(.system(size: 15.5, weight: .semibold))
-                    .foregroundStyle(Color.white)
+                    .font(.orbisBody(.semibold))
+                    .foregroundStyle(p.text)
                     .lineLimit(1)
-                Text("· " + L10n.tr("应用菜单"))
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.55))
+                Text(L10n.tr("应用菜单"))
+                    .font(.orbisCaption(.medium))
+                    .foregroundStyle(p.secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+                    .background(p.lift, in: Capsule())
+                    .overlay(Capsule().strokeBorder(p.outline.opacity(0.45), lineWidth: 0.6))
                 Spacer()
                 if desktop.stageMenuLoading {
-                    ProgressView()
-                        .scaleEffect(0.8)
-                        .tint(Color.white.opacity(0.75))
+                    OrbisStatusDot(tone: p.accent, working: true)
                 }
             }
 
-            // Search bar (supports Chinese, English, and Pinyin initials/full)
+            // Recessed porcelain search well
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.5))
-                TextField(L10n.tr("搜索菜单命令"), text: $searchQuery)
-                    .font(.system(size: 14))
-                    .foregroundStyle(Color.white)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .accessibilityIdentifier("stage-menu-search")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(p.secondary)
+                TextField(
+                    "",
+                    text: $searchQuery,
+                    prompt: Text(L10n.tr("搜索菜单命令")).foregroundStyle(p.secondary.opacity(0.78))
+                )
+                .font(.orbisBody())
+                .foregroundStyle(p.text)
+                .tint(p.accent)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .focused($searchFocused)
+                .accessibilityIdentifier("stage-menu-search")
                 if !searchQuery.isEmpty {
                     Button {
                         searchQuery = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 14))
-                            .foregroundStyle(Color.white.opacity(0.45))
+                            .font(.system(size: 15))
+                            .foregroundStyle(p.secondary)
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 12)
-            .frame(height: 38)
-            .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .frame(height: 42)
+            .stagePorcelainSurface(searchShape, palette: p, inset: true, intensity: 0.6)
+            .overlay {
+                if searchFocused {
+                    searchShape.stroke(p.accent.opacity(0.32), lineWidth: 1.2)
+                }
+            }
             .onChange(of: searchQuery) { _, next in
                 let trimmed = next.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
@@ -1274,7 +1636,7 @@ private struct StageAppMenuSheet: View {
             if searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 if !desktop.stageMenuTopItems.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 8) {
                             ForEach(desktop.stageMenuTopItems) { root in
                                 let isSelected = (selectedRootPath ?? desktop.stageMenuTopItems.first?.menuPath) == root.menuPath
                                 Button {
@@ -1286,22 +1648,27 @@ private struct StageAppMenuSheet: View {
                                     }
                                 } label: {
                                     Text(root.title)
-                                        .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
-                                        .foregroundStyle(isSelected ? Color.black : Color.white.opacity(0.88))
-                                        .padding(.horizontal, 12)
-                                        .frame(height: 32)
-                                        .background(
-                                            isSelected ? Color.white : Color.white.opacity(0.09),
-                                            in: Capsule()
-                                        )
+                                        .font(.orbisLabel(isSelected ? .semibold : .medium))
+                                        .foregroundStyle(isSelected ? p.accent : p.text)
+                                        .padding(.horizontal, 13)
+                                        .frame(height: 34)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(
+                                    StagePorcelainButtonStyle(
+                                        shape: Capsule(),
+                                        palette: p,
+                                        selected: isSelected,
+                                        intensity: 0.42
+                                    )
+                                )
                             }
                         }
+                        .padding(.vertical, 4)
+                        .padding(.horizontal, 2)
                     }
                 }
 
-                // Breadcrumb back bar when drilled into a nested submenu
+                // Breadcrumb back pill when drilled into a nested submenu
                 if !drillPathStack.isEmpty {
                     HStack(spacing: 6) {
                         Button {
@@ -1312,53 +1679,59 @@ private struct StageAppMenuSheet: View {
                                 Image(systemName: "chevron.left")
                                     .font(.system(size: 11.5, weight: .bold))
                                 Text(drillPathStack.last?.title ?? "")
-                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .font(.orbisCaption(.semibold))
                             }
-                            .foregroundStyle(Color.white.opacity(0.85))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.white.opacity(0.08), in: Capsule())
+                            .foregroundStyle(p.accent)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(StagePorcelainButtonStyle(shape: Capsule(), palette: p, selected: false, intensity: 0.4))
                         Spacer()
                     }
                 }
             }
 
-            // Menu items list
+            // Grouped porcelain menu cards
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    let items = displayedItems
-                    if items.isEmpty && !desktop.stageMenuLoading {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    let sections = groupedMenuSections
+                    if sections.isEmpty && !desktop.stageMenuLoading {
                         Text(
                             searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                 ? L10n.tr("当前应用暂无可用菜单")
                                 : L10n.tr("未找到匹配的菜单项")
                         )
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(Color.white.opacity(0.5))
+                        .font(.orbisLabel())
+                        .foregroundStyle(p.secondary)
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.vertical, 32)
                     } else {
-                        ForEach(items) { item in
-                            if item.isSeparator {
-                                Rectangle()
-                                    .fill(Color.white.opacity(0.1))
-                                    .frame(height: 0.7)
-                                    .padding(.vertical, 5)
-                                    .padding(.horizontal, 8)
-                            } else {
-                                menuRow(item)
+                        ForEach(Array(sections.enumerated()), id: \.offset) { _, section in
+                            let groupShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            VStack(spacing: 0) {
+                                ForEach(Array(section.enumerated()), id: \.element.id) { idx, item in
+                                    menuRow(item, p: p)
+                                    if idx < section.count - 1 {
+                                        Rectangle()
+                                            .fill(p.outline.opacity(0.6))
+                                            .frame(height: 0.6)
+                                            .padding(.leading, 36)
+                                            .padding(.trailing, 12)
+                                    }
+                                }
                             }
+                            .background(p.lift, in: groupShape)
+                            .overlay(groupShape.strokeBorder(p.outline.opacity(0.45), lineWidth: 0.6))
                         }
                     }
                 }
+                .padding(.bottom, 12)
             }
         }
-        .padding(16)
+        .padding(18)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(StageGlassTokens.sheetBackground.ignoresSafeArea())
-        .preferredColorScheme(.dark)
+        .background(p.base.ignoresSafeArea())
+        .environment(\.orbisAppearance, OrbisAppearance.mist.rawValue)
         .onAppear {
             if desktop.stageMenuTopItems.isEmpty {
                 _ = desktop.requestStageMenuList()
@@ -1376,7 +1749,7 @@ private struct StageAppMenuSheet: View {
         }
     }
 
-    private func menuRow(_ item: StageMenuItem) -> some View {
+    private func menuRow(_ item: StageMenuItem, p: OrbisPalette) -> some View {
         Button {
             guard item.enabled else { return }
             OrbisHaptics.selectionChanged()
@@ -1393,20 +1766,20 @@ private struct StageAppMenuSheet: View {
             HStack(spacing: 10) {
                 Image(systemName: "checkmark")
                     .font(.system(size: 11.5, weight: .bold))
-                    .foregroundStyle(Color.white)
+                    .foregroundStyle(p.accent)
                     .opacity(item.checked ? 1 : 0)
                     .frame(width: 14)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.title)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(item.enabled ? 0.94 : 0.35))
+                        .font(.orbisBody(.medium))
+                        .foregroundStyle(item.enabled ? p.text : p.faint)
                         .lineLimit(1)
                     if let crumb = item.breadcrumb, !crumb.isEmpty,
                        !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text(crumb)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(Color.white.opacity(0.45))
+                            .font(.orbisCaption())
+                            .foregroundStyle(p.secondary)
                             .lineLimit(1)
                     }
                 }
@@ -1416,16 +1789,16 @@ private struct StageAppMenuSheet: View {
                 if item.hasSubmenu {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(item.enabled ? 0.55 : 0.25))
+                        .foregroundStyle(item.enabled ? p.secondary : p.faint)
                 } else if let shortcut = item.shortcut, !shortcut.isEmpty {
                     Text(shortcut)
-                        .font(.system(size: 12, weight: .medium, design: .rounded))
-                        .foregroundStyle(Color.white.opacity(item.enabled ? 0.52 : 0.25))
+                        .font(.orbisCaption(.medium, mono: true))
+                        .foregroundStyle(item.enabled ? p.secondary : p.faint)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 9)
-            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 11)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!item.enabled)
@@ -1433,6 +1806,7 @@ private struct StageAppMenuSheet: View {
 }
 
 private struct StageVoiceHoldGestureView: View {
+    @Environment(\.colorScheme) private var scheme
     let active: Bool
     let disabled: Bool
     let size: CGFloat
@@ -1444,18 +1818,15 @@ private struct StageVoiceHoldGestureView: View {
     @State private var isPressing = false
 
     var body: some View {
-        Image(systemName: "mic.fill")
+        let p = stagePorcelainPalette(scheme)
+        let engaged = !disabled && (active || isPressing)
+
+        Image(systemName: engaged ? "mic.fill" : "mic")
             .font(.system(size: 14.5, weight: .semibold))
-            .foregroundStyle(
-                active
-                    ? Color.white
-                    : Color.white.opacity(disabled ? 0.34 : 0.92)
-            )
+            .foregroundStyle(disabled ? p.faint : (engaged ? p.error : p.secondary))
             .frame(width: size, height: size)
-            .background(
-                active ? Color(red: 0.90, green: 0.28, blue: 0.30) : StageGlassTokens.keyFill,
-                in: Circle()
-            )
+            .stagePorcelainSurface(Circle(), palette: p, inset: engaged, intensity: disabled ? 0 : 0.42)
+            .scaleEffect(engaged ? 0.94 : 1.0)
             .contentShape(Circle())
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0)

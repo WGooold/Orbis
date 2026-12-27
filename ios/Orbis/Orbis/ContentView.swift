@@ -265,8 +265,10 @@ private struct NavigationRoot: View, Equatable {
             // ADR-0139 SC-08: Mounted outside SessionDrawerModifier so Stage fills full screen
             // edge-to-edge in both portrait and landscape with zero FOLD-04 safe-area margins.
             if stageOverlayMounted {
+                let stagePalette = OrbisPalette(scheme, appearance: .mist)
                 ZStack {
-                    Color(hex: 0x050506).ignoresSafeArea(.all)
+                    (store.remoteDesktop.isStageModeActive ? stagePalette.base : Color(hex: 0x050506))
+                        .ignoresSafeArea(.all)
                     RemoteDesktopView(
                         onBack: {
                             stageOverlayVisible = false
@@ -285,7 +287,6 @@ private struct NavigationRoot: View, Equatable {
                 .environmentObject(facts.source.hostState)
                 .environmentObject(facts.source.notifications)
                 .environmentObject(facts.source.agentState)
-                .preferredColorScheme(stageOverlayVisible ? .dark : nil)
                 .opacity(stageOverlayVisible ? 1 : 0)
                 .allowsHitTesting(stageOverlayVisible)
                 .accessibilityHidden(!stageOverlayVisible)
@@ -293,6 +294,8 @@ private struct NavigationRoot: View, Equatable {
         }
         .overlay {
             if stageOverlayMounted && !stageOverlayVisible && store.remoteDesktop.activeSessionId != nil {
+                let pillPalette = OrbisPalette(scheme, appearance: .mist)
+                let desktop = store.remoteDesktop
                 VStack {
                     Spacer()
                     HStack {
@@ -301,19 +304,35 @@ private struct NavigationRoot: View, Equatable {
                             OrbisHaptics.selectionChanged()
                             stageOverlayVisible = true
                         } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "macwindow")
-                                    .font(.system(size: 13, weight: .semibold))
+                            HStack(spacing: 7) {
+                                OrbisStatusDot(
+                                    tone: pillPalette.success,
+                                    working: desktop.isStarting && !desktop.isStreaming,
+                                    hollow: !desktop.isStreaming && !desktop.isStarting
+                                )
+                                if desktop.isStageModeActive {
+                                    StageAppIconBadge(
+                                        appId: desktop.currentStageAppId,
+                                        bundleId: desktop.currentStageBundleId,
+                                        appName: desktop.currentStageAppName,
+                                        iconPngBase64: desktop.stageSwitchingTarget?.iconPngBase64 ?? desktop.activeStageWindow?.iconPngBase64,
+                                        size: 18,
+                                        cornerRadius: 5
+                                    )
+                                } else {
+                                    Image(systemName: "macwindow")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(pillPalette.accent)
+                                }
                                 Text(L10n.tr("切回桌面"))
-                                    .font(.system(size: 13, weight: .semibold))
+                                    .font(.orbisLabel(.semibold))
+                                    .foregroundStyle(pillPalette.text)
                                     .lineLimit(1)
                             }
-                            .foregroundStyle(Color.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .background(Color(hex: 0x101218).opacity(0.92), in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75))
-                            .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
+                            .padding(.leading, 9)
+                            .padding(.trailing, 14)
+                            .frame(minHeight: 40)
+                            .stageFrostedCapsule(palette: pillPalette)
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("stage-return-desktop-pill")
@@ -341,6 +360,9 @@ private struct NavigationRoot: View, Equatable {
 
     private var resolvedBackdropColor: UIColor {
         if stageOverlayMounted && stageOverlayVisible {
+            if store.remoteDesktop.isStageModeActive {
+                return UIColor(OrbisPalette(scheme, appearance: .mist).base)
+            }
             return UIColor(red: 5.0 / 255.0, green: 5.0 / 255.0, blue: 6.0 / 255.0, alpha: 1.0)
         }
         return UIColor(OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: visualStyle) ?? .mist).base)

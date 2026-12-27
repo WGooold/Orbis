@@ -178,7 +178,6 @@ struct OrbisApp: App {
         }
     }
     private var preferredScheme: ColorScheme? {
-        if display.stageForegroundVisible { return .dark }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--preview-dark") { return .dark }
         #endif

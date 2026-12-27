@@ -11,7 +11,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -50,11 +49,11 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -87,6 +86,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -323,22 +323,6 @@ internal object StageIconCache {
     }.getOrNull()
 }
 
-private object StageSheetColors {
-    val SheetSurface = Color(0xF50B0C10)
-    val CardSurface = Color(0xFF161820)
-    val CardBorder = Color.White.copy(alpha = 0.12f)
-    val ActiveBorder = Color.White.copy(alpha = 0.78f)
-    val Handle = Color.White.copy(alpha = 0.30f)
-    val HandleActive = Color.White.copy(alpha = 0.90f)
-    val SearchFill = Color(0xFF1A1D26)
-    val TextPrimary = Color.White
-    val TextSecondary = Color.White.copy(alpha = 0.68f)
-    val TextMuted = Color.White.copy(alpha = 0.48f)
-    val RunningDot = Color(0xFF60A5FA)
-    val DetentPillFill = Color(0xFF1E2433)
-    val DetentPillAccent = Color(0xFF3B82F6)
-}
-
 @Composable
 internal fun StageAppIcon(
     appKey: String?,
@@ -347,6 +331,7 @@ internal fun StageAppIcon(
     size: Dp,
     modifier: Modifier = Modifier,
 ) {
+    val palette = LocalOrbisPalette.current
     var bitmap by remember(appKey, iconPngBase64) {
         mutableStateOf(StageIconCache.getCachedIcon(appKey))
     }
@@ -378,8 +363,8 @@ internal fun StageAppIcon(
             modifier = modifier
                 .size(size)
                 .clip(shape)
-                .background(Color(0xFF232734))
-                .border(0.75.dp, Color.White.copy(alpha = 0.14f), shape),
+                .background(palette.material.lift)
+                .border(0.75.dp, palette.hairline.copy(alpha = 0.7f), shape),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -388,7 +373,7 @@ internal fun StageAppIcon(
                     fontSize = (size.value * 0.42f).sp,
                     fontWeight = FontWeight.SemiBold,
                 ),
-                color = Color.White.copy(alpha = 0.90f),
+                color = palette.ink,
                 maxLines = 1,
             )
         }
@@ -401,11 +386,12 @@ private fun StageWindowThumbnailCard(
     isActive: Boolean,
     isSecondary: Boolean = false,
     width: Dp,
-    height: Dp,
+    previewHeight: Dp,
     onSelect: () -> Unit,
     onSnapSecondary: (() -> Unit)? = null,
     onClose: () -> Unit,
 ) {
+    val palette = LocalOrbisPalette.current
     var thumb by remember(window.windowId, window.thumbnailJpegBase64) {
         mutableStateOf<ImageBitmap?>(null)
     }
@@ -416,118 +402,147 @@ private fun StageWindowThumbnailCard(
         thumb = decoded
     }
 
-    val shape = RoundedCornerShape(14.dp)
-    val borderColor = if (isActive) StageSheetColors.ActiveBorder else StageSheetColors.CardBorder
-    val borderWidth = if (isActive) 1.5.dp else 0.8.dp
+    val outerShape = RoundedCornerShape(16.dp)
+    val innerShape = RoundedCornerShape(11.dp)
 
-    Box(
-        modifier = Modifier
-            .width(width)
-            .height(height)
-            .clip(shape)
-            .background(StageSheetColors.CardSurface)
-            .border(borderWidth, borderColor, shape)
-            .clickable(role = Role.Button, onClick = onSelect)
-            .testTag("stage-window-card-${window.windowId}"),
-    ) {
-        val bmp = thumb
-        if (bmp != null) {
-            Image(
-                bitmap = bmp,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                StageAppIcon(
-                    appKey = window.appIdentityKey,
-                    appName = window.appName,
-                    iconPngBase64 = window.iconPngBase64,
-                    size = 34.dp,
-                )
-            }
-        }
-
-        Box(
+    CompositionLocalProvider(LocalOrbisSurface provides null) {
+        NeumorphSurface(
             modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(Color.Transparent, Color(0xDD08090D)),
-                    ),
+                .width(width)
+                .then(
+                    if (isActive) {
+                        Modifier.border(1.dp, palette.accent.copy(alpha = 0.42f), outerShape)
+                    } else {
+                        Modifier
+                    },
                 )
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .testTag("stage-window-card-${window.windowId}"),
+            shape = outerShape,
+            style = if (isActive) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+            shadowScale = 0.56f,
+            onClick = onSelect,
+            contentPadding = 5.dp,
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                StageAppIcon(
-                    appKey = window.appIdentityKey,
-                    appName = window.appName,
-                    iconPngBase64 = window.iconPngBase64,
-                    size = 16.dp,
-                )
-                Text(
-                    text = window.title.ifBlank { window.appName },
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontSize = 11.sp,
-                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
-                    ),
-                    color = StageSheetColors.TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-
-        Row(
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (onSnapSecondary != null && !isActive && !isSecondary) {
                 Box(
                     modifier = Modifier
-                        .size(24.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xB80A0B0F))
-                        .clickable(role = Role.Button, onClick = onSnapSecondary)
-                        .semantics { contentDescription = L10n.tr("下半屏贴靠") }
-                        .testTag("stage-window-snap-${window.windowId}"),
-                    contentAlignment = Alignment.Center,
+                        .fillMaxWidth()
+                        .height(previewHeight)
+                        .clip(innerShape)
+                        .background(palette.material.lift)
+                        .border(0.6.dp, palette.hairline.copy(alpha = 0.45f), innerShape),
                 ) {
-                    Text(
-                        text = "⬓",
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                        ),
-                        color = Color.White.copy(alpha = 0.92f),
-                    )
+                    val bmp = thumb
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            StageAppIcon(
+                                appKey = window.appIdentityKey,
+                                appName = window.appName,
+                                iconPngBase64 = window.iconPngBase64,
+                                size = 32.dp,
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (onSnapSecondary != null && !isActive && !isSecondary) {
+                            OrbisFrostedFloaterSurface(
+                                modifier = Modifier.size(24.dp),
+                                shape = CircleShape,
+                                shadowScale = 0.35f,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clickable(role = Role.Button, onClick = onSnapSecondary)
+                                        .semantics { contentDescription = L10n.tr("下半屏贴靠") }
+                                        .testTag("stage-window-snap-${window.windowId}"),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "⬓",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        ),
+                                        color = palette.ink,
+                                    )
+                                }
+                            }
+                        }
+                        OrbisFrostedFloaterSurface(
+                            modifier = Modifier.size(24.dp),
+                            shape = CircleShape,
+                            shadowScale = 0.35f,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clickable(role = Role.Button, onClick = onClose)
+                                    .semantics { contentDescription = L10n.tr("关闭窗口") }
+                                    .testTag("stage-window-close-${window.windowId}"),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = OrbisSymbols.Close,
+                                    contentDescription = null,
+                                    tint = palette.ink,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                            }
+                        }
+                    }
                 }
-            }
-            Box(
-                modifier = Modifier
-                    .size(24.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xB80A0B0F))
-                    .clickable(role = Role.Button, onClick = onClose)
-                    .semantics { contentDescription = L10n.tr("关闭窗口") }
-                    .testTag("stage-window-close-${window.windowId}"),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = OrbisSymbols.Close,
-                    contentDescription = null,
-                    tint = Color.White.copy(alpha = 0.88f),
-                    modifier = Modifier.size(12.dp),
-                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 1.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    StageAppIcon(
+                        appKey = window.appIdentityKey,
+                        appName = window.appName,
+                        iconPngBase64 = window.iconPngBase64,
+                        size = 16.dp,
+                    )
+                    Text(
+                        text = window.title.ifBlank { window.appName },
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 11.5.sp,
+                            fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
+                        ),
+                        color = if (isActive) palette.accent else palette.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (isActive || isSecondary) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(if (isActive) palette.success else palette.accent),
+                        )
+                    }
+                }
             }
         }
     }
@@ -542,6 +557,7 @@ private fun StageDockIconCell(
     onLongClick: (() -> Unit)? = null,
     onRemove: (() -> Unit)? = null,
 ) {
+    val palette = LocalOrbisPalette.current
     Column(
         modifier = Modifier
             .width(56.dp)
@@ -575,17 +591,17 @@ private fun StageDockIconCell(
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .size(18.dp)
+                        .size(19.dp)
                         .clip(CircleShape)
-                        .background(Color(0xFFEF4444))
-                        .border(1.dp, StageSheetColors.SheetSurface, CircleShape)
+                        .background(palette.danger)
+                        .border(1.5.dp, palette.material.base, CircleShape)
                         .semantics { contentDescription = L10n.tr("从程序坞移除") },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         imageVector = OrbisSymbols.Close,
                         contentDescription = null,
-                        tint = Color.White,
+                        tint = palette.onAccent,
                         modifier = Modifier.size(10.dp),
                     )
                 }
@@ -593,9 +609,9 @@ private fun StageDockIconCell(
         }
         Box(
             modifier = Modifier
-                .size(4.dp)
+                .size(4.5.dp)
                 .clip(CircleShape)
-                .background(if (app.isRunning) StageSheetColors.RunningDot else Color.Transparent),
+                .background(if (app.isRunning) palette.accent else Color.Transparent),
         )
     }
 }
@@ -604,11 +620,10 @@ private fun StageDockIconCell(
 private fun StageDockAddCell(
     onClick: () -> Unit,
 ) {
+    val palette = LocalOrbisPalette.current
     Column(
         modifier = Modifier
             .width(56.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(role = Role.Button, onClick = onClick)
             .padding(vertical = 4.dp)
             .semantics { contentDescription = L10n.tr("添加到程序坞") }
             .testTag("stage-dock-add-button"),
@@ -619,29 +634,31 @@ private fun StageDockAddCell(
             modifier = Modifier.size(50.dp),
             contentAlignment = Alignment.Center,
         ) {
-            val shape = RoundedCornerShape(12.dp)
-            Box(
-                modifier = Modifier
-                    .size(46.dp)
-                    .clip(shape)
-                    .background(Color.White.copy(alpha = 0.08f))
-                    .border(0.9.dp, Color.White.copy(alpha = 0.22f), shape),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = OrbisSymbols.Add,
-                    contentDescription = null,
-                    tint = Color.White.copy(alpha = 0.86f),
-                    modifier = Modifier.size(22.dp),
-                )
+            CompositionLocalProvider(LocalOrbisSurface provides null) {
+                NeumorphSurface(
+                    modifier = Modifier.size(46.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    style = NeumorphStyle.Raised,
+                    shadowScale = 0.40f,
+                    onClick = onClick,
+                ) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = OrbisSymbols.Add,
+                            contentDescription = null,
+                            tint = palette.muted,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
             }
         }
-        Spacer(Modifier.size(4.dp))
+        Spacer(Modifier.size(4.5.dp))
     }
 }
 
 /**
- * Unified 3-detent continuous interactive Stage Launcher sheet (`Hidden` <-> `QuickPeek` <-> `Full`).
+ * Unified 3-detent continuous interactive Porcelain Stage Launcher sheet (`Hidden` <-> `QuickPeek` <-> `Full`).
  * Follows finger 1:1 from pixel 1 when pulling up from bottom bar, expanding from QuickPeek,
  * or collapsing down from Full Launcher (via top header or list-at-top nested overscroll).
  */
@@ -665,6 +682,8 @@ internal fun StageInteractiveLauncherOverlay(
     onResetDock: (() -> Unit)? = null,
     onRefresh: () -> Unit,
 ) {
+    val palette = LocalOrbisPalette.current
+    val dark = LocalOrbisDarkTheme.current
     val density = LocalDensity.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
@@ -686,9 +705,9 @@ internal fun StageInteractiveLauncherOverlay(
             stageDockApps(launcher.apps, dockCustomState)
         }
         val showDockSection = dockAppsAll.isNotEmpty() || launcher.apps.isNotEmpty()
-        val basePeekDp = if (showDockSection) 328.dp else 232.dp
+        val basePeekDp = if (showDockSection) 360.dp else 248.dp
         val computedPeekPx = (with(density) { basePeekDp.toPx() } + navBottomPx)
-            .coerceAtMost(containerHeightPx * 0.56f)
+            .coerceAtMost(containerHeightPx * 0.58f)
         val computedFullPx = (containerHeightPx - statusTopPx - with(density) { 8.dp.toPx() })
             .coerceAtLeast(computedPeekPx + 140f)
 
@@ -721,8 +740,8 @@ internal fun StageInteractiveLauncherOverlay(
 
             val fullBlend = sheetController.currentFullBlend
             val showFullContent = fullBlend >= 0.45f
-            val scrimAlpha = (0.34f * sheetController.currentFractionToPeek + 0.34f * fullBlend)
-                .coerceIn(0f, 0.72f)
+            val scrimAlpha = (0.28f * sheetController.currentFractionToPeek + 0.14f * fullBlend)
+                .coerceIn(0f, 0.42f)
 
             val expandDeltaPx = with(density) { 62.dp.toPx() }
             val dismissDeltaPx = with(density) { 56.dp.toPx() }
@@ -874,20 +893,16 @@ internal fun StageInteractiveLauncherOverlay(
             }
             val appRows = remember(filteredApps) { filteredApps.chunked(4) }
 
+            val strongDetent = sheetController.dragStageHint == 2 || sheetDragNotch == 1
             val handleTargetWidth = when {
-                sheetController.isDragging && (sheetController.dragStageHint == 2 || sheetDragNotch == 1) -> 56.dp
-                sheetController.isDragging && (sheetController.dragStageHint == 1 || sheetDragNotch != 0) -> 46.dp
-                else -> 38.dp
+                sheetController.isDragging && strongDetent -> 54.dp
+                sheetController.isDragging && (sheetController.dragStageHint == 1 || sheetDragNotch != 0) -> 44.dp
+                else -> 36.dp
             }
             val animatedHandleWidth by animateDpAsState(
                 targetValue = handleTargetWidth,
                 animationSpec = spring(stiffness = Spring.StiffnessMedium),
                 label = "stageLauncherHandleWidth",
-            )
-            val animatedHandleAlpha by animateFloatAsState(
-                targetValue = if (sheetController.isDragging) 0.92f else 0.34f,
-                animationSpec = spring(stiffness = Spring.StiffnessMedium),
-                label = "stageLauncherHandleAlpha",
             )
 
             val detentHintLabel: String? = if (!sheetController.isDragging) {
@@ -913,18 +928,19 @@ internal fun StageInteractiveLauncherOverlay(
             }
 
             val rootTag = if (showFullContent) "stage-launcher-sheet" else "stage-quick-switcher"
+            val sheetShape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)
 
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .testTag(rootTag),
             ) {
-                // Live proportional backdrop scrim
+                // Live proportional tinted backdrop scrim
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer { alpha = scrimAlpha }
-                        .background(Color.Black)
+                        .background(palette.material.scrim)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
@@ -934,18 +950,23 @@ internal fun StageInteractiveLauncherOverlay(
                         },
                 )
 
-                // Continuous height-driven sheet surface anchored to bottom edge
+                // Continuous height-driven solid porcelain sheet surface anchored to bottom edge
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .height(with(density) { visibleHeightPx.coerceAtLeast(1f).toDp() })
-                        .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
-                        .background(StageSheetColors.SheetSurface)
+                        .clip(sheetShape)
+                        .background(palette.material.base)
                         .border(
-                            width = 0.8.dp,
-                            color = StageSheetColors.CardBorder,
-                            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                            width = 0.85.dp,
+                            brush = Brush.verticalGradient(
+                                listOf(
+                                    palette.material.lightShadow.copy(alpha = if (dark) 0.36f else 0.78f),
+                                    palette.hairline.copy(alpha = 0.35f),
+                                ),
+                            ),
+                            shape = sheetShape,
                         )
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
@@ -954,7 +975,7 @@ internal fun StageInteractiveLauncherOverlay(
                         )
                         .then(if (!showFullContent) directSheetDragModifier else Modifier),
                 ) {
-                    // Shared tactile drag grip + live detent feedback pill
+                    // Shared recessed tactile drag grip + live Frosted Jade detent feedback pill
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -975,88 +996,74 @@ internal fun StageInteractiveLauncherOverlay(
                             .padding(top = 10.dp, bottom = 6.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .width(animatedHandleWidth)
-                                .height(4.5.dp)
-                                .clip(CircleShape)
-                                .background(Color.White.copy(alpha = animatedHandleAlpha)),
+                        StageRecessedGrip(
+                            width = animatedHandleWidth,
+                            height = 5.dp,
+                            emphasized = strongDetent,
                         )
                         AnimatedVisibility(
                             visible = detentHintLabel != null,
                             enter = fadeIn(),
                             exit = fadeOut(),
                         ) {
-                            val accent = sheetController.dragStageHint == 2 || sheetDragNotch == 1
-                            Box(
-                                modifier = Modifier
-                                    .padding(top = 6.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (accent) {
-                                            StageSheetColors.DetentPillAccent.copy(alpha = 0.28f)
-                                        } else {
-                                            StageSheetColors.DetentPillFill
-                                        },
-                                    )
-                                    .border(
-                                        width = 0.7.dp,
-                                        color = if (accent) {
-                                            StageSheetColors.DetentPillAccent.copy(alpha = 0.75f)
-                                        } else {
-                                            Color.White.copy(alpha = 0.16f)
-                                        },
-                                        shape = CircleShape,
-                                    )
-                                    .padding(horizontal = 11.dp, vertical = 3.dp),
+                            OrbisFrostedFloaterSurface(
+                                modifier = Modifier.padding(top = 7.dp),
+                                shape = CircleShape,
+                                shadowScale = 0.45f,
                             ) {
                                 Text(
                                     text = detentHintLabel.orEmpty(),
                                     style = MaterialTheme.typography.labelSmall.copy(
-                                        fontSize = 11.sp,
+                                        fontSize = 11.5.sp,
                                         fontWeight = FontWeight.SemiBold,
                                     ),
-                                    color = StageSheetColors.TextPrimary.copy(alpha = 0.94f),
+                                    color = if (strongDetent) palette.accent else palette.ink,
                                     maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                                 )
                             }
                         }
                     }
 
                     if (!showFullContent) {
-                        // Stage 1 (Half / QuickPeek): Windows strip + Dock strip
+                        // Stage 1 (Half / QuickPeek): Windows strip + recessed Dock porcelain tray
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .navigationBarsPadding()
-                                .padding(top = 4.dp, bottom = 14.dp),
+                                .padding(top = 4.dp, bottom = 16.dp),
                         ) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 16.dp),
+                                    .padding(horizontal = 18.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Text(
                                     text = L10n.tr("窗口"),
                                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    color = StageSheetColors.TextSecondary,
+                                    color = palette.muted,
                                 )
-                                Text(
-                                    text = L10n.tr("全部应用") + " ⌃",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = StageSheetColors.TextPrimary.copy(alpha = 0.88f),
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .background(Color.White.copy(alpha = 0.10f))
-                                        .clickable(role = Role.Button) {
+                                CompositionLocalProvider(LocalOrbisSurface provides null) {
+                                    NeumorphSurface(
+                                        shape = CircleShape,
+                                        style = NeumorphStyle.Raised,
+                                        shadowScale = 0.36f,
+                                        onClick = {
                                             performStageHapticTick(view, strong = true)
                                             onPresentationChange(StageLauncherPresentation.Full)
                                             sheetController.animateToTarget(StageLauncherPresentation.Full)
-                                        }
-                                        .padding(horizontal = 11.dp, vertical = 5.dp),
-                                )
+                                        },
+                                    ) {
+                                        Text(
+                                            text = L10n.tr("全部应用") + " ⌃",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = palette.accent,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                                        )
+                                    }
+                                }
                             }
 
                             Spacer(Modifier.height(10.dp))
@@ -1065,35 +1072,31 @@ internal fun StageInteractiveLauncherOverlay(
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(78.dp),
+                                        .height(82.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     if (launcher.loading) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(20.dp),
-                                            strokeWidth = 2.dp,
-                                            color = Color.White.copy(alpha = 0.72f),
-                                        )
+                                        NeumorphStatusDot(tint = palette.accent, pulsing = true)
                                     } else {
                                         Text(
                                             text = L10n.tr("暂无打开窗口"),
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = StageSheetColors.TextMuted,
+                                            color = palette.muted,
                                         )
                                     }
                                 }
                             } else {
                                 LazyRow(
-                                    contentPadding = PaddingValues(horizontal = 16.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
                                     items(orderedWindows, key = { it.windowId }) { win ->
                                         StageWindowThumbnailCard(
                                             window = win,
                                             isActive = win.windowId == activeWindowId,
                                             isSecondary = win.windowId == secondaryWindowId,
-                                            width = 138.dp,
-                                            height = 92.dp,
+                                            width = 140.dp,
+                                            previewHeight = 82.dp,
                                             onSelect = { onSelectWindow(win) },
                                             onSnapSecondary = if (canSnapSecondary && onSnapSecondaryWindow != null) {
                                                 { onSnapSecondaryWindow(win) }
@@ -1107,101 +1110,116 @@ internal fun StageInteractiveLauncherOverlay(
                             }
 
                             if (showDockSection) {
-                                Spacer(Modifier.height(14.dp))
+                                Spacer(Modifier.height(12.dp))
                                 Text(
                                     text = L10n.tr("程序坞"),
                                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    color = StageSheetColors.TextSecondary,
-                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                    color = palette.muted,
+                                    modifier = Modifier.padding(horizontal = 18.dp),
                                 )
                                 Spacer(Modifier.height(8.dp))
-                                LazyRow(
-                                    contentPadding = PaddingValues(horizontal = 16.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    items(dockAppsAll, key = { it.appId }) { app ->
-                                        StageDockIconCell(
-                                            app = app,
-                                            onClick = { onOpenApp(app) },
-                                            onLongClick = onToggleDockApp?.let { toggle ->
-                                                {
-                                                    performStageHapticTick(view, strong = true)
-                                                    toggle(app)
+                                CompositionLocalProvider(LocalOrbisSurface provides null) {
+                                    NeumorphSurface(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp),
+                                        shape = RoundedCornerShape(20.dp),
+                                        style = NeumorphStyle.Pressed,
+                                        shadowScale = 0.45f,
+                                    ) {
+                                        LazyRow(
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        ) {
+                                            items(dockAppsAll, key = { it.appId }) { app ->
+                                                StageDockIconCell(
+                                                    app = app,
+                                                    onClick = { onOpenApp(app) },
+                                                    onLongClick = onToggleDockApp?.let { toggle ->
+                                                        {
+                                                            performStageHapticTick(view, strong = true)
+                                                            toggle(app)
+                                                        }
+                                                    },
+                                                )
+                                            }
+                                            if (onToggleDockApp != null) {
+                                                item(key = "quickpeek-dock-add") {
+                                                    StageDockAddCell(
+                                                        onClick = {
+                                                            performStageHapticTick(view, strong = true)
+                                                            editingDock = true
+                                                            onPresentationChange(StageLauncherPresentation.Full)
+                                                            sheetController.animateToTarget(StageLauncherPresentation.Full)
+                                                        },
+                                                    )
                                                 }
-                                            },
-                                        )
-                                    }
-                                    if (onToggleDockApp != null) {
-                                        item(key = "quickpeek-dock-add") {
-                                            StageDockAddCell(
-                                                onClick = {
-                                                    performStageHapticTick(view, strong = true)
-                                                    editingDock = true
-                                                    onPresentationChange(StageLauncherPresentation.Full)
-                                                    sheetController.animateToTarget(StageLauncherPresentation.Full)
-                                                },
-                                            )
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     } else {
-                        // Stage 2 (Full Launcher): Header + Grouped Windows + Dock + 4-Col All Apps + Search
+                        // Stage 2 (Full Launcher): Header + Grouped Windows + Recessed Dock Tray + 4-Col All Apps + Search Well
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .then(directSheetDragModifier)
-                                .padding(start = 16.dp, end = 12.dp, bottom = 6.dp),
+                                .padding(start = 20.dp, end = 16.dp, bottom = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
                                 text = L10n.tr("应用与窗口"),
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = StageSheetColors.TextPrimary,
+                                style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = palette.ink,
                                 modifier = Modifier.weight(1f),
                             )
-                            if (launcher.loading) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp).padding(end = 2.dp),
-                                    strokeWidth = 2.dp,
-                                    color = StageSheetColors.TextSecondary,
-                                )
-                                Spacer(Modifier.width(8.dp))
-                            } else {
-                                Box(
+                            CompositionLocalProvider(LocalOrbisSurface provides null) {
+                                if (launcher.loading) {
+                                    NeumorphStatusDot(tint = palette.accent, pulsing = true)
+                                } else {
+                                    NeumorphSurface(
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .semantics { contentDescription = L10n.tr("刷新") },
+                                        shape = CircleShape,
+                                        style = NeumorphStyle.Raised,
+                                        shadowScale = 0.40f,
+                                        onClick = onRefresh,
+                                    ) {
+                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = OrbisSymbols.Refresh,
+                                                contentDescription = null,
+                                                tint = palette.muted,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                                NeumorphSurface(
                                     modifier = Modifier
                                         .size(36.dp)
-                                        .clip(CircleShape)
-                                        .clickable(role = Role.Button, onClick = onRefresh)
-                                        .semantics { contentDescription = L10n.tr("刷新") },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = OrbisSymbols.Refresh,
-                                        contentDescription = null,
-                                        tint = StageSheetColors.TextSecondary,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(CircleShape)
-                                    .clickable(role = Role.Button) {
+                                        .semantics { contentDescription = L10n.tr("关闭") },
+                                    shape = CircleShape,
+                                    style = NeumorphStyle.Raised,
+                                    shadowScale = 0.40f,
+                                    onClick = {
                                         onPresentationChange(StageLauncherPresentation.Hidden)
                                         sheetController.animateToTarget(StageLauncherPresentation.Hidden)
+                                    },
+                                ) {
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = OrbisSymbols.Close,
+                                            contentDescription = null,
+                                            tint = palette.muted,
+                                            modifier = Modifier.size(18.dp),
+                                        )
                                     }
-                                    .semantics { contentDescription = L10n.tr("关闭") },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = OrbisSymbols.Close,
-                                    contentDescription = null,
-                                    tint = StageSheetColors.TextSecondary,
-                                    modifier = Modifier.size(18.dp),
-                                )
+                                }
                             }
                         }
 
@@ -1211,8 +1229,8 @@ internal fun StageInteractiveLauncherOverlay(
                                 .weight(1f)
                                 .fillMaxWidth()
                                 .nestedScroll(nestedPullDownConnection),
-                            contentPadding = PaddingValues(top = 6.dp, bottom = 16.dp),
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                            contentPadding = PaddingValues(top = 6.dp, bottom = 18.dp),
+                            verticalArrangement = Arrangement.spacedBy(18.dp),
                         ) {
                             if (windowGroups.isEmpty() && filteredApps.isEmpty() && !launcher.loading) {
                                 item(key = "empty") {
@@ -1229,7 +1247,7 @@ internal fun StageInteractiveLauncherOverlay(
                                                 L10n.tr("暂无打开窗口")
                                             },
                                             style = MaterialTheme.typography.bodyMedium,
-                                            color = StageSheetColors.TextMuted,
+                                            color = palette.muted,
                                         )
                                     }
                                 }
@@ -1240,8 +1258,8 @@ internal fun StageInteractiveLauncherOverlay(
                                     Text(
                                         text = L10n.tr("窗口"),
                                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                        color = StageSheetColors.TextSecondary,
-                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                        color = palette.muted,
+                                        modifier = Modifier.padding(horizontal = 20.dp),
                                     )
                                 }
                                 items(windowGroups, key = { "group-${it.groupKey}" }) { group ->
@@ -1249,7 +1267,7 @@ internal fun StageInteractiveLauncherOverlay(
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(horizontal = 16.dp),
+                                                .padding(horizontal = 20.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
@@ -1262,7 +1280,7 @@ internal fun StageInteractiveLauncherOverlay(
                                             Text(
                                                 text = group.appName,
                                                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                                                color = StageSheetColors.TextPrimary,
+                                                color = palette.ink,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.weight(1f, fill = false),
@@ -1270,47 +1288,55 @@ internal fun StageInteractiveLauncherOverlay(
                                             Box(
                                                 modifier = Modifier
                                                     .clip(CircleShape)
-                                                    .background(Color.White.copy(alpha = 0.12f))
+                                                    .background(palette.material.lift)
+                                                    .border(0.6.dp, palette.hairline.copy(alpha = 0.6f), CircleShape)
                                                     .padding(horizontal = 7.dp, vertical = 1.dp),
                                             ) {
                                                 Text(
                                                     text = group.windows.size.toString(),
-                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                                    color = StageSheetColors.TextSecondary,
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        fontSize = 11.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                    ),
+                                                    color = palette.muted,
                                                 )
                                             }
                                             Spacer(Modifier.weight(1f))
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(28.dp)
-                                                    .clip(CircleShape)
-                                                    .background(Color.White.copy(alpha = 0.08f))
-                                                    .clickable(role = Role.Button) {
+                                            CompositionLocalProvider(LocalOrbisSurface provides null) {
+                                                NeumorphSurface(
+                                                    modifier = Modifier
+                                                        .size(30.dp)
+                                                        .semantics { contentDescription = L10n.tr("新建窗口") },
+                                                    shape = CircleShape,
+                                                    style = NeumorphStyle.Raised,
+                                                    shadowScale = 0.38f,
+                                                    onClick = {
                                                         onNewWindowForApp(group.bundleId, group.appId, group.appName)
+                                                    },
+                                                ) {
+                                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                        Icon(
+                                                            imageVector = OrbisSymbols.Add,
+                                                            contentDescription = null,
+                                                            tint = palette.muted,
+                                                            modifier = Modifier.size(15.dp),
+                                                        )
                                                     }
-                                                    .semantics { contentDescription = L10n.tr("新建窗口") },
-                                                contentAlignment = Alignment.Center,
-                                            ) {
-                                                Icon(
-                                                    imageVector = OrbisSymbols.Add,
-                                                    contentDescription = null,
-                                                    tint = StageSheetColors.TextSecondary,
-                                                    modifier = Modifier.size(15.dp),
-                                                )
+                                                }
                                             }
                                         }
 
                                         LazyRow(
-                                            contentPadding = PaddingValues(horizontal = 16.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                                         ) {
                                             items(group.windows, key = { it.windowId }) { win ->
                                                 StageWindowThumbnailCard(
                                                     window = win,
                                                     isActive = win.windowId == activeWindowId,
                                                     isSecondary = win.windowId == secondaryWindowId,
-                                                    width = 156.dp,
-                                                    height = 108.dp,
+                                                    width = 160.dp,
+                                                    previewHeight = 96.dp,
                                                     onSelect = { onSelectWindow(win) },
                                                     onSnapSecondary = if (canSnapSecondary && onSnapSecondaryWindow != null) {
                                                         { onSnapSecondaryWindow(win) }
@@ -1327,64 +1353,62 @@ internal fun StageInteractiveLauncherOverlay(
 
                             if ((query.isBlank() || editingDock) && showDockSection) {
                                 item(key = "section-dock") {
-                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(horizontal = 16.dp),
+                                                .padding(horizontal = 20.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                         ) {
                                             Text(
                                                 text = L10n.tr("程序坞"),
                                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                                color = StageSheetColors.TextSecondary,
+                                                color = palette.muted,
                                             )
                                             if (onToggleDockApp != null) {
-                                                Row(
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                ) {
-                                                    if (editingDock && dockCustomState.isCustomized && onResetDock != null) {
-                                                        Text(
-                                                            text = L10n.tr("恢复默认"),
-                                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                                            color = StageSheetColors.TextSecondary,
-                                                            modifier = Modifier
-                                                                .clip(CircleShape)
-                                                                .background(Color.White.copy(alpha = 0.08f))
-                                                                .clickable(role = Role.Button) {
+                                                CompositionLocalProvider(LocalOrbisSurface provides null) {
+                                                    Row(
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                    ) {
+                                                        if (editingDock && dockCustomState.isCustomized && onResetDock != null) {
+                                                            NeumorphSurface(
+                                                                modifier = Modifier.testTag("stage-dock-reset-button"),
+                                                                shape = CircleShape,
+                                                                style = NeumorphStyle.Raised,
+                                                                shadowScale = 0.36f,
+                                                                onClick = {
                                                                     performStageHapticTick(view, strong = false)
                                                                     onResetDock()
-                                                                }
-                                                                .padding(horizontal = 10.dp, vertical = 4.dp)
-                                                                .testTag("stage-dock-reset-button"),
-                                                        )
-                                                    }
-                                                    Text(
-                                                        text = if (editingDock) L10n.tr("完成") else L10n.tr("编辑"),
-                                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                                        color = if (editingDock) {
-                                                            Color.White
-                                                        } else {
-                                                            StageSheetColors.TextPrimary.copy(alpha = 0.86f)
-                                                        },
-                                                        modifier = Modifier
-                                                            .clip(CircleShape)
-                                                            .background(
-                                                                if (editingDock) {
-                                                                    StageSheetColors.DetentPillAccent
-                                                                } else {
-                                                                    Color.White.copy(alpha = 0.10f)
                                                                 },
-                                                            )
-                                                            .clickable(role = Role.Button) {
+                                                            ) {
+                                                                Text(
+                                                                    text = L10n.tr("恢复默认"),
+                                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                                                    color = palette.muted,
+                                                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                                                                )
+                                                            }
+                                                        }
+                                                        NeumorphSurface(
+                                                            modifier = Modifier.testTag("stage-dock-edit-button"),
+                                                            shape = CircleShape,
+                                                            style = if (editingDock) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                                                            shadowScale = 0.38f,
+                                                            onClick = {
                                                                 performStageHapticTick(view, strong = false)
                                                                 editingDock = !editingDock
-                                                            }
-                                                            .padding(horizontal = 11.dp, vertical = 4.dp)
-                                                            .testTag("stage-dock-edit-button"),
-                                                    )
+                                                            },
+                                                        ) {
+                                                            Text(
+                                                                text = if (editingDock) L10n.tr("完成") else L10n.tr("编辑"),
+                                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                                color = if (editingDock) palette.accent else palette.ink,
+                                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                                                            )
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -1392,41 +1416,52 @@ internal fun StageInteractiveLauncherOverlay(
                                             Text(
                                                 text = L10n.tr("点击下方应用添加到程序坞"),
                                                 style = MaterialTheme.typography.bodySmall,
-                                                color = StageSheetColors.TextMuted,
-                                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                                                color = palette.muted,
+                                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
                                             )
                                         } else {
-                                            LazyRow(
-                                                contentPadding = PaddingValues(horizontal = 16.dp),
-                                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                            ) {
-                                                items(dockAppsAll, key = { "dock-${it.appId}" }) { app ->
-                                                    StageDockIconCell(
-                                                        app = app,
-                                                        editing = editingDock,
-                                                        onClick = { onOpenApp(app) },
-                                                        onLongClick = onToggleDockApp?.let { toggle ->
-                                                            {
-                                                                performStageHapticTick(view, strong = true)
-                                                                toggle(app)
+                                            CompositionLocalProvider(LocalOrbisSurface provides null) {
+                                                NeumorphSurface(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(horizontal = 18.dp),
+                                                    shape = RoundedCornerShape(22.dp),
+                                                    style = NeumorphStyle.Pressed,
+                                                    shadowScale = 0.45f,
+                                                ) {
+                                                    LazyRow(
+                                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                                    ) {
+                                                        items(dockAppsAll, key = { "dock-${it.appId}" }) { app ->
+                                                            StageDockIconCell(
+                                                                app = app,
+                                                                editing = editingDock,
+                                                                onClick = { onOpenApp(app) },
+                                                                onLongClick = onToggleDockApp?.let { toggle ->
+                                                                    {
+                                                                        performStageHapticTick(view, strong = true)
+                                                                        toggle(app)
+                                                                    }
+                                                                },
+                                                                onRemove = onToggleDockApp?.let { toggle ->
+                                                                    {
+                                                                        performStageHapticTick(view, strong = false)
+                                                                        toggle(app)
+                                                                    }
+                                                                },
+                                                            )
+                                                        }
+                                                        if (!editingDock && onToggleDockApp != null) {
+                                                            item(key = "full-dock-add") {
+                                                                StageDockAddCell(
+                                                                    onClick = {
+                                                                        performStageHapticTick(view, strong = true)
+                                                                        editingDock = true
+                                                                    },
+                                                                )
                                                             }
-                                                        },
-                                                        onRemove = onToggleDockApp?.let { toggle ->
-                                                            {
-                                                                performStageHapticTick(view, strong = false)
-                                                                toggle(app)
-                                                            }
-                                                        },
-                                                    )
-                                                }
-                                                if (!editingDock && onToggleDockApp != null) {
-                                                    item(key = "full-dock-add") {
-                                                        StageDockAddCell(
-                                                            onClick = {
-                                                                performStageHapticTick(view, strong = true)
-                                                                editingDock = true
-                                                            },
-                                                        )
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1440,20 +1475,20 @@ internal fun StageInteractiveLauncherOverlay(
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(horizontal = 16.dp),
+                                            .padding(horizontal = 20.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                     ) {
                                         Text(
                                             text = L10n.tr("全部应用"),
                                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                            color = StageSheetColors.TextSecondary,
+                                            color = palette.muted,
                                         )
                                         if (editingDock) {
                                             Text(
                                                 text = L10n.tr("点击下方应用添加到程序坞"),
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = StageSheetColors.TextMuted,
+                                                color = palette.muted,
                                             )
                                         }
                                     }
@@ -1462,7 +1497,7 @@ internal fun StageInteractiveLauncherOverlay(
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(horizontal = 12.dp),
+                                            .padding(horizontal = 14.dp),
                                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     ) {
                                         for (i in 0 until 4) {
@@ -1513,20 +1548,10 @@ internal fun StageInteractiveLauncherOverlay(
                                                                     .align(Alignment.TopEnd)
                                                                     .size(20.dp)
                                                                     .clip(CircleShape)
-                                                                    .background(
-                                                                        if (inDock) {
-                                                                            StageSheetColors.DetentPillAccent
-                                                                        } else {
-                                                                            Color(0xE01A1D26)
-                                                                        },
-                                                                    )
+                                                                    .background(if (inDock) palette.accent else palette.material.lift)
                                                                     .border(
-                                                                        width = 1.dp,
-                                                                        color = if (inDock) {
-                                                                            StageSheetColors.SheetSurface
-                                                                        } else {
-                                                                            Color.White.copy(alpha = 0.45f)
-                                                                        },
+                                                                        width = 1.2.dp,
+                                                                        color = if (inDock) palette.material.base else palette.hairline,
                                                                         shape = CircleShape,
                                                                     )
                                                                     .semantics {
@@ -1541,7 +1566,7 @@ internal fun StageInteractiveLauncherOverlay(
                                                                 Icon(
                                                                     imageVector = if (inDock) OrbisSymbols.Check else OrbisSymbols.Add,
                                                                     contentDescription = null,
-                                                                    tint = Color.White,
+                                                                    tint = if (inDock) palette.onAccent else palette.muted,
                                                                     modifier = Modifier.size(12.dp),
                                                                 )
                                                             }
@@ -1554,15 +1579,15 @@ internal fun StageInteractiveLauncherOverlay(
                                                         if (app.isRunning) {
                                                             Box(
                                                                 modifier = Modifier
-                                                                    .size(4.dp)
+                                                                    .size(4.5.dp)
                                                                     .clip(CircleShape)
-                                                                    .background(StageSheetColors.RunningDot),
+                                                                    .background(palette.accent),
                                                             )
                                                         }
                                                         Text(
                                                             text = app.appName,
-                                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                                                            color = StageSheetColors.TextPrimary.copy(alpha = 0.90f),
+                                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
+                                                            color = palette.ink,
                                                             maxLines = 1,
                                                             overflow = TextOverflow.Ellipsis,
                                                             textAlign = TextAlign.Center,
@@ -1578,70 +1603,77 @@ internal fun StageInteractiveLauncherOverlay(
                             }
                         }
 
-                        // Bottom thumb-zone search bar
+                        // Bottom thumb-zone recessed porcelain search well (inset-md)
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(StageSheetColors.SheetSurface)
+                                .background(palette.material.base)
                                 .imePadding()
                                 .navigationBarsPadding()
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                                .padding(horizontal = 18.dp, vertical = 10.dp),
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 44.dp)
-                                    .clip(CircleShape)
-                                    .background(StageSheetColors.SearchFill)
-                                    .border(0.8.dp, StageSheetColors.CardBorder, CircleShape)
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Icon(
-                                    imageVector = OrbisSymbols.Search,
-                                    contentDescription = null,
-                                    tint = StageSheetColors.TextMuted,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Box(modifier = Modifier.weight(1f)) {
-                                    if (query.isEmpty()) {
-                                        Text(
-                                            text = L10n.tr("搜索应用和窗口"),
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = StageSheetColors.TextMuted,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    BasicTextField(
-                                        value = query,
-                                        onValueChange = { query = it },
-                                        singleLine = true,
-                                        textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                            color = StageSheetColors.TextPrimary,
-                                        ),
-                                        cursorBrush = SolidColor(StageSheetColors.TextPrimary),
+                            CompositionLocalProvider(LocalOrbisSurface provides null) {
+                                NeumorphSurface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp),
+                                    shape = RoundedCornerShape(16.dp),
+                                    style = NeumorphStyle.Pressed,
+                                    shadowScale = 0.60f,
+                                ) {
+                                    Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .testTag("stage-launcher-search"),
-                                    )
-                                }
-                                if (query.isNotEmpty()) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(22.dp)
-                                            .clip(CircleShape)
-                                            .background(Color.White.copy(alpha = 0.14f))
-                                            .clickable(role = Role.Button) { query = "" },
-                                        contentAlignment = Alignment.Center,
+                                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(9.dp),
                                     ) {
                                         Icon(
-                                            imageVector = OrbisSymbols.Close,
-                                            contentDescription = L10n.tr("清除"),
-                                            tint = StageSheetColors.TextPrimary,
-                                            modifier = Modifier.size(12.dp),
+                                            imageVector = OrbisSymbols.Search,
+                                            contentDescription = null,
+                                            tint = palette.muted,
+                                            modifier = Modifier.size(18.dp),
                                         )
+                                        Box(modifier = Modifier.weight(1f)) {
+                                            if (query.isEmpty()) {
+                                                Text(
+                                                    text = L10n.tr("搜索应用和窗口"),
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = palette.muted.copy(alpha = 0.78f),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            BasicTextField(
+                                                value = query,
+                                                onValueChange = { query = it },
+                                                singleLine = true,
+                                                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                                    color = palette.ink,
+                                                ),
+                                                cursorBrush = SolidColor(palette.accent),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .testTag("stage-launcher-search"),
+                                            )
+                                        }
+                                        if (query.isNotEmpty()) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(22.dp)
+                                                    .clip(CircleShape)
+                                                    .background(palette.material.lift)
+                                                    .clickable(role = Role.Button) { query = "" },
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(
+                                                    imageVector = OrbisSymbols.Close,
+                                                    contentDescription = L10n.tr("清除"),
+                                                    tint = palette.muted,
+                                                    modifier = Modifier.size(12.dp),
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }

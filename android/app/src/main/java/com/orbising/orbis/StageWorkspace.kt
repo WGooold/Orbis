@@ -1,7 +1,7 @@
 package com.orbising.orbis
 
+import android.animation.ValueAnimator
 import android.app.Activity
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.Configuration
@@ -45,11 +45,11 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -73,13 +73,12 @@ import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.VisibilityOff
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -92,9 +91,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -117,9 +116,11 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
@@ -131,17 +132,129 @@ import kotlin.math.sqrt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private object StageWorkspaceTokens {
-    val CanvasBlack = Color(0xFF050506)
-    val GlassFill = Color(0xEB101218)
-    val GlassBorder = Color.White.copy(alpha = 0.14f)
-    val KeyFill = Color.White.copy(alpha = 0.10f)
-    val KeyArmedFill = Color(0xFF3B82F6)
-    val KeyLockedFill = Color(0xFF2563EB)
-    val TextPrimary = Color.White
-    val TextMuted = Color.White.copy(alpha = 0.72f)
-    val Handle = Color.White.copy(alpha = 0.28f)
-    val SwitchScrim = Color(0xD2050506)
+/**
+ * Shared recessed porcelain grip handle used by bottom bar, launcher sheets, and control sheets.
+ */
+@Composable
+internal fun StageRecessedGrip(
+    width: Dp,
+    height: Dp = 5.dp,
+    emphasized: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalOrbisPalette.current
+    CompositionLocalProvider(LocalOrbisSurface provides null) {
+        NeumorphSurface(
+            modifier = modifier
+                .size(width = width, height = height)
+                .then(
+                    if (emphasized) {
+                        Modifier.border(0.75.dp, palette.accent.copy(alpha = 0.55f), CircleShape)
+                    } else {
+                        Modifier
+                    },
+                ),
+            shape = CircleShape,
+            style = NeumorphStyle.Pressed,
+            shadowScale = 0.40f,
+        ) {
+            if (emphasized) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(palette.accent.copy(alpha = 0.24f)),
+                )
+            }
+        }
+    }
+}
+
+private data class StageSegmentOption<T>(
+    val value: T,
+    val label: String,
+    val testTag: String? = null,
+)
+
+/**
+ * VITALITY-02 sliding-recess porcelain segmented control: a single `inset-sm` recess travels
+ * smoothly along the porcelain track using `InteractionMotion.keycapSpring()` (no solid white/blue fill).
+ */
+@Composable
+private fun <T> StageSlidingSegmentedBar(
+    options: List<StageSegmentOption<T>>,
+    selectedValue: T,
+    onSelect: (T) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalOrbisPalette.current
+    val motionEnabled = ValueAnimator.areAnimatorsEnabled()
+    val selectedIndex = options.indexOfFirst { it.value == selectedValue }.coerceAtLeast(0)
+    val animatedIndex by animateFloatAsState(
+        targetValue = selectedIndex.toFloat(),
+        animationSpec = if (motionEnabled) InteractionMotion.keycapSpring() else tween(0),
+        label = "stage-sliding-recess",
+    )
+
+    CompositionLocalProvider(LocalOrbisSurface provides null) {
+        NeumorphSurface(
+            modifier = modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            style = NeumorphStyle.Raised,
+            shadowScale = 0.42f,
+            contentPadding = 4.dp,
+        ) {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(40.dp),
+            ) {
+                val count = options.size.coerceAtLeast(1)
+                val slotWidth = maxWidth / count
+                CompositionLocalProvider(LocalOrbisSurface provides null) {
+                    NeumorphSurface(
+                        modifier = Modifier
+                            .offset(x = slotWidth * animatedIndex)
+                            .width(slotWidth)
+                            .fillMaxHeight(),
+                        shape = RoundedCornerShape(12.dp),
+                        style = NeumorphStyle.Pressed,
+                        shadowScale = 0.42f,
+                    ) {}
+                }
+                Row(modifier = Modifier.fillMaxSize()) {
+                    options.forEach { option ->
+                        val isSelected = option.value == selectedValue
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    role = Role.Button,
+                                ) {
+                                    if (!isSelected) onSelect(option.value)
+                                }
+                                .semantics { this.selected = isSelected }
+                                .then(if (option.testTag != null) Modifier.testTag(option.testTag) else Modifier),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = option.label,
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                ),
+                                color = if (isSelected) palette.accent else palette.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /**
@@ -506,6 +619,73 @@ internal fun StageWorkspace(
     onToggleVirtualMic: () -> Unit = {},
     onFeedback: ((String) -> Unit)?,
 ) {
+    val dark = LocalOrbisDarkTheme.current
+    val stagePalette = remember(dark) { orbisPalette(dark = dark, appearance = OrbisMaterial.Mist) }
+    val stageColorScheme = orbisMaterialColorScheme(MaterialTheme.colorScheme, dark, OrbisMaterial.Mist)
+
+    CompositionLocalProvider(
+        LocalOrbisPalette provides stagePalette,
+        LocalNeumorphColors provides stagePalette.material,
+        LocalOrbisSurface provides null,
+        LocalContentColor provides stagePalette.ink,
+    ) {
+        MaterialTheme(colorScheme = stageColorScheme) {
+            StageWorkspaceContent(
+                state = state,
+                ui = ui,
+                remoteCursor = remoteCursor,
+                jpegBitmap = jpegBitmap,
+                controller = controller,
+                connected = connected,
+                supported = supported,
+                negotiating = negotiating,
+                foregroundResumeEpoch = foregroundResumeEpoch,
+                stageActiveVisible = stageActiveVisible,
+                onSwitchToChat = onSwitchToChat,
+                onDisconnect = onDisconnect,
+                onOpenClipboard = onOpenClipboard,
+                onOpenFileInput = onOpenFileInput,
+                voiceActive = voiceActive,
+                voiceLiveText = voiceLiveText,
+                voiceHoldCancelArmed = voiceHoldCancelArmed,
+                voiceFinalizing = voiceFinalizing,
+                onBuildVoiceCallbacks = onBuildVoiceCallbacks,
+                onCancelVoice = onCancelVoice,
+                onToggleVirtualMic = onToggleVirtualMic,
+                onFeedback = onFeedback,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
+@Composable
+private fun StageWorkspaceContent(
+    state: RemoteState,
+    ui: RemoteDesktopUiState,
+    remoteCursor: RemoteDesktopCursorStateUi?,
+    jpegBitmap: ImageBitmap?,
+    controller: RemoteDesktopController?,
+    connected: Boolean,
+    supported: Boolean,
+    negotiating: Boolean,
+    foregroundResumeEpoch: Int,
+    stageActiveVisible: Boolean,
+    onSwitchToChat: (() -> Unit)?,
+    onDisconnect: () -> Unit,
+    onOpenClipboard: () -> Unit,
+    onOpenFileInput: () -> Unit,
+    voiceActive: Boolean,
+    voiceLiveText: String,
+    voiceHoldCancelArmed: Boolean,
+    voiceFinalizing: Boolean,
+    onBuildVoiceCallbacks: (RemoteDesktopVoiceAnchor) -> RemoteDesktopVoiceGestureCallbacks,
+    onCancelVoice: () -> Unit,
+    onToggleVirtualMic: () -> Unit,
+    onFeedback: ((String) -> Unit)?,
+) {
+    val palette = LocalOrbisPalette.current
+    val dark = LocalOrbisDarkTheme.current
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     val density = LocalDensity.current
@@ -670,7 +850,7 @@ internal fun StageWorkspace(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(StageWorkspaceTokens.CanvasBlack)
+            .background(palette.material.base)
             .contentOwnsHorizontalDrag(enabled = true)
             .testTag("stage-workspace"),
     ) {
@@ -745,11 +925,19 @@ internal fun StageWorkspace(
             )
         }
 
-        // Main layout: Portrait (full-bleed canvas + bottom floating glass bar) vs Landscape (full-bleed canvas + compact right vertical rail)
-        val bottomBarReserve = if (!isLandscape) 66.dp else 0.dp
+        // Porcelain-framed Stage bed (NEVER applies imePadding -> zero remote reflow!)
+        val bottomBarReserve = if (!isLandscape) 68.dp else 0.dp
         val rightRailReserve = if (isLandscape && !landscapeRailHidden) 56.dp else 0.dp
+        val bedShape = RoundedCornerShape(if (isLandscape) 14.dp else 18.dp)
+        val bedBevel = remember(palette, dark) {
+            Brush.linearGradient(
+                listOf(
+                    palette.material.darkShadow.copy(alpha = if (dark) 0.55f else 0.34f),
+                    palette.material.lightShadow.copy(alpha = if (dark) 0.32f else 0.72f),
+                ),
+            )
+        }
 
-        // Full-bleed video canvas container (NEVER applies imePadding -> zero remote reflow!)
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -758,13 +946,15 @@ internal fun StageWorkspace(
                         Modifier
                             .statusBarsPadding()
                             .navigationBarsPadding()
-                            .padding(bottom = bottomBarReserve)
+                            .padding(start = 4.dp, end = 4.dp, top = 2.dp, bottom = bottomBarReserve)
                     } else {
                         Modifier
                             .displayCutoutPadding()
-                            .padding(end = rightRailReserve)
+                            .padding(start = 4.dp, top = 4.dp, bottom = 4.dp, end = rightRailReserve + 4.dp)
                     },
                 )
+                .clip(bedShape)
+                .border(1.dp, bedBevel, bedShape)
                 .onSizeChanged { nextSize ->
                     canvasSize = nextSize
                     if (nextSize.width > 0 && nextSize.height > 0) {
@@ -812,7 +1002,7 @@ internal fun StageWorkspace(
                 )
             }
 
-            // Switching overlay: debounced by 220ms so fast window hot-switches cut cleanly without a dark flash
+            // Switching overlay: translucent porcelain curtain with raised icon pedestal + StatusDot
             val switching = ui.stageSwitchingTarget
             AnimatedVisibility(
                 visible = switching != null && ui.stageSwitchingOverlayVisible,
@@ -823,28 +1013,36 @@ internal fun StageWorkspace(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(StageWorkspaceTokens.SwitchScrim)
+                            .background(palette.material.base.copy(alpha = if (dark) 0.88f else 0.90f))
                             .testTag("stage-switching-overlay"),
                         contentAlignment = Alignment.Center,
                     ) {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
                         ) {
-                            StageAppIcon(
-                                appKey = switching.appId ?: switching.bundleId ?: switching.appName,
-                                appName = switching.appName,
-                                iconPngBase64 = switching.iconPngBase64,
-                                size = 72.dp,
-                            )
+                            CompositionLocalProvider(LocalOrbisSurface provides null) {
+                                NeumorphSurface(
+                                    shape = RoundedCornerShape(26.dp),
+                                    style = NeumorphStyle.Raised,
+                                    shadowScale = 0.65f,
+                                    contentPadding = 10.dp,
+                                ) {
+                                    StageAppIcon(
+                                        appKey = switching.appId ?: switching.bundleId ?: switching.appName,
+                                        appName = switching.appName,
+                                        iconPngBase64 = switching.iconPngBase64,
+                                        size = 72.dp,
+                                    )
+                                }
+                            }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = Color.White.copy(alpha = 0.80f),
+                                NeumorphStatusDot(
+                                    tint = palette.accent,
+                                    pulsing = true,
                                 )
                                 Text(
                                     text = if (switching.appName.isNotBlank()) {
@@ -853,7 +1051,7 @@ internal fun StageWorkspace(
                                         L10n.tr("正在切换…")
                                     },
                                     style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                                    color = StageWorkspaceTokens.TextPrimary.copy(alpha = 0.90f),
+                                    color = palette.muted,
                                 )
                             }
                         }
@@ -862,7 +1060,7 @@ internal fun StageWorkspace(
             }
         }
 
-        // Portrait bottom floating glass bar (hidden while IME is open)
+        // Portrait bottom floating Frosted Jade bar (hidden while IME is open)
         if (!isLandscape && !imeOpen) {
             val barFade = (1f - (launcherSheetController.currentFractionToPeek * 1.45f)).coerceIn(0f, 1f)
             val barLiftPx = -minOf(
@@ -875,6 +1073,9 @@ internal fun StageWorkspace(
                 iconPngBase64 = ui.activeStageIconBase64,
                 controlEnabled = ui.controlEnabled,
                 hasSecondarySplit = ui.hasStageSecondaryWindow,
+                menuOpen = menuSheetOpen,
+                moreOpen = moreSheetOpen,
+                keyboardOpen = imeOpen,
                 fileInputBusy = ui.fileInputBusy,
                 voiceActive = voiceActive,
                 virtualMicEnabled = ui.micEnabled,
@@ -928,13 +1129,13 @@ internal fun StageWorkspace(
             )
         }
 
-        // Landscape compact right vertical rail (or edge reveal handle when hidden, both swipeable)
+        // Landscape compact right vertical Frosted Jade rail (or edge reveal tab when hidden, both swipeable)
         if (isLandscape && !imeOpen) {
             if (landscapeRailHidden) {
                 var revealDragLeftPx by remember { mutableFloatStateOf(0f) }
                 var revealTicked by remember { mutableStateOf(false) }
                 val revealThresholdPx = with(density) { 22.dp.toPx() }
-                Box(
+                OrbisFrostedFloaterSurface(
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
                         .displayCutoutPadding()
@@ -943,53 +1144,53 @@ internal fun StageWorkspace(
                             translationX = -minOf(revealDragLeftPx * 0.65f, revealThresholdPx * 1.4f)
                         }
                         .width(26.dp)
-                        .height(68.dp)
-                        .clip(CircleShape)
-                        .background(StageWorkspaceTokens.GlassFill)
-                        .border(0.8.dp, StageWorkspaceTokens.GlassBorder, CircleShape)
-                        .pointerInput(Unit) {
-                            detectHorizontalDragGestures(
-                                onDragStart = {
-                                    revealDragLeftPx = 0f
-                                    revealTicked = false
-                                },
-                                onHorizontalDrag = { change, dragAmount ->
-                                    change.consume()
-                                    revealDragLeftPx = (revealDragLeftPx - dragAmount).coerceAtLeast(0f)
-                                    if (!revealTicked && revealDragLeftPx >= revealThresholdPx) {
-                                        revealTicked = true
-                                        performStageHapticTick(view, strong = false)
-                                    }
-                                },
-                                onDragEnd = {
-                                    if (revealDragLeftPx >= revealThresholdPx) {
-                                        landscapeRailHidden = false
-                                    }
-                                    revealDragLeftPx = 0f
-                                    revealTicked = false
-                                },
-                                onDragCancel = {
-                                    revealDragLeftPx = 0f
-                                    revealTicked = false
-                                },
-                            )
-                        }
-                        .clickable(role = Role.Button) {
-                            performStageHapticTick(view, strong = false)
-                            landscapeRailHidden = false
-                        }
-                        .testTag("stage-landscape-rail-reveal"),
-                    contentAlignment = Alignment.Center,
+                        .height(68.dp),
+                    shape = CircleShape,
+                    shadowScale = 0.65f,
                 ) {
                     Box(
                         modifier = Modifier
-                            .width(3.5.dp)
-                            .height(26.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (revealTicked) Color.White.copy(alpha = 0.85f) else StageWorkspaceTokens.Handle,
-                            ),
-                    )
+                            .fillMaxSize()
+                            .pointerInput(Unit) {
+                                detectHorizontalDragGestures(
+                                    onDragStart = {
+                                        revealDragLeftPx = 0f
+                                        revealTicked = false
+                                    },
+                                    onHorizontalDrag = { change, dragAmount ->
+                                        change.consume()
+                                        revealDragLeftPx = (revealDragLeftPx - dragAmount).coerceAtLeast(0f)
+                                        if (!revealTicked && revealDragLeftPx >= revealThresholdPx) {
+                                            revealTicked = true
+                                            performStageHapticTick(view, strong = false)
+                                        }
+                                    },
+                                    onDragEnd = {
+                                        if (revealDragLeftPx >= revealThresholdPx) {
+                                            landscapeRailHidden = false
+                                        }
+                                        revealDragLeftPx = 0f
+                                        revealTicked = false
+                                    },
+                                    onDragCancel = {
+                                        revealDragLeftPx = 0f
+                                        revealTicked = false
+                                    },
+                                )
+                            }
+                            .clickable(role = Role.Button) {
+                                performStageHapticTick(view, strong = false)
+                                landscapeRailHidden = false
+                            }
+                            .testTag("stage-landscape-rail-reveal"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        StageRecessedGrip(
+                            width = 4.dp,
+                            height = 26.dp,
+                            emphasized = revealTicked,
+                        )
+                    }
                 }
             } else {
                 var hideDragRightPx by remember { mutableFloatStateOf(0f) }
@@ -1001,6 +1202,8 @@ internal fun StageWorkspace(
                     iconPngBase64 = ui.activeStageIconBase64,
                     pointerMode = ui.pointerMode,
                     controlEnabled = ui.controlEnabled,
+                    menuOpen = menuSheetOpen,
+                    moreOpen = moreSheetOpen,
                     fileInputBusy = ui.fileInputBusy,
                     voiceActive = voiceActive,
                     virtualMicEnabled = ui.micEnabled,
@@ -1083,37 +1286,57 @@ internal fun StageWorkspace(
             }
         }
 
-        // Compact single-row modifier/arrow bar floating directly above the live soft keyboard
+        // Compact single-row porcelain keycap modifier/arrow bar floating directly above the live soft keyboard
         if (imeOpen && ui.controlEnabled) {
-            StageImeModifierBar(
-                stickyModifiers = ui.stickyModifiers,
-                lockedModifiers = ui.lockedModifiers,
-                onToggleModifier = { mod ->
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    controller?.toggleStickyModifier(mod)
-                },
-                onLockModifier = { mod ->
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    controller?.toggleLockModifier(mod)
-                },
-                onSendKey = { key ->
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    controller?.sendKeyPress(key, consumeSticky = true)
-                },
-                onHideKeyboard = {
-                    imeRequested = false
-                    hadSystemIme = false
-                    markedPreview = ""
-                    stageImeView?.hideKeyboard(hostActivity)
-                },
+            Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .imePadding(),
-            )
+            ) {
+                if (markedPreview.isNotBlank()) {
+                    OrbisFrostedFloaterSurface(
+                        modifier = Modifier.padding(start = 10.dp, bottom = 6.dp),
+                        shape = CircleShape,
+                        shadowScale = 0.45f,
+                    ) {
+                        Text(
+                            text = markedPreview,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = palette.accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                        )
+                    }
+                }
+                StageImeModifierBar(
+                    stickyModifiers = ui.stickyModifiers,
+                    lockedModifiers = ui.lockedModifiers,
+                    onToggleModifier = { mod ->
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        controller?.toggleStickyModifier(mod)
+                    },
+                    onLockModifier = { mod ->
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        controller?.toggleLockModifier(mod)
+                    },
+                    onSendKey = { key ->
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        controller?.sendKeyPress(key, consumeSticky = true)
+                    },
+                    onHideKeyboard = {
+                        imeRequested = false
+                        hadSystemIme = false
+                        markedPreview = ""
+                        stageImeView?.hideKeyboard(hostActivity)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
 
-        // Plain center-screen live voice draft (zero decoration, zero extra buttons; gesture cancel preserved)
+        // Minimal center-screen live voice draft over Frosted Jade pill for Light & Dark legibility
         if (voiceActive) {
             val draftText = when {
                 voiceHoldCancelArmed -> L10n.tr("松手取消")
@@ -1121,32 +1344,27 @@ internal fun StageWorkspace(
                 voiceFinalizing -> L10n.tr("正在整理语音")
                 else -> L10n.tr("正在聆听…")
             }
-            Box(
+            OrbisFrostedFloaterSurface(
                 modifier = Modifier
                     .align(Alignment.Center)
                     .padding(horizontal = 28.dp)
                     .testTag("stage-voice-draft"),
-                contentAlignment = Alignment.Center,
+                shape = RoundedCornerShape(18.dp),
+                shadowScale = 0.75f,
             ) {
                 Text(
                     text = draftText,
-                    style = MaterialTheme.typography.titleMedium.copy(
-                        fontWeight = FontWeight.Medium,
-                        shadow = Shadow(
-                            color = Color.Black.copy(alpha = 0.72f),
-                            offset = Offset(0f, 1.5f),
-                            blurRadius = 8f,
-                        ),
-                    ),
-                    color = if (voiceHoldCancelArmed) Color(0xFFFF6B6B) else Color.White,
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
+                    color = if (voiceHoldCancelArmed) palette.danger else palette.ink,
                     textAlign = TextAlign.Center,
                     maxLines = 6,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
                 )
             }
         }
 
-        // Transient 2-second notice pill avoiding the bottom bar (also shows active file upload progress)
+        // Transient 2-second Frosted Jade notice pill avoiding the bottom bar
         val effectiveNotice = transientNotice?.takeIf { it.isNotBlank() } ?: if (ui.fileInputBusy) {
             val pct = ((ui.fileInputProgress ?: 0f) * 100f).toInt().coerceIn(0, 100)
             L10n.tr("正在输入 {0}…", ui.fileInputLabel ?: L10n.tr("文件")) + " ($pct%)"
@@ -1154,23 +1372,22 @@ internal fun StageWorkspace(
             null
         }
         if (!effectiveNotice.isNullOrBlank() && launcherPresentation == StageLauncherPresentation.Hidden) {
-            Box(
+            OrbisFrostedFloaterSurface(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
                     .padding(bottom = if (imeOpen) 56.dp else if (!isLandscape) 82.dp else 16.dp)
-                    .clip(CircleShape)
-                    .background(StageWorkspaceTokens.GlassFill)
-                    .border(0.8.dp, StageWorkspaceTokens.GlassBorder, CircleShape)
-                    .padding(horizontal = 14.dp, vertical = 7.dp)
                     .testTag("stage-notice-pill"),
+                shape = CircleShape,
+                shadowScale = 0.65f,
             ) {
                 Text(
                     text = effectiveNotice,
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                    color = StageWorkspaceTokens.TextPrimary,
+                    color = palette.ink,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                 )
             }
         }
@@ -1251,7 +1468,7 @@ internal fun StageWorkspace(
             onRefresh = { controller?.requestStageLauncher(includeThumbnails = true) },
         )
 
-        // Minimal Stage More sheet (ONLY Display mode, Pointer mode, Audio, Quality, Clipboard, Disconnect)
+        // Porcelain Stage More sheet (Sliding-Recess Segmented + ADR-0109 Mechanical Bolt Latch Switches)
         if (moreSheetOpen) {
             StageMoreSheet(
                 ui = ui,
@@ -1343,6 +1560,9 @@ private fun StagePortraitBottomBar(
     iconPngBase64: String?,
     controlEnabled: Boolean,
     hasSecondarySplit: Boolean = false,
+    menuOpen: Boolean = false,
+    moreOpen: Boolean = false,
+    keyboardOpen: Boolean = false,
     fileInputBusy: Boolean = false,
     voiceActive: Boolean = false,
     virtualMicEnabled: Boolean = false,
@@ -1360,6 +1580,7 @@ private fun StagePortraitBottomBar(
     onOpenMore: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val palette = LocalOrbisPalette.current
     val density = LocalDensity.current
     val view = LocalView.current
     val halfTriggerPx = with(density) { 54.dp.toPx() }
@@ -1374,10 +1595,13 @@ private fun StagePortraitBottomBar(
     var dragUpPx by remember { mutableFloatStateOf(0f) }
     val handleActive = sheetController.isDragging
     val handleWidth by animateDpAsState(
-        targetValue = if (handleActive) 44.dp else 34.dp,
+        targetValue = if (handleActive) 46.dp else 36.dp,
         animationSpec = spring(stiffness = Spring.StiffnessMedium),
         label = "bottomBarHandleWidth",
     )
+    val compactBar = hasSecondarySplit || virtualMicEnabled
+    val discSize = if (compactBar) 34.dp else 36.dp
+    val itemSpacing = if (compactBar) 4.dp else 6.dp
 
     Column(
         modifier = modifier
@@ -1425,7 +1649,7 @@ private fun StagePortraitBottomBar(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        // Tactile drag handle (also tappable to peek Windows & Dock!)
+        // Recessed tactile porcelain drag grip (also tappable to peek Windows & Dock)
         Box(
             modifier = Modifier
                 .clip(CircleShape)
@@ -1440,111 +1664,130 @@ private fun StagePortraitBottomBar(
                 .padding(horizontal = 16.dp, vertical = 2.dp),
             contentAlignment = Alignment.Center,
         ) {
-            Box(
-                modifier = Modifier
-                    .width(handleWidth)
-                    .height(4.dp)
-                    .clip(CircleShape)
-                    .background(
-                        if (handleActive) Color.White.copy(alpha = 0.86f) else StageWorkspaceTokens.Handle,
-                    ),
+            StageRecessedGrip(
+                width = handleWidth,
+                height = 5.dp,
+                emphasized = handleActive && sheetController.dragStageHint >= 2,
             )
         }
 
-        // Single clean floating glass capsule
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp)
-                .clip(CircleShape)
-                .background(StageWorkspaceTokens.GlassFill)
-                .border(0.85.dp, StageWorkspaceTokens.GlassBorder, CircleShape)
-                .padding(horizontal = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        // Single Frosted Porcelain Jade capsule bar
+        OrbisFrostedFloaterSurface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = CircleShape,
+            shadowScale = 0.85f,
         ) {
-            // [AppIcon AppName ⌃]
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(38.dp)
-                    .clip(CircleShape)
-                    .clickable(role = Role.Button, onClick = onOpenFullLauncher)
-                    .padding(horizontal = 8.dp)
-                    .testTag("stage-bottom-app-pill"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                StageAppIcon(
-                    appKey = appKey,
-                    appName = appName,
-                    iconPngBase64 = iconPngBase64,
-                    size = 24.dp,
-                )
-                Text(
-                    text = appName,
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                    color = StageWorkspaceTokens.TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                Icon(
-                    imageVector = Icons.Rounded.KeyboardArrowUp,
-                    contentDescription = null,
-                    tint = StageWorkspaceTokens.TextMuted,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
+            CompositionLocalProvider(LocalOrbisSurface provides null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .padding(horizontal = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(itemSpacing),
+                ) {
+                    // [AppIcon AppName ⌃] — tactile porcelain capsule (CAPSULE-OPTICAL-01)
+                    NeumorphSurface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(38.dp)
+                            .testTag("stage-bottom-app-pill"),
+                        shape = CircleShape,
+                        style = NeumorphStyle.Raised,
+                        shadowScale = 0.38f,
+                        onClick = onOpenFullLauncher,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(start = 8.dp, end = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        ) {
+                            StageAppIcon(
+                                appKey = appKey,
+                                appName = appName,
+                                iconPngBase64 = iconPngBase64,
+                                size = 22.dp,
+                            )
+                            Text(
+                                text = appName,
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = palette.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Icon(
+                                imageVector = Icons.Rounded.KeyboardArrowUp,
+                                contentDescription = null,
+                                tint = palette.muted,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
 
-            if (controlEnabled && hasSecondarySplit && onUnsnapSecondary != null) {
-                StageBarIconButton(
-                    icon = Icons.Rounded.KeyboardArrowDown,
-                    contentDescription = L10n.tr("退出分屏"),
-                    onClick = onUnsnapSecondary,
-                    modifier = Modifier.testTag("stage-bottom-unsnap"),
-                )
-            }
+                    if (controlEnabled && hasSecondarySplit && onUnsnapSecondary != null) {
+                        StageBarIconButton(
+                            icon = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = L10n.tr("退出分屏"),
+                            active = true,
+                            size = discSize,
+                            onClick = onUnsnapSecondary,
+                            modifier = Modifier.testTag("stage-bottom-unsnap"),
+                        )
+                    }
 
-            if (controlEnabled) {
-                StageBarIconButton(
-                    icon = OrbisSymbols.Menu,
-                    contentDescription = L10n.tr("应用菜单"),
-                    onClick = onOpenMenu,
-                    modifier = Modifier.testTag("stage-bottom-menu"),
-                )
-                StageBarIconButton(
-                    icon = OrbisSymbols.Keyboard,
-                    contentDescription = L10n.tr("键盘"),
-                    onClick = onToggleKeyboard,
-                    modifier = Modifier.testTag("stage-bottom-keyboard"),
-                )
-                StageBarIconButton(
-                    icon = Icons.Rounded.AttachFile,
-                    contentDescription = L10n.tr("输入图片或文件"),
-                    enabled = !fileInputBusy,
-                    onClick = onOpenFileInput,
-                    modifier = Modifier.testTag("stage-bottom-file-input"),
-                )
-                StageBarVoiceHoldButton(
-                    active = voiceActive,
-                    callbacks = voiceCallbacks,
-                    modifier = Modifier.testTag("stage-bottom-voice"),
-                )
-                if (virtualMicEnabled) {
-                    StageVirtualMicActiveButton(
-                        level = virtualMicLevel,
-                        onClick = onToggleVirtualMic,
-                        modifier = Modifier.testTag("stage-bottom-virtual-mic"),
+                    if (controlEnabled) {
+                        StageBarIconButton(
+                            icon = OrbisSymbols.Menu,
+                            contentDescription = L10n.tr("应用菜单"),
+                            active = menuOpen,
+                            size = discSize,
+                            onClick = onOpenMenu,
+                            modifier = Modifier.testTag("stage-bottom-menu"),
+                        )
+                        StageBarIconButton(
+                            icon = OrbisSymbols.Keyboard,
+                            contentDescription = L10n.tr("键盘"),
+                            active = keyboardOpen,
+                            size = discSize,
+                            onClick = onToggleKeyboard,
+                            modifier = Modifier.testTag("stage-bottom-keyboard"),
+                        )
+                        StageBarIconButton(
+                            icon = Icons.Rounded.AttachFile,
+                            contentDescription = L10n.tr("输入图片或文件"),
+                            enabled = !fileInputBusy,
+                            size = discSize,
+                            onClick = onOpenFileInput,
+                            modifier = Modifier.testTag("stage-bottom-file-input"),
+                        )
+                        StageBarVoiceHoldButton(
+                            active = voiceActive,
+                            size = discSize,
+                            callbacks = voiceCallbacks,
+                            modifier = Modifier.testTag("stage-bottom-voice"),
+                        )
+                        if (virtualMicEnabled) {
+                            StageVirtualMicActiveButton(
+                                level = virtualMicLevel,
+                                size = discSize,
+                                onClick = onToggleVirtualMic,
+                                modifier = Modifier.testTag("stage-bottom-virtual-mic"),
+                            )
+                        }
+                    }
+                    StageBarIconButton(
+                        icon = OrbisSymbols.MoreHoriz,
+                        contentDescription = L10n.tr("更多"),
+                        active = moreOpen,
+                        size = discSize,
+                        onClick = onOpenMore,
+                        modifier = Modifier.testTag("stage-bottom-more"),
                     )
                 }
             }
-            StageBarIconButton(
-                icon = OrbisSymbols.MoreHoriz,
-                contentDescription = L10n.tr("更多"),
-                onClick = onOpenMore,
-                modifier = Modifier.testTag("stage-bottom-more"),
-            )
         }
     }
 }
@@ -1556,6 +1799,8 @@ private fun StageLandscapeRightRail(
     iconPngBase64: String?,
     pointerMode: RemoteDesktopPointerMode,
     controlEnabled: Boolean,
+    menuOpen: Boolean = false,
+    moreOpen: Boolean = false,
     fileInputBusy: Boolean = false,
     voiceActive: Boolean = false,
     virtualMicEnabled: Boolean = false,
@@ -1572,83 +1817,104 @@ private fun StageLandscapeRightRail(
     onOpenMore: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Column(
+    OrbisFrostedFloaterSurface(
         modifier = modifier
-            .width(46.dp)
-            .clip(RoundedCornerShape(23.dp))
-            .background(StageWorkspaceTokens.GlassFill)
-            .border(0.85.dp, StageWorkspaceTokens.GlassBorder, RoundedCornerShape(23.dp))
-            .padding(vertical = 6.dp)
+            .width(48.dp)
             .testTag("stage-landscape-rail"),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+        shape = RoundedCornerShape(24.dp),
+        shadowScale = 0.85f,
     ) {
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .clip(CircleShape)
-                .clickable(role = Role.Button, onClick = onOpenLauncher)
-                .semantics { contentDescription = L10n.tr("应用与窗口") },
-            contentAlignment = Alignment.Center,
-        ) {
-            StageAppIcon(
-                appKey = appKey,
-                appName = appName,
-                iconPngBase64 = iconPngBase64,
-                size = 24.dp,
-            )
-        }
-        if (controlEnabled) {
-            StageBarIconButton(
-                icon = OrbisSymbols.Menu,
-                contentDescription = L10n.tr("应用菜单"),
-                onClick = onOpenMenu,
-            )
-            StageBarIconButton(
-                icon = OrbisSymbols.Keyboard,
-                contentDescription = L10n.tr("键盘"),
-                onClick = onToggleKeyboard,
-            )
-            StageBarIconButton(
-                icon = Icons.Rounded.AttachFile,
-                contentDescription = L10n.tr("输入图片或文件"),
-                enabled = !fileInputBusy,
-                onClick = onOpenFileInput,
-                modifier = Modifier.testTag("stage-rail-file-input"),
-            )
-            StageBarVoiceHoldButton(
-                active = voiceActive,
-                callbacks = voiceCallbacks,
-                modifier = Modifier.testTag("stage-rail-voice"),
-            )
-            if (virtualMicEnabled) {
-                StageVirtualMicActiveButton(
-                    level = virtualMicLevel,
-                    onClick = onToggleVirtualMic,
-                    modifier = Modifier.testTag("stage-rail-virtual-mic"),
+        CompositionLocalProvider(LocalOrbisSurface provides null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 7.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                NeumorphSurface(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .semantics { contentDescription = L10n.tr("应用与窗口") },
+                    shape = CircleShape,
+                    style = NeumorphStyle.Raised,
+                    shadowScale = 0.38f,
+                    onClick = onOpenLauncher,
+                ) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        StageAppIcon(
+                            appKey = appKey,
+                            appName = appName,
+                            iconPngBase64 = iconPngBase64,
+                            size = 22.dp,
+                        )
+                    }
+                }
+                if (controlEnabled) {
+                    StageBarIconButton(
+                        icon = OrbisSymbols.Menu,
+                        contentDescription = L10n.tr("应用菜单"),
+                        active = menuOpen,
+                        size = 34.dp,
+                        onClick = onOpenMenu,
+                    )
+                    StageBarIconButton(
+                        icon = OrbisSymbols.Keyboard,
+                        contentDescription = L10n.tr("键盘"),
+                        size = 34.dp,
+                        onClick = onToggleKeyboard,
+                    )
+                    StageBarIconButton(
+                        icon = Icons.Rounded.AttachFile,
+                        contentDescription = L10n.tr("输入图片或文件"),
+                        enabled = !fileInputBusy,
+                        size = 34.dp,
+                        onClick = onOpenFileInput,
+                        modifier = Modifier.testTag("stage-rail-file-input"),
+                    )
+                    StageBarVoiceHoldButton(
+                        active = voiceActive,
+                        size = 34.dp,
+                        callbacks = voiceCallbacks,
+                        modifier = Modifier.testTag("stage-rail-voice"),
+                    )
+                    if (virtualMicEnabled) {
+                        StageVirtualMicActiveButton(
+                            level = virtualMicLevel,
+                            size = 34.dp,
+                            onClick = onToggleVirtualMic,
+                            modifier = Modifier.testTag("stage-rail-virtual-mic"),
+                        )
+                    }
+                    StageBarIconButton(
+                        icon = if (pointerMode == RemoteDesktopPointerMode.DirectTouch) Icons.Rounded.TouchApp else Icons.Rounded.Mouse,
+                        contentDescription = if (pointerMode == RemoteDesktopPointerMode.DirectTouch) L10n.tr("直点触控") else L10n.tr("玻璃触控板"),
+                        active = pointerMode == RemoteDesktopPointerMode.Trackpad,
+                        size = 34.dp,
+                        onClick = onTogglePointerMode,
+                    )
+                    StageBarIconButton(
+                        icon = Icons.Rounded.ContentPaste,
+                        contentDescription = L10n.tr("剪贴板"),
+                        size = 34.dp,
+                        onClick = onOpenClipboard,
+                    )
+                }
+                StageBarIconButton(
+                    icon = Icons.Rounded.VisibilityOff,
+                    contentDescription = L10n.tr("隐藏"),
+                    size = 34.dp,
+                    onClick = onHideRail,
+                )
+                StageBarIconButton(
+                    icon = OrbisSymbols.MoreHoriz,
+                    contentDescription = L10n.tr("更多"),
+                    active = moreOpen,
+                    size = 34.dp,
+                    onClick = onOpenMore,
                 )
             }
-            StageBarIconButton(
-                icon = if (pointerMode == RemoteDesktopPointerMode.DirectTouch) Icons.Rounded.TouchApp else Icons.Rounded.Mouse,
-                contentDescription = if (pointerMode == RemoteDesktopPointerMode.DirectTouch) L10n.tr("直点触控") else L10n.tr("玻璃触控板"),
-                onClick = onTogglePointerMode,
-            )
-            StageBarIconButton(
-                icon = Icons.Rounded.ContentPaste,
-                contentDescription = L10n.tr("剪贴板"),
-                onClick = onOpenClipboard,
-            )
         }
-        StageBarIconButton(
-            icon = Icons.Rounded.VisibilityOff,
-            contentDescription = L10n.tr("隐藏"),
-            onClick = onHideRail,
-        )
-        StageBarIconButton(
-            icon = OrbisSymbols.MoreHoriz,
-            contentDescription = L10n.tr("更多"),
-            onClick = onOpenMore,
-        )
     }
 }
 
@@ -1656,86 +1922,109 @@ private fun StageLandscapeRightRail(
 private fun StageBarIconButton(
     icon: ImageVector,
     contentDescription: String,
+    active: Boolean = false,
     enabled: Boolean = true,
+    size: Dp = 36.dp,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Box(
+    val palette = LocalOrbisPalette.current
+    val tint = when {
+        !enabled -> palette.faint
+        active -> palette.accent
+        else -> palette.muted
+    }
+    NeumorphSurface(
         modifier = modifier
-            .size(36.dp)
-            .clip(CircleShape)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .semantics { this.contentDescription = contentDescription },
-        contentAlignment = Alignment.Center,
+            .size(size)
+            .semantics {
+                this.contentDescription = contentDescription
+                if (active) this.selected = true
+            },
+        shape = CircleShape,
+        style = if (active) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+        shadowScale = 0.38f,
+        enabled = enabled,
+        onClick = onClick,
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = StageWorkspaceTokens.TextPrimary.copy(alpha = if (enabled) 0.90f else 0.35f),
-            modifier = Modifier.size(18.dp),
-        )
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(17.dp),
+            )
+        }
     }
 }
 
 @Composable
 private fun StageVirtualMicActiveButton(
     level: Float,
+    size: Dp = 36.dp,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val fillAlpha = (0.24f + level.coerceIn(0f, 1f) * 0.34f).coerceIn(0.24f, 0.58f)
-    Box(
+    val palette = LocalOrbisPalette.current
+    val ringAlpha = (0.30f + level.coerceIn(0f, 1f) * 0.50f).coerceIn(0.30f, 0.80f)
+    NeumorphSurface(
         modifier = modifier
-            .size(36.dp)
-            .clip(CircleShape)
-            .background(Color(0xFF10B981).copy(alpha = fillAlpha))
-            .border(1.dp, Color(0xFF34D399).copy(alpha = 0.85f), CircleShape)
-            .clickable(role = Role.Button, onClick = onClick)
+            .size(size)
+            .border(1.25.dp, palette.success.copy(alpha = ringAlpha), CircleShape)
             .semantics {
                 this.contentDescription = L10n.tr("关闭电脑麦克风")
                 this.selected = true
             },
-        contentAlignment = Alignment.Center,
+        shape = CircleShape,
+        style = NeumorphStyle.Pressed,
+        shadowScale = 0.42f,
+        onClick = onClick,
     ) {
-        Icon(
-            imageVector = RemoteDesktopSymbols.VirtualMic,
-            contentDescription = null,
-            tint = Color(0xFF6EE7B7),
-            modifier = Modifier.size(18.dp),
-        )
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = RemoteDesktopSymbols.VirtualMic,
+                contentDescription = null,
+                tint = palette.success,
+                modifier = Modifier.size(17.dp),
+            )
+        }
     }
 }
 
 @Composable
 private fun StageBarVoiceHoldButton(
     active: Boolean,
+    size: Dp = 36.dp,
     callbacks: RemoteDesktopVoiceGestureCallbacks,
     modifier: Modifier = Modifier,
 ) {
-    Box(
+    val palette = LocalOrbisPalette.current
+    NeumorphSurface(
         modifier = modifier
-            .size(36.dp)
-            .clip(CircleShape)
-            .background(if (active) Color(0xFFE5484D) else Color.Transparent)
+            .size(size)
             .remoteDesktopVoiceGesture(callbacks)
             .semantics {
                 this.contentDescription = L10n.tr("按住语音输入")
                 if (active) this.selected = true
             },
-        contentAlignment = Alignment.Center,
+        shape = CircleShape,
+        style = if (active) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+        shadowScale = 0.38f,
     ) {
-        Icon(
-            imageVector = RemoteDesktopSymbols.VoiceMic,
-            contentDescription = null,
-            tint = if (active) Color.White else StageWorkspaceTokens.TextPrimary.copy(alpha = 0.90f),
-            modifier = Modifier.size(18.dp),
-        )
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = RemoteDesktopSymbols.VoiceMic,
+                contentDescription = null,
+                tint = if (active) palette.danger else palette.muted,
+                modifier = Modifier.size(17.dp),
+            )
+        }
     }
 }
 
 /**
- * Compact single-row modifier + arrow key bar floated directly above the live soft keyboard.
- * Modifiers support tap-arm (sticky once) and long-press-lock.
+ * Compact single-row sculpted porcelain keycap modifier + arrow bar floated directly above the live soft keyboard.
+ * Modifiers support tap-arm (sticky once, recessed + accent) and long-press-lock (deep recess + bottom accent bar).
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -1748,89 +2037,104 @@ private fun StageImeModifierBar(
     onHideKeyboard: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Row(
+    val palette = LocalOrbisPalette.current
+    Column(
         modifier = modifier
-            .height(44.dp)
-            .background(StageWorkspaceTokens.GlassFill)
-            .border(0.6.dp, StageWorkspaceTokens.GlassBorder)
-            .padding(horizontal = 6.dp)
+            .background(palette.material.base)
             .testTag("stage-ime-modifier-bar"),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .horizontalScroll(rememberScrollState()),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            StageKeyCap(label = "Esc", onClick = { onSendKey("Escape") })
-            StageKeyCap(label = "Tab", onClick = { onSendKey("Tab") })
-            StageModifierCap(
-                label = "Ctrl",
-                armed = RemoteDesktopModifier.Ctrl in stickyModifiers,
-                locked = RemoteDesktopModifier.Ctrl in lockedModifiers,
-                onTap = { onToggleModifier(RemoteDesktopModifier.Ctrl) },
-                onLongPress = { onLockModifier(RemoteDesktopModifier.Ctrl) },
-            )
-            StageModifierCap(
-                label = "Opt",
-                armed = RemoteDesktopModifier.Alt in stickyModifiers,
-                locked = RemoteDesktopModifier.Alt in lockedModifiers,
-                onTap = { onToggleModifier(RemoteDesktopModifier.Alt) },
-                onLongPress = { onLockModifier(RemoteDesktopModifier.Alt) },
-            )
-            StageModifierCap(
-                label = "Cmd",
-                armed = RemoteDesktopModifier.Meta in stickyModifiers,
-                locked = RemoteDesktopModifier.Meta in lockedModifiers,
-                onTap = { onToggleModifier(RemoteDesktopModifier.Meta) },
-                onLongPress = { onLockModifier(RemoteDesktopModifier.Meta) },
-            )
-            StageModifierCap(
-                label = "Shift",
-                armed = RemoteDesktopModifier.Shift in stickyModifiers,
-                locked = RemoteDesktopModifier.Shift in lockedModifiers,
-                onTap = { onToggleModifier(RemoteDesktopModifier.Shift) },
-                onLongPress = { onLockModifier(RemoteDesktopModifier.Shift) },
-            )
-            StageArrowCap(
-                icon = Icons.Rounded.KeyboardArrowLeft,
-                contentDescription = L10n.tr("左方向键"),
-                onClick = { onSendKey("ArrowLeft") },
-            )
-            StageArrowCap(
-                icon = Icons.Rounded.KeyboardArrowUp,
-                contentDescription = L10n.tr("上方向键"),
-                onClick = { onSendKey("ArrowUp") },
-            )
-            StageArrowCap(
-                icon = Icons.Rounded.KeyboardArrowDown,
-                contentDescription = L10n.tr("下方向键"),
-                onClick = { onSendKey("ArrowDown") },
-            )
-            StageArrowCap(
-                icon = Icons.Rounded.KeyboardArrowRight,
-                contentDescription = L10n.tr("右方向键"),
-                onClick = { onSendKey("ArrowRight") },
-            )
-        }
         Box(
-            modifier = Modifier
-                .size(34.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(StageWorkspaceTokens.KeyFill)
-                .clickable(role = Role.Button, onClick = onHideKeyboard)
-                .semantics { contentDescription = L10n.tr("隐藏键盘") },
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.KeyboardHide,
-                contentDescription = null,
-                tint = StageWorkspaceTokens.TextPrimary,
-                modifier = Modifier.size(18.dp),
-            )
+            Modifier
+                .fillMaxWidth()
+                .height(0.75.dp)
+                .background(palette.hairline),
+        )
+        CompositionLocalProvider(LocalOrbisSurface provides null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp)
+                    .padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    StageKeyCap(label = "Esc", onClick = { onSendKey("Escape") })
+                    StageKeyCap(label = "Tab", onClick = { onSendKey("Tab") })
+                    StageModifierCap(
+                        label = "Ctrl",
+                        armed = RemoteDesktopModifier.Ctrl in stickyModifiers,
+                        locked = RemoteDesktopModifier.Ctrl in lockedModifiers,
+                        onTap = { onToggleModifier(RemoteDesktopModifier.Ctrl) },
+                        onLongPress = { onLockModifier(RemoteDesktopModifier.Ctrl) },
+                    )
+                    StageModifierCap(
+                        label = "Opt",
+                        armed = RemoteDesktopModifier.Alt in stickyModifiers,
+                        locked = RemoteDesktopModifier.Alt in lockedModifiers,
+                        onTap = { onToggleModifier(RemoteDesktopModifier.Alt) },
+                        onLongPress = { onLockModifier(RemoteDesktopModifier.Alt) },
+                    )
+                    StageModifierCap(
+                        label = "Cmd",
+                        armed = RemoteDesktopModifier.Meta in stickyModifiers,
+                        locked = RemoteDesktopModifier.Meta in lockedModifiers,
+                        onTap = { onToggleModifier(RemoteDesktopModifier.Meta) },
+                        onLongPress = { onLockModifier(RemoteDesktopModifier.Meta) },
+                    )
+                    StageModifierCap(
+                        label = "Shift",
+                        armed = RemoteDesktopModifier.Shift in stickyModifiers,
+                        locked = RemoteDesktopModifier.Shift in lockedModifiers,
+                        onTap = { onToggleModifier(RemoteDesktopModifier.Shift) },
+                        onLongPress = { onLockModifier(RemoteDesktopModifier.Shift) },
+                    )
+                    StageArrowCap(
+                        icon = Icons.Rounded.KeyboardArrowLeft,
+                        contentDescription = L10n.tr("左方向键"),
+                        onClick = { onSendKey("ArrowLeft") },
+                    )
+                    StageArrowCap(
+                        icon = Icons.Rounded.KeyboardArrowUp,
+                        contentDescription = L10n.tr("上方向键"),
+                        onClick = { onSendKey("ArrowUp") },
+                    )
+                    StageArrowCap(
+                        icon = Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = L10n.tr("下方向键"),
+                        onClick = { onSendKey("ArrowDown") },
+                    )
+                    StageArrowCap(
+                        icon = Icons.Rounded.KeyboardArrowRight,
+                        contentDescription = L10n.tr("右方向键"),
+                        onClick = { onSendKey("ArrowRight") },
+                    )
+                }
+                NeumorphSurface(
+                    modifier = Modifier
+                        .size(width = 38.dp, height = 32.dp)
+                        .semantics { contentDescription = L10n.tr("隐藏键盘") },
+                    shape = RoundedCornerShape(8.dp),
+                    style = NeumorphStyle.Raised,
+                    shadowScale = 0.38f,
+                    onClick = onHideKeyboard,
+                ) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardHide,
+                            contentDescription = null,
+                            tint = palette.muted,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -1840,21 +2144,25 @@ private fun StageKeyCap(
     label: String,
     onClick: () -> Unit,
 ) {
-    Box(
-        modifier = Modifier
-            .height(32.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(StageWorkspaceTokens.KeyFill)
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 10.dp),
-        contentAlignment = Alignment.Center,
+    val palette = LocalOrbisPalette.current
+    NeumorphSurface(
+        modifier = Modifier.height(32.dp),
+        shape = RoundedCornerShape(8.dp),
+        style = NeumorphStyle.Raised,
+        shadowScale = 0.38f,
+        onClick = onClick,
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
-            color = StageWorkspaceTokens.TextPrimary,
-            maxLines = 1,
-        )
+        Box(
+            modifier = Modifier.padding(horizontal = 10.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                color = palette.ink,
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -1867,38 +2175,45 @@ private fun StageModifierCap(
     onTap: () -> Unit,
     onLongPress: () -> Unit,
 ) {
-    val bg = when {
-        locked -> StageWorkspaceTokens.KeyLockedFill
-        armed -> StageWorkspaceTokens.KeyArmedFill
-        else -> StageWorkspaceTokens.KeyFill
-    }
-    Box(
+    val palette = LocalOrbisPalette.current
+    val engaged = armed || locked
+    NeumorphSurface(
         modifier = Modifier
             .height(32.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(bg)
-            .then(
-                if (locked) Modifier.border(1.dp, Color.White.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
-                else Modifier,
-            )
-            .combinedClickable(
-                role = Role.Button,
-                onClick = onTap,
-                onLongClick = onLongPress,
-            )
-            .semantics { selected = armed || locked }
-            .padding(horizontal = 10.dp),
-        contentAlignment = Alignment.Center,
+            .semantics { selected = engaged },
+        shape = RoundedCornerShape(8.dp),
+        style = if (engaged) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+        shadowScale = if (locked) 0.58f else 0.40f,
+        onClick = onTap,
+        onLongClick = onLongPress,
     ) {
-        Text(
-            text = if (locked) "$label·" else label,
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontSize = 11.5.sp,
-                fontWeight = if (armed || locked) FontWeight.SemiBold else FontWeight.Medium,
-            ),
-            color = StageWorkspaceTokens.TextPrimary,
-            maxLines = 1,
-        )
+        Box(
+            modifier = Modifier
+                .fillMaxHeight()
+                .padding(horizontal = 10.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 12.sp,
+                    fontWeight = if (engaged) FontWeight.SemiBold else FontWeight.Medium,
+                ),
+                color = if (engaged) palette.accent else palette.ink,
+                maxLines = 1,
+            )
+            if (locked) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 2.5.dp)
+                        .width(14.dp)
+                        .height(2.5.dp)
+                        .clip(CircleShape)
+                        .background(palette.accent),
+                )
+            }
+        }
     }
 }
 
@@ -1908,28 +2223,31 @@ private fun StageArrowCap(
     contentDescription: String,
     onClick: () -> Unit,
 ) {
-    Box(
+    val palette = LocalOrbisPalette.current
+    NeumorphSurface(
         modifier = Modifier
             .size(32.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(StageWorkspaceTokens.KeyFill)
-            .clickable(role = Role.Button, onClick = onClick)
             .semantics { this.contentDescription = contentDescription },
-        contentAlignment = Alignment.Center,
+        shape = RoundedCornerShape(8.dp),
+        style = NeumorphStyle.Raised,
+        shadowScale = 0.38f,
+        onClick = onClick,
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = StageWorkspaceTokens.TextPrimary,
-            modifier = Modifier.size(18.dp),
-        )
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = palette.ink,
+                modifier = Modifier.size(18.dp),
+            )
+        }
     }
 }
 
 /**
- * Minimal Stage More sheet strictly limited to ADR-0139 §6 controls:
- * Display mode, Pointer mode, Audio toggle, Quality preset, Clipboard, and Disconnect.
+ * Porcelain Stage More sheet (ADR-0139 §6 / ADR-0109 mechanical bolt latch switches / VITALITY-02).
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun StageMoreSheet(
     ui: RemoteDesktopUiState,
@@ -1946,6 +2264,8 @@ private fun StageMoreSheet(
     onDisconnect: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val palette = LocalOrbisPalette.current
+    val dark = LocalOrbisDarkTheme.current
     val density = LocalDensity.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
@@ -1990,8 +2310,10 @@ private fun StageMoreSheet(
     )
 
     val dragProgress = (dragOffsetY.value.coerceAtLeast(0f) / (dismissThresholdPx * 3.2f)).coerceIn(0f, 1f)
-    val scrimAlpha = (0.54f * enterProgress.value * (1f - dragProgress * 0.75f)).coerceIn(0f, 0.54f)
+    val scrimAlpha = (0.36f * enterProgress.value * (1f - dragProgress * 0.75f)).coerceIn(0f, 0.36f)
     val slideDistancePx = with(density) { 360.dp.toPx() }
+    val sheetShape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)
+    val cardShape = RoundedCornerShape(18.dp)
 
     Box(
         modifier = Modifier
@@ -2002,7 +2324,7 @@ private fun StageMoreSheet(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer { alpha = scrimAlpha }
-                .background(Color.Black)
+                .background(palette.material.scrim)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -2023,12 +2345,17 @@ private fun StageMoreSheet(
                     translationY = entranceY + dragY
                     alpha = enterProgress.value
                 }
-                .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
-                .background(Color(0xF7111319))
+                .clip(sheetShape)
+                .background(palette.material.base)
                 .border(
-                    width = 0.8.dp,
-                    color = StageWorkspaceTokens.GlassBorder,
-                    shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                    width = 0.85.dp,
+                    brush = Brush.verticalGradient(
+                        listOf(
+                            palette.material.lightShadow.copy(alpha = if (dark) 0.38f else 0.78f),
+                            palette.hairline.copy(alpha = 0.35f),
+                        ),
+                    ),
+                    shape = sheetShape,
                 )
                 .pointerInput(Unit) {
                     val velocityTracker = VelocityTracker()
@@ -2084,214 +2411,213 @@ private fun StageMoreSheet(
                     onClick = {},
                 )
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Box(
-                modifier = Modifier
-                    .align(Alignment.CenterHorizontally)
-                    .width(handleWidth)
-                    .height(4.5.dp)
-                    .clip(CircleShape)
-                    .background(
-                        if (isDragging) Color.White.copy(alpha = 0.88f) else StageWorkspaceTokens.Handle,
-                    ),
-            )
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.Center,
+            ) {
+                StageRecessedGrip(
+                    width = handleWidth,
+                    height = 5.dp,
+                    emphasized = crossedDismiss,
+                )
+            }
 
-            // 1. Display mode
+            // 1. Display mode (VITALITY-02 sliding recess)
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     text = L10n.tr("显示模式"),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = StageWorkspaceTokens.TextMuted,
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = palette.muted,
+                    modifier = Modifier.padding(horizontal = 4.dp),
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    StageSegmentChip(
-                        label = L10n.tr("一窗一屏"),
-                        selected = ui.stageMode == RemoteDesktopStageMode.Stage,
-                        onClick = { onSelectDisplayMode(RemoteDesktopStageMode.Stage) },
-                        modifier = Modifier.weight(1f).testTag("stage-mode-single"),
-                    )
-                    StageSegmentChip(
-                        label = L10n.tr("完整桌面"),
-                        selected = ui.stageMode == RemoteDesktopStageMode.Desktop,
-                        onClick = { onSelectDisplayMode(RemoteDesktopStageMode.Desktop) },
-                        modifier = Modifier.weight(1f).testTag("stage-mode-desktop"),
-                    )
-                }
+                StageSlidingSegmentedBar(
+                    options = listOf(
+                        StageSegmentOption(RemoteDesktopStageMode.Stage, L10n.tr("一窗一屏"), testTag = "stage-mode-single"),
+                        StageSegmentOption(RemoteDesktopStageMode.Desktop, L10n.tr("完整桌面"), testTag = "stage-mode-desktop"),
+                    ),
+                    selectedValue = ui.stageMode,
+                    onSelect = onSelectDisplayMode,
+                )
             }
 
             // 2. Pointer mode
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                StageSegmentChip(
-                    label = L10n.tr("直点触控"),
-                    selected = ui.pointerMode == RemoteDesktopPointerMode.DirectTouch,
-                    onClick = { onSelectPointerMode(RemoteDesktopPointerMode.DirectTouch) },
-                    modifier = Modifier.weight(1f),
-                )
-                StageSegmentChip(
-                    label = L10n.tr("玻璃触控板"),
-                    selected = ui.pointerMode == RemoteDesktopPointerMode.Trackpad,
-                    onClick = { onSelectPointerMode(RemoteDesktopPointerMode.Trackpad) },
-                    modifier = Modifier.weight(1f),
-                )
-            }
+            StageSlidingSegmentedBar(
+                options = listOf(
+                    StageSegmentOption(RemoteDesktopPointerMode.DirectTouch, L10n.tr("直点触控")),
+                    StageSegmentOption(RemoteDesktopPointerMode.Trackpad, L10n.tr("玻璃触控板")),
+                ),
+                selectedValue = ui.pointerMode,
+                onSelect = onSelectPointerMode,
+            )
 
             // 3. Quality preset
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                StageSegmentChip(
-                    label = L10n.tr("自动"),
-                    selected = ui.quality == RemoteDesktopQualityPreset.Auto,
-                    onClick = { onSelectQuality(RemoteDesktopQualityPreset.Auto) },
-                    modifier = Modifier.weight(1f),
-                )
-                StageSegmentChip(
-                    label = L10n.tr("清晰"),
-                    selected = ui.quality == RemoteDesktopQualityPreset.Sharp,
-                    onClick = { onSelectQuality(RemoteDesktopQualityPreset.Sharp) },
-                    modifier = Modifier.weight(1f),
-                )
-                StageSegmentChip(
-                    label = L10n.tr("流畅"),
-                    selected = ui.quality == RemoteDesktopQualityPreset.Fluency,
-                    onClick = { onSelectQuality(RemoteDesktopQualityPreset.Fluency) },
-                    modifier = Modifier.weight(1f),
-                )
-            }
+            StageSlidingSegmentedBar(
+                options = listOf(
+                    StageSegmentOption(RemoteDesktopQualityPreset.Auto, L10n.tr("自动")),
+                    StageSegmentOption(RemoteDesktopQualityPreset.Sharp, L10n.tr("清晰")),
+                    StageSegmentOption(RemoteDesktopQualityPreset.Fluency, L10n.tr("流畅")),
+                ),
+                selectedValue = ui.quality,
+                onSelect = onSelectQuality,
+            )
 
-            // 3b. Mac physical screen privacy black curtain toggle
-            if (ui.isStageModeActive) {
+            // 4. Grouped mechanical bolt latch switches (ADR-0109) in flat surface-lift card
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(cardShape)
+                    .background(palette.material.lift)
+                    .border(0.65.dp, palette.hairline.copy(alpha = 0.65f), cardShape),
+            ) {
+                // Computer Audio
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.White.copy(alpha = 0.08f))
-                        .clickable { onTogglePrivacyCover(!ui.stagePrivacyCover) }
-                        .padding(horizontal = 14.dp, vertical = 8.dp)
-                        .testTag("stage-privacy-cover-toggle"),
+                        .clickable { onToggleAudio() }
+                        .padding(horizontal = 14.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.VisibilityOff,
+                        imageVector = if (ui.audioEnabled) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
                         contentDescription = null,
-                        tint = StageWorkspaceTokens.TextPrimary.copy(alpha = 0.88f),
-                        modifier = Modifier.size(18.dp),
+                        tint = if (ui.audioEnabled) palette.accent else palette.muted,
+                        modifier = Modifier.size(19.dp),
                     )
                     Text(
-                        text = L10n.tr("物理屏隐私黑屏"),
+                        text = if (ui.audioEnabled) L10n.tr("声音开") else L10n.tr("静音"),
                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                        color = StageWorkspaceTokens.TextPrimary,
+                        color = palette.ink,
                         modifier = Modifier.weight(1f),
                     )
-                    Switch(
-                        checked = ui.stagePrivacyCover,
-                        onCheckedChange = onTogglePrivacyCover,
+                    NeumorphSwitch(
+                        checked = ui.audioEnabled,
+                        onCheckedChange = { onToggleAudio() },
                     )
                 }
-            }
 
-            // 3c. Phone as PC Virtual Microphone toggle
-            if (ui.controlEnabled || ui.micEnabled) {
-                val micSupported = ui.hostState?.micSupported != false
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(
-                            if (ui.micEnabled) Color(0xFF10B981).copy(alpha = 0.16f)
-                            else Color.White.copy(alpha = 0.08f),
-                        )
-                        .then(
-                            if (ui.micEnabled) {
-                                Modifier.border(0.85.dp, Color(0xFF34D399).copy(alpha = 0.55f), RoundedCornerShape(12.dp))
-                            } else {
-                                Modifier
-                            },
-                        )
-                        .clickable { onToggleVirtualMic() }
-                        .padding(horizontal = 14.dp, vertical = 8.dp)
-                        .testTag("stage-virtual-mic-toggle"),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Icon(
-                        imageVector = RemoteDesktopSymbols.VirtualMic,
-                        contentDescription = null,
-                        tint = if (ui.micEnabled) Color(0xFF6EE7B7) else StageWorkspaceTokens.TextPrimary.copy(alpha = 0.88f),
-                        modifier = Modifier.size(18.dp),
+                // Physical screen privacy black curtain
+                if (ui.isStageModeActive) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp)
+                            .height(0.65.dp)
+                            .background(palette.hairline.copy(alpha = 0.65f)),
                     )
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(1.dp),
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onTogglePrivacyCover(!ui.stagePrivacyCover) }
+                            .padding(horizontal = 14.dp, vertical = 4.dp)
+                            .testTag("stage-privacy-cover-toggle"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Text(
-                            text = L10n.tr("手机作为电脑麦克风"),
-                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                            color = StageWorkspaceTokens.TextPrimary,
+                        Icon(
+                            imageVector = Icons.Rounded.VisibilityOff,
+                            contentDescription = null,
+                            tint = if (ui.stagePrivacyCover) palette.accent else palette.muted,
+                            modifier = Modifier.size(19.dp),
                         )
-                        val sub = when {
-                            !micSupported ->
-                                if (ui.hostState?.platform == "darwin") L10n.tr("未检测到虚拟麦克风（推荐 BlackHole 2ch）")
-                                else L10n.tr("未检测到虚拟声卡（推荐 VB-Cable）")
-                            ui.micEnabled && !ui.micDeviceName.isNullOrBlank() ->
-                                L10n.tr("正在实时传声至 {0}", ui.micDeviceName.orEmpty())
-                            !ui.micDeviceName.isNullOrBlank() ->
-                                ui.micDeviceName.orEmpty()
-                            else ->
-                                L10n.tr("电脑微信、会议、浏览器可直接收音")
-                        }
                         Text(
-                            text = sub,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (ui.micEnabled) Color(0xFF6EE7B7) else StageWorkspaceTokens.TextMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            text = L10n.tr("物理屏隐私黑屏"),
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            color = palette.ink,
+                            modifier = Modifier.weight(1f),
+                        )
+                        NeumorphSwitch(
+                            checked = ui.stagePrivacyCover,
+                            onCheckedChange = onTogglePrivacyCover,
                         )
                     }
-                    Switch(
-                        checked = ui.micEnabled,
-                        onCheckedChange = { onToggleVirtualMic() },
+                }
+
+                // Phone as PC Virtual Microphone
+                if (ui.controlEnabled || ui.micEnabled) {
+                    val micSupported = ui.hostState?.micSupported != false
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp)
+                            .height(0.65.dp)
+                            .background(palette.hairline.copy(alpha = 0.65f)),
                     )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onToggleVirtualMic() }
+                            .padding(horizontal = 14.dp, vertical = 6.dp)
+                            .testTag("stage-virtual-mic-toggle"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Icon(
+                            imageVector = RemoteDesktopSymbols.VirtualMic,
+                            contentDescription = null,
+                            tint = if (ui.micEnabled) palette.success else palette.muted,
+                            modifier = Modifier.size(19.dp),
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(1.dp),
+                        ) {
+                            Text(
+                                text = L10n.tr("手机作为电脑麦克风"),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                color = palette.ink,
+                            )
+                            val sub = when {
+                                !micSupported ->
+                                    if (ui.hostState?.platform == "darwin") L10n.tr("未检测到虚拟麦克风（推荐 BlackHole 2ch）")
+                                    else L10n.tr("未检测到虚拟声卡（推荐 VB-Cable）")
+                                ui.micEnabled && !ui.micDeviceName.isNullOrBlank() ->
+                                    L10n.tr("正在实时传声至 {0}", ui.micDeviceName.orEmpty())
+                                !ui.micDeviceName.isNullOrBlank() ->
+                                    ui.micDeviceName.orEmpty()
+                                else ->
+                                    L10n.tr("电脑微信、会议、浏览器可直接收音")
+                            }
+                            Text(
+                                text = sub,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (ui.micEnabled) palette.success else palette.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        NeumorphSwitch(
+                            checked = ui.micEnabled,
+                            onCheckedChange = { onToggleVirtualMic() },
+                            tint = if (ui.micEnabled) palette.success else palette.accent,
+                        )
+                    }
                 }
             }
 
+            // 5. Action rows (Exit split / Clipboard / Switch to Chat)
             if (onUnsnapSecondary != null) {
-                Row(
+                StageActionTile(
+                    icon = Icons.Rounded.KeyboardArrowDown,
+                    label = L10n.tr("退出分屏"),
+                    onClick = onUnsnapSecondary,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.White.copy(alpha = 0.10f))
-                        .clickable(role = Role.Button, onClick = onUnsnapSecondary)
-                        .padding(horizontal = 14.dp, vertical = 10.dp)
                         .testTag("stage-more-unsnap"),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                ) {
-                    Text(
-                        text = L10n.tr("退出分屏"),
-                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = StageWorkspaceTokens.TextPrimary,
-                    )
-                }
+                )
             }
 
-            // 4. Audio + Clipboard + Disconnect row
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                StageActionTile(
-                    icon = if (ui.audioEnabled) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
-                    label = if (ui.audioEnabled) L10n.tr("声音开") else L10n.tr("静音"),
-                    active = ui.audioEnabled,
-                    onClick = onToggleAudio,
-                    modifier = Modifier.weight(1f),
-                )
                 StageActionTile(
                     icon = Icons.Rounded.ContentPaste,
                     label = L10n.tr("剪贴板"),
-                    active = false,
                     onClick = onOpenClipboard,
                     onLongClick = onQuickPasteClipboard,
                     modifier = Modifier.weight(1f),
@@ -2300,53 +2626,47 @@ private fun StageMoreSheet(
                     StageActionTile(
                         icon = OrbisSymbols.ChatBubble,
                         label = L10n.tr("切到对话"),
-                        active = false,
                         onClick = onSwitchToChat,
-                        modifier = Modifier.weight(1f).testTag("stage-more-chat"),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("stage-more-chat"),
                     )
                 }
-                StageActionTile(
-                    icon = Icons.Rounded.PowerSettingsNew,
-                    label = L10n.tr("断开"),
-                    active = false,
-                    destructive = true,
+            }
+
+            // 6. Disconnect — color on ink only, porcelain surface preserved
+            CompositionLocalProvider(LocalOrbisSurface provides null) {
+                NeumorphSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("stage-disconnect"),
+                    shape = RoundedCornerShape(16.dp),
+                    style = NeumorphStyle.Raised,
+                    shadowScale = 0.55f,
                     onClick = onDisconnect,
-                    modifier = Modifier.weight(1f).testTag("stage-disconnect"),
-                )
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PowerSettingsNew,
+                            contentDescription = null,
+                            tint = palette.danger,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = L10n.tr("断开"),
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = palette.danger,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
         }
-    }
-}
-
-@Composable
-private fun StageSegmentChip(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Box(
-        modifier = modifier
-            .height(40.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(if (selected) Color.White.copy(alpha = 0.20f) else Color.White.copy(alpha = 0.07f))
-            .border(
-                width = if (selected) 1.dp else 0.7.dp,
-                color = if (selected) Color.White.copy(alpha = 0.50f) else StageWorkspaceTokens.GlassBorder,
-                shape = RoundedCornerShape(12.dp),
-            )
-            .clickable(role = Role.Button, onClick = onClick)
-            .semantics { this.selected = selected },
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium.copy(
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            ),
-            color = StageWorkspaceTokens.TextPrimary,
-            maxLines = 1,
-        )
     }
 }
 
@@ -2355,42 +2675,37 @@ private fun StageSegmentChip(
 private fun StageActionTile(
     icon: ImageVector,
     label: String,
-    active: Boolean,
-    destructive: Boolean = false,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val bg = when {
-        destructive -> Color(0x33EF4444)
-        active -> Color.White.copy(alpha = 0.18f)
-        else -> Color.White.copy(alpha = 0.08f)
-    }
-    val fg = if (destructive) Color(0xFFFCA5A5) else StageWorkspaceTokens.TextPrimary
+    val palette = LocalOrbisPalette.current
+    val shape = RoundedCornerShape(14.dp)
     Row(
         modifier = modifier
-            .height(42.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(bg)
+            .height(44.dp)
+            .clip(shape)
+            .background(palette.material.lift)
+            .border(0.65.dp, palette.hairline.copy(alpha = 0.65f), shape)
             .combinedClickable(
                 role = Role.Button,
                 onClick = onClick,
                 onLongClick = onLongClick,
             )
-            .padding(horizontal = 8.dp),
+            .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
     ) {
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = fg,
-            modifier = Modifier.size(16.dp),
+            tint = palette.muted,
+            modifier = Modifier.size(17.dp),
         )
         Text(
             text = label,
-            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-            color = fg,
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+            color = palette.ink,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -2405,6 +2720,8 @@ private fun StageAppMenuSheet(
     onInvokeItem: (StageMenuItemUi) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val palette = LocalOrbisPalette.current
+    val dark = LocalOrbisDarkTheme.current
     val density = LocalDensity.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
@@ -2451,6 +2768,24 @@ private fun StageAppMenuSheet(
             val key = activeParentPath?.joinToString(".")
             if (key != null) ui.stageMenu.childrenByPathKey[key].orEmpty() else emptyList()
         }
+    }
+    val groupedSections = remember(displayedItems) {
+        val sections = mutableListOf<List<StageMenuItemUi>>()
+        val current = mutableListOf<StageMenuItemUi>()
+        for (item in displayedItems) {
+            if (item.isSeparator) {
+                if (current.isNotEmpty()) {
+                    sections.add(current.toList())
+                    current.clear()
+                }
+            } else {
+                current.add(item)
+            }
+        }
+        if (current.isNotEmpty()) {
+            sections.add(current.toList())
+        }
+        sections
     }
 
     LaunchedEffect(activeRootPath) {
@@ -2625,13 +2960,14 @@ private fun StageAppMenuSheet(
             label = "menuSheetHandleWidth",
         )
         val dragFade = (dragDismissOffsetY.value / (dismissThresholdPx * 3.0f)).coerceIn(0f, 1f)
-        val scrimAlpha = (0.54f * enterProgress.value * (1f - dragFade * 0.75f)).coerceIn(0f, 0.54f)
+        val scrimAlpha = (0.36f * enterProgress.value * (1f - dragFade * 0.75f)).coerceIn(0f, 0.36f)
+        val sheetShape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer { alpha = scrimAlpha }
-                .background(Color.Black)
+                .background(palette.material.scrim)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -2649,12 +2985,17 @@ private fun StageAppMenuSheet(
                     translationY = entranceY + dragDismissOffsetY.value
                     alpha = enterProgress.value
                 }
-                .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
-                .background(Color(0xF7111319))
+                .clip(sheetShape)
+                .background(palette.material.base)
                 .border(
-                    width = 0.8.dp,
-                    color = StageWorkspaceTokens.GlassBorder,
-                    shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                    width = 0.85.dp,
+                    brush = Brush.verticalGradient(
+                        listOf(
+                            palette.material.lightShadow.copy(alpha = if (dark) 0.38f else 0.78f),
+                            palette.hairline.copy(alpha = 0.35f),
+                        ),
+                    ),
+                    shape = sheetShape,
                 )
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
@@ -2662,8 +3003,8 @@ private fun StageAppMenuSheet(
                     onClick = {},
                 )
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(horizontal = 18.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Box(
                 modifier = Modifier
@@ -2679,22 +3020,20 @@ private fun StageAppMenuSheet(
                     .padding(vertical = 4.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Box(
-                    modifier = Modifier
-                        .width(handleWidth)
-                        .height(4.5.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (isDragging) Color.White.copy(alpha = 0.88f) else StageWorkspaceTokens.Handle,
-                        ),
+                StageRecessedGrip(
+                    width = handleWidth,
+                    height = 5.dp,
+                    emphasized = detentNotch != 0,
                 )
             }
 
-            // Header
+            // Header: App icon + App name + surface-lift badge (no dot separator per Orbis copy rule)
             Row(
-                modifier = Modifier.then(headerDragModifier),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(headerDragModifier),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 StageAppIcon(
                     appKey = ui.activeStageAppId,
@@ -2703,224 +3042,264 @@ private fun StageAppMenuSheet(
                     size = 24.dp,
                 )
                 Text(
-                    text = (ui.activeStageAppName ?: L10n.tr("应用与窗口")) + " · " + L10n.tr("应用菜单"),
+                    text = ui.activeStageAppName ?: L10n.tr("应用与窗口"),
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = StageWorkspaceTokens.TextPrimary,
+                    color = palette.ink,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
                 )
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(palette.material.lift)
+                        .border(0.6.dp, palette.hairline.copy(alpha = 0.6f), CircleShape)
+                        .padding(horizontal = 9.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = L10n.tr("应用菜单"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.muted,
+                        maxLines = 1,
+                    )
+                }
+                Spacer(Modifier.weight(1f))
                 if (ui.stageMenu.loading) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(15.dp),
-                        strokeWidth = 2.dp,
-                        color = Color.White.copy(alpha = 0.75f),
-                    )
+                    NeumorphStatusDot(tint = palette.accent, pulsing = true)
                 }
             }
 
-            // Search box
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(38.dp)
-                    .clip(RoundedCornerShape(11.dp))
-                    .background(Color.White.copy(alpha = 0.09f))
-                    .padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(
-                    imageVector = OrbisSymbols.Search,
-                    contentDescription = null,
-                    tint = Color.White.copy(alpha = 0.50f),
-                    modifier = Modifier.size(15.dp),
-                )
-                Box(modifier = Modifier.weight(1f)) {
-                    if (searchQuery.isEmpty()) {
-                        Text(
-                            text = L10n.tr("搜索菜单命令"),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color.White.copy(alpha = 0.45f),
-                        )
-                    }
-                    BasicTextField(
-                        value = searchQuery,
-                        onValueChange = { next ->
-                            searchQuery = next
-                            val q = next.trim()
-                            if (q.isNotEmpty()) {
-                                onSearchQuery(q)
-                            }
-                        },
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodySmall.copy(color = Color.White),
-                        cursorBrush = SolidColor(Color.White),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                if (searchQuery.isNotEmpty()) {
-                    Icon(
-                        imageVector = OrbisSymbols.Close,
-                        contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.50f),
-                        modifier = Modifier
-                            .size(16.dp)
-                            .clickable { searchQuery = "" },
-                    )
-                }
-            }
-
-            // Top-level menu pills & drill-back button
-            if (trimmedQuery.isEmpty()) {
-                if (ui.stageMenu.topItems.isNotEmpty()) {
+            // Recessed porcelain search well
+            CompositionLocalProvider(LocalOrbisSurface provides null) {
+                NeumorphSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(42.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    style = NeumorphStyle.Pressed,
+                    shadowScale = 0.58f,
+                ) {
                     Row(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            .fillMaxSize()
+                            .padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        ui.stageMenu.topItems.forEach { root ->
-                            val selected = activeRootPath == root.menuPath
-                            Box(
+                        Icon(
+                            imageVector = OrbisSymbols.Search,
+                            contentDescription = null,
+                            tint = palette.muted,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Box(modifier = Modifier.weight(1f)) {
+                            if (searchQuery.isEmpty()) {
+                                Text(
+                                    text = L10n.tr("搜索菜单命令"),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.muted.copy(alpha = 0.78f),
+                                )
+                            }
+                            BasicTextField(
+                                value = searchQuery,
+                                onValueChange = { next ->
+                                    searchQuery = next
+                                    val q = next.trim()
+                                    if (q.isNotEmpty()) {
+                                        onSearchQuery(q)
+                                    }
+                                },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(color = palette.ink),
+                                cursorBrush = SolidColor(palette.accent),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        if (searchQuery.isNotEmpty()) {
+                            Icon(
+                                imageVector = OrbisSymbols.Close,
+                                contentDescription = null,
+                                tint = palette.muted,
                                 modifier = Modifier
-                                    .height(32.dp)
-                                    .clip(CircleShape)
-                                    .background(if (selected) Color.White else Color.White.copy(alpha = 0.09f))
-                                    .clickable {
+                                    .size(16.dp)
+                                    .clickable { searchQuery = "" },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Top-level porcelain menu pills & drill-back breadcrumb pill
+            if (trimmedQuery.isEmpty()) {
+                if (ui.stageMenu.topItems.isNotEmpty()) {
+                    CompositionLocalProvider(LocalOrbisSurface provides null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(vertical = 3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            ui.stageMenu.topItems.forEach { root ->
+                                val selected = activeRootPath == root.menuPath
+                                NeumorphSurface(
+                                    modifier = Modifier.height(34.dp),
+                                    shape = CircleShape,
+                                    style = if (selected) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                                    shadowScale = 0.40f,
+                                    onClick = {
                                         selectedRootPath = root.menuPath
                                         drillStack = emptyList()
                                         if (!ui.stageMenu.childrenByPathKey.containsKey(root.pathKey)) {
                                             onRequestSubmenu(root.menuPath)
                                         }
+                                    },
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(horizontal = 13.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = root.title,
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                            ),
+                                            color = if (selected) palette.accent else palette.ink,
+                                        )
                                     }
-                                    .padding(horizontal = 12.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = root.title,
-                                    style = MaterialTheme.typography.labelMedium.copy(
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    ),
-                                    color = if (selected) Color.Black else Color.White.copy(alpha = 0.88f),
-                                )
+                                }
                             }
                         }
                     }
                 }
                 if (drillStack.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.09f))
-                            .clickable { drillStack = drillStack.dropLast(1) }
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Icon(
-                            imageVector = OrbisSymbols.ArrowBack,
-                            contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.85f),
-                            modifier = Modifier.size(13.dp),
-                        )
-                        Text(
-                            text = drillStack.last().first,
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = Color.White.copy(alpha = 0.85f),
-                        )
+                    CompositionLocalProvider(LocalOrbisSurface provides null) {
+                        NeumorphSurface(
+                            shape = CircleShape,
+                            style = NeumorphStyle.Raised,
+                            shadowScale = 0.38f,
+                            onClick = { drillStack = drillStack.dropLast(1) },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = OrbisSymbols.ArrowBack,
+                                    contentDescription = null,
+                                    tint = palette.accent,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = drillStack.last().first,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = palette.accent,
+                                )
+                            }
+                        }
                     }
                 }
             }
 
-            // Items list
+            // Grouped flat surface-lift menu cards
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
                     .nestedScroll(menuNestedScroll)
                     .verticalScroll(listScrollState),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (displayedItems.isEmpty() && !ui.stageMenu.loading) {
+                if (groupedSections.isEmpty() && !ui.stageMenu.loading) {
                     Text(
                         text = if (trimmedQuery.isEmpty()) L10n.tr("当前应用暂无可用菜单") else L10n.tr("未找到匹配的菜单项"),
                         style = MaterialTheme.typography.bodySmall,
-                        color = Color.White.copy(alpha = 0.50f),
+                        color = palette.muted,
                         modifier = Modifier
                             .align(Alignment.CenterHorizontally)
                             .padding(vertical = 28.dp),
                     )
                 } else {
-                    displayedItems.forEach { item ->
-                        if (item.isSeparator) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                                    .height(0.7.dp)
-                                    .background(Color.White.copy(alpha = 0.10f)),
-                            )
-                        } else {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(Color.White.copy(alpha = 0.05f))
-                                    .clickable(enabled = item.enabled) {
-                                        if (item.hasSubmenu) {
-                                            drillStack = drillStack + (item.title to item.menuPath)
-                                            if (!ui.stageMenu.childrenByPathKey.containsKey(item.pathKey)) {
-                                                onRequestSubmenu(item.menuPath)
+                    val groupShape = RoundedCornerShape(16.dp)
+                    groupedSections.forEach { section ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(groupShape)
+                                .background(palette.material.lift)
+                                .border(0.6.dp, palette.hairline.copy(alpha = 0.65f), groupShape),
+                        ) {
+                            section.forEachIndexed { idx, item ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable(enabled = item.enabled) {
+                                            if (item.hasSubmenu) {
+                                                drillStack = drillStack + (item.title to item.menuPath)
+                                                if (!ui.stageMenu.childrenByPathKey.containsKey(item.pathKey)) {
+                                                    onRequestSubmenu(item.menuPath)
+                                                }
+                                            } else {
+                                                onInvokeItem(item)
                                             }
-                                        } else {
-                                            onInvokeItem(item)
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Box(modifier = Modifier.width(14.dp), contentAlignment = Alignment.Center) {
+                                        if (item.checked) {
+                                            Icon(
+                                                imageVector = OrbisSymbols.Check,
+                                                contentDescription = null,
+                                                tint = palette.accent,
+                                                modifier = Modifier.size(13.dp),
+                                            )
                                         }
                                     }
-                                    .padding(horizontal = 10.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Box(modifier = Modifier.width(14.dp), contentAlignment = Alignment.Center) {
-                                    if (item.checked) {
-                                        Icon(
-                                            imageVector = OrbisSymbols.Check,
-                                            contentDescription = null,
-                                            tint = Color.White,
-                                            modifier = Modifier.size(13.dp),
-                                        )
-                                    }
-                                }
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = item.title,
-                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                                        color = Color.White.copy(alpha = if (item.enabled) 0.94f else 0.35f),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    if (trimmedQuery.isNotEmpty() && !item.breadcrumb.isNullOrBlank()) {
+                                    Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = item.breadcrumb,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = Color.White.copy(alpha = 0.45f),
+                                            text = item.title,
+                                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                            color = if (item.enabled) palette.ink else palette.faint,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
+                                        if (trimmedQuery.isNotEmpty() && !item.breadcrumb.isNullOrBlank()) {
+                                            Text(
+                                                text = item.breadcrumb,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = palette.muted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    if (item.hasSubmenu) {
+                                        Icon(
+                                            imageVector = OrbisSymbols.ChevronRight,
+                                            contentDescription = null,
+                                            tint = if (item.enabled) palette.muted else palette.faint,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                    } else if (!item.shortcut.isNullOrBlank()) {
+                                        Text(
+                                            text = item.shortcut,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontWeight = FontWeight.Medium,
+                                                fontFamily = FontFamily.Monospace,
+                                            ),
+                                            color = if (item.enabled) palette.muted else palette.faint,
+                                        )
                                     }
                                 }
-                                if (item.hasSubmenu) {
-                                    Icon(
-                                        imageVector = OrbisSymbols.ChevronRight,
-                                        contentDescription = null,
-                                        tint = Color.White.copy(alpha = if (item.enabled) 0.55f else 0.25f),
-                                        modifier = Modifier.size(14.dp),
-                                    )
-                                } else if (!item.shortcut.isNullOrBlank()) {
-                                    Text(
-                                        text = item.shortcut,
-                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                        color = Color.White.copy(alpha = if (item.enabled) 0.52f else 0.25f),
+                                if (idx < section.lastIndex) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 36.dp, end = 12.dp)
+                                            .height(0.6.dp)
+                                            .background(palette.hairline.copy(alpha = 0.6f)),
                                     )
                                 }
                             }

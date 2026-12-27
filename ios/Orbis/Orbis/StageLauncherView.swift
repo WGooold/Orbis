@@ -5,6 +5,7 @@ import UIKit
 // MARK: - Cached App Icon Badge
 
 struct StageAppIconBadge: View {
+    @Environment(\.colorScheme) private var scheme
     let appId: String?
     let bundleId: String?
     let appName: String
@@ -17,6 +18,7 @@ struct StageAppIconBadge: View {
     }
 
     var body: some View {
+        let p = stagePorcelainPalette(scheme)
         let shape = RoundedRectangle(cornerRadius: resolvedCornerRadius, style: .continuous)
         if let uiImage = StageIconCache.shared.iconImage(appId: appId, bundleId: bundleId, base64: iconPngBase64) {
             Image(uiImage: uiImage)
@@ -27,26 +29,27 @@ struct StageAppIconBadge: View {
                 .clipShape(shape)
         } else {
             ZStack {
-                shape.fill(Color.white.opacity(0.12))
+                shape.fill(p.lift)
                 if let first = appName.trimmingCharacters(in: .whitespacesAndNewlines).first {
                     Text(String(first).uppercased())
                         .font(.system(size: max(11, size * 0.44), weight: .semibold, design: .rounded))
-                        .foregroundStyle(Color.white.opacity(0.88))
+                        .foregroundStyle(p.text)
                 } else {
                     Image(systemName: "macwindow")
                         .font(.system(size: max(11, size * 0.44), weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.82))
+                        .foregroundStyle(p.secondary)
                 }
             }
             .frame(width: size, height: size)
-            .overlay(shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75))
+            .overlay(shape.strokeBorder(p.outline.opacity(0.65), lineWidth: 0.75))
         }
     }
 }
 
-// MARK: - Window Thumbnail Card
+// MARK: - Tactile Porcelain Window Thumbnail Card
 
 private struct StageWindowThumbnailCard: View {
+    @Environment(\.colorScheme) private var scheme
     let window: StageLauncherWindow
     let isActive: Bool
     var isSecondary: Bool = false
@@ -55,16 +58,19 @@ private struct StageWindowThumbnailCard: View {
     var onSnapSecondary: (() -> Void)? = nil
     let onClose: () -> Void
 
-    private var cardWidth: CGFloat { compact ? 136 : 164 }
+    private var cardWidth: CGFloat { compact ? 140 : 168 }
     private var previewHeight: CGFloat { compact ? 84 : 104 }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        VStack(alignment: .leading, spacing: 0) {
+        let p = stagePorcelainPalette(scheme)
+        let outerShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let innerShape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+
+        VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .topTrailing) {
                 Button(action: onSelect) {
                     ZStack {
-                        Color(hex: 0x111318)
+                        p.lift
                         if let thumb = StageIconCache.shared.thumbnailImage(
                             windowId: window.windowId,
                             base64: window.thumbnailJpegBase64
@@ -73,7 +79,7 @@ private struct StageWindowThumbnailCard: View {
                                 .resizable()
                                 .interpolation(.high)
                                 .aspectRatio(contentMode: .fill)
-                                .frame(width: cardWidth, height: previewHeight)
+                                .frame(width: cardWidth - 10, height: previewHeight)
                                 .clipped()
                         } else {
                             StageAppIconBadge(
@@ -83,11 +89,12 @@ private struct StageWindowThumbnailCard: View {
                                 iconPngBase64: window.iconPngBase64,
                                 size: compact ? 30 : 36
                             )
-                            .opacity(0.85)
+                            .opacity(0.9)
                         }
                     }
-                    .frame(width: cardWidth, height: previewHeight)
-                    .clipped()
+                    .frame(width: cardWidth - 10, height: previewHeight)
+                    .clipShape(innerShape)
+                    .overlay(innerShape.strokeBorder(p.outline.opacity(0.35), lineWidth: 0.6))
                 }
                 .buttonStyle(.plain)
 
@@ -96,10 +103,9 @@ private struct StageWindowThumbnailCard: View {
                         Button(action: onSnapSecondary) {
                             Image(systemName: "rectangle.split.1x2")
                                 .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(Color.white.opacity(0.94))
+                                .foregroundStyle(p.text)
                                 .frame(width: 24, height: 24)
-                                .background(Color.black.opacity(0.62), in: Circle())
-                                .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.6))
+                                .stageFrostedCapsule(palette: p, shadowScale: 0.35)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(L10n.tr("下半屏贴靠"))
@@ -108,15 +114,14 @@ private struct StageWindowThumbnailCard: View {
                     Button(action: onClose) {
                         Image(systemName: "xmark")
                             .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(Color.white.opacity(0.92))
+                            .foregroundStyle(p.text)
                             .frame(width: 24, height: 24)
-                            .background(Color.black.opacity(0.62), in: Circle())
-                            .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6))
+                            .stageFrostedCapsule(palette: p, shadowScale: 0.35)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(L10n.tr("关闭窗口"))
                 }
-                .padding(6)
+                .padding(5)
             }
 
             Button(action: onSelect) {
@@ -130,31 +135,39 @@ private struct StageWindowThumbnailCard: View {
                         cornerRadius: 4
                     )
                     Text(window.title.isEmpty ? window.appName : window.title)
-                        .font(.system(size: 12, weight: isActive ? .semibold : .medium))
-                        .foregroundStyle(Color.white.opacity(isActive ? 0.96 : 0.82))
+                        .font(.orbisCaption(isActive ? .semibold : .medium))
+                        .foregroundStyle(isActive ? p.accent : p.text)
                         .lineLimit(1)
-                    Spacer(minLength: 0)
+                    Spacer(minLength: 2)
+                    if isActive {
+                        Circle()
+                            .fill(p.success)
+                            .frame(width: 6, height: 6)
+                    } else if isSecondary {
+                        Circle()
+                            .fill(p.accent)
+                            .frame(width: 6, height: 6)
+                    }
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 7)
-                .frame(width: cardWidth, alignment: .leading)
-                .background(Color(hex: 0x161920))
+                .padding(.horizontal, 4)
+                .padding(.bottom, 2)
+                .frame(width: cardWidth - 10, alignment: .leading)
             }
             .buttonStyle(.plain)
         }
+        .padding(5)
         .frame(width: cardWidth)
-        .clipShape(shape)
-        .overlay(
-            shape.strokeBorder(
-                isActive ? Color.white.opacity(0.75) : Color.white.opacity(0.14),
-                lineWidth: isActive ? 1.4 : 0.75
-            )
-        )
+        .stagePorcelainSurface(outerShape, palette: p, inset: isActive, intensity: 0.58)
+        .overlay {
+            if isActive {
+                outerShape.strokeBorder(p.accent.opacity(0.42), lineWidth: 1.0)
+            }
+        }
         .accessibilityElement(children: .contain)
     }
 }
 
-// MARK: - Half-Height Quick Peek Switcher
+// MARK: - Half-Height Porcelain Quick Peek Switcher
 
 struct StageQuickPeekView: View {
     @ObservedObject var desktop: RemoteDesktopController
@@ -170,10 +183,13 @@ struct StageQuickPeekView: View {
     let onExpandFull: () -> Void
     let onDismiss: () -> Void
 
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisReduceMotion) private var reduced
     @State private var dragDeltaY: CGFloat = 0
     @State private var dragNotch: Int = 0
 
     var body: some View {
+        let p = stagePorcelainPalette(scheme)
         let windows = desktop.stageLauncherWindows
         let dockApps = stageDockApps(from: desktop.stageLauncherApps, custom: dockCustomState)
         let showDockSection = !dockApps.isEmpty || !desktop.stageLauncherApps.isEmpty
@@ -188,68 +204,69 @@ struct StageQuickPeekView: View {
             }
         }()
         let highlightStrong = isStrongDetent || dragNotch == 1
+        let sheetShape = UnevenRoundedRectangle(
+            topLeadingRadius: OrbisRadius.sheet,
+            bottomLeadingRadius: 0,
+            bottomTrailingRadius: 0,
+            topTrailingRadius: OrbisRadius.sheet,
+            style: .continuous
+        )
+        let dockTrayShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
 
-        VStack(spacing: 10) {
-            VStack(spacing: 6) {
-                Capsule()
-                    .fill(Color.white.opacity((detentHint != nil || dragNotch != 0) ? 0.90 : 0.34))
-                    .frame(width: highlightStrong ? 52 : (dragNotch != 0 ? 44 : 36), height: 4.5)
-                    .padding(.top, 8)
+        VStack(spacing: 12) {
+            VStack(spacing: 7) {
+                StageRecessedGrip(
+                    palette: p,
+                    width: highlightStrong ? 52 : (dragNotch != 0 ? 44 : 36),
+                    height: 5,
+                    emphasized: highlightStrong
+                )
+                .padding(.top, 10)
+
                 if let banner = liveBanner {
                     Text(banner)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.94))
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 3)
-                        .background(
-                            highlightStrong ? Color(hex: 0x3B82F6).opacity(0.28) : Color(hex: 0x1E2433),
-                            in: Capsule()
-                        )
-                        .overlay(
-                            Capsule().strokeBorder(
-                                highlightStrong ? Color(hex: 0x3B82F6).opacity(0.75) : Color.white.opacity(0.16),
-                                lineWidth: 0.7
-                            )
-                        )
+                        .font(.orbisCaption(.semibold))
+                        .foregroundStyle(highlightStrong ? p.accent : p.text)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                        .stageFrostedCapsule(palette: p, shadowScale: 0.45)
                 }
             }
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text(L10n.tr("窗口"))
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.62))
+                        .font(.orbisLabel(.semibold))
+                        .foregroundStyle(p.secondary)
                     Spacer()
                     Button(action: onExpandFull) {
                         HStack(spacing: 4) {
                             Text(L10n.tr("全部应用"))
-                                .font(.system(size: 12, weight: .medium))
+                                .font(.orbisLabel(.semibold))
                             Image(systemName: "chevron.up")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: 10, weight: .bold))
                         }
-                        .foregroundStyle(Color.white.opacity(0.78))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
+                        .foregroundStyle(p.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(StagePorcelainButtonStyle(shape: Capsule(), palette: p, selected: false, intensity: 0.35))
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 18)
 
                 if windows.isEmpty {
                     HStack(spacing: 8) {
                         if desktop.stageLauncherLoading {
-                            ProgressView()
-                                .tint(Color.white.opacity(0.75))
-                                .scaleEffect(0.85)
+                            OrbisStatusDot(tone: p.accent, working: true)
                         }
                         Text(L10n.tr("暂无打开窗口"))
-                            .font(.system(size: 13))
-                            .foregroundStyle(Color.white.opacity(0.55))
+                            .font(.orbisLabel())
+                            .foregroundStyle(p.secondary)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 72)
+                    .frame(maxWidth: .infinity, minHeight: 74)
                 } else {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(spacing: 10) {
+                        LazyHStack(spacing: 12) {
                             ForEach(windows) { window in
                                 StageWindowThumbnailCard(
                                     window: window,
@@ -264,18 +281,19 @@ struct StageQuickPeekView: View {
                                 )
                             }
                         }
-                        .padding(.horizontal, 16)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 6)
                     }
-                    .frame(height: 118)
+                    .frame(height: 134)
                 }
             }
 
             if showDockSection {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(L10n.tr("程序坞"))
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.62))
-                        .padding(.horizontal, 16)
+                        .font(.orbisLabel(.semibold))
+                        .foregroundStyle(p.secondary)
+                        .padding(.horizontal, 18)
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(spacing: 14) {
@@ -283,7 +301,7 @@ struct StageQuickPeekView: View {
                                 Button {
                                     onSelectApp(app)
                                 } label: {
-                                    VStack(spacing: 4) {
+                                    VStack(spacing: 5) {
                                         StageAppIconBadge(
                                             appId: app.appId,
                                             bundleId: app.bundleId,
@@ -292,8 +310,8 @@ struct StageQuickPeekView: View {
                                             size: 46
                                         )
                                         Circle()
-                                            .fill(app.isRunning ? Color.white.opacity(0.88) : Color.clear)
-                                            .frame(width: 4, height: 4)
+                                            .fill(app.isRunning ? p.accent : Color.clear)
+                                            .frame(width: 4.5, height: 4.5)
                                     }
                                     .frame(width: 52)
                                 }
@@ -315,20 +333,18 @@ struct StageQuickPeekView: View {
                                     OrbisHaptics.commit()
                                     onStartEditDock()
                                 } label: {
-                                    VStack(spacing: 4) {
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .fill(Color.white.opacity(0.08))
+                                    VStack(spacing: 5) {
+                                        Image(systemName: "plus")
+                                            .font(.system(size: 18, weight: .semibold))
+                                            .foregroundStyle(p.secondary)
                                             .frame(width: 46, height: 46)
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.9)
+                                            .stagePorcelainSurface(
+                                                RoundedRectangle(cornerRadius: 12, style: .continuous),
+                                                palette: p,
+                                                inset: false,
+                                                intensity: 0.4
                                             )
-                                            .overlay(
-                                                Image(systemName: "plus")
-                                                    .font(.system(size: 19, weight: .semibold))
-                                                    .foregroundStyle(Color.white.opacity(0.86))
-                                            )
-                                        Color.clear.frame(width: 4, height: 4)
+                                        Color.clear.frame(width: 4.5, height: 4.5)
                                     }
                                     .frame(width: 52)
                                 }
@@ -336,34 +352,28 @@ struct StageQuickPeekView: View {
                                 .accessibilityLabel(L10n.tr("添加到程序坞"))
                             }
                         }
-                        .padding(.horizontal, 16)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
                     }
-                    .frame(height: 58)
+                    .stagePorcelainSurface(dockTrayShape, palette: p, inset: true, intensity: 0.45)
+                    .padding(.horizontal, 16)
                 }
             }
         }
-        .padding(.bottom, 16)
+        .padding(.bottom, 18)
         .frame(maxWidth: .infinity)
-        .background(
-            UnevenRoundedRectangle(
-                topLeadingRadius: 24,
-                bottomLeadingRadius: 0,
-                bottomTrailingRadius: 0,
-                topTrailingRadius: 24,
-                style: .continuous
-            )
-            .fill(Color(hex: 0x101218).opacity(0.95))
-        )
+        .background(sheetShape.fill(p.base))
         .overlay(
-            UnevenRoundedRectangle(
-                topLeadingRadius: 24,
-                bottomLeadingRadius: 0,
-                bottomTrailingRadius: 0,
-                topTrailingRadius: 24,
-                style: .continuous
+            sheetShape.strokeBorder(
+                LinearGradient(
+                    colors: [p.light.opacity(p.dark ? 0.32 : 0.72), p.outline.opacity(0.35)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                lineWidth: 0.85
             )
-            .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
         )
+        .shadow(color: p.scrim.opacity(p.dark ? 0.52 : 0.24), radius: 18, x: 0, y: -4)
         .offset(y: dragDeltaY >= 0 ? dragDeltaY : max(-72, dragDeltaY * 0.55))
         .gesture(
             DragGesture(minimumDistance: 6)
@@ -390,7 +400,7 @@ struct StageQuickPeekView: View {
                     let dy = value.translation.height
                     let predicted = value.predictedEndTranslation.height
                     let notch = dragNotch
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
                         dragDeltaY = 0
                         dragNotch = 0
                     }
@@ -404,7 +414,7 @@ struct StageQuickPeekView: View {
     }
 }
 
-// MARK: - Full Stage Launcher Overlay
+// MARK: - Full Porcelain Stage Launcher Overlay
 
 struct StageLauncherView: View {
     @ObservedObject var desktop: RemoteDesktopController
@@ -420,6 +430,8 @@ struct StageLauncherView: View {
     var onCollapseToQuickPeek: (() -> Void)? = nil
     let onDismiss: () -> Void
 
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisReduceMotion) private var reduced
     @State private var query = ""
     @State private var editingDock = false
     @State private var pullDownY: CGFloat = 0
@@ -429,6 +441,7 @@ struct StageLauncherView: View {
     private let appColumns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 4)
 
     var body: some View {
+        let p = stagePorcelainPalette(scheme)
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let filteredWindows = filterStageLauncherWindows(desktop.stageLauncherWindows, query: trimmedQuery)
         let groupedWindows = groupStageLauncherWindows(filteredWindows)
@@ -438,44 +451,47 @@ struct StageLauncherView: View {
         let activeWindowId = desktop.stageState?.activeWindowId
         let secondaryWindowId = desktop.stageState?.secondaryWindowId
         let canSnapSplit = desktop.supportsStageSnapSplit && activeWindowId != nil && desktop.controlEnabled
+        let dockTrayShape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        let searchShape = RoundedRectangle(cornerRadius: OrbisRadius.control, style: .continuous)
 
         VStack(spacing: 0) {
             // Pullable handle + Top bar (half pull-down -> QuickPeek, deep pull-down -> Close)
             VStack(spacing: 6) {
-                Capsule()
-                    .fill(Color.white.opacity(pullDownNotch != 0 ? 0.90 : 0.32))
-                    .frame(width: pullDownNotch <= -2 ? 52 : (pullDownNotch == -1 ? 44 : 38), height: 4.5)
-                    .padding(.top, 10)
+                StageRecessedGrip(
+                    palette: p,
+                    width: pullDownNotch <= -2 ? 52 : (pullDownNotch == -1 ? 44 : 38),
+                    height: 5,
+                    emphasized: pullDownNotch != 0
+                )
+                .padding(.top, 10)
+
                 if pullDownNotch != 0 {
                     Text(pullDownNotch <= -2 ? L10n.tr("松手关闭") : L10n.tr("松手退回半屏 · 窗口与程序坞"))
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.92))
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 3)
-                        .background(Color(hex: 0x1E2433), in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.7))
+                        .font(.orbisCaption(.semibold))
+                        .foregroundStyle(pullDownNotch <= -2 ? p.accent : p.text)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                        .stageFrostedCapsule(palette: p, shadowScale: 0.45)
                 }
+
                 HStack(spacing: 12) {
                     Text(L10n.tr("应用与窗口"))
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(Color.white)
+                        .font(.orbisTitle())
+                        .foregroundStyle(p.text)
                     Spacer()
                     if desktop.stageLauncherLoading {
-                        ProgressView()
-                            .tint(Color.white.opacity(0.75))
-                            .scaleEffect(0.85)
+                        OrbisStatusDot(tone: p.accent, working: true)
                     }
                     Button(action: onDismiss) {
                         Image(systemName: "xmark")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(Color.white.opacity(0.88))
-                            .frame(width: 32, height: 32)
-                            .background(Color.white.opacity(0.12), in: Circle())
+                            .font(.system(size: 13.5, weight: .bold))
+                            .foregroundStyle(p.secondary)
+                            .frame(width: 36, height: 36)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(StagePorcelainButtonStyle(shape: Circle(), palette: p, selected: false, intensity: 0.42))
                     .accessibilityLabel(L10n.tr("关闭"))
                 }
-                .padding(.horizontal, 18)
+                .padding(.horizontal, 20)
                 .padding(.top, 4)
                 .padding(.bottom, 10)
             }
@@ -506,7 +522,7 @@ struct StageLauncherView: View {
                         let down = max(0, value.translation.height)
                         let predicted = max(0, value.predictedEndTranslation.height)
                         let notch = pullDownNotch
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
                             pullDownY = 0
                             pullDownNotch = 0
                         }
@@ -523,26 +539,26 @@ struct StageLauncherView: View {
             )
 
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 20) {
+                LazyVStack(alignment: .leading, spacing: 22) {
                     if !trimmedQuery.isEmpty && groupedWindows.isEmpty && filteredApps.isEmpty {
                         Text(L10n.tr("未找到匹配项"))
-                            .font(.system(size: 14))
-                            .foregroundStyle(Color.white.opacity(0.56))
+                            .font(.orbisBody())
+                            .foregroundStyle(p.secondary)
                             .frame(maxWidth: .infinity, minHeight: 160)
                     } else {
                         // Windows grouped by app
                         if !groupedWindows.isEmpty || trimmedQuery.isEmpty {
                             VStack(alignment: .leading, spacing: 12) {
                                 Text(L10n.tr("窗口"))
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(Color.white.opacity(0.58))
-                                    .padding(.horizontal, 18)
+                                    .font(.orbisLabel(.semibold))
+                                    .foregroundStyle(p.secondary)
+                                    .padding(.horizontal, 20)
 
                                 if groupedWindows.isEmpty {
                                     Text(L10n.tr("暂无打开窗口"))
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(Color.white.opacity(0.45))
-                                        .padding(.horizontal, 18)
+                                        .font(.orbisLabel())
+                                        .foregroundStyle(p.secondary)
+                                        .padding(.horizontal, 20)
                                         .padding(.vertical, 8)
                                 } else {
                                     ForEach(groupedWindows) { group in
@@ -557,29 +573,28 @@ struct StageLauncherView: View {
                                                     cornerRadius: 5
                                                 )
                                                 Text(group.appName)
-                                                    .font(.system(size: 14, weight: .semibold))
-                                                    .foregroundStyle(Color.white.opacity(0.92))
+                                                    .font(.orbisBody(.semibold))
+                                                    .foregroundStyle(p.text)
                                                     .lineLimit(1)
                                                 Text("\(group.windows.count)")
-                                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                                    .foregroundStyle(Color.white.opacity(0.55))
+                                                    .font(.orbisCaption(.medium, mono: true))
+                                                    .foregroundStyle(p.secondary)
                                                 Spacer()
                                                 Button {
                                                     onNewWindow(group)
                                                 } label: {
                                                     Image(systemName: "plus")
                                                         .font(.system(size: 12, weight: .semibold))
-                                                        .foregroundStyle(Color.white.opacity(0.84))
-                                                        .frame(width: 28, height: 28)
-                                                        .background(Color.white.opacity(0.10), in: Circle())
+                                                        .foregroundStyle(p.secondary)
+                                                        .frame(width: 30, height: 30)
                                                 }
-                                                .buttonStyle(.plain)
+                                                .buttonStyle(StagePorcelainButtonStyle(shape: Circle(), palette: p, selected: false, intensity: 0.4))
                                                 .accessibilityLabel(L10n.tr("新建窗口"))
                                             }
-                                            .padding(.horizontal, 18)
+                                            .padding(.horizontal, 20)
 
                                             ScrollView(.horizontal, showsIndicators: false) {
-                                                LazyHStack(spacing: 12) {
+                                                LazyHStack(spacing: 14) {
                                                     ForEach(group.windows) { window in
                                                         StageWindowThumbnailCard(
                                                             window: window,
@@ -594,23 +609,24 @@ struct StageLauncherView: View {
                                                         )
                                                     }
                                                 }
-                                                .padding(.horizontal, 18)
+                                                .padding(.horizontal, 20)
+                                                .padding(.vertical, 6)
                                             }
-                                            .frame(height: 140)
+                                            .frame(height: 156)
                                         }
                                     }
                                 }
                             }
                         }
 
-                        // Dock / Running strip
+                        // Dock / Running recessed porcelain tray
                         if showDockSection {
                             let hasDockOrder = allDockApps.contains { $0.dockIndex != nil } || dockCustomState.isCustomized
                             VStack(alignment: .leading, spacing: 10) {
                                 HStack(spacing: 8) {
                                     Text(hasDockOrder ? L10n.tr("程序坞") : L10n.tr("运行中"))
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(Color.white.opacity(0.58))
+                                        .font(.orbisLabel(.semibold))
+                                        .foregroundStyle(p.secondary)
                                     Spacer()
                                     if onToggleDockApp != nil {
                                         if editingDock && dockCustomState.isCustomized, let onResetDock {
@@ -619,40 +635,35 @@ struct StageLauncherView: View {
                                                 onResetDock()
                                             } label: {
                                                 Text(L10n.tr("恢复默认"))
-                                                    .font(.system(size: 11.5, weight: .medium))
-                                                    .foregroundStyle(Color.white.opacity(0.72))
-                                                    .padding(.horizontal, 10)
-                                                    .padding(.vertical, 4)
-                                                    .background(Color.white.opacity(0.08), in: Capsule())
+                                                    .font(.orbisCaption(.medium))
+                                                    .foregroundStyle(p.secondary)
+                                                    .padding(.horizontal, 11)
+                                                    .padding(.vertical, 5)
                                             }
-                                            .buttonStyle(.plain)
+                                            .buttonStyle(StagePorcelainButtonStyle(shape: Capsule(), palette: p, selected: false, intensity: 0.38))
                                         }
                                         Button {
                                             OrbisHaptics.selectionChanged()
-                                            withAnimation(.easeInOut(duration: 0.18)) {
+                                            withAnimation(reduced ? nil : .easeInOut(duration: 0.18)) {
                                                 editingDock.toggle()
                                             }
                                         } label: {
                                             Text(editingDock ? L10n.tr("完成") : L10n.tr("编辑"))
-                                                .font(.system(size: 11.5, weight: .semibold))
-                                                .foregroundStyle(editingDock ? Color.white : Color.white.opacity(0.86))
-                                                .padding(.horizontal, 11)
-                                                .padding(.vertical, 4)
-                                                .background(
-                                                    editingDock ? Color(hex: 0x3B82F6) : Color.white.opacity(0.11),
-                                                    in: Capsule()
-                                                )
+                                                .font(.orbisCaption(.semibold))
+                                                .foregroundStyle(editingDock ? p.accent : p.text)
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 5)
                                         }
-                                        .buttonStyle(.plain)
+                                        .buttonStyle(StagePorcelainButtonStyle(shape: Capsule(), palette: p, selected: editingDock, intensity: 0.4))
                                     }
                                 }
-                                .padding(.horizontal, 18)
+                                .padding(.horizontal, 20)
 
                                 if allDockApps.isEmpty && editingDock {
                                     Text(L10n.tr("点击下方应用添加到程序坞"))
-                                        .font(.system(size: 12.5))
-                                        .foregroundStyle(Color.white.opacity(0.48))
-                                        .padding(.horizontal, 18)
+                                        .font(.orbisLabel())
+                                        .foregroundStyle(p.secondary)
+                                        .padding(.horizontal, 20)
                                         .padding(.vertical, 6)
                                 } else {
                                     ScrollView(.horizontal, showsIndicators: false) {
@@ -678,21 +689,21 @@ struct StageLauncherView: View {
                                                             if editingDock && onToggleDockApp != nil {
                                                                 Image(systemName: "xmark")
                                                                     .font(.system(size: 9, weight: .bold))
-                                                                    .foregroundStyle(Color.white)
-                                                                    .frame(width: 18, height: 18)
-                                                                    .background(Color(hex: 0xEF4444), in: Circle())
-                                                                    .overlay(Circle().strokeBorder(Color(hex: 0x090A0E), lineWidth: 1.2))
+                                                                    .foregroundStyle(p.onAccent)
+                                                                    .frame(width: 19, height: 19)
+                                                                    .background(p.error, in: Circle())
+                                                                    .overlay(Circle().strokeBorder(p.base, lineWidth: 1.5))
                                                                     .offset(x: 4, y: -4)
                                                             }
                                                         }
                                                         Text(app.appName)
-                                                            .font(.system(size: 11, weight: .medium))
-                                                            .foregroundStyle(Color.white.opacity(0.84))
+                                                            .font(.orbisCaption(.medium))
+                                                            .foregroundStyle(p.text)
                                                             .lineLimit(1)
                                                             .frame(width: 60)
                                                         Circle()
-                                                            .fill(app.isRunning ? Color.white.opacity(0.88) : Color.clear)
-                                                            .frame(width: 4, height: 4)
+                                                            .fill(app.isRunning ? p.accent : Color.clear)
+                                                            .frame(width: 4.5, height: 4.5)
                                                     }
                                                 }
                                                 .buttonStyle(.plain)
@@ -710,37 +721,37 @@ struct StageLauncherView: View {
                                             if !editingDock && onToggleDockApp != nil {
                                                 Button {
                                                     OrbisHaptics.commit()
-                                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                                    withAnimation(reduced ? nil : .easeInOut(duration: 0.18)) {
                                                         editingDock = true
                                                     }
                                                 } label: {
                                                     VStack(spacing: 5) {
-                                                        RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                                            .fill(Color.white.opacity(0.08))
+                                                        Image(systemName: "plus")
+                                                            .font(.system(size: 19, weight: .semibold))
+                                                            .foregroundStyle(p.secondary)
                                                             .frame(width: 50, height: 50)
-                                                            .overlay(
-                                                                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                                                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.9)
-                                                            )
-                                                            .overlay(
-                                                                Image(systemName: "plus")
-                                                                    .font(.system(size: 20, weight: .semibold))
-                                                                    .foregroundStyle(Color.white.opacity(0.86))
+                                                            .stagePorcelainSurface(
+                                                                RoundedRectangle(cornerRadius: 13, style: .continuous),
+                                                                palette: p,
+                                                                inset: false,
+                                                                intensity: 0.42
                                                             )
                                                         Text(L10n.tr("添加到程序坞"))
-                                                            .font(.system(size: 10.5, weight: .medium))
-                                                            .foregroundStyle(Color.white.opacity(0.62))
+                                                            .font(.orbisCaption(.medium))
+                                                            .foregroundStyle(p.secondary)
                                                             .lineLimit(1)
                                                             .frame(width: 60)
-                                                        Color.clear.frame(width: 4, height: 4)
+                                                        Color.clear.frame(width: 4.5, height: 4.5)
                                                     }
                                                 }
                                                 .buttonStyle(.plain)
                                             }
                                         }
-                                        .padding(.horizontal, 18)
-                                        .padding(.top, 4)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 12)
                                     }
+                                    .stagePorcelainSurface(dockTrayShape, palette: p, inset: true, intensity: 0.48)
+                                    .padding(.horizontal, 18)
                                 }
                             }
                         }
@@ -750,16 +761,16 @@ struct StageLauncherView: View {
                             VStack(alignment: .leading, spacing: 12) {
                                 HStack {
                                     Text(L10n.tr("全部应用"))
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(Color.white.opacity(0.58))
+                                        .font(.orbisLabel(.semibold))
+                                        .foregroundStyle(p.secondary)
                                     Spacer()
                                     if editingDock {
                                         Text(L10n.tr("点击下方应用添加到程序坞"))
-                                            .font(.system(size: 11.5))
-                                            .foregroundStyle(Color.white.opacity(0.48))
+                                            .font(.orbisCaption())
+                                            .foregroundStyle(p.secondary)
                                     }
                                 }
-                                .padding(.horizontal, 18)
+                                .padding(.horizontal, 20)
 
                                 LazyVGrid(columns: appColumns, spacing: 16) {
                                     ForEach(filteredApps) { app in
@@ -788,29 +799,29 @@ struct StageLauncherView: View {
                                                     if editingDock && onToggleDockApp != nil {
                                                         Image(systemName: inDock ? "checkmark" : "plus")
                                                             .font(.system(size: 10, weight: .bold))
-                                                            .foregroundStyle(Color.white)
+                                                            .foregroundStyle(inDock ? p.onAccent : p.secondary)
                                                             .frame(width: 20, height: 20)
                                                             .background(
-                                                                inDock ? Color(hex: 0x3B82F6) : Color(hex: 0x1A1D26).opacity(0.92),
+                                                                inDock ? p.accent : p.lift,
                                                                 in: Circle()
                                                             )
                                                             .overlay(
                                                                 Circle().strokeBorder(
-                                                                    inDock ? Color(hex: 0x090A0E) : Color.white.opacity(0.45),
-                                                                    lineWidth: 1.1
+                                                                    inDock ? p.base : p.outline,
+                                                                    lineWidth: 1.3
                                                                 )
                                                             )
                                                             .offset(x: 4, y: -4)
                                                     }
                                                 }
                                                 Text(app.appName)
-                                                    .font(.system(size: 11.5, weight: .medium))
-                                                    .foregroundStyle(Color.white.opacity(0.88))
+                                                    .font(.orbisCaption(.medium))
+                                                    .foregroundStyle(p.text)
                                                     .lineLimit(1)
                                                     .frame(maxWidth: .infinity)
                                                 Circle()
-                                                    .fill(app.isRunning ? Color.white.opacity(0.86) : Color.clear)
-                                                    .frame(width: 4, height: 4)
+                                                    .fill(app.isRunning ? p.accent : Color.clear)
+                                                    .frame(width: 4.5, height: 4.5)
                                             }
                                         }
                                         .buttonStyle(.plain)
@@ -829,7 +840,7 @@ struct StageLauncherView: View {
                                         }
                                     }
                                 }
-                                .padding(.horizontal, 16)
+                                .padding(.horizontal, 18)
                             }
                         }
                     }
@@ -839,19 +850,19 @@ struct StageLauncherView: View {
             }
             .scrollDismissesKeyboard(.interactively)
 
-            // Bottom thumb-zone search bar
+            // Bottom thumb-zone recessed porcelain search well (inset-md + focus-halo)
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.58))
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(p.secondary)
                 TextField(
                     "",
                     text: $query,
-                    prompt: Text(L10n.tr("搜索应用和窗口")).foregroundStyle(Color.white.opacity(0.45))
+                    prompt: Text(L10n.tr("搜索应用和窗口")).foregroundStyle(p.secondary.opacity(0.78))
                 )
-                .font(.system(size: 15))
-                .foregroundStyle(Color.white)
-                .tint(Color.white)
+                .font(.orbisBody())
+                .foregroundStyle(p.text)
+                .tint(p.accent)
                 .autocorrectionDisabled(true)
                 .textInputAutocapitalization(.never)
                 .focused($searchFocused)
@@ -861,27 +872,32 @@ struct StageLauncherView: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 16))
-                            .foregroundStyle(Color.white.opacity(0.55))
+                            .foregroundStyle(p.secondary)
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-            .background(Color.white.opacity(0.11), in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
-            .padding(.horizontal, 16)
+            .frame(minHeight: 48)
+            .stagePorcelainSurface(searchShape, palette: p, inset: true, intensity: 0.65)
+            .background {
+                searchShape.stroke(p.accent.opacity(searchFocused ? 0.12 : 0), lineWidth: 8)
+            }
+            .overlay {
+                searchShape.stroke(p.accent.opacity(searchFocused ? 0.30 : 0), lineWidth: 1.1)
+            }
+            .padding(.horizontal, 18)
             .padding(.top, 8)
             .padding(.bottom, 12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(hex: 0x090A0E).opacity(0.96).ignoresSafeArea())
+        .background(p.base.ignoresSafeArea())
         .clipShape(
             UnevenRoundedRectangle(
-                topLeadingRadius: pullDownY > 2 ? 24 : 0,
+                topLeadingRadius: pullDownY > 2 ? OrbisRadius.sheet : 0,
                 bottomLeadingRadius: 0,
                 bottomTrailingRadius: 0,
-                topTrailingRadius: pullDownY > 2 ? 24 : 0,
+                topTrailingRadius: pullDownY > 2 ? OrbisRadius.sheet : 0,
                 style: .continuous
             )
         )
