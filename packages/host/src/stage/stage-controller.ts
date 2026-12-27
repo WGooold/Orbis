@@ -110,6 +110,11 @@ function normalizeLower(value: string | undefined): string | undefined {
   return trimmed && trimmed.length > 0 ? trimmed : undefined;
 }
 
+function normalizeIdentityPathKey(value: string | undefined): string | undefined {
+  const lower = normalizeLower(value);
+  return lower ? lower.replaceAll("/", "\\") : undefined;
+}
+
 function matchesAppIdentity(
   candidate: { pid?: number | undefined; bundleId?: string | undefined; appName?: string | undefined },
   query: { pid?: number | undefined; bundleId?: string | undefined; appId?: string | undefined; appName?: string | undefined },
@@ -117,15 +122,16 @@ function matchesAppIdentity(
   if (query.pid !== undefined && candidate.pid !== undefined && candidate.pid === query.pid) {
     return true;
   }
-  const candBundle = normalizeLower(candidate.bundleId);
-  const queryBundle = normalizeLower(query.bundleId);
-  const queryAppId = normalizeLower(query.appId);
+  const candBundle = normalizeIdentityPathKey(candidate.bundleId);
+  const queryBundle = normalizeIdentityPathKey(query.bundleId);
+  const queryAppId = normalizeIdentityPathKey(query.appId);
   if (candBundle && (candBundle === queryBundle || candBundle === queryAppId)) {
     return true;
   }
   const candApp = normalizeLower(candidate.appName);
   const queryApp = normalizeLower(query.appName);
-  if (candApp && (candApp === queryApp || candApp === queryAppId)) {
+  const rawQueryAppId = normalizeLower(query.appId);
+  if (candApp && (candApp === queryApp || candApp === rawQueryAppId)) {
     return true;
   }
   return false;
@@ -523,6 +529,9 @@ export class StageController {
       }
       if (request.action === "snap_secondary" || request.action === "unsnap_secondary") {
         return await this.#handleSnapSecondaryAction(deviceId, request, gen);
+      }
+      if (request.action === "quit_app") {
+        return await this.#handleQuitAppAction(deviceId, request, gen);
       }
       return await this.#handleCloseAction(deviceId, request, gen);
     } finally {
@@ -1128,6 +1137,14 @@ export class StageController {
           pid: launchRes.pid ?? request.pid,
           appName: launchRes.appName ?? request.appName,
           bundleId: launchRes.bundleId ?? request.bundleId,
+          backend: launchRes.backend,
+          secondaryWindowId: launchRes.secondaryWindowId,
+          secondaryPid: launchRes.secondaryPid,
+          secondaryAppName: launchRes.secondaryAppName,
+          splitRatio: launchRes.splitRatio,
+          dpiScalePercent: launchRes.dpiScalePercent,
+          refreshRate: launchRes.refreshRate,
+          nativeTouch: launchRes.nativeTouch,
           displayId: launchRes.displayId,
           shownArea: launchRes.shownArea,
           originalFrame: launchRes.originalFrame,
@@ -1328,6 +1345,146 @@ export class StageController {
         action: "close",
         ...(targetWindowId !== undefined ? { windowId: targetWindowId } : {}),
         ...(res.pid !== undefined ? { pid: res.pid } : request.pid !== undefined ? { pid: request.pid } : {}),
+      };
+    } catch (err) {
+      if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+      return this.#actionError(request, (err instanceof Error ? err.message : String(err)).slice(0, 512));
+    }
+  }
+
+  async #handleQuitAppAction(
+    deviceId: string,
+    request: HostDesktopStageWindowActionRequest,
+    gen: number,
+  ): Promise<HostDesktopStageWindowActionResultMessage> {
+    const hasExplicitTarget =
+      request.windowId !== undefined ||
+      request.pid !== undefined ||
+      request.bundleId !== undefined ||
+      request.appId !== undefined ||
+      request.appName !== undefined;
+
+    const targetWindowId = request.windowId ?? (!hasExplicitTarget ? (this.#activeWindowId ?? undefined) : undefined);
+    const cachedWin = targetWindowId ? this.#windowCache.get(targetWindowId) : undefined;
+    const ledgerWin = targetWindowId ? this.#ledger.get(targetWindowId) : undefined;
+
+    const targetPid =
+      request.pid ??
+      cachedWin?.pid ??
+      ledgerWin?.pid ??
+      (!hasExplicitTarget ? this.#activePid : undefined);
+    const targetBundleId =
+      request.bundleId ??
+      cachedWin?.bundleId ??
+      ledgerWin?.bundleId ??
+      (!hasExplicitTarget ? this.#activeBundleId : undefined);
+    const targetAppId = request.appId ?? targetBundleId;
+    const targetAppName =
+      request.appName ??
+      cachedWin?.appName ??
+      ledgerWin?.appName ??
+      (!hasExplicitTarget ? this.#activeAppName : undefined);
+
+    if (
+      targetWindowId === undefined &&
+      targetPid === undefined &&
+      targetBundleId === undefined &&
+      targetAppId === undefined &&
+      targetAppName === undefined
+    ) {
+      return this.#actionError(request, "quit_app_requires_target");
+    }
+
+    try {
+      const res = await this.#helper.stageWindowAction!({
+        action: "quit_app",
+        ...(targetWindowId !== undefined ? { windowId: targetWindowId } : {}),
+        ...(targetPid !== undefined ? { pid: targetPid } : {}),
+        ...(targetBundleId !== undefined ? { bundleId: targetBundleId } : {}),
+        ...(targetAppId !== undefined ? { appId: targetAppId } : {}),
+        ...(targetAppName !== undefined ? { appName: targetAppName } : {}),
+      });
+      if (gen !== this.#stageGeneration) {
+        return this.#actionError(request, "superseded");
+      }
+      if (!res.ok) {
+        return this.#actionError(request, res.error ?? "quit_app_failed");
+      }
+
+      const resolvedPid = res.pid ?? targetPid;
+      const appQuery = {
+        ...(resolvedPid !== undefined ? { pid: resolvedPid } : {}),
+        ...((res.bundleId ?? targetBundleId) !== undefined ? { bundleId: res.bundleId ?? targetBundleId } : {}),
+        ...(targetAppId !== undefined ? { appId: targetAppId } : {}),
+        ...((res.appName ?? targetAppName) !== undefined ? { appName: res.appName ?? targetAppName } : {}),
+      };
+
+      for (const [wid, win] of [...this.#windowCache.entries()]) {
+        if (wid === targetWindowId || matchesAppIdentity(win, appQuery)) {
+          this.#windowCache.delete(wid);
+          this.#removeRecentWindow(wid);
+        }
+      }
+      for (const recent of [...this.#recentWindows]) {
+        if (recent.windowId === targetWindowId || matchesAppIdentity(recent, appQuery)) {
+          this.#removeRecentWindow(recent.windowId);
+        }
+      }
+      for (const entry of this.#ledger.list()) {
+        if (entry.windowId === targetWindowId || matchesAppIdentity(entry, appQuery)) {
+          await this.#ledger.remove(entry.windowId).catch(() => {});
+        }
+      }
+      if (gen !== this.#stageGeneration) {
+        return this.#actionError(request, "superseded");
+      }
+
+      const killedSecondary =
+        this.#secondaryWindowId !== null &&
+        ((targetWindowId !== undefined && this.#secondaryWindowId === targetWindowId) ||
+          matchesAppIdentity(
+            { pid: this.#secondaryPid, appName: this.#secondaryAppName },
+            appQuery,
+          ));
+      if (killedSecondary) {
+        this.#secondaryWindowId = null;
+        this.#secondaryPid = undefined;
+        this.#secondaryAppName = undefined;
+        this.#splitRatio = undefined;
+      }
+
+      const killedPrimary =
+        this.#activeWindowId !== null &&
+        ((targetWindowId !== undefined && this.#activeWindowId === targetWindowId) ||
+          matchesAppIdentity(
+            {
+              pid: this.#activePid,
+              bundleId: this.#activeBundleId,
+              appName: this.#activeAppName,
+            },
+            appQuery,
+          ));
+
+      const owner = this.#owner ?? { deviceId, sessionId: request.sessionId };
+      if (killedPrimary) {
+        await this.#fallbackAfterActiveWindowClosed(owner, gen);
+        if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+      } else if (killedSecondary) {
+        if (res.shownArea) {
+          this.#shownArea = { ...res.shownArea };
+        }
+        this.#callbacks.onStageLayoutUpdated?.(owner.deviceId, owner.sessionId, this.#shownArea);
+        this.#callbacks.sendDesktopState(owner.deviceId, owner.sessionId);
+      }
+
+      return {
+        type: "host.desktop.stage.window.action.result",
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        ok: true,
+        action: "quit_app",
+        ...(targetWindowId !== undefined ? { windowId: targetWindowId } : {}),
+        ...(resolvedPid !== undefined ? { pid: resolvedPid } : {}),
       };
     } catch (err) {
       if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");

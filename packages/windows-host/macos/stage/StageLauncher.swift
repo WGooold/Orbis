@@ -102,6 +102,51 @@ final class StageLauncher: @unchecked Sendable {
         return false
     }
 
+    private static let protectedQuitBundleIds: Set<String> = [
+        "com.orbis.host",
+        "com.orbis.host.desktop-helper",
+        "com.apple.finder",
+        "com.apple.dock",
+        "com.apple.loginwindow",
+        "com.apple.windowserver",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.systemuiserver",
+        "com.apple.windowmanager",
+        "com.apple.wallpaper.agent",
+        "io.tailscale.ipn.macsys",
+        "io.tailscale.ipn.macos",
+    ]
+
+    static func isProtectedFromStageQuit(bundleId: String?, path: String?, pid: pid_t = 0) -> Bool {
+        if pid > 0 && (pid <= 1 || pid == getpid() || pid == getppid()) {
+            return true
+        }
+        let lower = (bundleId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !lower.isEmpty {
+            if protectedQuitBundleIds.contains(lower) || lower.hasPrefix("com.orbis.host") {
+                return true
+            }
+        }
+        if isSystemDaemonOrHelperBundle(bundleId: lower, path: path) {
+            return true
+        }
+        if let path, !path.isEmpty {
+            let lowerPath = path.lowercased()
+            if lowerPath.contains("orbishost.app") || lowerPath.contains("orbis-desktop-helper") {
+                return true
+            }
+        }
+        return false
+    }
+
+    func invalidateRunningCache() {
+        memoLock.lock()
+        cachedAxWindowSetsAtMs = 0
+        cachedAxWindowSetsMap.removeAll()
+        memoLock.unlock()
+    }
+
     static func isTopLevelUserAppPath(_ path: String?) -> Bool {
         guard let path, !path.isEmpty else { return false }
         if path.contains(".app/Contents/") || path.hasSuffix(".appex") || path.contains("/.") {
@@ -321,20 +366,31 @@ final class StageLauncher: @unchecked Sendable {
         let includeApps = (params["includeApps"] as? Bool) ?? true
         let knownIconAppIds = Set(params["knownIconAppIds"] as? [String] ?? [])
 
-        let runningAppsSnapshot: [(pid: pid_t, name: String, bundleId: String, isRegular: Bool, isHidden: Bool, frontmost: Bool, path: String?)] = runOnMainSync {
+        let runningAppsSnapshot: [(pid: pid_t, name: String, bundleId: String, isRegular: Bool, isPrimaryPolicy: Bool, isHidden: Bool, frontmost: Bool, path: String?)] = runOnMainSync {
             let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
-            return NSWorkspace.shared.runningApplications.map { app in
-                let bid = app.bundleIdentifier ?? ""
+            return NSWorkspace.shared.runningApplications.compactMap { app in
+                guard !app.isTerminated else { return nil }
+                let rawBid = app.bundleIdentifier ?? ""
                 let bPath = app.bundleURL?.path
-                let isStageEligibleProcess = !Self.isSystemDaemonOrHelperBundle(bundleId: bid, path: bPath) && (
-                    app.activationPolicy == .regular ||
+                let isPrimaryPolicy = (app.activationPolicy == .regular)
+                let isStageEligibleProcess = !Self.isSystemDaemonOrHelperBundle(bundleId: rawBid, path: bPath) && (
+                    isPrimaryPolicy ||
                     (app.activationPolicy == .accessory && Self.isTopLevelUserAppPath(bPath))
                 )
+                let effectiveBid: String = {
+                    if !rawBid.isEmpty { return rawBid }
+                    if let bPath, !bPath.isEmpty { return bPath }
+                    return ""
+                }()
+                let fallbackName = bPath.map {
+                    URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent
+                } ?? effectiveBid
                 return (
                     app.processIdentifier,
-                    app.localizedName ?? bid,
-                    bid,
+                    app.localizedName ?? fallbackName,
+                    effectiveBid,
                     isStageEligibleProcess,
+                    isPrimaryPolicy,
                     app.isHidden,
                     app.processIdentifier == frontPid,
                     bPath
@@ -623,7 +679,15 @@ final class StageLauncher: @unchecked Sendable {
             runningAppsSnapshot
                 .filter { $0.isRegular && !$0.bundleId.isEmpty }
                 .map { ($0.bundleId, $0) },
-            uniquingKeysWith: { first, _ in first }
+            uniquingKeysWith: { first, second in
+                if first.frontmost != second.frontmost {
+                    return first.frontmost ? first : second
+                }
+                if first.isPrimaryPolicy != second.isPrimaryPolicy {
+                    return first.isPrimaryPolicy ? first : second
+                }
+                return first
+            }
         )
 
         var mergedCatalog: [(meta: CachedAppMetadata, pid: pid_t?, path: String?)] = []

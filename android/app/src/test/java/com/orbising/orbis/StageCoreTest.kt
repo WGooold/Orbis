@@ -1452,5 +1452,174 @@ class StageCoreTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun backgroundRunningAppsFilterExcludesShellsSupportsPinyinAndQuitAppOptimisticallyRemovesTarget() {
+        val finder = StageLauncherAppUi(
+            appId = "com.apple.finder",
+            appName = "访达",
+            bundleId = "com.apple.finder",
+            pid = 301,
+            isRunning = true,
+            windowCount = 0,
+            dockIndex = 0,
+            pinyinFull = "fangda",
+            pinyinInitials = "fd",
+        )
+        val explorer = StageLauncherAppUi(
+            appId = "C:\\Windows\\explorer.exe",
+            appName = "File Explorer",
+            bundleId = "C:\\Windows\\explorer.exe",
+            pid = 302,
+            isRunning = true,
+            windowCount = 0,
+            dockIndex = 1,
+        )
+        val qqTray = StageLauncherAppUi(
+            appId = "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+            appName = "QQ",
+            bundleId = "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+            pid = 4100,
+            isRunning = true,
+            windowCount = 0,
+            dockIndex = 2,
+            pinyinFull = "qq",
+            pinyinInitials = "qq",
+        )
+        val clashTray = StageLauncherAppUi(
+            appId = "D:\\ClashVerge\\clash-verge.exe",
+            appName = "Clash Verge",
+            bundleId = "D:\\ClashVerge\\clash-verge.exe",
+            pid = 5200,
+            isRunning = true,
+            windowCount = 0,
+            pinyinFull = "clash verge",
+            pinyinInitials = "cv",
+        )
+        val safariWindowed = StageLauncherAppUi(
+            appId = "com.apple.Safari",
+            appName = "Safari",
+            bundleId = "com.apple.Safari",
+            pid = 6100,
+            isRunning = true,
+            windowCount = 1,
+            dockIndex = 3,
+        )
+        val safariWin = StageLauncherWindowUi(
+            windowId = "w-safari-1",
+            pid = 6100,
+            appName = "Safari",
+            bundleId = "com.apple.Safari",
+            title = "Orbis Stage",
+            bounds = RemoteDesktopStageRect(0.0, 0.0, 900.0, 700.0),
+            isFocused = true,
+            isMinimized = false,
+        )
+
+        assertTrue(isStageProtectedShellApp("com.apple.finder", null, "访达"))
+        assertTrue(isStageProtectedShellApp("C:\\Windows\\explorer.exe", null, "File Explorer"))
+        assertTrue(isStageProtectedShellApp("com.orbis.host", null, "OrbisHost"))
+        assertFalse(isStageProtectedShellApp(qqTray.bundleId, qqTray.appId, qqTray.appName))
+
+        val allApps = listOf(finder, explorer, qqTray, clashTray, safariWindowed)
+        assertEquals(listOf("QQ", "Clash Verge"), stageBackgroundRunningApps(allApps, listOf(safariWin)).map { it.appName })
+        assertEquals(listOf("Clash Verge"), stageBackgroundRunningApps(allApps, listOf(safariWin), "cv").map { it.appName })
+
+        val sent = java.util.Collections.synchronizedList(mutableListOf<JsonObject>())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-quit-app-test",
+            sendControl = { payload ->
+                sent.add(payload)
+                true
+            },
+            isReady = { true },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+        )
+        try {
+            controller.setStageFeatureNegotiated(true)
+            controller.onScreenStarted()
+            controller.onConnectionReady()
+            val sid = controller.uiState.value.sessionId
+            assertNotNull(sid)
+
+            controller.consumeControlMessage(
+                json.parseToJsonElement(
+                    """
+                    {
+                      "type": "host.desktop.stage.launcher.state",
+                      "requestId": "req-bg-list",
+                      "sessionId": "$sid",
+                      "windows": [
+                        {
+                          "windowId": "w-safari-1",
+                          "pid": 6100,
+                          "appName": "Safari",
+                          "bundleId": "com.apple.Safari",
+                          "title": "Orbis Stage",
+                          "bounds": { "x": 0, "y": 0, "width": 900, "height": 700 },
+                          "isFocused": true,
+                          "isMinimized": false
+                        }
+                      ],
+                      "apps": [
+                        {
+                          "appId": "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+                          "appName": "QQ",
+                          "bundleId": "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+                          "pid": 4100,
+                          "isRunning": true,
+                          "windowCount": 0,
+                          "dockIndex": 2
+                        },
+                        {
+                          "appId": "com.apple.Safari",
+                          "appName": "Safari",
+                          "bundleId": "com.apple.Safari",
+                          "pid": 6100,
+                          "isRunning": true,
+                          "windowCount": 1,
+                          "dockIndex": 3
+                        }
+                      ]
+                    }
+                    """.trimIndent(),
+                ).jsonObject,
+            )
+
+            sent.clear()
+            controller.performStageWindowAction(
+                action = StageWindowActionKind.QuitApp,
+                pid = 4100,
+                bundleId = "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+                appId = "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+                appName = "QQ",
+            )
+            val quitMsg = synchronized(sent) {
+                sent.lastOrNull { it["type"]?.jsonPrimitive?.content == "host.desktop.stage.window.action" }
+            }
+            assertNotNull(quitMsg)
+            assertEquals("quit_app", quitMsg!!["action"]?.jsonPrimitive?.content)
+            assertEquals(4100, quitMsg["pid"]?.jsonPrimitive?.content?.toInt())
+            assertFalse(controller.uiState.value.stageLauncher.apps.first { it.appName == "QQ" }.isRunning)
+
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", JsonPrimitive("host.desktop.stage.window.action.result"))
+                    put("requestId", quitMsg["requestId"]!!)
+                    put("sessionId", JsonPrimitive(sid!!))
+                    put("ok", JsonPrimitive(true))
+                    put("action", JsonPrimitive("quit_app"))
+                    put("pid", JsonPrimitive(4100))
+                },
+            )
+            assertTrue(controller.uiState.value.stageNotice.orEmpty().contains("QQ"))
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
 }
 

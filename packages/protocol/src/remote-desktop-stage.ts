@@ -118,6 +118,7 @@ export const StageWindowActionKindSchema = z.enum([
   "open_app",
   "new_window",
   "close",
+  "quit_app",
   "snap_secondary",
   "unsnap_secondary",
 ]);

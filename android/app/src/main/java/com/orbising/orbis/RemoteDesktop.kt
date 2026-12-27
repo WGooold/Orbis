@@ -5619,6 +5619,7 @@ internal class RemoteDesktopController(
     }
 
     private var latestStageMenuSearchReqId: String? = null
+    private val pendingStageQuitNames = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     fun setStagePrivacyCover(enabled: Boolean) {
         val cur = mutableUi.value
@@ -5693,6 +5694,46 @@ internal class RemoteDesktopController(
         if (!cur.stageNegotiated || !isReady()) return
         val reqId = connectionRequestId()
         trackedRequestIds.add(reqId)
+        if (action == StageWindowActionKind.Close && !windowId.isNullOrBlank()) {
+            mutableUi.update { current ->
+                current.copy(
+                    stageLauncher = current.stageLauncher.copy(
+                        windows = current.stageLauncher.windows.filterNot { it.windowId == windowId },
+                    ),
+                )
+            }
+        } else if (action == StageWindowActionKind.QuitApp) {
+            pendingStageQuitNames[reqId] = appName.orEmpty().trim()
+            val targetBundleLower = bundleId?.trim()?.lowercase(java.util.Locale.ROOT)?.takeIf { it.isNotEmpty() }
+            val targetAppIdLower = appId?.trim()?.lowercase(java.util.Locale.ROOT)?.takeIf { it.isNotEmpty() }
+            val targetPid = pid?.takeIf { it > 0 }
+            mutableUi.update { current ->
+                val nextWindows = current.stageLauncher.windows.filterNot { w ->
+                    (!windowId.isNullOrBlank() && w.windowId == windowId) ||
+                        (targetPid != null && w.pid == targetPid) ||
+                        (targetBundleLower != null && w.bundleId?.lowercase(java.util.Locale.ROOT) == targetBundleLower)
+                }
+                val nextApps = current.stageLauncher.apps.map { a ->
+                    val matchesApp = (targetPid != null && a.pid == targetPid) ||
+                        (targetBundleLower != null && (
+                            a.bundleId?.lowercase(java.util.Locale.ROOT) == targetBundleLower ||
+                                a.appId.lowercase(java.util.Locale.ROOT) == targetBundleLower
+                            )) ||
+                        (targetAppIdLower != null && a.appId.lowercase(java.util.Locale.ROOT) == targetAppIdLower)
+                    if (matchesApp) {
+                        a.copy(isRunning = false, windowCount = 0, pid = null)
+                    } else {
+                        a
+                    }
+                }
+                current.copy(
+                    stageLauncher = current.stageLauncher.copy(
+                        windows = nextWindows,
+                        apps = nextApps,
+                    ),
+                )
+            }
+        }
         val triggersSwitchOverlay = action == StageWindowActionKind.Focus ||
             action == StageWindowActionKind.OpenApp ||
             action == StageWindowActionKind.NewWindow
@@ -5749,6 +5790,7 @@ internal class RemoteDesktopController(
         )
         if (!sent) {
             trackedRequestIds.remove(reqId)
+            pendingStageQuitNames.remove(reqId)
             if (triggersSwitchOverlay) {
                 clearStageSwitchingJobsAndState()
             }
@@ -8193,6 +8235,7 @@ internal class RemoteDesktopController(
             "host.desktop.stage.window.action.result" -> {
                 val res = parseHostDesktopStageWindowActionResult(message) ?: return true
                 trackedRequestIds.remove(res.requestId)
+                val quitAppName = pendingStageQuitNames.remove(res.requestId)
                 if (res.sessionId != mutableUi.value.sessionId) return true
                 val isLatestAction = latestStageWindowActionReqId == res.requestId
                 if (isLatestAction) {
@@ -8205,22 +8248,39 @@ internal class RemoteDesktopController(
                         }
                         return true
                     }
+                    val failureNotice = if (res.error == "protected_system_app") {
+                        L10n.tr("系统核心应用不可结束")
+                    } else {
+                        res.error ?: L10n.tr("窗口已关闭")
+                    }
                     if (isLatestAction) {
                         clearStageSwitchingJobsAndState()
                         mutableUi.update { current ->
-                            current.copy(stageNotice = res.error ?: L10n.tr("窗口已关闭"))
+                            current.copy(stageNotice = failureNotice)
                         }
                     } else {
                         mutableUi.update { current ->
-                            current.copy(stageNotice = res.error ?: L10n.tr("窗口已关闭"))
+                            current.copy(stageNotice = failureNotice)
                         }
                     }
-                    if (res.action == StageWindowActionKind.Focus || res.action == StageWindowActionKind.Close) {
+                    if (res.action == StageWindowActionKind.Focus ||
+                        res.action == StageWindowActionKind.Close ||
+                        res.action == StageWindowActionKind.QuitApp
+                    ) {
                         requestStageLauncher(includeThumbnails = true)
                     }
                 } else {
                     when (res.action) {
                         StageWindowActionKind.Close -> {
+                            requestStageLauncher(includeThumbnails = true)
+                        }
+                        StageWindowActionKind.QuitApp -> {
+                            val notice = if (!quitAppName.isNullOrBlank()) {
+                                L10n.tr("已结束 {0}", quitAppName)
+                            } else {
+                                L10n.tr("已结束应用与后台进程")
+                            }
+                            mutableUi.update { it.copy(stageNotice = notice) }
                             requestStageLauncher(includeThumbnails = true)
                         }
                         StageWindowActionKind.SnapSecondary -> {

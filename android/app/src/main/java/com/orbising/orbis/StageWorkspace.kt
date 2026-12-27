@@ -54,6 +54,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
@@ -221,6 +222,9 @@ private fun <T> StageSlidingSegmentedBar(
     selectedValue: T,
     onSelect: (T) -> Unit,
     modifier: Modifier = Modifier,
+    trackCorner: Dp = 14.dp,
+    slotCorner: Dp = 10.5.dp,
+    slotHeight: Dp = 36.dp,
 ) {
     val palette = LocalOrbisPalette.current
     val motionEnabled = ValueAnimator.areAnimatorsEnabled()
@@ -234,15 +238,15 @@ private fun <T> StageSlidingSegmentedBar(
     CompositionLocalProvider(LocalOrbisSurface provides null) {
         NeumorphSurface(
             modifier = modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(trackCorner),
             style = NeumorphStyle.Raised,
-            shadowScale = 0.42f,
-            contentPadding = 4.dp,
+            shadowScale = 0.38f,
+            contentPadding = 3.5.dp,
         ) {
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(40.dp),
+                    .height(slotHeight),
             ) {
                 val count = options.size.coerceAtLeast(1)
                 val slotWidth = maxWidth / count
@@ -252,7 +256,7 @@ private fun <T> StageSlidingSegmentedBar(
                             .offset(x = slotWidth * animatedIndex)
                             .width(slotWidth)
                             .fillMaxHeight(),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(slotCorner),
                         style = NeumorphStyle.Pressed,
                         shadowScale = 0.42f,
                     ) {}
@@ -264,7 +268,7 @@ private fun <T> StageSlidingSegmentedBar(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight()
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(RoundedCornerShape(slotCorner))
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null,
@@ -1799,6 +1803,21 @@ private fun StageWorkspaceContent(
                     appName = win.appName,
                 )
             },
+            onQuitApp = if (ui.controlEnabled) {
+                { windowId, pid, bundleId, appId, appName ->
+                    performStageHapticTick(view, strong = true)
+                    controller?.performStageWindowAction(
+                        action = StageWindowActionKind.QuitApp,
+                        windowId = windowId,
+                        pid = pid,
+                        bundleId = bundleId,
+                        appId = appId,
+                        appName = appName,
+                    )
+                }
+            } else {
+                null
+            },
             onNewWindowForApp = { bundleId, appId, appName ->
                 launcherPresentation = StageLauncherPresentation.Hidden
                 controller?.performStageWindowAction(
@@ -1832,6 +1851,14 @@ private fun StageWorkspaceContent(
 
         // Porcelain Stage More sheet (Sliding-Recess Segmented + ADR-0109 Mechanical Bolt Latch Switches)
         if (moreSheetOpen) {
+            val activeStage = ui.hostState?.stage
+            val canQuitActiveStageApp = ui.isStageModeActive &&
+                ui.controlEnabled &&
+                activeStage != null &&
+                (activeStage.activePid != null ||
+                    !activeStage.activeBundleId.isNullOrBlank() ||
+                    !activeStage.activeWindowId.isNullOrBlank()) &&
+                !isStageProtectedShellApp(activeStage.activeBundleId, null, activeStage.activeAppName)
             StageMoreSheet(
                 ui = ui,
                 onSelectDisplayMode = { mode ->
@@ -1856,6 +1883,22 @@ private fun StageWorkspaceContent(
                         moreSheetOpen = false
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         controller?.performStageWindowAction(action = StageWindowActionKind.UnsnapSecondary)
+                    }
+                } else {
+                    null
+                },
+                onQuitActiveApp = if (canQuitActiveStageApp && activeStage != null) {
+                    {
+                        moreSheetOpen = false
+                        performStageHapticTick(view, strong = true)
+                        controller?.performStageWindowAction(
+                            action = StageWindowActionKind.QuitApp,
+                            windowId = activeStage.activeWindowId,
+                            pid = activeStage.activePid,
+                            bundleId = activeStage.activeBundleId,
+                            appId = activeStage.activeBundleId,
+                            appName = activeStage.activeAppName,
+                        )
                     }
                 } else {
                     null
@@ -3337,6 +3380,7 @@ private fun StageMoreSheet(
     onToggleVirtualMic: () -> Unit = {},
     onTogglePrivacyCover: (Boolean) -> Unit,
     onUnsnapSecondary: (() -> Unit)? = null,
+    onQuitActiveApp: (() -> Unit)? = null,
     onSelectQuality: (RemoteDesktopQualityPreset) -> Unit,
     onOpenClipboard: () -> Unit,
     onQuickPasteClipboard: () -> Unit,
@@ -3346,6 +3390,7 @@ private fun StageMoreSheet(
 ) {
     val palette = LocalOrbisPalette.current
     val dark = LocalOrbisDarkTheme.current
+    val configuration = LocalConfiguration.current
     val density = LocalDensity.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
@@ -3392,8 +3437,34 @@ private fun StageMoreSheet(
     val dragProgress = (dragOffsetY.value.coerceAtLeast(0f) / (dismissThresholdPx * 3.2f)).coerceIn(0f, 1f)
     val scrimAlpha = (0.36f * enterProgress.value * (1f - dragProgress * 0.75f)).coerceIn(0f, 0.36f)
     val slideDistancePx = with(density) { 360.dp.toPx() }
+    val maxSheetHeight = (configuration.screenHeightDp * 0.88f).coerceAtLeast(320f).dp
     val sheetShape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)
-    val cardShape = RoundedCornerShape(18.dp)
+    val moduleShape = RoundedCornerShape(22.dp)
+    val moduleRimBrush = Brush.verticalGradient(
+        listOf(
+            palette.material.lightShadow.copy(alpha = if (dark) 0.32f else 0.72f),
+            palette.hairline.copy(alpha = if (dark) 0.48f else 0.62f),
+        ),
+    )
+
+    val focusTitle = if (ui.isStageModeActive) {
+        ui.activeStageDisplayTitle ?: ui.activeStageAppName ?: L10n.tr("应用与窗口")
+    } else {
+        L10n.tr("完整桌面")
+    }
+    val focusStatusLabel = when {
+        !ui.controlEnabled -> L10n.tr("仅查看")
+        ui.isStageModeActive && ui.hasStageSecondaryWindow -> L10n.tr("双窗分屏")
+        ui.isStageModeActive -> L10n.tr("一窗一屏")
+        else -> L10n.tr("完整桌面")
+    }
+    val focusDotColor = when {
+        !ui.controlEnabled -> palette.muted
+        ui.isStageModeActive && ui.hasStageSecondaryWindow -> palette.success
+        else -> palette.accent
+    }
+    val hasWindowSubActions = onUnsnapSecondary != null || onQuitActiveApp != null
+    val dualWindowSubActions = onUnsnapSecondary != null && onQuitActiveApp != null
 
     Box(
         modifier = Modifier
@@ -3415,6 +3486,7 @@ private fun StageMoreSheet(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
+                .heightIn(max = maxSheetHeight)
                 .graphicsLayer {
                     val entranceY = (1f - enterProgress.value) * slideDistancePx
                     val dragY = if (dragOffsetY.value >= 0f) {
@@ -3492,8 +3564,8 @@ private fun StageMoreSheet(
                 )
                 .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .padding(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(15.dp),
         ) {
             Box(
                 modifier = Modifier.fillMaxWidth(),
@@ -3506,242 +3578,476 @@ private fun StageMoreSheet(
                 )
             }
 
-            // 1. Display mode (VITALITY-02 sliding recess)
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = L10n.tr("显示模式"),
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = palette.muted,
-                    modifier = Modifier.padding(horizontal = 4.dp),
-                )
-                StageSlidingSegmentedBar(
-                    options = listOf(
-                        StageSegmentOption(RemoteDesktopStageMode.Stage, L10n.tr("一窗一屏"), testTag = "stage-mode-single"),
-                        StageSegmentOption(RemoteDesktopStageMode.Desktop, L10n.tr("完整桌面"), testTag = "stage-mode-desktop"),
-                    ),
-                    selectedValue = ui.stageMode,
-                    onSelect = onSelectDisplayMode,
-                )
+            // Tier 1 — Active Focus Hero Card (Raised Porcelain + Recessed Jewel Icon + Chat Jump + Window Strip)
+            Box(modifier = Modifier.fillMaxWidth().orbisMicroStagger(0)) {
+                CompositionLocalProvider(LocalOrbisSurface provides null) {
+                    NeumorphSurface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = moduleShape,
+                        style = NeumorphStyle.Raised,
+                        shadowScale = 0.48f,
+                        contentPadding = 12.dp,
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(11.dp),
+                            ) {
+                                CompositionLocalProvider(LocalOrbisSurface provides null) {
+                                    NeumorphSurface(
+                                        modifier = Modifier.size(42.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        style = NeumorphStyle.Pressed,
+                                        shadowScale = 0.38f,
+                                    ) {
+                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                            if (ui.isStageModeActive) {
+                                                StageAppIcon(
+                                                    appKey = ui.activeStageAppId,
+                                                    appName = focusTitle,
+                                                    iconPngBase64 = ui.activeStageIconBase64,
+                                                    size = 26.dp,
+                                                )
+                                            } else {
+                                                Icon(
+                                                    imageVector = OrbisSymbols.Computer,
+                                                    contentDescription = null,
+                                                    tint = palette.accent,
+                                                    modifier = Modifier.size(20.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Text(
+                                        text = focusTitle,
+                                        style = MaterialTheme.typography.titleSmall.copy(
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                        color = palette.ink,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(palette.material.lift)
+                                            .border(0.6.dp, palette.hairline.copy(alpha = 0.6f), CircleShape)
+                                            .padding(horizontal = 8.dp, vertical = 2.5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
+                                        Box(
+                                            Modifier
+                                                .size(5.5.dp)
+                                                .clip(CircleShape)
+                                                .background(focusDotColor),
+                                        )
+                                        Text(
+                                            text = focusStatusLabel,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontWeight = FontWeight.Medium,
+                                            ),
+                                            color = palette.muted,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+
+                                if (onSwitchToChat != null) {
+                                    CompositionLocalProvider(LocalOrbisSurface provides null) {
+                                        NeumorphSurface(
+                                            modifier = Modifier
+                                                .height(36.dp)
+                                                .testTag("stage-more-chat"),
+                                            shape = CircleShape,
+                                            style = NeumorphStyle.Raised,
+                                            shadowScale = 0.36f,
+                                            onClick = onSwitchToChat,
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxHeight()
+                                                    .padding(horizontal = 12.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = OrbisSymbols.ChatBubble,
+                                                    contentDescription = null,
+                                                    tint = palette.accent,
+                                                    modifier = Modifier.size(15.dp),
+                                                )
+                                                Text(
+                                                    text = L10n.tr("切到对话"),
+                                                    style = MaterialTheme.typography.labelMedium.copy(
+                                                        fontWeight = FontWeight.SemiBold,
+                                                    ),
+                                                    color = palette.ink,
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (hasWindowSubActions) {
+                                CompositionLocalProvider(LocalOrbisSurface provides null) {
+                                    NeumorphSurface(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(14.dp),
+                                        style = NeumorphStyle.Pressed,
+                                        shadowScale = 0.38f,
+                                        contentPadding = 5.dp,
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                        ) {
+                                            if (onUnsnapSecondary != null) {
+                                                StageTrayKeycapButton(
+                                                    icon = Icons.Rounded.KeyboardArrowDown,
+                                                    label = L10n.tr("退出分屏"),
+                                                    iconTint = palette.accent,
+                                                    textColor = palette.ink,
+                                                    height = 36.dp,
+                                                    corner = 10.dp,
+                                                    onClick = onUnsnapSecondary,
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .testTag("stage-more-unsnap"),
+                                                )
+                                            }
+                                            if (onQuitActiveApp != null) {
+                                                val quitText = if (dualWindowSubActions) {
+                                                    L10n.tr("结束应用")
+                                                } else {
+                                                    L10n.tr("结束当前应用与后台")
+                                                }
+                                                StageTrayKeycapButton(
+                                                    icon = Icons.Rounded.PowerSettingsNew,
+                                                    label = quitText,
+                                                    iconTint = palette.danger,
+                                                    textColor = palette.danger,
+                                                    height = 36.dp,
+                                                    corner = 10.dp,
+                                                    onClick = onQuitActiveApp,
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .semantics {
+                                                            contentDescription = L10n.tr("结束当前应用与后台")
+                                                        }
+                                                        .testTag("stage-more-quit-app"),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
-            // 2. Pointer mode
-            StageSlidingSegmentedBar(
-                options = listOf(
-                    StageSegmentOption(RemoteDesktopPointerMode.DirectTouch, L10n.tr("直点触控")),
-                    StageSegmentOption(RemoteDesktopPointerMode.Trackpad, L10n.tr("玻璃触控板")),
-                ),
-                selectedValue = ui.pointerMode,
-                onSelect = onSelectPointerMode,
-            )
-
-            // 3. Quality preset
-            StageSlidingSegmentedBar(
-                options = listOf(
-                    StageSegmentOption(RemoteDesktopQualityPreset.Auto, L10n.tr("自动")),
-                    StageSegmentOption(RemoteDesktopQualityPreset.Sharp, L10n.tr("清晰")),
-                    StageSegmentOption(RemoteDesktopQualityPreset.Fluency, L10n.tr("流畅")),
-                ),
-                selectedValue = ui.quality,
-                onSelect = onSelectQuality,
-            )
-
-            // 4. Grouped mechanical bolt latch switches (ADR-0109) in flat surface-lift card
+            // Tier 2 — Display & Interaction Console (Tonal-Lift Deck + 3 Labeled Sliding-Recess Selectors)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(cardShape)
-                    .background(palette.material.lift)
-                    .border(0.65.dp, palette.hairline.copy(alpha = 0.65f), cardShape),
+                    .orbisMicroStagger(1),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
             ) {
-                // Computer Audio
-                Row(
+                StageMoreSectionEyebrow(title = L10n.tr("显示与操控"))
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { onToggleAudio() }
-                        .padding(horizontal = 14.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        .clip(moduleShape)
+                        .background(palette.material.lift)
+                        .border(0.75.dp, moduleRimBrush, moduleShape)
+                        .padding(13.dp),
+                    verticalArrangement = Arrangement.spacedBy(11.dp),
                 ) {
-                    Icon(
-                        imageVector = if (ui.audioEnabled) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
-                        contentDescription = null,
-                        tint = if (ui.audioEnabled) palette.accent else palette.muted,
-                        modifier = Modifier.size(19.dp),
-                    )
-                    Text(
-                        text = if (ui.audioEnabled) L10n.tr("声音开") else L10n.tr("静音"),
-                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                        color = palette.ink,
-                        modifier = Modifier.weight(1f),
-                    )
-                    NeumorphSwitch(
-                        checked = ui.audioEnabled,
-                        onCheckedChange = { onToggleAudio() },
-                    )
-                }
+                    StageMoreSegmentedGroup(
+                        icon = OrbisSymbols.Computer,
+                        label = L10n.tr("显示模式"),
+                    ) {
+                        StageSlidingSegmentedBar(
+                            options = listOf(
+                                StageSegmentOption(
+                                    RemoteDesktopStageMode.Stage,
+                                    L10n.tr("一窗一屏"),
+                                    testTag = "stage-mode-single",
+                                ),
+                                StageSegmentOption(
+                                    RemoteDesktopStageMode.Desktop,
+                                    L10n.tr("完整桌面"),
+                                    testTag = "stage-mode-desktop",
+                                ),
+                            ),
+                            selectedValue = ui.stageMode,
+                            onSelect = onSelectDisplayMode,
+                        )
+                    }
 
-                // Physical screen privacy black curtain
-                if (ui.isStageModeActive) {
                     Box(
                         Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp)
-                            .height(0.65.dp)
-                            .background(palette.hairline.copy(alpha = 0.65f)),
+                            .padding(horizontal = 4.dp)
+                            .height(0.6.dp)
+                            .background(palette.hairline.copy(alpha = 0.55f)),
                     )
+
+                    StageMoreSegmentedGroup(
+                        icon = Icons.Rounded.TouchApp,
+                        label = L10n.tr("触控方式"),
+                    ) {
+                        StageSlidingSegmentedBar(
+                            options = listOf(
+                                StageSegmentOption(RemoteDesktopPointerMode.DirectTouch, L10n.tr("直点触控")),
+                                StageSegmentOption(RemoteDesktopPointerMode.Trackpad, L10n.tr("玻璃触控板")),
+                            ),
+                            selectedValue = ui.pointerMode,
+                            onSelect = onSelectPointerMode,
+                        )
+                    }
+
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp)
+                            .height(0.6.dp)
+                            .background(palette.hairline.copy(alpha = 0.55f)),
+                    )
+
+                    StageMoreSegmentedGroup(
+                        icon = OrbisSymbols.Tune,
+                        label = L10n.tr("画质"),
+                    ) {
+                        StageSlidingSegmentedBar(
+                            options = listOf(
+                                StageSegmentOption(RemoteDesktopQualityPreset.Auto, L10n.tr("自动")),
+                                StageSegmentOption(RemoteDesktopQualityPreset.Sharp, L10n.tr("清晰")),
+                                StageSegmentOption(RemoteDesktopQualityPreset.Fluency, L10n.tr("流畅")),
+                            ),
+                            selectedValue = ui.quality,
+                            onSelect = onSelectQuality,
+                        )
+                    }
+                }
+            }
+
+            // Tier 3 — Audio & Privacy Hardware Switch Deck (Recessed Icon Sockets + ADR-0109 Bolt Latches)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .orbisMicroStagger(2),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                StageMoreSectionEyebrow(title = L10n.tr("声音与隐私"))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(moduleShape)
+                        .background(palette.material.lift)
+                        .border(0.75.dp, moduleRimBrush, moduleShape),
+                ) {
+                    // 1. Computer Audio
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onTogglePrivacyCover(!ui.stagePrivacyCover) }
-                            .padding(horizontal = 14.dp, vertical = 4.dp)
-                            .testTag("stage-privacy-cover-toggle"),
+                            .clickable { onToggleAudio() }
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.VisibilityOff,
-                            contentDescription = null,
-                            tint = if (ui.stagePrivacyCover) palette.accent else palette.muted,
-                            modifier = Modifier.size(19.dp),
+                        StageMoreRecessedIconSocket(
+                            icon = if (ui.audioEnabled) {
+                                Icons.AutoMirrored.Rounded.VolumeUp
+                            } else {
+                                Icons.AutoMirrored.Rounded.VolumeOff
+                            },
+                            tint = if (ui.audioEnabled) palette.accent else palette.muted,
                         )
                         Text(
-                            text = L10n.tr("物理屏隐私黑屏"),
+                            text = L10n.tr("电脑声音"),
                             style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                             color = palette.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
                         NeumorphSwitch(
-                            checked = ui.stagePrivacyCover,
-                            onCheckedChange = onTogglePrivacyCover,
+                            checked = ui.audioEnabled,
+                            onCheckedChange = { onToggleAudio() },
                         )
                     }
-                }
 
-                // Phone as PC Virtual Microphone
-                if (ui.controlEnabled || ui.micEnabled) {
-                    val micSupported = ui.hostState?.micSupported != false
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp)
-                            .height(0.65.dp)
-                            .background(palette.hairline.copy(alpha = 0.65f)),
-                    )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onToggleVirtualMic() }
-                            .padding(horizontal = 14.dp, vertical = 6.dp)
-                            .testTag("stage-virtual-mic-toggle"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Icon(
-                            imageVector = RemoteDesktopSymbols.VirtualMic,
-                            contentDescription = null,
-                            tint = if (ui.micEnabled) palette.success else palette.muted,
-                            modifier = Modifier.size(19.dp),
+                    // 2. Phone as PC Virtual Microphone
+                    if (ui.controlEnabled || ui.micEnabled) {
+                        val micSupported = ui.hostState?.micSupported != false
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(start = 60.dp, end = 14.dp)
+                                .height(0.6.dp)
+                                .background(palette.hairline.copy(alpha = 0.6f)),
                         )
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(1.dp),
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onToggleVirtualMic() }
+                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                                .testTag("stage-virtual-mic-toggle"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            Text(
-                                text = L10n.tr("手机作为电脑麦克风"),
-                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                                color = palette.ink,
+                            StageMoreRecessedIconSocket(
+                                icon = RemoteDesktopSymbols.VirtualMic,
+                                tint = if (ui.micEnabled) palette.success else palette.muted,
                             )
-                            val sub = when {
-                                !micSupported ->
-                                    L10n.tr("电脑端内置虚拟麦克风未就绪，点击重新检测")
-                                ui.micEnabled && !ui.micDeviceName.isNullOrBlank() ->
-                                    L10n.tr("正在实时传声至 {0}", ui.micDeviceName.orEmpty())
-                                !ui.micDeviceName.isNullOrBlank() ->
-                                    ui.micDeviceName.orEmpty()
-                                else ->
-                                    L10n.tr("电脑微信、会议、浏览器可直接收音")
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(1.dp),
+                            ) {
+                                Text(
+                                    text = L10n.tr("手机作为电脑麦克风"),
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                    color = palette.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val sub = when {
+                                    !micSupported ->
+                                        L10n.tr("电脑端内置虚拟麦克风未就绪，点击重新检测")
+                                    ui.micEnabled && !ui.micDeviceName.isNullOrBlank() ->
+                                        L10n.tr("正在实时传声至 {0}", ui.micDeviceName.orEmpty())
+                                    !ui.micDeviceName.isNullOrBlank() ->
+                                        ui.micDeviceName.orEmpty()
+                                    else ->
+                                        L10n.tr("电脑微信、会议、浏览器可直接收音")
+                                }
+                                Text(
+                                    text = sub,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (ui.micEnabled) palette.success else palette.muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
-                            Text(
-                                text = sub,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (ui.micEnabled) palette.success else palette.muted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                            NeumorphSwitch(
+                                checked = ui.micEnabled,
+                                onCheckedChange = { onToggleVirtualMic() },
+                                tint = if (ui.micEnabled) palette.success else palette.accent,
                             )
                         }
-                        NeumorphSwitch(
-                            checked = ui.micEnabled,
-                            onCheckedChange = { onToggleVirtualMic() },
-                            tint = if (ui.micEnabled) palette.success else palette.accent,
+                    }
+
+                    // 3. Physical screen privacy black curtain
+                    if (ui.isStageModeActive) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(start = 60.dp, end = 14.dp)
+                                .height(0.6.dp)
+                                .background(palette.hairline.copy(alpha = 0.6f)),
                         )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onTogglePrivacyCover(!ui.stagePrivacyCover) }
+                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                                .testTag("stage-privacy-cover-toggle"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            StageMoreRecessedIconSocket(
+                                icon = Icons.Rounded.VisibilityOff,
+                                tint = if (ui.stagePrivacyCover) palette.accent else palette.muted,
+                            )
+                            Text(
+                                text = L10n.tr("物理屏隐私黑屏"),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                color = palette.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            NeumorphSwitch(
+                                checked = ui.stagePrivacyCover,
+                                onCheckedChange = onTogglePrivacyCover,
+                            )
+                        }
                     }
                 }
             }
 
-            // 5. Action rows (Exit split / Clipboard / Switch to Chat)
-            if (onUnsnapSecondary != null) {
-                StageActionTile(
-                    icon = Icons.Rounded.KeyboardArrowDown,
-                    label = L10n.tr("退出分屏"),
-                    onClick = onUnsnapSecondary,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("stage-more-unsnap"),
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            // Tier 4 — Clipboard & Session Action Tray (Recessed Porcelain Well Cradling Raised Keycaps)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .orbisMicroStagger(3),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
             ) {
-                StageActionTile(
-                    icon = Icons.Rounded.ContentPaste,
-                    label = L10n.tr("剪贴板"),
-                    onClick = onOpenClipboard,
-                    onLongClick = onQuickPasteClipboard,
-                    modifier = Modifier.weight(1f),
-                )
-                if (onSwitchToChat != null) {
-                    StageActionTile(
-                        icon = OrbisSymbols.ChatBubble,
-                        label = L10n.tr("切到对话"),
-                        onClick = onSwitchToChat,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("stage-more-chat"),
-                    )
-                }
-            }
-
-            // 6. Disconnect — color on ink only, porcelain surface preserved
-            CompositionLocalProvider(LocalOrbisSurface provides null) {
-                NeumorphSurface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .testTag("stage-disconnect"),
-                    shape = RoundedCornerShape(16.dp),
-                    style = NeumorphStyle.Raised,
-                    shadowScale = 0.55f,
-                    onClick = onDisconnect,
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxSize(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                StageMoreSectionEyebrow(title = L10n.tr("剪贴板与连接"))
+                CompositionLocalProvider(LocalOrbisSurface provides null) {
+                    NeumorphSurface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = moduleShape,
+                        style = NeumorphStyle.Pressed,
+                        shadowScale = 0.44f,
+                        contentPadding = 10.dp,
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PowerSettingsNew,
-                            contentDescription = null,
-                            tint = palette.danger,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Text(
-                            text = L10n.tr("断开"),
-                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = palette.danger,
-                            maxLines = 1,
-                        )
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(9.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(9.dp),
+                            ) {
+                                StageTrayKeycapButton(
+                                    icon = Icons.Rounded.ContentPaste,
+                                    label = L10n.tr("剪贴板"),
+                                    iconTint = palette.muted,
+                                    textColor = palette.ink,
+                                    onClick = onOpenClipboard,
+                                    onLongClick = onQuickPasteClipboard,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (ui.controlEnabled) {
+                                    StageTrayKeycapButton(
+                                        icon = RemoteDesktopSymbols.ClipboardToPc,
+                                        label = L10n.tr("发送手机剪贴板"),
+                                        iconTint = palette.accent,
+                                        textColor = palette.ink,
+                                        onClick = onQuickPasteClipboard,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+
+                            StageTrayKeycapButton(
+                                icon = Icons.Rounded.PowerSettingsNew,
+                                label = L10n.tr("关闭会话"),
+                                iconTint = palette.danger,
+                                textColor = palette.danger,
+                                height = 46.dp,
+                                shadowScale = 0.46f,
+                                onClick = onDisconnect,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("stage-disconnect"),
+                            )
+                        }
                     }
                 }
             }
@@ -3749,45 +4055,123 @@ private fun StageMoreSheet(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun StageActionTile(
+private fun StageMoreSectionEyebrow(title: String) {
+    val palette = LocalOrbisPalette.current
+    Text(
+        text = title,
+        style = MaterialTheme.typography.labelSmall.copy(
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.3.sp,
+        ),
+        color = palette.muted,
+        maxLines = 1,
+        modifier = Modifier.padding(horizontal = 6.dp),
+    )
+}
+
+@Composable
+private fun StageMoreSegmentedGroup(
     icon: ImageVector,
     label: String,
-    onClick: () -> Unit,
-    onLongClick: (() -> Unit)? = null,
-    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
 ) {
     val palette = LocalOrbisPalette.current
-    val shape = RoundedCornerShape(14.dp)
-    Row(
-        modifier = modifier
-            .height(44.dp)
-            .clip(shape)
-            .background(palette.material.lift)
-            .border(0.65.dp, palette.hairline.copy(alpha = 0.65f), shape)
-            .combinedClickable(
-                role = Role.Button,
-                onClick = onClick,
-                onLongClick = onLongClick,
-            )
-            .padding(horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = palette.muted,
-            modifier = Modifier.size(17.dp),
-        )
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-            color = palette.ink,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Row(
+            modifier = Modifier.padding(horizontal = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = palette.muted,
+                modifier = Modifier.size(14.dp),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = palette.ink,
+                maxLines = 1,
+            )
+        }
+        content()
+    }
+}
+
+@Composable
+private fun StageMoreRecessedIconSocket(
+    icon: ImageVector,
+    tint: Color,
+) {
+    CompositionLocalProvider(LocalOrbisSurface provides null) {
+        NeumorphSurface(
+            modifier = Modifier.size(34.dp),
+            shape = RoundedCornerShape(10.dp),
+            style = NeumorphStyle.Pressed,
+            shadowScale = 0.35f,
+        ) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = Modifier.size(17.dp),
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun StageTrayKeycapButton(
+    icon: ImageVector,
+    label: String,
+    iconTint: Color,
+    textColor: Color,
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
+    height: Dp = 44.dp,
+    corner: Dp = 13.dp,
+    shadowScale: Float = 0.38f,
+    modifier: Modifier = Modifier,
+) {
+    CompositionLocalProvider(LocalOrbisSurface provides null) {
+        NeumorphSurface(
+            modifier = modifier.height(height),
+            shape = RoundedCornerShape(corner),
+            style = NeumorphStyle.Raised,
+            shadowScale = shadowScale,
+            onClick = onClick,
+            onLongClick = onLongClick,
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(16.5.dp),
+                )
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = textColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
 }
 

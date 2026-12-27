@@ -5731,6 +5731,7 @@ final class RemoteDesktopController: ObservableObject {
     private var lastStageLauncherRequestAt: TimeInterval = 0
     private var lastStageLauncherRequestKey: String?
     private var latestStageActionRequestId: String?
+    private var pendingStageQuitNames: [String: String] = [:]
     private var latestStageMenuSearchRequestId: String?
     private var cachedStageMenuPid: Int?
     private var stageViewportConfigureTask: Task<Void, Never>?
@@ -8509,6 +8510,76 @@ final class RemoteDesktopController: ObservableObject {
     }
 
     @discardableResult
+    func quitStageApp(
+        windowId: String? = nil,
+        pid: Int? = nil,
+        bundleId: String? = nil,
+        appId: String? = nil,
+        appName: String? = nil
+    ) -> Bool {
+        guard supportsDesktopStage, let sessionId = activeSessionId else { return false }
+        if isStageProtectedShellApp(bundleId: bundleId, appId: appId, appName: appName) {
+            showStageNotice(L10n.tr("系统核心应用不可结束"))
+            return false
+        }
+        let targetBundleLower = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let targetAppIdLower = appId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let targetPid = (pid ?? 0) > 0 ? pid : nil
+
+        stageLauncherWindows.removeAll { w in
+            if let windowId, !windowId.isEmpty, w.windowId == windowId { return true }
+            if let targetPid, w.pid == targetPid { return true }
+            if let targetBundleLower, !targetBundleLower.isEmpty,
+               w.bundleId?.lowercased() == targetBundleLower {
+                return true
+            }
+            return false
+        }
+        stageLauncherApps = stageLauncherApps.map { a in
+            let matchesPid = (targetPid != nil && a.pid == targetPid)
+            let matchesBundle = (targetBundleLower != nil && !targetBundleLower!.isEmpty && (
+                a.bundleId?.lowercased() == targetBundleLower ||
+                    a.appId.lowercased() == targetBundleLower
+            ))
+            let matchesAppId = (targetAppIdLower != nil && !targetAppIdLower!.isEmpty &&
+                a.appId.lowercased() == targetAppIdLower)
+            guard matchesPid || matchesBundle || matchesAppId else { return a }
+            return StageLauncherApp(
+                appId: a.appId,
+                appName: a.appName,
+                bundleId: a.bundleId,
+                pid: nil,
+                isRunning: false,
+                windowCount: 0,
+                dockIndex: a.dockIndex,
+                pinyinFull: a.pinyinFull,
+                pinyinInitials: a.pinyinInitials,
+                iconPngBase64: a.iconPngBase64
+            )
+        }
+
+        let reqId = "host-desktop:stage:action:" + UUID().uuidString
+        if let trimmedName = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedName.isEmpty {
+            pendingStageQuitNames[reqId] = trimmedName
+        }
+        let payload = buildHostDesktopStageWindowActionMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            action: .quitApp,
+            windowId: windowId,
+            pid: targetPid,
+            bundleId: bundleId,
+            appId: appId ?? bundleId,
+            appName: appName
+        )
+        let sent = send?(payload) ?? false
+        if !sent {
+            pendingStageQuitNames.removeValue(forKey: reqId)
+        }
+        return sent
+    }
+
+    @discardableResult
     func snapSecondaryStageWindow(_ window: StageLauncherWindow, splitRatio: Double = 0.5) -> Bool {
         guard supportsDesktopStage, let sessionId = activeSessionId else { return false }
         let reqId = "host-desktop:stage:action:" + UUID().uuidString
@@ -8679,6 +8750,7 @@ final class RemoteDesktopController: ObservableObject {
 
     func consumeStageWindowActionResult(_ raw: [String: Any]) {
         guard let result = parseHostDesktopStageWindowActionResultMessage(raw) else { return }
+        let quitName = pendingStageQuitNames.removeValue(forKey: result.requestId)
         if let activeSid = activeSessionId, result.sessionId != activeSid {
             return
         }
@@ -8696,6 +8768,14 @@ final class RemoteDesktopController: ObservableObject {
                 if let winId = result.windowId {
                     stageLauncherWindows.removeAll { $0.windowId == winId }
                 }
+                _ = requestStageLauncherList(includeThumbnails: true)
+            case .quitApp:
+                if let quitName, !quitName.isEmpty {
+                    showStageNotice(L10n.tr("已结束 {0}", quitName))
+                } else {
+                    showStageNotice(L10n.tr("已结束应用与后台进程"))
+                }
+                _ = requestStageLauncherList(includeThumbnails: true)
             case .snapSecondary:
                 showStageNotice(L10n.tr("已贴靠下半屏"))
                 _ = requestStageLauncherList(includeThumbnails: false)
@@ -8717,9 +8797,14 @@ final class RemoteDesktopController: ObservableObject {
             if result.error == "stage_action_cancelled" || result.error == "superseded" {
                 return
             }
-            let message = result.error ?? L10n.tr("窗口已关闭")
+            let message: String
+            if result.error == "protected_system_app" {
+                message = L10n.tr("系统核心应用不可结束")
+            } else {
+                message = result.error ?? L10n.tr("窗口已关闭")
+            }
             showStageNotice(message)
-            if result.action == .focus {
+            if result.action == .focus || result.action == .close || result.action == .quitApp {
                 _ = requestStageLauncherList(includeThumbnails: true)
             }
         }

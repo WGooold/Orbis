@@ -524,6 +524,55 @@ func stageWait(until deadlineMs: UInt64, pollMs: UInt64 = 15, _ condition: () ->
     return condition()
 }
 
+func stageIsPosixPidAlive(_ pid: pid_t) -> Bool {
+    guard pid > 1 else { return false }
+    if Darwin.kill(pid, 0) == 0 {
+        return true
+    }
+    return errno == EPERM
+}
+
+/// Terminates target POSIX process(es) with a bounded graceful phase followed by automatic
+/// `SIGKILL` escalation so background-resident or completely hung/beachballing apps never survive.
+@discardableResult
+func stageTerminatePosixPids(
+    _ pids: [pid_t],
+    gracefulTimeoutMs: UInt64 = 420,
+    forceTimeoutMs: UInt64 = 240,
+    requestGracefulQuit: (pid_t) -> Void,
+    requestForceQuit: ((pid_t) -> Void)? = nil,
+    reapChildren: Bool = false
+) -> Bool {
+    let uniquePids = Array(Set(pids.filter { $0 > 1 && $0 != getpid() && $0 != getppid() }))
+    guard !uniquePids.isEmpty else { return false }
+
+    func allExited() -> Bool {
+        for p in uniquePids {
+            if reapChildren {
+                var status: Int32 = 0
+                _ = Darwin.waitpid(p, &status, WNOHANG)
+            }
+            if stageIsPosixPidAlive(p) {
+                return false
+            }
+        }
+        return true
+    }
+
+    for p in uniquePids where stageIsPosixPidAlive(p) {
+        requestGracefulQuit(p)
+    }
+    if stageWait(until: monotonicMillis() + gracefulTimeoutMs, pollMs: 20, allExited) {
+        return true
+    }
+
+    for p in uniquePids where stageIsPosixPidAlive(p) {
+        requestForceQuit?(p)
+        _ = Darwin.kill(p, SIGKILL)
+    }
+    return stageWait(until: monotonicMillis() + forceTimeoutMs, pollMs: 15, allExited)
+}
+
 // MARK: - macOS System Window Overlays (Mission Control / App Exposé / Show Desktop) & Managed Spaces
 
 /// Pure classifier for `CGWindowListCopyWindowInfo([.optionOnScreenOnly])` entries belonging to
@@ -1811,6 +1860,8 @@ final class StageWindowManager: @unchecked Sendable {
             return handleActionNewWindow(params: params, stream: stream, observer: observer, writer: writer)
         case "close":
             return handleActionClose(params: params)
+        case "quit_app":
+            return handleActionQuitApp(params: params, stream: stream, observer: observer)
         case "restore":
             return handleActionRestore(params: params)
         default:
@@ -1981,7 +2032,32 @@ final class StageWindowManager: @unchecked Sendable {
             ?? untrustedOnscreenFallback
     }
 
-    private func resolveAppUrl(bundleId: String?, appName: String?) -> URL? {
+    private func resolveAppUrl(bundleId: String?, appName: String?, pid: pid_t? = nil) -> URL? {
+        if let pid, pid > 1,
+           let runningUrl = runOnMainSync({ NSRunningApplication(processIdentifier: pid)?.bundleURL }),
+           FileManager.default.fileExists(atPath: runningUrl.path) {
+            return runningUrl
+        }
+        if let bid = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines), !bid.isEmpty {
+            if bid.hasPrefix("/") && bid.hasSuffix(".app") && FileManager.default.fileExists(atPath: bid) {
+                return URL(fileURLWithPath: bid)
+            }
+            if let runningUrl = runOnMainSync({
+                NSWorkspace.shared.runningApplications.first(where: {
+                    !$0.isTerminated && ($0.bundleIdentifier?.caseInsensitiveCompare(bid) == .orderedSame)
+                })?.bundleURL
+            }), FileManager.default.fileExists(atPath: runningUrl.path) {
+                return runningUrl
+            }
+        }
+        if let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
+           let runningUrl = runOnMainSync({
+               NSWorkspace.shared.runningApplications.first(where: {
+                   !$0.isTerminated && ($0.localizedName?.caseInsensitiveCompare(name) == .orderedSame)
+               })?.bundleURL
+           }), FileManager.default.fileExists(atPath: runningUrl.path) {
+            return runningUrl
+        }
         let roots = StageLauncher.applicationSearchDirectories()
         if let bid = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines), !bid.isEmpty {
             if let url = runOnMainSync({ NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) }),
@@ -2235,7 +2311,7 @@ final class StageWindowManager: @unchecked Sendable {
             }
         }
 
-        guard let appUrl = resolveAppUrl(bundleId: bundleId, appName: appName) else {
+        guard let appUrl = resolveAppUrl(bundleId: bundleId, appName: appName, pid: explicitPid) else {
             return .failure(HelperError(code: "app_not_found"))
         }
 
@@ -2486,12 +2562,196 @@ final class StageWindowManager: @unchecked Sendable {
         }
         savedPhysicalFrames.removeValue(forKey: wid)
         settledSizes = settledSizes.filter { $0.key.windowId != wid }
+        StageLauncher.shared.invalidateRunningCache()
         return .success([
             "ok": true,
             "action": "close",
             "windowId": String(wid),
             "pid": Int(pid),
         ])
+    }
+
+    private func handleActionQuitApp(
+        params: [String: Any],
+        stream: StreamController,
+        observer: StageObserver
+    ) -> Result<[String: Any], HelperError> {
+        let active = StageRuntime.shared.currentTarget()
+        let rawWid = (params["windowId"] as? String) ?? (params["windowId"] as? NSNumber)?.stringValue
+        let hasExplicitTarget =
+            rawWid != nil ||
+            params["pid"] != nil ||
+            params["bundleId"] != nil ||
+            params["appId"] != nil ||
+            params["appName"] != nil
+
+        let targetWid: CGWindowID? = {
+            if let s = rawWid, let wid = CGWindowID(s), wid != kCGNullWindowID {
+                return wid
+            }
+            if !hasExplicitTarget {
+                return active?.windowID
+            }
+            return nil
+        }()
+
+        let explicitPid = (params["pid"] as? NSNumber).map { pid_t($0.int32Value) }
+        var resolvedPid: pid_t? = {
+            if let p = explicitPid, p > 1 { return p }
+            if let wid = targetWid, let p = resolvePid(windowId: wid, explicitPid: nil) { return p }
+            if !hasExplicitTarget { return active?.pid }
+            return nil
+        }()
+        let rawBundleId = ((params["bundleId"] as? String) ?? (params["appId"] as? String) ?? (!hasExplicitTarget ? active?.bundleId : nil))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawAppName = ((params["appName"] as? String) ?? (!hasExplicitTarget ? active?.appName : nil))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if resolvedPid == nil && (rawBundleId?.isEmpty ?? true) && (rawAppName?.isEmpty ?? true) {
+            return .failure(HelperError(code: "quit_app_requires_target"))
+        }
+
+        let matchedApps: [(pid: pid_t, bundleId: String, name: String, path: String?)] = runOnMainSync {
+            let allRunning = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
+            var matched: [pid_t: NSRunningApplication] = [:]
+            var effectiveBundleLower = (rawBundleId ?? "").lowercased()
+
+            if let p = resolvedPid, p > 1,
+               let byPid = allRunning.first(where: { $0.processIdentifier == p }) ?? NSRunningApplication(processIdentifier: p),
+               !byPid.isTerminated {
+                matched[byPid.processIdentifier] = byPid
+                if effectiveBundleLower.isEmpty, let b = byPid.bundleIdentifier, !b.isEmpty {
+                    effectiveBundleLower = b.lowercased()
+                }
+            }
+            if !effectiveBundleLower.isEmpty {
+                for app in allRunning {
+                    let bid = (app.bundleIdentifier ?? "").lowercased()
+                    let bPath = (app.bundleURL?.path ?? "").lowercased()
+                    if bid == effectiveBundleLower || (!bPath.isEmpty && bPath == effectiveBundleLower) {
+                        matched[app.processIdentifier] = app
+                    }
+                }
+            }
+            if matched.isEmpty, let name = rawAppName, !name.isEmpty {
+                for app in allRunning {
+                    guard app.activationPolicy == .regular ||
+                          (app.activationPolicy == .accessory && StageLauncher.isTopLevelUserAppPath(app.bundleURL?.path)) else {
+                        continue
+                    }
+                    if let loc = app.localizedName, loc.caseInsensitiveCompare(name) == .orderedSame {
+                        matched[app.processIdentifier] = app
+                    }
+                }
+            }
+            return matched.values.map {
+                ($0.processIdentifier, $0.bundleIdentifier ?? "", $0.localizedName ?? "", $0.bundleURL?.path)
+            }
+        }
+
+        for item in matchedApps {
+            if StageLauncher.isProtectedFromStageQuit(bundleId: item.bundleId, path: item.path, pid: item.pid) {
+                return .failure(HelperError(code: "protected_system_app"))
+            }
+        }
+        if StageLauncher.isProtectedFromStageQuit(bundleId: rawBundleId, path: rawBundleId, pid: resolvedPid ?? 0) {
+            return .failure(HelperError(code: "protected_system_app"))
+        }
+
+        var targetPids = matchedApps.map(\.pid)
+        if targetPids.isEmpty, let p = resolvedPid, p > 1, stageIsPosixPidAlive(p) {
+            targetPids = [p]
+        }
+        guard !targetPids.isEmpty else {
+            StageLauncher.shared.invalidateRunningCache()
+            return .failure(HelperError(code: "app_not_running"))
+        }
+
+        resolvedPid = resolvedPid ?? targetPids.first
+        let targetPidSet = Set(targetPids)
+
+        // Purge saved physical window frames and size caches for all windows owned by the dying app
+        // so we never block on AX IPC to a hung process or restore ghost coordinates.
+        if let wid = targetWid {
+            savedPhysicalFrames.removeValue(forKey: wid)
+        }
+        savedPhysicalFrames = savedPhysicalFrames.filter { !targetPidSet.contains($0.value.pid) }
+        settledSizes = settledSizes.filter { entry in
+            if let wid = targetWid, entry.key.windowId == wid { return false }
+            return true
+        }
+        let runtime = StageRuntime.shared
+        runtime.lock.lock()
+        runtime.modalParentStack.removeAll { targetPidSet.contains($0.pid) }
+        let curTarget = runtime.activeTarget
+        let killedActiveStageApp: Bool = {
+            guard let curTarget, curTarget.mode == "stage" else { return false }
+            if let wid = targetWid, curTarget.windowID == wid { return true }
+            if let cp = curTarget.pid, targetPidSet.contains(cp) { return true }
+            return false
+        }()
+        if killedActiveStageApp, let curTarget {
+            let emptyTarget = StageCaptureTarget(
+                mode: "stage",
+                displayID: curTarget.displayID,
+                displayBounds: curTarget.displayBounds,
+                windowID: nil,
+                pid: nil,
+                appName: nil,
+                bundleId: nil,
+                localShownArea: curTarget.localShownArea,
+                viewport: curTarget.viewport,
+                reflowCount: 0,
+                lastMeasuredFrame: .zero
+            )
+            runtime.activeTarget = emptyTarget
+        }
+        runtime.lock.unlock()
+        if killedActiveStageApp {
+            observer.stop()
+            if let updated = runtime.currentTarget() {
+                _ = stream.applyStageCapture(updated)
+            }
+        }
+
+        _ = stageTerminatePosixPids(
+            targetPids,
+            gracefulTimeoutMs: 420,
+            forceTimeoutMs: 240,
+            requestGracefulQuit: { pid in
+                let accepted = runOnMainSync {
+                    guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
+                        return true
+                    }
+                    return app.terminate()
+                }
+                if !accepted {
+                    _ = Darwin.kill(pid, SIGTERM)
+                }
+            },
+            requestForceQuit: { pid in
+                _ = runOnMainSync {
+                    NSRunningApplication(processIdentifier: pid)?.forceTerminate()
+                }
+            }
+        )
+
+        StageLauncher.shared.invalidateRunningCache()
+
+        var out: [String: Any] = [
+            "ok": true,
+            "action": "quit_app",
+        ]
+        if let wid = targetWid { out["windowId"] = String(wid) }
+        if let p = resolvedPid { out["pid"] = Int(p) }
+        if let first = matchedApps.first {
+            if !first.name.isEmpty { out["appName"] = first.name }
+            if !first.bundleId.isEmpty { out["bundleId"] = first.bundleId }
+        } else {
+            if let name = rawAppName, !name.isEmpty { out["appName"] = name }
+            if let bid = rawBundleId, !bid.isEmpty { out["bundleId"] = bid }
+        }
+        return .success(out)
     }
 
     private func hasCrossSpaceIncomingWindow(pid: pid_t) -> Bool {
@@ -2552,7 +2812,13 @@ final class StageWindowManager: @unchecked Sendable {
                 let mods = (stageAXValue(item, kAXMenuItemCmdModifiersAttribute as String) as? NSNumber)?.intValue ?? 0
                 let isMainShortcut = (mods == 0 && (cmdChar == "0" || cmdChar == "1"))
                 let isNamedMain = loweredNames.contains(lower) ||
-                    lower == "main window" || lower == "主窗口" || lower == "主視窗"
+                    lower == "main window" ||
+                    lower == "主窗口" ||
+                    lower == "主視窗" ||
+                    lower == "显示主窗口" ||
+                    lower == "显示主面板" ||
+                    lower == "打开主窗口" ||
+                    lower == "打开主界面"
                 if isMainShortcut || isNamedMain {
                     if AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
                         return true
@@ -2596,11 +2862,78 @@ final class StageWindowManager: @unchecked Sendable {
         return false
     }
 
+    private func tryInvokeAxStatusItemReopen(pid: pid_t, candidateNames: [String]) -> Bool {
+        guard AXIsProcessTrusted(),
+              let extrasBar = stageAXElement(stageAXApplication(pid), "AXExtrasMenuBar") else {
+            return false
+        }
+        let loweredNames = Set(
+            candidateNames
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        let openKeywords = [
+            "main window", "show ", "open ", "dashboard",
+            "主窗口", "主面板", "主界面", "显示", "打开", "顯示", "打開",
+        ]
+        let quitOrSettingsBlacklist = [
+            "quit", "exit", "log out", "logout", "sign out", "uninstall", "update", "check for", "preference", "setting",
+            "退出", "注销", "登出", "卸载", "检查更新", "偏好设置", "设置", "設定",
+        ]
+        for statusItem in axCopyChildren(extrasBar).prefix(4) {
+            AXUIElementSetMessagingTimeout(statusItem, 0.05)
+            guard AXUIElementPerformAction(statusItem, kAXPressAction as CFString) == .success else {
+                continue
+            }
+            usleep(45_000)
+            let popMenus = axCopyChildren(statusItem).filter { stageAXRole($0) == "AXMenu" }
+            if popMenus.isEmpty {
+                // Status item handled click directly (e.g. toggled/showed main window without a dropdown menu).
+                return true
+            }
+            for menu in popMenus {
+                AXUIElementSetMessagingTimeout(menu, 0.05)
+                for item in axCopyChildren(menu).prefix(20) {
+                    AXUIElementSetMessagingTimeout(item, 0.04)
+                    guard axCopyBool(item, kAXEnabledAttribute as String) != false,
+                          axCopyChildren(item).isEmpty else {
+                        continue
+                    }
+                    let title = (axCopyString(item, kAXTitleAttribute as String) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let lower = title.lowercased()
+                    guard !lower.isEmpty else { continue }
+                    if quitOrSettingsBlacklist.contains(where: { lower.contains($0) }) {
+                        continue
+                    }
+                    let matchesName = loweredNames.contains(lower) ||
+                        loweredNames.contains(where: { $0.count >= 2 && lower.contains($0) })
+                    let matchesOpen = openKeywords.contains(where: { lower.contains($0) })
+                    if matchesName || matchesOpen {
+                        if AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
+                            return true
+                        }
+                    }
+                }
+                _ = AXUIElementPerformAction(menu, "AXCancel" as CFString)
+            }
+        }
+        return false
+    }
+
     private func reopenOrSpawnWindowForRunningApp(pid: pid_t, bundleId: String, candidateNames: [String]) {
+        runOnMainSync {
+            if let app = NSRunningApplication(processIdentifier: pid), app.isHidden {
+                app.unhide()
+            }
+        }
         if tryInvokeAxWindowReopenMenuItem(pid: pid, candidateNames: candidateNames) {
             return
         }
         if tryInvokeAxNewWindowMenuItem(pid: pid) {
+            return
+        }
+        if tryInvokeAxStatusItemReopen(pid: pid, candidateNames: candidateNames) {
             return
         }
         let lowerBid = bundleId.lowercased()
@@ -3018,6 +3351,40 @@ func runSelfTestStage() -> Int32 {
           stageClassifySystemWindowOverlayRow(exposeShieldRow, ownPid: 965) == nil else {
         fputs("system window overlay classifier failed\n", stderr)
         return 15
+    }
+
+    // 12. Protected system/infra app firewall + hung-process SIGKILL escalation (`quit_app`)
+    guard StageLauncher.isProtectedFromStageQuit(bundleId: "com.orbis.host", path: "/Applications/OrbisHost.app", pid: 9999) == true,
+          StageLauncher.isProtectedFromStageQuit(bundleId: "com.apple.finder", path: "/System/Library/CoreServices/Finder.app", pid: 9999) == true,
+          StageLauncher.isProtectedFromStageQuit(bundleId: "io.tailscale.ipn.macsys", path: "/Applications/Tailscale.app", pid: 9999) == true,
+          StageLauncher.isProtectedFromStageQuit(bundleId: "com.tencent.qq", path: "/Applications/QQ.app", pid: 9999) == false,
+          StageLauncher.isProtectedFromStageQuit(bundleId: "io.github.clash-verge-rev.clash-verge-rev", path: "/Applications/Clash Verge.app", pid: 9999) == false else {
+        fputs("protected quit_app firewall check failed\n", stderr)
+        return 16
+    }
+
+    let hungProc = Process()
+    hungProc.executableURL = URL(fileURLWithPath: "/bin/sh")
+    hungProc.arguments = ["-c", "trap '' TERM INT HUP; sleep 30"]
+    do {
+        try hungProc.run()
+    } catch {
+        fputs("failed to spawn hung child test process: \(error)\n", stderr)
+        return 17
+    }
+    usleep(45_000) // Allow /bin/sh to install SIGTERM ignore trap
+    let hungPid = hungProc.processIdentifier
+    let killedHung = stageTerminatePosixPids(
+        [hungPid],
+        gracefulTimeoutMs: 90,
+        forceTimeoutMs: 240,
+        requestGracefulQuit: { p in _ = Darwin.kill(p, SIGTERM) },
+        reapChildren: true
+    )
+    hungProc.waitUntilExit()
+    guard killedHung, !stageIsPosixPidAlive(hungPid) else {
+        fputs("hung process SIGKILL escalation failed for pid=\(hungPid)\n", stderr)
+        return 18
     }
 
     print(#"{"ok":true,"platform":"darwin","test":"stage-core","portrait":[720,1600],"wide1000":[1000,2222],"landscape":[1600,720]}"#)

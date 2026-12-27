@@ -1903,6 +1903,451 @@ void terminateAppAndBackgroundTreeWin(
     }
 }
 
+bool isMultiInstanceShellLauncherStemWin(const std::string& compactStem) {
+    return compactStem == "explorer" ||
+        compactStem == "fileexplorer" ||
+        compactStem == "cmd" ||
+        compactStem == "powershell" ||
+        compactStem == "pwsh" ||
+        compactStem == "conhost" ||
+        compactStem == "applicationframehost" ||
+        compactStem == "systemsettings";
+}
+
+bool isTrayOrNoiseHiddenWindowClassWin(const wchar_t* clsName) {
+    if (!clsName || clsName[0] == L'\0') return true;
+    if (_wcsicmp(clsName, L"IME") == 0 ||
+        _wcsicmp(clsName, L"MSCTFIME UI") == 0 ||
+        _wcsicmp(clsName, L"Default IME") == 0 ||
+        _wcsicmp(clsName, L"GDI+ Hook Window Class") == 0 ||
+        _wcsicmp(clsName, L"crashpad_SessionEndWatcher") == 0 ||
+        _wcsicmp(clsName, L"Base_PowerMessageWindow") == 0 ||
+        _wcsicmp(clsName, L"PowerNotificationWindow") == 0 ||
+        _wcsicmp(clsName, L"tooltips_class32") == 0 ||
+        _wcsicmp(clsName, L"SysShadow") == 0 ||
+        _wcsicmp(clsName, L"DummyDWMListenerWindow") == 0 ||
+        _wcsicmp(clsName, L"Chrome_WidgetWin_0") == 0 ||
+        _wcsicmp(clsName, L"Chrome_MessageWindow") == 0 ||
+        _wcsicmp(clsName, L"Static") == 0 ||
+        _wcsicmp(clsName, L"WorkerW") == 0 ||
+        _wcsicmp(clsName, L"Progman") == 0 ||
+        _wcsicmp(clsName, L"Shell_TrayWnd") == 0 ||
+        _wcsicmp(clsName, L"Shell_SecondaryTrayWnd") == 0 ||
+        _wcsicmp(clsName, L"ApplicationFrameWindow") == 0 ||
+        _wcsicmp(clsName, L"Windows.UI.Core.CoreWindow") == 0 ||
+        _wcsicmp(clsName, L"OrbisStagePrivacyCurtainWnd") == 0 ||
+        _wcsicmp(clsName, L"OrbisStageMirrorHudWnd") == 0 ||
+        _wcsicmp(clsName, L"Tao Thread Event Target") == 0 ||
+        _wcsicmp(clsName, L"global_hotkey_app") == 0) {
+        return true;
+    }
+    if (_wcsnicmp(clsName, L"BroadcastListenerWindow", 23) == 0 ||
+        _wcsnicmp(clsName, L"NvContainerWindowClass", 22) == 0 ||
+        _wcsnicmp(clsName, L".NET-BroadcastEventWindow", 25) == 0 ||
+        _wcsnicmp(clsName, L"ATL:", 4) == 0) {
+        return true;
+    }
+    const std::string lower = stageToLowerAscii(stageWideToUtf8(clsName));
+    return lower.find("tray_icon") != std::string::npos ||
+        lower.find("trayicon") != std::string::npos ||
+        lower.find("notifyicon") != std::string::npos ||
+        lower.find("statustray") != std::string::npos ||
+        lower.find("systray") != std::string::npos ||
+        lower.find("sessionend") != std::string::npos ||
+        lower.find("powermonitor") != std::string::npos ||
+        lower.find("powerdummy") != std::string::npos ||
+        lower.find("clipboard") != std::string::npos;
+}
+
+std::string queryWindowTitleNonBlockingWin(HWND hwnd, UINT timeoutMs = 50) {
+    if (!hwnd || !IsWindow(hwnd)) return {};
+    wchar_t buf[256]{};
+    DWORD_PTR res = 0;
+    if (!SendMessageTimeoutW(
+            hwnd,
+            WM_GETTEXT,
+            255,
+            reinterpret_cast<LPARAM>(buf),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            timeoutMs,
+            &res) ||
+        res == 0) {
+        return {};
+    }
+    buf[255] = L'\0';
+    return stageWideToUtf8(buf);
+}
+
+HWND findLiveCandidateWindowForPidsWin(const std::set<uint32_t>& pids) {
+    if (pids.empty()) return nullptr;
+    struct FindCtx {
+        const std::set<uint32_t>* pids;
+        HWND bestNormal = nullptr;
+        HWND bestMinimized = nullptr;
+    } ctx{&pids, nullptr, nullptr};
+
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<FindCtx*>(lp);
+            if (!isStandardStageCandidateWindow(hwnd, true)) {
+                return TRUE;
+            }
+            uint32_t wPid = 0;
+            std::string wApp;
+            std::string wExe;
+            if (!resolveEffectiveWindowProcess(hwnd, wPid, wApp, wExe) || wPid == 0) {
+                return TRUE;
+            }
+            if (c->pids->find(wPid) == c->pids->end()) {
+                return TRUE;
+            }
+            if (!IsIconic(hwnd)) {
+                c->bestNormal = hwnd;
+                return FALSE;
+            }
+            if (!c->bestMinimized) {
+                c->bestMinimized = hwnd;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+
+    return ctx.bestNormal ? ctx.bestNormal : ctx.bestMinimized;
+}
+
+HWND pollLiveCandidateWindowForPidsWin(const std::set<uint32_t>& pids, uint64_t timeoutMs) {
+    const uint64_t deadline = stageMonotonicMs() + timeoutMs;
+    while (true) {
+        if (HWND found = findLiveCandidateWindowForPidsWin(pids)) {
+            return found;
+        }
+        const uint64_t now = stageMonotonicMs();
+        if (now >= deadline) {
+            break;
+        }
+        const DWORD slice = static_cast<DWORD>(std::min<uint64_t>(25, deadline - now));
+        Sleep(slice);
+    }
+    return nullptr;
+}
+
+// Wakes an already-running interactive app (including close-to-tray apps such as Electron/NTQQ,
+// Tauri/GPUI `tray-icon`, Qt, WeChat, and WinForms tray apps) in-place WITHOUT spawning a new `.exe`
+// instance, preventing multi-account duplicate login spawns when `open_app` is requested.
+HWND tryResolveOrWakeRunningAppWindowWin(
+    const StageWindowActionRequest& req,
+    const std::string& targetSpec,
+    HWND& outPreWakePhysicalFg) {
+    outPreWakePhysicalFg = nullptr;
+
+    const bool isUriTarget =
+        targetSpec.find(':') != std::string::npos &&
+        targetSpec.find('\\') == std::string::npos &&
+        targetSpec.find('/') == std::string::npos;
+    if (isUriTarget) {
+        return nullptr;
+    }
+
+    const auto procMap = snapshotInteractiveProcessesWin();
+    std::string canonicalLowerPath = normalizeExePathKeyWin(targetSpec);
+    if (canonicalLowerPath.size() >= 4 &&
+        canonicalLowerPath.substr(canonicalLowerPath.size() - 4) == ".lnk") {
+        canonicalLowerPath.clear();
+    }
+    if (req.pid > 4) {
+        if (auto it = procMap.find(req.pid); it != procMap.end()) {
+            if (canonicalLowerPath.empty()) {
+                canonicalLowerPath = it->second.lowerPath;
+            }
+        }
+    }
+
+    const std::string targetStemLower = normalizeAppStemLower(
+        !canonicalLowerPath.empty() ? canonicalLowerPath : (!req.appName.empty() ? req.appName : targetSpec));
+    const std::string targetCompactStem = compactStemKey(targetStemLower);
+    if (isMultiInstanceShellLauncherStemWin(targetCompactStem)) {
+        return nullptr;
+    }
+
+    std::set<uint32_t> matchingPids;
+    if (req.pid > 4 && procMap.find(req.pid) != procMap.end()) {
+        const auto& rec = procMap.at(req.pid);
+        if (!isProtectedFromStageQuitWin(rec.pid, rec.exePath, rec.appName)) {
+            matchingPids.insert(req.pid);
+        }
+    }
+    if (!canonicalLowerPath.empty()) {
+        for (const auto& [pid, rec] : procMap) {
+            if (isProtectedFromStageQuitWin(pid, rec.exePath, rec.appName)) continue;
+            if (rec.lowerPath == canonicalLowerPath) {
+                matchingPids.insert(pid);
+            }
+        }
+    }
+    if (matchingPids.empty() && !targetCompactStem.empty()) {
+        std::string matchedLowerPath;
+        for (const auto& [pid, rec] : procMap) {
+            if (isProtectedFromStageQuitWin(pid, rec.exePath, rec.appName)) continue;
+            if (compactStemKey(rec.lowerStem) == targetCompactStem && !rec.lowerPath.empty()) {
+                matchedLowerPath = rec.lowerPath;
+                break;
+            }
+        }
+        if (!matchedLowerPath.empty()) {
+            for (const auto& [pid, rec] : procMap) {
+                if (isProtectedFromStageQuitWin(pid, rec.exePath, rec.appName)) continue;
+                if (rec.lowerPath == matchedLowerPath) {
+                    matchingPids.insert(pid);
+                }
+            }
+        }
+    }
+
+    if (matchingPids.empty()) {
+        return nullptr;
+    }
+
+    // 1. If a visible or taskbar-minimized window already exists, return it immediately.
+    if (HWND existing = findLiveCandidateWindowForPidsWin(matchingPids)) {
+        return existing;
+    }
+
+    // Capture current physical-monitor foreground window BEFORE waking the tray app so local PC
+    // keyboard focus is preserved when the user opens a background app from mobile Stage.
+    HWND curFg = GetForegroundWindow();
+    if (curFg && IsWindow(curFg)) {
+        const HMONITOR fgMon = MonitorFromWindow(curFg, MONITOR_DEFAULTTONULL);
+        if (fgMon && !StageDisplayManagerWin::instance().isOurVirtualMonitor(fgMon)) {
+            outPreWakePhysicalFg = curFg;
+        }
+    }
+
+    struct HiddenMainCandidate {
+        HWND hwnd = nullptr;
+        int64_t score = 0;
+        bool hasMinimizeBox = false;
+    };
+
+    struct WakeScanCtx {
+        const std::set<uint32_t>* pids;
+        std::string appNameLower;
+        std::string stemLower;
+        std::vector<HWND> electronTraySinks;
+        std::vector<HWND> rustTraySinks;
+        std::vector<HWND> qtTraySinks;
+        std::vector<HWND> winFormsTraySinks;
+        std::vector<HiddenMainCandidate> hiddenMainWindows;
+    } scan{
+        &matchingPids,
+        stageToLowerAscii(req.appName),
+        targetStemLower,
+        {},
+        {},
+        {},
+        {},
+        {},
+    };
+
+    auto classifyTraySink = [&scan](HWND hwnd, const wchar_t* clsName) -> bool {
+        if (!clsName || clsName[0] == L'\0') return false;
+        if (_wcsicmp(clsName, L"Electron_NotifyIconHostWindow") == 0 ||
+            _wcsicmp(clsName, L"Chrome_StatusTrayWindow") == 0) {
+            scan.electronTraySinks.push_back(hwnd);
+            return true;
+        }
+        if (_wcsicmp(clsName, L"tray_icon_app") == 0) {
+            scan.rustTraySinks.push_back(hwnd);
+            return true;
+        }
+        const std::string lowerCls = stageToLowerAscii(stageWideToUtf8(clsName));
+        if (lowerCls.find("qsystemtrayicon") != std::string::npos) {
+            scan.qtTraySinks.push_back(hwnd);
+            return true;
+        }
+        if (lowerCls.find("notifyicon") != std::string::npos ||
+            lowerCls.find("statustray") != std::string::npos ||
+            lowerCls.find("systray") != std::string::npos ||
+            lowerCls.find("trayicon") != std::string::npos ||
+            lowerCls.find("tray_icon") != std::string::npos) {
+            scan.winFormsTraySinks.push_back(hwnd);
+            return true;
+        }
+        return false;
+    };
+
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<WakeScanCtx*>(lp);
+            DWORD wPid = 0;
+            GetWindowThreadProcessId(hwnd, &wPid);
+            if (wPid == 0 || c->pids->find(wPid) == c->pids->end()) {
+                return TRUE;
+            }
+            wchar_t clsName[128]{};
+            GetClassNameW(hwnd, clsName, 127);
+
+            if (_wcsicmp(clsName, L"Electron_NotifyIconHostWindow") == 0 ||
+                _wcsicmp(clsName, L"Chrome_StatusTrayWindow") == 0) {
+                c->electronTraySinks.push_back(hwnd);
+                return TRUE;
+            }
+            if (_wcsicmp(clsName, L"tray_icon_app") == 0) {
+                c->rustTraySinks.push_back(hwnd);
+                return TRUE;
+            }
+            const std::string lowerCls = stageToLowerAscii(stageWideToUtf8(clsName));
+            if (lowerCls.find("qsystemtrayicon") != std::string::npos) {
+                c->qtTraySinks.push_back(hwnd);
+                return TRUE;
+            }
+            if (lowerCls.find("notifyicon") != std::string::npos ||
+                lowerCls.find("statustray") != std::string::npos ||
+                lowerCls.find("systray") != std::string::npos ||
+                lowerCls.find("trayicon") != std::string::npos ||
+                lowerCls.find("tray_icon") != std::string::npos) {
+                c->winFormsTraySinks.push_back(hwnd);
+                return TRUE;
+            }
+
+            if (IsWindowVisible(hwnd) || isTrayOrNoiseHiddenWindowClassWin(clsName)) {
+                return TRUE;
+            }
+            const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            if ((style & WS_CHILD) != 0) {
+                return TRUE;
+            }
+            if (GetWindow(hwnd, GW_OWNER) != nullptr) {
+                return TRUE;
+            }
+            const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if ((exStyle & WS_EX_TOOLWINDOW) != 0 && (exStyle & WS_EX_APPWINDOW) == 0) {
+                return TRUE;
+            }
+            if ((exStyle & WS_EX_NOACTIVATE) != 0 && (exStyle & WS_EX_APPWINDOW) == 0) {
+                return TRUE;
+            }
+            const StageRect rc = getWindowRawRectPhys(hwnd);
+            if (rc.width < 200 || rc.height < 140) {
+                return TRUE;
+            }
+            const std::string title = queryWindowTitleNonBlockingWin(hwnd, 50);
+            if (title.empty()) {
+                return TRUE;
+            }
+
+            const std::string lowerTitle = stageToLowerAscii(title);
+            const bool hasMinBox = ((style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) != 0);
+            int64_t score = static_cast<int64_t>(std::min(rc.width, 4096)) *
+                static_cast<int64_t>(std::min(rc.height, 4096)) / 16;
+            if (hasMinBox) {
+                score += 500000;
+            }
+            if ((!c->appNameLower.empty() && lowerTitle.find(c->appNameLower) != std::string::npos) ||
+                (!c->stemLower.empty() && lowerTitle.find(c->stemLower) != std::string::npos)) {
+                score += 1000000;
+            }
+            c->hiddenMainWindows.push_back(HiddenMainCandidate{hwnd, score, hasMinBox});
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&scan));
+
+    for (HWND msgWnd = FindWindowExW(HWND_MESSAGE, nullptr, nullptr, nullptr);
+         msgWnd != nullptr;
+         msgWnd = FindWindowExW(HWND_MESSAGE, msgWnd, nullptr, nullptr)) {
+        DWORD wPid = 0;
+        GetWindowThreadProcessId(msgWnd, &wPid);
+        if (wPid == 0 || matchingPids.find(wPid) == matchingPids.end()) continue;
+        wchar_t clsName[128]{};
+        GetClassNameW(msgWnd, clsName, 127);
+        classifyTraySink(msgWnd, clsName);
+    }
+
+    // 2A. Trigger registered System-Tray icon left-click callbacks asynchronously (`PostMessageW`)
+    // so multi-window Electron/Chromium (NTQQ, Discord, Feishu, VS Code), Tauri/GPUI (`tray-icon`),
+    // Qt, and WinForms apps invoke their own tray-activate handler and reveal the true main window.
+    bool postedNonElectronTray = false;
+    for (HWND h : scan.rustTraySinks) {
+        if (!IsWindow(h)) continue;
+        // `tray-icon` crate uses `WM_USER_TRAYICON = 6002` (legacy `uVersion = 0`, `lParam = WM_LBUTTON*`)
+        PostMessageW(h, 6002, 0, WM_LBUTTONDOWN);
+        PostMessageW(h, 6002, 0, WM_LBUTTONUP);
+        PostMessageW(h, WM_USER + 1, 0, WM_LBUTTONDOWN);
+        PostMessageW(h, WM_USER + 1, 0, WM_LBUTTONUP);
+        postedNonElectronTray = true;
+    }
+    for (HWND h : scan.qtTraySinks) {
+        if (!IsWindow(h)) continue;
+        for (UINT msg : {static_cast<UINT>(WM_USER + 101), static_cast<UINT>(WM_APP + 101)}) {
+            for (WPARAM id = 0; id <= 2; ++id) {
+                PostMessageW(h, msg, id, WM_LBUTTONDOWN);
+                PostMessageW(h, msg, id, WM_LBUTTONUP);
+                PostMessageW(h, msg, id, 0x0400); // NIN_SELECT
+            }
+        }
+        postedNonElectronTray = true;
+    }
+    for (HWND h : scan.winFormsTraySinks) {
+        if (!IsWindow(h)) continue;
+        for (WPARAM id = 0; id <= 2; ++id) {
+            PostMessageW(h, WM_USER + 1024, id, WM_LBUTTONDOWN);
+            PostMessageW(h, WM_USER + 1024, id, WM_LBUTTONUP);
+        }
+        postedNonElectronTray = true;
+    }
+
+    if (!scan.electronTraySinks.empty()) {
+        // Electron/Chromium `NotifyIconHost` uses `kNotifyIconMessage = WM_APP + 1` (`0x8001`) with
+        // monotonically incrementing `icon_id` starting at `kBaseIconId = 2` (re-created on re-login).
+        // Probe in bounded batches so the active icon wakes immediately without over-messaging.
+        const std::pair<UINT, UINT> kElectronIconBatches[] = {
+            {1, 4},
+            {5, 12},
+            {13, 24},
+        };
+        for (const auto& [firstId, lastId] : kElectronIconBatches) {
+            for (HWND h : scan.electronTraySinks) {
+                if (!IsWindow(h)) continue;
+                for (UINT id = firstId; id <= lastId; ++id) {
+                    PostMessageW(h, WM_APP + 1, static_cast<WPARAM>(id), WM_LBUTTONDOWN);
+                    PostMessageW(h, WM_APP + 1, static_cast<WPARAM>(id), WM_LBUTTONUP);
+                }
+            }
+            if (HWND woken = pollLiveCandidateWindowForPidsWin(matchingPids, 180)) {
+                return woken;
+            }
+        }
+    } else if (postedNonElectronTray) {
+        if (HWND woken = pollLiveCandidateWindowForPidsWin(matchingPids, 350)) {
+            return woken;
+        }
+    }
+
+    // 2B. Direct non-blocking hidden main-window unhide (`ShowWindowAsync(SW_RESTORE)`) for apps
+    // that hide their main window (`SW_HIDE`) without an Electron multi-window pool ambiguity
+    // (e.g., Qt `Qt*QWindowIcon`, WeChat `WeChatMainWndForPC`, GPUI `Zed::Window`, native Win32/MFC).
+    if (!scan.hiddenMainWindows.empty()) {
+        std::sort(
+            scan.hiddenMainWindows.begin(),
+            scan.hiddenMainWindows.end(),
+            [](const HiddenMainCandidate& a, const HiddenMainCandidate& b) {
+                return a.score > b.score;
+            });
+        const HiddenMainCandidate& best = scan.hiddenMainWindows.front();
+        const bool ambiguousElectronPool =
+            !scan.electronTraySinks.empty() &&
+            scan.hiddenMainWindows.size() > 1 &&
+            !best.hasMinimizeBox;
+        if (!ambiguousElectronPool && best.hwnd && IsWindow(best.hwnd)) {
+            ShowWindowAsync(best.hwnd, SW_RESTORE);
+            if (HWND woken = pollLiveCandidateWindowForPidsWin(matchingPids, 300)) {
+                return woken;
+            }
+        }
+    }
+
+    return nullptr;
+}
+
 } // namespace
 
 StageCoordinatorWin& StageCoordinatorWin::instance() {
@@ -2669,49 +3114,65 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
         return resp;
     }
 
+    HWND wokenOpenAppTarget = nullptr;
+    HWND preWakePhysicalFg = nullptr;
     if (req.action == "open_app" || req.action == "new_window") {
-        const std::string targetSpec = !req.bundleId.empty()
+        std::string targetSpec = !req.bundleId.empty()
             ? req.bundleId
             : (!req.appId.empty() ? req.appId : req.appName);
+        if (targetSpec.empty() && req.pid > 0) {
+            std::string pApp;
+            std::string pExe;
+            if (extractProcessAppNameAndPath(req.pid, pApp, pExe) && !pExe.empty()) {
+                targetSpec = pExe;
+            }
+        }
         if (targetSpec.empty()) {
             resp.ok = false;
             resp.error = "missing_app_target";
             return resp;
         }
-        const uint64_t nowMs = stageMonotonicMs();
-        std::string curDispId;
-        std::function<bool(const std::wstring&, bool)> launchFn;
-        {
-            std::lock_guard<std::mutex> lock(st.mu);
-            st.modalParentStack.clear();
-            st.primaryIsModalDialog = false;
-            st.lastRemoteInteractionMs.store(nowMs, std::memory_order_relaxed);
-            st.lastRemoteLaunchMs = nowMs;
-            st.pendingLaunchStemLower = normalizeAppStemLower(!req.appName.empty() ? req.appName : targetSpec);
-            st.pendingLaunchExeStemLower = normalizeAppStemLower(targetSpec);
-            st.pendingLaunchPid = req.pid;
-            curDispId = st.display.displayId;
-            launchFn = st.bridge.launchInteractiveTarget;
+        if (req.action == "open_app") {
+            wokenOpenAppTarget = tryResolveOrWakeRunningAppWindowWin(req, targetSpec, preWakePhysicalFg);
         }
-        bool launched = false;
-        if (launchFn) {
-            launched = launchFn(stageUtf8ToWide(targetSpec), false);
-        }
-        if (!launched) {
-            resp.ok = false;
-            resp.error = "open_app_launch_failed";
+        if (!wokenOpenAppTarget) {
+            const uint64_t nowMs = stageMonotonicMs();
+            std::string curDispId;
+            std::function<bool(const std::wstring&, bool)> launchFn;
+            {
+                std::lock_guard<std::mutex> lock(st.mu);
+                st.modalParentStack.clear();
+                st.primaryIsModalDialog = false;
+                st.lastRemoteInteractionMs.store(nowMs, std::memory_order_relaxed);
+                st.lastRemoteLaunchMs = nowMs;
+                st.pendingLaunchStemLower = normalizeAppStemLower(!req.appName.empty() ? req.appName : targetSpec);
+                st.pendingLaunchExeStemLower = normalizeAppStemLower(targetSpec);
+                st.pendingLaunchPid = req.pid;
+                curDispId = st.display.displayId;
+                launchFn = st.bridge.launchInteractiveTarget;
+            }
+            bool launched = false;
+            if (launchFn) {
+                launched = launchFn(stageUtf8ToWide(targetSpec), false);
+            }
+            if (!launched) {
+                resp.ok = false;
+                resp.error = "open_app_launch_failed";
+                return resp;
+            }
+            resp.ok = true;
+            resp.backend = "win_idd_virtual_display";
+            resp.appName = req.appName;
+            resp.bundleId = targetSpec;
+            resp.displayId = curDispId;
             return resp;
         }
-        resp.ok = true;
-        resp.backend = "win_idd_virtual_display";
-        resp.appName = req.appName;
-        resp.bundleId = targetSpec;
-        resp.displayId = curDispId;
-        return resp;
     }
 
-    // Default: `focus`
-    HWND target = !req.windowId.empty() ? parseStageHwnd(req.windowId) : pickInitialStageWindow(std::nullopt, req.pid);
+    // Default: `focus` (or woken `open_app` window)
+    HWND target = wokenOpenAppTarget
+        ? wokenOpenAppTarget
+        : (!req.windowId.empty() ? parseStageHwnd(req.windowId) : pickInitialStageWindow(std::nullopt, req.pid));
     if (!target || !isWindowLiveVisibleOrMinimized(target)) {
         resp.ok = false;
         resp.error = "window_not_found";
@@ -2774,6 +3235,14 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
     const auto restoredIds = restoreEvictedWindowsNow(evicted, target);
     PendingSubsystemSync sync{};
     runLayoutAndPrepareSyncUnderLifecycleLock(sync);
+    if (preWakePhysicalFg && preWakePhysicalFg != target && IsWindow(preWakePhysicalFg)) {
+        const HMONITOR fgMon = MonitorFromWindow(preWakePhysicalFg, MONITOR_DEFAULTTONULL);
+        if (fgMon &&
+            !StageDisplayManagerWin::instance().isOurVirtualMonitor(fgMon) &&
+            GetForegroundWindow() != preWakePhysicalFg) {
+            unlockForegroundAndActivate(preWakePhysicalFg);
+        }
+    }
     {
         std::lock_guard<std::mutex> lock(st.mu);
         resp.ok = true;

@@ -4863,7 +4863,7 @@ private final class HelperServer: @unchecked Sendable {
                 }
                 return true
             }
-            if act == "focus" || act == "new_window" {
+            if act == "focus" || act == "new_window" || act == "quit_app" {
                 _ = StageRuntime.shared.nextOpenAppGeneration()
             }
             return false

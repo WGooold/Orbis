@@ -518,6 +518,21 @@ describe("remote-desktop protocol contract (ADR-0120)", () => {
     expect(
       snapSecondaryReq.type === "host.desktop.stage.window.action" && snapSecondaryReq.action,
     ).toBe("snap_secondary");
+
+    const quitAppReq = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.stage.window.action",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-quit-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      action: "quit_app",
+      pid: 27728,
+      bundleId: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+      appId: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+      appName: "QQ",
+    });
+    expect(
+      quitAppReq.type === "host.desktop.stage.window.action" && quitAppReq.action,
+    ).toBe("quit_app");
   });
 
   it("validates desktop notification capture toggle and push event messages", () => {

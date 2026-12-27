@@ -40,6 +40,7 @@ internal enum class StageWindowActionKind(val wireValue: String) {
     OpenApp("open_app"),
     NewWindow("new_window"),
     Close("close"),
+    QuitApp("quit_app"),
     SnapSecondary("snap_secondary"),
     UnsnapSecondary("unsnap_secondary");
 
@@ -587,9 +588,104 @@ internal data class StageLauncherWindowGroup(
     val appName: String,
     val bundleId: String?,
     val appId: String?,
+    val pid: Int?,
     val iconPngBase64: String?,
     val windows: List<StageLauncherWindowUi>,
 )
+
+private val STAGE_PROTECTED_SHELL_BUNDLES = setOf(
+    "com.apple.finder",
+    "com.apple.dock",
+    "com.apple.systemuiserver",
+    "com.apple.controlcenter",
+    "com.apple.loginwindow",
+    "com.apple.windowserver",
+)
+
+private val STAGE_PROTECTED_SHELL_STEMS = setOf(
+    "explorer",
+    "file explorer",
+    "finder",
+    "orbishost",
+    "orbis host",
+    "orbis-desktop-helper",
+    "tailscale",
+    "tailscale-ipn",
+    "tailscaled",
+    "applicationframehost",
+    "dwm",
+)
+
+private val STAGE_PROTECTED_SHELL_NAMES = setOf(
+    "finder",
+    "访达",
+    "file explorer",
+    "文件资源管理器",
+    "orbis host",
+    "orbishost",
+    "tailscale",
+)
+
+private fun extractStageSpecStemLower(raw: String?): String {
+    val clean = raw?.trim()?.replace('/', '\\')?.lowercase(Locale.ROOT).orEmpty()
+    if (clean.isEmpty()) return ""
+    val base = clean.substringAfterLast('\\')
+    return when {
+        base.endsWith(".exe") -> base.removeSuffix(".exe")
+        base.endsWith(".lnk") -> base.removeSuffix(".lnk")
+        base.endsWith(".app") -> base.removeSuffix(".app")
+        else -> base
+    }
+}
+
+internal fun isStageProtectedShellApp(
+    bundleId: String?,
+    appId: String? = null,
+    appName: String? = null,
+): Boolean {
+    for (spec in listOf(bundleId, appId)) {
+        val lower = spec?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (lower.isEmpty()) continue
+        if (lower in STAGE_PROTECTED_SHELL_BUNDLES) return true
+        if (lower.startsWith("com.orbis.host") || lower.startsWith("io.tailscale.")) return true
+        val stem = extractStageSpecStemLower(spec)
+        if (stem in STAGE_PROTECTED_SHELL_STEMS) return true
+    }
+    val lowerName = appName?.trim()?.lowercase(Locale.ROOT).orEmpty()
+    if (lowerName.isNotEmpty() && lowerName in STAGE_PROTECTED_SHELL_NAMES) {
+        return true
+    }
+    return false
+}
+
+internal fun stageBackgroundRunningApps(
+    apps: List<StageLauncherAppUi>,
+    windows: List<StageLauncherWindowUi> = emptyList(),
+    query: String = "",
+): List<StageLauncherAppUi> {
+    if (apps.isEmpty()) return emptyList()
+    val windowedPids = windows.map { it.pid }.filter { it > 0 }.toHashSet()
+    val windowedBundles = windows.mapNotNull { w ->
+        w.bundleId?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+    }.toHashSet()
+
+    return apps.filter { app ->
+        if (!app.isRunning || app.windowCount > 0) return@filter false
+        if (isStageProtectedShellApp(app.bundleId, app.appId, app.appName)) return@filter false
+        if (app.pid != null && app.pid in windowedPids) return@filter false
+        val appBundleLower = app.bundleId?.trim()?.lowercase(Locale.ROOT)
+        if (!appBundleLower.isNullOrEmpty() && appBundleLower in windowedBundles) return@filter false
+        if (query.isBlank()) {
+            true
+        } else {
+            matchesStageSearch(query, app.appName, app.bundleId, app.pinyinFull, app.pinyinInitials)
+        }
+    }.sortedWith(
+        compareBy<StageLauncherAppUi> { it.dockIndex == null }
+            .thenBy { it.dockIndex ?: Int.MAX_VALUE }
+            .thenBy { it.appName.lowercase(Locale.ROOT) },
+    )
+}
 
 internal fun matchesStageSearch(query: String, vararg fields: String?): Boolean {
     val normalized = query.trim().lowercase(Locale.ROOT)
@@ -789,6 +885,7 @@ internal fun groupStageWindowsByApp(
             appName = first.appName.ifBlank { matchedApp?.appName ?: key },
             bundleId = first.bundleId ?: matchedApp?.bundleId,
             appId = matchedApp?.appId ?: first.bundleId ?: first.appName,
+            pid = first.pid.takeIf { it > 0 } ?: matchedApp?.pid,
             iconPngBase64 = first.iconPngBase64 ?: matchedApp?.iconPngBase64,
             windows = sortedWindows,
         )

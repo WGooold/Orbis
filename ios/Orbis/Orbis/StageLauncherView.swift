@@ -56,6 +56,7 @@ private struct StageWindowThumbnailCard: View {
     let compact: Bool
     let onSelect: () -> Void
     var onSnapSecondary: (() -> Void)? = nil
+    var onQuit: (() -> Void)? = nil
     let onClose: () -> Void
 
     private var cardWidth: CGFloat { compact ? 140 : 168 }
@@ -109,6 +110,18 @@ private struct StageWindowThumbnailCard: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(L10n.tr("下半屏贴靠"))
+                    }
+
+                    if let onQuit {
+                        Button(action: onQuit) {
+                            Image(systemName: "power")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(p.error)
+                                .frame(width: 24, height: 24)
+                                .stageFrostedCapsule(palette: p, shadowScale: 0.35)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.tr("退出并结束后台"))
                     }
 
                     Button(action: onClose) {
@@ -167,6 +180,61 @@ private struct StageWindowThumbnailCard: View {
     }
 }
 
+// MARK: - Tactile Porcelain Background-Running App Chip
+
+private struct StageBackgroundAppChip: View {
+    @Environment(\.colorScheme) private var scheme
+    let app: StageLauncherApp
+    let onOpen: () -> Void
+    let onQuit: (() -> Void)?
+
+    var body: some View {
+        let p = stagePorcelainPalette(scheme)
+        let chipShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+
+        HStack(spacing: 7) {
+            Button(action: onOpen) {
+                HStack(spacing: 6) {
+                    StageAppIconBadge(
+                        appId: app.appId,
+                        bundleId: app.bundleId,
+                        appName: app.appName,
+                        iconPngBase64: app.iconPngBase64,
+                        size: 21,
+                        cornerRadius: 5
+                    )
+                    Text(app.appName)
+                        .font(.orbisLabel(.medium))
+                        .foregroundStyle(p.text)
+                        .lineLimit(1)
+                    Circle()
+                        .fill(p.accent)
+                        .frame(width: 5, height: 5)
+                }
+                .padding(.vertical, 4)
+            }
+            .buttonStyle(.plain)
+
+            if let onQuit {
+                Button(action: onQuit) {
+                    Image(systemName: "power")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(p.error)
+                        .frame(width: 26, height: 26)
+                        .background(p.lift, in: Circle())
+                        .overlay(Circle().strokeBorder(p.outline.opacity(0.55), lineWidth: 0.6))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.tr("结束后台进程"))
+            }
+        }
+        .padding(.leading, 9)
+        .padding(.trailing, onQuit != nil ? 5 : 11)
+        .frame(height: 38)
+        .stagePorcelainSurface(chipShape, palette: p, inset: false, intensity: 0.44)
+    }
+}
+
 // MARK: - Half-Height Porcelain Quick Peek Switcher
 
 struct StageQuickPeekView: View {
@@ -177,6 +245,7 @@ struct StageQuickPeekView: View {
     let onSelectWindow: (StageLauncherWindow) -> Void
     var onSnapSecondaryWindow: ((StageLauncherWindow) -> Void)? = nil
     let onCloseWindow: (StageLauncherWindow) -> Void
+    var onQuitApp: ((String?, Int?, String?, String?, String?) -> Void)? = nil
     let onSelectApp: (StageLauncherApp) -> Void
     var onToggleDockApp: ((StageLauncherApp) -> Void)? = nil
     var onStartEditDock: (() -> Void)? = nil
@@ -192,6 +261,7 @@ struct StageQuickPeekView: View {
         let p = stagePorcelainPalette(scheme)
         let windows = desktop.stageLauncherWindows
         let dockApps = stageDockApps(from: desktop.stageLauncherApps, custom: dockCustomState)
+        let backgroundApps = stageBackgroundRunningApps(from: desktop.stageLauncherApps, windows: windows)
         let showDockSection = !dockApps.isEmpty || !desktop.stageLauncherApps.isEmpty
         let activeWindowId = desktop.stageState?.activeWindowId
         let secondaryWindowId = desktop.stageState?.secondaryWindowId
@@ -261,6 +331,10 @@ struct StageQuickPeekView: View {
                                     onSnapSecondary: (canSnapSplit && onSnapSecondaryWindow != nil)
                                         ? { onSnapSecondaryWindow?(window) }
                                         : nil,
+                                    onQuit: (desktop.controlEnabled && onQuitApp != nil &&
+                                        !isStageProtectedShellApp(bundleId: window.bundleId, appId: nil, appName: window.appName))
+                                        ? { onQuitApp?(window.windowId, window.pid, window.bundleId, window.bundleId, window.appName) }
+                                        : nil,
                                     onClose: { onCloseWindow(window) }
                                 )
                             }
@@ -269,6 +343,36 @@ struct StageQuickPeekView: View {
                         .padding(.vertical, 6)
                     }
                     .frame(height: 134)
+                }
+            }
+
+            if !backgroundApps.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text(L10n.tr("后台运行"))
+                            .font(.orbisLabel(.semibold))
+                            .foregroundStyle(p.secondary)
+                        Text("\(backgroundApps.count)")
+                            .font(.orbisCaption(.medium, mono: true))
+                            .foregroundStyle(p.secondary)
+                    }
+                    .padding(.horizontal, 18)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(spacing: 10) {
+                            ForEach(backgroundApps) { bgApp in
+                                StageBackgroundAppChip(
+                                    app: bgApp,
+                                    onOpen: { onSelectApp(bgApp) },
+                                    onQuit: (desktop.controlEnabled && onQuitApp != nil)
+                                        ? { onQuitApp?(nil, bgApp.pid, bgApp.bundleId, bgApp.appId, bgApp.appName) }
+                                        : nil
+                                )
+                            }
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 2)
+                    }
                 }
             }
 
@@ -302,6 +406,17 @@ struct StageQuickPeekView: View {
                                 .buttonStyle(.plain)
                                 .accessibilityLabel(app.appName)
                                 .contextMenu {
+                                    if app.isRunning,
+                                       desktop.controlEnabled,
+                                       let onQuitApp,
+                                       !isStageProtectedShellApp(bundleId: app.bundleId, appId: app.appId, appName: app.appName) {
+                                        Button(role: .destructive) {
+                                            OrbisHaptics.commit()
+                                            onQuitApp(nil, app.pid, app.bundleId, app.appId, app.appName)
+                                        } label: {
+                                            Label(L10n.tr("退出并结束后台"), systemImage: "power")
+                                        }
+                                    }
                                     if let onToggleDockApp {
                                         Button(role: .destructive) {
                                             OrbisHaptics.selectionChanged()
@@ -407,6 +522,7 @@ struct StageLauncherView: View {
     let onSelectWindow: (StageLauncherWindow) -> Void
     var onSnapSecondaryWindow: ((StageLauncherWindow) -> Void)? = nil
     let onCloseWindow: (StageLauncherWindow) -> Void
+    var onQuitApp: ((String?, Int?, String?, String?, String?) -> Void)? = nil
     let onNewWindow: (StageLauncherWindowGroup) -> Void
     let onSelectApp: (StageLauncherApp) -> Void
     var onToggleDockApp: ((StageLauncherApp) -> Void)? = nil
@@ -430,6 +546,11 @@ struct StageLauncherView: View {
         let filteredWindows = filterStageLauncherWindows(desktop.stageLauncherWindows, query: trimmedQuery)
         let groupedWindows = groupStageLauncherWindows(filteredWindows)
         let filteredApps = filterStageLauncherApps(desktop.stageLauncherApps, query: trimmedQuery)
+        let backgroundApps = stageBackgroundRunningApps(
+            from: desktop.stageLauncherApps,
+            windows: desktop.stageLauncherWindows,
+            query: trimmedQuery
+        )
         let allDockApps = stageDockApps(from: desktop.stageLauncherApps, custom: dockCustomState)
         let showDockSection = (trimmedQuery.isEmpty || editingDock) && (!allDockApps.isEmpty || !desktop.stageLauncherApps.isEmpty)
         let activeWindowId = desktop.stageState?.activeWindowId
@@ -515,7 +636,7 @@ struct StageLauncherView: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 22) {
-                    if !trimmedQuery.isEmpty && groupedWindows.isEmpty && filteredApps.isEmpty {
+                    if !trimmedQuery.isEmpty && groupedWindows.isEmpty && backgroundApps.isEmpty && filteredApps.isEmpty {
                         Text(L10n.tr("未找到匹配项"))
                             .font(.orbisBody())
                             .foregroundStyle(p.secondary)
@@ -565,6 +686,27 @@ struct StageLauncherView: View {
                                                 }
                                                 .buttonStyle(StagePorcelainButtonStyle(shape: Circle(), palette: p, selected: false, intensity: 0.4))
                                                 .accessibilityLabel(L10n.tr("新建窗口"))
+
+                                                if desktop.controlEnabled,
+                                                   let onQuitApp,
+                                                   !isStageProtectedShellApp(bundleId: group.bundleId, appId: group.appKey, appName: group.appName) {
+                                                    Button {
+                                                        onQuitApp(
+                                                            group.windows.first?.windowId,
+                                                            group.pid,
+                                                            group.bundleId,
+                                                            group.bundleId ?? group.appKey,
+                                                            group.appName
+                                                        )
+                                                    } label: {
+                                                        Image(systemName: "power")
+                                                            .font(.system(size: 12, weight: .semibold))
+                                                            .foregroundStyle(p.error)
+                                                            .frame(width: 30, height: 30)
+                                                    }
+                                                    .buttonStyle(StagePorcelainButtonStyle(shape: Circle(), palette: p, selected: false, intensity: 0.4))
+                                                    .accessibilityLabel(L10n.tr("退出并结束后台"))
+                                                }
                                             }
                                             .padding(.horizontal, 20)
 
@@ -580,6 +722,10 @@ struct StageLauncherView: View {
                                                             onSnapSecondary: (canSnapSplit && onSnapSecondaryWindow != nil)
                                                                 ? { onSnapSecondaryWindow?(window) }
                                                                 : nil,
+                                                            onQuit: (desktop.controlEnabled && onQuitApp != nil &&
+                                                                !isStageProtectedShellApp(bundleId: window.bundleId, appId: nil, appName: window.appName))
+                                                                ? { onQuitApp?(window.windowId, window.pid, window.bundleId, window.bundleId, window.appName) }
+                                                                : nil,
                                                             onClose: { onCloseWindow(window) }
                                                         )
                                                     }
@@ -590,6 +736,37 @@ struct StageLauncherView: View {
                                             .frame(height: 156)
                                         }
                                     }
+                                }
+                            }
+                        }
+
+                        // Background-running windowless apps (system tray / menu bar / closed-to-background)
+                        if !backgroundApps.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 6) {
+                                    Text(L10n.tr("后台运行"))
+                                        .font(.orbisLabel(.semibold))
+                                        .foregroundStyle(p.secondary)
+                                    Text("\(backgroundApps.count)")
+                                        .font(.orbisCaption(.medium, mono: true))
+                                        .foregroundStyle(p.secondary)
+                                }
+                                .padding(.horizontal, 20)
+
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    LazyHStack(spacing: 10) {
+                                        ForEach(backgroundApps) { bgApp in
+                                            StageBackgroundAppChip(
+                                                app: bgApp,
+                                                onOpen: { onSelectApp(bgApp) },
+                                                onQuit: (desktop.controlEnabled && onQuitApp != nil)
+                                                    ? { onQuitApp?(nil, bgApp.pid, bgApp.bundleId, bgApp.appId, bgApp.appName) }
+                                                    : nil
+                                            )
+                                        }
+                                    }
+                                    .padding(.horizontal, 20)
+                                    .padding(.vertical, 2)
                                 }
                             }
                         }
@@ -683,6 +860,17 @@ struct StageLauncherView: View {
                                                 }
                                                 .buttonStyle(.plain)
                                                 .contextMenu {
+                                                    if app.isRunning,
+                                                       desktop.controlEnabled,
+                                                       let onQuitApp,
+                                                       !isStageProtectedShellApp(bundleId: app.bundleId, appId: app.appId, appName: app.appName) {
+                                                        Button(role: .destructive) {
+                                                            OrbisHaptics.commit()
+                                                            onQuitApp(nil, app.pid, app.bundleId, app.appId, app.appName)
+                                                        } label: {
+                                                            Label(L10n.tr("退出并结束后台"), systemImage: "power")
+                                                        }
+                                                    }
                                                     if let onToggleDockApp {
                                                         Button(role: .destructive) {
                                                             OrbisHaptics.selectionChanged()
@@ -801,6 +989,17 @@ struct StageLauncherView: View {
                                         }
                                         .buttonStyle(.plain)
                                         .contextMenu {
+                                            if app.isRunning,
+                                               desktop.controlEnabled,
+                                               let onQuitApp,
+                                               !isStageProtectedShellApp(bundleId: app.bundleId, appId: app.appId, appName: app.appName) {
+                                                Button(role: .destructive) {
+                                                    OrbisHaptics.commit()
+                                                    onQuitApp(nil, app.pid, app.bundleId, app.appId, app.appName)
+                                                } label: {
+                                                    Label(L10n.tr("退出并结束后台"), systemImage: "power")
+                                                }
+                                            }
                                             if let onToggleDockApp {
                                                 Button(role: inDock ? .destructive : nil) {
                                                     OrbisHaptics.selectionChanged()

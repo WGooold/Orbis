@@ -1143,6 +1143,82 @@ int runSelfTestStageWin() {
                         return 1;
                     }
 
+                    if (hasIdd) {
+                        int launchCalls = 0;
+                        StageHostBridge wakeBridge{};
+                        wakeBridge.launchInteractiveTarget = [&launchCalls](const std::wstring&, bool) -> bool {
+                            ++launchCalls;
+                            return true;
+                        };
+                        StageCoordinatorWin::instance().attachBridge(wakeBridge);
+
+                        StageWindowActionRequest openReq{};
+                        openReq.action = "open_app";
+                        openReq.bundleId = dummyUtf8Path;
+                        openReq.appId = dummyUtf8Path;
+                        openReq.appName = "Orbis Hung Tray Dummy";
+                        openReq.viewportPoints = StageViewport{390.0, 844.0, 3.0};
+                        const auto openRes = StageCoordinatorWin::instance().windowAction(openReq);
+                        HWND wokenHwnd = parseStageHwnd(openRes.windowId);
+                        wchar_t wokenTitleBuf[128]{};
+                        DWORD_PTR titleLen = 0;
+                        if (wokenHwnd) {
+                            SendMessageTimeoutW(
+                                wokenHwnd,
+                                WM_GETTEXT,
+                                127,
+                                reinterpret_cast<LPARAM>(wokenTitleBuf),
+                                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                                100,
+                                &titleLen);
+                        }
+                        const std::wstring wokenTitle(wokenTitleBuf);
+                        if (!openRes.ok ||
+                            launchCalls != 0 ||
+                            openRes.pid != dummyPid ||
+                            !wokenHwnd ||
+                            !IsWindowVisible(wokenHwnd) ||
+                            wokenTitle != L"Orbis Tray Main Window") {
+                            std::fprintf(
+                                stderr,
+                                "[self-test-stage-win] FAIL #13d: open_app did not wake existing tray window in-place (ok=%d launchCalls=%d resPid=%u wid='%s' title='%s' err='%s')\n",
+                                openRes.ok ? 1 : 0,
+                                launchCalls,
+                                openRes.pid,
+                                openRes.windowId.c_str(),
+                                stageWideToUtf8(wokenTitle).c_str(),
+                                openRes.error.c_str());
+                            TerminateProcess(pi.hProcess, 1);
+                            WaitForSingleObject(pi.hProcess, 500);
+                            CloseHandle(pi.hProcess);
+                            DeleteFileW(dummyExe.c_str());
+                            StageCoordinatorWin::instance().shutdown();
+                            fx.stop();
+                            return 1;
+                        }
+
+                        StageWindowActionRequest newWinReq{};
+                        newWinReq.action = "new_window";
+                        newWinReq.bundleId = dummyUtf8Path;
+                        newWinReq.appName = "Orbis Hung Tray Dummy";
+                        const auto newWinRes = StageCoordinatorWin::instance().windowAction(newWinReq);
+                        if (!newWinRes.ok || launchCalls != 1) {
+                            std::fprintf(
+                                stderr,
+                                "[self-test-stage-win] FAIL #13e: new_window did not invoke launchInteractiveTarget (ok=%d launchCalls=%d err='%s')\n",
+                                newWinRes.ok ? 1 : 0,
+                                launchCalls,
+                                newWinRes.error.c_str());
+                            TerminateProcess(pi.hProcess, 1);
+                            WaitForSingleObject(pi.hProcess, 500);
+                            CloseHandle(pi.hProcess);
+                            DeleteFileW(dummyExe.c_str());
+                            StageCoordinatorWin::instance().shutdown();
+                            fx.stop();
+                            return 1;
+                        }
+                    }
+
                     StageWindowActionRequest quitReq{};
                     quitReq.action = "quit_app";
                     quitReq.pid = dummyPid;
@@ -1189,31 +1265,83 @@ int runSelfTestStageWin() {
 }
 
 int runSelfTestHungTrayDummyWin() {
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+    static HWND sMainHiddenWnd = nullptr;
+    static HWND sDecoyPoolWnd = nullptr;
+
+    WNDCLASSEXW mainWc{};
+    mainWc.cbSize = sizeof(mainWc);
+    mainWc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
         if (msg == WM_CLOSE) {
-            // Deliberately swallow WM_CLOSE like close-to-tray / wedged apps!
+            // Simulate close-to-tray apps (like NTQQ / Electron) that hide on WM_CLOSE instead of exiting!
+            ShowWindow(hwnd, SW_HIDE);
             return 0;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
-    wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"tray_icon_app";
-    RegisterClassExW(&wc);
+    mainWc.hInstance = GetModuleHandleW(nullptr);
+    mainWc.lpszClassName = L"Chrome_WidgetWin_1";
+    RegisterClassExW(&mainWc);
+
+    // Create a hidden decoy pool window AND the true hidden logged-in main window (both SW_HIDE)
+    sDecoyPoolWnd = CreateWindowExW(
+        0,
+        L"Chrome_WidgetWin_1",
+        L"Orbis Decoy Pool Window",
+        WS_OVERLAPPEDWINDOW,
+        240,
+        200,
+        720,
+        540,
+        nullptr,
+        nullptr,
+        mainWc.hInstance,
+        nullptr);
+
+    sMainHiddenWnd = CreateWindowExW(
+        0,
+        L"Chrome_WidgetWin_1",
+        L"Orbis Tray Main Window",
+        WS_OVERLAPPEDWINDOW,
+        160,
+        120,
+        900,
+        680,
+        nullptr,
+        nullptr,
+        mainWc.hInstance,
+        nullptr);
+
+    WNDCLASSEXW trayWc{};
+    trayWc.cbSize = sizeof(trayWc);
+    trayWc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+        if (msg == WM_CLOSE) {
+            return 0;
+        }
+        // Respond to Electron NotifyIconHost callback (`WM_APP + 1`, post-login `icon_id == 3`, `WM_LBUTTONUP`)
+        if (msg == (WM_APP + 1) && wp == 3 && lp == WM_LBUTTONUP) {
+            if (sMainHiddenWnd && IsWindow(sMainHiddenWnd)) {
+                ShowWindow(sMainHiddenWnd, SW_SHOW);
+            }
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    };
+    trayWc.hInstance = GetModuleHandleW(nullptr);
+    trayWc.lpszClassName = L"Electron_NotifyIconHostWindow";
+    RegisterClassExW(&trayWc);
 
     HWND hiddenTrayWnd = CreateWindowExW(
         0,
-        L"tray_icon_app",
-        L"Orbis Hung Tray Dummy",
+        L"Electron_NotifyIconHostWindow",
+        L"",
         WS_POPUP,
         0,
         0,
-        320,
-        240,
+        0,
+        0,
         nullptr,
         nullptr,
-        wc.hInstance,
+        trayWc.hInstance,
         nullptr);
     SetTimer(hiddenTrayWnd, 1, 25000, nullptr);
 
@@ -1224,6 +1352,12 @@ int runSelfTestHungTrayDummyWin() {
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+    }
+    if (sMainHiddenWnd && IsWindow(sMainHiddenWnd)) {
+        DestroyWindow(sMainHiddenWnd);
+    }
+    if (sDecoyPoolWnd && IsWindow(sDecoyPoolWnd)) {
+        DestroyWindow(sDecoyPoolWnd);
     }
     if (hiddenTrayWnd && IsWindow(hiddenTrayWnd)) {
         DestroyWindow(hiddenTrayWnd);

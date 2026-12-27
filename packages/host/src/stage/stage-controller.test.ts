@@ -190,8 +190,13 @@ class MockStageHelper implements DesktopHelperDriver {
     if (params.action === "restore") {
       return { ok: true, action: "restore", ...(params.windowId ? { windowId: params.windowId } : {}) };
     }
-    if (params.action === "close") {
-      return { ok: true, action: "close", ...(params.windowId ? { windowId: params.windowId } : {}) };
+    if (params.action === "close" || params.action === "quit_app") {
+      return {
+        ok: true,
+        action: params.action,
+        ...(params.windowId ? { windowId: params.windowId } : {}),
+        ...(params.pid ? { pid: params.pid } : {}),
+      };
     }
     return {
       ok: true,
@@ -686,6 +691,63 @@ describe("StageController", () => {
       targetWindowId: "win-gemini-1",
       targetPid: 5500,
       viewportPoints: { width: 412, height: 892, scale: 2.75 },
+    });
+
+    // Case E: Windows close-to-tray background app (e.g. logged-in NTQQ `QQ.exe` with 0 visible windows)
+    // woken in-place by native helper `open_app` returning `windowId` + `originalFrame` + `backend` immediately.
+    helper.launcherWindows = [];
+    helper.onStageWindowAction = async (params) => {
+      if (params.action === "open_app" && params.appName === "QQ") {
+        return {
+          ok: true,
+          action: "open_app",
+          backend: "win_idd_virtual_display",
+          windowId: "3866974",
+          pid: 27728,
+          appName: "QQ",
+          bundleId: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+          displayId: "DISPLAY845",
+          dpiScalePercent: 175,
+          refreshRate: 120,
+          nativeTouch: true,
+          shownArea: { x: 2816, y: 1696, width: 1180, height: 2556 },
+          originalFrame: { x: 880, y: 396, width: 800, height: 600 },
+          wasMinimized: false,
+          wasFullScreen: false,
+        };
+      }
+      return { ok: true, action: params.action };
+    };
+    const qqOpenRes = await controller.handleWindowAction("dev-1", {
+      type: "host.desktop.stage.window.action",
+      requestId: "req-open-qq-tray",
+      sessionId,
+      action: "open_app",
+      bundleId: "C:/Program Files/Tencent/QQNT/QQ.exe",
+      appId: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+      appName: "QQ",
+    });
+    expect(qqOpenRes).toMatchObject({
+      ok: true,
+      action: "open_app",
+      windowId: "3866974",
+      pid: 27728,
+    });
+    expect(controller.ledger.get("3866974")).toMatchObject({
+      windowId: "3866974",
+      pid: 27728,
+      appName: "QQ",
+      originalFrame: { x: 880, y: 396, width: 800, height: 600 },
+    });
+    expect(controller.getStageStateForSession("dev-1", sessionId)).toMatchObject({
+      mode: "stage",
+      backend: "win_idd_virtual_display",
+      activeWindowId: "3866974",
+      activePid: 27728,
+      activeAppName: "QQ",
+      dpiScalePercent: 175,
+      refreshRate: 120,
+      nativeTouch: true,
     });
   });
 
@@ -1801,6 +1863,124 @@ describe("RemoteDesktopManager Stage bridge", () => {
     const outcome = await reconnectPromise;
     expect(outcome.state.mode).toBe("stage");
     expect(events).toEqual(["restore:hwnd-1", "restore-done:hwnd-1", "configure:stage"]);
+
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("handles quit_app for both windowless background apps and active staged apps (purging ledger and falling back)", async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), "orbis-stage-quit-app-"));
+    const helper = new MockStageHelper();
+    const statePushes: string[] = [];
+
+    const ctrl = new StageController({
+      helper,
+      platform: "darwin",
+      ledgerPath: join(tmpDir, "stage-ledger.json"),
+      callbacks: {
+        sendStageEvent: () => {},
+        sendDesktopState: (did, sid) => statePushes.push(`${did}:${sid}`),
+      },
+    });
+    ctrl.setHelperCapabilities(["stage_core"]);
+
+    await ctrl.configureStage({
+      deviceId: "dev-1",
+      sessionId: "orbis-desktop:quit-app-sess-1",
+      stageMode: "stage",
+      viewportPoints: { width: 390, height: 844, scale: 3 },
+      targetWindowId: "win-notes",
+    });
+
+    // Focus a second app ("QQ" pid=8080) so "win-notes" stays in recentWindows as fallback
+    helper.onStageWindowAction = async (params) => {
+      if (params.action === "focus" && params.windowId === "win-qq") {
+        return {
+          ok: true,
+          action: "focus",
+          windowId: "win-qq",
+          pid: 8080,
+          appName: "QQ",
+          bundleId: "com.tencent.qq",
+          displayId: "virtual-stage-1",
+          shownArea: { x: 2560, y: 0, width: 390, height: 844 },
+          originalFrame: { x: 180, y: 140, width: 960, height: 720 },
+        };
+      }
+      if (params.action === "focus" && params.windowId === "win-notes") {
+        return {
+          ok: true,
+          action: "focus",
+          windowId: "win-notes",
+          pid: 1001,
+          appName: "Finder",
+          bundleId: "com.apple.finder",
+          displayId: "virtual-stage-1",
+          shownArea: { x: 2560, y: 0, width: 390, height: 844 },
+          originalFrame: { x: 100, y: 100, width: 900, height: 600 },
+        };
+      }
+      if (params.action === "quit_app") {
+        return {
+          ok: true,
+          action: "quit_app",
+          ...(params.windowId ? { windowId: params.windowId } : {}),
+          ...(params.pid ? { pid: params.pid } : {}),
+          ...(params.bundleId ? { bundleId: params.bundleId } : {}),
+          ...(params.appName ? { appName: params.appName } : {}),
+        };
+      }
+      return { ok: true, action: params.action };
+    };
+
+    await ctrl.handleWindowAction("dev-1", {
+      type: "host.desktop.stage.window.action",
+      requestId: "req-focus-qq",
+      sessionId: "orbis-desktop:quit-app-sess-1",
+      action: "focus",
+      windowId: "win-qq",
+      pid: 8080,
+      bundleId: "com.tencent.qq",
+      appName: "QQ",
+    });
+    expect(ctrl.getStageStateForSession("dev-1", "orbis-desktop:quit-app-sess-1").activeWindowId).toBe("win-qq");
+    expect(ctrl.ledger.get("win-qq")).toBeDefined();
+
+    // 1. Quitting a windowless background app (Clash Verge pid=9090, 0 open windows) keeps active Stage window intact
+    const bgQuitRes = await ctrl.handleWindowAction("dev-1", {
+      type: "host.desktop.stage.window.action",
+      requestId: "req-quit-bg",
+      sessionId: "orbis-desktop:quit-app-sess-1",
+      action: "quit_app",
+      pid: 9090,
+      bundleId: "io.github.clash-verge-rev.clash-verge-rev",
+      appId: "io.github.clash-verge-rev.clash-verge-rev",
+      appName: "Clash Verge",
+    });
+    expect(bgQuitRes.ok).toBe(true);
+    expect(bgQuitRes.action).toBe("quit_app");
+    expect(ctrl.getStageStateForSession("dev-1", "orbis-desktop:quit-app-sess-1").activeWindowId).toBe("win-qq");
+
+    // 2. Quitting the active (or hung) Stage app without calling `restore` purges its ledger entry and falls back to `win-notes`
+    helper.stageWindowActionCalls.length = 0;
+    const activeQuitRes = await ctrl.handleWindowAction("dev-1", {
+      type: "host.desktop.stage.window.action",
+      requestId: "req-quit-active",
+      sessionId: "orbis-desktop:quit-app-sess-1",
+      action: "quit_app",
+    });
+    expect(activeQuitRes.ok).toBe(true);
+    expect(activeQuitRes.action).toBe("quit_app");
+    expect(helper.stageWindowActionCalls.some((c) => c.action === "restore")).toBe(false);
+    expect(helper.stageWindowActionCalls[0]).toMatchObject({
+      action: "quit_app",
+      windowId: "win-qq",
+      pid: 8080,
+      bundleId: "com.tencent.qq",
+      appName: "QQ",
+    });
+    expect(ctrl.ledger.get("win-qq")).toBeUndefined();
+    expect(ctrl.getStageStateForSession("dev-1", "orbis-desktop:quit-app-sess-1").activeWindowId).toBe("win-notes");
+    expect(statePushes.length).toBeGreaterThan(0);
 
     await rm(tmpDir, { recursive: true, force: true });
   });

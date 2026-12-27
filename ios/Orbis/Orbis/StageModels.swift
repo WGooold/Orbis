@@ -221,6 +221,7 @@ enum StageWindowActionKind: String, Equatable, Sendable {
     case openApp = "open_app"
     case newWindow = "new_window"
     case close
+    case quitApp = "quit_app"
     case snapSecondary = "snap_secondary"
     case unsnapSecondary = "unsnap_secondary"
 }
@@ -745,6 +746,118 @@ func filterStageLauncherApps(_ apps: [StageLauncherApp], query: String) -> [Stag
     guard !trimmed.isEmpty else { return apps }
     return apps.filter { a in
         stageLauncherMatchesQuery(trimmed, fields: [a.appName, a.bundleId, a.pinyinFull, a.pinyinInitials])
+    }
+}
+
+private let stageProtectedShellBundles: Set<String> = [
+    "com.apple.finder",
+    "com.apple.dock",
+    "com.apple.systemuiserver",
+    "com.apple.controlcenter",
+    "com.apple.loginwindow",
+    "com.apple.windowserver",
+]
+
+private let stageProtectedShellStems: Set<String> = [
+    "explorer",
+    "file explorer",
+    "finder",
+    "orbishost",
+    "orbis host",
+    "orbis-desktop-helper",
+    "tailscale",
+    "tailscale-ipn",
+    "tailscaled",
+    "applicationframehost",
+    "dwm",
+]
+
+private let stageProtectedShellNames: Set<String> = [
+    "finder",
+    "访达",
+    "file explorer",
+    "文件资源管理器",
+    "orbis host",
+    "orbishost",
+    "tailscale",
+]
+
+private func extractStageSpecStemLower(_ raw: String?) -> String {
+    guard let raw else { return "" }
+    let normalized = raw
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .replacingOccurrences(of: "/", with: "\\")
+        .lowercased()
+    guard !normalized.isEmpty else { return "" }
+    let base = normalized.split(separator: "\\").last.map(String.init) ?? normalized
+    if base.hasSuffix(".exe") { return String(base.dropLast(4)) }
+    if base.hasSuffix(".lnk") { return String(base.dropLast(4)) }
+    if base.hasSuffix(".app") { return String(base.dropLast(4)) }
+    return base
+}
+
+func isStageProtectedShellApp(
+    bundleId: String?,
+    appId: String? = nil,
+    appName: String? = nil
+) -> Bool {
+    for spec in [bundleId, appId] {
+        guard let trimmed = spec?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else {
+            continue
+        }
+        if stageProtectedShellBundles.contains(trimmed) { return true }
+        if trimmed.hasPrefix("com.orbis.host") || trimmed.hasPrefix("io.tailscale.") { return true }
+        let stem = extractStageSpecStemLower(spec)
+        if stageProtectedShellStems.contains(stem) { return true }
+    }
+    if let lowerName = appName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+       !lowerName.isEmpty,
+       stageProtectedShellNames.contains(lowerName) {
+        return true
+    }
+    return false
+}
+
+func stageBackgroundRunningApps(
+    from apps: [StageLauncherApp],
+    windows: [StageLauncherWindow] = [],
+    query: String = ""
+) -> [StageLauncherApp] {
+    guard !apps.isEmpty else { return [] }
+    let windowedPids = Set(windows.map(\.pid).filter { $0 > 0 })
+    let windowedBundles = Set(
+        windows.compactMap { $0.bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+    )
+    let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    return apps.filter { app in
+        guard app.isRunning, app.windowCount == 0 else { return false }
+        if isStageProtectedShellApp(bundleId: app.bundleId, appId: app.appId, appName: app.appName) {
+            return false
+        }
+        if let pid = app.pid, windowedPids.contains(pid) {
+            return false
+        }
+        if let b = app.bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !b.isEmpty,
+           windowedBundles.contains(b) {
+            return false
+        }
+        guard !trimmedQuery.isEmpty else { return true }
+        return stageLauncherMatchesQuery(
+            trimmedQuery,
+            fields: [app.appName, app.bundleId, app.pinyinFull, app.pinyinInitials]
+        )
+    }.sorted { lhs, rhs in
+        let lDocked = lhs.dockIndex != nil
+        let rDocked = rhs.dockIndex != nil
+        if lDocked != rDocked { return lDocked }
+        if let li = lhs.dockIndex, let ri = rhs.dockIndex, li != ri {
+            return li < ri
+        }
+        return lhs.appName.localizedCaseInsensitiveCompare(rhs.appName) == .orderedAscending
     }
 }
 

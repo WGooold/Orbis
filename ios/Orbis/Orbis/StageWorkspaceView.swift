@@ -608,6 +608,16 @@ struct StageWorkspaceView: View {
                                     OrbisHaptics.selectionChanged()
                                     desktop.closeStageWindow(win)
                                 },
+                                onQuitApp: { winId, pid, bundleId, appId, appName in
+                                    OrbisHaptics.commit()
+                                    _ = desktop.quitStageApp(
+                                        windowId: winId,
+                                        pid: pid,
+                                        bundleId: bundleId,
+                                        appId: appId,
+                                        appName: appName
+                                    )
+                                },
                                 onSelectApp: { app in
                                     OrbisHaptics.selectionChanged()
                                     withAnimation(reduced ? nil : InteractionMotion.dismiss) { launcherState = .closed }
@@ -720,6 +730,16 @@ struct StageWorkspaceView: View {
                         OrbisHaptics.selectionChanged()
                         desktop.closeStageWindow(win)
                     },
+                    onQuitApp: { winId, pid, bundleId, appId, appName in
+                        OrbisHaptics.commit()
+                        _ = desktop.quitStageApp(
+                            windowId: winId,
+                            pid: pid,
+                            bundleId: bundleId,
+                            appId: appId,
+                            appName: appName
+                        )
+                    },
                     onNewWindow: { group in
                         OrbisHaptics.selectionChanged()
                         openFullLauncherInDockEdit = false
@@ -774,8 +794,9 @@ struct StageWorkspaceView: View {
                     onDisconnect()
                 }
             )
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
+            .presentationDetents([.fraction(0.82), .large])
+            .presentationDragIndicator(.hidden)
+            .presentationCornerRadius(OrbisRadius.sheet)
             .presentationBackground(p.base)
         }
         .sheet(isPresented: $menuSheetOpen) {
@@ -1475,13 +1496,16 @@ private struct StageSlidingSegmentedControl<ID: Hashable>: View {
     let palette: OrbisPalette
     let options: [StageSlidingSegmentedOption<ID>]
     let selection: ID
+    var trackCorner: CGFloat = 14
+    var slotCorner: CGFloat = 10.5
+    var minHeight: CGFloat = 36
     let onSelect: (ID) -> Void
 
     @Namespace private var recessNamespace
 
     var body: some View {
-        let trackShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        let slotShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let trackShape = RoundedRectangle(cornerRadius: trackCorner, style: .continuous)
+        let slotShape = RoundedRectangle(cornerRadius: slotCorner, style: .continuous)
 
         HStack(spacing: 4) {
             ForEach(options) { option in
@@ -1494,10 +1518,10 @@ private struct StageSlidingSegmentedControl<ID: Hashable>: View {
                     }
                 } label: {
                     Text(option.title)
-                        .font(.orbisLabel(isSelected ? .semibold : .regular))
+                        .font(.orbisLabel(isSelected ? .semibold : .medium))
                         .foregroundStyle(isSelected ? palette.accent : palette.secondary)
                         .lineLimit(1)
-                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .frame(maxWidth: .infinity, minHeight: minHeight)
                         .background {
                             if isSelected {
                                 slotShape
@@ -1515,12 +1539,12 @@ private struct StageSlidingSegmentedControl<ID: Hashable>: View {
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
-        .padding(4)
-        .stagePorcelainSurface(trackShape, palette: palette, inset: false, intensity: 0.45)
+        .padding(3.5)
+        .stagePorcelainSurface(trackShape, palette: palette, inset: false, intensity: 0.42)
     }
 }
 
-// MARK: - Porcelain Stage More Sheet (ADR-0109 Latch Switches + VITALITY-02 Segmented)
+// MARK: - 4-Tier Tactile Porcelain Stage More Sheet (ADR-0139 §6 / ADR-0125 / ADR-0109)
 
 private struct StageMoreSheet: View {
     @ObservedObject var desktop: RemoteDesktopController
@@ -1530,222 +1554,483 @@ private struct StageMoreSheet: View {
 
     @Environment(\.colorScheme) private var scheme
 
+    private var canQuitActiveStageApp: Bool {
+        guard desktop.isStageModeActive,
+              let activeStage = desktop.stageState,
+              (activeStage.activePid != nil || activeStage.activeBundleId != nil || activeStage.activeWindowId != nil) else {
+            return false
+        }
+        return !isStageProtectedShellApp(
+            bundleId: activeStage.activeBundleId,
+            appId: nil,
+            appName: activeStage.activeAppName
+        )
+    }
+
     var body: some View {
         let p = stagePorcelainPalette(scheme)
-        let cardShape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        let moduleShape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        let moduleRimGradient = LinearGradient(
+            stops: [
+                .init(color: p.light.opacity(p.dark ? 0.32 : 0.72), location: 0.0),
+                .init(color: p.outline.opacity(p.dark ? 0.52 : 0.65), location: 1.0),
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        let focusTitle = desktop.isStageModeActive ? desktop.currentStageDisplayTitle : L10n.tr("完整桌面")
+        let focusStatusLabel: String = {
+            if !desktop.controlEnabled { return L10n.tr("仅查看") }
+            if desktop.isStageModeActive && desktop.hasStageSecondaryWindow { return L10n.tr("双窗分屏") }
+            return desktop.isStageModeActive ? L10n.tr("一窗一屏") : L10n.tr("完整桌面")
+        }()
+        let focusDotColor: Color = {
+            if !desktop.controlEnabled { return p.secondary }
+            if desktop.isStageModeActive && desktop.hasStageSecondaryWindow { return p.success }
+            return p.accent
+        }()
+        let hasSplit = desktop.hasStageSecondaryWindow
+        let hasQuit = canQuitActiveStageApp
+        let hasWindowSubActions = hasSplit || hasQuit
+        let dualWindowSubActions = hasSplit && hasQuit
 
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                // 1. Display mode
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(L10n.tr("显示模式"))
-                        .font(.orbisLabel(.semibold))
-                        .foregroundStyle(p.secondary)
-                        .padding(.horizontal, 4)
-                    StageSlidingSegmentedControl(
-                        palette: p,
-                        options: [
-                            StageSlidingSegmentedOption(id: true, title: L10n.tr("一窗一屏")),
-                            StageSlidingSegmentedOption(id: false, title: L10n.tr("完整桌面")),
-                        ],
-                        selection: desktop.isStageModeActive
-                    ) { isStage in
-                        desktop.setStageMode(isStage ? .stage : .desktop)
-                        onDismiss()
+        VStack(spacing: 0) {
+            StageRecessedGrip(palette: p, width: 36, height: 5)
+                .padding(.top, 11)
+                .padding(.bottom, 6)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 15) {
+                    // Tier 1 — Active Focus Hero Card (Raised Porcelain + Recessed Icon Socket + Chat Pill + Window Sub-Tray)
+                    VStack(spacing: 10) {
+                        HStack(spacing: 11) {
+                            ZStack {
+                                if desktop.isStageModeActive {
+                                    StageAppIconBadge(
+                                        appId: desktop.currentStageAppId,
+                                        bundleId: desktop.currentStageBundleId,
+                                        appName: desktop.currentStageAppName,
+                                        iconPngBase64: desktop.stageSwitchingTarget?.iconPngBase64
+                                            ?? desktop.activeStageWindow?.iconPngBase64,
+                                        size: 26,
+                                        cornerRadius: 7
+                                    )
+                                } else {
+                                    Image(systemName: "desktopcomputer")
+                                        .font(.system(size: 18, weight: .semibold))
+                                        .foregroundStyle(p.accent)
+                                }
+                            }
+                            .frame(width: 42, height: 42)
+                            .stagePorcelainSurface(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous),
+                                palette: p,
+                                inset: true,
+                                intensity: 0.42
+                            )
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(focusTitle)
+                                    .font(.orbisBody(.semibold))
+                                    .foregroundStyle(p.text)
+                                    .lineLimit(1)
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(focusDotColor)
+                                        .frame(width: 5.5, height: 5.5)
+                                    Text(focusStatusLabel)
+                                        .font(.orbisCaption(.medium))
+                                        .foregroundStyle(p.secondary)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2.5)
+                                .background(p.lift, in: Capsule())
+                                .overlay(Capsule().strokeBorder(p.outline.opacity(0.55), lineWidth: 0.6))
+                            }
+
+                            Spacer(minLength: 4)
+
+                            Button {
+                                OrbisHaptics.selectionChanged()
+                                onSwitchToChat()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "bubble.left")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(p.accent)
+                                    Text(L10n.tr("切到对话"))
+                                        .font(.orbisLabel(.semibold))
+                                        .foregroundStyle(p.text)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 12)
+                                .frame(height: 36)
+                            }
+                            .buttonStyle(StagePorcelainButtonStyle(shape: Capsule(), palette: p, selected: false, intensity: 0.42))
+                            .accessibilityIdentifier("stage-more-chat")
+                        }
+
+                        if hasWindowSubActions {
+                            HStack(spacing: 7) {
+                                if hasSplit {
+                                    trayKeycapButton(
+                                        p: p,
+                                        symbol: "rectangle.compress.vertical",
+                                        title: L10n.tr("退出分屏"),
+                                        iconTint: p.accent,
+                                        textTint: p.text,
+                                        height: 36,
+                                        corner: 10,
+                                        disabled: !desktop.controlEnabled
+                                    ) {
+                                        _ = desktop.unsnapSecondaryStageWindow()
+                                        onDismiss()
+                                    }
+                                    .accessibilityIdentifier("stage-more-unsnap")
+                                }
+
+                                if hasQuit, let activeStage = desktop.stageState {
+                                    let quitTitle = dualWindowSubActions
+                                        ? L10n.tr("结束应用")
+                                        : L10n.tr("结束当前应用与后台")
+                                    Button {
+                                        OrbisHaptics.commit()
+                                        _ = desktop.quitStageApp(
+                                            windowId: activeStage.activeWindowId,
+                                            pid: activeStage.activePid,
+                                            bundleId: activeStage.activeBundleId,
+                                            appId: activeStage.activeBundleId,
+                                            appName: activeStage.activeAppName
+                                        )
+                                        onDismiss()
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "power")
+                                                .font(.system(size: 13, weight: .semibold))
+                                            Text(quitTitle)
+                                                .font(.orbisLabel(.semibold))
+                                                .lineLimit(1)
+                                        }
+                                        .foregroundStyle(desktop.controlEnabled ? p.error : p.faint)
+                                        .padding(.horizontal, 10)
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 36)
+                                    }
+                                    .buttonStyle(
+                                        StagePorcelainButtonStyle(
+                                            shape: RoundedRectangle(cornerRadius: 10, style: .continuous),
+                                            palette: p,
+                                            selected: false,
+                                            intensity: desktop.controlEnabled ? 0.42 : 0
+                                        )
+                                    )
+                                    .disabled(!desktop.controlEnabled)
+                                    .accessibilityLabel(L10n.tr("结束当前应用与后台"))
+                                    .accessibilityIdentifier("stage-more-quit-app")
+                                }
+                            }
+                            .padding(5)
+                            .stagePorcelainSurface(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous),
+                                palette: p,
+                                inset: true,
+                                intensity: 0.42
+                            )
+                        }
                     }
-                }
+                    .padding(12)
+                    .stagePorcelainSurface(moduleShape, palette: p, inset: false, intensity: 0.50)
+                    .orbisMicroStagger(index: 0)
 
-                // 2. Pointer mode
-                StageSlidingSegmentedControl(
-                    palette: p,
-                    options: [
-                        StageSlidingSegmentedOption(id: RemoteDesktopPointerMode.direct, title: L10n.tr("直点触控")),
-                        StageSlidingSegmentedOption(id: RemoteDesktopPointerMode.trackpad, title: L10n.tr("玻璃触控板")),
-                    ],
-                    selection: desktop.pointerMode
-                ) { nextMode in
-                    desktop.setPointerMode(nextMode)
-                }
+                    // Tier 2 — Display & Interaction Console (Tonal-Lift Deck + 3 Labeled Sliding-Recess Selectors)
+                    VStack(alignment: .leading, spacing: 7) {
+                        sectionEyebrow(p: p, title: L10n.tr("显示与操控"))
 
-                // 3. Quality preset
-                StageSlidingSegmentedControl(
-                    palette: p,
-                    options: RemoteDesktopQualityPreset.allCases.map {
-                        StageSlidingSegmentedOption(id: $0, title: $0.localizedTitle)
-                    },
-                    selection: desktop.quality
-                ) { preset in
-                    desktop.setQuality(preset)
-                }
+                        VStack(alignment: .leading, spacing: 11) {
+                            segmentedParameterBlock(p: p, symbol: "macwindow.on.rectangle", title: L10n.tr("显示模式")) {
+                                StageSlidingSegmentedControl(
+                                    palette: p,
+                                    options: [
+                                        StageSlidingSegmentedOption(id: true, title: L10n.tr("一窗一屏")),
+                                        StageSlidingSegmentedOption(id: false, title: L10n.tr("完整桌面")),
+                                    ],
+                                    selection: desktop.isStageModeActive
+                                ) { isStage in
+                                    desktop.setStageMode(isStage ? .stage : .desktop)
+                                    onDismiss()
+                                }
+                            }
 
-                // 4. Grouped mechanical bolt latch switches (ADR-0109)
-                VStack(spacing: 0) {
-                    HStack(spacing: 12) {
-                        Image(systemName: desktop.audioEnabled ? "speaker.wave.2" : "speaker.slash")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(desktop.audioEnabled ? p.accent : p.secondary)
-                            .frame(width: 22)
-                        Text(desktop.audioEnabled ? L10n.tr("开启电脑声音") : L10n.tr("静音电脑声音"))
-                            .font(.orbisBody(.medium))
-                            .foregroundStyle(p.text)
-                            .lineLimit(1)
-                        Spacer(minLength: 8)
-                        Toggle("", isOn: Binding(
-                            get: { desktop.audioEnabled },
-                            set: { desktop.setAudioEnabled($0) }
-                        ))
-                        .toggleStyle(NeuCompactToggleStyle(label: desktop.audioEnabled ? L10n.tr("开启电脑声音") : L10n.tr("静音电脑声音")))
+                            Rectangle()
+                                .fill(p.outline.opacity(0.55))
+                                .frame(height: 0.6)
+                                .padding(.horizontal, 4)
+
+                            segmentedParameterBlock(p: p, symbol: "hand.point.up.left", title: L10n.tr("触控方式")) {
+                                StageSlidingSegmentedControl(
+                                    palette: p,
+                                    options: [
+                                        StageSlidingSegmentedOption(id: RemoteDesktopPointerMode.direct, title: L10n.tr("直点触控")),
+                                        StageSlidingSegmentedOption(id: RemoteDesktopPointerMode.trackpad, title: L10n.tr("玻璃触控板")),
+                                    ],
+                                    selection: desktop.pointerMode
+                                ) { nextMode in
+                                    desktop.setPointerMode(nextMode)
+                                }
+                            }
+
+                            Rectangle()
+                                .fill(p.outline.opacity(0.55))
+                                .frame(height: 0.6)
+                                .padding(.horizontal, 4)
+
+                            segmentedParameterBlock(p: p, symbol: "sparkles.tv", title: L10n.tr("画质")) {
+                                StageSlidingSegmentedControl(
+                                    palette: p,
+                                    options: RemoteDesktopQualityPreset.allCases.map {
+                                        StageSlidingSegmentedOption(id: $0, title: $0.localizedTitle)
+                                    },
+                                    selection: desktop.quality
+                                ) { preset in
+                                    desktop.setQuality(preset)
+                                }
+                            }
+                        }
+                        .padding(13)
+                        .background(p.lift, in: moduleShape)
+                        .overlay(moduleShape.strokeBorder(moduleRimGradient, lineWidth: 0.75))
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 4)
+                    .orbisMicroStagger(index: 1)
 
-                    if desktop.controlEnabled || desktop.micEnabled {
-                        Rectangle()
-                            .fill(p.outline.opacity(0.65))
-                            .frame(height: 0.65)
-                            .padding(.horizontal, 14)
+                    // Tier 3 — Audio & Privacy Hardware Switch Deck (Recessed Icon Sockets + ADR-0109 Bolt Latches)
+                    VStack(alignment: .leading, spacing: 7) {
+                        sectionEyebrow(p: p, title: L10n.tr("声音与隐私"))
 
-                        let micSupported = desktop.stateSnapshot?.micSupported != false
-                        HStack(spacing: 12) {
-                            Image(systemName: "headphones")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(desktop.micEnabled ? p.success : p.secondary)
-                                .frame(width: 22)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(L10n.tr("手机作为电脑麦克风"))
+                        VStack(spacing: 0) {
+                            HStack(spacing: 12) {
+                                recessedIconSocket(
+                                    p: p,
+                                    symbol: desktop.audioEnabled ? "speaker.wave.2" : "speaker.slash",
+                                    tint: desktop.audioEnabled ? p.accent : p.secondary
+                                )
+                                Text(L10n.tr("电脑声音"))
                                     .font(.orbisBody(.medium))
                                     .foregroundStyle(p.text)
                                     .lineLimit(1)
-                                let subText: String = {
-                                    if !micSupported {
-                                        return L10n.tr("电脑端内置虚拟麦克风未就绪，点击重新检测")
-                                    }
-                                    if desktop.micEnabled, let dev = desktop.micDeviceName {
-                                        return L10n.tr("正在实时传声至 {0}", dev)
-                                    }
-                                    if let dev = desktop.micDeviceName {
-                                        return dev
-                                    }
-                                    return L10n.tr("电脑微信、会议、浏览器可直接收音")
-                                }()
-                                Text(subText)
-                                    .font(.orbisCaption())
-                                    .foregroundStyle(desktop.micEnabled ? p.success : p.secondary)
-                                    .lineLimit(1)
+                                Spacer(minLength: 8)
+                                Toggle("", isOn: Binding(
+                                    get: { desktop.audioEnabled },
+                                    set: { desktop.setAudioEnabled($0) }
+                                ))
+                                .toggleStyle(NeuCompactToggleStyle(label: L10n.tr("电脑声音")))
                             }
-                            Spacer(minLength: 8)
-                            Toggle("", isOn: Binding(
-                                get: { desktop.micEnabled },
-                                set: { desktop.setMicEnabled($0) }
-                            ))
-                            .toggleStyle(NeuCompactToggleStyle(label: L10n.tr("手机作为电脑麦克风")))
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 4)
-                        .accessibilityElement(children: .contain)
-                        .accessibilityIdentifier("stage-virtual-mic-toggle")
-                    }
-
-                    if desktop.isStageModeActive {
-                        Rectangle()
-                            .fill(p.outline.opacity(0.65))
-                            .frame(height: 0.65)
                             .padding(.horizontal, 14)
+                            .padding(.vertical, 5)
 
-                        HStack(spacing: 12) {
-                            Image(systemName: "eye.slash")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(desktop.stagePrivacyCover ? p.accent : p.secondary)
-                                .frame(width: 22)
-                            Text(L10n.tr("物理屏隐私黑屏"))
-                                .font(.orbisBody(.medium))
-                                .foregroundStyle(p.text)
-                                .lineLimit(1)
-                            Spacer(minLength: 8)
-                            Toggle("", isOn: Binding(
-                                get: { desktop.stagePrivacyCover },
-                                set: { desktop.setStagePrivacyCover($0) }
-                            ))
-                            .toggleStyle(NeuCompactToggleStyle(label: L10n.tr("物理屏隐私黑屏")))
+                            if desktop.controlEnabled || desktop.micEnabled {
+                                Rectangle()
+                                    .fill(p.outline.opacity(0.6))
+                                    .frame(height: 0.6)
+                                    .padding(.leading, 60)
+                                    .padding(.trailing, 14)
+
+                                let micSupported = desktop.stateSnapshot?.micSupported != false
+                                HStack(spacing: 12) {
+                                    recessedIconSocket(
+                                        p: p,
+                                        symbol: "headphones",
+                                        tint: desktop.micEnabled ? p.success : p.secondary
+                                    )
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(L10n.tr("手机作为电脑麦克风"))
+                                            .font(.orbisBody(.medium))
+                                            .foregroundStyle(p.text)
+                                            .lineLimit(1)
+                                        let subText: String = {
+                                            if !micSupported {
+                                                return L10n.tr("电脑端内置虚拟麦克风未就绪，点击重新检测")
+                                            }
+                                            if desktop.micEnabled, let dev = desktop.micDeviceName {
+                                                return L10n.tr("正在实时传声至 {0}", dev)
+                                            }
+                                            if let dev = desktop.micDeviceName {
+                                                return dev
+                                            }
+                                            return L10n.tr("电脑微信、会议、浏览器可直接收音")
+                                        }()
+                                        Text(subText)
+                                            .font(.orbisCaption())
+                                            .foregroundStyle(desktop.micEnabled ? p.success : p.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 8)
+                                    Toggle("", isOn: Binding(
+                                        get: { desktop.micEnabled },
+                                        set: { desktop.setMicEnabled($0) }
+                                    ))
+                                    .toggleStyle(NeuCompactToggleStyle(label: L10n.tr("手机作为电脑麦克风")))
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 5)
+                                .accessibilityElement(children: .contain)
+                                .accessibilityIdentifier("stage-virtual-mic-toggle")
+                            }
+
+                            if desktop.isStageModeActive {
+                                Rectangle()
+                                    .fill(p.outline.opacity(0.6))
+                                    .frame(height: 0.6)
+                                    .padding(.leading, 60)
+                                    .padding(.trailing, 14)
+
+                                HStack(spacing: 12) {
+                                    recessedIconSocket(
+                                        p: p,
+                                        symbol: "eye.slash",
+                                        tint: desktop.stagePrivacyCover ? p.accent : p.secondary
+                                    )
+                                    Text(L10n.tr("物理屏隐私黑屏"))
+                                        .font(.orbisBody(.medium))
+                                        .foregroundStyle(p.text)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 8)
+                                    Toggle("", isOn: Binding(
+                                        get: { desktop.stagePrivacyCover },
+                                        set: { desktop.setStagePrivacyCover($0) }
+                                    ))
+                                    .toggleStyle(NeuCompactToggleStyle(label: L10n.tr("物理屏隐私黑屏")))
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 5)
+                                .accessibilityElement(children: .contain)
+                                .accessibilityIdentifier("stage-privacy-cover-toggle")
+                            }
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 4)
-                        .accessibilityElement(children: .contain)
-                        .accessibilityIdentifier("stage-privacy-cover-toggle")
+                        .background(p.lift, in: moduleShape)
+                        .overlay(moduleShape.strokeBorder(moduleRimGradient, lineWidth: 0.75))
                     }
+                    .orbisMicroStagger(index: 2)
+
+                    // Tier 4 — Clipboard & Session Action Tray (Recessed Porcelain Well Cradling Raised Keycaps)
+                    VStack(alignment: .leading, spacing: 7) {
+                        sectionEyebrow(p: p, title: L10n.tr("剪贴板与连接"))
+
+                        VStack(spacing: 9) {
+                            HStack(spacing: 9) {
+                                trayKeycapButton(
+                                    p: p,
+                                    symbol: "doc.on.doc",
+                                    title: L10n.tr("读取电脑剪贴板"),
+                                    iconTint: p.secondary,
+                                    textTint: p.text
+                                ) {
+                                    _ = desktop.readHostClipboard()
+                                    onDismiss()
+                                }
+
+                                trayKeycapButton(
+                                    p: p,
+                                    symbol: "doc.on.clipboard",
+                                    title: L10n.tr("发送手机剪贴板"),
+                                    iconTint: p.accent,
+                                    textTint: p.text,
+                                    disabled: !desktop.controlEnabled
+                                ) {
+                                    _ = desktop.writeHostClipboardFromSystem()
+                                    onDismiss()
+                                }
+                            }
+
+                            Button {
+                                OrbisHaptics.commit()
+                                onDisconnect()
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "power")
+                                        .font(.system(size: 14.5, weight: .semibold))
+                                    Text(L10n.tr("关闭会话"))
+                                        .font(.orbisLabel(.semibold))
+                                }
+                                .foregroundStyle(p.error)
+                                .frame(maxWidth: .infinity, minHeight: 46)
+                            }
+                            .buttonStyle(
+                                StagePorcelainButtonStyle(
+                                    shape: RoundedRectangle(cornerRadius: 13, style: .continuous),
+                                    palette: p,
+                                    selected: false,
+                                    intensity: 0.48
+                                )
+                            )
+                            .accessibilityIdentifier("stage-disconnect")
+                        }
+                        .padding(10)
+                        .stagePorcelainSurface(moduleShape, palette: p, inset: true, intensity: 0.45)
+                    }
+                    .orbisMicroStagger(index: 3)
                 }
-                .background(p.lift, in: cardShape)
-                .overlay(cardShape.strokeBorder(p.outline.opacity(0.45), lineWidth: 0.6))
-
-                // 5. Actions (Exit split / Clipboard / Switch to Chat)
-                VStack(spacing: 10) {
-                    if desktop.hasStageSecondaryWindow {
-                        actionButton(
-                            p: p,
-                            symbol: "rectangle.compress.vertical",
-                            title: L10n.tr("退出分屏"),
-                            disabled: !desktop.controlEnabled
-                        ) {
-                            _ = desktop.unsnapSecondaryStageWindow()
-                            onDismiss()
-                        }
-                    }
-
-                    HStack(spacing: 10) {
-                        actionButton(p: p, symbol: "doc.on.doc", title: L10n.tr("读取电脑剪贴板")) {
-                            _ = desktop.readHostClipboard()
-                            onDismiss()
-                        }
-                        actionButton(
-                            p: p,
-                            symbol: "doc.on.clipboard",
-                            title: L10n.tr("发送手机剪贴板"),
-                            disabled: !desktop.controlEnabled
-                        ) {
-                            _ = desktop.writeHostClipboardFromSystem()
-                            onDismiss()
-                        }
-                    }
-
-                    actionButton(p: p, symbol: "bubble.left", title: L10n.tr("切到对话")) {
-                        onSwitchToChat()
-                    }
-                }
-
-                // 6. Disconnect — color on ink only, porcelain material preserved
-                Button {
-                    OrbisHaptics.commit()
-                    onDisconnect()
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "power")
-                            .font(.system(size: 14.5, weight: .semibold))
-                        Text(L10n.tr("关闭会话"))
-                            .font(.orbisBody(.semibold))
-                    }
-                    .foregroundStyle(p.error)
-                    .frame(maxWidth: .infinity, minHeight: 48)
-                }
-                .buttonStyle(
-                    StagePorcelainButtonStyle(
-                        shape: RoundedRectangle(cornerRadius: 16, style: .continuous),
-                        palette: p,
-                        selected: false,
-                        intensity: 0.55
-                    )
-                )
+                .padding(.horizontal, 18)
+                .padding(.top, 6)
+                .padding(.bottom, 20)
             }
-            .padding(20)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(p.base.ignoresSafeArea())
         .environment(\.orbisAppearance, OrbisAppearance.mist.rawValue)
     }
 
-    private func actionButton(
+    private func sectionEyebrow(p: OrbisPalette, title: String) -> some View {
+        Text(title)
+            .font(.orbisCaption(.semibold))
+            .tracking(0.3)
+            .foregroundStyle(p.secondary)
+            .lineLimit(1)
+            .padding(.horizontal, 6)
+    }
+
+    private func segmentedParameterBlock<Content: View>(
         p: OrbisPalette,
         symbol: String,
         title: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Image(systemName: symbol)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(p.secondary)
+                Text(title)
+                    .font(.orbisLabel(.semibold))
+                    .foregroundStyle(p.text)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 3)
+            content()
+        }
+    }
+
+    private func recessedIconSocket(p: OrbisPalette, symbol: String, tint: Color) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(tint)
+            .frame(width: 34, height: 34)
+            .stagePorcelainSurface(
+                RoundedRectangle(cornerRadius: 10, style: .continuous),
+                palette: p,
+                inset: true,
+                intensity: 0.38
+            )
+    }
+
+    private func trayKeycapButton(
+        p: OrbisPalette,
+        symbol: String,
+        title: String,
+        iconTint: Color,
+        textTint: Color,
+        height: CGFloat = 44,
+        corner: CGFloat = 13,
         disabled: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
@@ -1755,23 +2040,22 @@ private struct StageMoreSheet: View {
         } label: {
             HStack(spacing: 7) {
                 Image(systemName: symbol)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(disabled ? p.faint : p.secondary)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(disabled ? p.faint : iconTint)
                 Text(title)
                     .font(.orbisLabel(.semibold))
-                    .foregroundStyle(disabled ? p.faint : p.text)
+                    .foregroundStyle(disabled ? p.faint : textTint)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 12)
-            .frame(maxWidth: .infinity, minHeight: 44)
+            .padding(.horizontal, 11)
+            .frame(maxWidth: .infinity, minHeight: height)
         }
         .buttonStyle(
             StagePorcelainButtonStyle(
-                shape: RoundedRectangle(cornerRadius: 14, style: .continuous),
+                shape: RoundedRectangle(cornerRadius: corner, style: .continuous),
                 palette: p,
                 selected: false,
-                intensity: 0.4,
-                fillColor: p.lift
+                intensity: disabled ? 0 : 0.42
             )
         )
         .disabled(disabled)

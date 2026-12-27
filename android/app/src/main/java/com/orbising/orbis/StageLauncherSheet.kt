@@ -46,9 +46,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -397,6 +401,7 @@ private fun StageWindowThumbnailCard(
     previewHeight: Dp,
     onSelect: () -> Unit,
     onSnapSecondary: (() -> Unit)? = null,
+    onQuit: (() -> Unit)? = null,
     onClose: () -> Unit,
 ) {
     val palette = LocalOrbisPalette.current
@@ -494,6 +499,29 @@ private fun StageWindowThumbnailCard(
                                             fontWeight = FontWeight.Bold,
                                         ),
                                         color = palette.ink,
+                                    )
+                                }
+                            }
+                        }
+                        if (onQuit != null) {
+                            OrbisFrostedFloaterSurface(
+                                modifier = Modifier.size(24.dp),
+                                shape = CircleShape,
+                                shadowScale = 0.35f,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clickable(role = Role.Button, onClick = onQuit)
+                                        .semantics { contentDescription = L10n.tr("退出并结束后台") }
+                                        .testTag("stage-window-quit-${window.windowId}"),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PowerSettingsNew,
+                                        contentDescription = null,
+                                        tint = palette.danger,
+                                        modifier = Modifier.size(12.dp),
                                     )
                                 }
                             }
@@ -669,6 +697,84 @@ private fun StageDockAddCell(
     }
 }
 
+@Composable
+private fun StageBackgroundAppChip(
+    app: StageLauncherAppUi,
+    onOpen: () -> Unit,
+    onQuit: (() -> Unit)?,
+) {
+    val palette = LocalOrbisPalette.current
+    val chipShape = RoundedCornerShape(14.dp)
+    CompositionLocalProvider(LocalOrbisSurface provides null) {
+        NeumorphSurface(
+            modifier = Modifier
+                .height(38.dp)
+                .testTag("stage-bg-app-${app.appId}"),
+            shape = chipShape,
+            style = NeumorphStyle.Raised,
+            shadowScale = 0.42f,
+        ) {
+            Row(
+                modifier = Modifier.padding(start = 9.dp, end = if (onQuit != null) 5.dp else 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(role = Role.Button, onClick = onOpen)
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    StageAppIcon(
+                        appKey = app.appId,
+                        appName = app.appName,
+                        iconPngBase64 = app.iconPngBase64,
+                        size = 21.dp,
+                    )
+                    Text(
+                        text = app.appName,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        color = palette.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(palette.accent),
+                    )
+                }
+                if (onQuit != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .background(palette.material.lift)
+                            .border(0.6.dp, palette.hairline.copy(alpha = 0.55f), CircleShape)
+                            .clickable(role = Role.Button, onClick = onQuit)
+                            .semantics { contentDescription = L10n.tr("结束后台进程") }
+                            .testTag("stage-bg-quit-${app.appId}"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PowerSettingsNew,
+                            contentDescription = null,
+                            tint = palette.danger,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 /**
  * Unified 3-detent continuous interactive Porcelain Stage Launcher sheet (`Hidden` <-> `QuickPeek` <-> `Full`).
  * Follows finger 1:1 from pixel 1 when pulling up from bottom bar, expanding from QuickPeek,
@@ -688,6 +794,7 @@ internal fun StageInteractiveLauncherOverlay(
     onSelectWindow: (StageLauncherWindowUi) -> Unit,
     onSnapSecondaryWindow: ((StageLauncherWindowUi) -> Unit)? = null,
     onCloseWindow: (StageLauncherWindowUi) -> Unit,
+    onQuitApp: ((windowId: String?, pid: Int?, bundleId: String?, appId: String?, appName: String) -> Unit)? = null,
     onNewWindowForApp: (bundleId: String?, appId: String?, appName: String) -> Unit,
     onOpenApp: (StageLauncherAppUi) -> Unit,
     onToggleDockApp: ((StageLauncherAppUi) -> Unit)? = null,
@@ -716,10 +823,18 @@ internal fun StageInteractiveLauncherOverlay(
         val dockAppsAll = remember(launcher.apps, dockCustomState) {
             stageDockApps(launcher.apps, dockCustomState)
         }
+        val backgroundAppsQuick = remember(launcher.apps, launcher.windows) {
+            stageBackgroundRunningApps(launcher.apps, launcher.windows)
+        }
         val showDockSection = dockAppsAll.isNotEmpty() || launcher.apps.isNotEmpty()
-        val basePeekDp = if (showDockSection) 360.dp else 248.dp
+        val basePeekDp = when {
+            showDockSection && backgroundAppsQuick.isNotEmpty() -> 426.dp
+            showDockSection -> 360.dp
+            backgroundAppsQuick.isNotEmpty() -> 318.dp
+            else -> 248.dp
+        }
         val computedPeekPx = (with(density) { basePeekDp.toPx() } + navBottomPx)
-            .coerceAtMost(containerHeightPx * 0.58f)
+            .coerceAtMost(containerHeightPx * 0.64f)
         val computedFullPx = (containerHeightPx - statusTopPx - with(density) { 8.dp.toPx() })
             .coerceAtLeast(computedPeekPx + 140f)
 
@@ -900,6 +1015,9 @@ internal fun StageInteractiveLauncherOverlay(
             val filteredApps = remember(launcher.apps, query) {
                 filterStageLauncherApps(launcher.apps, query)
             }
+            val backgroundAppsFiltered = remember(launcher.apps, launcher.windows, query) {
+                stageBackgroundRunningApps(launcher.apps, launcher.windows, query)
+            }
             val windowGroups = remember(filteredWindows, launcher.apps, activeWindowId) {
                 groupStageWindowsByApp(filteredWindows, launcher.apps, activeWindowId)
             }
@@ -994,10 +1112,11 @@ internal fun StageInteractiveLauncherOverlay(
                     }
 
                     if (!showFullContent) {
-                        // Stage 1 (Half / QuickPeek): Windows strip + recessed Dock porcelain tray
+                        // Stage 1 (Half / QuickPeek): Windows strip + Background Running strip + recessed Dock porcelain tray
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
                                 .navigationBarsPadding()
                                 .padding(top = 4.dp, bottom = 16.dp),
                         ) {
@@ -1071,7 +1190,52 @@ internal fun StageInteractiveLauncherOverlay(
                                             } else {
                                                 null
                                             },
+                                            onQuit = if (onQuitApp != null && !isStageProtectedShellApp(win.bundleId, null, win.appName)) {
+                                                { onQuitApp(win.windowId, win.pid, win.bundleId, win.bundleId, win.appName) }
+                                            } else {
+                                                null
+                                            },
                                             onClose = { onCloseWindow(win) },
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (backgroundAppsQuick.isNotEmpty()) {
+                                Spacer(Modifier.height(10.dp))
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 18.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = L10n.tr("后台运行"),
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = palette.muted,
+                                    )
+                                    Text(
+                                        text = backgroundAppsQuick.size.toString(),
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontSize = 11.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                        ),
+                                        color = palette.muted,
+                                    )
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                LazyRow(
+                                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 2.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    items(backgroundAppsQuick, key = { "peek-bg-${it.appId}" }) { bgApp ->
+                                        StageBackgroundAppChip(
+                                            app = bgApp,
+                                            onOpen = { onOpenApp(bgApp) },
+                                            onQuit = onQuitApp?.let { quit ->
+                                                { quit(null, bgApp.pid, bgApp.bundleId, bgApp.appId, bgApp.appName) }
+                                            },
                                         )
                                     }
                                 }
@@ -1200,7 +1364,7 @@ internal fun StageInteractiveLauncherOverlay(
                             contentPadding = PaddingValues(top = 6.dp, bottom = 18.dp),
                             verticalArrangement = Arrangement.spacedBy(18.dp),
                         ) {
-                            if (windowGroups.isEmpty() && filteredApps.isEmpty() && !launcher.loading) {
+                            if (windowGroups.isEmpty() && backgroundAppsFiltered.isEmpty() && filteredApps.isEmpty() && !launcher.loading) {
                                 item(key = "empty") {
                                     Box(
                                         modifier = Modifier
@@ -1271,24 +1435,60 @@ internal fun StageInteractiveLauncherOverlay(
                                             }
                                             Spacer(Modifier.weight(1f))
                                             CompositionLocalProvider(LocalOrbisSurface provides null) {
-                                                NeumorphSurface(
-                                                    modifier = Modifier
-                                                        .size(30.dp)
-                                                        .semantics { contentDescription = L10n.tr("新建窗口") },
-                                                    shape = CircleShape,
-                                                    style = NeumorphStyle.Raised,
-                                                    shadowScale = 0.38f,
-                                                    onClick = {
-                                                        onNewWindowForApp(group.bundleId, group.appId, group.appName)
-                                                    },
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
                                                 ) {
-                                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                                        Icon(
-                                                            imageVector = OrbisSymbols.Add,
-                                                            contentDescription = null,
-                                                            tint = palette.muted,
-                                                            modifier = Modifier.size(15.dp),
-                                                        )
+                                                    NeumorphSurface(
+                                                        modifier = Modifier
+                                                            .size(30.dp)
+                                                            .semantics { contentDescription = L10n.tr("新建窗口") },
+                                                        shape = CircleShape,
+                                                        style = NeumorphStyle.Raised,
+                                                        shadowScale = 0.38f,
+                                                        onClick = {
+                                                            onNewWindowForApp(group.bundleId, group.appId, group.appName)
+                                                        },
+                                                    ) {
+                                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                            Icon(
+                                                                imageVector = OrbisSymbols.Add,
+                                                                contentDescription = null,
+                                                                tint = palette.muted,
+                                                                modifier = Modifier.size(15.dp),
+                                                            )
+                                                        }
+                                                    }
+                                                    if (onQuitApp != null &&
+                                                        !isStageProtectedShellApp(group.bundleId, group.appId, group.appName)
+                                                    ) {
+                                                        NeumorphSurface(
+                                                            modifier = Modifier
+                                                                .size(30.dp)
+                                                                .semantics { contentDescription = L10n.tr("退出并结束后台") }
+                                                                .testTag("stage-group-quit-${group.groupKey}"),
+                                                            shape = CircleShape,
+                                                            style = NeumorphStyle.Raised,
+                                                            shadowScale = 0.38f,
+                                                            onClick = {
+                                                                onQuitApp(
+                                                                    group.windows.firstOrNull()?.windowId,
+                                                                    group.pid,
+                                                                    group.bundleId,
+                                                                    group.appId,
+                                                                    group.appName,
+                                                                )
+                                                            },
+                                                        ) {
+                                                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                                Icon(
+                                                                    imageVector = Icons.Rounded.PowerSettingsNew,
+                                                                    contentDescription = null,
+                                                                    tint = palette.danger,
+                                                                    modifier = Modifier.size(15.dp),
+                                                                )
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1311,7 +1511,54 @@ internal fun StageInteractiveLauncherOverlay(
                                                     } else {
                                                         null
                                                     },
+                                                    onQuit = if (onQuitApp != null && !isStageProtectedShellApp(win.bundleId, null, win.appName)) {
+                                                        { onQuitApp(win.windowId, win.pid, win.bundleId, win.bundleId, win.appName) }
+                                                    } else {
+                                                        null
+                                                    },
                                                     onClose = { onCloseWindow(win) },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (backgroundAppsFiltered.isNotEmpty()) {
+                                item(key = "section-background-apps") {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 20.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = L10n.tr("后台运行"),
+                                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                color = palette.muted,
+                                            )
+                                            Text(
+                                                text = backgroundAppsFiltered.size.toString(),
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontSize = 11.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                ),
+                                                color = palette.muted,
+                                            )
+                                        }
+                                        LazyRow(
+                                            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 2.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            items(backgroundAppsFiltered, key = { "full-bg-${it.appId}" }) { bgApp ->
+                                                StageBackgroundAppChip(
+                                                    app = bgApp,
+                                                    onOpen = { onOpenApp(bgApp) },
+                                                    onQuit = onQuitApp?.let { quit ->
+                                                        { quit(null, bgApp.pid, bgApp.bundleId, bgApp.appId, bgApp.appName) }
+                                                    },
                                                 )
                                             }
                                         }

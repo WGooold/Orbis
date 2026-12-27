@@ -1026,5 +1026,182 @@ struct StageCoreTests {
         }
         #expect(sent.contains { ($0["type"] as? String) == "host.desktop.input" })
     }
+
+    @Test("Background-running apps filter excludes OS shells, supports Pinyin query, and quitStageApp terminates optimistically")
+    @MainActor
+    func backgroundRunningAppsAndQuitStageAppFlow() throws {
+        let finder = StageLauncherApp(
+            appId: "com.apple.finder",
+            appName: "访达",
+            bundleId: "com.apple.finder",
+            pid: 301,
+            isRunning: true,
+            windowCount: 0,
+            dockIndex: 0,
+            pinyinFull: "fangda",
+            pinyinInitials: "fd",
+            iconPngBase64: nil
+        )
+        let explorer = StageLauncherApp(
+            appId: "C:\\Windows\\explorer.exe",
+            appName: "File Explorer",
+            bundleId: "C:\\Windows\\explorer.exe",
+            pid: 302,
+            isRunning: true,
+            windowCount: 0,
+            dockIndex: 1,
+            pinyinFull: nil,
+            pinyinInitials: nil,
+            iconPngBase64: nil
+        )
+        let qqTray = StageLauncherApp(
+            appId: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+            appName: "QQ",
+            bundleId: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+            pid: 4100,
+            isRunning: true,
+            windowCount: 0,
+            dockIndex: 2,
+            pinyinFull: "qq",
+            pinyinInitials: "qq",
+            iconPngBase64: nil
+        )
+        let clashTray = StageLauncherApp(
+            appId: "D:\\ClashVerge\\clash-verge.exe",
+            appName: "Clash Verge",
+            bundleId: "D:\\ClashVerge\\clash-verge.exe",
+            pid: 5200,
+            isRunning: true,
+            windowCount: 0,
+            dockIndex: nil,
+            pinyinFull: "clash verge",
+            pinyinInitials: "cv",
+            iconPngBase64: nil
+        )
+        let safariWindowed = StageLauncherApp(
+            appId: "com.apple.Safari",
+            appName: "Safari",
+            bundleId: "com.apple.Safari",
+            pid: 6100,
+            isRunning: true,
+            windowCount: 1,
+            dockIndex: 3,
+            pinyinFull: "safari",
+            pinyinInitials: "safari",
+            iconPngBase64: nil
+        )
+        let safariWin = StageLauncherWindow(
+            windowId: "w-safari-1",
+            pid: 6100,
+            appName: "Safari",
+            bundleId: "com.apple.Safari",
+            title: "Orbis Stage",
+            displayId: "1",
+            bounds: RemoteDesktopStageRect(x: 0, y: 0, width: 900, height: 700),
+            isFocused: true,
+            isMinimized: false,
+            isHidden: false,
+            pinyinFull: nil,
+            pinyinInitials: nil,
+            iconPngBase64: nil,
+            thumbnailJpegBase64: nil
+        )
+
+        #expect(isStageProtectedShellApp(bundleId: "com.apple.finder", appId: nil, appName: "访达"))
+        #expect(isStageProtectedShellApp(bundleId: "C:\\Windows\\explorer.exe", appId: nil, appName: "File Explorer"))
+        #expect(isStageProtectedShellApp(bundleId: "com.orbis.host", appId: nil, appName: "OrbisHost"))
+        #expect(!isStageProtectedShellApp(bundleId: qqTray.bundleId, appId: qqTray.appId, appName: qqTray.appName))
+
+        let allApps = [finder, explorer, qqTray, clashTray, safariWindowed]
+        let bgAll = stageBackgroundRunningApps(from: allApps, windows: [safariWin])
+        #expect(bgAll.map(\.appName) == ["QQ", "Clash Verge"])
+        #expect(stageBackgroundRunningApps(from: allApps, windows: [safariWin], query: "cv").map(\.appName) == ["Clash Verge"])
+
+        // Verify quitStageApp refuses protected OS shells and optimistically clears running user apps + windows
+        var sent: [[String: Any]] = []
+        let desktop = RemoteDesktopController()
+        desktop.isReady = { true }
+        desktop.send = { msg in
+            sent.append(msg)
+            return true
+        }
+        desktop.setSupportsDesktopStage(true)
+        #expect(desktop.startSession())
+        let sid = try #require(desktop.activeSessionId)
+
+        desktop.consumeStageLauncherState([
+            "type": "host.desktop.stage.launcher.state",
+            "requestId": "req-bg-list",
+            "sessionId": sid,
+            "windows": [
+                [
+                    "windowId": "w-safari-1",
+                    "pid": 6100,
+                    "appName": "Safari",
+                    "bundleId": "com.apple.Safari",
+                    "title": "Orbis Stage",
+                    "bounds": ["x": 0, "y": 0, "width": 900, "height": 700],
+                    "isFocused": true,
+                    "isMinimized": false,
+                ],
+            ],
+            "apps": [
+                [
+                    "appId": "com.apple.finder",
+                    "appName": "访达",
+                    "bundleId": "com.apple.finder",
+                    "pid": 301,
+                    "isRunning": true,
+                    "windowCount": 0,
+                    "dockIndex": 0,
+                ],
+                [
+                    "appId": "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+                    "appName": "QQ",
+                    "bundleId": "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+                    "pid": 4100,
+                    "isRunning": true,
+                    "windowCount": 0,
+                    "dockIndex": 2,
+                ],
+                [
+                    "appId": "com.apple.Safari",
+                    "appName": "Safari",
+                    "bundleId": "com.apple.Safari",
+                    "pid": 6100,
+                    "isRunning": true,
+                    "windowCount": 1,
+                    "dockIndex": 3,
+                ],
+            ],
+        ])
+
+        sent.removeAll()
+        #expect(!desktop.quitStageApp(pid: 301, bundleId: "com.apple.finder", appId: "com.apple.finder", appName: "访达"))
+        #expect(sent.isEmpty)
+
+        #expect(desktop.quitStageApp(
+            pid: 4100,
+            bundleId: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+            appId: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+            appName: "QQ"
+        ))
+        let quitWire = try #require(sent.last)
+        #expect(quitWire["type"] as? String == "host.desktop.stage.window.action")
+        #expect(quitWire["action"] as? String == "quit_app")
+        #expect(quitWire["pid"] as? Int == 4100)
+        #expect(desktop.stageLauncherApps.first { $0.appName == "QQ" }?.isRunning == false)
+
+        desktop.consumeStageWindowActionResult([
+            "type": "host.desktop.stage.window.action.result",
+            "requestId": quitWire["requestId"] as? String ?? "",
+            "sessionId": sid,
+            "ok": true,
+            "action": "quit_app",
+            "pid": 4100,
+        ])
+        #expect(desktop.stageNotice?.contains("QQ") == true)
+        desktop.stopSession(sendStop: false)
+    }
 }
 
