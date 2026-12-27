@@ -205,6 +205,15 @@ int runSelfTestStageWin() {
     StageCoordinatorWin::instance().attachBridge(std::move(testBridge));
 
     const auto topMenus = queryStageMenuWin(0, {}, false, "");
+    {
+        std::string menuTestErr;
+        if (!runSelfTestStageMenuWin(menuTestErr)) {
+            std::fprintf(stderr, "[self-test-stage-win] FAIL #2b: stage menu self-test failed (%s)\n", menuTestErr.c_str());
+            fx.stop();
+            return 1;
+        }
+        std::fprintf(stdout, "[self-test-stage-win] OK #2b: ADR-0143 UIA SystemMenuBar isolation & synthetic shortcut menu verified\n");
+    }
     // Note: our test windows belong to selfPid, while resolveMenuTargetHwnd skips selfPid only in EnumWindows fallback.
     // Let's test menu & Stage lifecycle end-to-end when virtual display driver is available (elevated / service).
     std::string drvErr;

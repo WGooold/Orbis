@@ -448,8 +448,13 @@ struct StageMenuInvokeOutput {
     std::string error;
 };
 
-StageMenuListOutput queryStageMenuWin(uint32_t requestedPid, const std::vector<int>& parentPath, bool hasParentPath, const std::string& query);
+StageMenuListOutput queryStageMenuWin(
+    uint32_t requestedPid,
+    const std::vector<int>& parentPath,
+    bool hasParentPath,
+    const std::string& query);
 StageMenuInvokeOutput invokeStageMenuWin(uint32_t requestedPid, const std::vector<int>& menuPath);
+bool runSelfTestStageMenuWin(std::string& outError);
 
 // Stage Coordinator (`stage_window_manager_win.cpp`)
 class StageCoordinatorWin {
