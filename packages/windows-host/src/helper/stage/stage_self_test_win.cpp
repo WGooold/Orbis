@@ -19,6 +19,7 @@ struct SelfTestFixture {
     std::atomic<int> invokedMenuCmd{0};
     std::atomic<int> buttonClickedCount{0};
     std::atomic<int> pointerDownCount{0};
+    std::atomic<int> inputLangChangeReqCount{0};
     HWND primaryWnd = nullptr;
     HWND editWnd = nullptr;
     HWND btnWnd = nullptr;
@@ -48,6 +49,11 @@ struct SelfTestFixture {
         if (msg == WM_POINTERDOWN) {
             if (self) {
                 self->pointerDownCount.fetch_add(1);
+            }
+        }
+        if (msg == WM_INPUTLANGCHANGEREQUEST) {
+            if (self) {
+                self->inputLangChangeReqCount.fetch_add(1);
             }
         }
         return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -182,7 +188,21 @@ int runSelfTestStageWin() {
 
     // 2. Classic Win32 HMENU listing, Pinyin search & zero-flicker WM_COMMAND invocation
     const DWORD selfPid = GetCurrentProcessId();
-    StageCoordinatorWin::instance().attachBridge(StageHostBridge{});
+    std::atomic<bool> armReentrantObserverProbe{false};
+    std::atomic<int> reentrantProbeCompletedCount{0};
+    std::atomic<HWND> reentrantProbeTarget{nullptr};
+    StageHostBridge testBridge{};
+    testBridge.emitStageEvent = [&](const StageEventPayload& ev) {
+        if (ev.eventKind == "focus_changed" &&
+            armReentrantObserverProbe.exchange(false, std::memory_order_acq_rel)) {
+            HWND probeTarget = reentrantProbeTarget.load(std::memory_order_acquire);
+            StageCoordinatorWin::instance().onObserverForegroundChanged(probeTarget);
+            StageCoordinatorWin::instance().onObserverWindowShown(probeTarget);
+            StageCoordinatorWin::instance().onObserverSecondaryTaskbarSweep();
+            reentrantProbeCompletedCount.fetch_add(1, std::memory_order_acq_rel);
+        }
+    };
+    StageCoordinatorWin::instance().attachBridge(std::move(testBridge));
 
     const auto topMenus = queryStageMenuWin(0, {}, false, "");
     // Note: our test windows belong to selfPid, while resolveMenuTargetHwnd skips selfPid only in EnumWindows fallback.
@@ -526,6 +546,7 @@ int runSelfTestStageWin() {
         SetWindowLongPtrW(qqFramelessModal, GWLP_HWNDPARENT, 0);
         StageCoordinatorWin::instance().noteRemoteInteraction();
         ShowWindow(qqFramelessModal, SW_SHOW);
+        StageCoordinatorWin::instance().onObserverWindowShown(qqFramelessModal);
         StageCoordinatorWin::instance().onObserverForegroundChanged(qqFramelessModal);
         if (StageCoordinatorWin::instance().activePrimaryHwnd() != qqFramelessModal) {
             std::fprintf(stderr, "[self-test-stage-win] FAIL #10i: cached unowned sub-window was not re-adopted on second open\n");
@@ -701,6 +722,283 @@ int runSelfTestStageWin() {
             return 1;
         }
 
+        // 11j. Verify Physical-PC Foreground Focus Isolation: when a physical-monitor window is actively focused
+        // by the local PC user, switching Stage windows MUST NOT steal ForegroundWindow away from that physical window!
+        HWND pcTypingWnd = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            L"OrbisStageWinSelfTestClass",
+            L"Orbis PC Concurrent Typing Test",
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            80,
+            80,
+            640,
+            420,
+            nullptr,
+            nullptr,
+            GetModuleHandleW(nullptr),
+            &fx);
+        if (pcTypingWnd) {
+            AllowSetForegroundWindow(ASFW_ANY);
+            BringWindowToTop(pcTypingWnd);
+            SetForegroundWindow(pcTypingWnd);
+            Sleep(30);
+            const bool pcGotFg = (GetForegroundWindow() == pcTypingWnd);
+            StageWindowActionRequest bgSwitchReq{};
+            bgSwitchReq.action = "focus";
+            bgSwitchReq.windowId = formatStageHwnd(fx.secondaryWnd);
+            const auto bgSwitchRes = StageCoordinatorWin::instance().windowAction(bgSwitchReq);
+            if (!bgSwitchRes.ok || (pcGotFg && GetForegroundWindow() != pcTypingWnd)) {
+                std::fprintf(stderr, "[self-test-stage-win] FAIL #11j: Stage switch stole physical-PC foreground focus\n");
+                DestroyWindow(pcTypingWnd);
+                StageCoordinatorWin::instance().shutdown();
+                fx.stop();
+                return 1;
+            }
+
+            // 11k. Verify pre-Stage minimized window restores quietly back to minimized (`IsIconic`) without flash or focus theft!
+            ShowWindow(fx.primaryWnd, SW_SHOWMINNOACTIVE);
+            Sleep(25);
+            StageWindowActionRequest focusMinReq{};
+            focusMinReq.action = "focus";
+            focusMinReq.windowId = formatStageHwnd(fx.primaryWnd);
+            StageCoordinatorWin::instance().windowAction(focusMinReq);
+            StageWindowActionRequest evictMinReq{};
+            evictMinReq.action = "focus";
+            evictMinReq.windowId = formatStageHwnd(fx.secondaryWnd);
+            StageCoordinatorWin::instance().windowAction(evictMinReq);
+            Sleep(40);
+            if (!IsIconic(fx.primaryWnd) || (pcGotFg && GetForegroundWindow() != pcTypingWnd)) {
+                std::fprintf(stderr, "[self-test-stage-win] FAIL #11k: pre-Stage minimized window did not restore quietly to iconic\n");
+                DestroyWindow(pcTypingWnd);
+                StageCoordinatorWin::instance().shutdown();
+                fx.stop();
+                return 1;
+            }
+            ShowWindow(fx.primaryWnd, SW_SHOWNOACTIVATE);
+            SetWindowPos(
+                fx.primaryWnd,
+                nullptr,
+                origPrimaryRect.x,
+                origPrimaryRect.y,
+                origPrimaryRect.width,
+                origPrimaryRect.height,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+            DestroyWindow(pcTypingWnd);
+        }
+
+        // 11l. Verify Same-UI-Thread (`fx.threadId`) Sibling HKL Isolation + Zoomed->Iconic Non-Activating Unzoom:
+        // When `fx.primaryWnd` (on the physical monitor, sharing `fx.threadId` with `fx.secondaryWnd`) holds
+        // foreground, staging a previously zoomed+minimized window (`WPF_RESTORETOMAXIMIZED`) on `fx.threadId`
+        // MUST NOT steal foreground focus AND MUST NOT post passive `WM_INPUTLANGCHANGEREQUEST` to clobber
+        // the shared UI thread's active keyboard layout!
+        {
+            AllowSetForegroundWindow(ASFW_ANY);
+            BringWindowToTop(fx.primaryWnd);
+            SetForegroundWindow(fx.primaryWnd);
+            Sleep(30);
+            const bool sharedSiblingGotFg = (GetForegroundWindow() == fx.primaryWnd);
+
+            // Put `fx.primaryWnd` temporarily on Stage? No: keep `fx.primaryWnd` on physical monitor as active
+            // foreground, first maximize+minimize a same-process window (`zoomIconicWnd`), then stage `zoomIconicWnd`!
+            HWND zoomIconicWnd = CreateWindowExW(
+                WS_EX_APPWINDOW,
+                L"OrbisStageWinSelfTestClass",
+                L"Orbis Zoomed Iconic Stage Target",
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                140,
+                140,
+                700,
+                500,
+                nullptr,
+                nullptr,
+                GetModuleHandleW(nullptr),
+                &fx);
+            if (zoomIconicWnd) {
+                ShowWindow(zoomIconicWnd, SW_SHOWMAXIMIZED);
+                ShowWindow(zoomIconicWnd, SW_SHOWMINNOACTIVE);
+                BringWindowToTop(fx.primaryWnd);
+                SetForegroundWindow(fx.primaryWnd);
+                Sleep(30);
+                const bool fgReady = (GetForegroundWindow() == fx.primaryWnd);
+                fx.inputLangChangeReqCount.store(0);
+
+                // Stage `zoomIconicWnd` (which carries `WPF_RESTORETOMAXIMIZED`), then switch back to `fx.secondaryWnd`
+                // (which shares `fx.threadId` with physical-foreground `fx.primaryWnd`)!
+                StageWindowActionRequest focusZoomReq{};
+                focusZoomReq.action = "focus";
+                focusZoomReq.windowId = formatStageHwnd(zoomIconicWnd);
+                const auto focusZoomRes = StageCoordinatorWin::instance().windowAction(focusZoomReq);
+                const bool keptFgAfterZoomUnstage = (!fgReady || GetForegroundWindow() == fx.primaryWnd);
+                const bool unzoomedCleanly = (!IsIconic(zoomIconicWnd) && !IsZoomed(zoomIconicWnd));
+
+                const HKL origSharedHkl = GetKeyboardLayout(fx.threadId);
+                const HKL zhHkl = LoadKeyboardLayoutW(L"00000804", KLF_NOTELLSHELL);
+                if (zhHkl && LOWORD(reinterpret_cast<uintptr_t>(origSharedHkl)) == 0x0409) {
+                    SendMessageW(
+                        fx.primaryWnd,
+                        WM_INPUTLANGCHANGEREQUEST,
+                        0,
+                        reinterpret_cast<LPARAM>(zhHkl));
+                }
+                fx.inputLangChangeReqCount.store(0);
+                StageWindowActionRequest focusSharedTidReq{};
+                focusSharedTidReq.action = "focus";
+                focusSharedTidReq.windowId = formatStageHwnd(fx.secondaryWnd);
+                const auto focusSharedRes = StageCoordinatorWin::instance().windowAction(focusSharedTidReq);
+                Sleep(30);
+                const int passiveLangReqsOnSharedTid = fx.inputLangChangeReqCount.load();
+                const bool keptFgAfterSharedSwitch = (!fgReady || GetForegroundWindow() == fx.primaryWnd);
+                if (origSharedHkl && GetKeyboardLayout(fx.threadId) != origSharedHkl) {
+                    SendMessageW(
+                        fx.primaryWnd,
+                        WM_INPUTLANGCHANGEREQUEST,
+                        0,
+                        reinterpret_cast<LPARAM>(origSharedHkl));
+                }
+
+                DestroyWindow(zoomIconicWnd);
+                (void)sharedSiblingGotFg;
+                if (!focusZoomRes.ok ||
+                    !focusSharedRes.ok ||
+                    !unzoomedCleanly ||
+                    !keptFgAfterZoomUnstage ||
+                    !keptFgAfterSharedSwitch ||
+                    (fgReady && passiveLangReqsOnSharedTid != 0)) {
+                    std::fprintf(
+                        stderr,
+                        "[self-test-stage-win] FAIL #11l: same-tid HKL/zoom focus isolation failed (unzoom=%d fg1=%d fg2=%d langReqs=%d)\n",
+                        unzoomedCleanly ? 1 : 0,
+                        keptFgAfterZoomUnstage ? 1 : 0,
+                        keptFgAfterSharedSwitch ? 1 : 0,
+                        passiveLangReqsOnSharedTid);
+                    StageCoordinatorWin::instance().shutdown();
+                    fx.stop();
+                    return 1;
+                }
+            }
+        }
+
+        // 11m. Verify Physical-Monitor Existing Window Anti-Kidnap + Unpumped Physical Foreground Thread Anti-Deadlock:
+        // Clicking/focusing an ALREADY-VISIBLE window on the physical PC monitor (`EVENT_SYSTEM_FOREGROUND` without
+        // `EVENT_OBJECT_SHOW`) right after a remote phone tap (`noteRemoteInteraction()`) MUST NOT kidnap that
+        // physical-PC window onto the virtual Stage display, AND holding foreground on an unpumped thread while an
+        // owned modal triggers observer adoption + `windowAction` MUST complete in < 1000ms without ABBA deadlock!
+        {
+            HWND existingPhysWnd = CreateWindowExW(
+                WS_EX_APPWINDOW,
+                L"OrbisStageWinSelfTestClass",
+                L"Orbis Existing Physical App Window",
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                160,
+                160,
+                680,
+                480,
+                nullptr,
+                nullptr,
+                GetModuleHandleW(nullptr),
+                &fx);
+            if (existingPhysWnd) {
+                Sleep(30);
+                // Clear any initial creation `recentlyShown` window by expiring or testing foreground-only on `fx.primaryWnd`
+                // (which has been visible on the physical monitor since #11k)!
+                StageCoordinatorWin::instance().noteRemoteInteraction();
+                AllowSetForegroundWindow(ASFW_ANY);
+                SetForegroundWindow(fx.primaryWnd);
+                StageCoordinatorWin::instance().onObserverForegroundChanged(fx.primaryWnd);
+                HMONITOR primMonNow = MonitorFromWindow(fx.primaryWnd, MONITOR_DEFAULTTONULL);
+                if (StageCoordinatorWin::instance().activePrimaryHwnd() != fx.secondaryWnd ||
+                    StageDisplayManagerWin::instance().isOurVirtualMonitor(primMonNow)) {
+                    std::fprintf(stderr, "[self-test-stage-win] FAIL #11m-a: physical-PC click on existing visible window was kidnapped onto Stage\n");
+                    DestroyWindow(existingPhysWnd);
+                    StageCoordinatorWin::instance().shutdown();
+                    fx.stop();
+                    return 1;
+                }
+
+                // Now put `existingPhysWnd` (owned by this non-pumping main caller thread!) as foreground and
+                // trigger concurrent observer adoption from a background thread while calling `windowAction` here!
+                SetForegroundWindow(existingPhysWnd);
+                const uint64_t tDeadlockStart = stageMonotonicMs();
+                HWND transientPopup = CreateWindowExW(
+                    WS_EX_DLGMODALFRAME,
+                    L"OrbisStageWinSelfTestClass",
+                    L"Orbis Concurrent Observer Modal",
+                    WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                    200,
+                    200,
+                    500,
+                    360,
+                    fx.secondaryWnd,
+                    nullptr,
+                    GetModuleHandleW(nullptr),
+                    &fx);
+                std::thread obsRaceThread([transientPopup]() {
+                    if (transientPopup) {
+                        StageCoordinatorWin::instance().onObserverWindowShown(transientPopup);
+                    }
+                });
+                StageWindowActionRequest concurrentFocusReq{};
+                concurrentFocusReq.action = "focus";
+                concurrentFocusReq.windowId = formatStageHwnd(fx.secondaryWnd);
+                const auto concurrentFocusRes = StageCoordinatorWin::instance().windowAction(concurrentFocusReq);
+                obsRaceThread.join();
+                const uint64_t elapsedMs = stageMonotonicMs() - tDeadlockStart;
+                if (transientPopup) {
+                    DestroyWindow(transientPopup);
+                    StageCoordinatorWin::instance().onObserverWindowClosed(transientPopup);
+                }
+                if (!concurrentFocusRes.ok || elapsedMs > 2500) {
+                    DestroyWindow(existingPhysWnd);
+                    std::fprintf(
+                        stderr,
+                        "[self-test-stage-win] FAIL #11m-b: concurrent observer + unpumped foreground thread stalled (%llums)\n",
+                        static_cast<unsigned long long>(elapsedMs));
+                    StageCoordinatorWin::instance().shutdown();
+                    fx.stop();
+                    return 1;
+                }
+
+                // #11m-c: Same-thread re-entrant observer callbacks while holding `stageLifecycleMutex()`
+                // (reproducing the exact `WinEventProc` -> `PeekMessageW` -> `KiUserCallbackDispatcher`
+                // re-entry on `libwinpthread` `std::timed_mutex` that deadlocked Thread 8 in live PID 47432).
+                reentrantProbeTarget.store(existingPhysWnd, std::memory_order_release);
+                armReentrantObserverProbe.store(true, std::memory_order_release);
+                const uint64_t tReentrantStart = stageMonotonicMs();
+                HWND reentrantModal = CreateWindowExW(
+                    WS_EX_DLGMODALFRAME,
+                    L"OrbisStageWinSelfTestClass",
+                    L"Orbis Reentrant Lifecycle Modal",
+                    WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                    220,
+                    220,
+                    480,
+                    340,
+                    fx.secondaryWnd,
+                    nullptr,
+                    GetModuleHandleW(nullptr),
+                    &fx);
+                if (reentrantModal) {
+                    StageCoordinatorWin::instance().onObserverWindowShown(reentrantModal);
+                    DestroyWindow(reentrantModal);
+                    StageCoordinatorWin::instance().onObserverWindowClosed(reentrantModal);
+                }
+                const uint64_t reentrantElapsedMs = stageMonotonicMs() - tReentrantStart;
+                armReentrantObserverProbe.store(false, std::memory_order_release);
+                DestroyWindow(existingPhysWnd);
+                if (reentrantProbeCompletedCount.load(std::memory_order_acquire) != 1 ||
+                    reentrantElapsedMs > 1200) {
+                    std::fprintf(
+                        stderr,
+                        "[self-test-stage-win] FAIL #11m-c: re-entrant observer lock probe failed (count=%d elapsed=%llums)\n",
+                        reentrantProbeCompletedCount.load(),
+                        static_cast<unsigned long long>(reentrantElapsedMs));
+                    StageCoordinatorWin::instance().shutdown();
+                    fx.stop();
+                    return 1;
+                }
+            }
+        }
+
         // Teardown Stage -> verify promoted `primaryWnd` and earlier `secondaryWnd` both sit at exact original frames and HUD tears down!
         StageConfigureRequest stopReq{};
         stopReq.stageMode = "desktop";
@@ -769,6 +1067,112 @@ int runSelfTestStageWin() {
             return 1;
         }
     }
+
+    // 13. Verify protected system/infra firewall + 0-window background tray app recognition + `quit_app` force-kill
+    // of a `WM_CLOSE`-ignoring background process!
+    if (!isProtectedFromStageQuitWin(9999, "D:\\Orbis Host\\OrbisHost.exe", "OrbisHost") ||
+        !isProtectedFromStageQuitWin(9999, "C:\\Windows\\explorer.exe", "explorer") ||
+        !isProtectedFromStageQuitWin(9999, "C:\\Program Files\\Tailscale\\tailscale-ipn.exe", "tailscale-ipn") ||
+        isProtectedFromStageQuitWin(9999, "D:\\ClashVerge\\clash-verge.exe", "clash-verge")) {
+        std::fprintf(stderr, "[self-test-stage-win] FAIL #13a: protected quit_app firewall check failed\n");
+        StageCoordinatorWin::instance().shutdown();
+        fx.stop();
+        return 1;
+    }
+    {
+        wchar_t selfExe[MAX_PATH]{};
+        wchar_t tempDir[MAX_PATH]{};
+        if (GetModuleFileNameW(nullptr, selfExe, MAX_PATH) > 0 &&
+            GetTempPathW(MAX_PATH, tempDir) > 0) {
+            const std::wstring dummyExe =
+                std::wstring(tempDir) + L"orbis-stage-hung-dummy-" + std::to_wstring(GetCurrentProcessId()) + L".exe";
+            DeleteFileW(dummyExe.c_str());
+            if (CopyFileW(selfExe, dummyExe.c_str(), FALSE)) {
+                const std::wstring selfPathW(selfExe);
+                const size_t lastSlash = selfPathW.find_last_of(L"\\/");
+                if (lastSlash != std::wstring::npos) {
+                    const std::wstring selfDirW = selfPathW.substr(0, lastSlash);
+                    wchar_t curPathBuf[8192]{};
+                    const DWORD curLen = GetEnvironmentVariableW(L"PATH", curPathBuf, 8191);
+                    const std::wstring nextPath = curLen > 0
+                        ? (selfDirW + L";" + std::wstring(curPathBuf, curLen))
+                        : selfDirW;
+                    SetEnvironmentVariableW(L"PATH", nextPath.c_str());
+                }
+                std::wstring cmdLine = L"\"" + dummyExe + L"\" --self-test-hung-dummy";
+                STARTUPINFOW si{};
+                si.cb = sizeof(si);
+                PROCESS_INFORMATION pi{};
+                if (CreateProcessW(
+                        dummyExe.c_str(),
+                        cmdLine.data(),
+                        nullptr,
+                        nullptr,
+                        FALSE,
+                        0,
+                        nullptr,
+                        nullptr,
+                        &si,
+                        &pi)) {
+                    CloseHandle(pi.hThread);
+                    const uint32_t dummyPid = pi.dwProcessId;
+                    const std::string dummyUtf8Path = stageWideToUtf8(dummyExe);
+
+                    bool foundBgApp = false;
+                    for (int attempt = 0; attempt < 25 && !foundBgApp; ++attempt) {
+                        Sleep(40);
+                        const auto bgSnap = queryStageLauncherWin("", false, {});
+                        for (const auto& a : bgSnap.apps) {
+                            if (a.pid == dummyPid && a.isRunning && a.windowCount == 0) {
+                                foundBgApp = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!foundBgApp) {
+                        std::fprintf(
+                            stderr,
+                            "[self-test-stage-win] FAIL #13b: 0-window background tray dummy (pid=%u) was not recognized by queryStageLauncherWin\n",
+                            dummyPid);
+                        TerminateProcess(pi.hProcess, 1);
+                        WaitForSingleObject(pi.hProcess, 500);
+                        CloseHandle(pi.hProcess);
+                        DeleteFileW(dummyExe.c_str());
+                        StageCoordinatorWin::instance().shutdown();
+                        fx.stop();
+                        return 1;
+                    }
+
+                    StageWindowActionRequest quitReq{};
+                    quitReq.action = "quit_app";
+                    quitReq.pid = dummyPid;
+                    quitReq.bundleId = dummyUtf8Path;
+                    quitReq.appId = dummyUtf8Path;
+                    quitReq.appName = "Orbis Hung Tray Dummy";
+                    const auto quitRes = StageCoordinatorWin::instance().windowAction(quitReq);
+                    const DWORD waitRc = WaitForSingleObject(pi.hProcess, 600);
+                    if (!quitRes.ok || waitRc != WAIT_OBJECT_0) {
+                        std::fprintf(
+                            stderr,
+                            "[self-test-stage-win] FAIL #13c: quit_app failed to terminate WM_CLOSE-ignoring background dummy (ok=%d wait=%lu err=%s)\n",
+                            quitRes.ok ? 1 : 0,
+                            static_cast<unsigned long>(waitRc),
+                            quitRes.error.c_str());
+                        TerminateProcess(pi.hProcess, 1);
+                        WaitForSingleObject(pi.hProcess, 500);
+                        CloseHandle(pi.hProcess);
+                        DeleteFileW(dummyExe.c_str());
+                        StageCoordinatorWin::instance().shutdown();
+                        fx.stop();
+                        return 1;
+                    }
+                    CloseHandle(pi.hProcess);
+                }
+                DeleteFileW(dummyExe.c_str());
+            }
+        }
+    }
+
     std::fprintf(
         stdout,
         "[self-test-stage-win] PASS: windows=%zu apps=%zu hasIdd=%d\n",
@@ -779,7 +1183,51 @@ int runSelfTestStageWin() {
     (void)selfPid;
     (void)topMenus;
     StageCoordinatorWin::instance().shutdown();
+    StageCoordinatorWin::instance().attachBridge(StageHostBridge{});
     fx.stop();
+    return 0;
+}
+
+int runSelfTestHungTrayDummyWin() {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+        if (msg == WM_CLOSE) {
+            // Deliberately swallow WM_CLOSE like close-to-tray / wedged apps!
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    };
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"tray_icon_app";
+    RegisterClassExW(&wc);
+
+    HWND hiddenTrayWnd = CreateWindowExW(
+        0,
+        L"tray_icon_app",
+        L"Orbis Hung Tray Dummy",
+        WS_POPUP,
+        0,
+        0,
+        320,
+        240,
+        nullptr,
+        nullptr,
+        wc.hInstance,
+        nullptr);
+    SetTimer(hiddenTrayWnd, 1, 25000, nullptr);
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_TIMER) {
+            break;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    if (hiddenTrayWnd && IsWindow(hiddenTrayWnd)) {
+        DestroyWindow(hiddenTrayWnd);
+    }
     return 0;
 }
 

@@ -10568,6 +10568,9 @@ int runSessionWorkerMain(const std::wstring& nonce, DWORD expectedClientPid, con
                         GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "CancelSynchronousIo"));
                     if (sCancel) sCancel(hMainThread);
                 }
+                if (WaitForSingleObject(hWorkerDone, 2500) == WAIT_TIMEOUT) {
+                    TerminateProcess(GetCurrentProcess(), 1);
+                }
             }
         });
     }
@@ -11076,6 +11079,11 @@ int main(int argc, char** argv) {
             const bool gdipInit = (Gdiplus::GdiplusStartup(&gdiplusToken, &gdiInput, nullptr) == Gdiplus::Ok);
             const int rc = orbis_stage_win::runSelfTestStageWin();
             if (gdipInit) Gdiplus::GdiplusShutdown(gdiplusToken);
+            if (comInit) CoUninitialize();
+            return rc;
+        }
+        if (std::strcmp(argv[i], "--self-test-hung-dummy") == 0) {
+            const int rc = orbis_stage_win::runSelfTestHungTrayDummyWin();
             if (comInit) CoUninitialize();
             return rc;
         }

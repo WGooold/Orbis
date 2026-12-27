@@ -149,7 +149,6 @@ struct StageInputInternal {
 
     std::mutex kbdMu;
     bool holdingAscii = false;
-    HKL journaledHkl = nullptr;
     HKL englishHkl = nullptr;
     std::unordered_map<uintptr_t, HKL> savedHklByHwnd;
     std::unordered_map<uintptr_t, LRESULT> savedImeOpenByHwnd;
@@ -249,20 +248,90 @@ std::wstring keyboardJournalPath() {
     return stageUserOrbisDir() + L"\\stage-keyboard-win.json";
 }
 
-void writeKeyboardJournal(HKL hkl) {
+void deleteKeyboardJournal() {
+    DeleteFileW(keyboardJournalPath().c_str());
+}
+
+void syncKeyboardJournalLocked(const StageInputInternal& st) {
+    if (st.savedHklByHwnd.empty()) {
+        deleteKeyboardJournal();
+        return;
+    }
+    std::string out = "{\"entries\":[";
+    bool first = true;
+    for (const auto& [rawHwnd, rawHkl] : st.savedHklByHwnd) {
+        if (!rawHwnd || !rawHkl) continue;
+        char entry[128]{};
+        std::snprintf(
+            entry,
+            sizeof(entry),
+            "%s{\"hwnd\":\"0x%llx\",\"hkl\":\"0x%08llx\"}",
+            first ? "" : ",",
+            static_cast<unsigned long long>(rawHwnd),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(rawHkl)));
+        out += entry;
+        first = false;
+    }
+    out += "]}\n";
+    if (first) {
+        deleteKeyboardJournal();
+        return;
+    }
     const std::wstring path = keyboardJournalPath();
-    char buf[128]{};
-    std::snprintf(buf, sizeof(buf), "{\"hkl\":\"0x%08llx\"}\n", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(hkl)));
     HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
         DWORD wr = 0;
-        WriteFile(h, buf, static_cast<DWORD>(std::strlen(buf)), &wr, nullptr);
+        WriteFile(h, out.data(), static_cast<DWORD>(out.size()), &wr, nullptr);
         CloseHandle(h);
     }
 }
 
-void deleteKeyboardJournal() {
-    DeleteFileW(keyboardJournalPath().c_str());
+bool isWindowAssociatedWithActiveStage(HWND w) {
+    if (!w || !IsWindow(w)) return false;
+    HWND prim = StageCoordinatorWin::instance().activePrimaryHwnd();
+    HWND sec = StageCoordinatorWin::instance().activeSecondaryHwnd();
+    if (w == prim || (sec != nullptr && w == sec)) return true;
+    HWND root = GetAncestor(w, GA_ROOT);
+    if (root && (root == prim || (sec != nullptr && root == sec))) return true;
+    HWND rootOwner = GetAncestor(w, GA_ROOTOWNER);
+    if (rootOwner && (rootOwner == prim || (sec != nullptr && rootOwner == sec))) return true;
+    HMONITOR mon = MonitorFromWindow(root ? root : w, MONITOR_DEFAULTTONULL);
+    return mon != nullptr && StageDisplayManagerWin::instance().isOurVirtualMonitor(mon);
+}
+
+bool threadHasLivePhysicalNonStageWindow(DWORD tid) {
+    if (tid == 0) {
+        return false;
+    }
+    bool found = false;
+    EnumThreadWindows(
+        tid,
+        [](HWND w, LPARAM lp) -> BOOL {
+            if (!w || !IsWindow(w) || !IsWindowVisible(w) || IsIconic(w)) {
+                return TRUE;
+            }
+            const LONG_PTR style = GetWindowLongPtrW(w, GWL_STYLE);
+            if ((style & WS_CHILD) != 0) {
+                return TRUE;
+            }
+            const LONG_PTR exStyle = GetWindowLongPtrW(w, GWL_EXSTYLE);
+            if ((exStyle & WS_EX_TOOLWINDOW) != 0 && (exStyle & WS_EX_APPWINDOW) == 0) {
+                return TRUE;
+            }
+            RECT raw{};
+            if (!GetWindowRect(w, &raw) ||
+                (raw.right - raw.left) < 80 ||
+                (raw.bottom - raw.top) < 60) {
+                return TRUE;
+            }
+            if (isWindowAssociatedWithActiveStage(w)) {
+                return TRUE;
+            }
+            *reinterpret_cast<bool*>(lp) = true;
+            return FALSE;
+        },
+        reinterpret_cast<LPARAM>(&found));
+    return found;
 }
 
 } // namespace
@@ -744,26 +813,32 @@ bool StageInputManagerWin::commitTextAtomic(
 }
 
 void StageInputManagerWin::holdAsciiKeyboardForWindow(HWND hwnd) {
-    if (!hwnd || !IsWindow(hwnd)) return;
+    if (!hwnd || !IsWindow(hwnd)) {
+        return;
+    }
+    const DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
+    const HWND fg = GetForegroundWindow();
+    const bool stageHoldsForeground = (fg != nullptr && isWindowAssociatedWithActiveStage(fg));
+    const bool deferSharedTidSwitch =
+        !stageHoldsForeground && threadHasLivePhysicalNonStageWindow(tid);
+
     auto& st = inputState();
     std::lock_guard<std::mutex> lock(st.kbdMu);
 
     if (!st.englishHkl) {
         st.englishHkl = LoadKeyboardLayoutW(L"00000409", KLF_NOTELLSHELL);
     }
-
-    const DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
-    const HKL curHkl = GetKeyboardLayout(tid);
-    const uintptr_t hwndKey = reinterpret_cast<uintptr_t>(hwnd);
-    if (curHkl && st.savedHklByHwnd.find(hwndKey) == st.savedHklByHwnd.end()) {
-        // Record the window's pre-Stage keyboard layout before forcing 0x0409.
-        // If it was already 0x0409 from an earlier child focus, preserve journaledHkl if non-0x0409.
-        st.savedHklByHwnd[hwndKey] = curHkl;
+    st.holdingAscii = true;
+    if (deferSharedTidSwitch) {
+        return;
     }
-    if (!st.holdingAscii) {
-        st.journaledHkl = curHkl;
-        st.holdingAscii = true;
-        if (curHkl) writeKeyboardJournal(curHkl);
+
+    const HKL curHkl = tid != 0 ? GetKeyboardLayout(tid) : nullptr;
+    const uintptr_t hwndKey = reinterpret_cast<uintptr_t>(hwnd);
+    bool mapChanged = false;
+    if (curHkl && st.savedHklByHwnd.find(hwndKey) == st.savedHklByHwnd.end()) {
+        st.savedHklByHwnd[hwndKey] = curHkl;
+        mapChanged = true;
     }
 
     closeWindowImeConversionLocked(st, hwnd);
@@ -776,8 +851,12 @@ void StageInputManagerWin::holdAsciiKeyboardForWindow(HWND hwnd) {
         const HKL focusHkl = focusTid != 0 ? GetKeyboardLayout(focusTid) : curHkl;
         if (focusHkl && st.savedHklByHwnd.find(focusKey) == st.savedHklByHwnd.end()) {
             st.savedHklByHwnd[focusKey] = focusHkl;
+            mapChanged = true;
         }
         closeWindowImeConversionLocked(st, gti.hwndFocus);
+    }
+    if (mapChanged) {
+        syncKeyboardJournalLocked(st);
     }
 
     if (st.englishHkl) {
@@ -792,15 +871,24 @@ void StageInputManagerWin::holdAsciiKeyboardForWindow(HWND hwnd) {
 }
 
 void StageInputManagerWin::releaseHeldKeyboardForWindow(HWND hwnd) {
-    if (!hwnd) return;
+    if (!hwnd) {
+        return;
+    }
+    const bool alive = (IsWindow(hwnd) != FALSE);
+    const DWORD tid = alive ? GetWindowThreadProcessId(hwnd, nullptr) : 0;
+    const HWND fg = GetForegroundWindow();
+    const bool fgIsPhysicalNonStage =
+        (fg != nullptr && IsWindow(fg) && !isWindowAssociatedWithActiveStage(fg));
+    const DWORD fgTid = fgIsPhysicalNonStage ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    const bool anyStageWindowRemains =
+        (StageCoordinatorWin::instance().activePrimaryHwnd() != nullptr ||
+         StageCoordinatorWin::instance().activeSecondaryHwnd() != nullptr);
+
     auto& st = inputState();
     std::lock_guard<std::mutex> lock(st.kbdMu);
 
-    const uintptr_t hwndKey = reinterpret_cast<uintptr_t>(hwnd);
-    const bool alive = (IsWindow(hwnd) != FALSE);
     HWND focusChild = nullptr;
     if (alive) {
-        const DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
         GUITHREADINFO gti{};
         gti.cbSize = sizeof(gti);
         if (tid != 0 && GetGUIThreadInfo(tid, &gti) && gti.hwndFocus && gti.hwndFocus != hwnd) {
@@ -808,13 +896,24 @@ void StageInputManagerWin::releaseHeldKeyboardForWindow(HWND hwnd) {
         }
     }
 
+    auto shouldSkipSharedTidRestore = [&](HWND targetWnd) -> bool {
+        if (fgTid == 0 || !targetWnd || !IsWindow(targetWnd)) {
+            return false;
+        }
+        const DWORD targetTid = GetWindowThreadProcessId(targetWnd, nullptr);
+        return targetTid != 0 && targetTid == fgTid;
+    };
+
     auto restoreSingle = [&](HWND w) {
-        if (!w) return;
+        if (!w) {
+            return;
+        }
         const uintptr_t k = reinterpret_cast<uintptr_t>(w);
+        const bool skipActiveTid = shouldSkipSharedTidRestore(w);
         if (auto imeIt = st.savedImeOpenByHwnd.find(k); imeIt != st.savedImeOpenByHwnd.end()) {
             const LRESULT prevOpen = imeIt->second;
             st.savedImeOpenByHwnd.erase(imeIt);
-            if (IsWindow(w) && prevOpen != 0) {
+            if (!skipActiveTid && IsWindow(w) && prevOpen != 0) {
                 if (auto immFn = getImmDefaultImeWndFn()) {
                     if (HWND imeWnd = immFn(w); imeWnd && IsWindow(imeWnd)) {
                         DWORD_PTR dummy = 0;
@@ -833,7 +932,7 @@ void StageInputManagerWin::releaseHeldKeyboardForWindow(HWND hwnd) {
         if (auto hklIt = st.savedHklByHwnd.find(k); hklIt != st.savedHklByHwnd.end()) {
             const HKL origHkl = hklIt->second;
             st.savedHklByHwnd.erase(hklIt);
-            if (IsWindow(w) && origHkl) {
+            if (!skipActiveTid && IsWindow(w) && origHkl) {
                 PostMessageW(w, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(origHkl));
             }
         }
@@ -848,11 +947,18 @@ void StageInputManagerWin::releaseHeldKeyboardForWindow(HWND hwnd) {
     for (auto it = st.savedImeOpenByHwnd.begin(); it != st.savedImeOpenByHwnd.end();) {
         HWND w = reinterpret_cast<HWND>(it->first);
         if (!w || !IsWindow(w) || (alive && GetAncestor(w, GA_ROOT) == hwnd)) {
-            if (w && IsWindow(w) && it->second != 0) {
+            if (w && IsWindow(w) && !shouldSkipSharedTidRestore(w) && it->second != 0) {
                 if (auto immFn = getImmDefaultImeWndFn()) {
                     if (HWND imeWnd = immFn(w); imeWnd && IsWindow(imeWnd)) {
                         DWORD_PTR dummy = 0;
-                        SendMessageTimeoutW(imeWnd, WM_IME_CONTROL, IMC_SETOPENSTATUS, static_cast<LPARAM>(it->second), SMTO_ABORTIFHUNG, 15, &dummy);
+                        SendMessageTimeoutW(
+                            imeWnd,
+                            WM_IME_CONTROL,
+                            IMC_SETOPENSTATUS,
+                            static_cast<LPARAM>(it->second),
+                            SMTO_ABORTIFHUNG,
+                            15,
+                            &dummy);
                     }
                 }
             }
@@ -864,7 +970,7 @@ void StageInputManagerWin::releaseHeldKeyboardForWindow(HWND hwnd) {
     for (auto it = st.savedHklByHwnd.begin(); it != st.savedHklByHwnd.end();) {
         HWND w = reinterpret_cast<HWND>(it->first);
         if (!w || !IsWindow(w) || (alive && GetAncestor(w, GA_ROOT) == hwnd)) {
-            if (w && IsWindow(w) && it->second) {
+            if (w && IsWindow(w) && !shouldSkipSharedTidRestore(w) && it->second) {
                 PostMessageW(w, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(it->second));
             }
             it = st.savedHklByHwnd.erase(it);
@@ -874,42 +980,101 @@ void StageInputManagerWin::releaseHeldKeyboardForWindow(HWND hwnd) {
     }
 
     if (st.savedHklByHwnd.empty() && st.savedImeOpenByHwnd.empty()) {
-        st.holdingAscii = false;
-        st.journaledHkl = nullptr;
+        st.holdingAscii = anyStageWindowRemains;
         deleteKeyboardJournal();
+    } else {
+        syncKeyboardJournalLocked(st);
     }
 }
 
 void StageInputManagerWin::ensureAsciiImeClosedFast(HWND hwnd) {
-    if (!hwnd || !IsWindow(hwnd)) hwnd = GetForegroundWindow();
-    if (!hwnd || !IsWindow(hwnd)) return;
+    if (!hwnd || !IsWindow(hwnd)) {
+        hwnd = GetForegroundWindow();
+    }
+    if (!hwnd || !IsWindow(hwnd)) {
+        return;
+    }
+    if (!isWindowAssociatedWithActiveStage(hwnd)) {
+        return;
+    }
+    const DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
+    const HWND fg = GetForegroundWindow();
+    const bool stageHoldsForeground = (fg != nullptr && isWindowAssociatedWithActiveStage(fg));
+    if (!stageHoldsForeground && threadHasLivePhysicalNonStageWindow(tid)) {
+        return;
+    }
+
     auto& st = inputState();
     std::lock_guard<std::mutex> lock(st.kbdMu);
-    if (!st.holdingAscii) return;
+    if (!st.holdingAscii) {
+        return;
+    }
+    if (!st.englishHkl) {
+        st.englishHkl = LoadKeyboardLayoutW(L"00000409", KLF_NOTELLSHELL);
+    }
+
+    const HKL rootHkl = tid != 0 ? GetKeyboardLayout(tid) : nullptr;
+    const uintptr_t rootKey = reinterpret_cast<uintptr_t>(hwnd);
+    bool mapChanged = false;
+    if (rootHkl && st.savedHklByHwnd.find(rootKey) == st.savedHklByHwnd.end()) {
+        st.savedHklByHwnd[rootKey] = rootHkl;
+        mapChanged = true;
+    }
 
     closeWindowImeConversionLocked(st, hwnd);
-    const DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
     GUITHREADINFO gti{};
     gti.cbSize = sizeof(gti);
     if (tid != 0 && GetGUIThreadInfo(tid, &gti) && gti.hwndFocus && gti.hwndFocus != hwnd) {
-        closeWindowImeConversionLocked(st, gti.hwndFocus);
         const DWORD focusTid = GetWindowThreadProcessId(gti.hwndFocus, nullptr);
-        if (st.englishHkl && LOWORD(reinterpret_cast<uintptr_t>(GetKeyboardLayout(focusTid))) != 0x0409) {
+        const HKL focusHkl = focusTid != 0 ? GetKeyboardLayout(focusTid) : rootHkl;
+        const uintptr_t focusKey = reinterpret_cast<uintptr_t>(gti.hwndFocus);
+        if (focusHkl && st.savedHklByHwnd.find(focusKey) == st.savedHklByHwnd.end()) {
+            st.savedHklByHwnd[focusKey] = focusHkl;
+            mapChanged = true;
+        }
+        closeWindowImeConversionLocked(st, gti.hwndFocus);
+        if (st.englishHkl && LOWORD(reinterpret_cast<uintptr_t>(focusHkl)) != 0x0409) {
             PostMessageW(gti.hwndFocus, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(st.englishHkl));
         }
+    }
+    if (st.englishHkl && rootHkl && LOWORD(reinterpret_cast<uintptr_t>(rootHkl)) != 0x0409) {
+        PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(st.englishHkl));
+    }
+    if (mapChanged) {
+        syncKeyboardJournalLocked(st);
     }
 }
 
 void StageInputManagerWin::restoreHeldKeyboardLayout() {
+    const HWND fg = GetForegroundWindow();
+    const bool fgIsPhysicalNonStage =
+        (fg != nullptr && IsWindow(fg) && !isWindowAssociatedWithActiveStage(fg));
+    const DWORD fgTid = fgIsPhysicalNonStage ? GetWindowThreadProcessId(fg, nullptr) : 0;
+
     auto& st = inputState();
     std::lock_guard<std::mutex> lock(st.kbdMu);
+    auto shouldSkipSharedTidRestore = [&](HWND targetWnd) -> bool {
+        if (fgTid == 0 || !targetWnd || !IsWindow(targetWnd)) {
+            return false;
+        }
+        const DWORD targetTid = GetWindowThreadProcessId(targetWnd, nullptr);
+        return targetTid != 0 && targetTid == fgTid;
+    };
+
     if (auto immFn = getImmDefaultImeWndFn()) {
         for (const auto& [rawKey, prevOpen] : st.savedImeOpenByHwnd) {
             HWND w = reinterpret_cast<HWND>(rawKey);
-            if (w && IsWindow(w) && prevOpen != 0) {
+            if (w && IsWindow(w) && !shouldSkipSharedTidRestore(w) && prevOpen != 0) {
                 if (HWND imeWnd = immFn(w); imeWnd && IsWindow(imeWnd)) {
                     DWORD_PTR dummy = 0;
-                    SendMessageTimeoutW(imeWnd, WM_IME_CONTROL, IMC_SETOPENSTATUS, static_cast<LPARAM>(prevOpen), SMTO_ABORTIFHUNG, 15, &dummy);
+                    SendMessageTimeoutW(
+                        imeWnd,
+                        WM_IME_CONTROL,
+                        IMC_SETOPENSTATUS,
+                        static_cast<LPARAM>(prevOpen),
+                        SMTO_ABORTIFHUNG,
+                        15,
+                        &dummy);
                 }
             }
         }
@@ -918,23 +1083,50 @@ void StageInputManagerWin::restoreHeldKeyboardLayout() {
 
     for (const auto& [rawKey, origHkl] : st.savedHklByHwnd) {
         HWND w = reinterpret_cast<HWND>(rawKey);
-        if (w && IsWindow(w) && origHkl) {
+        if (w && IsWindow(w) && !shouldSkipSharedTidRestore(w) && origHkl) {
             PostMessageW(w, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(origHkl));
         }
     }
     st.savedHklByHwnd.clear();
 
-    if (st.holdingAscii && st.journaledHkl) {
-        if (HWND fg = GetForegroundWindow(); fg && IsWindow(fg)) {
-            PostMessageW(fg, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(st.journaledHkl));
-        }
-    }
     st.holdingAscii = false;
-    st.journaledHkl = nullptr;
     deleteKeyboardJournal();
 }
 
 void StageInputManagerWin::recoverStaleKeyboardJournal() {
+    const std::wstring path = keyboardJournalPath();
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    std::string raw;
+    char chunk[1024]{};
+    DWORD rd = 0;
+    while (ReadFile(h, chunk, sizeof(chunk), &rd, nullptr) && rd > 0 && raw.size() < 65536) {
+        raw.append(chunk, rd);
+    }
+    CloseHandle(h);
+
+    size_t pos = 0;
+    while (true) {
+        const size_t hwndTag = raw.find("\"hwnd\":\"0x", pos);
+        if (hwndTag == std::string::npos) break;
+        const size_t hwndHexStart = hwndTag + 10;
+        char* endHwnd = nullptr;
+        const unsigned long long hwndVal = std::strtoull(raw.c_str() + hwndHexStart, &endHwnd, 16);
+        const size_t hklTag = raw.find("\"hkl\":\"0x", hwndHexStart);
+        if (hklTag == std::string::npos) break;
+        const size_t hklHexStart = hklTag + 9;
+        char* endHkl = nullptr;
+        const unsigned long long hklVal = std::strtoull(raw.c_str() + hklHexStart, &endHkl, 16);
+        pos = hklHexStart;
+
+        HWND target = reinterpret_cast<HWND>(static_cast<uintptr_t>(hwndVal));
+        HKL origHkl = reinterpret_cast<HKL>(static_cast<uintptr_t>(hklVal));
+        if (target && origHkl && IsWindow(target)) {
+            PostMessageW(target, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(origHkl));
+        }
+    }
     deleteKeyboardJournal();
 }
 

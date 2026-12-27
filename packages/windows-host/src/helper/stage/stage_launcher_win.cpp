@@ -6,6 +6,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <tlhelp32.h>
 #include <userenv.h>
 
 #include <algorithm>
@@ -461,7 +462,204 @@ bool matchesLauncherQuery(
     return false;
 }
 
+std::string normalizeWinPathSeparatorsLower(std::string s) {
+    s = stageToLowerAscii(std::move(s));
+    for (char& ch : s) {
+        if (ch == '/') ch = '\\';
+    }
+    return s;
+}
+
+std::string selfHelperInstallDirLower() {
+    static const std::string sDir = []() -> std::string {
+        wchar_t buf[1024]{};
+        const DWORD len = GetModuleFileNameW(nullptr, buf, 1023);
+        if (len == 0) return {};
+        std::string full = normalizeWinPathSeparatorsLower(stageWideToUtf8(std::wstring(buf, len)));
+        const size_t slash = full.find_last_of('\\');
+        return (slash != std::string::npos) ? full.substr(0, slash + 1) : std::string{};
+    }();
+    return sDir;
+}
+
+std::string windowsRootDirLower() {
+    static const std::string sWinDir = []() -> std::string {
+        wchar_t winDir[MAX_PATH]{};
+        const UINT len = GetWindowsDirectoryW(winDir, MAX_PATH);
+        if (len == 0) return "c:\\windows\\";
+        std::string d = normalizeWinPathSeparatorsLower(stageWideToUtf8(std::wstring(winDir, len)));
+        if (!d.empty() && d.back() != '\\') d.push_back('\\');
+        return d;
+    }();
+    return sWinDir;
+}
+
+std::string parentDirectoryLower(const std::string& normLowerPath) {
+    const size_t slash = normLowerPath.find_last_of('\\');
+    return (slash != std::string::npos) ? normLowerPath.substr(0, slash + 1) : std::string{};
+}
+
+bool isBackgroundNoiseWindowClass(const wchar_t* clsName) {
+    if (!clsName || clsName[0] == L'\0') return true;
+    if (_wcsicmp(clsName, L"IME") == 0 ||
+        _wcsicmp(clsName, L"MSCTFIME UI") == 0 ||
+        _wcsicmp(clsName, L"Default IME") == 0 ||
+        _wcsicmp(clsName, L"GDI+ Hook Window Class") == 0 ||
+        _wcsicmp(clsName, L"crashpad_SessionEndWatcher") == 0 ||
+        _wcsicmp(clsName, L"Base_PowerMessageWindow") == 0 ||
+        _wcsicmp(clsName, L"PowerNotificationWindow") == 0 ||
+        _wcsicmp(clsName, L"tooltips_class32") == 0 ||
+        _wcsicmp(clsName, L"SysShadow") == 0 ||
+        _wcsicmp(clsName, L"DummyDWMListenerWindow") == 0 ||
+        _wcsicmp(clsName, L"Chrome_WidgetWin_0") == 0 ||
+        _wcsicmp(clsName, L"Static") == 0 ||
+        _wcsicmp(clsName, L"WorkerW") == 0 ||
+        _wcsicmp(clsName, L"Progman") == 0 ||
+        _wcsicmp(clsName, L"Shell_TrayWnd") == 0 ||
+        _wcsicmp(clsName, L"Shell_SecondaryTrayWnd") == 0 ||
+        _wcsicmp(clsName, L"ApplicationFrameWindow") == 0 ||
+        _wcsicmp(clsName, L"Windows.UI.Core.CoreWindow") == 0 ||
+        _wcsicmp(clsName, L"OrbisStagePrivacyCurtainWnd") == 0 ||
+        _wcsicmp(clsName, L"OrbisStageMirrorHudWnd") == 0) {
+        return true;
+    }
+    return _wcsnicmp(clsName, L"BroadcastListenerWindow", 23) == 0 ||
+        _wcsnicmp(clsName, L"NvContainerWindowClass", 22) == 0 ||
+        _wcsnicmp(clsName, L".NET-BroadcastEventWindow", 25) == 0 ||
+        _wcsnicmp(clsName, L"ATL:", 4) == 0;
+}
+
+bool isExplicitTraySinkWindowClass(const wchar_t* clsName) {
+    if (!clsName || clsName[0] == L'\0') return false;
+    const std::string lower = stageToLowerAscii(stageWideToUtf8(clsName));
+    return lower.find("tray_icon") != std::string::npos ||
+        lower.find("trayicon") != std::string::npos ||
+        lower.find("notifyicon") != std::string::npos ||
+        lower.find("statustray") != std::string::npos ||
+        lower.find("systray") != std::string::npos;
+}
+
+bool isUnindexedBackgroundSystemOrHelperExe(
+    const std::string& lowerPath,
+    const std::string& lowerStem) {
+    if (lowerPath.empty() || lowerStem.empty()) return true;
+    const std::string& winRoot = windowsRootDirLower();
+    if (!winRoot.empty() && lowerPath.rfind(winRoot, 0) == 0) {
+        return true;
+    }
+    const std::string& selfDir = selfHelperInstallDirLower();
+    if (!selfDir.empty() && lowerPath.rfind(selfDir, 0) == 0) {
+        return true;
+    }
+    if (lowerPath.find("\\microsoft\\edgewebview\\") != std::string::npos ||
+        lowerPath.find("\\nvidia corporation\\nvcontainer\\") != std::string::npos ||
+        lowerPath.find("\\windowsapps\\microsoft.") != std::string::npos ||
+        lowerPath.find("\\windowsapps\\microsoftwindows.") != std::string::npos) {
+        return true;
+    }
+    if (lowerStem == "crashpad_handler" ||
+        lowerStem.find("crashpad") != std::string::npos ||
+        lowerStem.find("crashhandler") != std::string::npos ||
+        lowerStem.find("licensing.client") != std::string::npos ||
+        lowerStem == "orbis-kvm" ||
+        lowerStem == "gemini-approve" ||
+        lowerStem == "gemini-approvew" ||
+        lowerStem == "adb" ||
+        lowerStem == "node" ||
+        lowerStem == "codex") {
+        return true;
+    }
+    return false;
+}
+
 } // namespace
+
+uint32_t resolveInteractiveUserSessionIdWin() {
+    HWND shellWnd = GetShellWindow();
+    DWORD shellPid = 0;
+    DWORD sessId = 0;
+    if (shellWnd && GetWindowThreadProcessId(shellWnd, &shellPid) && shellPid != 0) {
+        if (ProcessIdToSessionId(shellPid, &sessId)) {
+            return sessId;
+        }
+    }
+    const DWORD consoleSess = WTSGetActiveConsoleSessionId();
+    if (consoleSess != 0xFFFFFFFF) {
+        return consoleSess;
+    }
+    if (ProcessIdToSessionId(GetCurrentProcessId(), &sessId)) {
+        return sessId;
+    }
+    return 1;
+}
+
+bool isProtectedFromStageQuitWin(
+    uint32_t pid,
+    const std::string& exePath,
+    const std::string& appName) {
+    if (pid > 0 && (pid <= 4 || pid == GetCurrentProcessId())) {
+        return true;
+    }
+    const std::string lowerPath = normalizeWinPathSeparatorsLower(exePath);
+    const std::string lowerStem = stageToLowerAscii(
+        !appName.empty() ? cleanStemName(appName) : cleanStemName(exePath));
+
+    // Allow `--self-test-stage` temporary hung-tray dummy process even when spawned from self dir / temp
+    if (lowerStem.rfind("orbis-stage-hung-dummy", 0) == 0) {
+        return false;
+    }
+
+    const std::string& selfDir = selfHelperInstallDirLower();
+    if (!selfDir.empty() && !lowerPath.empty() && lowerPath.rfind(selfDir, 0) == 0) {
+        return true;
+    }
+    static const std::set<std::string> kProtectedStems = {
+        "orbishost",
+        "orbis host",
+        "orbis-desktop-helper",
+        "tailscale",
+        "tailscale-ipn",
+        "tailscaled",
+        "explorer",
+        "file explorer",
+        "applicationframehost",
+        "dwm",
+        "csrss",
+        "winlogon",
+        "wininit",
+        "lsass",
+        "services",
+        "smss",
+        "svchost",
+        "sihost",
+        "taskhostw",
+        "shellhost",
+        "shellexperiencehost",
+        "startmenuexperiencehost",
+        "searchhost",
+        "textinputhost",
+        "runtimebroker",
+        "backgroundtaskhost",
+        "securityhealthsystray",
+        "smartscreen",
+        "ctfmon",
+        "conhost",
+        "dllhost",
+        "fontdrvhost",
+        "audiodg",
+        "spoolsv",
+        "msiexec",
+        "wmiprvse",
+    };
+    if (!lowerStem.empty() && kProtectedStems.find(lowerStem) != kProtectedStems.end()) {
+        return true;
+    }
+    const std::string& winRoot = windowsRootDirLower();
+    if (!winRoot.empty() && !lowerPath.empty() && lowerPath.rfind(winRoot + "systemapps\\", 0) == 0) {
+        return true;
+    }
+    return false;
+}
 
 bool extractProcessAppNameAndPath(uint32_t pid, std::string& outAppName, std::string& outExePath) {
     outAppName.clear();
@@ -714,23 +912,159 @@ StageLauncherListResult queryStageLauncherWin(
 
     HWND fgHwnd = GetForegroundWindow();
     const DWORD selfPid = GetCurrentProcessId();
+    const uint32_t interactiveSess = resolveInteractiveUserSessionIdWin();
+
+    // 0. Snapshot interactive-session processes (`< 0.6ms`) so apps that closed their windows to
+    // the Windows System Tray or background (`windowCount == 0`) are accurately recognized and killable.
+    struct SessionProcNode {
+        uint32_t pid = 0;
+        uint32_t parentPid = 0;
+        std::string appName;
+        std::string exePath;
+        std::string lowerPath;
+        std::string lowerStem;
+        bool subHelperOfParent = false;
+    };
+    std::unordered_map<uint32_t, SessionProcNode> procByPid;
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hSnap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(hSnap, &pe)) {
+            do {
+                const uint32_t pid = pe.th32ProcessID;
+                if (pid <= 4 || pid == selfPid) continue;
+                DWORD sess = 0;
+                if (!ProcessIdToSessionId(pid, &sess) || sess != interactiveSess) continue;
+
+                std::string appName;
+                std::string exePath;
+                if (!extractProcessAppNameAndPath(pid, appName, exePath) || exePath.empty()) {
+                    const std::string fallbackExe = stageWideToUtf8(pe.szExeFile);
+                    appName = cleanStemName(fallbackExe);
+                    exePath = fallbackExe;
+                }
+                if (isProtectedFromStageQuitWin(pid, exePath, appName)) {
+                    continue;
+                }
+                SessionProcNode node{};
+                node.pid = pid;
+                node.parentPid = pe.th32ParentProcessID;
+                node.appName = std::move(appName);
+                node.exePath = std::move(exePath);
+                node.lowerPath = normalizeWinPathSeparatorsLower(node.exePath);
+                node.lowerStem = stageToLowerAscii(node.appName);
+                procByPid[pid] = std::move(node);
+            } while (Process32NextW(hSnap, &pe));
+        }
+        CloseHandle(hSnap);
+    }
+
+    // Collapse child sub-helpers (e.g. `QQEX.exe` / `crashpad_handler.exe` under `QQ.exe`,
+    // `GeminiAppLauncher.exe` under `Gemini.exe`, `Unity.Licensing.Client.exe` under `Unity Hub.exe`)
+    // into their parent root application directory so background lists never show duplicate helper processes.
+    for (auto& [pid, node] : procByPid) {
+        const std::string nodeDir = parentDirectoryLower(node.lowerPath);
+        uint32_t curParent = node.parentPid;
+        for (int depth = 0; depth < 6 && curParent > 4; ++depth) {
+            auto pIt = procByPid.find(curParent);
+            if (pIt == procByPid.end()) break;
+            if (pIt->second.lowerPath == node.lowerPath) {
+                node.subHelperOfParent = true;
+                break;
+            }
+            const std::string ancDir = parentDirectoryLower(pIt->second.lowerPath);
+            if (!ancDir.empty() && !nodeDir.empty() &&
+                (nodeDir.rfind(ancDir, 0) == 0 || ancDir.rfind(nodeDir, 0) == 0)) {
+                node.subHelperOfParent = true;
+                break;
+            }
+            curParent = pIt->second.parentPid;
+        }
+    }
+
+    struct BgHiddenGuiInfo {
+        bool hasTraySink = false;
+        bool hasHiddenAppWindow = false;
+        std::string bestHiddenTitle;
+    };
 
     struct EnumWinCtx {
         HWND fg;
         DWORD selfPid;
+        const std::unordered_map<uint32_t, SessionProcNode>* procMap;
         std::vector<HWND> hwnds;
-    } ectx{fgHwnd, selfPid, {}};
+        std::unordered_map<uint32_t, BgHiddenGuiInfo> bgGuiByPid;
+    } ectx{fgHwnd, selfPid, &procByPid, {}, {}};
 
     EnumWindows(
         [](HWND hwnd, LPARAM lp) -> BOOL {
             auto* c = reinterpret_cast<EnumWinCtx*>(lp);
-            if (c->hwnds.size() >= 96) return FALSE;
-            if (isStandardStageCandidateWindow(hwnd, true)) {
-                c->hwnds.push_back(hwnd);
+            if (IsWindowVisible(hwnd)) {
+                if (c->hwnds.size() < 96 && isStandardStageCandidateWindow(hwnd, true)) {
+                    c->hwnds.push_back(hwnd);
+                }
+                return TRUE;
+            }
+
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid <= 4 || pid == c->selfPid || c->procMap->find(pid) == c->procMap->end()) {
+                return TRUE;
+            }
+            wchar_t clsName[128]{};
+            GetClassNameW(hwnd, clsName, 127);
+            if (isExplicitTraySinkWindowClass(clsName)) {
+                c->bgGuiByPid[pid].hasTraySink = true;
+                return TRUE;
+            }
+            if (isBackgroundNoiseWindowClass(clsName)) {
+                return TRUE;
+            }
+            if ((GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD) != 0) {
+                return TRUE;
+            }
+            if (GetWindow(hwnd, GW_OWNER) != nullptr) {
+                return TRUE;
+            }
+            wchar_t titleBuf[256]{};
+            const int tLen = GetWindowTextW(hwnd, titleBuf, 255);
+            if (tLen <= 0) {
+                return TRUE;
+            }
+            std::string title = stageWideToUtf8(std::wstring(titleBuf, tLen));
+            const StageRect rc = getWindowRawRectPhys(hwnd);
+            const bool knownAppClass =
+                _wcsicmp(clsName, L"Chrome_WidgetWin_1") == 0 ||
+                _wcsicmp(clsName, L"Tauri Window") == 0 ||
+                _wcsicmp(clsName, L"Zed::Window") == 0 ||
+                _wcsnicmp(clsName, L"Qt", 2) == 0 ||
+                _wcsnicmp(clsName, L"OneDriveReactNative", 19) == 0;
+            if (!knownAppClass && (rc.width < 120 || rc.height < 80)) {
+                return TRUE;
+            }
+            auto& info = c->bgGuiByPid[pid];
+            info.hasHiddenAppWindow = true;
+            if (info.bestHiddenTitle.empty() && title.size() <= 48) {
+                info.bestHiddenTitle = std::move(title);
             }
             return TRUE;
         },
         reinterpret_cast<LPARAM>(&ectx));
+
+    // Also inspect message-only tray callback windows (`HWND_MESSAGE` children) in `< 0.1ms`.
+    for (HWND msgWnd = FindWindowExW(HWND_MESSAGE, nullptr, nullptr, nullptr);
+         msgWnd != nullptr;
+         msgWnd = FindWindowExW(HWND_MESSAGE, msgWnd, nullptr, nullptr)) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(msgWnd, &pid);
+        if (pid <= 4 || pid == selfPid || procByPid.find(pid) == procByPid.end()) continue;
+        wchar_t clsName[128]{};
+        GetClassNameW(msgWnd, clsName, 127);
+        if (isExplicitTraySinkWindowClass(clsName)) {
+            ectx.bgGuiByPid[pid].hasTraySink = true;
+        }
+    }
 
     struct RunningAppAgg {
         std::string appId;
@@ -758,7 +1092,7 @@ StageLauncherListResult queryStageLauncherWin(
         if (appName.empty()) appName = title;
 
         const std::string canonicalId = !exePath.empty() ? exePath : (appName + "#" + std::to_string(pid));
-        const std::string lowerKey = stageToLowerAscii(canonicalId);
+        const std::string lowerKey = normalizeWinPathSeparatorsLower(canonicalId);
 
         auto& agg = runningByKey[lowerKey];
         if (agg.appId.empty()) {
@@ -858,16 +1192,60 @@ StageLauncherListResult queryStageLauncherWin(
         }
     }
 
+    // Overlay windowless background-running interactive processes (`windowCount == 0`) onto `bgProcByPath` / `bgProcByStem`
+    // so Taskbar/Start-Menu apps closed to tray AND portable tray/hidden-window apps are surfaced with `isRunning = true`.
+    struct BgRunningCandidate {
+        std::string appId;
+        std::string appName;
+        std::wstring exeWide;
+        uint32_t pid = 0;
+        bool hasGuiOrTray = false;
+    };
+    std::unordered_map<std::string, BgRunningCandidate> bgProcByPath;
+    std::unordered_map<std::string, BgRunningCandidate> bgProcByStem;
+    for (const auto& [pid, node] : procByPid) {
+        if (node.subHelperOfParent || node.lowerPath.empty()) continue;
+        if (runningByKey.find(node.lowerPath) != runningByKey.end()) continue;
+
+        const auto guiIt = ectx.bgGuiByPid.find(pid);
+        const bool hasGuiOrTray =
+            guiIt != ectx.bgGuiByPid.end() &&
+            (guiIt->second.hasTraySink || guiIt->second.hasHiddenAppWindow);
+
+        std::string displayAppName = node.appName;
+        if (guiIt != ectx.bgGuiByPid.end() && !guiIt->second.bestHiddenTitle.empty()) {
+            displayAppName = guiIt->second.bestHiddenTitle;
+        }
+
+        BgRunningCandidate cand{};
+        cand.appId = node.exePath;
+        cand.appName = std::move(displayAppName);
+        cand.exeWide = stageUtf8ToWide(node.exePath);
+        cand.pid = pid;
+        cand.hasGuiOrTray = hasGuiOrTray;
+
+        auto existingPath = bgProcByPath.find(node.lowerPath);
+        if (existingPath == bgProcByPath.end() || (!existingPath->second.hasGuiOrTray && hasGuiOrTray)) {
+            bgProcByPath[node.lowerPath] = cand;
+        }
+        if (!node.lowerStem.empty()) {
+            auto existingStem = bgProcByStem.find(node.lowerStem);
+            if (existingStem == bgProcByStem.end() || (!existingStem->second.hasGuiOrTray && hasGuiOrTray)) {
+                bgProcByStem[node.lowerStem] = std::move(cand);
+            }
+        }
+    }
+
     std::set<std::string> emittedAppKeys;
 
-    // 1. Pinned Taskbar items & Start Menu shortcuts matched against running processes
+    // 1. Pinned Taskbar items & Start Menu shortcuts matched against running processes (windowed OR background/tray)
     for (const auto& sc : shortcuts) {
         const bool isUriTarget = (!sc.resolvedTarget.empty() && sc.resolvedTarget.find(L':') != std::wstring::npos && sc.resolvedTarget.find(L'\\') == std::wstring::npos);
         const std::wstring iconSource = (!sc.resolvedTarget.empty() && !isUriTarget) ? sc.resolvedTarget : sc.lnkPath;
         const std::string appId = !sc.resolvedTarget.empty()
             ? stageWideToUtf8(sc.resolvedTarget)
             : stageWideToUtf8(sc.lnkPath);
-        const std::string lowerKey = stageToLowerAscii(appId);
+        const std::string lowerKey = normalizeWinPathSeparatorsLower(appId);
         if (emittedAppKeys.find(lowerKey) != emittedAppKeys.end()) continue;
 
         std::string pyFull, pyInit;
@@ -884,13 +1262,13 @@ StageLauncherListResult queryStageLauncherWin(
         app.pinyinFull = pyFull;
         app.pinyinInitials = pyInit;
 
+        const std::string scStem = stageToLowerAscii(cleanStemName(appId));
         if (auto runIt = runningByKey.find(lowerKey); runIt != runningByKey.end()) {
             app.isRunning = true;
             app.pid = runIt->second.pid;
             app.windowCount = runIt->second.windowCount;
         } else {
-            // Secondary match by stem name (e.g., Squirrel stub `Gemini.exe` vs running `app-1.29.3\Gemini.exe`)
-            const std::string scStem = stageToLowerAscii(cleanStemName(appId));
+            // Secondary match by stem name among windowed apps (e.g., Squirrel stub `Gemini.exe` vs `app-1.29.3\Gemini.exe`)
             for (const auto& [rKey, rVal] : runningByKey) {
                 if (!scStem.empty() && stageToLowerAscii(rVal.appName) == scStem) {
                     app.isRunning = true;
@@ -900,9 +1278,26 @@ StageLauncherListResult queryStageLauncherWin(
                     break;
                 }
             }
+            // Match windowless background/tray processes (`windowCount == 0`)
+            if (!app.isRunning && scStem != "explorer" && scStem != "cmd" && scStem != "powershell" && scStem != "systemsettings") {
+                if (auto bgIt = bgProcByPath.find(lowerKey); bgIt != bgProcByPath.end()) {
+                    app.isRunning = true;
+                    app.pid = bgIt->second.pid;
+                    app.windowCount = 0;
+                    emittedAppKeys.insert(bgIt->first);
+                } else if (!scStem.empty()) {
+                    if (auto bgStemIt = bgProcByStem.find(scStem); bgStemIt != bgProcByStem.end()) {
+                        app.isRunning = true;
+                        app.pid = bgStemIt->second.pid;
+                        app.windowCount = 0;
+                        emittedAppKeys.insert(normalizeWinPathSeparatorsLower(bgStemIt->second.appId));
+                    }
+                }
+            }
         }
 
-        if (knownIcons.find(lowerKey) == knownIcons.end()) {
+        if (knownIcons.find(stageToLowerAscii(appId)) == knownIcons.end() &&
+            knownIcons.find(lowerKey) == knownIcons.end()) {
             app.iconPngBase64 = extractCachedIconPngBase64(iconSource);
         }
 
@@ -911,7 +1306,7 @@ StageLauncherListResult queryStageLauncherWin(
         if (out.apps.size() >= 160) break;
     }
 
-    // 2. Append any running apps that didn't have a Start Menu / Taskbar .lnk
+    // 2. Append any running windowed apps that didn't have a Start Menu / Taskbar .lnk
     for (const auto& [lowerKey, rVal] : runningByKey) {
         if (emittedAppKeys.find(lowerKey) != emittedAppKeys.end()) continue;
         std::string pyFull, pyInit;
@@ -930,12 +1325,47 @@ StageLauncherListResult queryStageLauncherWin(
         app.dockIndex = -1;
         app.pinyinFull = pyFull;
         app.pinyinInitials = pyInit;
-        if (knownIcons.find(lowerKey) == knownIcons.end() && !rVal.exeWide.empty()) {
+        if (knownIcons.find(stageToLowerAscii(rVal.appId)) == knownIcons.end() &&
+            knownIcons.find(lowerKey) == knownIcons.end() &&
+            !rVal.exeWide.empty()) {
             app.iconPngBase64 = extractCachedIconPngBase64(rVal.exeWide);
         }
         emittedAppKeys.insert(lowerKey);
         out.apps.push_back(std::move(app));
         if (out.apps.size() >= 200) break;
+    }
+
+    // 3. Append unindexed / portable background tray & close-to-background GUI apps (`windowCount == 0`)
+    for (const auto& [lowerKey, bgVal] : bgProcByPath) {
+        if (!bgVal.hasGuiOrTray) continue;
+        if (emittedAppKeys.find(lowerKey) != emittedAppKeys.end()) continue;
+        const std::string lowerStem = stageToLowerAscii(cleanStemName(bgVal.appId));
+        if (isUnindexedBackgroundSystemOrHelperExe(lowerKey, lowerStem)) continue;
+
+        std::string pyFull, pyInit;
+        computeStagePinyin(bgVal.appName + " " + lowerStem, pyFull, pyInit);
+        if (!matchesLauncherQuery(lowerQ, bgVal.appName, lowerStem, pyFull, pyInit)) {
+            continue;
+        }
+
+        StageLauncherAppInfo app{};
+        app.appId = bgVal.appId;
+        app.bundleId = bgVal.appId;
+        app.appName = bgVal.appName;
+        app.pid = bgVal.pid;
+        app.isRunning = true;
+        app.windowCount = 0;
+        app.dockIndex = -1;
+        app.pinyinFull = pyFull;
+        app.pinyinInitials = pyInit;
+        if (knownIcons.find(stageToLowerAscii(bgVal.appId)) == knownIcons.end() &&
+            knownIcons.find(lowerKey) == knownIcons.end() &&
+            !bgVal.exeWide.empty()) {
+            app.iconPngBase64 = extractCachedIconPngBase64(bgVal.exeWide);
+        }
+        emittedAppKeys.insert(lowerKey);
+        out.apps.push_back(std::move(app));
+        if (out.apps.size() >= 220) break;
     }
 
     // Sort apps: Pinned Dock items first (by dockIndex), then running apps, then alphabetical

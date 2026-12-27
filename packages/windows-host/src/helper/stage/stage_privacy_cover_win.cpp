@@ -23,7 +23,7 @@ struct PrivacyCoverInternal {
     std::atomic<bool> active{false};
     std::atomic<bool> stopRequested{false};
     std::thread uiThread;
-    DWORD uiThreadId = 0;
+    std::atomic<DWORD> uiThreadId{0};
     std::atomic<bool> threadReady{false};
     uint64_t lastPhysicalEscMs = 0;
 };
@@ -44,8 +44,9 @@ LRESULT CALLBACK privacyKeyboardHookProc(int nCode, WPARAM wParam, LPARAM lParam
                 const uint64_t nowMs = stageMonotonicMs();
                 if (st.lastPhysicalEscMs > 0 && (nowMs - st.lastPhysicalEscMs) <= 480) {
                     st.lastPhysicalEscMs = 0;
-                    if (st.uiThreadId != 0) {
-                        PostThreadMessageW(st.uiThreadId, kWmCoverBreakGlass, 0, 0);
+                    const DWORD tid = st.uiThreadId.load();
+                    if (tid != 0) {
+                        PostThreadMessageW(tid, kWmCoverBreakGlass, 0, 0);
                     }
                 } else {
                     st.lastPhysicalEscMs = nowMs;
@@ -66,8 +67,9 @@ LRESULT CALLBACK coverWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     }
     if (msg == WM_DISPLAYCHANGE) {
         auto& st = coverState();
-        if (st.uiThreadId != 0) {
-            PostThreadMessageW(st.uiThreadId, kWmCoverReconcile, 0, 0);
+        const DWORD tid = st.uiThreadId.load();
+        if (tid != 0) {
+            PostThreadMessageW(tid, kWmCoverReconcile, 0, 0);
         }
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -144,12 +146,13 @@ bool StagePrivacyCoverManagerWin::setEnabled(bool enabled) {
     std::lock_guard<std::mutex> lifeLock(st.lifecycleMu);
     std::lock_guard<std::mutex> lock(st.mu);
     if (st.active.load()) {
-        if (st.uiThreadId != 0) {
-            PostThreadMessageW(st.uiThreadId, kWmCoverReconcile, 0, 0);
+        const DWORD tid = st.uiThreadId.load();
+        if (tid != 0) {
+            PostThreadMessageW(tid, kWmCoverReconcile, 0, 0);
         }
         return true;
     }
-    if (st.uiThread.joinable() && GetCurrentThreadId() != st.uiThreadId) {
+    if (st.uiThread.joinable() && GetCurrentThreadId() != st.uiThreadId.load()) {
         st.uiThread.join();
     }
 
@@ -179,7 +182,7 @@ bool StagePrivacyCoverManagerWin::setEnabled(bool enabled) {
 
         MSG peekMsg{};
         PeekMessageW(&peekMsg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
-        s.uiThreadId = GetCurrentThreadId();
+        s.uiThreadId.store(GetCurrentThreadId());
         s.threadReady.store(true);
 
         MSG msg{};
@@ -205,7 +208,7 @@ bool StagePrivacyCoverManagerWin::setEnabled(bool enabled) {
             if (IsWindow(w)) DestroyWindow(w);
         }
         s.active.store(false);
-        s.uiThreadId = 0;
+        s.uiThreadId.store(0);
 
         if (brokeGlass) {
             StageCoordinatorWin::instance().onLocalPrivacyCoverBroken();
@@ -231,8 +234,9 @@ bool StagePrivacyCoverManagerWin::isActive() const {
 
 void StagePrivacyCoverManagerWin::reconcileMonitors() {
     auto& st = coverState();
-    if (st.active.load() && st.uiThreadId != 0) {
-        PostThreadMessageW(st.uiThreadId, kWmCoverReconcile, 0, 0);
+    const DWORD tid = st.uiThreadId.load();
+    if (st.active.load() && tid != 0) {
+        PostThreadMessageW(tid, kWmCoverReconcile, 0, 0);
     }
 }
 
@@ -244,7 +248,7 @@ void StagePrivacyCoverManagerWin::teardown() {
         std::lock_guard<std::mutex> lock(st.mu);
         st.stopRequested.store(true);
         st.active.store(false);
-        const DWORD tid = st.uiThreadId;
+        const DWORD tid = st.uiThreadId.load();
         if (tid != 0) {
             PostThreadMessageW(tid, kWmCoverStop, 0, 0);
         }
@@ -253,8 +257,12 @@ void StagePrivacyCoverManagerWin::teardown() {
         }
     }
     if (toJoin.joinable()) {
-        for (int i = 0; i < 6 && st.uiThreadId != 0; ++i) {
-            PostThreadMessageW(st.uiThreadId, kWmCoverStop, 0, 0);
+        for (int i = 0; i < 6; ++i) {
+            const DWORD tid = st.uiThreadId.load();
+            if (tid == 0) {
+                break;
+            }
+            PostThreadMessageW(tid, kWmCoverStop, 0, 0);
             Sleep(5);
         }
         toJoin.join();

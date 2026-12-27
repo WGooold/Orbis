@@ -150,15 +150,21 @@ bool isSudoVdaGdiDevice(const wchar_t* gdiDevice) {
     if (!gdiDevice || gdiDevice[0] == L'\0') {
         return false;
     }
-    DISPLAY_DEVICEW dd{};
-    dd.cb = sizeof(dd);
-    if (!EnumDisplayDevicesW(gdiDevice, 0, &dd, 0)) {
-        return false;
+    for (DWORD idx = 0; idx < 64; ++idx) {
+        DISPLAY_DEVICEW dd{};
+        dd.cb = sizeof(dd);
+        if (!EnumDisplayDevicesW(nullptr, idx, &dd, 0)) {
+            break;
+        }
+        if (_wcsicmp(dd.DeviceName, gdiDevice) != 0) {
+            continue;
+        }
+        return std::wcsstr(dd.DeviceString, L"SudoMaker") != nullptr ||
+            std::wcsstr(dd.DeviceString, L"SudoVDA") != nullptr ||
+            std::wcsstr(dd.DeviceID, L"sudovda") != nullptr ||
+            std::wcsstr(dd.DeviceID, L"SUDOVDA") != nullptr;
     }
-    return std::wcsstr(dd.DeviceString, L"SudoMaker") != nullptr ||
-        std::wcsstr(dd.DeviceString, L"SudoVDA") != nullptr ||
-        std::wcsstr(dd.DeviceID, L"sudovda") != nullptr ||
-        std::wcsstr(dd.DeviceID, L"SUDOVDA") != nullptr;
+    return false;
 }
 
 // Selects a real physical monitor's bottom-right vertex `(m*.right, m*.bottom)` that maximizes

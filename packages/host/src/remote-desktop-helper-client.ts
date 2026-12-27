@@ -1092,6 +1092,8 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
   #nextRpcId = 1;
   #inFlightRpcCount = 0;
   #streamActive = false;
+  #stageActive = false;
+  #stageConfigureSeq = 0;
   #notificationsActive = false;
   #idleTimer: ReturnType<typeof setTimeout> | undefined;
   #stoppingPromise: Promise<void> | undefined;
@@ -1545,19 +1547,29 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
   }
 
   async stageConfigure(params: DesktopHelperStageConfigureParams): Promise<DesktopHelperStageConfigureResult> {
-    const raw = await this.#call(
-      "stage.configure",
-      {
-        stageMode: params.stageMode,
-        ...(params.viewportPoints !== undefined ? { viewportPoints: params.viewportPoints } : {}),
-        ...(params.targetWindowId !== undefined ? { targetWindowId: params.targetWindowId } : {}),
-        ...(params.targetPid !== undefined ? { pid: params.targetPid, targetPid: params.targetPid } : {}),
-        ...(params.displayId !== undefined ? { displayId: params.displayId } : {}),
-        ...(params.privacyCover !== undefined ? { privacyCover: params.privacyCover } : {}),
-        ...(params.targetFps !== undefined ? { targetFps: params.targetFps } : {}),
-      },
-      Math.max(this.#rpcTimeoutMs, 25_000),
-    );
+    const configureSeq = ++this.#stageConfigureSeq;
+    let raw: unknown;
+    try {
+      raw = await this.#call(
+        "stage.configure",
+        {
+          stageMode: params.stageMode,
+          ...(params.viewportPoints !== undefined ? { viewportPoints: params.viewportPoints } : {}),
+          ...(params.targetWindowId !== undefined ? { targetWindowId: params.targetWindowId } : {}),
+          ...(params.targetPid !== undefined ? { pid: params.targetPid, targetPid: params.targetPid } : {}),
+          ...(params.displayId !== undefined ? { displayId: params.displayId } : {}),
+          ...(params.privacyCover !== undefined ? { privacyCover: params.privacyCover } : {}),
+          ...(params.targetFps !== undefined ? { targetFps: params.targetFps } : {}),
+        },
+        Math.max(this.#rpcTimeoutMs, 25_000),
+      );
+    } catch (err) {
+      if (configureSeq === this.#stageConfigureSeq && params.stageMode === "desktop") {
+        this.#stageActive = false;
+        this.#refreshIdleTimer();
+      }
+      throw err;
+    }
     const obj = isRecord(raw) ? raw : {};
     const mode: RemoteDesktopStageMode =
       obj.mode === "stage" || obj.stageMode === "stage"
@@ -1599,8 +1611,17 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
     const shownArea = parseStageRect(obj.shownArea);
     const originalFrame = parseStageRect(obj.originalFrame);
     const restoredWindowIds = parseStageRestoredWindowIds(obj.restoredWindowIds);
+    const ok = obj.ok !== false;
+    if (configureSeq === this.#stageConfigureSeq) {
+      this.#stageActive = ok && mode === "stage";
+      if (this.#stageActive) {
+        this.#clearIdleTimer();
+      } else {
+        this.#refreshIdleTimer();
+      }
+    }
     return {
-      ok: obj.ok !== false,
+      ok,
       mode,
       backend,
       ...(displayId !== undefined ? { displayId } : {}),
@@ -1796,7 +1817,9 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
 
   async stop(): Promise<void> {
     this.#clearIdleTimer();
+    this.#stageConfigureSeq += 1;
     this.#streamActive = false;
+    this.#stageActive = false;
     this.#notificationsActive = false;
     if (this.#stoppingPromise) return this.#stoppingPromise;
     const child = this.#child;
@@ -1974,6 +1997,11 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
     if (parsed.event === "stage.event") {
       const stageEvent = parseStageEvent(parsed);
       if (stageEvent) {
+        if (stageEvent.eventKind === "recalled_to_desktop") {
+          this.#stageConfigureSeq += 1;
+          this.#stageActive = false;
+          this.#refreshIdleTimer();
+        }
         this.#callbacks.onStageEvent?.(stageEvent);
       }
       return;
@@ -2027,12 +2055,15 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
     this.#clearIdleTimer();
     this.#parser.reset();
     const wasStreaming = this.#streamActive;
+    const wasStaged = this.#stageActive;
     const wasWatchingNotifications = this.#notificationsActive;
     const hadPending = this.#pending.size > 0;
+    this.#stageConfigureSeq += 1;
     this.#streamActive = false;
+    this.#stageActive = false;
     this.#notificationsActive = false;
     this.#rejectAllPending(new Error(reason));
-    if (wasStreaming || wasWatchingNotifications || hadPending || forceNotifyExit) {
+    if (wasStreaming || wasStaged || wasWatchingNotifications || hadPending || forceNotifyExit) {
       this.#callbacks.onUnexpectedExit?.(reason);
     }
   }
@@ -2120,10 +2151,23 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
 
   #refreshIdleTimer(): void {
     this.#clearIdleTimer();
-    if (!this.#child || this.#streamActive || this.#notificationsActive || this.#inFlightRpcCount > 0) return;
+    if (
+      !this.#child ||
+      this.#streamActive ||
+      this.#stageActive ||
+      this.#notificationsActive ||
+      this.#inFlightRpcCount > 0
+    ) {
+      return;
+    }
     this.#idleTimer = setTimeout(() => {
       this.#idleTimer = undefined;
-      if (!this.#streamActive && !this.#notificationsActive && this.#inFlightRpcCount === 0) {
+      if (
+        !this.#streamActive &&
+        !this.#stageActive &&
+        !this.#notificationsActive &&
+        this.#inFlightRpcCount === 0
+      ) {
         void this.stop();
       }
     }, this.#idleTimeoutMs);

@@ -2,11 +2,13 @@
 
 #include <dwmapi.h>
 #include <shellscalingapi.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <unordered_map>
 
@@ -72,8 +74,12 @@ struct CoordinatorState {
     uint64_t lastRemoteLaunchMs = 0;
     uint64_t suppressObserverAdoptUntilMs = 0;
     std::string pendingLaunchStemLower;
+    std::string pendingLaunchExeStemLower;
+    uint32_t pendingLaunchPid = 0;
 
     std::unordered_map<uintptr_t, SavedWinPlacementRecord> savedPlacements;
+    std::unordered_map<uintptr_t, uint64_t> evictedAdoptCooldownUntilMs;
+    std::unordered_map<uintptr_t, uint64_t> recentlyShownUntilMs;
 };
 
 struct PendingSubsystemSync {
@@ -133,20 +139,97 @@ std::timed_mutex& stageLifecycleMutex() {
     return m;
 }
 
-std::unique_lock<std::timed_mutex> acquireObserverLifecycleLock() {
-    std::unique_lock<std::timed_mutex> lk(stageLifecycleMutex(), std::defer_lock);
-    if (gObserverStopPending.load(std::memory_order_acquire) != 0) {
-        return lk;
+std::atomic<DWORD> gLifecycleOwnerTid{0};
+thread_local uint32_t tLifecycleHoldDepth = 0;
+
+class StageLifecycleLockGuard {
+public:
+    StageLifecycleLockGuard() : lk_(stageLifecycleMutex(), std::defer_lock) {
+        const DWORD selfTid = GetCurrentThreadId();
+        if (tLifecycleHoldDepth > 0 ||
+            gLifecycleOwnerTid.load(std::memory_order_acquire) == selfTid) {
+            ++tLifecycleHoldDepth;
+            ownsLevel_ = true;
+            ownsUnderlying_ = false;
+            return;
+        }
+        lk_.lock();
+        gLifecycleOwnerTid.store(selfTid, std::memory_order_release);
+        tLifecycleHoldDepth = 1;
+        ownsLevel_ = true;
+        ownsUnderlying_ = true;
     }
-    while (!lk.try_lock_for(std::chrono::milliseconds(8))) {
+
+    struct ObserverTryTag {};
+    explicit StageLifecycleLockGuard(ObserverTryTag)
+        : lk_(stageLifecycleMutex(), std::defer_lock) {
+        const DWORD selfTid = GetCurrentThreadId();
+        // Re-entrant observer call on the thread already holding `stageLifecycleMutex()`:
+        // never call `try_lock_for` on non-recursive `std::timed_mutex` (C++ UB & winpthreads self-deadlock).
+        if (tLifecycleHoldDepth > 0 ||
+            gLifecycleOwnerTid.load(std::memory_order_acquire) == selfTid) {
+            return;
+        }
         if (gObserverStopPending.load(std::memory_order_acquire) != 0) {
-            return lk;
+            return;
+        }
+        for (int slice = 0; slice < 150; ++slice) {
+            if (lk_.try_lock_for(std::chrono::milliseconds(8))) {
+                break;
+            }
+            if (gObserverStopPending.load(std::memory_order_acquire) != 0) {
+                return;
+            }
+        }
+        if (!lk_.owns_lock()) {
+            return;
+        }
+        if (gObserverStopPending.load(std::memory_order_acquire) != 0) {
+            lk_.unlock();
+            return;
+        }
+        gLifecycleOwnerTid.store(selfTid, std::memory_order_release);
+        tLifecycleHoldDepth = 1;
+        ownsLevel_ = true;
+        ownsUnderlying_ = true;
+    }
+
+    StageLifecycleLockGuard(const StageLifecycleLockGuard&) = delete;
+    StageLifecycleLockGuard& operator=(const StageLifecycleLockGuard&) = delete;
+
+    StageLifecycleLockGuard(StageLifecycleLockGuard&& other) noexcept
+        : lk_(std::move(other.lk_)),
+          ownsLevel_(other.ownsLevel_),
+          ownsUnderlying_(other.ownsUnderlying_) {
+        other.ownsLevel_ = false;
+        other.ownsUnderlying_ = false;
+    }
+
+    ~StageLifecycleLockGuard() {
+        if (!ownsLevel_) {
+            return;
+        }
+        if (tLifecycleHoldDepth > 0) {
+            --tLifecycleHoldDepth;
+        }
+        if (ownsUnderlying_) {
+            gLifecycleOwnerTid.store(0, std::memory_order_release);
+            lk_.unlock();
         }
     }
-    if (gObserverStopPending.load(std::memory_order_acquire) != 0) {
-        lk.unlock();
+
+    bool owns_lock() const noexcept {
+        return ownsLevel_;
     }
-    return lk;
+
+private:
+    std::unique_lock<std::timed_mutex> lk_;
+    bool ownsLevel_ = false;
+    bool ownsUnderlying_ = false;
+};
+
+StageLifecycleLockGuard acquireObserverLifecycleLock() {
+    return StageLifecycleLockGuard(StageLifecycleLockGuard::ObserverTryTag{});
 }
 
 CoordinatorState& coordState() {
@@ -154,15 +237,104 @@ CoordinatorState& coordState() {
     return *s;
 }
 
+bool isSingleWindowQueueResponsive(HWND hwnd, UINT timeoutMs) {
+    if (!hwnd || !IsWindow(hwnd) || IsHungAppWindow(hwnd)) {
+        return false;
+    }
+    const DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
+    if (tid == 0) {
+        return false;
+    }
+    if (tid == GetCurrentThreadId()) {
+        return true;
+    }
+    DWORD_PTR dummy = 0;
+    return SendMessageTimeoutW(
+               hwnd,
+               WM_NULL,
+               0,
+               0,
+               SMTO_ABORTIFHUNG | SMTO_BLOCK,
+               timeoutMs,
+               &dummy) != 0;
+}
+
+bool isWindowQueueResponsiveForSyncCall(HWND hwnd, UINT timeoutMs = 90) {
+    if (!isSingleWindowQueueResponsive(hwnd, timeoutMs)) {
+        return false;
+    }
+    if (HWND popup = GetWindow(hwnd, GW_ENABLEDPOPUP); popup && popup != hwnd && IsWindow(popup)) {
+        if (!isSingleWindowQueueResponsive(popup, std::min<UINT>(timeoutMs, 60))) {
+            return false;
+        }
+    }
+    if (HWND owner = GetWindow(hwnd, GW_OWNER); owner && owner != hwnd && IsWindow(owner)) {
+        if (!isSingleWindowQueueResponsive(owner, std::min<UINT>(timeoutMs, 60))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::wstring readWindowTitleNonBlocking(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) {
+        return {};
+    }
+    using InternalGetWindowTextFn = int(WINAPI*)(HWND, LPWSTR, int);
+    static const InternalGetWindowTextFn sInternalGetText = []() -> InternalGetWindowTextFn {
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        if (!u32) {
+            return nullptr;
+        }
+        return reinterpret_cast<InternalGetWindowTextFn>(
+            reinterpret_cast<void*>(GetProcAddress(u32, "InternalGetWindowText")));
+    }();
+    wchar_t buf[256]{};
+    if (sInternalGetText) {
+        const int n = sInternalGetText(hwnd, buf, 255);
+        if (n > 0) {
+            return std::wstring(buf, static_cast<size_t>(n));
+        }
+    }
+    DWORD_PTR len = 0;
+    if (SendMessageTimeoutW(
+            hwnd,
+            WM_GETTEXT,
+            255,
+            reinterpret_cast<LPARAM>(buf),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            40,
+            &len) != 0 &&
+        len > 0) {
+        return std::wstring(buf, std::min<size_t>(static_cast<size_t>(len), 255));
+    }
+    return {};
+}
+
 void unlockForegroundAndActivate(HWND hwnd) {
-    if (!hwnd || !IsWindow(hwnd)) return;
+    if (!hwnd || !IsWindow(hwnd) || IsHungAppWindow(hwnd)) {
+        return;
+    }
     if (!IsWindowEnabled(hwnd)) {
         if (HWND popup = GetWindow(hwnd, GW_ENABLEDPOPUP); popup && IsWindow(popup) && popup != hwnd) {
             hwnd = popup;
         }
     }
     HWND fg = GetForegroundWindow();
-    if (fg == hwnd) return;
+    if (fg == hwnd) {
+        return;
+    }
+    if (!isWindowQueueResponsiveForSyncCall(hwnd, 90)) {
+        SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
+        return;
+    }
 
     // Ensure the calling worker thread (`inputWorker_` / CLI thread) has a Win32 GUI message queue;
     // otherwise `AttachThreadInput` unconditionally fails with FALSE in win32k!
@@ -170,16 +342,23 @@ void unlockForegroundAndActivate(HWND hwnd) {
     PeekMessageW(&dummyMsg, nullptr, 0, 0, PM_NOREMOVE);
 
     AllowSetForegroundWindow(ASFW_ANY);
-    BringWindowToTop(hwnd);
+    SetWindowPos(
+        hwnd,
+        HWND_TOP,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
     SetForegroundWindow(hwnd);
 
     if (GetForegroundWindow() != hwnd) {
         fg = GetForegroundWindow();
         const DWORD curTid = GetCurrentThreadId();
-        const DWORD fgTid = (fg && IsWindow(fg) && !IsHungAppWindow(fg))
+        const DWORD fgTid = (fg && isWindowQueueResponsiveForSyncCall(fg, 60))
             ? GetWindowThreadProcessId(fg, nullptr)
             : 0;
-        const DWORD targetTid = !IsHungAppWindow(hwnd)
+        const DWORD targetTid = isWindowQueueResponsiveForSyncCall(hwnd, 60)
             ? GetWindowThreadProcessId(hwnd, nullptr)
             : 0;
         const bool attachedFg = (fgTid != 0 && fgTid != curTid) &&
@@ -187,11 +366,22 @@ void unlockForegroundAndActivate(HWND hwnd) {
         const bool attachedTarget = (targetTid != 0 && targetTid != curTid && targetTid != fgTid) &&
             (AttachThreadInput(curTid, targetTid, TRUE) != FALSE);
         SystemParametersInfoW(SPI_SETFOREGROUNDLOCKTIMEOUT, 0, nullptr, 0);
-        BringWindowToTop(hwnd);
+        SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
         SetForegroundWindow(hwnd);
         SetActiveWindow(hwnd);
-        if (attachedTarget) AttachThreadInput(curTid, targetTid, FALSE);
-        if (attachedFg) AttachThreadInput(curTid, fgTid, FALSE);
+        if (attachedTarget) {
+            AttachThreadInput(curTid, targetTid, FALSE);
+        }
+        if (attachedFg) {
+            AttachThreadInput(curTid, fgTid, FALSE);
+        }
     }
 
     // Fallback when current foreground window on physical DISPLAY1 is elevated (UIPI blocks AttachThreadInput):
@@ -202,7 +392,14 @@ void unlockForegroundAndActivate(HWND hwnd) {
         altDown.ki.wVk = VK_MENU;
         SendInput(1, &altDown, sizeof(INPUT));
 
-        BringWindowToTop(hwnd);
+        SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
         SetForegroundWindow(hwnd);
 
         INPUT releaseSeq[3]{};
@@ -228,20 +425,28 @@ bool isWindowResizableOrMaximizable(HWND hwnd) {
 }
 
 void raiseWindowToTopOfBand(HWND hwnd) {
-    if (!hwnd || !IsWindow(hwnd)) return;
+    if (!hwnd || !IsWindow(hwnd)) {
+        return;
+    }
+    constexpr UINT kFlags =
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
     const bool wasTopmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, kFlags);
     if (!wasTopmost) {
-        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, kFlags);
     }
 }
 
 void pushWindowToBottom(HWND hwnd) {
-    if (!hwnd || !IsWindow(hwnd)) return;
-    if ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
-        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (!hwnd || !IsWindow(hwnd)) {
+        return;
     }
-    SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    constexpr UINT kFlags =
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
+    if ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, kFlags);
+    }
+    SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, kFlags);
 }
 
 void pushOtherStagedWindowsToBottomList(
@@ -490,8 +695,12 @@ void restoreHiddenSavedPlacementQuietly(const SavedWinPlacementRecord& rec) {
     ScopedInternalRestoreGuard restoreGuard;
     const int targetW = std::max(120, rec.rawRect.width);
     const int targetH = std::max(80, rec.rawRect.height);
-    constexpr UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW;
+    const bool syncOk = isWindowQueueResponsiveForSyncCall(rec.hwnd, 80);
+    const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW | (syncOk ? 0U : SWP_ASYNCWINDOWPOS);
     SetWindowPos(rec.hwnd, nullptr, rec.rawRect.x, rec.rawRect.y, targetW, targetH, flags);
+    if (!syncOk) {
+        return;
+    }
     // Second pass after crossing from high-DPI virtual Stage monitor back to physical PC monitor
     // in case synchronous `WM_DPICHANGED` rescaled the window dimensions during Pass 1.
     const StageRect afterPass1 = getWindowRawRectPhys(rec.hwnd);
@@ -507,9 +716,32 @@ void restoreHiddenSavedPlacementQuietly(const SavedWinPlacementRecord& rec) {
 // Positions `hwnd` so its *visible* DWM frame (`DWMWA_EXTENDED_FRAME_BOUNDS`) lands pixel-exact
 // on `targetVis` — compensating out Windows 10/11's ~7px invisible resize shadow borders!
 void placeWindowExactVisiblePhys(HWND hwnd, const StageRect& targetVis, bool activate) {
-    if (!hwnd || !IsWindow(hwnd) || !targetVis.valid()) return;
+    if (!hwnd || !IsWindow(hwnd) || !targetVis.valid()) {
+        return;
+    }
+    const bool syncOk = isWindowQueueResponsiveForSyncCall(hwnd, 90);
     if (IsIconic(hwnd) || IsZoomed(hwnd)) {
-        ShowWindow(hwnd, SW_RESTORE);
+        if (!syncOk) {
+            ShowWindowAsync(hwnd, activate ? SW_RESTORE : SW_SHOWNOACTIVATE);
+        } else {
+            if (!activate) {
+                WINDOWPLACEMENT wp{};
+                wp.length = sizeof(WINDOWPLACEMENT);
+                GetWindowPlacement(hwnd, &wp);
+                wp.flags &= ~WPF_RESTORETOMAXIMIZED;
+                wp.showCmd = SW_SHOWNOACTIVATE;
+                wp.rcNormalPosition = RECT{
+                    targetVis.x,
+                    targetVis.y,
+                    targetVis.x + std::max(120, targetVis.width),
+                    targetVis.y + std::max(80, targetVis.height),
+                };
+                SetWindowPlacement(hwnd, &wp);
+            }
+            if (IsIconic(hwnd) || IsZoomed(hwnd)) {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+        }
     }
 
     const StageRect rawBefore = getWindowRawRectPhys(hwnd);
@@ -527,6 +759,7 @@ void placeWindowExactVisiblePhys(HWND hwnd, const StageRect& targetVis, bool act
     const int rawY = targetVis.y - padTop;
     const int rawW = std::max(64, targetVis.width + padLeft + padRight);
     const int rawH = std::max(48, targetVis.height + padTop + padBottom);
+    const UINT asyncFlag = syncOk ? 0U : SWP_ASYNCWINDOWPOS;
 
     SetWindowPos(
         hwnd,
@@ -535,7 +768,10 @@ void placeWindowExactVisiblePhys(HWND hwnd, const StageRect& targetVis, bool act
         rawY,
         rawW,
         rawH,
-        SWP_SHOWWINDOW | (activate ? 0 : SWP_NOACTIVATE));
+        SWP_SHOWWINDOW | asyncFlag | (activate ? 0 : SWP_NOACTIVATE));
+    if (!syncOk) {
+        return;
+    }
 
     // Single refinement pass in case Per-Monitor DPI scaling changed the invisible border thickness
     // after crossing onto the high-DPI virtual display!
@@ -624,6 +860,7 @@ StageRect sanitizeOriginalPhysicalRect(const StageRect& cand) {
 
 SavedWinPlacementRecord recordBeforeStagedLocked(CoordinatorState& st, HWND hwnd) {
     const uintptr_t key = reinterpret_cast<uintptr_t>(hwnd);
+    st.evictedAdoptCooldownUntilMs.erase(key);
     if (auto it = st.savedPlacements.find(key); it != st.savedPlacements.end()) {
         return it->second;
     }
@@ -683,6 +920,61 @@ void restoreSavedWindowRecord(
     const bool prevFgWasPhysical =
         prevFgMon != nullptr &&
         !StageDisplayManagerWin::instance().isOurVirtualMonitor(prevFgMon);
+    const bool syncOk = isWindowQueueResponsiveForSyncCall(rec.hwnd, 90);
+
+    if (!syncOk) {
+        const HWND zOrderAfter = rec.wasTopmost ? HWND_TOPMOST : nullptr;
+        const UINT asyncFlags =
+            (rec.wasTopmost ? 0U : SWP_NOZORDER) |
+            SWP_NOACTIVATE |
+            SWP_ASYNCWINDOWPOS |
+            (restoreMin ? 0U : SWP_SHOWWINDOW);
+        if (restoreMin) {
+            ShowWindowAsync(rec.hwnd, SW_SHOWMINNOACTIVE);
+        } else if (IsZoomed(rec.hwnd) || IsIconic(rec.hwnd)) {
+            ShowWindowAsync(rec.hwnd, SW_SHOWNOACTIVATE);
+        }
+        SetWindowPos(
+            rec.hwnd,
+            zOrderAfter,
+            targetFrame.x,
+            targetFrame.y,
+            targetW,
+            targetH,
+            asyncFlags);
+        if (restoreMax && !restoreMin) {
+            ShowWindowAsync(rec.hwnd, SW_SHOWMAXIMIZED);
+        }
+        if (prevFgWasPhysical && prevFg != rec.hwnd && IsWindow(prevFg) && GetForegroundWindow() != prevFg) {
+            unlockForegroundAndActivate(prevFg);
+        }
+        return;
+    }
+
+    if (restoreMin) {
+        WINDOWPLACEMENT wp{};
+        wp.length = sizeof(WINDOWPLACEMENT);
+        if (!GetWindowPlacement(rec.hwnd, &wp)) {
+            wp = rec.hadPlacement ? rec.placement : WINDOWPLACEMENT{};
+            wp.length = sizeof(WINDOWPLACEMENT);
+        }
+        wp.flags = restoreMax ? WPF_RESTORETOMAXIMIZED : 0;
+        wp.showCmd = SW_SHOWMINNOACTIVE;
+        wp.rcNormalPosition = RECT{
+            targetFrame.x,
+            targetFrame.y,
+            targetFrame.x + targetW,
+            targetFrame.y + targetH,
+        };
+        SetWindowPlacement(rec.hwnd, &wp);
+        if (!IsIconic(rec.hwnd)) {
+            ShowWindow(rec.hwnd, SW_SHOWMINNOACTIVE);
+        }
+        if (prevFgWasPhysical && prevFg != rec.hwnd && IsWindow(prevFg) && GetForegroundWindow() != prevFg) {
+            unlockForegroundAndActivate(prevFg);
+        }
+        return;
+    }
 
     if (IsZoomed(rec.hwnd) || IsIconic(rec.hwnd)) {
         WINDOWPLACEMENT wp{};
@@ -691,6 +983,7 @@ void restoreSavedWindowRecord(
             wp = rec.hadPlacement ? rec.placement : WINDOWPLACEMENT{};
             wp.length = sizeof(WINDOWPLACEMENT);
         }
+        wp.flags &= ~WPF_RESTORETOMAXIMIZED;
         wp.showCmd = SW_SHOWNOACTIVATE;
         wp.rcNormalPosition = RECT{
             targetFrame.x,
@@ -753,6 +1046,15 @@ void restoreSavedWindowRecord(
 // `secondaryHwnd`, or modal ancestors in `modalParentStack`) so they return immediately to the
 // user's physical PC monitor instead of staying hidden on the virtual Stage display.
 std::vector<SavedWinPlacementRecord> detachNonActiveStagedWindowsLocked(CoordinatorState& st) {
+    const uint64_t nowMs = stageMonotonicMs();
+    for (auto coolIt = st.evictedAdoptCooldownUntilMs.begin();
+         coolIt != st.evictedAdoptCooldownUntilMs.end();) {
+        if (coolIt->second <= nowMs) {
+            coolIt = st.evictedAdoptCooldownUntilMs.erase(coolIt);
+        } else {
+            ++coolIt;
+        }
+    }
     std::vector<SavedWinPlacementRecord> evicted;
     for (auto it = st.savedPlacements.begin(); it != st.savedPlacements.end();) {
         HWND w = it->second.hwnd;
@@ -768,6 +1070,7 @@ std::vector<SavedWinPlacementRecord> detachNonActiveStagedWindowsLocked(Coordina
         if (keepOnStage) {
             ++it;
         } else {
+            st.evictedAdoptCooldownUntilMs[it->first] = nowMs + 1500;
             evicted.push_back(it->second);
             it = st.savedPlacements.erase(it);
         }
@@ -782,6 +1085,7 @@ std::vector<std::string> restoreEvictedWindowsNow(
     if (evicted.empty()) {
         return ids;
     }
+    ScopedInternalRestoreGuard restoreGuard;
     HWND fgBefore = GetForegroundWindow();
     const HMONITOR fgBeforeMon = (fgBefore && IsWindow(fgBefore))
         ? MonitorFromWindow(fgBefore, MONITOR_DEFAULTTONULL)
@@ -887,6 +1191,29 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
         return work;
     }
 
+    HWND prevFg = GetForegroundWindow();
+    const HMONITOR prevFgMon = (prevFg && IsWindow(prevFg))
+        ? MonitorFromWindow(prevFg, MONITOR_DEFAULTTONULL)
+        : nullptr;
+    const bool preservePhysicalForeground =
+        prevFg != nullptr &&
+        prevFg != snap.primaryHwnd &&
+        prevFg != snap.secondaryHwnd &&
+        prevFgMon != nullptr &&
+        prevFgMon != snap.display.hMonitor &&
+        !StageDisplayManagerWin::instance().isOurVirtualMonitor(prevFgMon);
+    const bool allowActivateStage = !preservePhysicalForeground;
+    const bool primarySyncOk = isWindowQueueResponsiveForSyncCall(snap.primaryHwnd, 90);
+    const UINT swpNoActivateFlag =
+        (allowActivateStage ? 0U : SWP_NOACTIVATE) |
+        (primarySyncOk ? 0U : SWP_ASYNCWINDOWPOS);
+
+    auto restorePhysicalFgIfNeeded = [&]() {
+        if (preservePhysicalForeground && prevFg && IsWindow(prevFg) && GetForegroundWindow() != prevFg) {
+            unlockForegroundAndActivate(prevFg);
+        }
+    };
+
     // Vertical Snap Split mode: two windows stacked seamlessly edge-to-edge on the virtual display!
     if (snap.secondaryHwnd && IsWindow(snap.secondaryHwnd) && snap.secondaryHwnd != snap.primaryHwnd) {
         pushOtherStagedWindowsToBottomList(snap.stagedWindows, snap.display.hMonitor, snap.primaryHwnd, snap.secondaryHwnd);
@@ -902,7 +1229,11 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
         raiseWindowToTopOfBand(snap.secondaryHwnd);
         placeWindowExactVisiblePhys(snap.primaryHwnd, topTarget, false);
         raiseWindowToTopOfBand(snap.primaryHwnd);
-        unlockForegroundAndActivate(snap.primaryHwnd);
+        if (allowActivateStage) {
+            unlockForegroundAndActivate(snap.primaryHwnd);
+        } else {
+            restorePhysicalFgIfNeeded();
+        }
 
         snap.physShownArea = StageRect{work.x, work.y, work.width & ~1, work.height & ~1};
         return snap.physShownArea;
@@ -922,9 +1253,14 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
                 std::abs(curVis.height - workNow.height) <= 4) {
                 if (!isActivePopupOfPrimaryOnMonitor(GetForegroundWindow(), snap.primaryHwnd, snap.primaryPid, snap.display.hMonitor)) {
                     raiseWindowToTopOfBand(snap.primaryHwnd);
-                    unlockForegroundAndActivate(snap.primaryHwnd);
+                    if (allowActivateStage) {
+                        unlockForegroundAndActivate(snap.primaryHwnd);
+                    }
                 }
-                RedrawWindow(snap.primaryHwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+                restorePhysicalFgIfNeeded();
+                if (primarySyncOk) {
+                    RedrawWindow(snap.primaryHwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+                }
                 snap.lastLaidOutPrimaryHwnd = snap.primaryHwnd;
                 snap.lastLaidOutWork = workNow;
                 snap.lastAchievedPrimaryVis = curVis;
@@ -934,7 +1270,7 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
         }
 
         pushOtherStagedWindowsToBottomList(snap.stagedWindows, snap.display.hMonitor, snap.primaryHwnd);
-        placeWindowExactVisiblePhys(snap.primaryHwnd, workNow, true);
+        placeWindowExactVisiblePhys(snap.primaryHwnd, workNow, allowActivateStage);
         StageRect vis = getWindowVisibleBoundsPhys(snap.primaryHwnd);
 
         // Self-healing DPI step-down: if an Electron/Qt window (such as NTQQ) clamped its width or height larger
@@ -956,7 +1292,7 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
                         snap.display,
                         dispErr)) {
                     workNow = snap.display.physicalMonitorRect();
-                    placeWindowExactVisiblePhys(snap.primaryHwnd, workNow, true);
+                    placeWindowExactVisiblePhys(snap.primaryHwnd, workNow, allowActivateStage);
                     vis = getWindowVisibleBoundsPhys(snap.primaryHwnd);
                 }
             }
@@ -972,7 +1308,9 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
         const bool minTrackFitsWork =
             minTrack.x <= workNow.width + 2 && minTrack.y <= workNow.height + 2;
 
-        if (!snap.primaryIsModalDialog &&
+        if (primarySyncOk &&
+            allowActivateStage &&
+            !snap.primaryIsModalDialog &&
             minTrackFitsWork &&
             vis.valid() &&
             vis.width <= workNow.width + 4 && vis.height <= workNow.height + 4 &&
@@ -987,7 +1325,7 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
                 vis = maxVis;
             } else {
                 ShowWindow(snap.primaryHwnd, SW_RESTORE);
-                placeWindowExactVisiblePhys(snap.primaryHwnd, workNow, true);
+                placeWindowExactVisiblePhys(snap.primaryHwnd, workNow, allowActivateStage);
                 vis = getWindowVisibleBoundsPhys(snap.primaryHwnd);
             }
         }
@@ -1009,15 +1347,18 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
                     targetVisY - padT,
                     rawCur.width,
                     rawCur.height,
-                    SWP_NOSIZE | SWP_SHOWWINDOW);
+                    SWP_NOSIZE | SWP_SHOWWINDOW | swpNoActivateFlag);
                 vis = getWindowVisibleBoundsPhys(snap.primaryHwnd);
             }
         }
 
         if (!isActivePopupOfPrimaryOnMonitor(GetForegroundWindow(), snap.primaryHwnd, snap.primaryPid, snap.display.hMonitor)) {
             raiseWindowToTopOfBand(snap.primaryHwnd);
-            unlockForegroundAndActivate(snap.primaryHwnd);
+            if (allowActivateStage) {
+                unlockForegroundAndActivate(snap.primaryHwnd);
+            }
         }
+        restorePhysicalFgIfNeeded();
 
         snap.lastLaidOutPrimaryHwnd = snap.primaryHwnd;
         snap.lastLaidOutWork = workNow;
@@ -1042,12 +1383,33 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
     // 2. Fixed-size dialog / non-resizable window -> center on virtual display and crop `sourceRect` tightly!
     pushOtherStagedWindowsToBottomList(snap.stagedWindows, snap.display.hMonitor, snap.primaryHwnd);
     if (IsIconic(snap.primaryHwnd)) {
-        ShowWindow(snap.primaryHwnd, SW_RESTORE);
+        if (!primarySyncOk) {
+            ShowWindowAsync(snap.primaryHwnd, allowActivateStage ? SW_RESTORE : SW_SHOWNOACTIVATE);
+        } else {
+            if (!allowActivateStage) {
+                WINDOWPLACEMENT wp{};
+                wp.length = sizeof(WINDOWPLACEMENT);
+                GetWindowPlacement(snap.primaryHwnd, &wp);
+                wp.flags &= ~WPF_RESTORETOMAXIMIZED;
+                wp.showCmd = SW_SHOWNOACTIVATE;
+                SetWindowPlacement(snap.primaryHwnd, &wp);
+            }
+            if (IsIconic(snap.primaryHwnd)) {
+                ShowWindow(snap.primaryHwnd, SW_RESTORE);
+            }
+        }
     }
     const StageRect raw = getWindowRawRectPhys(snap.primaryHwnd);
     const int cx = work.x + std::max(0, (work.width - raw.width) / 2);
     const int cy = work.y + std::max(0, (work.height - raw.height) / 2);
-    SetWindowPos(snap.primaryHwnd, HWND_TOP, cx, cy, raw.width, raw.height, SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetWindowPos(
+        snap.primaryHwnd,
+        HWND_TOP,
+        cx,
+        cy,
+        raw.width,
+        raw.height,
+        SWP_NOSIZE | SWP_SHOWWINDOW | swpNoActivateFlag);
 
     const StageRect rawAfter = getWindowRawRectPhys(snap.primaryHwnd);
     const StageRect visAfterMove = getWindowVisibleBoundsPhys(snap.primaryHwnd);
@@ -1063,12 +1425,15 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
             targetVisY - padT,
             rawAfter.width,
             rawAfter.height,
-            SWP_NOSIZE | SWP_SHOWWINDOW);
+            SWP_NOSIZE | SWP_SHOWWINDOW | swpNoActivateFlag);
     }
     if (!isActivePopupOfPrimaryOnMonitor(GetForegroundWindow(), snap.primaryHwnd, snap.primaryPid, snap.display.hMonitor)) {
         raiseWindowToTopOfBand(snap.primaryHwnd);
-        unlockForegroundAndActivate(snap.primaryHwnd);
+        if (allowActivateStage) {
+            unlockForegroundAndActivate(snap.primaryHwnd);
+        }
     }
+    restorePhysicalFgIfNeeded();
 
     StageRect vis = getWindowVisibleBoundsPhys(snap.primaryHwnd);
     const StageRect mon = snap.display.physicalMonitorRect();
@@ -1215,6 +1580,8 @@ PendingTeardownWork detachTeardownStateLocked(CoordinatorState& st) {
         work.records.push_back(rec);
     }
     st.savedPlacements.clear();
+    st.evictedAdoptCooldownUntilMs.clear();
+    st.recentlyShownUntilMs.clear();
 
     st.active = false;
     st.privacyCoverActive = false;
@@ -1236,12 +1603,15 @@ PendingTeardownWork detachTeardownStateLocked(CoordinatorState& st) {
     st.suppressObserverAdoptUntilMs = 0;
     st.sessionMinLogicalWidth = 0;
     st.pendingLaunchStemLower.clear();
+    st.pendingLaunchExeStemLower.clear();
+    st.pendingLaunchPid = 0;
     st.physShownArea = StageRect{};
     st.display = StageDisplaySnapshot{};
     return work;
 }
 
 void executeTeardownUnlocked(const PendingTeardownWork& work) {
+    ScopedInternalRestoreGuard restoreGuard;
     ScopedObserverStopSignal stopSignal;
     StageMirrorHudManagerWin::instance().teardown();
     StageObserverManagerWin::instance().stopObserving();
@@ -1346,6 +1716,193 @@ std::string normalizeAppStemLower(const std::string& raw) {
     return stageToLowerAscii(base);
 }
 
+std::string compactStemKey(const std::string& rawLower) {
+    std::string out;
+    out.reserve(rawLower.size());
+    for (char ch : rawLower) {
+        if (ch == ' ' || ch == '-' || ch == '_' || ch == '.') continue;
+        out.push_back(ch);
+    }
+    return out;
+}
+
+std::string normalizeExePathKeyWin(std::string s) {
+    s = stageToLowerAscii(std::move(s));
+    for (char& ch : s) {
+        if (ch == '/') ch = '\\';
+    }
+    return s;
+}
+
+bool isWinProcessAlive(uint32_t pid) {
+    if (pid <= 4) return false;
+    HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) {
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    const DWORD waitRc = WaitForSingleObject(h, 0);
+    CloseHandle(h);
+    return waitRc == WAIT_TIMEOUT;
+}
+
+struct InteractiveProcRecordWin {
+    uint32_t pid = 0;
+    uint32_t parentPid = 0;
+    std::string appName;
+    std::string exePath;
+    std::string lowerPath;
+    std::string lowerStem;
+};
+
+std::unordered_map<uint32_t, InteractiveProcRecordWin> snapshotInteractiveProcessesWin() {
+    std::unordered_map<uint32_t, InteractiveProcRecordWin> out;
+    const uint32_t interactiveSess = resolveInteractiveUserSessionIdWin();
+    const DWORD selfPid = GetCurrentProcessId();
+
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hSnap == INVALID_HANDLE_VALUE) return out;
+
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(hSnap, &pe)) {
+        do {
+            const uint32_t pid = pe.th32ProcessID;
+            if (pid <= 4 || pid == selfPid) continue;
+            DWORD sess = 0;
+            if (!ProcessIdToSessionId(pid, &sess) || sess != interactiveSess) continue;
+
+            std::string appName;
+            std::string exePath;
+            if (!extractProcessAppNameAndPath(pid, appName, exePath) || exePath.empty()) {
+                const std::string fallback = stageWideToUtf8(pe.szExeFile);
+                appName = normalizeAppStemLower(fallback);
+                exePath = fallback;
+            }
+            InteractiveProcRecordWin rec{};
+            rec.pid = pid;
+            rec.parentPid = pe.th32ParentProcessID;
+            rec.appName = std::move(appName);
+            rec.exePath = std::move(exePath);
+            rec.lowerPath = normalizeExePathKeyWin(rec.exePath);
+            rec.lowerStem = normalizeAppStemLower(!rec.appName.empty() ? rec.appName : rec.exePath);
+            out[pid] = std::move(rec);
+        } while (Process32NextW(hSnap, &pe));
+    }
+    CloseHandle(hSnap);
+    return out;
+}
+
+void expandProtectedFilteredKillTreeWin(
+    const std::unordered_map<uint32_t, InteractiveProcRecordWin>& procMap,
+    std::set<uint32_t>& killPids) {
+    bool added = true;
+    while (added) {
+        added = false;
+        for (const auto& [pid, rec] : procMap) {
+            if (killPids.find(pid) != killPids.end()) continue;
+            if (rec.parentPid > 4 && killPids.find(rec.parentPid) != killPids.end()) {
+                if (!isProtectedFromStageQuitWin(pid, rec.exePath, rec.appName)) {
+                    killPids.insert(pid);
+                    added = true;
+                }
+            }
+        }
+    }
+}
+
+void terminateAppAndBackgroundTreeWin(
+    const std::set<uint32_t>& initialPids,
+    const std::string& canonicalLowerPath) {
+    if (initialPids.empty()) return;
+
+    struct WinCollectCtx {
+        const std::set<uint32_t>* pids;
+        std::vector<HWND> visibleWindows;
+        bool anyHung = false;
+    } wctx{&initialPids, {}, false};
+
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<WinCollectCtx*>(lp);
+            DWORD wPid = 0;
+            GetWindowThreadProcessId(hwnd, &wPid);
+            if (wPid == 0 || c->pids->find(wPid) == c->pids->end()) {
+                return TRUE;
+            }
+            if (IsWindowVisible(hwnd)) {
+                c->visibleWindows.push_back(hwnd);
+                if (IsHungAppWindow(hwnd)) {
+                    c->anyHung = true;
+                }
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&wctx));
+
+    // Phase 1: If the app currently has visible responsive windows, send `WM_CLOSE` and give it up to 200ms
+    // to flush state & exit naturally. Close-to-tray apps (`SW_HIDE`) and hung apps proceed to Phase 2.
+    if (!wctx.visibleWindows.empty() && !wctx.anyHung) {
+        for (HWND w : wctx.visibleWindows) {
+            if (IsWindow(w)) {
+                PostMessageW(w, WM_CLOSE, 0, 0);
+            }
+        }
+        const uint64_t gracefulDeadline = stageMonotonicMs() + 200;
+        while (stageMonotonicMs() < gracefulDeadline) {
+            bool anyAlive = false;
+            for (uint32_t pid : initialPids) {
+                if (isWinProcessAlive(pid)) {
+                    anyAlive = true;
+                    break;
+                }
+            }
+            if (!anyAlive) {
+                return;
+            }
+            Sleep(20);
+        }
+    }
+
+    // Phase 2: Re-snapshot interactive processes to catch any children spawned during shutdown,
+    // and force-terminate every surviving process in the app & background process tree.
+    std::set<uint32_t> finalKillPids = initialPids;
+    const auto freshMap = snapshotInteractiveProcessesWin();
+    if (!canonicalLowerPath.empty()) {
+        for (const auto& [pid, rec] : freshMap) {
+            if (rec.lowerPath == canonicalLowerPath &&
+                !isProtectedFromStageQuitWin(pid, rec.exePath, rec.appName)) {
+                finalKillPids.insert(pid);
+            }
+        }
+    }
+    expandProtectedFilteredKillTreeWin(freshMap, finalKillPids);
+
+    std::vector<HANDLE> waitHandles;
+    for (uint32_t pid : finalKillPids) {
+        HANDLE hProc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+        if (!hProc) {
+            hProc = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+        }
+        if (!hProc) continue;
+        TerminateProcess(hProc, 1);
+        if (waitHandles.size() < MAXIMUM_WAIT_OBJECTS) {
+            waitHandles.push_back(hProc);
+        } else {
+            CloseHandle(hProc);
+        }
+    }
+    if (!waitHandles.empty()) {
+        WaitForMultipleObjects(
+            static_cast<DWORD>(waitHandles.size()),
+            waitHandles.data(),
+            TRUE,
+            240);
+        for (HANDLE h : waitHandles) {
+            CloseHandle(h);
+        }
+    }
+}
+
 } // namespace
 
 StageCoordinatorWin& StageCoordinatorWin::instance() {
@@ -1367,6 +1924,10 @@ bool StageCoordinatorWin::isStageActive() const {
     auto& st = coordState();
     std::lock_guard<std::mutex> lock(st.mu);
     return st.active && st.display.active;
+}
+
+bool StageCoordinatorWin::isInternalRestoreInProgress() const {
+    return gInternalRestoreDepth.load(std::memory_order_acquire) > 0;
 }
 
 std::optional<StageRect> StageCoordinatorWin::activePhysicalShownArea() const {
@@ -1509,7 +2070,7 @@ void StageCoordinatorWin::ensureStageKeyboardTargetActiveFast() {
 }
 
 StageConfigureResponse StageCoordinatorWin::configure(const StageConfigureRequest& req) {
-    std::lock_guard<std::timed_mutex> lifeLock(stageLifecycleMutex());
+    StageLifecycleLockGuard lifeLock;
     auto& st = coordState();
 
     StageConfigureResponse resp{};
@@ -1527,6 +2088,7 @@ StageConfigureResponse StageCoordinatorWin::configure(const StageConfigureReques
         return resp;
     }
 
+    recallWorkerState().shuttingDown.store(false, std::memory_order_release);
     StageViewport vp{};
     int targetFps = 120;
     int prevMinLogicalW = 0;
@@ -1632,12 +2194,14 @@ StageConfigureResponse StageCoordinatorWin::configure(const StageConfigureReques
     const auto restoredIds = restoreEvictedWindowsNow(evicted, activePrimaryForRestore);
     PendingSubsystemSync unusedLayoutSync{};
     runLayoutAndPrepareSyncUnderLifecycleLock(unusedLayoutSync);
-    const bool coverActive = StagePrivacyCoverManagerWin::instance().setEnabled(req.privacyCover);
+    StagePrivacyCoverManagerWin::instance().setEnabled(req.privacyCover);
+    bool liveCoverActive = false;
 
     PendingSubsystemSync sync{};
     {
         std::lock_guard<std::mutex> lock(st.mu);
-        st.privacyCoverActive = coverActive;
+        liveCoverActive = req.privacyCover && StagePrivacyCoverManagerWin::instance().isActive();
+        st.privacyCoverActive = liveCoverActive;
         sync = prepareSubsystemSyncLocked(st);
 
         resp.ok = true;
@@ -1661,7 +2225,7 @@ StageConfigureResponse StageCoordinatorWin::configure(const StageConfigureReques
         resp.shownArea = st.physShownArea;
     }
     resp.nativeTouch = StageInputManagerWin::instance().isNativeTouchAvailable();
-    resp.privacyCoverActive = coverActive;
+    resp.privacyCoverActive = liveCoverActive;
     resp.restoredWindowIds = restoredIds;
     if (savedRec.has_value()) {
         resp.originalFrame = savedRec->rawRect;
@@ -1673,7 +2237,7 @@ StageConfigureResponse StageCoordinatorWin::configure(const StageConfigureReques
 }
 
 StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowActionRequest& req) {
-    std::lock_guard<std::timed_mutex> lifeLock(stageLifecycleMutex());
+    StageLifecycleLockGuard lifeLock;
     auto& st = coordState();
 
     StageWindowActionResponse resp{};
@@ -1689,6 +2253,7 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
             {
                 std::lock_guard<std::mutex> lock(st.mu);
                 const uintptr_t key = reinterpret_cast<uintptr_t>(hwnd);
+                st.evictedAdoptCooldownUntilMs[key] = stageMonotonicMs() + 1500;
                 if (auto it = st.savedPlacements.find(key); it != st.savedPlacements.end()) {
                     recToRestore = it->second;
                     st.savedPlacements.erase(it);
@@ -1783,6 +2348,204 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
         return resp;
     }
 
+    if (req.action == "quit_app") {
+        const bool hasExplicitTarget =
+            !req.windowId.empty() ||
+            req.pid > 0 ||
+            !req.bundleId.empty() ||
+            !req.appId.empty() ||
+            !req.appName.empty();
+
+        HWND targetHwnd = nullptr;
+        uint32_t fallbackPrimaryPid = 0;
+        std::string fallbackPrimaryBundle;
+        std::string fallbackPrimaryApp;
+        {
+            std::lock_guard<std::mutex> lock(st.mu);
+            targetHwnd = !req.windowId.empty()
+                ? parseStageHwnd(req.windowId)
+                : (!hasExplicitTarget ? st.primaryHwnd : nullptr);
+            if (!hasExplicitTarget) {
+                fallbackPrimaryPid = st.primaryPid;
+                fallbackPrimaryBundle = st.primaryBundleId;
+                fallbackPrimaryApp = st.primaryAppName;
+            }
+        }
+
+        uint32_t targetPid = req.pid;
+        std::string resolvedAppName = req.appName;
+        std::string resolvedExePath = !req.bundleId.empty() ? req.bundleId : req.appId;
+
+        if (targetHwnd && IsWindow(targetHwnd)) {
+            uint32_t wndPid = 0;
+            std::string wndApp;
+            std::string wndExe;
+            if (resolveEffectiveWindowProcess(targetHwnd, wndPid, wndApp, wndExe) && wndPid > 0) {
+                targetPid = wndPid;
+                if (resolvedAppName.empty()) resolvedAppName = wndApp;
+                if (resolvedExePath.empty()) resolvedExePath = wndExe;
+            }
+        }
+        if (targetPid == 0 && !hasExplicitTarget) {
+            targetPid = fallbackPrimaryPid;
+        }
+        if (resolvedExePath.empty() && !hasExplicitTarget) {
+            resolvedExePath = fallbackPrimaryBundle;
+        }
+        if (resolvedAppName.empty() && !hasExplicitTarget) {
+            resolvedAppName = fallbackPrimaryApp;
+        }
+        if (targetPid > 0 && resolvedExePath.empty()) {
+            std::string pApp;
+            std::string pExe;
+            if (extractProcessAppNameAndPath(targetPid, pApp, pExe)) {
+                if (resolvedAppName.empty()) resolvedAppName = pApp;
+                resolvedExePath = pExe;
+            }
+        }
+
+        if (targetPid == 0 && resolvedExePath.empty() && resolvedAppName.empty()) {
+            resp.ok = false;
+            resp.error = "quit_app_requires_target";
+            return resp;
+        }
+
+        if (isProtectedFromStageQuitWin(targetPid, resolvedExePath, resolvedAppName)) {
+            resp.ok = false;
+            resp.error = "protected_system_app";
+            return resp;
+        }
+
+        const auto procMap = snapshotInteractiveProcessesWin();
+        std::string canonicalLowerPath = normalizeExePathKeyWin(resolvedExePath);
+        if (targetPid > 0) {
+            if (auto it = procMap.find(targetPid); it != procMap.end()) {
+                if (isProtectedFromStageQuitWin(it->second.pid, it->second.exePath, it->second.appName)) {
+                    resp.ok = false;
+                    resp.error = "protected_system_app";
+                    return resp;
+                }
+                if (canonicalLowerPath.empty() || canonicalLowerPath.size() < 4 ||
+                    canonicalLowerPath.substr(canonicalLowerPath.size() - 4) == ".lnk") {
+                    canonicalLowerPath = it->second.lowerPath;
+                    resolvedExePath = it->second.exePath;
+                }
+                if (resolvedAppName.empty()) {
+                    resolvedAppName = it->second.appName;
+                }
+            }
+        }
+
+        const std::string targetStemLower = normalizeAppStemLower(
+            !resolvedExePath.empty() ? resolvedExePath : resolvedAppName);
+        const std::string targetCompactStem = compactStemKey(targetStemLower);
+
+        std::set<uint32_t> killPids;
+        if (targetPid > 4 && isWinProcessAlive(targetPid)) {
+            killPids.insert(targetPid);
+        }
+        for (const auto& [pid, rec] : procMap) {
+            if (isProtectedFromStageQuitWin(pid, rec.exePath, rec.appName)) continue;
+            if (!canonicalLowerPath.empty() && rec.lowerPath == canonicalLowerPath) {
+                killPids.insert(pid);
+                if (targetPid == 0) targetPid = pid;
+            } else if (killPids.empty() && !targetCompactStem.empty() &&
+                       compactStemKey(rec.lowerStem) == targetCompactStem) {
+                killPids.insert(pid);
+                if (targetPid == 0) targetPid = pid;
+                if (canonicalLowerPath.empty()) {
+                    canonicalLowerPath = rec.lowerPath;
+                    resolvedExePath = rec.exePath;
+                }
+            }
+        }
+        expandProtectedFilteredKillTreeWin(procMap, killPids);
+
+        if (killPids.empty()) {
+            resp.ok = false;
+            resp.error = "app_not_running";
+            return resp;
+        }
+
+        std::vector<HWND> stagedWindowsToRelease;
+        bool killedPrimary = false;
+        bool killedSecondary = false;
+        bool stageActive = false;
+        {
+            std::lock_guard<std::mutex> lock(st.mu);
+            stageActive = st.active;
+            for (auto it = st.savedPlacements.begin(); it != st.savedPlacements.end();) {
+                if ((targetHwnd && it->second.hwnd == targetHwnd) ||
+                    killPids.find(it->second.pid) != killPids.end()) {
+                    if (it->second.hwnd) {
+                        stagedWindowsToRelease.push_back(it->second.hwnd);
+                    }
+                    it = st.savedPlacements.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            st.modalParentStack.erase(
+                std::remove_if(
+                    st.modalParentStack.begin(),
+                    st.modalParentStack.end(),
+                    [&killPids, targetHwnd](const ModalParentRecord& r) {
+                        return (targetHwnd && r.hwnd == targetHwnd) ||
+                            killPids.find(r.pid) != killPids.end();
+                    }),
+                st.modalParentStack.end());
+
+            if (st.secondaryHwnd &&
+                ((targetHwnd && st.secondaryHwnd == targetHwnd) ||
+                 killPids.find(st.secondaryPid) != killPids.end())) {
+                killedSecondary = true;
+                stagedWindowsToRelease.push_back(st.secondaryHwnd);
+                st.secondaryHwnd = nullptr;
+                st.secondaryPid = 0;
+                st.secondaryAppName.clear();
+                st.splitRatio = 0.5;
+                if (st.lastActivePaneHwnd != st.primaryHwnd) {
+                    st.lastActivePaneHwnd = st.primaryHwnd;
+                }
+            }
+            if (st.primaryHwnd &&
+                ((targetHwnd && st.primaryHwnd == targetHwnd) ||
+                 killPids.find(st.primaryPid) != killPids.end())) {
+                killedPrimary = true;
+                stagedWindowsToRelease.push_back(st.primaryHwnd);
+            }
+        }
+
+        for (HWND w : stagedWindowsToRelease) {
+            StageInputManagerWin::instance().releaseHeldKeyboardForWindow(w);
+        }
+
+        PendingSubsystemSync quitSync{};
+        if (stageActive && killedPrimary) {
+            const bool promoted = promoteSecondaryOrClearPrimaryUnderLifecycleLock();
+            if (promoted) {
+                runLayoutAndPrepareSyncUnderLifecycleLock(quitSync);
+            } else {
+                std::lock_guard<std::mutex> lock(st.mu);
+                quitSync = prepareSubsystemSyncLocked(st);
+            }
+        } else if (stageActive && killedSecondary) {
+            runLayoutAndPrepareSyncUnderLifecycleLock(quitSync);
+        }
+        applySubsystemSyncUnlocked(quitSync);
+
+        terminateAppAndBackgroundTreeWin(killPids, canonicalLowerPath);
+
+        resp.ok = true;
+        if (targetHwnd) {
+            resp.windowId = formatStageHwnd(targetHwnd);
+        }
+        resp.pid = targetPid;
+        resp.appName = resolvedAppName;
+        resp.bundleId = resolvedExePath;
+        return resp;
+    }
+
     StageViewport vp{};
     int targetFps = 120;
     bool needEnsureDisplay = false;
@@ -1816,6 +2579,7 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
             std::lock_guard<std::mutex> lock(st.mu);
             if (st.secondaryHwnd && IsWindow(st.secondaryHwnd)) {
                 const uintptr_t key = reinterpret_cast<uintptr_t>(st.secondaryHwnd);
+                st.evictedAdoptCooldownUntilMs[key] = stageMonotonicMs() + 1500;
                 if (auto it = st.savedPlacements.find(key); it != st.savedPlacements.end()) {
                     restoredIds.push_back(formatStageHwnd(it->second.hwnd));
                     secToRestore = it->second;
@@ -1924,6 +2688,8 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
             st.lastRemoteInteractionMs.store(nowMs, std::memory_order_relaxed);
             st.lastRemoteLaunchMs = nowMs;
             st.pendingLaunchStemLower = normalizeAppStemLower(!req.appName.empty() ? req.appName : targetSpec);
+            st.pendingLaunchExeStemLower = normalizeAppStemLower(targetSpec);
+            st.pendingLaunchPid = req.pid;
             curDispId = st.display.displayId;
             launchFn = st.bridge.launchInteractiveTarget;
         }
@@ -2463,7 +3229,11 @@ bool tryAdoptObserverWindow(HWND candHwnd, bool isForegroundEvent) {
     uint64_t lastLaunchMs = 0;
     uint64_t suppressUntilMs = 0;
     std::string pendingLaunchStem;
+    std::string pendingLaunchExeStem;
+    uint32_t pendingLaunchPid = 0;
     bool wasPreviouslyStaged = false;
+    bool onEvictCooldown = false;
+    bool wasRecentlyShown = !isForegroundEvent;
     bool isModalParent = false;
     ModalParentRecord matchedModalParent{};
     StageHostBridge br{};
@@ -2487,7 +3257,27 @@ bool tryAdoptObserverWindow(HWND candHwnd, bool isForegroundEvent) {
         lastLaunchMs = st.lastRemoteLaunchMs;
         suppressUntilMs = st.suppressObserverAdoptUntilMs;
         pendingLaunchStem = st.pendingLaunchStemLower;
-        wasPreviouslyStaged = st.savedPlacements.find(reinterpret_cast<uintptr_t>(candHwnd)) != st.savedPlacements.end();
+        pendingLaunchExeStem = st.pendingLaunchExeStemLower;
+        pendingLaunchPid = st.pendingLaunchPid;
+        const uintptr_t candKey = reinterpret_cast<uintptr_t>(candHwnd);
+        const uint64_t checkNowMs = stageMonotonicMs();
+        wasPreviouslyStaged = st.savedPlacements.find(candKey) != st.savedPlacements.end();
+        if (auto coolIt = st.evictedAdoptCooldownUntilMs.find(candKey);
+            coolIt != st.evictedAdoptCooldownUntilMs.end()) {
+            if (checkNowMs < coolIt->second) {
+                onEvictCooldown = true;
+            } else {
+                st.evictedAdoptCooldownUntilMs.erase(coolIt);
+            }
+        }
+        if (auto shownIt = st.recentlyShownUntilMs.find(candKey);
+            shownIt != st.recentlyShownUntilMs.end()) {
+            if (checkNowMs <= shownIt->second) {
+                wasRecentlyShown = true;
+            } else {
+                st.recentlyShownUntilMs.erase(shownIt);
+            }
+        }
         br = st.bridge;
 
         auto parentIt = std::find_if(
@@ -2568,7 +3358,8 @@ bool tryAdoptObserverWindow(HWND candHwnd, bool isForegroundEvent) {
                     const StageRect anchor = primVis.valid() ? primVis : work;
                     const int nx = std::clamp(anchor.x + (anchor.width - pRaw.width) / 2, work.x, work.x + std::max(0, work.width - pRaw.width));
                     const int ny = std::clamp(anchor.y + (anchor.height - pRaw.height) / 2, work.y, work.y + std::max(0, work.height - pRaw.height));
-                    SetWindowPos(candHwnd, HWND_TOP, nx, ny, pRaw.width, pRaw.height, SWP_NOSIZE | SWP_NOACTIVATE);
+                    const UINT popupAsync = isWindowQueueResponsiveForSyncCall(candHwnd, 60) ? 0U : SWP_ASYNCWINDOWPOS;
+                    SetWindowPos(candHwnd, HWND_TOP, nx, ny, pRaw.width, pRaw.height, SWP_NOSIZE | SWP_NOACTIVATE | popupAsync);
                     pMon = MonitorFromWindow(candHwnd, MONITOR_DEFAULTTONULL);
                 }
             }
@@ -2622,13 +3413,20 @@ bool tryAdoptObserverWindow(HWND candHwnd, bool isForegroundEvent) {
         (curSecondaryPid != 0 && candPid == curSecondaryPid) ||
         stemsBelongToSameAppFamily(candStem, primStem);
 
-    wchar_t titleBuf[256]{};
-    const int tLen = GetWindowTextW(candHwnd, titleBuf, 255);
-    const std::string titleLower = tLen > 0 ? stageToLowerAscii(stageWideToUtf8(std::wstring(titleBuf, tLen))) : "";
+    const std::wstring titleWide = readWindowTitleNonBlocking(candHwnd);
+    const std::string titleLower = !titleWide.empty()
+        ? stageToLowerAscii(stageWideToUtf8(titleWide))
+        : "";
 
     auto stemMatchesAlias = [&](const std::string& launchStem, const std::string& cStem) -> bool {
         if (launchStem.empty()) return false;
         if (!cStem.empty() && (cStem.find(launchStem) != std::string::npos || launchStem.find(cStem) != std::string::npos)) {
+            return true;
+        }
+        const std::string compactLaunch = compactStemKey(launchStem);
+        const std::string compactCand = compactStemKey(cStem);
+        if (!compactLaunch.empty() && !compactCand.empty() &&
+            (compactCand.find(compactLaunch) != std::string::npos || compactLaunch.find(compactCand) != std::string::npos)) {
             return true;
         }
         if (!titleLower.empty() && titleLower.find(launchStem) != std::string::npos) {
@@ -2652,14 +3450,42 @@ bool tryAdoptObserverWindow(HWND candHwnd, bool isForegroundEvent) {
         return false;
     };
 
+    const std::string candExeStem = normalizeAppStemLower(candExe);
     const bool matchesPendingLaunch =
         sinceLaunchMs <= 8000 &&
-        stemMatchesAlias(pendingLaunchStem, candStem);
+        ((pendingLaunchPid > 0 && candPid == pendingLaunchPid) ||
+         stemMatchesAlias(pendingLaunchStem, candStem) ||
+         stemMatchesAlias(pendingLaunchStem, candExeStem) ||
+         stemMatchesAlias(pendingLaunchExeStem, candStem) ||
+         stemMatchesAlias(pendingLaunchExeStem, candExeStem));
+
+    if (onEvictCooldown && !matchesPendingLaunch) {
+        return false;
+    }
 
     const StageRect candRaw = getWindowRawRectPhys(candHwnd);
     const bool primaryDisabled = (curPrimary && IsWindow(curPrimary) && !IsWindowEnabled(curPrimary));
     const bool activelyFocusedOrModal =
         isForegroundEvent || GetForegroundWindow() == candHwnd || primaryDisabled || isModalDialog;
+    if (!alreadyOnStageMon && !matchesPendingLaunch && !isModalDialog && !primaryDisabled) {
+        POINT curPt{};
+        const bool cursorOnPhysMon =
+            (GetCursorPos(&curPt) != FALSE) &&
+            !StageDisplayManagerWin::instance().isOurVirtualMonitor(
+                MonitorFromPoint(curPt, MONITOR_DEFAULTTONULL));
+        const bool physMouseDown =
+            cursorOnPhysMon &&
+            (((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
+             ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
+             ((GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0));
+        const bool physSwitchKeyDown =
+            ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) ||
+            ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
+            ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+        if (physMouseDown || physSwitchKeyDown) {
+            return false;
+        }
+    }
     if (curPrimary && IsWindow(curPrimary) && !matchesPendingLaunch) {
         if (candRaw.width < 160 || candRaw.height < 96) {
             return false;
@@ -2671,7 +3497,10 @@ bool tryAdoptObserverWindow(HWND candHwnd, bool isForegroundEvent) {
 
     if (!isModalDialog && wasPreviouslyStaged && !matchesPendingLaunch) {
         const bool explicitSameAppReopen =
-            !alreadyOnStageMon && sameAppAsPrimary && sinceRemoteMs <= 3000 &&
+            wasRecentlyShown &&
+            !alreadyOnStageMon &&
+            sameAppAsPrimary &&
+            sinceRemoteMs <= 3000 &&
             (isForegroundEvent || GetForegroundWindow() == candHwnd);
         if (!explicitSameAppReopen) {
             if (alreadyOnStageMon) {
@@ -2688,20 +3517,26 @@ bool tryAdoptObserverWindow(HWND candHwnd, bool isForegroundEvent) {
     }
 
     const bool userTriggeredSameAppPopup =
-        sameAppAsPrimary && !alreadyOnStageMon && sinceRemoteMs <= 3500 && activelyFocusedOrModal;
+        wasRecentlyShown &&
+        sameAppAsPrimary &&
+        !alreadyOnStageMon &&
+        sinceRemoteMs <= 3500 &&
+        activelyFocusedOrModal;
     if (!isModalDialog && !userTriggeredSameAppPopup && nowMs < suppressUntilMs && !matchesPendingLaunch) {
         return false;
     }
 
     if (!isModalDialog && !alreadyOnStageMon) {
         const bool sameAppRemoteSpawn =
+            (wasRecentlyShown || primaryDisabled) &&
             sameAppAsPrimary &&
             (sinceRemoteMs <= 5000 || sinceLaunchMs <= 8000) &&
             activelyFocusedOrModal;
 
         const bool crossAppRemoteSpawn =
+            wasRecentlyShown &&
             !wasPreviouslyStaged &&
-            sinceRemoteMs <= 2600 &&
+            sinceRemoteMs <= 2200 &&
             (isForegroundEvent || GetForegroundWindow() == candHwnd);
 
         if (!matchesPendingLaunch && !sameAppRemoteSpawn && !crossAppRemoteSpawn) {
@@ -2772,6 +3607,8 @@ bool tryAdoptObserverWindow(HWND candHwnd, bool isForegroundEvent) {
         st.primaryBundleId = candExe;
         st.lastRemoteLaunchMs = 0;
         st.pendingLaunchStemLower.clear();
+        st.pendingLaunchExeStemLower.clear();
+        st.pendingLaunchPid = 0;
         evicted = detachNonActiveStagedWindowsLocked(st);
     }
 
@@ -2808,7 +3645,25 @@ void StageCoordinatorWin::onObserverForegroundChanged(HWND fgHwnd) {
     tryAdoptObserverWindow(fgHwnd, true);
 }
 
+void StageCoordinatorWin::noteObserverWindowShownFast(HWND shownHwnd) {
+    if (!shownHwnd || !IsWindow(shownHwnd) || isInternalRestoreInProgress()) {
+        return;
+    }
+    auto& st = coordState();
+    std::lock_guard<std::mutex> lock(st.mu);
+    const uint64_t nowMs = stageMonotonicMs();
+    for (auto it = st.recentlyShownUntilMs.begin(); it != st.recentlyShownUntilMs.end();) {
+        if (it->second < nowMs) {
+            it = st.recentlyShownUntilMs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    st.recentlyShownUntilMs[reinterpret_cast<uintptr_t>(shownHwnd)] = nowMs + 1800;
+}
+
 void StageCoordinatorWin::onObserverWindowShown(HWND shownHwnd) {
+    noteObserverWindowShownFast(shownHwnd);
     tryAdoptObserverWindow(shownHwnd, false);
 }
 
@@ -2899,7 +3754,7 @@ void StageCoordinatorWin::recallToPhysicalDesktopFromLocalHud() {
     HWND lastPrimary = nullptr;
     StageHostBridge br;
     {
-        std::lock_guard<std::timed_mutex> lifeLock(stageLifecycleMutex());
+        StageLifecycleLockGuard lifeLock;
         {
             auto& st = coordState();
             std::lock_guard<std::mutex> lock(st.mu);
@@ -2912,6 +3767,7 @@ void StageCoordinatorWin::recallToPhysicalDesktopFromLocalHud() {
         }
         executeTeardownUnlocked(td);
         if (lastPrimary && IsWindow(lastPrimary) && !IsIconic(lastPrimary)) {
+            ScopedInternalRestoreGuard restoreGuard;
             unlockForegroundAndActivate(lastPrimary);
         }
     }
@@ -2961,7 +3817,7 @@ void StageCoordinatorWin::shutdown() {
         }
     }
 
-    std::lock_guard<std::timed_mutex> lifeLock(stageLifecycleMutex());
+    StageLifecycleLockGuard lifeLock;
     PendingTeardownWork td;
     bool hadWork = false;
     {

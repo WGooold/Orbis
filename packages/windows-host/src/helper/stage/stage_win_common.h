@@ -205,7 +205,7 @@ struct StageConfigureResponse {
 };
 
 struct StageWindowActionRequest {
-    std::string action; // "focus" | "open_app" | "new_window" | "close" | "restore" | "snap_secondary" | "unsnap_secondary"
+    std::string action; // "focus" | "open_app" | "new_window" | "close" | "quit_app" | "restore" | "snap_secondary" | "unsnap_secondary"
     std::string windowId;
     uint32_t pid = 0;
     std::string bundleId;
@@ -412,6 +412,12 @@ StageLauncherListResult queryStageLauncherWin(
     bool includeThumbnails,
     const std::vector<std::string>& knownIconAppIds);
 
+uint32_t resolveInteractiveUserSessionIdWin();
+bool isProtectedFromStageQuitWin(
+    uint32_t pid,
+    const std::string& exePath,
+    const std::string& appName);
+
 bool extractProcessAppNameAndPath(uint32_t pid, std::string& outAppName, std::string& outExePath);
 bool resolveEffectiveWindowProcess(HWND hwnd, uint32_t& outPid, std::string& outAppName, std::string& outExePath);
 HWND parseStageHwnd(const std::string& windowId);
@@ -454,6 +460,7 @@ public:
     const StageHostBridge& bridge() const;
 
     bool isStageActive() const;
+    bool isInternalRestoreInProgress() const;
     std::optional<StageRect> activePhysicalShownArea() const;
     StageDisplaySnapshot activeDisplay() const;
     HWND activePrimaryHwnd() const;
@@ -470,6 +477,7 @@ public:
     void onObserverWindowHidden(HWND hiddenHwnd);
     void onObserverLocationChanged(HWND movedHwnd);
     void onObserverForegroundChanged(HWND fgHwnd);
+    void noteObserverWindowShownFast(HWND shownHwnd);
     void onObserverWindowShown(HWND shownHwnd);
     void onObserverSecondaryTaskbarSweep();
     void onLocalPrivacyCoverBroken();
@@ -518,5 +526,6 @@ private:
 
 // Native E2E Self-Test (`--self-test-stage`) (`stage_self_test_win.cpp`)
 int runSelfTestStageWin();
+int runSelfTestHungTrayDummyWin();
 
 } // namespace orbis_stage_win
