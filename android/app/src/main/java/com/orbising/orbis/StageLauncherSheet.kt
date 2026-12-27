@@ -917,28 +917,6 @@ internal fun StageInteractiveLauncherOverlay(
                 label = "stageLauncherHandleWidth",
             )
 
-            val detentHintLabel: String? = if (!sheetController.isDragging) {
-                null
-            } else if (sheetController.dragOrigin == StageLauncherPresentation.Hidden) {
-                when (sheetController.dragStageHint) {
-                    0 -> L10n.tr("继续上拉 · 窗口与程序坞")
-                    1 -> L10n.tr("松手停在半屏 · 继续上拉展开全部应用")
-                    else -> L10n.tr("松手展开 · 全部应用与搜索")
-                }
-            } else if (sheetController.dragOrigin == StageLauncherPresentation.QuickPeek) {
-                when (sheetDragNotch) {
-                    1 -> L10n.tr("松手展开 · 全部应用与搜索")
-                    -1 -> L10n.tr("松手收起")
-                    else -> null
-                }
-            } else {
-                when (sheetDragNotch) {
-                    -1 -> L10n.tr("松手退回半屏 · 窗口与程序坞")
-                    -2 -> L10n.tr("松手关闭")
-                    else -> null
-                }
-            }
-
             val rootTag = if (showFullContent) "stage-launcher-sheet" else "stage-quick-switcher"
             val sheetShape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)
 
@@ -1013,28 +991,6 @@ internal fun StageInteractiveLauncherOverlay(
                             height = 5.dp,
                             emphasized = strongDetent,
                         )
-                        AnimatedVisibility(
-                            visible = detentHintLabel != null,
-                            enter = fadeIn(),
-                            exit = fadeOut(),
-                        ) {
-                            OrbisFrostedFloaterSurface(
-                                modifier = Modifier.padding(top = 7.dp),
-                                shape = CircleShape,
-                                shadowScale = 0.45f,
-                            ) {
-                                Text(
-                                    text = detentHintLabel.orEmpty(),
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    ),
-                                    color = if (strongDetent) palette.accent else palette.ink,
-                                    maxLines = 1,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                                )
-                            }
-                        }
                     }
 
                     if (!showFullContent) {

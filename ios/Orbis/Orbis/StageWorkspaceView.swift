@@ -581,13 +581,6 @@ struct StageWorkspaceView: View {
                         let previewTranslateY: CGFloat = launcherState == .quickPeek
                             ? 0
                             : max(0, peekEstimate * (1.0 - min(1.0, livePullUp / 136.0)))
-                        let detentBanner: String? = isPullingBottomBar ? {
-                            switch pullDetentStage {
-                            case 0: return L10n.tr("继续上拉 · 窗口与程序坞")
-                            case 1: return L10n.tr("松手停在半屏 · 继续上拉展开全部应用")
-                            default: return L10n.tr("松手展开 · 全部应用与搜索")
-                            }
-                        }() : nil
 
                         ZStack(alignment: .bottom) {
                             p.scrim.opacity(0.34 * Double(min(1.0, interactiveProgress)))
@@ -600,7 +593,7 @@ struct StageWorkspaceView: View {
                             StageQuickPeekView(
                                 desktop: desktop,
                                 dockCustomState: dockCustomState,
-                                detentHint: detentBanner,
+                                detentHint: nil,
                                 isStrongDetent: pullDetentStage >= 2,
                                 onSelectWindow: { win in
                                     OrbisHaptics.selectionChanged()
@@ -858,7 +851,7 @@ struct StageWorkspaceView: View {
                 Button {
                     OrbisHaptics.selectionChanged()
                     withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
-                        launcherState = .full
+                        launcherState = .quickPeek
                     }
                 } label: {
                     HStack(spacing: 7) {
@@ -1137,7 +1130,7 @@ struct StageWorkspaceView: View {
                 VStack(spacing: 6) {
                     railButton(p: p, symbol: "square.grid.2x2", label: L10n.tr("应用与窗口")) {
                         withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
-                            launcherState = .full
+                            launcherState = .quickPeek
                         }
                     }
                     railButton(p: p, symbol: "menubar.rectangle", label: L10n.tr("应用菜单"), active: menuSheetOpen, disabled: !desktop.controlEnabled) {

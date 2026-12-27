@@ -1308,8 +1308,8 @@ private fun StageWorkspaceContent(
                     }
                 },
                 onOpenFullLauncher = {
-                    performStageHapticTick(view, strong = true)
-                    openLauncher(StageLauncherPresentation.Full)
+                    performStageHapticTick(view, strong = false)
+                    openLauncher(StageLauncherPresentation.QuickPeek)
                 },
                 onUnsnapSecondary = {
                     performStageHapticTick(view, strong = true)
@@ -1421,7 +1421,7 @@ private fun StageWorkspaceContent(
                     voiceActive = voiceActive,
                     virtualMicEnabled = ui.micEnabled,
                     virtualMicLevel = ui.micLevel,
-                    onOpenLauncher = { openLauncher(StageLauncherPresentation.Full) },
+                    onOpenLauncher = { openLauncher(StageLauncherPresentation.QuickPeek) },
                     onOpenMenu = {
                         performStageHapticTick(view, strong = false)
                         controller?.requestStageMenu()

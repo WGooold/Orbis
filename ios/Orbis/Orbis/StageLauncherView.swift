@@ -196,13 +196,6 @@ struct StageQuickPeekView: View {
         let activeWindowId = desktop.stageState?.activeWindowId
         let secondaryWindowId = desktop.stageState?.secondaryWindowId
         let canSnapSplit = desktop.supportsStageSnapSplit && activeWindowId != nil && desktop.controlEnabled
-        let liveBanner: String? = detentHint ?? {
-            switch dragNotch {
-            case 1: return L10n.tr("松手展开 · 全部应用与搜索")
-            case -1: return L10n.tr("松手收起")
-            default: return nil
-            }
-        }()
         let highlightStrong = isStrongDetent || dragNotch == 1
         let sheetShape = UnevenRoundedRectangle(
             topLeadingRadius: OrbisRadius.sheet,
@@ -222,15 +215,6 @@ struct StageQuickPeekView: View {
                     emphasized: highlightStrong
                 )
                 .padding(.top, 10)
-
-                if let banner = liveBanner {
-                    Text(banner)
-                        .font(.orbisCaption(.semibold))
-                        .foregroundStyle(highlightStrong ? p.accent : p.text)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 4)
-                        .stageFrostedCapsule(palette: p, shadowScale: 0.45)
-                }
             }
 
             VStack(alignment: .leading, spacing: 8) {
@@ -464,15 +448,6 @@ struct StageLauncherView: View {
                     emphasized: pullDownNotch != 0
                 )
                 .padding(.top, 10)
-
-                if pullDownNotch != 0 {
-                    Text(pullDownNotch <= -2 ? L10n.tr("松手关闭") : L10n.tr("松手退回半屏 · 窗口与程序坞"))
-                        .font(.orbisCaption(.semibold))
-                        .foregroundStyle(pullDownNotch <= -2 ? p.accent : p.text)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 4)
-                        .stageFrostedCapsule(palette: p, shadowScale: 0.45)
-                }
 
                 HStack(spacing: 12) {
                     Text(L10n.tr("应用与窗口"))
