@@ -1,5 +1,7 @@
 package com.orbising.orbis
 
+import android.content.Context
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -56,14 +58,16 @@ internal data class RemoteDesktopTouchPoint(
     val tiltY: Int? = null,
     val pointerType: String? = null,
 ) {
-    fun toJsonObject(): JsonObject = buildJsonObject {
+    fun toJsonObject(includePointerType: Boolean = false): JsonObject = buildJsonObject {
         put("id", id.coerceIn(0, 15))
         put("normX", normX.coerceIn(0.0, 1000.0))
         put("normY", normY.coerceIn(0.0, 1000.0))
         pressure?.takeIf { it.isFinite() }?.let { put("pressure", it.coerceIn(0.0, 1.0)) }
         tiltX?.let { put("tiltX", it.coerceIn(-90, 90)) }
         tiltY?.let { put("tiltY", it.coerceIn(-90, 90)) }
-        pointerType?.takeIf { it == "touch" || it == "pen" }?.let { put("pointerType", it) }
+        if (includePointerType) {
+            pointerType?.takeIf { it == "touch" || it == "pen" }?.let { put("pointerType", it) }
+        }
     }
 }
 
@@ -617,9 +621,145 @@ internal fun filterStageLauncherApps(
     }
 }
 
-internal fun stageDockApps(apps: List<StageLauncherAppUi>): List<StageLauncherAppUi> {
-    val docked = apps.filter { it.dockIndex != null }.sortedBy { it.dockIndex }
-    return if (docked.isNotEmpty()) docked else apps.filter { it.isRunning }
+internal data class StageDockCustomState(
+    val pinnedAppIds: List<String> = emptyList(),
+    val hiddenAppIds: Set<String> = emptySet(),
+) {
+    val isCustomized: Boolean
+        get() = pinnedAppIds.isNotEmpty() || hiddenAppIds.isNotEmpty()
+}
+
+internal fun isAppInStageDock(
+    app: StageLauncherAppUi,
+    custom: StageDockCustomState = StageDockCustomState(),
+): Boolean {
+    if (app.appId in custom.hiddenAppIds) return false
+    return app.dockIndex != null || app.appId in custom.pinnedAppIds
+}
+
+internal fun toggleStageDockApp(
+    app: StageLauncherAppUi,
+    custom: StageDockCustomState,
+): Pair<StageDockCustomState, Boolean> {
+    val id = app.appId.trim()
+    if (id.isEmpty()) return custom to false
+    val currentlyInDock = isAppInStageDock(app, custom)
+    return if (currentlyInDock) {
+        val nextPinned = custom.pinnedAppIds.filterNot { it == id }
+        val nextHidden = if (app.dockIndex != null) {
+            (custom.hiddenAppIds + id).take(64).toSet()
+        } else {
+            custom.hiddenAppIds - id
+        }
+        StageDockCustomState(pinnedAppIds = nextPinned, hiddenAppIds = nextHidden) to false
+    } else {
+        val nextHidden = custom.hiddenAppIds - id
+        val nextPinned = if (app.dockIndex == null) {
+            if (id in custom.pinnedAppIds) {
+                custom.pinnedAppIds
+            } else {
+                (custom.pinnedAppIds + id).take(64)
+            }
+        } else {
+            custom.pinnedAppIds.filterNot { it == id }
+        }
+        StageDockCustomState(pinnedAppIds = nextPinned, hiddenAppIds = nextHidden) to true
+    }
+}
+
+internal fun encodeStageDockCustomState(state: StageDockCustomState): String = buildJsonObject {
+    put("pinned", buildJsonArray {
+        state.pinnedAppIds.map(String::trim).filter(String::isNotEmpty).distinct().take(64).forEach {
+            add(JsonPrimitive(it))
+        }
+    })
+    put("hidden", buildJsonArray {
+        state.hiddenAppIds.map(String::trim).filter(String::isNotEmpty).distinct().take(64).forEach {
+            add(JsonPrimitive(it))
+        }
+    })
+}.toString()
+
+internal fun decodeStageDockCustomState(raw: String?): StageDockCustomState {
+    if (raw.isNullOrBlank()) return StageDockCustomState()
+    return runCatching {
+        val obj = Json.parseToJsonElement(raw) as? JsonObject ?: return@runCatching StageDockCustomState()
+        val pinned = (obj["pinned"] as? JsonArray).orEmpty()
+            .mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+            .distinct()
+            .take(64)
+        val hidden = (obj["hidden"] as? JsonArray).orEmpty()
+            .mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+            .distinct()
+            .take(64)
+            .toSet()
+        StageDockCustomState(pinnedAppIds = pinned, hiddenAppIds = hidden)
+    }.getOrDefault(StageDockCustomState())
+}
+
+internal object StageDockStore {
+    private const val PREFS_NAME = "orbis_stage_dock"
+
+    private fun key(hostId: String?): String =
+        "dock:${hostId?.trim()?.takeIf(String::isNotEmpty) ?: "default"}"
+
+    fun load(context: Context, hostId: String?): StageDockCustomState {
+        val raw = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(key(hostId), null)
+        return decodeStageDockCustomState(raw)
+    }
+
+    fun save(context: Context, hostId: String?, state: StageDockCustomState) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(key(hostId), encodeStageDockCustomState(state))
+            .apply()
+    }
+
+    fun toggle(context: Context, hostId: String?, app: StageLauncherAppUi): Pair<StageDockCustomState, Boolean> {
+        val current = load(context, hostId)
+        val (next, added) = toggleStageDockApp(app, current)
+        save(context, hostId, next)
+        return next to added
+    }
+
+    fun reset(context: Context, hostId: String?): StageDockCustomState {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(key(hostId))
+            .apply()
+        return StageDockCustomState()
+    }
+}
+
+internal fun stageDockApps(
+    apps: List<StageLauncherAppUi>,
+    custom: StageDockCustomState = StageDockCustomState(),
+): List<StageLauncherAppUi> {
+    val byId = apps.associateBy { it.appId }
+    val seen = HashSet<String>()
+    val result = ArrayList<StageLauncherAppUi>()
+
+    val hostDocked = apps
+        .filter { it.dockIndex != null && it.appId !in custom.hiddenAppIds }
+        .sortedBy { it.dockIndex }
+    for (app in hostDocked) {
+        if (seen.add(app.appId)) {
+            result.add(app)
+        }
+    }
+    for (id in custom.pinnedAppIds) {
+        if (id in custom.hiddenAppIds) continue
+        val app = byId[id] ?: continue
+        if (seen.add(app.appId)) {
+            result.add(app)
+        }
+    }
+    if (result.isNotEmpty()) return result
+    return if (!custom.isCustomized) apps.filter { it.isRunning } else emptyList()
 }
 
 internal fun groupStageWindowsByApp(

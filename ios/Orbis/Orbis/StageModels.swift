@@ -38,7 +38,7 @@ struct RemoteDesktopTouchPoint: Equatable, Sendable {
     var tiltY: Int? = nil
     var pointerType: String? = nil
 
-    func toWireObject() -> [String: Any] {
+    func toWireObject(includePointerType: Bool = false) -> [String: Any] {
         var out: [String: Any] = [
             "id": min(15, max(0, id)),
             "normX": RemoteDesktopInputGeometry.clampNorm(normX),
@@ -53,7 +53,7 @@ struct RemoteDesktopTouchPoint: Equatable, Sendable {
         if let tiltY {
             out["tiltY"] = min(90, max(-90, tiltY))
         }
-        if let pointerType, pointerType == "touch" || pointerType == "pen" {
+        if includePointerType, let pointerType, pointerType == "touch" || pointerType == "pen" {
             out["pointerType"] = pointerType
         }
         return out
@@ -761,12 +761,125 @@ func groupStageLauncherWindows(_ windows: [StageLauncherWindow]) -> [StageLaunch
     }
 }
 
-func stageDockApps(from apps: [StageLauncherApp]) -> [StageLauncherApp] {
-    let docked = apps.filter { $0.dockIndex != nil }.sorted { ($0.dockIndex ?? 0) < ($1.dockIndex ?? 0) }
-    if !docked.isEmpty {
-        return docked
+struct StageDockCustomState: Codable, Equatable, Sendable {
+    var pinnedAppIds: [String]
+    var hiddenAppIds: [String]
+
+    init(pinnedAppIds: [String] = [], hiddenAppIds: [String] = []) {
+        self.pinnedAppIds = pinnedAppIds
+        self.hiddenAppIds = hiddenAppIds
     }
-    return apps.filter(\.isRunning)
+
+    var isCustomized: Bool {
+        !pinnedAppIds.isEmpty || !hiddenAppIds.isEmpty
+    }
+}
+
+func isAppInStageDock(_ app: StageLauncherApp, custom: StageDockCustomState = StageDockCustomState()) -> Bool {
+    if custom.hiddenAppIds.contains(app.appId) { return false }
+    return app.dockIndex != nil || custom.pinnedAppIds.contains(app.appId)
+}
+
+func toggleStageDockApp(
+    _ app: StageLauncherApp,
+    custom: StageDockCustomState
+) -> (state: StageDockCustomState, added: Bool) {
+    let id = app.appId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !id.isEmpty else { return (custom, false) }
+    let currentlyInDock = isAppInStageDock(app, custom: custom)
+    if currentlyInDock {
+        let nextPinned = custom.pinnedAppIds.filter { $0 != id }
+        var nextHidden = custom.hiddenAppIds.filter { $0 != id }
+        if app.dockIndex != nil {
+            nextHidden.append(id)
+            if nextHidden.count > 64 {
+                nextHidden = Array(nextHidden.prefix(64))
+            }
+        }
+        return (StageDockCustomState(pinnedAppIds: nextPinned, hiddenAppIds: nextHidden), false)
+    } else {
+        let nextHidden = custom.hiddenAppIds.filter { $0 != id }
+        var nextPinned = custom.pinnedAppIds.filter { $0 != id }
+        if app.dockIndex == nil {
+            nextPinned.append(id)
+            if nextPinned.count > 64 {
+                nextPinned = Array(nextPinned.prefix(64))
+            }
+        }
+        return (StageDockCustomState(pinnedAppIds: nextPinned, hiddenAppIds: nextHidden), true)
+    }
+}
+
+enum StageDockStore {
+    private static func storageKey(hostId: String) -> String {
+        let trimmed = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "orbis.stage.dock.\(trimmed.isEmpty ? "default" : trimmed)"
+    }
+
+    static func load(hostId: String, defaults: UserDefaults = .standard) -> StageDockCustomState {
+        guard let data = defaults.data(forKey: storageKey(hostId: hostId)),
+              let decoded = try? JSONDecoder().decode(StageDockCustomState.self, from: data) else {
+            return StageDockCustomState()
+        }
+        return StageDockCustomState(
+            pinnedAppIds: Array(decoded.pinnedAppIds.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.prefix(64)),
+            hiddenAppIds: Array(decoded.hiddenAppIds.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.prefix(64))
+        )
+    }
+
+    static func save(_ state: StageDockCustomState, hostId: String, defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(state) {
+            defaults.set(data, forKey: storageKey(hostId: hostId))
+        }
+    }
+
+    @discardableResult
+    static func toggle(
+        app: StageLauncherApp,
+        hostId: String,
+        defaults: UserDefaults = .standard
+    ) -> (state: StageDockCustomState, added: Bool) {
+        let current = load(hostId: hostId, defaults: defaults)
+        let result = toggleStageDockApp(app, custom: current)
+        save(result.state, hostId: hostId, defaults: defaults)
+        return result
+    }
+
+    @discardableResult
+    static func reset(hostId: String, defaults: UserDefaults = .standard) -> StageDockCustomState {
+        defaults.removeObject(forKey: storageKey(hostId: hostId))
+        return StageDockCustomState()
+    }
+}
+
+func stageDockApps(
+    from apps: [StageLauncherApp],
+    custom: StageDockCustomState = StageDockCustomState()
+) -> [StageLauncherApp] {
+    let byId = Dictionary(apps.map { ($0.appId, $0) }, uniquingKeysWith: { first, _ in first })
+    let hidden = Set(custom.hiddenAppIds)
+    var seen = Set<String>()
+    var result: [StageLauncherApp] = []
+
+    let hostDocked = apps
+        .filter { $0.dockIndex != nil && !hidden.contains($0.appId) }
+        .sorted { ($0.dockIndex ?? 0) < ($1.dockIndex ?? 0) }
+    for app in hostDocked {
+        if seen.insert(app.appId).inserted {
+            result.append(app)
+        }
+    }
+    for id in custom.pinnedAppIds {
+        if hidden.contains(id) { continue }
+        guard let app = byId[id] else { continue }
+        if seen.insert(app.appId).inserted {
+            result.append(app)
+        }
+    }
+    if !result.isEmpty {
+        return result
+    }
+    return custom.isCustomized ? [] : apps.filter(\.isRunning)
 }
 
 func stageStableStringHash(_ value: String) -> UInt64 {

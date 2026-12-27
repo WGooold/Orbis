@@ -35,6 +35,8 @@ struct StageWorkspaceView: View {
     @State private var zoomScale: CGFloat = 1.0
     @State private var resetZoomToken: Int = 0
     @State private var launcherState: StageLauncherPresentation = .closed
+    @State private var openFullLauncherInDockEdit = false
+    @State private var dockCustomState: StageDockCustomState = StageDockCustomState()
     @State private var pullDragOffset: CGFloat = 0
     @State private var pullDetentStage: Int = 0
     @State private var isPullingBottomBar = false
@@ -53,6 +55,10 @@ struct StageWorkspaceView: View {
 
     private var platform: String {
         desktop.stateSnapshot?.platform ?? "darwin"
+    }
+
+    private var hostIdentityKey: String {
+        store.selectedHost?.hostId ?? "default"
     }
 
     private var keyboardActive: Bool {
@@ -237,6 +243,7 @@ struct StageWorkspaceView: View {
                                 }
                             StageQuickPeekView(
                                 desktop: desktop,
+                                dockCustomState: dockCustomState,
                                 detentHint: detentBanner,
                                 isStrongDetent: pullDetentStage >= 2,
                                 onSelectWindow: { win in
@@ -258,8 +265,19 @@ struct StageWorkspaceView: View {
                                     withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) { launcherState = .closed }
                                     desktop.openStageApp(app)
                                 },
+                                onToggleDockApp: { app in
+                                    let result = StageDockStore.toggle(app: app, hostId: hostIdentityKey)
+                                    dockCustomState = result.state
+                                },
+                                onStartEditDock: {
+                                    openFullLauncherInDockEdit = true
+                                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                                        launcherState = .full
+                                    }
+                                },
                                 onExpandFull: {
                                     OrbisHaptics.commit()
+                                    openFullLauncherInDockEdit = false
                                     withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
                                         launcherState = .full
                                     }
@@ -322,13 +340,17 @@ struct StageWorkspaceView: View {
             if launcherState == .full {
                 StageLauncherView(
                     desktop: desktop,
+                    dockCustomState: dockCustomState,
+                    initialEditingDock: openFullLauncherInDockEdit,
                     onSelectWindow: { win in
                         OrbisHaptics.selectionChanged()
+                        openFullLauncherInDockEdit = false
                         withAnimation(.easeOut(duration: 0.2)) { launcherState = .closed }
                         desktop.focusStageWindow(win)
                     },
                     onSnapSecondaryWindow: { win in
                         OrbisHaptics.commit()
+                        openFullLauncherInDockEdit = false
                         withAnimation(.easeOut(duration: 0.2)) { launcherState = .closed }
                         _ = desktop.snapSecondaryStageWindow(win)
                     },
@@ -338,6 +360,7 @@ struct StageWorkspaceView: View {
                     },
                     onNewWindow: { group in
                         OrbisHaptics.selectionChanged()
+                        openFullLauncherInDockEdit = false
                         withAnimation(.easeOut(duration: 0.2)) { launcherState = .closed }
                         desktop.openNewStageWindow(
                             bundleId: group.bundleId,
@@ -348,14 +371,24 @@ struct StageWorkspaceView: View {
                     },
                     onSelectApp: { app in
                         OrbisHaptics.selectionChanged()
+                        openFullLauncherInDockEdit = false
                         withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) { launcherState = .closed }
                         desktop.openStageApp(app)
                     },
+                    onToggleDockApp: { app in
+                        let result = StageDockStore.toggle(app: app, hostId: hostIdentityKey)
+                        dockCustomState = result.state
+                    },
+                    onResetDock: {
+                        dockCustomState = StageDockStore.reset(hostId: hostIdentityKey)
+                    },
                     onCollapseToQuickPeek: {
                         OrbisHaptics.selectionChanged()
+                        openFullLauncherInDockEdit = false
                         withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) { launcherState = .quickPeek }
                     },
                     onDismiss: {
+                        openFullLauncherInDockEdit = false
                         withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) { launcherState = .closed }
                     }
                 )
@@ -400,10 +433,18 @@ struct StageWorkspaceView: View {
                 menuSheetOpen = false
             }
         }
+        .onAppear {
+            dockCustomState = StageDockStore.load(hostId: hostIdentityKey)
+        }
+        .onChange(of: hostIdentityKey) { _, nextHostId in
+            dockCustomState = StageDockStore.load(hostId: nextHostId)
+        }
         .onChange(of: launcherState) { _, next in
             if next != .closed {
                 keyboardFocused = false
                 desktop.requestStageLauncherList(includeThumbnails: true)
+            } else {
+                openFullLauncherInDockEdit = false
             }
         }
         .onChange(of: desktop.stageRequestedLauncherOpenToken) { _, _ in
@@ -866,8 +907,13 @@ struct StageWorkspaceView: View {
 
     private func updateKeyboardHeight(from note: Notification, hiding: Bool) {
         if hiding {
+            let hadVisibleSoftwareKeyboard = keyboardVisibleHeight > 1
+            composingPreview = ""
             withAnimation(.easeOut(duration: 0.2)) {
                 keyboardVisibleHeight = 0
+                if hadVisibleSoftwareKeyboard && keyboardFocused {
+                    keyboardFocused = false
+                }
             }
             return
         }

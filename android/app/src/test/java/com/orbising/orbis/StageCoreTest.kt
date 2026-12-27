@@ -559,8 +559,10 @@ class StageCoreTest {
         val firstEvent = (touchPayload["events"] as kotlinx.serialization.json.JsonArray).first() as kotlinx.serialization.json.JsonObject
         assertEquals("touch", firstEvent["kind"]?.jsonPrimitive?.content)
         assertEquals("down", firstEvent["action"]?.jsonPrimitive?.content)
-        val touches = firstEvent["touches"] as kotlinx.serialization.json.JsonArray
-        assertEquals(2, touches.size)
+        assertEquals("pen", firstEvent["pointerType"]?.jsonPrimitive?.content)
+        val points = firstEvent["points"] as kotlinx.serialization.json.JsonArray
+        assertEquals(2, points.size)
+        assertFalse("pointerType" in points.first().jsonObject)
     }
 
     @Test
@@ -757,5 +759,214 @@ class StageCoreTest {
             controller.close()
             scope.cancel()
         }
+    }
+
+    @Test
+    fun sendTouchInputCoalescesMovesAndDrainsWithoutSpinLoop() {
+        val sent = java.util.Collections.synchronizedList(ArrayList<JsonObject>())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var fakeClockMs = 1_000L
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-win-touch-coalesce",
+            sendControl = { msg ->
+                sent.add(msg)
+                true
+            },
+            isReady = { true },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+            clockMs = { fakeClockMs },
+        )
+        try {
+            controller.setStageFeatureNegotiated(true)
+            controller.onScreenStarted()
+            val sid = controller.uiState.value.sessionId
+            assertNotNull(sid)
+            val deadline = System.currentTimeMillis() + 1_500L
+            while (System.currentTimeMillis() < deadline &&
+                synchronized(sent) { sent.none { it["type"]?.jsonPrimitive?.content == "host.desktop.start" } }
+            ) {
+                Thread.sleep(20L)
+            }
+            sent.clear()
+
+            controller.sendTouchInput(
+                action = "down",
+                touches = listOf(RemoteDesktopTouchPoint(id = 0, normX = 300.0, normY = 400.0, pressure = 0.7, pointerType = "touch")),
+                displayId = "DISPLAY315",
+            )
+            // First move sends immediately, second move 2ms later is coalesced, discrete `up` cancels trailing move cleanly.
+            controller.sendTouchInput(
+                action = "move",
+                touches = listOf(RemoteDesktopTouchPoint(id = 0, normX = 310.0, normY = 410.0, pressure = 0.7, pointerType = "touch")),
+                displayId = "DISPLAY315",
+            )
+            fakeClockMs += 2L
+            controller.sendTouchInput(
+                action = "move",
+                touches = listOf(RemoteDesktopTouchPoint(id = 0, normX = 320.0, normY = 420.0, pressure = 0.7, pointerType = "touch")),
+                displayId = "DISPLAY315",
+            )
+            fakeClockMs += 2L
+            controller.sendTouchInput(
+                action = "up",
+                touches = listOf(RemoteDesktopTouchPoint(id = 0, normX = 325.0, normY = 425.0, pressure = 0.0, pointerType = "touch")),
+                displayId = "DISPLAY315",
+            )
+
+            val inputActions = synchronized(sent) {
+                sent.filter { it["type"]?.jsonPrimitive?.content == "host.desktop.input" }
+                    .mapNotNull { pkt ->
+                        val ev = (pkt["events"] as? kotlinx.serialization.json.JsonArray)?.firstOrNull()?.jsonObject
+                        ev?.get("action")?.jsonPrimitive?.content
+                    }
+            }
+            assertEquals(listOf("down", "move", "up"), inputActions)
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun stageImeEditorSurvivesDismissAndReopenWithoutBrickingInputConnection() {
+        val commits = mutableListOf<String>()
+        val markedHistory = mutableListOf<String>()
+        val editor = StageImeEditor(
+            onMarked = { markedHistory.add(it) },
+            onCommit = {
+                commits.add(it)
+                true
+            },
+        )
+        // 1. Open IME & type first phrase
+        assertTrue(editor.compose("nihao"))
+        assertTrue(editor.commit("你好"))
+        assertEquals(listOf("你好"), commits)
+
+        // 2. Start composing "shijie", then user closes IME (or taps another remote input box):
+        //    discardMarked() clears uncommitted Pinyin WITHOUT closing the reused InputConnection,
+        //    and a teardown finishComposingText() -> commit() must NOT commit stale "shijie".
+        assertTrue(editor.compose("shijie"))
+        editor.discardMarked()
+        assertEquals("", editor.marked)
+        assertTrue(editor.commit()) // teardown finishComposingText() no-op
+        assertEquals(listOf("你好"), commits)
+        assertFalse(editor.closed)
+
+        // 3. Reopen IME on the SAME Android InputConnection -> composing & committing MUST still work!
+        assertTrue(editor.compose("zaicishuru"))
+        assertTrue(editor.commit("再次输入成功"))
+        assertEquals(listOf("你好", "再次输入成功"), commits)
+    }
+
+    @Test
+    fun deleteUtf16AndCodePointsBeforeCursorPreserveSurrogatePairsAndFence() {
+        var comp = StageTextComposition()
+        comp = comp.commitText("a🚀").first
+        assertEquals("a🚀", comp.editablePreviewText)
+
+        // Gboard calls deleteSurroundingText(2, 0) (2 UTF-16 code units) for a single emoji "🚀":
+        // must absorb 1 grapheme cluster (not 2!) with 0 remaining raw Backspaces, leaving "a" intact.
+        val (afterEmoji, absorbedEmoji, remEmoji) = comp.deleteUtf16BeforeCursor(2)
+        assertEquals("a", afterEmoji.committedBuffer)
+        assertEquals(1, absorbedEmoji)
+        assertEquals(0, remEmoji)
+
+        // Code-point deletion after Return fence must stop at fence and forward remaining Backspaces.
+        val (fenced, _) = afterEmoji.commitSpecialKey(StageTextSpecialKey.ReturnKey)
+        assertEquals("", fenced.editablePreviewText)
+        val withPostFence = fenced.commitText("测🚀").first
+        assertEquals("测🚀", withPostFence.editablePreviewText)
+        val (afterCp, absorbedCp, remCp) = withPostFence.deleteCodePointsBeforeCursor(3)
+        assertEquals(fenced.committedBuffer, afterCp.committedBuffer)
+        assertEquals(2, absorbedCp)
+        assertEquals(1, remCp)
+    }
+
+    @Test
+    fun stageDockCustomizationPinsUnpinsHidesRestoresAndSerializes() {
+        val finder = StageLauncherAppUi(
+            appId = "com.apple.finder",
+            appName = "Finder",
+            bundleId = "com.apple.finder",
+            pid = 101,
+            isRunning = true,
+            windowCount = 1,
+            dockIndex = 0,
+        )
+        val safari = StageLauncherAppUi(
+            appId = "com.apple.Safari",
+            appName = "Safari",
+            bundleId = "com.apple.Safari",
+            pid = 102,
+            isRunning = true,
+            windowCount = 1,
+            dockIndex = 1,
+        )
+        val wechat = StageLauncherAppUi(
+            appId = "com.tencent.xinWeChat",
+            appName = "WeChat",
+            bundleId = "com.tencent.xinWeChat",
+            isRunning = false,
+            windowCount = 0,
+        )
+        val cursor = StageLauncherAppUi(
+            appId = "com.todesktop.cursor",
+            appName = "Cursor",
+            bundleId = "com.todesktop.cursor",
+            isRunning = false,
+            windowCount = 0,
+        )
+        val allApps = listOf(finder, safari, wechat, cursor)
+
+        // Default: host dock apps only
+        assertEquals(listOf("com.apple.finder", "com.apple.Safari"), stageDockApps(allApps).map { it.appId })
+        assertTrue(isAppInStageDock(finder))
+        assertFalse(isAppInStageDock(wechat))
+
+        // Pin WeChat & Cursor from All Apps
+        val (s1, added1) = toggleStageDockApp(wechat, StageDockCustomState())
+        assertTrue(added1)
+        val (s2, added2) = toggleStageDockApp(cursor, s1)
+        assertTrue(added2)
+        assertEquals(
+            listOf("com.apple.finder", "com.apple.Safari", "com.tencent.xinWeChat", "com.todesktop.cursor"),
+            stageDockApps(allApps, s2).map { it.appId },
+        )
+
+        // Hide host-docked Safari
+        val (s3, added3) = toggleStageDockApp(safari, s2)
+        assertFalse(added3)
+        assertFalse(isAppInStageDock(safari, s3))
+        assertEquals(
+            listOf("com.apple.finder", "com.tencent.xinWeChat", "com.todesktop.cursor"),
+            stageDockApps(allApps, s3).map { it.appId },
+        )
+
+        // Restore Safari -> back in original host dock order
+        val (s4, added4) = toggleStageDockApp(safari, s3)
+        assertTrue(added4)
+        assertTrue(isAppInStageDock(safari, s4))
+        assertEquals(
+            listOf("com.apple.finder", "com.apple.Safari", "com.tencent.xinWeChat", "com.todesktop.cursor"),
+            stageDockApps(allApps, s4).map { it.appId },
+        )
+
+        // Unpin WeChat
+        val (s5, added5) = toggleStageDockApp(wechat, s4)
+        assertFalse(added5)
+        assertFalse(isAppInStageDock(wechat, s5))
+        assertEquals(
+            listOf("com.apple.finder", "com.apple.Safari", "com.todesktop.cursor"),
+            stageDockApps(allApps, s5).map { it.appId },
+        )
+
+        // JSON encode / decode roundtrip
+        val encoded = encodeStageDockCustomState(s3)
+        assertEquals(s3, decodeStageDockCustomState(encoded))
+        assertEquals(StageDockCustomState(), decodeStageDockCustomState(null))
+        assertEquals(StageDockCustomState(), decodeStageDockCustomState("{invalid"))
     }
 }

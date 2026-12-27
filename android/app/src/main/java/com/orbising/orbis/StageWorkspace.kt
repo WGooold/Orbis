@@ -106,7 +106,9 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -150,6 +152,7 @@ private class StageDirectImeView(context: Context) : View(context) {
     var onSpecialKey: ((key: String, extraMods: List<RemoteDesktopModifier>) -> Unit)? = null
     var onShortcutChar: ((Char) -> Boolean)? = null
     var onImeDismissRequested: (() -> Unit)? = null
+    var onFocusStateChanged: ((Boolean) -> Unit)? = null
 
     private var composition = StageTextComposition()
     private var editor: StageImeEditor? = null
@@ -161,19 +164,42 @@ private class StageDirectImeView(context: Context) : View(context) {
 
     override fun onCheckIsTextEditor(): Boolean = true
 
-    fun resetFenceAndMarked() {
-        editor?.close()
-        editor = null
+    override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: android.graphics.Rect?) {
+        super.onFocusChanged(gainFocus, direction, previouslyFocusedRect)
+        onFocusStateChanged?.invoke(gainFocus)
+    }
+
+    /**
+     * Resets the local post-commit `fence` mirror and discards uncommitted marked Pinyin
+     * WITHOUT permanently closing [editor] (because Android InputMethodManager reuses the same
+     * InputConnection across hide -> show and across remote canvas taps whenever `mServedView` stays `this`).
+     */
+    fun resetFenceAndMarked(restartImeIfActive: Boolean = true) {
+        val activeEditor = editor
+        val hadMarked = activeEditor?.marked?.isNotEmpty() == true
+        val hadCommitted = composition.committedBuffer.isNotEmpty()
+        val editorDead = activeEditor == null || activeEditor.closed
+        activeEditor?.discardMarked()
         composition = StageTextComposition()
         onMarkedChanged?.invoke("")
+        if (restartImeIfActive && (hadMarked || hadCommitted || editorDead)) {
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            if (imm?.isActive(this) == true) {
+                imm.restartInput(this)
+            }
+        }
     }
 
     fun showKeyboard(activity: Activity?) {
+        resetFenceAndMarked(restartImeIfActive = false)
         requestFocus()
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         post {
             requestFocus()
-            imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+            if (imm?.isActive(this) == true) {
+                imm.restartInput(this)
+            }
+            imm?.showSoftInput(this, 0)
             activity?.window?.let { win ->
                 WindowCompat.getInsetsController(win, this).show(WindowInsetsCompat.Type.ime())
             }
@@ -181,7 +207,7 @@ private class StageDirectImeView(context: Context) : View(context) {
     }
 
     fun hideKeyboard(activity: Activity?) {
-        resetFenceAndMarked()
+        resetFenceAndMarked(restartImeIfActive = true)
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         imm?.hideSoftInputFromWindow(windowToken, 0)
         activity?.window?.let { win ->
@@ -350,9 +376,15 @@ private class StageDirectImeView(context: Context) : View(context) {
         return object : BaseInputConnection(this, false) {
             override fun getTextBeforeCursor(length: Int, flags: Int): CharSequence {
                 if (length <= 0) return ""
-                val preview = composition.previewText
+                val preview = composition.editablePreviewText
                 if (preview.isNotEmpty()) {
-                    return preview.takeLast(length)
+                    var start = (preview.length - length).coerceAtLeast(0)
+                    if (start > 0 && start < preview.length &&
+                        preview[start].isLowSurrogate() && preview[start - 1].isHighSurrogate()
+                    ) {
+                        start -= 1
+                    }
+                    return preview.substring(start)
                 }
                 return " "
             }
@@ -391,12 +423,11 @@ private class StageDirectImeView(context: Context) : View(context) {
                         return true
                     }
                     val count = beforeLength.coerceIn(0, 32)
-                    val (next, absorbed) = composition.deleteBeforeCursor(count)
+                    val (next, absorbed, remaining) = composition.deleteUtf16BeforeCursor(count)
                     composition = next
                     if (absorbed > 0) {
                         onCommitDelta?.invoke(StageTextCommitDelta(backspacesBefore = absorbed, text = ""))
                     }
-                    val remaining = count - absorbed
                     repeat(remaining) { onSpecialKey?.invoke("Backspace", emptyList()) }
                 }
                 repeat(afterLength.coerceIn(0, 16)) { onSpecialKey?.invoke("Delete", emptyList()) }
@@ -404,11 +435,21 @@ private class StageDirectImeView(context: Context) : View(context) {
             }
 
             override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
-                if (beforeLength > 0 && connEditor.marked.isNotEmpty()) {
-                    connEditor.deleteMarked(beforeLength.coerceAtMost(32), codePoints = true)
-                    return true
+                if (beforeLength > 0) {
+                    if (connEditor.marked.isNotEmpty()) {
+                        connEditor.deleteMarked(beforeLength.coerceAtMost(32), codePoints = true)
+                        return true
+                    }
+                    val count = beforeLength.coerceIn(0, 32)
+                    val (next, absorbed, remaining) = composition.deleteCodePointsBeforeCursor(count)
+                    composition = next
+                    if (absorbed > 0) {
+                        onCommitDelta?.invoke(StageTextCommitDelta(backspacesBefore = absorbed, text = ""))
+                    }
+                    repeat(remaining) { onSpecialKey?.invoke("Backspace", emptyList()) }
                 }
-                return deleteSurroundingText(beforeLength, afterLength)
+                repeat(afterLength.coerceIn(0, 16)) { onSpecialKey?.invoke("Delete", emptyList()) }
+                return true
             }
 
             override fun performEditorAction(actionCode: Int): Boolean {
@@ -425,7 +466,11 @@ private class StageDirectImeView(context: Context) : View(context) {
             }
 
             override fun closeConnection() {
-                connEditor.close()
+                if (editor === connEditor) {
+                    connEditor.discardMarked()
+                } else {
+                    connEditor.close()
+                }
                 super.closeConnection()
             }
         }
@@ -455,6 +500,8 @@ internal fun StageWorkspace(
     val density = LocalDensity.current
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
+    val focusManager = LocalFocusManager.current
+    val softwareKeyboard = LocalSoftwareKeyboardController.current
     val view = LocalView.current
     val hostActivity = remember(context) { context.findHostActivity() }
     val launcherScope = rememberCoroutineScope()
@@ -463,10 +510,14 @@ internal fun StageWorkspace(
     }
 
     var launcherPresentation by remember { mutableStateOf(StageLauncherPresentation.Hidden) }
+    var dockCustomState by remember(state.hostId) {
+        mutableStateOf(StageDockStore.load(context, state.hostId))
+    }
     var moreSheetOpen by remember { mutableStateOf(false) }
     var menuSheetOpen by remember { mutableStateOf(false) }
     var landscapeRailHidden by remember { mutableStateOf(false) }
     var stageImeView by remember { mutableStateOf<StageDirectImeView?>(null) }
+    var imeViewFocused by remember { mutableStateOf(false) }
     var imeRequested by remember { mutableStateOf(false) }
     var markedPreview by remember { mutableStateOf("") }
     var lastTapNormY by remember { mutableStateOf<Float?>(null) }
@@ -475,7 +526,7 @@ internal fun StageWorkspace(
 
     val systemImeVisible = WindowInsets.isImeVisible
     val imeBottomPx = WindowInsets.ime.getBottom(density).toFloat()
-    val imeOpen = (systemImeVisible && stageImeView?.hasFocus() == true) || (imeRequested && imeBottomPx > 0f)
+    val imeOpen = systemImeVisible && (imeViewFocused || imeRequested)
 
     // Dismiss keyboard when Stage becomes hidden (e.g. switched to Chat)
     LaunchedEffect(stageActiveVisible) {
@@ -484,21 +535,23 @@ internal fun StageWorkspace(
             markedPreview = ""
             moreSheetOpen = false
             menuSheetOpen = false
+            focusManager.clearFocus(force = true)
+            softwareKeyboard?.hide()
             stageImeView?.hideKeyboard(hostActivity)
         }
     }
 
-    // Sync system IME dismissal
+    // Sync system IME dismissal (including OEM keyboard down-chevron & floating IME modes)
     var hadSystemIme by remember { mutableStateOf(false) }
-    LaunchedEffect(systemImeVisible) {
-        if (systemImeVisible && stageImeView?.hasFocus() == true) {
+    LaunchedEffect(systemImeVisible, imeViewFocused) {
+        if (systemImeVisible && (imeViewFocused || imeRequested)) {
             hadSystemIme = true
             imeRequested = true
         } else if (!systemImeVisible && hadSystemIme) {
             hadSystemIme = false
             imeRequested = false
             markedPreview = ""
-            stageImeView?.resetFenceAndMarked()
+            stageImeView?.resetFenceAndMarked(restartImeIfActive = true)
             stageImeView?.clearFocus()
         }
     }
@@ -550,15 +603,18 @@ internal fun StageWorkspace(
     val toggleKeyboard: () -> Unit = {
         if (ui.controlEnabled && connected && supported) {
             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            if (imeOpen || imeRequested) {
+            if (imeOpen) {
                 imeRequested = false
                 hadSystemIme = false
                 markedPreview = ""
+                focusManager.clearFocus(force = true)
+                softwareKeyboard?.hide()
                 stageImeView?.hideKeyboard(hostActivity)
             } else {
                 launcherPresentation = StageLauncherPresentation.Hidden
                 moreSheetOpen = false
                 menuSheetOpen = false
+                focusManager.clearFocus(force = true)
                 imeRequested = true
                 stageImeView?.showKeyboard(hostActivity)
             }
@@ -641,11 +697,13 @@ internal fun StageWorkspace(
                             imeRequested = false
                             markedPreview = ""
                         }
+                        v.onFocusStateChanged = { focused -> imeViewFocused = focused }
                         stageImeView = v
                     }
                 },
                 update = { v ->
                     v.onMarkedChanged = { marked -> markedPreview = marked }
+                    v.onFocusStateChanged = { focused -> imeViewFocused = focused }
                     v.onCommitDelta = { delta ->
                         currentController?.commitStageText(delta.text, delta.backspacesBefore)
                     }
@@ -1063,6 +1121,7 @@ internal fun StageWorkspace(
             activeWindowId = ui.activeStageWindowId,
             secondaryWindowId = ui.hostState?.stage?.secondaryWindowId,
             canSnapSecondary = ui.supportsStageSnapSplit && ui.activeStageWindowId != null && ui.controlEnabled,
+            dockCustomState = dockCustomState,
             onPresentationChange = { next ->
                 launcherPresentation = next
                 if (next != StageLauncherPresentation.Hidden) {
@@ -1117,6 +1176,15 @@ internal fun StageWorkspace(
                     appId = app.appId,
                     appName = app.appName,
                 )
+            },
+            onToggleDockApp = { app ->
+                val (next, added) = StageDockStore.toggle(context, state.hostId, app)
+                dockCustomState = next
+                val label = if (added) L10n.tr("已添加到程序坞") else L10n.tr("已从程序坞移除")
+                onFeedback?.invoke(label)
+            },
+            onResetDock = {
+                dockCustomState = StageDockStore.reset(context, state.hostId)
             },
             onRefresh = { controller?.requestStageLauncher(includeThumbnails = true) },
         )

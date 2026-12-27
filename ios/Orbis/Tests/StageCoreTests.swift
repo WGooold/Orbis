@@ -631,11 +631,12 @@ struct StageCoreTests {
         #expect(wireEvents.count == 1)
         #expect(wireEvents[0]["kind"] as? String == "touch")
         #expect(wireEvents[0]["action"] as? String == "down")
-        let wireTouches = try #require(wireEvents[0]["touches"] as? [[String: Any]])
-        #expect(wireTouches.count == 2)
-        #expect(wireTouches[0]["id"] as? Int == 0)
-        #expect(wireTouches[1]["pointerType"] as? String == "pen")
-        #expect(wireTouches[1]["tiltX"] as? Int == 12)
+        #expect(wireEvents[0]["pointerType"] as? String == "pen")
+        let wirePoints = try #require(wireEvents[0]["points"] as? [[String: Any]])
+        #expect(wirePoints.count == 2)
+        #expect(wirePoints[0]["id"] as? Int == 0)
+        #expect(wirePoints[0]["pointerType"] == nil)
+        #expect(wirePoints[1]["tiltX"] as? Int == 12)
     }
 
     @Test("RemoteDesktopController preserves Stage Mode on win32 across pre-start state.read and in-flight RTT reads")
@@ -740,5 +741,65 @@ struct StageCoreTests {
         })
         #expect(upgradeMsg["sessionId"] as? String == sid)
         desktop.exitScreen()
+    }
+
+    @Test("Stage Dock customization pins, unpins, hides/restores host dock apps, and persists per host")
+    func stageDockCustomizationAndPersistence() throws {
+        let finder = StageLauncherApp(appId: "com.apple.finder", appName: "Finder", bundleId: "com.apple.finder", pid: 101, isRunning: true, windowCount: 1, dockIndex: 0, pinyinFull: nil, pinyinInitials: nil, iconPngBase64: nil)
+        let safari = StageLauncherApp(appId: "com.apple.Safari", appName: "Safari", bundleId: "com.apple.Safari", pid: 102, isRunning: true, windowCount: 1, dockIndex: 1, pinyinFull: nil, pinyinInitials: nil, iconPngBase64: nil)
+        let wechat = StageLauncherApp(appId: "com.tencent.xinWeChat", appName: "WeChat", bundleId: "com.tencent.xinWeChat", pid: nil, isRunning: false, windowCount: 0, dockIndex: nil, pinyinFull: nil, pinyinInitials: nil, iconPngBase64: nil)
+        let cursor = StageLauncherApp(appId: "com.todesktop.cursor", appName: "Cursor", bundleId: "com.todesktop.cursor", pid: nil, isRunning: false, windowCount: 0, dockIndex: nil, pinyinFull: nil, pinyinInitials: nil, iconPngBase64: nil)
+        let allApps = [finder, safari, wechat, cursor]
+
+        // Default: host dock apps only
+        #expect(stageDockApps(from: allApps).map(\.appId) == ["com.apple.finder", "com.apple.Safari"])
+        #expect(isAppInStageDock(finder))
+        #expect(!isAppInStageDock(wechat))
+
+        // Pin WeChat & Cursor from All Apps
+        let (s1, added1) = toggleStageDockApp(wechat, custom: StageDockCustomState())
+        #expect(added1)
+        let (s2, added2) = toggleStageDockApp(cursor, custom: s1)
+        #expect(added2)
+        #expect(stageDockApps(from: allApps, custom: s2).map(\.appId) == [
+            "com.apple.finder", "com.apple.Safari", "com.tencent.xinWeChat", "com.todesktop.cursor",
+        ])
+
+        // Hide host-docked Safari
+        let (s3, added3) = toggleStageDockApp(safari, custom: s2)
+        #expect(!added3)
+        #expect(!isAppInStageDock(safari, custom: s3))
+        #expect(stageDockApps(from: allApps, custom: s3).map(\.appId) == [
+            "com.apple.finder", "com.tencent.xinWeChat", "com.todesktop.cursor",
+        ])
+
+        // Restore Safari -> back in original host dock order
+        let (s4, added4) = toggleStageDockApp(safari, custom: s3)
+        #expect(added4)
+        #expect(isAppInStageDock(safari, custom: s4))
+        #expect(stageDockApps(from: allApps, custom: s4).map(\.appId) == [
+            "com.apple.finder", "com.apple.Safari", "com.tencent.xinWeChat", "com.todesktop.cursor",
+        ])
+
+        // Unpin WeChat
+        let (s5, added5) = toggleStageDockApp(wechat, custom: s4)
+        #expect(!added5)
+        #expect(!isAppInStageDock(wechat, custom: s5))
+        #expect(stageDockApps(from: allApps, custom: s5).map(\.appId) == [
+            "com.apple.finder", "com.apple.Safari", "com.todesktop.cursor",
+        ])
+
+        // Per-host UserDefaults persistence & reset
+        let suiteName = "orbis.test.stage.dock.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        StageDockStore.save(s3, hostId: "host-mac-1", defaults: defaults)
+        #expect(StageDockStore.load(hostId: "host-mac-1", defaults: defaults) == s3)
+        #expect(StageDockStore.load(hostId: "host-win-2", defaults: defaults) == StageDockCustomState())
+
+        let resetState = StageDockStore.reset(hostId: "host-mac-1", defaults: defaults)
+        #expect(resetState == StageDockCustomState())
+        #expect(StageDockStore.load(hostId: "host-mac-1", defaults: defaults) == StageDockCustomState())
     }
 }

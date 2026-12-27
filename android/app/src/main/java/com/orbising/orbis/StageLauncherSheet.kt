@@ -15,10 +15,12 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -531,27 +533,64 @@ private fun StageWindowThumbnailCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun StageDockIconCell(
     app: StageLauncherAppUi,
+    editing: Boolean = false,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
+    onRemove: (() -> Unit)? = null,
 ) {
     Column(
         modifier = Modifier
             .width(56.dp)
             .clip(RoundedCornerShape(12.dp))
-            .clickable(role = Role.Button, onClick = onClick)
+            .then(
+                if (editing && onRemove != null) {
+                    Modifier.clickable(role = Role.Button, onClick = onRemove)
+                } else if (onLongClick != null) {
+                    Modifier.combinedClickable(
+                        role = Role.Button,
+                        onClick = onClick,
+                        onLongClick = onLongClick,
+                    )
+                } else {
+                    Modifier.clickable(role = Role.Button, onClick = onClick)
+                },
+            )
             .padding(vertical = 4.dp)
             .testTag("stage-dock-app-${app.appId}"),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        StageAppIcon(
-            appKey = app.appId,
-            appName = app.appName,
-            iconPngBase64 = app.iconPngBase64,
-            size = 46.dp,
-        )
+        Box(modifier = Modifier.size(50.dp), contentAlignment = Alignment.Center) {
+            StageAppIcon(
+                appKey = app.appId,
+                appName = app.appName,
+                iconPngBase64 = app.iconPngBase64,
+                size = 46.dp,
+            )
+            if (editing && onRemove != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(18.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFFEF4444))
+                        .border(1.dp, StageSheetColors.SheetSurface, CircleShape)
+                        .semantics { contentDescription = L10n.tr("从程序坞移除") },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = OrbisSymbols.Close,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(10.dp),
+                    )
+                }
+            }
+        }
         Box(
             modifier = Modifier
                 .size(4.dp)
@@ -561,11 +600,52 @@ private fun StageDockIconCell(
     }
 }
 
+@Composable
+private fun StageDockAddCell(
+    onClick: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .width(56.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(vertical = 4.dp)
+            .semantics { contentDescription = L10n.tr("添加到程序坞") }
+            .testTag("stage-dock-add-button"),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Box(
+            modifier = Modifier.size(50.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            val shape = RoundedCornerShape(12.dp)
+            Box(
+                modifier = Modifier
+                    .size(46.dp)
+                    .clip(shape)
+                    .background(Color.White.copy(alpha = 0.08f))
+                    .border(0.9.dp, Color.White.copy(alpha = 0.22f), shape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = OrbisSymbols.Add,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.86f),
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+        }
+        Spacer(Modifier.size(4.dp))
+    }
+}
+
 /**
  * Unified 3-detent continuous interactive Stage Launcher sheet (`Hidden` <-> `QuickPeek` <-> `Full`).
  * Follows finger 1:1 from pixel 1 when pulling up from bottom bar, expanding from QuickPeek,
  * or collapsing down from Full Launcher (via top header or list-at-top nested overscroll).
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun StageInteractiveLauncherOverlay(
     presentation: StageLauncherPresentation,
@@ -574,12 +654,15 @@ internal fun StageInteractiveLauncherOverlay(
     activeWindowId: String?,
     secondaryWindowId: String? = null,
     canSnapSecondary: Boolean = false,
+    dockCustomState: StageDockCustomState = StageDockCustomState(),
     onPresentationChange: (StageLauncherPresentation) -> Unit,
     onSelectWindow: (StageLauncherWindowUi) -> Unit,
     onSnapSecondaryWindow: ((StageLauncherWindowUi) -> Unit)? = null,
     onCloseWindow: (StageLauncherWindowUi) -> Unit,
     onNewWindowForApp: (bundleId: String?, appId: String?, appName: String) -> Unit,
     onOpenApp: (StageLauncherAppUi) -> Unit,
+    onToggleDockApp: ((StageLauncherAppUi) -> Unit)? = null,
+    onResetDock: (() -> Unit)? = null,
     onRefresh: () -> Unit,
 ) {
     val density = LocalDensity.current
@@ -587,13 +670,23 @@ internal fun StageInteractiveLauncherOverlay(
     val scope = rememberCoroutineScope()
     val statusTopDp = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    var editingDock by remember { mutableStateOf(false) }
+
+    LaunchedEffect(presentation) {
+        if (presentation == StageLauncherPresentation.Hidden && editingDock) {
+            editingDock = false
+        }
+    }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val containerHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(360f)
         val statusTopPx = with(density) { statusTopDp.toPx() }
         val navBottomPx = with(density) { navBottomDp.toPx() }
-        val dockAppsAll = remember(launcher.apps) { stageDockApps(launcher.apps) }
-        val basePeekDp = if (dockAppsAll.isNotEmpty()) 328.dp else 232.dp
+        val dockAppsAll = remember(launcher.apps, dockCustomState) {
+            stageDockApps(launcher.apps, dockCustomState)
+        }
+        val showDockSection = dockAppsAll.isNotEmpty() || launcher.apps.isNotEmpty()
+        val basePeekDp = if (showDockSection) 328.dp else 232.dp
         val computedPeekPx = (with(density) { basePeekDp.toPx() } + navBottomPx)
             .coerceAtMost(containerHeightPx * 0.56f)
         val computedFullPx = (containerHeightPx - statusTopPx - with(density) { 8.dp.toPx() })
@@ -778,9 +871,6 @@ internal fun StageInteractiveLauncherOverlay(
             }
             val windowGroups = remember(filteredWindows, launcher.apps, activeWindowId) {
                 groupStageWindowsByApp(filteredWindows, launcher.apps, activeWindowId)
-            }
-            val dockAppsFiltered = remember(launcher.apps, query) {
-                if (query.isBlank()) dockAppsAll else emptyList()
             }
             val appRows = remember(filteredApps) { filteredApps.chunked(4) }
 
@@ -1016,7 +1106,7 @@ internal fun StageInteractiveLauncherOverlay(
                                 }
                             }
 
-                            if (dockAppsAll.isNotEmpty()) {
+                            if (showDockSection) {
                                 Spacer(Modifier.height(14.dp))
                                 Text(
                                     text = L10n.tr("程序坞"),
@@ -1030,7 +1120,28 @@ internal fun StageInteractiveLauncherOverlay(
                                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
                                     items(dockAppsAll, key = { it.appId }) { app ->
-                                        StageDockIconCell(app = app, onClick = { onOpenApp(app) })
+                                        StageDockIconCell(
+                                            app = app,
+                                            onClick = { onOpenApp(app) },
+                                            onLongClick = onToggleDockApp?.let { toggle ->
+                                                {
+                                                    performStageHapticTick(view, strong = true)
+                                                    toggle(app)
+                                                }
+                                            },
+                                        )
+                                    }
+                                    if (onToggleDockApp != null) {
+                                        item(key = "quickpeek-dock-add") {
+                                            StageDockAddCell(
+                                                onClick = {
+                                                    performStageHapticTick(view, strong = true)
+                                                    editingDock = true
+                                                    onPresentationChange(StageLauncherPresentation.Full)
+                                                    sheetController.animateToTarget(StageLauncherPresentation.Full)
+                                                },
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1214,21 +1325,110 @@ internal fun StageInteractiveLauncherOverlay(
                                 }
                             }
 
-                            if (dockAppsFiltered.isNotEmpty()) {
+                            if ((query.isBlank() || editingDock) && showDockSection) {
                                 item(key = "section-dock") {
                                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Text(
-                                            text = L10n.tr("程序坞"),
-                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                            color = StageSheetColors.TextSecondary,
-                                            modifier = Modifier.padding(horizontal = 16.dp),
-                                        )
-                                        LazyRow(
-                                            contentPadding = PaddingValues(horizontal = 16.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 16.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
                                         ) {
-                                            items(dockAppsFiltered, key = { "dock-${it.appId}" }) { app ->
-                                                StageDockIconCell(app = app, onClick = { onOpenApp(app) })
+                                            Text(
+                                                text = L10n.tr("程序坞"),
+                                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                color = StageSheetColors.TextSecondary,
+                                            )
+                                            if (onToggleDockApp != null) {
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    if (editingDock && dockCustomState.isCustomized && onResetDock != null) {
+                                                        Text(
+                                                            text = L10n.tr("恢复默认"),
+                                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                                            color = StageSheetColors.TextSecondary,
+                                                            modifier = Modifier
+                                                                .clip(CircleShape)
+                                                                .background(Color.White.copy(alpha = 0.08f))
+                                                                .clickable(role = Role.Button) {
+                                                                    performStageHapticTick(view, strong = false)
+                                                                    onResetDock()
+                                                                }
+                                                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                                                                .testTag("stage-dock-reset-button"),
+                                                        )
+                                                    }
+                                                    Text(
+                                                        text = if (editingDock) L10n.tr("完成") else L10n.tr("编辑"),
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                        color = if (editingDock) {
+                                                            Color.White
+                                                        } else {
+                                                            StageSheetColors.TextPrimary.copy(alpha = 0.86f)
+                                                        },
+                                                        modifier = Modifier
+                                                            .clip(CircleShape)
+                                                            .background(
+                                                                if (editingDock) {
+                                                                    StageSheetColors.DetentPillAccent
+                                                                } else {
+                                                                    Color.White.copy(alpha = 0.10f)
+                                                                },
+                                                            )
+                                                            .clickable(role = Role.Button) {
+                                                                performStageHapticTick(view, strong = false)
+                                                                editingDock = !editingDock
+                                                            }
+                                                            .padding(horizontal = 11.dp, vertical = 4.dp)
+                                                            .testTag("stage-dock-edit-button"),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        if (dockAppsAll.isEmpty() && editingDock) {
+                                            Text(
+                                                text = L10n.tr("点击下方应用添加到程序坞"),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = StageSheetColors.TextMuted,
+                                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                                            )
+                                        } else {
+                                            LazyRow(
+                                                contentPadding = PaddingValues(horizontal = 16.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            ) {
+                                                items(dockAppsAll, key = { "dock-${it.appId}" }) { app ->
+                                                    StageDockIconCell(
+                                                        app = app,
+                                                        editing = editingDock,
+                                                        onClick = { onOpenApp(app) },
+                                                        onLongClick = onToggleDockApp?.let { toggle ->
+                                                            {
+                                                                performStageHapticTick(view, strong = true)
+                                                                toggle(app)
+                                                            }
+                                                        },
+                                                        onRemove = onToggleDockApp?.let { toggle ->
+                                                            {
+                                                                performStageHapticTick(view, strong = false)
+                                                                toggle(app)
+                                                            }
+                                                        },
+                                                    )
+                                                }
+                                                if (!editingDock && onToggleDockApp != null) {
+                                                    item(key = "full-dock-add") {
+                                                        StageDockAddCell(
+                                                            onClick = {
+                                                                performStageHapticTick(view, strong = true)
+                                                                editingDock = true
+                                                            },
+                                                        )
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1237,12 +1437,26 @@ internal fun StageInteractiveLauncherOverlay(
 
                             if (appRows.isNotEmpty()) {
                                 item(key = "header-all-apps") {
-                                    Text(
-                                        text = L10n.tr("全部应用"),
-                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                        color = StageSheetColors.TextSecondary,
-                                        modifier = Modifier.padding(horizontal = 16.dp),
-                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = L10n.tr("全部应用"),
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                            color = StageSheetColors.TextSecondary,
+                                        )
+                                        if (editingDock) {
+                                            Text(
+                                                text = L10n.tr("点击下方应用添加到程序坞"),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = StageSheetColors.TextMuted,
+                                            )
+                                        }
+                                    }
                                 }
                                 items(appRows, key = { row -> "approw-${row.joinToString(",") { it.appId }}" }) { rowApps ->
                                     Row(
@@ -1254,22 +1468,85 @@ internal fun StageInteractiveLauncherOverlay(
                                         for (i in 0 until 4) {
                                             val app = rowApps.getOrNull(i)
                                             if (app != null) {
+                                                val inDock = isAppInStageDock(app, dockCustomState)
                                                 Column(
                                                     modifier = Modifier
                                                         .weight(1f)
                                                         .clip(RoundedCornerShape(14.dp))
-                                                        .clickable(role = Role.Button) { onOpenApp(app) }
+                                                        .then(
+                                                            if (editingDock && onToggleDockApp != null) {
+                                                                Modifier.clickable(role = Role.Button) {
+                                                                    performStageHapticTick(view, strong = !inDock)
+                                                                    onToggleDockApp(app)
+                                                                }
+                                                            } else if (onToggleDockApp != null) {
+                                                                Modifier.combinedClickable(
+                                                                    role = Role.Button,
+                                                                    onClick = { onOpenApp(app) },
+                                                                    onLongClick = {
+                                                                        performStageHapticTick(view, strong = true)
+                                                                        onToggleDockApp(app)
+                                                                    },
+                                                                )
+                                                            } else {
+                                                                Modifier.clickable(role = Role.Button) { onOpenApp(app) }
+                                                            },
+                                                        )
                                                         .padding(horizontal = 4.dp, vertical = 6.dp)
                                                         .testTag("stage-all-app-${app.appId}"),
                                                     horizontalAlignment = Alignment.CenterHorizontally,
                                                     verticalArrangement = Arrangement.spacedBy(5.dp),
                                                 ) {
-                                                    StageAppIcon(
-                                                        appKey = app.appId,
-                                                        appName = app.appName,
-                                                        iconPngBase64 = app.iconPngBase64,
-                                                        size = 52.dp,
-                                                    )
+                                                    Box(
+                                                        modifier = Modifier.size(56.dp),
+                                                        contentAlignment = Alignment.Center,
+                                                    ) {
+                                                        StageAppIcon(
+                                                            appKey = app.appId,
+                                                            appName = app.appName,
+                                                            iconPngBase64 = app.iconPngBase64,
+                                                            size = 52.dp,
+                                                        )
+                                                        if (editingDock && onToggleDockApp != null) {
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .align(Alignment.TopEnd)
+                                                                    .size(20.dp)
+                                                                    .clip(CircleShape)
+                                                                    .background(
+                                                                        if (inDock) {
+                                                                            StageSheetColors.DetentPillAccent
+                                                                        } else {
+                                                                            Color(0xE01A1D26)
+                                                                        },
+                                                                    )
+                                                                    .border(
+                                                                        width = 1.dp,
+                                                                        color = if (inDock) {
+                                                                            StageSheetColors.SheetSurface
+                                                                        } else {
+                                                                            Color.White.copy(alpha = 0.45f)
+                                                                        },
+                                                                        shape = CircleShape,
+                                                                    )
+                                                                    .semantics {
+                                                                        contentDescription = if (inDock) {
+                                                                            L10n.tr("从程序坞移除")
+                                                                        } else {
+                                                                            L10n.tr("添加到程序坞")
+                                                                        }
+                                                                    },
+                                                                contentAlignment = Alignment.Center,
+                                                            ) {
+                                                                Icon(
+                                                                    imageVector = if (inDock) OrbisSymbols.Check else OrbisSymbols.Add,
+                                                                    contentDescription = null,
+                                                                    tint = Color.White,
+                                                                    modifier = Modifier.size(12.dp),
+                                                                )
+                                                            }
+                                                        }
+                                                    }
                                                     Row(
                                                         verticalAlignment = Alignment.CenterVertically,
                                                         horizontalArrangement = Arrangement.spacedBy(4.dp),

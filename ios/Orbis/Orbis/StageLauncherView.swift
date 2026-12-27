@@ -158,12 +158,15 @@ private struct StageWindowThumbnailCard: View {
 
 struct StageQuickPeekView: View {
     @ObservedObject var desktop: RemoteDesktopController
+    var dockCustomState: StageDockCustomState = StageDockCustomState()
     var detentHint: String? = nil
     var isStrongDetent: Bool = false
     let onSelectWindow: (StageLauncherWindow) -> Void
     var onSnapSecondaryWindow: ((StageLauncherWindow) -> Void)? = nil
     let onCloseWindow: (StageLauncherWindow) -> Void
     let onSelectApp: (StageLauncherApp) -> Void
+    var onToggleDockApp: ((StageLauncherApp) -> Void)? = nil
+    var onStartEditDock: (() -> Void)? = nil
     let onExpandFull: () -> Void
     let onDismiss: () -> Void
 
@@ -172,7 +175,8 @@ struct StageQuickPeekView: View {
 
     var body: some View {
         let windows = desktop.stageLauncherWindows
-        let dockApps = stageDockApps(from: desktop.stageLauncherApps)
+        let dockApps = stageDockApps(from: desktop.stageLauncherApps, custom: dockCustomState)
+        let showDockSection = !dockApps.isEmpty || !desktop.stageLauncherApps.isEmpty
         let activeWindowId = desktop.stageState?.activeWindowId
         let secondaryWindowId = desktop.stageState?.secondaryWindowId
         let canSnapSplit = desktop.supportsStageSnapSplit && activeWindowId != nil && desktop.controlEnabled
@@ -266,7 +270,7 @@ struct StageQuickPeekView: View {
                 }
             }
 
-            if !dockApps.isEmpty {
+            if showDockSection {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(L10n.tr("程序坞"))
                         .font(.system(size: 12, weight: .semibold))
@@ -295,6 +299,41 @@ struct StageQuickPeekView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel(app.appName)
+                                .contextMenu {
+                                    if let onToggleDockApp {
+                                        Button(role: .destructive) {
+                                            OrbisHaptics.selectionChanged()
+                                            onToggleDockApp(app)
+                                        } label: {
+                                            Label(L10n.tr("从程序坞移除"), systemImage: "minus.circle")
+                                        }
+                                    }
+                                }
+                            }
+                            if let onStartEditDock {
+                                Button {
+                                    OrbisHaptics.commit()
+                                    onStartEditDock()
+                                } label: {
+                                    VStack(spacing: 4) {
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(Color.white.opacity(0.08))
+                                            .frame(width: 46, height: 46)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.9)
+                                            )
+                                            .overlay(
+                                                Image(systemName: "plus")
+                                                    .font(.system(size: 19, weight: .semibold))
+                                                    .foregroundStyle(Color.white.opacity(0.86))
+                                            )
+                                        Color.clear.frame(width: 4, height: 4)
+                                    }
+                                    .frame(width: 52)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(L10n.tr("添加到程序坞"))
                             }
                         }
                         .padding(.horizontal, 16)
@@ -369,15 +408,20 @@ struct StageQuickPeekView: View {
 
 struct StageLauncherView: View {
     @ObservedObject var desktop: RemoteDesktopController
+    var dockCustomState: StageDockCustomState = StageDockCustomState()
+    var initialEditingDock: Bool = false
     let onSelectWindow: (StageLauncherWindow) -> Void
     var onSnapSecondaryWindow: ((StageLauncherWindow) -> Void)? = nil
     let onCloseWindow: (StageLauncherWindow) -> Void
     let onNewWindow: (StageLauncherWindowGroup) -> Void
     let onSelectApp: (StageLauncherApp) -> Void
+    var onToggleDockApp: ((StageLauncherApp) -> Void)? = nil
+    var onResetDock: (() -> Void)? = nil
     var onCollapseToQuickPeek: (() -> Void)? = nil
     let onDismiss: () -> Void
 
     @State private var query = ""
+    @State private var editingDock = false
     @State private var pullDownY: CGFloat = 0
     @State private var pullDownNotch: Int = 0
     @FocusState private var searchFocused: Bool
@@ -389,7 +433,8 @@ struct StageLauncherView: View {
         let filteredWindows = filterStageLauncherWindows(desktop.stageLauncherWindows, query: trimmedQuery)
         let groupedWindows = groupStageLauncherWindows(filteredWindows)
         let filteredApps = filterStageLauncherApps(desktop.stageLauncherApps, query: trimmedQuery)
-        let dockApps = trimmedQuery.isEmpty ? stageDockApps(from: filteredApps) : []
+        let allDockApps = stageDockApps(from: desktop.stageLauncherApps, custom: dockCustomState)
+        let showDockSection = (trimmedQuery.isEmpty || editingDock) && (!allDockApps.isEmpty || !desktop.stageLauncherApps.isEmpty)
         let activeWindowId = desktop.stageState?.activeWindowId
         let secondaryWindowId = desktop.stageState?.secondaryWindowId
         let canSnapSplit = desktop.supportsStageSnapSplit && activeWindowId != nil && desktop.controlEnabled
@@ -559,42 +604,143 @@ struct StageLauncherView: View {
                         }
 
                         // Dock / Running strip
-                        if !dockApps.isEmpty {
-                            let hasDockOrder = dockApps.contains { $0.dockIndex != nil }
+                        if showDockSection {
+                            let hasDockOrder = allDockApps.contains { $0.dockIndex != nil } || dockCustomState.isCustomized
                             VStack(alignment: .leading, spacing: 10) {
-                                Text(hasDockOrder ? L10n.tr("程序坞") : L10n.tr("运行中"))
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(Color.white.opacity(0.58))
-                                    .padding(.horizontal, 18)
-
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    LazyHStack(spacing: 14) {
-                                        ForEach(dockApps) { app in
+                                HStack(spacing: 8) {
+                                    Text(hasDockOrder ? L10n.tr("程序坞") : L10n.tr("运行中"))
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(Color.white.opacity(0.58))
+                                    Spacer()
+                                    if onToggleDockApp != nil {
+                                        if editingDock && dockCustomState.isCustomized, let onResetDock {
                                             Button {
-                                                onSelectApp(app)
+                                                OrbisHaptics.selectionChanged()
+                                                onResetDock()
                                             } label: {
-                                                VStack(spacing: 5) {
-                                                    StageAppIconBadge(
-                                                        appId: app.appId,
-                                                        bundleId: app.bundleId,
-                                                        appName: app.appName,
-                                                        iconPngBase64: app.iconPngBase64,
-                                                        size: 50
-                                                    )
-                                                    Text(app.appName)
-                                                        .font(.system(size: 11, weight: .medium))
-                                                        .foregroundStyle(Color.white.opacity(0.84))
-                                                        .lineLimit(1)
-                                                        .frame(width: 60)
-                                                    Circle()
-                                                        .fill(app.isRunning ? Color.white.opacity(0.88) : Color.clear)
-                                                        .frame(width: 4, height: 4)
-                                                }
+                                                Text(L10n.tr("恢复默认"))
+                                                    .font(.system(size: 11.5, weight: .medium))
+                                                    .foregroundStyle(Color.white.opacity(0.72))
+                                                    .padding(.horizontal, 10)
+                                                    .padding(.vertical, 4)
+                                                    .background(Color.white.opacity(0.08), in: Capsule())
                                             }
                                             .buttonStyle(.plain)
                                         }
+                                        Button {
+                                            OrbisHaptics.selectionChanged()
+                                            withAnimation(.easeInOut(duration: 0.18)) {
+                                                editingDock.toggle()
+                                            }
+                                        } label: {
+                                            Text(editingDock ? L10n.tr("完成") : L10n.tr("编辑"))
+                                                .font(.system(size: 11.5, weight: .semibold))
+                                                .foregroundStyle(editingDock ? Color.white : Color.white.opacity(0.86))
+                                                .padding(.horizontal, 11)
+                                                .padding(.vertical, 4)
+                                                .background(
+                                                    editingDock ? Color(hex: 0x3B82F6) : Color.white.opacity(0.11),
+                                                    in: Capsule()
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
                                     }
-                                    .padding(.horizontal, 18)
+                                }
+                                .padding(.horizontal, 18)
+
+                                if allDockApps.isEmpty && editingDock {
+                                    Text(L10n.tr("点击下方应用添加到程序坞"))
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(Color.white.opacity(0.48))
+                                        .padding(.horizontal, 18)
+                                        .padding(.vertical, 6)
+                                } else {
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        LazyHStack(spacing: 14) {
+                                            ForEach(allDockApps) { app in
+                                                Button {
+                                                    if editingDock, let onToggleDockApp {
+                                                        OrbisHaptics.selectionChanged()
+                                                        onToggleDockApp(app)
+                                                    } else {
+                                                        onSelectApp(app)
+                                                    }
+                                                } label: {
+                                                    VStack(spacing: 5) {
+                                                        ZStack(alignment: .topTrailing) {
+                                                            StageAppIconBadge(
+                                                                appId: app.appId,
+                                                                bundleId: app.bundleId,
+                                                                appName: app.appName,
+                                                                iconPngBase64: app.iconPngBase64,
+                                                                size: 50
+                                                            )
+                                                            if editingDock && onToggleDockApp != nil {
+                                                                Image(systemName: "xmark")
+                                                                    .font(.system(size: 9, weight: .bold))
+                                                                    .foregroundStyle(Color.white)
+                                                                    .frame(width: 18, height: 18)
+                                                                    .background(Color(hex: 0xEF4444), in: Circle())
+                                                                    .overlay(Circle().strokeBorder(Color(hex: 0x090A0E), lineWidth: 1.2))
+                                                                    .offset(x: 4, y: -4)
+                                                            }
+                                                        }
+                                                        Text(app.appName)
+                                                            .font(.system(size: 11, weight: .medium))
+                                                            .foregroundStyle(Color.white.opacity(0.84))
+                                                            .lineLimit(1)
+                                                            .frame(width: 60)
+                                                        Circle()
+                                                            .fill(app.isRunning ? Color.white.opacity(0.88) : Color.clear)
+                                                            .frame(width: 4, height: 4)
+                                                    }
+                                                }
+                                                .buttonStyle(.plain)
+                                                .contextMenu {
+                                                    if let onToggleDockApp {
+                                                        Button(role: .destructive) {
+                                                            OrbisHaptics.selectionChanged()
+                                                            onToggleDockApp(app)
+                                                        } label: {
+                                                            Label(L10n.tr("从程序坞移除"), systemImage: "minus.circle")
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if !editingDock && onToggleDockApp != nil {
+                                                Button {
+                                                    OrbisHaptics.commit()
+                                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                                        editingDock = true
+                                                    }
+                                                } label: {
+                                                    VStack(spacing: 5) {
+                                                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                                            .fill(Color.white.opacity(0.08))
+                                                            .frame(width: 50, height: 50)
+                                                            .overlay(
+                                                                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                                                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.9)
+                                                            )
+                                                            .overlay(
+                                                                Image(systemName: "plus")
+                                                                    .font(.system(size: 20, weight: .semibold))
+                                                                    .foregroundStyle(Color.white.opacity(0.86))
+                                                            )
+                                                        Text(L10n.tr("添加到程序坞"))
+                                                            .font(.system(size: 10.5, weight: .medium))
+                                                            .foregroundStyle(Color.white.opacity(0.62))
+                                                            .lineLimit(1)
+                                                            .frame(width: 60)
+                                                        Color.clear.frame(width: 4, height: 4)
+                                                    }
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+                                        }
+                                        .padding(.horizontal, 18)
+                                        .padding(.top, 4)
+                                    }
                                 }
                             }
                         }
@@ -602,24 +748,61 @@ struct StageLauncherView: View {
                         // All Apps 4-column grid
                         if !filteredApps.isEmpty {
                             VStack(alignment: .leading, spacing: 12) {
-                                Text(L10n.tr("全部应用"))
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(Color.white.opacity(0.58))
-                                    .padding(.horizontal, 18)
+                                HStack {
+                                    Text(L10n.tr("全部应用"))
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(Color.white.opacity(0.58))
+                                    Spacer()
+                                    if editingDock {
+                                        Text(L10n.tr("点击下方应用添加到程序坞"))
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(Color.white.opacity(0.48))
+                                    }
+                                }
+                                .padding(.horizontal, 18)
 
                                 LazyVGrid(columns: appColumns, spacing: 16) {
                                     ForEach(filteredApps) { app in
+                                        let inDock = isAppInStageDock(app, custom: dockCustomState)
                                         Button {
-                                            onSelectApp(app)
+                                            if editingDock, let onToggleDockApp {
+                                                if inDock {
+                                                    OrbisHaptics.selectionChanged()
+                                                } else {
+                                                    OrbisHaptics.commit()
+                                                }
+                                                onToggleDockApp(app)
+                                            } else {
+                                                onSelectApp(app)
+                                            }
                                         } label: {
                                             VStack(spacing: 6) {
-                                                StageAppIconBadge(
-                                                    appId: app.appId,
-                                                    bundleId: app.bundleId,
-                                                    appName: app.appName,
-                                                    iconPngBase64: app.iconPngBase64,
-                                                    size: 52
-                                                )
+                                                ZStack(alignment: .topTrailing) {
+                                                    StageAppIconBadge(
+                                                        appId: app.appId,
+                                                        bundleId: app.bundleId,
+                                                        appName: app.appName,
+                                                        iconPngBase64: app.iconPngBase64,
+                                                        size: 52
+                                                    )
+                                                    if editingDock && onToggleDockApp != nil {
+                                                        Image(systemName: inDock ? "checkmark" : "plus")
+                                                            .font(.system(size: 10, weight: .bold))
+                                                            .foregroundStyle(Color.white)
+                                                            .frame(width: 20, height: 20)
+                                                            .background(
+                                                                inDock ? Color(hex: 0x3B82F6) : Color(hex: 0x1A1D26).opacity(0.92),
+                                                                in: Circle()
+                                                            )
+                                                            .overlay(
+                                                                Circle().strokeBorder(
+                                                                    inDock ? Color(hex: 0x090A0E) : Color.white.opacity(0.45),
+                                                                    lineWidth: 1.1
+                                                                )
+                                                            )
+                                                            .offset(x: 4, y: -4)
+                                                    }
+                                                }
                                                 Text(app.appName)
                                                     .font(.system(size: 11.5, weight: .medium))
                                                     .foregroundStyle(Color.white.opacity(0.88))
@@ -631,6 +814,19 @@ struct StageLauncherView: View {
                                             }
                                         }
                                         .buttonStyle(.plain)
+                                        .contextMenu {
+                                            if let onToggleDockApp {
+                                                Button(role: inDock ? .destructive : nil) {
+                                                    OrbisHaptics.selectionChanged()
+                                                    onToggleDockApp(app)
+                                                } label: {
+                                                    Label(
+                                                        inDock ? L10n.tr("从程序坞移除") : L10n.tr("添加到程序坞"),
+                                                        systemImage: inDock ? "minus.circle" : "plus.circle"
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 .padding(.horizontal, 16)
@@ -690,6 +886,11 @@ struct StageLauncherView: View {
             )
         )
         .offset(y: pullDownY)
+        .onAppear {
+            if initialEditingDock {
+                editingDock = true
+            }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("stage-launcher-view")
     }
