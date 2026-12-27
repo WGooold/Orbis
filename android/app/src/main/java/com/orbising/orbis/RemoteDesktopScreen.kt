@@ -619,14 +619,14 @@ private suspend fun stageUriForRemoteDesktopInput(
         val rawMime = resolver.getType(uri)
         val rawName = queryPickedDisplayName(context, uri, rawMime)
         val lowerExt = rawName.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        val needsPngTranscode = isWindowsHost && (
+        val needsJpegTranscode = isWindowsHost && (
             lowerExt == "heic" || lowerExt == "heif" ||
                 rawMime?.equals("image/heic", ignoreCase = true) == true ||
                 rawMime?.equals("image/heif", ignoreCase = true) == true
             )
 
         val stageDir = File(context.cacheDir, "rd-file-inputs").apply { mkdirs() }
-        if (needsPngTranscode) {
+        if (needsJpegTranscode) {
             val decoded: Bitmap? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 runCatching {
                     val src = ImageDecoder.createSource(resolver, uri)
@@ -639,17 +639,17 @@ private suspend fun stageUriForRemoteDesktopInput(
             }
             if (decoded != null) {
                 val stem = rawName.substringBeforeLast('.', rawName).ifBlank { "photo" }
-                val pngName = sanitizePickedFileName("$stem.png")
-                val outFile = File(stageDir, "${UUID.randomUUID()}-$pngName")
+                val jpegName = sanitizePickedFileName("$stem.jpg")
+                val outFile = File(stageDir, "${UUID.randomUUID()}-$jpegName")
                 outFile.outputStream().buffered().use { out ->
-                    decoded.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    decoded.compress(Bitmap.CompressFormat.JPEG, 90, out)
                 }
                 decoded.recycle()
                 if (outFile.length() > 0L) {
                     return@runCatching RemoteDesktopStagedInputFile(
                         file = outFile,
-                        displayName = pngName,
-                        mimeType = "image/png",
+                        displayName = jpegName,
+                        mimeType = "image/jpeg",
                         deleteAfterUpload = true,
                     )
                 }

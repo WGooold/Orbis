@@ -2181,23 +2181,42 @@ private struct RemoteDesktopSessionContent: View {
 
     private func sendPasteboardImageToRemoteInput() {
         Task.detached(priority: .userInitiated) {
-            guard let image = UIPasteboard.general.image,
-                  let pngData = image.pngData(),
-                  !pngData.isEmpty else {
+            guard let image = UIPasteboard.general.image else {
                 await MainActor.run {
                     showTransientToast(L10n.tr("手机剪贴板为空"))
                 }
                 return
             }
+            let hasAlpha: Bool = {
+                guard let alphaInfo = image.cgImage?.alphaInfo else { return false }
+                switch alphaInfo {
+                case .first, .last, .premultipliedFirst, .premultipliedLast, .alphaOnly:
+                    return true
+                case .none, .noneSkipFirst, .noneSkipLast:
+                    return false
+                @unknown default:
+                    return false
+                }
+            }()
+            let usePng = hasAlpha
+            let encodedData = usePng ? image.pngData() : image.jpegData(compressionQuality: 0.90)
+            guard let imageData = encodedData, !imageData.isEmpty else {
+                await MainActor.run {
+                    showTransientToast(L10n.tr("手机剪贴板为空"))
+                }
+                return
+            }
+            let fileName = usePng ? "clipboard.png" : "clipboard.jpg"
+            let mimeType = usePng ? "image/png" : "image/jpeg"
             let dir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("orbis-rd-clipimg-\(UUID().uuidString)", isDirectory: true)
             do {
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                let dst = dir.appendingPathComponent("clipboard.png")
-                try pngData.write(to: dst, options: .atomic)
+                let dst = dir.appendingPathComponent(fileName)
+                try imageData.write(to: dst, options: .atomic)
                 await MainActor.run {
                     desktop.sendFilesToRemoteInput(
-                        [RemoteDesktopStagedInputFile(fileURL: dst, displayName: "clipboard.png", mimeType: "image/png", cleanupURLs: [dir])],
+                        [RemoteDesktopStagedInputFile(fileURL: dst, displayName: fileName, mimeType: mimeType, cleanupURLs: [dir])],
                         pasteMode: "auto"
                     ) { res in
                         if case .success = res {

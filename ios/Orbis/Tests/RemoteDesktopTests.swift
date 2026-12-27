@@ -1578,12 +1578,12 @@ struct RemoteDesktopTests {
                         cont.resume(with: res)
                     }
                 }
-                #expect(winPaths.first?.hasSuffix("camera_shot.png") == true)
-                let uploadedPng = Data(sentChunks.flatMap(\.bytes))
-                let pngSrc = try #require(CGImageSourceCreateWithData(uploadedPng as CFData, nil))
-                let decodedPng = try #require(CGImageSourceCreateImageAtIndex(pngSrc, 0, nil))
-                #expect(decodedPng.width == 1280)
-                #expect(decodedPng.height == 960)
+                #expect(winPaths.first?.hasSuffix("camera_shot.jpg") == true)
+                let uploadedJpeg = Data(sentChunks.flatMap(\.bytes))
+                let jpegSrc = try #require(CGImageSourceCreateWithData(uploadedJpeg as CFData, nil))
+                let decodedJpeg = try #require(CGImageSourceCreateImageAtIndex(jpegSrc, 0, nil))
+                #expect(decodedJpeg.width == 1280)
+                #expect(decodedJpeg.height == 960)
             }
         }
         ctrl.stopSession()

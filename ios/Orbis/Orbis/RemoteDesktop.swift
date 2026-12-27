@@ -6447,15 +6447,18 @@ final class RemoteDesktopController: ObservableObject {
                 let orientedImage = maxDim > 0 ? CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) : nil
                 if let cg = orientedImage ?? rawImage {
                     let stem = (workingName as NSString).deletingPathExtension
-                    let pngName = sanitizeDesktopWireFileName((stem.isEmpty ? "photo" : stem) + ".png")
+                    let jpegName = sanitizeDesktopWireFileName((stem.isEmpty ? "photo" : stem) + ".jpg")
                     let outURL = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("orbis-rd-win-\(UUID().uuidString)-\(pngName)")
-                    if let dest = CGImageDestinationCreateWithURL(outURL as CFURL, UTType.png.identifier as CFString, 1, nil) {
-                        CGImageDestinationAddImage(dest, cg, nil)
+                        .appendingPathComponent("orbis-rd-win-\(UUID().uuidString)-\(jpegName)")
+                    if let dest = CGImageDestinationCreateWithURL(outURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) {
+                        let destOpts: [CFString: Any] = [
+                            kCGImageDestinationLossyCompressionQuality: 0.90,
+                        ]
+                        CGImageDestinationAddImage(dest, cg, destOpts as CFDictionary)
                         if CGImageDestinationFinalize(dest) {
                             workingURL = outURL
-                            workingName = pngName
-                            workingMime = "image/png"
+                            workingName = jpegName
+                            workingMime = "image/jpeg"
                             extraCleanup = outURL
                         }
                     }
