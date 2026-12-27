@@ -49,6 +49,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 /** 页面、控件与内容共用的尺寸规范；阴影不参与这些尺寸的计算。 */
@@ -69,13 +70,15 @@ internal fun RemoteTopAppBar(
     title: @Composable () -> Unit,
     navigationIcon: @Composable () -> Unit = {},
     actions: @Composable RowScope.() -> Unit = {},
+    expandedHeight: Dp = 56.dp,
+    horizontalPadding: Dp = 8.dp,
 ) {
     TopAppBar(
-        modifier = Modifier.padding(horizontal = 8.dp),
+        modifier = Modifier.padding(horizontal = horizontalPadding),
         title = { ProvideTextStyle(MaterialTheme.typography.titleLarge, title) },
         navigationIcon = navigationIcon,
         actions = actions,
-        expandedHeight = 56.dp,
+        expandedHeight = expandedHeight,
         colors = TopAppBarDefaults.topAppBarColors(
             containerColor = MaterialTheme.colorScheme.background,
             scrolledContainerColor = MaterialTheme.colorScheme.background,

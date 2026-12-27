@@ -1,14 +1,21 @@
 package com.orbising.orbis
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -45,6 +52,56 @@ internal fun OrbisWordmark(modifier: Modifier = Modifier) {
             text = "Orbis",
             style = type.copy(color = face),
             modifier = Modifier.offset(x = relief / 2, y = relief / 2),
+        )
+    }
+}
+
+/**
+ * Single-line brand tagline that tightens tracking first and scales down smoothly on narrow screens,
+ * elevated system font scales, or 4-action headers so it never wraps or clips behind toolbar icons.
+ */
+@Composable
+internal fun OrbisBrandTagline(
+    text: String,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val baseStyle = MaterialTheme.typography.labelSmall.copy(
+        fontSize = 11.5.sp,
+        lineHeight = 15.sp,
+        fontWeight = FontWeight.Medium,
+        letterSpacing = 0.2.sp,
+    )
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        val maxPx = with(density) { maxWidth.roundToPx() }.coerceAtLeast(1)
+        val fittedStyle = remember(text, maxPx, baseStyle, density.density, density.fontScale) {
+            val baseWidth = measurer.measure(text, baseStyle, softWrap = false, maxLines = 1).size.width
+            if (baseWidth <= maxPx) {
+                baseStyle
+            } else {
+                val tightStyle = baseStyle.copy(letterSpacing = 0.sp)
+                val tightWidth = measurer.measure(text, tightStyle, softWrap = false, maxLines = 1).size.width
+                if (tightWidth <= maxPx) {
+                    tightStyle
+                } else {
+                    val ratio = (maxPx.toFloat() / (tightWidth + 2f)).coerceIn(0.62f, 1f)
+                    val scaledSp = (11.5f * ratio).coerceAtLeast(7.5f)
+                    tightStyle.copy(
+                        fontSize = scaledSp.sp,
+                        lineHeight = (scaledSp * 1.28f).sp,
+                    )
+                }
+            }
+        }
+        Text(
+            text = text,
+            style = fittedStyle,
+            color = color,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

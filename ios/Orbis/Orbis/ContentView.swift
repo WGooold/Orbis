@@ -1517,7 +1517,10 @@ struct HomeView: View, Equatable {
 
     private var homeHeader: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: visualStyle) ?? .mist)
-        return OrbisHeader {
+        let hasRemoteDesktop = store.canOpenRemoteDesktop && onRemoteDesktop != nil
+        let actionDiscSize: CGFloat = hasRemoteDesktop ? 38 : 40
+        let actionHitWidth: CGFloat? = hasRemoteDesktop ? 44 : nil
+        return OrbisHeader(spacing: 6) {
             if let onBack {
                 OrbisIconButton(symbol: selecting ? "xmark" : "arrow.left",
                                 label: selecting ? L10n.tr("退出多选") : L10n.tr("返回"), morphFrom: "arrow.left") {
@@ -1543,26 +1546,56 @@ struct HomeView: View, Equatable {
                             .shadow(color: palette.light, radius: 0, x: 1, y: 1)
                             .layoutPriority(1)
                         Color.clear.frame(maxWidth: 93).frame(height: 0)
-                            .overlay { OrbisCloudFinial(pull: cloudPull).frame(height: 34).padding(.leading, 8) }
+                            .overlay {
+                                OrbisCloudFinial(pull: cloudPull)
+                                    .frame(height: 30)
+                                    .offset(y: -2)
+                                    .padding(.leading, 6)
+                            }
                     }
-                    Text("Nothing But the Remote").font(.orbisCaption()).tracking(0.4)
+                    Text("Nothing But the Remote")
+                        .font(.orbisCaption(.medium))
+                        .tracking(0.2)
                         .foregroundStyle(palette.secondary)
                         .lineLimit(1)
+                        .allowsTightening(true)
+                        .minimumScaleFactor(0.68)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         } trailing: {
             OrbisSelectionToolbar(selecting: selecting) { progress in
-                HStack(spacing: 8) {
-                    ExternalImportInboxButton()
+                HStack(spacing: 0) {
+                    ExternalImportInboxButton(size: actionDiscSize, targetWidth: actionHitWidth)
                     if store.canOpenRemoteDesktop, let onRemoteDesktop {
-                        OrbisRemoteDesktopIconButton(label: L10n.tr("远程桌面"), action: onRemoteDesktop)
-                            .offset(x: 24 * progress)
-                            .accessibilityIdentifier("home-remote-desktop")
+                        OrbisRemoteDesktopIconButton(
+                            label: L10n.tr("远程桌面"),
+                            size: actionDiscSize,
+                            targetWidth: actionHitWidth,
+                            action: onRemoteDesktop
+                        )
+                        .offset(x: 24 * progress)
+                        .accessibilityIdentifier("home-remote-desktop")
                     }
-                    OrbisIconButton(symbol: "arrow.down.to.line", label: L10n.tr("下载"), action: onDownloads)
-                        .offset(x: 24 * progress).accessibilityIdentifier("home-downloads")
-                    OrbisIconButton(symbol: draftOpen ? "xmark" : "plus", label: draftOpen ? L10n.tr("收起新会话") : L10n.tr("新建会话"), morphFrom: "plus", action: onDraft)
-                        .offset(x: -24 * progress).accessibilityIdentifier("home-new-session")
+                    OrbisIconButton(
+                        symbol: "arrow.down.to.line",
+                        label: L10n.tr("下载"),
+                        size: actionDiscSize,
+                        targetWidth: actionHitWidth,
+                        action: onDownloads
+                    )
+                    .offset(x: 24 * progress)
+                    .accessibilityIdentifier("home-downloads")
+                    OrbisIconButton(
+                        symbol: draftOpen ? "xmark" : "plus",
+                        label: draftOpen ? L10n.tr("收起新会话") : L10n.tr("新建会话"),
+                        size: actionDiscSize,
+                        targetWidth: actionHitWidth,
+                        morphFrom: "plus",
+                        action: onDraft
+                    )
+                    .offset(x: -24 * progress)
+                    .accessibilityIdentifier("home-new-session")
                 }
             } selected: {
                 Button(L10n.tr("关闭")) { closeSelectedRuntimes() }
@@ -2284,9 +2317,11 @@ private struct HomeSystemToolbarModifier: ViewModifier {
                 Text("Orbis").font(.orbisBody(.semibold))
                     .foregroundStyle(palette.secondary)
                 Text("Nothing But the Remote").font(.system(size: 10, weight: .medium))
-                    .tracking(0.3)
+                    .tracking(0.25)
                     .foregroundStyle(palette.secondary)
                     .lineLimit(1)
+                    .allowsTightening(true)
+                    .minimumScaleFactor(0.72)
             }
         }
     }

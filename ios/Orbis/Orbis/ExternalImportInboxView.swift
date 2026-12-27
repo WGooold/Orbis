@@ -196,9 +196,20 @@ extension EnvironmentValues {
 
 struct ExternalImportInboxButton: View {
     var native = false
+    var size: CGFloat = 40
+    var compact = false
+    var targetWidth: CGFloat? = nil
     @Environment(\.orbisImportInbox) private var model
     var body: some View {
-        if let model { ExternalImportInboxControl(model: model, native: native) }
+        if let model {
+            ExternalImportInboxControl(
+                model: model,
+                native: native,
+                size: size,
+                compact: compact,
+                targetWidth: targetWidth
+            )
+        }
     }
 }
 
@@ -206,6 +217,9 @@ private struct ExternalImportInboxControl: View {
     @ObservedObject var model: ExternalImportInboxModel
     @Environment(\.colorScheme) private var scheme
     var native = false
+    var size: CGFloat = 40
+    var compact = false
+    var targetWidth: CGFloat? = nil
     var body: some View {
         if !model.batches.isEmpty {
             let label = L10n.tr("待发送 · {0}", model.batches.count)
@@ -214,8 +228,15 @@ private struct ExternalImportInboxControl: View {
                     .accessibilityIdentifier("external-import-inbox")
             } else {
                 ZStack(alignment: .topTrailing) {
-                    OrbisIconButton(symbol: "tray", label: label, action: model.show)
-                        .accessibilityIdentifier("external-import-inbox")
+                    OrbisIconButton(
+                        symbol: "tray",
+                        label: label,
+                        size: size,
+                        compact: compact,
+                        targetWidth: targetWidth,
+                        action: model.show
+                    )
+                    .accessibilityIdentifier("external-import-inbox")
                     Text("\(min(99, model.batches.count))")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(.white)

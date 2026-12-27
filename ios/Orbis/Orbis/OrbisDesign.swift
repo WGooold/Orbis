@@ -725,6 +725,7 @@ struct OrbisIconButton: View {
     /// Side actions: 36pt disc, 48pt target. Adjacent rows need no extra spacing
     /// because the target already leaves 6pt between the disc and the card.
     var compact = false
+    var targetWidth: CGFloat? = nil
     var morphFrom: String? = nil
     @State private var activation = 0
     let action: () -> Void
@@ -735,7 +736,8 @@ struct OrbisIconButton: View {
                 .foregroundStyle(enabled ? (tint ?? OrbisPalette(scheme).secondary) : OrbisPalette(scheme).faint)
                 .frame(width: diameter, height: diameter)
         }
-        .buttonStyle(NeuIconButtonStyle(selected: selected, size: diameter, compact: compact)).accessibilityLabel(label)
+        .buttonStyle(NeuIconButtonStyle(selected: selected, size: diameter, compact: compact, targetWidth: targetWidth))
+        .accessibilityLabel(label)
     }
 }
 
@@ -791,6 +793,7 @@ struct OrbisRemoteDesktopIconButton: View {
     var selected = false
     var size: CGFloat = 40
     var compact = false
+    var targetWidth: CGFloat? = nil
     let action: () -> Void
     var body: some View {
         let diameter: CGFloat = compact ? 36 : size
@@ -800,7 +803,7 @@ struct OrbisRemoteDesktopIconButton: View {
                 .foregroundStyle(enabled ? (tint ?? OrbisPalette(scheme).secondary) : OrbisPalette(scheme).faint)
                 .frame(width: diameter, height: diameter)
         }
-        .buttonStyle(NeuIconButtonStyle(selected: selected, size: diameter, compact: compact))
+        .buttonStyle(NeuIconButtonStyle(selected: selected, size: diameter, compact: compact, targetWidth: targetWidth))
         .accessibilityLabel(label)
     }
 }
@@ -815,15 +818,17 @@ struct NeuIconButtonStyle: ButtonStyle {
     let selected: Bool
     var size: CGFloat = 40
     var compact = false
+    var targetWidth: CGFloat? = nil
     func makeBody(configuration: Configuration) -> some View {
         let target = max(48, size + 8)
+        let hitWidth = targetWidth ?? target
         return configuration.label
             .environment(\.orbisGlyphPressed, configuration.isPressed && enabled)
             .neuSurface(inset: selected || configuration.isPressed, radius: size / 2,
                         intensity: enabled ? (size <= 36 ? 0.4 : 0.65) : 0, concentric: false, press: configuration.isPressed)
             .overlay { if !enabled { Circle().strokeBorder(OrbisPalette(scheme).outline, lineWidth: 1) } }
             .overlay { if keyboardFocused && enabled { Circle().stroke(accent ?? OrbisPalette(scheme).accent, lineWidth: 2).padding(-4) } }
-            .frame(width: target, height: target).contentShape(Rectangle())
+            .frame(width: hitWidth, height: target).contentShape(Rectangle())
             .animation(reduced || !visualActive ? nil : configuration.isPressed ? InteractionMotion.glyphPress : InteractionMotion.glyphRelease, value: configuration.isPressed)
     }
 }
@@ -2340,11 +2345,12 @@ struct OrbisActionButton: View {
 }
 
 struct OrbisHeader<Leading: View, Title: View, Trailing: View>: View {
+    var spacing: CGFloat = 12
     @ViewBuilder var leading: Leading
     @ViewBuilder var title: Title
     @ViewBuilder var trailing: Trailing
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: spacing) {
             leading
             title.frame(maxWidth: .infinity, alignment: .leading)
             trailing
