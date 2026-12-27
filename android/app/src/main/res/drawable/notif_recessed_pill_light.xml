@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Bottom-right bright highlight lip of recessed capsule -->
+    <item>
+        <shape android:shape="rectangle">
+            <corners android:radius="99dp" />
+            <solid android:color="#D9FFFFFF" />
+        </shape>
+    </item>
+    <!-- Top-left inner shade border -->
+    <item android:bottom="1dp" android:right="1dp">
+        <shape android:shape="rectangle">
+            <corners android:radius="99dp" />
+            <solid android:color="#52A6B2C6" />
+        </shape>
+    </item>
+    <!-- Recessed porcelain face -->
+    <item android:top="1dp" android:left="1dp" android:bottom="1dp" android:right="1dp">
+        <shape android:shape="rectangle">
+            <corners android:radius="99dp" />
+            <solid android:color="#DCE3EAF3" />
+            <stroke android:width="0.7dp" android:color="#7AC9D1DE" />
+        </shape>
+    </item>
+</layer-list>

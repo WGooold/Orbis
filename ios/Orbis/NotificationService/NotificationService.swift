@@ -25,6 +25,19 @@ final class NotificationService: UNNotificationServiceExtension {
                 content.body = alert.body
                 content.threadIdentifier = alert.threadIdentifier
             }
+            let category = (content.userInfo["orbis"] as? [String: Any])?["category"] as? String
+            let plaqueKind: PorcelainPlaqueKind = category == "approval-requested" ? .attention : .completed
+            let surfaceStyle = OrbisSystemSurfaceStyle.read(from: OrbisSystemSurfaceStyle.notificationStyleURL())
+                ?? .defaults
+            if content.attachments.isEmpty,
+               let attachment = PorcelainCloudPlaqueRenderer.makeNotificationAttachment(
+                   identifier: "orbis-apns-seal",
+                   style: surfaceStyle,
+                   dark: nil,
+                   kind: plaqueKind
+               ) {
+                content.attachments = [attachment]
+            }
             finish(content, delivery: id)
         }
     }

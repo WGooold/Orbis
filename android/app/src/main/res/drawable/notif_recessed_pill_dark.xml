@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Bottom-right glaze highlight lip of dark recessed capsule -->
+    <item>
+        <shape android:shape="rectangle">
+            <corners android:radius="99dp" />
+            <solid android:color="#7A3A4354" />
+        </shape>
+    </item>
+    <!-- Top-left inner shade border -->
+    <item android:bottom="1dp" android:right="1dp">
+        <shape android:shape="rectangle">
+            <corners android:radius="99dp" />
+            <solid android:color="#B8090B10" />
+        </shape>
+    </item>
+    <!-- Recessed dark porcelain face -->
+    <item android:top="1dp" android:left="1dp" android:bottom="1dp" android:right="1dp">
+        <shape android:shape="rectangle">
+            <corners android:radius="99dp" />
+            <solid android:color="#E61E2129" />
+            <stroke android:width="0.7dp" android:color="#803A4150" />
+        </shape>
+    </item>
+</layer-list>

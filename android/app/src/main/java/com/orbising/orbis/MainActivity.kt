@@ -8083,11 +8083,12 @@ private fun NoticeBanner(
     onClick: (() -> Unit)? = null,
     showRecheckHint: Boolean = true,
 ) {
+    val bannerEngraving = if (severity == "info") CardEngraving.Idle else CardEngraving.Waiting
     NeumorphSurface(
         modifier.fillMaxWidth(),
         shape = RemoteUi.ControlShape,
         shadowScale = 0.6f,
-        contentPadding = 12.dp,
+        contentInset = 12.dp,
         onClick = onClick,
     ) {
         val (symbol, tint) = when (severity) {
@@ -8095,7 +8096,11 @@ private fun NoticeBanner(
             "warning" -> OrbisSymbols.Warning to LocalOrbisPalette.current.warning
             else -> OrbisSymbols.Info to MaterialTheme.colorScheme.onSurfaceVariant
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.Top) {
+        Row(
+            modifier = Modifier.fillMaxWidth().cloudEngraving(bannerEngraving).padding(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
             Icon(symbol, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp).padding(top = 1.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(text, style = MaterialTheme.typography.bodyMedium,

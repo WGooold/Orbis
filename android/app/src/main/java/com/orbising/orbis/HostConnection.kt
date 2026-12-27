@@ -5718,6 +5718,7 @@ internal class HostConnection(
                         imageThumbnails.resetConnection()
                         remoteDesktop.onConnectionReset()
                         resetSharedWorkspacePending(clearActiveThumbs = true)
+                        notifier.clearLiveActivity(mutableState.value.hostId ?: hostId)
                     }
                     updateState { current ->
                         if (!ready) botRequests.reset()
@@ -6092,6 +6093,7 @@ internal class HostConnection(
     }
 
     private fun notifyNewInteractions(previous: RemoteState, next: RemoteState, allowReplyCompletion: Boolean = true) {
+        notifier.syncLiveActivity(next.hostId ?: hostId, next.hostName ?: pairing.hostName, next)
         val effectiveBotMode = next.prefersBotHome(OrbisAppModeState.current)
         val snap = next.botSnapshot
         for (reply in replyCompletionObserver.observe(previous, next, generation, allowReplyCompletion)) {

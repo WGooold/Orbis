@@ -11,6 +11,9 @@
 		F09300010000000000000004 /* NativeFileReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09310010000000000000004; };
         7EA200000000000000000002 /* LiveActivityDisplayCache in App */ = {isa = PBXBuildFile; fileRef = 7EA200000000000000000001; };
         7EA200000000000000000003 /* LiveActivityDisplayCache in Widget */ = {isa = PBXBuildFile; fileRef = 7EA200000000000000000001; };
+        C14D00010000000000000091 /* SystemSurfaceStyle.swift in App */ = {isa = PBXBuildFile; fileRef = C14D10010000000000000099; };
+        C14D00010000000000000092 /* SystemSurfaceStyle.swift in Widget */ = {isa = PBXBuildFile; fileRef = C14D10010000000000000099; };
+        C14D00010000000000000093 /* SystemSurfaceStyle.swift in Service */ = {isa = PBXBuildFile; fileRef = C14D10010000000000000099; };
         7EA200000000000000000008 /* Localizable.strings in App */ = {isa = PBXBuildFile; fileRef = 7EA200000000000000000007; };
 		F09300010000000000000003 /* ChatFilePreviewRendererTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09310010000000000000003; };
 		F09300010000000000000002 /* ChatFilePreviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09310010000000000000002; };
@@ -168,6 +171,7 @@
         F08510010000000000000001 /* ExternalImportStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalImportStore.swift; sourceTree = "<group>"; };
         F08510010000000000000002 /* ExternalImportInboxView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalImportInboxView.swift; sourceTree = "<group>"; };
         A11110010000000000000001 /* NotificationSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationSource.swift; sourceTree = "<group>"; };
+        C14D10010000000000000099 /* SystemSurfaceStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemSurfaceStyle.swift; sourceTree = "<group>"; };
         A11110010000000000000002 /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
         A11110010000000000000003 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
         A11110010000000000000004 /* NotificationService.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = NotificationService.entitlements; sourceTree = "<group>"; };
@@ -392,6 +396,7 @@
 				A00110010000000000000024 /* StatusViews.swift */,
 				C14D10010000000000000001 /* CloudRhythm.swift */,
 				C14D10010000000000000002 /* CloudArtwork.swift */,
+				C14D10010000000000000099 /* SystemSurfaceStyle.swift */,
 				A00110010000000000000901 /* HostResources.swift */,
 				A00110010000000000000905 /* SharedWorkspace.swift */,
 				A00110010000000000000906 /* WorkspaceOfflineBundle.swift */,
@@ -596,8 +601,8 @@
 
 /* Begin PBXSourcesBuildPhase section */
         F08640010000000000000001 /* Share Extension Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (F08600010000000000000001 /* ShareViewController.swift in Sources */, F08600010000000000000002 /* ExternalImportStore.swift in Share Extension Sources */, F08600010000000000000003 /* ExternalImportLabels.swift in Share Extension Sources */, F08600010000000000000004 /* ExternalShareReader.swift in Sources */, F08600010000000000000005 /* ExternalShareSelection.swift in Sources */, F08600010000000000000006 /* Localization.swift in Share Extension Sources */, F08600010000000000000007 /* LocalizationCatalog.swift in Share Extension Sources */); runOnlyForDeploymentPostprocessing = 0; };
-        A11140010000000000000001 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A11100010000000000000003, A11100010000000000000004); runOnlyForDeploymentPostprocessing = 0; };
-        A08740010000000000000001 /* Widget Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A08700010000000000000005 /* OrbisLiveActivityWidget.swift in Sources */, A08700010000000000000006 /* LiveActivityAttributes.swift in Widget Sources */, A0870001000000000000000D /* AgentCatalog.swift in Widget Sources */, A0870001000000000000000B /* AgentIdentity.swift in Widget Sources */, A11100010000000000000002 /* NotificationSource in Widget */, 7EA200000000000000000003 /* LiveActivityDisplayCache in Widget */); runOnlyForDeploymentPostprocessing = 0; };
+        A11140010000000000000001 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A11100010000000000000003, A11100010000000000000004, C14D00010000000000000093); runOnlyForDeploymentPostprocessing = 0; };
+        A08740010000000000000001 /* Widget Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A08700010000000000000005 /* OrbisLiveActivityWidget.swift in Sources */, A08700010000000000000006 /* LiveActivityAttributes.swift in Widget Sources */, A0870001000000000000000D /* AgentCatalog.swift in Widget Sources */, A0870001000000000000000B /* AgentIdentity.swift in Widget Sources */, A11100010000000000000002 /* NotificationSource in Widget */, 7EA200000000000000000003 /* LiveActivityDisplayCache in Widget */, C14D00010000000000000092 /* SystemSurfaceStyle.swift in Widget */); runOnlyForDeploymentPostprocessing = 0; };
 		A00140010000000000000001 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -635,6 +640,7 @@
 				A00100010000000000000031 /* Notifications.swift in Sources */,
 				A08700010000000000000001 /* LiveActivityAttributes.swift in Sources */,
                 7EA200000000000000000002 /* LiveActivityDisplayCache in App */,
+                C14D00010000000000000091 /* SystemSurfaceStyle.swift in App */,
 				A0870001000000000000000C /* AgentCatalog.swift in App Sources */,
 				A0870001000000000000000E /* BotAvatarCatalog.swift in App Sources */,
 				A08700010000000000000024 /* OrbisIconLegibility.swift in App Sources */,

@@ -25,8 +25,16 @@ internal object AppAppearance {
         material = OrbisMaterial.entries.firstOrNull { it.name == preferences?.getString("material", null) } ?: OrbisMaterial.Mist
         mode = OrbisAppearanceMode.entries.firstOrNull { it.name == preferences?.getString("mode", null) } ?: OrbisAppearanceMode.System
     }
-    fun selectMaterial(value: OrbisMaterial) { material = value; preferences?.edit()?.putString("material", value.name)?.apply() }
-    fun selectMode(value: OrbisAppearanceMode) { mode = value; preferences?.edit()?.putString("mode", value.name)?.apply() }
+    fun selectMaterial(value: OrbisMaterial) {
+        material = value
+        preferences?.edit()?.putString("material", value.name)?.apply()
+        InteractionNotifier.refreshAllLiveActivities()
+    }
+    fun selectMode(value: OrbisAppearanceMode) {
+        mode = value
+        preferences?.edit()?.putString("mode", value.name)?.apply()
+        InteractionNotifier.refreshAllLiveActivities()
+    }
 }
 
 internal enum class CloudPalette { Gold, China, Cinnabar }
@@ -132,11 +140,13 @@ internal object AppCloudStyle {
         val next = transform(style).normalized()
         style = next
         persist(next)
+        InteractionNotifier.refreshAllLiveActivities()
     }
 
     fun reset() {
         style = CloudStyleSettings.Default
         persist(CloudStyleSettings.Default)
+        InteractionNotifier.refreshAllLiveActivities()
     }
 
     private fun persist(value: CloudStyleSettings) {

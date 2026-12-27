@@ -141,6 +141,7 @@ internal object LocalizationCatalog {
         "Orbis 会话" to "Orbis session",
         "Orbis 协议版本不兼容，请同时更新手机 App 和电脑 Host。" to "Incompatible Orbis protocol. Update both the app and the computer's Host.",
         "Orbis 协议版本不兼容，请将手机 App 和电脑 Host 更新到最新版本" to "Incompatible Orbis protocol. Update both the app and the computer's Host.",
+        "Orbis 实时活动" to "Orbis Live Activity",
         "Orbis 将断开此 Agent 的接入，不会退出原生应用。" to "Orbis will disconnect from this agent without closing the native app.",
         "Orbis 无权读取电脑端文件" to "Orbis cannot access this file on your computer",
         "Orbis 运行实例" to "Orbis running sessions",
