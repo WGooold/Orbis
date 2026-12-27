@@ -1,4 +1,10 @@
 import { z } from "zod";
+import {
+  RemoteDesktopStageModeSchema,
+  RemoteDesktopStageStateSchema,
+  RemoteDesktopStageViewportSchema,
+} from "./remote-desktop-stage.js";
+export * from "./remote-desktop-stage.js";
 
 /** ADR-0120 capability token advertising Remote Desktop viewing and input support. */
 export const HOST_FEATURE_REMOTE_DESKTOP = "host.desktop.v1";
@@ -100,6 +106,7 @@ export const RemoteDesktopInputEventSchema = z.discriminatedUnion("kind", [
     deltaY: z.number().min(-16_384).max(16_384).optional(),
     scrollX: z.number().min(-16_384).max(16_384).optional(),
     scrollY: z.number().min(-16_384).max(16_384).optional(),
+    scrollPhase: z.enum(["began", "changed", "ended", "momentum", "cancelled"]).optional(),
     modifiers: z.array(z.enum(["shift", "ctrl", "alt", "meta"])).max(4).optional(),
   }),
   z.strictObject({
@@ -141,6 +148,10 @@ export const HostDesktopStartRequestSchema = z.strictObject({
   udpCandidates: z.array(RemoteDesktopUdpCandidateSchema).max(16).optional(),
   udpNatKind: RemoteDesktopNatKindSchema.optional(),
   udpPortDelta: z.number().int().min(-64).max(64).optional(),
+  stageMode: RemoteDesktopStageModeSchema.optional(),
+  viewportPoints: RemoteDesktopStageViewportSchema.optional(),
+  targetWindowId: z.string().min(1).max(128).nullable().optional(),
+  privacyCover: z.boolean().optional(),
 });
 export type HostDesktopStartRequest = z.infer<typeof HostDesktopStartRequestSchema>;
 
@@ -159,6 +170,10 @@ export const HostDesktopConfigureRequestSchema = z.strictObject({
   udpCandidates: z.array(RemoteDesktopUdpCandidateSchema).max(16).optional(),
   udpNatKind: RemoteDesktopNatKindSchema.optional(),
   udpPortDelta: z.number().int().min(-64).max(64).optional(),
+  stageMode: RemoteDesktopStageModeSchema.optional(),
+  viewportPoints: RemoteDesktopStageViewportSchema.optional(),
+  targetWindowId: z.string().min(1).max(128).nullable().optional(),
+  privacyCover: z.boolean().optional(),
 });
 export type HostDesktopConfigureRequest = z.infer<typeof HostDesktopConfigureRequestSchema>;
 
@@ -220,6 +235,7 @@ export const HostDesktopStateMessageSchema = z.strictObject({
   targetFps: z.number().int().positive().max(120).optional(),
   udpOffer: RemoteDesktopUdpOfferSchema.optional(),
   uploadDirectory: z.string().min(1).max(4096).optional(),
+  stage: RemoteDesktopStageStateSchema.optional(),
   error: z.string().max(512).optional(),
 });
 export type HostDesktopStateMessage = z.infer<typeof HostDesktopStateMessageSchema>;

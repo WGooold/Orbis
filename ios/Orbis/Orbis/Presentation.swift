@@ -905,6 +905,7 @@ enum OrbisChatPreferences {
     @Published private(set) var appearance = ""
     @Published private(set) var colorMode = ""
     @Published private(set) var showToolOutput = OrbisChatPreferences.showToolOutput()
+    @Published var stageForegroundVisible = false
     private var observer: NSObjectProtocol?
     private init() {
         reload()

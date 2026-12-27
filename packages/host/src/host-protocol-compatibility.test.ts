@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket, { WebSocketServer } from "ws";
 import { DeviceHandshake, E2eChannel, buildHandshakeEnvelope, loadOrCreateHostIdentity, saveDeviceStore, readHandshakeEnvelope } from "@orbis/e2e";
-import { EnvelopeReassembler, fragmentEnvelope, HOST_FEATURE_WEB_PREVIEW, HOST_FEATURE_NATIVE_FILE_PREVIEW, PROTOCOL_VERSION, LOOPBACK_PATH, RelayToDeviceMessageSchema, encodeArtifactChunkFrame, decodeArtifactChunkFrame, type AgentDisableReview, type EnvelopeV2 } from "@orbis/protocol";
+import { EnvelopeReassembler, fragmentEnvelope, HOST_FEATURE_WEB_PREVIEW, HOST_FEATURE_NATIVE_FILE_PREVIEW, HOST_FEATURE_REMOTE_DESKTOP, HOST_FEATURE_DESKTOP_STAGE, PROTOCOL_VERSION, LOOPBACK_PATH, RelayToDeviceMessageSchema, encodeArtifactChunkFrame, decodeArtifactChunkFrame, type AgentDisableReview, type EnvelopeV2 } from "@orbis/protocol";
 import { createRelayServer as createLocalRelay, type RelayServer } from "@orbis/relay";
 import { testDirectory } from "../../../scripts/test-fixtures/temp-directory.js";
 import { createBusinessRelayServer as createRelayServer, relayBusinessDeviceURL, relayBusinessHostOptions, stopRelayBusinessTransports } from "./fixtures/relay-business-transport.js";
@@ -186,7 +186,7 @@ describe("Host Agent settings through the desktop JSON bridge", () => {
         return phone;
       };
       try {
-        const allOff = { revision: 0, agents: agentEnablementOrder.filter(kind => kind !== "agy" && kind !== "agyDesktop").map(kind => ({ kind, label: agentEnablementCatalog[kind].label, enabled: false })) };
+        const allOff = { revision: 0, agents: agentEnablementOrder.filter(kind => kind !== "agy" && kind !== "agyDesktop" && kind !== "geminiWeb").map(kind => ({ kind, label: agentEnablementCatalog[kind].label, enabled: false })) };
         const phoneView = (snapshot: typeof allOff) => ({ ...snapshot, agents: snapshot.agents.filter(row => negotiatedAgentFeature(row.kind) === undefined) });
         expect(await command("initialize")).toMatchObject({ agentEnablement: allOff });
         await command("start");
@@ -205,8 +205,8 @@ describe("Host Agent settings through the desktop JSON bridge", () => {
         expect(await command("agent.enablement.write", { kind: "pi", enabled: true, expectedRevision: 1 })).toMatchObject({ status: "conflict", snapshot: retired });
         expect(await command("agent.enablement.read")).toMatchObject(retired);
         const persisted = await new AgentEnablementStore(directory).read();
-        expect(persisted).toMatchObject({ revision: 2, agents: expect.arrayContaining([{ kind: "agy", label: "Antigravity CLI", enabled: false }, { kind: "agyDesktop", label: "Antigravity Desktop", enabled: false }]) });
-        expect(persisted.agents.filter(row => row.kind !== "agy" && row.kind !== "agyDesktop")).toEqual(retired.agents);
+        expect(persisted).toMatchObject({ revision: 2, agents: expect.arrayContaining([{ kind: "agy", label: "Antigravity CLI", enabled: false }, { kind: "agyDesktop", label: "Antigravity Desktop", enabled: false }, { kind: "geminiWeb", label: "Gemini Web", enabled: false }]) });
+        expect(persisted.agents.filter(row => row.kind !== "agy" && row.kind !== "agyDesktop" && row.kind !== "geminiWeb")).toEqual(retired.agents);
         expect(events.filter(row => row.event === "state" && row.state === "connected")).toHaveLength(1);
         await command("stop");
         const pausedEdit = { ...enabled, revision: 3 };
@@ -887,6 +887,85 @@ describe("unchanged legacy device behavior against a compatible Host", () => {
     });
     expect(modern.messages.some(message => (message.event as { syncId?: string })?.syncId === "original-sync")).toBe(false);
     expect(incoming.filter(message => message.type === "runtime.command")).toHaveLength(1);
+    expect(modern.errors).toEqual([]);
+  });
+
+  // ADR-0139 (SC-09): v0.1.36 peers without `host.desktop.stage.v1` must never receive `stage`
+  // fields on `host.desktop.state` or `host.desktop.stage.*` messages, and legacy desktop requests
+  // continue working identically alongside Stage-capable clients.
+  it.skipIf(!!compatibleRoot)("gates Orbis Stage Core fields and requests strictly on host.desktop.stage.v1 for v0.1.36 compatibility", async () => {
+    await setup();
+    const legacy = await connect(19, "lan", 19, false, "phone18");
+    const legacyReady = await legacy.take("device.ready");
+    const hostFeatures = legacyReady.hostFeatures as string[];
+    expect(hostFeatures).toContain(HOST_FEATURE_REMOTE_DESKTOP);
+    if (process.platform === "darwin") {
+      expect(hostFeatures).toContain(HOST_FEATURE_DESKTOP_STAGE);
+    }
+
+    // Legacy v0.1.36 client negotiates only `host.desktop.v1` (no `host.desktop.stage.v1`).
+    legacy.request({ type: "device.features", features: [HOST_FEATURE_REMOTE_DESKTOP] });
+    const legacyFeaturesReady = await legacy.take("device.ready");
+    expect(legacyFeaturesReady.deviceFeatures).toEqual([HOST_FEATURE_REMOTE_DESKTOP]);
+
+    // Legacy `host.desktop.state.read` succeeds and NEVER carries a `stage` field.
+    legacy.request({ type: "host.desktop.state.read", requestId: "legacy-desktop-read" });
+    const legacyState = await legacy.take("host.desktop.state", "legacy-desktop-read");
+    expect(legacyState).not.toHaveProperty("stage");
+
+    // Legacy client attempting Stage-only requests without negotiating `host.desktop.stage.v1` is rejected cleanly.
+    legacy.request({
+      type: "host.desktop.stage.launcher.list",
+      requestId: "legacy-stage-denied",
+      sessionId: "orbis-desktop:legacy-session-01",
+    });
+    expect(await legacy.take("protocol.error", "legacy-stage-denied")).toMatchObject({
+      code: "agent_feature_required",
+    });
+
+    // Modern Stage-capable client negotiates both desktop + stage features.
+    const modern = await connect(19, "lan", 19, true, "phone19");
+    modern.request({
+      type: "device.features",
+      features: [HOST_FEATURE_REMOTE_DESKTOP, HOST_FEATURE_DESKTOP_STAGE],
+    });
+    const modernFeaturesReady = await modern.take("device.ready");
+    if (process.platform === "darwin") {
+      expect(modernFeaturesReady.deviceFeatures).toEqual(
+        expect.arrayContaining([HOST_FEATURE_REMOTE_DESKTOP, HOST_FEATURE_DESKTOP_STAGE]),
+      );
+      modern.request({ type: "host.desktop.state.read", requestId: "modern-desktop-read" });
+      const modernState = await modern.take("host.desktop.state", "modern-desktop-read");
+      expect(modernState.stage).toEqual({
+        mode: "desktop",
+        backend: "desktop",
+        activeWindowId: null,
+      });
+
+      // Stage-capable client receives structured response (not agent_feature_required) on stage requests.
+      modern.request({
+        type: "host.desktop.stage.launcher.list",
+        requestId: "modern-stage-launcher",
+        sessionId: "orbis-desktop:modern-session-01",
+      });
+      const launcherReply = await modern.take("host.desktop.stage.launcher.state", "modern-stage-launcher");
+      expect(launcherReply).toMatchObject({
+        type: "host.desktop.stage.launcher.state",
+        requestId: "modern-stage-launcher",
+        windows: [],
+        apps: [],
+      });
+
+      // Withdrawing `host.desktop.stage.v1` immediately removes `stage` from subsequent state reads.
+      modern.request({ type: "device.features", features: [HOST_FEATURE_REMOTE_DESKTOP] });
+      await modern.take("device.ready");
+      modern.request({ type: "host.desktop.state.read", requestId: "modern-after-withdraw" });
+      const afterWithdraw = await modern.take("host.desktop.state", "modern-after-withdraw");
+      expect(afterWithdraw).not.toHaveProperty("stage");
+    }
+
+    expect(legacy.messages.some(m => String(m.type).startsWith("host.desktop.stage."))).toBe(false);
+    expect(legacy.errors).toEqual([]);
     expect(modern.errors).toEqual([]);
   });
 });

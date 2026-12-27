@@ -27,6 +27,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -190,6 +191,7 @@ internal sealed interface RemoteDesktopInputEvent {
         val deltaY: Double? = null,
         val scrollX: Double? = null,
         val scrollY: Double? = null,
+        val scrollPhase: String? = null,
         val modifiers: List<String>? = null,
     ) : RemoteDesktopInputEvent {
         override fun toJsonObject(): JsonObject = buildJsonObject {
@@ -203,6 +205,7 @@ internal sealed interface RemoteDesktopInputEvent {
             deltaY?.let { put("deltaY", it.coerceIn(-16_384.0, 16_384.0)) }
             scrollX?.let { put("scrollX", it.coerceIn(-16_384.0, 16_384.0)) }
             scrollY?.let { put("scrollY", it.coerceIn(-16_384.0, 16_384.0)) }
+            scrollPhase?.takeIf { it in ALLOWED_SCROLL_PHASES }?.let { put("scrollPhase", it) }
             val cleanMods = sanitizeModifiers(modifiers)
             if (cleanMods.isNotEmpty()) {
                 put("modifiers", JsonArray(cleanMods.map(::JsonPrimitive)))
@@ -237,6 +240,7 @@ internal sealed interface RemoteDesktopInputEvent {
 }
 
 private val ALLOWED_WIRE_MODIFIERS = setOf("shift", "ctrl", "alt", "meta")
+private val ALLOWED_SCROLL_PHASES = setOf("began", "changed", "ended", "momentum", "cancelled")
 
 private fun sanitizeModifiers(modifiers: List<String>?): List<String> =
     modifiers.orEmpty().filter { it in ALLOWED_WIRE_MODIFIERS }.distinct().take(4)
@@ -258,6 +262,7 @@ internal data class HostDesktopStateUi(
     val targetFps: Int? = null,
     val udpOffer: RemoteDesktopUdpOffer? = null,
     val uploadDirectory: String? = null,
+    val stage: RemoteDesktopStageStateUi? = null,
     val error: String? = null,
 )
 
@@ -315,6 +320,10 @@ internal fun buildHostDesktopStartPayload(
     udpCandidates: List<RemoteDesktopUdpCandidate>? = null,
     udpNatKind: String? = null,
     udpPortDelta: Int? = null,
+    stageMode: RemoteDesktopStageMode? = null,
+    viewportPoints: RemoteDesktopStageViewport? = null,
+    targetWindowId: String? = null,
+    clearTargetWindowId: Boolean = false,
 ): JsonObject {
     require(isRemoteDesktopTransferId(sessionId) && sessionId.length in 16..128) {
         "sessionId must start with $REMOTE_DESKTOP_TRANSFER_PREFIX"
@@ -339,6 +348,13 @@ internal fun buildHostDesktopStartPayload(
         }
         udpNatKind?.takeIf { it in ALLOWED_NAT_KINDS }?.let { put("udpNatKind", it) }
         udpPortDelta?.let { put("udpPortDelta", it.coerceIn(-64, 64)) }
+        stageMode?.let { put("stageMode", it.wireValue) }
+        viewportPoints?.let { put("viewportPoints", it.toJsonObject()) }
+        if (clearTargetWindowId) {
+            put("targetWindowId", JsonNull)
+        } else {
+            targetWindowId?.takeIf { it.isNotBlank() }?.let { put("targetWindowId", it.take(128)) }
+        }
     }
 }
 
@@ -359,6 +375,11 @@ internal fun buildHostDesktopConfigurePayload(
     udpCandidates: List<RemoteDesktopUdpCandidate>? = null,
     udpNatKind: String? = null,
     udpPortDelta: Int? = null,
+    stageMode: RemoteDesktopStageMode? = null,
+    viewportPoints: RemoteDesktopStageViewport? = null,
+    targetWindowId: String? = null,
+    clearTargetWindowId: Boolean = false,
+    privacyCover: Boolean? = null,
 ): JsonObject = buildJsonObject {
     put("type", "host.desktop.configure")
     put("protocolVersion", protocolVersion)
@@ -377,6 +398,14 @@ internal fun buildHostDesktopConfigurePayload(
     }
     udpNatKind?.takeIf { it in ALLOWED_NAT_KINDS }?.let { put("udpNatKind", it) }
     udpPortDelta?.let { put("udpPortDelta", it.coerceIn(-64, 64)) }
+    stageMode?.let { put("stageMode", it.wireValue) }
+    viewportPoints?.let { put("viewportPoints", it.toJsonObject()) }
+    if (clearTargetWindowId) {
+        put("targetWindowId", JsonNull)
+    } else {
+        targetWindowId?.takeIf { it.isNotBlank() }?.let { put("targetWindowId", it.take(128)) }
+    }
+    privacyCover?.let { put("privacyCover", it) }
 }
 
 internal fun buildHostDesktopStopPayload(
@@ -556,6 +585,7 @@ internal fun parseHostDesktopStateMessage(obj: JsonObject): HostDesktopStateUi {
         targetFps = (obj["targetFps"] as? JsonPrimitive)?.intOrNull,
         udpOffer = udpOffer,
         uploadDirectory = obj.str("uploadDirectory"),
+        stage = parseRemoteDesktopStageState(obj["stage"] as? JsonObject),
         error = obj.str("error"),
     )
 }
@@ -4307,7 +4337,59 @@ internal data class RemoteDesktopUiState(
     val fileInputBusy: Boolean = false,
     val fileInputLabel: String? = null,
     val fileInputProgress: Float? = null,
+    val stageNegotiated: Boolean = false,
+    val stageMode: RemoteDesktopStageMode = RemoteDesktopStageMode.Stage,
+    val stageTargetWindowId: String? = null,
+    val stageSwitchingTarget: StageSwitchingTargetUi? = null,
+    val stageSwitchingOverlayVisible: Boolean = false,
+    val stageLauncher: StageLauncherStateUi = StageLauncherStateUi(),
+    val stageMenu: StageMenuStateUi = StageMenuStateUi(),
+    val stagePrivacyCover: Boolean = false,
+    val stageTextFocus: StageTextFocusUi = StageTextFocusUi(),
+    val stageNotice: String? = null,
+    val stageLauncherRequestedOpen: Boolean = false,
 ) {
+    val isStageSupported: Boolean
+        get() = stageNegotiated && (hostState == null || hostState.platform == "darwin")
+
+    val isStageModeActive: Boolean
+        get() = isStageSupported && stageMode == RemoteDesktopStageMode.Stage
+
+    val activeStageWindowId: String?
+        get() = hostState?.stage?.activeWindowId ?: stageTargetWindowId
+
+    val activeStageAppName: String?
+        get() = stageSwitchingTarget?.appName?.takeIf { it.isNotBlank() }
+            ?: hostState?.stage?.activeAppName?.takeIf { it.isNotBlank() }
+            ?: activeStageWindowId?.let { wid -> stageLauncher.windows.firstOrNull { it.windowId == wid }?.appName }
+
+    val activeStageBundleId: String?
+        get() = stageSwitchingTarget?.bundleId?.takeIf { it.isNotBlank() }
+            ?: hostState?.stage?.activeBundleId?.takeIf { it.isNotBlank() }
+            ?: activeStageWindowId?.let { wid -> stageLauncher.windows.firstOrNull { it.windowId == wid }?.bundleId }
+
+    val activeStageAppId: String?
+        get() = stageSwitchingTarget?.appId?.takeIf { it.isNotBlank() }
+            ?: activeStageBundleId
+            ?: activeStageAppName
+
+    val activeStageIconBase64: String?
+        get() {
+            stageSwitchingTarget?.iconPngBase64?.let { return it }
+            val wid = activeStageWindowId
+            if (wid != null) {
+                stageLauncher.windows.firstOrNull { it.windowId == wid }?.iconPngBase64?.let { return it }
+            }
+            val bundle = activeStageBundleId
+            if (bundle != null) {
+                stageLauncher.apps.firstOrNull { it.bundleId == bundle || it.appId == bundle }?.iconPngBase64?.let { return it }
+            }
+            val name = activeStageAppName
+            if (name != null) {
+                stageLauncher.apps.firstOrNull { it.appName.equals(name, ignoreCase = true) }?.iconPngBase64?.let { return it }
+            }
+            return null
+        }
     val activeDisplay: RemoteDesktopDisplayUi?
         get() {
             val displays = hostState?.displays.orEmpty()
@@ -4434,7 +4516,13 @@ internal fun formatRemoteDesktopTelemetryLabel(
 internal fun cursorMatchesActiveDisplay(
     cursor: RemoteDesktopCursorStateUi,
     activeDisplayId: String?,
+    hostActiveDisplayId: String? = null,
+    isStageModeActive: Boolean = false,
 ): Boolean {
+    if (isStageModeActive) return true
+    if (cursor.displayId.isNotEmpty() && !hostActiveDisplayId.isNullOrEmpty() && cursor.displayId == hostActiveDisplayId) {
+        return true
+    }
     if (cursor.displayId.isNotEmpty() && !activeDisplayId.isNullOrEmpty()) {
         return cursor.displayId == activeDisplayId
     }
@@ -4629,6 +4717,318 @@ internal class RemoteDesktopController(
     @Volatile private var healedControlSessionId: String? = null
     @Volatile private var featureRetryCount: Int = 0
     private var featureRetryJob: Job? = null
+    @Volatile private var stageViewportPoints: RemoteDesktopStageViewport? = null
+    private var stageViewportDebounceJob: Job? = null
+    private var stageSwitchingTimeoutJob: Job? = null
+    private var stageSwitchingOverlayDelayJob: Job? = null
+    private var latestStageWindowActionReqId: String? = null
+    @Volatile private var stageSwitchConfirmedForFrame = false
+    @Volatile private var userPickedPointerMode = false
+    private val stageIconBase64Cache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val stageKnownIconAppIds = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
+
+    fun setStageFeatureNegotiated(negotiated: Boolean) {
+        mutableUi.update { current ->
+            if (current.stageNegotiated == negotiated) current
+            else current.copy(
+                stageNegotiated = negotiated,
+                pointerMode = if (negotiated && !userPickedPointerMode && current.sessionId == null) {
+                    RemoteDesktopPointerMode.DirectTouch
+                } else {
+                    current.pointerMode
+                },
+            )
+        }
+    }
+
+    fun updateStageViewport(widthDp: Float, heightDp: Float, scale: Float) {
+        if (!widthDp.isFinite() || !heightDp.isFinite() || widthDp < 80f || heightDp < 80f) return
+        val clampedScale = (if (scale.isFinite()) scale else 2f).toDouble().coerceIn(1.0, 4.0)
+        val next = RemoteDesktopStageViewport(
+            width = widthDp.toDouble().coerceIn(80.0, 8192.0),
+            height = heightDp.toDouble().coerceIn(80.0, 8192.0),
+            scale = clampedScale,
+        )
+        if (next.isEquivalentTo(stageViewportPoints)) return
+        stageViewportPoints = next
+        val cur = mutableUi.value
+        val sid = cur.sessionId ?: return
+        if (!cur.isStageModeActive || startDispatchedSessionId != sid || !isReady()) return
+        stageViewportDebounceJob?.cancel()
+        stageViewportDebounceJob = scope.launch {
+            delay(150L)
+            val live = mutableUi.value
+            val latestViewport = stageViewportPoints ?: return@launch
+            if (live.sessionId != sid || !live.isStageModeActive || startDispatchedSessionId != sid || !isReady()) return@launch
+            val reqId = connectionRequestId()
+            trackedRequestIds.add(reqId)
+            sendControlOffMainThread(
+                buildHostDesktopConfigurePayload(
+                    sessionId = sid,
+                    requestId = reqId,
+                    stageMode = RemoteDesktopStageMode.Stage,
+                    viewportPoints = latestViewport,
+                ),
+            )
+        }
+    }
+
+    fun setStageMode(mode: RemoteDesktopStageMode) {
+        val cur = mutableUi.value
+        if (!cur.isStageSupported && mode == RemoteDesktopStageMode.Stage) return
+        stageSwitchingTimeoutJob?.cancel()
+        stageSwitchingTimeoutJob = null
+        stageSwitchingOverlayDelayJob?.cancel()
+        stageSwitchingOverlayDelayJob = null
+        stageSwitchConfirmedForFrame = false
+        mutableUi.update { current ->
+            current.copy(
+                stageMode = mode,
+                stageSwitchingTarget = null,
+                stageSwitchingOverlayVisible = false,
+                stageTextFocus = StageTextFocusUi(),
+                stageLauncherRequestedOpen = false,
+                pointerMode = if (mode == RemoteDesktopStageMode.Stage && !userPickedPointerMode) {
+                    RemoteDesktopPointerMode.DirectTouch
+                } else {
+                    current.pointerMode
+                },
+            )
+        }
+        val sid = cur.sessionId
+        if (sid != null && startDispatchedSessionId == sid && isReady() && cur.stageNegotiated) {
+            val reqId = connectionRequestId()
+            trackedRequestIds.add(reqId)
+            sendControlOffMainThread(
+                buildHostDesktopConfigurePayload(
+                    sessionId = sid,
+                    requestId = reqId,
+                    stageMode = mode,
+                    viewportPoints = if (mode == RemoteDesktopStageMode.Stage) stageViewportPoints else null,
+                    requestKeyframe = true,
+                ),
+            )
+        }
+    }
+
+    fun requestStageLauncher(query: String? = null, includeThumbnails: Boolean = true) {
+        val cur = mutableUi.value
+        val sid = cur.sessionId ?: return
+        if (!cur.stageNegotiated || !isReady()) return
+        val reqId = connectionRequestId()
+        trackedRequestIds.add(reqId)
+        val knownIds = synchronized(stageKnownIconAppIds) { stageKnownIconAppIds.toList() }
+        mutableUi.update { it.copy(stageLauncher = it.stageLauncher.copy(loading = true, error = null)) }
+        val sent = sendControlOffMainThread(
+            buildHostDesktopStageLauncherListPayload(
+                sessionId = sid,
+                requestId = reqId,
+                query = query,
+                includeThumbnails = includeThumbnails,
+                knownIconAppIds = knownIds,
+            ),
+        )
+        if (!sent) {
+            trackedRequestIds.remove(reqId)
+            mutableUi.update { it.copy(stageLauncher = it.stageLauncher.copy(loading = false)) }
+        }
+    }
+
+    private var latestStageMenuSearchReqId: String? = null
+
+    fun setStagePrivacyCover(enabled: Boolean) {
+        val cur = mutableUi.value
+        if (!cur.isStageSupported) return
+        mutableUi.update { it.copy(stagePrivacyCover = enabled) }
+        val sid = cur.sessionId ?: return
+        if (startDispatchedSessionId != sid || !isReady()) return
+        val reqId = connectionRequestId()
+        trackedRequestIds.add(reqId)
+        sendControlOffMainThread(
+            buildHostDesktopConfigurePayload(
+                sessionId = sid,
+                requestId = reqId,
+                privacyCover = enabled,
+            ),
+        )
+    }
+
+    fun requestStageMenu(parentPath: List<Int>? = null, query: String? = null) {
+        val cur = mutableUi.value
+        val sid = cur.sessionId ?: return
+        if (!cur.stageNegotiated || !isReady()) return
+        val trimmedQuery = query?.trim()
+        val reqId = connectionRequestId()
+        trackedRequestIds.add(reqId)
+        if (!trimmedQuery.isNullOrEmpty()) {
+            latestStageMenuSearchReqId = reqId
+        }
+        mutableUi.update { it.copy(stageMenu = it.stageMenu.copy(loading = true)) }
+        val sent = sendControlOffMainThread(
+            buildHostDesktopStageMenuListPayload(
+                sessionId = sid,
+                requestId = reqId,
+                pid = cur.hostState?.stage?.activePid,
+                parentPath = parentPath,
+                query = trimmedQuery,
+            ),
+        )
+        if (!sent) {
+            trackedRequestIds.remove(reqId)
+            mutableUi.update { it.copy(stageMenu = it.stageMenu.copy(loading = false)) }
+        }
+    }
+
+    fun invokeStageMenuItem(item: StageMenuItemUi) {
+        val cur = mutableUi.value
+        val sid = cur.sessionId ?: return
+        if (!cur.stageNegotiated || !cur.controlEnabled || !item.enabled || item.hasSubmenu || !isReady()) return
+        val reqId = connectionRequestId()
+        trackedRequestIds.add(reqId)
+        sendControlOffMainThread(
+            buildHostDesktopStageMenuInvokePayload(
+                sessionId = sid,
+                menuPath = item.menuPath,
+                requestId = reqId,
+                pid = cur.hostState?.stage?.activePid,
+            ),
+        )
+    }
+
+    fun performStageWindowAction(
+        action: StageWindowActionKind,
+        windowId: String? = null,
+        pid: Int? = null,
+        bundleId: String? = null,
+        appId: String? = null,
+        appName: String? = null,
+    ) {
+        val cur = mutableUi.value
+        val sid = cur.sessionId ?: return
+        if (!cur.stageNegotiated || !isReady()) return
+        val reqId = connectionRequestId()
+        trackedRequestIds.add(reqId)
+        if (action == StageWindowActionKind.Focus || action == StageWindowActionKind.OpenApp || action == StageWindowActionKind.NewWindow) {
+            val lookupIcon = lookupCachedStageIcon(appId, bundleId, appName)
+            latestStageWindowActionReqId = reqId
+            stageSwitchConfirmedForFrame = false
+            stageSwitchingTimeoutJob?.cancel()
+            stageSwitchingOverlayDelayJob?.cancel()
+            mutableUi.update { current ->
+                current.copy(
+                    stageTargetWindowId = windowId ?: current.stageTargetWindowId,
+                    stageLauncherRequestedOpen = false,
+                    stageTextFocus = StageTextFocusUi(),
+                    stageSwitchingOverlayVisible = false,
+                    stageSwitchingTarget = StageSwitchingTargetUi(
+                        appId = appId ?: bundleId,
+                        bundleId = bundleId,
+                        appName = appName.orEmpty(),
+                        windowId = windowId,
+                        iconPngBase64 = lookupIcon,
+                        startedAtMs = clockMs(),
+                    ),
+                )
+            }
+            stageSwitchingOverlayDelayJob = scope.launch {
+                delay(220L)
+                mutableUi.update { current ->
+                    if (current.stageSwitchingTarget != null) current.copy(stageSwitchingOverlayVisible = true) else current
+                }
+            }
+            val switchTimeoutMs = if (action == StageWindowActionKind.OpenApp) 22_000L else 4_500L
+            stageSwitchingTimeoutJob = scope.launch {
+                delay(switchTimeoutMs)
+                stageSwitchConfirmedForFrame = false
+                mutableUi.update {
+                    if (it.stageSwitchingTarget != null) {
+                        it.copy(stageSwitchingTarget = null, stageSwitchingOverlayVisible = false)
+                    } else {
+                        it
+                    }
+                }
+            }
+        }
+        val sent = sendControlOffMainThread(
+            buildHostDesktopStageWindowActionPayload(
+                sessionId = sid,
+                action = action,
+                requestId = reqId,
+                windowId = windowId,
+                pid = pid,
+                bundleId = bundleId,
+                appId = appId,
+                appName = appName,
+            ),
+        )
+        if (!sent) {
+            trackedRequestIds.remove(reqId)
+            if (action != StageWindowActionKind.Close) {
+                stageSwitchingTimeoutJob?.cancel()
+                stageSwitchingTimeoutJob = null
+                stageSwitchingOverlayDelayJob?.cancel()
+                stageSwitchingOverlayDelayJob = null
+                stageSwitchConfirmedForFrame = false
+                mutableUi.update { it.copy(stageSwitchingTarget = null, stageSwitchingOverlayVisible = false) }
+            }
+        }
+    }
+
+    fun commitStageText(text: String, backspacesBefore: Int = 0) {
+        val cur = mutableUi.value
+        val sid = cur.sessionId ?: return
+        if (!cur.controlEnabled || !isReady()) return
+        if (text.isEmpty() && backspacesBefore <= 0) return
+        if (cur.isStageModeActive) {
+            val reqId = connectionRequestId()
+            trackedRequestIds.add(reqId)
+            sendControlOffMainThread(
+                buildHostDesktopStageTextCommitPayload(
+                    sessionId = sid,
+                    text = text,
+                    backspacesBefore = backspacesBefore.takeIf { it > 0 },
+                    requestId = reqId,
+                ),
+            )
+        } else {
+            if (backspacesBefore > 0) {
+                sendRepeatedKeyPress("Backspace", backspacesBefore)
+            }
+            if (text.isNotEmpty()) {
+                handleDirectKeyboardText(text)
+            }
+        }
+    }
+
+    fun clearStageNotice() {
+        mutableUi.update { if (it.stageNotice == null) it else it.copy(stageNotice = null) }
+    }
+
+    fun clearStageLauncherRequestedOpen() {
+        mutableUi.update { if (!it.stageLauncherRequestedOpen) it else it.copy(stageLauncherRequestedOpen = false) }
+    }
+
+    private fun lookupCachedStageIcon(appId: String?, bundleId: String?, appName: String?): String? {
+        appId?.let { stageIconBase64Cache[it] }?.let { return it }
+        bundleId?.let { stageIconBase64Cache[it] }?.let { return it }
+        appName?.takeIf { it.isNotBlank() }?.let { stageIconBase64Cache["name:${it.lowercase()}"] }?.let { return it }
+        return null
+    }
+
+    private fun cacheStageIcon(appId: String?, bundleId: String?, appName: String?, base64: String?) {
+        if (base64.isNullOrBlank()) return
+        appId?.takeIf { it.isNotBlank() }?.let {
+            stageIconBase64Cache[it] = base64
+            stageKnownIconAppIds.add(it)
+        }
+        bundleId?.takeIf { it.isNotBlank() }?.let {
+            stageIconBase64Cache[it] = base64
+            stageKnownIconAppIds.add(it)
+        }
+        appName?.takeIf { it.isNotBlank() }?.let {
+            stageIconBase64Cache["name:${it.lowercase()}"] = base64
+        }
+    }
 
     fun updateClientDisplayRefreshHz(rawHz: Float) {
         if (!rawHz.isFinite() || rawHz <= 0f) return
@@ -4764,6 +5164,20 @@ internal class RemoteDesktopController(
     private val decoder = RemoteDesktopDecoder(
         onFrameAck = { sid, seq, decodeMs, reqKeyframe, actuallyDecoded ->
             if (actuallyDecoded) {
+                if (stageSwitchConfirmedForFrame && mutableUi.value.stageSwitchingTarget != null) {
+                    stageSwitchConfirmedForFrame = false
+                    stageSwitchingTimeoutJob?.cancel()
+                    stageSwitchingTimeoutJob = null
+                    stageSwitchingOverlayDelayJob?.cancel()
+                    stageSwitchingOverlayDelayJob = null
+                    mutableUi.update { current ->
+                        if (current.sessionId == sid && current.stageSwitchingTarget != null) {
+                            current.copy(stageSwitchingTarget = null, stageSwitchingOverlayVisible = false)
+                        } else {
+                            current
+                        }
+                    }
+                }
                 statsTracker.recordFrame()?.let { measuredFps ->
                     mutableUi.update { current ->
                         if (current.sessionId == sid && current.fps != measuredFps) {
@@ -5079,6 +5493,18 @@ internal class RemoteDesktopController(
             val effectiveMaxDimension = latest.selectedMaxDimension
             val effectiveMaxFps = latest.selectedMaxFps
             val effectiveDisplayId = latest.selectedDisplayId
+            val sendStageFields = latest.isStageSupported
+            val effectiveStageMode = if (sendStageFields) latest.stageMode else null
+            val effectiveStageViewport = if (sendStageFields && latest.stageMode == RemoteDesktopStageMode.Stage) {
+                stageViewportPoints
+            } else {
+                null
+            }
+            val effectiveTargetWindowId = if (sendStageFields && latest.stageMode == RemoteDesktopStageMode.Stage) {
+                latest.stageTargetWindowId
+            } else {
+                null
+            }
             audioPlayer.setEnabled(effectiveAudio)
             val stateReqId = connectionRequestId()
             val startReqId = connectionRequestId()
@@ -5103,6 +5529,9 @@ internal class RemoteDesktopController(
                     udpCandidates = candidates.takeIf { it.isNotEmpty() },
                     udpNatKind = initNatKind.takeIf { it != "unknown" },
                     udpPortDelta = initPortDelta,
+                    stageMode = effectiveStageMode,
+                    viewportPoints = effectiveStageViewport,
+                    targetWindowId = effectiveTargetWindowId,
                 ),
             )
             if (!sent) {
@@ -5139,10 +5568,16 @@ internal class RemoteDesktopController(
         healedControlSessionId = null
         featureRetryJob?.cancel()
         featureRetryJob = null
+        stageViewportDebounceJob?.cancel()
+        stageViewportDebounceJob = null
+        stageSwitchingTimeoutJob?.cancel()
+        stageSwitchingTimeoutJob = null
+        stageSwitchConfirmedForFrame = false
         val prevSessionId: String?
         synchronized(lock) {
             if (!preservePreferences) {
                 userRequestedViewOnly = false
+                userPickedPointerMode = false
             }
             prevSessionId = mutableUi.value.sessionId
             if (prevSessionId != null) {
@@ -5155,12 +5590,16 @@ internal class RemoteDesktopController(
                     quality = if (preservePreferences) current.quality else RemoteDesktopQualityPreset.Auto,
                     selectedMaxDimension = if (preservePreferences) current.selectedMaxDimension else null,
                     selectedMaxFps = if (preservePreferences) current.selectedMaxFps else null,
-                    pointerMode = if (preservePreferences) current.pointerMode else RemoteDesktopPointerMode.Trackpad,
+                    pointerMode = if (preservePreferences) current.pointerMode else if (current.stageNegotiated) RemoteDesktopPointerMode.DirectTouch else RemoteDesktopPointerMode.Trackpad,
                     audioEnabled = if (preservePreferences) current.audioEnabled else true,
                     controlEnabled = resolveDesiredControl(current.hostState?.policy),
                     userRequestedViewOnly = userRequestedViewOnly,
                     surfaceEpoch = surfaceEpochCounter,
                     dragLocked = false,
+                    stageNegotiated = current.stageNegotiated,
+                    stageMode = if (preservePreferences) current.stageMode else RemoteDesktopStageMode.Stage,
+                    stageTargetWindowId = if (preservePreferences) current.stageTargetWindowId else null,
+                    stageLauncher = if (preservePreferences) current.stageLauncher.copy(loading = false) else StageLauncherStateUi(),
                 )
             }
         }
@@ -5366,6 +5805,7 @@ internal class RemoteDesktopController(
     }
 
     fun setPointerMode(mode: RemoteDesktopPointerMode) {
+        userPickedPointerMode = true
         if (mutableUi.value.dragLocked && mutableUi.value.pointerMode != mode) {
             setDragLocked(false)
         }
@@ -6211,6 +6651,25 @@ internal class RemoteDesktopController(
                     }
                     audioPlayer.setEnabled(nextAudio)
                     featureRetryCount = 0
+                    val parsedStage = parsed.stage
+                    val nextStageMode = when {
+                        parsed.platform != "darwin" -> RemoteDesktopStageMode.Desktop
+                        parsedStage != null &&
+                            parsedStage.mode == RemoteDesktopStageMode.Desktop &&
+                            parsedStage.backend == RemoteDesktopStageBackend.Desktop -> RemoteDesktopStageMode.Desktop
+                        else -> current.stageMode
+                    }
+                    val nextStageTargetWindowId = parsedStage?.activeWindowId ?: current.stageTargetWindowId
+                    val activeSwitching = current.stageSwitchingTarget
+                    if (activeSwitching != null && parsedStage != null) {
+                        val matchesWindow = activeSwitching.windowId != null && parsedStage.activeWindowId == activeSwitching.windowId
+                        val matchesBundle = !activeSwitching.bundleId.isNullOrBlank() && parsedStage.activeBundleId == activeSwitching.bundleId
+                        val matchesApp = activeSwitching.appName.isNotBlank() &&
+                            parsedStage.activeAppName?.equals(activeSwitching.appName, ignoreCase = true) == true
+                        if (matchesWindow || matchesBundle || matchesApp) {
+                            stageSwitchConfirmedForFrame = true
+                        }
+                    }
                     current.copy(
                         hostState = parsed,
                         selectedDisplayId = nextDisplay,
@@ -6226,6 +6685,15 @@ internal class RemoteDesktopController(
                         rttMs = fallbackRttMs ?: current.rttMs,
                         connecting = if (!parsed.policy.enabled || parsed.permissions.screenRecording == "denied" || parsed.error != null) false else current.connecting,
                         error = parsed.error,
+                        stageMode = nextStageMode,
+                        stageTargetWindowId = nextStageTargetWindowId,
+                        stagePrivacyCover = parsed.stage?.privacyCoverActive
+                            ?: if (nextStageMode == RemoteDesktopStageMode.Desktop) false else current.stagePrivacyCover,
+                        stageMenu = if (parsed.stage?.activePid != current.stageMenu.cachedPid) {
+                            StageMenuStateUi(cachedPid = parsed.stage?.activePid)
+                        } else {
+                            current.stageMenu
+                        },
                     )
                 }
                 if (!parsed.policy.allowInput || parsed.controlEnabled == true) {
@@ -6296,7 +6764,12 @@ internal class RemoteDesktopController(
                 if (cursorMsg.sessionId == mutableUi.value.sessionId) {
                     mutableCursor.value = cursorMsg.cursor
                     if (
-                        cursorMatchesActiveDisplay(cursorMsg.cursor, mutableUi.value.activeDisplay?.id) &&
+                        cursorMatchesActiveDisplay(
+                            cursorMsg.cursor,
+                            mutableUi.value.activeDisplay?.id,
+                            mutableUi.value.hostState?.activeDisplayId,
+                            mutableUi.value.isStageModeActive,
+                        ) &&
                         shouldAcceptRemoteCursorPosition()
                     ) {
                         localCursorNormX = cursorMsg.cursor.normX.coerceIn(0f, 1000f)
@@ -6329,6 +6802,13 @@ internal class RemoteDesktopController(
                 }
                 return true
             }
+            "host.desktop.stage.launcher.state",
+            "host.desktop.stage.window.action.result",
+            "host.desktop.stage.text.commit.result",
+            "host.desktop.stage.menu.state",
+            "host.desktop.stage.menu.invoke.result",
+            "host.desktop.stage.event",
+            -> return consumeStageMessage(type, message)
             "protocol.error" -> {
                 val reqId = (message["requestId"] as? JsonPrimitive)?.contentOrNull ?: return false
                 if (!trackedRequestIds.remove(reqId)) return false
@@ -6393,8 +6873,292 @@ internal class RemoteDesktopController(
                         sessionId = if (isStartReq) null else it.sessionId,
                         connecting = false,
                         clipboardBusy = false,
+                        stageSwitchingTarget = null,
+                        stageLauncher = it.stageLauncher.copy(loading = false),
                         error = errMsg,
                     )
+                }
+                return true
+            }
+            else -> return false
+        }
+    }
+
+    fun consumeStageMessage(type: String, message: JsonObject): Boolean {
+        when (type) {
+            "host.desktop.stage.launcher.state" -> {
+                val parsed = parseHostDesktopStageLauncherState(message) ?: return true
+                trackedRequestIds.remove(parsed.requestId)
+                if (parsed.sessionId != mutableUi.value.sessionId) return true
+                for (app in parsed.apps) {
+                    cacheStageIcon(app.appId, app.bundleId, app.appName, app.iconPngBase64)
+                }
+                for (win in parsed.windows) {
+                    cacheStageIcon(win.bundleId, win.bundleId, win.appName, win.iconPngBase64)
+                }
+                val mergedApps = parsed.apps.map { app ->
+                    if (!app.iconPngBase64.isNullOrBlank()) app
+                    else app.copy(iconPngBase64 = lookupCachedStageIcon(app.appId, app.bundleId, app.appName))
+                }
+                val mergedWindows = parsed.windows.map { win ->
+                    if (!win.iconPngBase64.isNullOrBlank()) win
+                    else win.copy(iconPngBase64 = lookupCachedStageIcon(win.bundleId, win.bundleId, win.appName))
+                }
+                mutableUi.update { current ->
+                    current.copy(
+                        stageLauncher = StageLauncherStateUi(
+                            windows = mergedWindows,
+                            apps = mergedApps,
+                            loading = false,
+                            error = parsed.error,
+                            updatedAtMs = clockMs(),
+                        ),
+                    )
+                }
+                return true
+            }
+            "host.desktop.stage.window.action.result" -> {
+                val res = parseHostDesktopStageWindowActionResult(message) ?: return true
+                trackedRequestIds.remove(res.requestId)
+                if (res.sessionId != mutableUi.value.sessionId) return true
+                val isLatestAction = latestStageWindowActionReqId == res.requestId
+                if (isLatestAction) {
+                    latestStageWindowActionReqId = null
+                }
+                if (!res.ok) {
+                    if (res.error == "stage_action_cancelled") {
+                        if (isLatestAction) {
+                            stageSwitchingTimeoutJob?.cancel()
+                            stageSwitchingTimeoutJob = null
+                            stageSwitchingOverlayDelayJob?.cancel()
+                            stageSwitchingOverlayDelayJob = null
+                            stageSwitchConfirmedForFrame = false
+                            mutableUi.update { current ->
+                                current.copy(stageSwitchingTarget = null, stageSwitchingOverlayVisible = false)
+                            }
+                        }
+                        return true
+                    }
+                    if (isLatestAction) {
+                        stageSwitchingTimeoutJob?.cancel()
+                        stageSwitchingTimeoutJob = null
+                        stageSwitchingOverlayDelayJob?.cancel()
+                        stageSwitchingOverlayDelayJob = null
+                        stageSwitchConfirmedForFrame = false
+                        mutableUi.update { current ->
+                            current.copy(
+                                stageSwitchingTarget = null,
+                                stageSwitchingOverlayVisible = false,
+                                stageNotice = res.error ?: L10n.tr("窗口已关闭"),
+                            )
+                        }
+                    } else {
+                        mutableUi.update { current ->
+                            current.copy(stageNotice = res.error ?: L10n.tr("窗口已关闭"))
+                        }
+                    }
+                    if (res.action == StageWindowActionKind.Focus || res.action == StageWindowActionKind.Close) {
+                        requestStageLauncher(includeThumbnails = true)
+                    }
+                } else {
+                    when (res.action) {
+                        StageWindowActionKind.Close -> {
+                            requestStageLauncher(includeThumbnails = true)
+                        }
+                        StageWindowActionKind.Focus,
+                        StageWindowActionKind.OpenApp,
+                        StageWindowActionKind.NewWindow,
+                        -> {
+                            if (isLatestAction || mutableUi.value.stageSwitchingTarget != null) {
+                                stageSwitchConfirmedForFrame = true
+                                mutableUi.update { current ->
+                                    current.copy(
+                                        stageTargetWindowId = res.windowId ?: current.stageTargetWindowId,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                return true
+            }
+            "host.desktop.stage.text.commit.result" -> {
+                val res = parseHostDesktopStageTextCommitResult(message) ?: return true
+                trackedRequestIds.remove(res.requestId)
+                if (res.sessionId != mutableUi.value.sessionId) return true
+                if (!res.ok && !res.error.isNullOrBlank()) {
+                    mutableUi.update { it.copy(stageNotice = res.error) }
+                }
+                return true
+            }
+            "host.desktop.stage.menu.state" -> {
+                val parsed = parseHostDesktopStageMenuState(message) ?: return true
+                trackedRequestIds.remove(parsed.requestId)
+                if (parsed.sessionId != mutableUi.value.sessionId) return true
+                val isSearchReply = latestStageMenuSearchReqId == parsed.requestId
+                if (isSearchReply) {
+                    latestStageMenuSearchReqId = null
+                }
+                var autoFetchFirstRootPath: List<Int>? = null
+                mutableUi.update { current ->
+                    val prevMenu = current.stageMenu
+                    val nextMenu = when {
+                        isSearchReply -> prevMenu.copy(
+                            searchItems = parsed.items,
+                            loading = false,
+                            cachedPid = parsed.pid ?: prevMenu.cachedPid,
+                        )
+                        !parsed.parentPath.isNullOrEmpty() -> {
+                            val key = parsed.parentPath.joinToString(".")
+                            prevMenu.copy(
+                                childrenByPathKey = prevMenu.childrenByPathKey + (key to parsed.items),
+                                loading = false,
+                                cachedPid = parsed.pid ?: prevMenu.cachedPid,
+                            )
+                        }
+                        else -> {
+                            val firstSub = parsed.items.firstOrNull { it.hasSubmenu }
+                            if (firstSub != null && !prevMenu.childrenByPathKey.containsKey(firstSub.pathKey)) {
+                                autoFetchFirstRootPath = firstSub.menuPath
+                            }
+                            prevMenu.copy(
+                                topItems = parsed.items,
+                                loading = false,
+                                cachedPid = parsed.pid ?: prevMenu.cachedPid,
+                            )
+                        }
+                    }
+                    current.copy(
+                        stageMenu = nextMenu,
+                        stageNotice = parsed.error ?: current.stageNotice,
+                    )
+                }
+                autoFetchFirstRootPath?.let { requestStageMenu(parentPath = it) }
+                return true
+            }
+            "host.desktop.stage.menu.invoke.result" -> {
+                val res = parseHostDesktopStageMenuInvokeResult(message) ?: return true
+                trackedRequestIds.remove(res.requestId)
+                if (res.sessionId != mutableUi.value.sessionId) return true
+                val notice = if (res.ok) {
+                    res.triggeredTitle?.takeIf { it.isNotBlank() }?.let { L10n.tr("已执行：{0}", it) }
+                } else {
+                    res.error ?: L10n.tr("菜单执行失败")
+                }
+                if (!notice.isNullOrBlank()) {
+                    mutableUi.update { it.copy(stageNotice = notice) }
+                }
+                return true
+            }
+            "host.desktop.stage.event" -> {
+                val ev = parseHostDesktopStageEvent(message) ?: return true
+                if (ev.sessionId != mutableUi.value.sessionId) return true
+                when (ev.eventKind) {
+                    StageEventKind.WindowClosed -> {
+                        var shouldOpenLauncher = false
+                        mutableUi.update { current ->
+                            val isActiveClosed = ev.windowId != null &&
+                                (ev.windowId == current.stageTargetWindowId || ev.windowId == current.hostState?.stage?.activeWindowId)
+                            if (isActiveClosed) {
+                                shouldOpenLauncher = true
+                            }
+                            val remainingWindows = if (ev.windowId != null) {
+                                current.stageLauncher.windows.filterNot { it.windowId == ev.windowId }
+                            } else {
+                                current.stageLauncher.windows
+                            }
+                            current.copy(
+                                stageSwitchingTarget = if (isActiveClosed) null else current.stageSwitchingTarget,
+                                stageNotice = if (isActiveClosed) L10n.tr("窗口已关闭") else current.stageNotice,
+                                stageLauncherRequestedOpen = if (isActiveClosed) true else current.stageLauncherRequestedOpen,
+                                stageLauncher = current.stageLauncher.copy(windows = remainingWindows),
+                            )
+                        }
+                        if (shouldOpenLauncher || mutableUi.value.stageLauncher.windows.isNotEmpty()) {
+                            requestStageLauncher(includeThumbnails = true)
+                        }
+                    }
+                    StageEventKind.FocusChanged -> {
+                        mutableUi.update { current ->
+                            val prevHost = current.hostState
+                            val prevStage = prevHost?.stage
+                            val nextStage = if (prevStage != null) {
+                                prevStage.copy(
+                                    activeWindowId = ev.windowId ?: prevStage.activeWindowId,
+                                    activePid = ev.pid ?: prevStage.activePid,
+                                    activeAppName = ev.appName ?: prevStage.activeAppName,
+                                    activeBundleId = ev.bundleId ?: prevStage.activeBundleId,
+                                )
+                            } else {
+                                RemoteDesktopStageStateUi(
+                                    mode = current.stageMode,
+                                    backend = RemoteDesktopStageBackend.CgVirtualDisplay,
+                                    activeWindowId = ev.windowId,
+                                    activePid = ev.pid,
+                                    activeAppName = ev.appName,
+                                    activeBundleId = ev.bundleId,
+                                )
+                            }
+                            val switching = current.stageSwitchingTarget
+                            if (switching != null && (
+                                    (switching.windowId != null && ev.windowId == switching.windowId) ||
+                                        (!switching.bundleId.isNullOrBlank() && ev.bundleId == switching.bundleId) ||
+                                        (switching.appName.isNotBlank() && ev.appName?.equals(switching.appName, ignoreCase = true) == true)
+                                    )
+                            ) {
+                                stageSwitchConfirmedForFrame = true
+                            }
+                            current.copy(
+                                hostState = prevHost?.copy(stage = nextStage),
+                                stageTargetWindowId = ev.windowId ?: current.stageTargetWindowId,
+                                stageLauncherRequestedOpen = false,
+                                stageMenu = if (ev.pid != null && ev.pid != current.stageMenu.cachedPid) {
+                                    StageMenuStateUi(cachedPid = ev.pid)
+                                } else {
+                                    current.stageMenu
+                                },
+                            )
+                        }
+                    }
+                    StageEventKind.LayoutUpdated -> {
+                        val area = ev.shownArea ?: return true
+                        mutableUi.update { current ->
+                            val prevHost = current.hostState ?: return@update current
+                            val prevStage = prevHost.stage ?: return@update current
+                            current.copy(hostState = prevHost.copy(stage = prevStage.copy(shownArea = area)))
+                        }
+                    }
+                    StageEventKind.TextFocus -> {
+                        mutableUi.update { current ->
+                            current.copy(
+                                stageTextFocus = StageTextFocusUi(
+                                    focused = ev.focused ?: false,
+                                    caretNormRect = ev.caretNormRect,
+                                ),
+                            )
+                        }
+                    }
+                    StageEventKind.PrivacyCoverChanged -> {
+                        val active = ev.privacyCoverActive ?: false
+                        mutableUi.update { current ->
+                            val wasActive = current.stagePrivacyCover
+                            val prevHost = current.hostState
+                            val prevStage = prevHost?.stage
+                            current.copy(
+                                stagePrivacyCover = active,
+                                hostState = if (prevHost != null && prevStage != null) {
+                                    prevHost.copy(stage = prevStage.copy(privacyCoverActive = active))
+                                } else {
+                                    prevHost
+                                },
+                                stageNotice = if (wasActive && !active) {
+                                    L10n.tr("隐私黑屏已在电脑端解除")
+                                } else {
+                                    current.stageNotice
+                                },
+                            )
+                        }
+                    }
                 }
                 return true
             }

@@ -4,8 +4,10 @@ import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs
 import { homedir, tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import {
+  HOST_FEATURE_DESKTOP_STAGE,
   HostDesktopFrameAckSchema,
   HostDesktopInputRequestSchema,
+  HostDesktopStageTextCommitRequestSchema,
   PROTOCOL_VERSION,
   REMOTE_DESKTOP_BINARY_RUNTIME_ID,
   REMOTE_DESKTOP_TRANSFER_PREFIX,
@@ -15,6 +17,11 @@ import {
   type HostDesktopConfigureRequest,
   type HostDesktopFrameAck,
   type HostDesktopInputRequest,
+  type HostDesktopStageLauncherListRequest,
+  type HostDesktopStageMenuInvokeRequest,
+  type HostDesktopStageMenuListRequest,
+  type HostDesktopStageTextCommitRequest,
+  type HostDesktopStageWindowActionRequest,
   type HostDesktopStartRequest,
   type HostDesktopStateMessage,
   type HostDesktopStateReadRequest,
@@ -29,6 +36,8 @@ import {
   type RemoteDesktopNatKind,
   type RemoteDesktopPermissions,
   type RemoteDesktopQualityPreset,
+  type RemoteDesktopStageMode,
+  type RemoteDesktopStageViewport,
   type RemoteDesktopTransportMode,
   type RemoteDesktopUdpCandidate,
 } from "@orbis/protocol";
@@ -82,6 +91,7 @@ import {
   RemoteDesktopUdpTransport,
   type RemoteDesktopUdpTransportOptions,
 } from "./remote-desktop-udp.js";
+import { StageController } from "./stage/stage-controller.js";
 
 export const REMOTE_DESKTOP_POLICY_FILE = "remote-desktop-policy.json";
 export const REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT = 48;
@@ -178,11 +188,18 @@ export interface RemoteDesktopHostTransport {
   getDevicePath?: (deviceId: string) => PathKind | undefined;
   getDeviceLabel?: (deviceId: string) => string | undefined;
   getRelayUrl?: () => string | undefined;
+  hasDeviceFeature?: (deviceId: string, feature: string) => boolean;
 }
 
 export interface RemoteDesktopManagerOptions extends Partial<RemoteDesktopHostTransport> {
   /** Directory to persist `remote-desktop-policy.json`. */
   stateDir?: string;
+  /** Optional explicit path for Stage WAL ledger (`stage-ledger.json`). */
+  stageLedgerPath?: string;
+  /** Injectable platform override for deterministic cross-platform tests. */
+  platform?: NodeJS.Platform;
+  /** Injectable open_app wait timeout for Stage tests. */
+  stageOpenAppTimeoutMs?: number;
   /** Optional directory where mobile Remote Desktop file/image inputs are staged before pasting. */
   uploadDir?: string;
   /** Optional injected helper driver for unit tests. */
@@ -305,6 +322,11 @@ interface ActiveDesktopSession {
   deviceId: string;
   sessionId: string;
   displayId: string;
+  desktopDisplayId: string;
+  stageMode?: RemoteDesktopStageMode | undefined;
+  stageViewportPoints?: RemoteDesktopStageViewport | undefined;
+  stageTargetWindowId?: string | null | undefined;
+  stagePrivacyCover?: boolean | undefined;
   codec: RemoteDesktopCodec;
   quality: RemoteDesktopQualityPreset;
   explicitMaxDimension?: number | undefined;
@@ -594,6 +616,18 @@ export function resolveDisplayCoordinates(
   };
 }
 
+export type HostDesktopStageDeviceRequest = Extract<
+  DeviceE2ePayload,
+  {
+    type:
+      | "host.desktop.stage.launcher.list"
+      | "host.desktop.stage.window.action"
+      | "host.desktop.stage.text.commit"
+      | "host.desktop.stage.menu.list"
+      | "host.desktop.stage.menu.invoke";
+  }
+>;
+
 export type HostDesktopDeviceRequest = Extract<
   DeviceE2ePayload,
   {
@@ -604,9 +638,22 @@ export type HostDesktopDeviceRequest = Extract<
       | "host.desktop.stop"
       | "host.desktop.frame.ack"
       | "host.desktop.input"
-      | "host.desktop.clipboard";
+      | "host.desktop.clipboard"
+      | "host.desktop.stage.launcher.list"
+      | "host.desktop.stage.window.action"
+      | "host.desktop.stage.text.commit"
+      | "host.desktop.stage.menu.list"
+      | "host.desktop.stage.menu.invoke";
   }
 >;
+
+const HOST_DESKTOP_STAGE_REQUEST_TYPES: ReadonlySet<string> = new Set([
+  "host.desktop.stage.launcher.list",
+  "host.desktop.stage.window.action",
+  "host.desktop.stage.text.commit",
+  "host.desktop.stage.menu.list",
+  "host.desktop.stage.menu.invoke",
+]);
 
 const HOST_DESKTOP_REQUEST_TYPES: ReadonlySet<string> = new Set([
   "host.desktop.state.read",
@@ -616,7 +663,12 @@ const HOST_DESKTOP_REQUEST_TYPES: ReadonlySet<string> = new Set([
   "host.desktop.frame.ack",
   "host.desktop.input",
   "host.desktop.clipboard",
+  ...HOST_DESKTOP_STAGE_REQUEST_TYPES,
 ]);
+
+export function isHostDesktopStageDeviceRequest(message: { type: string }): message is HostDesktopStageDeviceRequest {
+  return HOST_DESKTOP_STAGE_REQUEST_TYPES.has(message.type);
+}
 
 export function isHostDesktopDeviceRequest(message: { type: string }): message is HostDesktopDeviceRequest {
   return HOST_DESKTOP_REQUEST_TYPES.has(message.type);
@@ -628,6 +680,7 @@ export function isHostDesktopDeviceRequest(message: { type: string }): message i
 export class RemoteDesktopManager implements DesktopMcpController {
   readonly #options: RemoteDesktopManagerOptions;
   readonly #helper: DesktopHelperDriver;
+  readonly #stageController: StageController;
   readonly #now: () => number;
   readonly #policyPath: string | undefined;
   readonly #sessions = new Map<string, ActiveDesktopSession>();
@@ -869,8 +922,45 @@ export class RemoteDesktopManager implements DesktopMcpController {
         canSendBulk: options.canSendBulk,
         ...(options.getDevicePath !== undefined ? { getDevicePath: options.getDevicePath } : {}),
         ...(options.getDeviceLabel !== undefined ? { getDeviceLabel: options.getDeviceLabel } : {}),
+        ...(options.getRelayUrl !== undefined ? { getRelayUrl: options.getRelayUrl } : {}),
+        ...(options.hasDeviceFeature !== undefined ? { hasDeviceFeature: options.hasDeviceFeature } : {}),
       };
     }
+
+    const stageLedgerPath = options.stageLedgerPath ?? (options.stateDir ? join(options.stateDir, "stage-ledger.json") : undefined);
+    this.#stageController = new StageController({
+      helper: this.#helper,
+      ...(stageLedgerPath !== undefined ? { ledgerPath: stageLedgerPath } : {}),
+      ...(options.platform !== undefined ? { platform: options.platform } : {}),
+      ...(options.stageOpenAppTimeoutMs !== undefined ? { openAppTimeoutMs: options.stageOpenAppTimeoutMs } : {}),
+      now: this.#now,
+      ...(options.log !== undefined ? { log: options.log } : {}),
+      callbacks: {
+        sendStageEvent: (deviceId, event) => {
+          if (!this.#deviceSupportsStage(deviceId)) return;
+          this.#sendToDevice(deviceId, {
+            ...event,
+            protocolVersion: PROTOCOL_VERSION,
+          });
+        },
+        sendDesktopState: (deviceId, sessionId) => {
+          const session = this.#sessions.get(deviceId);
+          if (!session || session.sessionId !== sessionId) return;
+          this.#sendStateToDevice(deviceId, session);
+        },
+        onStageLayoutUpdated: (deviceId, sessionId, _shownArea) => {
+          const session = this.#sessions.get(deviceId);
+          if (!session || session.sessionId !== sessionId) return;
+          const virtualDisplayId = this.#stageController.getVirtualDisplayId();
+          if (virtualDisplayId && session.displayId !== virtualDisplayId) {
+            session.displayId = virtualDisplayId;
+            this.#helperStreamDisplayId = virtualDisplayId;
+            session.needsKeyframe = true;
+            void this.#reconfigureHelperForActiveSessions(true);
+          }
+        },
+      },
+    });
 
     this.#helper.setCallbacks({
       onFrame: (rawOrbdFrame, decoded) => {
@@ -882,6 +972,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
       onCursor: (cursor) => {
         this.#handleHelperCursor(cursor);
       },
+      onStageEvent: (event) => {
+        this.#stageController.handleHelperStageEvent(event);
+      },
       onUnexpectedExit: (reason) => {
         this.#handleHelperUnexpectedExit(reason);
       },
@@ -890,6 +983,36 @@ export class RemoteDesktopManager implements DesktopMcpController {
 
   attachHostTransport(transport: RemoteDesktopHostTransport | undefined): void {
     this.#transport = transport;
+  }
+
+  isStageSupported(): boolean {
+    return this.#stageController.isStageSupported();
+  }
+
+  recoverStageOrphans(): Promise<void> {
+    return this.#stageController.recoverOrphansOnStartup();
+  }
+
+  handleDeviceStageWithdrawn(deviceId: string): void {
+    const session = this.#sessions.get(deviceId);
+    if (this.#stageController.isStageActiveFor(deviceId, session?.sessionId)) {
+      void this.#stageController.handleDeviceDisconnected(deviceId).then(() => {
+        const current = this.#sessions.get(deviceId);
+        if (!current) return;
+        current.stageMode = "desktop";
+        if (current.displayId !== current.desktopDisplayId) {
+          current.displayId = current.desktopDisplayId;
+          this.#helperStreamDisplayId = current.displayId;
+          current.needsKeyframe = true;
+          void this.#reconfigureHelperForActiveSessions(true);
+        }
+        this.#sendStateToDevice(deviceId, current);
+      });
+    }
+  }
+
+  #deviceSupportsStage(deviceId: string): boolean {
+    return this.#transport?.hasDeviceFeature?.(deviceId, HOST_FEATURE_DESKTOP_STAGE) === true;
   }
 
   get policy(): RemoteDesktopFullPolicy {
@@ -1090,6 +1213,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       }
     }
 
+    await this.#stageController.handleAllSessionsStopped().catch(() => {});
     await this.#helper.stopStream().catch(() => {});
     await this.#helper.stop().catch(() => {});
     this.#emitStatusChange();
@@ -1107,10 +1231,14 @@ export class RemoteDesktopManager implements DesktopMcpController {
       }
     }
     const session = this.#sessions.get(deviceId);
-    if (!session) return;
+    if (!session) {
+      void this.#stageController.handleDeviceDisconnected(deviceId).catch(() => {});
+      return;
+    }
     this.#sessions.delete(deviceId);
     this.#releaseHeldButtonsForSession(session);
     session.udp?.close();
+    const stopStage = this.#stageController.handleDeviceDisconnected(deviceId).catch(() => {});
     if (this.#sessions.size === 0) {
       if (this.#startingStreamCount === 0) {
         this.#resetStreamTracking();
@@ -1119,9 +1247,13 @@ export class RemoteDesktopManager implements DesktopMcpController {
         this.#activeStreamCodec = undefined;
         this.#appliedHelperConfig = undefined;
       }
-      void this.#helper.stopStream().catch(() => {});
+      void stopStage.finally(() => {
+        void this.#helper.stopStream().catch(() => {});
+      });
     } else {
-      void this.#reconfigureHelperForActiveSessions(true);
+      void stopStage.finally(() => {
+        void this.#reconfigureHelperForActiveSessions(true);
+      });
     }
     this.#emitStatusChange();
   }
@@ -1177,6 +1309,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     this.#closed = true;
     this.#bumpGlobalGeneration();
     await this.disconnectAllSessions("disconnected");
+    await this.#stageController.close().catch(() => {});
   }
 
   // ── Device E2EE Protocol Message Dispatch ──
@@ -1206,6 +1339,21 @@ export class RemoteDesktopManager implements DesktopMcpController {
         return;
       case "host.desktop.clipboard":
         await this.#handleClipboard(deviceId, message);
+        return;
+      case "host.desktop.stage.launcher.list":
+        await this.#handleStageLauncherList(deviceId, message);
+        return;
+      case "host.desktop.stage.window.action":
+        await this.#handleStageWindowAction(deviceId, message);
+        return;
+      case "host.desktop.stage.text.commit":
+        await this.#handleStageTextCommit(deviceId, message);
+        return;
+      case "host.desktop.stage.menu.list":
+        await this.#handleStageMenuList(deviceId, message);
+        return;
+      case "host.desktop.stage.menu.invoke":
+        await this.#handleStageMenuInvoke(deviceId, message);
         return;
     }
   }
@@ -1326,6 +1474,11 @@ export class RemoteDesktopManager implements DesktopMcpController {
       deviceId,
       sessionId: request.sessionId,
       displayId,
+      desktopDisplayId: displayId,
+      stageMode: request.stageMode,
+      stageViewportPoints: request.viewportPoints,
+      stageTargetWindowId: request.targetWindowId,
+      stagePrivacyCover: request.privacyCover,
       codec: effectivePreferredCodecs[0] ?? "jpeg",
       quality,
       explicitMaxDimension: request.maxDimension,
@@ -1379,6 +1532,30 @@ export class RemoteDesktopManager implements DesktopMcpController {
       if (earlyCfg.controlEnabled !== undefined) {
         session.clientRequestedControl = Boolean(earlyCfg.controlEnabled);
         session.controlEnabled = Boolean(session.clientRequestedControl && this.#policy.allowInput);
+      }
+      if (earlyCfg.stageMode !== undefined) session.stageMode = earlyCfg.stageMode;
+      if (earlyCfg.viewportPoints !== undefined) session.stageViewportPoints = earlyCfg.viewportPoints;
+      if (earlyCfg.targetWindowId !== undefined) session.stageTargetWindowId = earlyCfg.targetWindowId;
+      if (earlyCfg.privacyCover !== undefined) session.stagePrivacyCover = earlyCfg.privacyCover;
+    }
+
+    if (this.#deviceSupportsStage(deviceId) && session.stageMode === "stage") {
+      const stageOutcome = await this.#stageController.configureStage({
+        deviceId,
+        sessionId: session.sessionId,
+        stageMode: "stage",
+        viewportPoints: session.stageViewportPoints,
+        targetWindowId: session.stageTargetWindowId,
+        privacyCover: session.stagePrivacyCover,
+      });
+      if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
+        await this.#stageController.handleSessionStopped(deviceId, session.sessionId).catch(() => {});
+        return;
+      }
+      if (stageOutcome.state.mode === "stage" && stageOutcome.displayId) {
+        session.displayId = stageOutcome.displayId;
+      } else {
+        session.stageMode = "desktop";
       }
     }
 
@@ -1467,6 +1644,10 @@ export class RemoteDesktopManager implements DesktopMcpController {
               const parsed = HostDesktopFrameAckSchema.safeParse(cleanPayload);
               if (!parsed.success) return;
               this.#handleFrameAck(deviceId, parsed.data);
+            } else if (cleanPayload.type === "host.desktop.stage.text.commit") {
+              const parsed = HostDesktopStageTextCommitRequestSchema.safeParse(cleanPayload);
+              if (!parsed.success) return;
+              void this.#handleStageTextCommit(deviceId, parsed.data);
             }
           },
           onFallback: (reason) => {
@@ -1599,10 +1780,12 @@ export class RemoteDesktopManager implements DesktopMcpController {
       });
       if (startOutcome === "cancelled") {
         session.udp?.close();
+        await this.#stageController.handleSessionStopped(deviceId, session.sessionId).catch(() => {});
         return;
       }
     } catch (err) {
       session.udp?.close();
+      await this.#stageController.handleSessionStopped(deviceId, session.sessionId).catch(() => {});
       if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
         return;
       }
@@ -1686,6 +1869,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
             starting.clientRequestedControl = Boolean(request.controlEnabled);
             starting.controlEnabled = Boolean(starting.clientRequestedControl && this.#policy.allowInput);
           }
+          if (request.stageMode !== undefined) starting.stageMode = request.stageMode;
+          if (request.viewportPoints !== undefined) starting.stageViewportPoints = request.viewportPoints;
+          if (request.targetWindowId !== undefined) starting.stageTargetWindowId = request.targetWindowId;
           if (request.udpCandidates !== undefined) {
             starting.remoteUdpCandidates = request.udpCandidates;
             this.#options.log?.(
@@ -1726,10 +1912,54 @@ export class RemoteDesktopManager implements DesktopMcpController {
     if (request.displayId !== undefined && request.displayId !== session.displayId) {
       const target = this.#pickDisplay(request.displayId);
       session.displayId = target?.id ?? request.displayId;
+      if (!this.#stageController.isStageActiveFor(deviceId, session.sessionId)) {
+        session.desktopDisplayId = session.displayId;
+      }
       this.#helperStreamDisplayId = session.displayId;
       this.#closeConflictingDisplaySessions(deviceId, session.displayId);
       requiresHelperUpdate = true;
       forceKeyframe = true;
+    }
+
+    if (
+      this.#deviceSupportsStage(deviceId) &&
+      (request.stageMode !== undefined ||
+        request.viewportPoints !== undefined ||
+        request.targetWindowId !== undefined ||
+        request.privacyCover !== undefined)
+    ) {
+      const wasStageActive = this.#stageController.isStageActiveFor(deviceId, session.sessionId);
+      const stageOutcome = await this.#stageController.configureStage({
+        deviceId,
+        sessionId: session.sessionId,
+        stageMode: request.stageMode,
+        viewportPoints: request.viewportPoints,
+        targetWindowId: request.targetWindowId,
+        privacyCover: request.privacyCover,
+      });
+      if (!stageOutcome.superseded) {
+        session.stageMode = stageOutcome.state.mode;
+        if (request.viewportPoints !== undefined) session.stageViewportPoints = request.viewportPoints;
+        if (request.targetWindowId !== undefined) session.stageTargetWindowId = request.targetWindowId;
+        if (request.privacyCover !== undefined) session.stagePrivacyCover = request.privacyCover;
+        if (stageOutcome.state.mode === "stage" && stageOutcome.displayId && stageOutcome.displayId !== session.displayId) {
+          session.displayId = stageOutcome.displayId;
+          this.#helperStreamDisplayId = session.displayId;
+          this.#closeConflictingDisplaySessions(deviceId, session.displayId);
+          requiresHelperUpdate = true;
+          forceKeyframe = true;
+        } else if (stageOutcome.state.mode === "desktop" && wasStageActive) {
+          const restoredDisplay = request.displayId
+            ? (this.#pickDisplay(request.displayId)?.id ?? request.displayId)
+            : session.desktopDisplayId;
+          if (restoredDisplay !== session.displayId) {
+            session.displayId = restoredDisplay;
+            this.#helperStreamDisplayId = session.displayId;
+            requiresHelperUpdate = true;
+            forceKeyframe = true;
+          }
+        }
+      }
     }
 
     if (request.quality !== undefined) {
@@ -1836,6 +2066,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     this.#sessions.delete(deviceId);
     this.#releaseHeldButtonsForSession(session);
     session.udp?.close();
+    await this.#stageController.handleSessionStopped(deviceId, session.sessionId).catch(() => {});
     this.#sendToDevice(deviceId, {
       type: "host.desktop.ended",
       protocolVersion: PROTOCOL_VERSION,
@@ -2056,9 +2287,28 @@ export class RemoteDesktopManager implements DesktopMcpController {
       }
     }
 
-    const defaultDisplay = this.#pickDisplay(session.displayId);
+    const stageActive = this.#stageController.isStageActiveFor(deviceId, session.sessionId);
+    const stageShownArea = stageActive ? this.#stageController.getShownArea() : undefined;
+    const stageDisplayId = stageActive ? (this.#stageController.getVirtualDisplayId() ?? session.displayId) : undefined;
+    const defaultDisplay = stageActive ? undefined : this.#pickDisplay(session.displayId);
     const enrichedEvents: DesktopHelperEnrichedInputEvent[] = request.events.map((event) => {
       if (event.kind !== "mouse") return event;
+      if (stageActive) {
+        if (stageShownArea && event.normX !== undefined && event.normY !== undefined) {
+          const globalX = Math.round((stageShownArea.x + (event.normX / 1000) * stageShownArea.width) * 100) / 100;
+          const globalY = Math.round((stageShownArea.y + (event.normY / 1000) * stageShownArea.height) * 100) / 100;
+          return {
+            ...event,
+            ...(stageDisplayId ? { displayId: stageDisplayId } : {}),
+            x: globalX,
+            y: globalY,
+          };
+        }
+        return {
+          ...event,
+          ...(stageDisplayId ? { displayId: stageDisplayId } : {}),
+        };
+      }
       const display = this.#pickDisplay(event.displayId ?? session.displayId) ?? defaultDisplay;
       if (!display || event.normX === undefined || event.normY === undefined) {
         return {
@@ -2082,7 +2332,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     });
 
     const inputPayload = {
-      displayId: session.displayId,
+      displayId: stageDisplayId ?? session.displayId,
       events: enrichedEvents,
     };
     if (this.#helper.sendInputFast?.(inputPayload)) {
@@ -2193,6 +2443,150 @@ export class RemoteDesktopManager implements DesktopMcpController {
     } catch (err) {
       deny((err instanceof Error ? err.message : String(err)).slice(0, 512));
     }
+  }
+
+  async #handleStageLauncherList(deviceId: string, request: HostDesktopStageLauncherListRequest): Promise<void> {
+    if (!this.#deviceSupportsStage(deviceId)) return;
+    const session = this.#sessions.get(deviceId);
+    if (!this.#policy.enabled || !session || session.sessionId !== request.sessionId) {
+      this.#sendToDevice(deviceId, {
+        type: "host.desktop.stage.launcher.state",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        windows: [],
+        apps: [],
+        error: !this.#policy.enabled
+          ? "Remote desktop is disabled on this computer."
+          : "No active remote desktop session matches sessionId.",
+      });
+      return;
+    }
+    const response = await this.#stageController.handleLauncherList(deviceId, request);
+    this.#sendToDevice(deviceId, {
+      ...response,
+      protocolVersion: PROTOCOL_VERSION,
+    });
+  }
+
+  async #handleStageWindowAction(deviceId: string, request: HostDesktopStageWindowActionRequest): Promise<void> {
+    if (!this.#deviceSupportsStage(deviceId)) return;
+    const session = this.#sessions.get(deviceId);
+    const deny = (error: string) => {
+      this.#sendToDevice(deviceId, {
+        type: "host.desktop.stage.window.action.result",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        ok: false,
+        action: request.action,
+        error,
+      });
+    };
+    if (!this.#policy.enabled) {
+      deny("Remote desktop is disabled on this computer.");
+      return;
+    }
+    if (!session || session.sessionId !== request.sessionId) {
+      deny("No active remote desktop session matches sessionId.");
+      return;
+    }
+    if (!this.#policy.allowInput || !session.controlEnabled) {
+      deny("Remote desktop session is in view-only mode; stage window action is denied.");
+      return;
+    }
+    const response = await this.#stageController.handleWindowAction(deviceId, request);
+    this.#sendToDevice(deviceId, {
+      ...response,
+      protocolVersion: PROTOCOL_VERSION,
+    });
+  }
+
+  async #handleStageTextCommit(deviceId: string, request: HostDesktopStageTextCommitRequest): Promise<void> {
+    if (!this.#deviceSupportsStage(deviceId)) return;
+    const session = this.#sessions.get(deviceId);
+    const deny = (error: string) => {
+      this.#sendToDevice(deviceId, {
+        type: "host.desktop.stage.text.commit.result",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        ok: false,
+        error,
+      });
+    };
+    if (!this.#policy.enabled) {
+      deny("Remote desktop is disabled on this computer.");
+      return;
+    }
+    if (!session || session.sessionId !== request.sessionId) {
+      deny("No active remote desktop session matches sessionId.");
+      return;
+    }
+    if (!this.#policy.allowInput || !session.controlEnabled) {
+      deny("Remote desktop session is in view-only mode; stage text commit is denied.");
+      return;
+    }
+    const response = await this.#stageController.handleTextCommit(deviceId, request);
+    this.#sendToDevice(deviceId, {
+      ...response,
+      protocolVersion: PROTOCOL_VERSION,
+    });
+  }
+
+  async #handleStageMenuList(deviceId: string, request: HostDesktopStageMenuListRequest): Promise<void> {
+    if (!this.#deviceSupportsStage(deviceId)) return;
+    const session = this.#sessions.get(deviceId);
+    if (!this.#policy.enabled || !session || session.sessionId !== request.sessionId) {
+      this.#sendToDevice(deviceId, {
+        type: "host.desktop.stage.menu.state",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        items: [],
+        error: !this.#policy.enabled
+          ? "Remote desktop is disabled on this computer."
+          : "No active remote desktop session matches sessionId.",
+      });
+      return;
+    }
+    const response = await this.#stageController.handleMenuList(deviceId, request);
+    this.#sendToDevice(deviceId, {
+      ...response,
+      protocolVersion: PROTOCOL_VERSION,
+    });
+  }
+
+  async #handleStageMenuInvoke(deviceId: string, request: HostDesktopStageMenuInvokeRequest): Promise<void> {
+    if (!this.#deviceSupportsStage(deviceId)) return;
+    const session = this.#sessions.get(deviceId);
+    const deny = (error: string) => {
+      this.#sendToDevice(deviceId, {
+        type: "host.desktop.stage.menu.invoke.result",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        ok: false,
+        error,
+      });
+    };
+    if (!this.#policy.enabled) {
+      deny("Remote desktop is disabled on this computer.");
+      return;
+    }
+    if (!session || session.sessionId !== request.sessionId) {
+      deny("No active remote desktop session matches sessionId.");
+      return;
+    }
+    if (!this.#policy.allowInput || !session.controlEnabled) {
+      deny("Remote desktop session is in view-only mode; stage menu action is denied.");
+      return;
+    }
+    const response = await this.#stageController.handleMenuInvoke(deviceId, request);
+    this.#sendToDevice(deviceId, {
+      ...response,
+      protocolVersion: PROTOCOL_VERSION,
+    });
   }
 
   // ── Helper Stream Callbacks & Zero-Queue-Bloat Pre-Seal Frame Drop ──
@@ -2563,6 +2957,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
   }
 
   #handleHelperUnexpectedExit(reason: string): void {
+    this.#stageController.handleHelperUnexpectedExit();
     if (this.#sessions.size === 0) {
       this.#emitStatusChange();
       return;
@@ -2590,6 +2985,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       this.#cachedDisplays = probed.displays;
       this.#cachedPermissions = probed.permissions;
       this.#cachedSupportedCodecs = probed.supportedCodecs.length > 0 ? probed.supportedCodecs : ["h264", "jpeg"];
+      this.#stageController.setHelperCapabilities(probed.capabilities);
       return undefined;
     } catch (err) {
       return (err instanceof Error ? err.message : String(err)).slice(0, 512);
@@ -2636,6 +3032,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
         targetFps: this.#effectiveEncoderFpsFor(session),
       } : {}),
       ...(includeUdpOffer && session?.udp ? { udpOffer: session.udp.offer } : {}),
+      ...(this.#deviceSupportsStage(deviceId)
+        ? { stage: this.#stageController.getStageStateForSession(deviceId, session?.sessionId) }
+        : {}),
       ...(error ? { error: error.slice(0, 512) } : {}),
     };
     this.#sendToDevice(deviceId, state);

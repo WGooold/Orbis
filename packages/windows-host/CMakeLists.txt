@@ -98,7 +98,16 @@ if(APPLE)
     set(_orbis_helper_archs "${CMAKE_HOST_SYSTEM_PROCESSOR}")
   endif()
   find_program(ORBIS_SWIFTC_EXECUTABLE NAMES swiftc REQUIRED)
-  set(_orbis_helper_swift_src "${CMAKE_CURRENT_SOURCE_DIR}/macos/orbis-desktop-helper.swift")
+  set(_orbis_helper_swift_srcs
+    "${CMAKE_CURRENT_SOURCE_DIR}/macos/orbis-desktop-helper.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StageDisplay.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StageWindowManager.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StageObserver.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StageLauncher.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StageInput.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StageMenuBar.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StagePrivacyCover.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StageCursor.swift")
   set(_orbis_helper_stage_dir "${CMAKE_CURRENT_BINARY_DIR}/helper-bin")
   set(_orbis_helper_staged "${_orbis_helper_stage_dir}/orbis-desktop-helper")
   list(LENGTH _orbis_helper_archs _orbis_helper_arch_count)
@@ -112,8 +121,8 @@ if(APPLE)
         COMMAND ${CMAKE_COMMAND} -E make_directory "${_orbis_helper_stage_dir}"
         COMMAND "${ORBIS_SWIFTC_EXECUTABLE}" -O -swift-version 5
           -target "${_arch}-apple-macos${_orbis_macos_deployment_target}"
-          "${_orbis_helper_swift_src}" -o "${_slice}"
-        DEPENDS "${_orbis_helper_swift_src}"
+          ${_orbis_helper_swift_srcs} -o "${_slice}"
+        DEPENDS ${_orbis_helper_swift_srcs}
         COMMENT "Compiling orbis-desktop-helper (${_arch})"
         VERBATIM)
       list(APPEND _orbis_helper_slices "${_slice}")
@@ -131,8 +140,8 @@ if(APPLE)
       COMMAND ${CMAKE_COMMAND} -E make_directory "${_orbis_helper_stage_dir}"
       COMMAND "${ORBIS_SWIFTC_EXECUTABLE}" -O -swift-version 5
         -target "${_orbis_helper_arch}-apple-macos${_orbis_macos_deployment_target}"
-        "${_orbis_helper_swift_src}" -o "${_orbis_helper_staged}"
-      DEPENDS "${_orbis_helper_swift_src}"
+        ${_orbis_helper_swift_srcs} -o "${_orbis_helper_staged}"
+      DEPENDS ${_orbis_helper_swift_srcs}
       COMMENT "Compiling orbis-desktop-helper (${_orbis_helper_arch})"
       VERBATIM)
   endif()
@@ -380,6 +389,8 @@ if(BUILD_TESTING)
   if(APPLE)
     add_test(NAME desktop-helper-encode
       COMMAND "$<TARGET_BUNDLE_CONTENT_DIR:OrbisHost>/MacOS/orbis-desktop-helper" --self-test-encode)
+    add_test(NAME desktop-helper-stage
+      COMMAND "$<TARGET_BUNDLE_CONTENT_DIR:OrbisHost>/MacOS/orbis-desktop-helper" --self-test-stage)
   elseif(WIN32)
     add_test(NAME desktop-helper-encode
       COMMAND $<TARGET_FILE:orbis-desktop-helper> --self-test-encode)

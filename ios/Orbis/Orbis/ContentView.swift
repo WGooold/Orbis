@@ -58,6 +58,8 @@ private struct NavigationRoot: View, Equatable {
     @State private var draftCloseRequest = 0
     @State private var newSessionCwd: String?
     @State private var remoteDesktopMiniWindowOpen = false
+    @State private var stageOverlayMounted = false
+    @State private var stageOverlayVisible = false
     @Namespace private var rootTabRecessNamespace
     @StateObject private var overlay = OrbisOverlay()
     @StateObject private var externalImports = ExternalImportInboxModel()
@@ -201,21 +203,97 @@ private struct NavigationRoot: View, Equatable {
         .environment(\.orbisPersistentDirectory, persistentDirectory)
         .animation(reduceMotion ? nil : InteractionMotion.panel, value: visualStyle)
         .modifier(SessionDrawerModifier(isOpen: $drawerOpen,
-                                        hasHost: !facts.pairings.isEmpty && navigation.pages.last != .remoteDesktop,
-                                        edgeSwipeEnabled: navigation.pages.isEmpty && rootTab == primaryHomeTab &&
+                                        hasHost: !facts.pairings.isEmpty && navigation.pages.last != .remoteDesktop && !stageOverlayVisible,
+                                        edgeSwipeEnabled: !stageOverlayVisible && navigation.pages.isEmpty && rootTab == primaryHomeTab &&
                                             (rootTab != .bot || botPage == .chat) && !facts.pairings.isEmpty && !facts.pairing,
                                         recessContent: effectiveBotMode,
                                         onPersistentChange: { persistentDirectory = $0 },
                                         onClosedChange: { foldClosed = $0 }) {
             drawer
         })
+        .overlay {
+            // ADR-0139 SC-08: Mounted outside SessionDrawerModifier so Stage fills full screen
+            // edge-to-edge in both portrait and landscape with zero FOLD-04 safe-area margins.
+            if stageOverlayMounted {
+                ZStack {
+                    Color(hex: 0x050506).ignoresSafeArea(.all)
+                    RemoteDesktopView(
+                        onBack: {
+                            stageOverlayVisible = false
+                            stageOverlayMounted = false
+                        },
+                        onSwitchToChat: {
+                            stageOverlayVisible = false
+                        },
+                        isStageForegroundVisible: stageOverlayVisible
+                    )
+                }
+                .environment(\.orbisImportInbox, externalImports)
+                .environmentObject(facts.source.transfers)
+                .environment(\.orbisFileActions, facts.source.transfers)
+                .environmentObject(facts.source.toolInventories)
+                .environmentObject(facts.source.hostState)
+                .environmentObject(facts.source.notifications)
+                .environmentObject(facts.source.agentState)
+                .preferredColorScheme(stageOverlayVisible ? .dark : nil)
+                .opacity(stageOverlayVisible ? 1 : 0)
+                .allowsHitTesting(stageOverlayVisible)
+                .accessibilityHidden(!stageOverlayVisible)
+            }
+        }
+        .overlay {
+            if stageOverlayMounted && !stageOverlayVisible && store.remoteDesktop.activeSessionId != nil {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Button {
+                            OrbisHaptics.selectionChanged()
+                            stageOverlayVisible = true
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "macwindow")
+                                    .font(.system(size: 13, weight: .semibold))
+                                Text(L10n.tr("切回桌面"))
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(Color(hex: 0x101218).opacity(0.92), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75))
+                            .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("stage-return-desktop-pill")
+                        .padding(.trailing, 16)
+                        .padding(.bottom, 108)
+                    }
+                }
+                .transition(.scale(scale: 0.92).combined(with: .opacity))
+            }
+        }
         .orbisCeramicGrain()
         .orbisWindowBackdrop(color: resolvedBackdropColor)
         .modifier(VerticalBarObserver(hasVerticalEdge: $hasVerticalEdge))
+        .onChange(of: stageOverlayMounted && stageOverlayVisible, initial: true) { _, active in
+            if OrbisDisplaySettings.shared.stageForegroundVisible != active {
+                OrbisDisplaySettings.shared.stageForegroundVisible = active
+            }
+        }
+        .onDisappear {
+            if OrbisDisplaySettings.shared.stageForegroundVisible {
+                OrbisDisplaySettings.shared.stageForegroundVisible = false
+            }
+        }
     }
 
     private var resolvedBackdropColor: UIColor {
-        UIColor(OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: visualStyle) ?? .mist).base)
+        if stageOverlayMounted && stageOverlayVisible {
+            return UIColor(red: 5.0 / 255.0, green: 5.0 / 255.0, blue: 6.0 / 255.0, alpha: 1.0)
+        }
+        return UIColor(OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: visualStyle) ?? .mist).base)
     }
 
     private var rootWithNotices: some View {
@@ -290,6 +368,10 @@ private struct NavigationRoot: View, Equatable {
         }
         .onChange(of: facts.selectedHostId) { _, host in
             botPage = .chat
+            if stageOverlayMounted {
+                stageOverlayVisible = false
+                stageOverlayMounted = false
+            }
             if pendingBotOpen?.hostId != host { pendingBotOpen = nil }
             resolveBotOpen()
             LiveActivityCoordinator.shared.navigationSelectionChanged()
@@ -302,7 +384,13 @@ private struct NavigationRoot: View, Equatable {
         .onChange(of: persistentDirectory) { _, visible in
             store.hostState.setCatalogVisible((drawerOpen || visible) && scenePhase == .active)
         }
-        .onChange(of: facts.pairings) { _, _ in overlay.dismissMenu() }
+        .onChange(of: facts.pairings) { _, pairings in
+            overlay.dismissMenu()
+            if pairings.isEmpty && stageOverlayMounted {
+                stageOverlayVisible = false
+                stageOverlayMounted = false
+            }
+        }
         .onChange(of: botPage) { _, next in
             guard navigation.pages.isEmpty, displayedRoot == .bot else { return }
             let chatting = next != .workbench && isEmbeddedBotSelection
@@ -759,6 +847,11 @@ private struct NavigationRoot: View, Equatable {
 
     private func openRemoteDesktop(fromChat: Bool) {
         setDrawer(false)
+        if store.supportsDesktopStage || stageOverlayMounted {
+            stageOverlayMounted = true
+            stageOverlayVisible = true
+            return
+        }
         let windowBounds = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
             .first(where: { $0.activationState == .foregroundActive })?.windows.first?.bounds

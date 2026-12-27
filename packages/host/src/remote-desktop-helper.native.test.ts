@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,14 +17,20 @@ describeMac("orbis-desktop-helper native macOS binary integration (ADR-0120)", (
   beforeAll(async () => {
     tempDir = await mkdtemp(join(tmpdir(), "orbis-desktop-helper-native-"));
     helperBin = join(tempDir, "orbis-desktop-helper");
-    const swiftSource = resolve(
+    const macosDir = resolve(
       fileURLToPath(new URL(".", import.meta.url)),
-      "../../windows-host/macos/orbis-desktop-helper.swift",
+      "../../windows-host/macos",
     );
+    const swiftSource = join(macosDir, "orbis-desktop-helper.swift");
+    const stageDir = join(macosDir, "stage");
+    const stageSources = (await readdir(stageDir))
+      .filter((f) => f.endsWith(".swift"))
+      .sort()
+      .map((f) => join(stageDir, f));
     const targetArch = process.arch === "arm64" ? "arm64" : "x86_64";
     await execFileAsync(
       "swiftc",
-      ["-O", "-swift-version", "5", "-target", `${targetArch}-apple-macos12.0`, swiftSource, "-o", helperBin],
+      ["-O", "-swift-version", "5", "-target", `${targetArch}-apple-macos12.0`, swiftSource, ...stageSources, "-o", helperBin],
       { timeout: 90_000 },
     );
   }, 120_000);
@@ -56,6 +62,15 @@ describeMac("orbis-desktop-helper native macOS binary integration (ADR-0120)", (
     expect(parsed.frames[2]?.nalTypes).toEqual(expect.arrayContaining([7, 8, 5]));
   });
 
+  it("passes ADR-0139 Stage Core deterministic geometry & coordinate --self-test-stage", async () => {
+    const { stdout } = await execFileAsync(helperBin, ["--self-test-stage"], { timeout: 30_000 });
+    const parsed = JSON.parse(stdout.trim()) as { ok: boolean; test: string; portrait: number[]; landscape: number[] };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.test).toBe("stage-core");
+    expect(parsed.portrait).toEqual([720, 1600]);
+    expect(parsed.landscape).toEqual([1600, 720]);
+  });
+
   it("communicates over 8-byte ORH length-prefixed IPC with RemoteDesktopHelperClient and auto-reaps on idle", async () => {
     const client = new RemoteDesktopHelperClient({
       executablePath: helperBin,
@@ -82,6 +97,7 @@ describeMac("orbis-desktop-helper native macOS binary integration (ADR-0120)", (
           "exclude_apps",
           "background_input",
           "occlusion_guard",
+          "stage_core",
         ]),
       );
 

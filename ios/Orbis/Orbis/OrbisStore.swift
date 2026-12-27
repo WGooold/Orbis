@@ -1082,6 +1082,9 @@ final class HostConnection: ObservableObject {
     @Published private(set) var supportsRemoteDesktop = false {
         didSet { if oldValue != supportsRemoteDesktop { homeViewRevision &+= 1 } }
     }
+    @Published private(set) var supportsDesktopStage = false {
+        didSet { if oldValue != supportsDesktopStage { homeViewRevision &+= 1 } }
+    }
     @Published private(set) var desktopCapabilitiesConfirmed = false {
         didSet { if oldValue != desktopCapabilitiesConfirmed { homeViewRevision &+= 1 } }
     }
@@ -1113,7 +1116,7 @@ final class HostConnection: ObservableObject {
 
     private func renegotiateDeviceFeaturesIfNeeded() {
         let features = lastRequestedAgentFeatures.isEmpty
-            ? [hostRemoteDesktopFeature, hostSessionP2PFeature]
+            ? [hostRemoteDesktopFeature, hostDesktopStageFeature, hostSessionP2PFeature]
             : lastRequestedAgentFeatures
         let payload: [String: Any] = [
             "type": "device.features",
@@ -1173,8 +1176,10 @@ final class HostConnection: ObservableObject {
     private func resetHostResources() {
         supportsHostResources = false
         supportsRemoteDesktop = false
+        supportsDesktopStage = false
         desktopCapabilitiesConfirmed = false
         pendingDeviceFeatures = nil
+        remoteDesktop.setSupportsDesktopStage(false)
         remoteDesktop.handleDisconnect()
         resourceSnapshot = nil
         resourcesLoading = false
@@ -4963,13 +4968,19 @@ final class HostConnection: ObservableObject {
                features.contains(runtimeViewCloseFeature) && !admittedViewClose ||
                features.contains(hostResourcesFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostResourcesFeature) ||
                features.contains(hostRemoteDesktopFeature) && !readyAdmitsRemoteDesktop(message) ||
+               features.contains(hostDesktopStageFeature) && !readyAdmitsDesktopStage(message) ||
                features.contains(hostSessionP2PFeature) && !readyAdmitsSessionP2P(message) ||
                features.contains(hostSharedWorkspaceFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostSharedWorkspaceFeature) ||
                features.contains(hostBotFeature) && !readyAdmitsHostBot(message) ||
                features.contains(hostBotDispatchPoolFeature) && !readyAdmitsHostBotDispatchPool(message) ||
                features.contains(hostBotConnectorsFeature) && !readyAdmitsHostBotConnectors(message) ||
                features.contains(hostBotSchedulesFeature) && !readyAdmitsHostBotSchedules(message))
-            let requested = deviceAgentFeatures(message)
+            var requested = deviceAgentFeatures(message)
+            if features.contains("device.features"),
+               features.contains(hostDesktopStageFeature),
+               !requested.contains(hostDesktopStageFeature) {
+                requested.append(hostDesktopStageFeature)
+            }
             if !requested.isEmpty {
                 lastRequestedAgentFeatures = requested
             }
@@ -5050,6 +5061,7 @@ final class HostConnection: ObservableObject {
             supportsHostResources = readyAdmitsHostResources(message)
             let hostOffersDesktop = (message["hostFeatures"] as? [String])?.contains(hostRemoteDesktopFeature) == true
             let remoteDesktopAdmitted = readyAdmitsRemoteDesktop(message)
+            let desktopStageAdmitted = remoteDesktopAdmitted && readyAdmitsDesktopStage(message)
             if !remoteDesktopAdmitted {
                 remoteDesktop.handleDisconnect()
             }
@@ -5060,6 +5072,8 @@ final class HostConnection: ObservableObject {
                 recordConfirmedRemoteDesktop(false, for: selectedHostId)
             }
             supportsRemoteDesktop = remoteDesktopAdmitted
+            supportsDesktopStage = desktopStageAdmitted
+            remoteDesktop.setSupportsDesktopStage(desktopStageAdmitted)
             if remoteDesktopAdmitted && connection == .secured {
                 remoteDesktop.handleConnectionNegotiated()
             }
@@ -5573,6 +5587,24 @@ final class HostConnection: ObservableObject {
         case "host.desktop.clipboard.result":
             guard channel != nil, supportsRemoteDesktop else { return }
             remoteDesktop.consumeClipboardResult(message)
+        case "host.desktop.stage.launcher.state":
+            guard channel != nil, supportsRemoteDesktop, supportsDesktopStage else { return }
+            remoteDesktop.consumeStageLauncherState(message)
+        case "host.desktop.stage.window.action.result":
+            guard channel != nil, supportsRemoteDesktop, supportsDesktopStage else { return }
+            remoteDesktop.consumeStageWindowActionResult(message)
+        case "host.desktop.stage.text.commit.result":
+            guard channel != nil, supportsRemoteDesktop, supportsDesktopStage else { return }
+            remoteDesktop.consumeStageTextCommitResult(message)
+        case "host.desktop.stage.menu.state":
+            guard channel != nil, supportsRemoteDesktop, supportsDesktopStage else { return }
+            remoteDesktop.consumeStageMenuState(message)
+        case "host.desktop.stage.menu.invoke.result":
+            guard channel != nil, supportsRemoteDesktop, supportsDesktopStage else { return }
+            remoteDesktop.consumeStageMenuInvokeResult(message)
+        case "host.desktop.stage.event":
+            guard channel != nil, supportsRemoteDesktop, supportsDesktopStage else { return }
+            remoteDesktop.consumeStageEvent(message)
         case "host.shared_workspace.roots.result":
             guard channel != nil else { return }
             let requestId = message["requestId"] as? String ?? ""
@@ -5831,6 +5863,9 @@ final class HostConnection: ObservableObject {
                 "agent.state.snapshot", "agent.state.range.page", "provider.subscription.result", "provider.result", "provider.changed", "diagnostics.page",
                 "host.resources.snapshot", "host.resources.result",
                 "host.desktop.state", "host.desktop.ended", "host.desktop.cursor", "host.desktop.clipboard.result",
+                "host.desktop.stage.launcher.state", "host.desktop.stage.window.action.result",
+                "host.desktop.stage.text.commit.result", "host.desktop.stage.menu.state",
+                "host.desktop.stage.menu.invoke.result", "host.desktop.stage.event",
                 "host.shared_workspace.roots.result", "host.shared_workspace.list.result", "host.shared_workspace.read_file.result",
                 "host.shared_workspace.write_file.result", "host.shared_workspace.rename.result",
                 "host.shared_workspace.locate.result", "host.shared_workspace.dependencies.result",

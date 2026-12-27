@@ -202,6 +202,7 @@ struct HostDesktopStateSnapshot: Equatable, Sendable {
     let targetFps: Int?
     let udpOffer: RemoteDesktopUdpOffer?
     let uploadDirectory: String?
+    let stage: RemoteDesktopStageState?
     let error: String?
 
     init(
@@ -221,6 +222,7 @@ struct HostDesktopStateSnapshot: Equatable, Sendable {
         targetFps: Int? = nil,
         udpOffer: RemoteDesktopUdpOffer? = nil,
         uploadDirectory: String? = nil,
+        stage: RemoteDesktopStageState? = nil,
         error: String? = nil
     ) {
         self.requestId = requestId
@@ -239,6 +241,7 @@ struct HostDesktopStateSnapshot: Equatable, Sendable {
         self.targetFps = targetFps
         self.udpOffer = udpOffer
         self.uploadDirectory = uploadDirectory
+        self.stage = stage
         self.error = error
     }
 }
@@ -303,6 +306,7 @@ enum RemoteDesktopInputEvent: Equatable, Sendable {
         deltaY: Double? = nil,
         scrollX: Double? = nil,
         scrollY: Double? = nil,
+        scrollPhase: StageScrollPhase? = nil,
         modifiers: [RemoteDesktopModifier] = []
     )
     case key(
@@ -320,7 +324,7 @@ enum RemoteDesktopInputEvent: Equatable, Sendable {
 
     func toWireObject() -> [String: Any] {
         switch self {
-        case let .mouse(action, button, displayId, normX, normY, deltaX, deltaY, scrollX, scrollY, modifiers):
+        case let .mouse(action, button, displayId, normX, normY, deltaX, deltaY, scrollX, scrollY, scrollPhase, modifiers):
             var out: [String: Any] = [
                 "kind": "mouse",
                 "action": action,
@@ -333,6 +337,7 @@ enum RemoteDesktopInputEvent: Equatable, Sendable {
             if let deltaY { out["deltaY"] = RemoteDesktopInputGeometry.clampDelta(deltaY) }
             if let scrollX { out["scrollX"] = RemoteDesktopInputGeometry.clampDelta(scrollX) }
             if let scrollY { out["scrollY"] = RemoteDesktopInputGeometry.clampDelta(scrollY) }
+            if let scrollPhase { out["scrollPhase"] = scrollPhase.rawValue }
             let mods = Self.orderedModifiers(modifiers)
             if !mods.isEmpty { out["modifiers"] = mods }
             return out
@@ -972,7 +977,11 @@ func buildHostDesktopStartMessage(
     audioEnabled: Bool? = nil,
     udpCandidates: [RemoteDesktopUdpCandidate]? = nil,
     udpNatKind: String? = nil,
-    udpPortDelta: Int? = nil
+    udpPortDelta: Int? = nil,
+    stageMode: RemoteDesktopStageMode? = nil,
+    viewportPoints: RemoteDesktopStageViewport? = nil,
+    targetWindowId: String? = nil,
+    privacyCover: Bool? = nil
 ) -> [String: Any] {
     var msg: [String: Any] = [
         "type": "host.desktop.start",
@@ -1009,6 +1018,18 @@ func buildHostDesktopStartMessage(
     if let udpPortDelta {
         msg["udpPortDelta"] = min(64, max(-64, udpPortDelta))
     }
+    if let stageMode {
+        msg["stageMode"] = stageMode.rawValue
+    }
+    if let viewportPoints {
+        msg["viewportPoints"] = viewportPoints.toWireObject()
+    }
+    if let targetWindowId, !targetWindowId.isEmpty {
+        msg["targetWindowId"] = String(targetWindowId.prefix(128))
+    }
+    if let privacyCover {
+        msg["privacyCover"] = privacyCover
+    }
     return msg
 }
 
@@ -1026,7 +1047,11 @@ func buildHostDesktopConfigureMessage(
     requestKeyframe: Bool? = nil,
     udpCandidates: [RemoteDesktopUdpCandidate]? = nil,
     udpNatKind: String? = nil,
-    udpPortDelta: Int? = nil
+    udpPortDelta: Int? = nil,
+    stageMode: RemoteDesktopStageMode? = nil,
+    viewportPoints: RemoteDesktopStageViewport? = nil,
+    targetWindowId: String? = nil,
+    privacyCover: Bool? = nil
 ) -> [String: Any] {
     var msg: [String: Any] = [
         "type": "host.desktop.configure",
@@ -1050,6 +1075,18 @@ func buildHostDesktopConfigureMessage(
     }
     if let udpPortDelta {
         msg["udpPortDelta"] = min(64, max(-64, udpPortDelta))
+    }
+    if let stageMode {
+        msg["stageMode"] = stageMode.rawValue
+    }
+    if let viewportPoints {
+        msg["viewportPoints"] = viewportPoints.toWireObject()
+    }
+    if let targetWindowId, !targetWindowId.isEmpty {
+        msg["targetWindowId"] = String(targetWindowId.prefix(128))
+    }
+    if let privacyCover {
+        msg["privacyCover"] = privacyCover
     }
     return msg
 }
@@ -1237,6 +1274,7 @@ func parseHostDesktopStateMessage(_ raw: [String: Any]) -> HostDesktopStateSnaps
     let controlEnabled = raw["controlEnabled"] as? Bool
     let audioEnabled = raw["audioEnabled"] as? Bool
     let transportMode = rdOptionalString(raw["transportMode"]).flatMap { RemoteDesktopTransportMode(rawValue: $0) }
+    let stage = (raw["stage"] as? [String: Any]).flatMap(parseRemoteDesktopStageState)
 
     return HostDesktopStateSnapshot(
         requestId: rdOptionalString(raw["requestId"]),
@@ -1255,6 +1293,7 @@ func parseHostDesktopStateMessage(_ raw: [String: Any]) -> HostDesktopStateSnaps
         targetFps: rdOptionalInt(raw["targetFps"]),
         udpOffer: udpOffer,
         uploadDirectory: rdOptionalString(raw["uploadDirectory"]),
+        stage: stage,
         error: rdOptionalString(raw["error"])
     )
 }
@@ -5079,6 +5118,80 @@ final class RemoteDesktopController: ObservableObject {
     @Published private(set) var fileInputLabel: String?
     @Published private(set) var fileInputProgress: Double?
 
+    // MARK: - Stage Core State (ADR-0139)
+
+    @Published private(set) var supportsDesktopStage = false
+    @Published private(set) var desiredStageMode: RemoteDesktopStageMode = .stage
+    @Published private(set) var stageState: RemoteDesktopStageState?
+    @Published private(set) var stageLauncherWindows: [StageLauncherWindow] = []
+    @Published private(set) var stageLauncherApps: [StageLauncherApp] = []
+    @Published private(set) var stageLauncherLoading = false
+    @Published private(set) var stageSwitchingTarget: StageSwitchingTarget?
+    @Published private(set) var stageSwitchingOverlayVisible = false
+    @Published private(set) var stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
+    @Published private(set) var stageLastTapNormY: Double?
+    @Published private(set) var stageNotice: String?
+    @Published private(set) var stageTextResetToken: Int = 0
+    @Published private(set) var stageRequestedLauncherOpenToken: Int = 0
+    @Published private(set) var lastStageViewport: RemoteDesktopStageViewport?
+    @Published private(set) var stagePrivacyCover = false
+    @Published private(set) var stageMenuTopItems: [StageMenuItem] = []
+    @Published private(set) var stageMenuChildrenByPathKey: [String: [StageMenuItem]] = [:]
+    @Published private(set) var stageMenuSearchItems: [StageMenuItem] = []
+    @Published private(set) var stageMenuLoading = false
+
+    var isStageModeActive: Bool {
+        supportsDesktopStage && (stageState?.mode ?? desiredStageMode) == .stage
+    }
+
+    var activeStageWindow: StageLauncherWindow? {
+        if let activeId = stageState?.activeWindowId,
+           let match = stageLauncherWindows.first(where: { $0.windowId == activeId }) {
+            return match
+        }
+        return stageLauncherWindows.first(where: \.isFocused)
+    }
+
+    var currentStageAppName: String {
+        if let target = stageSwitchingTarget, !target.appName.isEmpty {
+            return target.appName
+        }
+        if let active = stageState?.activeAppName, !active.isEmpty {
+            return active
+        }
+        if let win = activeStageWindow, !win.appName.isEmpty {
+            return win.appName
+        }
+        return L10n.tr("应用与窗口")
+    }
+
+    var currentStageBundleId: String? {
+        stageSwitchingTarget?.bundleId ?? stageState?.activeBundleId ?? activeStageWindow?.bundleId
+    }
+
+    var currentStageAppId: String? {
+        if let id = stageSwitchingTarget?.appId, !id.isEmpty { return id }
+        if let bid = currentStageBundleId, !bid.isEmpty { return bid }
+        if let matched = stageLauncherApps.first(where: { $0.appName == currentStageAppName }) {
+            return matched.appId
+        }
+        return nil
+    }
+
+    private var latestStageLauncherRequestId: String?
+    private var latestStageActionRequestId: String?
+    private var latestStageMenuSearchRequestId: String?
+    private var cachedStageMenuPid: Int?
+    private var stageViewportConfigureTask: Task<Void, Never>?
+    private var stageNoticeTask: Task<Void, Never>?
+    private var stageSwitchingTimeoutTask: Task<Void, Never>?
+    private var stageSwitchingOverlayDelayTask: Task<Void, Never>?
+    private var stageSwitchingFrameRevealTask: Task<Void, Never>?
+    private var stageSwitchingMinFrameCount: Int = 0
+    private var stageSwitchingStateConfirmed = false
+    private var lastSentStageViewport: RemoteDesktopStageViewport?
+    private var userPickedPointerMode = false
+
     /// Non-published latest decoded frame so 24fps frames bypass SwiftUI view-tree diffing.
     private(set) var latestFrameImage: CGImage?
     private(set) var latestDisplaySampleBuffer: CMSampleBuffer?
@@ -5247,6 +5360,11 @@ final class RemoteDesktopController: ObservableObject {
                 self.latestDecodedFrame = decoded
                 self.decodedFrameCount += 1
                 self.featureRetryCount = 0
+                if self.stageSwitchingTarget != nil,
+                   self.stageSwitchingStateConfirmed,
+                   self.decodedFrameCount > self.stageSwitchingMinFrameCount {
+                    self.clearStageSwitchingState()
+                }
                 if !self.isStreaming {
                     self.isStreaming = true
                     self.isStarting = false
@@ -5520,6 +5638,9 @@ final class RemoteDesktopController: ObservableObject {
         decoder.reset(sessionId: sessionId)
 
         let reqId = "host-desktop:start:" + UUID().uuidString
+        let useStage = supportsDesktopStage && desiredStageMode == .stage
+        let initialViewport = useStage ? lastStageViewport : nil
+        let initialTargetWindow = useStage ? stageState?.activeWindowId : nil
         let payload = buildHostDesktopStartMessage(
             requestId: reqId,
             sessionId: sessionId,
@@ -5530,11 +5651,18 @@ final class RemoteDesktopController: ObservableObject {
             clientMaxFps: detectClientDisplayMaxFps(),
             preferredCodecs: [.h264, .jpeg],
             controlEnabled: effectiveControl,
-            audioEnabled: audioEnabled
+            audioEnabled: audioEnabled,
+            stageMode: useStage ? .stage : nil,
+            viewportPoints: initialViewport,
+            targetWindowId: initialTargetWindow
         )
         let ok = send(payload)
         if ok {
             startDispatchedSessionId = sessionId
+            if useStage {
+                lastSentStageViewport = initialViewport
+                requestStageLauncherList(includeThumbnails: true)
+            }
         } else {
             idrWatchdogTask?.cancel()
             idrWatchdogTask = nil
@@ -5587,6 +5715,19 @@ final class RemoteDesktopController: ObservableObject {
         udpPeerIsLan = false
         stickyModifiers.clear()
         healedControlSessionId = nil
+        stageViewportConfigureTask?.cancel()
+        stageViewportConfigureTask = nil
+        stageNoticeTask?.cancel()
+        stageNoticeTask = nil
+        clearStageSwitchingState()
+        stageLauncherLoading = false
+        latestStageLauncherRequestId = nil
+        latestStageActionRequestId = nil
+        stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
+        stageLastTapNormY = nil
+        stageNotice = nil
+        lastSentStageViewport = nil
+        stageTextResetToken &+= 1
         if !preserveViewOnlyPreference {
             userRequestedViewOnly = false
             endedReason = nil
@@ -5633,6 +5774,15 @@ final class RemoteDesktopController: ObservableObject {
         latestDecodedFrame = nil
         statusError = nil
         endedReason = nil
+        stageState = nil
+        stageLauncherWindows = []
+        stageLauncherApps = []
+        stagePrivacyCover = false
+        stageMenuTopItems = []
+        stageMenuChildrenByPathKey = [:]
+        stageMenuSearchItems = []
+        stageMenuLoading = false
+        cachedStageMenuPid = nil
     }
 
     func selectDisplay(_ displayId: String) {
@@ -5775,6 +5925,7 @@ final class RemoteDesktopController: ObservableObject {
     }
 
     func setPointerMode(_ mode: RemoteDesktopPointerMode) {
+        userPickedPointerMode = true
         if pointerMode != mode && dragLocked {
             setDragLocked(false)
         }
@@ -5899,18 +6050,33 @@ final class RemoteDesktopController: ObservableObject {
         dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [clickEv]), reliable: true)
     }
 
-    func sendTrackpadScroll(deltaX: Double, deltaY: Double) {
+    func sendTrackpadScroll(
+        deltaX: Double,
+        deltaY: Double,
+        scrollPhase: StageScrollPhase? = nil,
+        normX: Double? = nil,
+        normY: Double? = nil
+    ) {
         guard controlEnabled, let sessionId = activeSessionId else { return }
         let clampedX = RemoteDesktopInputGeometry.clampDelta(deltaX)
         let clampedY = RemoteDesktopInputGeometry.clampDelta(deltaY)
-        guard abs(clampedX) >= 0.25 || abs(clampedY) >= 0.25 else { return }
+        let isTerminalPhase = scrollPhase == .ended || scrollPhase == .cancelled
+        guard isTerminalPhase || abs(clampedX) >= 0.25 || abs(clampedY) >= 0.25 else { return }
+        let targetNormX = RemoteDesktopInputGeometry.clampNorm(normX ?? localCursorNormX)
+        let targetNormY = RemoteDesktopInputGeometry.clampNorm(normY ?? localCursorNormY)
+        if normX != nil || normY != nil {
+            localCursorNormX = targetNormX
+            localCursorNormY = targetNormY
+            lastLocalMoveNs = DispatchTime.now().uptimeNanoseconds
+        }
         let ev: RemoteDesktopInputEvent = .mouse(
             action: "scroll",
             displayId: activeDisplay?.id,
-            normX: localCursorNormX,
-            normY: localCursorNormY,
+            normX: targetNormX,
+            normY: targetNormY,
             scrollX: clampedX,
             scrollY: clampedY,
+            scrollPhase: scrollPhase,
             modifiers: stickyModifiers.orderedList
         )
         dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: true)
@@ -6441,6 +6607,36 @@ final class RemoteDesktopController: ObservableObject {
             }
         }
         stateSnapshot = snapshot
+        if supportsDesktopStage {
+            let prevPid = stageState?.activePid
+            stageState = snapshot.stage
+            if let cover = snapshot.stage?.privacyCoverActive {
+                stagePrivacyCover = cover
+            } else if snapshot.stage?.mode == .desktop {
+                stagePrivacyCover = false
+            }
+            if snapshot.stage?.activePid != prevPid {
+                stageMenuTopItems = []
+                stageMenuChildrenByPathKey = [:]
+                stageMenuSearchItems = []
+                cachedStageMenuPid = snapshot.stage?.activePid
+            }
+            if let nextStage = snapshot.stage, nextStage.mode == .stage {
+                confirmStageSwitchIfMatching(
+                    windowId: nextStage.activeWindowId,
+                    pid: nextStage.activePid,
+                    bundleId: nextStage.activeBundleId,
+                    appName: nextStage.activeAppName
+                )
+            } else if snapshot.stage?.mode == .desktop {
+                clearStageSwitchingState()
+            }
+            if isStageModeActive, activeSessionId != nil, stageLauncherApps.isEmpty, !stageLauncherLoading {
+                requestStageLauncherList(includeThumbnails: true)
+            }
+        } else if stageState != nil {
+            stageState = nil
+        }
         if let err = snapshot.error, !err.isEmpty {
             statusError = err
         } else if !snapshot.policy.enabled {
@@ -6562,10 +6758,12 @@ final class RemoteDesktopController: ObservableObject {
     func consumeCursor(_ raw: [String: Any]) {
         guard let (sessionId, cursor) = parseHostDesktopCursorMessage(raw),
               sessionId == activeSessionId else { return }
-        if !cursor.displayId.isEmpty,
-           let activeDisplayId = activeDisplay?.id,
-           cursor.displayId != activeDisplayId {
-            return
+        if !cursor.displayId.isEmpty {
+            let matchesSelected = activeDisplay?.id == cursor.displayId
+            let matchesHostActive = stateSnapshot?.activeDisplayId == cursor.displayId
+            if !isStageModeActive && !matchesSelected && !matchesHostActive && activeDisplay?.id != nil {
+                return
+            }
         }
         cursorState = cursor
         // Suppress remote cursor position echo for 1.5s after local touch/trackpad activity (CrossDesk kInputActivityMs)
@@ -6627,6 +6825,20 @@ final class RemoteDesktopController: ObservableObject {
                 fileCb(.failure(NSError(domain: "OrbisRemoteDesktop", code: 15, userInfo: [NSLocalizedDescriptionKey: errMsg])))
             }
         }
+        if requestId.hasPrefix("host-desktop:stage:") {
+            if latestStageLauncherRequestId == requestId {
+                latestStageLauncherRequestId = nil
+                stageLauncherLoading = false
+            }
+            if latestStageActionRequestId == requestId {
+                latestStageActionRequestId = nil
+                clearStageSwitchingState()
+            }
+            if let detail, !detail.isEmpty {
+                showStageNotice(detail)
+            }
+            return true
+        }
         let isFeatureUnnegotiated = code == "agent_feature_required" || (detail?.contains("未协商") == true)
         if isFeatureUnnegotiated && featureRetryCount < 3 {
             featureRetryCount += 1
@@ -6673,6 +6885,596 @@ final class RemoteDesktopController: ObservableObject {
         }
         statusError = detail ?? L10n.tr("操作未完成，请稍后重试")
         return true
+    }
+
+    // MARK: - Stage Core Actions & Event Consumers (ADR-0139)
+
+    func setSupportsDesktopStage(_ supported: Bool) {
+        guard supportsDesktopStage != supported else { return }
+        supportsDesktopStage = supported
+        if supported, desiredStageMode == .stage, !userPickedPointerMode {
+            pointerMode = .direct
+        } else if !supported, !userPickedPointerMode {
+            pointerMode = .trackpad
+        }
+        if !supported {
+            stageState = nil
+            stageLauncherWindows = []
+            stageLauncherApps = []
+            stageLauncherLoading = false
+            clearStageSwitchingState()
+            stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
+            stageLastTapNormY = nil
+            lastSentStageViewport = nil
+        }
+    }
+
+    func updateStageViewport(width: Double, height: Double, scale: Double) {
+        guard width.isFinite, height.isFinite, width >= 100, height >= 100 else { return }
+        let viewport = RemoteDesktopStageViewport(width: width, height: height, scale: scale)
+        guard !viewport.isApproximatelyEqual(to: lastStageViewport) else { return }
+        lastStageViewport = viewport
+        guard supportsDesktopStage, isStageModeActive, let sessionId = activeSessionId else { return }
+        guard !viewport.isApproximatelyEqual(to: lastSentStageViewport) else { return }
+        stageViewportConfigureTask?.cancel()
+        stageViewportConfigureTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, let self,
+                  self.supportsDesktopStage,
+                  self.isStageModeActive,
+                  self.activeSessionId == sessionId,
+                  let pending = self.lastStageViewport,
+                  !pending.isApproximatelyEqual(to: self.lastSentStageViewport) else {
+                return
+            }
+            self.lastSentStageViewport = pending
+            let reqId = "host-desktop:cfg:stage-vp:" + UUID().uuidString
+            _ = self.send?(buildHostDesktopConfigureMessage(
+                requestId: reqId,
+                sessionId: sessionId,
+                stageMode: .stage,
+                viewportPoints: pending
+            ))
+        }
+    }
+
+    func setStageMode(_ mode: RemoteDesktopStageMode) {
+        guard supportsDesktopStage else { return }
+        desiredStageMode = mode
+        if !userPickedPointerMode {
+            pointerMode = mode == .stage ? .direct : .trackpad
+        }
+        if mode == .desktop {
+            clearStageSwitchingState()
+            stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
+        }
+        if let existing = stageState {
+            stageState = RemoteDesktopStageState(
+                mode: mode,
+                backend: mode == .stage ? existing.backend : .desktop,
+                activeWindowId: existing.activeWindowId,
+                activePid: existing.activePid,
+                activeAppName: existing.activeAppName,
+                activeBundleId: existing.activeBundleId,
+                shownArea: existing.shownArea
+            )
+        }
+        guard let sessionId = activeSessionId else { return }
+        stageViewportConfigureTask?.cancel()
+        let viewport = mode == .stage ? lastStageViewport : nil
+        if mode == .stage {
+            lastSentStageViewport = viewport
+        }
+        let reqId = "host-desktop:cfg:stage-mode:" + UUID().uuidString
+        _ = send?(buildHostDesktopConfigureMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            requestKeyframe: true,
+            stageMode: mode,
+            viewportPoints: viewport
+        ))
+        if mode == .stage {
+            requestStageLauncherList(includeThumbnails: true)
+        }
+    }
+
+    func recordStageTapNormY(_ normY: Double) {
+        let clamped = RemoteDesktopInputGeometry.clampNorm(normY)
+        if stageLastTapNormY != clamped {
+            stageLastTapNormY = clamped
+        }
+    }
+
+    func showStageNotice(_ message: String) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        stageNotice = trimmed
+        stageNoticeTask?.cancel()
+        stageNoticeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            self?.stageNotice = nil
+        }
+    }
+
+    @discardableResult
+    func requestStageLauncherList(query: String? = nil, includeThumbnails: Bool = true) -> Bool {
+        guard supportsDesktopStage, let sessionId = activeSessionId else { return false }
+        let reqId = "host-desktop:stage:launcher:" + UUID().uuidString
+        latestStageLauncherRequestId = reqId
+        stageLauncherLoading = true
+        let knownIcons: [String]
+        #if canImport(UIKit)
+        knownIcons = StageIconCache.shared.knownAppIds()
+        #else
+        knownIcons = []
+        #endif
+        let payload = buildHostDesktopStageLauncherListMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            query: query,
+            includeThumbnails: includeThumbnails,
+            knownIconAppIds: knownIcons.isEmpty ? nil : knownIcons
+        )
+        let ok = send?(payload) ?? false
+        if !ok {
+            if latestStageLauncherRequestId == reqId {
+                latestStageLauncherRequestId = nil
+                stageLauncherLoading = false
+            }
+        }
+        return ok
+    }
+
+    private func beginStageSwitching(_ target: StageSwitchingTarget) {
+        stageSwitchingTimeoutTask?.cancel()
+        stageSwitchingOverlayDelayTask?.cancel()
+        stageSwitchingFrameRevealTask?.cancel()
+        stageSwitchingTarget = target
+        stageSwitchingOverlayVisible = false
+        stageSwitchingStateConfirmed = false
+        stageSwitchingMinFrameCount = decodedFrameCount
+        stageTextResetToken &+= 1
+        stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
+        // Debounce dark scrim by 220ms so local window hot-switches (48–206ms) cut cleanly without a spinner flash.
+        stageSwitchingOverlayDelayTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled, let self, self.stageSwitchingTarget != nil else { return }
+            self.stageSwitchingOverlayVisible = true
+        }
+        stageSwitchingTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(22))
+            guard !Task.isCancelled else { return }
+            self?.clearStageSwitchingState()
+        }
+    }
+
+    private func markStageSwitchConfirmed() {
+        guard stageSwitchingTarget != nil else { return }
+        if !stageSwitchingStateConfirmed {
+            stageSwitchingStateConfirmed = true
+            stageSwitchingMinFrameCount = decodedFrameCount
+        }
+        stageSwitchingFrameRevealTask?.cancel()
+        stageSwitchingFrameRevealTask = Task { @MainActor [weak self] in
+            // Fallback reveal if the target window is visually static and emits no delta frame.
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled else { return }
+            self?.clearStageSwitchingState()
+        }
+    }
+
+    private func confirmStageSwitchIfMatching(
+        windowId: String?,
+        pid: Int?,
+        bundleId: String?,
+        appName: String?
+    ) {
+        guard let target = stageSwitchingTarget else { return }
+        let matchedWindow = target.windowId != nil && target.windowId == windowId
+        let matchedBundle = target.bundleId != nil && target.bundleId == bundleId
+        let matchedPid = target.pid != nil && target.pid == pid
+        let matchedName = !target.appName.isEmpty && target.appName == appName
+        if matchedWindow || matchedBundle || matchedPid || matchedName {
+            markStageSwitchConfirmed()
+        }
+    }
+
+    private func clearStageSwitchingState() {
+        stageSwitchingTimeoutTask?.cancel()
+        stageSwitchingTimeoutTask = nil
+        stageSwitchingOverlayDelayTask?.cancel()
+        stageSwitchingOverlayDelayTask = nil
+        stageSwitchingFrameRevealTask?.cancel()
+        stageSwitchingFrameRevealTask = nil
+        stageSwitchingTarget = nil
+        stageSwitchingOverlayVisible = false
+        stageSwitchingStateConfirmed = false
+    }
+
+    @discardableResult
+    func focusStageWindow(_ window: StageLauncherWindow) -> Bool {
+        guard supportsDesktopStage, let sessionId = activeSessionId else { return false }
+        let target = StageSwitchingTarget(
+            appId: window.bundleId ?? window.canonicalAppKey,
+            bundleId: window.bundleId,
+            appName: window.appName.isEmpty ? window.title : window.appName,
+            windowId: window.windowId,
+            pid: window.pid,
+            iconPngBase64: window.iconPngBase64
+        )
+        beginStageSwitching(target)
+        let reqId = "host-desktop:stage:action:" + UUID().uuidString
+        latestStageActionRequestId = reqId
+        let payload = buildHostDesktopStageWindowActionMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            action: .focus,
+            windowId: window.windowId,
+            pid: window.pid,
+            bundleId: window.bundleId,
+            appId: window.bundleId,
+            appName: window.appName
+        )
+        let ok = send?(payload) ?? false
+        if !ok {
+            clearStageSwitchingState()
+        }
+        return ok
+    }
+
+    @discardableResult
+    func openStageApp(_ app: StageLauncherApp) -> Bool {
+        guard supportsDesktopStage, let sessionId = activeSessionId else { return false }
+        let target = StageSwitchingTarget(
+            appId: app.appId,
+            bundleId: app.bundleId,
+            appName: app.appName,
+            windowId: nil,
+            pid: app.pid,
+            iconPngBase64: app.iconPngBase64
+        )
+        beginStageSwitching(target)
+        let reqId = "host-desktop:stage:action:" + UUID().uuidString
+        latestStageActionRequestId = reqId
+        let payload = buildHostDesktopStageWindowActionMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            action: .openApp,
+            pid: app.pid,
+            bundleId: app.bundleId,
+            appId: app.appId,
+            appName: app.appName
+        )
+        let ok = send?(payload) ?? false
+        if !ok {
+            clearStageSwitchingState()
+        }
+        return ok
+    }
+
+    @discardableResult
+    func openNewStageWindow(bundleId: String?, appId: String?, appName: String?, pid: Int?) -> Bool {
+        guard supportsDesktopStage, let sessionId = activeSessionId else { return false }
+        if let appName, !appName.isEmpty {
+            beginStageSwitching(StageSwitchingTarget(
+                appId: appId ?? bundleId,
+                bundleId: bundleId,
+                appName: appName,
+                windowId: nil,
+                pid: pid,
+                iconPngBase64: nil
+            ))
+        }
+        let reqId = "host-desktop:stage:action:" + UUID().uuidString
+        latestStageActionRequestId = reqId
+        let payload = buildHostDesktopStageWindowActionMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            action: .newWindow,
+            pid: pid,
+            bundleId: bundleId,
+            appId: appId,
+            appName: appName
+        )
+        let ok = send?(payload) ?? false
+        if !ok {
+            clearStageSwitchingState()
+        }
+        return ok
+    }
+
+    @discardableResult
+    func closeStageWindow(_ window: StageLauncherWindow) -> Bool {
+        guard supportsDesktopStage, let sessionId = activeSessionId else { return false }
+        stageLauncherWindows.removeAll { $0.windowId == window.windowId }
+        let reqId = "host-desktop:stage:action:" + UUID().uuidString
+        let payload = buildHostDesktopStageWindowActionMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            action: .close,
+            windowId: window.windowId,
+            pid: window.pid,
+            bundleId: window.bundleId,
+            appId: window.bundleId,
+            appName: window.appName
+        )
+        return send?(payload) ?? false
+    }
+
+    func setStagePrivacyCover(_ enabled: Bool) {
+        guard supportsDesktopStage else { return }
+        stagePrivacyCover = enabled
+        guard let sessionId = activeSessionId else { return }
+        let reqId = "host-desktop:cfg:privacy:" + UUID().uuidString
+        _ = send?(buildHostDesktopConfigureMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            privacyCover: enabled
+        ))
+    }
+
+    @discardableResult
+    func requestStageMenuList(parentPath: [Int]? = nil, query: String? = nil) -> Bool {
+        guard supportsDesktopStage, let sessionId = activeSessionId else { return false }
+        let trimmedQuery = query?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reqId = "host-desktop:stage:menu:" + UUID().uuidString
+        if let q = trimmedQuery, !q.isEmpty {
+            latestStageMenuSearchRequestId = reqId
+        }
+        stageMenuLoading = true
+        let payload = buildHostDesktopStageMenuListMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            pid: stageState?.activePid,
+            parentPath: parentPath,
+            query: trimmedQuery
+        )
+        let ok = send?(payload) ?? false
+        if !ok {
+            stageMenuLoading = false
+        }
+        return ok
+    }
+
+    @discardableResult
+    func invokeStageMenuItem(_ item: StageMenuItem) -> Bool {
+        guard supportsDesktopStage, controlEnabled, item.enabled, !item.hasSubmenu,
+              let sessionId = activeSessionId else { return false }
+        let reqId = "host-desktop:stage:menu-invoke:" + UUID().uuidString
+        let payload = buildHostDesktopStageMenuInvokeMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            pid: stageState?.activePid,
+            menuPath: item.menuPath
+        )
+        return send?(payload) ?? false
+    }
+
+    func consumeStageMenuState(_ raw: [String: Any]) {
+        guard let snapshot = parseHostDesktopStageMenuStateMessage(raw) else { return }
+        if let activeSid = activeSessionId, snapshot.sessionId != activeSid {
+            return
+        }
+        stageMenuLoading = false
+        if let pid = snapshot.pid, cachedStageMenuPid != pid {
+            cachedStageMenuPid = pid
+        }
+        if let latestSearch = latestStageMenuSearchRequestId, latestSearch == snapshot.requestId {
+            latestStageMenuSearchRequestId = nil
+            stageMenuSearchItems = snapshot.items
+            return
+        }
+        if let parent = snapshot.parentPath, !parent.isEmpty {
+            let key = parent.map(String.init).joined(separator: ".")
+            stageMenuChildrenByPathKey[key] = snapshot.items
+        } else {
+            stageMenuTopItems = snapshot.items
+            if let first = snapshot.items.first(where: { $0.hasSubmenu }) {
+                let firstKey = first.pathKey
+                if stageMenuChildrenByPathKey[firstKey] == nil {
+                    _ = requestStageMenuList(parentPath: first.menuPath)
+                }
+            }
+        }
+        if let err = snapshot.error, !err.isEmpty {
+            showStageNotice(err)
+        }
+    }
+
+    func consumeStageMenuInvokeResult(_ raw: [String: Any]) {
+        guard let result = parseHostDesktopStageMenuInvokeResultMessage(raw) else { return }
+        if let activeSid = activeSessionId, result.sessionId != activeSid {
+            return
+        }
+        if result.ok {
+            if let title = result.triggeredTitle, !title.isEmpty {
+                showStageNotice(L10n.tr("已执行：{0}", title))
+            }
+        } else {
+            showStageNotice(result.error ?? L10n.tr("菜单执行失败"))
+        }
+    }
+
+    func sendStageTextCommit(text: String, backspacesBefore: Int = 0) {
+        guard controlEnabled, let sessionId = activeSessionId else { return }
+        let safeBackspaces = min(4096, max(0, backspacesBefore))
+        guard !text.isEmpty || safeBackspaces > 0 else { return }
+        if supportsDesktopStage {
+            _ = stickyModifiers.consume()
+            let reqId = "host-desktop:stage:text:" + UUID().uuidString
+            let payload = buildHostDesktopStageTextCommitMessage(
+                requestId: reqId,
+                sessionId: sessionId,
+                text: text,
+                backspacesBefore: safeBackspaces > 0 ? safeBackspaces : nil
+            )
+            dispatchRealtimeControl(payload, reliable: true)
+            return
+        }
+        if safeBackspaces > 0 {
+            sendRepeatedKeyPress("Backspace", count: safeBackspaces)
+        }
+        if !text.isEmpty {
+            sendText(text)
+        }
+    }
+
+    func consumeStageLauncherState(_ raw: [String: Any]) {
+        guard let snapshot = parseHostDesktopStageLauncherStateMessage(raw) else { return }
+        if let activeSid = activeSessionId, snapshot.sessionId != activeSid {
+            return
+        }
+        if let latest = latestStageLauncherRequestId, latest == snapshot.requestId {
+            latestStageLauncherRequestId = nil
+        }
+        stageLauncherLoading = false
+        #if canImport(UIKit)
+        StageIconCache.shared.ingest(apps: snapshot.apps, windows: snapshot.windows)
+        #endif
+        stageLauncherWindows = snapshot.windows
+        stageLauncherApps = snapshot.apps
+        if let err = snapshot.error, !err.isEmpty {
+            showStageNotice(err)
+        }
+    }
+
+    func consumeStageWindowActionResult(_ raw: [String: Any]) {
+        guard let result = parseHostDesktopStageWindowActionResultMessage(raw) else { return }
+        if let activeSid = activeSessionId, result.sessionId != activeSid {
+            return
+        }
+        let isLatestAction = latestStageActionRequestId == result.requestId
+        if isLatestAction {
+            latestStageActionRequestId = nil
+        }
+        if result.ok {
+            switch result.action {
+            case .focus, .openApp, .newWindow:
+                if isLatestAction || stageSwitchingTarget != nil {
+                    markStageSwitchConfirmed()
+                }
+            case .close:
+                if let winId = result.windowId {
+                    stageLauncherWindows.removeAll { $0.windowId == winId }
+                }
+            }
+        } else {
+            if isLatestAction {
+                clearStageSwitchingState()
+            }
+            if result.error == "stage_action_cancelled" {
+                return
+            }
+            let message = result.error ?? L10n.tr("窗口已关闭")
+            showStageNotice(message)
+            if result.action == .focus {
+                _ = requestStageLauncherList(includeThumbnails: true)
+            }
+        }
+    }
+
+    func consumeStageTextCommitResult(_ raw: [String: Any]) {
+        guard let result = parseHostDesktopStageTextCommitResultMessage(raw) else { return }
+        if let activeSid = activeSessionId, result.sessionId != activeSid {
+            return
+        }
+        if !result.ok, let err = result.error, !err.isEmpty {
+            showStageNotice(err)
+        }
+    }
+
+    func consumeStageEvent(_ raw: [String: Any]) {
+        guard let event = parseHostDesktopStageEventMessage(raw) else { return }
+        if let activeSid = activeSessionId, event.sessionId != activeSid {
+            return
+        }
+        switch event.eventKind {
+        case .windowClosed:
+            if let closedId = event.windowId {
+                stageLauncherWindows.removeAll { $0.windowId == closedId }
+                if stageState?.activeWindowId == closedId {
+                    let prev = stageState
+                    stageState = RemoteDesktopStageState(
+                        mode: prev?.mode ?? .stage,
+                        backend: prev?.backend ?? .cgVirtualDisplay,
+                        activeWindowId: nil,
+                        activePid: nil,
+                        activeAppName: nil,
+                        activeBundleId: nil,
+                        shownArea: prev?.shownArea
+                    )
+                    stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
+                    stageTextResetToken &+= 1
+                    showStageNotice(L10n.tr("窗口已关闭"))
+                    stageRequestedLauncherOpenToken &+= 1
+                    _ = requestStageLauncherList(includeThumbnails: true)
+                }
+            }
+        case .focusChanged:
+            let prev = stageState
+            if let newPid = event.pid, newPid != prev?.activePid {
+                stageMenuTopItems = []
+                stageMenuChildrenByPathKey = [:]
+                stageMenuSearchItems = []
+                cachedStageMenuPid = newPid
+            }
+            stageState = RemoteDesktopStageState(
+                mode: prev?.mode ?? .stage,
+                backend: prev?.backend ?? .cgVirtualDisplay,
+                activeWindowId: event.windowId ?? prev?.activeWindowId,
+                activePid: event.pid ?? prev?.activePid,
+                activeAppName: event.appName ?? prev?.activeAppName,
+                activeBundleId: event.bundleId ?? prev?.activeBundleId,
+                shownArea: event.shownArea ?? prev?.shownArea,
+                privacyCoverActive: prev?.privacyCoverActive
+            )
+            stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
+            stageTextResetToken &+= 1
+            confirmStageSwitchIfMatching(
+                windowId: event.windowId,
+                pid: event.pid,
+                bundleId: event.bundleId,
+                appName: event.appName
+            )
+        case .layoutUpdated:
+            if let area = event.shownArea {
+                let prev = stageState
+                stageState = RemoteDesktopStageState(
+                    mode: prev?.mode ?? .stage,
+                    backend: prev?.backend ?? .cgVirtualDisplay,
+                    activeWindowId: event.windowId ?? prev?.activeWindowId,
+                    activePid: event.pid ?? prev?.activePid,
+                    activeAppName: event.appName ?? prev?.activeAppName,
+                    activeBundleId: event.bundleId ?? prev?.activeBundleId,
+                    shownArea: area
+                )
+            }
+        case .textFocus:
+            stageTextFocus = StageTextFocusState(
+                focused: event.focused ?? false,
+                caretNormRect: event.caretNormRect
+            )
+        case .privacyCoverChanged:
+            let active = event.privacyCoverActive ?? false
+            let wasActive = stagePrivacyCover
+            stagePrivacyCover = active
+            if let prev = stageState {
+                stageState = RemoteDesktopStageState(
+                    mode: prev.mode,
+                    backend: prev.backend,
+                    activeWindowId: prev.activeWindowId,
+                    activePid: prev.activePid,
+                    activeAppName: prev.activeAppName,
+                    activeBundleId: prev.activeBundleId,
+                    shownArea: prev.shownArea,
+                    privacyCoverActive: active
+                )
+            }
+            if wasActive && !active {
+                showStageNotice(L10n.tr("隐私黑屏已在电脑端解除"))
+            }
+        }
     }
 
     func consumeArtifactChunk(_ chunk: ArtifactChunk) {
