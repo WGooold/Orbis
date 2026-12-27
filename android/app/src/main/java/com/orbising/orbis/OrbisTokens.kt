@@ -34,7 +34,7 @@ internal enum class CloudFinish { Paint, Line, Relief }
 internal enum class CloudPattern { Breeze, Seal, Weave, Plain }
 
 internal data class CloudStyleSettings(
-    val ink: CloudPalette = CloudPalette.Gold,
+    val ink: CloudPalette = CloudPalette.China,
     val finish: CloudFinish = CloudFinish.Paint,
     val pattern: CloudPattern = CloudPattern.Breeze,
     val enabled: Boolean = true,

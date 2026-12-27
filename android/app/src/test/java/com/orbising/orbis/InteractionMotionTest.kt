@@ -270,7 +270,7 @@ class InteractionMotionTest {
 
     @Test fun cloudStyleOptionsCouplingSpeedContinuityAndCraftLayerBatching() {
         val defaults = CloudStyleSettings.Default
-        assertEquals(CloudPalette.Gold, defaults.ink)
+        assertEquals(CloudPalette.China, defaults.ink)
         assertEquals(CloudFinish.Paint, defaults.finish)
         assertEquals(CloudPattern.Breeze, defaults.pattern)
         assertTrue(defaults.showsForeground && defaults.showsGround && defaults.showsCorners)

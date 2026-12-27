@@ -717,7 +717,7 @@ enum CloudPattern: String, CaseIterable, Codable, Hashable {
 }
 
 struct CloudStyleSettings: Equatable, Hashable, Codable {
-    var ink: CloudPalette = .gold
+    var ink: CloudPalette = .china
     var finish: CloudFinish = .paint
     var pattern: CloudPattern = .breeze
     var enabled: Bool = true

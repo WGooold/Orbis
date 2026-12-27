@@ -250,7 +250,7 @@ struct MotionGeometryTests {
     @Test("Cloud style options: defaults, clamping, smart coupling, persistence, and jump-free speed scaling")
     func cloudStyleOptionsAndSpeedContinuity() {
         let defaults = CloudStyleSettings.defaults
-        #expect(defaults.ink == .gold)
+        #expect(defaults.ink == .china)
         #expect(defaults.finish == .paint)
         #expect(defaults.pattern == .breeze)
         #expect(defaults.enabled && defaults.corners && defaults.animated)
