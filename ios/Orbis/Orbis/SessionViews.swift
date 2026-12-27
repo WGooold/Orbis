@@ -647,7 +647,7 @@ private func isBotInternalDraftWorkspacePath(_ rawPath: String?) -> Bool {
     ) != nil
 }
 
-private func isEligibleUserDraftRuntime(_ runtime: RuntimeMetadata) -> Bool {
+private func isEligibleUserDraftRuntime(_ runtime: RuntimeSummary) -> Bool {
     !runtime.cwd.isEmpty &&
         runtime.botRole == nil &&
         runtime.runtimeId != "orbis-bot" &&

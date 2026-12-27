@@ -136,6 +136,18 @@ struct RemoteDesktopPolicy: Equatable, Sendable {
     let enabled: Bool
     let allowInput: Bool
     let mcpMode: String?
+    var forwardNotifications: Bool = false
+}
+
+struct HostDesktopNotificationEvent: Equatable, Sendable {
+    let notificationId: String
+    let appName: String?
+    let bundleId: String?
+    let appId: String?
+    let title: String
+    let subtitle: String?
+    let body: String?
+    let createdAt: Int64
 }
 
 struct RemoteDesktopUdpCandidate: Equatable, Sendable {
@@ -188,7 +200,7 @@ struct RemoteDesktopCursorState: Equatable, Sendable {
 struct HostDesktopStateSnapshot: Equatable, Sendable {
     let requestId: String?
     let platform: String
-    let policy: RemoteDesktopPolicy
+    var policy: RemoteDesktopPolicy
     let permissions: RemoteDesktopPermissions
     let displays: [RemoteDesktopDisplay]
     let supportedCodecs: [RemoteDesktopCodec]
@@ -197,6 +209,9 @@ struct HostDesktopStateSnapshot: Equatable, Sendable {
     let activeCodec: RemoteDesktopCodec?
     let controlEnabled: Bool?
     let audioEnabled: Bool?
+    let micSupported: Bool?
+    let micDeviceName: String?
+    let micEnabled: Bool?
     let transportMode: RemoteDesktopTransportMode?
     let targetBitrateKbps: Int?
     let targetFps: Int?
@@ -217,6 +232,9 @@ struct HostDesktopStateSnapshot: Equatable, Sendable {
         activeCodec: RemoteDesktopCodec? = nil,
         controlEnabled: Bool? = nil,
         audioEnabled: Bool? = nil,
+        micSupported: Bool? = nil,
+        micDeviceName: String? = nil,
+        micEnabled: Bool? = nil,
         transportMode: RemoteDesktopTransportMode? = nil,
         targetBitrateKbps: Int? = nil,
         targetFps: Int? = nil,
@@ -236,6 +254,9 @@ struct HostDesktopStateSnapshot: Equatable, Sendable {
         self.activeCodec = activeCodec
         self.controlEnabled = controlEnabled
         self.audioEnabled = audioEnabled
+        self.micSupported = micSupported
+        self.micDeviceName = micDeviceName
+        self.micEnabled = micEnabled
         self.transportMode = transportMode
         self.targetBitrateKbps = targetBitrateKbps
         self.targetFps = targetFps
@@ -364,11 +385,16 @@ enum RemoteDesktopInputEvent: Equatable, Sendable {
             ]
 
         case let .touch(action, displayId, touches):
+            let capped = Array(touches.prefix(10))
             var out: [String: Any] = [
                 "kind": "touch",
                 "action": action,
-                "touches": Array(touches.prefix(10)).map { $0.toWireObject() },
+                "points": capped.map { $0.toWireObject(includePointerType: false) },
             ]
+            if let resolvedType = capped.first(where: { $0.pointerType == "pen" })?.pointerType
+                ?? capped.first(where: { $0.pointerType == "touch" })?.pointerType {
+                out["pointerType"] = resolvedType
+            }
             if let displayId, !displayId.isEmpty {
                 out["displayId"] = String(displayId.prefix(128))
             }
@@ -991,6 +1017,7 @@ func buildHostDesktopStartMessage(
     preferredCodecs: [RemoteDesktopCodec]? = [.h264, .jpeg],
     controlEnabled: Bool = true,
     audioEnabled: Bool? = nil,
+    micEnabled: Bool? = nil,
     udpCandidates: [RemoteDesktopUdpCandidate]? = nil,
     udpNatKind: String? = nil,
     udpPortDelta: Int? = nil,
@@ -1009,6 +1036,9 @@ func buildHostDesktopStartMessage(
     ]
     if let audioEnabled {
         msg["audioEnabled"] = audioEnabled
+    }
+    if let micEnabled {
+        msg["micEnabled"] = micEnabled
     }
     if let displayId, !displayId.isEmpty {
         msg["displayId"] = displayId
@@ -1060,6 +1090,7 @@ func buildHostDesktopConfigureMessage(
     clientMaxFps: Int? = nil,
     controlEnabled: Bool? = nil,
     audioEnabled: Bool? = nil,
+    micEnabled: Bool? = nil,
     requestKeyframe: Bool? = nil,
     udpCandidates: [RemoteDesktopUdpCandidate]? = nil,
     udpNatKind: String? = nil,
@@ -1082,6 +1113,7 @@ func buildHostDesktopConfigureMessage(
     if let clientMaxFps { msg["clientMaxFps"] = min(120, max(30, clientMaxFps)) }
     if let controlEnabled { msg["controlEnabled"] = controlEnabled }
     if let audioEnabled { msg["audioEnabled"] = audioEnabled }
+    if let micEnabled { msg["micEnabled"] = micEnabled }
     if let requestKeyframe { msg["requestKeyframe"] = requestKeyframe }
     if let udpCandidates, !udpCandidates.isEmpty {
         msg["udpCandidates"] = Array(udpCandidates.prefix(16)).map { $0.toWireObject() }
@@ -1121,6 +1153,19 @@ func buildHostDesktopStopMessage(
         msg["requestId"] = requestId
     }
     return msg
+}
+
+func buildHostDesktopMicFrameMessage(
+    protocolVersion: Int = orbisProtocolVersion,
+    sessionId: String,
+    dataBase64: String
+) -> [String: Any] {
+    [
+        "type": "host.desktop.mic.frame",
+        "protocolVersion": protocolVersion,
+        "sessionId": sessionId,
+        "dataBase64": dataBase64,
+    ]
 }
 
 func buildHostDesktopFrameAckMessage(
@@ -1215,6 +1260,59 @@ private func rdOptionalString(_ any: Any?) -> String? {
     return s
 }
 
+func parseHostDesktopNotificationMessage(_ raw: [String: Any]) -> HostDesktopNotificationEvent? {
+    guard (raw["type"] as? String ?? "host.desktop.notification") == "host.desktop.notification",
+          let rawId = raw["notificationId"] as? String else {
+        return nil
+    }
+    let notificationId = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !notificationId.isEmpty, notificationId.utf8.count <= 256 else { return nil }
+    let title = String((raw["title"] as? String ?? "").prefix(512))
+    let subtitle = (raw["subtitle"] as? String)
+        .map { String($0.prefix(512)).trimmingCharacters(in: .whitespacesAndNewlines) }
+        .flatMap { $0.isEmpty ? nil : $0 }
+    let body = (raw["body"] as? String)
+        .map { String($0.prefix(4096)).trimmingCharacters(in: .whitespacesAndNewlines) }
+        .flatMap { $0.isEmpty ? nil : $0 }
+    let appName = (raw["appName"] as? String)
+        .map { String($0.prefix(256)).trimmingCharacters(in: .whitespacesAndNewlines) }
+        .flatMap { $0.isEmpty ? nil : $0 }
+    if title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        subtitle == nil &&
+        body == nil &&
+        appName == nil {
+        return nil
+    }
+    let createdAt: Int64
+    if let i64 = raw["createdAt"] as? Int64 {
+        createdAt = max(0, i64)
+    } else if let i = raw["createdAt"] as? Int {
+        createdAt = max(0, Int64(i))
+    } else if let num = raw["createdAt"] as? NSNumber {
+        createdAt = max(0, num.int64Value)
+    } else if let d = raw["createdAt"] as? Double, d.isFinite {
+        createdAt = max(0, Int64(d))
+    } else {
+        createdAt = 0
+    }
+    let bundleId = (raw["bundleId"] as? String)
+        .map { String($0.prefix(256)).trimmingCharacters(in: .whitespacesAndNewlines) }
+        .flatMap { $0.isEmpty ? nil : $0 }
+    let appId = (raw["appId"] as? String)
+        .map { String($0.prefix(256)).trimmingCharacters(in: .whitespacesAndNewlines) }
+        .flatMap { $0.isEmpty ? nil : $0 }
+    return HostDesktopNotificationEvent(
+        notificationId: notificationId,
+        appName: appName,
+        bundleId: bundleId,
+        appId: appId,
+        title: title,
+        subtitle: subtitle,
+        body: body,
+        createdAt: createdAt
+    )
+}
+
 func parseHostDesktopStateMessage(_ raw: [String: Any]) -> HostDesktopStateSnapshot? {
     guard (raw["type"] as? String ?? "host.desktop.state") == "host.desktop.state",
           let policyDict = raw["policy"] as? [String: Any],
@@ -1225,7 +1323,8 @@ func parseHostDesktopStateMessage(_ raw: [String: Any]) -> HostDesktopStateSnaps
     let policy = RemoteDesktopPolicy(
         enabled: policyDict["enabled"] as? Bool ?? false,
         allowInput: policyDict["allowInput"] as? Bool ?? true,
-        mcpMode: rdOptionalString(policyDict["mcpMode"])
+        mcpMode: rdOptionalString(policyDict["mcpMode"]),
+        forwardNotifications: policyDict["forwardNotifications"] as? Bool ?? false
     )
 
     let permissions = RemoteDesktopPermissions(
@@ -1289,6 +1388,9 @@ func parseHostDesktopStateMessage(_ raw: [String: Any]) -> HostDesktopStateSnaps
     let activeCodec = rdOptionalString(raw["activeCodec"]).flatMap { RemoteDesktopCodec(rawValue: $0) }
     let controlEnabled = raw["controlEnabled"] as? Bool
     let audioEnabled = raw["audioEnabled"] as? Bool
+    let micSupported = raw["micSupported"] as? Bool
+    let micDeviceName = rdOptionalString(raw["micDeviceName"])
+    let micEnabled = raw["micEnabled"] as? Bool
     let transportMode = rdOptionalString(raw["transportMode"]).flatMap { RemoteDesktopTransportMode(rawValue: $0) }
     let stage = (raw["stage"] as? [String: Any]).flatMap(parseRemoteDesktopStageState)
 
@@ -1304,6 +1406,9 @@ func parseHostDesktopStateMessage(_ raw: [String: Any]) -> HostDesktopStateSnaps
         activeCodec: activeCodec,
         controlEnabled: controlEnabled,
         audioEnabled: audioEnabled,
+        micSupported: micSupported,
+        micDeviceName: micDeviceName,
+        micEnabled: micEnabled,
         transportMode: transportMode,
         targetBitrateKbps: rdOptionalInt(raw["targetBitrateKbps"]),
         targetFps: rdOptionalInt(raw["targetFps"]),
@@ -1496,6 +1601,11 @@ struct RemoteDesktopAudioPacket: Equatable, Sendable {
 }
 
 enum RemoteDesktopImaAdpcm {
+    struct MonoState: Sendable {
+        var predictor: Int = 0
+        var stepIndex: Int = 0
+    }
+
     private static let indexTable: [Int] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8]
     private static let stepTable: [Int] = [
         7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
@@ -1506,6 +1616,66 @@ enum RemoteDesktopImaAdpcm {
         11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
         32767,
     ]
+
+    @inline(__always)
+    private static func encodeSample(_ sample: Int, state: inout MonoState) -> UInt8 {
+        let step = stepTable[state.stepIndex]
+        var diff = sample - state.predictor
+        var sign = 0
+        if diff < 0 {
+            sign = 8
+            diff = -diff
+        }
+        var code = 0
+        var vpdiff = step >> 3
+        if diff >= step {
+            code |= 4
+            diff -= step
+            vpdiff += step
+        }
+        let halfStep = step >> 1
+        if diff >= halfStep {
+            code |= 2
+            diff -= halfStep
+            vpdiff += halfStep
+        }
+        let quarterStep = step >> 2
+        if diff >= quarterStep {
+            code |= 1
+            vpdiff += quarterStep
+        }
+        var pred = sign != 0 ? (state.predictor - vpdiff) : (state.predictor + vpdiff)
+        if pred > 32767 { pred = 32767 }
+        else if pred < -32768 { pred = -32768 }
+        state.predictor = pred
+        code |= sign
+        var nextIdx = state.stepIndex + indexTable[code]
+        if nextIdx < 0 { nextIdx = 0 }
+        else if nextIdx > 88 { nextIdx = 88 }
+        state.stepIndex = nextIdx
+        return UInt8(code & 0x0f)
+    }
+
+    static func encodeMono(_ samples: UnsafeBufferPointer<Int16>, state: inout MonoState) -> Data {
+        let count = samples.count
+        guard count > 0 else { return Data() }
+        state.predictor = min(32767, max(-32768, state.predictor))
+        state.stepIndex = min(88, max(0, state.stepIndex))
+        var out = [UInt8](repeating: 0, count: 4 + (count + 1) / 2)
+        let pBits = UInt16(bitPattern: Int16(state.predictor))
+        out[0] = UInt8(pBits & 0xff)
+        out[1] = UInt8((pBits >> 8) & 0xff)
+        out[2] = UInt8(state.stepIndex)
+        out[3] = 0
+        var i = 0
+        while i < count {
+            let low = encodeSample(Int(samples[i]), state: &state)
+            let high: UInt8 = (i + 1 < count) ? encodeSample(Int(samples[i + 1]), state: &state) : 0
+            out[4 + (i >> 1)] = (high << 4) | low
+            i += 2
+        }
+        return Data(out)
+    }
 
     @inline(__always)
     private static func decodeNibble(_ code: UInt8, predictor: inout Int, stepIndex: inout Int) -> Int16 {
@@ -1688,6 +1858,7 @@ enum RemoteDesktopUdpPacket {
     static let controlType: UInt8 = 0x06
     static let controlAckType: UInt8 = 0x07
     static let kcpType: UInt8 = 0x08
+    static let micAudioType: UInt8 = 0x09
     static let controlFlagRequiresAck: UInt8 = 0x01
     static let nackFlagWideIndex: UInt8 = 0x01
     static let maxChunks = 4095
@@ -1875,6 +2046,32 @@ enum RemoteDesktopUdpPacket {
         let header = Data(remoteDesktopUdpMagic + [kcpType, 0x00, 0x00, 0x00])
         let actualNonce = nonce ?? AES.GCM.Nonce()
         let sealed = try AES.GCM.seal(compoundKcp, using: key, nonce: actualNonce, authenticating: header)
+        var out = Data(capacity: totalLen)
+        out.append(header)
+        out.append(contentsOf: actualNonce)
+        out.append(sealed.ciphertext)
+        out.append(sealed.tag)
+        return out
+    }
+
+    /// `"ORBU" + 0x09 + 0x00,0x00,0x00 + 12B nonce + AES.GCM.seal(tokenUtf8 + orbaPayload)` (`<= 1200B`)
+    static func encodeMicAudioDatagram(
+        token: String,
+        orbaPayload: Data,
+        key: SymmetricKey,
+        nonce: AES.GCM.Nonce? = nil
+    ) throws -> Data {
+        let tokenBytes = Data(token.utf8)
+        let totalLen = 8 + 12 + tokenBytes.count + orbaPayload.count + 16
+        guard orbaPayload.count > remoteDesktopAudioHeaderBytes, totalLen <= maxDatagramBytes else {
+            throw RemoteDesktopProtocolError.invalidUdpPacket
+        }
+        let header = Data(remoteDesktopUdpMagic + [micAudioType, 0x00, 0x00, 0x00])
+        var plaintext = Data(capacity: tokenBytes.count + orbaPayload.count)
+        plaintext.append(tokenBytes)
+        plaintext.append(orbaPayload)
+        let actualNonce = nonce ?? AES.GCM.Nonce()
+        let sealed = try AES.GCM.seal(plaintext, using: key, nonce: actualNonce, authenticating: header)
         var out = Data(capacity: totalLen)
         out.append(header)
         out.append(contentsOf: actualNonce)
@@ -3014,6 +3211,26 @@ final class RemoteDesktopUdpClient {
                   let peer = self.verifiedPeer,
                   let key = self.symmetricKey,
                   let packet = try? RemoteDesktopUdpPacket.encodeKcpDatagram(compoundKcp, key: key) else {
+                return
+            }
+            self.sendRaw(packet, to: peer, isProbing: false)
+        }
+    }
+
+    func sendMicAudioDatagram(_ orbaPayload: Data, onFallback: @escaping () -> Void) {
+        queue.async { [weak self] in
+            guard let self,
+                  !self.stopped,
+                  self.markedActive,
+                  let peer = self.verifiedPeer,
+                  let offer = self.activeOffer,
+                  let key = self.symmetricKey,
+                  let packet = try? RemoteDesktopUdpPacket.encodeMicAudioDatagram(
+                      token: offer.token,
+                      orbaPayload: orbaPayload,
+                      key: key
+                  ) else {
+                onFallback()
                 return
             }
             self.sendRaw(packet, to: peer, isProbing: false)
@@ -4733,10 +4950,17 @@ final class RemoteDesktopAudioPlayer: @unchecked Sendable {
     private var queuedBuffers = 0
     private var enabled = true
     private var mutedForVoiceCapture = false
+    private var micPassthroughActive = false
     private var engine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
     private var configuredRate: Int = 0
     private var configuredChannels: Int = 0
+
+    func setMicPassthroughActive(_ active: Bool) {
+        queue.async { [weak self] in
+            self?.micPassthroughActive = active
+        }
+    }
 
     func setEnabled(_ nextEnabled: Bool) {
         queue.async { [weak self] in
@@ -4852,7 +5076,15 @@ final class RemoteDesktopAudioPlayer: @unchecked Sendable {
         stopOnQueue()
         #if canImport(UIKit)
         let audioSession = AVAudioSession.sharedInstance()
-        try? audioSession.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        if micPassthroughActive {
+            try? audioSession.setCategory(
+                .playAndRecord,
+                mode: .voiceChat,
+                options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP, .mixWithOthers]
+            )
+        } else {
+            try? audioSession.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        }
         try? audioSession.setPreferredIOBufferDuration(0.01)
         try? audioSession.setActive(true)
         #endif
@@ -4891,6 +5123,189 @@ final class RemoteDesktopAudioPlayer: @unchecked Sendable {
         counterLock.lock()
         queuedBuffers = 0
         counterLock.unlock()
+    }
+}
+
+// MARK: - Low-Latency 48kHz Mono IMA ADPCM Uplink Microphone Capturer ("手机作为电脑麦克风")
+
+final class RemoteDesktopMicCapturer: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.orbis.remote-desktop.mic", qos: .userInteractive)
+    private var engine: AVAudioEngine?
+    private var desiredEnabled = false
+    private var pausedForDictation = false
+    private var generation: UInt64 = 0
+    private var onOrbaPacket: ((Data) -> Void)?
+    private var onLevelChanged: ((Double) -> Void)?
+    private var onError: ((String) -> Void)?
+
+    func start(
+        onOrbaPacket: @escaping (Data) -> Void,
+        onLevelChanged: @escaping (Double) -> Void,
+        onError: @escaping (String) -> Void,
+        completion: @escaping (Bool) -> Void
+    ) {
+        queue.async { [weak self] in
+            guard let self else {
+                completion(false)
+                return
+            }
+            self.onOrbaPacket = onOrbaPacket
+            self.onLevelChanged = onLevelChanged
+            self.onError = onError
+            self.desiredEnabled = true
+            if self.pausedForDictation {
+                completion(true)
+                return
+            }
+            let ok = self.startEngineOnQueue()
+            if !ok {
+                self.desiredEnabled = false
+            }
+            completion(ok)
+        }
+    }
+
+    func setPausedForDictation(_ paused: Bool) {
+        queue.async { [weak self] in
+            guard let self, self.pausedForDictation != paused else { return }
+            self.pausedForDictation = paused
+            if paused {
+                self.stopEngineOnQueue()
+                self.onLevelChanged?(0)
+            } else if self.desiredEnabled {
+                _ = self.startEngineOnQueue()
+            }
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.desiredEnabled = false
+            self.stopEngineOnQueue()
+            self.onLevelChanged?(0)
+        }
+    }
+
+    private func stopEngineOnQueue() {
+        generation &+= 1
+        if let eng = engine {
+            eng.inputNode.removeTap(onBus: 0)
+            eng.stop()
+        }
+        engine = nil
+    }
+
+    private func startEngineOnQueue() -> Bool {
+        stopEngineOnQueue()
+        #if canImport(UIKit)
+        let audioSession = AVAudioSession.sharedInstance()
+        do {
+            try audioSession.setCategory(
+                .playAndRecord,
+                mode: .voiceChat,
+                options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP, .mixWithOthers]
+            )
+            try? audioSession.setPreferredSampleRate(48_000)
+            try? audioSession.setPreferredIOBufferDuration(0.02)
+            try audioSession.setActive(true)
+        } catch {
+            return false
+        }
+        #endif
+
+        let newEngine = AVAudioEngine()
+        let inputNode = newEngine.inputNode
+        let hwFormat = inputNode.outputFormat(forBus: 0)
+        let srcRate = hwFormat.sampleRate
+        let srcChannels = Int(hwFormat.channelCount)
+        guard srcRate >= 8_000, srcChannels >= 1 else {
+            return false
+        }
+
+        let targetRate = 48_000
+        let frameSamples = 960 // 20ms @ 48kHz
+        let stepRatio = srcRate / Double(targetRate)
+        let activeGen = generation
+        let packetHandler = onOrbaPacket
+        let levelHandler = onLevelChanged
+
+        var accum = [Int16](repeating: 0, count: frameSamples)
+        var accumCount = 0
+        var srcCursor = 0.0
+        var adpcmState = RemoteDesktopImaAdpcm.MonoState()
+        var seq: UInt16 = 0
+        let t0Ns = DispatchTime.now().uptimeNanoseconds
+        var lastLevelNs: UInt64 = 0
+        var lastReportedLevel = 0.0
+
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
+            guard let self, self.generation == activeGen else { return }
+            let nFrames = Int(buffer.frameLength)
+            guard nFrames > 0, let floatData = buffer.floatChannelData else { return }
+            let ch0 = floatData[0]
+
+            while Int(srcCursor) < nFrames {
+                let idx0 = Int(srcCursor)
+                let idx1 = min(nFrames - 1, idx0 + 1)
+                let frac = Float(srcCursor - Double(idx0))
+                var sample = ch0[idx0] * (1.0 - frac) + ch0[idx1] * frac
+                if srcChannels >= 2 {
+                    let ch1 = floatData[1]
+                    let s1 = ch1[idx0] * (1.0 - frac) + ch1[idx1] * frac
+                    sample = 0.5 * (sample + s1)
+                }
+                let clamped = max(-1.0, min(1.0, sample))
+                accum[accumCount] = Int16(max(-32768, min(32767, Int((clamped * 32767.0).rounded()))))
+                accumCount += 1
+                srcCursor += stepRatio
+
+                if accumCount == frameSamples {
+                    var peakAbs = 0
+                    for k in 0..<frameSamples {
+                        let v = abs(Int(accum[k]))
+                        if v > peakAbs { peakAbs = v }
+                    }
+                    let nowNs = DispatchTime.now().uptimeNanoseconds
+                    if nowNs - lastLevelNs >= 65_000_000 {
+                        let norm = min(1.0, max(0.0, Double(peakAbs) / 18_000.0))
+                        if abs(norm - lastReportedLevel) >= 0.025 || (norm == 0 && lastReportedLevel != 0) {
+                            lastReportedLevel = norm
+                            lastLevelNs = nowNs
+                            levelHandler?(norm)
+                        }
+                    }
+
+                    let adpcmData = accum.withUnsafeBufferPointer { ptr in
+                        RemoteDesktopImaAdpcm.encodeMono(ptr, state: &adpcmState)
+                    }
+                    let elapsedMs = UInt32(((nowNs &- t0Ns) / 1_000_000) & 0xffff_ffff)
+                    if let orbaData = try? RemoteDesktopAudioPacket(
+                        codec: .adpcmIma,
+                        channels: 1,
+                        sampleRate: targetRate,
+                        sampleFrames: frameSamples,
+                        seq: seq,
+                        timestampMs: elapsedMs,
+                        data: adpcmData
+                    ).encode() {
+                        packetHandler?(orbaData)
+                    }
+                    seq &+= 1
+                    accumCount = 0
+                }
+            }
+            srcCursor = max(0.0, srcCursor - Double(nFrames))
+        }
+
+        do {
+            try newEngine.start()
+            engine = newEngine
+            return true
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            return false
+        }
     }
 }
 
@@ -5113,6 +5528,8 @@ final class RemoteDesktopController: ObservableObject {
     @Published private(set) var controlEnabled = true
     @Published private(set) var userRequestedViewOnly = false
     @Published private(set) var audioEnabled = true
+    @Published private(set) var micEnabled = false
+    @Published private(set) var micLevel: Double = 0
     @Published private(set) var dragLocked = false
     @Published private(set) var quality: RemoteDesktopQualityPreset = .auto
     @Published private(set) var selectedMaxDimension: Int?
@@ -5140,6 +5557,9 @@ final class RemoteDesktopController: ObservableObject {
     // MARK: - Stage Core State (ADR-0139)
 
     @Published private(set) var supportsDesktopStage = false
+    @Published private(set) var supportsDesktopNotifications = false
+    @Published private(set) var desktopNotificationsEnabled = false
+    @Published private(set) var lastDesktopNotification: HostDesktopNotificationEvent?
     @Published private(set) var desiredStageMode: RemoteDesktopStageMode = .stage
     @Published private(set) var stageState: RemoteDesktopStageState?
     @Published private(set) var stageLauncherWindows: [StageLauncherWindow] = []
@@ -5147,6 +5567,7 @@ final class RemoteDesktopController: ObservableObject {
     @Published private(set) var stageLauncherLoading = false
     @Published private(set) var stageSwitchingTarget: StageSwitchingTarget?
     @Published private(set) var stageSwitchingOverlayVisible = false
+    @Published private(set) var stageLayoutSettling = false
     @Published private(set) var stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
     @Published private(set) var stageLastTapNormY: Double?
     @Published private(set) var stageNotice: String?
@@ -5160,7 +5581,21 @@ final class RemoteDesktopController: ObservableObject {
     @Published private(set) var stageMenuLoading = false
     private var pendingStageModeRequestId: String?
     private var pendingStageModeDeadlineNs: UInt64 = 0
+    private var pendingMicRequestId: String?
+    private var pendingMicDeadlineNs: UInt64 = 0
     private var userPickedStageMode = false
+
+    var isMicSupported: Bool {
+        stateSnapshot?.micSupported == true
+    }
+
+    var micDeviceName: String? {
+        guard let raw = stateSnapshot?.micDeviceName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
 
     var isStageModeActive: Bool {
         supportsDesktopStage && (stageState?.mode ?? desiredStageMode) == .stage
@@ -5244,6 +5679,8 @@ final class RemoteDesktopController: ObservableObject {
     }
 
     private var latestStageLauncherRequestId: String?
+    private var lastStageLauncherRequestAt: TimeInterval = 0
+    private var lastStageLauncherRequestKey: String?
     private var latestStageActionRequestId: String?
     private var latestStageMenuSearchRequestId: String?
     private var cachedStageMenuPid: Int?
@@ -5252,6 +5689,10 @@ final class RemoteDesktopController: ObservableObject {
     private var stageSwitchingTimeoutTask: Task<Void, Never>?
     private var stageSwitchingOverlayDelayTask: Task<Void, Never>?
     private var stageSwitchingFrameRevealTask: Task<Void, Never>?
+    private var stageSwitchingSettleRevealTask: Task<Void, Never>?
+    private var stageLayoutSettleTimeoutTask: Task<Void, Never>?
+    private var stageLayoutSettleRevealTask: Task<Void, Never>?
+    private var stagePendingViewportPrevShownArea: RemoteDesktopStageRect?
     private var stageSwitchingMinFrameCount: Int = 0
     private var stageSwitchingStateConfirmed = false
     private var userPickedPointerMode = false
@@ -5298,6 +5739,7 @@ final class RemoteDesktopController: ObservableObject {
 
     private let decoder = RemoteDesktopVideoDecoder()
     private let audioPlayer = RemoteDesktopAudioPlayer()
+    private let micCapturer = RemoteDesktopMicCapturer()
     private let udpClient = RemoteDesktopUdpClient()
     private let statsTracker = RemoteDesktopStatsTracker()
     private var pendingStateReadSentAtMs: [String: Int64] = [:]
@@ -5401,6 +5843,7 @@ final class RemoteDesktopController: ObservableObject {
     }
     private var pendingClipboardRequests: [String: String] = [:]
     private var clipboardFeedbackTask: Task<Void, Never>?
+    private var copySyncReadTask: Task<Void, Never>?
     private var pendingMoveDeltaX: Double = 0
     private var pendingMoveDeltaY: Double = 0
     private var moveFlushTask: Task<Void, Never>?
@@ -5429,11 +5872,11 @@ final class RemoteDesktopController: ObservableObject {
                 self.latestDecodedFrame = decoded
                 self.decodedFrameCount += 1
                 self.featureRetryCount = 0
-                if self.stageSwitchingTarget != nil,
-                   self.stageSwitchingStateConfirmed,
-                   self.decodedFrameCount > self.stageSwitchingMinFrameCount {
-                    self.clearStageSwitchingState()
+                let nextSize = CGSize(width: decoded.width, height: decoded.height)
+                if self.frameSize != nextSize {
+                    self.frameSize = nextSize
                 }
+                self.tryScheduleStageRevealOnMatchingFrame()
                 if !self.isStreaming {
                     self.isStreaming = true
                     self.isStarting = false
@@ -5443,10 +5886,6 @@ final class RemoteDesktopController: ObservableObject {
                 }
                 if self.activeCodec != decoded.codec {
                     self.activeCodec = decoded.codec
-                }
-                let nextSize = CGSize(width: decoded.width, height: decoded.height)
-                if self.frameSize != nextSize {
-                    self.frameSize = nextSize
                 }
                 self.onFrameRendered?(decoded)
                 for observer in self.frameRenderObservers.values {
@@ -5781,10 +6220,20 @@ final class RemoteDesktopController: ObservableObject {
         rttMs = nil
         pendingMoveDeltaX = 0
         pendingMoveDeltaY = 0
+        copySyncReadTask?.cancel()
+        copySyncReadTask = nil
         pendingClipboardRequests.removeAll()
         pendingFilePasteCompletions.removeAll()
         clipboardBusy = false
         cancelFileInput(sendCancel: sendStop)
+        pendingMicRequestId = nil
+        pendingMicDeadlineNs = 0
+        if micEnabled {
+            micEnabled = false
+            micLevel = 0
+        }
+        audioPlayer.setMicPassthroughActive(false)
+        micCapturer.stop()
         audioPlayer.stop()
         udpClient.stop()
         udpDirectActive = false
@@ -5798,8 +6247,11 @@ final class RemoteDesktopController: ObservableObject {
         pendingStageModeRequestId = nil
         pendingStageModeDeadlineNs = 0
         clearStageSwitchingState()
+        clearStageLayoutSettling()
         stageLauncherLoading = false
         latestStageLauncherRequestId = nil
+        lastStageLauncherRequestAt = 0
+        lastStageLauncherRequestKey = nil
         latestStageActionRequestId = nil
         stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
         stageLastTapNormY = nil
@@ -5940,6 +6392,148 @@ final class RemoteDesktopController: ObservableObject {
 
     func setVoiceCaptureDucking(_ active: Bool) {
         audioPlayer.setMutedForVoiceCapture(active)
+        micCapturer.setPausedForDictation(active)
+    }
+
+    private nonisolated func forwardCapturedMicPacket(_ orbaData: Data) {
+        Task { @MainActor [weak self] in
+            guard let self,
+                  self.micEnabled,
+                  self.controlEnabled,
+                  let sessionId = self.activeSessionId else {
+                return
+            }
+            if self.udpDirectActive {
+                self.udpClient.sendMicAudioDatagram(orbaData) { [weak self] in
+                    Task { @MainActor in
+                        guard let self, self.micEnabled, self.activeSessionId == sessionId else { return }
+                        _ = self.send?(buildHostDesktopMicFrameMessage(
+                            sessionId: sessionId,
+                            dataBase64: orbaData.base64EncodedString()
+                        ))
+                    }
+                }
+            } else if self.startDispatchedSessionId == sessionId {
+                _ = self.send?(buildHostDesktopMicFrameMessage(
+                    sessionId: sessionId,
+                    dataBase64: orbaData.base64EncodedString()
+                ))
+            }
+        }
+    }
+
+    private func emitMicNotice(_ message: String) {
+        stageNotice = message
+        stageNoticeTask?.cancel()
+        stageNoticeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            self?.stageNotice = nil
+        }
+        showClipboardNotice(message)
+    }
+
+    func toggleVirtualMic() {
+        setMicEnabled(!micEnabled)
+    }
+
+    func setMicEnabled(_ enabled: Bool) {
+        guard micEnabled != enabled else { return }
+        if !enabled {
+            micEnabled = false
+            micLevel = 0
+            audioPlayer.setMicPassthroughActive(false)
+            micCapturer.stop()
+            sendMicConfigureIfSupported(enabled: false)
+            emitMicNotice(L10n.tr("已关闭电脑麦克风"))
+            return
+        }
+        guard controlEnabled, stateSnapshot?.policy.allowInput != false else {
+            emitMicNotice(L10n.tr("仅查看模式下无法开启电脑麦克风"))
+            return
+        }
+        if let snap = stateSnapshot, snap.micSupported == false {
+            _ = readState()
+            emitMicNotice(L10n.tr("正在重新检测电脑端内置虚拟麦克风…"))
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let granted: Bool
+            switch AVAudioApplication.shared.recordPermission {
+            case .granted:
+                granted = true
+            case .denied:
+                granted = false
+            case .undetermined:
+                granted = await withCheckedContinuation { cont in
+                    AVAudioApplication.requestRecordPermission { ok in
+                        cont.resume(returning: ok)
+                    }
+                }
+            @unknown default:
+                granted = false
+            }
+            guard granted else {
+                self.emitMicNotice(L10n.tr("请在系统设置中允许麦克风权限"))
+                return
+            }
+            guard self.controlEnabled, self.activeSessionId != nil else { return }
+            self.audioPlayer.setMicPassthroughActive(true)
+            self.micCapturer.start(
+                onOrbaPacket: { [weak self] pkt in
+                    self?.forwardCapturedMicPacket(pkt)
+                },
+                onLevelChanged: { [weak self] lvl in
+                    Task { @MainActor in
+                        guard let self, self.micEnabled else { return }
+                        self.micLevel = lvl
+                    }
+                },
+                onError: { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.micEnabled = false
+                        self.micLevel = 0
+                        self.audioPlayer.setMicPassthroughActive(false)
+                        self.micCapturer.stop()
+                        self.emitMicNotice(L10n.tr("手机麦克风采集异常，已自动关闭"))
+                    }
+                },
+                completion: { [weak self] ok in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        if ok {
+                            self.micEnabled = true
+                            self.sendMicConfigureIfSupported(enabled: true)
+                            if let dev = self.micDeviceName {
+                                self.emitMicNotice(L10n.tr("手机已作为电脑麦克风（{0}）", dev))
+                            } else {
+                                self.emitMicNotice(L10n.tr("手机已作为电脑麦克风"))
+                            }
+                        } else {
+                            self.audioPlayer.setMicPassthroughActive(false)
+                            self.emitMicNotice(L10n.tr("无法启动手机麦克风"))
+                        }
+                    }
+                }
+            )
+        }
+    }
+
+    private func sendMicConfigureIfSupported(enabled: Bool) {
+        guard let sessionId = activeSessionId,
+              (supportsDesktopStage || stateSnapshot?.micSupported != nil) else {
+            return
+        }
+        let reqId = "host-desktop:cfg:mic:" + UUID().uuidString
+        pendingMicRequestId = reqId
+        pendingMicDeadlineNs = DispatchTime.now().uptimeNanoseconds &+ 4_000_000_000
+        _ = send?(buildHostDesktopConfigureMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            micEnabled: enabled
+        ))
     }
 
     func sendRepeatedKeyPress(_ key: String, count: Int) {
@@ -5987,12 +6581,32 @@ final class RemoteDesktopController: ObservableObject {
             if dragLocked {
                 setDragLocked(false)
             }
+            let wasMicOn = micEnabled
+            if wasMicOn {
+                micEnabled = false
+                micLevel = 0
+                pendingMicRequestId = nil
+                pendingMicDeadlineNs = 0
+                audioPlayer.setMicPassthroughActive(false)
+                micCapturer.stop()
+            }
             stickyModifiers.clear()
             pendingMoveDeltaX = 0
             pendingMoveDeltaY = 0
             moveFlushTask?.cancel()
             moveFlushTask = nil
             cancelFileInput(sendCancel: true)
+            controlEnabled = false
+            guard let sessionId = activeSessionId else { return }
+            let reqId = "host-desktop:cfg:" + UUID().uuidString
+            let sendMicOff = wasMicOn && (supportsDesktopStage || stateSnapshot?.micSupported != nil)
+            _ = send?(buildHostDesktopConfigureMessage(
+                requestId: reqId,
+                sessionId: sessionId,
+                controlEnabled: false,
+                micEnabled: sendMicOff ? false : nil
+            ))
+            return
         }
         controlEnabled = enabled
         guard let sessionId = activeSessionId else { return }
@@ -6270,11 +6884,23 @@ final class RemoteDesktopController: ObservableObject {
         dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: true)
     }
 
+    var primaryShortcutModifier: RemoteDesktopModifier {
+        ((stateSnapshot?.platform ?? "darwin") == "darwin") ? .meta : .ctrl
+    }
+
     func sendShortcut(_ item: RemoteDesktopShortcutItem) {
+        if item.id == "copy" {
+            _ = copySelectionAndSyncClipboard()
+            return
+        }
         sendKeyPress(item.key, explicitModifiers: item.modifiers)
     }
 
     func sendShortcut(_ kind: String) {
+        if kind == "copy" {
+            _ = copySelectionAndSyncClipboard()
+            return
+        }
         let isMac = (stateSnapshot?.platform ?? "darwin") == "darwin"
         if let matched = remoteDesktopShortcuts(isMacHost: isMac).first(where: { $0.id == kind }) {
             sendShortcut(matched)
@@ -6347,6 +6973,60 @@ final class RemoteDesktopController: ObservableObject {
             return false
         }
         return writeHostClipboard(text)
+    }
+
+    @discardableResult
+    func copySelectionAndSyncClipboard(delayMs: UInt64 = 110) -> Bool {
+        guard controlEnabled, activeSessionId != nil else { return false }
+        sendKeyPress("c", explicitModifiers: [primaryShortcutModifier])
+        copySyncReadTask?.cancel()
+        let clampedMs = min(1_000, delayMs)
+        if clampedMs == 0 {
+            return enqueueCopySyncClipboardRead()
+        }
+        copySyncReadTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: clampedMs * 1_000_000)
+            guard !Task.isCancelled, let self else { return }
+            _ = self.enqueueCopySyncClipboardRead()
+        }
+        return true
+    }
+
+    @discardableResult
+    private func enqueueCopySyncClipboardRead() -> Bool {
+        guard let sessionId = activeSessionId else { return false }
+        let reqId = "host-desktop:clip:" + UUID().uuidString
+        pendingClipboardRequests[reqId] = "copy_sync"
+        clipboardBusy = true
+        let ok = send?(buildHostDesktopClipboardMessage(requestId: reqId, sessionId: sessionId, action: "read")) ?? false
+        if !ok {
+            pendingClipboardRequests.removeValue(forKey: reqId)
+            clipboardBusy = !pendingClipboardRequests.isEmpty
+        }
+        return ok
+    }
+
+    @discardableResult
+    func writeHostClipboardFromSystemAndPaste() -> Bool {
+        guard let text = readSystemClipboard?(), !text.isEmpty else {
+            showClipboardNotice(L10n.tr("手机剪贴板为空"))
+            return false
+        }
+        return writeHostClipboardAndPaste(text)
+    }
+
+    @discardableResult
+    func writeHostClipboardAndPaste(_ text: String) -> Bool {
+        guard controlEnabled, let sessionId = activeSessionId else { return false }
+        let reqId = "host-desktop:clip:" + UUID().uuidString
+        pendingClipboardRequests[reqId] = "write_and_paste"
+        clipboardBusy = true
+        let ok = send?(buildHostDesktopClipboardMessage(requestId: reqId, sessionId: sessionId, action: "write", text: text)) ?? false
+        if !ok {
+            pendingClipboardRequests.removeValue(forKey: reqId)
+            clipboardBusy = !pendingClipboardRequests.isEmpty
+        }
+        return ok
     }
 
     @discardableResult
@@ -6817,21 +7497,31 @@ final class RemoteDesktopController: ObservableObject {
             }
         }
         stateSnapshot = snapshot
+        desktopNotificationsEnabled = snapshot.policy.forwardNotifications
         if supportsDesktopStage {
             let nowNs = DispatchTime.now().uptimeNanoseconds
+            let isAuthoritativeSession = activeSessionId != nil && snapshot.activeSessionId == activeSessionId
+            let hostRecalledFromConfirmedStage =
+                isAuthoritativeSession &&
+                snapshot.stage?.mode == .desktop &&
+                stageState?.mode == .stage
             if let pendingReq = pendingStageModeRequestId,
                snapshot.requestId == pendingReq
                 || snapshot.stage?.mode == desiredStageMode
+                || hostRecalledFromConfirmedStage
                 || nowNs >= pendingStageModeDeadlineNs {
                 pendingStageModeRequestId = nil
                 pendingStageModeDeadlineNs = 0
             }
             let stageModeLockedByPending = pendingStageModeRequestId != nil && nowNs < pendingStageModeDeadlineNs
-            let isAuthoritativeSession = activeSessionId != nil && snapshot.activeSessionId == activeSessionId
+            let prevStageMode = stageState?.mode
             let prevPid = stageState?.activePid
             if !stageModeLockedByPending {
                 if isAuthoritativeSession || snapshot.stage?.mode == .stage {
                     stageState = snapshot.stage
+                    if isAuthoritativeSession, let actualMode = snapshot.stage?.mode {
+                        desiredStageMode = actualMode
+                    }
                 } else if activeSessionId == nil && desiredStageMode == .desktop {
                     stageState = snapshot.stage
                 }
@@ -6848,14 +7538,25 @@ final class RemoteDesktopController: ObservableObject {
                 cachedStageMenuPid = snapshot.stage?.activePid
             }
             if let nextStage = snapshot.stage, nextStage.mode == .stage {
+                let justEnteredStage = prevStageMode != .stage
                 confirmStageSwitchIfMatching(
                     windowId: nextStage.activeWindowId,
                     pid: nextStage.activePid,
                     bundleId: nextStage.activeBundleId,
                     appName: nextStage.activeAppName
                 )
+                if justEnteredStage && hasReceivedFrame && !stageFrameMatchesExpectedGeometry(shownArea: nextStage.shownArea) {
+                    if !stageLayoutSettling {
+                        beginStageLayoutSettling(prevShownArea: nil, timeoutMs: 850)
+                    }
+                } else {
+                    tryScheduleStageRevealOnMatchingFrame()
+                }
             } else if snapshot.stage?.mode == .desktop {
                 clearStageSwitchingState()
+                if pendingStageModeRequestId == nil {
+                    clearStageLayoutSettling()
+                }
             }
             if isStageModeActive, activeSessionId != nil, stageLauncherApps.isEmpty, !stageLauncherLoading {
                 requestStageLauncherList(includeThumbnails: true)
@@ -6900,6 +7601,24 @@ final class RemoteDesktopController: ObservableObject {
             }
         } else if !controlEnabled {
             controlEnabled = true
+        }
+        let nowMicNs = DispatchTime.now().uptimeNanoseconds
+        if let pendingMic = pendingMicRequestId,
+           snapshot.requestId == pendingMic || nowMicNs >= pendingMicDeadlineNs {
+            pendingMicRequestId = nil
+            pendingMicDeadlineNs = 0
+        }
+        let micLocked = pendingMicRequestId != nil && nowMicNs < pendingMicDeadlineNs
+        if micEnabled {
+            let hostRejectedMic = !nextControl
+                || snapshot.micSupported == false
+                || (!micLocked && snapshot.activeSessionId == activeSessionId && snapshot.micEnabled == false)
+            if hostRejectedMic {
+                micEnabled = false
+                micLevel = 0
+                audioPlayer.setMicPassthroughActive(false)
+                micCapturer.stop()
+            }
         }
         if !snapshot.policy.allowInput || snapshot.controlEnabled == true {
             healedControlSessionId = nil
@@ -6947,11 +7666,24 @@ final class RemoteDesktopController: ObservableObject {
         telemetryTask?.cancel()
         telemetryTask = nil
         startDispatchedSessionId = nil
+        pendingMicRequestId = nil
+        pendingMicDeadlineNs = 0
+        if micEnabled {
+            micEnabled = false
+            micLevel = 0
+        }
+        audioPlayer.setMicPassthroughActive(false)
+        micCapturer.stop()
         audioPlayer.stop()
         udpClient.stop()
         udpDirectActive = false
         udpPeerIsLan = false
+        clearStageSwitchingState()
         decoder.reset(sessionId: nil)
+        if isStageModeActive {
+            selectedDisplayId = nil
+        }
+        frameSize = .zero
         activeSessionId = nil
         isStarting = false
         isStreaming = false
@@ -6991,13 +7723,27 @@ final class RemoteDesktopController: ObservableObject {
                 return
             }
         }
-        cursorState = cursor
+        // In Direct Touch mode (default for Stage Core), the local vector cursor overlay is hidden;
+        // avoid firing 15Hz @Published SwiftUI body invalidations when only remote normX/normY echoed.
+        let metaChanged = cursorState?.shape != cursor.shape
+            || cursorState?.visible != cursor.visible
+            || cursorState?.displayId != cursor.displayId
+        if pointerMode == .trackpad || metaChanged || cursorState == nil {
+            if cursorState != cursor {
+                cursorState = cursor
+            }
+        }
         // Suppress remote cursor position echo for 1.5s after local touch/trackpad activity (CrossDesk kInputActivityMs)
         // so high-RTT Relay echoes never snap the local 0ms cursor backward while aiming or dragging.
         let now = DispatchTime.now().uptimeNanoseconds
         if lastLocalMoveNs == 0 || now < lastLocalMoveNs || (now - lastLocalMoveNs) > 1_500_000_000 {
-            localCursorNormX = cursor.normX
-            localCursorNormY = cursor.normY
+            if pointerMode == .trackpad {
+                if localCursorNormX != cursor.normX { localCursorNormX = cursor.normX }
+                if localCursorNormY != cursor.normY { localCursorNormY = cursor.normY }
+            } else if abs(localCursorNormX - cursor.normX) >= 4.0 || abs(localCursorNormY - cursor.normY) >= 4.0 {
+                localCursorNormX = cursor.normX
+                localCursorNormY = cursor.normY
+            }
         }
     }
 
@@ -7017,8 +7763,18 @@ final class RemoteDesktopController: ObservableObject {
                 writeSystemClipboard?(text)
             }
             showClipboardNotice(L10n.tr("已复制到手机剪贴板"))
+        } else if action == "copy_sync" {
+            if let text = result.text, !text.isEmpty {
+                writeSystemClipboard?(text)
+                showClipboardNotice(L10n.tr("已复制并同步到手机"))
+            } else {
+                showClipboardNotice(L10n.tr("已发送复制"))
+            }
         } else if action == "write" {
             showClipboardNotice(L10n.tr("已写入电脑剪贴板"))
+        } else if action == "write_and_paste" {
+            sendKeyPress("v", explicitModifiers: [primaryShortcutModifier])
+            showClipboardNotice(L10n.tr("已粘入手机剪贴板"))
         } else if action == "write_files" || action == "write_files_path" {
             let didPaste = (result.pasted != false)
             lastFileInputPasted = didPaste
@@ -7119,6 +7875,37 @@ final class RemoteDesktopController: ObservableObject {
 
     // MARK: - Stage Core Actions & Event Consumers (ADR-0139)
 
+    func setSupportsDesktopNotifications(_ supported: Bool) {
+        guard supportsDesktopNotifications != supported else { return }
+        supportsDesktopNotifications = supported
+        if !supported {
+            desktopNotificationsEnabled = false
+        }
+    }
+
+    func consumeDesktopNotification(_ event: HostDesktopNotificationEvent) {
+        guard supportsDesktopNotifications else { return }
+        lastDesktopNotification = event
+    }
+
+    @discardableResult
+    func setDesktopNotificationsEnabled(_ enabled: Bool) -> Bool {
+        guard supportsDesktopNotifications,
+              let send,
+              (isReady?() ?? true) else {
+            return false
+        }
+        desktopNotificationsEnabled = enabled
+        stateSnapshot?.policy.forwardNotifications = enabled
+        let reqId = "host-desktop:notifications:\(UUID().uuidString.lowercased())"
+        return send([
+            "type": "host.desktop.notifications.set",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": reqId,
+            "enabled": enabled,
+        ])
+    }
+
     func setSupportsDesktopStage(_ supported: Bool) {
         guard supportsDesktopStage != supported else { return }
         supportsDesktopStage = supported
@@ -7141,6 +7928,7 @@ final class RemoteDesktopController: ObservableObject {
            startDispatchedSessionId == sessionId,
            pendingStageModeRequestId == nil,
            stageState?.mode != .stage {
+            beginStageLayoutSettling(prevShownArea: stageState?.shownArea, timeoutMs: 1_100)
             let viewport = lastStageViewport
             lastSentStageViewport = viewport
             let reqId = "host-desktop:cfg:stage-mode:" + UUID().uuidString
@@ -7163,6 +7951,7 @@ final class RemoteDesktopController: ObservableObject {
             stageLauncherApps = []
             stageLauncherLoading = false
             clearStageSwitchingState()
+            clearStageLayoutSettling()
             stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
             stageLastTapNormY = nil
             lastSentStageViewport = nil
@@ -7175,8 +7964,31 @@ final class RemoteDesktopController: ObservableObject {
         guard !viewport.isApproximatelyEqual(to: lastStageViewport) else { return }
         lastStageViewport = viewport
         guard supportsDesktopStage, isStageModeActive, let sessionId = activeSessionId else { return }
-        guard !viewport.isApproximatelyEqual(to: lastSentStageViewport) else { return }
+        let prevSent = lastSentStageViewport
+        guard !viewport.isApproximatelyEqual(to: prevSent) else { return }
         stageViewportConfigureTask?.cancel()
+        if prevSent == nil {
+            if hasReceivedFrame && !stageFrameMatchesExpectedGeometry(shownArea: nil) {
+                beginStageLayoutSettling(prevShownArea: stageState?.shownArea, timeoutMs: 950)
+            }
+            lastSentStageViewport = viewport
+            let reqId = "host-desktop:cfg:stage-vp:" + UUID().uuidString
+            _ = send?(buildHostDesktopConfigureMessage(
+                requestId: reqId,
+                sessionId: sessionId,
+                requestKeyframe: true,
+                stageMode: .stage,
+                viewportPoints: viewport
+            ))
+            return
+        }
+        if let prevSent {
+            let prevAspect = max(0.01, prevSent.width / prevSent.height)
+            let nextAspect = viewport.width / viewport.height
+            if abs(nextAspect - prevAspect) / prevAspect > 0.05 {
+                beginStageLayoutSettling(prevShownArea: stageState?.shownArea, timeoutMs: 950)
+            }
+        }
         stageViewportConfigureTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled, let self,
@@ -7192,6 +8004,7 @@ final class RemoteDesktopController: ObservableObject {
             _ = self.send?(buildHostDesktopConfigureMessage(
                 requestId: reqId,
                 sessionId: sessionId,
+                requestKeyframe: true,
                 stageMode: .stage,
                 viewportPoints: pending
             ))
@@ -7205,9 +8018,12 @@ final class RemoteDesktopController: ObservableObject {
         if !userPickedPointerMode {
             pointerMode = mode == .stage ? .direct : .trackpad
         }
+        clearStageSwitchingState()
         if mode == .desktop {
-            clearStageSwitchingState()
+            clearStageLayoutSettling()
             stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
+        } else {
+            beginStageLayoutSettling(prevShownArea: stageState?.shownArea, timeoutMs: 1_100)
         }
         if let existing = stageState {
             let next = existing
@@ -7272,8 +8088,22 @@ final class RemoteDesktopController: ObservableObject {
     @discardableResult
     func requestStageLauncherList(query: String? = nil, includeThumbnails: Bool = true) -> Bool {
         guard supportsDesktopStage, let sessionId = activeSessionId else { return false }
+        let normalizedQuery = query?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let reqKey = "\(sessionId)|\(includeThumbnails)|\(normalizedQuery)"
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - lastStageLauncherRequestAt
+        if reqKey == lastStageLauncherRequestKey {
+            if latestStageLauncherRequestId != nil && elapsed < 0.90 {
+                return true
+            }
+            if (!stageLauncherWindows.isEmpty || !stageLauncherApps.isEmpty) && elapsed < 0.36 {
+                return true
+            }
+        }
         let reqId = "host-desktop:stage:launcher:" + UUID().uuidString
         latestStageLauncherRequestId = reqId
+        lastStageLauncherRequestAt = now
+        lastStageLauncherRequestKey = reqKey
         stageLauncherLoading = true
         let knownIcons: [String]
         #if canImport(UIKit)
@@ -7298,17 +8128,102 @@ final class RemoteDesktopController: ObservableObject {
         return ok
     }
 
+    private func stageFrameMatchesExpectedGeometry(shownArea: RemoteDesktopStageRect?) -> Bool {
+        let w = Double(frameSize.width)
+        let h = Double(frameSize.height)
+        guard w > 0, h > 0 else { return false }
+        let staleArea = stagePendingViewportPrevShownArea
+        let usableArea: RemoteDesktopStageRect? = {
+            guard let area = shownArea, area.width > 0, area.height > 0, area != staleArea else {
+                return nil
+            }
+            return area
+        }()
+        let targetAspect: Double
+        if let area = usableArea {
+            targetAspect = Double(area.width) / Double(area.height)
+        } else if let vp = lastStageViewport, vp.width > 0, vp.height > 0 {
+            targetAspect = vp.width / vp.height
+        } else {
+            return true
+        }
+        let frameAspect = w / h
+        return abs(frameAspect - targetAspect) / targetAspect <= 0.14
+    }
+
+    private func beginStageLayoutSettling(prevShownArea: RemoteDesktopStageRect?, timeoutMs: Int = 850) {
+        stageLayoutSettleTimeoutTask?.cancel()
+        stageLayoutSettleRevealTask?.cancel()
+        stageLayoutSettleRevealTask = nil
+        stagePendingViewportPrevShownArea = prevShownArea
+        if !stageLayoutSettling {
+            stageLayoutSettling = true
+        }
+        stageLayoutSettleTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(timeoutMs))
+            guard !Task.isCancelled else { return }
+            self?.clearStageLayoutSettling()
+        }
+    }
+
+    private func clearStageLayoutSettling() {
+        stageLayoutSettleTimeoutTask?.cancel()
+        stageLayoutSettleTimeoutTask = nil
+        stageLayoutSettleRevealTask?.cancel()
+        stageLayoutSettleRevealTask = nil
+        stagePendingViewportPrevShownArea = nil
+        if stageLayoutSettling {
+            stageLayoutSettling = false
+        }
+    }
+
+    private func tryScheduleStageRevealOnMatchingFrame() {
+        let shownArea = stageState?.shownArea
+        if stagePendingViewportPrevShownArea != nil,
+           let shownArea,
+           shownArea != stagePendingViewportPrevShownArea {
+            stagePendingViewportPrevShownArea = nil
+        }
+        if stageLayoutSettling,
+           stageState?.mode == .stage,
+           hasReceivedFrame || frameSize.width > 0,
+           stageFrameMatchesExpectedGeometry(shownArea: shownArea),
+           stageLayoutSettleRevealTask == nil {
+            stageLayoutSettleRevealTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(80))
+                guard !Task.isCancelled, let self else { return }
+                self.stageLayoutSettleRevealTask = nil
+                self.clearStageLayoutSettling()
+            }
+        }
+        if stageSwitchingTarget != nil,
+           stageSwitchingStateConfirmed,
+           decodedFrameCount > stageSwitchingMinFrameCount,
+           stageFrameMatchesExpectedGeometry(shownArea: shownArea),
+           stageSwitchingSettleRevealTask == nil {
+            stageSwitchingSettleRevealTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(90))
+                guard !Task.isCancelled, let self else { return }
+                self.stageSwitchingSettleRevealTask = nil
+                self.clearStageSwitchingState()
+            }
+        }
+    }
+
     private func beginStageSwitching(_ target: StageSwitchingTarget) {
         stageSwitchingTimeoutTask?.cancel()
         stageSwitchingOverlayDelayTask?.cancel()
         stageSwitchingFrameRevealTask?.cancel()
+        stageSwitchingSettleRevealTask?.cancel()
+        stageSwitchingSettleRevealTask = nil
         stageSwitchingTarget = target
         stageSwitchingOverlayVisible = false
         stageSwitchingStateConfirmed = false
         stageSwitchingMinFrameCount = decodedFrameCount
         stageTextResetToken &+= 1
         stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
-        // Debounce dark scrim by 220ms so local window hot-switches (48–206ms) cut cleanly without a spinner flash.
+        // Opaque porcelain curtain covers unresized frames immediately; debounce icon badge by 220ms
+        // so fast window hot-switches cut cleanly without a spinner flash.
         stageSwitchingOverlayDelayTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(220))
             guard !Task.isCancelled, let self, self.stageSwitchingTarget != nil else { return }
@@ -7330,10 +8245,11 @@ final class RemoteDesktopController: ObservableObject {
         stageSwitchingFrameRevealTask?.cancel()
         stageSwitchingFrameRevealTask = Task { @MainActor [weak self] in
             // Fallback reveal if the target window is visually static and emits no delta frame.
-            try? await Task.sleep(for: .milliseconds(450))
+            try? await Task.sleep(for: .milliseconds(550))
             guard !Task.isCancelled else { return }
             self?.clearStageSwitchingState()
         }
+        tryScheduleStageRevealOnMatchingFrame()
     }
 
     private func confirmStageSwitchIfMatching(
@@ -7349,6 +8265,8 @@ final class RemoteDesktopController: ObservableObject {
         let matchedName = !target.appName.isEmpty && target.appName == appName
         if matchedWindow || matchedBundle || matchedPid || matchedName {
             markStageSwitchConfirmed()
+        } else {
+            tryScheduleStageRevealOnMatchingFrame()
         }
     }
 
@@ -7359,6 +8277,8 @@ final class RemoteDesktopController: ObservableObject {
         stageSwitchingOverlayDelayTask = nil
         stageSwitchingFrameRevealTask?.cancel()
         stageSwitchingFrameRevealTask = nil
+        stageSwitchingSettleRevealTask?.cancel()
+        stageSwitchingSettleRevealTask = nil
         stageSwitchingTarget = nil
         stageSwitchingOverlayVisible = false
         stageSwitchingStateConfirmed = false
@@ -7680,7 +8600,7 @@ final class RemoteDesktopController: ObservableObject {
             if isLatestAction {
                 clearStageSwitchingState()
             }
-            if result.error == "stage_action_cancelled" {
+            if result.error == "stage_action_cancelled" || result.error == "superseded" {
                 return
             }
             let message = result.error ?? L10n.tr("窗口已关闭")
@@ -7709,6 +8629,9 @@ final class RemoteDesktopController: ObservableObject {
         switch event.eventKind {
         case .windowClosed:
             if let closedId = event.windowId {
+                if stageSwitchingTarget?.windowId == closedId || stageState?.activeWindowId == closedId {
+                    clearStageSwitchingState()
+                }
                 stageLauncherWindows.removeAll { $0.windowId == closedId }
                 if stageState?.activeWindowId == closedId {
                     let prev = stageState
@@ -7796,6 +8719,7 @@ final class RemoteDesktopController: ObservableObject {
                     refreshRate: prev?.refreshRate,
                     nativeTouch: prev?.nativeTouch
                 )
+                tryScheduleStageRevealOnMatchingFrame()
             }
         case .textFocus:
             stageTextFocus = StageTextFocusState(

@@ -244,6 +244,9 @@ class MainActivity : ComponentActivity() {
     private val externalImports: ExternalImportViewModel by viewModels()
     private var openBotRequestToken by mutableIntStateOf(0)
     private var openBotWorkbench by mutableStateOf(false)
+    private var openDesktopRequestToken by mutableIntStateOf(0)
+    private var openDesktopHostId by mutableStateOf<String?>(null)
+    private var openDesktopRemoteView by mutableStateOf(false)
 
     private fun consumeBotNotificationIntent(intent: Intent?) {
         if (intent?.getBooleanExtra(InteractionNotifier.EXTRA_OPEN_BOT, false) == true) {
@@ -251,6 +254,16 @@ class MainActivity : ComponentActivity() {
             intent.removeExtra(InteractionNotifier.EXTRA_OPEN_WORKBENCH)
             intent.removeExtra(InteractionNotifier.EXTRA_OPEN_BOT)
             openBotRequestToken++
+        }
+        val targetHostId = intent?.getStringExtra(InteractionNotifier.EXTRA_OPEN_HOST_ID)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        if (targetHostId != null) {
+            openDesktopHostId = targetHostId
+            openDesktopRemoteView = intent.getBooleanExtra(InteractionNotifier.EXTRA_OPEN_REMOTE_DESKTOP, false)
+            intent.removeExtra(InteractionNotifier.EXTRA_OPEN_HOST_ID)
+            intent.removeExtra(InteractionNotifier.EXTRA_OPEN_REMOTE_DESKTOP)
+            openDesktopRequestToken++
         }
     }
 
@@ -318,7 +331,10 @@ class MainActivity : ComponentActivity() {
                     Box(Modifier.fillMaxSize().orbisCeramicGrainOverlay(LocalOrbisDarkTheme.current)) {
                         RemoteApp(state, hosts, pairingError, pairingInProgress, model, homeUi,
                             importCount = imports.batches.size, onOpenImports = externalImports::show,
-                            openBotRequestToken = openBotRequestToken, openBotWorkbench = openBotWorkbench)
+                            openBotRequestToken = openBotRequestToken, openBotWorkbench = openBotWorkbench,
+                            openDesktopRequestToken = openDesktopRequestToken,
+                            openDesktopHostId = openDesktopHostId,
+                            openDesktopRemoteView = openDesktopRemoteView)
                         if (imports.open) ExternalImportSheet(imports, externalImports, model)
                         state.changeViewer?.let { viewer ->
                             state.turnChanges[viewer.runtimeId]?.manifests?.get(viewer.summary.versionKey)?.let { manifest ->
@@ -394,6 +410,9 @@ internal fun RemoteApp(
     onOpenImports: () -> Unit = {},
     openBotRequestToken: Int = 0,
     openBotWorkbench: Boolean = false,
+    openDesktopRequestToken: Int = 0,
+    openDesktopHostId: String? = null,
+    openDesktopRemoteView: Boolean = false,
 ) {
     val appContext = androidx.compose.ui.platform.LocalContext.current
     remember(appContext) { OrbisAppModeState.ensureLoaded(appContext) }
@@ -648,6 +667,7 @@ internal fun RemoteApp(
     // 会话列表既是默认页，也是聊天页右滑返回时露出的底层页面，因此抽成一处复用。
     val homeState = (homeUi?.state ?: state).copy(
         supportsRemoteDesktop = state.supportsRemoteDesktop,
+        supportsDesktopNotifications = state.supportsDesktopNotifications,
         desktopCapabilitiesConfirmed = state.desktopCapabilitiesConfirmed,
         lastConfirmedRemoteDesktop = state.lastConfirmedRemoteDesktop,
         supportsHostBot = state.supportsHostBot,
@@ -657,6 +677,30 @@ internal fun RemoteApp(
         botBusy = state.botBusy,
         botError = state.botError,
     )
+    var handledOpenDesktopHostToken by remember { mutableIntStateOf(0) }
+    var handledOpenDesktopViewToken by remember { mutableIntStateOf(0) }
+    LaunchedEffect(openDesktopRequestToken, openDesktopHostId, openDesktopRemoteView, state.hostId, state.canOpenRemoteDesktop) {
+        if (openDesktopRequestToken > handledOpenDesktopHostToken) {
+            handledOpenDesktopHostToken = openDesktopRequestToken
+            val targetHost = openDesktopHostId
+            if (!targetHost.isNullOrBlank() && state.hostId != targetHost) {
+                model.selectHost(targetHost)
+            }
+            if (!openDesktopRemoteView) {
+                handledOpenDesktopViewToken = openDesktopRequestToken
+            }
+        }
+        if (
+            openDesktopRemoteView &&
+            openDesktopRequestToken > handledOpenDesktopViewToken &&
+            (openDesktopHostId.isNullOrBlank() || state.hostId == openDesktopHostId) &&
+            state.canOpenRemoteDesktop
+        ) {
+            handledOpenDesktopViewToken = openDesktopRequestToken
+            settingsOverlayOpen = false
+            openRemoteDesktop(fromChat = false)
+        }
+    }
     val renderRuntimeList: @Composable ((() -> Unit)?) -> Unit = { onBack ->
         runtimeListStateHolder.SaveableStateProvider(if (onBack != null) "bot-standard-sessions" else "runtime-list") {
             BackHandler(enabled = LocalPageActive.current && newSessionOpen) {

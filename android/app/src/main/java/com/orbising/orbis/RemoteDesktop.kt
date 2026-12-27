@@ -1,12 +1,19 @@
 package com.orbising.orbis
 
+import android.annotation.SuppressLint
 import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.os.Build
+import android.os.Process
 import android.os.SystemClock
 import android.view.Surface
 import androidx.compose.ui.graphics.ImageBitmap
@@ -81,6 +88,7 @@ internal const val ORBU_KIND_NACK = 0x05
 internal const val ORBU_KIND_CONTROL = 0x06
 internal const val ORBU_KIND_CONTROL_ACK = 0x07
 internal const val ORBU_KIND_KCP = 0x08
+internal const val ORBU_KIND_MIC_AUDIO = 0x09
 internal const val ORBU_CONTROL_FLAG_REQUIRES_ACK = 0x01
 internal const val ORBU_MAX_NACK_ENTRIES = 16
 internal const val ORBU_MAX_CHUNK_RETRANSMITS = 4
@@ -153,6 +161,18 @@ internal data class RemoteDesktopPolicyUi(
     val enabled: Boolean = true,
     val allowInput: Boolean = true,
     val mcpMode: String? = null,
+    val forwardNotifications: Boolean = false,
+)
+
+internal data class HostDesktopNotificationEvent(
+    val notificationId: String,
+    val appName: String? = null,
+    val bundleId: String? = null,
+    val appId: String? = null,
+    val title: String,
+    val subtitle: String? = null,
+    val body: String? = null,
+    val createdAt: Long,
 )
 
 internal data class RemoteDesktopUdpCandidate(
@@ -241,14 +261,20 @@ internal sealed interface RemoteDesktopInputEvent {
     data class Touch(
         val action: String,
         val displayId: String? = null,
+        val pointerType: String? = null,
         val touches: List<RemoteDesktopTouchPoint>,
     ) : RemoteDesktopInputEvent {
         override fun toJsonObject(): JsonObject = buildJsonObject {
+            val capped = touches.take(10)
             put("kind", "touch")
             put("action", action)
+            val resolvedPointerType = pointerType?.takeIf { it == "touch" || it == "pen" }
+                ?: capped.firstOrNull { it.pointerType == "pen" }?.pointerType
+                ?: capped.firstOrNull { it.pointerType == "touch" }?.pointerType
+            resolvedPointerType?.let { put("pointerType", it) }
             displayId?.takeIf { it.isNotBlank() }?.let { put("displayId", it) }
-            put("touches", buildJsonArray {
-                touches.take(10).forEach { add(it.toJsonObject()) }
+            put("points", buildJsonArray {
+                capped.forEach { add(it.toJsonObject(includePointerType = false)) }
             })
         }
     }
@@ -272,6 +298,9 @@ internal data class HostDesktopStateUi(
     val activeCodec: String? = null,
     val controlEnabled: Boolean? = null,
     val audioEnabled: Boolean? = null,
+    val micSupported: Boolean? = null,
+    val micDeviceName: String? = null,
+    val micEnabled: Boolean? = null,
     val transportMode: String? = null,
     val targetBitrateKbps: Int? = null,
     val targetFps: Int? = null,
@@ -320,6 +349,17 @@ internal fun buildHostDesktopStateReadPayload(
     put("requestId", requestId)
 }
 
+internal fun buildHostDesktopNotificationsSetPayload(
+    enabled: Boolean,
+    requestId: String = connectionRequestId(),
+    protocolVersion: Int = PROTOCOL_VERSION,
+): JsonObject = buildJsonObject {
+    put("type", "host.desktop.notifications.set")
+    put("protocolVersion", protocolVersion)
+    put("requestId", requestId)
+    put("enabled", enabled)
+}
+
 internal fun buildHostDesktopStartPayload(
     sessionId: String,
     requestId: String = connectionRequestId(),
@@ -332,6 +372,7 @@ internal fun buildHostDesktopStartPayload(
     preferredCodecs: List<String>? = listOf("h264", "jpeg"),
     controlEnabled: Boolean = true,
     audioEnabled: Boolean? = null,
+    micEnabled: Boolean? = null,
     udpCandidates: List<RemoteDesktopUdpCandidate>? = null,
     udpNatKind: String? = null,
     udpPortDelta: Int? = null,
@@ -358,6 +399,7 @@ internal fun buildHostDesktopStartPayload(
             ?.let { codecs -> put("preferredCodecs", JsonArray(codecs.map(::JsonPrimitive))) }
         put("controlEnabled", controlEnabled)
         audioEnabled?.let { put("audioEnabled", it) }
+        micEnabled?.let { put("micEnabled", it) }
         udpCandidates?.take(16)?.takeIf { it.isNotEmpty() }?.let { candidates ->
             put("udpCandidates", encodeUdpCandidatesJson(candidates))
         }
@@ -386,6 +428,7 @@ internal fun buildHostDesktopConfigurePayload(
     clientMaxFps: Int? = null,
     controlEnabled: Boolean? = null,
     audioEnabled: Boolean? = null,
+    micEnabled: Boolean? = null,
     requestKeyframe: Boolean? = null,
     udpCandidates: List<RemoteDesktopUdpCandidate>? = null,
     udpNatKind: String? = null,
@@ -407,6 +450,7 @@ internal fun buildHostDesktopConfigurePayload(
     clientMaxFps?.let { put("clientMaxFps", it.coerceIn(30, 120)) }
     controlEnabled?.let { put("controlEnabled", it) }
     audioEnabled?.let { put("audioEnabled", it) }
+    micEnabled?.let { put("micEnabled", it) }
     requestKeyframe?.let { put("requestKeyframe", it) }
     udpCandidates?.take(16)?.takeIf { it.isNotEmpty() }?.let { candidates ->
         put("udpCandidates", encodeUdpCandidatesJson(candidates))
@@ -432,6 +476,17 @@ internal fun buildHostDesktopStopPayload(
     put("protocolVersion", protocolVersion)
     requestId?.takeIf { it.isNotBlank() }?.let { put("requestId", it) }
     put("sessionId", sessionId)
+}
+
+internal fun buildHostDesktopMicFramePayload(
+    sessionId: String,
+    dataBase64: String,
+    protocolVersion: Int = PROTOCOL_VERSION,
+): JsonObject = buildJsonObject {
+    put("type", "host.desktop.mic.frame")
+    put("protocolVersion", protocolVersion)
+    put("sessionId", sessionId)
+    put("dataBase64", dataBase64)
 }
 
 internal fun buildHostDesktopFrameAckPayload(
@@ -522,6 +577,7 @@ internal fun parseHostDesktopStateMessage(obj: JsonObject): HostDesktopStateUi {
         enabled = policyObj?.bool("enabled", true) ?: true,
         allowInput = policyObj?.bool("allowInput", true) ?: true,
         mcpMode = policyObj?.str("mcpMode"),
+        forwardNotifications = policyObj?.bool("forwardNotifications", false) ?: false,
     )
 
     val permObj = obj["permissions"] as? JsonObject
@@ -595,6 +651,9 @@ internal fun parseHostDesktopStateMessage(obj: JsonObject): HostDesktopStateUi {
         activeCodec = obj.str("activeCodec"),
         controlEnabled = (obj["controlEnabled"] as? JsonPrimitive)?.booleanOrNull,
         audioEnabled = (obj["audioEnabled"] as? JsonPrimitive)?.booleanOrNull,
+        micSupported = (obj["micSupported"] as? JsonPrimitive)?.booleanOrNull,
+        micDeviceName = obj.str("micDeviceName"),
+        micEnabled = (obj["micEnabled"] as? JsonPrimitive)?.booleanOrNull,
         transportMode = obj.str("transportMode"),
         targetBitrateKbps = (obj["targetBitrateKbps"] as? JsonPrimitive)?.intOrNull,
         targetFps = (obj["targetFps"] as? JsonPrimitive)?.intOrNull,
@@ -924,6 +983,71 @@ internal fun decodeImaAdpcmPayload(
     return out
 }
 
+internal class ImaAdpcmMonoState(
+    var predictor: Int = 0,
+    var stepIndex: Int = 0,
+) {
+    fun reset() {
+        predictor = 0
+        stepIndex = 0
+    }
+}
+
+internal fun encodeImaAdpcmMonoPayload(
+    monoPcm16: ShortArray,
+    sampleFrames: Int = monoPcm16.size,
+    state: ImaAdpcmMonoState = ImaAdpcmMonoState(),
+): ByteArray {
+    require(sampleFrames in 1..monoPcm16.size) { "invalid_mono_pcm_samples" }
+    fun encodeSample(sample: Int): Int {
+        val step = IMA_ADPCM_STEP_TABLE[state.stepIndex]
+        var diff = sample - state.predictor
+        var sign = 0
+        if (diff < 0) {
+            sign = 8
+            diff = -diff
+        }
+        var code = 0
+        var vpdiff = step shr 3
+        if (diff >= step) {
+            code = code or 4
+            diff -= step
+            vpdiff += step
+        }
+        val halfStep = step shr 1
+        if (diff >= halfStep) {
+            code = code or 2
+            diff -= halfStep
+            vpdiff += halfStep
+        }
+        val quarterStep = step shr 2
+        if (diff >= quarterStep) {
+            code = code or 1
+            vpdiff += quarterStep
+        }
+        state.predictor = (if (sign != 0) state.predictor - vpdiff else state.predictor + vpdiff)
+            .coerceIn(-32768, 32767)
+        code = code or sign
+        state.stepIndex = (state.stepIndex + IMA_ADPCM_INDEX_TABLE[code]).coerceIn(0, 88)
+        return code and 0x0F
+    }
+
+    state.predictor = state.predictor.coerceIn(-32768, 32767)
+    state.stepIndex = state.stepIndex.coerceIn(0, 88)
+    val out = ByteArray(4 + (sampleFrames + 1) / 2)
+    ByteBuffer.wrap(out, 0, 2).order(ByteOrder.LITTLE_ENDIAN).putShort(state.predictor.toShort())
+    out[2] = state.stepIndex.toByte()
+    out[3] = 0
+    var i = 0
+    while (i < sampleFrames) {
+        val low = encodeSample(monoPcm16[i].toInt())
+        val high = if (i + 1 < sampleFrames) encodeSample(monoPcm16[i + 1].toInt()) else 0
+        out[4 + (i ushr 1)] = ((high shl 4) or low).toByte()
+        i += 2
+    }
+    return out
+}
+
 internal fun decodeAudioPacketPcm16(packet: RemoteDesktopAudioPacket): ShortArray =
     if (packet.codec == "adpcm_ima") {
         decodeImaAdpcmPayload(packet.data, packet.channels, packet.sampleFrames)
@@ -1103,6 +1227,42 @@ internal fun encodeOrbuMediaPackets(
         packets.add(pkt)
     }
     return packets
+}
+
+/**
+ * Builds a client -> Host `"ORBU"` `kind = 9` atomic encrypted microphone audio packet (`<= 1200B`):
+ * `header = "ORBU" + 0x09 + 0,0,0` (`AAD = header[0..8]`), `plaintext = tokenUtf8 + rawOrbaBytes`.
+ */
+internal fun encodeOrbuMicAudioPacket(
+    sessionKey: ByteArray,
+    tokenBytes: ByteArray,
+    orbaPayload: ByteArray,
+    nonce: ByteArray = Crypto.randomBytes(ORBU_NONCE_BYTES),
+): ByteArray {
+    require(nonce.size == ORBU_NONCE_BYTES) { "nonce must be 12 bytes" }
+    val totalLen = ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + tokenBytes.size + orbaPayload.size + ORBU_TAG_BYTES
+    require(orbaPayload.size > REMOTE_DESKTOP_AUDIO_HEADER_BYTES && totalLen <= ORBU_MAX_DATAGRAM_BYTES) {
+        "ORBU mic audio packet exceeds MTU budget ($totalLen)"
+    }
+    val aad = byteArrayOf(
+        'O'.code.toByte(),
+        'R'.code.toByte(),
+        'B'.code.toByte(),
+        'U'.code.toByte(),
+        ORBU_KIND_MIC_AUDIO.toByte(),
+        0,
+        0,
+        0,
+    )
+    val plaintext = ByteArray(tokenBytes.size + orbaPayload.size)
+    tokenBytes.copyInto(plaintext, 0)
+    orbaPayload.copyInto(plaintext, tokenBytes.size)
+    val sealed = Crypto.sealAead(sessionKey, nonce, aad, plaintext)
+    val out = ByteArray(ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + sealed.size)
+    aad.copyInto(out, 0)
+    nonce.copyInto(out, ORBU_CONTROL_HEADER_BYTES)
+    sealed.copyInto(out, ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES)
+    return out
 }
 
 internal fun encodeOrbuAudioPacket(
@@ -2727,6 +2887,15 @@ internal class RemoteDesktopUdpClient(
         return true
     }
 
+    fun sendMicAudioDatagram(orbaPayload: ByteArray): Boolean {
+        if (closed.get() || !signaledActive.get() || verifiedPeer == null) return false
+        val key = sessionKeyBytes ?: return false
+        val tok = tokenBytes ?: return false
+        val pktBytes = runCatching { encodeOrbuMicAudioPacket(key, tok, orbaPayload) }.getOrNull() ?: return false
+        dispatchControlDatagram(pktBytes)
+        return true
+    }
+
     fun canSendDirectControl(): Boolean =
         !closed.get() &&
             signaledActive.get() &&
@@ -3765,6 +3934,242 @@ internal class RemoteDesktopAudioPlayer {
     }
 }
 
+// ── Low-Latency 48kHz Mono IMA ADPCM Uplink Microphone Capturer ("电脑麦克风") ──
+
+internal interface RemoteDesktopMicBackend {
+    fun start(
+        onOrbaPacket: (ByteArray) -> Unit,
+        onLevelChanged: (Float) -> Unit,
+        onError: (String) -> Unit,
+    ): Boolean
+    fun setPausedForDictation(paused: Boolean)
+    fun stop()
+    fun close()
+}
+
+internal class RemoteDesktopMicCapturer : RemoteDesktopMicBackend {
+    private val lock = Any()
+    private val closed = AtomicBoolean(false)
+    private val desiredEnabled = AtomicBoolean(false)
+    private val pausedForDictation = AtomicBoolean(false)
+    private val generation = AtomicInteger(0)
+
+    private var workerThread: Thread? = null
+    private var packetCallback: ((ByteArray) -> Unit)? = null
+    private var levelCallback: ((Float) -> Unit)? = null
+    private var errorCallback: ((String) -> Unit)? = null
+
+    override fun start(
+        onOrbaPacket: (ByteArray) -> Unit,
+        onLevelChanged: (Float) -> Unit,
+        onError: (String) -> Unit,
+    ): Boolean {
+        if (closed.get()) return false
+        synchronized(lock) {
+            packetCallback = onOrbaPacket
+            levelCallback = onLevelChanged
+            errorCallback = onError
+            desiredEnabled.set(true)
+            if (pausedForDictation.get()) {
+                return true
+            }
+            return launchWorkerLocked()
+        }
+    }
+
+    override fun setPausedForDictation(paused: Boolean) {
+        if (closed.get()) return
+        val prev = pausedForDictation.getAndSet(paused)
+        if (prev == paused) return
+        synchronized(lock) {
+            if (paused) {
+                stopWorkerLocked()
+                levelCallback?.invoke(0f)
+            } else if (desiredEnabled.get()) {
+                launchWorkerLocked()
+            }
+        }
+    }
+
+    override fun stop() {
+        synchronized(lock) {
+            desiredEnabled.set(false)
+            stopWorkerLocked()
+            levelCallback?.invoke(0f)
+        }
+    }
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        stop()
+        synchronized(lock) {
+            packetCallback = null
+            levelCallback = null
+            errorCallback = null
+        }
+    }
+
+    private fun stopWorkerLocked() {
+        generation.incrementAndGet()
+        val prev = workerThread
+        workerThread = null
+        prev?.interrupt()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openBestAudioRecord(): Pair<AudioRecord, Int>? {
+        val candidateRates = intArrayOf(48_000, 24_000, 16_000)
+        val candidateSources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.MIC,
+        )
+        for (source in candidateSources) {
+            for (rate in candidateRates) {
+                val minBuf = AudioRecord.getMinBufferSize(
+                    rate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                )
+                if (minBuf <= 0) continue
+                val frameBytes = (rate / 50) * 2 // 20ms mono PCM16
+                val bufBytes = maxOf(minBuf * 2, frameBytes * 4)
+                val rec = runCatching {
+                    AudioRecord(
+                        source,
+                        rate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        bufBytes,
+                    )
+                }.getOrNull() ?: continue
+                if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    return rec to rate
+                }
+                runCatching { rec.release() }
+            }
+        }
+        return null
+    }
+
+    private fun launchWorkerLocked(): Boolean {
+        stopWorkerLocked()
+        val opened = openBestAudioRecord() ?: return false
+        val (record, sampleRate) = opened
+        val activeGen = generation.incrementAndGet()
+        val onPacket = packetCallback
+        val onLevel = levelCallback
+        val onErr = errorCallback
+
+        val started = runCatching {
+            record.startRecording()
+            record.recordingState == AudioRecord.RECORDSTATE_RECORDING
+        }.getOrDefault(false)
+        if (!started) {
+            runCatching { record.release() }
+            return false
+        }
+
+        val thread = Thread(
+            {
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+                val sessionId = record.audioSessionId
+                val aec = runCatching {
+                    if (AcousticEchoCanceler.isAvailable()) {
+                        AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
+                    } else null
+                }.getOrNull()
+                val ns = runCatching {
+                    if (NoiseSuppressor.isAvailable()) {
+                        NoiseSuppressor.create(sessionId)?.apply { enabled = true }
+                    } else null
+                }.getOrNull()
+                val agc = runCatching {
+                    if (AutomaticGainControl.isAvailable()) {
+                        AutomaticGainControl.create(sessionId)?.apply { enabled = true }
+                    } else null
+                }.getOrNull()
+
+                val frameSamples = sampleRate / 50 // exact 20ms (960 @ 48kHz, 480 @ 24kHz, 320 @ 16kHz)
+                val pcmBuf = ShortArray(frameSamples)
+                val adpcmState = ImaAdpcmMonoState()
+                var seq = 0
+                val t0Ns = System.nanoTime()
+                var lastLevelNotifyNs = 0L
+                var lastReportedLevel = 0f
+
+                try {
+                    while (!closed.get() && desiredEnabled.get() && !pausedForDictation.get() && generation.get() == activeGen) {
+                        var filled = 0
+                        var readFailed = false
+                        while (filled < frameSamples) {
+                            if (generation.get() != activeGen || Thread.currentThread().isInterrupted) {
+                                readFailed = true
+                                break
+                            }
+                            val n = record.read(pcmBuf, filled, frameSamples - filled)
+                            if (n <= 0) {
+                                readFailed = true
+                                break
+                            }
+                            filled += n
+                        }
+                        if (readFailed) break
+
+                        var peakAbs = 0
+                        for (i in 0 until frameSamples) {
+                            val s = abs(pcmBuf[i].toInt())
+                            if (s > peakAbs) peakAbs = s
+                        }
+                        val nowNs = System.nanoTime()
+                        if (nowNs - lastLevelNotifyNs >= 65_000_000L) {
+                            val norm = (peakAbs / 18_000f).coerceIn(0f, 1f)
+                            if (abs(norm - lastReportedLevel) >= 0.025f || (norm == 0f && lastReportedLevel != 0f)) {
+                                lastReportedLevel = norm
+                                lastLevelNotifyNs = nowNs
+                                onLevel?.invoke(norm)
+                            }
+                        }
+
+                        val adpcmBytes = encodeImaAdpcmMonoPayload(pcmBuf, frameSamples, adpcmState)
+                        val elapsedMs = ((nowNs - t0Ns) / 1_000_000L).coerceAtLeast(0L)
+                        val orbaBytes = encodeRemoteDesktopAudioPacket(
+                            RemoteDesktopAudioPacket(
+                                codec = "adpcm_ima",
+                                channels = 1,
+                                sampleRate = sampleRate,
+                                sampleFrames = frameSamples,
+                                seq = seq and 0xFFFF,
+                                timestampMs = elapsedMs,
+                                data = adpcmBytes,
+                            ),
+                        )
+                        seq = (seq + 1) and 0xFFFF
+                        onPacket?.invoke(orbaBytes)
+                    }
+                } catch (_: InterruptedException) {
+                    // Normal shutdown
+                } catch (e: Throwable) {
+                    if (!closed.get() && desiredEnabled.get() && generation.get() == activeGen) {
+                        onErr?.invoke(e.message ?: "mic_capture_failed")
+                    }
+                } finally {
+                    runCatching { aec?.release() }
+                    runCatching { ns?.release() }
+                    runCatching { agc?.release() }
+                    runCatching { record.stop() }
+                    runCatching { record.release() }
+                }
+            },
+            "orbis-remote-desktop-mic",
+        ).apply {
+            isDaemon = true
+        }
+        workerThread = thread
+        thread.start()
+        return true
+    }
+}
+
 // ── Viewport Geometry, Coordinate Mapping & Input Assembly ──
 
 internal data class DesktopFitRect(
@@ -4338,6 +4743,8 @@ internal data class RemoteDesktopUiState(
     val controlEnabled: Boolean = true,
     val userRequestedViewOnly: Boolean = false,
     val audioEnabled: Boolean = true,
+    val micEnabled: Boolean = false,
+    val micLevel: Float = 0f,
     val dragLocked: Boolean = false,
     val pointerMode: RemoteDesktopPointerMode = RemoteDesktopPointerMode.Trackpad,
     val stickyModifiers: Set<RemoteDesktopModifier> = emptySet(),
@@ -4362,6 +4769,7 @@ internal data class RemoteDesktopUiState(
     val stageTargetWindowId: String? = null,
     val stageSwitchingTarget: StageSwitchingTargetUi? = null,
     val stageSwitchingOverlayVisible: Boolean = false,
+    val stageLayoutSettling: Boolean = false,
     val stageLauncher: StageLauncherStateUi = StageLauncherStateUi(),
     val stageMenu: StageMenuStateUi = StageMenuStateUi(),
     val stagePrivacyCover: Boolean = false,
@@ -4469,6 +4877,44 @@ internal data class RemoteDesktopUiState(
 
     val isUdpTransport: Boolean
         get() = udpMediaActive || hostState?.transportMode == "udp_p2p"
+
+    val isMicSupported: Boolean
+        get() = hostState?.micSupported == true
+
+    val micDeviceName: String?
+        get() = hostState?.micDeviceName?.takeIf { it.isNotBlank() }
+
+    val desktopNotificationsEnabled: Boolean
+        get() = hostState?.policy?.forwardNotifications == true
+}
+
+internal fun parseHostDesktopNotificationMessage(obj: JsonObject): HostDesktopNotificationEvent? {
+    fun JsonObject.str(key: String): String? =
+        (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+    val type = obj.str("type") ?: "host.desktop.notification"
+    if (type != "host.desktop.notification") return null
+    val notificationId = obj.str("notificationId")
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() && it.length <= 256 }
+        ?: return null
+    val title = obj.str("title")?.take(512).orEmpty()
+    val subtitle = obj.str("subtitle")?.take(512)?.takeIf { it.isNotBlank() }
+    val body = obj.str("body")?.take(4_096)?.takeIf { it.isNotBlank() }
+    val appName = obj.str("appName")?.take(256)?.takeIf { it.isNotBlank() }
+    if (title.isBlank() && subtitle == null && body == null && appName == null) return null
+    val createdAt = (obj["createdAt"] as? JsonPrimitive)?.longOrNull
+        ?: (obj["createdAt"] as? JsonPrimitive)?.doubleOrNull?.toLong()
+        ?: 0L
+    return HostDesktopNotificationEvent(
+        notificationId = notificationId,
+        appName = appName,
+        bundleId = obj.str("bundleId")?.take(256)?.takeIf { it.isNotBlank() },
+        appId = obj.str("appId")?.take(256)?.takeIf { it.isNotBlank() },
+        title = title,
+        subtitle = subtitle,
+        body = body,
+        createdAt = createdAt.coerceAtLeast(0L),
+    )
 }
 
 internal class RemoteDesktopStatsTracker(
@@ -4711,6 +5157,8 @@ internal class RemoteDesktopController(
     private val callbackDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val onRequestFeatureRenegotiation: () -> Unit = {},
+    private val micBackend: RemoteDesktopMicBackend = RemoteDesktopMicCapturer(),
+    private val onDesktopNotification: ((HostDesktopNotificationEvent) -> Unit)? = null,
 ) {
     private class ActiveDesktopFileUpload(
         val requestId: String,
@@ -4742,11 +5190,19 @@ internal class RemoteDesktopController(
         val deltaY: Double?,
     )
 
+    private data class PendingTouchMove(
+        val displayId: String?,
+        val touches: List<RemoteDesktopTouchPoint>,
+    )
+
     private val lock = Any()
     private val moveLock = Any()
     private var pendingMove: PendingMouseMove? = null
     private var moveFlushJob: Job? = null
     private var lastMoveSentMs: Long = -1_000L
+    private var pendingTouchMove: PendingTouchMove? = null
+    private var touchMoveFlushJob: Job? = null
+    private var lastTouchMoveSentMs: Long = -1_000L
 
     @Volatile var localCursorNormX: Float = 500f
         private set
@@ -4764,6 +5220,7 @@ internal class RemoteDesktopController(
 
     private val pendingClipboardReads = java.util.concurrent.ConcurrentHashMap<String, (Result<String>) -> Unit>()
     private val pendingClipboardWrites = java.util.concurrent.ConcurrentHashMap<String, (Result<Unit>) -> Unit>()
+    private var copySyncReadJob: Job? = null
     private val trackedRequestIds = java.util.Collections.synchronizedSet(HashSet<String>())
 
     @Volatile private var screenOpen = false
@@ -4778,17 +5235,166 @@ internal class RemoteDesktopController(
     @Volatile private var featureRetryCount: Int = 0
     private var featureRetryJob: Job? = null
     @Volatile private var stageViewportPoints: RemoteDesktopStageViewport? = null
+    @Volatile private var lastSentStageViewport: RemoteDesktopStageViewport? = null
+    @Volatile private var stagePendingViewportPrevShownArea: RemoteDesktopStageRect? = null
     private var stageViewportDebounceJob: Job? = null
     private var stageSwitchingTimeoutJob: Job? = null
     private var stageSwitchingOverlayDelayJob: Job? = null
+    private var stageSwitchingRevealJob: Job? = null
+    private var stageSwitchingPostConfirmJob: Job? = null
+    private var stageLayoutSettleTimeoutJob: Job? = null
+    private var stageLayoutSettleRevealJob: Job? = null
     private var latestStageWindowActionReqId: String? = null
     @Volatile private var pendingStageModeReqId: String? = null
     @Volatile private var pendingStageModeDeadlineMs: Long = 0L
+    @Volatile private var pendingMicReqId: String? = null
+    @Volatile private var pendingMicDeadlineMs: Long = 0L
     @Volatile private var stageSwitchConfirmedForFrame = false
     @Volatile private var userPickedPointerMode = false
     @Volatile private var userPickedStageMode = false
     private val stageIconBase64Cache = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val stageKnownIconAppIds = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
+
+    private fun stageFrameMatchesExpectedGeometry(
+        videoW: Int,
+        videoH: Int,
+        shownArea: RemoteDesktopStageRect?,
+    ): Boolean {
+        if (videoW <= 0 || videoH <= 0) return false
+        val staleArea = stagePendingViewportPrevShownArea
+        val usableArea = if (shownArea != null && shownArea.width > 0 && shownArea.height > 0 && shownArea != staleArea) {
+            shownArea
+        } else {
+            null
+        }
+        val vp = stageViewportPoints
+        val targetAspect = when {
+            usableArea != null -> usableArea.width.toDouble() / usableArea.height.toDouble()
+            vp != null && vp.width > 0.0 && vp.height > 0.0 -> vp.width / vp.height
+            else -> return true
+        }
+        val frameAspect = videoW.toDouble() / videoH.toDouble()
+        return kotlin.math.abs(frameAspect - targetAspect) / targetAspect <= 0.14
+    }
+
+    private fun clearStageSwitchingJobsAndState() {
+        stageSwitchingTimeoutJob?.cancel()
+        stageSwitchingTimeoutJob = null
+        stageSwitchingOverlayDelayJob?.cancel()
+        stageSwitchingOverlayDelayJob = null
+        stageSwitchingRevealJob?.cancel()
+        stageSwitchingRevealJob = null
+        stageSwitchingPostConfirmJob?.cancel()
+        stageSwitchingPostConfirmJob = null
+        stageSwitchConfirmedForFrame = false
+        mutableUi.update { current ->
+            if (current.stageSwitchingTarget != null || current.stageSwitchingOverlayVisible) {
+                current.copy(stageSwitchingTarget = null, stageSwitchingOverlayVisible = false)
+            } else {
+                current
+            }
+        }
+    }
+
+    private fun clearStageLayoutSettling() {
+        stageLayoutSettleTimeoutJob?.cancel()
+        stageLayoutSettleTimeoutJob = null
+        stageLayoutSettleRevealJob?.cancel()
+        stageLayoutSettleRevealJob = null
+        stagePendingViewportPrevShownArea = null
+        mutableUi.update { current ->
+            if (current.stageLayoutSettling) current.copy(stageLayoutSettling = false) else current
+        }
+    }
+
+    private fun beginStageLayoutSettling(
+        prevShownArea: RemoteDesktopStageRect?,
+        timeoutMs: Long = 850L,
+    ) {
+        stageLayoutSettleTimeoutJob?.cancel()
+        stageLayoutSettleRevealJob?.cancel()
+        stageLayoutSettleRevealJob = null
+        stagePendingViewportPrevShownArea = prevShownArea
+        mutableUi.update { current ->
+            if (!current.stageLayoutSettling) current.copy(stageLayoutSettling = true) else current
+        }
+        stageLayoutSettleTimeoutJob = scope.launch {
+            delay(timeoutMs)
+            clearStageLayoutSettling()
+        }
+    }
+
+    private fun markStageSwitchConfirmed() {
+        stageSwitchConfirmedForFrame = true
+        if (stageSwitchingPostConfirmJob == null) {
+            stageSwitchingPostConfirmJob = scope.launch {
+                delay(550L)
+                stageSwitchingPostConfirmJob = null
+                clearStageSwitchingJobsAndState()
+            }
+        }
+        tryScheduleStageRevealOnMatchingFrame()
+    }
+
+    private fun tryScheduleStageRevealOnMatchingFrame() {
+        val live = mutableUi.value
+        val shownArea = live.hostState?.stage?.shownArea
+        if (stagePendingViewportPrevShownArea != null && shownArea != null && shownArea != stagePendingViewportPrevShownArea) {
+            stagePendingViewportPrevShownArea = null
+        }
+        if (
+            live.stageLayoutSettling &&
+            live.hostState?.stage?.mode == RemoteDesktopStageMode.Stage &&
+            stageFrameMatchesExpectedGeometry(live.videoWidth, live.videoHeight, shownArea) &&
+            stageLayoutSettleRevealJob == null
+        ) {
+            stageLayoutSettleRevealJob = scope.launch {
+                delay(80L)
+                stageLayoutSettleRevealJob = null
+                clearStageLayoutSettling()
+            }
+        }
+        if (
+            stageSwitchConfirmedForFrame &&
+            live.stageSwitchingTarget != null &&
+            stageFrameMatchesExpectedGeometry(live.videoWidth, live.videoHeight, shownArea) &&
+            stageSwitchingRevealJob == null
+        ) {
+            stageSwitchingRevealJob = scope.launch {
+                delay(90L)
+                stageSwitchingRevealJob = null
+                clearStageSwitchingJobsAndState()
+            }
+        }
+    }
+
+    @Volatile private var notificationsFeatureNegotiated: Boolean = false
+
+    fun setNotificationsFeatureNegotiated(negotiated: Boolean) {
+        notificationsFeatureNegotiated = negotiated
+    }
+
+    fun setDesktopNotificationsEnabled(enabled: Boolean): Boolean {
+        if (!isReady() || !notificationsFeatureNegotiated) return false
+        mutableUi.update { current ->
+            val baseState = current.hostState ?: HostDesktopStateUi()
+            current.copy(
+                hostState = baseState.copy(
+                    policy = baseState.policy.copy(forwardNotifications = enabled),
+                ),
+            )
+        }
+        val reqId = connectionRequestId()
+        trackedRequestIds.add(reqId)
+        sendControlOffMainThread(
+            payload = buildHostDesktopNotificationsSetPayload(
+                enabled = enabled,
+                requestId = reqId,
+            ),
+            coalescableKey = "desktop_notifications_set",
+        )
+        return true
+    }
 
     fun setStageFeatureNegotiated(negotiated: Boolean) {
         var upgradeSid: String? = null
@@ -4828,10 +5434,12 @@ internal class RemoteDesktopController(
         }
         val sid = upgradeSid
         if (sid != null && isReady()) {
+            beginStageLayoutSettling(mutableUi.value.hostState?.stage?.shownArea, timeoutMs = 1_100L)
             val reqId = connectionRequestId()
             pendingStageModeReqId = reqId
             pendingStageModeDeadlineMs = clockMs() + 6_000L
             trackedRequestIds.add(reqId)
+            lastSentStageViewport = stageViewportPoints
             sendControlOffMainThread(
                 buildHostDesktopConfigurePayload(
                     sessionId = sid,
@@ -4858,12 +5466,39 @@ internal class RemoteDesktopController(
         val cur = mutableUi.value
         val sid = cur.sessionId ?: return
         if (!cur.isStageModeActive || startDispatchedSessionId != sid || !isReady()) return
+        val prevSent = lastSentStageViewport
+        if (next.isEquivalentTo(prevSent)) return
         stageViewportDebounceJob?.cancel()
+        if (prevSent == null) {
+            if (cur.videoWidth > 0 && !stageFrameMatchesExpectedGeometry(cur.videoWidth, cur.videoHeight, null)) {
+                beginStageLayoutSettling(cur.hostState?.stage?.shownArea, timeoutMs = 950L)
+            }
+            lastSentStageViewport = next
+            val reqId = connectionRequestId()
+            trackedRequestIds.add(reqId)
+            sendControlOffMainThread(
+                buildHostDesktopConfigurePayload(
+                    sessionId = sid,
+                    requestId = reqId,
+                    stageMode = RemoteDesktopStageMode.Stage,
+                    viewportPoints = next,
+                    requestKeyframe = true,
+                ),
+            )
+            return
+        }
+        val prevAspect = (prevSent.width / prevSent.height).coerceAtLeast(0.01)
+        val nextAspect = next.width / next.height
+        if (kotlin.math.abs(nextAspect - prevAspect) / prevAspect > 0.05) {
+            beginStageLayoutSettling(cur.hostState?.stage?.shownArea, timeoutMs = 950L)
+        }
         stageViewportDebounceJob = scope.launch {
-            delay(150L)
+            delay(120L)
             val live = mutableUi.value
             val latestViewport = stageViewportPoints ?: return@launch
             if (live.sessionId != sid || !live.isStageModeActive || startDispatchedSessionId != sid || !isReady()) return@launch
+            if (latestViewport.isEquivalentTo(lastSentStageViewport)) return@launch
+            lastSentStageViewport = latestViewport
             val reqId = connectionRequestId()
             trackedRequestIds.add(reqId)
             sendControlOffMainThread(
@@ -4872,6 +5507,7 @@ internal class RemoteDesktopController(
                     requestId = reqId,
                     stageMode = RemoteDesktopStageMode.Stage,
                     viewportPoints = latestViewport,
+                    requestKeyframe = true,
                 ),
             )
         }
@@ -4881,11 +5517,12 @@ internal class RemoteDesktopController(
         val cur = mutableUi.value
         if (!cur.isStageSupported && mode == RemoteDesktopStageMode.Stage) return
         userPickedStageMode = true
-        stageSwitchingTimeoutJob?.cancel()
-        stageSwitchingTimeoutJob = null
-        stageSwitchingOverlayDelayJob?.cancel()
-        stageSwitchingOverlayDelayJob = null
-        stageSwitchConfirmedForFrame = false
+        clearStageSwitchingJobsAndState()
+        if (mode == RemoteDesktopStageMode.Stage) {
+            beginStageLayoutSettling(cur.hostState?.stage?.shownArea, timeoutMs = 1_100L)
+        } else {
+            clearStageLayoutSettling()
+        }
         mutableUi.update { current ->
             current.copy(
                 stageMode = mode,
@@ -4906,6 +5543,9 @@ internal class RemoteDesktopController(
             pendingStageModeReqId = reqId
             pendingStageModeDeadlineMs = clockMs() + 6_000L
             trackedRequestIds.add(reqId)
+            if (mode == RemoteDesktopStageMode.Stage) {
+                lastSentStageViewport = stageViewportPoints
+            }
             sendControlOffMainThread(
                 buildHostDesktopConfigurePayload(
                     sessionId = sid,
@@ -4918,10 +5558,22 @@ internal class RemoteDesktopController(
         }
     }
 
+    @Volatile private var lastStageLauncherFullReqMs: Long = 0L
+
     fun requestStageLauncher(query: String? = null, includeThumbnails: Boolean = true) {
         val cur = mutableUi.value
         val sid = cur.sessionId ?: return
         if (!cur.stageNegotiated || !isReady()) return
+        val now = clockMs()
+        if (query.isNullOrBlank() && includeThumbnails) {
+            if (cur.stageLauncher.loading && (now - lastStageLauncherFullReqMs) < 900L) {
+                return
+            }
+            if ((now - lastStageLauncherFullReqMs) < 360L && cur.stageLauncher.updatedAtMs > 0L) {
+                return
+            }
+            lastStageLauncherFullReqMs = now
+        }
         val reqId = connectionRequestId()
         trackedRequestIds.add(reqId)
         val knownIds = synchronized(stageKnownIconAppIds) { stageKnownIconAppIds.toList() }
@@ -5025,6 +5677,10 @@ internal class RemoteDesktopController(
             stageSwitchConfirmedForFrame = false
             stageSwitchingTimeoutJob?.cancel()
             stageSwitchingOverlayDelayJob?.cancel()
+            stageSwitchingRevealJob?.cancel()
+            stageSwitchingRevealJob = null
+            stageSwitchingPostConfirmJob?.cancel()
+            stageSwitchingPostConfirmJob = null
             mutableUi.update { current ->
                 current.copy(
                     stageTargetWindowId = windowId ?: current.stageTargetWindowId,
@@ -5050,14 +5706,7 @@ internal class RemoteDesktopController(
             val switchTimeoutMs = if (action == StageWindowActionKind.OpenApp) 22_000L else 4_500L
             stageSwitchingTimeoutJob = scope.launch {
                 delay(switchTimeoutMs)
-                stageSwitchConfirmedForFrame = false
-                mutableUi.update {
-                    if (it.stageSwitchingTarget != null) {
-                        it.copy(stageSwitchingTarget = null, stageSwitchingOverlayVisible = false)
-                    } else {
-                        it
-                    }
-                }
+                clearStageSwitchingJobsAndState()
             }
         }
         val sent = sendControlOffMainThread(
@@ -5076,12 +5725,7 @@ internal class RemoteDesktopController(
         if (!sent) {
             trackedRequestIds.remove(reqId)
             if (triggersSwitchOverlay) {
-                stageSwitchingTimeoutJob?.cancel()
-                stageSwitchingTimeoutJob = null
-                stageSwitchingOverlayDelayJob?.cancel()
-                stageSwitchingOverlayDelayJob = null
-                stageSwitchConfirmedForFrame = false
-                mutableUi.update { it.copy(stageSwitchingTarget = null, stageSwitchingOverlayVisible = false) }
+                clearStageSwitchingJobsAndState()
             }
         }
     }
@@ -5090,21 +5734,27 @@ internal class RemoteDesktopController(
         val cur = mutableUi.value
         val sid = cur.sessionId ?: return
         if (!cur.controlEnabled || !isReady()) return
-        if (text.isEmpty() && backspacesBefore <= 0) return
+        val safeBackspaces = backspacesBefore.coerceIn(0, 4096)
+        if (text.isEmpty() && safeBackspaces <= 0) return
         if (cur.isStageModeActive) {
+            if (cur.stickyModifiers.isNotEmpty()) {
+                clearStickyModifiers()
+            }
             val reqId = connectionRequestId()
             trackedRequestIds.add(reqId)
-            sendControlOffMainThread(
-                buildHostDesktopStageTextCommitPayload(
+            dispatchRealtimeControl(
+                payload = buildHostDesktopStageTextCommitPayload(
                     sessionId = sid,
                     text = text,
-                    backspacesBefore = backspacesBefore.takeIf { it > 0 },
+                    backspacesBefore = safeBackspaces.takeIf { it > 0 },
                     requestId = reqId,
                 ),
+                reliable = true,
+                coalescableKey = null,
             )
         } else {
-            if (backspacesBefore > 0) {
-                sendRepeatedKeyPress("Backspace", backspacesBefore)
+            if (safeBackspaces > 0) {
+                sendRepeatedKeyPress("Backspace", safeBackspaces)
             }
             if (text.isNotEmpty()) {
                 handleDirectKeyboardText(text)
@@ -5175,24 +5825,34 @@ internal class RemoteDesktopController(
     private val controlTxClosed = AtomicBoolean(false)
     private val coalescedControlPayloads = java.util.concurrent.ConcurrentHashMap<String, JsonObject>()
     private val coalescedDrainScheduled = AtomicBoolean(false)
+    @Volatile private var controlTxThread: Thread? = null
     private val controlTxExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "orbis-rdp-ctl-tx").apply {
             isDaemon = true
             priority = Thread.MAX_PRIORITY
+            controlTxThread = this
         }
     }
 
-    private fun isOnAndroidMainThread(): Boolean =
-        runCatching { android.os.Looper.getMainLooper()?.thread === Thread.currentThread() }.getOrDefault(false)
+    private fun hasAndroidMainLooper(): Boolean =
+        runCatching { android.os.Looper.getMainLooper() != null }.getOrDefault(false)
+
+    private val coalescedControlPriorityKeys = arrayOf("mouse_move", "touch_move", "frame_ack")
 
     private fun drainCoalescedControlsOnTxThread() {
         coalescedDrainScheduled.set(false)
         if (controlTxClosed.get()) return
-        coalescedControlPayloads.remove("mouse_move")?.let { movePayload ->
-            if (isReady()) runCatching { sendControl(movePayload) }
+        for (key in coalescedControlPriorityKeys) {
+            coalescedControlPayloads.remove(key)?.let { payload ->
+                if (isReady()) runCatching { sendControl(payload) }
+            }
         }
-        coalescedControlPayloads.remove("frame_ack")?.let { ackPayload ->
-            if (isReady()) runCatching { sendControl(ackPayload) }
+        if (coalescedControlPayloads.isNotEmpty()) {
+            for (key in coalescedControlPayloads.keys.toList()) {
+                coalescedControlPayloads.remove(key)?.let { payload ->
+                    if (isReady()) runCatching { sendControl(payload) }
+                }
+            }
         }
         if (coalescedControlPayloads.isNotEmpty() && coalescedDrainScheduled.compareAndSet(false, true)) {
             runCatching { controlTxExecutor.execute(::drainCoalescedControlsOnTxThread) }
@@ -5205,7 +5865,7 @@ internal class RemoteDesktopController(
         coalescableKey: String? = null,
         allowAfterStop: Boolean = false,
     ): Boolean {
-        if (!isOnAndroidMainThread()) {
+        if (!hasAndroidMainLooper() || Thread.currentThread() === controlTxThread) {
             return sendControl(payload)
         }
         if (!allowAfterStop && !isReady()) return false
@@ -5228,6 +5888,9 @@ internal class RemoteDesktopController(
                 if (controlTxClosed.get() && !allowAfterStop) return@execute
                 coalescedControlPayloads.remove("mouse_move")?.let { movePayload ->
                     if (isReady()) runCatching { sendControl(movePayload) }
+                }
+                coalescedControlPayloads.remove("touch_move")?.let { touchMovePayload ->
+                    if (isReady()) runCatching { sendControl(touchMovePayload) }
                 }
                 runCatching { sendControl(payload) }
             }
@@ -5276,19 +5939,8 @@ internal class RemoteDesktopController(
     private val decoder = RemoteDesktopDecoder(
         onFrameAck = { sid, seq, decodeMs, reqKeyframe, actuallyDecoded ->
             if (actuallyDecoded) {
-                if (stageSwitchConfirmedForFrame && mutableUi.value.stageSwitchingTarget != null) {
-                    stageSwitchConfirmedForFrame = false
-                    stageSwitchingTimeoutJob?.cancel()
-                    stageSwitchingTimeoutJob = null
-                    stageSwitchingOverlayDelayJob?.cancel()
-                    stageSwitchingOverlayDelayJob = null
-                    mutableUi.update { current ->
-                        if (current.sessionId == sid && current.stageSwitchingTarget != null) {
-                            current.copy(stageSwitchingTarget = null, stageSwitchingOverlayVisible = false)
-                        } else {
-                            current
-                        }
-                    }
+                if (mutableUi.value.sessionId == sid) {
+                    tryScheduleStageRevealOnMatchingFrame()
                 }
                 statsTracker.recordFrame()?.let { measuredFps ->
                     mutableUi.update { current ->
@@ -5316,6 +5968,7 @@ internal class RemoteDesktopController(
                     error = null,
                 )
             }
+            tryScheduleStageRevealOnMatchingFrame()
         },
         onJpegFrame = { bmp ->
             mutableJpegFrame.value = bmp
@@ -5366,6 +6019,7 @@ internal class RemoteDesktopController(
     }
 
     fun onConnectionReset() {
+        notificationsFeatureNegotiated = false
         needsFreshSurfaceOnNextStart = true
         stopSession(sendStop = false, preservePreferences = true, clearDecoderSurface = true)
     }
@@ -5630,6 +6284,7 @@ internal class RemoteDesktopController(
             pendingStateReadSentAtMs[stateReqId] = SystemClock.elapsedRealtime()
             sendControl(buildHostDesktopStateReadPayload(requestId = stateReqId))
             startDispatchedSessionId = sessionId
+            lastSentStageViewport = effectiveStageViewport
             val sent = sendControl(
                 buildHostDesktopStartPayload(
                     sessionId = sessionId,
@@ -5686,11 +6341,14 @@ internal class RemoteDesktopController(
         featureRetryJob = null
         stageViewportDebounceJob?.cancel()
         stageViewportDebounceJob = null
-        stageSwitchingTimeoutJob?.cancel()
-        stageSwitchingTimeoutJob = null
+        clearStageSwitchingJobsAndState()
+        clearStageLayoutSettling()
+        lastSentStageViewport = null
         pendingStageModeReqId = null
         pendingStageModeDeadlineMs = 0L
-        stageSwitchConfirmedForFrame = false
+        pendingMicReqId = null
+        pendingMicDeadlineMs = 0L
+        micBackend.stop()
         val prevSessionId: String?
         synchronized(lock) {
             if (!preservePreferences) {
@@ -5735,6 +6393,8 @@ internal class RemoteDesktopController(
         decoder.resetForSession(null, clearSurface = clearDecoderSurface || (sendStop && preservePreferences))
         mutableCursor.value = null
         mutableJpegFrame.value = null
+        copySyncReadJob?.cancel()
+        copySyncReadJob = null
         pendingClipboardReads.clear()
         pendingClipboardWrites.clear()
         trackedRequestIds.clear()
@@ -5762,6 +6422,11 @@ internal class RemoteDesktopController(
             if (current.dragLocked) {
                 setDragLocked(false)
             }
+            if (current.micEnabled) {
+                micBackend.stop()
+                pendingMicReqId = null
+                pendingMicDeadlineMs = 0L
+            }
             resetPendingMoveInternal(resetActivity = false)
             cancelFileInput(sendCancel = isReady())
         }
@@ -5769,6 +6434,8 @@ internal class RemoteDesktopController(
             it.copy(
                 controlEnabled = enabled,
                 userRequestedViewOnly = userRequestedViewOnly,
+                micEnabled = if (enabled) it.micEnabled else false,
+                micLevel = if (enabled) it.micLevel else 0f,
                 dragLocked = if (enabled) it.dragLocked else false,
                 stickyModifiers = if (enabled) it.stickyModifiers else emptySet(),
                 lockedModifiers = if (enabled) it.lockedModifiers else emptySet(),
@@ -5779,11 +6446,13 @@ internal class RemoteDesktopController(
         if (sid != null && startDispatchedSessionId == sid && isReady()) {
             val reqId = connectionRequestId()
             trackedRequestIds.add(reqId)
+            val sendMicOff = !enabled && current.micEnabled && (current.stageNegotiated || current.hostState?.micSupported != null)
             sendControlOffMainThread(
                 buildHostDesktopConfigurePayload(
                     sessionId = sid,
                     requestId = reqId,
                     controlEnabled = enabled,
+                    micEnabled = if (sendMicOff) false else null,
                 ),
             )
         }
@@ -5912,8 +6581,93 @@ internal class RemoteDesktopController(
         setAudioEnabled(!mutableUi.value.audioEnabled)
     }
 
+    private fun forwardCapturedMicPacket(orbaBytes: ByteArray) {
+        val current = mutableUi.value
+        val sid = current.sessionId ?: return
+        if (!current.micEnabled || !current.controlEnabled) return
+        if (udpClient?.sendMicAudioDatagram(orbaBytes) == true) {
+            return
+        }
+        if (!isReady() || startDispatchedSessionId != sid) return
+        val b64 = java.util.Base64.getEncoder().encodeToString(orbaBytes)
+        sendControlOffMainThread(
+            payload = buildHostDesktopMicFramePayload(sessionId = sid, dataBase64 = b64),
+            coalescableKey = "mic_frame",
+        )
+    }
+
+    fun setMicEnabled(enabled: Boolean): Boolean {
+        val current = mutableUi.value
+        if (current.micEnabled == enabled) return true
+        if (enabled) {
+            if (!current.controlEnabled || current.hostState?.policy?.allowInput == false) {
+                val msg = L10n.tr("仅查看模式下无法开启电脑麦克风")
+                mutableUi.update { it.copy(stageNotice = msg, clipboardNotice = msg) }
+                return false
+            }
+            if (current.hostState != null && current.hostState.micSupported == false) {
+                if (isReady()) {
+                    val reqId = connectionRequestId()
+                    trackedRequestIds.add(reqId)
+                    sendControlOffMainThread(buildHostDesktopStateReadPayload(requestId = reqId))
+                }
+                val msg = L10n.tr("正在重新检测电脑端内置虚拟麦克风…")
+                mutableUi.update { it.copy(stageNotice = msg, clipboardNotice = msg) }
+                return false
+            }
+            mutableUi.update { it.copy(micEnabled = true, micLevel = 0f) }
+            val started = micBackend.start(
+                onOrbaPacket = ::forwardCapturedMicPacket,
+                onLevelChanged = { lvl ->
+                    mutableUi.update { ui ->
+                        if (!ui.micEnabled) {
+                            if (ui.micLevel == 0f) ui else ui.copy(micLevel = 0f)
+                        } else {
+                            ui.copy(micLevel = lvl)
+                        }
+                    }
+                },
+                onError = { _ ->
+                    micBackend.stop()
+                    val errText = L10n.tr("手机麦克风采集异常，已自动关闭")
+                    mutableUi.update {
+                        it.copy(micEnabled = false, micLevel = 0f, stageNotice = errText, clipboardNotice = errText)
+                    }
+                },
+            )
+            if (!started) {
+                val msg = L10n.tr("无法启动手机麦克风，请检查录音权限")
+                mutableUi.update { it.copy(micEnabled = false, micLevel = 0f, stageNotice = msg, clipboardNotice = msg) }
+                return false
+            }
+        } else {
+            micBackend.stop()
+            mutableUi.update { it.copy(micEnabled = false, micLevel = 0f) }
+        }
+        val sid = current.sessionId
+        val supportsMicWire = current.stageNegotiated || current.hostState?.micSupported != null
+        if (sid != null && startDispatchedSessionId == sid && isReady() && supportsMicWire) {
+            val reqId = connectionRequestId()
+            pendingMicReqId = reqId
+            pendingMicDeadlineMs = clockMs() + 4_000L
+            trackedRequestIds.add(reqId)
+            sendControlOffMainThread(
+                buildHostDesktopConfigurePayload(
+                    sessionId = sid,
+                    requestId = reqId,
+                    micEnabled = enabled,
+                ),
+            )
+        }
+        return true
+    }
+
+    fun toggleMic(): Boolean =
+        setMicEnabled(!mutableUi.value.micEnabled)
+
     fun setVoiceCaptureDucking(active: Boolean) {
         audioPlayer.setMutedForVoiceCapture(active)
+        micBackend.setPausedForDictation(active)
     }
 
     fun sendRepeatedKeyPress(key: String, count: Int) {
@@ -6042,7 +6796,13 @@ internal class RemoteDesktopController(
             moveFlushJob = null
             pendingMove = null
             lastMoveSentMs = -1_000L
+            touchMoveFlushJob?.cancel()
+            touchMoveFlushJob = null
+            pendingTouchMove = null
+            lastTouchMoveSentMs = -1_000L
         }
+        coalescedControlPayloads.remove("mouse_move")
+        coalescedControlPayloads.remove("touch_move")
         if (resetActivity) {
             lastLocalPointerActivityMs = Long.MIN_VALUE
         }
@@ -6208,6 +6968,29 @@ internal class RemoteDesktopController(
         }
     }
 
+    private fun flushPendingTouchMove() {
+        synchronized(moveLock) {
+            touchMoveFlushJob?.cancel()
+            touchMoveFlushJob = null
+            val pending = pendingTouchMove ?: return
+            pendingTouchMove = null
+            val current = mutableUi.value
+            val sid = current.sessionId ?: return
+            if (!current.controlEnabled || !isReady()) return
+            lastTouchMoveSentMs = clockMs()
+            val ev = RemoteDesktopInputEvent.Touch(
+                action = "move",
+                displayId = pending.displayId,
+                touches = pending.touches,
+            )
+            dispatchRealtimeControl(
+                payload = buildHostDesktopInputPayload(sessionId = sid, events = listOf(ev)),
+                reliable = false,
+                coalescableKey = "touch_move",
+            )
+        }
+    }
+
     fun sendTouchInput(
         action: String,
         touches: List<RemoteDesktopTouchPoint>,
@@ -6216,19 +6999,84 @@ internal class RemoteDesktopController(
         val current = mutableUi.value
         val sid = current.sessionId ?: return
         if (!current.controlEnabled || touches.isEmpty() || !isReady()) return
-        touches.firstOrNull()?.let { first ->
+        val capped = touches.take(10)
+        capped.firstOrNull()?.let { first ->
             noteLocalCursorActivity(first.normX.toFloat(), first.normY.toFloat())
         }
-        val ev = RemoteDesktopInputEvent.Touch(
-            action = action,
-            displayId = displayId,
-            touches = touches.take(10),
-        )
-        dispatchRealtimeControl(
-            payload = buildHostDesktopInputPayload(sessionId = sid, events = listOf(ev)),
-            reliable = action != "move",
-            coalescableKey = if (action == "move") "touch_move" else null,
-        )
+        if (action == "move") {
+            synchronized(moveLock) {
+                val now = clockMs()
+                val elapsed = now - lastTouchMoveSentMs
+                val intervalMs = if (udpClient?.canSendDirectControl() == true) 8L else 12L
+                if (elapsed >= intervalMs) {
+                    pendingTouchMove = null
+                    touchMoveFlushJob?.cancel()
+                    touchMoveFlushJob = null
+                    lastTouchMoveSentMs = now
+                    val ev = RemoteDesktopInputEvent.Touch(
+                        action = "move",
+                        displayId = displayId,
+                        touches = capped,
+                    )
+                    dispatchRealtimeControl(
+                        payload = buildHostDesktopInputPayload(sessionId = sid, events = listOf(ev)),
+                        reliable = false,
+                        coalescableKey = "touch_move",
+                    )
+                } else {
+                    pendingTouchMove = PendingTouchMove(displayId = displayId, touches = capped)
+                    if (touchMoveFlushJob?.isActive != true) {
+                        val waitMs = (intervalMs - elapsed).coerceIn(1L, intervalMs)
+                        touchMoveFlushJob = ioScope.launch {
+                            delay(waitMs)
+                            flushPendingTouchMove()
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        synchronized(moveLock) {
+            touchMoveFlushJob?.cancel()
+            touchMoveFlushJob = null
+            val pending = pendingTouchMove
+            pendingTouchMove = null
+            if (action == "cancel") {
+                coalescedControlPayloads.remove("touch_move")
+            } else if (pending != null) {
+                val survivingMoves = if (action == "up") {
+                    pending.touches.filter { pt -> capped.none { it.id == pt.id } }
+                } else {
+                    pending.touches
+                }
+                if (survivingMoves.isNotEmpty()) {
+                    lastTouchMoveSentMs = clockMs()
+                    val moveEv = RemoteDesktopInputEvent.Touch(
+                        action = "move",
+                        displayId = pending.displayId,
+                        touches = survivingMoves,
+                    )
+                    dispatchRealtimeControl(
+                        payload = buildHostDesktopInputPayload(sessionId = sid, events = listOf(moveEv)),
+                        reliable = false,
+                        coalescableKey = "touch_move",
+                    )
+                } else {
+                    coalescedControlPayloads.remove("touch_move")
+                }
+            }
+            val ev = RemoteDesktopInputEvent.Touch(
+                action = action,
+                displayId = displayId,
+                touches = capped,
+            )
+            dispatchRealtimeControl(
+                payload = buildHostDesktopInputPayload(sessionId = sid, events = listOf(ev)),
+                reliable = true,
+                coalescableKey = null,
+            )
+        }
     }
 
     fun sendKeyPress(
@@ -6245,12 +7093,71 @@ internal class RemoteDesktopController(
         sendInputEvents(listOf(event), clearStickyAfter = consumeSticky)
     }
 
+    fun primaryShortcutModifier(): RemoteDesktopModifier =
+        if ((mutableUi.value.hostState?.platform ?: "darwin") == "darwin") {
+            RemoteDesktopModifier.Meta
+        } else {
+            RemoteDesktopModifier.Ctrl
+        }
+
     fun sendShortcut(shortcut: RemoteDesktopShortcutItem) {
         sendKeyPress(
             key = shortcut.key,
             extraModifiers = shortcut.modifiers,
             consumeSticky = false,
         )
+    }
+
+    /**
+     * Dispatches primary Copy (`Cmd+C` on macOS, `Ctrl+C` on Windows/Linux), waits briefly for the
+     * focused remote app to commit its selection into the Host OS pasteboard, and reads back the
+     * Host clipboard text so the mobile caller can write it directly to the phone's system clipboard.
+     */
+    fun copyRemoteSelectionAndRead(
+        delayBeforeReadMs: Long = 110L,
+        onResult: (Result<String>) -> Unit,
+    ) {
+        val current = mutableUi.value
+        val sid = current.sessionId
+        if (sid == null || !isReady() || !current.controlEnabled) {
+            onResult(Result.failure(IllegalStateException(L10n.tr("请先开启操控模式"))))
+            return
+        }
+        sendKeyPress(
+            key = "c",
+            extraModifiers = listOf(primaryShortcutModifier()),
+            consumeSticky = false,
+        )
+        copySyncReadJob?.cancel()
+        val safeDelayMs = delayBeforeReadMs.coerceIn(0L, 1_000L)
+        if (safeDelayMs == 0L) {
+            readRemoteClipboard(onResult)
+        } else {
+            copySyncReadJob = scope.launch {
+                delay(safeDelayMs)
+                readRemoteClipboard(onResult)
+            }
+        }
+    }
+
+    /**
+     * Writes `text` from the phone's clipboard to the Host OS pasteboard and dispatches primary
+     * Paste (`Cmd+V` / `Ctrl+V`) strictly after `host.desktop.clipboard.result` confirms completion.
+     */
+    fun writeRemoteClipboardAndPaste(
+        text: String,
+        onResult: (Result<Unit>) -> Unit,
+    ) {
+        writeRemoteClipboard(text) { res ->
+            if (res.isSuccess) {
+                sendKeyPress(
+                    key = "v",
+                    extraModifiers = listOf(primaryShortcutModifier()),
+                    consumeSticky = false,
+                )
+            }
+            onResult(res)
+        }
     }
 
     fun sendUnicodeText(text: String) {
@@ -6814,6 +7721,13 @@ internal class RemoteDesktopController(
                 if (pendingModeReq != null && (parsed.requestId == pendingModeReq || nowWallMs >= pendingStageModeDeadlineMs)) {
                     pendingStageModeReqId = null
                 }
+                val pendingMic = pendingMicReqId
+                if (pendingMic != null && (parsed.requestId == pendingMic || nowWallMs >= pendingMicDeadlineMs)) {
+                    pendingMicReqId = null
+                }
+                var stopLocalMicFromHost = false
+                val prevHostStageMode = mutableUi.value.hostState?.stage?.mode
+                var matchedSwitchInState = false
                 mutableUi.update { current ->
                     val nextControl = !userRequestedViewOnly && parsed.policy.allowInput
                     val nextDisplay = current.selectedDisplayId
@@ -6840,9 +7754,24 @@ internal class RemoteDesktopController(
                         current.audioEnabled
                     }
                     audioPlayer.setEnabled(nextAudio)
+                    val micLockedByPending = pendingMicReqId != null && nowWallMs < pendingMicDeadlineMs
+                    val nextMicEnabled = when {
+                        !nextControl || parsed.micSupported == false -> false
+                        micLockedByPending -> current.micEnabled
+                        isAuthoritativeSessionState && parsed.micEnabled == false && current.micEnabled -> false
+                        else -> current.micEnabled
+                    }
+                    if (current.micEnabled && !nextMicEnabled) {
+                        stopLocalMicFromHost = true
+                    }
                     featureRetryCount = 0
                     val parsedStage = parsed.stage
-                    if (pendingStageModeReqId != null && parsedStage?.mode == current.stageMode) {
+                    val hostRecalledFromConfirmedStage =
+                        isAuthoritativeSessionState &&
+                        parsedStage?.mode == RemoteDesktopStageMode.Desktop &&
+                        current.hostState?.stage?.mode == RemoteDesktopStageMode.Stage
+                    if (pendingStageModeReqId != null &&
+                        (parsedStage?.mode == current.stageMode || hostRecalledFromConfirmedStage)) {
                         pendingStageModeReqId = null
                     }
                     val stageModeLockedByPending = pendingStageModeReqId != null && nowWallMs < pendingStageModeDeadlineMs
@@ -6860,7 +7789,7 @@ internal class RemoteDesktopController(
                         val matchesApp = activeSwitching.appName.isNotBlank() &&
                             parsedStage.activeAppName?.equals(activeSwitching.appName, ignoreCase = true) == true
                         if (matchesWindow || matchesBundle || matchesApp) {
-                            stageSwitchConfirmedForFrame = true
+                            matchedSwitchInState = true
                         }
                     }
                     current.copy(
@@ -6869,6 +7798,8 @@ internal class RemoteDesktopController(
                         controlEnabled = nextControl,
                         userRequestedViewOnly = userRequestedViewOnly,
                         audioEnabled = nextAudio,
+                        micEnabled = nextMicEnabled,
+                        micLevel = if (nextMicEnabled) current.micLevel else 0f,
                         dragLocked = if (nextControl) current.dragLocked else false,
                         stickyModifiers = if (nextControl) current.stickyModifiers else emptySet(),
                         lockedModifiers = if (nextControl) current.lockedModifiers else emptySet(),
@@ -6888,6 +7819,25 @@ internal class RemoteDesktopController(
                             current.stageMenu
                         },
                     )
+                }
+                if (stopLocalMicFromHost) {
+                    micBackend.stop()
+                }
+                if (matchedSwitchInState) {
+                    markStageSwitchConfirmed()
+                }
+                if (parsed.stage?.mode == RemoteDesktopStageMode.Stage) {
+                    val curUi = mutableUi.value
+                    val justEnteredStage = prevHostStageMode != RemoteDesktopStageMode.Stage
+                    if (justEnteredStage && curUi.videoWidth > 0 && !stageFrameMatchesExpectedGeometry(curUi.videoWidth, curUi.videoHeight, parsed.stage.shownArea)) {
+                        if (!curUi.stageLayoutSettling) {
+                            beginStageLayoutSettling(null, timeoutMs = 850L)
+                        }
+                    } else {
+                        tryScheduleStageRevealOnMatchingFrame()
+                    }
+                } else if (parsed.stage?.mode == RemoteDesktopStageMode.Desktop && pendingStageModeReqId == null) {
+                    clearStageLayoutSettling()
                 }
                 if (!parsed.policy.allowInput || parsed.controlEnabled == true) {
                     healedControlSessionId = null
@@ -6927,10 +7877,16 @@ internal class RemoteDesktopController(
                     return true
                 }
                 if (currentSid == null || ended.sessionId == currentSid) {
+                    needsFreshSurfaceOnNextStart = true
+                    clearStageSwitchingJobsAndState()
+                    clearStageLayoutSettling()
                     audioPlayer.stop()
+                    micBackend.stop()
+                    pendingMicReqId = null
+                    pendingMicDeadlineMs = 0L
                     closeUdpInternal()
                     resetPendingMoveInternal(resetActivity = true)
-                    decoder.resetForSession(null)
+                    decoder.resetForSession(null, clearSurface = true)
                     mutableJpegFrame.value = null
                     mutableCursor.value = null
                     mutableUi.update { current ->
@@ -6938,8 +7894,15 @@ internal class RemoteDesktopController(
                             sessionId = null,
                             streaming = false,
                             connecting = false,
+                            selectedDisplayId = if (current.isStageModeActive) null else current.selectedDisplayId,
+                            videoWidth = 0,
+                            videoHeight = 0,
+                            stageSwitchingTarget = null,
+                            stageSwitchingOverlayVisible = false,
                             controlEnabled = resolveDesiredControl(current.hostState?.policy),
                             userRequestedViewOnly = userRequestedViewOnly,
+                            micEnabled = false,
+                            micLevel = 0f,
                             dragLocked = false,
                             stickyModifiers = emptySet(),
                             lockedModifiers = emptySet(),
@@ -6996,6 +7959,12 @@ internal class RemoteDesktopController(
                     }
                     dispatchClipboardCallback { writeCb(result) }
                 }
+                return true
+            }
+            "host.desktop.notification" -> {
+                if (!notificationsFeatureNegotiated) return true
+                val parsed = parseHostDesktopNotificationMessage(message) ?: return true
+                onDesktopNotification?.invoke(parsed)
                 return true
             }
             "host.desktop.stage.launcher.state",
@@ -7125,31 +8094,16 @@ internal class RemoteDesktopController(
                     latestStageWindowActionReqId = null
                 }
                 if (!res.ok) {
-                    if (res.error == "stage_action_cancelled") {
+                    if (res.error == "stage_action_cancelled" || res.error == "superseded") {
                         if (isLatestAction) {
-                            stageSwitchingTimeoutJob?.cancel()
-                            stageSwitchingTimeoutJob = null
-                            stageSwitchingOverlayDelayJob?.cancel()
-                            stageSwitchingOverlayDelayJob = null
-                            stageSwitchConfirmedForFrame = false
-                            mutableUi.update { current ->
-                                current.copy(stageSwitchingTarget = null, stageSwitchingOverlayVisible = false)
-                            }
+                            clearStageSwitchingJobsAndState()
                         }
                         return true
                     }
                     if (isLatestAction) {
-                        stageSwitchingTimeoutJob?.cancel()
-                        stageSwitchingTimeoutJob = null
-                        stageSwitchingOverlayDelayJob?.cancel()
-                        stageSwitchingOverlayDelayJob = null
-                        stageSwitchConfirmedForFrame = false
+                        clearStageSwitchingJobsAndState()
                         mutableUi.update { current ->
-                            current.copy(
-                                stageSwitchingTarget = null,
-                                stageSwitchingOverlayVisible = false,
-                                stageNotice = res.error ?: L10n.tr("窗口已关闭"),
-                            )
+                            current.copy(stageNotice = res.error ?: L10n.tr("窗口已关闭"))
                         }
                     } else {
                         mutableUi.update { current ->
@@ -7195,12 +8149,12 @@ internal class RemoteDesktopController(
                         StageWindowActionKind.NewWindow,
                         -> {
                             if (isLatestAction || mutableUi.value.stageSwitchingTarget != null) {
-                                stageSwitchConfirmedForFrame = true
                                 mutableUi.update { current ->
                                     current.copy(
                                         stageTargetWindowId = res.windowId ?: current.stageTargetWindowId,
                                     )
                                 }
+                                markStageSwitchConfirmed()
                             }
                         }
                     }
@@ -7281,13 +8235,18 @@ internal class RemoteDesktopController(
                 when (ev.eventKind) {
                     StageEventKind.WindowClosed -> {
                         var shouldOpenLauncher = false
+                        var clearSwitching = false
                         mutableUi.update { current ->
                             val isActiveClosed = ev.windowId != null &&
                                 (ev.windowId == current.stageTargetWindowId || ev.windowId == current.hostState?.stage?.activeWindowId)
+                            val isSwitchingClosed = ev.windowId != null && ev.windowId == current.stageSwitchingTarget?.windowId
                             val isSecondaryClosed = ev.windowId != null &&
                                 ev.windowId == current.hostState?.stage?.secondaryWindowId
                             if (isActiveClosed) {
                                 shouldOpenLauncher = true
+                            }
+                            if (isActiveClosed || isSwitchingClosed) {
+                                clearSwitching = true
                             }
                             val remainingWindows = if (ev.windowId != null) {
                                 current.stageLauncher.windows.filterNot { it.windowId == ev.windowId }
@@ -7321,11 +8280,15 @@ internal class RemoteDesktopController(
                                 stageLauncher = current.stageLauncher.copy(windows = remainingWindows),
                             )
                         }
+                        if (clearSwitching) {
+                            clearStageSwitchingJobsAndState()
+                        }
                         if (shouldOpenLauncher || mutableUi.value.stageLauncher.windows.isNotEmpty()) {
                             requestStageLauncher(includeThumbnails = true)
                         }
                     }
                     StageEventKind.FocusChanged -> {
+                        var matchedSwitch = false
                         mutableUi.update { current ->
                             val prevHost = current.hostState
                             val prevStage = prevHost?.stage
@@ -7335,6 +8298,7 @@ internal class RemoteDesktopController(
                                     activePid = ev.pid ?: prevStage.activePid,
                                     activeAppName = ev.appName ?: prevStage.activeAppName,
                                     activeBundleId = ev.bundleId ?: prevStage.activeBundleId,
+                                    shownArea = ev.shownArea ?: prevStage.shownArea,
                                 )
                             } else {
                                 RemoteDesktopStageStateUi(
@@ -7348,6 +8312,7 @@ internal class RemoteDesktopController(
                                     activePid = ev.pid,
                                     activeAppName = ev.appName,
                                     activeBundleId = ev.bundleId,
+                                    shownArea = ev.shownArea,
                                 )
                             }
                             val switching = current.stageSwitchingTarget
@@ -7357,7 +8322,7 @@ internal class RemoteDesktopController(
                                         (switching.appName.isNotBlank() && ev.appName?.equals(switching.appName, ignoreCase = true) == true)
                                     )
                             ) {
-                                stageSwitchConfirmedForFrame = true
+                                matchedSwitch = true
                             }
                             current.copy(
                                 hostState = prevHost?.copy(stage = nextStage),
@@ -7370,6 +8335,11 @@ internal class RemoteDesktopController(
                                 },
                             )
                         }
+                        if (matchedSwitch) {
+                            markStageSwitchConfirmed()
+                        } else {
+                            tryScheduleStageRevealOnMatchingFrame()
+                        }
                     }
                     StageEventKind.LayoutUpdated -> {
                         val area = ev.shownArea ?: return true
@@ -7378,6 +8348,7 @@ internal class RemoteDesktopController(
                             val prevStage = prevHost.stage ?: return@update current
                             current.copy(hostState = prevHost.copy(stage = prevStage.copy(shownArea = area)))
                         }
+                        tryScheduleStageRevealOnMatchingFrame()
                     }
                     StageEventKind.TextFocus -> {
                         mutableUi.update { current ->
@@ -7430,6 +8401,8 @@ internal class RemoteDesktopController(
         coalescedControlPayloads.clear()
         ioScope.cancel()
         controlTxExecutor.shutdown()
+        audioPlayer.close()
+        micBackend.close()
         decoder.close()
     }
 }

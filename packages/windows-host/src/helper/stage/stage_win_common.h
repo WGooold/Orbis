@@ -167,6 +167,7 @@ struct StageEventPayload {
     std::optional<bool> focused;
     std::optional<StageNormRect> caretNormRect;
     std::optional<bool> privacyCoverActive;
+    std::vector<std::string> restoredWindowIds;
 };
 
 struct StageConfigureRequest {
@@ -199,6 +200,7 @@ struct StageConfigureResponse {
     std::optional<StageRect> originalFrame;
     std::optional<bool> wasMinimized;
     std::optional<bool> wasFullScreen;
+    std::vector<std::string> restoredWindowIds;
     std::string error;
 };
 
@@ -236,6 +238,7 @@ struct StageWindowActionResponse {
     std::optional<StageRect> originalFrame;
     std::optional<bool> wasMinimized;
     std::optional<bool> wasFullScreen;
+    std::vector<std::string> restoredWindowIds;
     std::string error;
 };
 
@@ -284,9 +287,10 @@ public:
     bool isOurVirtualDisplay(const std::wstring& gdiName) const;
     bool isOurVirtualDisplayId(const std::string& displayId) const;
     bool isOurVirtualMonitor(HMONITOR hMon) const;
-    void hideVirtualDisplaySecondaryTaskbars(HMONITOR virtualMon);
+    bool hideVirtualDisplaySecondaryTaskbars(HMONITOR virtualMon);
     void restoreSecondaryTaskbars();
     void teardown();
+    void shutdown();
 
 private:
     StageDisplayManagerWin() = default;
@@ -314,6 +318,7 @@ public:
         std::string& outError);
 
     void holdAsciiKeyboardForWindow(HWND hwnd);
+    void releaseHeldKeyboardForWindow(HWND hwnd);
     void ensureAsciiImeClosedFast(HWND hwnd);
     void restoreHeldKeyboardLayout();
     void recoverStaleKeyboardJournal();
@@ -372,6 +377,29 @@ private:
     StagePrivacyCoverManagerWin() = default;
 };
 
+// Zero-Copy DWM Live Mirror PiP & One-Click Recall HUD on Physical Monitor (`stage_mirror_hud_win.cpp`)
+class StageMirrorHudManagerWin {
+public:
+    static StageMirrorHudManagerWin& instance();
+
+    void sync(
+        bool stageActive,
+        bool privacyCoverActive,
+        HWND primaryHwnd,
+        const std::string& primaryAppName,
+        HWND secondaryHwnd,
+        const std::string& secondaryAppName,
+        double splitRatio,
+        const StageRect& physShownArea);
+    void notifySourceGeometryChanged();
+    void setPrivacyCoverHidden(bool hidden);
+    void teardown();
+    HWND hudHwnd() const;
+
+private:
+    StageMirrorHudManagerWin() = default;
+};
+
 // Taskbar Pinned, Start Menu, High-DPI PNG Icons & Window Thumbnails (`stage_launcher_win.cpp`)
 struct StageLauncherListResult {
     std::vector<StageLauncherWindowInfo> windows;
@@ -389,6 +417,12 @@ bool resolveEffectiveWindowProcess(HWND hwnd, uint32_t& outPid, std::string& out
 HWND parseStageHwnd(const std::string& windowId);
 std::string formatStageHwnd(HWND hwnd);
 bool isStandardStageCandidateWindow(HWND hwnd, bool allowMinimized);
+bool isStageModalOrOwnedDialogWindow(
+    HWND hwnd,
+    HWND primaryHwnd,
+    uint32_t primaryPid,
+    HWND secondaryHwnd = nullptr,
+    uint32_t secondaryPid = 0);
 StageRect getWindowVisibleBoundsPhys(HWND hwnd);
 StageRect getWindowRawRectPhys(HWND hwnd);
 
@@ -433,13 +467,53 @@ public:
     StageConfigureResponse configure(const StageConfigureRequest& req);
     StageWindowActionResponse windowAction(const StageWindowActionRequest& req);
     void onObserverWindowClosed(HWND closedHwnd);
+    void onObserverWindowHidden(HWND hiddenHwnd);
     void onObserverLocationChanged(HWND movedHwnd);
     void onObserverForegroundChanged(HWND fgHwnd);
     void onObserverWindowShown(HWND shownHwnd);
+    void onObserverSecondaryTaskbarSweep();
+    void onLocalPrivacyCoverBroken();
+    void recallToPhysicalDesktopFromLocalHud();
+    void requestAsyncLocalHudRecall();
     void shutdown();
 
 private:
     StageCoordinatorWin() = default;
+};
+
+// Event-Driven Windows Notification Center Toast Watcher (`stage_notifications_win.cpp`)
+struct DesktopNotificationPayload {
+    std::string notificationId;
+    std::string appName;
+    std::string appId;
+    std::string title;
+    std::string subtitle;
+    std::string body;
+    int64_t createdAtMs = 0;
+};
+
+using DesktopNotificationCallback = std::function<void(const DesktopNotificationPayload&)>;
+
+bool parseWindowsToastXmlTexts(
+    const std::string& xmlPayload,
+    std::string& outTitle,
+    std::string& outSubtitle,
+    std::string& outBody);
+
+class StageNotificationsManagerWin {
+public:
+    static StageNotificationsManagerWin& instance();
+
+    bool configure(bool enabled, DesktopNotificationCallback callback, std::string& outError);
+    bool isActive() const;
+    void teardown();
+
+    ~StageNotificationsManagerWin();
+
+private:
+    StageNotificationsManagerWin();
+    struct Impl;
+    Impl* impl_ = nullptr;
 };
 
 // Native E2E Self-Test (`--self-test-stage`) (`stage_self_test_win.cpp`)

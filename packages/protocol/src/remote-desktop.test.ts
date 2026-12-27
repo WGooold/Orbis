@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   DeviceE2ePayloadSchema,
+  HOST_FEATURE_DESKTOP_NOTIFICATIONS,
   HOST_FEATURE_REMOTE_DESKTOP,
   PROTOCOL_VERSION,
   REMOTE_DESKTOP_BINARY_RUNTIME_ID,
@@ -467,8 +468,41 @@ describe("remote-desktop protocol contract (ADR-0120)", () => {
     expect(
       multiTouchReq.type === "host.desktop.input" &&
         multiTouchReq.events[0]?.kind === "touch" &&
-        multiTouchReq.events[0].points.length,
+        multiTouchReq.events[0].points?.length,
     ).toBe(2);
+
+    // Backwards compatibility with mobile `touches` + per-point `pointerType` wire encoding (v5/v6 APKs & iOS)
+    const legacyMobileTouchReq = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.input",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      events: [
+        {
+          kind: "touch",
+          action: "down",
+          displayId: "DISPLAY315",
+          touches: [
+            { id: 0, normX: 500, normY: 500, pressure: 0.7, pointerType: "touch" },
+            { id: 1, normX: 600, normY: 620, pressure: 0.85, tiltX: 8, tiltY: -4, pointerType: "pen" },
+          ],
+        },
+      ],
+    });
+    expect(
+      legacyMobileTouchReq.type === "host.desktop.input" &&
+        legacyMobileTouchReq.events[0]?.kind === "touch" &&
+        legacyMobileTouchReq.events[0].touches?.length,
+    ).toBe(2);
+
+    // Rejects touch event missing both `points` and `touches`
+    expect(() =>
+      DeviceE2ePayloadSchema.parse({
+        type: "host.desktop.input",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+        events: [{ kind: "touch", action: "down" }],
+      }),
+    ).toThrow();
 
     const snapSecondaryReq = DeviceE2ePayloadSchema.parse({
       type: "host.desktop.stage.window.action",
@@ -484,5 +518,44 @@ describe("remote-desktop protocol contract (ADR-0120)", () => {
     expect(
       snapSecondaryReq.type === "host.desktop.stage.window.action" && snapSecondaryReq.action,
     ).toBe("snap_secondary");
+  });
+
+  it("validates desktop notification capture toggle and push event messages", () => {
+    expect(HOST_FEATURE_DESKTOP_NOTIFICATIONS).toBe("host.desktop.notifications.v1");
+
+    const toggleReq = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.notifications.set",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-notif-set-1",
+      enabled: true,
+    });
+    expect(toggleReq.type === "host.desktop.notifications.set" && toggleReq.enabled).toBe(true);
+
+    const stateWithForward = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.state",
+      protocolVersion: PROTOCOL_VERSION,
+      platform: "darwin",
+      policy: { enabled: true, allowInput: true, forwardNotifications: true },
+      permissions: { screenRecording: "granted", accessibility: "granted" },
+      displays: [],
+      supportedCodecs: ["h264"],
+    });
+    expect(
+      stateWithForward.type === "host.desktop.state" &&
+        stateWithForward.policy.forwardNotifications,
+    ).toBe(true);
+
+    const notifEvent = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.notification",
+      protocolVersion: PROTOCOL_VERSION,
+      notificationId: "mac-nc:548B659D-D0FB-46EC-BF71-8E78CDCE0F5C",
+      appName: "微信",
+      bundleId: "com.tencent.xinWeChat",
+      title: "产品群",
+      subtitle: "3 条新消息",
+      body: "今晚八点评审",
+      createdAt: 1_798_372_000_000,
+    });
+    expect(notifEvent.type === "host.desktop.notification" && notifEvent.appName).toBe("微信");
   });
 });

@@ -131,6 +131,7 @@ struct ActiveTouchSlot {
     UINT32 pressure = 512; // 0..1024
     INT32 tiltX = 0;
     INT32 tiltY = 0;
+    ULONGLONG lastUpdateTickMs = 0;
 };
 
 struct StageInputInternal {
@@ -148,9 +149,9 @@ struct StageInputInternal {
 
     std::mutex kbdMu;
     bool holdingAscii = false;
-    HKL savedHkl = nullptr;
-    HWND heldHwnd = nullptr;
+    HKL journaledHkl = nullptr;
     HKL englishHkl = nullptr;
+    std::unordered_map<uintptr_t, HKL> savedHklByHwnd;
     std::unordered_map<uintptr_t, LRESULT> savedImeOpenByHwnd;
 
     ~StageInputInternal() {
@@ -203,8 +204,8 @@ void closeWindowImeConversionLocked(StageInputInternal& st, HWND target) {
 }
 
 StageInputInternal& inputState() {
-    static StageInputInternal s;
-    return s;
+    static auto* s = new StageInputInternal();
+    return *s;
 }
 
 void scheduleAsyncCursorPin(POINT pt) {
@@ -358,6 +359,91 @@ bool StageInputManagerWin::injectMultiTouch(
         }
     }
 
+    const ULONGLONG nowTick = GetTickCount64();
+
+    // If a new touch-down reuses a contact ID whose previous `up` was lost on the network,
+    // or if all 10 touch slots are full when a new contact arrives, cleanly pre-cancel collided/evicted
+    // kernel contacts without ever killing another legitimately stationary held finger in a multi-touch gesture.
+    if (action == "down") {
+        bool anyCollided = false;
+        size_t freeSlots = 0;
+        std::array<bool, kMaxTouchSlots> cancelSlot{};
+        cancelSlot.fill(false);
+        for (size_t i = 0; i < kMaxTouchSlots; ++i) {
+            if (!st.slots[i].active) {
+                ++freeSlots;
+                continue;
+            }
+            for (const auto& c : contacts) {
+                if (c.id == st.slots[i].clientContactId) {
+                    cancelSlot[i] = true;
+                    anyCollided = true;
+                    break;
+                }
+            }
+        }
+        // When a contact ID collision proves a prior `up` packet was lost, also retire any co-orphaned
+        // slots that have been idle >1.5s; if no collision occurred, only evict the oldest slot on 10-slot overflow.
+        bool needPreCancel = anyCollided;
+        if (anyCollided) {
+            for (size_t i = 0; i < kMaxTouchSlots; ++i) {
+                if (!st.slots[i].active || cancelSlot[i]) continue;
+                if (nowTick > st.slots[i].lastUpdateTickMs &&
+                    (nowTick - st.slots[i].lastUpdateTickMs) > 1500ULL) {
+                    cancelSlot[i] = true;
+                }
+            }
+        } else if (freeSlots < contacts.size()) {
+            size_t needed = contacts.size() - freeSlots;
+            while (needed > 0) {
+                int oldestIdx = -1;
+                ULONGLONG oldestTick = ~0ULL;
+                for (size_t i = 0; i < kMaxTouchSlots; ++i) {
+                    if (!st.slots[i].active || cancelSlot[i]) continue;
+                    if (st.slots[i].lastUpdateTickMs < oldestTick) {
+                        oldestTick = st.slots[i].lastUpdateTickMs;
+                        oldestIdx = static_cast<int>(i);
+                    }
+                }
+                if (oldestIdx < 0) break;
+                cancelSlot[static_cast<size_t>(oldestIdx)] = true;
+                needPreCancel = true;
+                --needed;
+            }
+        }
+        if (needPreCancel) {
+            std::vector<OrbisPointerTypeInfo> preFrame;
+            preFrame.reserve(kMaxTouchSlots);
+            for (size_t i = 0; i < kMaxTouchSlots; ++i) {
+                if (!st.slots[i].active) continue;
+                OrbisPointerTypeInfo pti{};
+                pti.type = kOrbisPtTouch;
+                pti.touchInfo.pointerInfo.pointerType = kOrbisPtTouch;
+                pti.touchInfo.pointerInfo.pointerId = st.slots[i].pointerId;
+                pti.touchInfo.pointerInfo.pointerFlags = cancelSlot[i]
+                    ? (kPtrFlagCanceled | kPtrFlagUp)
+                    : (kPtrFlagInRange | kPtrFlagInContact | kPtrFlagUpdate);
+                pti.touchInfo.pointerInfo.ptPixelLocation = st.slots[i].ptPhys;
+                pti.touchInfo.pointerInfo.ptPixelLocationRaw = st.slots[i].ptPhys;
+                pti.touchInfo.pointerInfo.dwTime = 0;
+                pti.touchInfo.pointerInfo.PerformanceCount = 0;
+                preFrame.push_back(pti);
+                if (cancelSlot[i]) {
+                    st.slots[i] = ActiveTouchSlot{};
+                }
+            }
+            if (!preFrame.empty() && !api.inject(st.touchDev, preFrame.data(), static_cast<UINT32>(preFrame.size()))) {
+                api.destroy(st.touchDev);
+                st.touchDev = api.create(kOrbisPtTouch, static_cast<ULONG>(kMaxTouchSlots), kOrbisPointerFeedbackNone);
+                for (auto& s : st.slots) s = ActiveTouchSlot{};
+                if (!st.touchDev) {
+                    outError = "recreate_synthetic_touch_failed";
+                    return false;
+                }
+            }
+        }
+    }
+
     // Track which slots are touched by this event batch (`down` / `move` / `up` / `cancel`).
     // Windows requires EVERY active contact to be included in each `InjectSyntheticPointerInput` array!
     std::array<UINT32, kMaxTouchSlots> slotActionFlags{};
@@ -406,46 +492,43 @@ bool StageInputManagerWin::injectMultiTouch(
             slot.pointerId = static_cast<UINT32>(matchedIdx);
             slot.ptPhys = pt;
             slot.pressure = pressure;
+            slot.lastUpdateTickMs = nowTick;
             slotActionFlags[static_cast<size_t>(matchedIdx)] =
                 kPtrFlagInRange | kPtrFlagInContact | kPtrFlagDown;
         } else if (action == "move") {
+            // Ignore out-of-order / late `move` packets for contacts that are not actively down
+            // so a delayed UDP `move` arriving after `up` can never synthesize a stuck ghost finger.
             if (matchedIdx < 0) {
-                // Implicit down if move arrived first
-                for (size_t i = 0; i < kMaxTouchSlots; ++i) {
-                    if (!st.slots[i].active) {
-                        matchedIdx = static_cast<int>(i);
-                        break;
-                    }
-                }
-                if (matchedIdx < 0) continue;
-                bool hasPrimary = false;
-                for (const auto& s : st.slots) {
-                    if (s.active && s.isPrimary) hasPrimary = true;
-                }
-                auto& slot = st.slots[static_cast<size_t>(matchedIdx)];
-                slot.active = true;
-                slot.isPrimary = !hasPrimary;
-                slot.clientContactId = c.id;
-                slot.pointerId = static_cast<UINT32>(matchedIdx);
-                slot.ptPhys = pt;
-                slot.pressure = pressure;
-                slotActionFlags[static_cast<size_t>(matchedIdx)] =
-                    kPtrFlagInRange | kPtrFlagInContact | kPtrFlagDown;
-            } else {
-                auto& slot = st.slots[static_cast<size_t>(matchedIdx)];
-                slot.ptPhys = pt;
-                slot.pressure = pressure;
-                slotActionFlags[static_cast<size_t>(matchedIdx)] =
-                    kPtrFlagInRange | kPtrFlagInContact | kPtrFlagUpdate;
+                continue;
             }
+            auto& slot = st.slots[static_cast<size_t>(matchedIdx)];
+            slot.ptPhys = pt;
+            slot.pressure = pressure;
+            slot.lastUpdateTickMs = nowTick;
+            slotActionFlags[static_cast<size_t>(matchedIdx)] =
+                kPtrFlagInRange | kPtrFlagInContact | kPtrFlagUpdate;
         } else if (action == "up" || action == "cancel") {
             if (matchedIdx >= 0) {
                 auto& slot = st.slots[static_cast<size_t>(matchedIdx)];
                 slot.ptPhys = pt;
+                slot.lastUpdateTickMs = nowTick;
                 slotActionFlags[static_cast<size_t>(matchedIdx)] =
                     (action == "cancel" ? (kPtrFlagCanceled | kPtrFlagUp) : kPtrFlagUp);
             }
         }
+    }
+
+    // If none of the contacts matched an active slot (e.g. an orphaned `move`/`up` arrived after lift),
+    // do not re-inject unchanged held contacts unless this is a batch `cancel`.
+    bool anySlotExplicitlyUpdated = (action == "cancel");
+    for (size_t i = 0; i < kMaxTouchSlots; ++i) {
+        if (slotActionFlags[i] != 0) {
+            anySlotExplicitlyUpdated = true;
+            break;
+        }
+    }
+    if (!anySlotExplicitlyUpdated) {
+        return true;
     }
 
     // Build complete active contact frame including untouched held fingers as `UPDATE`
@@ -514,14 +597,23 @@ bool StageInputManagerWin::injectMultiTouch(
 
     if (!api.inject(st.touchDev, frame.data(), static_cast<UINT32>(frame.size()))) {
         const DWORD err = GetLastError();
-        // Reset slots on desync so subsequent gestures start fresh
+        // Destroy & reset kernel synthetic pointer device alongside userland slots so win32k never stays wedged
+        api.destroy(st.touchDev);
+        st.touchDev = nullptr;
         for (auto& s : st.slots) s = ActiveTouchSlot{};
         outError = "inject_touch_failed_" + std::to_string(err);
         return false;
     }
     if (hadSavedCursor) {
         SetCursorPos(savedCursorPos.x, savedCursorPos.y);
-        if ((frame[0].touchInfo.pointerInfo.pointerFlags & kPtrFlagUp) != 0) {
+        bool anyUp = false;
+        for (const auto& pti : frame) {
+            if ((pti.touchInfo.pointerInfo.pointerFlags & kPtrFlagUp) != 0) {
+                anyUp = true;
+                break;
+            }
+        }
+        if (anyUp) {
             scheduleAsyncCursorPin(savedCursorPos);
         }
     }
@@ -542,8 +634,7 @@ void StageInputManagerWin::releaseAllTouchContacts() {
         pti.type = kOrbisPtTouch;
         pti.touchInfo.pointerInfo.pointerType = kOrbisPtTouch;
         pti.touchInfo.pointerInfo.pointerId = st.slots[i].pointerId;
-        pti.touchInfo.pointerInfo.pointerFlags =
-            kPtrFlagCanceled | kPtrFlagUp | (st.slots[i].isPrimary ? kPtrFlagPrimary : 0);
+        pti.touchInfo.pointerInfo.pointerFlags = kPtrFlagCanceled | kPtrFlagUp;
         pti.touchInfo.pointerInfo.ptPixelLocation = st.slots[i].ptPhys;
         pti.touchInfo.pointerInfo.ptPixelLocationRaw = st.slots[i].ptPhys;
         pti.touchInfo.pointerInfo.dwTime = 0;
@@ -552,7 +643,10 @@ void StageInputManagerWin::releaseAllTouchContacts() {
         st.slots[i] = ActiveTouchSlot{};
     }
     if (!frame.empty()) {
-        api.inject(st.touchDev, frame.data(), static_cast<UINT32>(frame.size()));
+        if (!api.inject(st.touchDev, frame.data(), static_cast<UINT32>(frame.size()))) {
+            api.destroy(st.touchDev);
+            st.touchDev = nullptr;
+        }
     }
 }
 
@@ -616,16 +710,35 @@ bool StageInputManagerWin::commitTextAtomic(
         return true;
     }
 
-    // Dispatch in bounded 256-INPUT chunks so SendInput never hits kernel queue limits on long dictation pastes.
+    // Dispatch in bounded even-sized INPUT chunks without ever tearing a UTF-16 surrogate pair across SendInput calls.
     size_t offset = 0;
     while (offset < inputs.size()) {
-        const UINT batch = static_cast<UINT>(std::min<size_t>(inputs.size() - offset, 256));
-        const UINT sent = SendInput(batch, inputs.data() + offset, sizeof(INPUT));
+        size_t batchCount = std::min<size_t>(inputs.size() - offset, 256);
+        if (batchCount > 2 && (batchCount % 2) == 1) {
+            --batchCount;
+        }
+        if (offset + batchCount < inputs.size() && batchCount >= 4) {
+            const WORD lastUnit = inputs[offset + batchCount - 1].ki.wScan;
+            if ((inputs[offset + batchCount - 1].ki.dwFlags & KEYEVENTF_UNICODE) != 0 &&
+                lastUnit >= 0xD800 && lastUnit <= 0xDBFF) {
+                batchCount -= 2;
+            }
+        }
+        const UINT sent = SendInput(static_cast<UINT>(batchCount), inputs.data() + offset, sizeof(INPUT));
         if (sent == 0) {
             outError = "send_input_text_commit_failed_" + std::to_string(GetLastError());
             return false;
         }
         offset += sent;
+        if ((offset % 2) == 1 && offset < inputs.size()) {
+            // Partial odd kernel insertion left a key/unit pressed without its paired KEYUP; flush its KEYUP immediately.
+            if (SendInput(1, inputs.data() + offset, sizeof(INPUT)) == 1) {
+                offset += 1;
+            } else {
+                outError = "send_input_text_keyup_failed_" + std::to_string(GetLastError());
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -641,18 +754,29 @@ void StageInputManagerWin::holdAsciiKeyboardForWindow(HWND hwnd) {
 
     const DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
     const HKL curHkl = GetKeyboardLayout(tid);
+    const uintptr_t hwndKey = reinterpret_cast<uintptr_t>(hwnd);
+    if (curHkl && st.savedHklByHwnd.find(hwndKey) == st.savedHklByHwnd.end()) {
+        // Record the window's pre-Stage keyboard layout before forcing 0x0409.
+        // If it was already 0x0409 from an earlier child focus, preserve journaledHkl if non-0x0409.
+        st.savedHklByHwnd[hwndKey] = curHkl;
+    }
     if (!st.holdingAscii) {
-        st.savedHkl = curHkl;
+        st.journaledHkl = curHkl;
         st.holdingAscii = true;
         if (curHkl) writeKeyboardJournal(curHkl);
     }
-    st.heldHwnd = hwnd;
 
     closeWindowImeConversionLocked(st, hwnd);
     GUITHREADINFO gti{};
     gti.cbSize = sizeof(gti);
     const bool hasGti = (tid != 0 && GetGUIThreadInfo(tid, &gti));
     if (hasGti && gti.hwndFocus && gti.hwndFocus != hwnd) {
+        const uintptr_t focusKey = reinterpret_cast<uintptr_t>(gti.hwndFocus);
+        const DWORD focusTid = GetWindowThreadProcessId(gti.hwndFocus, nullptr);
+        const HKL focusHkl = focusTid != 0 ? GetKeyboardLayout(focusTid) : curHkl;
+        if (focusHkl && st.savedHklByHwnd.find(focusKey) == st.savedHklByHwnd.end()) {
+            st.savedHklByHwnd[focusKey] = focusHkl;
+        }
         closeWindowImeConversionLocked(st, gti.hwndFocus);
     }
 
@@ -664,6 +788,95 @@ void StageInputManagerWin::holdAsciiKeyboardForWindow(HWND hwnd) {
                 PostMessageW(gti.hwndFocus, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(st.englishHkl));
             }
         }
+    }
+}
+
+void StageInputManagerWin::releaseHeldKeyboardForWindow(HWND hwnd) {
+    if (!hwnd) return;
+    auto& st = inputState();
+    std::lock_guard<std::mutex> lock(st.kbdMu);
+
+    const uintptr_t hwndKey = reinterpret_cast<uintptr_t>(hwnd);
+    const bool alive = (IsWindow(hwnd) != FALSE);
+    HWND focusChild = nullptr;
+    if (alive) {
+        const DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
+        GUITHREADINFO gti{};
+        gti.cbSize = sizeof(gti);
+        if (tid != 0 && GetGUIThreadInfo(tid, &gti) && gti.hwndFocus && gti.hwndFocus != hwnd) {
+            focusChild = gti.hwndFocus;
+        }
+    }
+
+    auto restoreSingle = [&](HWND w) {
+        if (!w) return;
+        const uintptr_t k = reinterpret_cast<uintptr_t>(w);
+        if (auto imeIt = st.savedImeOpenByHwnd.find(k); imeIt != st.savedImeOpenByHwnd.end()) {
+            const LRESULT prevOpen = imeIt->second;
+            st.savedImeOpenByHwnd.erase(imeIt);
+            if (IsWindow(w) && prevOpen != 0) {
+                if (auto immFn = getImmDefaultImeWndFn()) {
+                    if (HWND imeWnd = immFn(w); imeWnd && IsWindow(imeWnd)) {
+                        DWORD_PTR dummy = 0;
+                        SendMessageTimeoutW(
+                            imeWnd,
+                            WM_IME_CONTROL,
+                            IMC_SETOPENSTATUS,
+                            static_cast<LPARAM>(prevOpen),
+                            SMTO_ABORTIFHUNG,
+                            15,
+                            &dummy);
+                    }
+                }
+            }
+        }
+        if (auto hklIt = st.savedHklByHwnd.find(k); hklIt != st.savedHklByHwnd.end()) {
+            const HKL origHkl = hklIt->second;
+            st.savedHklByHwnd.erase(hklIt);
+            if (IsWindow(w) && origHkl) {
+                PostMessageW(w, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(origHkl));
+            }
+        }
+    };
+
+    if (focusChild) {
+        restoreSingle(focusChild);
+    }
+    restoreSingle(hwnd);
+
+    // Also purge any dead child HWNDs belonging to closed controls so maps stay bounded.
+    for (auto it = st.savedImeOpenByHwnd.begin(); it != st.savedImeOpenByHwnd.end();) {
+        HWND w = reinterpret_cast<HWND>(it->first);
+        if (!w || !IsWindow(w) || (alive && GetAncestor(w, GA_ROOT) == hwnd)) {
+            if (w && IsWindow(w) && it->second != 0) {
+                if (auto immFn = getImmDefaultImeWndFn()) {
+                    if (HWND imeWnd = immFn(w); imeWnd && IsWindow(imeWnd)) {
+                        DWORD_PTR dummy = 0;
+                        SendMessageTimeoutW(imeWnd, WM_IME_CONTROL, IMC_SETOPENSTATUS, static_cast<LPARAM>(it->second), SMTO_ABORTIFHUNG, 15, &dummy);
+                    }
+                }
+            }
+            it = st.savedImeOpenByHwnd.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = st.savedHklByHwnd.begin(); it != st.savedHklByHwnd.end();) {
+        HWND w = reinterpret_cast<HWND>(it->first);
+        if (!w || !IsWindow(w) || (alive && GetAncestor(w, GA_ROOT) == hwnd)) {
+            if (w && IsWindow(w) && it->second) {
+                PostMessageW(w, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(it->second));
+            }
+            it = st.savedHklByHwnd.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    if (st.savedHklByHwnd.empty() && st.savedImeOpenByHwnd.empty()) {
+        st.holdingAscii = false;
+        st.journaledHkl = nullptr;
+        deleteKeyboardJournal();
     }
 }
 
@@ -703,17 +916,21 @@ void StageInputManagerWin::restoreHeldKeyboardLayout() {
     }
     st.savedImeOpenByHwnd.clear();
 
-    if (st.holdingAscii && st.savedHkl) {
-        if (st.heldHwnd && IsWindow(st.heldHwnd)) {
-            PostMessageW(st.heldHwnd, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(st.savedHkl));
+    for (const auto& [rawKey, origHkl] : st.savedHklByHwnd) {
+        HWND w = reinterpret_cast<HWND>(rawKey);
+        if (w && IsWindow(w) && origHkl) {
+            PostMessageW(w, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(origHkl));
         }
-        if (HWND fg = GetForegroundWindow()) {
-            PostMessageW(fg, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(st.savedHkl));
+    }
+    st.savedHklByHwnd.clear();
+
+    if (st.holdingAscii && st.journaledHkl) {
+        if (HWND fg = GetForegroundWindow(); fg && IsWindow(fg)) {
+            PostMessageW(fg, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(st.journaledHkl));
         }
     }
     st.holdingAscii = false;
-    st.savedHkl = nullptr;
-    st.heldHwnd = nullptr;
+    st.journaledHkl = nullptr;
     deleteKeyboardJournal();
 }
 

@@ -15,6 +15,8 @@ final class StageInput: @unchecked Sendable {
 
     private let keyboardLock = NSLock()
     private var savedKeyboardSource: TISInputSource? = nil
+    private let axCaretLock = NSLock()
+    private var lastAxCaretSnapshot: (pid: pid_t, value: String, caretUtf16: Int)? = nil
     private let keyboardJournalUrl: URL = {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".orbis", isDirectory: true)
@@ -29,24 +31,213 @@ final class StageInput: @unchecked Sendable {
     private var scrollPid: pid_t? = nil
     private var scrollPoint: CGPoint? = nil
 
+    // Reactive frontmost PID cache so `inputQueue` never stalls on `DispatchQueue.main.sync` or AX IPC.
+    private let frontPidLock = NSLock()
+    private var cachedFrontmostPid: pid_t = 0
+    private var workspaceTrackerInstalled = false
+    private var workspaceObserverTokens: [NSObjectProtocol] = []
+    private let activateQueue = DispatchQueue(label: "com.orbis.desktop.stage.activate", qos: .userInteractive)
+
     // MARK: - Virtual Display Foreground Trust Boundary
 
-    /// Fast non-blocking activation on discrete gesture start when target app is not frontmost.
-    /// Never runs `CGWindowListCopyWindowInfo` occlusion scans or static `panelIDs` filtering.
+    private func ensureFrontmostTrackerInstalled() {
+        frontPidLock.lock()
+        let alreadyInstalled = workspaceTrackerInstalled
+        if !alreadyInstalled {
+            workspaceTrackerInstalled = true
+        }
+        frontPidLock.unlock()
+        guard !alreadyInstalled else { return }
+
+        let installBlock = { [weak self] in
+            guard let self else { return }
+            let initialPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+            self.frontPidLock.lock()
+            if self.cachedFrontmostPid == 0 {
+                self.cachedFrontmostPid = initialPid
+            }
+            self.frontPidLock.unlock()
+            let nc = NSWorkspace.shared.notificationCenter
+            let actTok = nc.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                guard let self,
+                      let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                    return
+                }
+                let nextPid = app.processIdentifier
+                self.frontPidLock.lock()
+                self.cachedFrontmostPid = nextPid
+                self.frontPidLock.unlock()
+            }
+            let clearIfMatches: (Notification) -> Void = { [weak self] note in
+                guard let self,
+                      let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                    return
+                }
+                let endedPid = app.processIdentifier
+                self.frontPidLock.lock()
+                if self.cachedFrontmostPid == endedPid {
+                    self.cachedFrontmostPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+                }
+                self.frontPidLock.unlock()
+            }
+            let deactTok = nc.addObserver(forName: NSWorkspace.didDeactivateApplicationNotification, object: nil, queue: .main, using: clearIfMatches)
+            let hideTok = nc.addObserver(forName: NSWorkspace.didHideApplicationNotification, object: nil, queue: .main, using: clearIfMatches)
+            let termTok = nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main, using: clearIfMatches)
+            self.workspaceObserverTokens = [actTok, deactTok, hideTok, termTok]
+        }
+        if Thread.isMainThread {
+            installBlock()
+        } else {
+            DispatchQueue.main.async(execute: installBlock)
+        }
+    }
+
+    private func currentFrontmostPidFast() -> pid_t {
+        ensureFrontmostTrackerInstalled()
+        frontPidLock.lock()
+        let cached = cachedFrontmostPid
+        frontPidLock.unlock()
+        return cached
+    }
+
+    /// Fast activation on discrete pointer down/click/drag when target app is not frontmost.
+    /// Returns immediately with zero cursor warps or AX writes when the target app is already active,
+    /// so tapping a text field never clobbers its newly acquired first-responder focus.
     func ensureTargetActiveFastIfNeeded(target: StageCaptureTarget) {
         guard let pid = target.pid, pid > 0 else { return }
-        let frontPid: pid_t = runOnMainSync {
-            NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let overlayDismissed = stageDismissSystemWindowOverlaysIfNeeded(timeoutMs: 780)
+        if !overlayDismissed, NSRunningApplication(processIdentifier: pid)?.isActive == true {
+            frontPidLock.lock()
+            cachedFrontmostPid = pid
+            frontPidLock.unlock()
+            return
         }
-        guard frontPid != pid else { return }
-        _ = runOnMainSync {
-            NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateIgnoringOtherApps])
+
+        StageRuntime.shared.anchorCursorOnVirtualDisplayIfIdle(in: target.globalShownArea)
+        let didActivate: Bool = runOnMainSync {
+            NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateIgnoringOtherApps]) ?? false
         }
-        if let wid = target.windowID, AXIsProcessTrusted() {
-            let identity = StageWindowIdentity(id: wid, pid: pid)
-            if let win = identity.resolve() {
-                _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+        if didActivate {
+            frontPidLock.lock()
+            cachedFrontmostPid = pid
+            frontPidLock.unlock()
+        }
+        if let wid = target.windowID {
+            activateQueue.async {
+                guard AXIsProcessTrusted() else { return }
+                let appAx = stageAXApplication(pid)
+                _ = AXUIElementSetAttributeValue(appAx, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                let identity = StageWindowIdentity(id: wid, pid: pid)
+                if let win = identity.resolve() {
+                    if axCopyBool(win, kAXMainAttribute as String) != true {
+                        _ = AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+                    }
+                    if let childSheet = stageFindAttachedSheet(window: win, pid: pid) {
+                        _ = AXUIElementSetAttributeValue(childSheet, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                        _ = AXUIElementPerformAction(childSheet, kAXRaiseAction as CFString)
+                    } else {
+                        // Never overwrite `kAXFocusedAttribute` on `win` if an inner control (e.g. `AXTextArea`) is already focused!
+                        let existingFocus = stageAXElement(appAx, kAXFocusedUIElementAttribute as String)
+                        let existingRole = existingFocus.map(stageAXRole) ?? ""
+                        if existingFocus == nil || existingRole == "AXWindow" || existingRole == "AXApplication" {
+                            _ = AXUIElementSetAttributeValue(win, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                        }
+                        _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+                    }
+                }
             }
+        }
+    }
+
+    /// Promotes a target process to frontmost via SkyLight `_SLPSSetFrontProcessWithOptions` when physical Mac input
+    /// is idle (`>= 350ms`), working around macOS 14+ ignoring `NSRunningApplication.activate` from `.accessory` helpers.
+    @discardableResult
+    private func forceActivateProcessIfPhysicalIdle(pid: pid_t, windowId: CGWindowID?) -> Bool {
+        guard pid > 0, StageRuntime.shared.physicalInputIdleMs() >= 350 else { return false }
+        typealias GetPsnFn = @convention(c) (pid_t, UnsafeMutablePointer<UInt32>) -> OSStatus
+        typealias SetFrontFn = @convention(c) (UnsafePointer<UInt32>, UInt32, UInt32) -> CGError
+        let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+        guard let getSym = dlsym(rtldDefault, "GetProcessForPID"),
+              let setSym = dlsym(rtldDefault, "_SLPSSetFrontProcessWithOptions") else {
+            return false
+        }
+        let getPsn = unsafeBitCast(getSym, to: GetPsnFn.self)
+        let setFront = unsafeBitCast(setSym, to: SetFrontFn.self)
+        var psn: [UInt32] = [0, 0]
+        guard getPsn(pid, &psn) == noErr else { return false }
+        let kCPSUserGenerated: UInt32 = 0x200
+        return psn.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return false }
+            return setFront(base, windowId ?? 0, kCPSUserGenerated) == .success
+        }
+    }
+
+    /// Ensures the active Stage app & window (or its attached modal `AXSheet`!) hold key focus before posting
+    /// `.cghidEventTap` keyboard shortcuts or fallback Unicode keystrokes, waiting boundedly until `isActive`.
+    func ensureKeyboardTargetFocusedIfNeeded(target: StageCaptureTarget) {
+        guard let pid = target.pid, pid > 0 else { return }
+        let overlayDismissed = stageDismissSystemWindowOverlaysIfNeeded(timeoutMs: 780)
+        var didActivate = overlayDismissed
+        let isCurrentlyFront: Bool = runOnMainSync {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        }
+        let runningApp: NSRunningApplication? = runOnMainSync {
+            NSRunningApplication(processIdentifier: pid)
+        }
+        if overlayDismissed || !isCurrentlyFront || runningApp?.isActive != true {
+            StageRuntime.shared.anchorCursorOnVirtualDisplayIfIdle(in: target.globalShownArea)
+            _ = forceActivateProcessIfPhysicalIdle(pid: pid, windowId: target.windowID)
+            let activated = runOnMainSync {
+                runningApp?.activate(options: [.activateIgnoringOtherApps]) ?? false
+            }
+            if activated {
+                frontPidLock.lock()
+                cachedFrontmostPid = pid
+                frontPidLock.unlock()
+            }
+            if AXIsProcessTrusted() {
+                _ = AXUIElementSetAttributeValue(stageAXApplication(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            }
+            _ = stageWait(until: monotonicMillis() + 140, pollMs: 8) {
+                if runningApp?.isTerminated == true { return true }
+                return runOnMainSync { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid }
+            }
+            didActivate = true
+        }
+        if AXIsProcessTrusted(), let wid = target.windowID {
+            let appAx = stageAXApplication(pid)
+            let curFocusedWin = stageAXElement(appAx, kAXFocusedWindowAttribute as String)
+            if didActivate || curFocusedWin == nil || target.hadAttachedPanel,
+               let win = StageWindowIdentity(id: wid, pid: pid).resolve() {
+                if let childSheet = stageFindAttachedSheet(window: win, pid: pid) {
+                    let sheetFocused = (curFocusedWin != nil && CFEqual(curFocusedWin!, childSheet)) ||
+                        axCopyBool(childSheet, kAXFocusedAttribute as String) == true
+                    if !sheetFocused {
+                        _ = AXUIElementSetAttributeValue(childSheet, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                        _ = AXUIElementPerformAction(childSheet, kAXRaiseAction as CFString)
+                        didActivate = true
+                    }
+                } else if curFocusedWin == nil {
+                    StageRuntime.shared.anchorCursorOnVirtualDisplayIfIdle(in: target.globalShownArea)
+                    if axCopyBool(win, kAXMainAttribute as String) != true {
+                        _ = AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+                    }
+                    let existingFocus = stageAXElement(appAx, kAXFocusedUIElementAttribute as String)
+                    let existingRole = existingFocus.map(stageAXRole) ?? ""
+                    if existingFocus == nil || existingRole == "AXWindow" || existingRole == "AXApplication" {
+                        _ = AXUIElementSetAttributeValue(win, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                    }
+                    _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+                    didActivate = true
+                }
+            }
+        }
+        if didActivate {
+            usleep(14_000)
         }
     }
 
@@ -61,7 +252,16 @@ final class StageInput: @unchecked Sendable {
         }
         if let gx = (ev["x"] as? NSNumber)?.doubleValue,
            let gy = (ev["y"] as? NSNumber)?.doubleValue {
-            let pt = CGPoint(x: gx, y: gy)
+            var pt = CGPoint(x: gx, y: gy)
+            if let dispId = target.displayID {
+                let dispBounds = CGDisplayBounds(dispId)
+                if dispBounds.width > 0, !dispBounds.contains(pt) {
+                    let candidate = CGPoint(x: dispBounds.minX + gx, y: dispBounds.minY + gy)
+                    if dispBounds.contains(candidate) {
+                        pt = candidate
+                    }
+                }
+            }
             if area.insetBy(dx: -1.0, dy: -1.0).contains(pt) {
                 StageCursor.shared.recordGlobalPoint(pt, in: area)
             }
@@ -291,19 +491,24 @@ final class StageInput: @unchecked Sendable {
 
     // MARK: - `stage.text.commit` (Atomic AX Replace or Fast HID Backspace + Unicode Injection)
 
-    private func sendHidKey(_ code: CGKeyCode, source: CGEventSource?) -> Bool {
+    private func sendHidKey(_ code: CGKeyCode, source: CGEventSource?, targetPid: pid_t? = nil) -> Bool {
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) else {
             return false
         }
         down.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
         up.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
+        if let pid = targetPid, pid > 0 {
+            down.postToPid(pid)
+            up.postToPid(pid)
+        } else {
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+        }
         return true
     }
 
-    private func sendUnicodeText(_ text: String, source: CGEventSource?) -> Bool {
+    private func sendUnicodeText(_ text: String, source: CGEventSource?, targetPid: pid_t? = nil) -> Bool {
         if text.isEmpty { return true }
         var events: [CGEvent] = []
 
@@ -359,49 +564,271 @@ final class StageInput: @unchecked Sendable {
         }
         guard flushChunk() else { return false }
 
-        for ev in events {
-            ev.post(tap: .cghidEventTap)
+        for (idx, ev) in events.enumerated() {
+            if let pid = targetPid, pid > 0 {
+                ev.postToPid(pid)
+            } else {
+                ev.post(tap: .cghidEventTap)
+            }
+            if idx + 1 < events.count {
+                usleep(1_200)
+            }
         }
         return true
     }
 
+    private static let axDirectEditableRoles: Set<String> = [
+        "AXTextArea",
+        "AXTextField",
+        "AXSearchField",
+        "AXComboBox",
+    ]
+
+    private func findUniqueEditableElement(in root: AXUIElement, maxDepth: Int = 7) -> AXUIElement? {
+        var matches: [AXUIElement] = []
+        var budget = 56
+        func walk(_ node: AXUIElement, _ depth: Int) {
+            if depth > maxDepth || budget <= 0 || matches.count > 1 { return }
+            budget -= 1
+            AXUIElementSetMessagingTimeout(node, 0.03)
+            let role = stageAXRole(node)
+            if Self.axDirectEditableRoles.contains(role) && axCopyBool(node, kAXEnabledAttribute as String) != false {
+                matches.append(node)
+                return
+            }
+            for child in axCopyChildren(node).prefix(14) {
+                walk(child, depth + 1)
+                if matches.count > 1 { return }
+            }
+        }
+        walk(root, 0)
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    private func resolveFocusedEditableElement(for target: StageCaptureTarget?) -> AXUIElement? {
+        if let target, target.mode == "stage", let pid = target.pid, pid > 0 {
+            let appAx = stageAXApplication(pid)
+            if let focused = stageAXElement(appAx, kAXFocusedUIElementAttribute as String) {
+                AXUIElementSetMessagingTimeout(focused, 0.04)
+                let role = stageAXRole(focused)
+                if role != "AXWindow" && role != "AXApplication" {
+                    return focused
+                }
+            }
+            // If user opened soft keyboard directly via [⌨️] without tapping the input box first,
+            // auto-focus a unique editable input box inside the staged window (e.g. Gemini's prompt box).
+            if let wid = target.windowID,
+               let win = StageWindowIdentity(id: wid, pid: pid).resolve() {
+                let searchRoot = stageFindAttachedSheet(window: win, pid: pid) ?? win
+                if let uniqueInput = findUniqueEditableElement(in: searchRoot) {
+                    _ = AXUIElementSetAttributeValue(uniqueInput, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                    return uniqueInput
+                }
+            }
+            return nil
+        }
+        return stageAXElement(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute as String)
+    }
+
+    private func recordAxCaret(element: AXUIElement, value: String, caretUtf16: Int) {
+        var owner: pid_t = 0
+        _ = AXUIElementGetPid(element, &owner)
+        let clamped = max(0, min(value.utf16.count, caretUtf16))
+        axCaretLock.lock()
+        lastAxCaretSnapshot = (pid: owner, value: value, caretUtf16: clamped)
+        axCaretLock.unlock()
+    }
+
+    private func readRecordedAxCaret(element: AXUIElement, currentValue: String) -> Int? {
+        var owner: pid_t = 0
+        _ = AXUIElementGetPid(element, &owner)
+        axCaretLock.lock()
+        let snap = lastAxCaretSnapshot
+        axCaretLock.unlock()
+        guard let snap, snap.pid == owner, snap.value == currentValue,
+              snap.caretUtf16 >= 0, snap.caretUtf16 <= currentValue.utf16.count else {
+            return nil
+        }
+        return snap.caretUtf16
+    }
+
+    /// Attempts direct atomic AX insertion for `backspacesBefore == 0` on standard editable non-secure fields
+    /// (works even when the staged app is in the background, with zero cursor warps and zero HID focus races).
+    private func tryAxInsert(text: String, in element: AXUIElement) -> Bool {
+        guard !text.isEmpty,
+              !text.contains("\n"),
+              !text.contains("\r"),
+              !text.contains("\t"),
+              !isAxElementSecure(element) else {
+            return false
+        }
+        let role = stageAXRole(element)
+        guard Self.axDirectEditableRoles.contains(role) else { return false }
+        let beforeVal = axCopyString(element, kAXValueAttribute as String)
+        let beforeCount = (stageAXValue(element, kAXNumberOfCharactersAttribute as String) as? NSNumber)?.intValue
+        var rawRange: CFTypeRef?
+        var origRange = CFRange(location: -1, length: 0)
+        if AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rawRange) == .success,
+           let rawRange,
+           CFGetTypeID(rawRange) == AXValueGetTypeID() {
+            _ = AXValueGetValue(rawRange as! AXValue, .cfRange, &origRange)
+        }
+
+        let textAttr = kAXSelectedTextAttribute as CFString
+        var textWritable = DarwinBoolean(false)
+        if AXUIElementIsAttributeSettable(element, textAttr, &textWritable) == .success,
+           textWritable.boolValue,
+           AXUIElementSetAttributeValue(element, textAttr, text as CFString) == .success {
+            if let beforeVal, let afterVal = axCopyString(element, kAXValueAttribute as String), afterVal != beforeVal {
+                let nextCaret: Int
+                if afterVal == beforeVal + text {
+                    nextCaret = afterVal.utf16.count
+                } else if origRange.location >= 0 && origRange.location <= beforeVal.utf16.count {
+                    nextCaret = min(afterVal.utf16.count, origRange.location + text.utf16.count)
+                } else {
+                    nextCaret = afterVal.utf16.count
+                }
+                recordAxCaret(element: element, value: afterVal, caretUtf16: nextCaret)
+                return true
+            }
+            if let beforeCount,
+               let afterCount = (stageAXValue(element, kAXNumberOfCharactersAttribute as String) as? NSNumber)?.intValue,
+               afterCount != beforeCount {
+                return true
+            }
+        }
+
+        // Direct `kAXValueAttribute` splice fallback if an inactive view ignored `kAXSelectedTextAttribute`.
+        var valWritable = DarwinBoolean(false)
+        if let beforeVal,
+           AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &valWritable) == .success,
+           valWritable.boolValue {
+            let anchorUtf16: Int = {
+                if origRange.location > 0 && origRange.location <= beforeVal.utf16.count {
+                    return origRange.location
+                }
+                if let saved = readRecordedAxCaret(element: element, currentValue: beforeVal) {
+                    return saved
+                }
+                return beforeVal.utf16.count
+            }()
+            if let idx = beforeVal.utf16.index(beforeVal.utf16.startIndex, offsetBy: anchorUtf16, limitedBy: beforeVal.utf16.endIndex),
+               let pos = idx.samePosition(in: beforeVal) {
+                let prefix = String(beforeVal[..<pos])
+                let suffix = String(beforeVal[pos...])
+                let spliced = prefix + text + suffix
+                if AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, spliced as CFString) == .success,
+                   axCopyString(element, kAXValueAttribute as String) == spliced {
+                    let nextCaret = prefix.utf16.count + text.utf16.count
+                    var nextRng = CFRange(location: nextCaret, length: 0)
+                    if let axRng = AXValueCreate(.cfRange, &nextRng) {
+                        _ = AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, axRng)
+                    }
+                    recordAxCaret(element: element, value: spliced, caretUtf16: nextCaret)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     /// Attempts atomic AX replacement for `backspacesBefore > 0` on standard editable non-secure fields.
     private func tryAxReplace(text: String, backspaces: Int, in element: AXUIElement) -> Bool {
-        guard !isAxElementSecure(element) else { return false }
+        guard !isAxElementSecure(element),
+              let value = axCopyString(element, kAXValueAttribute as String) else {
+            return false
+        }
         let rangeAttr = kAXSelectedTextRangeAttribute as CFString
         let textAttr = kAXSelectedTextAttribute as CFString
         var rawRange: CFTypeRef?
-        var original = CFRange()
-        var rangeWritable = DarwinBoolean(false)
-        var textWritable = DarwinBoolean(false)
+        var original = CFRange(location: -1, length: 0)
+        let hasRange: Bool = {
+            guard AXUIElementCopyAttributeValue(element, rangeAttr, &rawRange) == .success,
+                  let rawRange,
+                  CFGetTypeID(rawRange) == AXValueGetTypeID() else {
+                return false
+            }
+            return AXValueGetValue(rawRange as! AXValue, .cfRange, &original)
+        }()
 
-        guard let value = axCopyString(element, kAXValueAttribute as String),
-              AXUIElementCopyAttributeValue(element, rangeAttr, &rawRange) == .success,
-              let rawRange,
-              CFGetTypeID(rawRange) == AXValueGetTypeID(),
-              AXValueGetValue(rawRange as! AXValue, .cfRange, &original),
-              original.length == 0,
-              original.location >= 0,
-              let caret = value.utf16.index(value.utf16.startIndex, offsetBy: original.location, limitedBy: value.utf16.endIndex),
+        var elemPid: pid_t = 0
+        _ = AXUIElementGetPid(element, &elemPid)
+        let isElemAppActive: Bool = elemPid > 0 ? runOnMainSync {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == elemPid
+        } : true
+
+        let recordedCaret = readRecordedAxCaret(element: element, currentValue: value)
+        let caretUtf16: Int
+        if !isElemAppActive, let recordedCaret {
+            caretUtf16 = recordedCaret
+        } else if hasRange, original.location >= 0, original.location + max(0, original.length) <= value.utf16.count {
+            if original.length > 0 {
+                caretUtf16 = original.location + original.length
+            } else if original.location == 0 && !value.isEmpty, let recordedCaret, recordedCaret > 0 {
+                caretUtf16 = recordedCaret
+            } else {
+                caretUtf16 = original.location
+            }
+        } else if let recordedCaret {
+            caretUtf16 = recordedCaret
+        } else {
+            return false
+        }
+
+        guard let caret = value.utf16.index(value.utf16.startIndex, offsetBy: caretUtf16, limitedBy: value.utf16.endIndex),
               let end = caret.samePosition(in: value),
-              let start = value.index(end, offsetBy: -backspaces, limitedBy: value.startIndex),
-              AXUIElementIsAttributeSettable(element, rangeAttr, &rangeWritable) == .success,
-              rangeWritable.boolValue,
-              AXUIElementIsAttributeSettable(element, textAttr, &textWritable) == .success,
-              textWritable.boolValue else {
+              let start = value.index(end, offsetBy: -backspaces, limitedBy: value.startIndex) else {
             return false
         }
 
         let utf16Len = value[start..<end].utf16.count
-        var replacement = CFRange(location: original.location - utf16Len, length: utf16Len)
-        guard let selected = AXValueCreate(.cfRange, &replacement),
-              AXUIElementSetAttributeValue(element, rangeAttr, selected) == .success else {
-            return false
+        let replaceStartUtf16 = caretUtf16 - utf16Len
+        var rangeWritable = DarwinBoolean(false)
+        var textWritable = DarwinBoolean(false)
+
+        if hasRange,
+           original.length == 0,
+           original.location == caretUtf16,
+           AXUIElementIsAttributeSettable(element, rangeAttr, &rangeWritable) == .success,
+           rangeWritable.boolValue,
+           AXUIElementIsAttributeSettable(element, textAttr, &textWritable) == .success,
+           textWritable.boolValue {
+            var replacement = CFRange(location: replaceStartUtf16, length: utf16Len)
+            if let selected = AXValueCreate(.cfRange, &replacement),
+               AXUIElementSetAttributeValue(element, rangeAttr, selected) == .success,
+               AXUIElementSetAttributeValue(element, textAttr, text as CFString) == .success {
+                if let afterVal = axCopyString(element, kAXValueAttribute as String) {
+                    if afterVal != value || (utf16Len == 0 && text.isEmpty) {
+                        recordAxCaret(element: element, value: afterVal, caretUtf16: replaceStartUtf16 + text.utf16.count)
+                        return true
+                    }
+                }
+            }
+            if let rawRange {
+                _ = AXUIElementSetAttributeValue(element, rangeAttr, rawRange)
+            }
         }
-        if AXUIElementSetAttributeValue(element, textAttr, text as CFString) == .success {
-            return true
+
+        // Direct `kAXValueAttribute` atomic splice fallback (succeeds even when `app.isActive == false`
+        // and the inactive `NSTextView` / SwiftUI `TextEditor` rejects `kAXSelectedTextRangeAttribute` mutations).
+        var valWritable = DarwinBoolean(false)
+        if Self.axDirectEditableRoles.contains(stageAXRole(element)),
+           AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &valWritable) == .success,
+           valWritable.boolValue {
+            let prefix = String(value[..<start])
+            let suffix = String(value[end...])
+            let spliced = prefix + text + suffix
+            if AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, spliced as CFString) == .success,
+               axCopyString(element, kAXValueAttribute as String) == spliced {
+                let nextCaret = prefix.utf16.count + text.utf16.count
+                var nextRng = CFRange(location: nextCaret, length: 0)
+                if let axRng = AXValueCreate(.cfRange, &nextRng) {
+                    _ = AXUIElementSetAttributeValue(element, rangeAttr, axRng)
+                }
+                recordAxCaret(element: element, value: spliced, caretUtf16: nextCaret)
+                return true
+            }
         }
-        _ = AXUIElementSetAttributeValue(element, rangeAttr, rawRange)
         return false
     }
 
@@ -418,34 +845,61 @@ final class StageInput: @unchecked Sendable {
             return .failure(HelperError(code: "text_commit_invalid"))
         }
 
-        if let target = StageRuntime.shared.currentTarget(), target.mode == "stage" {
-            ensureTargetActiveFastIfNeeded(target: target)
-        }
+        let stageTarget = StageRuntime.shared.currentTarget()
+        let focusedElem = resolveFocusedEditableElement(for: stageTarget)
 
-        let source = CGEventSource(stateID: .hidSystemState)
-        if backspacesRaw > 0 {
-            let focusedElem: AXUIElement? = {
-                if let pid = StageRuntime.shared.currentTarget()?.pid, pid > 0 {
-                    return stageAXElement(stageAXApplication(pid), kAXFocusedUIElementAttribute as String)
+        // Tier 1: Zero-cursor-warp, focus-race-free atomic AX IPC directly into the staged app's text field.
+        if let focusedElem {
+            if backspacesRaw > 0 {
+                if !text.contains("\n") && !text.contains("\r") && !text.contains("\t"),
+                   tryAxReplace(text: text, backspaces: backspacesRaw, in: focusedElem) {
+                    return .success([
+                        "ok": true,
+                        "insertedUtf16": text.utf16.count,
+                        "backspaces": backspacesRaw,
+                    ])
                 }
-                return stageAXElement(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute as String)
-            }()
-            if let focusedElem, tryAxReplace(text: text, backspaces: backspacesRaw, in: focusedElem) {
+            } else if text.isEmpty {
+                return .success([
+                    "ok": true,
+                    "insertedUtf16": 0,
+                    "backspaces": 0,
+                ])
+            } else if tryAxInsert(text: text, in: focusedElem) {
                 return .success([
                     "ok": true,
                     "insertedUtf16": text.utf16.count,
-                    "backspaces": backspacesRaw,
+                    "backspaces": 0,
                 ])
-            }
-            // Fallback: fast HID backspace presses + Unicode text injection.
-            for _ in 0..<backspacesRaw {
-                guard sendHidKey(51, source: source) else {
-                    return .failure(HelperError(code: "text_commit_failed"))
-                }
             }
         }
 
-        guard sendUnicodeText(text, source: source) else {
+        // Tier 2: Synchronized foreground activation + `.privateState` HID Backspace & Unicode injection
+        // (covers Terminal, Electron/WebCanvas custom editors, password fields, and multi-line/Tab segments).
+        // If another app remains frontmost on a physical monitor (concurrent PC use), deliver via `postToPid`
+        // so phone keystrokes never leak into the physical Mac user's active window!
+        var pidTargetForHid: pid_t? = nil
+        if let target = stageTarget, target.mode == "stage", let pid = target.pid, pid > 0 {
+            ensureKeyboardTargetFocusedIfNeeded(target: target)
+            let isTargetFrontmost: Bool = runOnMainSync {
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+            }
+            if !isTargetFrontmost {
+                pidTargetForHid = pid
+            }
+        }
+
+        let source = CGEventSource(stateID: .privateState) ?? CGEventSource(stateID: .hidSystemState)
+        if backspacesRaw > 0 {
+            for _ in 0..<backspacesRaw {
+                guard sendHidKey(51, source: source, targetPid: pidTargetForHid) else {
+                    return .failure(HelperError(code: "text_commit_failed"))
+                }
+                usleep(1_000)
+            }
+        }
+
+        guard sendUnicodeText(text, source: source, targetPid: pidTargetForHid) else {
             return .failure(HelperError(code: "text_commit_failed"))
         }
         return .success([

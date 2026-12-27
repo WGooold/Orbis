@@ -802,4 +802,206 @@ struct StageCoreTests {
         #expect(resetState == StageDockCustomState())
         #expect(StageDockStore.load(hostId: "host-mac-1", defaults: defaults) == StageDockCustomState())
     }
+
+    @Test("Polar radial fan on [⌨] resolves portrait/landscape wedges, outer phone-paste arc, and dead-zone cancel")
+    func polarRadialFanHitTestingAndClamping() {
+        let dead = resolveStageRadialFanHit(dxPt: 0, dyPt: -20, isLandscape: false)
+        #expect(dead.inDeadZone)
+        #expect(dead.action == nil)
+
+        func polarHit(_ deg: CGFloat, _ radius: CGFloat, landscape: Bool) -> StageRadialFanHit {
+            let rad = Double(deg) * Double.pi / 180.0
+            return resolveStageRadialFanHit(
+                dxPt: CGFloat(cos(rad)) * radius,
+                dyPt: CGFloat(sin(rad)) * radius,
+                isLandscape: landscape
+            )
+        }
+
+        // Portrait upward 5 wedges
+        #expect(polarHit(-150, 75, landscape: false).action == .undo)
+        #expect(polarHit(-120, 75, landscape: false).action == .copySync)
+        #expect(polarHit(-90, 75, landscape: false).action == .paste)
+        #expect(polarHit(-60, 75, landscape: false).action == .rightClick)
+        #expect(polarHit(-30, 75, landscape: false).action == .middleClick)
+        #expect(polarHit(-90, 142, landscape: false).action == .pasteFromPhone)
+        #expect(polarHit(90, 80, landscape: false).action == nil)
+
+        // Landscape leftward 5 wedges (top-to-bottom)
+        #expect(polarHit(240, 75, landscape: true).action == .undo)
+        #expect(polarHit(210, 75, landscape: true).action == .copySync)
+        #expect(polarHit(180, 75, landscape: true).action == .paste)
+        #expect(polarHit(150, 75, landscape: true).action == .rightClick)
+        #expect(polarHit(120, 75, landscape: true).action == .middleClick)
+        #expect(polarHit(180, 145, landscape: true).action == .pasteFromPhone)
+        #expect(polarHit(0, 80, landscape: true).action == nil)
+
+        let clamped = clampStageRadialFanCenter(
+            anchor: CGPoint(x: 268, y: 768),
+            viewportSize: CGSize(width: 360, height: 780),
+            isLandscape: false
+        )
+        #expect(abs(clamped.x - 224) < 0.01)
+        #expect(abs(clamped.y - 740) < 0.01)
+    }
+
+    @Test("Desktop notifications feature negotiation, bidirectional Settings toggle sync, push delivery, and tap target")
+    func desktopNotificationsNegotiationToggleSyncAndDelivery() async throws {
+        let transport = Transport()
+        let store = OrbisStore(secure: Storage(), transport: transport, preferences: nil)
+        transport.drain = { [weak store] in await store?.waitForPendingEvents() }
+
+        // 1. Host advertising host.desktop.notifications.v1 triggers device.features negotiation
+        await transport.emit([
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "modelEpoch": "epoch-notif-1",
+            "runtimes": [],
+            "hostFeatures": ["device.features", hostRemoteDesktopFeature, hostDesktopNotificationsFeature],
+            "deviceFeatures": [],
+            "dshDesktop": NSNull(),
+        ])
+        let featureMsg = try #require(transport.sent.last { $0["type"] as? String == "device.features" })
+        let declared = featureMsg["features"] as? [String] ?? []
+        #expect(declared.contains(hostRemoteDesktopFeature))
+        #expect(declared.contains(hostDesktopNotificationsFeature))
+
+        // 2. Confirmed device.ready unlocks supportsDesktopNotifications
+        await transport.emit([
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "modelEpoch": "epoch-notif-1",
+            "runtimes": [],
+            "hostFeatures": ["device.features", hostRemoteDesktopFeature, hostDesktopNotificationsFeature],
+            "deviceFeatures": [hostRemoteDesktopFeature, hostDesktopNotificationsFeature],
+            "dshDesktop": NSNull(),
+        ])
+        #expect(store.supportsRemoteDesktop)
+        #expect(store.supportsDesktopNotifications)
+        #expect(store.remoteDesktop.supportsDesktopNotifications)
+        #expect(!store.remoteDesktop.desktopNotificationsEnabled)
+
+        // 3. Toggle ON from iOS Settings sends host.desktop.notifications.set
+        #expect(store.remoteDesktop.setDesktopNotificationsEnabled(true))
+        #expect(store.remoteDesktop.desktopNotificationsEnabled)
+        let setMsg = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.notifications.set" })
+        #expect(setMsg["enabled"] as? Bool == true)
+
+        // 4. Inbound host.desktop.notification parses & routes cleanly
+        await transport.emit([
+            "type": "host.desktop.notification",
+            "protocolVersion": orbisProtocolVersion,
+            "notificationId": "mac-nc:uuid-88",
+            "appName": "飞书",
+            "bundleId": "com.electron.lark",
+            "title": "Stage Core",
+            "subtitle": "通知测试",
+            "body": "电脑通知已推送到 iPhone",
+            "createdAt": 1_798_372_700_000,
+        ])
+        #expect(store.remoteDesktop.lastDesktopNotification?.notificationId == "mac-nc:uuid-88")
+        #expect(store.remoteDesktop.lastDesktopNotification?.appName == "飞书")
+        #expect(store.remoteDesktop.lastDesktopNotification?.body == "电脑通知已推送到 iPhone")
+
+        // 5. Desktop Host toggling OFF syncs iOS switch back to false via host.desktop.state
+        await transport.emit([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "platform": "darwin",
+            "policy": [
+                "enabled": true,
+                "allowInput": true,
+                "mcpMode": "full_control",
+                "forwardNotifications": false,
+            ],
+            "permissions": [
+                "screenRecording": "granted",
+                "accessibility": "granted",
+            ],
+            "displays": [],
+            "supportedCodecs": ["h264"],
+            "activeSessionId": NSNull(),
+            "activeDisplayId": NSNull(),
+            "activeCodec": NSNull(),
+        ])
+        #expect(!store.remoteDesktop.desktopNotificationsEnabled)
+
+        // 6. Tapping a local desktop notification banner produces an openRemoteDesktop target
+        let target = try #require(PushNotificationOpenTarget([
+            "orbis": [
+                "v": 1,
+                "category": "desktop-notification",
+                "hostId": "host-mac-1",
+                "pairingKey": "pk-123",
+            ],
+        ]))
+        #expect(target.hostId == "host-mac-1")
+        #expect(target.openRemoteDesktop)
+    }
+
+    @Test("Copy syncs remote selection back to phone clipboard, and phone paste waits for write ACK")
+    @MainActor
+    func copySelectionSyncsToPhoneAndPhonePasteWaitsForAck() {
+        let controller = RemoteDesktopController()
+        var sent: [[String: Any]] = []
+        var phoneClipboard = "initial-phone"
+        controller.send = { msg in
+            sent.append(msg)
+            return true
+        }
+        controller.isReady = { true }
+        controller.readSystemClipboard = { phoneClipboard }
+        controller.writeSystemClipboard = { next in phoneClipboard = next }
+        controller.setSupportsDesktopStage(true)
+        #expect(controller.startSession())
+        let sid = controller.activeSessionId ?? ""
+        controller.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "platform": "darwin",
+            "activeSessionId": sid,
+            "controlEnabled": true,
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [],
+        ])
+
+        sent.removeAll()
+        #expect(controller.copySelectionAndSyncClipboard(delayMs: 0))
+        #expect(sent.contains { ($0["type"] as? String) == "host.desktop.input" })
+        let readMsg = sent.first {
+            ($0["type"] as? String) == "host.desktop.clipboard" && ($0["action"] as? String) == "read"
+        }
+        #expect(readMsg != nil)
+        if let reqId = readMsg?["requestId"] as? String {
+            controller.consumeClipboardResult([
+                "type": "host.desktop.clipboard.result",
+                "protocolVersion": orbisProtocolVersion,
+                "requestId": reqId,
+                "sessionId": sid,
+                "ok": true,
+                "text": "copied-from-mac",
+            ])
+        }
+        #expect(phoneClipboard == "copied-from-mac")
+
+        // Phone paste writes clipboard first and only sends Cmd+V upon ok result
+        phoneClipboard = "paste-me-from-iphone"
+        sent.removeAll()
+        #expect(controller.writeHostClipboardFromSystemAndPaste())
+        #expect(sent.count == 1)
+        #expect((sent.first?["action"] as? String) == "write")
+        #expect((sent.first?["text"] as? String) == "paste-me-from-iphone")
+        if let writeReqId = sent.first?["requestId"] as? String {
+            controller.consumeClipboardResult([
+                "type": "host.desktop.clipboard.result",
+                "protocolVersion": orbisProtocolVersion,
+                "requestId": writeReqId,
+                "sessionId": sid,
+                "ok": true,
+            ])
+        }
+        #expect(sent.contains { ($0["type"] as? String) == "host.desktop.input" })
+    }
 }
+

@@ -68,11 +68,39 @@ final class StageLauncher: @unchecked Sendable {
         "com.apple.siri.launcher",
         "com.apple.campo",
         "com.apple.backup.launcher",
+        "com.apple.dock",
+        "com.apple.loginwindow",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.wallpaper.agent",
+        "com.apple.systemuiserver",
+        "com.apple.windowmanager",
+        "com.apple.airplay.receiver",
+        "com.apple.airplayuiagent",
         "com.anthropic.claude-code-url-handler",
         "io.tailscale.ipn.macsys",
         "com.orbis.host",
         "com.orbis.host.desktop-helper",
     ]
+
+    static func isSystemDaemonOrHelperBundle(bundleId: String, path: String?) -> Bool {
+        let lower = bundleId.lowercased()
+        if nonWindowedBundleIds.contains(lower) {
+            return true
+        }
+        guard let path, !path.isEmpty else { return false }
+        if lower == "com.apple.finder" {
+            return false
+        }
+        if path.hasPrefix("/System/Library/CoreServices/") ||
+            path.hasPrefix("/System/Library/PrivateFrameworks/") ||
+            path.hasPrefix("/System/Library/Frameworks/") ||
+            path.hasPrefix("/System/Volumes/Preboot/Cryptexes/OS/System/Library/") ||
+            path.hasPrefix("/usr/libexec/") {
+            return true
+        }
+        return false
+    }
 
     static func isTopLevelUserAppPath(_ path: String?) -> Bool {
         guard let path, !path.isEmpty else { return false }
@@ -110,8 +138,7 @@ final class StageLauncher: @unchecked Sendable {
     }
 
     private func isBackgroundAgentOrStubBundle(bundleId: String, path: String?) -> Bool {
-        let lower = bundleId.lowercased()
-        if Self.nonWindowedBundleIds.contains(lower) {
+        if Self.isSystemDaemonOrHelperBundle(bundleId: bundleId, path: path) {
             return true
         }
         guard let path, !path.isEmpty, let bundle = Bundle(path: path) else {
@@ -135,6 +162,35 @@ final class StageLauncher: @unchecked Sendable {
         let cache = NSCache<NSString, NSString>()
         cache.totalCostLimit = 8 * 1024 * 1024
         return cache
+    }()
+
+    private struct CachedThumbEntry {
+        let capturedAtMs: UInt64
+        let width: Int
+        let height: Int
+        let jpegBase64: String
+    }
+
+    private struct CachedAppMetadata {
+        let bundleId: String
+        let name: String
+        let path: String?
+        let dockIndex: Int?
+        let isBackgroundStub: Bool
+        let pinyinFull: String
+        let pinyinInitials: String
+    }
+
+    private let memoLock = NSLock()
+    private var thumbMemoByWid: [CGWindowID: CachedThumbEntry] = [:]
+    private var cachedAppCatalog: [CachedAppMetadata] = []
+    private var cachedAppCatalogAtMs: UInt64 = 0
+    private var cachedAxWindowSetsAtMs: UInt64 = 0
+    private var cachedAxWindowSetsMap: [pid_t: (all: Set<String>, stageable: Set<String>, minimized: Set<String>, bounds: [String: CGRect])] = [:]
+    private let pinyinMemoCache: NSCache<NSString, NSArray> = {
+        let c = NSCache<NSString, NSArray>()
+        c.countLimit = 512
+        return c
     }()
 
     /// Reads pinned Dock application order from `com.apple.dock.plist` (zero AX overhead),
@@ -197,10 +253,14 @@ final class StageLauncher: @unchecked Sendable {
     }
 
     private func appIconPngBase64(path: String) -> String? {
+        let fastKey = path as NSString
+        if let hit = iconCache.object(forKey: fastKey) {
+            return hit as String
+        }
         let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
-        let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-        let key = "\(url.path):\(modified?.timeIntervalSince1970 ?? 0)" as NSString
+        let key = url.path as NSString
         if let hit = iconCache.object(forKey: key) {
+            iconCache.setObject(hit, forKey: fastKey, cost: hit.length)
             return hit as String
         }
         return autoreleasepool {
@@ -214,11 +274,28 @@ final class StageLauncher: @unchecked Sendable {
             }
             let encoded = png.base64EncodedString()
             iconCache.setObject(encoded as NSString, forKey: key, cost: encoded.utf8.count)
+            if key != fastKey {
+                iconCache.setObject(encoded as NSString, forKey: fastKey, cost: encoded.utf8.count)
+            }
             return encoded
         }
     }
 
-    private func captureWindowThumbnailBase64(windowId: CGWindowID) -> String? {
+    private func captureWindowThumbnailBase64(windowId: CGWindowID, logicalBounds: CGRect) -> String? {
+        let nowMs = monotonicMillis()
+        let rw = Int(logicalBounds.width.rounded())
+        let rh = Int(logicalBounds.height.rounded())
+        memoLock.lock()
+        if let hit = thumbMemoByWid[windowId],
+           nowMs >= hit.capturedAtMs,
+           (nowMs - hit.capturedAtMs) <= 2_500,
+           abs(hit.width - rw) <= 4,
+           abs(hit.height - rh) <= 4 {
+            memoLock.unlock()
+            return hit.jpegBase64
+        }
+        memoLock.unlock()
+
         guard let image = CGWindowListCreateImage(.null, .optionIncludingWindow, windowId, [.bestResolution]),
               image.width > 0, image.height > 0 else {
             return nil
@@ -228,12 +305,20 @@ final class StageLauncher: @unchecked Sendable {
               let data = encodeCGImage(compact, format: "jpeg", quality: 62, maxBytes: 120_000)?.data else {
             return nil
         }
-        return data.base64EncodedString()
+        let b64 = data.base64EncodedString()
+        memoLock.lock()
+        if thumbMemoByWid.count >= 64 {
+            thumbMemoByWid = thumbMemoByWid.filter { nowMs >= $0.value.capturedAtMs && (nowMs - $0.value.capturedAtMs) <= 10_000 }
+        }
+        thumbMemoByWid[windowId] = CachedThumbEntry(capturedAtMs: nowMs, width: rw, height: rh, jpegBase64: b64)
+        memoLock.unlock()
+        return b64
     }
 
     func handleList(params: [String: Any]) -> [String: Any] {
         let query = (params["query"] as? String) ?? ""
         let includeThumbnails = (params["includeThumbnails"] as? Bool) ?? false
+        let includeApps = (params["includeApps"] as? Bool) ?? true
         let knownIconAppIds = Set(params["knownIconAppIds"] as? [String] ?? [])
 
         let runningAppsSnapshot: [(pid: pid_t, name: String, bundleId: String, isRegular: Bool, isHidden: Bool, frontmost: Bool, path: String?)] = runOnMainSync {
@@ -241,8 +326,10 @@ final class StageLauncher: @unchecked Sendable {
             return NSWorkspace.shared.runningApplications.map { app in
                 let bid = app.bundleIdentifier ?? ""
                 let bPath = app.bundleURL?.path
-                let isStageEligibleProcess = app.activationPolicy == .regular ||
+                let isStageEligibleProcess = !Self.isSystemDaemonOrHelperBundle(bundleId: bid, path: bPath) && (
+                    app.activationPolicy == .regular ||
                     (app.activationPolicy == .accessory && Self.isTopLevelUserAppPath(bPath))
+                )
                 return (
                     app.processIdentifier,
                     app.localizedName ?? bid,
@@ -261,13 +348,25 @@ final class StageLauncher: @unchecked Sendable {
         let activeStageWinId = StageRuntime.shared.currentTarget()?.windowID.map(String.init)
 
         // Bounded per-PID AX window sets to filter floating panels, closed `orderOut:` AppKit ghost buffers,
-        // and inspect true `kAXMinimizedAttribute` state.
+        // inspect true `kAXMinimizedAttribute` state, and read logical AppKit bounds unaffected by Exposé scaling.
         let axTrusted = AXIsProcessTrusted()
-        var axWindowsByPid: [pid_t: (all: Set<String>, stageable: Set<String>, minimized: Set<String>)] = [:]
-        func axWindowSets(for pid: pid_t) -> (all: Set<String>, stageable: Set<String>, minimized: Set<String>) {
+        typealias AxPidWindowSet = (all: Set<String>, stageable: Set<String>, minimized: Set<String>, bounds: [String: CGRect])
+        let nowAxMs = monotonicMillis()
+        var axWindowsByPid: [pid_t: AxPidWindowSet] = {
+            memoLock.lock()
+            defer { memoLock.unlock() }
+            if !cachedAxWindowSetsMap.isEmpty,
+               nowAxMs >= cachedAxWindowSetsAtMs,
+               (nowAxMs - cachedAxWindowSetsAtMs) <= 450 {
+                return cachedAxWindowSetsMap
+            }
+            return [:]
+        }()
+        var didPopulateAxSets = false
+        func axWindowSets(for pid: pid_t) -> AxPidWindowSet {
             if let cached = axWindowsByPid[pid] { return cached }
             guard axTrusted else {
-                let empty = (Set<String>(), Set<String>(), Set<String>())
+                let empty: AxPidWindowSet = ([], [], [], [:])
                 axWindowsByPid[pid] = empty
                 return empty
             }
@@ -275,6 +374,7 @@ final class StageLauncher: @unchecked Sendable {
             var standard = Set<String>()
             var primaryDialogs = Set<String>()
             var minimized = Set<String>()
+            var boundsMap: [String: CGRect] = [:]
             let deadline = monotonicMillis() + 140
             for win in axCopyChildren(stageAXApplication(pid), kAXWindowsAttribute as String) {
                 guard monotonicMillis() < deadline else { break }
@@ -287,6 +387,9 @@ final class StageLauncher: @unchecked Sendable {
                 }
                 let key = String(wid)
                 all.insert(key)
+                if let axRect = axCopyBounds(win), stageValidFrame(axRect) {
+                    boundsMap[key] = axRect
+                }
                 if axCopyBool(win, kAXMinimizedAttribute as String) == true {
                     minimized.insert(key)
                 }
@@ -298,8 +401,9 @@ final class StageLauncher: @unchecked Sendable {
             }
             // Prefer regular document windows; if an app only has a standalone primary dialog (e.g. Preview Open File), expose it.
             let stageable = standard.isEmpty ? primaryDialogs : standard
-            let res = (all, stageable, minimized)
+            let res: AxPidWindowSet = (all, stageable, minimized, boundsMap)
             axWindowsByPid[pid] = res
+            didPopulateAxSets = true
             return res
         }
 
@@ -322,7 +426,11 @@ final class StageLauncher: @unchecked Sendable {
                 let winNum = (entry[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
                 guard winNum > 0, seenWindowIds.insert(winNum).inserted else { continue }
 
-                guard let rect = stageCGFrame(entry), rect.width >= 120, rect.height >= 120 else {
+                let widStr = String(winNum)
+                let cgRect = stageCGFrame(entry)
+                let axSets = axTrusted ? axWindowSets(for: winPid) : nil
+                let resolvedRect = axSets?.bounds[widStr] ?? cgRect
+                guard let rect = resolvedRect, rect.width >= 120, rect.height >= 120 else {
                     continue
                 }
 
@@ -332,12 +440,10 @@ final class StageLauncher: @unchecked Sendable {
                 let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
                 let isOnscreen = (entry[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
                 let isHidden = appMeta?.isHidden ?? false
-                let widStr = String(winNum)
                 let bundleId = String((appMeta?.bundleId ?? "").prefix(256))
                 var isMinimized = !isOnscreen && !isHidden
 
-                if axTrusted {
-                    let sets = axWindowSets(for: winPid)
+                if let sets = axSets {
                     if sets.all.contains(widStr) {
                         guard sets.stageable.contains(widStr) else { continue }
                         isMinimized = sets.minimized.contains(widStr)
@@ -359,7 +465,17 @@ final class StageLauncher: @unchecked Sendable {
                 }
                 guard windows.count < 128 else { continue }
 
-                let py = stagePinyin(appName + " " + title)
+                let pyKey = (appName + "\u{001F}" + title) as NSString
+                let py: (full: String, initials: String)
+                if let cachedPy = pinyinMemoCache.object(forKey: pyKey),
+                   cachedPy.count == 2,
+                   let f = cachedPy[0] as? String,
+                   let i = cachedPy[1] as? String {
+                    py = (f, i)
+                } else {
+                    py = stagePinyin(appName + " " + title)
+                    pinyinMemoCache.setObject([py.full, py.initials] as NSArray, forKey: pyKey)
+                }
                 guard stageQueryMatches(query, [appName, title, bundleId, py.full, py.initials]) else {
                     continue
                 }
@@ -398,64 +514,150 @@ final class StageLauncher: @unchecked Sendable {
                     item["displayId"] = String(did.prefix(128))
                 }
                 if includeThumbnails && capturedThumbs < 16,
-                   let thumb = captureWindowThumbnailBase64(windowId: CGWindowID(winNum)) {
+                   let thumb = captureWindowThumbnailBase64(windowId: CGWindowID(winNum), logicalBounds: rect) {
                     item["thumbnailJpegBase64"] = thumb
                     capturedThumbs += 1
                 }
                 windows.append(item)
             }
         }
-
-        // Build App catalog: running regular apps + Dock pinned apps + /Applications directories.
-        var seenBundles = Set<String>()
-        var catalog: [(name: String, bundleId: String, pid: pid_t?, path: String?)] = []
-
-        for app in runningAppsSnapshot where app.isRegular && !app.bundleId.isEmpty && seenBundles.insert(app.bundleId).inserted {
-            catalog.append((app.name, app.bundleId, app.pid, app.path))
+        if didPopulateAxSets {
+            memoLock.lock()
+            cachedAxWindowSetsMap = axWindowsByPid
+            cachedAxWindowSetsAtMs = nowAxMs
+            memoLock.unlock()
         }
 
-        var dockOrder: [String: Int] = [:]
-        for (index, tile) in readDockApps().enumerated() {
-            dockOrder[tile.bundleId] = index
-            if seenBundles.insert(tile.bundleId).inserted {
-                let name = FileManager.default.displayName(atPath: tile.url.path)
-                catalog.append((name, tile.bundleId, nil, tile.url.path))
-            }
+        // Stabilize window ordering across bursts so CGWindowList Z-order churn never shuffles cards mid-pull.
+        windows.sort { a, b in
+            let fa = (a["isFocused"] as? Bool) ?? false
+            let fb = (b["isFocused"] as? Bool) ?? false
+            if fa != fb { return fa && !fb }
+            let ma = (a["isMinimized"] as? Bool) ?? false
+            let mb = (b["isMinimized"] as? Bool) ?? false
+            if ma != mb { return !ma && mb }
+            let pa = (a["pid"] as? Int) ?? 0
+            let pb = (b["pid"] as? Int) ?? 0
+            if pa != pb { return pa < pb }
+            let wa = Int((a["windowId"] as? String) ?? "0") ?? 0
+            let wb = Int((b["windowId"] as? String) ?? "0") ?? 0
+            return wa < wb
         }
 
-        let appDirs = Self.applicationSearchDirectories()
-        for root in appDirs {
-            guard let urls = try? FileManager.default.contentsOfDirectory(
-                at: URL(fileURLWithPath: root),
-                includingPropertiesForKeys: nil
-            ) else {
-                continue
+        if !includeApps {
+            return [
+                "windows": windows,
+                "apps": [],
+            ]
+        }
+
+        // Build or reuse 15-second memoized App catalog (Dock pinned apps + /Applications scan + Pinyin),
+        // overlaying live `runningAppsSnapshot` (`isRunning`, `pid`, `windowCount`) on every request.
+        let nowCatalogMs = monotonicMillis()
+        let baseCatalog: [CachedAppMetadata] = {
+            memoLock.lock()
+            if !cachedAppCatalog.isEmpty,
+               nowCatalogMs >= cachedAppCatalogAtMs,
+               (nowCatalogMs - cachedAppCatalogAtMs) <= 15_000 {
+                let hit = cachedAppCatalog
+                memoLock.unlock()
+                return hit
             }
-            for url in urls where url.pathExtension == "app" {
-                guard let bundle = Bundle(url: url),
-                      let bid = bundle.bundleIdentifier,
-                      !bid.isEmpty,
-                      seenBundles.insert(bid).inserted else {
+            memoLock.unlock()
+
+            var seenBundles = Set<String>()
+            var dockOrder: [String: Int] = [:]
+            var rawEntries: [(name: String, bundleId: String, path: String?)] = []
+
+            for (index, tile) in readDockApps().enumerated() {
+                dockOrder[tile.bundleId] = index
+                if seenBundles.insert(tile.bundleId).inserted {
+                    let name = FileManager.default.displayName(atPath: tile.url.path)
+                        .replacingOccurrences(of: ".app", with: "")
+                    rawEntries.append((name, tile.bundleId, tile.url.path))
+                }
+            }
+
+            let appDirs = Self.applicationSearchDirectories()
+            for root in appDirs {
+                guard let urls = try? FileManager.default.contentsOfDirectory(
+                    at: URL(fileURLWithPath: root),
+                    includingPropertiesForKeys: nil
+                ) else {
                     continue
                 }
-                let name = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
-                    ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
-                    ?? url.deletingPathExtension().lastPathComponent
-                catalog.append((name, bid, nil, url.path))
+                for url in urls where url.pathExtension == "app" {
+                    guard let bundle = Bundle(url: url),
+                          let bid = bundle.bundleIdentifier,
+                          !bid.isEmpty,
+                          seenBundles.insert(bid).inserted else {
+                        continue
+                    }
+                    let name = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+                        ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
+                        ?? url.deletingPathExtension().lastPathComponent
+                    rawEntries.append((name, bid, url.path))
+                }
             }
+
+            let built: [CachedAppMetadata] = rawEntries.map { item in
+                let py = stagePinyin(item.name)
+                return CachedAppMetadata(
+                    bundleId: item.bundleId,
+                    name: item.name,
+                    path: item.path,
+                    dockIndex: dockOrder[item.bundleId],
+                    isBackgroundStub: isBackgroundAgentOrStubBundle(bundleId: item.bundleId, path: item.path),
+                    pinyinFull: String(py.full.prefix(512)),
+                    pinyinInitials: String(py.initials.prefix(256))
+                )
+            }
+            memoLock.lock()
+            cachedAppCatalog = built
+            cachedAppCatalogAtMs = nowCatalogMs
+            memoLock.unlock()
+            return built
+        }()
+
+        let runningByBundle = Dictionary(
+            runningAppsSnapshot
+                .filter { $0.isRegular && !$0.bundleId.isEmpty }
+                .map { ($0.bundleId, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var mergedCatalog: [(meta: CachedAppMetadata, pid: pid_t?, path: String?)] = []
+        var includedBundles = Set<String>()
+        for meta in baseCatalog {
+            includedBundles.insert(meta.bundleId)
+            let run = runningByBundle[meta.bundleId]
+            mergedCatalog.append((meta, run?.pid, run?.path ?? meta.path))
+        }
+        for app in runningAppsSnapshot where app.isRegular && !app.bundleId.isEmpty && includedBundles.insert(app.bundleId).inserted {
+            let py = stagePinyin(app.name)
+            let meta = CachedAppMetadata(
+                bundleId: app.bundleId,
+                name: app.name,
+                path: app.path,
+                dockIndex: nil,
+                isBackgroundStub: isBackgroundAgentOrStubBundle(bundleId: app.bundleId, path: app.path),
+                pinyinFull: String(py.full.prefix(512)),
+                pinyinInitials: String(py.initials.prefix(256))
+            )
+            mergedCatalog.append((meta, app.pid, app.path))
         }
 
         var appRows: [[String: Any]] = []
-        for app in catalog {
+        for entry in mergedCatalog {
             if appRows.count >= 256 { break }
-            let openCount = windowCounts[app.bundleId] ?? 0
-            if openCount == 0 && isBackgroundAgentOrStubBundle(bundleId: app.bundleId, path: app.path) {
+            let meta = entry.meta
+            let openCount = windowCounts[meta.bundleId] ?? 0
+            if openCount == 0 && meta.isBackgroundStub {
                 continue
             }
-            let appId = String(app.bundleId.prefix(256))
-            let appName = String(app.name.prefix(256))
-            let py = stagePinyin(appName)
-            guard stageQueryMatches(query, [appName, appId, py.full, py.initials]) else {
+            let appId = String(meta.bundleId.prefix(256))
+            let appName = String(meta.name.prefix(256))
+            guard stageQueryMatches(query, [appName, appId, meta.pinyinFull, meta.pinyinInitials]) else {
                 continue
             }
             // Strictly match `StageLauncherAppSchema` (z.strictObject).
@@ -463,19 +665,19 @@ final class StageLauncher: @unchecked Sendable {
                 "appId": appId,
                 "appName": appName,
                 "bundleId": appId,
-                "isRunning": app.pid != nil,
-                "windowCount": min(128, windowCounts[app.bundleId] ?? 0),
-                "pinyinFull": String(py.full.prefix(512)),
-                "pinyinInitials": String(py.initials.prefix(256)),
+                "isRunning": entry.pid != nil,
+                "windowCount": min(128, openCount),
+                "pinyinFull": meta.pinyinFull,
+                "pinyinInitials": meta.pinyinInitials,
             ]
-            if let pid = app.pid, pid > 0 {
+            if let pid = entry.pid, pid > 0 {
                 row["pid"] = Int(pid)
             }
-            if let dIdx = dockOrder[app.bundleId] {
+            if let dIdx = meta.dockIndex {
                 row["dockIndex"] = min(256, dIdx)
             }
             if !knownIconAppIds.contains(appId),
-               let path = app.path,
+               let path = entry.path,
                let iconB64 = appIconPngBase64(path: path) {
                 row["iconPngBase64"] = iconB64
             }

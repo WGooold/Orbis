@@ -75,6 +75,15 @@ internal class StageImeEditor(
         compose(marked.substring(0, end))
     }
 
+    /** Clears uncommitted Pinyin/IME marked text without permanently closing the active InputConnection. */
+    fun discardMarked() {
+        if (closed) return
+        if (marked.isNotEmpty()) {
+            marked = ""
+            onMarked("")
+        }
+    }
+
     fun close() {
         compose("")
         closed = true
@@ -130,6 +139,7 @@ internal data class StageTextComposition(
     val fenceUtf16: Int = 0,
 ) {
     val previewText: String get() = committedBuffer + markedText
+    val editablePreviewText: String get() = committedBuffer.substring(fenceUtf16.coerceIn(0, committedBuffer.length)) + markedText
 
     fun withMarkedText(marked: String): StageTextComposition =
         copy(markedText = marked.take(1024))
@@ -199,6 +209,57 @@ internal data class StageTextComposition(
         if (graphemeCount <= 0) return copy(markedText = "") to 0
         val (trimmed, removed) = dropTrailingGraphemeClusters(committedBuffer, graphemeCount, fenceUtf16)
         return copy(committedBuffer = trimmed, markedText = "") to removed
+    }
+
+    /**
+     * Deletes up to [utf16Count] trailing UTF-16 code units behind the cursor without crossing [fenceUtf16].
+     * Returns `(nextComposition, absorbedGraphemeClusters, remainingUnabsorbedUtf16Units)` so Android
+     * `InputConnection.deleteSurroundingText(beforeLength, 0)` (which specifies UTF-16 units) deletes
+     * surrogate-pair Emoji / CJK Ext-B+ as 1 grapheme cluster instead of 2.
+     */
+    fun deleteUtf16BeforeCursor(utf16Count: Int): Triple<StageTextComposition, Int, Int> {
+        if (utf16Count <= 0) return Triple(copy(markedText = ""), 0, 0)
+        val safeFence = fenceUtf16.coerceIn(0, committedBuffer.length)
+        val availUtf16 = committedBuffer.length - safeFence
+        if (availUtf16 <= 0) {
+            return Triple(copy(markedText = ""), 0, utf16Count)
+        }
+        val toConsume = utf16Count.coerceAtMost(availUtf16)
+        var cutIndex = committedBuffer.length - toConsume
+        if (cutIndex > safeFence &&
+            cutIndex < committedBuffer.length &&
+            committedBuffer[cutIndex].isLowSurrogate() &&
+            committedBuffer[cutIndex - 1].isHighSurrogate()
+        ) {
+            cutIndex -= 1
+        } else if (cutIndex == safeFence &&
+            cutIndex < committedBuffer.length &&
+            committedBuffer[cutIndex].isLowSurrogate()
+        ) {
+            cutIndex += 1
+        }
+        val absorbedClusters = countExtendedGraphemeClusters(committedBuffer, cutIndex, committedBuffer.length)
+        val actualConsumed = (committedBuffer.length - cutIndex).coerceAtLeast(0)
+        val remainingUtf16 = (utf16Count - actualConsumed).coerceAtLeast(0)
+        return Triple(copy(committedBuffer = committedBuffer.substring(0, cutIndex), markedText = ""), absorbedClusters, remainingUtf16)
+    }
+
+    /**
+     * Deletes up to [codePointCount] trailing Unicode code points behind the cursor without crossing [fenceUtf16],
+     * matching Android `InputConnection.deleteSurroundingTextInCodePoints`.
+     */
+    fun deleteCodePointsBeforeCursor(codePointCount: Int): Triple<StageTextComposition, Int, Int> {
+        if (codePointCount <= 0) return Triple(copy(markedText = ""), 0, 0)
+        val safeFence = fenceUtf16.coerceIn(0, committedBuffer.length)
+        val availCodePoints = committedBuffer.codePointCount(safeFence, committedBuffer.length)
+        if (availCodePoints <= 0) {
+            return Triple(copy(markedText = ""), 0, codePointCount)
+        }
+        val toConsume = codePointCount.coerceAtMost(availCodePoints)
+        val cutIndex = Character.offsetByCodePoints(committedBuffer, committedBuffer.length, -toConsume)
+        val absorbedClusters = countExtendedGraphemeClusters(committedBuffer, cutIndex, committedBuffer.length)
+        val remainingCodePoints = (codePointCount - toConsume).coerceAtLeast(0)
+        return Triple(copy(committedBuffer = committedBuffer.substring(0, cutIndex), markedText = ""), absorbedClusters, remainingCodePoints)
     }
 
     companion object {

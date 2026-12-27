@@ -582,7 +582,9 @@ bool isStandardStageCandidateWindow(HWND hwnd, bool allowMinimized) {
         _wcsicmp(clsName, L"Shell_TrayWnd") == 0 ||
         _wcsicmp(clsName, L"Shell_SecondaryTrayWnd") == 0 ||
         _wcsicmp(clsName, L"OrbisStagePrivacyCurtainWnd") == 0 ||
-        _wcsicmp(clsName, L"Windows.UI.Core.CoreWindow") == 0) {
+        _wcsicmp(clsName, L"OrbisStageMirrorHudWnd") == 0 ||
+        _wcsicmp(clsName, L"Windows.UI.Core.CoreWindow") == 0 ||
+        _wcsicmp(clsName, L"Chrome_WidgetWin_0") == 0) {
         return false;
     }
 
@@ -607,6 +609,94 @@ bool isStandardStageCandidateWindow(HWND hwnd, bool allowMinimized) {
 
     const StageRect rc = getWindowRawRectPhys(hwnd);
     return rc.width >= 64 && rc.height >= 48;
+}
+
+bool isStageModalOrOwnedDialogWindow(
+    HWND hwnd,
+    HWND primaryHwnd,
+    uint32_t primaryPid,
+    HWND secondaryHwnd,
+    uint32_t secondaryPid) {
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+    if (hwnd == primaryHwnd || hwnd == secondaryHwnd) return false;
+
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if ((style & WS_CHILD) != 0) return false;
+
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return false;
+    }
+
+    wchar_t clsName[128]{};
+    GetClassNameW(hwnd, clsName, 127);
+    if (_wcsicmp(clsName, L"#32768") == 0 || // Win32 popup menu
+        _wcsicmp(clsName, L"#32769") == 0 ||
+        _wcsicmp(clsName, L"#32771") == 0 ||
+        _wcsicmp(clsName, L"#32772") == 0 ||
+        _wcsicmp(clsName, L"Progman") == 0 ||
+        _wcsicmp(clsName, L"WorkerW") == 0 ||
+        _wcsicmp(clsName, L"Shell_TrayWnd") == 0 ||
+        _wcsicmp(clsName, L"Shell_SecondaryTrayWnd") == 0 ||
+        _wcsicmp(clsName, L"OrbisStagePrivacyCurtainWnd") == 0 ||
+        _wcsicmp(clsName, L"OrbisStageMirrorHudWnd") == 0 ||
+        _wcsicmp(clsName, L"Windows.UI.Core.CoreWindow") == 0 ||
+        _wcsicmp(clsName, L"Chrome_WidgetWin_0") == 0 ||
+        _wcsicmp(clsName, L"ComboLBox") == 0 ||
+        _wcsicmp(clsName, L"Auto-Suggest Dropdown") == 0 ||
+        _wcsicmp(clsName, L"tooltips_class32") == 0 ||
+        _wcsicmp(clsName, L"SysShadow") == 0 ||
+        _wcsicmp(clsName, L"IME") == 0 ||
+        _wcsicmp(clsName, L"MSCTFIME UI") == 0 ||
+        _wcsicmp(clsName, L"Xaml_WindowedPopupClass") == 0 ||
+        _wcsicmp(clsName, L"PopupHost") == 0 ||
+        std::wcsstr(clsName, L"DropDown") != nullptr ||
+        std::wcsstr(clsName, L"Tooltip") != nullptr) {
+        return false;
+    }
+
+    const bool isCommonDialog = (_wcsicmp(clsName, L"#32770") == 0);
+    const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((exStyle & WS_EX_NOACTIVATE) != 0) return false;
+    if ((exStyle & WS_EX_TRANSPARENT) != 0) return false;
+    if ((exStyle & WS_EX_TOOLWINDOW) != 0 && (exStyle & WS_EX_APPWINDOW) == 0 && !isCommonDialog) {
+        return false;
+    }
+
+    const StageRect rc = getWindowRawRectPhys(hwnd);
+    if (rc.width < 160 || rc.height < 96) return false;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) return false;
+    if (pid == GetCurrentProcessId() &&
+        _wcsicmp(clsName, L"OrbisStageWinSelfTestClass") != 0 &&
+        !isCommonDialog) {
+        return false;
+    }
+
+    HWND owner = GetWindow(hwnd, GW_OWNER);
+    HWND rootOwner = GetAncestor(hwnd, GA_ROOTOWNER);
+    if (rootOwner == hwnd) rootOwner = nullptr;
+
+    const bool ownedByStaged =
+        (primaryHwnd && (owner == primaryHwnd || rootOwner == primaryHwnd)) ||
+        (secondaryHwnd && (owner == secondaryHwnd || rootOwner == secondaryHwnd));
+    const bool sameStagedPid =
+        (primaryPid != 0 && pid == primaryPid) ||
+        (secondaryPid != 0 && pid == secondaryPid);
+    if (!ownedByStaged && !sameStagedPid) {
+        return false;
+    }
+
+    const bool ownerDisabled =
+        (primaryHwnd && IsWindow(primaryHwnd) && !IsWindowEnabled(primaryHwnd)) ||
+        (secondaryHwnd && IsWindow(secondaryHwnd) && !IsWindowEnabled(secondaryHwnd));
+
+    // Owned top-level activatable non-toolwindow popups (`ownedByStaged`, >= 160x96) include Electron/NTQQ,
+    // WeChat, Feishu, WebView2, and Qt frameless modal/sub-windows (`frame: false` without WS_SYSMENU).
+    // Menus, tooltips, dropdowns, and autocomplete popups carry WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE and are already excluded.
+    return ownerDisabled || isCommonDialog || ownedByStaged;
 }
 
 StageLauncherListResult queryStageLauncherWin(

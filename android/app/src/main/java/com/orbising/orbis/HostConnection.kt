@@ -181,7 +181,13 @@ internal class HostConnection(
     @Volatile private var lastRequestedFeatures: List<String> = emptyList()
 
     private fun requestDesktopFeatureRenegotiation() {
-        val features = lastRequestedFeatures.ifEmpty { listOf(HOST_FEATURE_REMOTE_DESKTOP, HOST_FEATURE_SESSION_P2P) }
+        val features = lastRequestedFeatures.ifEmpty {
+            listOf(
+                HOST_FEATURE_REMOTE_DESKTOP,
+                HOST_FEATURE_DESKTOP_NOTIFICATIONS,
+                HOST_FEATURE_SESSION_P2P,
+            )
+        }
         val payload = buildJsonObject {
             put("type", "device.features")
             put("protocolVersion", PROTOCOL_VERSION)
@@ -217,6 +223,13 @@ internal class HostConnection(
             runCatching { findBestPhysicalNetwork(application)?.getByName(host) }.getOrNull()
         },
         onRequestFeatureRenegotiation = ::requestDesktopFeatureRenegotiation,
+        onDesktopNotification = { event ->
+            notifier.showDesktopNotification(
+                hostId = hostId,
+                hostName = mutableState.value.hostName ?: pairing.hostName,
+                event = event,
+            )
+        },
     )
 
     fun openFilePreview(runtimeId: String, sessionId: String?, key: ChatFilePreview.Key, fullScreen: Boolean = false, thumbnail: ByteArray? = null) {
@@ -4693,6 +4706,7 @@ internal class HostConnection(
         updateState { cur ->
             cur.copy(
                 supportsRemoteDesktop = false,
+                supportsDesktopNotifications = false,
                 desktopCapabilitiesConfirmed = false,
                 lastConfirmedRemoteDesktop = cur.confirmedRemoteDesktopAvailability()
                     ?: RemoteDesktopCapabilityStore.read(application, hostId),
@@ -5085,7 +5099,9 @@ internal class HostConnection(
                     val hostOffersDesktop = (incomingMessage["hostFeatures"] as? JsonArray)?.contains(JsonPrimitive(HOST_FEATURE_REMOTE_DESKTOP)) == true
                     val supportsDesktop = readyAdmitsRemoteDesktop(incomingMessage)
                     val supportsDesktopStage = readyAdmitsRemoteDesktopStage(incomingMessage)
+                    val supportsDesktopNotifications = readyAdmitsDesktopNotifications(incomingMessage)
                     remoteDesktop.setStageFeatureNegotiated(supportsDesktopStage)
+                    remoteDesktop.setNotificationsFeatureNegotiated(supportsDesktopNotifications)
                     val desktopConfirmed = supportsDesktop || !hostOffersDesktop
                     if (supportsDesktop) {
                         negotiatedDesktopGeneration.set(currentGeneration)
@@ -5101,6 +5117,7 @@ internal class HostConnection(
                             supportsHostResources = supportsResources,
                             supportsSharedWorkspace = supportsWorkspace,
                             supportsRemoteDesktop = supportsDesktop,
+                            supportsDesktopNotifications = supportsDesktopNotifications,
                             desktopCapabilitiesConfirmed = desktopConfirmed,
                             lastConfirmedRemoteDesktop = when {
                                 supportsDesktop -> true
@@ -5645,6 +5662,7 @@ internal class HostConnection(
                             sharedWorkspaceLoadingMore = if (ready) current.sharedWorkspaceLoadingMore else false,
                             supportsHostResources = if (ready) current.supportsHostResources else false,
                             supportsRemoteDesktop = if (ready && negotiatedDesktopGeneration.get() == currentGeneration) current.supportsRemoteDesktop else false,
+                            supportsDesktopNotifications = if (ready && negotiatedDesktopGeneration.get() == currentGeneration) current.supportsDesktopNotifications else false,
                             desktopCapabilitiesConfirmed = if (ready && negotiatedDesktopGeneration.get() == currentGeneration) current.desktopCapabilitiesConfirmed else false,
                             supportsSharedWorkspace = if (ready) current.supportsSharedWorkspace else false,
                             supportsHostBotSchedules = if (ready) current.supportsHostBotSchedules else false,

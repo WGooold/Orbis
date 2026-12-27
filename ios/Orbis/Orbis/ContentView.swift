@@ -557,7 +557,11 @@ private struct NavigationRoot: View, Equatable {
                 confirmed: connection?.connection == .secured && connection?.homeRuntimesUpdating == false) else { return }
             LiveActivityCoordinator.shared.cancelQueuedOpen()
             store.connect(hostId: target.hostId)
-            if effectiveBotMode {
+            if target.openRemoteDesktop {
+                if store.canOpenRemoteDesktop {
+                    openRemoteDesktop(fromChat: false)
+                }
+            } else if effectiveBotMode {
                 routeBotOpen(BotWorkspaceOpen(hostId: target.hostId, sessionId: target.sessionId))
                 selectRoot(.bot)
                 navigation.replace(with: [])

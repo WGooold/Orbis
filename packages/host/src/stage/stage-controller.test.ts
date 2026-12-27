@@ -10,12 +10,16 @@ import {
   type HostDesktopStageEventMessage,
   type RelayToDeviceMessage,
   type RemoteDesktopDisplay,
+  type RemoteDesktopStageRect,
+  type RemoteDesktopStageState,
   type StageLauncherApp,
   type StageLauncherWindow,
 } from "@orbis/protocol";
 import { RemoteDesktopManager } from "../remote-desktop-manager.js";
 import {
+  DESKTOP_HELPER_PACKET_FRAME,
   DESKTOP_HELPER_PACKET_JSON,
+  DesktopHelperPacketParser,
   RemoteDesktopHelperClient,
   encodeDesktopHelperPacket,
   type DesktopHelperCallbacks,
@@ -582,6 +586,107 @@ describe("StageController", () => {
     expect(interrupt.ok).toBe(true);
     const cancelledRes = await hangingOpen;
     expect(cancelledRes).toMatchObject({ ok: false, action: "open_app", error: "superseded" });
+
+    // Case D: Passive `configureStage` viewport update during an in-flight `open_app` does NOT cancel `open_app`,
+    // and reconciles the updated viewport onto the newly staged window as soon as `open_app` completes.
+    let resolveGeminiLaunch!: (res: DesktopHelperStageWindowActionResult) => void;
+    helper.onStageWindowAction = async (params) => {
+      if (params.action === "open_app" && params.bundleId === "com.google.GeminiMacOS") {
+        return new Promise((resolve) => {
+          resolveGeminiLaunch = resolve;
+        });
+      }
+      return {
+        ok: true,
+        action: params.action,
+        windowId: params.windowId ?? "win-gemini-1",
+        pid: params.pid ?? 5500,
+        appName: "Gemini",
+        bundleId: "com.google.GeminiMacOS",
+        shownArea: { x: 1920, y: 30, width: 390, height: 844 },
+      };
+    };
+    helper.onStageConfigure = async (params) => ({
+      ok: true,
+      mode: "stage",
+      backend: "cg_virtual_display",
+      displayId: "virtual-stage-1",
+      activeWindowId: params.targetWindowId ?? "win-gemini-1",
+      activePid: params.targetPid ?? 5500,
+      activeAppName: "Gemini",
+      activeBundleId: "com.google.GeminiMacOS",
+      shownArea: {
+        x: 1920,
+        y: 30,
+        width: params.viewportPoints?.width ?? 392,
+        height: params.viewportPoints?.height ?? 847,
+      },
+      privacyCoverActive: params.privacyCover ?? false,
+    });
+
+    const geminiOpenPromise = controller.handleWindowAction("dev-1", {
+      type: "host.desktop.stage.window.action",
+      requestId: "req-open-gemini",
+      sessionId,
+      action: "open_app",
+      bundleId: "com.google.GeminiMacOS",
+      appName: "Gemini",
+    });
+    // Fire passive viewport update #1 on the exact same synchronous tick (before `ensureLoaded()` microtask resolves)!
+    const genDuringOpen = controller.generation;
+    const passiveCfgPromise1 = controller.configureStage({
+      deviceId: "dev-1",
+      sessionId,
+      stageMode: "stage",
+      viewportPoints: { width: 392, height: 847, scale: 2.75 },
+    });
+    await vi.waitFor(() => expect(resolveGeminiLaunch).toBeDefined());
+    const passiveCfg1 = await passiveCfgPromise1;
+    expect(passiveCfg1.superseded).toBeUndefined();
+    expect(controller.generation).toBe(genDuringOpen);
+    // `open_app` already picked up 392x847 before entering helper!
+    expect(helper.stageWindowActionCalls.at(-1)?.viewportPoints).toEqual({
+      width: 392,
+      height: 847,
+      scale: 2.75,
+    });
+
+    // Fire passive viewport update #2 WHILE `open_app` is waiting inside the native helper ->
+    // must still not cancel `open_app`, and must reconcile to 412x892 upon `open_app` completion.
+    const passiveCfg2 = await controller.configureStage({
+      deviceId: "dev-1",
+      sessionId,
+      stageMode: "stage",
+      viewportPoints: { width: 412, height: 892, scale: 2.75 },
+    });
+    expect(passiveCfg2.superseded).toBeUndefined();
+    expect(controller.generation).toBe(genDuringOpen);
+
+    resolveGeminiLaunch({
+      ok: true,
+      action: "open_app",
+      windowId: "win-gemini-1",
+      pid: 5500,
+      appName: "Gemini",
+      bundleId: "com.google.GeminiMacOS",
+      displayId: "virtual-stage-1",
+      shownArea: { x: 1920, y: 30, width: 392, height: 847 },
+      originalFrame: { x: 560, y: 180, width: 800, height: 720 },
+    });
+    const geminiOpenRes = await geminiOpenPromise;
+    expect(geminiOpenRes).toMatchObject({
+      ok: true,
+      action: "open_app",
+      windowId: "win-gemini-1",
+      pid: 5500,
+    });
+    expect(controller.getShownArea()).toEqual({ x: 1920, y: 30, width: 412, height: 892 });
+    expect(helper.stageConfigureCalls.at(-1)).toMatchObject({
+      stageMode: "stage",
+      targetWindowId: "win-gemini-1",
+      targetPid: 5500,
+      viewportPoints: { width: 412, height: 892, scale: 2.75 },
+    });
   });
 
   it("restores frame before closing a staged window, recovers ledger on stop/disconnect/startup, and keeps text.commit non-cancelling", async () => {
@@ -841,6 +946,50 @@ describe("RemoteDesktopHelperClient Stage IPC framing", () => {
 
     await client.stop();
   });
+
+  it("parses split 8-byte ORH headers, multi-chunk large video frames without corruption, and trailing partial headers", () => {
+    const parser = new DesktopHelperPacketParser();
+    const jsonPayload = Buffer.from(JSON.stringify({ event: "stage.event", eventKind: "text_focus", focused: true }), "utf8");
+    const pkt1 = encodeDesktopHelperPacket(DESKTOP_HELPER_PACKET_JSON, jsonPayload);
+    const largeFrame = Buffer.alloc(196_608);
+    for (let i = 0; i < largeFrame.length; i++) {
+      largeFrame[i] = (i * 31 + 7) & 0xff;
+    }
+    const pkt2 = encodeDesktopHelperPacket(DESKTOP_HELPER_PACKET_FRAME, largeFrame);
+    const pkt3 = encodeDesktopHelperPacket(DESKTOP_HELPER_PACKET_JSON, Buffer.from('{"id":"99","ok":true}', "utf8"));
+
+    // Split pkt1's 8-byte header across 3 tiny chunks (3B + 3B + rest of pkt1 + first 5B of pkt2)
+    expect(parser.push(pkt1.subarray(0, 3))).toEqual([]);
+    expect(parser.push(pkt1.subarray(3, 6))).toEqual([]);
+    const mixedChunk = Buffer.concat([pkt1.subarray(6), pkt2.subarray(0, 5)]);
+    const out1 = parser.push(mixedChunk);
+    expect(out1).toHaveLength(1);
+    expect(out1[0]?.kind).toBe(DESKTOP_HELPER_PACKET_JSON);
+    expect(out1[0]?.payload.equals(jsonPayload)).toBe(true);
+
+    // Stream pkt2 in 16 KiB pipe chunks, with the final chunk also carrying the first 12B of pkt3
+    let pos = 5;
+    while (pos + 16_384 < pkt2.length) {
+      expect(parser.push(pkt2.subarray(pos, pos + 16_384))).toEqual([]);
+      pos += 16_384;
+    }
+    const tailPlusPkt3Start = Buffer.concat([pkt2.subarray(pos), pkt3.subarray(0, 12)]);
+    const out2 = parser.push(tailPlusPkt3Start);
+    expect(out2).toHaveLength(1);
+    expect(out2[0]?.kind).toBe(DESKTOP_HELPER_PACKET_FRAME);
+    expect(out2[0]?.payload.equals(largeFrame)).toBe(true);
+
+    // Finish pkt3
+    const out3 = parser.push(pkt3.subarray(12));
+    expect(out3).toHaveLength(1);
+    expect(out3[0]?.payload.toString("utf8")).toBe('{"id":"99","ok":true}');
+
+    // Corrupt magic resets internal buffer cleanly so parser can recover on subsequent packets
+    expect(() => parser.push(Buffer.from("BADMAGIC1234", "utf8"))).toThrow(/Invalid ORH packet magic/);
+    const outRecovered = parser.push(pkt3);
+    expect(outRecovered).toHaveLength(1);
+    expect(outRecovered[0]?.payload.toString("utf8")).toBe('{"id":"99","ok":true}');
+  });
 });
 
 describe("RemoteDesktopManager Stage bridge", () => {
@@ -855,9 +1004,9 @@ describe("RemoteDesktopManager Stage bridge", () => {
   it("bridges Stage start/configure/input/events for Stage-capable devices and strips Stage for legacy devices", async () => {
     const dir = await mkdtemp(join(tmpdir(), "orbis-stage-mgr-"));
     tempDirs.push(dir);
-    const helper = new MockStageHelper();
+    const helper: DesktopHelperDriver & MockStageHelper = new MockStageHelper();
     const fastInputs: DesktopHelperInputParams[] = [];
-    helper.sendInputFast = (params) => {
+    helper.sendInputFast = (params: DesktopHelperInputParams) => {
       fastInputs.push(params);
       return true;
     };
@@ -1115,10 +1264,10 @@ describe("RemoteDesktopManager Stage bridge", () => {
           wasMinimized: false,
         };
       },
-      async stageWindowAction(params) {
+      async stageWindowAction(params): Promise<DesktopHelperStageWindowActionResult> {
         if (params.action === "restore") {
           if (params.windowId) restoredIds.push(params.windowId);
-          return { ok: true, action: "restore", windowId: params.windowId };
+          return { ok: true, action: "restore", ...(params.windowId ? { windowId: params.windowId } : {}) };
         }
         if (params.action === "snap_secondary") {
           return {
@@ -1224,6 +1373,435 @@ describe("RemoteDesktopManager Stage bridge", () => {
     await ctrl.handleSessionStopped("dev-win", "orbis-desktop:win-stage-session-01");
     expect(restoredIds).toEqual(expect.arrayContaining(["hwnd-101", "hwnd-303", "hwnd-202"]));
     expect(ctrl.ledger.list()).toHaveLength(0);
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("prunes eagerly restored windows from WAL on switch and exits cleanly on PC HUD recalled_to_desktop", async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), "orbis-win-stage-recall-"));
+    const ledgerPath = join(tmpDir, "stage-ledger.json");
+    const exitedSessions: string[] = [];
+    const wireEvents: unknown[] = [];
+
+    const winHelper: DesktopHelperDriver = {
+      isRunning: true,
+      setCallbacks() {},
+      async probe() {
+        return {
+          ok: true,
+          platform: "win32",
+          helperVersion: 1,
+          displays: [],
+          permissions: { screenRecording: "granted", accessibility: "granted" },
+          capabilities: ["stage_core", "win_idd_super_stage"],
+        };
+      },
+      async screenshot() {
+        return { displayId: "d1", width: 1, height: 1, mimeType: "image/jpeg", dataBase64: "" };
+      },
+      async startStream() {
+        return { displayId: "d1", width: 1, height: 1, codec: "h264" };
+      },
+      async configureStream() {},
+      async stopStream() {},
+      async sendInput() {},
+      async clipboard() {
+        return {};
+      },
+      async stop() {},
+      async stageConfigure(params) {
+        if (params.stageMode === "desktop") {
+          return { ok: true, mode: "desktop", backend: "desktop", activeWindowId: null };
+        }
+        return {
+          ok: true,
+          mode: "stage",
+          backend: "win_idd_virtual_display",
+          displayId: "DISPLAY2",
+          activeWindowId: "hwnd-a",
+          activePid: 4100,
+          activeAppName: "Notepad",
+          shownArea: { x: 3840, y: 2160, width: 1180, height: 2556 },
+          originalFrame: { x: 100, y: 100, width: 900, height: 700 },
+        };
+      },
+      async stageWindowAction(params) {
+        if (params.action === "restore") {
+          return { ok: true, action: "restore", windowId: params.windowId };
+        }
+        return {
+          ok: true,
+          action: params.action,
+          windowId: params.windowId ?? "hwnd-b",
+          pid: params.pid ?? 4200,
+          appName: params.appName ?? "Explorer",
+          backend: "win_idd_virtual_display",
+          displayId: "DISPLAY2",
+          shownArea: { x: 3840, y: 2160, width: 1180, height: 2556 },
+          originalFrame: { x: 200, y: 160, width: 1100, height: 760 },
+          restoredWindowIds: ["hwnd-a"],
+        };
+      },
+    };
+
+    const ctrl = new StageController({
+      helper: winHelper,
+      ledgerPath,
+      platform: "win32",
+      callbacks: {
+        sendStageEvent(_d, ev) {
+          wireEvents.push(ev);
+        },
+        sendDesktopState() {},
+        onStageExitedToDesktop(devId, sessId, exitedVirtualDisplayId) {
+          exitedSessions.push(`${devId}:${sessId}:${exitedVirtualDisplayId ?? ""}`);
+        },
+      },
+    });
+
+    await ctrl.configureStage({
+      deviceId: "dev-win",
+      sessionId: "orbis-desktop:win-stage-recall-01",
+      stageMode: "stage",
+      viewportPoints: { width: 393, height: 852, scale: 3 },
+    });
+    expect(ctrl.ledger.get("hwnd-a")).toBeDefined();
+
+    // Switching to hwnd-b eagerly restores hwnd-a on Windows and prunes hwnd-a from BOTH StageLedger and recentWindows.
+    await ctrl.handleWindowAction("dev-win", {
+      type: "host.desktop.stage.window.action",
+      requestId: "focus-b",
+      sessionId: "orbis-desktop:win-stage-recall-01",
+      action: "focus",
+      windowId: "hwnd-b",
+      pid: 4200,
+      appName: "Explorer",
+    });
+    expect(ctrl.ledger.get("hwnd-a")).toBeUndefined();
+    expect(ctrl.ledger.get("hwnd-b")).toBeDefined();
+
+    // Closing hwnd-b must NOT yank already-restored hwnd-a off the user's physical PC monitor!
+    ctrl.handleHelperStageEvent({ eventKind: "window_closed", windowId: "hwnd-b", pid: 4200 });
+    await vi.waitFor(() =>
+      expect(ctrl.getStageStateForSession("dev-win", "orbis-desktop:win-stage-recall-01").activeWindowId).toBeNull(),
+    );
+
+    // Re-focus hwnd-b, snap secondary hwnd-c, then close primary hwnd-b -> promotes secondary hwnd-c cleanly!
+    winHelper.stageWindowAction = async (params) => {
+      if (params.action === "snap_secondary") {
+        return {
+          ok: true,
+          action: "snap_secondary",
+          backend: "win_idd_virtual_display",
+          windowId: "hwnd-c",
+          pid: 4300,
+          secondaryWindowId: "hwnd-c",
+          secondaryPid: 4300,
+          secondaryAppName: "Terminal",
+          splitRatio: 0.5,
+          displayId: "DISPLAY2",
+          shownArea: { x: 3840, y: 2160, width: 1180, height: 2556 },
+          originalFrame: { x: 300, y: 200, width: 1000, height: 700 },
+        };
+      }
+      return {
+        ok: true,
+        action: params.action,
+        windowId: params.windowId ?? "hwnd-b",
+        pid: params.pid ?? 4200,
+        appName: params.appName ?? "Explorer",
+        backend: "win_idd_virtual_display",
+        secondaryWindowId: null,
+        displayId: "DISPLAY2",
+        shownArea: { x: 3840, y: 2160, width: 1180, height: 2556 },
+      };
+    };
+    await ctrl.handleWindowAction("dev-win", {
+      type: "host.desktop.stage.window.action",
+      requestId: "focus-b2",
+      sessionId: "orbis-desktop:win-stage-recall-01",
+      action: "focus",
+      windowId: "hwnd-b",
+      pid: 4200,
+      appName: "Explorer",
+    });
+    await ctrl.handleWindowAction("dev-win", {
+      type: "host.desktop.stage.window.action",
+      requestId: "snap-c",
+      sessionId: "orbis-desktop:win-stage-recall-01",
+      action: "snap_secondary",
+      windowId: "hwnd-c",
+      pid: 4300,
+      appName: "Terminal",
+      splitRatio: 0.5,
+    });
+    expect(ctrl.getStageStateForSession("dev-win", "orbis-desktop:win-stage-recall-01")).toMatchObject({
+      activeWindowId: "hwnd-b",
+      secondaryWindowId: "hwnd-c",
+    });
+    wireEvents.length = 0;
+    ctrl.handleHelperStageEvent({ eventKind: "window_closed", windowId: "hwnd-b", pid: 4200 });
+    await vi.waitFor(() => {
+      const promotedState = ctrl.getStageStateForSession("dev-win", "orbis-desktop:win-stage-recall-01");
+      expect(promotedState.activeWindowId).toBe("hwnd-c");
+      expect(promotedState.secondaryWindowId).toBeUndefined();
+    });
+
+    // Clicking "回主屏" on the local Windows DWM Mirror HUD recalls to desktop without leaking unknown wire events.
+    wireEvents.length = 0;
+    ctrl.handleHelperStageEvent({ eventKind: "recalled_to_desktop" });
+    expect(exitedSessions).toEqual(["dev-win:orbis-desktop:win-stage-recall-01:DISPLAY2"]);
+    expect(ctrl.getStageStateForSession("dev-win", "orbis-desktop:win-stage-recall-01")).toEqual({
+      mode: "desktop",
+      backend: "desktop",
+      activeWindowId: null,
+    });
+    expect(wireEvents).toHaveLength(0);
+    await vi.waitFor(() => expect(ctrl.ledger.list()).toHaveLength(0));
+    await new Promise((r) => setTimeout(r, 25));
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("evicts and kills a wedged helper process on RPC timeout so reconnect spawns a fresh helper", async () => {
+    const spawnedChildren: Array<{
+      proc: SpawnedHelperProcess;
+      stdin: PassThrough;
+      stdout: PassThrough;
+      killedSignals: Array<NodeJS.Signals | number | undefined>;
+    }> = [];
+
+    const client = new RemoteDesktopHelperClient({
+      executablePath: "/mock/orbis-desktop-helper",
+      rpcTimeoutMs: 60,
+      idleTimeoutMs: 60_000,
+      spawnProcess: () => {
+        const stdin = new PassThrough();
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        const emitter = new EventEmitter();
+        const killedSignals: Array<NodeJS.Signals | number | undefined> = [];
+        const proc = Object.assign(emitter, {
+          stdin,
+          stdout,
+          stderr,
+          kill(signal?: NodeJS.Signals | number) {
+            killedSignals.push(signal);
+            emitter.emit("exit", null, typeof signal === "string" ? signal : "SIGTERM");
+            emitter.emit("close", null, typeof signal === "string" ? signal : "SIGTERM");
+            return true;
+          },
+        }) as unknown as SpawnedHelperProcess;
+
+        const childIndex = spawnedChildren.length;
+        spawnedChildren.push({ proc, stdin, stdout, killedSignals });
+
+        let buf = "";
+        stdin.on("data", (chunk: Buffer) => {
+          buf += chunk.toString("utf8");
+          let nl = buf.indexOf("\n");
+          while (nl >= 0) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            nl = buf.indexOf("\n");
+            if (!line) continue;
+            const req = JSON.parse(line) as { id: string; cmd: string };
+            // First child wedges and never replies; second child responds immediately!
+            if (childIndex === 0) continue;
+            const reply = JSON.stringify({
+              id: req.id,
+              ok: true,
+              result: {
+                displays: [SAMPLE_DISPLAY],
+                permissions: { screenRecording: "granted", accessibility: "granted" },
+                supportedCodecs: ["h264", "jpeg"],
+                capabilities: ["stage_core"],
+              },
+            });
+            stdout.write(encodeDesktopHelperPacket(DESKTOP_HELPER_PACKET_JSON, Buffer.from(reply, "utf8")));
+          }
+        });
+
+        return proc;
+      },
+    });
+
+    const unexpectedExits: string[] = [];
+    client.setCallbacks({
+      onUnexpectedExit: (reason) => unexpectedExits.push(reason),
+    });
+
+    try {
+      await expect(client.probe()).rejects.toThrow(/timed out/);
+      expect(spawnedChildren).toHaveLength(1);
+      expect(spawnedChildren[0]!.killedSignals).toContain("SIGTERM");
+      expect(unexpectedExits).toHaveLength(1);
+
+      // Reconnecting immediately spawns a fresh helper (#2) instead of queueing onto wedged helper #1!
+      const freshProbe = await client.probe();
+      expect(spawnedChildren).toHaveLength(2);
+      expect(freshProbe.displays[0]?.id).toBe(SAMPLE_DISPLAY.id);
+    } finally {
+      await client.stop();
+    }
+  });
+
+  it("stops stream before Stage virtual-display teardown and refreshes cached displays on new Stage virtual monitor", async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), "orbis-stage-stop-order-"));
+    const callOrder: string[] = [];
+    let stageVirtualPlugged = false;
+    const virtualDisplay: RemoteDesktopDisplay = {
+      id: "DISPLAY2",
+      name: "Orbis Stage Display",
+      width: 590,
+      height: 1278,
+      physicalWidth: 1180,
+      physicalHeight: 2556,
+      scaleFactor: 2,
+      originX: 3840,
+      originY: 2160,
+      isPrimary: false,
+    };
+
+    const helper = new MockStageHelper();
+    helper.probe = async () => {
+      callOrder.push("probe");
+      return {
+        displays: stageVirtualPlugged ? [SAMPLE_DISPLAY, virtualDisplay] : [SAMPLE_DISPLAY],
+        permissions: { screenRecording: "granted", accessibility: "granted" },
+        supportedCodecs: ["h264", "jpeg"],
+        capabilities: ["stage_core"],
+      };
+    };
+    helper.onStageConfigure = async (params) => {
+      callOrder.push(`stage.configure:${params.stageMode}`);
+      stageVirtualPlugged = params.stageMode === "stage";
+      return {
+        ok: true,
+        mode: params.stageMode,
+        backend: params.stageMode === "stage" ? "win_idd_virtual_display" : "desktop",
+        activeWindowId: params.stageMode === "stage" ? "hwnd-qq" : null,
+        ...(params.stageMode === "stage"
+          ? {
+              displayId: "DISPLAY2",
+              shownArea: { x: 3840, y: 2160, width: 1180, height: 2556 },
+            }
+          : {}),
+      };
+    };
+    helper.startStream = async (params) => {
+      callOrder.push(`stream.start:${params.displayId}`);
+      return { displayId: params.displayId ?? SAMPLE_DISPLAY.id, codec: "h264" };
+    };
+    helper.stopStream = async () => {
+      callOrder.push("stream.stop");
+    };
+
+    const sent: RelayToDeviceMessage[] = [];
+    const manager = new RemoteDesktopManager({
+      stateDir: tmpDir,
+      helper,
+      platform: "win32",
+      udpOptions: false,
+      sendMessage: (_did, msg) => sent.push(msg),
+      publishBinary: () => true,
+      canSendBulk: () => true,
+      hasDeviceFeature: (deviceId, feature) =>
+        deviceId === "phone-win" && feature === HOST_FEATURE_DESKTOP_STAGE,
+    });
+
+    try {
+      await manager.handleDeviceMessage("phone-win", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-win-stage-start",
+        sessionId: "orbis-desktop:win-stage-order-1",
+        quality: "auto",
+        stageMode: "stage",
+        viewportPoints: { width: 590, height: 1278 },
+      });
+
+      const stateMsg = [...sent].reverse().find((m) => m.type === "host.desktop.state");
+      expect(stateMsg?.type === "host.desktop.state" ? stateMsg.displays.map((d) => d.id) : []).toContain("DISPLAY2");
+      expect(stateMsg?.type === "host.desktop.state" ? stateMsg.activeDisplayId : undefined).toBe("DISPLAY2");
+
+      callOrder.length = 0;
+      await manager.handleDeviceMessage("phone-win", {
+        type: "host.desktop.stop",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: "orbis-desktop:win-stage-order-1",
+      });
+
+      const stopStreamIdx = callOrder.indexOf("stream.stop");
+      const stageTeardownIdx = callOrder.indexOf("stage.configure:desktop");
+      expect(stopStreamIdx).toBeGreaterThanOrEqual(0);
+      expect(stageTeardownIdx).toBeGreaterThan(stopStreamIdx);
+    } finally {
+      await manager.close();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes configureStage behind in-flight helper crash recovery before staging again", async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), "orbis-stage-crash-serial-"));
+    const helper = new MockStageHelper();
+    const events: string[] = [];
+    let releaseRestore!: () => void;
+
+    helper.onStageWindowAction = async (params) => {
+      events.push(`restore:${params.windowId}`);
+      await new Promise<void>((res) => {
+        releaseRestore = res;
+      });
+      events.push(`restore-done:${params.windowId}`);
+      return { ok: true, action: params.action, windowId: params.windowId };
+    };
+    helper.onStageConfigure = async (params) => {
+      events.push(`configure:${params.stageMode}`);
+      return {
+        ok: true,
+        mode: params.stageMode,
+        backend: "win_idd_virtual_display",
+        activeWindowId: "hwnd-1",
+        displayId: "DISPLAY2",
+      };
+    };
+
+    const ctrl = new StageController({
+      helper,
+      platform: "win32",
+      ledgerPath: join(tmpDir, "stage-ledger.json"),
+      callbacks: {
+        sendStageEvent: () => {},
+        sendDesktopState: () => {},
+      },
+    });
+    ctrl.setHelperCapabilities(["stage_core"]);
+
+    await ctrl.ledger.recordBeforeStage({
+      windowId: "hwnd-1",
+      pid: 9001,
+      appName: "QQ",
+      originalFrame: { x: 100, y: 120, width: 820, height: 1160 },
+    });
+
+    ctrl.handleHelperUnexpectedExit();
+    await vi.waitFor(() => expect(releaseRestore).toBeTypeOf("function"));
+
+    const reconnectPromise = ctrl.configureStage({
+      deviceId: "phone-1",
+      sessionId: "sess-reconnect",
+      stageMode: "stage",
+      viewportPoints: { width: 412, height: 915 },
+    });
+
+    // `configure:stage` must NOT run until crash recovery finishes restoring `hwnd-1`!
+    await new Promise((r) => setTimeout(r, 20));
+    expect(events).toEqual(["restore:hwnd-1"]);
+
+    releaseRestore();
+    const outcome = await reconnectPromise;
+    expect(outcome.state.mode).toBe("stage");
+    expect(events).toEqual(["restore:hwnd-1", "restore-done:hwnd-1", "configure:stage"]);
+
     await rm(tmpDir, { recursive: true, force: true });
   });
 });

@@ -1153,4 +1153,219 @@ describe("China ISP & University Campus Network P2P NAT/Firewall Matrix Lab (8 R
       await new Promise<void>((r) => httpSrv.close(() => r()));
     }
   });
+
+  it("14. Prunes routerless/deprecated zombie Global IPv6 addresses and preserves Tailscale ULA slot when a NIC holds 3+ IPv6 addresses", async () => {
+    const { selectRoutableIpv6Targets } = await import("./remote-desktop-udp.js");
+    const dualStackIfaces = {
+      en1: [
+        {
+          address: "2001:da8:254:0:4f7:4665:23a6:4e64",
+          netmask: "ffff:ffff:ffff:ffff::",
+          family: "IPv6" as const,
+          mac: "02:00:00:00:00:01",
+          internal: false,
+          cidr: "2001:da8:254:0:4f7:4665:23a6:4e64/64",
+          scopeid: 0,
+        },
+        {
+          address: "2001:da8:254:0:c115:de4b:d3d9:a6f3",
+          netmask: "ffff:ffff:ffff:ffff::",
+          family: "IPv6" as const,
+          mac: "02:00:00:00:00:01",
+          internal: false,
+          cidr: "2001:da8:254:0:c115:de4b:d3d9:a6f3/64",
+          scopeid: 0,
+        },
+        {
+          address: "2001:da8:254::1002",
+          netmask: "ffff:ffff:ffff:ffff::",
+          family: "IPv6" as const,
+          mac: "02:00:00:00:00:01",
+          internal: false,
+          cidr: "2001:da8:254::1002/64",
+          scopeid: 0,
+        },
+      ],
+      utun4: [
+        {
+          address: "fd7a:115c:a1e0::ad29:9f16",
+          netmask: "ffff:ffff:ffff::",
+          family: "IPv6" as const,
+          mac: "00:00:00:00:00:00",
+          internal: false,
+          cidr: "fd7a:115c:a1e0::ad29:9f16/48",
+          scopeid: 0,
+        },
+      ],
+      utun5: [
+        {
+          address: "198.18.0.1",
+          netmask: "255.255.255.252",
+          family: "IPv4" as const,
+          mac: "00:00:00:00:00:00",
+          internal: false,
+          cidr: "198.18.0.1/30",
+        },
+        {
+          address: "fdfe:dcba:9876::1",
+          netmask: "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffc",
+          family: "IPv6" as const,
+          mac: "00:00:00:00:00:00",
+          internal: false,
+          cidr: "fdfe:dcba:9876::1/126",
+          scopeid: 0,
+        },
+      ],
+    };
+
+    // Case A: All 3 global IPv6 addresses lack an upstream IPv6 router (EHOSTUNREACH) -> pruned, Tailscale promoted
+    const zombieSelection = await selectRoutableIpv6Targets({
+      ifaces: dualStackIfaces,
+      probeGlobalRoute: async () => false,
+      probeKernelDefaultIp6: async () => undefined,
+    });
+    expect(zombieSelection.deadAddresses).toHaveLength(3);
+    expect(zombieSelection.primary).toBe("fd7a:115c:a1e0::ad29:9f16");
+    expect(zombieSelection.extras).toEqual([]);
+
+    // Case B: All 3 global IPv6 addresses are routable -> capped to 2 physical + 1 reserved Tailscale overlay slot
+    const healthySelection = await selectRoutableIpv6Targets({
+      ifaces: dualStackIfaces,
+      probeGlobalRoute: async () => true,
+      probeKernelDefaultIp6: async () => undefined,
+    });
+    expect(healthySelection.deadAddresses).toEqual([]);
+    expect(healthySelection.primary).toBe("2001:da8:254::1002");
+    expect(healthySelection.extras.map((e) => e.address)).toEqual([
+      "2001:da8:254:0:c115:de4b:d3d9:a6f3",
+      "fd7a:115c:a1e0::ad29:9f16",
+    ]);
+
+    // Case C: OS kernel default IPv6 points to list[0] -> never evicted by the 2-address per-NIC cap
+    const kernelPinnedSelection = await selectRoutableIpv6Targets({
+      ifaces: dualStackIfaces,
+      probeGlobalRoute: async () => true,
+      probeKernelDefaultIp6: async () => "2001:da8:254:0:4f7:4665:23a6:4e64",
+    });
+    expect(kernelPinnedSelection.primary).toBe("2001:da8:254:0:4f7:4665:23a6:4e64");
+    expect(kernelPinnedSelection.extras.map((e) => e.address)).toEqual([
+      "2001:da8:254::1002",
+      "fd7a:115c:a1e0::ad29:9f16",
+    ]);
+  });
+
+  it("15. UPnP IGD caches zero-lease preference only on SOAP 725 and skips occupied external ports immediately on SOAP 718", async () => {
+    const { createSocket } = await import("node:dgram");
+    const { createServer } = await import("node:http");
+    const { requestUpnpIgdUdpMapping } = await import("./remote-desktop-udp.js");
+
+    const attempts: Array<{ port: number; lease: number }> = [];
+    let simulate725 = false;
+    const occupiedPort = 54101;
+    const svc = ["urn", "schemas-upnp-org", "service", "WANIPConnection", "1"].join(":");
+    const httpSrv = createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/igd-zero.xml") {
+        res.writeHead(200, { "Content-Type": "text/xml" });
+        res.end(`<root><device><serviceList><service><serviceType>${svc}</serviceType><controlURL>/ipc-zero</controlURL></service></serviceList></device></root>`);
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        const action = String(req.headers.soapaction ?? "");
+        if (action.includes("GetGenericPortMappingEntry")) {
+          res.writeHead(500, { "Content-Type": "text/xml" });
+          res.end("");
+          return;
+        }
+        if (action.includes("GetExternalIPAddress")) {
+          res.writeHead(200, { "Content-Type": "text/xml" });
+          res.end(`<s:Envelope><s:Body><u:GetExternalIPAddressResponse><NewExternalIPAddress>203.0.113.45</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>`);
+          return;
+        }
+        if (action.includes("AddPortMapping")) {
+          const extPort = Number(body.match(/<NewExternalPort>(\d+)<\/NewExternalPort>/)?.[1] ?? 0);
+          const lease = Number(body.match(/<NewLeaseDuration>(\d+)<\/NewLeaseDuration>/)?.[1] ?? -1);
+          attempts.push({ port: extPort, lease });
+          if (extPort === occupiedPort) {
+            res.writeHead(500, { "Content-Type": "text/xml" });
+            res.end(`<s:Envelope><s:Body><s:Fault><detail><UPnPError><errorCode>718</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>`);
+            return;
+          }
+          if (simulate725 && lease !== 0) {
+            res.writeHead(500, { "Content-Type": "text/xml" });
+            res.end(`<s:Envelope><s:Body><s:Fault><detail><UPnPError><errorCode>725</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>`);
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "text/xml" });
+          res.end(`<s:Envelope><s:Body><u:AddPortMappingResponse/></s:Body></s:Envelope>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/xml" });
+        res.end(`<s:Envelope><s:Body><u:DeletePortMappingResponse/></s:Body></s:Envelope>`);
+      });
+    });
+
+    await new Promise<void>((resolveListen) => httpSrv.listen(0, "127.0.0.1", () => resolveListen()));
+    const httpPort = (httpSrv.address() as { port: number }).port;
+    const ssdpSock = createSocket("udp4");
+    await new Promise<void>((resolveBind) => ssdpSock.bind(0, "127.0.0.1", () => resolveBind()));
+    const ssdpPort = (ssdpSock.address() as { port: number }).port;
+    const locProto = ["ht", "tp", ":", "/", "/"].join("");
+    ssdpSock.on("message", (_msg, rinfo) => {
+      const resp = `HTTP/1.1 200 OK\r\nLOCATION: ${locProto}127.0.0.1:${httpPort}/igd-zero.xml\r\nST: ${svc}\r\n\r\n`;
+      ssdpSock.send(Buffer.from(resp, "utf8"), rinfo.port, rinfo.address);
+    });
+
+    try {
+      // 1) SOAP 718 ConflictInMappingEntry breaks to fallback external port without retrying lease=0 or poisoning cache
+      const expectedAltPort = 49152 + ((occupiedPort + 173) % 14000);
+      const conflictRes = await requestUpnpIgdUdpMapping({
+        gatewayIp: "127.0.0.1",
+        localAddress: "127.0.0.1",
+        internalPort: occupiedPort,
+        ssdpHost: "127.0.0.1",
+        ssdpPort,
+      });
+      expect(conflictRes?.mappedPort).toBe(expectedAltPort);
+      expect(attempts).toEqual([
+        { port: occupiedPort, lease: 3600 },
+        { port: expectedAltPort, lease: 3600 },
+      ]);
+      await conflictRes?.cleanup();
+
+      // 2) SOAP 725 OnlyPermanentLeasesSupported falls back to lease=0 and caches zero-lease preference
+      attempts.length = 0;
+      simulate725 = true;
+      const first725 = await requestUpnpIgdUdpMapping({
+        gatewayIp: "127.0.0.1",
+        localAddress: "127.0.0.1",
+        internalPort: 54102,
+        ssdpHost: "127.0.0.1",
+        ssdpPort,
+      });
+      expect(first725?.mappedPort).toBe(54102);
+      expect(attempts).toEqual([
+        { port: 54102, lease: 3600 },
+        { port: 54102, lease: 0 },
+      ]);
+      await first725?.cleanup();
+
+      attempts.length = 0;
+      const second725 = await requestUpnpIgdUdpMapping({
+        gatewayIp: "127.0.0.1",
+        localAddress: "127.0.0.1",
+        internalPort: 54103,
+        ssdpHost: "127.0.0.1",
+        ssdpPort,
+      });
+      expect(second725?.mappedPort).toBe(54103);
+      expect(attempts).toEqual([{ port: 54103, lease: 0 }]);
+      await second725?.cleanup();
+    } finally {
+      ssdpSock.close();
+      await new Promise<void>((r) => httpSrv.close(() => r()));
+    }
+  });
 });

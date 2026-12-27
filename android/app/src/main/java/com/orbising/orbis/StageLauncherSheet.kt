@@ -150,12 +150,17 @@ internal class StageLauncherSheetController(
         }
 
     fun updateAnchors(peekPx: Float, fullPx: Float, target: StageLauncherPresentation) {
-        peekTargetPx = peekPx.coerceAtLeast(180f)
-        fullTargetPx = fullPx.coerceAtLeast(peekTargetPx + 120f)
-        if (!isDragging) {
+        val nextPeek = peekPx.coerceAtLeast(180f)
+        val nextFull = fullPx.coerceAtLeast(nextPeek + 120f)
+        val changed = kotlin.math.abs(peekTargetPx - nextPeek) > 1f || kotlin.math.abs(fullTargetPx - nextFull) > 1f
+        peekTargetPx = nextPeek
+        fullTargetPx = nextFull
+        // Only adjust an already-open stationary sheet when layout anchor heights genuinely changed;
+        // never race `snapTo` against `animateToTarget(presentation)` on open/close transitions!
+        if (changed && !isDragging && target != StageLauncherPresentation.Hidden && heightPx.value > 2f && !heightPx.isRunning) {
             val dest = targetHeightFor(target)
-            if (kotlin.math.abs(heightPx.value - dest) > 1f && !heightPx.isRunning) {
-                scope.launch { heightPx.snapTo(dest) }
+            if (kotlin.math.abs(heightPx.value - dest) > 1f) {
+                animateToTarget(target)
             }
         }
     }
@@ -304,6 +309,9 @@ internal object StageIconCache {
         return decoded
     }
 
+    fun getCachedThumbnail(windowId: String): ImageBitmap? =
+        thumbCache.get(windowId)?.bitmap
+
     fun getOrDecodeThumbnail(windowId: String, base64: String?): ImageBitmap? {
         if (base64.isNullOrBlank()) return thumbCache.get(windowId)?.bitmap
         val hash = base64.hashCode()
@@ -392,14 +400,18 @@ private fun StageWindowThumbnailCard(
     onClose: () -> Unit,
 ) {
     val palette = LocalOrbisPalette.current
-    var thumb by remember(window.windowId, window.thumbnailJpegBase64) {
-        mutableStateOf<ImageBitmap?>(null)
+    var thumb by remember(window.windowId) {
+        mutableStateOf(StageIconCache.getCachedThumbnail(window.windowId))
     }
     LaunchedEffect(window.windowId, window.thumbnailJpegBase64) {
-        val decoded = withContext(Dispatchers.Default) {
-            StageIconCache.getOrDecodeThumbnail(window.windowId, window.thumbnailJpegBase64)
+        if (thumb == null || !window.thumbnailJpegBase64.isNullOrBlank()) {
+            val decoded = withContext(Dispatchers.Default) {
+                StageIconCache.getOrDecodeThumbnail(window.windowId, window.thumbnailJpegBase64)
+            }
+            if (decoded != null) {
+                thumb = decoded
+            }
         }
-        thumb = decoded
     }
 
     val outerShape = RoundedCornerShape(16.dp)
@@ -711,7 +723,7 @@ internal fun StageInteractiveLauncherOverlay(
         val computedFullPx = (containerHeightPx - statusTopPx - with(density) { 8.dp.toPx() })
             .coerceAtLeast(computedPeekPx + 140f)
 
-        LaunchedEffect(computedPeekPx, computedFullPx, presentation) {
+        LaunchedEffect(computedPeekPx, computedFullPx) {
             sheetController.updateAnchors(computedPeekPx, computedFullPx, presentation)
         }
         LaunchedEffect(presentation) {

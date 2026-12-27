@@ -5205,6 +5205,22 @@ ApplicationWindow {
                                 text: "允许手机远程键鼠与剪贴板操控"
                                 onToggled: host.setRemoteDesktopAllowInput(checked)
                             }
+                            SoftSwitch {
+                                objectName: "desktopNotificationsSwitch"
+                                enabled: host.bridgeReady
+                                marksProviderDirty: false
+                                checked: host.desktopNotificationsEnabled
+                                text: "捕获电脑通知并推送到手机"
+                                onToggled: host.setDesktopNotificationsEnabled(checked)
+                            }
+                            Hint {
+                                text: Qt.platform.os === "osx" && host.desktopNotificationsEnabled && !host.macAccessibilityGranted
+                                    ? "需要在下方「macOS 系统权限」中授予「辅助功能」权限，方可捕获系统通知横幅。"
+                                    : "开启后，实时捕获本机系统通知横幅并通过端到端加密推送至已连接手机。"
+                                color: Qt.platform.os === "osx" && host.desktopNotificationsEnabled && !host.macAccessibilityGranted
+                                    ? Theme.warning
+                                    : Theme.inkMuted
+                            }
                             RowLayout {
                                 spacing: 8
                                 Label { text: "MCP 桌面权限"; color: Theme.inkMuted; Layout.rightMargin: 12 }

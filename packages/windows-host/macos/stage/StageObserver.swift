@@ -22,18 +22,38 @@ final class StageObserver: @unchecked Sendable {
     private let stageQueue: DispatchQueue
     private let observerQueue = DispatchQueue(label: "com.orbis.desktop.stage.observer", qos: .userInitiated)
 
+    private static let appNotificationNames: [String] = [
+        kAXFocusedWindowChangedNotification as String,
+        kAXMainWindowChangedNotification as String,
+        kAXWindowCreatedNotification as String,
+        kAXSheetCreatedNotification as String,
+        kAXFocusedUIElementChangedNotification as String,
+        kAXSelectedTextChangedNotification as String,
+    ]
+
+    private static let windowNotificationNames: [String] = [
+        kAXUIElementDestroyedNotification as String,
+        kAXMovedNotification as String,
+        kAXResizedNotification as String,
+    ]
+
     private let stateLock = NSLock()
     private var observedPid: pid_t = 0
     private var observedWindowId: CGWindowID = kCGNullWindowID
     private var axObserver: AXObserver? = nil
     private var axAppElement: AXUIElement? = nil
     private var axWindowElement: AXUIElement? = nil
+    private var axSheetElement: AXUIElement? = nil
     private var workspaceObservers: [NSObjectProtocol] = []
     private var emittedClosedWindowId: CGWindowID = kCGNullWindowID
     private var lastTextFocusSignature: String = ""
 
     private var layoutDebounceWork: DispatchWorkItem? = nil
     private var textDebounceWork: DispatchWorkItem? = nil
+    private var postInteractionFastWork: DispatchWorkItem? = nil
+    private var postInteractionSlowWork: DispatchWorkItem? = nil
+    private var postPlacementFastWork: DispatchWorkItem? = nil
+    private var postPlacementSlowWork: DispatchWorkItem? = nil
 
     init(writer: PacketWriter, stream: StreamController, stageQueue: DispatchQueue) {
         self.writer = writer
@@ -55,16 +75,31 @@ final class StageObserver: @unchecked Sendable {
                 self.installAxObserverMain(pid: pid, windowId: target.windowID)
             }
         }
+        StageRuntime.shared.setRemoteInteractionHook { [weak self] in
+            self?.schedulePostInteractionChecks()
+        }
         // Emit initial text focus state once after attaching so soft keyboard avoidance is immediately accurate.
         scheduleTextFocusCheck()
+        if target.windowID != nil {
+            schedulePostPlacementChecks()
+        }
     }
 
     func stop() {
+        StageRuntime.shared.setRemoteInteractionHook(nil)
         observerQueue.sync {
             self.layoutDebounceWork?.cancel()
             self.layoutDebounceWork = nil
             self.textDebounceWork?.cancel()
             self.textDebounceWork = nil
+            self.postInteractionFastWork?.cancel()
+            self.postInteractionFastWork = nil
+            self.postInteractionSlowWork?.cancel()
+            self.postInteractionSlowWork = nil
+            self.postPlacementFastWork?.cancel()
+            self.postPlacementFastWork = nil
+            self.postPlacementSlowWork?.cancel()
+            self.postPlacementSlowWork = nil
         }
         runOnMainSync {
             self.removeAxObserverMain()
@@ -144,27 +179,24 @@ final class StageObserver: @unchecked Sendable {
         }
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        let appNotifications: [String] = [
-            kAXFocusedWindowChangedNotification as String,
-            kAXFocusedUIElementChangedNotification as String,
-            kAXSelectedTextChangedNotification as String,
-        ]
-        for notif in appNotifications {
+        for notif in Self.appNotificationNames {
             _ = AXObserverAddNotification(observer, appElem, notif as CFString, selfPtr)
         }
 
         var winElem: AXUIElement? = nil
+        var sheetElem: AXUIElement? = nil
         if let wid = windowId, wid != kCGNullWindowID {
             let identity = StageWindowIdentity(id: wid, pid: pid)
             if let resolved = identity.resolve() {
                 winElem = resolved
-                let winNotifications: [String] = [
-                    kAXUIElementDestroyedNotification as String,
-                    kAXMovedNotification as String,
-                    kAXResizedNotification as String,
-                ]
-                for notif in winNotifications {
+                for notif in Self.windowNotificationNames {
                     _ = AXObserverAddNotification(observer, resolved, notif as CFString, selfPtr)
+                }
+                if let existingSheet = stageFindAttachedSheet(window: resolved, pid: pid) {
+                    sheetElem = existingSheet
+                    for notif in Self.windowNotificationNames {
+                        _ = AXObserverAddNotification(observer, existingSheet, notif as CFString, selfPtr)
+                    }
                 }
             }
         }
@@ -177,8 +209,28 @@ final class StageObserver: @unchecked Sendable {
         self.axObserver = observer
         self.axAppElement = appElem
         self.axWindowElement = winElem
+        self.axSheetElement = sheetElem
         self.emittedClosedWindowId = kCGNullWindowID
         stateLock.unlock()
+    }
+
+    private func attachSheetObserverMain(_ sheet: AXUIElement) {
+        stateLock.lock()
+        let obs = axObserver
+        let oldSheet = axSheetElement
+        axSheetElement = sheet
+        stateLock.unlock()
+
+        guard let observer = obs else { return }
+        if let oldSheet, !CFEqual(oldSheet, sheet) {
+            for notif in Self.windowNotificationNames {
+                _ = AXObserverRemoveNotification(observer, oldSheet, notif as CFString)
+            }
+        }
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        for notif in Self.windowNotificationNames {
+            _ = AXObserverAddNotification(observer, sheet, notif as CFString, selfPtr)
+        }
     }
 
     private func removeAxObserverMain() {
@@ -186,30 +238,27 @@ final class StageObserver: @unchecked Sendable {
         let obs = axObserver
         let appElem = axAppElement
         let winElem = axWindowElement
+        let sheetElem = axSheetElement
         axObserver = nil
         axAppElement = nil
         axWindowElement = nil
+        axSheetElement = nil
         stateLock.unlock()
 
         guard let observer = obs else { return }
         if let appElem {
-            let appNotifications: [String] = [
-                kAXFocusedWindowChangedNotification as String,
-                kAXFocusedUIElementChangedNotification as String,
-                kAXSelectedTextChangedNotification as String,
-            ]
-            for notif in appNotifications {
+            for notif in Self.appNotificationNames {
                 _ = AXObserverRemoveNotification(observer, appElem, notif as CFString)
             }
         }
         if let winElem {
-            let winNotifications: [String] = [
-                kAXUIElementDestroyedNotification as String,
-                kAXMovedNotification as String,
-                kAXResizedNotification as String,
-            ]
-            for notif in winNotifications {
+            for notif in Self.windowNotificationNames {
                 _ = AXObserverRemoveNotification(observer, winElem, notif as CFString)
+            }
+        }
+        if let sheetElem {
+            for notif in Self.windowNotificationNames {
+                _ = AXObserverRemoveNotification(observer, sheetElem, notif as CFString)
             }
         }
         CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
@@ -267,7 +316,9 @@ final class StageObserver: @unchecked Sendable {
     }
 
     private func handleWorkspaceActivated(app: NSRunningApplication) {
+        let isSystemPrompt = StageWindowManager.isSystemPromptAgent(bundleId: app.bundleIdentifier)
         let isEligible = app.activationPolicy == .regular ||
+            isSystemPrompt ||
             (app.activationPolicy == .accessory && StageLauncher.isTopLevelUserAppPath(app.bundleURL?.path))
         guard isEligible else { return }
         let activatedPid = app.processIdentifier
@@ -279,18 +330,171 @@ final class StageObserver: @unchecked Sendable {
         }
     }
 
+    private func isWindowStillLiveOnscreen(windowId: CGWindowID, pid: pid_t) -> Bool {
+        let identity = StageWindowIdentity(id: windowId, pid: pid)
+        if let info = identity.info() {
+            let onscreen = (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            if onscreen && alpha > 0.01 {
+                return true
+            }
+            // macOS Mission Control / App Exposé / Show Desktop and cross-Space switches temporarily mark
+            // live non-target windows `kCGWindowIsOnscreen == false`; never misclassify them as closed.
+            if alpha > 0.01,
+               (stageIsSystemWindowOverlayActive() ||
+                stageIsWindowOnInactiveManagedSpace(windowId, activeSpaces: stageActiveManagedSpaceIds())),
+               identity.resolve() != nil {
+                return true
+            }
+            return false
+        }
+        return identity.resolve() != nil
+    }
+
+    /// Recovers back to the modal parent window (e.g. QQ after closing/cancelling `open-panel`) or next live window
+    /// of the app, emitting `window_closed` only when the app truly has no remaining stageable windows.
+    private func recoverAfterStagedWindowClosedOrOrderedOut(closedWid: CGWindowID, pid: pid_t, cur: StageCaptureTarget) {
+        if let parent = StageRuntime.shared.popLiveModalParent(excluding: closedWid) {
+            let streamRef = self.stream
+            let writerRef = self.writer
+            self.stageQueue.async { [weak self] in
+                guard let self else { return }
+                StageWindowManager.shared.adoptFocusedWindowOnStage(
+                    windowId: parent.windowId,
+                    pid: parent.pid,
+                    appName: parent.appName,
+                    bundleId: parent.bundleId,
+                    stream: streamRef,
+                    observer: self,
+                    writer: writerRef
+                )
+            }
+            return
+        }
+
+        let ownerBundleId: String = runOnMainSync {
+            NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+        }
+        // When a staged Gatekeeper / TCC / OpenSavePanel system prompt is dismissed ("打开" / "允许"),
+        // wait up to 1.5s for the newly unblocked target application window to appear and adopt it automatically.
+        if StageWindowManager.isSystemPromptAgent(bundleId: ownerBundleId),
+           let expectedBundle = cur.bundleId,
+           !expectedBundle.isEmpty,
+           !StageWindowManager.isSystemPromptAgent(bundleId: expectedBundle) {
+            let waitEnd = monotonicMillis() + 1_500
+            while monotonicMillis() < waitEnd {
+                if StageRuntime.shared.hasInFlightOpenApp() { return }
+                let targetApps: [NSRunningApplication] = runOnMainSync {
+                    NSRunningApplication.runningApplications(withBundleIdentifier: expectedBundle)
+                        .filter { !$0.isTerminated }
+                }
+                for tapp in targetApps {
+                    let tpid = tapp.processIdentifier
+                    let tAx = stageAXApplication(tpid)
+                    if let win = axCopyChildren(tAx, kAXWindowsAttribute as String).first(where: { w in
+                        AXUIElementSetMessagingTimeout(w, 0.04)
+                        return stageIsStandardWindow(w) || stageIsStageablePrimaryWindow(w)
+                    }), let nextWid = stageAXWindowID(win) {
+                        let tName = runOnMainSync { tapp.localizedName ?? cur.appName ?? "" }
+                        let streamRef = self.stream
+                        let writerRef = self.writer
+                        self.stageQueue.async { [weak self] in
+                            guard let self else { return }
+                            StageWindowManager.shared.adoptFocusedWindowOnStage(
+                                windowId: nextWid,
+                                pid: tpid,
+                                appName: tName,
+                                bundleId: expectedBundle,
+                                stream: streamRef,
+                                observer: self,
+                                writer: writerRef
+                            )
+                        }
+                        return
+                    }
+                }
+                usleep(120_000)
+            }
+        }
+
+        let appAx = stageAXApplication(pid)
+        var candidates: [AXUIElement] = []
+        if let fw = stageAXElement(appAx, kAXFocusedWindowAttribute as String) {
+            candidates.append(fw)
+        }
+        if let mw = stageAXElement(appAx, kAXMainWindowAttribute as String) {
+            candidates.append(mw)
+        }
+        candidates.append(contentsOf: axCopyChildren(appAx, kAXWindowsAttribute as String))
+        if let replacement = candidates.first(where: { win in
+            AXUIElementSetMessagingTimeout(win, 0.04)
+            guard let rwid = stageAXWindowID(win), rwid != closedWid else { return false }
+            return stageIsStandardWindow(win) || stageIsStageablePrimaryWindow(win)
+        }), let nextWid = stageAXWindowID(replacement) {
+            let meta: (name: String, bundle: String) = runOnMainSync {
+                let app = NSRunningApplication(processIdentifier: pid)
+                return (app?.localizedName ?? cur.appName ?? "", app?.bundleIdentifier ?? cur.bundleId ?? "")
+            }
+            let streamRef = self.stream
+            let writerRef = self.writer
+            self.stageQueue.async { [weak self] in
+                guard let self else { return }
+                StageWindowManager.shared.adoptFocusedWindowOnStage(
+                    windowId: nextWid,
+                    pid: pid,
+                    appName: meta.name,
+                    bundleId: meta.bundle,
+                    stream: streamRef,
+                    observer: self,
+                    writer: writerRef
+                )
+            }
+            return
+        }
+        self.emitWindowClosedOnce(windowId: closedWid, pid: pid)
+    }
+
     func handleAxNotification(element: AXUIElement, notification: String) {
         switch notification {
+        case kAXSheetCreatedNotification:
+            runOnMainSync {
+                self.attachSheetObserverMain(element)
+            }
+            scheduleLayoutReflow()
+            scheduleTextFocusCheck()
+
         case kAXUIElementDestroyedNotification:
+            stateLock.lock()
+            let trackedWin = axWindowElement
+            let trackedSheet = axSheetElement
+            stateLock.unlock()
+
+            if let trackedSheet, CFEqual(element, trackedSheet) {
+                stateLock.lock()
+                axSheetElement = nil
+                stateLock.unlock()
+                scheduleLayoutReflow()
+                scheduleTextFocusCheck()
+                return
+            }
+            if let trackedWin,
+               !CFEqual(element, trackedWin),
+               let cur = StageRuntime.shared.currentTarget(),
+               let wid = cur.windowID,
+               let pid = cur.pid,
+               isWindowStillLiveOnscreen(windowId: wid, pid: pid) {
+                scheduleLayoutReflow()
+                return
+            }
+
             guard let target = StageRuntime.shared.currentTarget(),
                   let wid = target.windowID,
                   let pid = target.pid else {
                 return
             }
-            // Delay 120ms so apps transitioning from an Open-File / Splash / Login dialog into their main
-            // document window (e.g. Preview opening a PDF after "打开") adopt the new window seamlessly
-            // instead of kicking the user back to Launcher with "窗口已关闭".
-            observerQueue.asyncAfter(deadline: .now() + .milliseconds(120)) { [weak self] in
+            // Delay 90ms so apps transitioning from an Open-File / Splash / Login dialog into their parent or main
+            // document window adopt the replacement window seamlessly instead of kicking back to Launcher.
+            observerQueue.asyncAfter(deadline: .now() + .milliseconds(90)) { [weak self] in
                 guard let self,
                       !StageRuntime.shared.hasInFlightOpenApp(),
                       let cur = StageRuntime.shared.currentTarget(),
@@ -299,99 +503,23 @@ final class StageObserver: @unchecked Sendable {
                       cur.pid == pid else {
                     return
                 }
-                let ownerBundleId: String = runOnMainSync {
-                    NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
-                }
-                // When a staged Gatekeeper / TCC system prompt is dismissed ("打开" / "允许"), wait up to 1.5s
-                // for the newly unblocked target application window to appear and adopt it automatically.
-                if StageWindowManager.isSystemPromptAgent(bundleId: ownerBundleId),
-                   let expectedBundle = cur.bundleId,
-                   !expectedBundle.isEmpty,
-                   !StageWindowManager.isSystemPromptAgent(bundleId: expectedBundle) {
-                    let waitEnd = monotonicMillis() + 1_500
-                    while monotonicMillis() < waitEnd {
-                        if StageRuntime.shared.hasInFlightOpenApp() { return }
-                        let targetApps: [NSRunningApplication] = runOnMainSync {
-                            NSRunningApplication.runningApplications(withBundleIdentifier: expectedBundle)
-                                .filter { !$0.isTerminated }
-                        }
-                        for tapp in targetApps {
-                            let tpid = tapp.processIdentifier
-                            let tAx = stageAXApplication(tpid)
-                            if let win = axCopyChildren(tAx, kAXWindowsAttribute as String).first(where: { w in
-                                AXUIElementSetMessagingTimeout(w, 0.04)
-                                return stageIsStandardWindow(w) || stageIsStageablePrimaryWindow(w)
-                            }), let nextWid = stageAXWindowID(win) {
-                                let tName = runOnMainSync { tapp.localizedName ?? cur.appName ?? "" }
-                                let streamRef = self.stream
-                                let writerRef = self.writer
-                                self.stageQueue.async { [weak self] in
-                                    guard let self else { return }
-                                    StageWindowManager.shared.adoptFocusedWindowOnStage(
-                                        windowId: nextWid,
-                                        pid: tpid,
-                                        appName: tName,
-                                        bundleId: expectedBundle,
-                                        stream: streamRef,
-                                        observer: self,
-                                        writer: writerRef
-                                    )
-                                }
-                                return
-                            }
-                        }
-                        usleep(120_000)
-                    }
-                }
-                let appAx = stageAXApplication(pid)
-                var candidates: [AXUIElement] = []
-                if let fw = stageAXElement(appAx, kAXFocusedWindowAttribute as String) {
-                    candidates.append(fw)
-                }
-                candidates.append(contentsOf: axCopyChildren(appAx, kAXWindowsAttribute as String))
-                if let replacement = candidates.first(where: { win in
-                    AXUIElementSetMessagingTimeout(win, 0.04)
-                    guard let rwid = stageAXWindowID(win), rwid != wid else { return false }
-                    return stageIsStandardWindow(win) || stageIsStageablePrimaryWindow(win)
-                }), let nextWid = stageAXWindowID(replacement) {
-                    let meta: (name: String, bundle: String) = runOnMainSync {
-                        let app = NSRunningApplication(processIdentifier: pid)
-                        return (app?.localizedName ?? cur.appName ?? "", app?.bundleIdentifier ?? cur.bundleId ?? "")
-                    }
-                    let streamRef = self.stream
-                    let writerRef = self.writer
-                    self.stageQueue.async { [weak self] in
-                        guard let self else { return }
-                        StageWindowManager.shared.adoptFocusedWindowOnStage(
-                            windowId: nextWid,
-                            pid: pid,
-                            appName: meta.name,
-                            bundleId: meta.bundle,
-                            stream: streamRef,
-                            observer: self,
-                            writer: writerRef
-                        )
-                    }
+                if self.isWindowStillLiveOnscreen(windowId: wid, pid: pid) {
+                    self.scheduleLayoutReflow()
                     return
                 }
-                self.emitWindowClosedOnce(windowId: wid, pid: pid)
+                self.recoverAfterStagedWindowClosedOrOrderedOut(closedWid: wid, pid: pid, cur: cur)
             }
 
         case kAXMovedNotification, kAXResizedNotification:
             scheduleLayoutReflow()
 
-        case kAXFocusedWindowChangedNotification:
-            observerQueue.async { [weak self] in
-                guard let self,
-                      let target = StageRuntime.shared.currentTarget(),
-                      let pid = target.pid else {
-                    return
-                }
-                let appMeta: (name: String, bundleId: String) = runOnMainSync {
-                    let app = NSRunningApplication(processIdentifier: pid)
-                    return (app?.localizedName ?? target.appName ?? "", app?.bundleIdentifier ?? target.bundleId ?? "")
-                }
-                self.checkFocusChangeInsideVirtualDisplay(pid: pid, appName: appMeta.name, bundleId: appMeta.bundleId)
+        case kAXFocusedWindowChangedNotification,
+             kAXMainWindowChangedNotification,
+             kAXWindowCreatedNotification:
+            let delayMs = notification == (kAXWindowCreatedNotification as String) ? 45 : 15
+            observerQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+                guard let self else { return }
+                self.reconcileActiveAppWindowsAndModals()
                 self.scheduleTextFocusCheck()
             }
 
@@ -403,9 +531,108 @@ final class StageObserver: @unchecked Sendable {
         }
     }
 
-    // Never steal phone stage when user clicks an app on a physical display;
-    // emit/adopt `focus_changed` when the newly focused standard window resides inside virtual display bounds
-    // OR when a discrete phone interaction (tap / shortcut / menu invoke) just triggered a new window or app switch.
+    private func schedulePostPlacementChecks() {
+        observerQueue.async { [weak self] in
+            guard let self else { return }
+            self.postPlacementFastWork?.cancel()
+            self.postPlacementSlowWork?.cancel()
+            let verify = { [weak self] in
+                guard let self,
+                      !StageRuntime.shared.hasInFlightOpenApp(),
+                      let cur = StageRuntime.shared.currentTarget(),
+                      cur.mode == "stage",
+                      let wid = cur.windowID,
+                      let pid = cur.pid,
+                      let vdisplay = StageRuntime.shared.currentDisplay(),
+                      vdisplay.isReady,
+                      let area = StageDisplayArea(vdisplay) else {
+                    return
+                }
+                self.reconcileActiveAppWindowsAndModals()
+                let identity = StageWindowIdentity(id: wid, pid: pid)
+                if let frame = identity.resolve().flatMap(axCopyBounds) ?? identity.frame() {
+                    let prev = stageValidFrame(cur.lastVisibleFrame) ? cur.lastVisibleFrame : cur.lastMeasuredFrame
+                    if !stageIsWindowOnVirtualDisplay(frame, area: area) || !stageSameFrame(frame, prev, tolerance: 2.0) {
+                        self.stageQueue.async {
+                            StageWindowManager.shared.reconcileLayoutDrift(stream: self.stream, writer: self.writer)
+                        }
+                    }
+                }
+            }
+            let fast = DispatchWorkItem(block: verify)
+            let slow = DispatchWorkItem(block: verify)
+            self.postPlacementFastWork = fast
+            self.postPlacementSlowWork = slow
+            self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(140), execute: fast)
+            self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(420), execute: slow)
+        }
+    }
+
+    private func schedulePostInteractionChecks() {
+        observerQueue.async { [weak self] in
+            guard let self else { return }
+            self.postInteractionFastWork?.cancel()
+            self.postInteractionSlowWork?.cancel()
+            let fast = DispatchWorkItem { [weak self] in
+                self?.reconcileActiveAppWindowsAndModals()
+            }
+            let slow = DispatchWorkItem { [weak self] in
+                self?.reconcileActiveAppWindowsAndModals()
+            }
+            self.postInteractionFastWork = fast
+            self.postInteractionSlowWork = slow
+            self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(110), execute: fast)
+            self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(380), execute: slow)
+        }
+    }
+
+    private func reconcileActiveAppWindowsAndModals() {
+        guard AXIsProcessTrusted(),
+              !StageRuntime.shared.hasInFlightOpenApp(),
+              !stageIsSystemWindowOverlayActive(),
+              let target = StageRuntime.shared.currentTarget(),
+              target.mode == "stage",
+              target.displayID != nil,
+              let pid = target.pid else {
+            return
+        }
+
+        let appMeta: (name: String, bundleId: String) = runOnMainSync {
+            let app = NSRunningApplication(processIdentifier: pid)
+            return (app?.localizedName ?? target.appName ?? "", app?.bundleIdentifier ?? target.bundleId ?? "")
+        }
+
+        // 1. If the currently staged window (especially a cached `NSOpenPanel`/`NSSavePanel` closed via `orderOut:`)
+        // is no longer onscreen, restore its modal parent (e.g. QQ) or next live window immediately.
+        if let wid = target.windowID, !isWindowStillLiveOnscreen(windowId: wid, pid: pid) {
+            recoverAfterStagedWindowClosedOrOrderedOut(closedWid: wid, pid: pid, cur: target)
+            return
+        }
+
+        // 2. Check if the staged app focused or spawned a modal dialog / file picker / new window.
+        checkFocusChangeInsideVirtualDisplay(pid: pid, appName: appMeta.name, bundleId: appMeta.bundleId)
+
+        // 3. Check if an attached AXSheet appeared or disappeared on the active window without firing Resized.
+        if let wid = target.windowID,
+           let axWin = StageWindowIdentity(id: wid, pid: pid).resolve() {
+            let foundSheet = stageFindAttachedSheet(window: axWin, pid: pid)
+            if let sheet = foundSheet {
+                stateLock.lock()
+                let alreadyObserving = axSheetElement.map { CFEqual($0, sheet) } ?? false
+                stateLock.unlock()
+                if !alreadyObserving {
+                    runOnMainSync { self.attachSheetObserverMain(sheet) }
+                }
+            }
+            if (foundSheet != nil) != target.hadAttachedPanel {
+                scheduleLayoutReflow()
+            }
+        }
+    }
+
+    // Never steal phone stage when user clicks an unrelated app on a physical display;
+    // always surface same-app modal dialogs / file pickers (`open-panel`, `save-panel`, `AXDialog`, `modal=true`)
+    // and modal-parent returns, or windows inside the virtual display / triggered by a phone interaction.
     private func checkFocusChangeInsideVirtualDisplay(pid: pid_t, appName: String, bundleId: String) {
         guard AXIsProcessTrusted(),
               !StageRuntime.shared.hasInFlightOpenApp(),
@@ -415,13 +642,31 @@ final class StageObserver: @unchecked Sendable {
             return
         }
         let appAx = stageAXApplication(pid)
-        guard let focusedWin = stageAXElement(appAx, kAXFocusedWindowAttribute as String) else {
+        var candidateWin = stageAXElement(appAx, kAXFocusedWindowAttribute as String)
+            ?? stageAXElement(appAx, kAXMainWindowAttribute as String)
+
+        // Fallback for Electron/Qt modal dialogs (`open-panel` / `save-panel` / `layer=8`) that are onscreen
+        // and blocking `target.pid` before `kAXFocusedWindowAttribute` updates.
+        if pid == target.pid,
+           (candidateWin == nil || stageAXWindowID(candidateWin!) == target.windowID) {
+            if let modalChild = axCopyChildren(appAx, kAXWindowsAttribute as String).prefix(12).first(where: { w in
+                AXUIElementSetMessagingTimeout(w, 0.035)
+                guard let wid = stageAXWindowID(w), wid != target.windowID else { return false }
+                guard stageIsDialogPanel(w), stageIsStageablePrimaryWindow(w) else { return false }
+                return isWindowStillLiveOnscreen(windowId: wid, pid: pid)
+            }) {
+                candidateWin = modalChild
+            }
+        }
+
+        guard let focusedWin = candidateWin else {
             return
         }
         AXUIElementSetMessagingTimeout(focusedWin, 0.05)
-        guard (stageIsStandardWindow(focusedWin) || stageIsStageablePrimaryWindow(focusedWin)),
+        let isSystemPrompt = StageWindowManager.isSystemPromptAgent(bundleId: bundleId)
+        guard (isSystemPrompt || stageIsStandardWindow(focusedWin) || stageIsStageablePrimaryWindow(focusedWin)),
               let wid = stageAXWindowID(focusedWin),
-              let bounds = axCopyBounds(focusedWin),
+              let bounds = StageWindowIdentity(id: wid, pid: pid).frame() ?? axCopyBounds(focusedWin),
               stageValidFrame(bounds) else {
             return
         }
@@ -431,9 +676,30 @@ final class StageObserver: @unchecked Sendable {
         }
 
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
-        let insideVirtual = target.displayBounds.contains(center)
-        let recentRemoteAction = StageRuntime.shared.hasRecentRemoteInteraction(withinMs: 2_800)
-        guard insideVirtual || recentRemoteAction else {
+        let topLeft = CGPoint(x: bounds.minX + 4, y: bounds.minY + 4)
+        let isModalParentReturn = StageRuntime.shared.containsModalParent(windowId: wid)
+        let insideVirtual = target.displayBounds.contains(center) ||
+            target.displayBounds.contains(topLeft) ||
+            isModalParentReturn
+        let isSameStagedApp = (pid == target.pid)
+        let isBlockingModalOfStagedApp = isSameStagedApp &&
+            (stageIsDialogPanel(focusedWin) || !stageIsStandardWindow(focusedWin))
+        let liveCursor = CGEvent(source: nil)?.location
+        let cursorOnVirtual = liveCursor.map { target.displayBounds.insetBy(dx: -4.0, dy: -4.0).contains($0) } ?? false
+        let physIdleMs = StageRuntime.shared.physicalInputIdleMs()
+        let systemPromptTriggered = isSystemPrompt && StageRuntime.shared.hasRecentRemoteInteraction(withinMs: 6_000)
+        let sameAppRemoteTriggered = isSameStagedApp &&
+            StageRuntime.shared.hasRecentRemoteInteraction(withinMs: 6_000) &&
+            (cursorOnVirtual || physIdleMs >= 600)
+        // Cross-app adoption (e.g. clicking an external URL in the staged app that opens Safari/Chrome)
+        // requires the system cursor to still reside on the Stage virtual display. Local physical-display
+        // focus changes (e.g. user clicking Finder on their Mac monitor) keep `cursorOnVirtual == false`
+        // and must NEVER hijack the phone's Stage target.
+        let crossAppRemoteTriggered = !isSameStagedApp &&
+            !isSystemPrompt &&
+            StageRuntime.shared.hasRecentRemoteInteraction(withinMs: 2_800) &&
+            cursorOnVirtual
+        guard insideVirtual || isBlockingModalOfStagedApp || systemPromptTriggered || sameAppRemoteTriggered || crossAppRemoteTriggered else {
             return
         }
 

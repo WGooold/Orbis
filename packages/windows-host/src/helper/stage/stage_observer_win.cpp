@@ -21,6 +21,7 @@ constexpr UINT_PTR kTimerTextFocus = 1;
 constexpr UINT_PTR kTimerLocation = 2;
 constexpr UINT_PTR kTimerCursorSample = 3;
 constexpr UINT_PTR kTimerAdoptCheck = 4;
+constexpr UINT_PTR kTimerTaskbarSweep = 5;
 
 struct ObserverTargetConfig {
     bool active = false;
@@ -33,16 +34,19 @@ struct ObserverTargetConfig {
 };
 
 struct ObserverInternal {
+    std::mutex lifecycleMu;
     std::mutex mu;
     ObserverTargetConfig target{};
     HWND pendingLocationHwnd = nullptr;
     HWND pendingAdoptHwnd = nullptr;
+    int taskbarSweepStep = 0;
 
     std::thread staThread;
-    DWORD staThreadId = 0;
-    HWND msgHwnd = nullptr;
+    std::atomic<DWORD> staThreadId{0};
+    std::atomic<HWND> msgHwnd{nullptr};
     std::atomic<bool> threadReady{false};
     std::atomic<bool> running{false};
+    std::atomic<bool> stopRequested{false};
 
     std::mutex cursorMu;
     std::string lastCursorShape;
@@ -50,8 +54,8 @@ struct ObserverInternal {
 };
 
 ObserverInternal& obsState() {
-    static ObserverInternal s;
-    return s;
+    static auto* s = new ObserverInternal();
+    return *s;
 }
 
 std::optional<StageNormRect> normalizePhysRectToShownArea(const RECT& rc, const StageRect& area) {
@@ -214,7 +218,7 @@ void CALLBACK stageWinEventProc(
     DWORD) {
     if (!hwnd) return;
     auto& st = obsState();
-    HWND msgWnd = st.msgHwnd;
+    HWND msgWnd = st.msgHwnd.load();
     if (!msgWnd) return;
 
     ObserverTargetConfig cfg;
@@ -224,14 +228,51 @@ void CALLBACK stageWinEventProc(
     }
     if (!cfg.active) return;
 
+    // Intercept Windows 11 secondary taskbar (`Shell_SecondaryTrayWnd`, including its Tablet-mode
+    // collapsed horizontal pill bar) the instant `Explorer.exe` asynchronously spawns, shows, or
+    // repositions it onto our virtual Stage display so it never leaks into the Stage stream or shrinks `rcWork`!
+    if ((event == EVENT_OBJECT_CREATE ||
+         event == EVENT_OBJECT_SHOW ||
+         event == EVENT_OBJECT_LOCATIONCHANGE) &&
+        idObject == OBJID_WINDOW) {
+        wchar_t clsBuf[48]{};
+        if (GetClassNameW(hwnd, clsBuf, 47) > 0 && _wcsicmp(clsBuf, L"Shell_SecondaryTrayWnd") == 0) {
+            if (cfg.display.hMonitor) {
+                StageDisplayManagerWin::instance().hideVirtualDisplaySecondaryTaskbars(cfg.display.hMonitor);
+            }
+            SetTimer(msgWnd, kTimerTaskbarSweep, 25, nullptr);
+            return;
+        }
+        if (event == EVENT_OBJECT_CREATE) {
+            return;
+        }
+    }
+
     if (event == EVENT_OBJECT_DESTROY && idObject == OBJID_WINDOW) {
         if (hwnd == cfg.primaryHwnd || (cfg.secondaryHwnd && hwnd == cfg.secondaryHwnd)) {
             StageCoordinatorWin::instance().onObserverWindowClosed(hwnd);
+        } else if (cfg.primaryHwnd) {
+            {
+                std::lock_guard<std::mutex> lock(st.mu);
+                st.pendingLocationHwnd = cfg.primaryHwnd;
+            }
+            SetTimer(msgWnd, kTimerLocation, 45, nullptr);
         }
         return;
     }
 
-    if (event == EVENT_OBJECT_SHOW && idObject == OBJID_WINDOW && GetParent(hwnd) == nullptr) {
+    if (event == EVENT_OBJECT_HIDE &&
+        idObject == OBJID_WINDOW &&
+        (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD) == 0) {
+        StageCoordinatorWin::instance().onObserverWindowHidden(hwnd);
+        return;
+    }
+
+    // Note: on Win32, `GetParent(hwnd)` returns `GW_OWNER` (non-null!) for owned top-level modal
+    // dialogs such as `#32770` File Open/Save pickers and `MessageBoxW`; check `WS_CHILD` instead!
+    if (event == EVENT_OBJECT_SHOW &&
+        idObject == OBJID_WINDOW &&
+        (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD) == 0) {
         StageCoordinatorWin::instance().onObserverWindowShown(hwnd);
         {
             std::lock_guard<std::mutex> lock(st.mu);
@@ -305,9 +346,12 @@ std::string classifyWinCursorShape(HCURSOR hCur) {
     return "arrow";
 }
 
-void ensureObserverStaThreadStarted() {
-    auto& st = obsState();
+void ensureObserverStaThreadStartedLocked(ObserverInternal& st) {
     if (st.running.load()) return;
+    if (st.staThread.joinable()) {
+        st.staThread.join();
+    }
+    st.stopRequested.store(false);
     st.threadReady.store(false);
     st.running.store(true);
 
@@ -344,8 +388,8 @@ void ensureObserverStaThreadStarted() {
             nullptr);
 
         HWINEVENTHOOK hDestroy = SetWinEventHook(
-            EVENT_OBJECT_DESTROY,
-            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_CREATE,
+            EVENT_OBJECT_HIDE,
             nullptr,
             stageWinEventProc,
             0,
@@ -368,17 +412,19 @@ void ensureObserverStaThreadStarted() {
             0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
-        s.staThreadId = GetCurrentThreadId();
-        s.msgHwnd = hwnd;
+        s.staThreadId.store(GetCurrentThreadId());
+        s.msgHwnd.store(hwnd);
         s.threadReady.store(true);
 
         MSG msg{};
-        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        while (!s.stopRequested.load() && GetMessageW(&msg, nullptr, 0, 0) > 0) {
             if (msg.message == kWmObsStop) {
                 break;
             }
             if (msg.message == kWmObsUpdateTarget) {
                 SetTimer(hwnd, kTimerTextFocus, 60, nullptr);
+                s.taskbarSweepStep = 0;
+                SetTimer(hwnd, kTimerTaskbarSweep, 160, nullptr);
                 continue;
             }
             if (msg.message == kWmObsScheduleCursor) {
@@ -412,6 +458,14 @@ void ensureObserverStaThreadStarted() {
                     if (adoptHwnd && IsWindow(adoptHwnd)) {
                         StageCoordinatorWin::instance().onObserverWindowShown(adoptHwnd);
                     }
+                } else if (msg.wParam == kTimerTaskbarSweep) {
+                    StageCoordinatorWin::instance().onObserverSecondaryTaskbarSweep();
+                    ++s.taskbarSweepStep;
+                    if (s.taskbarSweepStep == 1) {
+                        SetTimer(hwnd, kTimerTaskbarSweep, 380, nullptr);
+                    } else if (s.taskbarSweepStep == 2) {
+                        SetTimer(hwnd, kTimerTaskbarSweep, 950, nullptr);
+                    }
                 }
                 continue;
             }
@@ -422,10 +476,11 @@ void ensureObserverStaThreadStarted() {
         if (hFocusAndLoc) UnhookWinEvent(hFocusAndLoc);
         if (hFg) UnhookWinEvent(hFg);
         if (hDestroy) UnhookWinEvent(hDestroy);
+        s.msgHwnd.store(nullptr);
         if (hwnd) DestroyWindow(hwnd);
-        s.msgHwnd = nullptr;
         if (uia) uia->Release();
         if (SUCCEEDED(comHr)) CoUninitialize();
+        s.staThreadId.store(0);
         s.running.store(false);
     });
 
@@ -449,8 +504,9 @@ void StageObserverManagerWin::startObserving(
     uint32_t secondaryPid,
     const StageDisplaySnapshot& display,
     const StageRect& physShownArea) {
-    ensureObserverStaThreadStarted();
     auto& st = obsState();
+    std::lock_guard<std::mutex> lifeLock(st.lifecycleMu);
+    ensureObserverStaThreadStartedLocked(st);
     {
         std::lock_guard<std::mutex> lock(st.mu);
         st.target.active = true;
@@ -461,26 +517,32 @@ void StageObserverManagerWin::startObserving(
         st.target.display = display;
         st.target.physShownArea = physShownArea;
     }
-    if (st.staThreadId != 0) {
-        PostThreadMessageW(st.staThreadId, kWmObsUpdateTarget, 0, 0);
+    if (HWND mw = st.msgHwnd.load(); mw && IsWindow(mw)) {
+        PostMessageW(mw, kWmObsUpdateTarget, 0, 0);
+    } else if (DWORD tid = st.staThreadId.load(); tid != 0) {
+        PostThreadMessageW(tid, kWmObsUpdateTarget, 0, 0);
     }
 }
 
 void StageObserverManagerWin::stopObserving() {
     auto& st = obsState();
+    std::lock_guard<std::mutex> lifeLock(st.lifecycleMu);
     {
         std::lock_guard<std::mutex> lock(st.mu);
         st.target = ObserverTargetConfig{};
         st.pendingLocationHwnd = nullptr;
         st.pendingAdoptHwnd = nullptr;
     }
-    if (st.running.load() && st.staThreadId != 0) {
-        PostThreadMessageW(st.staThreadId, kWmObsStop, 0, 0);
+    st.stopRequested.store(true);
+    if (HWND mw = st.msgHwnd.load(); mw && IsWindow(mw)) {
+        PostMessageW(mw, kWmObsStop, 0, 0);
+    } else if (DWORD tid = st.staThreadId.load(); tid != 0) {
+        PostThreadMessageW(tid, kWmObsStop, 0, 0);
     }
-    if (st.staThread.joinable()) {
+    if (st.staThread.joinable() && GetCurrentThreadId() != st.staThreadId.load()) {
         st.staThread.join();
     }
-    st.staThreadId = 0;
+    st.staThreadId.store(0);
     {
         std::lock_guard<std::mutex> lock(st.cursorMu);
         st.lastCursorShape.clear();
@@ -490,8 +552,11 @@ void StageObserverManagerWin::stopObserving() {
 
 void StageObserverManagerWin::scheduleDelayedCursorSample(UINT delayMs) {
     auto& st = obsState();
-    if (st.running.load() && st.staThreadId != 0) {
-        PostThreadMessageW(st.staThreadId, kWmObsScheduleCursor, static_cast<WPARAM>(delayMs), 0);
+    if (!st.running.load()) return;
+    if (HWND mw = st.msgHwnd.load(); mw && IsWindow(mw)) {
+        PostMessageW(mw, kWmObsScheduleCursor, static_cast<WPARAM>(delayMs), 0);
+    } else if (DWORD tid = st.staThreadId.load(); tid != 0) {
+        PostThreadMessageW(tid, kWmObsScheduleCursor, static_cast<WPARAM>(delayMs), 0);
     }
 }
 

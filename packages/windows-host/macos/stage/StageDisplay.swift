@@ -138,21 +138,23 @@ struct StageWindowGeometry: Equatable {
 
 /// Global top-left CG coordinates for a Stage virtual display and its usable work area.
 struct StageDisplayArea: Equatable {
+    let displayID: CGDirectDisplayID?
     let bounds: CGRect
     let usable: CGRect
 
-    init?(bounds: CGRect, local: CGRect) {
+    init?(bounds: CGRect, local: CGRect, displayID: CGDirectDisplayID? = nil) {
         guard stageValidFrame(bounds),
               stageValidFrame(local),
               CGRect(origin: .zero, size: bounds.size).contains(local) else {
             return nil
         }
+        self.displayID = displayID
         self.bounds = bounds
         self.usable = local.offsetBy(dx: bounds.minX, dy: bounds.minY)
     }
 
     init?(_ display: StageDisplay) {
-        self.init(bounds: CGDisplayBounds(display.id), local: display.usableArea)
+        self.init(bounds: CGDisplayBounds(display.id), local: display.usableArea, displayID: display.id)
     }
 
     /// Translates a global rect inside `usable` into display-local coordinates.
@@ -254,10 +256,20 @@ struct StageDisplay {
         }
     }
 
-    private func apply(width: Int, height: Int) -> Bool {
+    var actualRefreshHz: Int {
+        if let mode = CGDisplayCopyDisplayMode(id) {
+            let hz = Int(mode.refreshRate.rounded())
+            if hz >= 30 && hz <= 500 {
+                return hz
+            }
+        }
+        return 60
+    }
+
+    private func applyMode(width: Int, height: Int, refreshRate: Double) -> Bool {
         runOnMainSync {
             guard let settings = StageObjC.make("CGVirtualDisplaySettings"),
-                  let mode = StageObjC.mode(width: UInt(width), height: UInt(height), refreshRate: 60.0),
+                  let mode = StageObjC.mode(width: UInt(width), height: UInt(height), refreshRate: refreshRate),
                   StageObjC.set(settings, "setHiDPI:", UInt32(hiDPI ? 1 : 0)),
                   StageObjC.set(settings, "setModes:", [mode] as NSArray),
                   let (applyFn, sel) = StageObjC.method(
@@ -269,6 +281,22 @@ struct StageDisplay {
             }
             return applyFn(object, sel, settings)
         }
+    }
+
+    private func apply(width: Int, height: Int, preferredRefreshRate: Double = 120.0) -> Bool {
+        let targetHz = preferredRefreshRate >= 90.0 ? 120.0 : 60.0
+        let ok: Bool
+        if applyMode(width: width, height: height, refreshRate: targetHz) {
+            ok = true
+        } else if targetHz != 60.0 {
+            ok = applyMode(width: width, height: height, refreshRate: 60.0)
+        } else {
+            ok = false
+        }
+        if ok {
+            DisplayCache.shared.invalidate()
+        }
+        return ok
     }
 
     private static func make(logicalSide: Int, hiDPI: Bool, serial: UInt32) -> StageDisplay? {
@@ -307,13 +335,14 @@ struct StageDisplay {
         logicalSide: Int,
         hiDPI: Bool,
         serial: UInt32,
+        preferredRefreshRate: Double,
         deadline: UInt64
     ) -> StageDisplay? {
         guard let candidate = make(logicalSide: logicalSide, hiDPI: hiDPI, serial: serial) else {
             return nil
         }
         // Kickstart WindowServer HiDPI backing scale via a tiny mode nudge when hiDPI is requested.
-        if candidate.hiDPI && candidate.apply(width: logicalSide - 2, height: logicalSide) {
+        if candidate.hiDPI && candidate.apply(width: logicalSide - 2, height: logicalSide, preferredRefreshRate: preferredRefreshRate) {
             let probeEnd = min(deadline, monotonicMillis() + 300)
             while monotonicMillis() < probeEnd {
                 if let mode = CGDisplayCopyDisplayMode(candidate.id),
@@ -323,12 +352,13 @@ struct StageDisplay {
                 Thread.sleep(forTimeInterval: 0.02)
             }
         }
-        guard candidate.apply(width: logicalSide, height: logicalSide) else {
+        guard candidate.apply(width: logicalSide, height: logicalSide, preferredRefreshRate: preferredRefreshRate) else {
             return nil
         }
         let end = min(deadline, monotonicMillis() + 1_600)
         while monotonicMillis() < end {
             if !candidate.usableArea.isEmpty {
+                DisplayCache.shared.invalidate()
                 return candidate
             }
             Thread.sleep(forTimeInterval: 0.025)
@@ -336,7 +366,7 @@ struct StageDisplay {
         return nil
     }
 
-    static func create(scale: Double, excluding used: Set<UInt32> = []) -> StageDisplay? {
+    static func create(scale: Double, preferredRefreshRate: Double = 120.0, excluding used: Set<UInt32> = []) -> StageDisplay? {
         guard !Thread.isMainThread else { return nil }
         guard NSClassFromString("CGVirtualDisplay") != nil else { return nil }
 
@@ -358,7 +388,13 @@ struct StageDisplay {
             if monotonicMillis() >= deadline { break }
             for logicalSide in candidateSides {
                 if monotonicMillis() >= deadline { break }
-                if let created = attemptSide(logicalSide: logicalSide, hiDPI: hiDPI, serial: serial, deadline: deadline) {
+                if let created = attemptSide(
+                    logicalSide: logicalSide,
+                    hiDPI: hiDPI,
+                    serial: serial,
+                    preferredRefreshRate: preferredRefreshRate,
+                    deadline: deadline
+                ) {
                     if serial != last {
                         UserDefaults.standard.set(Int(serial), forKey: lastGoodSerialKey)
                     }

@@ -236,6 +236,19 @@ struct StageWorkspaceView: View {
     @State private var menuSheetOpen = false
     @State private var canvasViewportSize: CGSize = .zero
     @State private var canvasBottomChromeInset: CGFloat = 0
+    @State private var armedMouseButton: String? = nil
+    @State private var localActionToast: String? = nil
+    @State private var localActionToastTask: Task<Void, Never>? = nil
+    @State private var radialFanOpen = false
+    @State private var radialAnchorPt: CGPoint = .zero
+    @State private var radialDragDelta: CGSize = .zero
+    @State private var radialEverLeftDeadZone = false
+    @State private var radialHit = StageRadialFanHit(
+        action: nil,
+        inDeadZone: true,
+        distancePt: 0,
+        angleDeg: 0
+    )
 
     private var palette: OrbisPalette {
         stagePorcelainPalette(scheme)
@@ -270,10 +283,58 @@ struct StageWorkspaceView: View {
     }
 
     private var activeToastMessage: String? {
+        if let local = localActionToast, !local.isEmpty { return local }
         if let notice = desktop.stageNotice, !notice.isEmpty { return notice }
         if let clip = desktop.clipboardFeedback, !clip.isEmpty { return clip }
         if let err = desktop.statusError, !err.isEmpty { return err }
         return nil
+    }
+
+    private func showLocalStageToast(_ text: String) {
+        localActionToastTask?.cancel()
+        localActionToast = text
+        localActionToastTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            localActionToast = nil
+        }
+    }
+
+    private func triggerRadialFanAction(_ action: StageRadialFanAction) {
+        guard desktop.controlEnabled else { return }
+        let primaryMod = desktop.primaryShortcutModifier
+        switch action {
+        case .undo:
+            OrbisHaptics.selectionChanged()
+            desktop.sendKeyPress("z", explicitModifiers: [primaryMod])
+            showLocalStageToast(L10n.tr("已发送撤销"))
+        case .copySync:
+            OrbisHaptics.selectionChanged()
+            _ = desktop.copySelectionAndSyncClipboard()
+        case .paste:
+            OrbisHaptics.selectionChanged()
+            desktop.sendKeyPress("v", explicitModifiers: [primaryMod])
+            showLocalStageToast(L10n.tr("已发送粘贴"))
+        case .pasteFromPhone:
+            OrbisHaptics.commit()
+            _ = desktop.writeHostClipboardFromSystemAndPaste()
+        case .rightClick:
+            OrbisHaptics.selectionChanged()
+            if desktop.pointerMode == .trackpad {
+                desktop.sendTrackpadClick(button: "right")
+                showLocalStageToast(L10n.tr("已发送右键"))
+            } else {
+                armedMouseButton = (armedMouseButton == "right") ? nil : "right"
+            }
+        case .middleClick:
+            OrbisHaptics.selectionChanged()
+            if desktop.pointerMode == .trackpad {
+                desktop.sendTrackpadClick(button: "middle")
+                showLocalStageToast(L10n.tr("已发送中键"))
+            } else {
+                armedMouseButton = (armedMouseButton == "middle") ? nil : "middle"
+            }
+        }
     }
 
     var body: some View {
@@ -338,13 +399,18 @@ struct StageWorkspaceView: View {
                                 isStageMode: true,
                                 onStageDirectTapNormY: { normY in
                                     desktop.recordStageTapNormY(normY)
+                                },
+                                armedMouseButton: armedMouseButton,
+                                onConsumeArmedMouseButton: {
+                                    armedMouseButton = nil
                                 }
                             )
 
-                            if let target = desktop.stageSwitchingTarget, desktop.stageSwitchingOverlayVisible {
-                                switchingOverlay(target: target, p: p)
-                            } else if !desktop.hasReceivedFrame {
-                                connectingOverlay(p: p)
+                            if desktop.stageSwitchingTarget != nil
+                                || desktop.stageLayoutSettling
+                                || !desktop.hasReceivedFrame
+                                || desktop.stageState?.mode != .stage {
+                                stageCurtainOverlay(p: p)
                             }
 
                             if !desktop.controlEnabled {
@@ -409,7 +475,43 @@ struct StageWorkspaceView: View {
                     }
 
                     if isLandscape && !keyboardActive && launcherState == .closed {
-                        landscapeRightRailOverlay(p: p)
+                        landscapeRightRailOverlay(p: p, isLandscape: isLandscape)
+                    }
+
+                    // Single-shot armed Right / Middle click banner (DirectTouch precision override)
+                    if let armed = armedMouseButton, desktop.controlEnabled, launcherState == .closed {
+                        let bannerText = armed == "middle"
+                            ? L10n.tr("点画面任意处触发中键")
+                            : L10n.tr("点画面任意处触发右键")
+                        VStack {
+                            HStack(spacing: 8) {
+                                Image(systemName: "computermouse.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(p.accent)
+                                Text(bannerText)
+                                    .font(.orbisLabel(.semibold))
+                                    .foregroundStyle(p.text)
+                                    .lineLimit(1)
+                                Button {
+                                    OrbisHaptics.selectionChanged()
+                                    armedMouseButton = nil
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 10.5, weight: .bold))
+                                        .foregroundStyle(p.secondary)
+                                        .frame(width: 24, height: 24)
+                                }
+                                .buttonStyle(StagePorcelainButtonStyle(shape: Circle(), palette: p, intensity: 0.36))
+                                .accessibilityLabel(L10n.tr("取消"))
+                            }
+                            .padding(.leading, 13)
+                            .padding(.trailing, 6)
+                            .padding(.vertical, 6)
+                            .stageFrostedCapsule(palette: p, shadowScale: 0.72)
+                            .padding(.top, 10)
+                            Spacer()
+                        }
+                        .accessibilityIdentifier("stage-armed-mouse-pill")
                     }
 
                     // Minimal center-screen live voice draft over Frosted Jade pill for Light & Dark legibility
@@ -448,6 +550,26 @@ struct StageWorkspaceView: View {
                         }
                         .allowsHitTesting(false)
                         .transition(.opacity)
+                    }
+
+                    if radialFanOpen && desktop.controlEnabled {
+                        let clampedCenter = clampStageRadialFanCenter(
+                            anchor: radialAnchorPt,
+                            viewportSize: geo.size,
+                            isLandscape: isLandscape
+                        )
+                        StageKeyboardRadialFanOverlay(
+                            palette: p,
+                            center: clampedCenter,
+                            viewportSize: geo.size,
+                            dragDelta: radialDragDelta,
+                            hit: radialHit,
+                            everLeftDeadZone: radialEverLeftDeadZone,
+                            isLandscape: isLandscape,
+                            isMacHost: isMacHost
+                        )
+                        .allowsHitTesting(false)
+                        .accessibilityIdentifier("stage-keyboard-radial-fan")
                     }
 
                     if launcherState == .quickPeek || isPullingBottomBar {
@@ -533,11 +655,24 @@ struct StageWorkspaceView: View {
                         .zIndex(5)
                     }
                 }
+                .coordinateSpace(name: stageWorkspaceCoordSpaceName)
                 .onAppear {
                     canvasBottomChromeInset = bottomChromeInset
                 }
                 .onChange(of: bottomChromeInset) { _, next in
                     canvasBottomChromeInset = next
+                }
+                .onChange(of: desktop.controlEnabled) { _, enabled in
+                    if !enabled {
+                        armedMouseButton = nil
+                        radialFanOpen = false
+                    }
+                }
+                .onChange(of: isForegroundVisible) { _, visible in
+                    if !visible {
+                        armedMouseButton = nil
+                        radialFanOpen = false
+                    }
                 }
             }
             .ignoresSafeArea(.keyboard, edges: .bottom)
@@ -782,17 +917,8 @@ struct StageWorkspaceView: View {
                     menuSheetOpen = true
                 }
 
-                stageCircleBarButton(
-                    p: p,
-                    symbol: "keyboard",
-                    label: L10n.tr("键盘"),
-                    size: discSize,
-                    active: keyboardActive,
-                    disabled: !desktop.controlEnabled
-                ) {
-                    OrbisHaptics.selectionChanged()
-                    keyboardFocused.toggle()
-                }
+                stageKeyboardRadialButton(p: p, size: discSize, isLandscape: false)
+                    .accessibilityIdentifier("stage-bottom-keyboard")
 
                 OrbisMenuButton(
                     accessibilityLabel: L10n.tr("输入图片或文件"),
@@ -811,6 +937,11 @@ struct StageWorkspaceView: View {
 
                 stageVoiceHoldButton(anchor: .bottomDock, size: discSize)
                     .accessibilityIdentifier("stage-bottom-voice")
+
+                if desktop.micEnabled {
+                    stageVirtualMicActiveButton(p: p, size: discSize)
+                        .accessibilityIdentifier("stage-bottom-virtual-mic")
+                }
 
                 stageCircleBarButton(
                     p: p,
@@ -914,9 +1045,76 @@ struct StageWorkspaceView: View {
         )
     }
 
+    private func stageVirtualMicActiveButton(p: OrbisPalette, size: CGFloat) -> some View {
+        let levelGlow = min(0.65, max(0.22, 0.22 + desktop.micLevel * 0.36))
+        return Button {
+            OrbisHaptics.selectionChanged()
+            desktop.toggleVirtualMic()
+        } label: {
+            Image(systemName: "headphones")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(p.success)
+                .frame(width: size, height: size)
+                .overlay(
+                    Circle()
+                        .strokeBorder(p.success.opacity(levelGlow), lineWidth: 1.4)
+                )
+        }
+        .buttonStyle(StagePorcelainButtonStyle(shape: Circle(), palette: p, selected: true, intensity: 0.45))
+        .accessibilityLabel(L10n.tr("关闭电脑麦克风"))
+        .accessibilityAddTraits(.isSelected)
+    }
+
+    private func stageKeyboardRadialButton(p: OrbisPalette, size: CGFloat, isLandscape: Bool) -> some View {
+        StageKeyboardRadialGestureView(
+            active: !isLandscape && keyboardActive,
+            disabled: !desktop.controlEnabled,
+            size: size,
+            onShortTap: {
+                OrbisHaptics.selectionChanged()
+                keyboardFocused.toggle()
+            },
+            onFanOpen: { center in
+                radialAnchorPt = center
+                radialDragDelta = .zero
+                radialEverLeftDeadZone = false
+                radialHit = StageRadialFanHit(action: nil, inDeadZone: true, distancePt: 0, angleDeg: 0)
+                radialFanOpen = true
+                OrbisHaptics.selectionChanged()
+            },
+            onFanDrag: { dx, dy in
+                radialDragDelta = CGSize(width: dx, height: dy)
+                let nextHit = resolveStageRadialFanHit(dxPt: dx, dyPt: dy, isLandscape: isLandscape)
+                if !nextHit.inDeadZone {
+                    radialEverLeftDeadZone = true
+                }
+                if nextHit.action != radialHit.action {
+                    if nextHit.action == .pasteFromPhone {
+                        OrbisHaptics.commit()
+                    } else {
+                        OrbisHaptics.selectionChanged()
+                    }
+                }
+                radialHit = nextHit
+            },
+            onFanRelease: { dx, dy in
+                let finalHit = resolveStageRadialFanHit(dxPt: dx, dyPt: dy, isLandscape: isLandscape)
+                radialFanOpen = false
+                radialEverLeftDeadZone = false
+                if let action = finalHit.action {
+                    triggerRadialFanAction(action)
+                }
+            },
+            onFanCancel: {
+                radialFanOpen = false
+                radialEverLeftDeadZone = false
+            }
+        )
+    }
+
     // MARK: - Landscape Compact Right Vertical Frosted Jade Rail
 
-    private func landscapeRightRailOverlay(p: OrbisPalette) -> some View {
+    private func landscapeRightRailOverlay(p: OrbisPalette, isLandscape: Bool) -> some View {
         HStack {
             Spacer()
             if landscapeRailHidden {
@@ -947,9 +1145,8 @@ struct StageWorkspaceView: View {
                         desktop.requestStageMenuList()
                         menuSheetOpen = true
                     }
-                    railButton(p: p, symbol: "keyboard", label: L10n.tr("键盘"), active: keyboardActive, disabled: !desktop.controlEnabled) {
-                        keyboardFocused.toggle()
-                    }
+                    stageKeyboardRadialButton(p: p, size: 34, isLandscape: isLandscape)
+                        .accessibilityIdentifier("stage-rail-keyboard")
                     OrbisMenuButton(
                         accessibilityLabel: L10n.tr("输入图片或文件"),
                         items: fileInputMenuItems
@@ -966,6 +1163,10 @@ struct StageWorkspaceView: View {
                     .accessibilityIdentifier("stage-rail-file-input")
                     stageVoiceHoldButton(anchor: .rightEdge, size: 34)
                         .accessibilityIdentifier("stage-rail-voice")
+                    if desktop.micEnabled {
+                        stageVirtualMicActiveButton(p: p, size: 34)
+                            .accessibilityIdentifier("stage-rail-virtual-mic")
+                    }
                     railButton(
                         p: p,
                         symbol: desktop.pointerMode == .direct ? "hand.tap" : "rectangle.and.hand.point.up.left",
@@ -974,11 +1175,11 @@ struct StageWorkspaceView: View {
                     ) {
                         desktop.setPointerMode(desktop.pointerMode == .direct ? .trackpad : .direct)
                     }
-                    railButton(p: p, symbol: "doc.on.doc", label: L10n.tr("复制")) {
-                        _ = desktop.readHostClipboard()
+                    railButton(p: p, symbol: "doc.on.doc", label: L10n.tr("复制"), disabled: !desktop.controlEnabled) {
+                        _ = desktop.copySelectionAndSyncClipboard()
                     }
                     railButton(p: p, symbol: "doc.on.clipboard", label: L10n.tr("粘贴"), disabled: !desktop.controlEnabled) {
-                        _ = desktop.writeHostClipboardFromSystem()
+                        _ = desktop.writeHostClipboardFromSystemAndPaste()
                     }
                     railButton(p: p, symbol: "chevron.right.to.line", label: L10n.tr("收起工具栏")) {
                         withAnimation(reduced ? nil : .easeOut(duration: 0.2)) {
@@ -1137,69 +1338,59 @@ struct StageWorkspaceView: View {
         .accessibilityAddTraits(armed ? [.isButton, .isSelected] : .isButton)
     }
 
-    // MARK: - Translucent Frosted Porcelain Overlays
+    // MARK: - Opaque Porcelain Curtain Overlays (Zero Unresized Frame Leak)
 
-    private func switchingOverlay(target: StageSwitchingTarget, p: OrbisPalette) -> some View {
+    private func stageCurtainOverlay(p: OrbisPalette) -> some View {
         ZStack {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .overlay(p.base.opacity(p.dark ? 0.84 : 0.86))
-            VStack(spacing: 16) {
-                StageAppIconBadge(
-                    appId: target.appId,
-                    bundleId: target.bundleId,
-                    appName: target.appName,
-                    iconPngBase64: target.iconPngBase64,
-                    size: 72,
-                    cornerRadius: 18
-                )
-                .padding(10)
-                .stagePorcelainSurface(
-                    RoundedRectangle(cornerRadius: 26, style: .continuous),
-                    palette: p,
-                    inset: false,
-                    intensity: 0.65
-                )
+            p.base
+            if let target = desktop.stageSwitchingTarget, desktop.stageSwitchingOverlayVisible {
+                VStack(spacing: 16) {
+                    StageAppIconBadge(
+                        appId: target.appId,
+                        bundleId: target.bundleId,
+                        appName: target.appName,
+                        iconPngBase64: target.iconPngBase64,
+                        size: 72,
+                        cornerRadius: 18
+                    )
+                    .padding(10)
+                    .stagePorcelainSurface(
+                        RoundedRectangle(cornerRadius: 26, style: .continuous),
+                        palette: p,
+                        inset: false,
+                        intensity: 0.65
+                    )
 
-                HStack(spacing: 8) {
-                    OrbisStatusDot(tone: p.accent, working: true)
-                    Text(L10n.tr("正在打开 {0}…", target.appName))
-                        .font(.orbisBody(.medium))
-                        .foregroundStyle(p.secondary)
-                        .lineLimit(1)
-                }
-            }
-            .padding(24)
-        }
-        .transition(.opacity)
-    }
-
-    private func connectingOverlay(p: OrbisPalette) -> some View {
-        ZStack {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .overlay(p.base.opacity(p.dark ? 0.86 : 0.88))
-            VStack(spacing: 14) {
-                if desktop.isStarting {
-                    OrbisStatusDot(tone: p.accent, working: true)
-                    Text(L10n.tr("正在切换…"))
-                        .font(.orbisLabel(.medium))
-                        .foregroundStyle(p.secondary)
-                } else if desktop.activeSessionId == nil {
-                    Button {
-                        OrbisHaptics.selectionChanged()
-                        _ = desktop.startSession()
-                    } label: {
-                        Text(L10n.tr("重新连接"))
-                            .font(.orbisBody(.semibold))
-                            .foregroundStyle(p.accent)
-                            .padding(.horizontal, 22)
-                            .frame(minHeight: 44)
+                    HStack(spacing: 8) {
+                        OrbisStatusDot(tone: p.accent, working: true)
+                        Text(target.appName.isEmpty ? L10n.tr("正在切换…") : L10n.tr("正在打开 {0}…", target.appName))
+                            .font(.orbisBody(.medium))
+                            .foregroundStyle(p.secondary)
+                            .lineLimit(1)
                     }
-                    .buttonStyle(StagePorcelainButtonStyle(shape: Capsule(), palette: p, selected: false, intensity: 0.6))
+                }
+                .padding(24)
+            } else if !desktop.hasReceivedFrame {
+                VStack(spacing: 14) {
+                    if desktop.isStarting {
+                        OrbisStatusDot(tone: p.accent, working: true)
+                    } else if desktop.activeSessionId == nil {
+                        Button {
+                            OrbisHaptics.selectionChanged()
+                            _ = desktop.startSession()
+                        } label: {
+                            Text(L10n.tr("重新连接"))
+                                .font(.orbisBody(.semibold))
+                                .foregroundStyle(p.accent)
+                                .padding(.horizontal, 22)
+                                .frame(minHeight: 44)
+                        }
+                        .buttonStyle(StagePorcelainButtonStyle(shape: Capsule(), palette: p, selected: false, intensity: 0.6))
+                    }
                 }
             }
         }
+        .transition(.asymmetric(insertion: .identity, removal: .opacity))
     }
 
     // MARK: - Viewport & Keyboard Sync
@@ -1376,6 +1567,53 @@ private struct StageMoreSheet: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 4)
+
+                    if desktop.controlEnabled || desktop.micEnabled {
+                        Rectangle()
+                            .fill(p.outline.opacity(0.65))
+                            .frame(height: 0.65)
+                            .padding(.horizontal, 14)
+
+                        let micSupported = desktop.stateSnapshot?.micSupported != false
+                        HStack(spacing: 12) {
+                            Image(systemName: "headphones")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(desktop.micEnabled ? p.success : p.secondary)
+                                .frame(width: 22)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(L10n.tr("手机作为电脑麦克风"))
+                                    .font(.orbisBody(.medium))
+                                    .foregroundStyle(p.text)
+                                    .lineLimit(1)
+                                let subText: String = {
+                                    if !micSupported {
+                                        return L10n.tr("电脑端内置虚拟麦克风未就绪，点击重新检测")
+                                    }
+                                    if desktop.micEnabled, let dev = desktop.micDeviceName {
+                                        return L10n.tr("正在实时传声至 {0}", dev)
+                                    }
+                                    if let dev = desktop.micDeviceName {
+                                        return dev
+                                    }
+                                    return L10n.tr("电脑微信、会议、浏览器可直接收音")
+                                }()
+                                Text(subText)
+                                    .font(.orbisCaption())
+                                    .foregroundStyle(desktop.micEnabled ? p.success : p.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 8)
+                            Toggle("", isOn: Binding(
+                                get: { desktop.micEnabled },
+                                set: { desktop.setMicEnabled($0) }
+                            ))
+                            .toggleStyle(NeuCompactToggleStyle(label: L10n.tr("手机作为电脑麦克风")))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 4)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("stage-virtual-mic-toggle")
+                    }
 
                     if desktop.isStageModeActive {
                         Rectangle()
@@ -1852,6 +2090,422 @@ private struct StageVoiceHoldGestureView: View {
                 }
             }
             .accessibilityLabel(L10n.tr("按住语音输入"))
+    }
+}
+
+private let stageWorkspaceCoordSpaceName = "stageWorkspaceCoordSpace"
+
+private struct StageKeyboardRadialGestureView: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisReduceMotion) private var reduced
+    let active: Bool
+    let disabled: Bool
+    let size: CGFloat
+    let onShortTap: () -> Void
+    let onFanOpen: (CGPoint) -> Void
+    let onFanDrag: (CGFloat, CGFloat) -> Void
+    let onFanRelease: (CGFloat, CGFloat) -> Void
+    let onFanCancel: () -> Void
+
+    @GestureState private var gestureLive = false
+    @State private var isPressing = false
+    @State private var fanOpened = false
+    @State private var pressStartTime: TimeInterval = 0
+    @State private var anchorCenter: CGPoint = .zero
+    @State private var holdOpenTask: Task<Void, Never>?
+
+    var body: some View {
+        let p = stagePorcelainPalette(scheme)
+        let engaged = !disabled && (active || isPressing)
+
+        Image(systemName: "keyboard")
+            .font(.system(size: size >= 36 ? 14.5 : 14, weight: .semibold))
+            .foregroundStyle(disabled ? p.faint : (engaged ? p.accent : p.secondary))
+            .frame(width: size, height: size)
+            .stagePorcelainSurface(Circle(), palette: p, inset: engaged, intensity: disabled ? 0 : 0.42)
+            .scaleEffect(isPressing && !disabled && !reduced ? 0.94 : 1.0)
+            .animation(
+                reduced ? nil : (isPressing ? InteractionMotion.glyphPress : InteractionMotion.glyphRelease),
+                value: isPressing
+            )
+            .background(
+                GeometryReader { btnGeo in
+                    let frame = btnGeo.frame(in: .named(stageWorkspaceCoordSpaceName))
+                    let mid = CGPoint(x: frame.midX, y: frame.midY)
+                    Color.clear
+                        .onAppear { anchorCenter = mid }
+                        .onChange(of: mid) { _, next in anchorCenter = next }
+                }
+            )
+            .contentShape(Circle())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0)
+                    .updating($gestureLive) { _, state, _ in
+                        state = true
+                    }
+                    .onChanged { value in
+                        guard !disabled else { return }
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        if !isPressing {
+                            isPressing = true
+                            fanOpened = false
+                            pressStartTime = ProcessInfo.processInfo.systemUptime
+                            let capturedAnchor = anchorCenter
+                            holdOpenTask?.cancel()
+                            holdOpenTask = Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(165))
+                                guard !Task.isCancelled, isPressing, !fanOpened else { return }
+                                fanOpened = true
+                                onFanOpen(capturedAnchor)
+                            }
+                        } else {
+                            let dist = hypot(dx, dy)
+                            if !fanOpened && dist >= 12 {
+                                holdOpenTask?.cancel()
+                                holdOpenTask = nil
+                                fanOpened = true
+                                onFanOpen(anchorCenter)
+                            }
+                            if fanOpened {
+                                onFanDrag(dx, dy)
+                            }
+                        }
+                    }
+                    .onEnded { value in
+                        holdOpenTask?.cancel()
+                        holdOpenTask = nil
+                        guard isPressing else { return }
+                        let wasOpen = fanOpened
+                        let elapsed = ProcessInfo.processInfo.systemUptime - pressStartTime
+                        isPressing = false
+                        fanOpened = false
+                        if wasOpen {
+                            onFanRelease(value.translation.width, value.translation.height)
+                        } else if elapsed < 0.30 {
+                            onShortTap()
+                        }
+                    }
+            )
+            .onChange(of: gestureLive) { _, live in
+                if !live && isPressing {
+                    holdOpenTask?.cancel()
+                    holdOpenTask = nil
+                    let wasOpen = fanOpened
+                    isPressing = false
+                    fanOpened = false
+                    if wasOpen {
+                        onFanCancel()
+                    }
+                }
+            }
+            .onDisappear {
+                holdOpenTask?.cancel()
+                holdOpenTask = nil
+                if isPressing {
+                    let wasOpen = fanOpened
+                    isPressing = false
+                    fanOpened = false
+                    if wasOpen {
+                        onFanCancel()
+                    }
+                }
+            }
+            .accessibilityLabel(L10n.tr("键盘"))
+    }
+}
+
+private func stageRadialActionTitle(_ action: StageRadialFanAction) -> String {
+    switch action {
+    case .undo: return L10n.tr("撤销")
+    case .copySync: return L10n.tr("复制")
+    case .paste: return L10n.tr("粘贴")
+    case .pasteFromPhone: return L10n.tr("手机粘入")
+    case .rightClick: return L10n.tr("右键")
+    case .middleClick: return L10n.tr("中键")
+    }
+}
+
+private func stageRadialActionBadge(
+    _ action: StageRadialFanAction,
+    isMacHost: Bool
+) -> String? {
+    let mod = isMacHost ? "⌘" : "⌃"
+    switch action {
+    case .undo: return "\(mod)Z"
+    case .copySync: return "\(mod)C"
+    case .paste: return "\(mod)V"
+    case .pasteFromPhone: return "\(mod)V"
+    case .rightClick: return nil
+    case .middleClick: return nil
+    }
+}
+
+private struct StageAnnularWedgeShape: Shape {
+    let center: CGPoint
+    let innerRadius: CGFloat
+    let outerRadius: CGFloat
+    let startDeg: CGFloat
+    let sweepDeg: CGFloat
+
+    func path(in _: CGRect) -> Path {
+        let gapDeg: CGFloat = 1.6
+        let sDeg = Double(startDeg + gapDeg * 0.5)
+        let eDeg = Double(startDeg + max(1, sweepDeg - gapDeg * 0.5))
+        var path = Path()
+        path.addArc(
+            center: center,
+            radius: outerRadius,
+            startAngle: .degrees(sDeg),
+            endAngle: .degrees(eDeg),
+            clockwise: false
+        )
+        path.addArc(
+            center: center,
+            radius: innerRadius,
+            startAngle: .degrees(eDeg),
+            endAngle: .degrees(sDeg),
+            clockwise: true
+        )
+        path.closeSubpath()
+        return path
+    }
+}
+
+private struct StageKeyboardRadialFanOverlay: View {
+    @Environment(\.orbisReduceMotion) private var reduced
+    let palette: OrbisPalette
+    let center: CGPoint
+    let viewportSize: CGSize
+    let dragDelta: CGSize
+    let hit: StageRadialFanHit
+    let everLeftDeadZone: Bool
+    let isLandscape: Bool
+    let isMacHost: Bool
+
+    @State private var bloomed = false
+
+    @ViewBuilder
+    private func porcelainWedgeView(
+        shape: StageAnnularWedgeShape,
+        selected: Bool,
+        idleAlpha: Double,
+        emphasized: Bool = false
+    ) -> some View {
+        let glazeRim = LinearGradient(
+            stops: [
+                .init(color: palette.light.opacity(palette.dark ? 0.48 : 0.78), location: 0.0),
+                .init(color: palette.outline.opacity(0.42), location: 0.52),
+                .init(color: palette.shadow.opacity(palette.dark ? 0.32 : 0.20), location: 1.0),
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        let recessedBevel = LinearGradient(
+            stops: [
+                .init(color: palette.shadow.opacity(palette.dark ? 0.38 : 0.18), location: 0.0),
+                .init(color: .clear, location: 0.55),
+                .init(color: palette.light.opacity(palette.dark ? 0.22 : 0.52), location: 1.0),
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        if selected {
+            // VITALITY-02/03: Depressed porcelain keycap (insetBase == palette.base) + subtle Living Ink aura; NEVER solid accent block
+            shape
+                .fill(palette.base)
+                .overlay { shape.fill(recessedBevel) }
+                .overlay { shape.fill(palette.accent.opacity(palette.dark ? 0.18 : 0.13)) }
+                .overlay {
+                    shape.stroke(
+                        palette.accent.opacity(palette.dark ? 0.68 : 0.58),
+                        lineWidth: 1.35
+                    )
+                }
+        } else {
+            // VITALITY-05 Frosted Jade + VITALITY-01 135° glaze rim
+            shape
+                .fill(.ultraThinMaterial)
+                .overlay { shape.fill(palette.top.opacity(idleAlpha)) }
+                .overlay {
+                    if emphasized {
+                        shape.stroke(palette.accent.opacity(0.36), lineWidth: 1.1)
+                    } else {
+                        shape.stroke(glazeRim, lineWidth: 0.95)
+                    }
+                }
+        }
+    }
+
+    var body: some View {
+        let innerSectors = stageRadialInnerSectors(isLandscape: isLandscape)
+        let outerSector = stageRadialOuterPasteSector(isLandscape: isLandscape)
+        let frostAlpha = palette.dark ? VitalityGeometry.frostedDarkOpacity : VitalityGeometry.frostedLightOpacity
+        let outerIdleAlpha = palette.dark ? 0.68 : 0.64
+        let outerSelected = hit.action == .pasteFromPhone
+        let pasteNear = hit.action == .paste
+        let anchorUnit = UnitPoint(
+            x: viewportSize.width > 1 ? min(1, max(0, center.x / viewportSize.width)) : 0.5,
+            y: viewportSize.height > 1 ? min(1, max(0, center.y / viewportSize.height)) : 0.85
+        )
+
+        ZStack(alignment: .topLeading) {
+            palette.scrim.opacity(palette.dark ? 0.32 : 0.14)
+                .ignoresSafeArea()
+
+            ZStack(alignment: .topLeading) {
+                // Outer 2nd-ring arc ("手机粘入")
+                let outerShape = StageAnnularWedgeShape(
+                    center: center,
+                    innerRadius: outerSector.innerRadiusPt,
+                    outerRadius: outerSector.outerRadiusPt,
+                    startDeg: outerSector.startDeg,
+                    sweepDeg: outerSector.sweepDeg
+                )
+                porcelainWedgeView(
+                    shape: outerShape,
+                    selected: outerSelected,
+                    idleAlpha: pasteNear ? frostAlpha : outerIdleAlpha,
+                    emphasized: pasteNear
+                )
+
+                // 5 inner wedges (30° each)
+                ForEach(Array(innerSectors.enumerated()), id: \.offset) { _, spec in
+                    let selected = hit.action == spec.action
+                    let shape = StageAnnularWedgeShape(
+                        center: center,
+                        innerRadius: spec.innerRadiusPt,
+                        outerRadius: spec.outerRadiusPt,
+                        startDeg: spec.startDeg,
+                        sweepDeg: spec.sweepDeg
+                    )
+                    porcelainWedgeView(
+                        shape: shape,
+                        selected: selected,
+                        idleAlpha: frostAlpha
+                    )
+                }
+
+                // Center dead-zone recessed porcelain well (⌨ or danger-ink ✕ on cancel return)
+                let showCancel = everLeftDeadZone && hit.inDeadZone
+                Image(systemName: showCancel ? "xmark" : "keyboard")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(showCancel ? palette.error : palette.secondary)
+                    .frame(width: 50, height: 50)
+                    .stagePorcelainSurface(Circle(), palette: palette, inset: true, intensity: 0.48)
+                    .overlay {
+                        if showCancel {
+                            Circle()
+                                .strokeBorder(palette.error.opacity(0.50), lineWidth: 0.9)
+                        }
+                    }
+                    .position(center)
+
+                // Live thumb trajectory ray & Living Ink indicator bead (zero hardcoded Color.white)
+                let rawDist = hypot(dragDelta.width, dragDelta.height)
+                if rawDist > 4 {
+                    let clampedDist = min(stageRadialOuterMaxPt - 4, rawDist)
+                    let ratio = clampedDist / rawDist
+                    let tip = CGPoint(
+                        x: center.x + dragDelta.width * ratio,
+                        y: center.y + dragDelta.height * ratio
+                    )
+                    Path { path in
+                        path.move(to: center)
+                        path.addLine(to: tip)
+                    }
+                    .stroke(
+                        hit.action != nil ? palette.accent.opacity(0.46) : palette.secondary.opacity(0.36),
+                        style: StrokeStyle(lineWidth: 1.6, lineCap: .round)
+                    )
+                    Circle()
+                        .fill(hit.action != nil ? palette.accent : palette.secondary)
+                        .frame(width: 9, height: 9)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(palette.top, lineWidth: 1.3)
+                        )
+                        .position(tip)
+                }
+
+                // Outer 2nd-ring label ("手机粘入") — color only on ink
+                let outerMidRad = Double(outerSector.midDeg) * Double.pi / 180.0
+                let outerLabelR = (outerSector.innerRadiusPt + outerSector.outerRadiusPt) * 0.5
+                Text(L10n.tr("手机粘入"))
+                    .font(.system(size: 10.5, weight: outerSelected ? .bold : .semibold))
+                    .foregroundStyle((outerSelected || pasteNear) ? palette.accent : palette.secondary)
+                    .lineLimit(1)
+                    .position(
+                        x: center.x + CGFloat(cos(outerMidRad)) * outerLabelR,
+                        y: center.y + CGFloat(sin(outerMidRad)) * outerLabelR
+                    )
+
+                // 5 inner wedge labels — color only on ink
+                ForEach(Array(innerSectors.enumerated()), id: \.offset) { _, spec in
+                    let selected = hit.action == spec.action
+                    let midRad = Double(spec.midDeg) * Double.pi / 180.0
+                    let labelR = (spec.innerRadiusPt + spec.outerRadiusPt) * 0.5 + 2
+                    let badge = stageRadialActionBadge(spec.action, isMacHost: isMacHost)
+                    VStack(spacing: 1) {
+                        Text(stageRadialActionTitle(spec.action))
+                            .font(.system(size: 11, weight: selected ? .bold : .semibold))
+                            .foregroundStyle(selected ? palette.accent : palette.text)
+                            .lineLimit(1)
+                        if let badge {
+                            Text(badge)
+                                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                .foregroundStyle(selected ? palette.accent.opacity(0.86) : palette.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .position(
+                        x: center.x + CGFloat(cos(midRad)) * labelR,
+                        y: center.y + CGFloat(sin(midRad)) * labelR
+                    )
+                }
+            }
+            .shadow(
+                color: palette.scrim.opacity(palette.dark ? 0.34 : 0.14),
+                radius: 12,
+                x: 0,
+                y: 5
+            )
+            .scaleEffect(reduced || bloomed ? 1.0 : 0.88, anchor: anchorUnit)
+            .onAppear {
+                if reduced {
+                    bloomed = true
+                } else {
+                    withAnimation(InteractionMotion.glyphRelease) {
+                        bloomed = true
+                    }
+                }
+            }
+
+            // Floating Frosted Jade callout pill outside the fan apex
+            let calloutText: String? = {
+                if let action = hit.action { return stageRadialActionTitle(action) }
+                if everLeftDeadZone { return L10n.tr("退回圆心取消") }
+                return nil
+            }()
+            if let calloutText {
+                let rawX: CGFloat = isLandscape
+                    ? (center.x - stageRadialOuterMaxPt - 74)
+                    : center.x
+                let rawY: CGFloat = isLandscape
+                    ? center.y
+                    : (center.y - stageRadialOuterMaxPt - 28)
+                let safeX = min(max(68, rawX), max(68, viewportSize.width - 68))
+                let safeY = min(max(24, rawY), max(24, viewportSize.height - 24))
+                Text(calloutText)
+                    .font(.orbisLabel(.semibold))
+                    .foregroundStyle(hit.action != nil ? palette.accent : palette.secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .stageFrostedCapsule(palette: palette, shadowScale: 0.65)
+                    .position(x: safeX, y: safeY)
+            }
+        }
     }
 }
 #endif

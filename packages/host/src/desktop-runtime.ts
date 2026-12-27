@@ -394,7 +394,19 @@ export class DesktopRuntime {
     const botStateDir = this.#qa ? join(this.#qa.home, ".orbis-bot") : this.#stateDir;
     this.#remoteDesktop = new RemoteDesktopManager({
       stateDir: this.#stateDir,
-      log: line => this.log(line),
+      log: line => {
+        this.log(line);
+        this.#service?.recordDiagnostic({
+          scope: "host",
+          agentKind: null,
+          sessionId: null,
+          category: "remote.desktop",
+          severity: /\b(error|failed|timed out|unexpected|exited|denied|rejected|crash)\b/i.test(line)
+            ? "warning"
+            : "info",
+          message: line,
+        });
+      },
       onStatusChange: status => {
         this.#emit({ event: "desktopControl", status });
       },
@@ -1557,7 +1569,12 @@ export class DesktopRuntime {
   }
 
   async setDesktopControlPolicy(input: Record<string, unknown>): Promise<RemoteDesktopControlStatus> {
-    const patch: { enabled?: boolean; allowInput?: boolean; mcpMode?: RemoteDesktopMcpMode } = {};
+    const patch: {
+      enabled?: boolean;
+      allowInput?: boolean;
+      mcpMode?: RemoteDesktopMcpMode;
+      forwardNotifications?: boolean;
+    } = {};
     if (input.enabled !== undefined) {
       if (typeof input.enabled !== "boolean") throw new Error("Invalid desktopControl.enabled");
       patch.enabled = input.enabled;
@@ -1571,6 +1588,12 @@ export class DesktopRuntime {
         throw new Error("Invalid desktopControl.mcpMode");
       }
       patch.mcpMode = input.mcpMode;
+    }
+    if (input.forwardNotifications !== undefined) {
+      if (typeof input.forwardNotifications !== "boolean") {
+        throw new Error("Invalid desktopControl.forwardNotifications");
+      }
+      patch.forwardNotifications = input.forwardNotifications;
     }
     return await this.#remoteDesktop.setPolicy(patch);
   }

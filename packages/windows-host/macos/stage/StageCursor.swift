@@ -45,6 +45,7 @@ final class StageCursor: @unchecked Sendable {
 
     private struct CursorSignature {
         let shape: String
+        let cursor: NSCursor
         let size: CGSize
         let hotSpot: CGPoint
         let tiffData: Data?
@@ -54,6 +55,9 @@ final class StageCursor: @unchecked Sendable {
     private let sampleQueue = DispatchQueue(label: "com.orbis.desktop.stage.cursor", qos: .userInteractive)
     private var signaturesLoaded = false
     private var signatures: [CursorSignature] = []
+    private weak var lastSampledImage: NSImage? = nil
+    private var lastSampledHotSpot: CGPoint = .zero
+    private var lastSampledShape: String = "arrow"
     private var pendingWork: DispatchWorkItem? = nil
     private var lastEmittedShape: String = ""
     private var lastEmittedDisplayId: String = ""
@@ -167,6 +171,7 @@ final class StageCursor: @unchecked Sendable {
         signatures = candidates.map { (shape, cur) in
             CursorSignature(
                 shape: shape,
+                cursor: cur,
                 size: cur.image.size,
                 hotSpot: cur.hotSpot,
                 tiffData: cur.image.tiffRepresentation
@@ -177,24 +182,40 @@ final class StageCursor: @unchecked Sendable {
     private func currentShapeMain() -> String {
         ensureSignaturesMain()
         guard let sys = NSCursor.currentSystem else { return "arrow" }
+        for sig in signatures where sys === sig.cursor || sys == sig.cursor {
+            return sig.shape
+        }
         let sysImage = sys.image
+        if lastSampledImage === sysImage && lastSampledHotSpot == sys.hotSpot {
+            return lastSampledShape
+        }
         let sysTiff = sysImage.tiffRepresentation
+        var resolved = "arrow"
+        var matchedExact = false
         if let sysTiff, !sysTiff.isEmpty {
             for sig in signatures {
                 if let refTiff = sig.tiffData, refTiff == sysTiff {
-                    return sig.shape
+                    resolved = sig.shape
+                    matchedExact = true
+                    break
                 }
             }
         }
-        let refs = signatures.map { sig in
-            (shape: sig.shape, size: sig.size, hotSpot: sig.hotSpot, tiffHash: sig.tiffData?.count ?? 0)
+        if !matchedExact {
+            let refs = signatures.map { sig in
+                (shape: sig.shape, size: sig.size, hotSpot: sig.hotSpot, tiffHash: sig.tiffData?.count ?? 0)
+            }
+            resolved = stageClassifyCursorGeometry(
+                size: sysImage.size,
+                hotSpot: sys.hotSpot,
+                tiffLength: sysTiff?.count ?? 0,
+                referenceFingerprints: refs
+            )
         }
-        return stageClassifyCursorGeometry(
-            size: sysImage.size,
-            hotSpot: sys.hotSpot,
-            tiffLength: sysTiff?.count ?? 0,
-            referenceFingerprints: refs
-        )
+        lastSampledImage = sysImage
+        lastSampledHotSpot = sys.hotSpot
+        lastSampledShape = resolved
+        return resolved
     }
 
     private func sampleAndEmitIfChanged(

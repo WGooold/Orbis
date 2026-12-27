@@ -146,23 +146,136 @@ bool findSourceForAdapterTarget(LUID adapterLuid, uint32_t targetId, LUID& outSo
     return false;
 }
 
-void applyDisplayMode(const std::wstring& gdiName, int width, int height, int refreshHz) {
+bool isSudoVdaGdiDevice(const wchar_t* gdiDevice) {
+    if (!gdiDevice || gdiDevice[0] == L'\0') {
+        return false;
+    }
+    DISPLAY_DEVICEW dd{};
+    dd.cb = sizeof(dd);
+    if (!EnumDisplayDevicesW(gdiDevice, 0, &dd, 0)) {
+        return false;
+    }
+    return std::wcsstr(dd.DeviceString, L"SudoMaker") != nullptr ||
+        std::wcsstr(dd.DeviceString, L"SudoVDA") != nullptr ||
+        std::wcsstr(dd.DeviceID, L"sudovda") != nullptr ||
+        std::wcsstr(dd.DeviceID, L"SUDOVDA") != nullptr;
+}
+
+// Selects a real physical monitor's bottom-right vertex `(m*.right, m*.bottom)` that maximizes
+// `(m.right + m.bottom)`. Mathematically, `[m*.right, m*.right + W] x [m*.bottom, m*.bottom + H]`
+// is guaranteed to touch physical monitor `m*` at `(m*.right, m*.bottom)` while sharing 0 interior
+// area and 0 horizontal/vertical edge pixels with EVERY physical monitor in any staggered setup,
+// and excludes both active and retiring SudoVDA virtual slots so rotations never daisy-chain.
+bool queryPhysicalDesktopOuterCorner(
+    const std::wstring& excludeVirtualGdi1,
+    const std::wstring& excludeVirtualGdi2,
+    POINT& outCorner) {
+    struct OuterCornerCtx {
+        std::wstring excludeGdi1;
+        std::wstring excludeGdi2;
+        bool anyPhysical = false;
+        LONG bestSum = -2147483647 - 1;
+        POINT bestCorner{0, 0};
+    } ctx{excludeVirtualGdi1, excludeVirtualGdi2, false, -2147483647 - 1, POINT{0, 0}};
+
+    EnumDisplayMonitors(
+        nullptr,
+        nullptr,
+        [](HMONITOR hMon, HDC, LPRECT, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<OuterCornerCtx*>(lp);
+            MONITORINFOEXW mi{};
+            mi.cbSize = sizeof(mi);
+            if (!GetMonitorInfoW(hMon, &mi)) {
+                return TRUE;
+            }
+            if (!c->excludeGdi1.empty() && _wcsicmp(mi.szDevice, c->excludeGdi1.c_str()) == 0) {
+                return TRUE;
+            }
+            if (!c->excludeGdi2.empty() && _wcsicmp(mi.szDevice, c->excludeGdi2.c_str()) == 0) {
+                return TRUE;
+            }
+            if (isSudoVdaGdiDevice(mi.szDevice)) {
+                return TRUE;
+            }
+            const LONG r = mi.rcMonitor.right;
+            const LONG b = mi.rcMonitor.bottom;
+            const LONG sum = r + b;
+            if (!c->anyPhysical || sum > c->bestSum || (sum == c->bestSum && r > c->bestCorner.x)) {
+                c->bestSum = sum;
+                c->bestCorner = POINT{r, b};
+                c->anyPhysical = true;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+
+    if (!ctx.anyPhysical) {
+        return false;
+    }
+    outCorner = ctx.bestCorner;
+    return true;
+}
+
+// Applies virtual display mode and anchors it at the outer bottom-right vertex of physical monitors
+// (`(m*.right, m*.bottom)`), giving 0 pixels of shared horizontal/vertical edge so local mouse
+// movement on the PC never slips accidentally onto the virtual Stage screen.
+void applyDisplayMode(
+    const std::wstring& gdiName,
+    const std::wstring& prevVirtualGdiName,
+    int width,
+    int height,
+    int refreshHz) {
     DEVMODEW dm{};
     dm.dmSize = sizeof(dm);
     if (!EnumDisplaySettingsW(gdiName.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
         return;
     }
-    if (static_cast<int>(dm.dmPelsWidth) == width &&
+
+    POINT outerCorner{};
+    const bool hasCorner = queryPhysicalDesktopOuterCorner(gdiName, prevVirtualGdiName, outerCorner);
+    const bool modeMatches =
+        static_cast<int>(dm.dmPelsWidth) == width &&
         static_cast<int>(dm.dmPelsHeight) == height &&
-        static_cast<int>(dm.dmDisplayFrequency) == refreshHz) {
+        static_cast<int>(dm.dmDisplayFrequency) == refreshHz;
+    const bool posMatches =
+        !hasCorner ||
+        (dm.dmPosition.x == outerCorner.x && dm.dmPosition.y == outerCorner.y);
+    if (modeMatches && posMatches) {
         return;
     }
-    dm.dmPelsWidth = static_cast<DWORD>(width);
-    dm.dmPelsHeight = static_cast<DWORD>(height);
-    dm.dmDisplayFrequency = static_cast<DWORD>(refreshHz);
-    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-    if (ChangeDisplaySettingsExW(gdiName.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr) != DISP_CHANGE_SUCCESSFUL) {
-        ChangeDisplaySettingsExW(gdiName.c_str(), &dm, nullptr, 0, nullptr);
+
+    DEVMODEW dmWithPos = dm;
+    dmWithPos.dmPelsWidth = static_cast<DWORD>(width);
+    dmWithPos.dmPelsHeight = static_cast<DWORD>(height);
+    dmWithPos.dmDisplayFrequency = static_cast<DWORD>(refreshHz);
+    dmWithPos.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+    if (hasCorner) {
+        dmWithPos.dmPosition.x = outerCorner.x;
+        dmWithPos.dmPosition.y = outerCorner.y;
+        dmWithPos.dmFields |= DM_POSITION;
+    }
+
+    LONG rc = ChangeDisplaySettingsExW(
+        gdiName.c_str(),
+        &dmWithPos,
+        nullptr,
+        CDS_UPDATEREGISTRY | CDS_NORESET,
+        nullptr);
+    if (rc == DISP_CHANGE_SUCCESSFUL) {
+        rc = ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
+    }
+    if (rc != DISP_CHANGE_SUCCESSFUL) {
+        rc = ChangeDisplaySettingsExW(gdiName.c_str(), &dmWithPos, nullptr, 0, nullptr);
+    }
+    if (rc != DISP_CHANGE_SUCCESSFUL && hasCorner) {
+        DEVMODEW dmModeOnly = dm;
+        dmModeOnly.dmPelsWidth = static_cast<DWORD>(width);
+        dmModeOnly.dmPelsHeight = static_cast<DWORD>(height);
+        dmModeOnly.dmDisplayFrequency = static_cast<DWORD>(refreshHz);
+        dmModeOnly.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+        if (ChangeDisplaySettingsExW(gdiName.c_str(), &dmModeOnly, nullptr, CDS_UPDATEREGISTRY, nullptr) != DISP_CHANGE_SUCCESSFUL) {
+            ChangeDisplaySettingsExW(gdiName.c_str(), &dmModeOnly, nullptr, 0, nullptr);
+        }
     }
 }
 
@@ -178,14 +291,18 @@ int chooseOptimalDpiScalePercent(int physW, int physH, double clientScale, int r
     const double clientPercent = std::clamp(clientScale, 1.0, 3.5) * 100.0;
     desiredPercent = std::max(100.0, std::min(desiredPercent, std::max(250.0, clientPercent)));
 
+    double hardMaxPercent = 500.0;
     if (requiredMinLogicalWidth > 0) {
         const double maxPercentToFitMinWidth = (static_cast<double>(physW) / static_cast<double>(requiredMinLogicalWidth)) * 100.0;
-        desiredPercent = std::min(desiredPercent, std::max(100.0, maxPercentToFitMinWidth));
+        hardMaxPercent = std::max(100.0, maxPercentToFitMinWidth);
+        desiredPercent = std::min(desiredPercent, hardMaxPercent);
     }
 
+    const int softCap = static_cast<int>(std::floor(desiredPercent + 12.0));
+    const int hardCap = static_cast<int>(std::floor(hardMaxPercent));
     int bestStep = 100;
     for (int step : kWinDpiSteps) {
-        if (step <= static_cast<int>(std::floor(desiredPercent + 12.0))) {
+        if (step <= softCap && step <= hardCap) {
             bestStep = step;
         }
     }
@@ -304,12 +421,18 @@ struct StageDisplayInternalState {
     LUID sourceLuid{};
     uint32_t sourceId = 0;
     StageDisplaySnapshot snapshot{};
-    std::set<HWND> hiddenSecondaryTrays;
+    struct HiddenSecondaryTrayRecord {
+        LONG_PTR origExStyle = 0;
+        bool hadOrigExStyle = false;
+        bool zeroRegionApplied = false;
+    };
+    mutable std::mutex trayMu;
+    std::map<HWND, HiddenSecondaryTrayRecord> hiddenSecondaryTrays;
 };
 
 StageDisplayInternalState& dispState() {
-    static StageDisplayInternalState s;
-    return s;
+    static auto* s = new StageDisplayInternalState();
+    return *s;
 }
 
 void startPingWatchdogLocked(StageDisplayInternalState& st) {
@@ -371,13 +494,20 @@ bool StageDisplayManagerWin::ensureDisplay(
     const int targetHz = std::clamp(requestedFps > 0 ? requestedFps : 120, 30, 120);
     const int desiredDpi = chooseOptimalDpiScalePercent(targetPhysW, targetPhysH, viewport.scale, requiredMinLogicalWidth);
 
-    // Fast path: if display already matches exact dimensions & refresh rate, adjust DPI in-place if needed and return!
+    // Fast path: if display already matches exact dimensions & refresh rate, adjust position/DPI in-place if needed and return!
     if (st.hasPluggedMonitor && st.snapshot.active && !st.snapshot.gdiDeviceName.empty()) {
         StageDisplaySnapshot live = st.snapshot;
         if (readMonitorSnapshotByGdiName(st.snapshot.gdiDeviceName, live) &&
             std::abs(live.physWidth - targetPhysW) <= 2 &&
             std::abs(live.physHeight - targetPhysH) <= 2) {
-            if (std::abs(live.dpiScalePercent - desiredDpi) >= 20) {
+            POINT corner{};
+            if (queryPhysicalDesktopOuterCorner(st.snapshot.gdiDeviceName, L"", corner) &&
+                (live.physLeft != corner.x || live.physTop != corner.y)) {
+                applyDisplayMode(st.snapshot.gdiDeviceName, L"", targetPhysW, targetPhysH, targetHz);
+                Sleep(40);
+                readMonitorSnapshotByGdiName(st.snapshot.gdiDeviceName, live);
+            }
+            if (live.dpiScalePercent != desiredDpi) {
                 applyPerMonitorDpiScale(st.sourceLuid, st.sourceId, desiredDpi);
                 Sleep(60);
                 readMonitorSnapshotByGdiName(st.snapshot.gdiDeviceName, live);
@@ -404,6 +534,7 @@ bool StageDisplayManagerWin::ensureDisplay(
 
     const bool hadPrevious = st.hasPluggedMonitor;
     const GUID prevGuid = st.activeGuid;
+    const std::wstring prevGdiName = st.snapshot.gdiDeviceName;
     const int nextSlot = hadPrevious ? ((st.activeSlot + 1) % 2) : 0;
     const GUID nextGuid = kOrbisStageMonitorGuids[nextSlot];
 
@@ -488,7 +619,7 @@ bool StageDisplayManagerWin::ensureDisplay(
     st.sourceLuid = srcLuid;
     st.sourceId = srcId;
 
-    applyDisplayMode(gdiName, targetPhysW, targetPhysH, targetHz);
+    applyDisplayMode(gdiName, prevGdiName, targetPhysW, targetPhysH, targetHz);
     applyPerMonitorDpiScale(srcLuid, srcId, desiredDpi);
 
     StageDisplaySnapshot snap{};
@@ -552,18 +683,72 @@ bool StageDisplayManagerWin::isOurVirtualMonitor(HMONITOR hMon) const {
     return isOurVirtualDisplay(mi.szDevice);
 }
 
-void StageDisplayManagerWin::hideVirtualDisplaySecondaryTaskbars(HMONITOR virtualMon) {
-    if (!virtualMon) return;
-    auto& st = dispState();
-    HWND tray = nullptr;
-    while ((tray = FindWindowExW(nullptr, tray, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
-        if (MonitorFromWindow(tray, MONITOR_DEFAULTTONULL) == virtualMon && IsWindowVisible(tray)) {
-            ShowWindow(tray, SW_HIDE);
-            st.hiddenSecondaryTrays.insert(tray);
-        }
-    }
+bool StageDisplayManagerWin::hideVirtualDisplaySecondaryTaskbars(HMONITOR virtualMon) {
+    if (!virtualMon) return false;
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(virtualMon, &mi)) return false;
+
+    auto& st = dispState();
+    bool changed = false;
+    HWND tray = nullptr;
+    while ((tray = FindWindowExW(nullptr, tray, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
+        bool belongsToVirtualMon = (MonitorFromWindow(tray, MONITOR_DEFAULTTONULL) == virtualMon);
+        if (!belongsToVirtualMon) {
+            RECT tr{};
+            if (GetWindowRect(tray, &tr)) {
+                const LONG ox = std::min(tr.right, mi.rcMonitor.right) - std::max(tr.left, mi.rcMonitor.left);
+                const LONG oy = std::min(tr.bottom, mi.rcMonitor.bottom) - std::max(tr.top, mi.rcMonitor.top);
+                belongsToVirtualMon = (ox >= 16 && oy >= 2);
+            }
+        }
+        if (belongsToVirtualMon) {
+            bool applyZeroRgn = false;
+            {
+                std::lock_guard<std::mutex> tLock(st.trayMu);
+                auto& rec = st.hiddenSecondaryTrays[tray];
+                if (!rec.hadOrigExStyle) {
+                    rec.origExStyle = GetWindowLongPtrW(tray, GWL_EXSTYLE);
+                    rec.hadOrigExStyle = true;
+                }
+                if (!rec.zeroRegionApplied) {
+                    rec.zeroRegionApplied = true;
+                    applyZeroRgn = true;
+                }
+            }
+            // Make the virtual-display secondary taskbar / tablet pill bar 0-alpha & 0x0-clipped in DWM
+            // so even if Explorer.exe calls SWP_SHOWWINDOW before our out-of-context WinEvent hook fires,
+            // DWM composites zero pixels and never flashes the bottom horizontal bar!
+            const LONG_PTR curEx = GetWindowLongPtrW(tray, GWL_EXSTYLE);
+            const LONG_PTR cloakEx = curEx | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+            if (curEx != cloakEx) {
+                SetWindowLongPtrW(tray, GWL_EXSTYLE, cloakEx);
+            }
+            BYTE curAlpha = 255;
+            DWORD curFlags = 0;
+            if (!GetLayeredWindowAttributes(tray, nullptr, &curAlpha, &curFlags) ||
+                (curFlags & LWA_ALPHA) == 0 || curAlpha != 0) {
+                SetLayeredWindowAttributes(tray, 0, 0, LWA_ALPHA);
+            }
+            if (applyZeroRgn || IsWindowVisible(tray)) {
+                HRGN emptyRgn = CreateRectRgn(0, 0, 0, 0);
+                if (emptyRgn && !SetWindowRgn(tray, emptyRgn, FALSE)) {
+                    DeleteObject(emptyRgn);
+                }
+            }
+            if (IsWindowVisible(tray)) {
+                SetWindowPos(
+                    tray,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+                changed = true;
+            }
+        }
+    }
     if (GetMonitorInfoW(virtualMon, &mi) &&
         (mi.rcWork.left != mi.rcMonitor.left ||
          mi.rcWork.top != mi.rcMonitor.top ||
@@ -571,22 +756,32 @@ void StageDisplayManagerWin::hideVirtualDisplaySecondaryTaskbars(HMONITOR virtua
          mi.rcWork.bottom != mi.rcMonitor.bottom)) {
         RECT fullMon = mi.rcMonitor;
         SystemParametersInfoW(SPI_SETWORKAREA, 0, &fullMon, 0);
+        changed = true;
     }
+    return changed;
 }
 
 void StageDisplayManagerWin::restoreSecondaryTaskbars() {
     auto& st = dispState();
-    for (HWND tray : st.hiddenSecondaryTrays) {
+    std::map<HWND, StageDisplayInternalState::HiddenSecondaryTrayRecord> trays;
+    {
+        std::lock_guard<std::mutex> tLock(st.trayMu);
+        trays.swap(st.hiddenSecondaryTrays);
+    }
+    for (const auto& [tray, rec] : trays) {
         if (IsWindow(tray)) {
-            ShowWindow(tray, SW_SHOWNA);
+            SetWindowRgn(tray, nullptr, FALSE);
+            SetLayeredWindowAttributes(tray, 0, 255, LWA_ALPHA);
+            if (rec.hadOrigExStyle) {
+                SetWindowLongPtrW(tray, GWL_EXSTYLE, rec.origExStyle);
+            }
+            ShowWindowAsync(tray, SW_SHOWNA);
         }
     }
-    st.hiddenSecondaryTrays.clear();
 }
 
 void StageDisplayManagerWin::teardown() {
     auto& st = dispState();
-    uint64_t disableGen = 0;
     {
         std::lock_guard<std::mutex> lock(st.mu);
         restoreSecondaryTaskbars();
@@ -598,23 +793,19 @@ void StageDisplayManagerWin::teardown() {
         st.hasPluggedMonitor = false;
         st.snapshot = StageDisplaySnapshot{};
         stopPingWatchdogAndCloseDriver(st);
-        disableGen = ++st.disableGeneration;
+        ++st.disableGeneration;
     }
 
     if (const auto& br = StageCoordinatorWin::instance().bridge(); br.invalidateDisplayCache) {
         br.invalidateDisplayCache();
     }
+}
 
-    // Put the IddCx adapter back to sleep in Device Manager after handles settle (2s),
-    // ensuring 0% idle tax and zero 60Hz stutter on 144Hz/240Hz gaming monitors.
-    std::thread([disableGen]() {
-        Sleep(1800);
-        auto& s = dispState();
-        std::lock_guard<std::mutex> lock(s.mu);
-        if (s.disableGeneration == disableGen && !s.hasPluggedMonitor) {
-            disableStageIddAdapterNow();
-        }
-    }).detach();
+void StageDisplayManagerWin::shutdown() {
+    // Unplug all virtual monitors (`kIoctlRemoveDisplay`) and close driver handles so 0 virtual monitors
+    // remain attached at idle, while keeping the UMDF SudoVDA root adapter warm (`Status=OK`, 0% idle GPU/CPU)
+    // to eliminate both `Kernel-PnP` Event 225 self-vetoes and 1.1s cold UMDF swapchain dark bring-up delays.
+    teardown();
 }
 
 } // namespace orbis_stage_win

@@ -489,6 +489,7 @@ final class OrbisStore: ObservableObject {
     func clearResourceError() { activeConnection.clearResourceError() }
     var supportsRemoteDesktop: Bool { activeConnection.supportsRemoteDesktop }
     var supportsDesktopStage: Bool { activeConnection.supportsDesktopStage }
+    var supportsDesktopNotifications: Bool { activeConnection.supportsDesktopNotifications }
     var desktopCapabilitiesConfirmed: Bool { activeConnection.desktopCapabilitiesConfirmed }
     var lastConfirmedRemoteDesktop: Bool? { activeConnection.lastConfirmedRemoteDesktop }
     var canOpenRemoteDesktop: Bool { activeConnection.canOpenRemoteDesktop }

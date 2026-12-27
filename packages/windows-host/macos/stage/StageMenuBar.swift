@@ -355,11 +355,17 @@ final class StageMenuBar: @unchecked Sendable {
             return .failure(HelperError(code: "menu_path_invalid"))
         }
         let (pid, appName) = resolveTargetPid(params)
+        if StageRuntime.shared.currentTarget()?.mode == "stage" {
+            _ = stageDismissSystemWindowOverlaysIfNeeded(timeoutMs: 780)
+        }
         if pid > 0 {
             let frontPid: pid_t = runOnMainSync {
                 NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
             }
             if frontPid != pid {
+                if StageRuntime.shared.currentTarget()?.mode == "stage" {
+                    StageRuntime.shared.anchorCursorOnVirtualDisplayIfIdle()
+                }
                 _ = runOnMainSync {
                     NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateIgnoringOtherApps])
                 }

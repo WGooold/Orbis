@@ -2,9 +2,11 @@ package com.orbising.orbis
 
 import android.animation.ValueAnimator
 import android.app.Activity
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.Configuration
+import android.os.SystemClock
 import android.text.InputType
 import android.view.KeyEvent as AndroidKeyEvent
 import android.view.View
@@ -14,6 +16,7 @@ import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.Spring
@@ -23,11 +26,14 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
@@ -48,6 +54,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -63,6 +70,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowLeft
@@ -91,10 +99,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -103,7 +116,9 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -128,7 +143,12 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -714,10 +734,35 @@ private fun StageWorkspaceContent(
     var lastTapNormY by remember { mutableStateOf<Float?>(null) }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var transientNotice by remember { mutableStateOf<String?>(null) }
+    var armedMouseButton by remember { mutableStateOf<String?>(null) }
+    var radialFanOpen by remember { mutableStateOf(false) }
+    var radialAnchorInRootPx by remember { mutableStateOf(Offset.Zero) }
+    var radialDragDxDp by remember { mutableFloatStateOf(0f) }
+    var radialDragDyDp by remember { mutableFloatStateOf(0f) }
+    var radialEverLeftDeadZone by remember { mutableStateOf(false) }
+    var radialHit by remember {
+        mutableStateOf(
+            StageRadialFanHit(
+                action = null,
+                inDeadZone = true,
+                distanceDp = 0f,
+                angleDeg = 0f,
+            ),
+        )
+    }
+    var workspaceOriginInRootPx by remember { mutableStateOf(Offset.Zero) }
+    var workspaceSizePx by remember { mutableStateOf(IntSize.Zero) }
 
     val systemImeVisible = WindowInsets.isImeVisible
     val imeBottomPx = WindowInsets.ime.getBottom(density).toFloat()
     val imeOpen = systemImeVisible && (imeViewFocused || imeRequested)
+
+    LaunchedEffect(ui.controlEnabled) {
+        if (!ui.controlEnabled) {
+            armedMouseButton = null
+            radialFanOpen = false
+        }
+    }
 
     // Dismiss keyboard when Stage becomes hidden (e.g. switched to Chat)
     LaunchedEffect(stageActiveVisible) {
@@ -726,6 +771,8 @@ private fun StageWorkspaceContent(
             markedPreview = ""
             moreSheetOpen = false
             menuSheetOpen = false
+            armedMouseButton = null
+            radialFanOpen = false
             onCancelVoice()
             focusManager.clearFocus(force = true)
             softwareKeyboard?.hide()
@@ -825,12 +872,20 @@ private fun StageWorkspaceContent(
         }
     }
 
-    // Zero-reflow local keyboard avoidance offset (never changes remote viewportPoints)
-    val keyRowHeightPx = if (imeOpen) with(density) { 44.dp.toPx() } else 0f
+    // Porcelain-framed Stage bed reserve (shared by layout padding and IME avoidance offset math)
+    val bottomBarReserve = if (!isLandscape) 68.dp else 0.dp
+
+    // Zero-reflow local keyboard avoidance offset (never changes remote viewportPoints).
+    // Subtract the Stage bed's own bottom inset (navigationBars + bottomBarReserve) so we don't
+    // double-count it against WindowInsets.ime and push the remote frame up above the modifier bar.
+    val navBarBottomPx = if (!isLandscape) WindowInsets.navigationBars.getBottom(density).toFloat() else 0f
+    val bottomBarReservePx = with(density) { bottomBarReserve.toPx() }
+    val effectiveImeOverlapPx = (imeBottomPx - navBarBottomPx - bottomBarReservePx).coerceAtLeast(0f)
+    val keyRowHeightPx = if (imeOpen) with(density) { 47.dp.toPx() } else 0f
     val focusNormY = ui.stageTextFocus.caretNormRect?.centerYNorm ?: lastTapNormY
     val targetImePanY = computeStageImePanY(
         canvasHeightPx = canvasSize.height.toFloat(),
-        imeBottomPx = imeBottomPx,
+        imeBottomPx = effectiveImeOverlapPx,
         keyRowHeightPx = keyRowHeightPx,
         focusNormY = focusNormY,
         breathingMarginPx = with(density) { 48.dp.toPx() },
@@ -846,11 +901,148 @@ private fun StageWorkspaceContent(
 
     val currentController by rememberUpdatedState(controller)
     val currentUi by rememberUpdatedState(ui)
+    val isMacHost = ui.hostState?.platform == "darwin"
+
+    val triggerRadialFanAction: (StageRadialFanAction) -> Unit = { action ->
+        val ctrl = currentController
+        val snapUi = currentUi
+        if (ctrl != null && snapUi.controlEnabled) {
+            val primaryMod = listOf(ctrl.primaryShortcutModifier())
+            when (action) {
+                StageRadialFanAction.Undo -> {
+                    performStageHapticTick(view, strong = false)
+                    ctrl.sendKeyPress(key = "z", extraModifiers = primaryMod, consumeSticky = false)
+                    transientNotice = L10n.tr("已发送撤销")
+                }
+                StageRadialFanAction.CopySync -> {
+                    performStageHapticTick(view, strong = false)
+                    ctrl.copyRemoteSelectionAndRead { res ->
+                        val copied = res.getOrNull().orEmpty()
+                        if (copied.isNotEmpty()) {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("Orbis", copied))
+                            transientNotice = L10n.tr("已复制并同步到手机")
+                        } else if (res.isSuccess) {
+                            transientNotice = L10n.tr("已发送复制")
+                        }
+                    }
+                }
+                StageRadialFanAction.Paste -> {
+                    performStageHapticTick(view, strong = false)
+                    ctrl.sendKeyPress(key = "v", extraModifiers = primaryMod, consumeSticky = false)
+                    transientNotice = L10n.tr("已发送粘贴")
+                }
+                StageRadialFanAction.PasteFromPhone -> {
+                    performStageHapticTick(view, strong = true)
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    val clipText = cm?.primaryClip?.takeIf { it.itemCount > 0 }
+                        ?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                    if (clipText.isNotEmpty()) {
+                        ctrl.writeRemoteClipboardAndPaste(clipText) { res ->
+                            res.onSuccess {
+                                transientNotice = L10n.tr("已粘入手机剪贴板")
+                            }.onFailure { err ->
+                                transientNotice = err.message ?: L10n.tr("写入电脑剪贴板失败")
+                            }
+                        }
+                    } else {
+                        transientNotice = L10n.tr("手机剪贴板为空")
+                    }
+                }
+                StageRadialFanAction.RightClick -> {
+                    performStageHapticTick(view, strong = false)
+                    if (snapUi.pointerMode == RemoteDesktopPointerMode.Trackpad) {
+                        val stickyMods = snapUi.stickyModifiers.sortedBy { it.ordinal }.map { it.wireName }
+                        ctrl.sendInputEvents(
+                            listOf(
+                                RemoteDesktopInputEvent.Mouse(
+                                    action = "click",
+                                    button = "right",
+                                    displayId = snapUi.activeDisplay?.id,
+                                    normX = ctrl.localCursorNormX.toDouble(),
+                                    normY = ctrl.localCursorNormY.toDouble(),
+                                    modifiers = stickyMods.takeIf { it.isNotEmpty() },
+                                ),
+                            ),
+                            clearStickyAfter = true,
+                        )
+                        transientNotice = L10n.tr("已发送右键")
+                    } else {
+                        armedMouseButton = if (armedMouseButton == "right") null else "right"
+                    }
+                }
+                StageRadialFanAction.MiddleClick -> {
+                    performStageHapticTick(view, strong = false)
+                    if (snapUi.pointerMode == RemoteDesktopPointerMode.Trackpad) {
+                        val stickyMods = snapUi.stickyModifiers.sortedBy { it.ordinal }.map { it.wireName }
+                        ctrl.sendInputEvents(
+                            listOf(
+                                RemoteDesktopInputEvent.Mouse(
+                                    action = "click",
+                                    button = "middle",
+                                    displayId = snapUi.activeDisplay?.id,
+                                    normX = ctrl.localCursorNormX.toDouble(),
+                                    normY = ctrl.localCursorNormY.toDouble(),
+                                    modifiers = stickyMods.takeIf { it.isNotEmpty() },
+                                ),
+                            ),
+                            clearStickyAfter = true,
+                        )
+                        transientNotice = L10n.tr("已发送中键")
+                    } else {
+                        armedMouseButton = if (armedMouseButton == "middle") null else "middle"
+                    }
+                }
+            }
+        }
+    }
+
+    val keyboardRadialCallbacks = StageKeyboardRadialCallbacks(
+        onShortTap = toggleKeyboard,
+        onFanOpen = { anchorInRoot ->
+            radialAnchorInRootPx = anchorInRoot
+            radialDragDxDp = 0f
+            radialDragDyDp = 0f
+            radialEverLeftDeadZone = false
+            radialHit = StageRadialFanHit(action = null, inDeadZone = true, distanceDp = 0f, angleDeg = 0f)
+            radialFanOpen = true
+            performStageHapticTick(view, strong = false)
+        },
+        onFanDrag = { dxDp, dyDp ->
+            radialDragDxDp = dxDp
+            radialDragDyDp = dyDp
+            val nextHit = resolveStageRadialFanHit(dxDp = dxDp, dyDp = dyDp, isLandscape = isLandscape)
+            if (!nextHit.inDeadZone) {
+                radialEverLeftDeadZone = true
+            }
+            if (nextHit.action != radialHit.action) {
+                performStageHapticTick(
+                    view,
+                    strong = nextHit.action == StageRadialFanAction.PasteFromPhone,
+                )
+            }
+            radialHit = nextHit
+        },
+        onFanRelease = { dxDp, dyDp ->
+            val finalHit = resolveStageRadialFanHit(dxDp = dxDp, dyDp = dyDp, isLandscape = isLandscape)
+            radialFanOpen = false
+            radialEverLeftDeadZone = false
+            finalHit.action?.let(triggerRadialFanAction)
+        },
+        onFanCancel = {
+            radialFanOpen = false
+            radialEverLeftDeadZone = false
+        },
+    )
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(palette.material.base)
+            .onGloballyPositioned { coords ->
+                workspaceOriginInRootPx = coords.positionInRoot()
+                workspaceSizePx = coords.size
+            }
             .contentOwnsHorizontalDrag(enabled = true)
             .testTag("stage-workspace"),
     ) {
@@ -926,7 +1118,6 @@ private fun StageWorkspaceContent(
         }
 
         // Porcelain-framed Stage bed (NEVER applies imePadding -> zero remote reflow!)
-        val bottomBarReserve = if (!isLandscape) 68.dp else 0.dp
         val rightRailReserve = if (isLandscape && !landscapeRailHidden) 56.dp else 0.dp
         val bedShape = RoundedCornerShape(if (isLandscape) 14.dp else 18.dp)
         val bedBevel = remember(palette, dark) {
@@ -999,24 +1190,41 @@ private fun StageWorkspaceContent(
                         lastTapNormY = ny
                         stageImeView?.resetFenceAndMarked()
                     },
+                    armedMouseButton = armedMouseButton,
+                    onConsumeArmedMouseButton = { armedMouseButton = null },
                 )
             }
 
-            // Switching overlay: translucent porcelain curtain with raised icon pedestal + StatusDot
+            // Opaque porcelain curtain: covers unresized/transitioning frames immediately (0ms enter)
+            // until the target Stage layout & frame geometry have settled, showing the app badge only on slower switches.
             val switching = ui.stageSwitchingTarget
+            val holdStageCurtain = blocker == null && (
+                switching != null ||
+                    ui.stageLayoutSettling ||
+                    ui.videoWidth <= 0 ||
+                    ui.videoHeight <= 0 ||
+                    ui.hostState?.stage?.mode != RemoteDesktopStageMode.Stage
+                )
             AnimatedVisibility(
-                visible = switching != null && ui.stageSwitchingOverlayVisible,
-                enter = fadeIn(),
-                exit = fadeOut(),
+                visible = holdStageCurtain,
+                enter = EnterTransition.None,
+                exit = fadeOut(tween(durationMillis = 150)),
             ) {
-                if (switching != null) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(palette.material.base.copy(alpha = if (dark) 0.88f else 0.90f))
-                            .testTag("stage-switching-overlay"),
-                        contentAlignment = Alignment.Center,
-                    ) {
+                val showSwitchingBadge = switching != null && ui.stageSwitchingOverlayVisible
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(palette.material.base)
+                        .then(
+                            if (showSwitchingBadge) {
+                                Modifier.testTag("stage-switching-overlay")
+                            } else {
+                                Modifier.testTag("stage-layout-curtain")
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (switching != null && ui.stageSwitchingOverlayVisible) {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -1055,6 +1263,11 @@ private fun StageWorkspaceContent(
                                 )
                             }
                         }
+                    } else if (ui.videoWidth <= 0 || ui.connecting || negotiating) {
+                        NeumorphStatusDot(
+                            tint = palette.accent,
+                            pulsing = true,
+                        )
                     }
                 }
             }
@@ -1107,7 +1320,7 @@ private fun StageWorkspaceContent(
                     controller?.requestStageMenu()
                     menuSheetOpen = true
                 },
-                onToggleKeyboard = toggleKeyboard,
+                keyboardCallbacks = keyboardRadialCallbacks,
                 onOpenFileInput = {
                     performStageHapticTick(view, strong = false)
                     onOpenFileInput()
@@ -1214,7 +1427,7 @@ private fun StageWorkspaceContent(
                         controller?.requestStageMenu()
                         menuSheetOpen = true
                     },
-                    onToggleKeyboard = toggleKeyboard,
+                    keyboardCallbacks = keyboardRadialCallbacks,
                     onOpenFileInput = {
                         performStageHapticTick(view, strong = false)
                         onOpenFileInput()
@@ -1364,6 +1577,65 @@ private fun StageWorkspaceContent(
             }
         }
 
+        // Single-shot armed Right / Middle click banner (DirectTouch precision override)
+        val activeArmedBtn = armedMouseButton
+        if (activeArmedBtn != null && ui.controlEnabled && launcherPresentation == StageLauncherPresentation.Hidden) {
+            val bannerText = if (activeArmedBtn == "middle") {
+                L10n.tr("点画面任意处触发中键")
+            } else {
+                L10n.tr("点画面任意处触发右键")
+            }
+            OrbisFrostedFloaterSurface(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 10.dp)
+                    .testTag("stage-armed-mouse-pill"),
+                shape = CircleShape,
+                shadowScale = 0.72f,
+            ) {
+                Row(
+                    modifier = Modifier.padding(start = 13.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Mouse,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Text(
+                        text = bannerText,
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = palette.ink,
+                        maxLines = 1,
+                    )
+                    CompositionLocalProvider(LocalOrbisSurface provides null) {
+                        NeumorphSurface(
+                            modifier = Modifier.size(24.dp),
+                            shape = CircleShape,
+                            style = NeumorphStyle.Raised,
+                            shadowScale = 0.32f,
+                            onClick = {
+                                performStageHapticTick(view, strong = false)
+                                armedMouseButton = null
+                            },
+                        ) {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = L10n.tr("取消"),
+                                    tint = palette.muted,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Transient 2-second Frosted Jade notice pill avoiding the bottom bar
         val effectiveNotice = transientNotice?.takeIf { it.isNotBlank() } ?: if (ui.fileInputBusy) {
             val pct = ((ui.fileInputProgress ?: 0f) * 100f).toInt().coerceIn(0, 100)
@@ -1390,6 +1662,34 @@ private fun StageWorkspaceContent(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                 )
             }
+        }
+
+        // Polar Radial Shortcut Fan overlay anchored to `[⌨]`
+        if (radialFanOpen && ui.controlEnabled) {
+            val localAnchorPx = radialAnchorInRootPx - workspaceOriginInRootPx
+            val anchorXDp = with(density) { localAnchorPx.x.toDp().value }
+            val anchorYDp = with(density) { localAnchorPx.y.toDp().value }
+            val vwDp = with(density) { workspaceSizePx.width.toDp().value }
+            val vhDp = with(density) { workspaceSizePx.height.toDp().value }
+            val (centerXDp, centerYDp) = clampStageRadialFanCenter(
+                anchorXDp = anchorXDp,
+                anchorYDp = anchorYDp,
+                viewportWidthDp = vwDp,
+                viewportHeightDp = vhDp,
+                isLandscape = isLandscape,
+            )
+            StageKeyboardRadialFanOverlay(
+                centerXDp = centerXDp,
+                centerYDp = centerYDp,
+                viewportWidthDp = vwDp,
+                viewportHeightDp = vhDp,
+                dragDxDp = radialDragDxDp,
+                dragDyDp = radialDragDyDp,
+                hit = radialHit,
+                everLeftDeadZone = radialEverLeftDeadZone,
+                isLandscape = isLandscape,
+                isMacHost = isMacHost,
+            )
         }
 
         // Unified 3-detent continuous interactive Stage Launcher (Hidden <-> QuickPeek <-> Full)
@@ -1573,7 +1873,7 @@ private fun StagePortraitBottomBar(
     onOpenFullLauncher: () -> Unit,
     onUnsnapSecondary: (() -> Unit)? = null,
     onOpenMenu: () -> Unit,
-    onToggleKeyboard: () -> Unit,
+    keyboardCallbacks: StageKeyboardRadialCallbacks,
     onOpenFileInput: () -> Unit,
     voiceCallbacks: RemoteDesktopVoiceGestureCallbacks,
     onToggleVirtualMic: () -> Unit = {},
@@ -1747,12 +2047,10 @@ private fun StagePortraitBottomBar(
                             onClick = onOpenMenu,
                             modifier = Modifier.testTag("stage-bottom-menu"),
                         )
-                        StageBarIconButton(
-                            icon = OrbisSymbols.Keyboard,
-                            contentDescription = L10n.tr("键盘"),
+                        StageBarKeyboardRadialButton(
                             active = keyboardOpen,
                             size = discSize,
-                            onClick = onToggleKeyboard,
+                            callbacks = keyboardCallbacks,
                             modifier = Modifier.testTag("stage-bottom-keyboard"),
                         )
                         StageBarIconButton(
@@ -1807,7 +2105,7 @@ private fun StageLandscapeRightRail(
     virtualMicLevel: Float = 0f,
     onOpenLauncher: () -> Unit,
     onOpenMenu: () -> Unit,
-    onToggleKeyboard: () -> Unit,
+    keyboardCallbacks: StageKeyboardRadialCallbacks,
     onOpenFileInput: () -> Unit,
     voiceCallbacks: RemoteDesktopVoiceGestureCallbacks,
     onToggleVirtualMic: () -> Unit = {},
@@ -1858,11 +2156,11 @@ private fun StageLandscapeRightRail(
                         size = 34.dp,
                         onClick = onOpenMenu,
                     )
-                    StageBarIconButton(
-                        icon = OrbisSymbols.Keyboard,
-                        contentDescription = L10n.tr("键盘"),
+                    StageBarKeyboardRadialButton(
+                        active = false,
                         size = 34.dp,
-                        onClick = onToggleKeyboard,
+                        callbacks = keyboardCallbacks,
+                        modifier = Modifier.testTag("stage-rail-keyboard"),
                     )
                     StageBarIconButton(
                         icon = Icons.Rounded.AttachFile,
@@ -2018,6 +2316,478 @@ private fun StageBarVoiceHoldButton(
                 tint = if (active) palette.danger else palette.muted,
                 modifier = Modifier.size(17.dp),
             )
+        }
+    }
+}
+
+private data class StageKeyboardRadialCallbacks(
+    val onShortTap: () -> Unit,
+    val onFanOpen: (anchorCenterInRootPx: Offset) -> Unit,
+    val onFanDrag: (dxDp: Float, dyDp: Float) -> Unit,
+    val onFanRelease: (dxDp: Float, dyDp: Float) -> Unit,
+    val onFanCancel: () -> Unit,
+)
+
+@Composable
+private fun StageBarKeyboardRadialButton(
+    active: Boolean,
+    size: Dp = 36.dp,
+    callbacks: StageKeyboardRadialCallbacks,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalOrbisPalette.current
+    val density = LocalDensity.current.density.coerceAtLeast(1f)
+    val gestureScope = rememberCoroutineScope()
+    val latestCallbacks by rememberUpdatedState(callbacks)
+    var buttonCenterInRootPx by remember { mutableStateOf(Offset.Zero) }
+    var isPressing by remember { mutableStateOf(false) }
+    val motionEnabled = ValueAnimator.areAnimatorsEnabled()
+    val pressScale by animateFloatAsState(
+        targetValue = if (isPressing && motionEnabled) InteractionMotion.GlyphPressedScale else 1f,
+        animationSpec = if (isPressing) {
+            tween(durationMillis = InteractionMotion.duration(InteractionMotion.GlyphPress), easing = InteractionMotion.GlyphEase)
+        } else {
+            InteractionMotion.keycapSpring()
+        },
+        label = "stageKeyboardRadialPressScale",
+    )
+
+    NeumorphSurface(
+        modifier = modifier
+            .size(size)
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
+            .onGloballyPositioned { coords ->
+                val origin = coords.positionInRoot()
+                buttonCenterInRootPx = Offset(
+                    x = origin.x + coords.size.width * 0.5f,
+                    y = origin.y + coords.size.height * 0.5f,
+                )
+            }
+            .pointerInput(density) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    val downAt = SystemClock.uptimeMillis()
+                    val startPos = down.position
+                    var fanOpened = false
+                    var lastDxDp = 0f
+                    var lastDyDp = 0f
+                    isPressing = true
+
+                    val holdJob: Job = gestureScope.launch {
+                        delay(165L)
+                        if (!fanOpened) {
+                            fanOpened = true
+                            latestCallbacks.onFanOpen(buttonCenterInRootPx)
+                        }
+                    }
+
+                    var releasedCleanly = false
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val tracked = event.changes.firstOrNull { it.id == down.id }
+                                ?: event.changes.firstOrNull()
+                            if (tracked == null || !tracked.pressed) {
+                                tracked?.consume()
+                                releasedCleanly = true
+                                break
+                            }
+                            val deltaPx = tracked.position - startPos
+                            lastDxDp = deltaPx.x / density
+                            lastDyDp = deltaPx.y / density
+                            val distDp = hypot(lastDxDp, lastDyDp)
+                            tracked.consume()
+                            if (!fanOpened && distDp >= 12f) {
+                                holdJob.cancel()
+                                fanOpened = true
+                                latestCallbacks.onFanOpen(buttonCenterInRootPx)
+                            }
+                            if (fanOpened) {
+                                latestCallbacks.onFanDrag(lastDxDp, lastDyDp)
+                            }
+                        }
+                    } finally {
+                        holdJob.cancel()
+                        isPressing = false
+                        val elapsed = SystemClock.uptimeMillis() - downAt
+                        if (releasedCleanly) {
+                            if (fanOpened) {
+                                latestCallbacks.onFanRelease(lastDxDp, lastDyDp)
+                            } else if (elapsed < 300L) {
+                                latestCallbacks.onShortTap()
+                            }
+                        } else if (fanOpened) {
+                            latestCallbacks.onFanCancel()
+                        }
+                    }
+                }
+            }
+            .semantics {
+                this.contentDescription = L10n.tr("键盘")
+                if (active) this.selected = true
+            },
+        shape = CircleShape,
+        style = if (active || isPressing) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+        shadowScale = 0.38f,
+    ) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = OrbisSymbols.Keyboard,
+                contentDescription = null,
+                tint = if (active || isPressing) palette.accent else palette.muted,
+                modifier = Modifier.size(17.dp),
+            )
+        }
+    }
+}
+
+private fun stageRadialActionTitle(action: StageRadialFanAction): String = when (action) {
+    StageRadialFanAction.Undo -> L10n.tr("撤销")
+    StageRadialFanAction.CopySync -> L10n.tr("复制")
+    StageRadialFanAction.Paste -> L10n.tr("粘贴")
+    StageRadialFanAction.PasteFromPhone -> L10n.tr("手机粘入")
+    StageRadialFanAction.RightClick -> L10n.tr("右键")
+    StageRadialFanAction.MiddleClick -> L10n.tr("中键")
+}
+
+private fun stageRadialActionBadge(
+    action: StageRadialFanAction,
+    isMacHost: Boolean,
+): String? {
+    val mod = if (isMacHost) "⌘" else "⌃"
+    return when (action) {
+        StageRadialFanAction.Undo -> "${mod}Z"
+        StageRadialFanAction.CopySync -> "${mod}C"
+        StageRadialFanAction.Paste -> "${mod}V"
+        StageRadialFanAction.PasteFromPhone -> "${mod}V"
+        StageRadialFanAction.RightClick -> null
+        StageRadialFanAction.MiddleClick -> null
+    }
+}
+
+@Composable
+private fun StageKeyboardRadialFanOverlay(
+    centerXDp: Float,
+    centerYDp: Float,
+    viewportWidthDp: Float,
+    viewportHeightDp: Float,
+    dragDxDp: Float,
+    dragDyDp: Float,
+    hit: StageRadialFanHit,
+    everLeftDeadZone: Boolean,
+    isLandscape: Boolean,
+    isMacHost: Boolean,
+) {
+    val palette = LocalOrbisPalette.current
+    val dark = LocalOrbisDarkTheme.current
+    val motionEnabled = ValueAnimator.areAnimatorsEnabled()
+    val bloomAnim = remember { Animatable(if (motionEnabled) 0.88f else 1f) }
+    LaunchedEffect(motionEnabled) {
+        if (motionEnabled) {
+            bloomAnim.animateTo(1f, animationSpec = InteractionMotion.keycapSpring())
+        } else {
+            bloomAnim.snapTo(1f)
+        }
+    }
+    val innerSectors = remember(isLandscape) { stageRadialInnerSectors(isLandscape) }
+    val outerPasteSector = remember(isLandscape) { stageRadialOuterPasteSector(isLandscape) }
+
+    // VITALITY-05 Frosted Jade idle wedges + VITALITY-02/03 recessed porcelain base ("彩色只上墨", never solid accent blocks)
+    val frostedWedgeFill = palette.material.top.copy(alpha = if (dark) 0.90f else 0.93f)
+    val outerIdleFill = palette.material.top.copy(alpha = if (dark) 0.80f else 0.85f)
+    val selectedPorcelainBase = palette.material.base
+    val selectedInkAura = palette.accent.copy(alpha = if (dark) 0.18f else 0.13f)
+    val strokeActive = palette.accent.copy(alpha = if (dark) 0.68f else 0.58f)
+    val scrimColor = palette.material.scrim.copy(alpha = if (dark) 0.32f else 0.14f)
+    val pivotX = if (viewportWidthDp > 1f) (centerXDp / viewportWidthDp).coerceIn(0f, 1f) else 0.5f
+    val pivotY = if (viewportHeightDp > 1f) (centerYDp / viewportHeightDp).coerceIn(0f, 1f) else 0.85f
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("stage-keyboard-radial-fan"),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(scrimColor),
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val s = bloomAnim.value
+                    scaleX = s
+                    scaleY = s
+                    transformOrigin = TransformOrigin(pivotX, pivotY)
+                },
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val cx = centerXDp.dp.toPx()
+                val cy = centerYDp.dp.toPx()
+                val gapDeg = 1.6f
+                val spanPx = STAGE_RADIAL_OUTER_MAX_DP.dp.toPx()
+
+                // VITALITY-01: 135° diagonal glazed porcelain rim & inverted recessed inner bevel
+                val raisedRimBrush = Brush.linearGradient(
+                    0f to palette.material.lightShadow.copy(alpha = if (dark) 0.44f else 0.72f),
+                    0.52f to palette.hairline.copy(alpha = 0.48f),
+                    1f to palette.material.darkShadow.copy(alpha = if (dark) 0.32f else 0.22f),
+                    start = Offset(cx - spanPx, cy - spanPx),
+                    end = Offset(cx + spanPx, cy + spanPx),
+                )
+                val recessedBevelBrush = Brush.linearGradient(
+                    0f to palette.material.darkShadow.copy(alpha = if (dark) 0.38f else 0.18f),
+                    0.55f to Color.Transparent,
+                    1f to palette.material.lightShadow.copy(alpha = if (dark) 0.22f else 0.52f),
+                    start = Offset(cx - spanPx, cy - spanPx),
+                    end = Offset(cx + spanPx, cy + spanPx),
+                )
+
+                fun buildAnnularWedgePath(spec: StageRadialSectorSpec): Path {
+                    val rIn = spec.innerRadiusDp.dp.toPx()
+                    val rOut = spec.outerRadiusDp.dp.toPx()
+                    val sDeg = spec.startDeg + gapDeg * 0.5f
+                    val swDeg = (spec.sweepDeg - gapDeg).coerceAtLeast(1f)
+                    val outerRect = Rect(cx - rOut, cy - rOut, cx + rOut, cy + rOut)
+                    val innerRect = Rect(cx - rIn, cy - rIn, cx + rIn, cy + rIn)
+                    return Path().apply {
+                        arcTo(outerRect, sDeg, swDeg, forceMoveTo = true)
+                        arcTo(innerRect, sDeg + swDeg, -swDeg, forceMoveTo = false)
+                        close()
+                    }
+                }
+
+                fun drawPorcelainWedge(spec: StageRadialSectorSpec, selected: Boolean, idleFill: Color, emphasized: Boolean = false) {
+                    val path = buildAnnularWedgePath(spec)
+                    if (selected) {
+                        drawPath(path = path, color = selectedPorcelainBase)
+                        drawPath(path = path, brush = recessedBevelBrush)
+                        drawPath(path = path, color = selectedInkAura)
+                        drawPath(
+                            path = path,
+                            color = strokeActive,
+                            style = Stroke(width = 1.35.dp.toPx()),
+                        )
+                    } else {
+                        drawPath(path = path, color = idleFill)
+                        if (emphasized) {
+                            drawPath(
+                                path = path,
+                                color = palette.accent.copy(alpha = 0.34f),
+                                style = Stroke(width = 1.1.dp.toPx()),
+                            )
+                        } else {
+                            drawPath(
+                                path = path,
+                                brush = raisedRimBrush,
+                                style = Stroke(width = 1.dp.toPx()),
+                            )
+                        }
+                    }
+                }
+
+                // Outer concentric 2nd-ring arc ("手机粘入")
+                val outerSelected = hit.action == StageRadialFanAction.PasteFromPhone
+                val pasteConeNear = hit.action == StageRadialFanAction.Paste
+                drawPorcelainWedge(
+                    spec = outerPasteSector,
+                    selected = outerSelected,
+                    idleFill = if (pasteConeNear) frostedWedgeFill else outerIdleFill,
+                    emphasized = pasteConeNear,
+                )
+
+                // 5 inner wedges (30° each)
+                for (spec in innerSectors) {
+                    drawPorcelainWedge(
+                        spec = spec,
+                        selected = hit.action == spec.action,
+                        idleFill = frostedWedgeFill,
+                    )
+                }
+
+                // Live thumb trajectory ray & Living Ink indicator bead (zero hardcoded Color.White)
+                val rawDistDp = hypot(dragDxDp, dragDyDp)
+                if (rawDistDp > 4f) {
+                    val clampedDp = rawDistDp.coerceAtMost(STAGE_RADIAL_OUTER_MAX_DP - 4f)
+                    val scaleRatio = clampedDp / rawDistDp
+                    val tipX = cx + (dragDxDp * scaleRatio).dp.toPx()
+                    val tipY = cy + (dragDyDp * scaleRatio).dp.toPx()
+                    val rayColor = if (hit.action != null) {
+                        palette.accent.copy(alpha = 0.46f)
+                    } else {
+                        palette.muted.copy(alpha = 0.36f)
+                    }
+                    drawLine(
+                        color = rayColor,
+                        start = Offset(cx, cy),
+                        end = Offset(tipX, tipY),
+                        strokeWidth = 1.6.dp.toPx(),
+                        cap = StrokeCap.Round,
+                    )
+                    drawCircle(
+                        color = palette.material.top,
+                        radius = 5.6.dp.toPx(),
+                        center = Offset(tipX, tipY),
+                    )
+                    drawCircle(
+                        color = if (hit.action != null) palette.accent else palette.muted,
+                        radius = 4.2.dp.toPx(),
+                        center = Offset(tipX, tipY),
+                    )
+                }
+            }
+
+            // Outer 2nd-ring label ("手机粘入") — color only on ink
+            run {
+                val midRad = Math.toRadians(outerPasteSector.midDeg.toDouble())
+                val labelR = (outerPasteSector.innerRadiusDp + outerPasteSector.outerRadiusDp) * 0.5f
+                val lxDp = centerXDp + (cos(midRad) * labelR).toFloat()
+                val lyDp = centerYDp + (sin(midRad) * labelR).toFloat()
+                val selected = hit.action == StageRadialFanAction.PasteFromPhone
+                val pasteNear = hit.action == StageRadialFanAction.Paste || selected
+                Box(
+                    modifier = Modifier
+                        .offset(
+                            x = (lxDp - 36f).dp,
+                            y = (lyDp - 12f).dp,
+                        )
+                        .size(width = 72.dp, height = 24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = L10n.tr("手机粘入"),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                            fontSize = 10.5.sp,
+                        ),
+                        color = if (pasteNear) palette.accent else palette.muted,
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            // 5 inner wedge labels — color only on ink (selected -> palette.accent, idle -> palette.ink)
+            for (spec in innerSectors) {
+                val midRad = Math.toRadians(spec.midDeg.toDouble())
+                val labelR = (spec.innerRadiusDp + spec.outerRadiusDp) * 0.5f + 2f
+                val lxDp = centerXDp + (cos(midRad) * labelR).toFloat()
+                val lyDp = centerYDp + (sin(midRad) * labelR).toFloat()
+                val selected = hit.action == spec.action
+                val badge = stageRadialActionBadge(spec.action, isMacHost)
+                Column(
+                    modifier = Modifier
+                        .offset(
+                            x = (lxDp - 28f).dp,
+                            y = (lyDp - 16f).dp,
+                        )
+                        .size(width = 56.dp, height = 32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Text(
+                        text = stageRadialActionTitle(spec.action),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                            fontSize = 11.sp,
+                        ),
+                        color = if (selected) palette.accent else palette.ink,
+                        maxLines = 1,
+                    )
+                    if (badge != null) {
+                        Text(
+                            text = badge,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 9.sp,
+                            ),
+                            color = if (selected) palette.accent.copy(alpha = 0.86f) else palette.muted,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+
+            // Center dead-zone recessed porcelain well (⌨ or danger-ink ✕ on cancel return)
+            val showCancel = everLeftDeadZone && hit.inDeadZone
+            CompositionLocalProvider(LocalOrbisSurface provides null) {
+                NeumorphSurface(
+                    modifier = Modifier
+                        .offset(x = (centerXDp - 25f).dp, y = (centerYDp - 25f).dp)
+                        .size(50.dp)
+                        .then(
+                            if (showCancel) {
+                                Modifier.border(0.9.dp, palette.danger.copy(alpha = 0.50f), CircleShape)
+                            } else {
+                                Modifier
+                            },
+                        ),
+                    shape = CircleShape,
+                    style = NeumorphStyle.Pressed,
+                    shadowScale = 0.42f,
+                ) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (showCancel) Icons.Rounded.Close else OrbisSymbols.Keyboard,
+                            contentDescription = null,
+                            tint = if (showCancel) palette.danger else palette.muted,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        // Floating Frosted Jade callout pill outside the fan apex
+        val calloutText = when {
+            hit.action != null -> stageRadialActionTitle(hit.action)
+            everLeftDeadZone -> L10n.tr("退回圆心取消")
+            else -> null
+        }
+        if (calloutText != null) {
+            val pillWidthDp = 124f
+            val rawPillXDp = if (!isLandscape) {
+                centerXDp - pillWidthDp * 0.5f
+            } else {
+                (centerXDp - STAGE_RADIAL_OUTER_MAX_DP - pillWidthDp - 12f)
+            }
+            val rawPillYDp = if (!isLandscape) {
+                centerYDp - STAGE_RADIAL_OUTER_MAX_DP - 42f
+            } else {
+                centerYDp - 16f
+            }
+            val safePillXDp = rawPillXDp.coerceIn(
+                8f,
+                (viewportWidthDp - pillWidthDp - 8f).coerceAtLeast(8f),
+            )
+            val safePillYDp = rawPillYDp.coerceIn(
+                12f,
+                (viewportHeightDp - 44f).coerceAtLeast(12f),
+            )
+            Box(
+                modifier = Modifier
+                    .offset(x = safePillXDp.dp, y = safePillYDp.dp)
+                    .width(pillWidthDp.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                OrbisFrostedFloaterSurface(
+                    shape = CircleShape,
+                    shadowScale = 0.65f,
+                ) {
+                    Text(
+                        text = calloutText,
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (hit.action != null) palette.accent else palette.muted,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
+            }
         }
     }
 }
@@ -2573,8 +3343,7 @@ private fun StageMoreSheet(
                             )
                             val sub = when {
                                 !micSupported ->
-                                    if (ui.hostState?.platform == "darwin") L10n.tr("未检测到虚拟麦克风（推荐 BlackHole 2ch）")
-                                    else L10n.tr("未检测到虚拟声卡（推荐 VB-Cable）")
+                                    L10n.tr("电脑端内置虚拟麦克风未就绪，点击重新检测")
                                 ui.micEnabled && !ui.micDeviceName.isNullOrBlank() ->
                                     L10n.tr("正在实时传声至 {0}", ui.micDeviceName.orEmpty())
                                 !ui.micDeviceName.isNullOrBlank() ->

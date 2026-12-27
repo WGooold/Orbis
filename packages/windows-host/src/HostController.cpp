@@ -3769,6 +3769,13 @@ void HostController::setRemoteDesktopAllowInput(bool allowInput) {
         setMessage(allowInput ? "已允许远程键鼠与剪贴板操控" : "已切换为仅查看屏幕模式");
     });
 }
+void HostController::setDesktopNotificationsEnabled(bool enabled) {
+    if (!m_bridgeReady) return;
+    command("desktopControl.setPolicy", {{"forwardNotifications", enabled}}, [this, enabled](const QJsonValue &result) {
+        if (result.isObject()) applyDesktopControlStatus(result.toObject());
+        setMessage(enabled ? "已开启电脑通知捕获并推送到手机" : "已关闭电脑通知推送");
+    });
+}
 void HostController::setMcpDesktopMode(const QString &mode) {
     if (!m_bridgeReady) return;
     if (mode != "off" && mode != "view_only" && mode != "full_control") return;

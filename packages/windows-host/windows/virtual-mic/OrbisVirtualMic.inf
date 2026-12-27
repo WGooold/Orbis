@@ -1,0 +1,96 @@
+; OrbisVirtualMic.inf
+; Orbis Native Windows 10/11 WDM/WaveRT Virtual Microphone Loopback Driver
+; Hardware ID: ROOT\OrbisVirtualMic
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = MEDIA
+ClassGUID   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/27/2026,1.0.0.1
+CatalogFile = OrbisVirtualMic.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+OrbisVirtualMic.sys = 1
+
+[Manufacturer]
+%ManufacturerName% = OrbisAudioSection,NTamd64.10.0...17763,NTARM64.10.0...17763
+
+[OrbisAudioSection.NTamd64.10.0...17763]
+%DeviceDesc% = OrbisVirtualMic_Install,ROOT\OrbisVirtualMic
+
+[OrbisAudioSection.NTARM64.10.0...17763]
+%DeviceDesc% = OrbisVirtualMic_Install,ROOT\OrbisVirtualMic
+
+[OrbisVirtualMic_Install.NT]
+Include   = ks.inf,wdmaudio.inf
+Needs     = KS.Registration,WDMAUDIO.Registration
+CopyFiles = OrbisVirtualMic_CopyFiles
+AddReg    = OrbisVirtualMic_AddReg
+
+[OrbisVirtualMic_CopyFiles]
+OrbisVirtualMic.sys
+
+[OrbisVirtualMic_AddReg]
+HKR,,AssociatedFilters,,"wdmaud,redbook"
+HKR,,Driver,,OrbisVirtualMic.sys
+HKR,Drivers,SubClasses,,"wave,mixer"
+HKR,Drivers\wave\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\mixer\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\wave\wdmaud.drv,Description,,%DeviceDesc%
+HKR,Drivers\mixer\wdmaud.drv,Description,,%DeviceDesc%
+
+[OrbisVirtualMic_Install.NT.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%,%KSNAME_WaveRender%,OrbisVirtualMic_If_Render
+AddInterface = %KSCATEGORY_RENDER%,%KSNAME_WaveRender%,OrbisVirtualMic_If_Render
+AddInterface = %KSCATEGORY_REALTIME%,%KSNAME_WaveRender%,OrbisVirtualMic_If_Render
+AddInterface = %KSCATEGORY_AUDIO%,%KSNAME_WaveCapture%,OrbisVirtualMic_If_Capture
+AddInterface = %KSCATEGORY_CAPTURE%,%KSNAME_WaveCapture%,OrbisVirtualMic_If_Capture
+AddInterface = %KSCATEGORY_REALTIME%,%KSNAME_WaveCapture%,OrbisVirtualMic_If_Capture
+
+[OrbisVirtualMic_If_Render]
+AddReg = OrbisVirtualMic_If_Render.AddReg
+
+[OrbisVirtualMic_If_Render.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%RenderFriendlyName%
+
+[OrbisVirtualMic_If_Capture]
+AddReg = OrbisVirtualMic_If_Capture.AddReg
+
+[OrbisVirtualMic_If_Capture.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%CaptureFriendlyName%
+
+[OrbisVirtualMic_Install.NT.Services]
+AddService = OrbisVirtualMic,0x00000002,OrbisVirtualMic_Service_Inst
+
+[OrbisVirtualMic_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\OrbisVirtualMic.sys
+
+[Strings]
+ProviderName        = "Orbis"
+ManufacturerName    = "Orbis Project"
+DiskName            = "Orbis Virtual Microphone Driver Disk"
+DeviceDesc          = "Orbis Virtual Microphone"
+ServiceDesc         = "Orbis Virtual Microphone WaveRT Driver"
+RenderFriendlyName  = "Orbis VirtualMic Loopback"
+CaptureFriendlyName = "Orbis Virtual Microphone"
+KSNAME_WaveRender   = "OrbisWaveRender"
+KSNAME_WaveCapture  = "OrbisWaveCapture"
+Proxy.CLSID         = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_AUDIO    = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER   = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_CAPTURE  = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_REALTIME = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"

@@ -403,10 +403,10 @@ class StageCoreTest {
             breathingMarginPx = margin,
         )
         assertTrue(bottomPanY < 0f)
-        val expectedMaxShift = imeBottom + keyRow + margin * 0.5f // 1104f
+        val expectedMaxShift = imeBottom + keyRow // 1032f (flush with modifier bar top, no black gap)
         assertEquals(-expectedMaxShift, bottomPanY, 0.5f)
-        // Focused bottom edge still sits cleanly above the modifier bar top (2400 - 1104 = 1296 < 1368)
-        assertTrue(canvasHeight + bottomPanY < canvasHeight - imeBottom - keyRow)
+        // Focused bottom edge sits flush at the modifier bar top (2400 - 1032 = 1368 == 2400 - 900 - 132)
+        assertEquals(canvasHeight - imeBottom - keyRow, canvasHeight + bottomPanY, 0.5f)
     }
 
     @Test
@@ -969,4 +969,466 @@ class StageCoreTest {
         assertEquals(StageDockCustomState(), decodeStageDockCustomState(null))
         assertEquals(StageDockCustomState(), decodeStageDockCustomState("{invalid"))
     }
+
+    @Test
+    fun virtualMicrophoneEncodes48kHzMonoAdpcmRoutesFramesPausesForDictationAndAutoMutesOnStop() {
+        // 1. Verify 20ms @ 48kHz mono IMA ADPCM roundtrip fidelity (960 frames -> 500B ORBA packet)
+        val monoSine = ShortArray(960) { i ->
+            (kotlin.math.sin(2.0 * Math.PI * 440.0 * i / 48_000.0) * 18_000.0).toInt().toShort()
+        }
+        val adpcmBytes = encodeImaAdpcmMonoPayload(monoSine)
+        assertEquals(4 + 480, adpcmBytes.size)
+        val orbaBytes = encodeRemoteDesktopAudioPacket(
+            RemoteDesktopAudioPacket(
+                codec = "adpcm_ima",
+                channels = 1,
+                sampleRate = 48_000,
+                sampleFrames = 960,
+                seq = 7,
+                timestampMs = 140L,
+                data = adpcmBytes,
+            ),
+        )
+        assertEquals(500, orbaBytes.size)
+        val parsedPacket = decodeRemoteDesktopAudioPacket(orbaBytes)
+        assertEquals(1, parsedPacket.channels)
+        assertEquals(48_000, parsedPacket.sampleRate)
+        val decodedPcm = decodeAudioPacketPcm16(parsedPacket)
+        assertEquals(960, decodedPcm.size)
+        var maxErr = 0
+        for (i in 32 until 960) {
+            val err = kotlin.math.abs(monoSine[i].toInt() - decodedPcm[i].toInt())
+            if (err > maxErr) maxErr = err
+        }
+        assertTrue("Expected clean ADPCM sine fidelity, got maxErr=$maxErr", maxErr < 1_800)
+
+        // 2. Verify ORBU kind=9 encrypted UDP mic packet layout (`"ORBU"` + `0x09` + `0,0,0` + 12B nonce + sealed)
+        val key = ByteArray(32) { (it + 3).toByte() }
+        val tok = "orbis-mic-token-1234".toByteArray(Charsets.UTF_8)
+        val nonce = ByteArray(12) { (it + 9).toByte() }
+        val orbuMic = encodeOrbuMicAudioPacket(key, tok, orbaBytes, nonce)
+        assertEquals('O'.code.toByte(), orbuMic[0])
+        assertEquals('R'.code.toByte(), orbuMic[1])
+        assertEquals('B'.code.toByte(), orbuMic[2])
+        assertEquals('U'.code.toByte(), orbuMic[3])
+        assertEquals(ORBU_KIND_MIC_AUDIO.toByte(), orbuMic[4])
+        val opened = Crypto.openAead(
+            key,
+            orbuMic.copyOfRange(8, 20),
+            orbuMic.copyOfRange(0, 8),
+            orbuMic.copyOfRange(20, orbuMic.size),
+        )
+        assertTrue(opened.copyOfRange(0, tok.size).contentEquals(tok))
+        assertTrue(opened.copyOfRange(tok.size, opened.size).contentEquals(orbaBytes))
+
+        // 3. Verify controller lifecycle: start -> enable mic -> emit frame -> pause for dictation -> view-only auto-mute
+        val sent = java.util.Collections.synchronizedList(ArrayList<JsonObject>())
+        var backendRunning = false
+        var backendPaused = false
+        var emitPacket: ((ByteArray) -> Unit)? = null
+        val fakeMic = object : RemoteDesktopMicBackend {
+            override fun start(
+                onOrbaPacket: (ByteArray) -> Unit,
+                onLevelChanged: (Float) -> Unit,
+                onError: (String) -> Unit,
+            ): Boolean {
+                backendRunning = true
+                emitPacket = onOrbaPacket
+                onLevelChanged(0.65f)
+                return true
+            }
+            override fun setPausedForDictation(paused: Boolean) {
+                backendPaused = paused
+            }
+            override fun stop() {
+                backendRunning = false
+            }
+            override fun close() {
+                backendRunning = false
+            }
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-virtual-mic-test",
+            sendControl = { msg ->
+                sent.add(msg)
+                true
+            },
+            isReady = { true },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+            micBackend = fakeMic,
+        )
+        try {
+            controller.setStageFeatureNegotiated(true)
+            controller.onScreenStarted()
+            val sid = controller.uiState.value.sessionId
+            assertNotNull(sid)
+            val deadline = System.currentTimeMillis() + 1_500L
+            while (System.currentTimeMillis() < deadline &&
+                synchronized(sent) { sent.none { it["type"]?.jsonPrimitive?.content == "host.desktop.start" } }
+            ) {
+                Thread.sleep(20L)
+            }
+
+            // Host advertises virtual mic support ("BlackHole 2ch")
+            controller.consumeControlMessage(
+                kotlinx.serialization.json.buildJsonObject {
+                    put("type", kotlinx.serialization.json.JsonPrimitive("host.desktop.state"))
+                    put("platform", kotlinx.serialization.json.JsonPrimitive("darwin"))
+                    put("activeSessionId", kotlinx.serialization.json.JsonPrimitive(sid!!))
+                    put("micSupported", kotlinx.serialization.json.JsonPrimitive(true))
+                    put("micDeviceName", kotlinx.serialization.json.JsonPrimitive("BlackHole 2ch"))
+                    put("micEnabled", kotlinx.serialization.json.JsonPrimitive(false))
+                    put(
+                        "policy",
+                        kotlinx.serialization.json.buildJsonObject {
+                            put("enabled", kotlinx.serialization.json.JsonPrimitive(true))
+                            put("allowInput", kotlinx.serialization.json.JsonPrimitive(true))
+                        },
+                    )
+                    put(
+                        "permissions",
+                        kotlinx.serialization.json.buildJsonObject {
+                            put("screenRecording", kotlinx.serialization.json.JsonPrimitive("granted"))
+                            put("accessibility", kotlinx.serialization.json.JsonPrimitive("granted"))
+                        },
+                    )
+                    put("displays", kotlinx.serialization.json.JsonArray(emptyList()))
+                },
+            )
+            assertTrue(controller.uiState.value.isMicSupported)
+            assertEquals("BlackHole 2ch", controller.uiState.value.micDeviceName)
+
+            sent.clear()
+            assertTrue(controller.setMicEnabled(true))
+            assertTrue(backendRunning)
+            assertTrue(controller.uiState.value.micEnabled)
+            assertEquals(0.65f, controller.uiState.value.micLevel, 0.01f)
+            assertTrue(
+                synchronized(sent) {
+                    sent.any {
+                        it["type"]?.jsonPrimitive?.content == "host.desktop.configure" &&
+                            it["micEnabled"]?.jsonPrimitive?.content == "true"
+                    }
+                },
+            )
+
+            // Emit 1 captured ORBA packet -> routes via E2EE `host.desktop.mic.frame` when UDP is inactive
+            emitPacket?.invoke(orbaBytes)
+            val micFrameMsg = synchronized(sent) {
+                sent.firstOrNull { it["type"]?.jsonPrimitive?.content == "host.desktop.mic.frame" }
+            }
+            assertNotNull(micFrameMsg)
+            assertEquals(java.util.Base64.getEncoder().encodeToString(orbaBytes), micFrameMsg!!["dataBase64"]?.jsonPrimitive?.content)
+
+            // Hold-to-Talk dictation pauses hardware AudioRecord without losing micEnabled state
+            controller.setVoiceCaptureDucking(true)
+            assertTrue(backendPaused)
+            controller.setVoiceCaptureDucking(false)
+            assertFalse(backendPaused)
+
+            // Switching to View-Only immediately stops mic backend and resets micEnabled=false
+            controller.setControlEnabled(false)
+            assertFalse(backendRunning)
+            assertFalse(controller.uiState.value.micEnabled)
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun polarRadialFanResolvesPortraitLandscapeOuterPasteAndDeadZone() {
+        // Dead-zone cancel (< 32dp)
+        val dead = resolveStageRadialFanHit(dxDp = 0f, dyDp = -20f, isLandscape = false)
+        assertTrue(dead.inDeadZone)
+        assertNull(dead.action)
+
+        // Portrait 5 inner sectors (-150°, -120°, -90°, -60°, -30° at radius 75dp)
+        fun polarHit(deg: Float, radius: Float, landscape: Boolean): StageRadialFanHit {
+            val rad = Math.toRadians(deg.toDouble())
+            return resolveStageRadialFanHit(
+                dxDp = (kotlin.math.cos(rad) * radius).toFloat(),
+                dyDp = (kotlin.math.sin(rad) * radius).toFloat(),
+                isLandscape = landscape,
+            )
+        }
+        assertEquals(StageRadialFanAction.Undo, polarHit(-150f, 75f, false).action)
+        assertEquals(StageRadialFanAction.CopySync, polarHit(-120f, 75f, false).action)
+        assertEquals(StageRadialFanAction.Paste, polarHit(-90f, 75f, false).action)
+        assertEquals(StageRadialFanAction.RightClick, polarHit(-60f, 75f, false).action)
+        assertEquals(StageRadialFanAction.MiddleClick, polarHit(-30f, 75f, false).action)
+
+        // Portrait outer 2nd-ring arc (>= 124dp straight up -> PasteFromPhone)
+        assertEquals(StageRadialFanAction.PasteFromPhone, polarHit(-90f, 142f, false).action)
+        // Downward drag behind bottom bar cancels
+        assertNull(polarHit(90f, 80f, false).action)
+
+        // Landscape 5 inner sectors (top-to-bottom leftward: 240°, 210°, 180°, 150°, 120°)
+        assertEquals(StageRadialFanAction.Undo, polarHit(240f, 75f, true).action)
+        assertEquals(StageRadialFanAction.CopySync, polarHit(210f, 75f, true).action)
+        assertEquals(StageRadialFanAction.Paste, polarHit(180f, 75f, true).action)
+        assertEquals(StageRadialFanAction.RightClick, polarHit(150f, 75f, true).action)
+        assertEquals(StageRadialFanAction.MiddleClick, polarHit(120f, 75f, true).action)
+        assertEquals(StageRadialFanAction.PasteFromPhone, polarHit(180f, 145f, true).action)
+        assertNull(polarHit(0f, 80f, true).action)
+
+        // Center clamping keeps outer wedges inside narrow 360dp viewport
+        val (cx, cy) = clampStageRadialFanCenter(
+            anchorXDp = 268f,
+            anchorYDp = 768f,
+            viewportWidthDp = 360f,
+            viewportHeightDp = 780f,
+            isLandscape = false,
+        )
+        assertEquals(224f, cx, 0.01f)
+        assertEquals(740f, cy, 0.01f)
+    }
+
+    @Test
+    fun desktopNotificationsNegotiationToggleSyncAndPushDelivery() {
+        // 1. Legacy host does not negotiate desktop notifications
+        val legacyReady = buildJsonObject {
+            put(
+                "hostFeatures",
+                kotlinx.serialization.json.buildJsonArray {
+                    add(JsonPrimitive("device.features"))
+                    add(JsonPrimitive(HOST_FEATURE_REMOTE_DESKTOP))
+                },
+            )
+            put("deviceFeatures", kotlinx.serialization.json.JsonArray(emptyList()))
+        }
+        assertFalse(HOST_FEATURE_DESKTOP_NOTIFICATIONS in requestedAgentFeatures(legacyReady))
+        assertFalse(readyAdmitsDesktopNotifications(legacyReady))
+
+        // 2. Modern host advertising host.desktop.notifications.v1 negotiates & admits cleanly
+        val modernUnnegotiated = buildJsonObject {
+            put(
+                "hostFeatures",
+                kotlinx.serialization.json.buildJsonArray {
+                    add(JsonPrimitive("device.features"))
+                    add(JsonPrimitive(HOST_FEATURE_REMOTE_DESKTOP))
+                    add(JsonPrimitive(HOST_FEATURE_DESKTOP_NOTIFICATIONS))
+                },
+            )
+            put("deviceFeatures", kotlinx.serialization.json.JsonArray(emptyList()))
+        }
+        val requested = requestedAgentFeatures(modernUnnegotiated)
+        assertTrue(HOST_FEATURE_REMOTE_DESKTOP in requested)
+        assertTrue(HOST_FEATURE_DESKTOP_NOTIFICATIONS in requested)
+
+        val modernAdmitted = buildJsonObject {
+            put(
+                "hostFeatures",
+                kotlinx.serialization.json.buildJsonArray {
+                    add(JsonPrimitive("device.features"))
+                    add(JsonPrimitive(HOST_FEATURE_REMOTE_DESKTOP))
+                    add(JsonPrimitive(HOST_FEATURE_DESKTOP_NOTIFICATIONS))
+                },
+            )
+            put(
+                "deviceFeatures",
+                kotlinx.serialization.json.buildJsonArray {
+                    add(JsonPrimitive(HOST_FEATURE_REMOTE_DESKTOP))
+                    add(JsonPrimitive(HOST_FEATURE_DESKTOP_NOTIFICATIONS))
+                },
+            )
+        }
+        assertTrue(readyAdmitsDesktopNotifications(modernAdmitted))
+
+        // 3. Controller toggle sync & inbound host.desktop.notification delivery
+        val sent = java.util.Collections.synchronizedList(ArrayList<JsonObject>())
+        val receivedNotifications = java.util.Collections.synchronizedList(ArrayList<HostDesktopNotificationEvent>())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-notif-test",
+            sendControl = { msg ->
+                sent.add(msg)
+                true
+            },
+            isReady = { true },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+            onDesktopNotification = { ev -> receivedNotifications.add(ev) },
+        )
+        try {
+            // Ignored before feature negotiation
+            assertFalse(controller.setDesktopNotificationsEnabled(true))
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.notification")
+                    put("notificationId", "mac-nc:unnegotiated")
+                    put("title", "Should drop")
+                    put("createdAt", 1_798_372_500_000L)
+                },
+            )
+            assertTrue(receivedNotifications.isEmpty())
+
+            controller.setNotificationsFeatureNegotiated(true)
+            assertFalse(controller.uiState.value.desktopNotificationsEnabled)
+
+            // Toggle ON from mobile Settings -> optimistic update + outbound host.desktop.notifications.set
+            assertTrue(controller.setDesktopNotificationsEnabled(true))
+            assertTrue(controller.uiState.value.desktopNotificationsEnabled)
+            val deadline = System.currentTimeMillis() + 1_500L
+            while (System.currentTimeMillis() < deadline &&
+                synchronized(sent) { sent.none { it["type"]?.jsonPrimitive?.content == "host.desktop.notifications.set" } }
+            ) {
+                Thread.sleep(20L)
+            }
+            val setMsg = synchronized(sent) {
+                sent.last { it["type"]?.jsonPrimitive?.content == "host.desktop.notifications.set" }
+            }
+            assertEquals("true", setMsg["enabled"]?.jsonPrimitive?.content)
+
+            // Inbound desktop notification routes to notifier callback
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.notification")
+                    put("protocolVersion", 19)
+                    put("notificationId", "win-toast:108")
+                    put("appName", "微信")
+                    put("appId", "Tencent.WeChat")
+                    put("title", "张三")
+                    put("body", "今晚发版检查已完成")
+                    put("createdAt", 1_798_372_600_000L)
+                },
+            )
+            assertEquals(1, receivedNotifications.size)
+            assertEquals("win-toast:108", receivedNotifications.first().notificationId)
+            assertEquals("微信", receivedNotifications.first().appName)
+            assertEquals("今晚发版检查已完成", receivedNotifications.first().body)
+
+            // Desktop Host toggles OFF -> host.desktop.state syncs switch back to false
+            controller.consumeControlMessage(
+                json.parseToJsonElement(
+                    """
+                    {
+                      "type": "host.desktop.state",
+                      "protocolVersion": 19,
+                      "platform": "win32",
+                      "policy": { "enabled": true, "allowInput": true, "mcpMode": "full_control", "forwardNotifications": false },
+                      "permissions": { "screenRecording": "granted", "accessibility": "granted" },
+                      "displays": [],
+                      "supportedCodecs": ["h264"],
+                      "activeSessionId": null,
+                      "activeDisplayId": null,
+                      "activeCodec": null
+                    }
+                    """.trimIndent(),
+                ).jsonObject,
+            )
+            assertFalse(controller.uiState.value.desktopNotificationsEnabled)
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun copySelectionReadsRemoteClipboardAndWriteAndPasteWaitsForAck() {
+        val sent = java.util.Collections.synchronizedList(mutableListOf<JsonObject>())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-clip-sync",
+            sendControl = { payload ->
+                sent.add(payload)
+                true
+            },
+            isReady = { true },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+        )
+        try {
+            controller.setStageFeatureNegotiated(true)
+            controller.onScreenStarted()
+            controller.onConnectionReady()
+            val sid = controller.uiState.value.sessionId
+            assertNotNull(sid)
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", JsonPrimitive("host.desktop.state"))
+                    put("platform", JsonPrimitive("darwin"))
+                    put("activeSessionId", JsonPrimitive(sid!!))
+                    put("controlEnabled", JsonPrimitive(true))
+                    put(
+                        "policy",
+                        buildJsonObject {
+                            put("enabled", JsonPrimitive(true))
+                            put("allowInput", JsonPrimitive(true))
+                        },
+                    )
+                    put(
+                        "permissions",
+                        buildJsonObject {
+                            put("screenRecording", JsonPrimitive("granted"))
+                            put("accessibility", JsonPrimitive("granted"))
+                        },
+                    )
+                    put("displays", kotlinx.serialization.json.JsonArray(emptyList()))
+                },
+            )
+
+            sent.clear()
+            var syncedText: String? = null
+            controller.copyRemoteSelectionAndRead(delayBeforeReadMs = 0L) { res ->
+                syncedText = res.getOrNull()
+            }
+            val keyMsg = synchronized(sent) {
+                sent.firstOrNull { it["type"]?.jsonPrimitive?.content == "host.desktop.input" }
+            }
+            val readMsg = synchronized(sent) {
+                sent.firstOrNull {
+                    it["type"]?.jsonPrimitive?.content == "host.desktop.clipboard" &&
+                        it["action"]?.jsonPrimitive?.content == "read"
+                }
+            }
+            assertNotNull(keyMsg)
+            assertNotNull(readMsg)
+            val readReqId = readMsg!!["requestId"]!!.jsonPrimitive.content
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", JsonPrimitive("host.desktop.clipboard.result"))
+                    put("requestId", JsonPrimitive(readReqId))
+                    put("sessionId", JsonPrimitive(sid))
+                    put("ok", JsonPrimitive(true))
+                    put("text", JsonPrimitive("synced-from-host"))
+                },
+            )
+            assertEquals("synced-from-host", syncedText)
+
+            // writeRemoteClipboardAndPaste must NOT dispatch Cmd+V until clipboard.result { ok = true } arrives
+            sent.clear()
+            var pasteDone = false
+            controller.writeRemoteClipboardAndPaste("from-phone") { res ->
+                pasteDone = res.isSuccess
+            }
+            assertEquals(1, sent.size)
+            assertEquals("write", sent[0]["action"]?.jsonPrimitive?.content)
+            val writeReqId = sent[0]["requestId"]!!.jsonPrimitive.content
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", JsonPrimitive("host.desktop.clipboard.result"))
+                    put("requestId", JsonPrimitive(writeReqId))
+                    put("sessionId", JsonPrimitive(sid))
+                    put("ok", JsonPrimitive(true))
+                },
+            )
+            assertTrue(pasteDone)
+            assertTrue(
+                synchronized(sent) {
+                    sent.any { it["type"]?.jsonPrimitive?.content == "host.desktop.input" }
+                },
+            )
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
 }
+

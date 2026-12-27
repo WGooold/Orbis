@@ -18,8 +18,10 @@ constexpr UINT kWmCoverStop = WM_USER + 302;
 constexpr UINT kWmCoverBreakGlass = WM_USER + 303;
 
 struct PrivacyCoverInternal {
+    mutable std::mutex lifecycleMu;
     mutable std::mutex mu;
     std::atomic<bool> active{false};
+    std::atomic<bool> stopRequested{false};
     std::thread uiThread;
     DWORD uiThreadId = 0;
     std::atomic<bool> threadReady{false};
@@ -27,8 +29,8 @@ struct PrivacyCoverInternal {
 };
 
 PrivacyCoverInternal& coverState() {
-    static PrivacyCoverInternal s;
-    return s;
+    static auto* s = new PrivacyCoverInternal();
+    return *s;
 }
 
 LRESULT CALLBACK privacyKeyboardHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
@@ -139,6 +141,7 @@ bool StagePrivacyCoverManagerWin::setEnabled(bool enabled) {
     }
 
     auto& st = coverState();
+    std::lock_guard<std::mutex> lifeLock(st.lifecycleMu);
     std::lock_guard<std::mutex> lock(st.mu);
     if (st.active.load()) {
         if (st.uiThreadId != 0) {
@@ -146,7 +149,11 @@ bool StagePrivacyCoverManagerWin::setEnabled(bool enabled) {
         }
         return true;
     }
+    if (st.uiThread.joinable() && GetCurrentThreadId() != st.uiThreadId) {
+        st.uiThread.join();
+    }
 
+    st.stopRequested.store(false);
     st.threadReady.store(false);
     st.active.store(true);
     st.lastPhysicalEscMs = 0;
@@ -170,12 +177,14 @@ bool StagePrivacyCoverManagerWin::setEnabled(bool enabled) {
 
         HHOOK kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, privacyKeyboardHookProc, hInst, 0);
 
+        MSG peekMsg{};
+        PeekMessageW(&peekMsg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
         s.uiThreadId = GetCurrentThreadId();
         s.threadReady.store(true);
 
         MSG msg{};
         bool brokeGlass = false;
-        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        while (!s.stopRequested.load() && GetMessageW(&msg, nullptr, 0, 0) > 0) {
             if (msg.message == kWmCoverStop) {
                 break;
             }
@@ -199,6 +208,7 @@ bool StagePrivacyCoverManagerWin::setEnabled(bool enabled) {
         s.uiThreadId = 0;
 
         if (brokeGlass) {
+            StageCoordinatorWin::instance().onLocalPrivacyCoverBroken();
             StageEventPayload ev{};
             ev.eventKind = "privacy_cover_changed";
             ev.privacyCoverActive = false;
@@ -228,18 +238,25 @@ void StagePrivacyCoverManagerWin::reconcileMonitors() {
 
 void StagePrivacyCoverManagerWin::teardown() {
     auto& st = coverState();
+    std::lock_guard<std::mutex> lifeLock(st.lifecycleMu);
     std::thread toJoin;
     {
         std::lock_guard<std::mutex> lock(st.mu);
+        st.stopRequested.store(true);
         st.active.store(false);
-        if (st.uiThreadId != 0) {
-            PostThreadMessageW(st.uiThreadId, kWmCoverStop, 0, 0);
+        const DWORD tid = st.uiThreadId;
+        if (tid != 0) {
+            PostThreadMessageW(tid, kWmCoverStop, 0, 0);
         }
-        if (st.uiThread.joinable() && GetCurrentThreadId() != st.uiThreadId) {
+        if (st.uiThread.joinable() && GetCurrentThreadId() != tid) {
             toJoin = std::move(st.uiThread);
         }
     }
     if (toJoin.joinable()) {
+        for (int i = 0; i < 6 && st.uiThreadId != 0; ++i) {
+            PostThreadMessageW(st.uiThreadId, kWmCoverStop, 0, 0);
+            Sleep(5);
+        }
         toJoin.join();
     }
 }

@@ -1332,6 +1332,21 @@ private struct RemoteDesktopSessionContent: View {
                 controlModePill(palette: palette)
             }
 
+            if desktop.controlEnabled && (desktop.isMicSupported || desktop.micEnabled) {
+                OrbisIconButton(
+                    symbol: "headphones",
+                    label: desktop.micEnabled ? L10n.tr("关闭电脑麦克风") : L10n.tr("手机作为电脑麦克风"),
+                    tint: desktop.micEnabled ? palette.success : nil,
+                    selected: desktop.micEnabled,
+                    compact: true,
+                    action: {
+                        OrbisHaptics.selectionChanged()
+                        desktop.toggleVirtualMic()
+                    }
+                )
+                .accessibilityIdentifier("remote-desktop-mic-toggle")
+            }
+
             OrbisIconButton(
                 symbol: desktop.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill",
                 label: desktop.audioEnabled ? L10n.tr("静音电脑声音") : L10n.tr("开启电脑声音"),
@@ -1837,7 +1852,7 @@ private struct RemoteDesktopSessionContent: View {
 
                     hudDivider()
 
-                    // Zone 3: Audio, Gesture Guide & Window Controls
+                    // Zone 3: Audio, Virtual Mic, Gesture Guide & Window Controls
                     hudIconButton(
                         symbol: desktop.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill",
                         label: desktop.audioEnabled ? L10n.tr("静音电脑声音") : L10n.tr("开启电脑声音"),
@@ -1848,6 +1863,20 @@ private struct RemoteDesktopSessionContent: View {
                         OrbisHaptics.selectionChanged()
                         desktop.toggleAudio()
                         scheduleHudAutoHide()
+                    }
+
+                    if desktop.controlEnabled && (desktop.isMicSupported || desktop.micEnabled) {
+                        hudIconButton(
+                            symbol: "headphones",
+                            label: desktop.micEnabled ? L10n.tr("关闭电脑麦克风") : L10n.tr("手机作为电脑麦克风"),
+                            active: desktop.micEnabled,
+                            palette: palette,
+                            id: "remote-desktop-hud-mic"
+                        ) {
+                            OrbisHaptics.selectionChanged()
+                            desktop.toggleVirtualMic()
+                            scheduleHudAutoHide()
+                        }
                     }
 
                     if desktop.controlEnabled {
@@ -2616,6 +2645,53 @@ private struct RemoteDesktopSessionContent: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
                         .neuSurface(inset: viewOnlyActive, radius: 14, intensity: 0.4)
+
+                        let canToggleVirtualMic = connected && desktopSupported && desktop.controlEnabled && !hostBlocksInput && desktop.stateSnapshot?.micSupported != false
+                        HStack(spacing: 12) {
+                            Image(systemName: "headphones")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(desktop.micEnabled ? palette.success : palette.secondary)
+                                .frame(width: 22)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(L10n.tr("手机作为电脑麦克风"))
+                                    .font(.orbisLabel(.semibold))
+                                    .foregroundStyle(palette.text)
+                                let micDesc: String = {
+                                    if desktop.stateSnapshot?.micSupported == false {
+                                        return L10n.tr("电脑端内置虚拟麦克风未就绪，点击重新检测")
+                                    }
+                                    if desktop.micEnabled, let dev = desktop.micDeviceName {
+                                        return L10n.tr("正在实时传声至 {0}", dev)
+                                    }
+                                    if let dev = desktop.micDeviceName {
+                                        return L10n.tr("开启后电脑微信/会议/浏览器可直接听见手机麦克风（{0}）", dev)
+                                    }
+                                    return L10n.tr("开启后将手机麦克风实时作为电脑系统输入设备")
+                                }()
+                                Text(micDesc)
+                                    .font(.orbisCaption())
+                                    .foregroundStyle(palette.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+
+                            Spacer(minLength: 4)
+
+                            Toggle("", isOn: Binding(
+                                get: { desktop.micEnabled },
+                                set: { wantMic in
+                                    OrbisHaptics.selectionChanged()
+                                    desktop.setMicEnabled(wantMic)
+                                }
+                            ))
+                            .labelsHidden()
+                            .tint(palette.accent)
+                            .disabled(!(canToggleVirtualMic || desktop.micEnabled))
+                            .accessibilityIdentifier("remote-desktop-settings-virtual-mic")
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .neuSurface(inset: desktop.micEnabled, radius: 14, intensity: 0.4)
                     }
 
                     VStack(alignment: .leading, spacing: 10) {
@@ -4766,6 +4842,8 @@ struct RemoteDesktopCanvasRepresentable: UIViewRepresentable {
     var imePanY: CGFloat = 0
     var isStageMode: Bool = false
     var onStageDirectTapNormY: ((Double) -> Void)? = nil
+    var armedMouseButton: String? = nil
+    var onConsumeArmedMouseButton: (() -> Void)? = nil
 
     final class Coordinator {
         var parent: RemoteDesktopCanvasRepresentable
@@ -4810,7 +4888,9 @@ struct RemoteDesktopCanvasRepresentable: UIViewRepresentable {
             resetZoomToken: resetZoomToken,
             imePanY: imePanY,
             isStageMode: isStageMode,
-            onStageDirectTapNormY: onStageDirectTapNormY
+            onStageDirectTapNormY: onStageDirectTapNormY,
+            armedMouseButton: armedMouseButton,
+            onConsumeArmedMouseButton: onConsumeArmedMouseButton
         )
     }
 
@@ -4848,6 +4928,8 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     private var imePanY: CGFloat = 0
     private var isStageMode = false
     private var onStageDirectTapNormY: ((Double) -> Void)?
+    private var armedMouseButton: String?
+    private var onConsumeArmedMouseButton: (() -> Void)?
     private var scrollSentBegan = false
     private var pinchAnchorInContent: CGPoint = .zero
     private var isPinching = false
@@ -4863,9 +4945,14 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     private var longPressStartPoint: CGPoint = .zero
     private var longPressLastPoint: CGPoint = .zero
     private var longPressDragging = false
+    private var longPressRightConfirmedHapticFired = false
+    private var longPressRightArmTask: Task<Void, Never>?
 
     private var pendingScrollX: Double = 0
     private var pendingScrollY: Double = 0
+    private var lastScrollEmitUptime: TimeInterval = 0
+    private var scrollCoalesceTask: Task<Void, Never>?
+    private static let minScrollEmitIntervalSec: TimeInterval = 0.008 // Cap to 120Hz VSync cadence
     private var scrollAnchorNormX: Double? = nil
     private var scrollAnchorNormY: Double? = nil
     private var isOneFingerStageScrolling = false
@@ -4873,6 +4960,11 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     private var directDragEdgeTask: Task<Void, Never>?
     private var activeDirectDragPoint: CGPoint?
     private var activeNativeTouchSlots: [ObjectIdentifier: Int] = [:]
+    private var nativeTouchStartUptime: TimeInterval = 0
+    private var nativeTouchStartPoints: [ObjectIdentifier: CGPoint] = [:]
+    private var nativeTouchExceededSlop = false
+    private var nativeTouchThreeFingerIntercepted = false
+    private var nativeTouchThreeFingerCentroid: CGPoint = .zero
     private let cursorFollowMargin: CGFloat = 48.0
     private let directEdgeZone: CGFloat = 42.0
     private let directEdgeMaxStep: CGFloat = 11.0
@@ -4883,6 +4975,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             && pointerMode == .direct
             && !wheelModeLocked
             && !dragLocked
+            && armedMouseButton == nil
             && scale <= 1.01
             && (controller?.supportsNativeStageTouch == true)
     }
@@ -4972,18 +5065,27 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func cancelInFlightGesturesOnDeactivate() {
+        longPressRightArmTask?.cancel()
+        longPressRightArmTask = nil
         scrollFlingTask?.cancel()
         scrollFlingTask = nil
+        scrollCoalesceTask?.cancel()
+        scrollCoalesceTask = nil
+        lastScrollEmitUptime = 0
         stopDirectEdgeAutoPan()
         isPinching = false
         isDragging = false
         dragMode = nil
         longPressDragging = false
+        longPressRightConfirmedHapticFired = false
         isOneFingerStageScrolling = false
         scrollAnchorNormX = nil
         scrollAnchorNormY = nil
         pendingScrollX = 0
         pendingScrollY = 0
+        nativeTouchStartPoints.removeAll()
+        nativeTouchExceededSlop = false
+        nativeTouchThreeFingerIntercepted = false
         if !activeNativeTouchSlots.isEmpty {
             let cancelPoints = activeNativeTouchSlots.values.sorted().map { slot in
                 RemoteDesktopTouchPoint(id: slot, normX: cursorNormX, normY: cursorNormY)
@@ -5063,8 +5165,12 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     func unbind() {
+        longPressRightArmTask?.cancel()
+        longPressRightArmTask = nil
         scrollFlingTask?.cancel()
         scrollFlingTask = nil
+        scrollCoalesceTask?.cancel()
+        scrollCoalesceTask = nil
         stopDirectEdgeAutoPan()
         if let token = frameObserverToken {
             controller?.removeFrameRenderObserver(token)
@@ -5133,7 +5239,40 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             scrollFlingTask = nil
             controller?.sendTrackpadScroll(deltaX: 0, deltaY: 0, scrollPhase: .cancelled)
         }
+        if nativeTouchThreeFingerIntercepted {
+            for touch in touches {
+                nativeTouchStartPoints[ObjectIdentifier(touch)] = touch.location(in: self)
+            }
+            return
+        }
         if shouldUseNativeTouchStream || !activeNativeTouchSlots.isEmpty {
+            let now = ProcessInfo.processInfo.systemUptime
+            if activeNativeTouchSlots.isEmpty && nativeTouchStartPoints.isEmpty {
+                nativeTouchStartUptime = now
+                nativeTouchExceededSlop = false
+                nativeTouchThreeFingerIntercepted = false
+            }
+            for touch in touches {
+                nativeTouchStartPoints[ObjectIdentifier(touch)] = touch.location(in: self)
+            }
+            let totalTouches = (event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count)
+                ?? (activeNativeTouchSlots.count + touches.count)
+            if totalTouches >= 3 && !nativeTouchExceededSlop && (now - nativeTouchStartUptime) <= 0.18 {
+                nativeTouchThreeFingerIntercepted = true
+                let liveTouches = event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled } ?? touches
+                let count = CGFloat(max(1, liveTouches.count))
+                let sumX = liveTouches.reduce(CGFloat(0)) { $0 + $1.location(in: self).x }
+                let sumY = liveTouches.reduce(CGFloat(0)) { $0 + $1.location(in: self).y }
+                nativeTouchThreeFingerCentroid = CGPoint(x: sumX / count, y: sumY / count)
+                if !activeNativeTouchSlots.isEmpty {
+                    let cancelPts = activeNativeTouchSlots.values.sorted().map { slot in
+                        RemoteDesktopTouchPoint(id: slot, normX: cursorNormX, normY: cursorNormY)
+                    }
+                    activeNativeTouchSlots.removeAll()
+                    controller?.sendTouchInput(action: "cancel", touches: cancelPts)
+                }
+                return
+            }
             var pts: [RemoteDesktopTouchPoint] = []
             for touch in touches {
                 let slot = allocateTouchSlot(for: touch)
@@ -5153,6 +5292,18 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if nativeTouchThreeFingerIntercepted || !activeNativeTouchSlots.isEmpty {
+            for touch in touches {
+                let loc = touch.location(in: self)
+                if let start = nativeTouchStartPoints[ObjectIdentifier(touch)],
+                   hypot(loc.x - start.x, loc.y - start.y) > 10.0 {
+                    nativeTouchExceededSlop = true
+                }
+            }
+        }
+        if nativeTouchThreeFingerIntercepted {
+            return
+        }
         if !activeNativeTouchSlots.isEmpty {
             let allActive = event?.allTouches?.filter { activeNativeTouchSlots[ObjectIdentifier($0)] != nil } ?? touches
             var pts: [RemoteDesktopTouchPoint] = []
@@ -5170,6 +5321,30 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            nativeTouchStartPoints.removeValue(forKey: ObjectIdentifier(touch))
+        }
+        if nativeTouchThreeFingerIntercepted {
+            let remaining = event?.allTouches?.contains(where: {
+                !touches.contains($0) && $0.phase != .ended && $0.phase != .cancelled
+            }) ?? false
+            if !remaining {
+                let elapsed = ProcessInfo.processInfo.systemUptime - nativeTouchStartUptime
+                let shouldClick = !nativeTouchExceededSlop && elapsed <= 0.32 && controlEnabled
+                let centroid = nativeTouchThreeFingerCentroid
+                nativeTouchThreeFingerIntercepted = false
+                nativeTouchExceededSlop = false
+                nativeTouchStartPoints.removeAll()
+                if shouldClick {
+                    let contentPoint = viewPointToContentPoint(centroid)
+                    if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
+                        OrbisHaptics.selectionChanged()
+                        controller?.sendDirectTap(normX: norm.normX, normY: norm.normY, button: "middle")
+                    }
+                }
+            }
+            return
+        }
         if !activeNativeTouchSlots.isEmpty {
             var pts: [RemoteDesktopTouchPoint] = []
             for touch in touches {
@@ -5184,12 +5359,30 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             if !pts.isEmpty {
                 controller?.sendTouchInput(action: "up", touches: pts)
             }
+            if activeNativeTouchSlots.isEmpty {
+                nativeTouchStartPoints.removeAll()
+                nativeTouchExceededSlop = false
+            }
             return
         }
         super.touchesEnded(touches, with: event)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            nativeTouchStartPoints.removeValue(forKey: ObjectIdentifier(touch))
+        }
+        if nativeTouchThreeFingerIntercepted {
+            let remaining = event?.allTouches?.contains(where: {
+                !touches.contains($0) && $0.phase != .ended && $0.phase != .cancelled
+            }) ?? false
+            if !remaining {
+                nativeTouchThreeFingerIntercepted = false
+                nativeTouchExceededSlop = false
+                nativeTouchStartPoints.removeAll()
+            }
+            return
+        }
         if !activeNativeTouchSlots.isEmpty {
             var pts: [RemoteDesktopTouchPoint] = []
             for touch in touches {
@@ -5204,13 +5397,17 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             if !pts.isEmpty {
                 controller?.sendTouchInput(action: "cancel", touches: pts)
             }
+            if activeNativeTouchSlots.isEmpty {
+                nativeTouchStartPoints.removeAll()
+                nativeTouchExceededSlop = false
+            }
             return
         }
         super.touchesCancelled(touches, with: event)
     }
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        if shouldUseNativeTouchStream || !activeNativeTouchSlots.isEmpty {
+        if shouldUseNativeTouchStream || !activeNativeTouchSlots.isEmpty || nativeTouchThreeFingerIntercepted {
             return false
         }
         return super.gestureRecognizerShouldBegin(gestureRecognizer)
@@ -5231,7 +5428,9 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         resetZoomToken: Int,
         imePanY: CGFloat = 0,
         isStageMode: Bool = false,
-        onStageDirectTapNormY: ((Double) -> Void)? = nil
+        onStageDirectTapNormY: ((Double) -> Void)? = nil,
+        armedMouseButton: String? = nil,
+        onConsumeArmedMouseButton: (() -> Void)? = nil
     ) {
         if self.controller !== controller
             || frameObserverToken == nil
@@ -5262,6 +5461,8 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         self.cursorVisible = cursorVisible
         self.isStageMode = isStageMode
         self.onStageDirectTapNormY = onStageDirectTapNormY
+        self.armedMouseButton = armedMouseButton
+        self.onConsumeArmedMouseButton = onConsumeArmedMouseButton
 
         let nextImePanY = imePanY.isFinite ? min(0, imePanY) : 0
         if abs(self.imePanY - nextImePanY) > 0.25 {
@@ -5499,6 +5700,12 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         twoFingerTap.delegate = self
         addGestureRecognizer(twoFingerTap)
 
+        let threeFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleThreeFingerTap(_:)))
+        threeFingerTap.numberOfTouchesRequired = 3
+        threeFingerTap.numberOfTapsRequired = 1
+        threeFingerTap.delegate = self
+        addGestureRecognizer(threeFingerTap)
+
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
         longPress.minimumPressDuration = 0.26
         longPress.allowableMovement = 8
@@ -5524,11 +5731,35 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         guard controlEnabled else { return }
         pendingScrollX += Double(dxPts) * wheelGainX
         pendingScrollY += Double(dyPts) * wheelGainY
+
+        let isImmediateTerminalOrStart = flushRemainder
+            || phase == .began
+            || phase == .ended
+            || phase == .cancelled
+            || !scrollSentBegan
+        let now = ProcessInfo.processInfo.systemUptime
+        if !isImmediateTerminalOrStart && (now - lastScrollEmitUptime) < Self.minScrollEmitIntervalSec {
+            if scrollCoalesceTask == nil {
+                let waitMs = max(2, Int(((Self.minScrollEmitIntervalSec - (now - lastScrollEmitUptime)) * 1000.0).rounded(.up)))
+                scrollCoalesceTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(waitMs))
+                    guard !Task.isCancelled, let self else { return }
+                    self.scrollCoalesceTask = nil
+                    guard self.controlEnabled, self.scrollSentBegan else { return }
+                    self.emitAccumulatedScroll(dxPts: 0, dyPts: 0)
+                }
+            }
+            return
+        }
+
+        scrollCoalesceTask?.cancel()
+        scrollCoalesceTask = nil
         let sendX = Int(pendingScrollX.rounded())
         let sendY = Int(pendingScrollY.rounded())
         if sendX != 0 || sendY != 0 {
             pendingScrollX -= Double(sendX)
             pendingScrollY -= Double(sendY)
+            lastScrollEmitUptime = now
             let resolvedPhase: StageScrollPhase = phase ?? (scrollSentBegan ? .changed : .began)
             if resolvedPhase == .began {
                 scrollSentBegan = true
@@ -5543,6 +5774,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         } else if flushRemainder {
             pendingScrollX = 0
             pendingScrollY = 0
+            lastScrollEmitUptime = 0
             if let phase, (phase == .ended || phase == .cancelled), scrollSentBegan {
                 controller?.sendTrackpadScroll(
                     deltaX: 0,
@@ -5658,6 +5890,9 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             case .began:
                 scrollFlingTask?.cancel()
                 scrollFlingTask = nil
+                scrollCoalesceTask?.cancel()
+                scrollCoalesceTask = nil
+                lastScrollEmitUptime = 0
                 scrollSentBegan = false
                 pendingScrollX = 0
                 pendingScrollY = 0
@@ -5717,6 +5952,9 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                             // while press-and-hold (0.26s) or double-tap-drag performs 1:1 left-button drag.
                             scrollFlingTask?.cancel()
                             scrollFlingTask = nil
+                            scrollCoalesceTask?.cancel()
+                            scrollCoalesceTask = nil
+                            lastScrollEmitUptime = 0
                             scrollSentBegan = false
                             pendingScrollX = 0
                             pendingScrollY = 0
@@ -5807,6 +6045,9 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         case .began:
             scrollFlingTask?.cancel()
             scrollFlingTask = nil
+            scrollCoalesceTask?.cancel()
+            scrollCoalesceTask = nil
+            lastScrollEmitUptime = 0
             scrollSentBegan = false
             pendingScrollX = 0
             pendingScrollY = 0
@@ -5839,6 +6080,9 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             }
         case .ended:
             guard !isPinching, controlEnabled else {
+                scrollCoalesceTask?.cancel()
+                scrollCoalesceTask = nil
+                lastScrollEmitUptime = 0
                 scrollSentBegan = false
                 return
             }
@@ -5864,6 +6108,22 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             return
         }
         let loc = recognizer.location(in: self)
+        if let armed = armedMouseButton {
+            onConsumeArmedMouseButton?()
+            lastSingleTapTime = 0
+            OrbisHaptics.selectionChanged()
+            switch pointerMode {
+            case .trackpad:
+                onStageDirectTapNormY?(cursorNormY)
+                controller?.sendTrackpadClick(button: armed)
+            case .direct:
+                let contentPoint = viewPointToContentPoint(loc)
+                guard let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) else { return }
+                onStageDirectTapNormY?(norm.normY)
+                controller?.sendDirectTap(normX: norm.normX, normY: norm.normY, button: armed)
+            }
+            return
+        }
         let now = ProcessInfo.processInfo.systemUptime
         let dist = hypot(loc.x - lastSingleTapLocation.x, loc.y - lastSingleTapLocation.y)
         let isDouble = (now - lastSingleTapTime) <= 0.34 && dist <= 32
@@ -5895,6 +6155,19 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    @objc private func handleThreeFingerTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended, controlEnabled else { return }
+        OrbisHaptics.selectionChanged()
+        switch pointerMode {
+        case .trackpad:
+            controller?.sendTrackpadClick(button: "middle")
+        case .direct:
+            let contentPoint = viewPointToContentPoint(recognizer.location(in: self))
+            guard let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) else { return }
+            controller?.sendDirectTap(normX: norm.normX, normY: norm.normY, button: "middle")
+        }
+    }
+
     @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
         guard controlEnabled, !wheelModeLocked else { return }
         let loc = recognizer.location(in: self)
@@ -5904,10 +6177,20 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             longPressStartPoint = loc
             longPressLastPoint = loc
             longPressDragging = false
+            longPressRightConfirmedHapticFired = false
             OrbisHaptics.selectionChanged()
+            longPressRightArmTask?.cancel()
+            longPressRightArmTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(220))
+                guard !Task.isCancelled, let self, !self.longPressDragging, self.controlEnabled else { return }
+                self.longPressRightConfirmedHapticFired = true
+                OrbisHaptics.commit()
+            }
         case .changed:
             let totalMove = hypot(loc.x - longPressStartPoint.x, loc.y - longPressStartPoint.y)
             if !longPressDragging && totalMove >= 4.5 {
+                longPressRightArmTask?.cancel()
+                longPressRightArmTask = nil
                 longPressDragging = true
                 cursorView.dragging = true
                 if !dragLocked {
@@ -5945,6 +6228,8 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                 }
             }
         case .ended, .cancelled, .failed:
+            longPressRightArmTask?.cancel()
+            longPressRightArmTask = nil
             stopDirectEdgeAutoPan()
             if longPressDragging {
                 longPressDragging = false
@@ -5964,9 +6249,10 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             } else if recognizer.state == .ended {
                 let heldSeconds = ProcessInfo.processInfo.systemUptime - longPressStartTime
                 let button = heldSeconds >= 0.48 ? "right" : "left"
-                if button == "right" {
+                if button == "right" && !longPressRightConfirmedHapticFired {
                     OrbisHaptics.commit()
                 }
+                longPressRightConfirmedHapticFired = false
                 switch pointerMode {
                 case .trackpad:
                     controller?.sendTrackpadClick(button: button)

@@ -4,19 +4,25 @@ import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs
 import { homedir, tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import {
+  HOST_FEATURE_DESKTOP_NOTIFICATIONS,
   HOST_FEATURE_DESKTOP_STAGE,
   HostDesktopFrameAckSchema,
   HostDesktopInputRequestSchema,
+  HostDesktopMicFrameRequestSchema,
   HostDesktopStageTextCommitRequestSchema,
   PROTOCOL_VERSION,
   REMOTE_DESKTOP_BINARY_RUNTIME_ID,
+  REMOTE_DESKTOP_MAX_AUDIO_PACKET_BYTES,
   REMOTE_DESKTOP_TRANSFER_PREFIX,
   encodeArtifactChunkFrame,
+  isRemoteDesktopAudioPacket,
   type DeviceE2ePayload,
   type HostDesktopClipboardRequest,
   type HostDesktopConfigureRequest,
   type HostDesktopFrameAck,
   type HostDesktopInputRequest,
+  type HostDesktopMicFrameRequest,
+  type HostDesktopNotificationsSetRequest,
   type HostDesktopStageLauncherListRequest,
   type HostDesktopStageMenuInvokeRequest,
   type HostDesktopStageMenuListRequest,
@@ -46,6 +52,7 @@ import {
   type DesktopHelperAnnotateShape,
   type DesktopHelperDriver,
   type DesktopHelperEnrichedInputEvent,
+  type DesktopHelperNotificationEvent,
   type DesktopHelperScreenshotRegion,
   type DesktopHelperWindowInfo,
   type RemoteDesktopHelperClientOptions,
@@ -113,6 +120,7 @@ export interface RemoteDesktopFullPolicy {
   enabled: boolean;
   allowInput: boolean;
   mcpMode: RemoteDesktopMcpMode;
+  forwardNotifications: boolean;
 }
 
 export function sanitizeDesktopUploadFileName(raw: string): string {
@@ -153,6 +161,7 @@ export const DEFAULT_REMOTE_DESKTOP_POLICY: Readonly<RemoteDesktopFullPolicy> = 
   enabled: true,
   allowInput: true,
   mcpMode: "full_control",
+  forwardNotifications: false,
 });
 
 export interface RemoteDesktopActiveDeviceSummary {
@@ -336,6 +345,7 @@ interface ActiveDesktopSession {
   clientRequestedControl: boolean;
   controlEnabled: boolean;
   audioEnabled: boolean;
+  micEnabled: boolean;
   transportMode: RemoteDesktopTransportMode;
   ceilingProfile: StreamTargetProfile;
   currentMaxDimension: number;
@@ -633,11 +643,13 @@ export type HostDesktopDeviceRequest = Extract<
   {
     type:
       | "host.desktop.state.read"
+      | "host.desktop.notifications.set"
       | "host.desktop.start"
       | "host.desktop.configure"
       | "host.desktop.stop"
       | "host.desktop.frame.ack"
       | "host.desktop.input"
+      | "host.desktop.mic.frame"
       | "host.desktop.clipboard"
       | "host.desktop.stage.launcher.list"
       | "host.desktop.stage.window.action"
@@ -657,11 +669,13 @@ const HOST_DESKTOP_STAGE_REQUEST_TYPES: ReadonlySet<string> = new Set([
 
 const HOST_DESKTOP_REQUEST_TYPES: ReadonlySet<string> = new Set([
   "host.desktop.state.read",
+  "host.desktop.notifications.set",
   "host.desktop.start",
   "host.desktop.configure",
   "host.desktop.stop",
   "host.desktop.frame.ack",
   "host.desktop.input",
+  "host.desktop.mic.frame",
   "host.desktop.clipboard",
   ...HOST_DESKTOP_STAGE_REQUEST_TYPES,
 ]);
@@ -710,6 +724,14 @@ export class RemoteDesktopManager implements DesktopMcpController {
     accessibility: "unknown",
   };
   #cachedSupportedCodecs: RemoteDesktopCodec[] = ["h264", "jpeg"];
+  #cachedMicSupported = false;
+  #cachedMicDeviceName: string | undefined;
+  #appliedHelperMicEnabled = false;
+  #appliedHelperNotificationsEnabled = false;
+  #notificationsReconcileChain: Promise<void> = Promise.resolve();
+  #notificationRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  readonly #notificationDevices = new Set<string>();
+  readonly #emittedNotificationIds = new Set<string>();
   #helperStreamDisplayId: string | undefined;
   #activeStreamCodec: RemoteDesktopCodec | undefined;
   #appliedHelperConfig:
@@ -740,10 +762,63 @@ export class RemoteDesktopManager implements DesktopMcpController {
     this.#helperStreamDisplayId = undefined;
     this.#activeStreamCodec = undefined;
     this.#appliedHelperConfig = undefined;
+    this.#appliedHelperMicEnabled = false;
     this.#pendingInitialFrame = undefined;
     this.#lastRawHelperSeq = undefined;
     this.#lastEmittedSeq = undefined;
     this.#seqOffset = 0;
+  }
+
+  async #reconcileHelperMicState(): Promise<void> {
+    if (!this.#helper.configureMic) return;
+    let wantMic = false;
+    if (this.#policy.enabled && this.#policy.allowInput && this.#cachedMicSupported) {
+      for (const s of this.#sessions.values()) {
+        if (s.controlEnabled && s.micEnabled) {
+          wantMic = true;
+          break;
+        }
+      }
+    }
+    if (wantMic === this.#appliedHelperMicEnabled && (!wantMic || this.#helper.isRunning)) {
+      return;
+    }
+    this.#appliedHelperMicEnabled = wantMic;
+    try {
+      const res = await this.#helper.configureMic({ enabled: wantMic });
+      if (res.deviceName) {
+        this.#cachedMicDeviceName = res.deviceName;
+      }
+      if (wantMic && !res.active) {
+        this.#appliedHelperMicEnabled = false;
+        for (const s of this.#sessions.values()) {
+          if (s.micEnabled) {
+            s.micEnabled = false;
+            this.#sendStateToDevice(s.deviceId, s, undefined, res.error ?? "virtual_mic_unavailable");
+          }
+        }
+      }
+    } catch {
+      if (wantMic) {
+        this.#appliedHelperMicEnabled = false;
+      }
+    }
+  }
+
+  #forwardClientMicPacket(session: ActiveDesktopSession, rawOrba: Uint8Array): void {
+    if (
+      this.#closed ||
+      !this.#policy.enabled ||
+      !this.#policy.allowInput ||
+      !session.controlEnabled ||
+      !session.micEnabled ||
+      rawOrba.byteLength <= 16 ||
+      rawOrba.byteLength > REMOTE_DESKTOP_MAX_AUDIO_PACKET_BYTES ||
+      !isRemoteDesktopAudioPacket(rawOrba)
+    ) {
+      return;
+    }
+    this.#helper.sendMicAudioFast?.(rawOrba);
   }
 
   #normalizeHelperFrame(
@@ -967,7 +1042,32 @@ export class RemoteDesktopManager implements DesktopMcpController {
             this.#helperStreamDisplayId = virtualDisplayId;
             session.needsKeyframe = true;
             void this.#reconfigureHelperForActiveSessions(true);
+          } else {
+            this.#requestHelperKeyframe(this.#now(), true);
           }
+        },
+        onStageExitedToDesktop: (deviceId, sessionId, exitedVirtualDisplayId) => {
+          if (exitedVirtualDisplayId) {
+            this.#cachedDisplays = this.#cachedDisplays.filter((d) => d.id !== exitedVirtualDisplayId);
+          }
+          const session = this.#sessions.get(deviceId);
+          if (!session || session.sessionId !== sessionId) return;
+          session.stageMode = "desktop";
+          const fallbackDisplayId =
+            session.desktopDisplayId ??
+            this.#pickDisplay(undefined)?.id;
+          if (fallbackDisplayId) {
+            session.displayId = fallbackDisplayId;
+            this.#helperStreamDisplayId = fallbackDisplayId;
+          }
+          session.needsKeyframe = true;
+          void this.#reconfigureHelperForActiveSessions(true).then(async () => {
+            await this.#probeHelperSafe();
+            const live = this.#sessions.get(deviceId);
+            if (live && live.sessionId === sessionId) {
+              this.#sendStateToDevice(deviceId, live);
+            }
+          });
         },
       },
     });
@@ -985,6 +1085,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
       onStageEvent: (event) => {
         this.#stageController.handleHelperStageEvent(event);
       },
+      onDesktopNotification: (event) => {
+        this.#handleHelperDesktopNotification(event);
+      },
       onUnexpectedExit: (reason) => {
         this.#handleHelperUnexpectedExit(reason);
       },
@@ -999,6 +1102,31 @@ export class RemoteDesktopManager implements DesktopMcpController {
     return this.#stageController.isStageSupported();
   }
 
+  isNotificationsSupported(): boolean {
+    const plat = this.#options.platform ?? process.platform;
+    return plat === "darwin" || plat === "win32" || Boolean(this.#helper.configureNotifications);
+  }
+
+  setDeviceNotificationsCapable(deviceId: string, capable: boolean): void {
+    const had = this.#notificationDevices.has(deviceId);
+    if (capable) {
+      this.#notificationDevices.add(deviceId);
+    } else {
+      this.#notificationDevices.delete(deviceId);
+    }
+    if (had !== capable) {
+      void this.#reconcileHelperNotificationsState();
+    }
+  }
+
+  pushCachedStateToNotificationDevice(deviceId: string): void {
+    if (this.#closed || !this.#deviceSupportsNotifications(deviceId)) return;
+    void this.ensureLoaded().then(() => {
+      if (this.#closed || !this.#deviceSupportsNotifications(deviceId)) return;
+      this.#sendStateToDevice(deviceId, this.#sessions.get(deviceId));
+    });
+  }
+
   recoverStageOrphans(): Promise<void> {
     return this.#stageController.recoverOrphansOnStartup();
   }
@@ -1006,23 +1134,142 @@ export class RemoteDesktopManager implements DesktopMcpController {
   handleDeviceStageWithdrawn(deviceId: string): void {
     const session = this.#sessions.get(deviceId);
     if (this.#stageController.isStageActiveFor(deviceId, session?.sessionId)) {
-      void this.#stageController.handleDeviceDisconnected(deviceId).then(() => {
+      const exitedVirtualDisplayId = this.#stageController.getVirtualDisplayId();
+      void this.#stageController.handleDeviceDisconnected(deviceId).then(async () => {
+        if (exitedVirtualDisplayId) {
+          this.#cachedDisplays = this.#cachedDisplays.filter((d) => d.id !== exitedVirtualDisplayId);
+        }
         const current = this.#sessions.get(deviceId);
         if (!current) return;
         current.stageMode = "desktop";
-        if (current.displayId !== current.desktopDisplayId) {
-          current.displayId = current.desktopDisplayId;
-          this.#helperStreamDisplayId = current.displayId;
-          current.needsKeyframe = true;
-          void this.#reconfigureHelperForActiveSessions(true);
+        const fallbackDisplayId =
+          current.desktopDisplayId ??
+          this.#pickDisplay(undefined)?.id;
+        if (fallbackDisplayId) {
+          current.displayId = fallbackDisplayId;
+          this.#helperStreamDisplayId = fallbackDisplayId;
         }
+        current.needsKeyframe = true;
         this.#sendStateToDevice(deviceId, current);
+        await this.#reconfigureHelperForActiveSessions(true);
+        await this.#probeHelperSafe();
+        const latest = this.#sessions.get(deviceId);
+        if (latest && latest.sessionId === current.sessionId) {
+          this.#sendStateToDevice(deviceId, latest);
+        }
       });
     }
   }
 
   #deviceSupportsStage(deviceId: string): boolean {
     return this.#transport?.hasDeviceFeature?.(deviceId, HOST_FEATURE_DESKTOP_STAGE) === true;
+  }
+
+  #deviceSupportsNotifications(deviceId: string): boolean {
+    return (
+      this.#notificationDevices.has(deviceId) ||
+      this.#transport?.hasDeviceFeature?.(deviceId, HOST_FEATURE_DESKTOP_NOTIFICATIONS) === true
+    );
+  }
+
+  #clearNotificationRetryTimer(): void {
+    if (this.#notificationRetryTimer !== undefined) {
+      clearTimeout(this.#notificationRetryTimer);
+      this.#notificationRetryTimer = undefined;
+    }
+  }
+
+  #reconcileHelperNotificationsState(): Promise<void> {
+    const task = async () => {
+      await this.ensureLoaded();
+      if (!this.#helper.configureNotifications) return;
+      const wantNotifications =
+        !this.#closed &&
+        this.isNotificationsSupported() &&
+        this.#policy.forwardNotifications &&
+        this.#notificationDevices.size > 0;
+      if (!wantNotifications) {
+        this.#clearNotificationRetryTimer();
+      }
+      if (
+        wantNotifications === this.#appliedHelperNotificationsEnabled &&
+        (!wantNotifications || this.#helper.isRunning)
+      ) {
+        return;
+      }
+      this.#appliedHelperNotificationsEnabled = wantNotifications;
+      try {
+        const res = await this.#helper.configureNotifications({ enabled: wantNotifications });
+        if (wantNotifications && !res.active) {
+          this.#appliedHelperNotificationsEnabled = false;
+          if (res.error === "accessibility_permission_denied") {
+            this.#cachedPermissions = {
+              ...this.#cachedPermissions,
+              accessibility: "denied",
+            };
+            this.#broadcastStateToNotificationDevices(res.error);
+            this.#emitStatusChange();
+          }
+        }
+      } catch (err) {
+        if (wantNotifications) {
+          this.#appliedHelperNotificationsEnabled = false;
+          this.#options.log?.(
+            `Desktop notification watcher failed to start: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+    };
+    const next = this.#notificationsReconcileChain.then(task, task);
+    this.#notificationsReconcileChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  #handleHelperDesktopNotification(event: DesktopHelperNotificationEvent): void {
+    if (this.#closed || !this.#policy.forwardNotifications || this.#notificationDevices.size === 0) {
+      return;
+    }
+    if (this.#emittedNotificationIds.has(event.notificationId)) {
+      return;
+    }
+    this.#emittedNotificationIds.add(event.notificationId);
+    while (this.#emittedNotificationIds.size > 256) {
+      const oldest = this.#emittedNotificationIds.values().next().value;
+      if (oldest === undefined) break;
+      this.#emittedNotificationIds.delete(oldest);
+    }
+
+    for (const deviceId of this.#notificationDevices) {
+      if (!this.#deviceSupportsNotifications(deviceId)) continue;
+      this.#sendToDevice(deviceId, {
+        type: "host.desktop.notification",
+        protocolVersion: PROTOCOL_VERSION,
+        notificationId: event.notificationId,
+        ...(event.appName ? { appName: event.appName } : {}),
+        ...(event.bundleId ? { bundleId: event.bundleId } : {}),
+        ...(event.appId ? { appId: event.appId } : {}),
+        title: event.title,
+        ...(event.subtitle ? { subtitle: event.subtitle } : {}),
+        ...(event.body ? { body: event.body } : {}),
+        createdAt: event.createdAt,
+      });
+    }
+  }
+
+  #broadcastStateToNotificationDevices(error?: string, excludeDeviceId?: string): void {
+    const notified = new Set<string>();
+    for (const [deviceId, session] of this.#sessions.entries()) {
+      if (deviceId === excludeDeviceId) continue;
+      notified.add(deviceId);
+      this.#sendStateToDevice(deviceId, session, undefined, error);
+    }
+    for (const deviceId of this.#notificationDevices) {
+      if (deviceId === excludeDeviceId || notified.has(deviceId)) continue;
+      this.#sendStateToDevice(deviceId, undefined, undefined, error);
+    }
   }
 
   #effectiveDisplayRefreshHz(deviceId: string, session: ActiveDesktopSession): number | undefined {
@@ -1112,6 +1359,10 @@ export class RemoteDesktopManager implements DesktopMcpController {
             parsed.mcpMode === "off" || parsed.mcpMode === "view_only" || parsed.mcpMode === "full_control"
               ? parsed.mcpMode
               : DEFAULT_REMOTE_DESKTOP_POLICY.mcpMode,
+          forwardNotifications:
+            typeof parsed.forwardNotifications === "boolean"
+              ? parsed.forwardNotifications
+              : DEFAULT_REMOTE_DESKTOP_POLICY.forwardNotifications,
         };
         this.#policy = next;
       }
@@ -1179,9 +1430,11 @@ export class RemoteDesktopManager implements DesktopMcpController {
     enabled?: boolean;
     allowInput?: boolean;
     mcpMode?: RemoteDesktopMcpMode;
+    forwardNotifications?: boolean;
   }): Promise<RemoteDesktopControlStatus> {
     await this.ensureLoaded();
     this.#policyMutated = true;
+    const prevForwardNotifications = this.#policy.forwardNotifications;
 
     const next: RemoteDesktopFullPolicy = {
       enabled: typeof patch.enabled === "boolean" ? patch.enabled : this.#policy.enabled,
@@ -1190,21 +1443,43 @@ export class RemoteDesktopManager implements DesktopMcpController {
         patch.mcpMode === "off" || patch.mcpMode === "view_only" || patch.mcpMode === "full_control"
           ? patch.mcpMode
           : this.#policy.mcpMode,
+      forwardNotifications:
+        typeof patch.forwardNotifications === "boolean"
+          ? patch.forwardNotifications
+          : this.#policy.forwardNotifications,
     };
     this.#policy = next;
     await this.#persistPolicyToDisk();
 
+    if (next.forwardNotifications !== prevForwardNotifications) {
+      await this.#reconcileHelperNotificationsState();
+    }
+
     if (!next.enabled) {
       this.#bumpGlobalGeneration();
       await this.disconnectAllSessions("disabled");
+      if (next.forwardNotifications !== prevForwardNotifications) {
+        this.#broadcastStateToNotificationDevices();
+      }
     } else if (!next.allowInput) {
       for (const session of this.#sessions.values()) {
-        if (session.controlEnabled) {
+        if (session.controlEnabled || session.micEnabled) {
           this.#releaseHeldButtonsForSession(session);
           session.controlEnabled = false;
+          session.micEnabled = false;
+          this.#sendStateToDevice(session.deviceId, session);
+        } else if (next.forwardNotifications !== prevForwardNotifications) {
           this.#sendStateToDevice(session.deviceId, session);
         }
       }
+      if (next.forwardNotifications !== prevForwardNotifications) {
+        for (const deviceId of this.#notificationDevices) {
+          if (!this.#sessions.has(deviceId)) {
+            this.#sendStateToDevice(deviceId, undefined);
+          }
+        }
+      }
+      void this.#reconcileHelperMicState();
       this.#emitStatusChange();
     } else {
       for (const session of this.#sessions.values()) {
@@ -1212,6 +1487,13 @@ export class RemoteDesktopManager implements DesktopMcpController {
           session.controlEnabled = true;
         }
         this.#sendStateToDevice(session.deviceId, session);
+      }
+      if (next.forwardNotifications !== prevForwardNotifications) {
+        for (const deviceId of this.#notificationDevices) {
+          if (!this.#sessions.has(deviceId)) {
+            this.#sendStateToDevice(deviceId, undefined);
+          }
+        }
       }
       this.#emitStatusChange();
     }
@@ -1244,9 +1526,15 @@ export class RemoteDesktopManager implements DesktopMcpController {
       }
     }
 
-    await this.#stageController.handleAllSessionsStopped().catch(() => {});
+    await this.#reconcileHelperMicState().catch(() => {});
     await this.#helper.stopStream().catch(() => {});
-    await this.#helper.stop().catch(() => {});
+    await this.#stageController.handleAllSessionsStopped().catch(() => {});
+    if (reason === "disconnected" || !this.#policy.forwardNotifications || this.#notificationDevices.size === 0) {
+      this.#appliedHelperNotificationsEnabled = false;
+      await this.#helper.stop().catch(() => {});
+    } else {
+      await this.#reconcileHelperNotificationsState().catch(() => {});
+    }
     this.#emitStatusChange();
     return this.getStatus();
   }
@@ -1256,6 +1544,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
    */
   handleDeviceDisconnected(deviceId: string): void {
     this.#bumpDeviceGeneration(deviceId);
+    if (this.#notificationDevices.delete(deviceId)) {
+      void this.#reconcileHelperNotificationsState();
+    }
     for (const key of this.#preStartConfigures.keys()) {
       if (key.startsWith(`${deviceId}|`)) {
         this.#preStartConfigures.delete(key);
@@ -1269,7 +1560,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     this.#sessions.delete(deviceId);
     this.#releaseHeldButtonsForSession(session);
     session.udp?.close();
-    const stopStage = this.#stageController.handleDeviceDisconnected(deviceId).catch(() => {});
+    void this.#reconcileHelperMicState();
     if (this.#sessions.size === 0) {
       if (this.#startingStreamCount === 0) {
         this.#resetStreamTracking();
@@ -1278,13 +1569,19 @@ export class RemoteDesktopManager implements DesktopMcpController {
         this.#activeStreamCodec = undefined;
         this.#appliedHelperConfig = undefined;
       }
-      void stopStage.finally(() => {
-        void this.#helper.stopStream().catch(() => {});
-      });
+      void this.#helper
+        .stopStream()
+        .catch(() => {})
+        .finally(() => {
+          void this.#stageController.handleDeviceDisconnected(deviceId).catch(() => {});
+        });
     } else {
-      void stopStage.finally(() => {
-        void this.#reconfigureHelperForActiveSessions(true);
-      });
+      void this.#stageController
+        .handleDeviceDisconnected(deviceId)
+        .catch(() => {})
+        .finally(() => {
+          void this.#reconfigureHelperForActiveSessions(true);
+        });
     }
     this.#emitStatusChange();
   }
@@ -1338,6 +1635,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
 
   async close(): Promise<void> {
     this.#closed = true;
+    this.#clearNotificationRetryTimer();
+    this.#notificationDevices.clear();
+    this.#appliedHelperNotificationsEnabled = false;
     this.#bumpGlobalGeneration();
     await this.disconnectAllSessions("disconnected");
     await this.#stageController.close().catch(() => {});
@@ -1353,6 +1653,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
       case "host.desktop.state.read":
         await this.#handleStateRead(deviceId, message);
         return;
+      case "host.desktop.notifications.set":
+        await this.#handleNotificationsSet(deviceId, message);
+        return;
       case "host.desktop.start":
         await this.#handleStart(deviceId, message);
         return;
@@ -1367,6 +1670,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
         return;
       case "host.desktop.input":
         await this.#handleInput(deviceId, message);
+        return;
+      case "host.desktop.mic.frame":
+        this.#handleMicFrame(deviceId, message);
         return;
       case "host.desktop.clipboard":
         await this.#handleClipboard(deviceId, message);
@@ -1408,6 +1714,22 @@ export class RemoteDesktopManager implements DesktopMcpController {
       });
     }
     this.#sendStateToDevice(deviceId, existing, request.requestId, probeError, true);
+    this.#emitStatusChange();
+  }
+
+  async #handleNotificationsSet(
+    deviceId: string,
+    request: HostDesktopNotificationsSetRequest,
+  ): Promise<void> {
+    if (!this.#deviceSupportsNotifications(deviceId)) return;
+    await this.setPolicy({ forwardNotifications: request.enabled });
+    let probeError: string | undefined;
+    if (request.enabled) {
+      probeError = await this.#probeHelperSafe();
+    }
+    const existing = this.#sessions.get(deviceId);
+    this.#sendStateToDevice(deviceId, existing, request.requestId, probeError, Boolean(existing));
+    this.#broadcastStateToNotificationDevices(undefined, deviceId);
     this.#emitStatusChange();
   }
 
@@ -1548,6 +1870,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       clientRequestedControl: requestedControl,
       controlEnabled: Boolean(requestedControl && this.#policy.allowInput),
       audioEnabled: Boolean(request.audioEnabled),
+      micEnabled: Boolean(request.micEnabled && requestedControl && this.#policy.allowInput && this.#cachedMicSupported),
       transportMode: "e2ee",
       ceilingProfile: profile,
       currentMaxDimension: profile.maxDimension,
@@ -1581,6 +1904,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
       if (earlyCfg.udpPortDelta !== undefined) session.remoteUdpPortDelta = earlyCfg.udpPortDelta;
       if (earlyCfg.udpCandidates !== undefined) session.remoteUdpCandidates = earlyCfg.udpCandidates;
       if (earlyCfg.audioEnabled !== undefined) session.audioEnabled = earlyCfg.audioEnabled;
+      if (earlyCfg.micEnabled !== undefined) {
+        session.micEnabled = Boolean(earlyCfg.micEnabled && session.controlEnabled && this.#cachedMicSupported);
+      }
       if (earlyCfg.quality !== undefined) {
         session.quality = earlyCfg.quality;
         if (earlyCfg.maxDimension === undefined) session.explicitMaxDimension = undefined;
@@ -1615,6 +1941,13 @@ export class RemoteDesktopManager implements DesktopMcpController {
       }
       if (stageOutcome.state.mode === "stage" && stageOutcome.displayId) {
         session.displayId = stageOutcome.displayId;
+        if (!this.#cachedDisplays.some((d) => d.id === stageOutcome.displayId)) {
+          await this.#probeHelperSafe();
+          if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
+            await this.#stageController.handleSessionStopped(deviceId, session.sessionId).catch(() => {});
+            return;
+          }
+        }
       } else {
         session.stageMode = "desktop";
       }
@@ -1688,8 +2021,17 @@ export class RemoteDesktopManager implements DesktopMcpController {
             if (cleanPayload.type === "host.desktop.input") {
               const parsed = HostDesktopInputRequestSchema.safeParse(cleanPayload);
               if (!parsed.success) return;
-              if (!meta.requiresAck) {
-                const allMoves = parsed.data.events.every((ev) => ev.kind === "mouse" && ev.action === "move");
+              if (meta.requiresAck) {
+                if (
+                  session.lastUdpMoveSeq === undefined ||
+                  isNewerUint32Seq(meta.seq, session.lastUdpMoveSeq)
+                ) {
+                  session.lastUdpMoveSeq = meta.seq;
+                }
+              } else {
+                const allMoves = parsed.data.events.every(
+                  (ev) => (ev.kind === "mouse" || ev.kind === "touch") && ev.action === "move",
+                );
                 if (allMoves) {
                   if (
                     session.lastUdpMoveSeq !== undefined &&
@@ -1709,7 +2051,15 @@ export class RemoteDesktopManager implements DesktopMcpController {
               const parsed = HostDesktopStageTextCommitRequestSchema.safeParse(cleanPayload);
               if (!parsed.success) return;
               void this.#handleStageTextCommit(deviceId, parsed.data);
+            } else if (cleanPayload.type === "host.desktop.mic.frame") {
+              const parsed = HostDesktopMicFrameRequestSchema.safeParse(cleanPayload);
+              if (!parsed.success) return;
+              this.#handleMicFrame(deviceId, parsed.data);
             }
+          },
+          onMicAudioPacket: (rawOrba) => {
+            if (this.#sessions.get(deviceId) !== session) return;
+            this.#forwardClientMicPacket(session, rawOrba);
           },
           onFallback: (reason) => {
             if (this.#sessions.get(deviceId) !== session) return;
@@ -1867,6 +2217,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
 
     // Re-check allowInput after all awaits before committing controlEnabled.
     session.controlEnabled = Boolean(session.clientRequestedControl && this.#policy.allowInput);
+    if (!session.controlEnabled || !this.#cachedMicSupported) {
+      session.micEnabled = false;
+    }
 
     // Close any prior session owned by this device and any other device on a different displayId.
     const previous = this.#sessions.get(deviceId);
@@ -1891,6 +2244,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     for (const cfg of lateStartConfigs) {
       await this.#handleConfigure(deviceId, cfg);
     }
+    await this.#reconcileHelperMicState();
     if (session.udp?.isActive && session.transportMode !== "udp_p2p") {
       session.transportMode = "udp_p2p";
       void this.#reconfigureHelperForActiveSessions(true);
@@ -2014,6 +2368,11 @@ export class RemoteDesktopManager implements DesktopMcpController {
           this.#closeConflictingDisplaySessions(deviceId, session.displayId);
           requiresHelperUpdate = true;
           forceKeyframe = true;
+        } else if (
+          stageOutcome.state.mode === "stage" &&
+          (request.viewportPoints !== undefined || request.targetWindowId !== undefined)
+        ) {
+          forceKeyframe = true;
         } else if (stageOutcome.state.mode === "desktop" && wasStageActive) {
           const restoredDisplay = request.displayId
             ? (this.#pickDisplay(request.displayId)?.id ?? request.displayId)
@@ -2061,6 +2420,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       const nextControl = Boolean(session.clientRequestedControl && this.#policy.allowInput);
       if (session.controlEnabled && !nextControl) {
         this.#releaseHeldButtonsForSession(session);
+        session.micEnabled = false;
       }
       session.controlEnabled = nextControl;
     }
@@ -2068,6 +2428,19 @@ export class RemoteDesktopManager implements DesktopMcpController {
     if (request.audioEnabled !== undefined && request.audioEnabled !== session.audioEnabled) {
       session.audioEnabled = request.audioEnabled;
       audioChanged = true;
+    }
+    let micChanged = false;
+    if (request.micEnabled !== undefined) {
+      if (request.micEnabled && !this.#cachedMicSupported) {
+        await this.#probeHelperSafe();
+      }
+      const nextMic = Boolean(
+        request.micEnabled && session.controlEnabled && this.#policy.allowInput && this.#cachedMicSupported,
+      );
+      if (nextMic !== session.micEnabled) {
+        session.micEnabled = nextMic;
+        micChanged = true;
+      }
     }
     let udpCandidatesUpdated = false;
     if (request.udpNatKind !== undefined) {
@@ -2118,6 +2491,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
     if (requiresHelperUpdate || forceKeyframe || audioChanged) {
       await this.#reconfigureHelperForActiveSessions(forceKeyframe);
     }
+    if (micChanged || !session.controlEnabled) {
+      await this.#reconcileHelperMicState();
+    }
 
     this.#sendStateToDevice(deviceId, session, request.requestId, undefined, udpCandidatesUpdated);
     this.#emitStatusChange();
@@ -2132,13 +2508,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     this.#sessions.delete(deviceId);
     this.#releaseHeldButtonsForSession(session);
     session.udp?.close();
-    await this.#stageController.handleSessionStopped(deviceId, session.sessionId).catch(() => {});
-    this.#sendToDevice(deviceId, {
-      type: "host.desktop.ended",
-      protocolVersion: PROTOCOL_VERSION,
-      sessionId: session.sessionId,
-      reason: "stopped",
-    });
+    await this.#reconcileHelperMicState().catch(() => {});
     if (this.#sessions.size === 0) {
       if (this.#startingStreamCount === 0) {
         this.#resetStreamTracking();
@@ -2148,10 +2518,36 @@ export class RemoteDesktopManager implements DesktopMcpController {
         this.#appliedHelperConfig = undefined;
       }
       await this.#helper.stopStream().catch(() => {});
+      await this.#stageController.handleSessionStopped(deviceId, session.sessionId).catch(() => {});
+      this.#sendToDevice(deviceId, {
+        type: "host.desktop.ended",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: session.sessionId,
+        reason: "stopped",
+      });
     } else {
+      await this.#stageController.handleSessionStopped(deviceId, session.sessionId).catch(() => {});
+      this.#sendToDevice(deviceId, {
+        type: "host.desktop.ended",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: session.sessionId,
+        reason: "stopped",
+      });
       await this.#reconfigureHelperForActiveSessions(true);
     }
     this.#emitStatusChange();
+  }
+
+  #handleMicFrame(deviceId: string, request: HostDesktopMicFrameRequest): void {
+    const session = this.#sessions.get(deviceId);
+    if (!session || session.sessionId !== request.sessionId) return;
+    let raw: Buffer;
+    try {
+      raw = Buffer.from(request.dataBase64, "base64");
+    } catch {
+      return;
+    }
+    this.#forwardClientMicPacket(session, raw);
   }
 
   #handleFrameAck(deviceId: string, ack: HostDesktopFrameAck): void {
@@ -2367,8 +2763,15 @@ export class RemoteDesktopManager implements DesktopMcpController {
     const defaultDisplay = stageActive ? undefined : this.#pickDisplay(session.displayId);
     const enrichedEvents: DesktopHelperEnrichedInputEvent[] = request.events.map((event) => {
       if (event.kind === "touch") {
+        const pts = event.points ?? event.touches ?? [];
+        const inferredPointerType =
+          event.pointerType ??
+          (pts.some((p) => p.pointerType === "pen") ? "pen" : pts[0]?.pointerType);
         return {
           ...event,
+          points: pts,
+          touches: pts,
+          ...(inferredPointerType ? { pointerType: inferredPointerType } : {}),
           ...(stageDisplayId ? { displayId: stageDisplayId } : event.displayId ? {} : { displayId: session.displayId }),
         };
       }
@@ -3050,6 +3453,16 @@ export class RemoteDesktopManager implements DesktopMcpController {
 
   #handleHelperUnexpectedExit(reason: string): void {
     this.#stageController.handleHelperUnexpectedExit();
+    const shouldRecoverNotifications =
+      !this.#closed && this.#policy.forwardNotifications && this.#notificationDevices.size > 0;
+    this.#appliedHelperNotificationsEnabled = false;
+    if (shouldRecoverNotifications && this.#notificationRetryTimer === undefined) {
+      this.#notificationRetryTimer = setTimeout(() => {
+        this.#notificationRetryTimer = undefined;
+        void this.#reconcileHelperNotificationsState();
+      }, 1_500);
+      this.#notificationRetryTimer.unref?.();
+    }
     if (this.#sessions.size === 0) {
       this.#emitStatusChange();
       return;
@@ -3077,6 +3490,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
       this.#cachedDisplays = probed.displays;
       this.#cachedPermissions = probed.permissions;
       this.#cachedSupportedCodecs = probed.supportedCodecs.length > 0 ? probed.supportedCodecs : ["h264", "jpeg"];
+      this.#cachedMicSupported = Boolean(probed.capabilities?.includes("virtual_mic"));
+      this.#cachedMicDeviceName = probed.virtualMicDeviceName;
       this.#stageController.setHelperCapabilities(probed.capabilities);
       return undefined;
     } catch (err) {
@@ -3108,6 +3523,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
         enabled: this.#policy.enabled,
         allowInput: this.#policy.allowInput,
         mcpMode: this.#policy.mcpMode,
+        ...(this.#deviceSupportsNotifications(deviceId)
+          ? { forwardNotifications: this.#policy.forwardNotifications }
+          : {}),
       },
       permissions: { ...this.#cachedPermissions },
       displays: this.#cachedDisplays.slice(0, 16),
@@ -3125,7 +3543,12 @@ export class RemoteDesktopManager implements DesktopMcpController {
       } : {}),
       ...(includeUdpOffer && session?.udp ? { udpOffer: session.udp.offer } : {}),
       ...(this.#deviceSupportsStage(deviceId)
-        ? { stage: this.#stageController.getStageStateForSession(deviceId, session?.sessionId) }
+        ? {
+            stage: this.#stageController.getStageStateForSession(deviceId, session?.sessionId),
+            micSupported: this.#cachedMicSupported,
+            ...(this.#cachedMicDeviceName ? { micDeviceName: this.#cachedMicDeviceName } : {}),
+            ...(session ? { micEnabled: session.micEnabled } : {}),
+          }
         : {}),
       ...(error ? { error: error.slice(0, 512) } : {}),
     };

@@ -7,9 +7,21 @@ import UIKit
 /// ADR-0139 capability token advertising lightweight, event-driven Orbis Stage Core support.
 let hostDesktopStageFeature = "host.desktop.stage.v1"
 
+/// Desktop OS notification capture & E2EE push capability token.
+let hostDesktopNotificationsFeature = "host.desktop.notifications.v1"
+
 func readyAdmitsDesktopStage(_ ready: [String: Any]) -> Bool {
     (ready["hostFeatures"] as? [String] ?? []).contains(hostDesktopStageFeature) &&
         (ready["deviceFeatures"] as? [String] ?? []).contains(hostDesktopStageFeature)
+}
+
+func readyAdmitsDesktopNotifications(_ ready: [String: Any]) -> Bool {
+    let hostFeatures = ready["hostFeatures"] as? [String] ?? []
+    let deviceFeatures = ready["deviceFeatures"] as? [String] ?? []
+    return hostFeatures.contains(hostRemoteDesktopFeature) &&
+        deviceFeatures.contains(hostRemoteDesktopFeature) &&
+        hostFeatures.contains(hostDesktopNotificationsFeature) &&
+        deviceFeatures.contains(hostDesktopNotificationsFeature)
 }
 
 // MARK: - Stage Core Protocol Types
@@ -889,6 +901,148 @@ func stageStableStringHash(_ value: String) -> UInt64 {
         hash &*= 1_099_511_628_211
     }
     return hash
+}
+
+// MARK: - Polar Radial Shortcut Fan on [⌨] (Hold & Slide Gesture)
+
+let stageRadialDeadZonePt: CGFloat = 32
+let stageRadialInnerMaxPt: CGFloat = 124
+let stageRadialOuterMaxPt: CGFloat = 166
+let stageRadialOuterConeHalfDeg: CGFloat = 35
+
+enum StageRadialFanAction: String, Equatable, Sendable, CaseIterable {
+    case undo
+    case copySync
+    case paste
+    case pasteFromPhone
+    case rightClick
+    case middleClick
+}
+
+struct StageRadialSectorSpec: Equatable, Sendable {
+    let action: StageRadialFanAction
+    let startDeg: CGFloat
+    let sweepDeg: CGFloat
+    let innerRadiusPt: CGFloat
+    let outerRadiusPt: CGFloat
+
+    var midDeg: CGFloat { startDeg + sweepDeg * 0.5 }
+}
+
+struct StageRadialFanHit: Equatable, Sendable {
+    let action: StageRadialFanAction?
+    let inDeadZone: Bool
+    let distancePt: CGFloat
+    let angleDeg: CGFloat
+}
+
+func stageRadialInnerSectors(isLandscape: Bool) -> [StageRadialSectorSpec] {
+    let r0 = stageRadialDeadZonePt
+    let r1 = stageRadialInnerMaxPt
+    if !isLandscape {
+        return [
+            StageRadialSectorSpec(action: .undo, startDeg: -165, sweepDeg: 30, innerRadiusPt: r0, outerRadiusPt: r1),
+            StageRadialSectorSpec(action: .copySync, startDeg: -135, sweepDeg: 30, innerRadiusPt: r0, outerRadiusPt: r1),
+            StageRadialSectorSpec(action: .paste, startDeg: -105, sweepDeg: 30, innerRadiusPt: r0, outerRadiusPt: r1),
+            StageRadialSectorSpec(action: .rightClick, startDeg: -75, sweepDeg: 30, innerRadiusPt: r0, outerRadiusPt: r1),
+            StageRadialSectorSpec(action: .middleClick, startDeg: -45, sweepDeg: 30, innerRadiusPt: r0, outerRadiusPt: r1),
+        ]
+    }
+    return [
+        StageRadialSectorSpec(action: .undo, startDeg: 225, sweepDeg: 30, innerRadiusPt: r0, outerRadiusPt: r1),
+        StageRadialSectorSpec(action: .copySync, startDeg: 195, sweepDeg: 30, innerRadiusPt: r0, outerRadiusPt: r1),
+        StageRadialSectorSpec(action: .paste, startDeg: 165, sweepDeg: 30, innerRadiusPt: r0, outerRadiusPt: r1),
+        StageRadialSectorSpec(action: .rightClick, startDeg: 135, sweepDeg: 30, innerRadiusPt: r0, outerRadiusPt: r1),
+        StageRadialSectorSpec(action: .middleClick, startDeg: 105, sweepDeg: 30, innerRadiusPt: r0, outerRadiusPt: r1),
+    ]
+}
+
+func stageRadialOuterPasteSector(isLandscape: Bool) -> StageRadialSectorSpec {
+    let r0 = stageRadialInnerMaxPt + 3
+    let r1 = stageRadialOuterMaxPt
+    let start: CGFloat = isLandscape ? 145 : -125
+    return StageRadialSectorSpec(
+        action: .pasteFromPhone,
+        startDeg: start,
+        sweepDeg: 70,
+        innerRadiusPt: r0,
+        outerRadiusPt: r1
+    )
+}
+
+private func normalizeStageSignedDeg(_ deg: CGFloat) -> CGFloat {
+    var d = deg.truncatingRemainder(dividingBy: 360)
+    if d > 180 { d -= 360 }
+    if d < -180 { d += 360 }
+    return d
+}
+
+func resolveStageRadialFanHit(
+    dxPt: CGFloat,
+    dyPt: CGFloat,
+    isLandscape: Bool
+) -> StageRadialFanHit {
+    guard dxPt.isFinite, dyPt.isFinite else {
+        return StageRadialFanHit(action: nil, inDeadZone: true, distancePt: 0, angleDeg: 0)
+    }
+    let dist = hypot(dxPt, dyPt)
+    let rawDeg = CGFloat(atan2(Double(dyPt), Double(dxPt)) * 180.0 / Double.pi)
+    if dist < stageRadialDeadZonePt {
+        return StageRadialFanHit(action: nil, inDeadZone: true, distancePt: dist, angleDeg: rawDeg)
+    }
+    let slotOffsetDeg: CGFloat = isLandscape
+        ? normalizeStageSignedDeg(180 - rawDeg)
+        : normalizeStageSignedDeg(rawDeg + 90)
+    if abs(slotOffsetDeg) > 83 {
+        return StageRadialFanHit(action: nil, inDeadZone: false, distancePt: dist, angleDeg: rawDeg)
+    }
+    if dist >= stageRadialInnerMaxPt && abs(slotOffsetDeg) <= stageRadialOuterConeHalfDeg {
+        return StageRadialFanHit(
+            action: .pasteFromPhone,
+            inDeadZone: false,
+            distancePt: dist,
+            angleDeg: rawDeg
+        )
+    }
+    let clamped = min(74.99, max(-74.99, slotOffsetDeg))
+    let idx = min(4, max(0, Int((clamped + 75) / 30)))
+    let action: StageRadialFanAction
+    switch idx {
+    case 0: action = .undo
+    case 1: action = .copySync
+    case 2: action = .paste
+    case 3: action = .rightClick
+    default: action = .middleClick
+    }
+    return StageRadialFanHit(action: action, inDeadZone: false, distancePt: dist, angleDeg: rawDeg)
+}
+
+func clampStageRadialFanCenter(
+    anchor: CGPoint,
+    viewportSize: CGSize,
+    isLandscape: Bool
+) -> CGPoint {
+    guard viewportSize.width > 0, viewportSize.height > 0 else {
+        return anchor
+    }
+    if !isLandscape {
+        let minX = min(viewportSize.width * 0.5, 136)
+        let maxX = max(viewportSize.width * 0.5, viewportSize.width - 136)
+        let minY = min(viewportSize.height * 0.5, 184)
+        let maxY = max(viewportSize.height * 0.5, viewportSize.height - 40)
+        return CGPoint(
+            x: min(maxX, max(minX, anchor.x)),
+            y: min(maxY, max(minY, anchor.y))
+        )
+    }
+    let minX = min(viewportSize.width * 0.5, 184)
+    let maxX = max(viewportSize.width * 0.5, viewportSize.width - 40)
+    let minY = min(viewportSize.height * 0.5, 136)
+    let maxY = max(viewportSize.height * 0.5, viewportSize.height - 136)
+    return CGPoint(
+        x: min(maxX, max(minX, anchor.x)),
+        y: min(maxY, max(minY, anchor.y))
+    )
 }
 
 // MARK: - Decoded Icon & Thumbnail Cache (UIKit)

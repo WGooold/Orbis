@@ -219,8 +219,8 @@ struct ProcessAudioInternal {
 };
 
 ProcessAudioInternal& procAudState() {
-    static ProcessAudioInternal s;
-    return s;
+    static auto* s = new ProcessAudioInternal();
+    return *s;
 }
 
 void stopActiveWorkerSync() {

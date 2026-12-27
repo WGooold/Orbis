@@ -62,7 +62,9 @@ export type DesktopHelperCommandName =
   | "stage.window.action"
   | "stage.text.commit"
   | "stage.menu.list"
-  | "stage.menu.invoke";
+  | "stage.menu.invoke"
+  | "mic.configure"
+  | "notifications.configure";
 
 export interface DesktopHelperWindowBounds {
   x: number;
@@ -102,6 +104,39 @@ export interface DesktopHelperProbeResult {
   lastPhysicalInputAgeMs?: number;
   frontmostWindow?: DesktopHelperWindowInfo;
   capabilities?: string[];
+  virtualMicDeviceName?: string;
+}
+
+export interface DesktopHelperMicConfigureParams {
+  enabled: boolean;
+}
+
+export interface DesktopHelperMicConfigureResult {
+  ok: boolean;
+  active: boolean;
+  deviceName?: string;
+  error?: string;
+}
+
+export interface DesktopHelperNotificationsConfigureParams {
+  enabled: boolean;
+}
+
+export interface DesktopHelperNotificationsConfigureResult {
+  ok: boolean;
+  active: boolean;
+  error?: string;
+}
+
+export interface DesktopHelperNotificationEvent {
+  notificationId: string;
+  appName?: string;
+  bundleId?: string;
+  appId?: string;
+  title: string;
+  subtitle?: string;
+  body?: string;
+  createdAt: number;
 }
 
 export interface DesktopHelperScreenshotRegion {
@@ -343,8 +378,10 @@ export interface DesktopHelperClipboardResult {
   pasted?: boolean;
 }
 
+export type DesktopHelperStageEventKind = HostDesktopStageEventKind | "recalled_to_desktop";
+
 export interface DesktopHelperStageEvent {
-  eventKind: HostDesktopStageEventKind;
+  eventKind: DesktopHelperStageEventKind;
   windowId?: string;
   pid?: number;
   appName?: string;
@@ -360,6 +397,7 @@ export interface DesktopHelperStageEvent {
   focused?: boolean;
   caretNormRect?: RemoteDesktopStageNormRect;
   privacyCoverActive?: boolean;
+  restoredWindowIds?: string[];
 }
 
 export interface DesktopHelperStageConfigureParams {
@@ -393,12 +431,14 @@ export interface DesktopHelperStageConfigureResult {
   originalFrame?: RemoteDesktopStageRect;
   wasMinimized?: boolean;
   wasFullScreen?: boolean;
+  restoredWindowIds?: string[];
   error?: string;
 }
 
 export interface DesktopHelperStageLauncherListParams {
   query?: string;
   includeThumbnails?: boolean;
+  includeApps?: boolean;
   knownIconAppIds?: string[];
 }
 
@@ -444,6 +484,7 @@ export interface DesktopHelperStageWindowActionResult {
   originalFrame?: RemoteDesktopStageRect;
   wasMinimized?: boolean;
   wasFullScreen?: boolean;
+  restoredWindowIds?: string[];
   error?: string;
 }
 
@@ -489,6 +530,7 @@ export interface DesktopHelperCallbacks {
   onAudio?: (rawOrbaPacket: Uint8Array, decoded: RemoteDesktopAudioPacket) => void;
   onCursor?: (cursor: RemoteDesktopCursorState) => void;
   onStageEvent?: (event: DesktopHelperStageEvent) => void;
+  onDesktopNotification?: (event: DesktopHelperNotificationEvent) => void;
   onUnexpectedExit?: (reason: string) => void;
 }
 
@@ -512,6 +554,11 @@ export interface DesktopHelperDriver {
   stageTextCommit?(params: DesktopHelperStageTextCommitParams): Promise<DesktopHelperStageTextCommitResult>;
   stageMenuList?(params?: DesktopHelperStageMenuListParams): Promise<DesktopHelperStageMenuListResult>;
   stageMenuInvoke?(params: DesktopHelperStageMenuInvokeParams): Promise<DesktopHelperStageMenuInvokeResult>;
+  configureMic?(params: DesktopHelperMicConfigureParams): Promise<DesktopHelperMicConfigureResult>;
+  sendMicAudioFast?(rawOrbaPacket: Uint8Array): boolean;
+  configureNotifications?(
+    params: DesktopHelperNotificationsConfigureParams,
+  ): Promise<DesktopHelperNotificationsConfigureResult>;
   setCallbacks(callbacks: DesktopHelperCallbacks): void;
   stop(): Promise<void>;
 }
@@ -566,55 +613,105 @@ export interface ParsedDesktopHelperPacket {
  * Streaming parser for 8-byte `"ORH"` length-prefixed packets from `orbis-desktop-helper` stdout.
  */
 export class DesktopHelperPacketParser {
-  #buffer: Buffer = Buffer.alloc(0);
+  #chunks: Buffer[] = [];
+  #bufferedBytes = 0;
+
+  #peekHeader(outHeader: Buffer): void {
+    let copied = 0;
+    for (const chunk of this.#chunks) {
+      const take = Math.min(DESKTOP_HELPER_HEADER_BYTES - copied, chunk.length);
+      chunk.copy(outHeader, copied, 0, take);
+      copied += take;
+      if (copied >= DESKTOP_HELPER_HEADER_BYTES) break;
+    }
+  }
+
+  #validateHeader(buf: Buffer, offset: number): { kind: DesktopHelperPacketKind; payloadLength: number } {
+    if (
+      buf[offset] !== DESKTOP_HELPER_MAGIC[0] ||
+      buf[offset + 1] !== DESKTOP_HELPER_MAGIC[1] ||
+      buf[offset + 2] !== DESKTOP_HELPER_MAGIC[2]
+    ) {
+      this.reset();
+      throw new Error("Invalid ORH packet magic from orbis-desktop-helper");
+    }
+    const kind = buf[offset + 3];
+    if (
+      kind !== DESKTOP_HELPER_PACKET_JSON &&
+      kind !== DESKTOP_HELPER_PACKET_FRAME &&
+      kind !== DESKTOP_HELPER_PACKET_AUDIO
+    ) {
+      this.reset();
+      throw new Error(`Invalid ORH packet kind from orbis-desktop-helper: ${String(kind)}`);
+    }
+    const payloadLength = buf.readUInt32BE(offset + 4);
+    if (payloadLength > DESKTOP_HELPER_MAX_PACKET_BYTES) {
+      this.reset();
+      throw new Error(`Oversized ORH packet from orbis-desktop-helper: ${payloadLength} bytes`);
+    }
+    return { kind, payloadLength };
+  }
 
   push(chunk: Uint8Array): ParsedDesktopHelperPacket[] {
     if (chunk.byteLength === 0) return [];
     const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-    this.#buffer = this.#buffer.length === 0 ? incoming : Buffer.concat([this.#buffer, incoming]);
+    this.#chunks.push(incoming);
+    this.#bufferedBytes += incoming.length;
 
+    if (this.#bufferedBytes < DESKTOP_HELPER_HEADER_BYTES) {
+      return [];
+    }
+
+    // Fast wait: when a large multi-chunk video frame is still streaming in over the 64 KiB pipe,
+    // validate its 8-byte header once without O(N^2) Buffer.concat reallocations on every read chunk.
+    if (this.#chunks.length > 1) {
+      const first = this.#chunks[0]!;
+      let payloadLength: number;
+      if (first.length >= DESKTOP_HELPER_HEADER_BYTES) {
+        payloadLength = this.#validateHeader(first, 0).payloadLength;
+      } else {
+        const headerScratch = Buffer.allocUnsafe(DESKTOP_HELPER_HEADER_BYTES);
+        this.#peekHeader(headerScratch);
+        payloadLength = this.#validateHeader(headerScratch, 0).payloadLength;
+      }
+      if (this.#bufferedBytes < DESKTOP_HELPER_HEADER_BYTES + payloadLength) {
+        return [];
+      }
+      this.#chunks = [Buffer.concat(this.#chunks, this.#bufferedBytes)];
+    }
+
+    const work = this.#chunks[0]!;
     const packets: ParsedDesktopHelperPacket[] = [];
     let offset = 0;
-    while (this.#buffer.length - offset >= DESKTOP_HELPER_HEADER_BYTES) {
-      if (
-        this.#buffer[offset] !== DESKTOP_HELPER_MAGIC[0] ||
-        this.#buffer[offset + 1] !== DESKTOP_HELPER_MAGIC[1] ||
-        this.#buffer[offset + 2] !== DESKTOP_HELPER_MAGIC[2]
-      ) {
-        throw new Error("Invalid ORH packet magic from orbis-desktop-helper");
-      }
-      const kind = this.#buffer[offset + 3];
-      if (
-        kind !== DESKTOP_HELPER_PACKET_JSON &&
-        kind !== DESKTOP_HELPER_PACKET_FRAME &&
-        kind !== DESKTOP_HELPER_PACKET_AUDIO
-      ) {
-        throw new Error(`Invalid ORH packet kind from orbis-desktop-helper: ${String(kind)}`);
-      }
-      const payloadLength = this.#buffer.readUInt32BE(offset + 4);
-      if (payloadLength > DESKTOP_HELPER_MAX_PACKET_BYTES) {
-        throw new Error(`Oversized ORH packet from orbis-desktop-helper: ${payloadLength} bytes`);
-      }
+    while (work.length - offset >= DESKTOP_HELPER_HEADER_BYTES) {
+      const { kind, payloadLength } = this.#validateHeader(work, offset);
       const totalPacketLength = DESKTOP_HELPER_HEADER_BYTES + payloadLength;
-      if (this.#buffer.length - offset < totalPacketLength) {
+      if (work.length - offset < totalPacketLength) {
         break;
       }
       const payloadStart = offset + DESKTOP_HELPER_HEADER_BYTES;
-      const payload = Buffer.from(this.#buffer.subarray(payloadStart, payloadStart + payloadLength));
+      const payload = Buffer.from(work.subarray(payloadStart, payloadStart + payloadLength));
       packets.push({ kind, payload });
       offset += totalPacketLength;
     }
 
     if (offset > 0) {
-      this.#buffer = offset === this.#buffer.length
-        ? Buffer.alloc(0)
-        : Buffer.from(this.#buffer.subarray(offset));
+      if (offset === work.length) {
+        this.#chunks = [];
+        this.#bufferedBytes = 0;
+      } else {
+        // Copy trailing partial packet so a tiny header remainder never pins a large IDR ArrayBuffer while idle.
+        const remainder = Buffer.from(work.subarray(offset));
+        this.#chunks = [remainder];
+        this.#bufferedBytes = remainder.length;
+      }
     }
     return packets;
   }
 
   reset(): void {
-    this.#buffer = Buffer.alloc(0);
+    this.#chunks = [];
+    this.#bufferedBytes = 0;
   }
 }
 
@@ -847,9 +944,24 @@ function parseStageNormRect(raw: unknown): RemoteDesktopStageNormRect | undefine
   return parsed.success ? parsed.data : undefined;
 }
 
+function parseStageRestoredWindowIds(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const ids = raw
+    .map(parseStageWindowId)
+    .filter((id): id is string => id !== undefined)
+    .slice(0, 64);
+  return ids.length > 0 ? ids : undefined;
+}
+
 function parseStageEvent(raw: Record<string, unknown>): DesktopHelperStageEvent | undefined {
-  const kindParsed = HostDesktopStageEventKindSchema.safeParse(raw.eventKind);
-  if (!kindParsed.success) return undefined;
+  let eventKind: DesktopHelperStageEventKind;
+  if (raw.eventKind === "recalled_to_desktop") {
+    eventKind = "recalled_to_desktop";
+  } else {
+    const kindParsed = HostDesktopStageEventKindSchema.safeParse(raw.eventKind);
+    if (!kindParsed.success) return undefined;
+    eventKind = kindParsed.data;
+  }
   const windowId = parseStageWindowId(raw.windowId);
   const pid = parseStagePid(raw.pid);
   const appName = typeof raw.appName === "string" ? raw.appName.slice(0, 256) : undefined;
@@ -872,8 +984,9 @@ function parseStageEvent(raw: Record<string, unknown>): DesktopHelperStageEvent 
   const focused = typeof raw.focused === "boolean" ? raw.focused : undefined;
   const caretNormRect = parseStageNormRect(raw.caretNormRect);
   const privacyCoverActive = typeof raw.privacyCoverActive === "boolean" ? raw.privacyCoverActive : undefined;
+  const restoredWindowIds = parseStageRestoredWindowIds(raw.restoredWindowIds);
   return {
-    eventKind: kindParsed.data,
+    eventKind,
     ...(windowId !== undefined ? { windowId } : {}),
     ...(pid !== undefined ? { pid } : {}),
     ...(appName !== undefined ? { appName } : {}),
@@ -889,6 +1002,7 @@ function parseStageEvent(raw: Record<string, unknown>): DesktopHelperStageEvent 
     ...(focused !== undefined ? { focused } : {}),
     ...(caretNormRect !== undefined ? { caretNormRect } : {}),
     ...(privacyCoverActive !== undefined ? { privacyCoverActive } : {}),
+    ...(restoredWindowIds !== undefined ? { restoredWindowIds } : {}),
   };
 }
 
@@ -978,6 +1092,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
   #nextRpcId = 1;
   #inFlightRpcCount = 0;
   #streamActive = false;
+  #notificationsActive = false;
   #idleTimer: ReturnType<typeof setTimeout> | undefined;
   #stoppingPromise: Promise<void> | undefined;
   #stderrTail = "";
@@ -1022,6 +1137,10 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
     const frontmostWindow = isRecord(obj.frontmostWindow)
       ? parseHelperWindowInfo(obj.frontmostWindow)
       : undefined;
+    const virtualMicDeviceName =
+      typeof obj.virtualMicDeviceName === "string" && obj.virtualMicDeviceName.trim().length > 0
+        ? obj.virtualMicDeviceName.trim().slice(0, 256)
+        : undefined;
     return {
       displays,
       permissions,
@@ -1032,6 +1151,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
         : {}),
       ...(frontmostWindow ? { frontmostWindow } : {}),
       ...(capabilities && capabilities.length > 0 ? { capabilities } : {}),
+      ...(virtualMicDeviceName ? { virtualMicDeviceName } : {}),
     };
   }
 
@@ -1217,6 +1337,101 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
     }
   }
 
+  async configureMic(params: DesktopHelperMicConfigureParams): Promise<DesktopHelperMicConfigureResult> {
+    const raw = await this.#call("mic.configure", {
+      enabled: Boolean(params.enabled),
+    });
+    const obj = isRecord(raw) ? raw : {};
+    const deviceName =
+      typeof obj.deviceName === "string" && obj.deviceName.trim().length > 0
+        ? obj.deviceName.trim().slice(0, 256)
+        : undefined;
+    const error =
+      typeof obj.error === "string" && obj.error.trim().length > 0
+        ? obj.error.trim().slice(0, 512)
+        : undefined;
+    return {
+      ok: obj.ok !== false,
+      active: obj.active === true,
+      ...(deviceName ? { deviceName } : {}),
+      ...(error ? { error } : {}),
+    };
+  }
+
+  sendMicAudioFast(rawOrbaPacket: Uint8Array): boolean {
+    if (
+      this.#stoppingPromise !== undefined ||
+      !this.#child?.stdin ||
+      this.#child.stdin.destroyed ||
+      this.#child.stdin.writableLength >= 256 * 1024
+    ) {
+      return false;
+    }
+    this.#clearIdleTimer();
+    const b64 = Buffer.from(
+      rawOrbaPacket.buffer,
+      rawOrbaPacket.byteOffset,
+      rawOrbaPacket.byteLength,
+    ).toString("base64");
+    try {
+      this.#child.stdin.write(`{"cmd":"mic.audio","params":{"dataBase64":"${b64}"}}\n`, "utf8");
+      this.#refreshIdleTimer();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async configureNotifications(
+    params: DesktopHelperNotificationsConfigureParams,
+  ): Promise<DesktopHelperNotificationsConfigureResult> {
+    const wantEnabled = Boolean(params.enabled);
+    if (!wantEnabled) {
+      this.#notificationsActive = false;
+      if (!this.#child || this.#stoppingPromise !== undefined) {
+        this.#refreshIdleTimer();
+        return { ok: true, active: false };
+      }
+      try {
+        await this.#call("notifications.configure", { enabled: false });
+      } catch {
+        // Ignore teardown RPC failure if helper already exited.
+      } finally {
+        this.#notificationsActive = false;
+        this.#refreshIdleTimer();
+      }
+      return { ok: true, active: false };
+    }
+
+    this.#notificationsActive = true;
+    this.#clearIdleTimer();
+    let raw: unknown;
+    try {
+      raw = await this.#call("notifications.configure", { enabled: true });
+    } catch (err) {
+      this.#notificationsActive = false;
+      this.#refreshIdleTimer();
+      throw err;
+    }
+    const obj = isRecord(raw) ? raw : {};
+    const active = obj.active === true && obj.ok !== false;
+    this.#notificationsActive = active;
+    if (active) {
+      this.#clearIdleTimer();
+    } else {
+      this.#refreshIdleTimer();
+    }
+    const error =
+      typeof obj.error === "string" && obj.error.trim().length > 0
+        ? obj.error.trim().slice(0, 512)
+        : undefined;
+    return {
+      ok: obj.ok !== false,
+      active,
+      ...(error ? { error } : {}),
+    };
+  }
+
   async clipboard(params: DesktopHelperClipboardParams): Promise<DesktopHelperClipboardResult> {
     const raw = await this.#call("clipboard", {
       action: params.action,
@@ -1330,15 +1545,19 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
   }
 
   async stageConfigure(params: DesktopHelperStageConfigureParams): Promise<DesktopHelperStageConfigureResult> {
-    const raw = await this.#call("stage.configure", {
-      stageMode: params.stageMode,
-      ...(params.viewportPoints !== undefined ? { viewportPoints: params.viewportPoints } : {}),
-      ...(params.targetWindowId !== undefined ? { targetWindowId: params.targetWindowId } : {}),
-      ...(params.targetPid !== undefined ? { pid: params.targetPid, targetPid: params.targetPid } : {}),
-      ...(params.displayId !== undefined ? { displayId: params.displayId } : {}),
-      ...(params.privacyCover !== undefined ? { privacyCover: params.privacyCover } : {}),
-      ...(params.targetFps !== undefined ? { targetFps: params.targetFps } : {}),
-    });
+    const raw = await this.#call(
+      "stage.configure",
+      {
+        stageMode: params.stageMode,
+        ...(params.viewportPoints !== undefined ? { viewportPoints: params.viewportPoints } : {}),
+        ...(params.targetWindowId !== undefined ? { targetWindowId: params.targetWindowId } : {}),
+        ...(params.targetPid !== undefined ? { pid: params.targetPid, targetPid: params.targetPid } : {}),
+        ...(params.displayId !== undefined ? { displayId: params.displayId } : {}),
+        ...(params.privacyCover !== undefined ? { privacyCover: params.privacyCover } : {}),
+        ...(params.targetFps !== undefined ? { targetFps: params.targetFps } : {}),
+      },
+      Math.max(this.#rpcTimeoutMs, 25_000),
+    );
     const obj = isRecord(raw) ? raw : {};
     const mode: RemoteDesktopStageMode =
       obj.mode === "stage" || obj.stageMode === "stage"
@@ -1379,6 +1598,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
     const displayId = typeof obj.displayId === "string" && obj.displayId.length > 0 ? obj.displayId : undefined;
     const shownArea = parseStageRect(obj.shownArea);
     const originalFrame = parseStageRect(obj.originalFrame);
+    const restoredWindowIds = parseStageRestoredWindowIds(obj.restoredWindowIds);
     return {
       ok: obj.ok !== false,
       mode,
@@ -1400,6 +1620,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       ...(originalFrame !== undefined ? { originalFrame } : {}),
       ...(typeof obj.wasMinimized === "boolean" ? { wasMinimized: obj.wasMinimized } : {}),
       ...(typeof obj.wasFullScreen === "boolean" ? { wasFullScreen: obj.wasFullScreen } : {}),
+      ...(restoredWindowIds !== undefined ? { restoredWindowIds } : {}),
       ...(typeof obj.error === "string" && obj.error.length > 0 ? { error: obj.error.slice(0, 512) } : {}),
     };
   }
@@ -1408,6 +1629,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
     const raw = await this.#call("stage.launcher.list", {
       ...(params.query !== undefined ? { query: params.query } : {}),
       ...(params.includeThumbnails !== undefined ? { includeThumbnails: params.includeThumbnails } : {}),
+      ...(params.includeApps !== undefined ? { includeApps: params.includeApps } : {}),
       ...(params.knownIconAppIds !== undefined ? { knownIconAppIds: params.knownIconAppIds } : {}),
     });
     const obj = isRecord(raw) ? raw : {};
@@ -1487,6 +1709,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
     const nativeTouch = typeof obj.nativeTouch === "boolean" ? obj.nativeTouch : undefined;
     const shownArea = parseStageRect(obj.shownArea);
     const originalFrame = parseStageRect(obj.originalFrame);
+    const restoredWindowIds = parseStageRestoredWindowIds(obj.restoredWindowIds);
     return {
       ok: obj.ok !== false,
       action: params.action,
@@ -1507,6 +1730,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       ...(originalFrame !== undefined ? { originalFrame } : {}),
       ...(typeof obj.wasMinimized === "boolean" ? { wasMinimized: obj.wasMinimized } : {}),
       ...(typeof obj.wasFullScreen === "boolean" ? { wasFullScreen: obj.wasFullScreen } : {}),
+      ...(restoredWindowIds !== undefined ? { restoredWindowIds } : {}),
       ...(typeof obj.error === "string" && obj.error.length > 0 ? { error: obj.error.slice(0, 512) } : {}),
     };
   }
@@ -1573,6 +1797,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
   async stop(): Promise<void> {
     this.#clearIdleTimer();
     this.#streamActive = false;
+    this.#notificationsActive = false;
     if (this.#stoppingPromise) return this.#stoppingPromise;
     const child = this.#child;
     if (!child) return;
@@ -1751,21 +1976,89 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       if (stageEvent) {
         this.#callbacks.onStageEvent?.(stageEvent);
       }
+      return;
+    }
+
+    if (parsed.event === "desktop.notification") {
+      const notificationId =
+        typeof parsed.notificationId === "string" ? parsed.notificationId.trim().slice(0, 256) : "";
+      const title = typeof parsed.title === "string" ? parsed.title.trim().slice(0, 512) : "";
+      if (!notificationId || !title) return;
+      const appName =
+        typeof parsed.appName === "string" && parsed.appName.trim().length > 0
+          ? parsed.appName.trim().slice(0, 256)
+          : undefined;
+      const bundleId =
+        typeof parsed.bundleId === "string" && parsed.bundleId.trim().length > 0
+          ? parsed.bundleId.trim().slice(0, 256)
+          : undefined;
+      const appId =
+        typeof parsed.appId === "string" && parsed.appId.trim().length > 0
+          ? parsed.appId.trim().slice(0, 256)
+          : undefined;
+      const subtitle =
+        typeof parsed.subtitle === "string" && parsed.subtitle.trim().length > 0
+          ? parsed.subtitle.trim().slice(0, 512)
+          : undefined;
+      const body =
+        typeof parsed.body === "string" && parsed.body.trim().length > 0
+          ? parsed.body.trim().slice(0, 2048)
+          : undefined;
+      const createdAt =
+        typeof parsed.createdAt === "number" && Number.isFinite(parsed.createdAt) && parsed.createdAt >= 0
+          ? Math.round(parsed.createdAt)
+          : Date.now();
+      this.#callbacks.onDesktopNotification?.({
+        notificationId,
+        ...(appName ? { appName } : {}),
+        ...(bundleId ? { bundleId } : {}),
+        ...(appId ? { appId } : {}),
+        title,
+        ...(subtitle ? { subtitle } : {}),
+        ...(body ? { body } : {}),
+        createdAt,
+      });
     }
   }
 
-  #handleUnexpectedClose(child: SpawnedHelperProcess, reason: string): void {
+  #handleUnexpectedClose(child: SpawnedHelperProcess, reason: string, forceNotifyExit = false): void {
     if (this.#child !== child) return;
     this.#child = undefined;
     this.#clearIdleTimer();
     this.#parser.reset();
     const wasStreaming = this.#streamActive;
+    const wasWatchingNotifications = this.#notificationsActive;
     const hadPending = this.#pending.size > 0;
     this.#streamActive = false;
+    this.#notificationsActive = false;
     this.#rejectAllPending(new Error(reason));
-    if (wasStreaming || hadPending) {
+    if (wasStreaming || wasWatchingNotifications || hadPending || forceNotifyExit) {
       this.#callbacks.onUnexpectedExit?.(reason);
     }
+  }
+
+  #handleRpcTimeout(child: SpawnedHelperProcess, reason: string): void {
+    if (this.#child !== child) return;
+    this.#options.log?.(`${reason}; terminating unresponsive helper process`);
+    this.#handleUnexpectedClose(child, reason, true);
+    try {
+      child.stdin?.end();
+    } catch {
+      // ignore closed pipe
+    }
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      return;
+    }
+    const killTimer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }, 400);
+    killTimer.unref?.();
   }
 
   #rejectAllPending(error: Error): void {
@@ -1793,8 +2086,10 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
 
       return await new Promise<unknown>((resolveRpc, rejectRpc) => {
         const timer = setTimeout(() => {
+          const timeoutMessage = `orbis-desktop-helper command '${cmd}' timed out after ${timeoutMs}ms`;
           this.#pending.delete(id);
-          rejectRpc(new Error(`orbis-desktop-helper command '${cmd}' timed out after ${timeoutMs}ms`));
+          rejectRpc(new Error(timeoutMessage));
+          this.#handleRpcTimeout(child, timeoutMessage);
         }, timeoutMs);
         timer.unref?.();
 
@@ -1825,10 +2120,10 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
 
   #refreshIdleTimer(): void {
     this.#clearIdleTimer();
-    if (!this.#child || this.#streamActive || this.#inFlightRpcCount > 0) return;
+    if (!this.#child || this.#streamActive || this.#notificationsActive || this.#inFlightRpcCount > 0) return;
     this.#idleTimer = setTimeout(() => {
       this.#idleTimer = undefined;
-      if (!this.#streamActive && this.#inFlightRpcCount === 0) {
+      if (!this.#streamActive && !this.#notificationsActive && this.#inFlightRpcCount === 0) {
         void this.stop();
       }
     }, this.#idleTimeoutMs);

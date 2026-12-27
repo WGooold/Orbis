@@ -35,6 +35,7 @@
 #include <mferror.h>
 #include <strmif.h>
 #include <wtsapi32.h>
+#include <dwmapi.h>
 #include <shellscalingapi.h>
 #include <shlobj.h>
 #include <mmsystem.h>
@@ -49,6 +50,8 @@
 #define PSAPI_VERSION 2
 #endif
 #include <psapi.h>
+#include <setupapi.h>
+#include <newdev.h>
 
 #ifndef PIPE_REJECT_REMOTE_CLIENTS
 #define PIPE_REJECT_REMOTE_CLIENTS 0x00000008
@@ -81,6 +84,7 @@ using std::min;
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <future>
 #include <iomanip>
 #include <map>
 #include <memory>
@@ -212,6 +216,35 @@ std::string base64Encode(const uint8_t* data, size_t len) {
         out.push_back(kTable[(triple >> 12) & 0x3F]);
         out.push_back((i + 1 < len) ? kTable[(triple >> 6) & 0x3F] : '=');
         out.push_back((i + 2 < len) ? kTable[triple & 0x3F] : '=');
+    }
+    return out;
+}
+
+std::vector<uint8_t> base64Decode(const std::string& b64) {
+    static constexpr int8_t kDec[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,62,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,63,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    };
+    std::vector<uint8_t> out;
+    out.reserve((b64.size() * 3) / 4);
+    uint32_t val = 0;
+    int valb = -8;
+    for (unsigned char c : b64) {
+        const int8_t d = kDec[c];
+        if (d == -1) continue;
+        if (d == -2) break;
+        val = (val << 6) | static_cast<uint32_t>(d);
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back(static_cast<uint8_t>((val >> valb) & 0xFF));
+            valb -= 8;
+        }
     }
     return out;
 }
@@ -1881,6 +1914,47 @@ public:
         return true;
     }
 
+    bool isTextureNearlyAllBlack(ID3D11Texture2D* srcGpuTex, const std::optional<RECT>& crop = std::nullopt) {
+        if (!srcGpuTex || !device_ || !context_) return true;
+        D3D11_TEXTURE2D_DESC desc{};
+        srcGpuTex->GetDesc(&desc);
+        if (desc.Width == 0 || desc.Height == 0 || !ensureStaging(desc)) return true;
+
+        context_->CopyResource(staging_.get(), srcGpuTex);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context_->Map(staging_.get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
+            return true;
+        }
+
+        const int w = static_cast<int>(desc.Width);
+        const int h = static_cast<int>(desc.Height);
+        const int x0 = crop ? std::clamp<int>(crop->left, 0, std::max(0, w - 1)) : 0;
+        const int y0 = crop ? std::clamp<int>(crop->top, 0, std::max(0, h - 1)) : 0;
+        const int x1 = crop ? std::clamp<int>(crop->right, x0 + 1, w) : w;
+        const int y1 = crop ? std::clamp<int>(crop->bottom, y0 + 1, h) : h;
+        const int stepX = std::max(1, (x1 - x0) / 24);
+        const int stepY = std::max(1, (y1 - y0) / 24);
+
+        size_t nonBlack = 0;
+        const auto* base = static_cast<const uint8_t*>(mapped.pData);
+        for (int y = y0; y < y1 && nonBlack < 4; y += stepY) {
+            const uint8_t* row = base + static_cast<size_t>(y) * mapped.RowPitch;
+            for (int x = x0; x < x1; x += stepX) {
+                const uint8_t* p = row + static_cast<size_t>(x) * 4;
+                if (p[0] > 2 || p[1] > 2 || p[2] > 2) {
+                    if (++nonBlack >= 4) break;
+                }
+            }
+        }
+        context_->Unmap(staging_.get(), 0);
+        return nonBlack < 4;
+    }
+
+    void clearLastGpuTexture() {
+        gpuCopyTex_.reset();
+        gpuCopyW_ = gpuCopyH_ = 0;
+    }
+
     CaptureStatus captureScaled(
         DWORD timeoutMs,
         int dstW,
@@ -2288,6 +2362,56 @@ public:
 
     std::optional<EncodedH264Frame> encodeBgra(const uint8_t* bgra, bool forceKeyframe) {
         if (!mft_ || !bgra) return std::nullopt;
+
+        // Hardware MFTs bound to IMFDXGIDeviceManager (NVENC / QSV / AMF) expect DXGI VRAM surfaces;
+        // upload BGRA into `d3dDevice_` and run the hardware NV12 VideoProcessor so D3D11-bound MFTs never reject CPU buffers.
+        if (supportsVram()) {
+            D3D11_TEXTURE2D_DESC curDesc{};
+            if (cpuUploadTex_) cpuUploadTex_->GetDesc(&curDesc);
+            if (!cpuUploadTex_ || static_cast<int>(curDesc.Width) != width_ || static_cast<int>(curDesc.Height) != height_) {
+                cpuUploadTex_.reset();
+                D3D11_TEXTURE2D_DESC udesc{};
+                udesc.Width = static_cast<UINT>(width_);
+                udesc.Height = static_cast<UINT>(height_);
+                udesc.MipLevels = 1;
+                udesc.ArraySize = 1;
+                udesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                udesc.SampleDesc.Count = 1;
+                udesc.Usage = D3D11_USAGE_DEFAULT;
+                udesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+                if (FAILED(d3dDevice_->CreateTexture2D(&udesc, nullptr, cpuUploadTex_.put())) || !cpuUploadTex_) {
+                    udesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    d3dDevice_->CreateTexture2D(&udesc, nullptr, cpuUploadTex_.put());
+                }
+            }
+            if (cpuUploadTex_) {
+                d3dContext_->UpdateSubresource(cpuUploadTex_.get(), 0, nullptr, bgra, static_cast<UINT>(width_ * 4), 0);
+                if (!vramVp_.matches(width_, height_, width_, height_)) {
+                    vramVp_.init(d3dDevice_.get(), d3dContext_.get(), width_, height_, width_, height_);
+                }
+                if (ID3D11Texture2D* nv12Tex = vramVp_.process(cpuUploadTex_.get(), std::nullopt)) {
+                    ComPtr<IMFMediaBuffer> dxgiBuf;
+                    if (SUCCEEDED(MFCreateDXGISurfaceBuffer(
+                            __uuidof(ID3D11Texture2D), nv12Tex, 0, FALSE, dxgiBuf.put())) && dxgiBuf) {
+                        ComPtr<IMF2DBuffer> buf2d;
+                        DWORD contigLen = 0;
+                        if (SUCCEEDED(dxgiBuf->QueryInterface(__uuidof(IMF2DBuffer), reinterpret_cast<void**>(buf2d.put()))) &&
+                            buf2d && SUCCEEDED(buf2d->GetContiguousLength(&contigLen)) && contigLen > 0) {
+                            dxgiBuf->SetCurrentLength(contigLen);
+                        } else {
+                            DWORD maxLen = 0;
+                            if (SUCCEEDED(dxgiBuf->GetMaxLength(&maxLen)) && maxLen > 0) {
+                                dxgiBuf->SetCurrentLength(maxLen);
+                            }
+                        }
+                        if (auto res = submitBufferAndCollect(dxgiBuf.get(), forceKeyframe)) {
+                            return res;
+                        }
+                    }
+                }
+            }
+        }
+
         convertBgraToNv12(bgra, width_, height_, nv12Buf_);
 
         ComPtr<IMFMediaBuffer> inBuf;
@@ -2308,6 +2432,7 @@ public:
     void shutdown() {
         vramVp_.shutdown();
         crossUploadTex_.reset();
+        cpuUploadTex_.reset();
         if (mft_) {
             if (isAsync_ && eventGen_ && asyncEventPending_ && asyncCallback_ && asyncCallback_->eventHandle()) {
                 if (WaitForSingleObject(asyncCallback_->eventHandle(), 60) == WAIT_OBJECT_0) {
@@ -2392,6 +2517,7 @@ private:
     ComPtr<IMFDXGIDeviceManager> dxgiManager_;
     D3d11VramVideoProcessor vramVp_;
     ComPtr<ID3D11Texture2D> crossUploadTex_;
+    ComPtr<ID3D11Texture2D> cpuUploadTex_;
     std::vector<uint8_t> cpuFallbackBgra_;
     std::vector<uint8_t> nv12Buf_;
     std::vector<uint8_t> cachedSps_;
@@ -3310,6 +3436,719 @@ private:
     }
 };
 
+// ── Low-Latency WASAPI Virtual Microphone Loopback & PolicyConfig Default Input Router ──
+
+namespace {
+
+// Invoke CPolicyConfigClient::SetDefaultEndpoint (vtable slot 13 on IPolicyConfig {f8679f50-850a-41cf-9c72-430f290290c8})
+// directly via raw COM vtable pointer so GCC -fdevirtualize never assumes internal-linkage zero subclasses.
+static HRESULT invokePolicyConfigSetDefaultEndpoint(PCWSTR wszDeviceId, ERole role) {
+    if (!wszDeviceId || !wszDeviceId[0]) return E_INVALIDARG;
+    static const CLSID kClsidPolicyConfig = {
+        0x870af99c, 0x171d, 0x4f9e, {0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9}};
+    static const IID kIidPolicyConfig = {
+        0xf8679f50, 0x850a, 0x41cf, {0x9c, 0x72, 0x43, 0x0f, 0x29, 0x02, 0x90, 0xc8}};
+    IUnknown* unk = nullptr;
+    const HRESULT hr = CoCreateInstance(kClsidPolicyConfig, nullptr, CLSCTX_ALL, kIidPolicyConfig, reinterpret_cast<void**>(&unk));
+    if (FAILED(hr) || !unk) return FAILED(hr) ? hr : E_FAIL;
+    using SetDefaultFn = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, PCWSTR, ERole);
+    void** vtbl = *reinterpret_cast<void***>(unk);
+    const auto fn = reinterpret_cast<SetDefaultFn>(vtbl[13]);
+    const HRESULT callHr = fn ? fn(unk, wszDeviceId, role) : E_NOTIMPL;
+    unk->Release();
+    return callHr;
+}
+
+class WinVirtualMicController {
+public:
+    static WinVirtualMicController& instance() {
+        static WinVirtualMicController s;
+        return s;
+    }
+
+    ~WinVirtualMicController() { stop(); }
+
+    struct PairInfo {
+        std::wstring renderId;
+        std::wstring captureId;
+        std::string friendlyName;
+    };
+
+    std::optional<PairInfo> probePair() {
+        const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool uninit = SUCCEEDED(hrCo);
+        if (!running_.load(std::memory_order_relaxed)) {
+            recoverCrashedDefaultCaptureIfNeeded();
+        }
+        auto res = discoverVirtualLoopbackPair();
+        if (!res.has_value() && !autoInstallAttempted_.exchange(true)) {
+            if (ensureBundledVirtualMicInstalled()) {
+                res = discoverVirtualLoopbackPair();
+            }
+        }
+        if (uninit) CoUninitialize();
+        return res;
+    }
+
+    bool configure(bool enabled, std::string& outDeviceName, std::string& outError) {
+        std::lock_guard<std::mutex> lock(ctlMu_);
+        if (!enabled) {
+            stopLocked();
+            return true;
+        }
+        if (running_.load()) {
+            outDeviceName = activeDeviceName_;
+            return true;
+        }
+        const auto pair = probePair();
+        if (!pair.has_value()) {
+            outError = "virtual_mic_driver_not_found";
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> rLock(ringMu_);
+            ringL_.assign(kRingCap, 0.0f);
+            ringR_.assign(kRingCap, 0.0f);
+            readIdx_ = 0;
+            writeIdx_ = 0;
+            count_ = 0;
+            priming_ = true;
+            resamplePhase_ = 0.0;
+            hasPrev_ = false;
+        }
+        activePair_ = *pair;
+        activeDeviceName_ = pair->friendlyName;
+        outDeviceName = activeDeviceName_;
+
+        HANDLE readyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!readyEvent) {
+            outError = "virtual_mic_event_failed";
+            return false;
+        }
+        initOk_.store(false, std::memory_order_relaxed);
+        running_.store(true);
+        worker_ = std::thread(&WinVirtualMicController::renderThreadMain, this, readyEvent);
+        const DWORD waitRes = WaitForSingleObject(readyEvent, 2500);
+        const bool ok = (waitRes == WAIT_OBJECT_0) && initOk_.load(std::memory_order_acquire);
+        CloseHandle(readyEvent);
+        if (!ok) {
+            running_.store(false);
+            if (worker_.joinable()) worker_.join();
+            outError = "virtual_mic_wasapi_init_failed";
+            return false;
+        }
+        return true;
+    }
+
+    void stop() {
+        std::lock_guard<std::mutex> lock(ctlMu_);
+        stopLocked();
+    }
+
+    void ingestOrbaBase64(const std::string& b64) {
+        if (!running_.load(std::memory_order_relaxed) || b64.size() < 20) return;
+        const auto bytes = base64Decode(b64);
+        ingestOrbaBytes(bytes.data(), bytes.size());
+    }
+
+    void ingestOrbaBytes(const uint8_t* data, size_t len) {
+        if (!running_.load(std::memory_order_relaxed) || !data || len <= 16 || len > 16384) return;
+        if (data[0] != 0x4F || data[1] != 0x52 || data[2] != 0x42 || data[3] != 0x41) return; // "ORBA"
+        const uint8_t codec = data[4];
+        const int channels = data[5];
+        if ((codec != 1 && codec != 2) || (channels != 1 && channels != 2)) return;
+        const int srDiv100 = (static_cast<int>(data[6]) << 8) | static_cast<int>(data[7]);
+        const int sampleFrames = (static_cast<int>(data[8]) << 8) | static_cast<int>(data[9]);
+        if (srDiv100 < 80 || srDiv100 > 1920 || sampleFrames < 1 || sampleFrames > 8192) return;
+        const uint8_t* payload = data + 16;
+        const size_t payloadLen = len - 16;
+
+        std::vector<float> decL(sampleFrames), decR(sampleFrames);
+        constexpr float kInv = 1.0f / 32768.0f;
+        if (codec == 1) {
+            if (channels == 1) {
+                if (payloadLen < static_cast<size_t>(4 + (sampleFrames + 1) / 2)) return;
+                int pred = static_cast<int16_t>(static_cast<uint16_t>(payload[0]) | (static_cast<uint16_t>(payload[1]) << 8));
+                int idx = std::clamp<int>(payload[2], 0, 88);
+                for (int i = 0; i < sampleFrames; ++i) {
+                    const int b = payload[4 + (i >> 1)];
+                    const int nib = ((i & 1) == 0) ? (b & 0x0F) : ((b >> 4) & 0x0F);
+                    const float s = static_cast<float>(decodeImaNib(nib, pred, idx)) * kInv;
+                    decL[i] = s;
+                    decR[i] = s;
+                }
+            } else {
+                if (payloadLen < static_cast<size_t>(8 + sampleFrames)) return;
+                int predL = static_cast<int16_t>(static_cast<uint16_t>(payload[0]) | (static_cast<uint16_t>(payload[1]) << 8));
+                int idxL = std::clamp<int>(payload[2], 0, 88);
+                int predR = static_cast<int16_t>(static_cast<uint16_t>(payload[4]) | (static_cast<uint16_t>(payload[5]) << 8));
+                int idxR = std::clamp<int>(payload[6], 0, 88);
+                for (int i = 0; i < sampleFrames; ++i) {
+                    const int b = payload[8 + i];
+                    decL[i] = static_cast<float>(decodeImaNib(b & 0x0F, predL, idxL)) * kInv;
+                    decR[i] = static_cast<float>(decodeImaNib((b >> 4) & 0x0F, predR, idxR)) * kInv;
+                }
+            }
+        } else {
+            if (payloadLen < static_cast<size_t>(sampleFrames * channels * 2)) return;
+            for (int i = 0; i < sampleFrames; ++i) {
+                const size_t base = static_cast<size_t>(i * channels * 2);
+                const float sL = static_cast<float>(static_cast<int16_t>(payload[base] | (payload[base + 1] << 8))) * kInv;
+                const float sR = (channels == 2)
+                    ? static_cast<float>(static_cast<int16_t>(payload[base + 2] | (payload[base + 3] << 8))) * kInv
+                    : sL;
+                decL[i] = sL;
+                decR[i] = sR;
+            }
+        }
+
+        const int inRate = srDiv100 * 100;
+        constexpr int kTargetRate = 48000;
+        std::lock_guard<std::mutex> rLock(ringMu_);
+        std::vector<float> outL, outR;
+        if (inRate == kTargetRate) {
+            outL = std::move(decL);
+            outR = std::move(decR);
+            prevL_ = outL.back();
+            prevR_ = outR.back();
+            hasPrev_ = true;
+        } else {
+            if (!hasPrev_) {
+                prevL_ = decL[0];
+                prevR_ = decR[0];
+                hasPrev_ = true;
+                resamplePhase_ = 0.0;
+            }
+            const double step = static_cast<double>(inRate) / static_cast<double>(kTargetRate);
+            const size_t est = static_cast<size_t>(std::ceil((sampleFrames + 2) * (static_cast<double>(kTargetRate) / inRate))) + 4;
+            outL.reserve(est);
+            outR.reserve(est);
+            double pos = resamplePhase_;
+            while (pos < static_cast<double>(sampleFrames)) {
+                const int i0 = static_cast<int>(std::floor(pos));
+                const float frac = static_cast<float>(pos - std::floor(pos));
+                float s0L, s0R, s1L, s1R;
+                if (i0 < 0) {
+                    s0L = prevL_; s0R = prevR_; s1L = decL[0]; s1R = decR[0];
+                } else if (i0 + 1 < sampleFrames) {
+                    s0L = decL[i0]; s0R = decR[i0]; s1L = decL[i0 + 1]; s1R = decR[i0 + 1];
+                } else {
+                    s0L = s1L = decL[sampleFrames - 1];
+                    s0R = s1R = decR[sampleFrames - 1];
+                }
+                outL.push_back(s0L + (s1L - s0L) * frac);
+                outR.push_back(s0R + (s1R - s0R) * frac);
+                pos += step;
+            }
+            resamplePhase_ = pos - static_cast<double>(sampleFrames);
+            prevL_ = decL[sampleFrames - 1];
+            prevR_ = decR[sampleFrames - 1];
+        }
+
+        const size_t n = outL.size();
+        if (count_ + n > 6720) {
+            const size_t desired = (n < 2400) ? (2400 - n) : 0;
+            if (count_ > desired) {
+                const size_t drop = count_ - desired;
+                readIdx_ = (readIdx_ + drop) % kRingCap;
+                count_ -= drop;
+            }
+        }
+        const size_t writable = std::min(n, kRingCap - count_);
+        for (size_t i = 0; i < writable; ++i) {
+            ringL_[writeIdx_] = outL[i];
+            ringR_[writeIdx_] = outR[i];
+            writeIdx_ = (writeIdx_ + 1) % kRingCap;
+        }
+        count_ += writable;
+        if (priming_ && count_ >= 1440) {
+            priming_ = false;
+        }
+    }
+
+private:
+    static constexpr size_t kRingCap = 65536;
+    std::mutex ctlMu_;
+    std::atomic<bool> running_{false};
+    std::atomic<bool> initOk_{false};
+    std::atomic<bool> autoInstallAttempted_{false};
+    std::thread worker_;
+    PairInfo activePair_{};
+    std::string activeDeviceName_;
+
+    std::mutex ringMu_;
+    std::vector<float> ringL_ = std::vector<float>(kRingCap, 0.0f);
+    std::vector<float> ringR_ = std::vector<float>(kRingCap, 0.0f);
+    size_t readIdx_ = 0;
+    size_t writeIdx_ = 0;
+    size_t count_ = 0;
+    bool priming_ = true;
+    double resamplePhase_ = 0.0;
+    bool hasPrev_ = false;
+    float prevL_ = 0.0f;
+    float prevR_ = 0.0f;
+
+    static int decodeImaNib(int code, int& pred, int& idx) {
+        static constexpr int kIdx[16] = {-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8};
+        static constexpr int kStep[89] = {
+            7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,
+            130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,
+            1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,
+            5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,
+            27086,29794,32767,
+        };
+        const int step = kStep[idx];
+        int vpdiff = step >> 3;
+        if (code & 4) vpdiff += step;
+        if (code & 2) vpdiff += step >> 1;
+        if (code & 1) vpdiff += step >> 2;
+        pred = (code & 8) ? (pred - vpdiff) : (pred + vpdiff);
+        pred = std::clamp(pred, -32768, 32767);
+        idx = std::clamp(idx + kIdx[code & 0x0F], 0, 88);
+        return pred;
+    }
+
+    static std::wstring readEndpointFriendlyName(IMMDevice* dev) {
+        if (!dev) return L"";
+        IPropertyStore* store = nullptr;
+        if (FAILED(dev->OpenPropertyStore(STGM_READ, &store)) || !store) return L"";
+        static const PROPERTYKEY kFriendlyKey = {
+            {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
+        PROPVARIANT pv;
+        PropVariantInit(&pv);
+        std::wstring out;
+        if (SUCCEEDED(store->GetValue(kFriendlyKey, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal) {
+            out = pv.pwszVal;
+        }
+        PropVariantClear(&pv);
+        store->Release();
+        return out;
+    }
+
+    static std::wstring toLowerW(std::wstring s) {
+        for (auto& ch : s) {
+            if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+        return s;
+    }
+
+    static std::optional<PairInfo> discoverVirtualLoopbackPair() {
+        IMMDeviceEnumerator* enumr = nullptr;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumr))) || !enumr) {
+            return std::nullopt;
+        }
+        struct Ep { std::wstring id; std::wstring name; std::wstring lower; };
+        auto listFlow = [&](EDataFlow flow) {
+            std::vector<Ep> out;
+            IMMDeviceCollection* col = nullptr;
+            if (SUCCEEDED(enumr->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &col)) && col) {
+                UINT n = 0;
+                col->GetCount(&n);
+                for (UINT i = 0; i < n; ++i) {
+                    IMMDevice* d = nullptr;
+                    if (SUCCEEDED(col->Item(i, &d)) && d) {
+                        LPWSTR wid = nullptr;
+                        if (SUCCEEDED(d->GetId(&wid)) && wid) {
+                            std::wstring nm = readEndpointFriendlyName(d);
+                            out.push_back(Ep{wid, nm, toLowerW(nm)});
+                            CoTaskMemFree(wid);
+                        }
+                        d->Release();
+                    }
+                }
+                col->Release();
+            }
+            return out;
+        };
+        const auto renders = listFlow(eRender);
+        const auto captures = listFlow(eCapture);
+        enumr->Release();
+
+        auto pickPair = [&](const wchar_t* renderTag, const wchar_t* captureTag, bool avoid16Ch) -> std::optional<PairInfo> {
+            const Ep* rMatch = nullptr;
+            const Ep* rFallback = nullptr;
+            for (const auto& r : renders) {
+                if (r.lower.find(renderTag) != std::wstring::npos) {
+                    if (avoid16Ch && r.lower.find(L"16 ch") != std::wstring::npos) {
+                        if (!rFallback) rFallback = &r;
+                        continue;
+                    }
+                    rMatch = &r;
+                    break;
+                }
+            }
+            if (!rMatch) rMatch = rFallback;
+
+            const Ep* cMatch = nullptr;
+            const Ep* cFallback = nullptr;
+            for (const auto& c : captures) {
+                if (c.lower.find(captureTag) != std::wstring::npos) {
+                    if (avoid16Ch && c.lower.find(L"16 ch") != std::wstring::npos) {
+                        if (!cFallback) cFallback = &c;
+                        continue;
+                    }
+                    cMatch = &c;
+                    break;
+                }
+            }
+            if (!cMatch) cMatch = cFallback;
+            if (rMatch && cMatch) {
+                return PairInfo{rMatch->id, cMatch->id, wideToUtf8(cMatch->name)};
+            }
+            return std::nullopt;
+        };
+
+        if (auto p = pickPair(L"orbis", L"orbis", false)) return p;
+        // VB-Cable across localized Windows 10/11 (e.g. "扬声器 (VB-Audio Virtual Cable)" / "Speakers (VB-Audio Virtual Cable)" / "CABLE Input" -> "CABLE Output (VB-Audio Virtual Cable)")
+        if (auto p = pickPair(L"cable input", L"cable output", true)) return p;
+        if (auto p = pickPair(L"vb-audio virtual cable", L"cable output", true)) return p;
+        if (auto p = pickPair(L"vb-audio virtual cable", L"vb-audio virtual cable", true)) return p;
+        if (auto p = pickPair(L"vb-audio cable", L"vb-audio cable", true)) return p;
+        if (auto p = pickPair(L"todesk virtual audio", L"todesk virtual audio", false)) return p;
+        if (auto p = pickPair(L"steam streaming microphone", L"steam streaming microphone", false)) return p;
+        if (auto p = pickPair(L"virtual audio cable", L"virtual audio cable", false)) return p;
+        if (auto p = pickPair(L"voicemeeter input", L"voicemeeter out", false)) return p;
+        if (auto p = pickPair(L"voicemeeter", L"voicemeeter", false)) return p;
+        return std::nullopt;
+    }
+
+    static std::wstring getDefaultEndpointId(IMMDeviceEnumerator* enumr, EDataFlow flow, ERole role) {
+        if (!enumr) return {};
+        IMMDevice* dev = nullptr;
+        std::wstring out;
+        if (SUCCEEDED(enumr->GetDefaultAudioEndpoint(flow, role, &dev)) && dev) {
+            LPWSTR wid = nullptr;
+            if (SUCCEEDED(dev->GetId(&wid)) && wid) {
+                out = wid;
+                CoTaskMemFree(wid);
+            }
+            dev->Release();
+        }
+        return out;
+    }
+
+    static void setDefaultEndpointRole(const std::wstring& deviceId, ERole role) {
+        if (deviceId.empty()) return;
+        invokePolicyConfigSetDefaultEndpoint(deviceId.c_str(), role);
+    }
+
+    static std::wstring journalFilePath() {
+        wchar_t tmpDir[MAX_PATH]{};
+        const DWORD n = GetTempPathW(MAX_PATH, tmpDir);
+        if (n == 0 || n >= MAX_PATH) return L"";
+        return std::wstring(tmpDir) + L"orbis_virtual_mic_prev_capture.txt";
+    }
+
+    static void writeCaptureJournal(
+        const std::wstring& virtualId,
+        const std::wstring& prevConsole,
+        const std::wstring& prevMulti,
+        const std::wstring& prevComm
+    ) {
+        const std::wstring path = journalFilePath();
+        if (path.empty() || (prevConsole.empty() && prevMulti.empty() && prevComm.empty())) return;
+        FILE* f = _wfopen(path.c_str(), L"wb");
+        if (!f) return;
+        const std::string payload =
+            wideToUtf8(virtualId) + "\n" +
+            wideToUtf8(prevConsole) + "\n" +
+            wideToUtf8(prevMulti) + "\n" +
+            wideToUtf8(prevComm) + "\n";
+        std::fwrite(payload.data(), 1, payload.size(), f);
+        std::fclose(f);
+    }
+
+    static void clearCaptureJournal() {
+        const std::wstring path = journalFilePath();
+        if (!path.empty()) DeleteFileW(path.c_str());
+    }
+
+    static void recoverCrashedDefaultCaptureIfNeeded() {
+        const std::wstring path = journalFilePath();
+        if (path.empty()) return;
+        FILE* f = _wfopen(path.c_str(), L"rb");
+        if (!f) return;
+        char buf[2048]{};
+        const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+        std::fclose(f);
+        if (n == 0) {
+            DeleteFileW(path.c_str());
+            return;
+        }
+        std::istringstream iss(std::string(buf, n));
+        std::string vUtf8, c0Utf8, c1Utf8, c2Utf8;
+        std::getline(iss, vUtf8);
+        std::getline(iss, c0Utf8);
+        std::getline(iss, c1Utf8);
+        std::getline(iss, c2Utf8);
+        auto toWide = [](const std::string& s) -> std::wstring {
+            if (s.empty()) return {};
+            const int wlen = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+            if (wlen <= 0) return {};
+            std::wstring out(static_cast<size_t>(wlen), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), wlen);
+            return out;
+        };
+        const std::wstring vId = toWide(vUtf8);
+        const std::wstring c0 = toWide(c0Utf8);
+        const std::wstring c1 = toWide(c1Utf8);
+        const std::wstring c2 = toWide(c2Utf8);
+        IMMDeviceEnumerator* enumr = nullptr;
+        if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumr))) && enumr) {
+            const std::wstring cur = getDefaultEndpointId(enumr, eCapture, eConsole);
+            enumr->Release();
+            if (!vId.empty() && _wcsicmp(cur.c_str(), vId.c_str()) == 0) {
+                if (!c0.empty()) setDefaultEndpointRole(c0, eConsole);
+                if (!c1.empty()) setDefaultEndpointRole(c1, eMultimedia);
+                if (!c2.empty()) setDefaultEndpointRole(c2, eCommunications);
+            }
+        }
+        DeleteFileW(path.c_str());
+    }
+
+    static bool ensureBundledVirtualMicInstalled() {
+        wchar_t exeBuf[MAX_PATH]{};
+        const DWORD len = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+        if (len == 0 || len >= MAX_PATH) return false;
+        std::wstring exeDir(exeBuf, len);
+        const size_t slash = exeDir.find_last_of(L"\\/");
+        if (slash == std::wstring::npos) return false;
+        exeDir.resize(slash);
+
+        struct CandidatePkg {
+            const wchar_t* relPath;
+            const wchar_t* hwId;
+        };
+        static constexpr CandidatePkg kCandidates[] = {
+            {L"\\drivers\\orbis-virtual-mic\\OrbisVirtualMic.inf", L"ROOT\\OrbisVirtualMic"},
+            {L"\\..\\drivers\\orbis-virtual-mic\\OrbisVirtualMic.inf", L"ROOT\\OrbisVirtualMic"},
+            {L"\\drivers\\vbcable\\vbMmeCable64_win10.inf", L"VBAudioVACWDM"},
+            {L"\\..\\drivers\\vbcable\\vbMmeCable64_win10.inf", L"VBAudioVACWDM"},
+        };
+
+        std::wstring infPath;
+        const wchar_t* selectedHwId = nullptr;
+        for (const auto& cand : kCandidates) {
+            const std::wstring full = exeDir + cand.relPath;
+            if (GetFileAttributesW(full.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                infPath = full;
+                selectedHwId = cand.hwId;
+                break;
+            }
+        }
+        if (!selectedHwId || infPath.empty()) {
+            return false;
+        }
+
+        IMMDeviceEnumerator* enumr = nullptr;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumr))) || !enumr) {
+            return false;
+        }
+        const std::wstring rConsole = getDefaultEndpointId(enumr, eRender, eConsole);
+        const std::wstring rMulti   = getDefaultEndpointId(enumr, eRender, eMultimedia);
+        const std::wstring rComm    = getDefaultEndpointId(enumr, eRender, eCommunications);
+        const std::wstring cConsole = getDefaultEndpointId(enumr, eCapture, eConsole);
+        const std::wstring cMulti   = getDefaultEndpointId(enumr, eCapture, eMultimedia);
+        const std::wstring cComm    = getDefaultEndpointId(enumr, eCapture, eCommunications);
+        enumr->Release();
+
+        const GUID kGuidMedia = {0x4d36e96c, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
+
+        HDEVINFO devList = SetupDiCreateDeviceInfoList(&kGuidMedia, nullptr);
+        if (devList == INVALID_HANDLE_VALUE) return false;
+
+        SP_DEVINFO_DATA devData{};
+        devData.cbSize = sizeof(devData);
+        if (!SetupDiCreateDeviceInfoW(devList, L"MEDIA", &kGuidMedia, nullptr, nullptr, DICD_GENERATE_ID, &devData)) {
+            SetupDiDestroyDeviceInfoList(devList);
+            return false;
+        }
+        wchar_t hwMulti[64]{};
+        const size_t hwChars = std::wcslen(selectedHwId);
+        std::memcpy(hwMulti, selectedHwId, (hwChars + 1) * sizeof(wchar_t));
+        const DWORD byteLen = static_cast<DWORD>((hwChars + 2) * sizeof(wchar_t));
+        if (!SetupDiSetDeviceRegistryPropertyW(devList, &devData, SPDRP_HARDWAREID, reinterpret_cast<const BYTE*>(hwMulti), byteLen) ||
+            !SetupDiCallClassInstaller(DIF_REGISTERDEVICE, devList, &devData)) {
+            SetupDiDestroyDeviceInfoList(devList);
+            return false;
+        }
+
+        BOOL rebootReq = FALSE;
+        const BOOL updated = UpdateDriverForPlugAndPlayDevicesW(nullptr, selectedHwId, infPath.c_str(), INSTALLFLAG_FORCE, &rebootReq);
+        if (!updated) {
+            SetupDiCallClassInstaller(DIF_REMOVE, devList, &devData);
+            SetupDiDestroyDeviceInfoList(devList);
+            return false;
+        }
+        SetupDiDestroyDeviceInfoList(devList);
+
+        for (int attempt = 0; attempt < 25; ++attempt) {
+            if (discoverVirtualLoopbackPair().has_value()) break;
+            Sleep(120);
+        }
+        Sleep(200);
+        setDefaultEndpointRole(rConsole, eConsole);
+        setDefaultEndpointRole(rMulti, eMultimedia);
+        setDefaultEndpointRole(rComm, eCommunications);
+        setDefaultEndpointRole(cConsole, eConsole);
+        setDefaultEndpointRole(cMulti, eMultimedia);
+        setDefaultEndpointRole(cComm, eCommunications);
+        return true;
+    }
+
+    static void setDefaultCaptureEndpoint(const std::wstring& deviceId) {
+        if (deviceId.empty()) return;
+        invokePolicyConfigSetDefaultEndpoint(deviceId.c_str(), eConsole);
+        invokePolicyConfigSetDefaultEndpoint(deviceId.c_str(), eMultimedia);
+        invokePolicyConfigSetDefaultEndpoint(deviceId.c_str(), eCommunications);
+    }
+
+    void stopLocked() {
+        if (!running_.exchange(false)) return;
+        if (worker_.joinable()) worker_.join();
+    }
+
+    void renderThreadMain(HANDLE readyEvent) {
+        const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool uninit = SUCCEEDED(hrCo);
+        auto failOut = [&]() {
+            initOk_.store(false, std::memory_order_release);
+            SetEvent(readyEvent);
+            if (uninit) CoUninitialize();
+        };
+
+        IMMDeviceEnumerator* enumr = nullptr;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumr))) || !enumr) {
+            failOut();
+            return;
+        }
+
+        std::wstring prevConsoleId, prevMultiId, prevCommId;
+        {
+            const std::wstring c0 = getDefaultEndpointId(enumr, eCapture, eConsole);
+            const std::wstring c1 = getDefaultEndpointId(enumr, eCapture, eMultimedia);
+            const std::wstring c2 = getDefaultEndpointId(enumr, eCapture, eCommunications);
+            if (!c0.empty() && _wcsicmp(c0.c_str(), activePair_.captureId.c_str()) != 0) prevConsoleId = c0;
+            if (!c1.empty() && _wcsicmp(c1.c_str(), activePair_.captureId.c_str()) != 0) prevMultiId = c1;
+            if (!c2.empty() && _wcsicmp(c2.c_str(), activePair_.captureId.c_str()) != 0) prevCommId = c2;
+        }
+
+        IMMDevice* renderDev = nullptr;
+        if (FAILED(enumr->GetDevice(activePair_.renderId.c_str(), &renderDev)) || !renderDev) {
+            enumr->Release();
+            failOut();
+            return;
+        }
+        enumr->Release();
+
+        IAudioClient* client = nullptr;
+        if (FAILED(renderDev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client))) || !client) {
+            renderDev->Release();
+            failOut();
+            return;
+        }
+        renderDev->Release();
+
+        WAVEFORMATEX fmt{};
+        fmt.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+        fmt.nChannels = 2;
+        fmt.nSamplesPerSec = 48000;
+        fmt.wBitsPerSample = 32;
+        fmt.nBlockAlign = 8;
+        fmt.nAvgBytesPerSec = 48000 * 8;
+
+        HANDLE hEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        HRESULT ihr = client->Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            400000, // 40ms buffer
+            0,
+            &fmt,
+            nullptr);
+        if (FAILED(ihr)) {
+            if (hEvent) CloseHandle(hEvent);
+            client->Release();
+            failOut();
+            return;
+        }
+        client->SetEventHandle(hEvent);
+
+        UINT32 bufFrames = 0;
+        client->GetBufferSize(&bufFrames);
+        IAudioRenderClient* render = nullptr;
+        if (FAILED(client->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&render))) || !render) {
+            if (hEvent) CloseHandle(hEvent);
+            client->Release();
+            failOut();
+            return;
+        }
+
+        writeCaptureJournal(activePair_.captureId, prevConsoleId, prevMultiId, prevCommId);
+        setDefaultCaptureEndpoint(activePair_.captureId);
+        if (FAILED(client->Start())) {
+            if (!prevConsoleId.empty()) setDefaultEndpointRole(prevConsoleId, eConsole);
+            if (!prevMultiId.empty()) setDefaultEndpointRole(prevMultiId, eMultimedia);
+            if (!prevCommId.empty()) setDefaultEndpointRole(prevCommId, eCommunications);
+            clearCaptureJournal();
+            render->Release();
+            if (hEvent) CloseHandle(hEvent);
+            client->Release();
+            failOut();
+            return;
+        }
+
+        initOk_.store(true, std::memory_order_release);
+        SetEvent(readyEvent);
+
+        float lastL = 0.0f, lastR = 0.0f;
+        while (running_.load(std::memory_order_relaxed)) {
+            WaitForSingleObject(hEvent, 15);
+            UINT32 padding = 0;
+            if (FAILED(client->GetCurrentPadding(&padding)) || padding >= bufFrames) continue;
+            const UINT32 framesToWrite = bufFrames - padding;
+            BYTE* pData = nullptr;
+            if (FAILED(render->GetBuffer(framesToWrite, &pData)) || !pData) continue;
+
+            float* dst = reinterpret_cast<float*>(pData);
+            std::lock_guard<std::mutex> rLock(ringMu_);
+            const size_t avail = priming_ ? 0 : count_;
+            const size_t take = std::min<size_t>(framesToWrite, avail);
+            for (size_t i = 0; i < take; ++i) {
+                lastL = ringL_[readIdx_];
+                lastR = ringR_[readIdx_];
+                readIdx_ = (readIdx_ + 1) % kRingCap;
+                dst[i * 2] = lastL;
+                dst[i * 2 + 1] = lastR;
+            }
+            count_ -= take;
+            if (take < framesToWrite) {
+                if (avail == 0) priming_ = true;
+                for (size_t i = take; i < framesToWrite; ++i) {
+                    lastL *= 0.88f;
+                    lastR *= 0.88f;
+                    if (std::abs(lastL) < 1e-5f) lastL = 0.0f;
+                    if (std::abs(lastR) < 1e-5f) lastR = 0.0f;
+                    dst[i * 2] = lastL;
+                    dst[i * 2 + 1] = lastR;
+                }
+            }
+            render->ReleaseBuffer(framesToWrite, 0);
+        }
+
+        client->Stop();
+        if (!prevConsoleId.empty()) setDefaultEndpointRole(prevConsoleId, eConsole);
+        if (!prevMultiId.empty()) setDefaultEndpointRole(prevMultiId, eMultimedia);
+        if (!prevCommId.empty()) setDefaultEndpointRole(prevCommId, eCommunications);
+        clearCaptureJournal();
+        render->Release();
+        if (hEvent) CloseHandle(hEvent);
+        client->Release();
+        if (uninit) CoUninitialize();
+    }
+};
+
+} // namespace
+
 // ── Stream Controller ──
 
 class StreamController {
@@ -3359,7 +4198,6 @@ public:
         const int reqQuality = std::clamp(params.find("quality") ? params.find("quality")->asInt(68) : 68, 15, 95);
         const bool reqAudio = params.find("audio") ? params.find("audio")->asBool(true) : true;
 
-        auto [outW, outH] = computeScaledDimensions(disp->physicalWidth, disp->physicalHeight, reqMaxDim, true);
         std::string activeCodec = reqCodec;
         if (activeCodec == "h264" && !probeMfH264Supported()) {
             if (allowJpegFallback) {
@@ -3373,8 +4211,21 @@ public:
         stop();
         uint32_t curPid = 0;
         bool curStage = false;
+        int initialW = 0;
+        int initialH = 0;
         {
             std::lock_guard<std::mutex> lock(cfgMu_);
+            const bool applyStageCrop =
+                stageActive_ &&
+                stageCropRect_.has_value() &&
+                orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualDisplayId(disp->id);
+            const int srcW = applyStageCrop
+                ? std::max<int>(16, stageCropRect_->right - stageCropRect_->left)
+                : disp->physicalWidth;
+            const int srcH = applyStageCrop
+                ? std::max<int>(16, stageCropRect_->bottom - stageCropRect_->top)
+                : disp->physicalHeight;
+            auto [outW, outH] = computeScaledDimensions(srcW, srcH, reqMaxDim, true);
             display_ = *disp;
             codec_ = activeCodec;
             allowJpegFallback_ = allowJpegFallback;
@@ -3384,6 +4235,8 @@ public:
             quality_ = reqQuality;
             targetWidth_ = outW;
             targetHeight_ = outH;
+            initialW = outW;
+            initialH = outH;
             configGeneration_ = 1;
             appliedGeneration_ = 0;
             forceKeyframe_ = true;
@@ -3416,8 +4269,8 @@ public:
         res["started"] = true;
         res["displayId"] = disp->id;
         res["codec"] = activeCodec;
-        res["width"] = targetWidth_;
-        res["height"] = targetHeight_;
+        res["width"] = initialW;
+        res["height"] = initialH;
         res["scalePercent"] = disp->scalePercent();
         outResult = JsonValue(std::move(res));
         return true;
@@ -3547,9 +4400,26 @@ public:
                 pendingFreshCaptureKeyframe_ = true;
                 postSwitchBoostUntilMs_ = monotonicMillis() + 180;
             } else if (running_.load() && displayId.empty()) {
-                // Exiting Stage: reset crop & request fresh keyframe
+                // Exiting Stage: immediately switch capture back to primary physical monitor before virtual display unplugs!
+                bool dispChanged = false;
+                if (orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualDisplayId(display_.id)) {
+                    auto displays = enumerateDisplaysCached(true);
+                    const DisplayInfo* resolved = resolveDisplay("primary", displays);
+                    if (resolved && !orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualDisplayId(resolved->id)) {
+                        display_ = *resolved;
+                        dispChanged = true;
+                    } else {
+                        for (const auto& d : displays) {
+                            if (!orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualDisplayId(d.id)) {
+                                display_ = d;
+                                dispChanged = true;
+                                break;
+                            }
+                        }
+                    }
+                }
                 auto [outW, outH] = computeScaledDimensions(display_.physicalWidth, display_.physicalHeight, maxDimension_, true);
-                if (outW != targetWidth_ || outH != targetHeight_) {
+                if (dispChanged || outW != targetWidth_ || outH != targetHeight_) {
                     targetWidth_ = outW;
                     targetHeight_ = outH;
                     ++configGeneration_;
@@ -3708,7 +4578,55 @@ private:
         std::vector<uint8_t> cachedBgra;
         std::optional<uint64_t> lastHash;
         bool hasEverCaptured = false;
+        bool awaitingFirstGpuFrame = false;
+        bool hasEmittedNonBlackStageFrame = true;
+        uint64_t stageBringupStartMs = 0;
+        uint64_t lastStageBlackJiggleMs = 0;
+        int gdiBlackSeedSkips = 0;
         std::string lastCursorKey;
+
+        auto isBgraNearlyAllBlack = [](const std::vector<uint8_t>& buf) -> bool {
+            if (buf.size() < 4) return true;
+            const size_t totalPixels = buf.size() / 4;
+            const size_t stride = std::max<size_t>(1, totalPixels / 2048);
+            size_t nonBlack = 0;
+            for (size_t idx = 0; idx < totalPixels; idx += stride) {
+                const uint8_t* p = buf.data() + idx * 4;
+                if (p[0] > 2 || p[1] > 2 || p[2] > 2) {
+                    if (++nonBlack >= 4) return false;
+                }
+            }
+            return true;
+        };
+
+        auto nudgeStageSurfaceForDxgi = []() {
+            if (HWND p = orbis_stage_win::StageCoordinatorWin::instance().activePrimaryHwnd(); p && IsWindow(p)) {
+                SetWindowPos(p, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                RedrawWindow(p, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            }
+            if (HWND s = orbis_stage_win::StageCoordinatorWin::instance().activeSecondaryHwnd(); s && IsWindow(s)) {
+                RedrawWindow(s, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            }
+            DwmFlush();
+        };
+
+        auto jiggleStageSurfaceForIddBringup = [&](uint64_t nowTickMs) {
+            if (HWND p = orbis_stage_win::StageCoordinatorWin::instance().activePrimaryHwnd(); p && IsWindow(p)) {
+                if (nowTickMs - stageBringupStartMs >= 200 && nowTickMs - lastStageBlackJiggleMs >= 260) {
+                    lastStageBlackJiggleMs = nowTickMs;
+                    RECT wr{};
+                    if (GetWindowRect(p, &wr)) {
+                        const int w = wr.right - wr.left;
+                        const int h = wr.bottom - wr.top;
+                        if (w > 64 && h > 64) {
+                            SetWindowPos(p, nullptr, wr.left, wr.top, w - 1, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                            SetWindowPos(p, nullptr, wr.left, wr.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                        }
+                    }
+                }
+            }
+            nudgeStageSurfaceForDxgi();
+        };
         uint64_t lastFrameMs = 0;
         auto nextFrameDue = std::chrono::steady_clock::now();
         uint64_t lastRefinementMs = 0;
@@ -3762,8 +4680,23 @@ private:
                     activeDxgiDisplayId = useDxgi ? disp.id : "";
                     cachedBgra.clear();
                     hasEverCaptured = false;
+                    awaitingFirstGpuFrame = useDxgi;
+                    gdiBlackSeedSkips = 0;
+                    const bool stageVirtualActive =
+                        orbis_stage_win::StageCoordinatorWin::instance().isStageActive() &&
+                        (orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualMonitor(disp.hMonitor) ||
+                         orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualDisplayId(disp.id));
+                    hasEmittedNonBlackStageFrame = !stageVirtualActive;
+                    stageBringupStartMs = monotonicMillis();
+                    lastStageBlackJiggleMs = 0;
+                    if (useDxgi && stageVirtualActive) {
+                        // Trigger a composited DWM Present AFTER DuplicateOutput1 subscribes so an already-laid-out
+                        // motionless Stage window on the IddCx virtual display immediately produces a real GPU texture.
+                        nudgeStageSurfaceForDxgi();
+                    }
                 } else {
                     hasEverCaptured = (dxgi.lastGpuTexture() != nullptr) || !cachedBgra.empty();
+                    awaitingFirstGpuFrame = useDxgi && (dxgi.lastGpuTexture() == nullptr);
                 }
                 if (codec == "h264") {
                     auto enc = std::make_unique<MfH264Encoder>(outW, outH, bitrate, fps);
@@ -3838,8 +4771,9 @@ private:
             if (useDxgi && codec == "h264" && h264) {
                 ID3D11Texture2D* gpuTex = nullptr;
                 int srcW = 0, srcH = 0;
-                const DWORD waitMs = hasEverCaptured ? 3 : 40;
-                const auto st = dxgi.captureGpuTexture(waitMs, !hasEverCaptured, gpuTex, srcW, srcH);
+                const bool needFirstGpu = !hasEverCaptured || awaitingFirstGpuFrame;
+                const DWORD waitMs = needFirstGpu ? (hasEverCaptured ? 16 : 55) : 3;
+                const auto st = dxgi.captureGpuTexture(waitMs, needFirstGpu, gpuTex, srcW, srcH);
                 if (st == CaptureStatus::LostOrUnsupported) {
                     if (forceKeyframe) {
                         std::lock_guard<std::mutex> lock(cfgMu_);
@@ -3847,6 +4781,7 @@ private:
                     }
                     dxgi.shutdown();
                     useDxgi = false;
+                    awaitingFirstGpuFrame = false;
                     lastDxgiRetryMs = monotonicMillis();
                     continue;
                 }
@@ -3854,9 +4789,27 @@ private:
                 std::optional<EncodedH264Frame> encoded;
                 bool isStaticRefinement = false;
                 bool attemptedEncode = false;
+                bool markCapturedOnEncodeSuccess = false;
+                const uint64_t captureTickMs = monotonicMillis();
+                const bool inStageBringupBlackGate =
+                    !hasEmittedNonBlackStageFrame &&
+                    orbis_stage_win::StageCoordinatorWin::instance().isStageActive() &&
+                    (captureTickMs - stageBringupStartMs < 2400);
+
                 if (st == CaptureStatus::FrameReady && gpuTex) {
+                    if (inStageBringupBlackGate && dxgi.isTextureNearlyAllBlack(gpuTex, stageCrop)) {
+                        dxgi.clearLastGpuTexture();
+                        jiggleStageSurfaceForIddBringup(captureTickMs);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                        continue;
+                    }
+                    const bool wasAwaitingFirstGpu = awaitingFirstGpuFrame;
+                    const bool wasAwaitingFirstNonBlack = !hasEmittedNonBlackStageFrame;
+                    hasEmittedNonBlackStageFrame = true;
                     hasEverCaptured = true;
-                    const bool emitIdr = forceKeyframe || pendingFreshIdr;
+                    awaitingFirstGpuFrame = false;
+                    gdiBlackSeedSkips = 0;
+                    const bool emitIdr = forceKeyframe || pendingFreshIdr || wasAwaitingFirstGpu || wasAwaitingFirstNonBlack;
                     if (pendingFreshIdr) {
                         std::lock_guard<std::mutex> lock(cfgMu_);
                         pendingFreshCaptureKeyframe_ = false;
@@ -3867,26 +4820,52 @@ private:
                     encoded = h264->encodeTexture(gpuTex, dxgi, emitIdr, stageCrop);
                     forceKeyframe = emitIdr;
                 } else if (!hasEverCaptured) {
-                    // Completely motionless desktop on frame 0: grab 1 initial GDI snapshot to seed IDR immediately
+                    // Completely motionless desktop on frame 0: grab 1 initial GDI snapshot (with CAPTUREBLT) to seed IDR,
+                    // refusing transient all-black uncomposited IddCx frames while nudging DWM to present a real GPU frame!
                     const int gx = stageCrop ? (disp.physLeft + stageCrop->left) : disp.physLeft;
                     const int gy = stageCrop ? (disp.physTop + stageCrop->top) : disp.physTop;
                     const int gw = stageCrop ? (stageCrop->right - stageCrop->left) : disp.physicalWidth;
                     const int gh = stageCrop ? (stageCrop->bottom - stageCrop->top) : disp.physicalHeight;
-                    if (captureGdiBitBlt(gx, gy, gw, gh, outW, outH, cachedBgra)) {
-                        hasEverCaptured = true;
+                    if (captureGdiBitBlt(gx, gy, gw, gh, outW, outH, cachedBgra, true)) {
+                        if (isBgraNearlyAllBlack(cachedBgra) && (inStageBringupBlackGate || gdiBlackSeedSkips < 5)) {
+                            ++gdiBlackSeedSkips;
+                            cachedBgra.clear();
+                            if (inStageBringupBlackGate) {
+                                jiggleStageSurfaceForIddBringup(captureTickMs);
+                                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                            } else {
+                                nudgeStageSurfaceForDxgi();
+                            }
+                            continue;
+                        }
+                        if (!isBgraNearlyAllBlack(cachedBgra)) {
+                            hasEmittedNonBlackStageFrame = true;
+                        }
+                        markCapturedOnEncodeSuccess = true;
                         stillRefinementRemaining = 2;
                         lastRefinementMs = monotonicMillis();
                         attemptedEncode = true;
                         encoded = h264->encodeBgra(cachedBgra.data(), true);
+                        forceKeyframe = true;
                     }
                 } else if (forceKeyframe) {
                     if (ID3D11Texture2D* lastGpu = dxgi.lastGpuTexture()) {
                         attemptedEncode = true;
                         encoded = h264->encodeTexture(lastGpu, dxgi, true, stageCrop);
                     } else if (!cachedBgra.empty()) {
+                        if (isBgraNearlyAllBlack(cachedBgra)) {
+                            nudgeStageSurfaceForDxgi();
+                        }
                         attemptedEncode = true;
                         encoded = h264->encodeBgra(cachedBgra.data(), true);
                     }
+                } else if (awaitingFirstGpuFrame) {
+                    // Keep pumping DWM briefly until DXGI acquires its first live GPU texture on a static virtual monitor.
+                    if (gdiBlackSeedSkips < 8) {
+                        ++gdiBlackSeedSkips;
+                        nudgeStageSurfaceForDxgi();
+                    }
+                    continue;
                 } else if (h264->isHardware() && dxgi.lastGpuTexture() != nullptr) {
                     // Constant-cadence VRAM P_SKIP pacing (<0.2ms GPU, ~300-800B slice, 0% CPU):
                     // run full cadence during the 6-frame static refinement window (or 180ms post-switch boost),
@@ -3920,6 +4899,9 @@ private:
                 }
 
                 if (encoded) {
+                    if (markCapturedOnEncodeSuccess) {
+                        hasEverCaptured = true;
+                    }
                     consecutiveEncodeFailures = 0;
                     if (forceKeyframe && !encoded->keyframe) {
                         std::lock_guard<std::mutex> lock(cfgMu_);
@@ -7512,6 +8494,13 @@ public:
                 obj["caretNormRect"] = JsonValue(std::move(cr));
             }
             if (ev.privacyCoverActive.has_value()) obj["privacyCoverActive"] = *ev.privacyCoverActive;
+            if (!ev.restoredWindowIds.empty()) {
+                JsonValue::Array rw;
+                for (const auto& wid : ev.restoredWindowIds) {
+                    if (!wid.empty()) rw.push_back(wid);
+                }
+                obj["restoredWindowIds"] = JsonValue(std::move(rw));
+            }
             writer_.sendJson(JsonValue(std::move(obj)));
         };
         bridge.emitCursor = [this](const std::string& displayId, double normX, double normY, bool visible, const std::string& shape) {
@@ -7558,8 +8547,11 @@ public:
         launcherLane_.stop();
         inputWorker_.stop();
         overlay_.stop();
+        orbis_stage_win::StageNotificationsManagerWin::instance().teardown();
+        WinVirtualMicController::instance().stop();
         stream_.stop();
         orbis_stage_win::StageCoordinatorWin::instance().shutdown();
+        orbis_stage_win::StageDisplayManagerWin::instance().shutdown();
     }
 
     void handleLine(const std::string& rawLine) {
@@ -7575,7 +8567,7 @@ public:
 
         const std::string id = parsed->find("id") ? parsed->find("id")->asString() : "";
         const std::string cmd = parsed->find("cmd") ? parsed->find("cmd")->asString() : "";
-        if (cmd.empty() || (cmd != "input" && id.empty())) {
+        if (cmd.empty() || (cmd != "input" && cmd != "mic.audio" && id.empty())) {
             if (!id.empty()) writer_.sendError(id, "invalid_command");
             return;
         }
@@ -7647,6 +8639,43 @@ public:
             else writer_.sendError(id, err.empty() ? "inspect_failed" : err);
         } else if (cmd == "annotate") {
             handleAnnotate(id, params);
+        } else if (cmd == "mic.configure") {
+            const bool enabled = params.find("enabled") ? params.find("enabled")->asBool(false) : false;
+            std::string devName, err;
+            const bool ok = WinVirtualMicController::instance().configure(enabled, devName, err);
+            JsonValue::Object res;
+            res["ok"] = ok;
+            res["active"] = (ok && enabled);
+            if (!devName.empty()) res["deviceName"] = devName;
+            if (!err.empty()) res["error"] = err;
+            writer_.sendOk(id, JsonValue(std::move(res)));
+        } else if (cmd == "mic.audio") {
+            if (const auto* b64 = params.find("dataBase64"); b64 && b64->isString()) {
+                WinVirtualMicController::instance().ingestOrbaBase64(b64->asString());
+            }
+        } else if (cmd == "notifications.configure") {
+            const bool enabled = params.find("enabled") ? params.find("enabled")->asBool(false) : false;
+            std::string err;
+            const bool ok = orbis_stage_win::StageNotificationsManagerWin::instance().configure(
+                enabled,
+                [this](const orbis_stage_win::DesktopNotificationPayload& ev) {
+                    JsonValue::Object obj;
+                    obj["event"] = "desktop.notification";
+                    obj["notificationId"] = ev.notificationId;
+                    if (!ev.appName.empty()) obj["appName"] = ev.appName;
+                    if (!ev.appId.empty()) obj["appId"] = ev.appId;
+                    obj["title"] = ev.title;
+                    if (!ev.subtitle.empty()) obj["subtitle"] = ev.subtitle;
+                    if (!ev.body.empty()) obj["body"] = ev.body;
+                    obj["createdAt"] = ev.createdAtMs;
+                    writer_.sendJson(JsonValue(std::move(obj)));
+                },
+                err);
+            JsonValue::Object res;
+            res["ok"] = ok;
+            res["active"] = (ok && enabled);
+            if (!err.empty()) res["error"] = err;
+            writer_.sendOk(id, JsonValue(std::move(res)));
         } else if (cmd == "stage.configure") {
             handleStageConfigure(id, params);
         } else if (cmd == "stage.window.action") {
@@ -7655,6 +8684,10 @@ public:
             const std::string text = params.find("text") ? params.find("text")->asString() : "";
             const int bs = params.find("backspacesBefore") ? params.find("backspacesBefore")->asInt(0) : 0;
             inputWorker_.enqueueTask([this, id, text, bs]() {
+                if (!syncThreadInputDesktop(false)) {
+                    syncThreadInputDesktop(true);
+                }
+                gLastInjectedTickMs.store(GetTickCount64(), std::memory_order_relaxed);
                 int ins = 0, appliedBs = 0;
                 std::string err;
                 if (orbis_stage_win::StageInputManagerWin::instance().commitTextAtomic(text, bs, ins, appliedBs, err)) {
@@ -7834,6 +8867,13 @@ private:
         if (out.originalFrame.has_value()) res["originalFrame"] = stageRectToJson(*out.originalFrame);
         if (out.wasMinimized.has_value()) res["wasMinimized"] = *out.wasMinimized;
         if (out.wasFullScreen.has_value()) res["wasFullScreen"] = *out.wasFullScreen;
+        if (!out.restoredWindowIds.empty()) {
+            JsonValue::Array rw;
+            for (const auto& wid : out.restoredWindowIds) {
+                if (!wid.empty()) rw.push_back(wid);
+            }
+            res["restoredWindowIds"] = JsonValue(std::move(rw));
+        }
         if (!out.error.empty()) res["error"] = out.error;
         writer_.sendOk(id, JsonValue(std::move(res)));
     }
@@ -7886,6 +8926,13 @@ private:
         if (out.originalFrame.has_value()) res["originalFrame"] = stageRectToJson(*out.originalFrame);
         if (out.wasMinimized.has_value()) res["wasMinimized"] = *out.wasMinimized;
         if (out.wasFullScreen.has_value()) res["wasFullScreen"] = *out.wasFullScreen;
+        if (!out.restoredWindowIds.empty()) {
+            JsonValue::Array rw;
+            for (const auto& wid : out.restoredWindowIds) {
+                if (!wid.empty()) rw.push_back(wid);
+            }
+            res["restoredWindowIds"] = JsonValue(std::move(rw));
+        }
         writer_.sendOk(id, JsonValue(std::move(res)));
     }
 
@@ -7947,6 +8994,11 @@ private:
         caps.emplace_back("occlusion_guard");
         caps.emplace_back("stage_core");
         caps.emplace_back("win_idd_super_stage");
+        caps.emplace_back("desktop_notifications");
+        const auto micPair = WinVirtualMicController::instance().probePair();
+        if (micPair.has_value()) {
+            caps.emplace_back("virtual_mic");
+        }
         const auto& selfPriv = getSelfPrivilege();
         if (selfPriv.integrityRid >= SECURITY_MANDATORY_SYSTEM_RID) {
             caps.emplace_back("system_privilege");
@@ -7966,6 +9018,9 @@ private:
         res["sessionLocked"] = !deskOk;
         res["lastPhysicalInputAgeMs"] = getPhysicalInputIdleMs();
         res["capabilities"] = JsonValue(std::move(caps));
+        if (micPair.has_value() && !micPair->friendlyName.empty()) {
+            res["virtualMicDeviceName"] = micPair->friendlyName;
+        }
         if (deskOk) {
             const auto wins = enumerateWinWindows(false);
             const WinWindowRecord* front = nullptr;
@@ -8073,15 +9128,31 @@ private:
         // One-shot screenshots capture the composited DWM desktop directly via GDI BitBlt (SRCCOPY | CAPTUREBLT)
         // in ~6ms — avoiding ephemeral DuplicateOutput black-frame / VSync timeout races on static desktops
         // while preserving WDA_EXCLUDEFROMCAPTURE overlay invisibility — with DXGI fallback for exclusive D3D surfaces.
+        const bool isStageVirtualShot =
+            orbis_stage_win::StageCoordinatorWin::instance().isStageActive() &&
+            (orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualMonitor(disp->hMonitor) ||
+             orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualDisplayId(disp->id));
+        const int maxGdiRetries = isStageVirtualShot ? 14 : 3;
         captured = captureGdiBitBlt(srcPhysX, srcPhysY, srcPhysW, srcPhysH, outW, outH, bgra, true);
-        for (int retry = 0; retry < 3 && (!captured || isBgraNearlyAllZero(bgra)); ++retry) {
+        for (int retry = 0; retry < maxGdiRetries && (!captured || isBgraNearlyAllZero(bgra)); ++retry) {
             if (HWND p = orbis_stage_win::StageCoordinatorWin::instance().activePrimaryHwnd(); p && IsWindow(p)) {
-                SetWindowPos(p, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-                RedrawWindow(p, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+                if (isStageVirtualShot && (retry == 2 || retry == 5 || retry == 9)) {
+                    RECT wr{};
+                    if (GetWindowRect(p, &wr) && (wr.right - wr.left) > 64 && (wr.bottom - wr.top) > 64) {
+                        const int w = wr.right - wr.left;
+                        const int h = wr.bottom - wr.top;
+                        SetWindowPos(p, nullptr, wr.left, wr.top, w - 1, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                        SetWindowPos(p, nullptr, wr.left, wr.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                    }
+                } else {
+                    SetWindowPos(p, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                }
+                RedrawWindow(p, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
             } else {
                 InvalidateRect(nullptr, nullptr, FALSE);
             }
-            Sleep(120);
+            DwmFlush();
+            Sleep(110);
             captured = captureGdiBitBlt(srcPhysX, srcPhysY, srcPhysW, srcPhysH, outW, outH, bgra, true);
         }
         if ((!captured || isBgraNearlyAllZero(bgra)) &&
