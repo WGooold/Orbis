@@ -332,7 +332,7 @@ public:
     QVariantMap desktopControl() const { return m_desktopControl; }
     bool remoteDesktopEnabled() const { return m_desktopControl.value("policy").toMap().value("enabled", true).toBool(); }
     bool remoteDesktopAllowInput() const { return m_desktopControl.value("policy").toMap().value("allowInput", true).toBool(); }
-    bool desktopNotificationsEnabled() const { return m_desktopControl.value("policy").toMap().value("forwardNotifications", false).toBool(); }
+    bool desktopNotificationsEnabled() const { return m_desktopControl.value("policy").toMap().value("forwardNotifications", true).toBool(); }
     QString mcpDesktopMode() const { return m_desktopControl.value("policy").toMap().value("mcpMode", QStringLiteral("full_control")).toString(); }
     int remoteDesktopActiveCount() const { return m_desktopControl.value("activeSessionsCount", 0).toInt(); }
     bool mcpDesktopActive() const { return m_desktopControl.value("mcpActive", false).toBool(); }

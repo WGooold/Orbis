@@ -161,7 +161,7 @@ internal data class RemoteDesktopPolicyUi(
     val enabled: Boolean = true,
     val allowInput: Boolean = true,
     val mcpMode: String? = null,
-    val forwardNotifications: Boolean = false,
+    val forwardNotifications: Boolean = true,
 )
 
 internal data class HostDesktopNotificationEvent(
@@ -577,7 +577,7 @@ internal fun parseHostDesktopStateMessage(obj: JsonObject): HostDesktopStateUi {
         enabled = policyObj?.bool("enabled", true) ?: true,
         allowInput = policyObj?.bool("allowInput", true) ?: true,
         mcpMode = policyObj?.str("mcpMode"),
-        forwardNotifications = policyObj?.bool("forwardNotifications", false) ?: false,
+        forwardNotifications = policyObj?.bool("forwardNotifications", true) ?: true,
     )
 
     val permObj = obj["permissions"] as? JsonObject
@@ -4885,7 +4885,7 @@ internal data class RemoteDesktopUiState(
         get() = hostState?.micDeviceName?.takeIf { it.isNotBlank() }
 
     val desktopNotificationsEnabled: Boolean
-        get() = hostState?.policy?.forwardNotifications == true
+        get() = hostState?.policy?.forwardNotifications ?: true
 }
 
 internal fun parseHostDesktopNotificationMessage(obj: JsonObject): HostDesktopNotificationEvent? {
@@ -7781,7 +7781,11 @@ internal class RemoteDesktopController(
                         isAuthoritativeSessionState && parsedStage != null -> parsedStage.mode
                         else -> current.stageMode
                     }
-                    val nextStageTargetWindowId = parsedStage?.activeWindowId ?: current.stageTargetWindowId
+                    val nextStageTargetWindowId = if (nextStageMode == RemoteDesktopStageMode.Desktop) {
+                        null
+                    } else {
+                        parsedStage?.activeWindowId ?: current.stageTargetWindowId
+                    }
                     val activeSwitching = current.stageSwitchingTarget
                     if (activeSwitching != null && parsedStage != null) {
                         val matchesWindow = activeSwitching.windowId != null && parsedStage.activeWindowId == activeSwitching.windowId

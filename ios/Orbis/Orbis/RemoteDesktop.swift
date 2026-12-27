@@ -136,7 +136,7 @@ struct RemoteDesktopPolicy: Equatable, Sendable {
     let enabled: Bool
     let allowInput: Bool
     let mcpMode: String?
-    var forwardNotifications: Bool = false
+    var forwardNotifications: Bool = true
 }
 
 struct HostDesktopNotificationEvent: Equatable, Sendable {
@@ -1324,7 +1324,7 @@ func parseHostDesktopStateMessage(_ raw: [String: Any]) -> HostDesktopStateSnaps
         enabled: policyDict["enabled"] as? Bool ?? false,
         allowInput: policyDict["allowInput"] as? Bool ?? true,
         mcpMode: rdOptionalString(policyDict["mcpMode"]),
-        forwardNotifications: policyDict["forwardNotifications"] as? Bool ?? false
+        forwardNotifications: policyDict["forwardNotifications"] as? Bool ?? true
     )
 
     let permissions = RemoteDesktopPermissions(
@@ -5558,7 +5558,7 @@ final class RemoteDesktopController: ObservableObject {
 
     @Published private(set) var supportsDesktopStage = false
     @Published private(set) var supportsDesktopNotifications = false
-    @Published private(set) var desktopNotificationsEnabled = false
+    @Published private(set) var desktopNotificationsEnabled = true
     @Published private(set) var lastDesktopNotification: HostDesktopNotificationEvent?
     @Published private(set) var desiredStageMode: RemoteDesktopStageMode = .stage
     @Published private(set) var stageState: RemoteDesktopStageState?
@@ -7878,9 +7878,7 @@ final class RemoteDesktopController: ObservableObject {
     func setSupportsDesktopNotifications(_ supported: Bool) {
         guard supportsDesktopNotifications != supported else { return }
         supportsDesktopNotifications = supported
-        if !supported {
-            desktopNotificationsEnabled = false
-        }
+        desktopNotificationsEnabled = supported ? (stateSnapshot?.policy.forwardNotifications ?? true) : false
     }
 
     func consumeDesktopNotification(_ event: HostDesktopNotificationEvent) {

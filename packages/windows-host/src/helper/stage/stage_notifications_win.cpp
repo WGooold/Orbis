@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cctype>
+#include <cstring>
 #include <cwctype>
 #include <deque>
 #include <thread>
@@ -32,6 +33,7 @@ using FnSqlitePrepareV2 = int (__cdecl*)(sqlite3*, const char*, int, sqlite3_stm
 using FnSqliteBindInt64 = int (__cdecl*)(sqlite3_stmt*, int, int64_t);
 using FnSqliteStep = int (__cdecl*)(sqlite3_stmt*);
 using FnSqliteColumnInt64 = int64_t (__cdecl*)(sqlite3_stmt*, int);
+using FnSqliteColumnBlob = const void* (__cdecl*)(sqlite3_stmt*, int);
 using FnSqliteColumnText = const unsigned char* (__cdecl*)(sqlite3_stmt*, int);
 using FnSqliteColumnBytes = int (__cdecl*)(sqlite3_stmt*, int);
 using FnSqliteFinalize = int (__cdecl*)(sqlite3_stmt*);
@@ -45,13 +47,14 @@ struct WinSqliteApi {
     FnSqliteBindInt64 bind_int64 = nullptr;
     FnSqliteStep step = nullptr;
     FnSqliteColumnInt64 column_int64 = nullptr;
+    FnSqliteColumnBlob column_blob = nullptr;
     FnSqliteColumnText column_text = nullptr;
     FnSqliteColumnBytes column_bytes = nullptr;
     FnSqliteFinalize finalize = nullptr;
 
     bool valid() const {
         return module && open_v2 && close_db && prepare_v2 && bind_int64 &&
-               step && column_int64 && column_text && column_bytes && finalize;
+               step && column_int64 && column_blob && column_text && column_bytes && finalize;
     }
 };
 
@@ -70,6 +73,7 @@ const WinSqliteApi& getWinSqliteApi() {
         out.bind_int64 = reinterpret_cast<FnSqliteBindInt64>(GetProcAddress(out.module, "sqlite3_bind_int64"));
         out.step = reinterpret_cast<FnSqliteStep>(GetProcAddress(out.module, "sqlite3_step"));
         out.column_int64 = reinterpret_cast<FnSqliteColumnInt64>(GetProcAddress(out.module, "sqlite3_column_int64"));
+        out.column_blob = reinterpret_cast<FnSqliteColumnBlob>(GetProcAddress(out.module, "sqlite3_column_blob"));
         out.column_text = reinterpret_cast<FnSqliteColumnText>(GetProcAddress(out.module, "sqlite3_column_text"));
         out.column_bytes = reinterpret_cast<FnSqliteColumnBytes>(GetProcAddress(out.module, "sqlite3_column_bytes"));
         out.finalize = reinterpret_cast<FnSqliteFinalize>(GetProcAddress(out.module, "sqlite3_finalize"));
@@ -572,6 +576,56 @@ struct RawWpnToastRow {
     int64_t arrivalTicks = 0;
 };
 
+struct WpnWalSignature {
+    uint8_t shmHeader[96]{};
+    DWORD shmReadBytes = 0;
+    uint64_t dbWriteTicks = 0;
+    uint64_t dbSize = 0;
+
+    bool operator==(const WpnWalSignature& other) const {
+        return shmReadBytes == other.shmReadBytes &&
+               dbWriteTicks == other.dbWriteTicks &&
+               dbSize == other.dbSize &&
+               std::memcmp(shmHeader, other.shmHeader, sizeof(shmHeader)) == 0;
+    }
+    bool operator!=(const WpnWalSignature& other) const {
+        return !(*this == other);
+    }
+};
+
+// Reads the 96-byte SQLite WAL-index header (`2 x 48B WalIndexHdr`) from `wpndatabase.db-shm`
+// plus `wpndatabase.db` attributes. In SQLite WAL mode on NTFS, `WpnUserService` overwrites
+// pre-allocated frames inside `wpndatabase.db-wal` and updates the memory-mapped `-shm` header
+// (`iChange` / `mxFrame` / `aFrameCksum`) without triggering NTFS directory change notifications.
+WpnWalSignature readWpnWalSignature(const std::wstring& dbWidePath, const std::wstring& shmWidePath) {
+    WpnWalSignature sig{};
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(dbWidePath.c_str(), GetFileExInfoStandard, &fad)) {
+        sig.dbWriteTicks =
+            (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+            static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
+        sig.dbSize =
+            (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
+            static_cast<uint64_t>(fad.nFileSizeLow);
+    }
+    HANDLE hShm = CreateFileW(
+        shmWidePath.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hShm != INVALID_HANDLE_VALUE && hShm != nullptr) {
+        DWORD got = 0;
+        if (ReadFile(hShm, sig.shmHeader, sizeof(sig.shmHeader), &got, nullptr)) {
+            sig.shmReadBytes = got;
+        }
+        CloseHandle(hShm);
+    }
+    return sig;
+}
+
 void queryNewToastRows(
     const std::string& utf8DbPath,
     int64_t afterOrder,
@@ -589,7 +643,7 @@ void queryNewToastRows(
 
     sqlite3_stmt* stmt = nullptr;
     const char* sql =
-        "SELECT N.\"Order\", N.Id, COALESCE(H.PrimaryId, ''), CAST(N.Payload AS TEXT), COALESCE(N.ArrivalTime, 0) "
+        "SELECT N.\"Order\", N.Id, COALESCE(H.PrimaryId, ''), N.Payload, COALESCE(N.ArrivalTime, 0) "
         "FROM Notification N "
         "LEFT JOIN NotificationHandler H ON N.HandlerId = H.RecordId "
         "WHERE N.Type = 'toast' AND N.\"Order\" > ?1 "
@@ -607,10 +661,13 @@ void queryNewToastRows(
             if (pText && pBytes > 0) {
                 row.primaryId.assign(reinterpret_cast<const char*>(pText), static_cast<size_t>(pBytes));
             }
-            const unsigned char* xText = api.column_text(stmt, 3);
+            const void* xBlob = api.column_blob(stmt, 3);
             const int xBytes = api.column_bytes(stmt, 3);
-            if (xText && xBytes > 0) {
-                row.xmlPayload.assign(reinterpret_cast<const char*>(xText), static_cast<size_t>(xBytes));
+            if (xBlob && xBytes > 0) {
+                row.xmlPayload.assign(static_cast<const char*>(xBlob), static_cast<size_t>(xBytes));
+                while (!row.xmlPayload.empty() && row.xmlPayload.back() == '\0') {
+                    row.xmlPayload.pop_back();
+                }
             }
             row.arrivalTicks = api.column_int64(stmt, 4);
             outRows.push_back(std::move(row));
@@ -674,37 +731,45 @@ bool StageNotificationsManagerWin::configure(
     impl_->callback = std::move(callback);
     impl_->active = true;
 
-    impl_->worker = std::thread([this, stopEv, changeHandle, utf8DbPath, initialMaxOrder]() {
+    impl_->worker = std::thread([this, stopEv, changeHandle, dbWidePath, utf8DbPath, initialMaxOrder]() {
         const HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         HANDLE hUserImpTok = openInteractiveUserImpersonationToken();
+        const std::wstring shmWidePath = dbWidePath + L"-shm";
+        WpnWalSignature lastWalSig = readWpnWalSignature(dbWidePath, shmWidePath);
         int64_t highWaterOrder = initialMaxOrder;
         std::unordered_map<std::string, std::string> aumidNameCache;
         std::deque<std::pair<std::string, int64_t>> recentFingerprints;
         constexpr int64_t kDedupWindowMs = 2500;
+        constexpr DWORD kWalShmCheckIntervalMs = 350;
 
         HANDLE waitHandles[2] = {stopEv, changeHandle};
         std::vector<RawWpnToastRow> rows;
 
         while (true) {
-            const DWORD waitRc = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
+            const DWORD waitRc = WaitForMultipleObjects(2, waitHandles, FALSE, kWalShmCheckIntervalMs);
             if (waitRc == WAIT_OBJECT_0) {
                 break;
             }
-            if (waitRc != WAIT_OBJECT_0 + 1) {
+            if (waitRc == WAIT_OBJECT_0 + 1) {
+                // Rearm directory notification and coalesce rapid flushes over 50ms.
+                if (!FindNextChangeNotification(changeHandle)) {
+                    break;
+                }
+                if (WaitForSingleObject(stopEv, 50) == WAIT_OBJECT_0) {
+                    break;
+                }
+                while (WaitForSingleObject(changeHandle, 0) == WAIT_OBJECT_0) {
+                    if (!FindNextChangeNotification(changeHandle)) break;
+                }
+            } else if (waitRc != WAIT_TIMEOUT) {
                 break;
             }
 
-            // Rearm directory notification and coalesce rapid WAL page flushes over 60ms.
-            if (!FindNextChangeNotification(changeHandle)) {
-                break;
+            const WpnWalSignature nextWalSig = readWpnWalSignature(dbWidePath, shmWidePath);
+            if (waitRc == WAIT_TIMEOUT && nextWalSig == lastWalSig) {
+                continue;
             }
-            if (WaitForSingleObject(stopEv, 60) == WAIT_OBJECT_0) {
-                break;
-            }
-            // Drain any extra change notifications queued during the 60ms coalesce window.
-            while (WaitForSingleObject(changeHandle, 0) == WAIT_OBJECT_0) {
-                if (!FindNextChangeNotification(changeHandle)) break;
-            }
+            lastWalSig = nextWalSig;
 
             queryNewToastRows(utf8DbPath, highWaterOrder, rows);
             if (rows.empty()) continue;

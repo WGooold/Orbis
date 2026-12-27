@@ -163,7 +163,7 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                 if (state.supportsDesktopNotifications && desktopController != null) {
                     SettingsRowDivider()
                     val desktopNotifTitle = L10n.tr("电脑通知推送")
-                    val desktopNotifChecked = desktopUi?.desktopNotificationsEnabled == true
+                    val desktopNotifChecked = desktopUi?.desktopNotificationsEnabled ?: true
                     val macAccessibilityDenied = desktopNotifChecked &&
                         desktopUi?.hostState?.platform == "darwin" &&
                         desktopUi.hostState.permissions.accessibility == "denied"

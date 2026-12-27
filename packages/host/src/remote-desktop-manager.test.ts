@@ -532,7 +532,7 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       enabled: true,
       allowInput: true,
       mcpMode: "full_control",
-      forwardNotifications: false,
+      forwardNotifications: true,
     });
 
     const sessionId = "orbis-desktop:session-policy-1";
@@ -633,7 +633,7 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       enabled: true,
       allowInput: false,
       mcpMode: "view_only",
-      forwardNotifications: false,
+      forwardNotifications: true,
     });
 
     await h.manager.handleDeviceMessage("dev-1", {
@@ -1964,7 +1964,7 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
         enabled: true,
         allowInput: true,
         mcpMode: "full_control",
-        forwardNotifications: false,
+        forwardNotifications: true,
       });
 
       const updated = await runtime.setDesktopControlPolicy({
@@ -1975,7 +1975,7 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
         enabled: true,
         allowInput: false,
         mcpMode: "view_only",
-        forwardNotifications: false,
+        forwardNotifications: true,
       });
       expect(events.some((e) => (e as { event?: string }).event === "desktopControl")).toBe(true);
 
@@ -3416,9 +3416,13 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
     });
 
     try {
-      // Zero-idle-tax default: helper is not configured while forwardNotifications is false
-      manager.setDeviceNotificationsCapable("phone-modern", true);
+      // Zero-idle-tax when no modern phone is connected, and enabled by default once a capable phone connects
+      expect(manager.policy.forwardNotifications).toBe(true);
       expect(helper.notificationConfigurations).toHaveLength(0);
+      manager.setDeviceNotificationsCapable("phone-modern", true);
+      await vi.waitFor(() =>
+        expect(helper.notificationConfigurations).toContainEqual({ enabled: true }),
+      );
 
       // Legacy phone reading state never sees `forwardNotifications`
       await manager.handleDeviceMessage("phone-legacy", {
@@ -3435,7 +3439,18 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
         mcpMode: "full_control",
       });
 
-      // Modern phone toggles ON from mobile Settings (`host.desktop.notifications.set`)
+      // Modern phone can toggle OFF and back ON from mobile Settings (`host.desktop.notifications.set`)
+      await manager.handleDeviceMessage("phone-modern", {
+        type: "host.desktop.notifications.set",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "notif-off-1",
+        enabled: false,
+      });
+      expect(manager.policy.forwardNotifications).toBe(false);
+      await vi.waitFor(() =>
+        expect(helper.notificationConfigurations.at(-1)).toEqual({ enabled: false }),
+      );
+
       await manager.handleDeviceMessage("phone-modern", {
         type: "host.desktop.notifications.set",
         protocolVersion: PROTOCOL_VERSION,
@@ -3444,7 +3459,7 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
       });
       expect(manager.policy.forwardNotifications).toBe(true);
       await vi.waitFor(() =>
-        expect(helper.notificationConfigurations).toContainEqual({ enabled: true }),
+        expect(helper.notificationConfigurations.at(-1)).toEqual({ enabled: true }),
       );
 
       const modernReply = sent.find(

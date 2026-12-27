@@ -1269,9 +1269,11 @@ class StageCoreTest {
             assertTrue(receivedNotifications.isEmpty())
 
             controller.setNotificationsFeatureNegotiated(true)
-            assertFalse(controller.uiState.value.desktopNotificationsEnabled)
+            assertTrue(controller.uiState.value.desktopNotificationsEnabled)
 
-            // Toggle ON from mobile Settings -> optimistic update + outbound host.desktop.notifications.set
+            // Toggle OFF and back ON from mobile Settings -> optimistic update + outbound host.desktop.notifications.set
+            assertTrue(controller.setDesktopNotificationsEnabled(false))
+            assertFalse(controller.uiState.value.desktopNotificationsEnabled)
             assertTrue(controller.setDesktopNotificationsEnabled(true))
             assertTrue(controller.uiState.value.desktopNotificationsEnabled)
             val deadline = System.currentTimeMillis() + 1_500L

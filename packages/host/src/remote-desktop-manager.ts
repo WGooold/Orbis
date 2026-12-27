@@ -161,7 +161,7 @@ export const DEFAULT_REMOTE_DESKTOP_POLICY: Readonly<RemoteDesktopFullPolicy> = 
   enabled: true,
   allowInput: true,
   mcpMode: "full_control",
-  forwardNotifications: false,
+  forwardNotifications: true,
 });
 
 export interface RemoteDesktopActiveDeviceSummary {
@@ -1054,7 +1054,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
           if (!session || session.sessionId !== sessionId) return;
           session.stageMode = "desktop";
           const fallbackDisplayId =
-            session.desktopDisplayId ??
+            (session.desktopDisplayId && session.desktopDisplayId !== exitedVirtualDisplayId
+              ? session.desktopDisplayId
+              : undefined) ??
             this.#pickDisplay(undefined)?.id;
           if (fallbackDisplayId) {
             session.displayId = fallbackDisplayId;

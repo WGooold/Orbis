@@ -879,9 +879,14 @@ struct StageCoreTests {
         #expect(store.supportsRemoteDesktop)
         #expect(store.supportsDesktopNotifications)
         #expect(store.remoteDesktop.supportsDesktopNotifications)
-        #expect(!store.remoteDesktop.desktopNotificationsEnabled)
+        #expect(store.remoteDesktop.desktopNotificationsEnabled)
 
-        // 3. Toggle ON from iOS Settings sends host.desktop.notifications.set
+        // 3. Toggle OFF and back ON from iOS Settings sends host.desktop.notifications.set
+        #expect(store.remoteDesktop.setDesktopNotificationsEnabled(false))
+        #expect(!store.remoteDesktop.desktopNotificationsEnabled)
+        let offMsg = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.notifications.set" })
+        #expect(offMsg["enabled"] as? Bool == false)
+
         #expect(store.remoteDesktop.setDesktopNotificationsEnabled(true))
         #expect(store.remoteDesktop.desktopNotificationsEnabled)
         let setMsg = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.notifications.set" })
