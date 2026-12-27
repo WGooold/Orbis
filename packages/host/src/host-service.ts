@@ -557,6 +557,7 @@ export class HostService {
       stop: async () => {
         this.#claudeLaunchable = false;
         this.#stopClaudeBridge();
+        await this.#claudeBackend.stop();
       },
     },
     codex: { start: lease => this.#startManagedCodex("codex", lease), stop: () => this.#stopManagedCodex("codex") },
@@ -8201,8 +8202,9 @@ export class HostService {
         const expectedSessionId = await ledger.expectedSessionId(deviceId, launchId);
         // Legacy unknown records without a reserved identity cannot safely adopt an arbitrary hello.
         const found = expectedSessionId === undefined ? undefined : backend.findLaunch?.(launchId, expectedSessionId);
+        const recoveredMode = prior.agentKind === "claude" ? this.#claudeBackend.defaultSpawnMode() : "tui";
         if (found?.sessionId && admitted()) await ledger.update(deviceId, launchId,
-          { sessionId: found.sessionId, phase: "configuring", spawnMode: "tui" });
+          { sessionId: found.sessionId, phase: "configuring", spawnMode: recoveredMode });
       }
     }
     let record = await ledger.recover(deviceId, launchId);
@@ -8727,7 +8729,11 @@ export class HostService {
       throw new ActivationError("session_not_found", isOpenClaw ? openClawAdvice.no_session : `找不到会话 ${target.sessionId}（可能已被删除）`);
     } catch (error) {
       sharedOperationFailed = true;
-      const code = error instanceof ActivationError || error instanceof SessionArchiveError ? error.code : "session_request_failed";
+      const code = error instanceof ActivationError || error instanceof SessionArchiveError
+        ? error.code
+        : error instanceof ClaudeStartupBlocked
+          ? "spawn_failed"
+          : "session_request_failed";
       failureCode = code;
       const detail = isOpenClaw && message.type === "session.activate" && !(error instanceof ActivationError)
         ? openClawAdvice.resume_unconfirmed : describeError(error);

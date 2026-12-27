@@ -19,13 +19,13 @@ const hostPlatforms = {
   },
   "linux-x64": {
     label: "Linux CLI（x64）",
-    requirement: "Ubuntu 24.04（x64），无需图形桌面",
+    requirement: "Ubuntu 22.04+（x64），无需图形桌面",
     pattern: /^OrbisHost-(\d+\.\d+\.\d+)-linux-x64-cli\.tar\.gz$/,
     files: data => data.linux,
   },
   "linux-arm64": {
     label: "Linux CLI（ARM64）",
-    requirement: "Ubuntu 24.04（ARM64），无需图形桌面",
+    requirement: "Ubuntu 22.04+（ARM64），无需图形桌面",
     pattern: /^OrbisHost-(\d+\.\d+\.\d+)-linux-arm64-cli\.tar\.gz$/,
     files: data => data.linux,
   },

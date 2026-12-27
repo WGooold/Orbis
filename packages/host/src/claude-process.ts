@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { readFile, readlink } from "node:fs/promises";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -19,8 +20,11 @@ export class LocalClaudeProcessControl implements ClaudeProcessControl {
     const identity = await this.read(pid);
     if (identity === undefined) return undefined;
     const executable = identity.executable.replaceAll("\\", "/");
-    const native = /(?:^|\/)claude(?:\.exe)?$/iu.test(executable) || /\/claude\/versions\/[\w.-]+$/u.test(executable);
-    const npm = /(?:^|\/)node(?:\.exe)?$/iu.test(executable) && /[\\/]@anthropic-ai[\\/]claude-code[\\/]cli\.js(?:["\s]|$)/u.test(identity.command);
+    const native = /(?:^|\/)claude(?:\.exe)?$/iu.test(executable)
+      || /\/claude\/versions\/[\w.-]+$/u.test(executable)
+      || (/^\d+\.\d+\.\d+/u.test(executable) && /(?:^|[\\/\s"'])claude(?:\s|$|["'])/u.test(identity.command));
+    const npm = /(?:^|\/)node(?:\.exe)?$/iu.test(executable)
+      && /[\\/]@anthropic-ai[\\/]claude-code[\\/]cli\.js(?:["\s]|$)/u.test(identity.command);
     return native || npm ? identity : undefined;
   }
 
@@ -54,13 +58,26 @@ async function readProcess(pid: number): Promise<ClaudeProcessIdentity | undefin
     return { pid, started: value.started, executable: value.executable, command: value.command };
   }
   try {
-    const [metadata, argv] = await Promise.all([
+    const [metadata, argv, linuxArg0, linuxExe] = await Promise.all([
       exec("/bin/ps", ["-p", String(pid), "-o", "lstart=", "-o", "comm="], options),
       exec("/bin/ps", ["-p", String(pid), "-o", "stat=", "-o", "args="], options),
+      process.platform === "linux"
+        ? readFile(`/proc/${pid}/cmdline`, "utf8").then(raw => raw.split("\0")[0] || undefined, () => undefined)
+        : Promise.resolve(undefined),
+      process.platform === "linux"
+        ? readlink(`/proc/${pid}/exe`).then(target => target.replace(/ \(deleted\)$/u, ""), () => undefined)
+        : Promise.resolve(undefined),
     ]);
     const line = metadata.stdout.trim();
-    if (!line || argv.stdout.trim().startsWith("Z")) return undefined;
-    return { pid, started: line.slice(0, 24), executable: line.slice(24).trim(), command: argv.stdout.trim().replace(/^\S+\s+/u, "") };
+    const rawArgs = argv.stdout.trim();
+    if (!line || rawArgs.startsWith("Z")) return undefined;
+    const psComm = line.slice(24).trim();
+    const executable = psComm.startsWith("/")
+      ? psComm
+      : linuxArg0?.startsWith("/")
+        ? linuxArg0
+        : linuxExe || linuxArg0 || psComm;
+    return { pid, started: line.slice(0, 24), executable, command: rawArgs.replace(/^\S+\s+/u, "") };
   } catch (error) {
     if ((error as { code?: unknown }).code === 1) return undefined;
     throw error;

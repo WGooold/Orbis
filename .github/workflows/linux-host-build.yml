@@ -36,6 +36,8 @@ jobs:
       - name: Verify CLI agent adapters on Linux
         run: node scripts/check-linux-cli-agents.mjs
       - name: Package and exercise the extracted release
+        env:
+          ORBIS_VERIFY_UBUNTU_2204_GLIBC: '1'
         run: |
           set -euo pipefail
           bash scripts/package-linux-host.sh

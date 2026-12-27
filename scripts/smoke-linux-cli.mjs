@@ -3,9 +3,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { resolve, join } from "node:path";
+import { dirname, resolve, join } from "node:path";
 import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -30,6 +30,11 @@ const state = join(dir, "state");
 const logs = [];
 let relay, phone, model;
 const piEntry = fileURLToPath(new URL("../node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js", import.meta.url));
+const bundledNode = join(dirname(cli), "runtime", "node", "node");
+const claudeBin = join(dir, "fake-bin", "claude");
+const claudePidFile = join(dir, "claude-pty.pid");
+const claudeAnswer = "Isolated Claude TUI answered from Linux tmux PTY.";
+const hasTmux = await access("/usr/bin/tmux").then(() => true, () => false);
 const workspace = join(dir, "fixture workspace");
 const answer = "Isolated Pi can answer through the packaged Orbis CLI.";
 let prompts = 0;
@@ -131,7 +136,12 @@ async function openPhone(credential, deviceId, hostId) {
 }
 
 async function startHost() {
-  const host = run(["host", "--state-dir", state], { ORBIS_PI_ENTRY: piEntry, ORBIS_RUNTIME_LOG_LEVEL: "debug", ORBIS_RUNTIME_LOG: join(dir, "pi-runtime.log") });
+  const host = run(["host", "--state-dir", state], {
+    ORBIS_PI_ENTRY: piEntry,
+    ...(hasTmux ? { ORBIS_CLAUDE_ENTRY: claudeBin } : {}),
+    ORBIS_RUNTIME_LOG_LEVEL: "debug",
+    ORBIS_RUNTIME_LOG: join(dir, "pi-runtime.log"),
+  });
   const until = Date.now() + 10_000;
   while (!host.output().includes("已就绪，共") && Date.now() < until && host.child.exitCode === null) await new Promise(r => setTimeout(r, 25));
   assert.match(host.output(), /已就绪，共/u, "Headless Host must become ready");
@@ -143,6 +153,93 @@ try {
   await mkdir(state, { mode: 0o700 });
   await mkdir(workspace);
   await access(piEntry);
+  if (hasTmux) {
+    await mkdir(dirname(claudeBin), { recursive: true });
+    const claudeFixtureJs = join(dir, "fake-bin", "claude-fixture.mjs");
+    await writeFile(claudeFixtureJs, `
+import { randomUUID } from "node:crypto";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+const args = process.argv.slice(2);
+if (args[0] === "--version") { console.log("2.1.352 (Claude Code)"); process.exit(0); }
+if (args[0] === "auth" && args[1] === "status") { console.log(JSON.stringify({ loggedIn: true })); process.exit(0); }
+if (args[0] === "plugin") { process.exit(0); }
+
+if (!process.stdin.isTTY || !process.stdout.isTTY || process.stdout.columns !== 120 || process.stdout.rows !== 40) {
+  console.error("Expected 120x40 Linux tmux PTY", { inTTY: process.stdin.isTTY, outTTY: process.stdout.isTTY, cols: process.stdout.columns, rows: process.stdout.rows });
+  process.exit(2);
+}
+writeFileSync(${JSON.stringify(claudePidFile)}, String(process.pid));
+const idxSession = args.indexOf("--session-id");
+const idxResume = args.indexOf("--resume");
+const sessionId = idxSession >= 0 ? args[idxSession + 1] : idxResume >= 0 ? args[idxResume + 1] : randomUUID();
+const cwd = process.cwd();
+const configDir = process.env.CLAUDE_CONFIG_DIR || join(process.env.HOME || homedir(), ".claude");
+const projectSlug = cwd.replace(/[^a-zA-Z0-9]/gu, "-");
+const projectDir = join(configDir, "projects", projectSlug);
+mkdirSync(projectDir, { recursive: true });
+const transcriptFile = join(projectDir, sessionId + ".jsonl");
+if (idxResume < 0) {
+  const userUuid = randomUUID();
+  appendFileSync(transcriptFile, JSON.stringify({
+    type: "user", uuid: userUuid, parentUuid: null, sessionId, cwd,
+    timestamp: new Date().toISOString(),
+    message: { role: "user", content: "Linux Claude PTY bootstrap" },
+  }) + "\\n");
+}
+const stateDir = process.env.ORBIS_STATE_DIR || join(process.env.HOME || homedir(), ".orbis");
+const loopback = JSON.parse(readFileSync(join(stateDir, "loopback.json"), "utf8"));
+const base = loopback.url.replace(/^ws:/u, "http:");
+const post = async (path, body) => {
+  const res = await fetch(base + path, {
+    method: "POST",
+    headers: { authorization: "Bearer " + loopback.token, "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return await res.json();
+};
+const hello = await post("/v1/claude/mods/hello", {
+  type: "hello",
+  instanceId: randomUUID(),
+  sessionId,
+  cwd,
+  claudeVersion: "2.1.352",
+  bridgeVersion: "4",
+  interactive: true,
+  configDir,
+  launchId: process.env.ORBIS_CLAUDE_LAUNCH_ID,
+  processId: process.pid,
+  capabilities: ["prompt.submit", "turn.abort", "session.append", "turn.start", "turn.complete", "turn.step.delta", "tool.call", "turn.step.identity", "agent.list"],
+});
+if (!hello.ok) process.exit(3);
+const runtimeId = hello.runtimeId;
+const generation = hello.generation;
+await post("/v1/claude/mods/event", { runtimeId, generation, event: { type: "session.state", state: { model: "claude-sonnet-4-6", permissionMode: "manual" } } });
+process.stdin.resume();
+while (true) {
+  const polled = await post("/v1/claude/mods/poll", { runtimeId, generation }).catch(() => ({ ok: false }));
+  if (polled.ok && Array.isArray(polled.commands)) {
+    for (const item of polled.commands) {
+      if (item.command?.type === "user_message") {
+        const turnId = randomUUID();
+        await post("/v1/claude/mods/event", { runtimeId, generation, event: { type: "command.result", commandId: item.commandId, ok: true, status: "success" } });
+        await post("/v1/claude/mods/event", { runtimeId, generation, event: { type: "turn.start", turnId, startedAt: Date.now() } });
+        await post("/v1/claude/mods/event", {
+          runtimeId, generation,
+          event: { type: "turn.step.chunks", turnId, stepIndex: 0, chunks: [{ blockIndex: 0, contentType: "text", delta: ${JSON.stringify(claudeAnswer)} }] },
+        });
+        await post("/v1/claude/mods/event", { runtimeId, generation, event: { type: "turn.complete", turnId, answer: ${JSON.stringify(claudeAnswer)} } });
+      }
+    }
+  }
+  await new Promise(r => setTimeout(r, 40));
+}
+`);
+    await writeFile(claudeBin, `#!/bin/sh\nexec "${bundledNode}" "${claudeFixtureJs}" "$@"\n`, { mode: 0o755 });
+    await chmod(claudeBin, 0o755);
+  }
   // Real pinned Pi CLI and the shipped extension; the only model endpoint is a local SSE fixture.
   model = createServer(async (req, res) => {
     if (req.method !== "POST" || req.url !== "/v1/chat/completions") { res.writeHead(404).end(); return; }
@@ -210,6 +307,7 @@ try {
   assert.ok((await timeout(run(["devices", "--state-dir", state]).done, "device persistence")).stdout.includes(deviceId));
 
   let sessionId;
+  let claudeSessionId;
   for (const signal of ["SIGTERM", "SIGINT"]) {
     const host = await startHost();
     phone = await openPhone(credential, deviceId, qr.hostId);
@@ -220,7 +318,10 @@ try {
     connection.send({ type: "agent.enablement.read", requestId: "linux-catalog" });
     const catalog = await connection.receive(payload => payload.requestId === "linux-catalog");
     assert.equal(catalog.type, "agent.enablement.snapshot");
-    assert.deepEqual(catalog.snapshot.agents.map(agent => agent.kind).sort(), ["pi", "codex", "dsh", "kimiCode", "hermes", "openclaw", "opencode"].sort());
+    assert.deepEqual(
+      catalog.snapshot.agents.map(agent => agent.kind).sort(),
+      ["pi", "codex", "claude", "dsh", "kimiCode", "hermes", "openclaw", "opencode"].sort(),
+    );
     connection.send({ type: "session.list", requestId: "linux-sessions" });
     const sessions = await connection.receive(payload => payload.requestId === "linux-sessions");
     assert.equal(sessions.type, "session.list.result");
@@ -231,7 +332,22 @@ try {
       const enabled = await connection.receive(payload => payload.requestId === "linux-enable-pi");
       assert.equal(enabled.type, "agent.enablement.result");
       assert.equal(enabled.snapshot.agents.find(row => row.kind === "pi").enabled, true);
-    } else assert.equal(catalog.snapshot.agents.find(row => row.kind === "pi").enabled, true);
+      if (hasTmux) {
+        connection.send({
+          type: "agent.enablement.write",
+          requestId: "linux-enable-claude",
+          kind: "claude",
+          enabled: true,
+          expectedRevision: enabled.snapshot.revision,
+        });
+        const claudeEnabled = await connection.receive(payload => payload.requestId === "linux-enable-claude");
+        assert.equal(claudeEnabled.type, "agent.enablement.result");
+        assert.equal(claudeEnabled.snapshot.agents.find(row => row.kind === "claude").enabled, true);
+      }
+    } else {
+      assert.equal(catalog.snapshot.agents.find(row => row.kind === "pi").enabled, true);
+      if (hasTmux) assert.equal(catalog.snapshot.agents.find(row => row.kind === "claude").enabled, true);
+    }
     if (sessionId) assert.ok(sessions.sessions.some(entry => entry.sessionId === sessionId), "Pi session survives Host restart");
     connection.send({ type: "session.activate", requestId: "linux-pi", spawnMode: "auto",
       target: sessionId ? { type: "resume", sessionId, agentKind: "pi" } : { type: "new", cwd: workspace, agentKind: "pi" } });
@@ -268,10 +384,94 @@ try {
       }
       assert.equal(prompts, 1);
     } else assert.equal(runtime.sessionId, sessionId);
+
+    let claudePtyPid;
+    if (hasTmux) {
+      await rm(claudePidFile, { force: true });
+      if (!claudeSessionId) {
+        connection.send({
+          type: "session.activate",
+          requestId: "linux-claude-explicit-tui",
+          spawnMode: "tui",
+          target: { type: "new", cwd: workspace, agentKind: "claude" },
+        });
+        const rejectedTui = await connection.receive(payload => payload.requestId === "linux-claude-explicit-tui");
+        assert.equal(rejectedTui.type, "protocol.error");
+        assert.equal(rejectedTui.code, "spawn_failed");
+      } else {
+        connection.send({ type: "session.list", requestId: "linux-claude-sessions" });
+        const claudeSessions = await connection.receive(payload => payload.requestId === "linux-claude-sessions");
+        assert.ok(
+          claudeSessions.sessions.some(entry => entry.sessionId === claudeSessionId && entry.agentKind === "claude"),
+          "Claude session survives Host restart in native catalog",
+        );
+      }
+      connection.send({
+        type: "session.activate",
+        requestId: "linux-claude",
+        spawnMode: "auto",
+        target: claudeSessionId
+          ? { type: "resume", sessionId: claudeSessionId, agentKind: "claude" }
+          : { type: "new", cwd: workspace, agentKind: "claude" },
+      });
+      let claudeLaunched, claudeRuntime;
+      while (!claudeLaunched || !claudeRuntime) {
+        const event = await connection.receive(payload =>
+          payload.requestId === "linux-claude"
+          || (payload.type === "runtime.online" && String(payload.runtime?.runtimeId ?? "").startsWith("claude:")),
+        );
+        if (event.requestId === "linux-claude") {
+          assert.equal(event.type, "session.activated", event.message);
+          claudeLaunched = event;
+        } else {
+          claudeRuntime = event.runtime;
+        }
+      }
+      assert.equal(claudeLaunched.spawnMode, "headless");
+      assert.ok(claudeLaunched.sessionId, "Claude launch must return a durable session identity");
+      assert.equal(claudeLaunched.sessionId, claudeRuntime.sessionId);
+      claudePtyPid = Number.parseInt((await readFile(claudePidFile, "utf8")).trim(), 10);
+      assert.ok(Number.isSafeInteger(claudePtyPid) && claudePtyPid > 1);
+      if (!claudeSessionId) {
+        claudeSessionId = claudeLaunched.sessionId;
+        connection.send({
+          type: "runtime.command",
+          runtimeId: claudeRuntime.runtimeId,
+          commandId: "linux-claude-prompt",
+          command: { type: "user_message", messageId: "linux-claude-prompt", text: "packaged Linux Claude prompt" },
+        });
+        let claudeCompleted = false, claudeSawAnswer = false, claudeRan = false;
+        while (!claudeCompleted || !claudeSawAnswer) {
+          const message = await connection.receive(payload => {
+            if (payload.commandId === "linux-claude-prompt" && payload.type === "protocol.error") assert.fail(payload.message);
+            if (payload.runtimeId !== claudeRuntime.runtimeId || !payload.event) return false;
+            const event = payload.event;
+            if (event.type === "command.result" && event.commandId === "linux-claude-prompt") assert.equal(event.ok, true, event.error);
+            return event.type === "turn.finished" || event.type === "runtime.status" || JSON.stringify(event).includes(claudeAnswer);
+          });
+          if (message.event.type === "turn.finished") {
+            assert.equal(message.event.outcome, "completed");
+            claudeCompleted = true;
+          } else if (message.event.type === "runtime.status") {
+            if (message.event.status === "running") claudeRan = true;
+            if (claudeRan && message.event.status === "idle") claudeCompleted = true;
+          } else {
+            claudeSawAnswer = true;
+          }
+        }
+      } else {
+        assert.equal(claudeRuntime.sessionId, claudeSessionId);
+      }
+    }
+
     phone.close();
     host.child.kill(signal);
     assert.equal((await timeout(host.done, `Host exited after ${signal}`)).code, 0);
     assert.throws(() => process.kill(launched.pid, 0), { code: "ESRCH" }, "CLI-owned Pi must not survive Host exit");
+    if (claudePtyPid !== undefined) {
+      assert.throws(() => process.kill(claudePtyPid, 0), { code: "ESRCH" }, "CLI-owned tmux Claude PTY must not survive Host exit");
+      await assert.rejects(access(join(state, "tmp", "claude-tmux.sock")), { code: "ENOENT" });
+    }
     await assert.rejects(access(join(state, "loopback.json")), { code: "ENOENT" });
   }
   console.log(`Linux CLI ${version.stdout.trim()} ${process.arch}: packaged pairing, encrypted reconnect, Agent gating, native Pi create/prompt/resume and signal cleanup passed`);

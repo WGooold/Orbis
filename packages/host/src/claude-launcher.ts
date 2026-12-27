@@ -11,17 +11,24 @@ import { claudeLaunchConfig, trustClaudeWorkspace } from "./claude-workspace-tru
 import { waitForMacTerminalScriptStart } from "./macos-agent-terminal.js";
 import { CLAUDE_STARTUP_ENV } from "./agent-startup.js";
 import { claudeCommandForEntry, agentTerminalEnvironment, agentPowerShellScript } from "./agent-command.js";
+import {
+  buildLinuxClaudeTmuxArgs,
+  findTmuxExecutable,
+  killLinuxClaudeTmuxSession,
+  linuxClaudeTmuxSessionName,
+  resolveLinuxClaudeTmuxSocket,
+  spawnLinuxClaudeTmux,
+  stopLinuxClaudeTmuxServer,
+} from "./linux-claude-pty.js";
 import { openWindowsConsole, windowsConsoleLaunch, type WindowsConsoleRequest } from "./windows-console.js";
 import { requireClaudeModsVersion } from "./claude-version.js";
 
 /**
- * Opens Claude Code's official TUI in a terminal window on this computer (ADR-0033 §1:
- * the phone attaches to the same native instance the person can see). There is no
- * headless fallback: a Session the Host ran without a TUI would be an Agent SDK backend.
+ * Opens Claude Code's official TUI on this computer (ADR-0033 §1 & ADR-0090 LINUX-CLAUDE-HEADLESS-03).
  *
- * macOS uses Terminal.app, which every Mac has; Windows opens a console window through the
- * system default terminal (WIN-CONSOLE-01). Other systems report unavailable instead of
- * guessing an emulator.
+ * macOS uses Terminal.app; Windows opens a console window through the system default terminal
+ * (WIN-CONSOLE-01); Linux hosts the official interactive TUI inside a private Host-owned tmux
+ * PTY so headless servers and SSH hosts need no GUI or caller TTY.
  */
 export type ClaudeLaunchRequest = {
   /** User-selected workspace; launching authorizes this project's native workspace trust. */
@@ -34,14 +41,19 @@ export type ClaudeLaunchRequest = {
   launchId: string;
   /** Explicit local setup may show native account/onboarding UI instead of requiring login. */
   setup?: boolean;
+  spawnMode?: import("@orbis/protocol").SpawnMode;
+  /** True when a modern device explicitly asked for a visible desktop TUI window. */
+  explicitTui?: boolean;
   requireCurrent?: () => void;
   configuration?: import("@orbis/protocol").SessionConfigurationValues;
 };
 
 export interface ClaudeLauncher {
-  /** A reason the Host cannot open a terminal window here, or undefined when it can. */
+  /** A reason the Host cannot launch Claude Code here, or undefined when it can. */
   unavailable(): Promise<string | undefined>;
-  launch(request: ClaudeLaunchRequest): Promise<void>;
+  launch(request: ClaudeLaunchRequest): Promise<"tui" | "headless" | void>;
+  defaultSpawnMode?(): "tui" | "headless";
+  stop?(): Promise<void>;
   /** Stages an in-window reload script for an already-open Orbis Terminal session if supported. */
   prepareInPlaceReload?(request: { cwd: string; resume: string; launchId: string }): Promise<boolean>;
   sessionConfiguration?(cwd: string): Promise<import("@orbis/protocol").SessionConfigurationCatalog>;
@@ -174,19 +186,43 @@ export class TerminalClaudeLauncher implements ClaudeLauncher {
     }
   }
 
+  defaultSpawnMode(): "tui" | "headless" {
+    return (this.#options.platform ?? process.platform) === "linux" ? "headless" : "tui";
+  }
+
+  async stop(): Promise<void> {
+    if ((this.#options.platform ?? process.platform) !== "linux") return;
+    await stopLinuxClaudeTmuxServer({
+      stateDir: this.#options.stateDir,
+      env: this.#options.env,
+      home: this.#options.home,
+    });
+  }
+
   async unavailable(): Promise<string | undefined> {
     const platform = this.#options.platform ?? process.platform;
     const env = this.#options.env ?? process.env;
-    if (platform !== "darwin" && platform !== "win32") return "这台电脑的系统没有 Orbis 能打开的终端窗口，请在电脑上运行 claude";
+    if (platform !== "darwin" && platform !== "win32" && platform !== "linux") {
+      return "这台电脑的系统没有 Orbis 能打开的终端窗口，请在电脑上运行 claude";
+    }
     if (platform === "win32" && !hasDesktopSession(env)) return "Host 没有运行在桌面会话里，无法在电脑上打开终端窗口";
+    if (platform === "linux" && await this.#tmux() === undefined) {
+      return "没有找到 tmux（Linux 无头启动 Claude Code 需要 tmux），请先安装 tmux 或在终端手动运行 claude";
+    }
     if (await this.#claude() === undefined) return "没有找到 Claude Code（claude 命令），请先在电脑上安装";
     return undefined;
   }
 
-  async launch(request: ClaudeLaunchRequest): Promise<void> {
-    const reason = await this.unavailable();
-    if (reason !== undefined) throw new Error(reason);
+  async launch(request: ClaudeLaunchRequest): Promise<"tui" | "headless"> {
     const platform = this.#options.platform ?? process.platform;
+    if (platform === "linux" && request.explicitTui === true) {
+      throw new ClaudeStartupBlocked("此 Linux CLI Host 仅支持无头 Claude Code 会话；请使用自动或无头启动模式");
+    }
+    if ((platform === "darwin" || platform === "win32") && request.spawnMode === "headless") {
+      throw new ClaudeStartupBlocked("当前平台的 Claude Code 仅支持终端窗口模式");
+    }
+    const reason = await this.unavailable();
+    if (reason !== undefined) throw new ClaudeStartupBlocked(reason);
     const env = this.#options.env ?? process.env;
     const claude = (await this.#claude())!;
     let terminalAttempted = false;
@@ -264,7 +300,65 @@ export class TerminalClaudeLauncher implements ClaudeLauncher {
         await unlink(reload.reloadableFile).catch(() => undefined);
         throw error;
       } finally { await unlink(startedFile).catch(() => undefined); }
-      return;
+      return "tui";
+    }
+    if (platform === "linux") {
+      const tmux = (await this.#tmux())!;
+      const { socketPath } = await resolveLinuxClaudeTmuxSocket(this.#options.stateDir);
+      const script = join(scripts, `claude-${request.launchId}.sh`);
+      const startedFile = `${script}.started`;
+      await writeFile(
+        script,
+        posixScript({
+          cwd: request.cwd,
+          claude: command.command,
+          args: launchArgs,
+          launchId: request.launchId,
+          stateDir: this.#options.stateDir,
+          configDir,
+          settingsFile,
+          startedFile,
+          reloadableFile: reload.reloadableFile,
+          reloadScript: reload.reloadScript,
+          reloadRunScript: reload.reloadRunScript,
+          env: launchEnv,
+        }),
+        { mode: 0o700, flag: "wx" },
+      );
+      await chmod(script, 0o700);
+      const sessionName = linuxClaudeTmuxSessionName(request.launchId);
+      const tmuxArgs = buildLinuxClaudeTmuxArgs({
+        socketPath,
+        sessionName,
+        cwd: request.cwd,
+        scriptPath: script,
+      });
+      let spawnedTmux = false;
+      try {
+        request.requireCurrent?.();
+        terminalAttempted = true;
+        if (this.#options.run === undefined) {
+          await spawnLinuxClaudeTmux(tmux, tmuxArgs, launchEnv, request.cwd);
+          spawnedTmux = true;
+        } else {
+          await this.#options.run(tmux, tmuxArgs);
+        }
+        await waitForMacTerminalScriptStart(
+          startedFile,
+          "tmux 未确认执行 Claude Code 启动脚本，请检查本机 tmux 环境后重试",
+        );
+      } catch (error) {
+        if (spawnedTmux) {
+          await killLinuxClaudeTmuxSession({ tmux, socketPath, sessionName, env: launchEnv });
+        }
+        await unlink(script).catch(() => undefined);
+        if (settingsFile) await unlink(settingsFile).catch(() => undefined);
+        await unlink(reload.reloadableFile).catch(() => undefined);
+        throw error;
+      } finally {
+        await unlink(startedFile).catch(() => undefined);
+      }
+      return "headless";
     }
     const script = join(scripts, `claude-${request.launchId}.cmd`);
     await writeFile(script, windowsScript({ cwd: request.cwd, claude: command.command, args: launchArgs, launchId: request.launchId, stateDir: this.#options.stateDir, configDir, settingsFile, reloadableFile: reload.reloadableFile, reloadScript: reload.reloadScript, reloadRunScript: reload.reloadRunScript, env: launchEnv }));
@@ -283,15 +377,16 @@ export class TerminalClaudeLauncher implements ClaudeLauncher {
       await unlink(reload.reloadableFile).catch(() => undefined);
       throw error;
     }
+    return "tui";
     } catch (error) {
-      if (terminalAttempted) throw error;
+      if (terminalAttempted || error instanceof ClaudeStartupBlocked) throw error;
       throw new ClaudeStartupBlocked(error instanceof Error ? error.message : String(error), { cause: error });
     }
   }
 
   async prepareInPlaceReload(request: { cwd: string; resume: string; launchId: string }): Promise<boolean> {
     const platform = this.#options.platform ?? process.platform;
-    if (platform !== "darwin" && platform !== "win32") return false;
+    if (platform !== "darwin" && platform !== "win32" && platform !== "linux") return false;
     const reload = claudeReloadPaths(this.#options.stateDir, request.launchId, platform);
     if (!await stat(reload.reloadableFile).then(info => info.isFile(), () => false)) return false;
     const claude = await this.#claude();
@@ -344,7 +439,7 @@ export class TerminalClaudeLauncher implements ClaudeLauncher {
     const command = await claudeCommandForEntry(claude, launchEnv, platform);
     const launchArgs = [...command.prefixArgs, ...args];
     const tmpScript = `${reload.reloadScript}.tmp`;
-    if (platform === "darwin") {
+    if (platform !== "win32") {
       await writeFile(
         tmpScript,
         posixScript({
@@ -386,6 +481,11 @@ export class TerminalClaudeLauncher implements ClaudeLauncher {
     return this.#options.home === undefined ? findClaudeExecutable(env, platform) : findClaudeExecutable(env, platform, this.#options.home);
   }
 
+  #tmux(): Promise<string | undefined> {
+    const env = this.#options.env ?? process.env;
+    return this.#options.home === undefined ? findTmuxExecutable(env) : findTmuxExecutable(env, this.#options.home);
+  }
+
 }
 
 type ScriptInput = {
@@ -423,7 +523,7 @@ export function posixScript(input: ScriptInput): string {
         : [`trap ${quote(`rm -f -- ${quote(input.settingsFile)}`)} EXIT`, invocation, "result=$?", 'exit "$result"'])
     : [
         `trap ${quote(`rm -f -- ${cleanupTargets.map(quote).join(" ")}`)} EXIT`,
-        `/usr/bin/touch -- ${quote(input.reloadableFile!)} 2>/dev/null || true`,
+        `: > ${quote(input.reloadableFile!)} 2>/dev/null || true`,
         invocation,
         "result=$?",
         `while [ -f ${quote(input.reloadScript!)} ]; do`,
@@ -443,7 +543,7 @@ export function posixScript(input: ScriptInput): string {
     ...Object.entries(environment).map(([key, value]) => `export ${key}=${quote(value)}`),
     ...Object.entries(CLAUDE_STARTUP_ENV).map(([key, value]) => `export ${key}=${quote(value)}`),
     ...(input.configDir === undefined ? ["unset CLAUDE_CONFIG_DIR"] : [`export CLAUDE_CONFIG_DIR=${quote(input.configDir)}`]),
-    ...(input.startedFile === undefined ? [] : ["[ -t 0 ] || exit 1", `/usr/bin/touch -- ${quote(input.startedFile)} || exit 1`]),
+    ...(input.startedFile === undefined ? [] : ["[ -t 0 ] || exit 1", `: > ${quote(input.startedFile)} || exit 1`]),
     "rm -f -- \"$0\"",
     ...tailLines,
     "",

@@ -51,6 +51,10 @@ describe("Claude process close", () => {
     expect(await control.capture(identity.pid)).toBeDefined();
     read.mockResolvedValue({ ...identity, executable: "/Users/test/.local/share/claude/versions/2.1.312" });
     expect(await control.capture(identity.pid)).toBeDefined();
+    read.mockResolvedValue({ ...identity, executable: "2.1.352", command: "/home/ubuntu/.local/bin/claude --resume s1" });
+    expect(await control.capture(identity.pid)).toBeDefined();
+    read.mockResolvedValue({ ...identity, executable: "2.1.352", command: "/usr/bin/python3 worker.py" });
+    expect(await control.capture(identity.pid)).toBeUndefined();
   });
 
   it("does not signal a reused PID or a replaced session generation", async () => {

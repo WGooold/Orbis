@@ -90,5 +90,11 @@ describe("Orbis Host configuration", () => {
     expect(config.relayUrl).toBe("wss://orbis.example.test");
     expect(config.runtimeCredential).toBe("existing");
     expect(config.lanPort).toBe(42132);
+    const ephemeral = await loadHostConfig({
+      stateDir,
+      agentConfigPath,
+      env: { ORBIS_RELAY_URL: "ws://127.0.0.1:8080", ORBIS_RUNTIME_CREDENTIAL: "c", ORBIS_LAN_PORT: "0" },
+    });
+    expect(ephemeral.lanPort).toBe(0);
   });
 });

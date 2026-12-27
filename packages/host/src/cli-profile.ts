@@ -15,10 +15,10 @@ export function hostCliProfile(platform: NodeJS.Platform): HostCliProfile {
 }
 
 // An eligible kind can be configured; availability still depends on its own installation,
-// credentials and connection. Linux Claude needs a terminal until a managed PTY is supported.
+// credentials and connection. Linux Claude runs its official TUI inside a Host-owned tmux PTY.
 export const linuxCliEligible = {
-  pi: true, codex: true, dsh: true, hermes: true, kimiCode: true, openclaw: true, opencode: true, agy: true,
-  codexDesktop: false, dshDesktop: false, kimiCodeDesktop: false, agyDesktop: false, geminiWeb: false, claude: false,
+  pi: true, codex: true, claude: true, dsh: true, hermes: true, kimiCode: true, openclaw: true, opencode: true, agy: true,
+  codexDesktop: false, dshDesktop: false, kimiCodeDesktop: false, agyDesktop: false, geminiWeb: false,
 } as const satisfies Record<AgentKind, boolean>;
 
 export function cliExposesAgent(platform: NodeJS.Platform, kind: AgentKind, agyAllowed: boolean): boolean {

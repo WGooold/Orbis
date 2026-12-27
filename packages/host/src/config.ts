@@ -136,10 +136,10 @@ function stringField(source: Record<string, unknown> | undefined, key: string): 
 
 /** 环境变量传进来的一律是字符串，配置文件里的才是数字，两种都收。 */
 function numberField(value: unknown): number | undefined {
-  if (typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 65_535) return value;
+  if (typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 65_535) return value;
   if (typeof value === "string" && /^\d+$/u.test(value)) {
     const parsed = Number.parseInt(value, 10);
-    if (parsed > 0 && parsed <= 65_535) return parsed;
+    if (parsed >= 0 && parsed <= 65_535) return parsed;
   }
   return undefined;
 }

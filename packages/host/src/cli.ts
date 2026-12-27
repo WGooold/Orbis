@@ -47,6 +47,8 @@ import { AgentEnablementController, AgentEnablementStore } from "./agent-enablem
 import { readOpenClawDesktopSettings } from "./openclaw-gateway.js";
 import { loadHermesRemoteGatewayConfig } from "./hermes-remote-gateway.js";
 import { cliExposesAgent, hostCliProfile } from "./cli-profile.js";
+import { defaultClaudePluginDir, TerminalClaudeLauncher } from "./claude-launcher.js";
+import { updateClaudeIntegration } from "./claude-integration-install.js";
 import { runPairingWindow } from "./cli-pair.js";
 import { checkCliUpdate, performCliUpdate, readCurrentCliVersion } from "./cli-update.js";
 import { runDesktopMcpCli } from "./desktop-mcp-stdio.js";
@@ -67,6 +69,7 @@ const USAGE = `orbis —— 电脑侧的 Host 进程
 可选参数：
   --state-dir <路径>             覆盖状态目录（默认 ~/.orbis）
   --check                        update 子命令：仅检查是否有新版本，不执行下载替换
+  --claude                       host 子命令：首次启用 Claude Code 接入（无桌面 Linux 经 tmux 启动）
   --codex                        host 子命令：首次沿用 Codex 终端接入；开启时预启动终端后端
   --dsh                          host 子命令：首次沿用 DeepSeek 接入；开启时预启动 Web 后端
   --kimi-code                    host 子命令：首次启用 Kimi Code 接入，按需启动本机服务
@@ -97,6 +100,7 @@ async function main(): Promise<void> {
       "print-payload": { type: "boolean" },
       "site-url": { type: "string" },
       check: { type: "boolean" },
+      claude: { type: "boolean" },
       codex: { type: "boolean" },
       dsh: { type: "boolean" },
       "kimi-code": { type: "boolean" },
@@ -123,7 +127,14 @@ async function main(): Promise<void> {
       await runPair(stateDir, parsed.values["print-payload"] === true);
       return;
     case "host":
-      await runHost(stateDir, parsed.values.codex === true, parsed.values.dsh === true, parsed.values["sessions-root"], parsed.values["kimi-code"] === true);
+      await runHost(
+        stateDir,
+        parsed.values.codex === true,
+        parsed.values.dsh === true,
+        parsed.values["sessions-root"],
+        parsed.values["kimi-code"] === true,
+        parsed.values.claude === true,
+      );
       return;
     case "devices":
       await runDevices(rest[0], rest[1], stateDir);
@@ -144,10 +155,19 @@ async function runHost(
   dshEnabled: boolean,
   sessionsRoot: string | undefined,
   kimiCodeFlag = false,
+  claudeEnabled = false,
 ): Promise<void> {
   const shutdown = waitForSignal();
   try {
-    await runHostUntilShutdown(stateDirOption, codexEnabled, dshEnabled, sessionsRoot, kimiCodeFlag, shutdown.promise);
+    await runHostUntilShutdown(
+      stateDirOption,
+      codexEnabled,
+      dshEnabled,
+      sessionsRoot,
+      kimiCodeFlag,
+      shutdown.promise,
+      claudeEnabled,
+    );
   } finally {
     shutdown.dispose();
   }
@@ -160,6 +180,7 @@ async function runHostUntilShutdown(
   sessionsRoot: string | undefined,
   kimiCodeFlag: boolean,
   shutdown: Promise<void>,
+  claudeEnabled = false,
 ): Promise<void> {
   const stateDir = resolveStateDir(stateDirOption);
   const profile = hostCliProfile(process.platform);
@@ -168,9 +189,13 @@ async function runHostUntilShutdown(
   if (await isLocalHostAlive(stateDir)) throw new Error("此状态目录已有正在运行的 Host");
   let service: HostService | undefined;
   const kimiKind = config.kimiCodeSource === "desktop" ? KIMI_DESKTOP_KIND : KIMI_KIND;
-  const enablement = cliEnablement(stateDir, { ...(codexEnabled ? { codex: true } : {}), ...(dshEnabled ? { dsh: true } : {}),
+  const enablement = cliEnablement(stateDir, {
+    ...(claudeEnabled ? { claude: true } : {}),
+    ...(codexEnabled ? { codex: true } : {}),
+    ...(dshEnabled ? { dsh: true } : {}),
     ...(agyLocallyAllowed() && sessionsRoot === undefined ? { agy: true } : {}),
-    ...(config.kimiCodeEnabled || kimiCodeFlag ? { [kimiKind]: true } : {}) });
+    ...(config.kimiCodeEnabled || kimiCodeFlag ? { [kimiKind]: true } : {}),
+  });
   const providers = new ProviderManager(stateDir, undefined, {
     beforeApply: async (kind, hotSwitch) => { if (!hotSwitch) service?.assertProviderLaunchGateReady(kind); },
     hotCodexAuth: async (auth) => (await service?.applyCodexHotAuth(auth)) ?? false,
@@ -182,6 +207,36 @@ async function runHostUntilShutdown(
   let codexDesktop: CodexDesktopLifecycle | undefined, dshDesktop: DshDesktopLifecycle | undefined;
   const log = (line: string) => console.error(`[host] ${line}`);
   const spawner = new SessionSpawner({ stateDir, log });
+  const claudeExposed = cliExposesAgent(process.platform, "claude", false);
+  const claudeLauncher = claudeExposed
+    ? new TerminalClaudeLauncher({ stateDir, configDir: () => providers.activeClaudeConfigDir() })
+    : undefined;
+  let claudeIntegrationInstalled = false;
+  let claudeIntegrationAbort: AbortController | undefined;
+  let claudeIntegrationTask: Promise<void> | undefined;
+  const prepareCliClaudeIntegration = (leaseSignal: AbortSignal): void => {
+    if (sessionsRoot !== undefined || process.env.ORBIS_QA_HOME || claudeIntegrationInstalled || claudeIntegrationTask) {
+      return;
+    }
+    const pluginDir = defaultClaudePluginDir();
+    if (!/[\\/]runtime[\\/]packages[\\/]claude-mod[\\/]?$/u.test(pluginDir)) return;
+    const abort = claudeIntegrationAbort = new AbortController();
+    const signal = AbortSignal.any([leaseSignal, abort.signal]);
+    const task = updateClaudeIntegration({ pluginDir, uninstall: false, signal })
+      .then(result => {
+        if (result === "installed") {
+          claudeIntegrationInstalled = true;
+          log("已为本机 Claude Code 登记 Orbis 插件；终端里启动的 Claude Code 将自动连接 Host");
+        }
+      }, error => {
+        if (!signal.aborted) log(`登记 Claude Code 插件失败：${error instanceof Error ? error.message : String(error)}`);
+      })
+      .finally(() => {
+        if (claudeIntegrationAbort === abort) claudeIntegrationAbort = undefined;
+        if (claudeIntegrationTask === task) claudeIntegrationTask = undefined;
+      });
+    claudeIntegrationTask = task;
+  };
   const ensureCodex = (): Promise<CodexRuntime | undefined> => {
     const lease = enablement.lease("codex");
     if (!lease) return Promise.resolve(undefined);
@@ -314,7 +369,10 @@ async function runHostUntilShutdown(
       ensureDshDesktopRuntime: () => dshDesktop?.ensure() ?? Promise.resolve(undefined),
       recoverDshDesktopRuntime: () => dshDesktop?.connectExisting() ?? Promise.resolve(undefined),
       onDshDesktopOffline: reason => dshDesktop?.noteOffline(reason),
-      ...(cliExposesAgent(process.platform, "claude", false) ? { claude: {} } : {}),
+      prepareLocalAgent: async (kind, lease) => {
+        if (kind === "claude" && lease.isCurrent()) prepareCliClaudeIntegration(lease.signal);
+      },
+      ...(claudeLauncher ? { claude: { launcher: claudeLauncher } } : {}),
       log: (line) => console.error(`[host] ${line}`),
       onStateChange: (state) => console.error(`[host] relay ${state}`),
       onPathChange: (deviceId, change) => {
@@ -349,10 +407,15 @@ async function runHostUntilShutdown(
 
     await shutdown;
   } finally {
+    claudeIntegrationAbort?.abort();
+    await claudeIntegrationTask;
     try { await spawner.stopHeadless(); }
     finally {
-      try { await service?.stop(); }
-      finally { await providers.closeRouting(); }
+      try { await claudeLauncher?.stop(); }
+      finally {
+        try { await service?.stop(); }
+        finally { await providers.closeRouting(); }
+      }
     }
   }
   console.error("[host] 已退出");

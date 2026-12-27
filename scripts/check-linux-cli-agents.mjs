@@ -16,7 +16,13 @@ const lanes = {
   openclaw: ["openclaw-backend", "openclaw-local-launch"],
   opencode: ["opencode-backend", "opencode-service-connection"],
   agy: ["agy-runtime", "agy-client"],
-  claude: null, // requires a desktop terminal in the current Host
+  claude: [
+    "claude-launcher",
+    "claude-process",
+    "claude-integration-install",
+    "claude-mods-bridge",
+    "linux-claude-pty",
+  ],
   codexDesktop: null,
   dshDesktop: null,
   kimiCodeDesktop: null,

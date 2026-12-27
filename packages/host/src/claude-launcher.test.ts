@@ -1,6 +1,6 @@
 import { testDirectory } from "../../../scripts/test-fixtures/temp-directory.js";
 import { execFile } from "node:child_process";
-import { mkdir, readFile, readdir, realpath, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -149,13 +149,64 @@ describe("TerminalClaudeLauncher", () => {
 
   it("reports why it cannot open a terminal instead of guessing", async () => {
     const { root, config, env } = await setup();
-    expect(await new TerminalClaudeLauncher({ stateDir: root, configDir: config, env, platform: "linux" }).unavailable()).toContain("终端窗口");
+    expect(await new TerminalClaudeLauncher({ stateDir: root, configDir: config, env, platform: "freebsd" }).unavailable()).toContain("终端窗口");
+    expect(await new TerminalClaudeLauncher({
+      stateDir: root,
+      configDir: config,
+      env: { ...env, ORBIS_TMUX_ENTRY: "", ORBIS_QA_HOME: "1" },
+      platform: "linux",
+    }).unavailable()).toContain("tmux");
     expect(await new TerminalClaudeLauncher({ stateDir: root, configDir: config, env: { PATH: "/nowhere" }, home: "/nowhere", platform: "darwin" }).unavailable())
       .toContain("没有找到 Claude Code");
     const launcher = new TerminalClaudeLauncher({ stateDir: join(root, "s"), configDir: config, env, platform: "darwin", pluginDir: join(root, "missing"),
       run: async () => undefined });
     await expect(launcher.launch({ cwd: root, launchId: "x" })).rejects.toThrow("Host 设置");
     expect(await readdir(join(root, "s", "tmp")).catch(() => [])).toEqual([]);
+  });
+
+  // LINUX-CLAUDE-HEADLESS-03: Linux runs Claude Code's official TUI inside a Host-owned tmux PTY,
+  // supports in-place account reload, and refuses explicit visible-window TUI requests.
+  it("launches Claude Code inside a Host-owned tmux PTY on Linux and supports in-place reload", async () => {
+    const { root, bin, pluginDir, config, env } = await setup();
+    const fakeTmux = join(bin, "tmux");
+    await writeFile(fakeTmux, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    await chmod(fakeTmux, 0o755);
+    const linuxEnv = { ...env, ORBIS_TMUX_ENTRY: fakeTmux };
+    const runs: [string, readonly string[]][] = [];
+    const stateDir = join(root, "state");
+    const launcher = new TerminalClaudeLauncher({
+      stateDir,
+      configDir: config,
+      env: linuxEnv,
+      platform: "linux",
+      pluginDir,
+      run: async (command, args) => {
+        runs.push([command, args]);
+        const scriptPath = args[args.length - 1]!;
+        await writeFile(`${scriptPath}.started`, "");
+      },
+    });
+    expect(launcher.defaultSpawnMode()).toBe("headless");
+    expect(await launcher.unavailable()).toBeUndefined();
+    await expect(launcher.launch({ cwd: root, launchId: "explicit-window", explicitTui: true }))
+      .rejects.toBeInstanceOf(ClaudeStartupBlocked);
+    expect(runs).toEqual([]);
+
+    const mode = await launcher.launch({ cwd: root, launchId: "linux-1", sessionId: "ea3d27e1-d794-4ad4-af9c-92ea81b67f03" });
+    expect(mode).toBe("headless");
+    expect(runs).toHaveLength(1);
+    expect(runs[0]![0]).toBe(fakeTmux);
+    expect(runs[0]![1]).toContain("new-session");
+    expect(runs[0]![1]).toContain("-d");
+    const scriptPath = join(stateDir, "tmp", "claude-linux-1.sh");
+    const script = await readFile(scriptPath, "utf8");
+    expect(script).toContain("export ORBIS_CLAUDE_LAUNCH_ID='linux-1'");
+    expect(script).toContain(`[ -t 0 ] || exit 1`);
+
+    await writeFile(join(stateDir, "tmp", "claude-linux-1.reloadable"), "");
+    expect(await launcher.prepareInPlaceReload({ cwd: root, resume: "ea3d27e1-d794-4ad4-af9c-92ea81b67f03", launchId: "linux-1" })).toBe(true);
+    const reloadScript = await readFile(join(stateDir, "tmp", "claude-linux-1.reload.sh"), "utf8");
+    expect(reloadScript).toContain("'--resume' 'ea3d27e1-d794-4ad4-af9c-92ea81b67f03'");
   });
 
   it("does not downgrade or launch if the provider did not confirm the selected Auto Mode", async () => {

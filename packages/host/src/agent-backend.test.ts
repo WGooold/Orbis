@@ -455,6 +455,44 @@ describe("ClaudeBackend directory, archive and phone-opened TUIs", () => {
     expect(events).toContainEqual({ type: "command.result", commandId: "c8", ok: true, status: "cancelled" });
   });
 
+  it("reports headless spawnMode for Linux PTY launches and refuses explicit visible-window TUI requests", async () => {
+    const mods = new ClaudeModsBridge();
+    const repo = process.cwd();
+    const launches: ClaudeLaunchRequest[] = [];
+    const launcher = {
+      defaultSpawnMode: () => "headless" as const,
+      unavailable: async () => undefined,
+      launch: async (request: ClaudeLaunchRequest) => {
+        if (request.explicitTui) throw new Error("unexpected explicit TUI launch");
+        launches.push(request);
+        connect(mods, request.sessionId ?? request.resume ?? "linux-session", request.launchId, request.cwd);
+        return "headless" as const;
+      },
+    };
+    const backend = new ClaudeBackend({
+      bridge: new ClaudeHookBridge(),
+      modsBridge: mods,
+      runtimeIds: () => mods.runtimeIds(),
+      launcher,
+      launchTimeoutMs: 500,
+    });
+    try {
+      const onCreated = vi.fn(async () => undefined);
+      await expect(
+        backend.activate({ type: "new", cwd: repo }, { spawnMode: "auto", legacyCodexSpawn: false, onCreated }),
+      ).resolves.toEqual({ sessionId: "linux-session", spawnMode: "headless" });
+      expect(onCreated).toHaveBeenCalledExactlyOnceWith({ sessionId: "linux-session", spawnMode: "headless" });
+      await expect(
+        backend.activate({ type: "resume", sessionId: "linux-session" }, { spawnMode: "auto", legacyCodexSpawn: false }),
+      ).resolves.toEqual({ sessionId: "linux-session", spawnMode: "headless" });
+      await expect(
+        backend.activate({ type: "resume", sessionId: "linux-session" }, { spawnMode: "tui", legacyCodexSpawn: false }),
+      ).rejects.toMatchObject({ code: "spawn_failed" });
+    } finally {
+      mods.close();
+    }
+  });
+
   it("is not launchable without a launcher and stays out of the directory without a catalog", async () => {
     const mods = new ClaudeModsBridge();
     const backend = new ClaudeBackend({ bridge: new ClaudeHookBridge(), modsBridge: mods, runtimeIds: () => mods.runtimeIds() });

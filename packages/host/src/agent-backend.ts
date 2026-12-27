@@ -352,9 +352,18 @@ export type ClaudeBackendOptions = {
 export class ClaudeBackend implements AgentBackend {
   readonly kind = "claude" as const;
   readonly #options: ClaudeBackendOptions;
+  readonly #spawnModes = new Map<string, "tui" | "headless">();
   #unavailable: Promise<string | undefined> | undefined;
 
   constructor(options: ClaudeBackendOptions) { this.#options = options; }
+
+  defaultSpawnMode(): "tui" | "headless" {
+    return this.#options.launcher?.defaultSpawnMode?.() ?? "tui";
+  }
+
+  async stop(): Promise<void> {
+    await this.#options.launcher?.stop?.();
+  }
 
   readonly toolContents: ToolContentReader = {
     read: (owner, request, signal) => this.#options.modsBridge.readTool(owner, request, signal) ??
@@ -471,30 +480,51 @@ export class ClaudeBackend implements AgentBackend {
   }
 
   async activate(target: AgentActivateTarget, context?: AgentActivateContext): Promise<BackendActivation> {
+    const explicitTui = context?.spawnMode === "tui" && context?.legacyCodexSpawn === false;
     if (target.type === "resume") {
       if (this.#options.runtimeIds().includes(`claude:${target.sessionId}`)) {
+        const existingMode = this.#spawnModes.get(target.sessionId) ?? this.defaultSpawnMode();
+        if (explicitTui && existingMode === "headless") {
+          throw new ActivationError("spawn_failed", "此 Linux CLI Host 仅支持无头 Claude Code 会话；请使用自动或无头启动模式");
+        }
         if (context?.configuration) {
           const live = this.directoryEntries().find(item => item.sessionId === target.sessionId);
           if (!live) throw new Error("Claude 原会话未上线");
           await this.#confirmConfiguration(live, context.configuration);
         }
-        return { sessionId: target.sessionId, spawnMode: "tui" };
+        return { sessionId: target.sessionId, spawnMode: existingMode };
       }
       const file = await this.#options.catalog?.find(target.sessionId, this.#configDirs());
       if (file === undefined) throw new ActivationError("session_not_found", `Claude Code 会话目录里没有 ${target.sessionId}`);
       await this.#requireDirectory(file.cwd);
-      const runtime = await this.#launch({ cwd: file.cwd, resume: target.sessionId, ...(context?.requireCurrent === undefined ? {} : { requireCurrent: context.requireCurrent }), ...(context?.configuration === undefined ? {} : { configuration: context.configuration }) });
+      const { runtime, spawnMode } = await this.#launch({
+        cwd: file.cwd,
+        resume: target.sessionId,
+        explicitTui,
+        ...(context?.spawnMode === undefined ? {} : { spawnMode: context.spawnMode }),
+        ...(context?.requireCurrent === undefined ? {} : { requireCurrent: context.requireCurrent }),
+        ...(context?.configuration === undefined ? {} : { configuration: context.configuration }),
+      });
+      const resolvedId = runtime.sessionId ?? target.sessionId;
+      this.#spawnModes.set(resolvedId, spawnMode);
       if (context?.configuration) await this.#confirmConfiguration(runtime, context.configuration);
-      return { sessionId: runtime.sessionId ?? target.sessionId, spawnMode: "tui" };
+      return { sessionId: resolvedId, spawnMode };
     }
     if (!isAbsolute(target.cwd)) throw new ActivationError("cwd_missing", "请选择存在的绝对目录");
     await this.#requireDirectory(target.cwd);
-    const runtime = await this.#launch({ cwd: target.cwd, ...(context?.requireCurrent === undefined ? {} : { requireCurrent: context.requireCurrent }), ...(context?.launchId === undefined ? {} : { launchId: context.launchId }),
+    const { runtime, spawnMode } = await this.#launch({
+      cwd: target.cwd,
+      explicitTui,
+      ...(context?.spawnMode === undefined ? {} : { spawnMode: context.spawnMode }),
+      ...(context?.requireCurrent === undefined ? {} : { requireCurrent: context.requireCurrent }),
+      ...(context?.launchId === undefined ? {} : { launchId: context.launchId }),
       ...(context?.expectedSessionId === undefined ? {} : { sessionId: context.expectedSessionId }),
-      ...(context?.configuration === undefined ? {} : { configuration: context.configuration }) });
-    await context?.onCreated?.({ ...(runtime.sessionId === undefined ? {} : { sessionId: runtime.sessionId }), spawnMode: "tui" });
+      ...(context?.configuration === undefined ? {} : { configuration: context.configuration }),
+    });
+    if (runtime.sessionId !== undefined) this.#spawnModes.set(runtime.sessionId, spawnMode);
+    await context?.onCreated?.({ ...(runtime.sessionId === undefined ? {} : { sessionId: runtime.sessionId }), spawnMode });
     if (context?.configuration) await this.#confirmConfiguration(runtime, context.configuration);
-    return { ...(runtime.sessionId === undefined ? {} : { sessionId: runtime.sessionId }), spawnMode: "tui" };
+    return { ...(runtime.sessionId === undefined ? {} : { sessionId: runtime.sessionId }), spawnMode };
   }
 
   async #confirmConfiguration(runtime: RuntimeMetadata, value: SessionConfigurationValues): Promise<void> {
@@ -706,27 +736,38 @@ export class ClaudeBackend implements AgentBackend {
     return anyReloaded;
   }
 
-  async #launch(request: { cwd: string; resume?: string; sessionId?: string; launchId?: string; configuration?: SessionConfigurationValues; requireCurrent?: () => void }): Promise<RuntimeMetadata> {
+  async #launch(request: {
+    cwd: string;
+    resume?: string;
+    sessionId?: string;
+    launchId?: string;
+    spawnMode?: SpawnMode;
+    explicitTui?: boolean;
+    configuration?: SessionConfigurationValues;
+    requireCurrent?: () => void;
+  }): Promise<{ runtime: RuntimeMetadata; spawnMode: "tui" | "headless" }> {
     const reason = await this.#launchUnavailable();
     if (reason !== undefined || this.#options.launcher === undefined) throw new ActivationError("agent_unsupported", reason ?? "无法打开 Claude Code");
     request.requireCurrent?.();
     const launchId = request.launchId ?? randomUUID();
     const timeoutMs = this.#options.launchTimeoutMs ?? 60_000;
     const connected = this.#options.modsBridge.waitForLaunch(launchId, timeoutMs, request.sessionId ?? request.resume);
+    let launchedMode: "tui" | "headless" | void;
     try {
-      await this.#options.launcher.launch({ ...request, launchId });
+      launchedMode = await this.#options.launcher.launch({ ...request, launchId });
     } catch (error) {
       this.#options.modsBridge.cancelLaunch(launchId);
       if (error instanceof ClaudeStartupBlocked) throw error;
       throw new ActivationError("spawn_failed", `无法在电脑上打开 Claude Code 终端：${error instanceof Error ? error.message : String(error)}`);
     }
-    this.#options.log?.(`[activate] 已在电脑上打开 Claude Code 终端（${request.resume === undefined ? "新会话" : `恢复 ${request.resume}`}，cwd=${request.cwd}）`);
+    const spawnMode = launchedMode ?? this.defaultSpawnMode();
+    this.#options.log?.(`[activate] 已在电脑上打开 Claude Code ${spawnMode === "headless" ? "无头 PTY" : "终端"}（${request.resume === undefined ? "新会话" : `恢复 ${request.resume}`}，cwd=${request.cwd}）`);
     const runtime = await connected;
     if (runtime === undefined) {
       throw new ActivationError("spawn_failed", `已在电脑上打开 Claude Code，但 ${Math.round(timeoutMs / 1000)} 秒内没有连上 Orbis。`
         + `首句未发送。请检查电脑端终端提示、Orbis 插件或管理策略，并确认 Claude Code 为 ${CLAUDE_MIN_VERSION} 或更新版本。`);
     }
-    return runtime;
+    return { runtime, spawnMode };
   }
 
   #reportModsCommandResult(runtimeId: string, commandId: string,
