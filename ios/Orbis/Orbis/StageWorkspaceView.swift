@@ -348,7 +348,7 @@ struct StageWorkspaceView: View {
             GeometryReader { geo in
                 let isLandscape = geo.size.width > geo.size.height
                 let bottomChromeInset = geo.safeAreaInsets.bottom + (isLandscape ? 0 : 66)
-                let bedCorner: CGFloat = isLandscape ? 12 : 18
+                let bedCorner: CGFloat = isLandscape ? 8 : 12
                 let bedShape = RoundedRectangle(cornerRadius: bedCorner, style: .continuous)
 
                 ZStack {
@@ -433,17 +433,17 @@ struct StageWorkspaceView: View {
                         }
                         .clipShape(bedShape)
                         .overlay {
-                            bedShape.strokeBorder(
-                                LinearGradient(
-                                    colors: [
-                                        p.shadow.opacity(p.dark ? 0.55 : 0.34),
-                                        p.light.opacity(p.dark ? 0.32 : 0.72),
-                                    ],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                lineWidth: 1.0
-                            )
+                            ZStack {
+                                // Seal 1pt remote window chrome bleed around the outer perimeter
+                                bedShape.strokeBorder(p.base, lineWidth: 1.0)
+                                // Continuous, uniform porcelain hairline border seated flush on the inner rim
+                                RoundedRectangle(cornerRadius: max(0, bedCorner - 1.0), style: .continuous)
+                                    .inset(by: 1.0)
+                                    .strokeBorder(
+                                        p.outline.opacity(p.dark ? 0.58 : 0.78),
+                                        lineWidth: 0.75
+                                    )
+                            }
                             .allowsHitTesting(false)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -458,9 +458,9 @@ struct StageWorkspaceView: View {
                                     }
                             }
                         )
-                        .padding(.horizontal, isLandscape ? 4 : 4)
-                        .padding(.top, isLandscape ? 4 : 2)
-                        .padding(.bottom, isLandscape ? 4 : 2)
+                        .padding(.horizontal, 3)
+                        .padding(.top, isLandscape ? 3 : 2)
+                        .padding(.bottom, isLandscape ? 3 : 2)
                         .ignoresSafeArea(.container, edges: isLandscape ? .all : .horizontal)
 
                         if !isLandscape {

@@ -98,12 +98,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
@@ -1119,15 +1123,10 @@ private fun StageWorkspaceContent(
 
         // Porcelain-framed Stage bed (NEVER applies imePadding -> zero remote reflow!)
         val rightRailReserve = if (isLandscape && !landscapeRailHidden) 56.dp else 0.dp
-        val bedShape = RoundedCornerShape(if (isLandscape) 14.dp else 18.dp)
-        val bedBevel = remember(palette, dark) {
-            Brush.linearGradient(
-                listOf(
-                    palette.material.darkShadow.copy(alpha = if (dark) 0.55f else 0.34f),
-                    palette.material.lightShadow.copy(alpha = if (dark) 0.32f else 0.72f),
-                ),
-            )
-        }
+        val bedCorner = if (isLandscape) 8.dp else 12.dp
+        val bedShape = RoundedCornerShape(bedCorner)
+        val bedBaseColor = palette.material.base
+        val bedHairlineColor = palette.hairline.copy(alpha = if (dark) 0.58f else 0.78f)
 
         Box(
             modifier = Modifier
@@ -1137,15 +1136,14 @@ private fun StageWorkspaceContent(
                         Modifier
                             .statusBarsPadding()
                             .navigationBarsPadding()
-                            .padding(start = 4.dp, end = 4.dp, top = 2.dp, bottom = bottomBarReserve)
+                            .padding(start = 3.dp, end = 3.dp, top = 2.dp, bottom = bottomBarReserve)
                     } else {
                         Modifier
                             .displayCutoutPadding()
-                            .padding(start = 4.dp, top = 4.dp, bottom = 4.dp, end = rightRailReserve + 4.dp)
+                            .padding(start = 3.dp, top = 3.dp, bottom = 3.dp, end = rightRailReserve + 3.dp)
                     },
                 )
                 .clip(bedShape)
-                .border(1.dp, bedBevel, bedShape)
                 .onSizeChanged { nextSize ->
                     canvasSize = nextSize
                     if (nextSize.width > 0 && nextSize.height > 0) {
@@ -1270,6 +1268,42 @@ private fun StageWorkspaceContent(
                         )
                     }
                 }
+            }
+
+            // Top-layer porcelain corner mask + continuous uniform hairline border drawn ABOVE
+            // the TextureView AndroidView so remote window 1px chrome bleed is cleanly sealed and
+            // all 4 rounded corners stay smooth and uninterrupted.
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val inset = 1.dp.toPx()
+                val innerW = (size.width - inset * 2f).coerceAtLeast(0f)
+                val innerH = (size.height - inset * 2f).coerceAtLeast(0f)
+                val innerRadius = (bedCorner.toPx() - inset).coerceAtLeast(0f)
+                val innerRect = RoundRect(
+                    left = inset,
+                    top = inset,
+                    right = inset + innerW,
+                    bottom = inset + innerH,
+                    cornerRadius = CornerRadius(innerRadius, innerRadius),
+                )
+                val maskPath = Path().apply {
+                    fillType = PathFillType.EvenOdd
+                    addRect(Rect(Offset.Zero, size))
+                    addRoundRect(innerRect)
+                }
+                drawPath(path = maskPath, color = bedBaseColor)
+                val strokeW = 0.75.dp.toPx()
+                val strokeHalf = strokeW * 0.5f
+                val strokeRadius = (innerRadius - strokeHalf).coerceAtLeast(0f)
+                drawRoundRect(
+                    color = bedHairlineColor,
+                    topLeft = Offset(inset + strokeHalf, inset + strokeHalf),
+                    size = Size(
+                        (innerW - strokeW).coerceAtLeast(0f),
+                        (innerH - strokeW).coerceAtLeast(0f),
+                    ),
+                    cornerRadius = CornerRadius(strokeRadius, strokeRadius),
+                    style = Stroke(width = strokeW),
+                )
             }
         }
 
