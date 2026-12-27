@@ -213,6 +213,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.widthIn
@@ -1793,7 +1794,18 @@ internal fun RuntimeListScreen(
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
             topBar = {
+                val hasRemoteDesktopAction = state.canOpenRemoteDesktop && onOpenRemoteDesktop != null
+                val homeActionCount = (if (importCount > 0) 1 else 0) + (if (hasRemoteDesktopAction) 1 else 0) + 2
+                val actionCompact = homeActionCount >= 4
+                val actionDiscSize = if (homeActionCount >= 3) 38.dp else 40.dp
+                val actionTouchWidth = when {
+                    homeActionCount >= 4 -> 40.dp
+                    homeActionCount == 3 -> 44.dp
+                    else -> RemoteUi.TouchTarget
+                }
                 TopAppBar(
+                    expandedHeight = if (onBack == null) 64.dp else 56.dp,
+                    horizontalPadding = if (onBack == null) 6.dp else 8.dp,
                     navigationIcon = {
                         if (onBack != null) {
                             NeumorphIconButton(
@@ -1820,24 +1832,37 @@ internal fun RuntimeListScreen(
                         } else Column {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 OrbisWordmark()
-                                Spacer(Modifier.padding(start = 8.dp).size(85.dp, 26.dp).cloudFinial { pullRefreshState.distanceFraction })
+                                Spacer(
+                                    Modifier
+                                        .weight(1f, fill = false)
+                                        .padding(start = 6.dp)
+                                        .size(85.dp, 24.dp)
+                                        .cloudFinial { pullRefreshState.distanceFraction },
+                                )
                             }
-                            Text(
-                                "Nothing But the Remote",
-                                style = MaterialTheme.typography.labelMedium,
+                            OrbisBrandTagline(
+                                text = "Nothing But the Remote",
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
                             )
                         }
                     },
                     actions = {
                         SelectionToolbar(selecting = selecting, contentAlignment = Alignment.CenterEnd, normal = {
-                            ExternalImportButton(importCount, onOpenImports)
-                            if (state.canOpenRemoteDesktop && onOpenRemoteDesktop != null) {
+                            ExternalImportButton(
+                                count = importCount,
+                                action = onOpenImports,
+                                size = actionDiscSize,
+                                compact = actionCompact,
+                                minTouchWidth = actionTouchWidth,
+                            )
+                            if (hasRemoteDesktopAction && onOpenRemoteDesktop != null) {
                                 NeumorphIconButton(
                                     onClick = onOpenRemoteDesktop,
                                     icon = OrbisSymbols.RemoteDesktop,
                                     contentDescription = L10n.tr("远程桌面"),
+                                    size = actionDiscSize,
+                                    compact = actionCompact,
+                                    minTouchWidth = actionTouchWidth,
                                     modifier = Modifier.testTag("home-remote-desktop"),
                                 )
                             }
@@ -1846,12 +1871,21 @@ internal fun RuntimeListScreen(
                                 activeCount = preparedDownloadCount ?: state.downloads.count { it.value.status in setOf("queued", "downloading") },
                                 enabled = true,
                                 onClick = onOpenDownloads,
+                                size = actionDiscSize,
+                                compact = actionCompact,
+                                minTouchWidth = actionTouchWidth,
                                 modifier = Modifier.testTag("home-downloads"),
                             )
-                            NeumorphIconButton(onToggleDraft, OrbisSymbols.Add,
-                                if (draftOpen) L10n.tr("收起新会话") else L10n.tr("新建会话"),
+                            NeumorphIconButton(
+                                onClick = onToggleDraft,
+                                icon = OrbisSymbols.Add,
+                                contentDescription = if (draftOpen) L10n.tr("收起新会话") else L10n.tr("新建会话"),
+                                size = actionDiscSize,
+                                compact = actionCompact,
+                                minTouchWidth = actionTouchWidth,
                                 modifier = Modifier.testTag("home-new-session").graphicsLayer { rotationZ = draftRotation },
-                                enabled = state.canCreateSessionOn(activeHostId) || draftOpen)
+                                enabled = state.canCreateSessionOn(activeHostId) || draftOpen,
+                            )
                         }, selected = {
                             NeumorphTextButton(
                                 text = L10n.tr("关闭"),
@@ -5596,6 +5630,9 @@ internal fun DownloadStatusButton(
     enabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    size: Dp = 40.dp,
+    compact: Boolean = false,
+    minTouchWidth: Dp = RemoteUi.TouchTarget,
 ) {
     Box(modifier) {
         // S6：顶栏图标按钮是凸起圆钮。
@@ -5604,9 +5641,11 @@ internal fun DownloadStatusButton(
             icon = OrbisSymbols.Download,
             contentDescription = if (activeCount > 0) L10n.tr("{0} 个文件正在下载", activeCount) else L10n.tr("打开下载"),
             enabled = enabled,
-            size = 40.dp,
+            size = size,
+            compact = compact,
+            minTouchWidth = minTouchWidth,
         )
-        Box(Modifier.size(RemoteUi.TouchTarget)) {
+        Box(Modifier.size(width = minTouchWidth, height = RemoteUi.TouchTarget)) {
             if (activeCount > 0) {
                 Badge(
                     modifier = Modifier.align(Alignment.TopEnd),

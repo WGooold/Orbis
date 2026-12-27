@@ -49,20 +49,29 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 @Composable
-internal fun ExternalImportButton(count: Int, action: () -> Unit) {
+internal fun ExternalImportButton(
+    count: Int,
+    action: () -> Unit,
+    size: Dp = 40.dp,
+    compact: Boolean = false,
+    minTouchWidth: Dp = RemoteUi.TouchTarget,
+) {
     if (count > 0) {
         Box(modifier = Modifier.testTag("external-import-inbox")) {
             NeumorphIconButton(
                 onClick = action,
                 icon = OrbisSymbols.Archive,
                 contentDescription = L10n.tr("待发送 · {0}", count),
-                size = 40.dp,
+                size = size,
+                compact = compact,
+                minTouchWidth = minTouchWidth,
             )
-            Box(Modifier.size(RemoteUi.TouchTarget)) {
+            Box(Modifier.size(width = minTouchWidth, height = RemoteUi.TouchTarget)) {
                 Badge(
                     modifier = Modifier.align(Alignment.TopEnd),
                     containerColor = MaterialTheme.colorScheme.primary,

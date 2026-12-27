@@ -1029,6 +1029,7 @@ fun NeumorphIconButton(
     style: NeumorphStyle = NeumorphStyle.Raised,
     /** A 36dp disc in a 48dp target already leaves 6dp beside a card; use no extra row spacing. */
     compact: Boolean = false,
+    minTouchWidth: Dp = RemoteUi.TouchTarget,
     menuMorph: Boolean? = null,
     backMorph: Boolean? = null,
     copyFeedback: Boolean? = null,
@@ -1039,7 +1040,7 @@ fun NeumorphIconButton(
     val pressed by interactionSource.collectIsPressedAsState()
     Box(
         modifier
-            .sizeIn(minWidth = RemoteUi.TouchTarget, minHeight = RemoteUi.TouchTarget)
+            .sizeIn(minWidth = minTouchWidth, minHeight = RemoteUi.TouchTarget)
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
