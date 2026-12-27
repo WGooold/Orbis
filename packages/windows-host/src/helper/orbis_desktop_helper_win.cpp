@@ -5707,6 +5707,125 @@ void injectUnicodeText(const std::string& utf8) {
     }
 }
 
+struct WinHorizontalScrollAccumulator {
+    std::mutex mu;
+    HWND targetHwnd = nullptr;
+    ULONGLONG lastTickMs = 0;
+    int wheelRemainder = 0;
+    double pixelRemainder = 0.0;
+};
+
+WinHorizontalScrollAccumulator& winHScrollAccum() {
+    static auto* s = new WinHorizontalScrollAccumulator();
+    return *s;
+}
+
+bool isClassicDetentHWheelControlClassWin(const wchar_t* cls) {
+    if (!cls || cls[0] == L'\0') {
+        return false;
+    }
+    return _wcsicmp(cls, L"DirectUIHWND") == 0 ||
+        _wcsicmp(cls, L"SysTreeView32") == 0 ||
+        _wcsicmp(cls, L"ListBox") == 0 ||
+        _wcsicmp(cls, L"ComboLBox") == 0 ||
+        _wcsicmp(cls, L"Edit") == 0 ||
+        _wcsicmp(cls, L"RegEdit_RegEdit") == 0 ||
+        _wcsnicmp(cls, L"MMC", 3) == 0 ||
+        _wcsnicmp(cls, L"WindowsForms10.", 15) == 0 ||
+        _wcsnicmp(cls, L"Afx", 3) == 0 ||
+        _wcsnicmp(cls, L"ATL:", 4) == 0 ||
+        _wcsnicmp(cls, L"Qt5", 3) == 0;
+}
+
+// Resolves horizontal scroll (`scrollX`) for Win32 controls that otherwise drop sub-120 `WM_MOUSEHWHEEL`
+// packets (`delta / WHEEL_DELTA == 0`) or ignore `WM_MOUSEHWHEEL` altogether (`SysListView32` -> `LVM_SCROLL`).
+// Returns the `WM_MOUSEHWHEEL` / `MOUSEEVENTF_HWHEEL` delta to emit (0 when handled directly or buffered).
+int resolveWinHorizontalWheelDelta(
+    HWND targetChild,
+    int rawScrollX,
+    const std::string& scrollPhase,
+    bool allowDirectListViewScroll) {
+    auto& acc = winHScrollAccum();
+    std::lock_guard<std::mutex> lock(acc.mu);
+    const ULONGLONG nowMs = GetTickCount64();
+    const bool targetChanged = (targetChild != acc.targetHwnd);
+    const bool idleExpired = (acc.lastTickMs > 0 && nowMs > acc.lastTickMs && (nowMs - acc.lastTickMs) > 320ULL);
+
+    if (scrollPhase == "began" || scrollPhase == "cancelled" || targetChanged || idleExpired) {
+        acc.targetHwnd = targetChild;
+        acc.wheelRemainder = 0;
+        acc.pixelRemainder = 0.0;
+    }
+    acc.lastTickMs = nowMs;
+
+    wchar_t cls[128]{};
+    if (targetChild && IsWindow(targetChild)) {
+        GetClassNameW(targetChild, cls, 127);
+    }
+
+    if (allowDirectListViewScroll && targetChild && _wcsicmp(cls, L"SysListView32") == 0) {
+        if (rawScrollX != 0 && !isHwndBlockedByUipi(targetChild)) {
+            UINT dpi = 96;
+            if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
+                using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+                static auto sGetDpiForWindow = reinterpret_cast<GetDpiForWindowFn>(
+                    reinterpret_cast<void*>(GetProcAddress(u32, "GetDpiForWindow")));
+                if (sGetDpiForWindow) {
+                    const UINT d = sGetDpiForWindow(targetChild);
+                    if (d >= 72) dpi = d;
+                }
+            }
+            const double scale = static_cast<double>(dpi) / 96.0;
+            acc.pixelRemainder += (static_cast<double>(rawScrollX) / 120.0) * 52.0 * scale;
+            const int px = static_cast<int>(std::lround(acc.pixelRemainder));
+            if (px != 0) {
+                acc.pixelRemainder -= static_cast<double>(px);
+                constexpr UINT kLvmScroll = 0x1014;
+                DWORD_PTR lvmRes = 0;
+                if (SendMessageTimeoutW(
+                        targetChild,
+                        kLvmScroll,
+                        static_cast<WPARAM>(static_cast<intptr_t>(px)),
+                        0,
+                        SMTO_ABORTIFHUNG,
+                        20,
+                        &lvmRes)) {
+                    if (scrollPhase == "ended") {
+                        acc.pixelRemainder = 0.0;
+                    }
+                    return 0;
+                }
+            } else if (scrollPhase != "ended") {
+                return 0;
+            }
+        } else if (rawScrollX == 0) {
+            if (scrollPhase == "ended") {
+                acc.pixelRemainder = 0.0;
+            }
+            return 0;
+        }
+    }
+
+    if (isClassicDetentHWheelControlClassWin(cls)) {
+        acc.wheelRemainder += rawScrollX;
+        int emit = (acc.wheelRemainder / 120) * 120;
+        acc.wheelRemainder -= emit;
+        if (scrollPhase == "ended") {
+            if (emit == 0 && std::abs(acc.wheelRemainder) >= 44) {
+                emit = (acc.wheelRemainder > 0) ? 120 : -120;
+            }
+            acc.wheelRemainder = 0;
+        }
+        return emit;
+    }
+
+    if (scrollPhase == "ended") {
+        acc.wheelRemainder = 0;
+        acc.pixelRemainder = 0.0;
+    }
+    return rawScrollX;
+}
+
 bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& outError) {
     if (!eventsVal.isArray()) {
         outError = "invalid_events";
@@ -5941,7 +6060,11 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                     PostMessageW(targetHwnd, upMsg, 0, lParam);
                 } else if (action == "scroll") {
                     const int sy = ev.find("scrollY") ? ev.find("scrollY")->asInt(0) : 0;
-                    const int sx = ev.find("scrollX") ? ev.find("scrollX")->asInt(0) : 0;
+                    const int rawSx = ev.find("scrollX") ? ev.find("scrollX")->asInt(0) : 0;
+                    const std::string scrollPhase = ev.find("scrollPhase") ? ev.find("scrollPhase")->asString() : "";
+                    const int sx = (rawSx != 0 || !scrollPhase.empty())
+                        ? resolveWinHorizontalWheelDelta(targetHwnd, rawSx, scrollPhase, true)
+                        : 0;
                     const LPARAM screenLp = MAKELPARAM(hitPt.x, hitPt.y);
                     if (sy != 0) PostMessageW(targetHwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<SHORT>(sy)), screenLp);
                     if (sx != 0) PostMessageW(targetHwnd, WM_MOUSEHWHEEL, MAKEWPARAM(0, static_cast<SHORT>(sx)), screenLp);
@@ -6051,7 +6174,12 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
             } else if (action == "scroll") {
                 if (hasPositionMove) pushMouse(kAbsFlags);
                 const int sy = ev.find("scrollY") ? ev.find("scrollY")->asInt(0) : 0;
-                const int sx = ev.find("scrollX") ? ev.find("scrollX")->asInt(0) : 0;
+                const int rawSx = ev.find("scrollX") ? ev.find("scrollX")->asInt(0) : 0;
+                const std::string scrollPhase = ev.find("scrollPhase") ? ev.find("scrollPhase")->asString() : "";
+                HWND hitChild = (rawSx != 0 || !scrollPhase.empty()) ? WindowFromPoint(hitPt) : nullptr;
+                const int sx = (rawSx != 0 || !scrollPhase.empty())
+                    ? resolveWinHorizontalWheelDelta(hitChild, rawSx, scrollPhase, true)
+                    : 0;
                 if (sy != 0) pushMouse(MOUSEEVENTF_WHEEL, static_cast<DWORD>(static_cast<int32_t>(sy)));
                 if (sx != 0) pushMouse(MOUSEEVENTF_HWHEEL, static_cast<DWORD>(static_cast<int32_t>(sx)));
             } else {

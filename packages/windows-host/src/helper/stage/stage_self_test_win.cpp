@@ -1,6 +1,7 @@
 #include "stage_win_common.h"
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -49,6 +50,26 @@ struct SelfTestFixture {
         if (msg == WM_POINTERDOWN) {
             if (self) {
                 self->pointerDownCount.fetch_add(1);
+            }
+        }
+        if (msg == WM_GETMINMAXINFO) {
+            const LONG customMinLogicalX = static_cast<LONG>(
+                reinterpret_cast<intptr_t>(GetPropW(hwnd, L"OrbisTestMinLogicalX")));
+            if (customMinLogicalX > 0 && lParam != 0) {
+                double scale = 1.0;
+                if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
+                    using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+                    static auto sGetDpi = reinterpret_cast<GetDpiForWindowFn>(
+                        reinterpret_cast<void*>(GetProcAddress(u32, "GetDpiForWindow")));
+                    if (sGetDpi) {
+                        const UINT d = sGetDpi(hwnd);
+                        if (d >= 72) scale = static_cast<double>(d) / 96.0;
+                    }
+                }
+                auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+                const LONG minPhysX = static_cast<LONG>(std::lround(customMinLogicalX * scale));
+                mmi->ptMinTrackSize.x = std::max<LONG>(mmi->ptMinTrackSize.x, minPhysX);
+                return 0;
             }
         }
         if (msg == WM_INPUTLANGCHANGEREQUEST) {
@@ -710,22 +731,36 @@ int runSelfTestStageWin() {
         backPortReq.stageMode = "stage";
         backPortReq.viewportPoints = StageViewport{393.0, 852.0, 3.0};
         backPortReq.targetFps = 120;
-        StageCoordinatorWin::instance().configure(backPortReq);
+        const auto backPortRes = StageCoordinatorWin::instance().configure(backPortReq);
         StageWindowActionRequest snapPrimAsSec{};
         snapPrimAsSec.action = "snap_secondary";
         snapPrimAsSec.windowId = formatStageHwnd(fx.primaryWnd);
         snapPrimAsSec.splitRatio = 0.5;
-        StageCoordinatorWin::instance().windowAction(snapPrimAsSec);
+        const auto snapPrimRes = StageCoordinatorWin::instance().windowAction(snapPrimAsSec);
         StageWindowActionRequest restoreCurPrim{};
         restoreCurPrim.action = "restore";
         restoreCurPrim.windowId = formatStageHwnd(fx.secondaryWnd);
-        StageCoordinatorWin::instance().windowAction(restoreCurPrim);
+        const auto restorePrimRes = StageCoordinatorWin::instance().windowAction(restoreCurPrim);
         Sleep(50);
         if (StageCoordinatorWin::instance().activePrimaryHwnd() != fx.primaryWnd ||
             StageCoordinatorWin::instance().activeSecondaryHwnd() != nullptr ||
             !StageMirrorHudManagerWin::instance().hudHwnd() ||
             !IsWindowVisible(StageMirrorHudManagerWin::instance().hudHwnd())) {
-            std::fprintf(stderr, "[self-test-stage-win] FAIL #11i: snapped secondary did not promote cleanly when primary restored\n");
+            std::fprintf(
+                stderr,
+                "[self-test-stage-win] FAIL #11i: snapped secondary did not promote cleanly when primary restored (backPort=%d/%s snap=%d/%s restore=%d/%s curPrim=%p expPrim=%p expSec=%p curSec=%p hud=%p hudVis=%d)\n",
+                backPortRes.ok ? 1 : 0,
+                backPortRes.error.c_str(),
+                snapPrimRes.ok ? 1 : 0,
+                snapPrimRes.error.c_str(),
+                restorePrimRes.ok ? 1 : 0,
+                restorePrimRes.error.c_str(),
+                static_cast<void*>(StageCoordinatorWin::instance().activePrimaryHwnd()),
+                static_cast<void*>(fx.primaryWnd),
+                static_cast<void*>(fx.secondaryWnd),
+                static_cast<void*>(StageCoordinatorWin::instance().activeSecondaryHwnd()),
+                static_cast<void*>(StageMirrorHudManagerWin::instance().hudHwnd()),
+                StageMirrorHudManagerWin::instance().hudHwnd() && IsWindowVisible(StageMirrorHudManagerWin::instance().hudHwnd()) ? 1 : 0);
             StageCoordinatorWin::instance().shutdown();
             fx.stop();
             return 1;
@@ -1008,6 +1043,69 @@ int runSelfTestStageWin() {
             }
         }
 
+        // 11n. Verify Portrait Wide-Canvas Fit-Height without DPI miniaturization or monitor hot-plugging:
+        // staging a wide-minimum window (`740 epx`) in portrait expands `shownArea` across the ~1.82x wide canvas
+        // while keeping full crisp DPI, and switching back restores the portrait slice in 0ms!
+        {
+            const StageDisplaySnapshot dispBeforeWide = StageCoordinatorWin::instance().activeDisplay();
+            const HWND prevActiveStageWnd = StageCoordinatorWin::instance().activePrimaryHwnd()
+                ? StageCoordinatorWin::instance().activePrimaryHwnd()
+                : fx.secondaryWnd;
+            HWND wideBenchWnd = CreateWindowExW(
+                WS_EX_APPWINDOW,
+                L"OrbisStageWinSelfTestClass",
+                L"Orbis Wide File Manager Test",
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                160,
+                160,
+                1100,
+                680,
+                nullptr,
+                nullptr,
+                GetModuleHandleW(nullptr),
+                &fx);
+            if (wideBenchWnd) {
+                SetPropW(
+                    wideBenchWnd,
+                    L"OrbisTestMinLogicalX",
+                    reinterpret_cast<HANDLE>(static_cast<intptr_t>(740)));
+                StageWindowActionRequest focusWideReq{};
+                focusWideReq.action = "focus";
+                focusWideReq.windowId = formatStageHwnd(wideBenchWnd);
+                const auto focusWideRes = StageCoordinatorWin::instance().windowAction(focusWideReq);
+                const StageDisplaySnapshot dispDuringWide = StageCoordinatorWin::instance().activeDisplay();
+
+                StageWindowActionRequest focusBackReq{};
+                focusBackReq.action = "focus";
+                focusBackReq.windowId = formatStageHwnd(prevActiveStageWnd);
+                const auto focusBackRes = StageCoordinatorWin::instance().windowAction(focusBackReq);
+
+                RemovePropW(wideBenchWnd, L"OrbisTestMinLogicalX");
+                DestroyWindow(wideBenchWnd);
+
+                if (!focusWideRes.ok ||
+                    !focusWideRes.shownArea.has_value() ||
+                    !focusBackRes.ok ||
+                    !focusBackRes.shownArea.has_value() ||
+                    dispDuringWide.gdiDeviceName != dispBeforeWide.gdiDeviceName ||
+                    dispDuringWide.dpiScalePercent != dispBeforeWide.dpiScalePercent ||
+                    focusWideRes.shownArea->width <= focusBackRes.shownArea->width + 200) {
+                    std::fprintf(
+                        stderr,
+                        "[self-test-stage-win] FAIL #11n: wide Fit-Height canvas switch failed (wideShown=%dx%d backShown=%dx%d dpi=%d->%d)\n",
+                        focusWideRes.shownArea ? focusWideRes.shownArea->width : -1,
+                        focusWideRes.shownArea ? focusWideRes.shownArea->height : -1,
+                        focusBackRes.shownArea ? focusBackRes.shownArea->width : -1,
+                        focusBackRes.shownArea ? focusBackRes.shownArea->height : -1,
+                        dispBeforeWide.dpiScalePercent,
+                        dispDuringWide.dpiScalePercent);
+                    StageCoordinatorWin::instance().shutdown();
+                    fx.stop();
+                    return 1;
+                }
+            }
+        }
+
         // Teardown Stage -> verify promoted `primaryWnd` and earlier `secondaryWnd` both sit at exact original frames and HUD tears down!
         StageConfigureRequest stopReq{};
         stopReq.stageMode = "desktop";
@@ -1172,14 +1270,17 @@ int runSelfTestStageWin() {
                         wchar_t wokenTitleBuf[128]{};
                         DWORD_PTR titleLen = 0;
                         if (wokenHwnd) {
-                            SendMessageTimeoutW(
-                                wokenHwnd,
-                                WM_GETTEXT,
-                                127,
-                                reinterpret_cast<LPARAM>(wokenTitleBuf),
-                                SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                                100,
-                                &titleLen);
+                            if (!SendMessageTimeoutW(
+                                    wokenHwnd,
+                                    WM_GETTEXT,
+                                    127,
+                                    reinterpret_cast<LPARAM>(wokenTitleBuf),
+                                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                                    450,
+                                    &titleLen) ||
+                                wokenTitleBuf[0] == L'\0') {
+                                InternalGetWindowText(wokenHwnd, wokenTitleBuf, 127);
+                            }
                         }
                         const std::wstring wokenTitle(wokenTitleBuf);
                         if (!openRes.ok ||

@@ -1099,8 +1099,6 @@ final class StageWindowManager: @unchecked Sendable {
             viewportHeight: Int(viewport.height.rounded())
         )
 
-        let trialViewportRect = stageFitFrame(viewport: viewport, in: area.usable)
-
         // STEP 1: Activate & make main/key FIRST, BEFORE committing `setWindowFrame`!
         // Many macOS apps (e.g. `Gemini.app`) hook `applicationDidBecomeActive:` / `windowDidBecomeMain:`
         // and center their window onto the active mouse screen; running activation first (with cursor
@@ -1109,6 +1107,16 @@ final class StageWindowManager: @unchecked Sendable {
         let runningApp: NSRunningApplication? = runOnMainSync {
             NSRunningApplication(processIdentifier: identity.pid)
         }
+        let prefersWide = isResizable && stagePrefersWidePortraitCanvas(
+            bundleId: runningApp?.bundleIdentifier,
+            viewport: viewport,
+            isModal: isModal
+        )
+        let trialViewportRect = stageFitPortraitWideAwareFrame(
+            viewport: viewport,
+            in: area.usable,
+            prefersWideCanvas: prefersWide
+        )
         let wasActive = runningApp?.isActive ?? false
         let wasMain = axCopyBool(win, kAXMainAttribute as String) == true
         if !wasActive || !wasMain {
@@ -1154,10 +1162,11 @@ final class StageWindowManager: @unchecked Sendable {
             let clampedH = min(area.usable.height, postActivateFrame.height)
             desiredRect = CGRect(origin: area.usable.origin, size: CGSize(width: clampedW, height: clampedH))
         } else if let cachedSize = settledSizes[cacheKey], cachedSize.width >= 100, cachedSize.height >= 100 {
-            desiredRect = stageFitFrame(
+            desiredRect = stageFitPortraitWideAwareFrame(
                 viewport: viewport,
                 in: area.usable,
-                after: StageWindowGeometry(frame: CGRect(origin: area.usable.origin, size: cachedSize))
+                after: StageWindowGeometry(frame: CGRect(origin: area.usable.origin, size: cachedSize)),
+                prefersWideCanvas: prefersWide
             )
         } else if let prev = previousTarget,
                   prev.windowID == identity.id,
@@ -1165,7 +1174,12 @@ final class StageWindowManager: @unchecked Sendable {
                   prev.viewport == viewport,
                   alreadyOnVirtual,
                   stageValidFrame(postActivateFrame) {
-            desiredRect = stageFitFrame(viewport: viewport, in: area.usable, after: StageWindowGeometry(frame: postActivateFrame))
+            desiredRect = stageFitPortraitWideAwareFrame(
+                viewport: viewport,
+                in: area.usable,
+                after: StageWindowGeometry(frame: postActivateFrame),
+                prefersWideCanvas: prefersWide
+            )
         } else {
             desiredRect = trialViewportRect
         }
@@ -1223,9 +1237,14 @@ final class StageWindowManager: @unchecked Sendable {
         var geom = StageWindowGeometry(frame: actualFrame, panel: panel)
 
         // STEP 4: If a resizable app enforced a minimum width/height larger than the trial viewport (or has an overhanging sheet),
-        // do ONE fast proportional refit.
+        // do ONE fast refit (using Fit-Height wide canvas when `minWidth > 1.38 * viewport.width` in portrait).
         if isResizable {
-            let refit = stageFitFrame(viewport: viewport, in: area.usable, after: geom)
+            let refit = stageFitPortraitWideAwareFrame(
+                viewport: viewport,
+                in: area.usable,
+                after: geom,
+                prefersWideCanvas: prefersWide
+            )
             let onVirtualNow = stageIsWindowOnVirtualDisplay(actualFrame, area: area)
             if !stageSameFrame(actualFrame, refit, tolerance: 2.0) &&
                 (!onVirtualNow || actualFrame.width > desiredRect.width + 2.0 || actualFrame.height > desiredRect.height + 2.0 || panel != nil) {
@@ -3047,6 +3066,11 @@ final class StageWindowManager: @unchecked Sendable {
             (panelStateChanged || (target.isResizable && target.reflowCount < 2 && !stageSameFrame(geom.visible, prevVisible, tolerance: 2.0)))
 
         if let win = axWin, (shouldRecoverEscape || shouldReflowInDisplay) {
+            let prefersWide = target.isResizable && stagePrefersWidePortraitCanvas(
+                bundleId: target.bundleId,
+                viewport: target.viewport,
+                isModal: target.isModalDialog
+            )
             let nextFit: CGRect
             if !target.isResizable {
                 let clampedW = min(area.usable.width, geom.frame.width)
@@ -3059,10 +3083,11 @@ final class StageWindowManager: @unchecked Sendable {
                     viewportHeight: Int(target.viewport.height.rounded())
                 )
                 let baseSize = settledSizes[cacheKey] ?? geom.frame.size
-                nextFit = stageFitFrame(
+                nextFit = stageFitPortraitWideAwareFrame(
                     viewport: target.viewport,
                     in: area.usable,
-                    after: StageWindowGeometry(frame: CGRect(origin: area.usable.origin, size: baseSize), panel: panel)
+                    after: StageWindowGeometry(frame: CGRect(origin: area.usable.origin, size: baseSize), panel: panel),
+                    prefersWideCanvas: prefersWide
                 )
             } else if panelStateChanged && !hasPanelNow {
                 let cacheKey = SettledViewportKey(
@@ -3071,16 +3096,26 @@ final class StageWindowManager: @unchecked Sendable {
                     viewportHeight: Int(target.viewport.height.rounded())
                 )
                 if let cached = settledSizes[cacheKey], cached.width >= 100, cached.height >= 100 {
-                    nextFit = stageFitFrame(
+                    nextFit = stageFitPortraitWideAwareFrame(
                         viewport: target.viewport,
                         in: area.usable,
-                        after: StageWindowGeometry(frame: CGRect(origin: area.usable.origin, size: cached))
+                        after: StageWindowGeometry(frame: CGRect(origin: area.usable.origin, size: cached)),
+                        prefersWideCanvas: prefersWide
                     )
                 } else {
-                    nextFit = stageFitFrame(viewport: target.viewport, in: area.usable)
+                    nextFit = stageFitPortraitWideAwareFrame(
+                        viewport: target.viewport,
+                        in: area.usable,
+                        prefersWideCanvas: prefersWide
+                    )
                 }
             } else {
-                nextFit = stageFitFrame(viewport: target.viewport, in: area.usable, after: geom)
+                nextFit = stageFitPortraitWideAwareFrame(
+                    viewport: target.viewport,
+                    in: area.usable,
+                    after: geom,
+                    prefersWideCanvas: prefersWide
+                )
             }
             if shouldRecoverEscape || !stageSameFrame(currentFrame, nextFit, tolerance: 2.0) {
                 if shouldRecoverEscape {
@@ -3107,7 +3142,12 @@ final class StageWindowManager: @unchecked Sendable {
                         _ = AXUIElementSetAttributeValue(win, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                     }
                     if target.isResizable && panelStateChanged && !hasPanelNow {
-                        let refit = stageFitFrame(viewport: target.viewport, in: area.usable, after: geom)
+                        let refit = stageFitPortraitWideAwareFrame(
+                            viewport: target.viewport,
+                            in: area.usable,
+                            after: geom,
+                            prefersWideCanvas: prefersWide
+                        )
                         if !stageSameFrame(updatedFrame, refit, tolerance: 2.0) &&
                             (updatedFrame.width > nextFit.width + 2.0 || updatedFrame.height > nextFit.height + 2.0) {
                             setWindowFrame(win, to: refit, moveFirst: !stageIsWindowOnVirtualDisplay(updatedFrame, area: area))
@@ -3385,6 +3425,35 @@ func runSelfTestStage() -> Int32 {
     guard killedHung, !stageIsPosixPidAlive(hungPid) else {
         fputs("hung process SIGKILL escalation failed for pid=\(hungPid)\n", stderr)
         return 18
+    }
+
+    // 13. Portrait wide-window Fit-Height placement (Finder / multi-pane wide apps vs responsive browsers)
+    let phonePort = CGSize(width: 393, height: 852)
+    guard stagePrefersWidePortraitCanvas(bundleId: "com.apple.finder", viewport: phonePort, isModal: false) == true,
+          stagePrefersWidePortraitCanvas(bundleId: "com.apple.finder", viewport: phonePort, isModal: true) == false,
+          stagePrefersWidePortraitCanvas(bundleId: "com.apple.finder", viewport: CGSize(width: 852, height: 393), isModal: false) == false,
+          stagePrefersWidePortraitCanvas(bundleId: "com.apple.Safari", viewport: phonePort, isModal: false) == false else {
+        fputs("wide portrait bundle classifier failed\n", stderr)
+        return 19
+    }
+    let finderFit = stageFitPortraitWideAwareFrame(viewport: phonePort, in: area.usable, prefersWideCanvas: true)
+    let wideMinAppFit = stageFitPortraitWideAwareFrame(
+        viewport: phonePort,
+        in: area.usable,
+        after: StageWindowGeometry(frame: CGRect(origin: area.usable.origin, size: CGSize(width: 760, height: 560))),
+        prefersWideCanvas: false
+    )
+    let browser500Fit = stageFitPortraitWideAwareFrame(
+        viewport: phonePort,
+        in: area.usable,
+        after: StageWindowGeometry(frame: CGRect(origin: area.usable.origin, size: CGSize(width: 500, height: 600))),
+        prefersWideCanvas: false
+    )
+    guard finderFit.size == CGSize(width: 715, height: 852),
+          wideMinAppFit.size == CGSize(width: 760, height: 852),
+          browser500Fit.size == CGSize(width: 500, height: 1084) else {
+        fputs("wide Fit-Height placement failed: finder=\(finderFit.size) wideMin=\(wideMinAppFit.size) browser=\(browser500Fit.size)\n", stderr)
+        return 20
     }
 
     print(#"{"ok":true,"platform":"darwin","test":"stage-core","portrait":[720,1600],"wide1000":[1000,2222],"landscape":[1600,720]}"#)

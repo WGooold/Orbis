@@ -2110,6 +2110,91 @@ class RemoteDesktopTest {
         }
     }
 
+    @Test
+    fun stageWideWindowFitHeightAndCrossAxisPanGeometry() {
+        val vw = 1179f
+        val vh = 2400f
+        val density = 3.0f
+        val wideStage = RemoteDesktopStageStateUi(
+            mode = RemoteDesktopStageMode.Stage,
+            backend = RemoteDesktopStageBackend.WinIddVirtualDisplay,
+            activeWindowId = "0x1042",
+            activePid = 4200,
+            activeAppName = "File Explorer",
+            activeBundleId = "C:\\Windows\\explorer.exe",
+            shownArea = RemoteDesktopStageRect(x = 0.0, y = 0.0, width = 2148.0, height = 2556.0),
+            dpiScalePercent = 250,
+        )
+
+        // 1. Portrait Stage wide window fills viewport height 100% and overflows width (~1.71x..1.85x) without letterboxing.
+        val fit = computeFittedDesktopRect(
+            viewportWidth = vw,
+            viewportHeight = vh,
+            contentWidth = 2148,
+            contentHeight = 2556,
+            stageMode = true,
+            stageState = wideStage,
+            viewportDensity = density,
+        )
+        assertEquals(vh, fit.height, 0.5f)
+        assertEquals(0f, fit.top, 0.5f)
+        assertTrue("Expected wide Fit-Height width > 1.65x viewport width, got ${fit.width}", fit.width > vw * 1.65f)
+
+        // 2. Left-aligned home pan (`+maxOffsetX`) maps left edge (`normX = 0`) to `x = 0`,
+        //    and swiping left pans to right edge (`normX = 1000` -> `x = vw`), then hands remainder to inner horizontal scroll.
+        val maxOffsetX = (fit.width - vw) / 2f
+        val (homeLeftX, _) = mapNormalizedToViewportPoint(0f, 500f, vw, vh, fit, 1f, maxOffsetX, 0f)
+        assertEquals(0f, homeLeftX, 0.5f)
+
+        val panStep = stepStageHorizontalPanAndScroll(
+            deltaX = -(maxOffsetX * 2f + 120f),
+            panX = maxOffsetX,
+            panY = 0f,
+            viewportWidth = vw,
+            viewportHeight = vh,
+            fitRect = fit,
+            scale = 1f,
+        )
+        assertEquals(-maxOffsetX, panStep.nextPanX, 0.5f)
+        assertEquals(-120f, panStep.innerScrollDx, 0.5f)
+
+        val (rightEdgeX, _) = mapNormalizedToViewportPoint(1000f, 500f, vw, vh, fit, 1f, panStep.nextPanX, 0f)
+        assertEquals(vw, rightEdgeX, 0.5f)
+
+        // 3. Short fixed-size dialog (`360 x 180 dp`) does NOT blow up to full 2400px screen height.
+        val shortDialogStage = RemoteDesktopStageStateUi(
+            mode = RemoteDesktopStageMode.Stage,
+            backend = RemoteDesktopStageBackend.CgVirtualDisplay,
+            activeWindowId = "88",
+            activePid = 500,
+            activeAppName = "Finder",
+            activeBundleId = "com.apple.finder",
+            shownArea = RemoteDesktopStageRect(x = 0.0, y = 0.0, width = 360.0, height = 180.0),
+            dpiScalePercent = 200,
+        )
+        val dialogFit = computeFittedDesktopRect(
+            viewportWidth = vw,
+            viewportHeight = vh,
+            contentWidth = 720,
+            contentHeight = 360,
+            stageMode = true,
+            stageState = shortDialogStage,
+            viewportDensity = density,
+        )
+        assertEquals(vw, dialogFit.width, 0.5f)
+        assertTrue("Expected short dialog height < 700px, got ${dialogFit.height}", dialogFit.height < 700f)
+
+        // 4. Single-finger cross-axis lock strictly separates horizontal pan from vertical list scroll.
+        assertEquals(
+            StageSingleFingerAxis.Horizontal,
+            resolveStageSingleFingerAxis(StageSingleFingerAxis.Undecided, totalDxPx = -42f, totalDyPx = 12f, lockSlopPx = 18f),
+        )
+        assertEquals(
+            StageSingleFingerAxis.Vertical,
+            resolveStageSingleFingerAxis(StageSingleFingerAxis.Undecided, totalDxPx = 14f, totalDyPx = -48f, lockSlopPx = 18f),
+        )
+    }
+
     private fun assertThrowsIllegalArg(block: () -> Unit) {
         var threw = false
         try {

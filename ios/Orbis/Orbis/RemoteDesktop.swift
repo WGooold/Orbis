@@ -670,20 +670,112 @@ enum RemoteDesktopInputGeometry {
         return min(16_384, max(-16_384, value))
     }
 
-    static func fittedVideoRect(containerSize: CGSize, videoSize: CGSize) -> CGRect {
+    enum StageSingleFingerAxis: Equatable, Sendable {
+        case undecided
+        case horizontal
+        case vertical
+    }
+
+    static func resolveStageSingleFingerAxis(
+        current: StageSingleFingerAxis,
+        totalDx: CGFloat,
+        totalDy: CGFloat,
+        lockSlop: CGFloat = 6.0
+    ) -> StageSingleFingerAxis {
+        guard current == .undecided else { return current }
+        let dx = totalDx.isFinite ? totalDx : 0
+        let dy = totalDy.isFinite ? totalDy : 0
+        guard hypot(dx, dy) >= max(0.5, lockSlop) else { return .undecided }
+        return abs(dx) >= abs(dy) * 1.12 ? .horizontal : .vertical
+    }
+
+    static func stageLogicalSize(from stage: RemoteDesktopStageState?) -> CGSize? {
+        guard let stage,
+              stage.mode == .stage,
+              stage.backend != .desktop,
+              let area = stage.shownArea,
+              area.width.isFinite, area.height.isFinite,
+              area.width > 0, area.height > 0 else {
+            return nil
+        }
+        if stage.backend == .winIddVirtualDisplay {
+            let dpiScale = max(1.0, Double(stage.dpiScalePercent ?? 200) / 100.0)
+            return CGSize(width: area.width / dpiScale, height: area.height / dpiScale)
+        }
+        return CGSize(width: area.width, height: area.height)
+    }
+
+    static func fittedVideoRect(
+        containerSize: CGSize,
+        videoSize: CGSize,
+        isStageMode: Bool = false,
+        stageState: RemoteDesktopStageState? = nil
+    ) -> CGRect {
         guard containerSize.width > 0, containerSize.height > 0 else { return .zero }
         guard videoSize.width > 0, videoSize.height > 0 else {
             return CGRect(origin: .zero, size: containerSize)
         }
-        let scale = min(containerSize.width / videoSize.width, containerSize.height / videoSize.height)
-        let fittedWidth = videoSize.width * scale
-        let fittedHeight = videoSize.height * scale
-        return CGRect(
-            x: (containerSize.width - fittedWidth) * 0.5,
-            y: (containerSize.height - fittedHeight) * 0.5,
-            width: fittedWidth,
-            height: fittedHeight
+        let fitBothScale = min(containerSize.width / videoSize.width, containerSize.height / videoSize.height)
+        let fitBothW = videoSize.width * fitBothScale
+        let fitBothH = videoSize.height * fitBothScale
+        let fitBothRect = CGRect(
+            x: (containerSize.width - fitBothW) * 0.5,
+            y: (containerSize.height - fitBothH) * 0.5,
+            width: fitBothW,
+            height: fitBothH
         )
+
+        guard isStageMode,
+              (stageState == nil || stageState?.backend != .desktop),
+              containerSize.height > containerSize.width * 1.05 else {
+            return fitBothRect
+        }
+        let viewAspect = containerSize.width / containerSize.height
+        let videoAspect = videoSize.width / videoSize.height
+        guard videoAspect > viewAspect * 1.06 else {
+            return fitBothRect
+        }
+
+        let targetHeight: CGFloat
+        if let logical = stageLogicalSize(from: stageState) {
+            if logical.width <= containerSize.width * 1.16 {
+                return fitBothRect
+            }
+            targetHeight = max(fitBothH, min(containerSize.height, logical.height * 1.12))
+        } else {
+            guard videoSize.height >= videoSize.width * 0.50 else {
+                return fitBothRect
+            }
+            targetHeight = containerSize.height
+        }
+        let targetWidth = max(fitBothW, targetHeight * videoAspect)
+        return CGRect(
+            x: (containerSize.width - targetWidth) * 0.5,
+            y: (containerSize.height - targetHeight) * 0.5,
+            width: targetWidth,
+            height: targetHeight
+        )
+    }
+
+    static func stepStageHorizontalPanAndScroll(
+        deltaX: CGFloat,
+        translation: CGPoint,
+        containerSize: CGSize,
+        videoRect: CGRect,
+        scale: CGFloat
+    ) -> (nextTranslation: CGPoint, cameraConsumedDx: CGFloat, innerScrollDx: CGFloat) {
+        let dx = deltaX.isFinite ? deltaX : 0
+        let baseX = translation.x.isFinite ? translation.x : 0
+        let baseY = translation.y.isFinite ? translation.y : 0
+        let clamped = clampViewportTranslation(
+            CGPoint(x: baseX + dx, y: baseY),
+            containerSize: containerSize,
+            videoRect: videoRect,
+            scale: scale
+        )
+        let consumed = clamped.x - baseX
+        let remainder = dx - consumed
+        return (clamped, consumed, abs(remainder) > 0.01 ? remainder : 0)
     }
 
     static func normalizePoint(_ point: CGPoint, in videoRect: CGRect) -> (normX: Double, normY: Double)? {
@@ -701,13 +793,15 @@ enum RemoteDesktopInputGeometry {
     ) -> CGPoint {
         let finiteScale = scale.isFinite ? scale : 1.0
         let s = min(5.0, max(1.0, finiteScale))
-        guard s > 1.001,
-              containerSize.width.isFinite, containerSize.height.isFinite,
+        guard containerSize.width.isFinite, containerSize.height.isFinite,
               containerSize.width > 0, containerSize.height > 0 else {
             return .zero
         }
         let maxOffsetX = max(0, max((videoRect.width * s - containerSize.width) * 0.5, videoRect.width * (s - 1.0) * 0.5))
         let maxOffsetY = max(0, max((videoRect.height * s - containerSize.height) * 0.5, videoRect.height * (s - 1.0) * 0.5))
+        guard s > 1.001 || maxOffsetX > 0.5 || maxOffsetY > 0.5 else {
+            return .zero
+        }
         let tx = translation.x.isFinite ? translation.x : 0
         let ty = translation.y.isFinite ? translation.y : 0
         return CGPoint(
@@ -764,7 +858,8 @@ enum RemoteDesktopInputGeometry {
         edgeMargin: CGFloat
     ) -> CGPoint {
         let s = min(5.0, max(1.0, scale))
-        guard s > 1.001, containerSize.width > 0, containerSize.height > 0, videoRect.width > 0, videoRect.height > 0 else {
+        guard containerSize.width > 0, containerSize.height > 0, videoRect.width > 0, videoRect.height > 0,
+              (s > 1.001 || videoRect.width * s > containerSize.width + 1.0 || videoRect.height * s > containerSize.height + 1.0) else {
             return .zero
         }
         let vw = containerSize.width
@@ -825,7 +920,8 @@ enum RemoteDesktopInputGeometry {
         let s = min(5.0, max(1.0, scale))
         let vw = max(1, containerSize.width)
         let vh = max(1, containerSize.height)
-        guard s > 1.02, videoRect.width > 0, videoRect.height > 0 else {
+        let canAutoPan = s > 1.02 || videoRect.width * s > vw + 2.0 || videoRect.height * s > vh + 2.0
+        guard canAutoPan, videoRect.width > 0, videoRect.height > 0 else {
             let norm = mapViewPointToNormalized(touchPoint, containerSize: containerSize, videoRect: videoRect, scale: s, translation: translation) ?? (500, 500)
             return (translation, norm.normX, norm.normY, false)
         }

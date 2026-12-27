@@ -4845,7 +4845,36 @@ private struct RemoteDesktopDirectImeProxy: UIViewRepresentable {
 
 // MARK: - UIKit Video + Multi-Touch Gesture Canvas
 
-struct RemoteDesktopCanvasRepresentable: UIViewRepresentable {
+struct RemoteDesktopCanvasRepresentable: View {
+    @ObservedObject var desktop: RemoteDesktopController
+    let isMacHost: Bool
+    let wheelModeLocked: Bool
+    @Binding var zoomScale: CGFloat
+    let resetZoomToken: Int
+    var imePanY: CGFloat = 0
+    var isStageMode: Bool = false
+    var onStageDirectTapNormY: ((Double) -> Void)? = nil
+    var armedMouseButton: String? = nil
+    var onConsumeArmedMouseButton: (() -> Void)? = nil
+
+    var body: some View {
+        RemoteDesktopCanvasHostRepresentable(
+            desktop: desktop,
+            isMacHost: isMacHost,
+            wheelModeLocked: wheelModeLocked,
+            zoomScale: $zoomScale,
+            resetZoomToken: resetZoomToken,
+            imePanY: imePanY,
+            isStageMode: isStageMode,
+            onStageDirectTapNormY: onStageDirectTapNormY,
+            armedMouseButton: armedMouseButton,
+            onConsumeArmedMouseButton: onConsumeArmedMouseButton
+        )
+        .orbisContentOwnsHorizontalDrag()
+    }
+}
+
+private struct RemoteDesktopCanvasHostRepresentable: UIViewRepresentable {
     @ObservedObject var desktop: RemoteDesktopController
     let isMacHost: Bool
     let wheelModeLocked: Bool
@@ -4858,8 +4887,8 @@ struct RemoteDesktopCanvasRepresentable: UIViewRepresentable {
     var onConsumeArmedMouseButton: (() -> Void)? = nil
 
     final class Coordinator {
-        var parent: RemoteDesktopCanvasRepresentable
-        init(_ parent: RemoteDesktopCanvasRepresentable) {
+        var parent: RemoteDesktopCanvasHostRepresentable
+        init(_ parent: RemoteDesktopCanvasHostRepresentable) {
             self.parent = parent
         }
     }
@@ -4900,6 +4929,7 @@ struct RemoteDesktopCanvasRepresentable: UIViewRepresentable {
             resetZoomToken: resetZoomToken,
             imePanY: imePanY,
             isStageMode: isStageMode,
+            stageState: desktop.stageState,
             onStageDirectTapNormY: onStageDirectTapNormY,
             armedMouseButton: armedMouseButton,
             onConsumeArmedMouseButton: onConsumeArmedMouseButton
@@ -4939,6 +4969,9 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     private var translation: CGPoint = .zero
     private var imePanY: CGFloat = 0
     private var isStageMode = false
+    private var stageState: RemoteDesktopStageState? = nil
+    private var lastFramedStageWindowId: String? = nil
+    private var wasBaseHorizontallyPannable = false
     private var onStageDirectTapNormY: ((Double) -> Void)?
     private var armedMouseButton: String?
     private var onConsumeArmedMouseButton: (() -> Void)?
@@ -4946,7 +4979,11 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     private var pinchAnchorInContent: CGPoint = .zero
     private var isPinching = false
 
+    private var panStartPoint: CGPoint = .zero
     private var lastPanPoint: CGPoint = .zero
+    private var oneFingerAxis: RemoteDesktopInputGeometry.StageSingleFingerAxis = .undecided
+    private var cameraPanMovedInStroke = false
+    private var cameraFlingTask: Task<Void, Never>?
     private var lastTwoFingerPoint: CGPoint = .zero
     private var lastSingleTapTime: TimeInterval = 0
     private var lastSingleTapLocation: CGPoint = .zero
@@ -5075,6 +5112,8 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     private func cancelInFlightGesturesOnDeactivate() {
         scrollFlingTask?.cancel()
         scrollFlingTask = nil
+        cameraFlingTask?.cancel()
+        cameraFlingTask = nil
         scrollCoalesceTask?.cancel()
         scrollCoalesceTask = nil
         lastScrollEmitUptime = 0
@@ -5084,6 +5123,8 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         dragMode = nil
         longPressDragging = false
         isOneFingerStageScrolling = false
+        oneFingerAxis = .undecided
+        cameraPanMovedInStroke = false
         scrollAnchorNormX = nil
         scrollAnchorNormY = nil
         pendingScrollX = 0
@@ -5169,6 +5210,8 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     func unbind() {
         scrollFlingTask?.cancel()
         scrollFlingTask = nil
+        cameraFlingTask?.cancel()
+        cameraFlingTask = nil
         scrollCoalesceTask?.cancel()
         scrollCoalesceTask = nil
         stopDirectEdgeAutoPan()
@@ -5348,6 +5391,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         resetZoomToken: Int,
         imePanY: CGFloat = 0,
         isStageMode: Bool = false,
+        stageState: RemoteDesktopStageState? = nil,
         onStageDirectTapNormY: ((Double) -> Void)? = nil,
         armedMouseButton: String? = nil,
         onConsumeArmedMouseButton: (() -> Void)? = nil
@@ -5379,10 +5423,15 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         self.cursorNormX = cursorNormX
         self.cursorNormY = cursorNormY
         self.cursorVisible = cursorVisible
+        let stageChanged = self.isStageMode != isStageMode || self.stageState != stageState
         self.isStageMode = isStageMode
+        self.stageState = stageState
         self.onStageDirectTapNormY = onStageDirectTapNormY
         self.armedMouseButton = armedMouseButton
         self.onConsumeArmedMouseButton = onConsumeArmedMouseButton
+        if stageChanged {
+            setNeedsLayout()
+        }
 
         let nextImePanY = imePanY.isFinite ? min(0, imePanY) : 0
         if abs(self.imePanY - nextImePanY) > 0.25 {
@@ -5461,14 +5510,15 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         super.layoutSubviews()
         contentContainer.bounds = bounds
         contentContainer.center = CGPoint(x: bounds.midX, y: bounds.midY)
-        let fitted = RemoteDesktopInputGeometry.fittedVideoRect(containerSize: bounds.size, videoSize: videoSize)
+        let fitted = fittedRect
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         imageLayer.frame = fitted
         videoLayer.frame = fitted
         CATransaction.commit()
+        syncStageWideWindowInitialFraming(fitted: fitted)
         clampTranslation()
-        if controlEnabled && scale > 1.001 && !isPinching {
+        if controlEnabled && (scale > 1.001 || fitted.width > bounds.width + 1.0) && !isPinching && pointerMode == .trackpad {
             followCursorIfZoomed()
         }
         applyViewportTransform()
@@ -5476,7 +5526,28 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     private var fittedRect: CGRect {
-        RemoteDesktopInputGeometry.fittedVideoRect(containerSize: bounds.size, videoSize: videoSize)
+        RemoteDesktopInputGeometry.fittedVideoRect(
+            containerSize: bounds.size,
+            videoSize: videoSize,
+            isStageMode: isStageMode,
+            stageState: stageState
+        )
+    }
+
+    private func syncStageWideWindowInitialFraming(fitted: CGRect) {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let baseMaxOffsetX = max(0, (fitted.width - bounds.width) * 0.5)
+        let activeWinId = stageState?.activeWindowId
+        if isStageMode && baseMaxOffsetX > 2.0 {
+            if scale <= 1.02 && (!wasBaseHorizontallyPannable || activeWinId != lastFramedStageWindowId) {
+                translation.x = baseMaxOffsetX
+            }
+            wasBaseHorizontallyPannable = true
+            lastFramedStageWindowId = activeWinId
+        } else {
+            wasBaseHorizontallyPannable = false
+            lastFramedStageWindowId = activeWinId
+        }
     }
 
     private func updateCursorOverlayPosition() {
@@ -5498,7 +5569,9 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
 
     private func resetZoom(animated: Bool) {
         scale = 1.0
-        translation = .zero
+        let fitted = fittedRect
+        let defaultOffsetX = isStageMode ? max(0, (fitted.width - bounds.width) * 0.5) : 0
+        translation = CGPoint(x: defaultOffsetX, y: 0)
         let apply = {
             self.applyViewportTransform()
             self.updateCursorOverlayPosition()
@@ -5521,13 +5594,15 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func followCursorIfZoomed() {
-        guard scale > 1.001, bounds.width > 0, bounds.height > 0 else { return }
+        let fitted = fittedRect
+        let canPan = scale > 1.001 || fitted.width > bounds.width + 1.0 || fitted.height > bounds.height + 1.0
+        guard canPan, bounds.width > 0, bounds.height > 0 else { return }
         let next = RemoteDesktopInputGeometry.followViewportTranslationToCursor(
             normX: cursorNormX,
             normY: cursorNormY,
             translation: translation,
             containerSize: bounds.size,
-            videoRect: fittedRect,
+            videoRect: fitted,
             scale: scale,
             edgeMargin: cursorFollowMargin
         )
@@ -5539,13 +5614,20 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
 
     private func updateDirectEdgeAutoPan(touchPoint: CGPoint?) {
         activeDirectDragPoint = touchPoint
-        guard touchPoint != nil, controlEnabled, pointerMode == .direct, scale > 1.02 else {
+        let fitted = fittedRect
+        let canEdgePan = scale > 1.02 || fitted.width * scale > bounds.width + 2.0 || fitted.height * scale > bounds.height + 2.0
+        guard touchPoint != nil, controlEnabled, pointerMode == .direct, canEdgePan else {
             stopDirectEdgeAutoPan()
             return
         }
         guard directDragEdgeTask == nil else { return }
         directDragEdgeTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled, let self, let pt = self.activeDirectDragPoint, self.controlEnabled, self.pointerMode == .direct, self.scale > 1.02 {
+            while !Task.isCancelled,
+                  let self,
+                  let pt = self.activeDirectDragPoint,
+                  self.controlEnabled,
+                  self.pointerMode == .direct,
+                  (self.scale > 1.02 || self.fittedRect.width * self.scale > self.bounds.width + 2.0) {
                 let step = RemoteDesktopInputGeometry.stepDirectTouchEdgeAutoPan(
                     touchPoint: pt,
                     translation: self.translation,
@@ -5639,7 +5721,32 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     private var wheelGainX: Double {
-        (isMacHost ? 36.0 : -120.0) / 18.0
+        ((isMacHost ? 36.0 : -120.0) * 2.5) / 18.0
+    }
+
+    private func startCameraHorizontalInertia(velocityX: CGFloat) {
+        cameraFlingTask?.cancel()
+        guard velocityX.isFinite, abs(velocityX) >= 220 else { return }
+        cameraFlingTask = Task { @MainActor [weak self] in
+            var vx = velocityX * 0.016
+            while !Task.isCancelled, let self, abs(vx) >= 0.65 {
+                try? await Task.sleep(for: .milliseconds(16))
+                guard !Task.isCancelled else { break }
+                let step = RemoteDesktopInputGeometry.stepStageHorizontalPanAndScroll(
+                    deltaX: vx,
+                    translation: self.translation,
+                    containerSize: self.bounds.size,
+                    videoRect: self.fittedRect,
+                    scale: self.scale
+                )
+                guard abs(step.cameraConsumedDx) > 0.1 else { break }
+                self.translation = step.nextTranslation
+                self.applyViewportTransform()
+                self.updateCursorOverlayPosition()
+                vx *= 0.90
+            }
+            self?.cameraFlingTask = nil
+        }
     }
 
     private func emitAccumulatedScroll(
@@ -5810,12 +5917,16 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             case .began:
                 scrollFlingTask?.cancel()
                 scrollFlingTask = nil
+                cameraFlingTask?.cancel()
+                cameraFlingTask = nil
                 scrollCoalesceTask?.cancel()
                 scrollCoalesceTask = nil
                 lastScrollEmitUptime = 0
                 scrollSentBegan = false
                 pendingScrollX = 0
                 pendingScrollY = 0
+                oneFingerAxis = .undecided
+                panStartPoint = loc
                 if pointerMode == .direct,
                    let norm = RemoteDesktopInputGeometry.normalizePoint(viewPointToContentPoint(loc), in: fittedRect) {
                     scrollAnchorNormX = norm.normX
@@ -5829,14 +5940,28 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                 let dx = loc.x - lastPanPoint.x
                 let dy = loc.y - lastPanPoint.y
                 lastPanPoint = loc
-                emitAccumulatedScroll(dxPts: dx, dyPts: dy)
+                oneFingerAxis = RemoteDesktopInputGeometry.resolveStageSingleFingerAxis(
+                    current: oneFingerAxis,
+                    totalDx: loc.x - panStartPoint.x,
+                    totalDy: loc.y - panStartPoint.y
+                )
+                let lockedDx: CGFloat = oneFingerAxis == .vertical ? 0 : dx
+                let lockedDy: CGFloat = oneFingerAxis == .horizontal ? 0 : dy
+                emitAccumulatedScroll(dxPts: lockedDx, dyPts: lockedDy)
             case .ended:
                 emitAccumulatedScroll(dxPts: 0, dyPts: 0, phase: .ended, flushRemainder: true)
                 scrollSentBegan = false
-                startScrollInertia(velocityPtsPerSec: recognizer.velocity(in: self))
+                let rawVel = recognizer.velocity(in: self)
+                let lockedVel = CGPoint(
+                    x: oneFingerAxis == .vertical ? 0 : rawVel.x,
+                    y: oneFingerAxis == .horizontal ? 0 : rawVel.y
+                )
+                oneFingerAxis = .undecided
+                startScrollInertia(velocityPtsPerSec: lockedVel)
             case .cancelled, .failed:
                 emitAccumulatedScroll(dxPts: 0, dyPts: 0, phase: .cancelled, flushRemainder: true)
                 scrollSentBegan = false
+                oneFingerAxis = .undecided
                 pendingScrollX = 0
                 pendingScrollY = 0
             default:
@@ -5847,7 +5972,12 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
 
         switch recognizer.state {
         case .began:
+            cameraFlingTask?.cancel()
+            cameraFlingTask = nil
+            panStartPoint = loc
             lastPanPoint = loc
+            oneFingerAxis = .undecided
+            cameraPanMovedInStroke = false
             isOneFingerStageScrolling = false
             if controlEnabled && !dragLocked {
                 switch pointerMode {
@@ -5868,8 +5998,9 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                         let isDoubleTapDrag = (now - lastSingleTapTime) <= 0.38 && dist <= 36
                         let contentPoint = viewPointToContentPoint(loc)
                         if isStageMode && activeNativeTouchSlots.isEmpty && !isDoubleTapDrag {
-                            // In Stage 1:1 Direct Touch mode, 1-finger swipe scrolls naturally (like native mobile Safari/lists),
-                            // while press-and-hold (0.30s) or double-tap-drag performs 1:1 left-button drag.
+                            // In Stage 1:1 Direct Touch mode, 1-finger swipe locks cleanly to cross axes:
+                            // vertical swipe scrolls lists vertically; horizontal swipe pans wide Fit-Height windows
+                            // (or scrolls horizontal tables once at the window edge).
                             scrollFlingTask?.cancel()
                             scrollFlingTask = nil
                             scrollCoalesceTask?.cancel()
@@ -5902,7 +6033,52 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             lastPanPoint = loc
 
             if isOneFingerStageScrolling && controlEnabled {
-                emitAccumulatedScroll(dxPts: dx, dyPts: dy)
+                oneFingerAxis = RemoteDesktopInputGeometry.resolveStageSingleFingerAxis(
+                    current: oneFingerAxis,
+                    totalDx: loc.x - panStartPoint.x,
+                    totalDy: loc.y - panStartPoint.y
+                )
+                switch oneFingerAxis {
+                case .vertical:
+                    emitAccumulatedScroll(dxPts: 0, dyPts: dy)
+                case .horizontal:
+                    let step = RemoteDesktopInputGeometry.stepStageHorizontalPanAndScroll(
+                        deltaX: dx,
+                        translation: translation,
+                        containerSize: bounds.size,
+                        videoRect: fittedRect,
+                        scale: scale
+                    )
+                    if abs(step.cameraConsumedDx) > 0.05 {
+                        cameraPanMovedInStroke = true
+                        translation = step.nextTranslation
+                        applyViewportTransform()
+                        updateCursorOverlayPosition()
+                    }
+                    if !cameraPanMovedInStroke && abs(step.innerScrollDx) > 0.05 {
+                        emitAccumulatedScroll(dxPts: step.innerScrollDx, dyPts: 0)
+                    }
+                case .undecided:
+                    if abs(dx) >= abs(dy) {
+                        let step = RemoteDesktopInputGeometry.stepStageHorizontalPanAndScroll(
+                            deltaX: dx,
+                            translation: translation,
+                            containerSize: bounds.size,
+                            videoRect: fittedRect,
+                            scale: scale
+                        )
+                        if abs(step.cameraConsumedDx) > 0.05 {
+                            cameraPanMovedInStroke = true
+                            translation = step.nextTranslation
+                            applyViewportTransform()
+                            updateCursorOverlayPosition()
+                        } else if abs(step.innerScrollDx) > 0.05 {
+                            emitAccumulatedScroll(dxPts: step.innerScrollDx, dyPts: 0)
+                        }
+                    } else {
+                        emitAccumulatedScroll(dxPts: 0, dyPts: dy)
+                    }
+                }
             } else if controlEnabled && pointerMode == .direct && (isDragging || dragLocked) {
                 updateDirectEdgeAutoPan(touchPoint: loc)
                 let contentPoint = viewPointToContentPoint(loc)
@@ -5918,7 +6094,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                     followCursorIfZoomed()
                     updateCursorOverlayPosition()
                 }
-            } else if scale > 1.01 {
+            } else if scale > 1.01 || fittedRect.width * scale > bounds.width + 1.0 {
                 translation.x += dx
                 translation.y += dy
                 clampTranslation()
@@ -5928,10 +6104,23 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             stopDirectEdgeAutoPan()
             if isOneFingerStageScrolling {
                 isOneFingerStageScrolling = false
+                let finalAxis = oneFingerAxis
+                let didMoveCamera = cameraPanMovedInStroke
+                oneFingerAxis = .undecided
+                cameraPanMovedInStroke = false
                 if recognizer.state == .ended && controlEnabled {
                     emitAccumulatedScroll(dxPts: 0, dyPts: 0, phase: .ended, flushRemainder: true)
                     scrollSentBegan = false
-                    startScrollInertia(velocityPtsPerSec: recognizer.velocity(in: self))
+                    let rawVel = recognizer.velocity(in: self)
+                    if finalAxis == .horizontal && didMoveCamera {
+                        startCameraHorizontalInertia(velocityX: rawVel.x)
+                    } else {
+                        let lockedVel = CGPoint(
+                            x: finalAxis == .vertical ? 0 : rawVel.x,
+                            y: finalAxis == .horizontal ? 0 : rawVel.y
+                        )
+                        startScrollInertia(velocityPtsPerSec: lockedVel)
+                    }
                 } else {
                     emitAccumulatedScroll(dxPts: 0, dyPts: 0, phase: .cancelled, flushRemainder: true)
                     scrollSentBegan = false

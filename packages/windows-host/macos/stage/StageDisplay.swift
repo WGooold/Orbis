@@ -193,6 +193,68 @@ func stageFitFrame(viewport: CGSize, in usable: CGRect, after measured: StageWin
     return CGRect(x: origin.x, y: origin.y, width: width, height: height)
 }
 
+private let stageWidePortraitPreferredBundlePrefixes: [String] = [
+    "com.apple.finder",
+    "com.apple.activitymonitor",
+    "com.apple.diskutility",
+    "com.apple.console",
+    "com.apple.keychainaccess",
+    "com.binarynights.forklift",
+    "com.cocoatech.pathfinder",
+    "com.eltima.cmd1",
+    "org.yanex.marta",
+    "info.filesmanager.files",
+    "ch.sudo.cyberduck",
+    "com.panic.transmit",
+    "org.jkiss.dbeaver",
+    "com.tinyapp.tableplus",
+]
+
+func stagePrefersWidePortraitCanvas(bundleId: String?, viewport: CGSize, isModal: Bool) -> Bool {
+    guard !isModal, viewport.width > 0, viewport.height > viewport.width * 1.15 else {
+        return false
+    }
+    guard let raw = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+          !raw.isEmpty else {
+        return false
+    }
+    return stageWidePortraitPreferredBundlePrefixes.contains { prefix in
+        raw == prefix || raw.hasPrefix(prefix + ".") || raw.hasPrefix(prefix + "-")
+    }
+}
+
+/// Portrait wide-window Fit-Height placement:
+/// - Keeps portrait-friendly and responsive web windows (`Mw <= Vw * 1.38`) in standard proportional fit.
+/// - Grants multi-column file/table managers (`prefersWideCanvas`) or wide-minimum windows (`Mw > Vw * 1.38`)
+///   a comfortable ~1.82x horizontal canvas while preserving 1:1 readable portrait height (`max(Vh, Mh)`).
+func stageFitPortraitWideAwareFrame(
+    viewport: CGSize,
+    in usable: CGRect,
+    after measured: StageWindowGeometry? = nil,
+    prefersWideCanvas: Bool = false
+) -> CGRect {
+    guard viewport.width > 0, viewport.height > 0, usable.width > 0, usable.height > 0 else {
+        return usable
+    }
+    let isPortrait = viewport.height > viewport.width * 1.15
+    let minimum = measured?.visible.size ?? .zero
+    let wideTriggerWidth = viewport.width * 1.38
+    guard isPortrait && (prefersWideCanvas || minimum.width > wideTriggerWidth) else {
+        return stageFitFrame(viewport: viewport, in: usable, after: measured)
+    }
+    let comfortableWideW = prefersWideCanvas ? max(viewport.width * 1.82, 680.0) : viewport.width
+    let width = max(1.0, min(usable.width, max(comfortableWideW, minimum.width).rounded()))
+    let height = max(1.0, min(usable.height, max(viewport.height, minimum.height).rounded()))
+    var origin = usable.origin
+    if let measured {
+        let overhangX = max(0.0, measured.frame.minX - measured.visible.minX)
+        let overhangY = max(0.0, measured.frame.minY - measured.visible.minY)
+        origin.x += min(max(0.0, usable.width - width), overhangX)
+        origin.y += min(max(0.0, usable.height - height), overhangY)
+    }
+    return CGRect(x: origin.x, y: origin.y, width: width, height: height)
+}
+
 // MARK: - Square HiDPI Virtual Display (`CGVirtualDisplay`)
 
 struct StageDisplay {

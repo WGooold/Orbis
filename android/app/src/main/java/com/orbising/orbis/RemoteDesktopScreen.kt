@@ -120,6 +120,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -140,6 +141,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -4324,9 +4326,15 @@ internal fun RemoteDesktopViewport(
     var panY by remember(ui.selectedDisplayId) { mutableFloatStateOf(0f) }
     var isGestureDragging by remember { mutableStateOf(false) }
     var scrollFlingJob by remember { mutableStateOf<Job?>(null) }
+    var cameraFlingJob by remember { mutableStateOf<Job?>(null) }
+    var lastFramedStageWindowId by remember { mutableStateOf<String?>(null) }
+    var wasBaseHorizontallyPannable by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
-        onDispose { scrollFlingJob?.cancel() }
+        onDispose {
+            scrollFlingJob?.cancel()
+            cameraFlingJob?.cancel()
+        }
     }
 
     var localNormX by remember(controller) { mutableFloatStateOf(controller?.localCursorNormX ?: 500f) }
@@ -4350,13 +4358,43 @@ internal fun RemoteDesktopViewport(
         }
     }
 
-    val fitRect = remember(viewportSize, ui.effectiveWidth, ui.effectiveHeight) {
+    val stageState = ui.hostState?.stage
+    val fitRect = remember(viewportSize, ui.effectiveWidth, ui.effectiveHeight, stageMode, stageState, density.density) {
         computeFittedDesktopRect(
             viewportWidth = viewportSize.width.toFloat().coerceAtLeast(1f),
             viewportHeight = viewportSize.height.toFloat().coerceAtLeast(1f),
             contentWidth = ui.effectiveWidth,
             contentHeight = ui.effectiveHeight,
+            stageMode = stageMode,
+            stageState = stageState,
+            viewportDensity = density.density,
         )
+    }
+
+    LaunchedEffect(stageMode, stageState?.activeWindowId, fitRect, viewportSize) {
+        if (viewportSize.width <= 0 || viewportSize.height <= 0) return@LaunchedEffect
+        val vw = viewportSize.width.toFloat()
+        val vh = viewportSize.height.toFloat()
+        val baseMaxPanX = ((fitRect.width - vw) / 2f).coerceAtLeast(0f)
+        val activeWinId = stageState?.activeWindowId
+        if (stageMode && baseMaxPanX > 4f) {
+            if (zoomScale <= 1.02f && (!wasBaseHorizontallyPannable || activeWinId != lastFramedStageWindowId)) {
+                panX = baseMaxPanX
+                panY = 0f
+            } else {
+                val clamped = clampDesktopPan(panX, panY, vw, vh, fitRect, zoomScale)
+                panX = clamped.first
+                panY = clamped.second
+            }
+            wasBaseHorizontallyPannable = true
+            lastFramedStageWindowId = activeWinId
+        } else {
+            wasBaseHorizontallyPannable = false
+            lastFramedStageWindowId = activeWinId
+            val clamped = clampDesktopPan(panX, panY, vw, vh, fitRect, zoomScale)
+            panX = clamped.first
+            panY = clamped.second
+        }
     }
 
     val currentUi by rememberUpdatedState(ui)
@@ -4377,6 +4415,7 @@ internal fun RemoteDesktopViewport(
     val longPressDragSlopPx = with(density) { 12.dp.toPx() }
     val pinchSlopPx = with(density) { 14.dp.toPx() }
     val scrollLatchPx = with(density) { 7.dp.toPx() }
+    val axisLockSlopPx = with(density) { 6.dp.toPx() }
     val oneWheelNotchPx = with(density) { 18.dp.toPx() }.coerceAtLeast(1f)
     val minFlingSpeedPxPerMs = with(density) { 0.38.dp.toPx() }
     val cursorFollowMarginPx = with(density) { 48.dp.toPx() }
@@ -4387,6 +4426,8 @@ internal fun RemoteDesktopViewport(
     LaunchedEffect(ui.surfaceEpoch, gestureResetEpoch) {
         scrollFlingJob?.cancel()
         scrollFlingJob = null
+        cameraFlingJob?.cancel()
+        cameraFlingJob = null
         isGestureDragging = false
         directDragTouchPos = null
         zoomScale = clampDesktopZoom(zoomScale)
@@ -4410,7 +4451,8 @@ internal fun RemoteDesktopViewport(
 
     val followCursorIfZoomed: (Float, Float) -> Unit = { nx, ny ->
         val sz = currentViewportSize
-        if (zoomScale > 1.001f && sz.width > 0 && sz.height > 0) {
+        val rect = currentFitRect
+        if (sz.width > 0 && sz.height > 0 && (zoomScale > 1.001f || rect.width > sz.width + 1f || rect.height > sz.height + 1f)) {
             val nextPan = followDesktopPanToCursor(
                 normX = nx,
                 normY = ny,
@@ -4418,7 +4460,7 @@ internal fun RemoteDesktopViewport(
                 panY = panY,
                 viewportWidth = sz.width.toFloat(),
                 viewportHeight = sz.height.toFloat(),
-                fitRect = currentFitRect,
+                fitRect = rect,
                 scale = zoomScale,
                 edgeMarginPx = cursorFollowMarginPx,
             )
@@ -4427,8 +4469,9 @@ internal fun RemoteDesktopViewport(
         }
     }
 
-    LaunchedEffect(directDragTouchPos != null, zoomScale > 1.02f, ui.controlEnabled, ui.pointerMode) {
-        if (!ui.controlEnabled || ui.pointerMode != RemoteDesktopPointerMode.DirectTouch || zoomScale <= 1.02f) {
+    val canDirectEdgePan = zoomScale > 1.02f || (viewportSize.width > 0 && fitRect.width * zoomScale > viewportSize.width + 2f)
+    LaunchedEffect(directDragTouchPos != null, canDirectEdgePan, ui.controlEnabled, ui.pointerMode) {
+        if (!ui.controlEnabled || ui.pointerMode != RemoteDesktopPointerMode.DirectTouch || !canDirectEdgePan) {
             return@LaunchedEffect
         }
         while (isActive) {
@@ -4461,6 +4504,33 @@ internal fun RemoteDesktopViewport(
                 }
             }
             delay(16L)
+        }
+    }
+
+    val startCameraHorizontalInertia: (Float) -> Unit = { velXPxPerMs ->
+        cameraFlingJob?.cancel()
+        if (velXPxPerMs.isFinite() && abs(velXPxPerMs) >= minFlingSpeedPxPerMs) {
+            cameraFlingJob = viewportScope.launch {
+                var vx = velXPxPerMs * 16f
+                while (isActive && abs(vx) >= minFlingSpeedPxPerMs * 2.4f) {
+                    delay(16L)
+                    val sz = currentViewportSize
+                    if (sz.width <= 0 || sz.height <= 0) break
+                    val step = stepStageHorizontalPanAndScroll(
+                        deltaX = vx,
+                        panX = panX,
+                        panY = panY,
+                        viewportWidth = sz.width.toFloat(),
+                        viewportHeight = sz.height.toFloat(),
+                        fitRect = currentFitRect,
+                        scale = zoomScale,
+                    )
+                    if (abs(step.cameraConsumedDx) <= 0.1f) break
+                    panX = step.nextPanX
+                    panY = step.nextPanY
+                    vx *= 0.90f
+                }
+            }
         }
     }
 
@@ -4553,10 +4623,13 @@ internal fun RemoteDesktopViewport(
             .onSizeChanged { nextSize ->
                 viewportSize = nextSize
                 val nextFit = computeFittedDesktopRect(
-                    nextSize.width.toFloat().coerceAtLeast(1f),
-                    nextSize.height.toFloat().coerceAtLeast(1f),
-                    currentUi.effectiveWidth,
-                    currentUi.effectiveHeight,
+                    viewportWidth = nextSize.width.toFloat().coerceAtLeast(1f),
+                    viewportHeight = nextSize.height.toFloat().coerceAtLeast(1f),
+                    contentWidth = currentUi.effectiveWidth,
+                    contentHeight = currentUi.effectiveHeight,
+                    stageMode = currentStageMode,
+                    stageState = currentUi.hostState?.stage,
+                    viewportDensity = density.density,
                 )
                 val clamped = clampDesktopPan(
                     panX = panX,
@@ -4566,7 +4639,12 @@ internal fun RemoteDesktopViewport(
                     fitRect = nextFit,
                     scale = zoomScale,
                 )
-                if (currentUi.controlEnabled && zoomScale > 1.001f && nextSize.width > 0 && nextSize.height > 0) {
+                if (currentUi.controlEnabled &&
+                    currentUi.pointerMode == RemoteDesktopPointerMode.Trackpad &&
+                    (zoomScale > 1.001f || nextFit.width > nextSize.width + 1f) &&
+                    nextSize.width > 0 &&
+                    nextSize.height > 0
+                ) {
                     val followed = followDesktopPanToCursor(
                         normX = localNormX,
                         normY = localNormY,
@@ -4593,6 +4671,8 @@ internal fun RemoteDesktopViewport(
                     val down = awaitFirstDown(requireUnconsumed = false)
                     scrollFlingJob?.cancel()
                     scrollFlingJob = null
+                    cameraFlingJob?.cancel()
+                    cameraFlingJob = null
                     val downTimeMs = SystemClock.uptimeMillis()
                     val startPos = down.position
                     val initialUi = currentUi
@@ -4605,7 +4685,7 @@ internal fun RemoteDesktopViewport(
                     val vw = currentViewportSize.width.toFloat().coerceAtLeast(1f)
                     val vh = currentViewportSize.height.toFloat().coerceAtLeast(1f)
                     val wheelGainY = (if (currentIsMacHost) 36.0 else 120.0) / oneWheelNotchPx
-                    val wheelGainX = (if (currentIsMacHost) 36.0 else -120.0) / oneWheelNotchPx
+                    val wheelGainX = ((if (currentIsMacHost) 36.0 else -120.0) * 2.5) / oneWheelNotchPx
 
                     // Native stylus forwarding for Windows Super-Stage (`win_idd_virtual_display` PT_PEN);
                     // finger touches run through the unified Stage gesture recognizer for reliable scroll, drag-select & right-click.
@@ -4801,6 +4881,7 @@ internal fun RemoteDesktopViewport(
                         var velY = 0f
                         var moved = false
                         var sentScrollBegan = false
+                        var wheelAxis = StageSingleFingerAxis.Undecided
 
                         while (true) {
                             val event = awaitPointerEvent()
@@ -4833,20 +4914,25 @@ internal fun RemoteDesktopViewport(
                             val delta = change.positionChange()
                             change.consume()
                             if (delta == Offset.Zero) continue
-                            if (!moved && hypot(change.position.x - startPos.x, change.position.y - startPos.y) < trackpadMoveSlopPx) {
+                            val totalDx = change.position.x - startPos.x
+                            val totalDy = change.position.y - startPos.y
+                            if (!moved && hypot(totalDx, totalDy) < trackpadMoveSlopPx) {
                                 continue
                             }
                             moved = true
+                            wheelAxis = resolveStageSingleFingerAxis(wheelAxis, totalDx, totalDy, axisLockSlopPx)
+                            val lockedDx = if (wheelAxis == StageSingleFingerAxis.Vertical) 0f else delta.x
+                            val lockedDy = if (wheelAxis == StageSingleFingerAxis.Horizontal) 0f else delta.y
                             val now = SystemClock.uptimeMillis()
                             val dt = (now - lastSampleMs).coerceIn(1L, 80L).toFloat()
                             lastSampleMs = now
-                            val instVx = delta.x / dt
-                            val instVy = delta.y / dt
+                            val instVx = lockedDx / dt
+                            val instVy = lockedDy / dt
                             velX = if (velX == 0f) instVx else (velX * 0.45f + instVx * 0.55f)
                             velY = if (velY == 0f) instVy else (velY * 0.45f + instVy * 0.55f)
 
-                            pendingScrollX += delta.x * wheelGainX
-                            pendingScrollY += delta.y * wheelGainY
+                            pendingScrollX += lockedDx * wheelGainX
+                            pendingScrollY += lockedDy * wheelGainY
                             if (now - lastScrollSentMs >= 16L) {
                                 val sendX = pendingScrollX.roundToInt()
                                 val sendY = pendingScrollY.roundToInt()
@@ -5355,8 +5441,37 @@ internal fun RemoteDesktopViewport(
                             panY + currentExtraPanY,
                         )
                         updateLocalPointer(anchorX, anchorY)
-                        var pendingScrollX = initialMoveDelta.x * wheelGainX
-                        var pendingScrollY = initialMoveDelta.y * wheelGainY
+                        var stageAxis = resolveStageSingleFingerAxis(
+                            StageSingleFingerAxis.Undecided,
+                            initialMoveDelta.x,
+                            initialMoveDelta.y,
+                            axisLockSlopPx,
+                        )
+                        var cameraPanMovedInStroke = false
+                        var pendingScrollX = 0.0
+                        var pendingScrollY = 0.0
+                        if (stageAxis == StageSingleFingerAxis.Vertical ||
+                            (stageAxis == StageSingleFingerAxis.Undecided && abs(initialMoveDelta.y) > abs(initialMoveDelta.x))
+                        ) {
+                            pendingScrollY = initialMoveDelta.y * wheelGainY
+                        } else {
+                            val firstStep = stepStageHorizontalPanAndScroll(
+                                deltaX = initialMoveDelta.x,
+                                panX = panX,
+                                panY = panY,
+                                viewportWidth = vw,
+                                viewportHeight = vh,
+                                fitRect = currentFitRect,
+                                scale = zoomScale,
+                            )
+                            if (abs(firstStep.cameraConsumedDx) > 0.05f) {
+                                cameraPanMovedInStroke = true
+                                panX = firstStep.nextPanX
+                                panY = firstStep.nextPanY
+                            } else if (abs(firstStep.innerScrollDx) > 0.05f) {
+                                pendingScrollX = firstStep.innerScrollDx * wheelGainX
+                            }
+                        }
                         var lastScrollSentMs = 0L
                         var lastSampleMs = SystemClock.uptimeMillis()
                         var velX = 0f
@@ -5420,15 +5535,45 @@ internal fun RemoteDesktopViewport(
                             val delta = change.positionChange()
                             change.consume()
                             if (delta == Offset.Zero) continue
+                            stageAxis = resolveStageSingleFingerAxis(
+                                stageAxis,
+                                change.position.x - startPos.x,
+                                change.position.y - startPos.y,
+                                axisLockSlopPx,
+                            )
                             val now = SystemClock.uptimeMillis()
                             val dt = (now - lastSampleMs).coerceIn(1L, 80L).toFloat()
                             lastSampleMs = now
-                            val instVx = delta.x / dt
-                            val instVy = delta.y / dt
+                            val lockedDx = if (stageAxis == StageSingleFingerAxis.Vertical) 0f else delta.x
+                            val lockedDy = if (stageAxis == StageSingleFingerAxis.Horizontal) 0f else delta.y
+                            val instVx = lockedDx / dt
+                            val instVy = lockedDy / dt
                             velX = if (velX == 0f) instVx else (velX * 0.45f + instVx * 0.55f)
                             velY = if (velY == 0f) instVy else (velY * 0.45f + instVy * 0.55f)
-                            pendingScrollX += delta.x * wheelGainX
-                            pendingScrollY += delta.y * wheelGainY
+
+                            if (stageAxis == StageSingleFingerAxis.Vertical ||
+                                (stageAxis == StageSingleFingerAxis.Undecided && abs(lockedDy) > abs(lockedDx))
+                            ) {
+                                pendingScrollY += lockedDy * wheelGainY
+                            } else {
+                                val hStep = stepStageHorizontalPanAndScroll(
+                                    deltaX = lockedDx,
+                                    panX = panX,
+                                    panY = panY,
+                                    viewportWidth = vw,
+                                    viewportHeight = vh,
+                                    fitRect = currentFitRect,
+                                    scale = zoomScale,
+                                )
+                                if (abs(hStep.cameraConsumedDx) > 0.05f) {
+                                    cameraPanMovedInStroke = true
+                                    panX = hStep.nextPanX
+                                    panY = hStep.nextPanY
+                                }
+                                if (!cameraPanMovedInStroke && abs(hStep.innerScrollDx) > 0.05f) {
+                                    pendingScrollX += hStep.innerScrollDx * wheelGainX
+                                }
+                            }
                             if (now - lastScrollSentMs >= 16L) {
                                 val sendX = pendingScrollX.roundToInt()
                                 val sendY = pendingScrollY.roundToInt()
@@ -5465,13 +5610,20 @@ internal fun RemoteDesktopViewport(
 
                         val tailX = pendingScrollX.roundToInt()
                         val tailY = pendingScrollY.roundToInt()
-                        val willStartInertia = SystemClock.uptimeMillis() - lastSampleMs <= 65L &&
+                        val recentLift = SystemClock.uptimeMillis() - lastSampleMs <= 65L
+                        val willStartCameraInertia = recentLift &&
+                            stageAxis == StageSingleFingerAxis.Horizontal &&
+                            cameraPanMovedInStroke &&
+                            abs(velX) >= minFlingSpeedPxPerMs
+                        val willStartScrollInertia = recentLift &&
+                            !willStartCameraInertia &&
+                            !cameraPanMovedInStroke &&
                             hypot(velX, velY) >= minFlingSpeedPxPerMs
-                        if (tailX != 0 || tailY != 0 || (snapshotUi.stageNegotiated && sentScrollBegan && !willStartInertia)) {
+                        if (tailX != 0 || tailY != 0 || (snapshotUi.stageNegotiated && sentScrollBegan && !willStartScrollInertia)) {
                             val phase = if (snapshotUi.stageNegotiated) {
                                 when {
                                     !sentScrollBegan -> "began"
-                                    !willStartInertia -> "ended"
+                                    !willStartScrollInertia -> "ended"
                                     else -> "changed"
                                 }
                             } else {
@@ -5491,8 +5643,12 @@ internal fun RemoteDesktopViewport(
                                 ),
                             )
                         }
-                        if (SystemClock.uptimeMillis() - lastSampleMs <= 65L) {
-                            startScrollInertia(displayId, anchorX, anchorY, velX, velY, wheelGainX, wheelGainY)
+                        if (willStartCameraInertia) {
+                            startCameraHorizontalInertia(velX)
+                        } else if (recentLift && !cameraPanMovedInStroke) {
+                            val flingVx = if (stageAxis == StageSingleFingerAxis.Vertical) 0f else velX
+                            val flingVy = if (stageAxis == StageSingleFingerAxis.Horizontal) 0f else velY
+                            startScrollInertia(displayId, anchorX, anchorY, flingVx, flingVy, wheelGainX, wheelGainY)
                         }
                         return@awaitEachGesture
                     }
@@ -5532,7 +5688,8 @@ internal fun RemoteDesktopViewport(
 
                     // Apply the initial pre-slop movement immediately so small strokes never lose their first delta.
                     if (initialMoveDelta != Offset.Zero) {
-                        if (!snapshotUi.controlEnabled || (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch && !isRemoteDragActive && zoomScale > 1.02f)) {
+                        val canPanCanvas = zoomScale > 1.02f || currentFitRect.width * zoomScale > vw + 1f
+                        if (!snapshotUi.controlEnabled || (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch && !isRemoteDragActive && canPanCanvas)) {
                             val clamped = clampDesktopPan(panX + initialMoveDelta.x, panY + initialMoveDelta.y, vw, vh, currentFitRect, zoomScale)
                             panX = clamped.first
                             panY = clamped.second
@@ -5619,8 +5776,9 @@ internal fun RemoteDesktopViewport(
 
                             val liveUi = currentUi
                             val liveDragActive = isTransientRemoteDrag || (liveUi.controlEnabled && activeCtrl != null && liveUi.dragLocked)
-                            if (!liveUi.controlEnabled || (liveUi.pointerMode == RemoteDesktopPointerMode.DirectTouch && !liveDragActive && zoomScale > 1.02f)) {
-                                // Pan zoomed viewport
+                            val canPanCanvas = zoomScale > 1.02f || currentFitRect.width * zoomScale > vw + 1f
+                            if (!liveUi.controlEnabled || (liveUi.pointerMode == RemoteDesktopPointerMode.DirectTouch && !liveDragActive && canPanCanvas)) {
+                                // Pan zoomed or wide Fit-Height viewport
                                 val clamped = clampDesktopPan(panX + delta.x, panY + delta.y, vw, vh, currentFitRect, zoomScale)
                                 panX = clamped.first
                                 panY = clamped.second
@@ -5705,15 +5863,15 @@ internal fun RemoteDesktopViewport(
                 },
         ) {
             if (viewportSize.width > 0 && viewportSize.height > 0) {
-                val leftDp = with(density) { fitRect.left.toDp() }
-                val topDp = with(density) { fitRect.top.toDp() }
-                val widthDp = with(density) { fitRect.width.toDp() }
-                val heightDp = with(density) { fitRect.height.toDp() }
-
                 Box(
-                    modifier = Modifier
-                        .offset(x = leftDp, y = topDp)
-                        .size(width = widthDp, height = heightDp),
+                    modifier = Modifier.layout { measurable, _ ->
+                        val wPx = fitRect.width.roundToInt().coerceAtLeast(1)
+                        val hPx = fitRect.height.roundToInt().coerceAtLeast(1)
+                        val placeable = measurable.measure(Constraints.fixed(wPx, hPx))
+                        layout(viewportSize.width.coerceAtLeast(1), viewportSize.height.coerceAtLeast(1)) {
+                            placeable.place(fitRect.left.roundToInt(), fitRect.top.roundToInt())
+                        }
+                    },
                 ) {
                     key(controller, ui.surfaceEpoch) {
                         AndroidView(
@@ -5955,7 +6113,11 @@ internal fun RemoteDesktopViewport(
                             .border(0.85.dp, RemoteDesktopTokens.HudGlassBorder, CircleShape)
                             .clickable(role = Role.Button) {
                                 zoomScale = 1f
-                                panX = 0f
+                                panX = if (stageMode && viewportSize.width > 0) {
+                                    ((fitRect.width - viewportSize.width.toFloat()) / 2f).coerceAtLeast(0f)
+                                } else {
+                                    0f
+                                }
                                 panY = 0f
                             }
                             .semantics { contentDescription = "${L10n.tr("重置缩放")} $zoomLabel" }

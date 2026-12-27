@@ -1965,4 +1965,97 @@ struct RemoteDesktopTests {
         #expect(transport.sent.contains { ($0["type"] as? String) == "host.desktop.stop" })
         store.activateForeground()
     }
+
+    @Test func stageWideWindowFitHeightAndCrossAxisPanGeometry() {
+        let container = CGSize(width: 393, height: 800)
+        let wideStage = RemoteDesktopStageState(
+            mode: .stage,
+            backend: .winIddVirtualDisplay,
+            activeWindowId: "0x1042",
+            activePid: 4200,
+            activeAppName: "File Explorer",
+            activeBundleId: "C:\\Windows\\explorer.exe",
+            shownArea: RemoteDesktopStageRect(x: 0, y: 0, width: 2148, height: 2556),
+            dpiScalePercent: 250
+        )
+
+        // 1. Portrait Stage wide window fills container height 100% and overflows width (~1.8x) without top/bottom bars.
+        let fit = RemoteDesktopInputGeometry.fittedVideoRect(
+            containerSize: container,
+            videoSize: CGSize(width: 2148, height: 2556),
+            isStageMode: true,
+            stageState: wideStage
+        )
+        #expect(abs(fit.height - 800.0) < 0.01)
+        #expect(abs(fit.minY - 0.0) < 0.01)
+        #expect(fit.width > container.width * 1.65)
+
+        // 2. Left-aligned home translation (`+maxOffsetX`) maps left window edge (`normX = 0`) flush to `x = 0`,
+        //    and swiping left (`deltaX < 0`) pans camera to right window edge (`normX = 1000` flush to `x = 393`),
+        //    then hands excess horizontal pull cleanly to inner horizontal scroll.
+        let maxOffsetX = (fit.width - container.width) * 0.5
+        let homeLeftPt = RemoteDesktopInputGeometry.mapNormalizedToViewPoint(
+            normX: 0,
+            normY: 500,
+            containerSize: container,
+            videoRect: fit,
+            scale: 1.0,
+            translation: CGPoint(x: maxOffsetX, y: 0)
+        )
+        #expect(abs(homeLeftPt.x - 0.0) < 0.1)
+
+        let panStep = RemoteDesktopInputGeometry.stepStageHorizontalPanAndScroll(
+            deltaX: -(maxOffsetX * 2.0 + 48.0),
+            translation: CGPoint(x: maxOffsetX, y: 0),
+            containerSize: container,
+            videoRect: fit,
+            scale: 1.0
+        )
+        #expect(abs(panStep.nextTranslation.x - (-maxOffsetX)) < 0.1)
+        #expect(abs(panStep.innerScrollDx - (-48.0)) < 0.1)
+
+        let rightEdgePt = RemoteDesktopInputGeometry.mapNormalizedToViewPoint(
+            normX: 1000,
+            normY: 500,
+            containerSize: container,
+            videoRect: fit,
+            scale: 1.0,
+            translation: panStep.nextTranslation
+        )
+        #expect(abs(rightEdgePt.x - container.width) < 0.1)
+
+        // 3. Short fixed-size dialog (`400 x 180 epx`) does NOT blow up to full 800pt screen height.
+        let shortDialogStage = RemoteDesktopStageState(
+            mode: .stage,
+            backend: .cgVirtualDisplay,
+            activeWindowId: "88",
+            activePid: 500,
+            activeAppName: "Finder",
+            activeBundleId: "com.apple.finder",
+            shownArea: RemoteDesktopStageRect(x: 0, y: 0, width: 400, height: 180),
+            dpiScalePercent: 200
+        )
+        let dialogFit = RemoteDesktopInputGeometry.fittedVideoRect(
+            containerSize: container,
+            videoSize: CGSize(width: 800, height: 360),
+            isStageMode: true,
+            stageState: shortDialogStage
+        )
+        #expect(abs(dialogFit.width - container.width) < 0.5)
+        #expect(dialogFit.height < 220.0)
+
+        // 4. Single-finger cross-axis lock strictly separates horizontal pan from vertical list scroll.
+        let hLock = RemoteDesktopInputGeometry.resolveStageSingleFingerAxis(
+            current: .undecided,
+            totalDx: -14,
+            totalDy: 4
+        )
+        let vLock = RemoteDesktopInputGeometry.resolveStageSingleFingerAxis(
+            current: .undecided,
+            totalDx: 5,
+            totalDy: -16
+        )
+        #expect(hLock == .horizontal)
+        #expect(vLock == .vertical)
+    }
 }

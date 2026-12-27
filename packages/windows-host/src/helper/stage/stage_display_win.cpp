@@ -286,12 +286,17 @@ void applyDisplayMode(
 }
 
 // Picks the optimal Windows 12-step DPI scale (%) so desktop UI text & hit targets feel mobile-native
-// while honoring any wide window's minimum logical width (`requiredMinLogicalWidth`).
-int chooseOptimalDpiScalePercent(int physW, int physH, double clientScale, int requiredMinLogicalWidth) {
-    const bool isPortrait = physH >= physW;
-    // Ideal mobile logical width: ~480 epx in portrait, ~920 epx in landscape.
+// while honoring any wide window's minimum logical width (`requiredMinLogicalWidth`) against `actualPhysW`.
+int chooseOptimalDpiScalePercent(
+    int basePhysW,
+    int actualPhysW,
+    int physH,
+    double clientScale,
+    int requiredMinLogicalWidth) {
+    const bool isPortrait = physH > static_cast<int>(std::lround(basePhysW * 1.15));
+    // Ideal mobile logical width: ~480 epx for the portrait slice, ~920 epx in landscape.
     const double idealLogicalW = isPortrait ? 480.0 : 920.0;
-    double desiredPercent = (static_cast<double>(physW) / idealLogicalW) * 100.0;
+    double desiredPercent = (static_cast<double>(basePhysW) / idealLogicalW) * 100.0;
 
     // Respect client retina density floor/ceiling sensibly
     const double clientPercent = std::clamp(clientScale, 1.0, 3.5) * 100.0;
@@ -299,7 +304,8 @@ int chooseOptimalDpiScalePercent(int physW, int physH, double clientScale, int r
 
     double hardMaxPercent = 500.0;
     if (requiredMinLogicalWidth > 0) {
-        const double maxPercentToFitMinWidth = (static_cast<double>(physW) / static_cast<double>(requiredMinLogicalWidth)) * 100.0;
+        const double maxPercentToFitMinWidth =
+            (static_cast<double>(actualPhysW) / static_cast<double>(requiredMinLogicalWidth)) * 100.0;
         hardMaxPercent = std::max(100.0, maxPercentToFitMinWidth);
         desiredPercent = std::min(desiredPercent, hardMaxPercent);
     }
@@ -485,20 +491,34 @@ bool StageDisplayManagerWin::ensureDisplay(
     ++st.disableGeneration;
 
     // Compute exact phone physical dimensions (even-aligned for H.264 NV12).
+    // In portrait Stage, provision a ~1.82x wide virtual monitor canvas at the same mobile-native DPI:
+    // standard windows occupy the left portrait slice (`basePhysW x targetPhysH`), while wide desktop windows
+    // (File Explorer, multi-pane workbenches) expand across `targetPhysW` with 0ms hot-plug and 0 DPI shrink.
     const int mult = (viewport.scale >= 2.5) ? 3 : ((viewport.scale >= 1.25) ? 2 : 1);
-    int targetPhysW = (static_cast<int>(std::lround(std::clamp(viewport.width, 320.0, 2560.0) * mult)) + 1) & ~1;
+    int basePhysW = (static_cast<int>(std::lround(std::clamp(viewport.width, 320.0, 2560.0) * mult)) + 1) & ~1;
     int targetPhysH = (static_cast<int>(std::lround(std::clamp(viewport.height, 320.0, 2560.0) * mult)) + 1) & ~1;
+    const bool isPortrait = targetPhysH > static_cast<int>(std::lround(basePhysW * 1.15));
+    int targetPhysW = isPortrait
+        ? ((static_cast<int>(std::lround(basePhysW * 1.82)) + 1) & ~1)
+        : basePhysW;
     const int maxLong = std::max(targetPhysW, targetPhysH);
     if (maxLong > 3840) {
         const double ratio = 3840.0 / static_cast<double>(maxLong);
+        basePhysW = (static_cast<int>(std::lround(basePhysW * ratio)) + 1) & ~1;
         targetPhysW = (static_cast<int>(std::lround(targetPhysW * ratio)) + 1) & ~1;
         targetPhysH = (static_cast<int>(std::lround(targetPhysH * ratio)) + 1) & ~1;
     }
+    basePhysW = std::clamp(basePhysW, 320, 3840);
     targetPhysW = std::clamp(targetPhysW, 640, 3840);
     targetPhysH = std::clamp(targetPhysH, 640, 3840);
 
     const int targetHz = std::clamp(requestedFps > 0 ? requestedFps : 120, 30, 120);
-    const int desiredDpi = chooseOptimalDpiScalePercent(targetPhysW, targetPhysH, viewport.scale, requiredMinLogicalWidth);
+    const int desiredDpi = chooseOptimalDpiScalePercent(
+        basePhysW,
+        targetPhysW,
+        targetPhysH,
+        viewport.scale,
+        requiredMinLogicalWidth);
 
     // Fast path: if display already matches exact dimensions & refresh rate, adjust position/DPI in-place if needed and return!
     if (st.hasPluggedMonitor && st.snapshot.active && !st.snapshot.gdiDeviceName.empty()) {

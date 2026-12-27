@@ -514,9 +514,11 @@ int queryFixedWindowRequiredLogicalWidth(HWND hwnd, const StageViewport& vp) {
     }
     if (!vis.valid()) return 0;
     const double curScale = std::max(1.0, queryWindowMonitorScale(hwnd));
-    const double aspect = std::clamp(vp.width / std::max(1.0, vp.height), 0.2, 5.0);
+    const bool isPortrait = vp.width > 0.0 && vp.height > vp.width * 1.15;
+    const double baseAspect = std::clamp(vp.width / std::max(1.0, vp.height), 0.2, 5.0);
+    const double fullAspect = isPortrait ? (baseAspect * 1.82) : baseAspect;
     const int reqW = static_cast<int>(std::ceil(static_cast<double>(vis.width) / curScale)) + 16;
-    const int reqFromH = static_cast<int>(std::ceil((static_cast<double>(vis.height) / curScale + 16.0) * aspect));
+    const int reqFromH = static_cast<int>(std::ceil((static_cast<double>(vis.height) / curScale + 16.0) * fullAspect));
     return std::max(reqW, reqFromH);
 }
 
@@ -548,14 +550,97 @@ int queryWindowRequiredMinLogicalWidth(HWND hwnd, const StageViewport& vp) {
     }
     const POINT minPhys = queryWindowMinTrackSizePhys(hwnd);
     const double curScale = std::max(1.0, queryWindowMonitorScale(hwnd));
-    const double aspect = std::clamp(vp.width / std::max(1.0, vp.height), 0.2, 5.0);
+    const bool isPortrait = vp.width > 0.0 && vp.height > vp.width * 1.15;
+    const double baseAspect = std::clamp(vp.width / std::max(1.0, vp.height), 0.2, 5.0);
+    const double fullAspect = isPortrait ? (baseAspect * 1.82) : baseAspect;
     const int reqW = (minPhys.x > 360)
         ? (static_cast<int>(std::ceil(static_cast<double>(minPhys.x) / curScale)) + 8)
         : 0;
     const int reqFromH = (minPhys.y > 360)
-        ? static_cast<int>(std::ceil((static_cast<double>(minPhys.y) / curScale + 8.0) * aspect))
+        ? static_cast<int>(std::ceil((static_cast<double>(minPhys.y) / curScale + 8.0) * fullAspect))
         : 0;
     return std::max(reqW, reqFromH);
+}
+
+void applyStageSquareWindowCorners(HWND hwnd, bool square) {
+    if (!hwnd || !IsWindow(hwnd)) {
+        return;
+    }
+    constexpr DWORD kDwmwaWindowCornerPreference = 33;
+    const DWORD pref = square ? 1U /* DWMWCP_DONOTROUND */ : 0U /* DWMWCP_DEFAULT */;
+    DwmSetWindowAttribute(hwnd, kDwmwaWindowCornerPreference, &pref, sizeof(pref));
+}
+
+StageRect computePortraitSliceWorkRectPhys(const StageRect& fullWork, const StageViewport& vp) {
+    if (!fullWork.valid() || vp.width <= 0.0 || vp.height <= vp.width * 1.15) {
+        return fullWork;
+    }
+    const double aspect = std::clamp(vp.width / std::max(1.0, vp.height), 0.2, 1.0);
+    const int sliceW = std::clamp(
+        (static_cast<int>(std::lround(static_cast<double>(fullWork.height) * aspect)) + 1) & ~1,
+        320,
+        fullWork.width);
+    return StageRect{fullWork.x, fullWork.y, sliceW, fullWork.height};
+}
+
+bool prefersWideStageCanvasWin(
+    HWND hwnd,
+    const StageViewport& vp,
+    int portraitSlicePhysW,
+    double stageScaleFactor) {
+    if (!hwnd || !IsWindow(hwnd) || vp.width <= 0.0 || vp.height <= vp.width * 1.15) {
+        return false;
+    }
+    wchar_t cls[128]{};
+    GetClassNameW(hwnd, cls, 127);
+    if (_wcsicmp(cls, L"CabinetWClass") == 0 ||
+        _wcsicmp(cls, L"ExploreWClass") == 0 ||
+        _wcsicmp(cls, L"TaskManagerWindow") == 0 ||
+        _wcsicmp(cls, L"MMCMainFrame") == 0 ||
+        _wcsicmp(cls, L"RegEdit_RegEdit") == 0 ||
+        _wcsicmp(cls, L"TTOTAL_CMD") == 0 ||
+        _wcsicmp(cls, L"WinRARWindow") == 0 ||
+        _wcsicmp(cls, L"EVERYTHING") == 0) {
+        return true;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid > 0) {
+        std::string appName;
+        std::string exePath;
+        if (extractProcessAppNameAndPath(pid, appName, exePath) && !exePath.empty()) {
+            const size_t slash = exePath.find_last_of("\\/");
+            std::string stem = (slash == std::string::npos) ? exePath : exePath.substr(slash + 1);
+            const size_t dot = stem.find_last_of('.');
+            if (dot != std::string::npos) stem.resize(dot);
+            for (char& ch : stem) {
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            }
+            if (stem == "explorer" ||
+                stem == "7zfm" ||
+                stem == "taskmgr" ||
+                stem == "mmc" ||
+                stem == "regedit" ||
+                stem == "totalcmd" ||
+                stem == "totalcmd64" ||
+                stem == "everything") {
+                return true;
+            }
+        }
+    }
+    if (portraitSlicePhysW > 0) {
+        const POINT minTrack = queryWindowMinTrackSizePhys(hwnd);
+        if (minTrack.x > 0) {
+            const double winScale = std::max(1.0, queryWindowMonitorScale(hwnd));
+            const double stageScale = std::max(1.0, stageScaleFactor);
+            const double minLogicalW = static_cast<double>(minTrack.x) / winScale;
+            const double portraitLogicalW = static_cast<double>(portraitSlicePhysW) / stageScale;
+            if (minLogicalW > portraitLogicalW * 1.35) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 bool isTransientIgnoredPopupClass(const wchar_t* clsName) {
@@ -689,6 +774,7 @@ void restoreHiddenSavedPlacementQuietly(const SavedWinPlacementRecord& rec) {
         return;
     }
     StageInputManagerWin::instance().releaseHeldKeyboardForWindow(rec.hwnd);
+    applyStageSquareWindowCorners(rec.hwnd, false);
     if (IsWindowVisible(rec.hwnd) || !rec.rawRect.valid()) {
         return;
     }
@@ -899,6 +985,7 @@ void restoreSavedWindowRecord(
         return;
     }
     StageInputManagerWin::instance().releaseHeldKeyboardForWindow(rec.hwnd);
+    applyStageSquareWindowCorners(rec.hwnd, false);
     if (!IsWindowVisible(rec.hwnd) && !rec.wasMinimized) {
         restoreHiddenSavedPlacementQuietly(rec);
         return;
@@ -1184,11 +1271,12 @@ void commitLayoutSnapshotLocked(CoordinatorState& st, const LayoutSnapshot& snap
 StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
     StageDisplayManagerWin::instance().hideVirtualDisplaySecondaryTaskbars(snap.display.hMonitor);
     snap.display = StageDisplayManagerWin::instance().currentSnapshot();
-    const StageRect work = snap.display.physicalMonitorRect();
+    const StageRect fullWork = snap.display.physicalMonitorRect();
+    const StageRect portraitWork = computePortraitSliceWorkRectPhys(fullWork, snap.viewport);
 
     if (!snap.primaryHwnd || !IsWindow(snap.primaryHwnd)) {
-        snap.physShownArea = work;
-        return work;
+        snap.physShownArea = StageRect{portraitWork.x, portraitWork.y, portraitWork.width & ~1, portraitWork.height & ~1};
+        return snap.physShownArea;
     }
 
     HWND prevFg = GetForegroundWindow();
@@ -1214,16 +1302,21 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
         }
     };
 
-    // Vertical Snap Split mode: two windows stacked seamlessly edge-to-edge on the virtual display!
+    // Vertical Snap Split mode: two windows stacked seamlessly edge-to-edge on the portrait slice!
     if (snap.secondaryHwnd && IsWindow(snap.secondaryHwnd) && snap.secondaryHwnd != snap.primaryHwnd) {
         pushOtherStagedWindowsToBottomList(snap.stagedWindows, snap.display.hMonitor, snap.primaryHwnd, snap.secondaryHwnd);
 
-        const double ratio = std::clamp(snap.splitRatio, 0.25, 0.75);
-        const int topH = std::clamp(static_cast<int>(std::lround(work.height * ratio)), 160, std::max(160, work.height - 160));
-        const int botH = std::max(120, work.height - topH);
+        const StageRect splitWork = portraitWork;
+        const bool subMonitorSlice = splitWork.width < fullWork.width - 4;
+        applyStageSquareWindowCorners(snap.secondaryHwnd, subMonitorSlice);
+        applyStageSquareWindowCorners(snap.primaryHwnd, subMonitorSlice);
 
-        const StageRect topTarget{work.x, work.y, work.width, topH};
-        const StageRect botTarget{work.x, work.y + topH, work.width, botH};
+        const double ratio = std::clamp(snap.splitRatio, 0.25, 0.75);
+        const int topH = std::clamp(static_cast<int>(std::lround(splitWork.height * ratio)), 160, std::max(160, splitWork.height - 160));
+        const int botH = std::max(120, splitWork.height - topH);
+
+        const StageRect topTarget{splitWork.x, splitWork.y, splitWork.width, topH};
+        const StageRect botTarget{splitWork.x, splitWork.y + topH, splitWork.width, botH};
 
         placeWindowExactVisiblePhys(snap.secondaryHwnd, botTarget, false);
         raiseWindowToTopOfBand(snap.secondaryHwnd);
@@ -1235,14 +1328,23 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
             restorePhysicalFgIfNeeded();
         }
 
-        snap.physShownArea = StageRect{work.x, work.y, work.width & ~1, work.height & ~1};
+        snap.physShownArea = StageRect{splitWork.x, splitWork.y, splitWork.width & ~1, splitWork.height & ~1};
         return snap.physShownArea;
     }
 
     // Single-window Super-Stage mode:
-    // 1. Standard resizable/maximizable window -> full-bleed on `work` (0 DWM shadow, 0 black bars!).
+    // 1. Standard resizable/maximizable window -> portrait slice for mobile-compatible apps, or full ~1.82x
+    //    wide Fit-Height canvas for File Explorer / wide desktop apps (0 DWM shadow, 0 black bars, 0 hot-plug!).
     if (isWindowResizableOrMaximizable(snap.primaryHwnd)) {
-        StageRect workNow = work;
+        const bool wantWideCanvas =
+            !snap.primaryIsModalDialog &&
+            prefersWideStageCanvasWin(
+                snap.primaryHwnd,
+                snap.viewport,
+                portraitWork.width,
+                snap.display.scaleFactor);
+        StageRect workNow = wantWideCanvas ? fullWork : portraitWork;
+        applyStageSquareWindowCorners(snap.primaryHwnd, workNow.width < fullWork.width - 4);
         const HMONITOR curMon = MonitorFromWindow(snap.primaryHwnd, MONITOR_DEFAULTTONULL);
         if (curMon && curMon == snap.display.hMonitor && !IsIconic(snap.primaryHwnd)) {
             const StageRect curVis = getWindowVisibleBoundsPhys(snap.primaryHwnd);
@@ -1273,12 +1375,34 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
         placeWindowExactVisiblePhys(snap.primaryHwnd, workNow, allowActivateStage);
         StageRect vis = getWindowVisibleBoundsPhys(snap.primaryHwnd);
 
-        // Self-healing DPI step-down: if an Electron/Qt window (such as NTQQ) clamped its width or height larger
-        // than our virtual display at the current DPI, lower the virtual display's Per-Monitor DPI once in-place so it fits full-bleed!
+        // Dynamic wide-canvas promotion: if a frameless Electron/Qt/WinUI window clamped its width wider
+        // than the portrait slice (`portraitWork`) without reporting `WM_GETMINMAXINFO` beforehand, absorb
+        // it directly into the already-provisioned wide virtual monitor (`fullWork`) at full crisp DPI!
+        if (!wantWideCanvas &&
+            workNow.width < fullWork.width - 4 &&
+            vis.valid() &&
+            vis.width > workNow.width + 6) {
+            if (vis.width > static_cast<int>(std::lround(static_cast<double>(portraitWork.width) * 1.35))) {
+                workNow = fullWork;
+                applyStageSquareWindowCorners(snap.primaryHwnd, false);
+                placeWindowExactVisiblePhys(snap.primaryHwnd, workNow, allowActivateStage);
+                vis = getWindowVisibleBoundsPhys(snap.primaryHwnd);
+            } else {
+                workNow.width = std::min(fullWork.width, (vis.width + 1) & ~1);
+                placeWindowExactVisiblePhys(snap.primaryHwnd, workNow, allowActivateStage);
+                vis = getWindowVisibleBoundsPhys(snap.primaryHwnd);
+            }
+        }
+
+        // Self-healing DPI step-down: if an ultra-wide window still clamped its width or height larger
+        // than the entire wide virtual display (`fullWork`) at the current DPI, lower Per-Monitor DPI once!
         if (vis.valid() && snap.display.dpiScalePercent > 100 &&
-            (vis.width > workNow.width + 6 || vis.height > workNow.height + 6)) {
+            (vis.width > fullWork.width + 6 || vis.height > fullWork.height + 6)) {
             const double sf = std::max(1.0, snap.display.scaleFactor);
-            const double aspect = std::clamp(snap.viewport.width / std::max(1.0, snap.viewport.height), 0.2, 5.0);
+            const double aspect = std::clamp(
+                static_cast<double>(fullWork.width) / std::max(1.0, static_cast<double>(fullWork.height)),
+                0.2,
+                5.0);
             const int overflowLogicalW = std::max(
                 static_cast<int>(std::ceil(static_cast<double>(vis.width) / sf)) + 8,
                 static_cast<int>(std::ceil((static_cast<double>(vis.height) / sf + 8.0) * aspect)));
@@ -1291,7 +1415,9 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
                         snap.sessionMinLogicalWidth,
                         snap.display,
                         dispErr)) {
-                    workNow = snap.display.physicalMonitorRect();
+                    const StageRect refreshedFull = snap.display.physicalMonitorRect();
+                    workNow = refreshedFull;
+                    applyStageSquareWindowCorners(snap.primaryHwnd, false);
                     placeWindowExactVisiblePhys(snap.primaryHwnd, workNow, allowActivateStage);
                     vis = getWindowVisibleBoundsPhys(snap.primaryHwnd);
                 }
@@ -1400,8 +1526,8 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
         }
     }
     const StageRect raw = getWindowRawRectPhys(snap.primaryHwnd);
-    const int cx = work.x + std::max(0, (work.width - raw.width) / 2);
-    const int cy = work.y + std::max(0, (work.height - raw.height) / 2);
+    const int cx = portraitWork.x + std::max(0, (portraitWork.width - raw.width) / 2);
+    const int cy = portraitWork.y + std::max(0, (portraitWork.height - raw.height) / 2);
     SetWindowPos(
         snap.primaryHwnd,
         HWND_TOP,
@@ -1416,8 +1542,8 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
     if (rawAfter.valid() && visAfterMove.valid()) {
         const int padL = visAfterMove.x - rawAfter.x;
         const int padT = visAfterMove.y - rawAfter.y;
-        const int targetVisX = work.x + std::max(0, (work.width - visAfterMove.width) / 2);
-        const int targetVisY = work.y + std::max(0, (work.height - visAfterMove.height) / 2);
+        const int targetVisX = portraitWork.x + std::max(0, (portraitWork.width - visAfterMove.width) / 2);
+        const int targetVisY = portraitWork.y + std::max(0, (portraitWork.height - visAfterMove.height) / 2);
         SetWindowPos(
             snap.primaryHwnd,
             HWND_TOP,
