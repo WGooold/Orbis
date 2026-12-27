@@ -62,6 +62,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowLeft
@@ -93,6 +94,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -116,6 +118,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.Velocity
@@ -493,6 +496,14 @@ internal fun StageWorkspace(
     onSwitchToChat: (() -> Unit)?,
     onDisconnect: () -> Unit,
     onOpenClipboard: () -> Unit,
+    onOpenFileInput: () -> Unit,
+    voiceActive: Boolean,
+    voiceLiveText: String,
+    voiceHoldCancelArmed: Boolean,
+    voiceFinalizing: Boolean,
+    onBuildVoiceCallbacks: (RemoteDesktopVoiceAnchor) -> RemoteDesktopVoiceGestureCallbacks,
+    onCancelVoice: () -> Unit,
+    onToggleVirtualMic: () -> Unit = {},
     onFeedback: ((String) -> Unit)?,
 ) {
     val configuration = LocalConfiguration.current
@@ -535,6 +546,7 @@ internal fun StageWorkspace(
             markedPreview = ""
             moreSheetOpen = false
             menuSheetOpen = false
+            onCancelVoice()
             focusManager.clearFocus(force = true)
             softwareKeyboard?.hide()
             stageImeView?.hideKeyboard(hostActivity)
@@ -863,7 +875,10 @@ internal fun StageWorkspace(
                 iconPngBase64 = ui.activeStageIconBase64,
                 controlEnabled = ui.controlEnabled,
                 hasSecondarySplit = ui.hasStageSecondaryWindow,
-                showChatButton = onSwitchToChat != null,
+                fileInputBusy = ui.fileInputBusy,
+                voiceActive = voiceActive,
+                virtualMicEnabled = ui.micEnabled,
+                virtualMicLevel = ui.micLevel,
                 sheetController = launcherSheetController,
                 onPrefetchLauncher = {
                     if (imeOpen || imeRequested) {
@@ -892,10 +907,12 @@ internal fun StageWorkspace(
                     menuSheetOpen = true
                 },
                 onToggleKeyboard = toggleKeyboard,
-                onSwitchToChat = {
+                onOpenFileInput = {
                     performStageHapticTick(view, strong = false)
-                    onSwitchToChat?.invoke()
+                    onOpenFileInput()
                 },
+                voiceCallbacks = onBuildVoiceCallbacks(RemoteDesktopVoiceAnchor.BottomDock),
+                onToggleVirtualMic = onToggleVirtualMic,
                 onOpenMore = {
                     performStageHapticTick(view, strong = false)
                     moreSheetOpen = true
@@ -984,7 +1001,10 @@ internal fun StageWorkspace(
                     iconPngBase64 = ui.activeStageIconBase64,
                     pointerMode = ui.pointerMode,
                     controlEnabled = ui.controlEnabled,
-                    showChatButton = onSwitchToChat != null,
+                    fileInputBusy = ui.fileInputBusy,
+                    voiceActive = voiceActive,
+                    virtualMicEnabled = ui.micEnabled,
+                    virtualMicLevel = ui.micLevel,
                     onOpenLauncher = { openLauncher(StageLauncherPresentation.Full) },
                     onOpenMenu = {
                         performStageHapticTick(view, strong = false)
@@ -992,6 +1012,12 @@ internal fun StageWorkspace(
                         menuSheetOpen = true
                     },
                     onToggleKeyboard = toggleKeyboard,
+                    onOpenFileInput = {
+                        performStageHapticTick(view, strong = false)
+                        onOpenFileInput()
+                    },
+                    voiceCallbacks = onBuildVoiceCallbacks(RemoteDesktopVoiceAnchor.RightEdge),
+                    onToggleVirtualMic = onToggleVirtualMic,
                     onTogglePointerMode = {
                         performStageHapticTick(view, strong = false)
                         val next = if (ui.pointerMode == RemoteDesktopPointerMode.DirectTouch) {
@@ -1009,10 +1035,6 @@ internal fun StageWorkspace(
                     onOpenClipboard = {
                         performStageHapticTick(view, strong = false)
                         onOpenClipboard()
-                    },
-                    onSwitchToChat = {
-                        performStageHapticTick(view, strong = false)
-                        onSwitchToChat?.invoke()
                     },
                     onHideRail = {
                         performStageHapticTick(view, strong = false)
@@ -1091,8 +1113,47 @@ internal fun StageWorkspace(
             )
         }
 
-        // Transient 2-second notice pill avoiding the bottom bar
-        if (!transientNotice.isNullOrBlank() && launcherPresentation == StageLauncherPresentation.Hidden) {
+        // Plain center-screen live voice draft (zero decoration, zero extra buttons; gesture cancel preserved)
+        if (voiceActive) {
+            val draftText = when {
+                voiceHoldCancelArmed -> L10n.tr("松手取消")
+                voiceLiveText.isNotBlank() -> voiceLiveText
+                voiceFinalizing -> L10n.tr("正在整理语音")
+                else -> L10n.tr("正在聆听…")
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 28.dp)
+                    .testTag("stage-voice-draft"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = draftText,
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontWeight = FontWeight.Medium,
+                        shadow = Shadow(
+                            color = Color.Black.copy(alpha = 0.72f),
+                            offset = Offset(0f, 1.5f),
+                            blurRadius = 8f,
+                        ),
+                    ),
+                    color = if (voiceHoldCancelArmed) Color(0xFFFF6B6B) else Color.White,
+                    textAlign = TextAlign.Center,
+                    maxLines = 6,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        // Transient 2-second notice pill avoiding the bottom bar (also shows active file upload progress)
+        val effectiveNotice = transientNotice?.takeIf { it.isNotBlank() } ?: if (ui.fileInputBusy) {
+            val pct = ((ui.fileInputProgress ?: 0f) * 100f).toInt().coerceIn(0, 100)
+            L10n.tr("正在输入 {0}…", ui.fileInputLabel ?: L10n.tr("文件")) + " ($pct%)"
+        } else {
+            null
+        }
+        if (!effectiveNotice.isNullOrBlank() && launcherPresentation == StageLauncherPresentation.Hidden) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -1105,10 +1166,11 @@ internal fun StageWorkspace(
                     .testTag("stage-notice-pill"),
             ) {
                 Text(
-                    text = transientNotice.orEmpty(),
+                    text = effectiveNotice,
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
                     color = StageWorkspaceTokens.TextPrimary,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -1205,6 +1267,7 @@ internal fun StageWorkspace(
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     controller?.toggleAudio()
                 },
+                onToggleVirtualMic = onToggleVirtualMic,
                 onTogglePrivacyCover = { next ->
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     controller?.setStagePrivacyCover(next)
@@ -1243,6 +1306,13 @@ internal fun StageWorkspace(
                         onOpenClipboard()
                     }
                 },
+                onSwitchToChat = onSwitchToChat?.let { switchChat ->
+                    {
+                        moreSheetOpen = false
+                        performStageHapticTick(view, strong = false)
+                        switchChat()
+                    }
+                },
                 onDisconnect = {
                     moreSheetOpen = false
                     onDisconnect()
@@ -1273,7 +1343,10 @@ private fun StagePortraitBottomBar(
     iconPngBase64: String?,
     controlEnabled: Boolean,
     hasSecondarySplit: Boolean = false,
-    showChatButton: Boolean,
+    fileInputBusy: Boolean = false,
+    voiceActive: Boolean = false,
+    virtualMicEnabled: Boolean = false,
+    virtualMicLevel: Float = 0f,
     sheetController: StageLauncherSheetController,
     onPrefetchLauncher: () -> Unit,
     onCommitLauncherPresentation: (StageLauncherPresentation) -> Unit,
@@ -1281,7 +1354,9 @@ private fun StagePortraitBottomBar(
     onUnsnapSecondary: (() -> Unit)? = null,
     onOpenMenu: () -> Unit,
     onToggleKeyboard: () -> Unit,
-    onSwitchToChat: () -> Unit,
+    onOpenFileInput: () -> Unit,
+    voiceCallbacks: RemoteDesktopVoiceGestureCallbacks,
+    onToggleVirtualMic: () -> Unit = {},
     onOpenMore: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1444,14 +1519,25 @@ private fun StagePortraitBottomBar(
                     onClick = onToggleKeyboard,
                     modifier = Modifier.testTag("stage-bottom-keyboard"),
                 )
-            }
-            if (showChatButton) {
                 StageBarIconButton(
-                    icon = OrbisSymbols.ChatBubble,
-                    contentDescription = L10n.tr("切到对话"),
-                    onClick = onSwitchToChat,
-                    modifier = Modifier.testTag("stage-bottom-chat"),
+                    icon = Icons.Rounded.AttachFile,
+                    contentDescription = L10n.tr("输入图片或文件"),
+                    enabled = !fileInputBusy,
+                    onClick = onOpenFileInput,
+                    modifier = Modifier.testTag("stage-bottom-file-input"),
                 )
+                StageBarVoiceHoldButton(
+                    active = voiceActive,
+                    callbacks = voiceCallbacks,
+                    modifier = Modifier.testTag("stage-bottom-voice"),
+                )
+                if (virtualMicEnabled) {
+                    StageVirtualMicActiveButton(
+                        level = virtualMicLevel,
+                        onClick = onToggleVirtualMic,
+                        modifier = Modifier.testTag("stage-bottom-virtual-mic"),
+                    )
+                }
             }
             StageBarIconButton(
                 icon = OrbisSymbols.MoreHoriz,
@@ -1470,13 +1556,18 @@ private fun StageLandscapeRightRail(
     iconPngBase64: String?,
     pointerMode: RemoteDesktopPointerMode,
     controlEnabled: Boolean,
-    showChatButton: Boolean,
+    fileInputBusy: Boolean = false,
+    voiceActive: Boolean = false,
+    virtualMicEnabled: Boolean = false,
+    virtualMicLevel: Float = 0f,
     onOpenLauncher: () -> Unit,
     onOpenMenu: () -> Unit,
     onToggleKeyboard: () -> Unit,
+    onOpenFileInput: () -> Unit,
+    voiceCallbacks: RemoteDesktopVoiceGestureCallbacks,
+    onToggleVirtualMic: () -> Unit = {},
     onTogglePointerMode: () -> Unit,
     onOpenClipboard: () -> Unit,
-    onSwitchToChat: () -> Unit,
     onHideRail: () -> Unit,
     onOpenMore: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1519,6 +1610,25 @@ private fun StageLandscapeRightRail(
                 onClick = onToggleKeyboard,
             )
             StageBarIconButton(
+                icon = Icons.Rounded.AttachFile,
+                contentDescription = L10n.tr("输入图片或文件"),
+                enabled = !fileInputBusy,
+                onClick = onOpenFileInput,
+                modifier = Modifier.testTag("stage-rail-file-input"),
+            )
+            StageBarVoiceHoldButton(
+                active = voiceActive,
+                callbacks = voiceCallbacks,
+                modifier = Modifier.testTag("stage-rail-voice"),
+            )
+            if (virtualMicEnabled) {
+                StageVirtualMicActiveButton(
+                    level = virtualMicLevel,
+                    onClick = onToggleVirtualMic,
+                    modifier = Modifier.testTag("stage-rail-virtual-mic"),
+                )
+            }
+            StageBarIconButton(
                 icon = if (pointerMode == RemoteDesktopPointerMode.DirectTouch) Icons.Rounded.TouchApp else Icons.Rounded.Mouse,
                 contentDescription = if (pointerMode == RemoteDesktopPointerMode.DirectTouch) L10n.tr("直点触控") else L10n.tr("玻璃触控板"),
                 onClick = onTogglePointerMode,
@@ -1527,13 +1637,6 @@ private fun StageLandscapeRightRail(
                 icon = Icons.Rounded.ContentPaste,
                 contentDescription = L10n.tr("剪贴板"),
                 onClick = onOpenClipboard,
-            )
-        }
-        if (showChatButton) {
-            StageBarIconButton(
-                icon = OrbisSymbols.ChatBubble,
-                contentDescription = L10n.tr("切到对话"),
-                onClick = onSwitchToChat,
             )
         }
         StageBarIconButton(
@@ -1553,22 +1656,79 @@ private fun StageLandscapeRightRail(
 private fun StageBarIconButton(
     icon: ImageVector,
     contentDescription: String,
+    enabled: Boolean = true,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Box(
         modifier = modifier
-            .size(38.dp)
+            .size(36.dp)
             .clip(CircleShape)
-            .clickable(role = Role.Button, onClick = onClick)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { this.contentDescription = contentDescription },
         contentAlignment = Alignment.Center,
     ) {
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = StageWorkspaceTokens.TextPrimary.copy(alpha = 0.90f),
-            modifier = Modifier.size(19.dp),
+            tint = StageWorkspaceTokens.TextPrimary.copy(alpha = if (enabled) 0.90f else 0.35f),
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+@Composable
+private fun StageVirtualMicActiveButton(
+    level: Float,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val fillAlpha = (0.24f + level.coerceIn(0f, 1f) * 0.34f).coerceIn(0.24f, 0.58f)
+    Box(
+        modifier = modifier
+            .size(36.dp)
+            .clip(CircleShape)
+            .background(Color(0xFF10B981).copy(alpha = fillAlpha))
+            .border(1.dp, Color(0xFF34D399).copy(alpha = 0.85f), CircleShape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics {
+                this.contentDescription = L10n.tr("关闭电脑麦克风")
+                this.selected = true
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = RemoteDesktopSymbols.VirtualMic,
+            contentDescription = null,
+            tint = Color(0xFF6EE7B7),
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+@Composable
+private fun StageBarVoiceHoldButton(
+    active: Boolean,
+    callbacks: RemoteDesktopVoiceGestureCallbacks,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .size(36.dp)
+            .clip(CircleShape)
+            .background(if (active) Color(0xFFE5484D) else Color.Transparent)
+            .remoteDesktopVoiceGesture(callbacks)
+            .semantics {
+                this.contentDescription = L10n.tr("按住语音输入")
+                if (active) this.selected = true
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = RemoteDesktopSymbols.VoiceMic,
+            contentDescription = null,
+            tint = if (active) Color.White else StageWorkspaceTokens.TextPrimary.copy(alpha = 0.90f),
+            modifier = Modifier.size(18.dp),
         )
     }
 }
@@ -1776,11 +1936,13 @@ private fun StageMoreSheet(
     onSelectDisplayMode: (RemoteDesktopStageMode) -> Unit,
     onSelectPointerMode: (RemoteDesktopPointerMode) -> Unit,
     onToggleAudio: () -> Unit,
+    onToggleVirtualMic: () -> Unit = {},
     onTogglePrivacyCover: (Boolean) -> Unit,
     onUnsnapSecondary: (() -> Unit)? = null,
     onSelectQuality: (RemoteDesktopQualityPreset) -> Unit,
     onOpenClipboard: () -> Unit,
     onQuickPasteClipboard: () -> Unit,
+    onSwitchToChat: (() -> Unit)? = null,
     onDisconnect: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -2029,6 +2191,71 @@ private fun StageMoreSheet(
                 }
             }
 
+            // 3c. Phone as PC Virtual Microphone toggle
+            if (ui.controlEnabled || ui.micEnabled) {
+                val micSupported = ui.hostState?.micSupported != false
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(
+                            if (ui.micEnabled) Color(0xFF10B981).copy(alpha = 0.16f)
+                            else Color.White.copy(alpha = 0.08f),
+                        )
+                        .then(
+                            if (ui.micEnabled) {
+                                Modifier.border(0.85.dp, Color(0xFF34D399).copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .clickable { onToggleVirtualMic() }
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                        .testTag("stage-virtual-mic-toggle"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = RemoteDesktopSymbols.VirtualMic,
+                        contentDescription = null,
+                        tint = if (ui.micEnabled) Color(0xFF6EE7B7) else StageWorkspaceTokens.TextPrimary.copy(alpha = 0.88f),
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(1.dp),
+                    ) {
+                        Text(
+                            text = L10n.tr("手机作为电脑麦克风"),
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            color = StageWorkspaceTokens.TextPrimary,
+                        )
+                        val sub = when {
+                            !micSupported ->
+                                if (ui.hostState?.platform == "darwin") L10n.tr("未检测到虚拟麦克风（推荐 BlackHole 2ch）")
+                                else L10n.tr("未检测到虚拟声卡（推荐 VB-Cable）")
+                            ui.micEnabled && !ui.micDeviceName.isNullOrBlank() ->
+                                L10n.tr("正在实时传声至 {0}", ui.micDeviceName.orEmpty())
+                            !ui.micDeviceName.isNullOrBlank() ->
+                                ui.micDeviceName.orEmpty()
+                            else ->
+                                L10n.tr("电脑微信、会议、浏览器可直接收音")
+                        }
+                        Text(
+                            text = sub,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (ui.micEnabled) Color(0xFF6EE7B7) else StageWorkspaceTokens.TextMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Switch(
+                        checked = ui.micEnabled,
+                        onCheckedChange = { onToggleVirtualMic() },
+                    )
+                }
+            }
+
             if (onUnsnapSecondary != null) {
                 Row(
                     modifier = Modifier
@@ -2069,6 +2296,15 @@ private fun StageMoreSheet(
                     onLongClick = onQuickPasteClipboard,
                     modifier = Modifier.weight(1f),
                 )
+                if (onSwitchToChat != null) {
+                    StageActionTile(
+                        icon = OrbisSymbols.ChatBubble,
+                        label = L10n.tr("切到对话"),
+                        active = false,
+                        onClick = onSwitchToChat,
+                        modifier = Modifier.weight(1f).testTag("stage-more-chat"),
+                    )
+                }
                 StageActionTile(
                     icon = Icons.Rounded.PowerSettingsNew,
                     label = L10n.tr("断开"),

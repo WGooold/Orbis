@@ -28,6 +28,15 @@ struct StageWorkspaceView: View {
     @ObservedObject var store: OrbisStore
     @ObservedObject var desktop: RemoteDesktopController
     let isForegroundVisible: Bool
+    let fileInputMenuItems: () -> [OrbisMenuItem]
+    let voiceActive: Bool
+    let voiceLiveText: String
+    let voiceHoldCancelArmed: Bool
+    let voiceFinalizing: Bool
+    let onVoicePressStart: (RemoteDesktopVoiceAnchor) -> Void
+    let onVoicePressDrag: (CGFloat, CGFloat, RemoteDesktopVoiceAnchor) -> Void
+    let onVoicePressRelease: (CGFloat, CGFloat, RemoteDesktopVoiceAnchor) -> Void
+    let onVoicePressCancel: () -> Void
     let onSwitchToChat: () -> Void
     let onDisconnect: () -> Void
 
@@ -199,7 +208,27 @@ struct StageWorkspaceView: View {
                         landscapeRightRailOverlay
                     }
 
-                    if let toast = activeToastMessage, launcherState == .closed {
+                    // Plain center-screen live voice draft (zero decoration, zero extra buttons; gesture cancel preserved)
+                    if voiceActive {
+                        let draftText: String = {
+                            if voiceHoldCancelArmed { return L10n.tr("松手取消") }
+                            if !voiceLiveText.isEmpty { return voiceLiveText }
+                            if voiceFinalizing { return L10n.tr("正在整理语音") }
+                            return L10n.tr("正在聆听…")
+                        }()
+                        Text(draftText)
+                            .font(.system(size: 18, weight: .medium))
+                            .foregroundStyle(voiceHoldCancelArmed ? Color(red: 1.0, green: 0.42, blue: 0.42) : Color.white)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(6)
+                            .shadow(color: Color.black.opacity(0.72), radius: 6, x: 0, y: 1.5)
+                            .padding(.horizontal, 28)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                            .allowsHitTesting(false)
+                            .accessibilityIdentifier("stage-voice-draft")
+                    }
+
+                    if let toast = activeToastMessage ?? (desktop.fileInputBusy ? (L10n.tr("正在输入 {0}…", desktop.fileInputLabel ?? L10n.tr("文件")) + " (\(min(100, max(0, Int(((desktop.fileInputProgress ?? 0) * 100.0).rounded()))))%)") : nil), launcherState == .closed {
                         VStack {
                             Spacer()
                             Text(toast)
@@ -401,6 +430,11 @@ struct StageWorkspaceView: View {
         .sheet(isPresented: $moreSheetOpen) {
             StageMoreSheet(
                 desktop: desktop,
+                onSwitchToChat: {
+                    moreSheetOpen = false
+                    keyboardFocused = false
+                    onSwitchToChat()
+                },
                 onDismiss: { moreSheetOpen = false },
                 onDisconnect: {
                     moreSheetOpen = false
@@ -431,6 +465,7 @@ struct StageWorkspaceView: View {
                 composingPreview = ""
                 moreSheetOpen = false
                 menuSheetOpen = false
+                onVoicePressCancel()
             }
         }
         .onAppear {
@@ -538,15 +573,22 @@ struct StageWorkspaceView: View {
                     keyboardFocused.toggle()
                 }
 
-                stageCircleBarButton(
-                    symbol: "bubble.left",
-                    label: L10n.tr("切到对话"),
-                    active: false
+                OrbisMenuButton(
+                    accessibilityLabel: L10n.tr("输入图片或文件"),
+                    items: fileInputMenuItems
                 ) {
-                    OrbisHaptics.selectionChanged()
-                    keyboardFocused = false
-                    onSwitchToChat()
+                    Image(systemName: "paperclip")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity((!desktop.controlEnabled || desktop.fileInputBusy) ? 0.34 : 0.92))
+                        .frame(width: 36, height: 36)
+                        .background(StageGlassTokens.keyFill, in: Circle())
                 }
+                .disabled(!desktop.controlEnabled || desktop.fileInputBusy)
+                .accessibilityLabel(L10n.tr("输入图片或文件"))
+                .accessibilityIdentifier("stage-bottom-file-input")
+
+                stageVoiceHoldButton(anchor: .bottomDock, size: 36)
+                    .accessibilityIdentifier("stage-bottom-voice")
 
                 stageCircleBarButton(
                     symbol: "ellipsis",
@@ -625,14 +667,26 @@ struct StageWorkspaceView: View {
     ) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: 14.5, weight: .semibold))
                 .foregroundStyle(Color.white.opacity(disabled ? 0.34 : 0.92))
-                .frame(width: 40, height: 40)
+                .frame(width: 36, height: 36)
                 .background(active ? StageGlassTokens.keyActiveFill : StageGlassTokens.keyFill, in: Circle())
         }
         .buttonStyle(.plain)
         .disabled(disabled)
         .accessibilityLabel(label)
+    }
+
+    private func stageVoiceHoldButton(anchor: RemoteDesktopVoiceAnchor, size: CGFloat) -> some View {
+        StageVoiceHoldGestureView(
+            active: voiceActive,
+            disabled: !desktop.controlEnabled,
+            size: size,
+            onPressStart: { onVoicePressStart(anchor) },
+            onPressDrag: { dx, dy in onVoicePressDrag(dx, dy, anchor) },
+            onPressRelease: { dx, dy in onVoicePressRelease(dx, dy, anchor) },
+            onPressCancel: onVoicePressCancel
+        )
     }
 
     // MARK: - Landscape Compact Right Vertical Rail
@@ -672,6 +726,21 @@ struct StageWorkspaceView: View {
                     railButton(symbol: "keyboard", label: L10n.tr("键盘"), disabled: !desktop.controlEnabled) {
                         keyboardFocused.toggle()
                     }
+                    OrbisMenuButton(
+                        accessibilityLabel: L10n.tr("输入图片或文件"),
+                        items: fileInputMenuItems
+                    ) {
+                        Image(systemName: "paperclip")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity((!desktop.controlEnabled || desktop.fileInputBusy) ? 0.34 : 0.90))
+                            .frame(width: 36, height: 36)
+                            .background(Color.clear, in: Circle())
+                    }
+                    .disabled(!desktop.controlEnabled || desktop.fileInputBusy)
+                    .accessibilityLabel(L10n.tr("输入图片或文件"))
+                    .accessibilityIdentifier("stage-rail-file-input")
+                    stageVoiceHoldButton(anchor: .rightEdge, size: 36)
+                        .accessibilityIdentifier("stage-rail-voice")
                     railButton(
                         symbol: desktop.pointerMode == .direct ? "hand.tap" : "rectangle.and.hand.point.up.left",
                         label: desktop.pointerMode == .direct ? L10n.tr("直点触控") : L10n.tr("玻璃触控板"),
@@ -684,10 +753,6 @@ struct StageWorkspaceView: View {
                     }
                     railButton(symbol: "doc.on.clipboard", label: L10n.tr("粘贴"), disabled: !desktop.controlEnabled) {
                         _ = desktop.writeHostClipboardFromSystem()
-                    }
-                    railButton(symbol: "bubble.left", label: L10n.tr("切到对话")) {
-                        keyboardFocused = false
-                        onSwitchToChat()
                     }
                     railButton(symbol: "chevron.right.to.line", label: L10n.tr("收起工具栏")) {
                         withAnimation(.easeOut(duration: 0.2)) {
@@ -936,6 +1001,7 @@ struct StageWorkspaceView: View {
 
 private struct StageMoreSheet: View {
     @ObservedObject var desktop: RemoteDesktopController
+    let onSwitchToChat: () -> Void
     let onDismiss: () -> Void
     let onDisconnect: () -> Void
 
@@ -1055,6 +1121,11 @@ private struct StageMoreSheet: View {
                     _ = desktop.writeHostClipboardFromSystem()
                     onDismiss()
                 }
+            }
+
+            // 5b. Switch to Chat
+            actionButton(symbol: "bubble.left", title: L10n.tr("切到对话")) {
+                onSwitchToChat()
             }
 
             // 6. Disconnect
@@ -1358,6 +1429,58 @@ private struct StageAppMenuSheet: View {
         }
         .buttonStyle(.plain)
         .disabled(!item.enabled)
+    }
+}
+
+private struct StageVoiceHoldGestureView: View {
+    let active: Bool
+    let disabled: Bool
+    let size: CGFloat
+    let onPressStart: () -> Void
+    let onPressDrag: (CGFloat, CGFloat) -> Void
+    let onPressRelease: (CGFloat, CGFloat) -> Void
+    let onPressCancel: () -> Void
+
+    @State private var isPressing = false
+
+    var body: some View {
+        Image(systemName: "mic.fill")
+            .font(.system(size: 14.5, weight: .semibold))
+            .foregroundStyle(
+                active
+                    ? Color.white
+                    : Color.white.opacity(disabled ? 0.34 : 0.92)
+            )
+            .frame(width: size, height: size)
+            .background(
+                active ? Color(red: 0.90, green: 0.28, blue: 0.30) : StageGlassTokens.keyFill,
+                in: Circle()
+            )
+            .contentShape(Circle())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard !disabled else { return }
+                        if !isPressing {
+                            isPressing = true
+                            onPressStart()
+                        } else {
+                            onPressDrag(value.translation.width, value.translation.height)
+                        }
+                    }
+                    .onEnded { value in
+                        guard isPressing else { return }
+                        isPressing = false
+                        onPressRelease(value.translation.width, value.translation.height)
+                    }
+            )
+            .onDisappear {
+                if isPressing {
+                    isPressing = false
+                    onPressCancel()
+                }
+            }
+            .accessibilityLabel(L10n.tr("按住语音输入"))
     }
 }
 #endif

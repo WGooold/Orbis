@@ -32,6 +32,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
 import androidx.core.view.inputmethod.EditorInfoCompat
 import androidx.core.view.inputmethod.InputConnectionCompat
 import androidx.compose.animation.AnimatedVisibility
@@ -88,6 +89,7 @@ import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.KeyboardHide
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
@@ -179,7 +181,7 @@ private object RemoteDesktopTokens {
  * Bespoke, optically balanced 24dp vector icons exclusively for Remote Desktop tools.
  * Every control has a distinct, unambiguous silhouette (zero duplicate icons).
  */
-private object RemoteDesktopSymbols {
+internal object RemoteDesktopSymbols {
     private val Ink = SolidColor(Color.Black)
 
     private inline fun icon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector =
@@ -1295,6 +1297,47 @@ internal fun RemoteDesktopScreen(
         }
     }
 
+    var pendingCameraPhotoUri by remember { mutableStateOf<Uri?>(null) }
+    val cameraCaptureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture(),
+    ) { taken ->
+        val captured = pendingCameraPhotoUri
+        pendingCameraPhotoUri = null
+        if (taken && captured != null) {
+            dispatchUrisToRemoteInput(listOf(captured), "auto")
+        }
+    }
+    val launchCameraPhotoCapture: () -> Unit = {
+        runCatching {
+            val dir = File(context.cacheDir, "shared").apply { mkdirs() }
+            val file = File(dir, "camera_${System.currentTimeMillis()}.jpg")
+            FileProvider.getUriForFile(context, "${context.packageName}.downloaded-files", file)
+        }.onSuccess { uri ->
+            pendingCameraPhotoUri = uri
+            cameraCaptureLauncher.launch(uri)
+        }.onFailure { err ->
+            inlineBanner = err.message ?: L10n.tr("无法启动相机")
+        }
+    }
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            launchCameraPhotoCapture()
+        } else {
+            val msg = L10n.tr("请在系统设置中允许相机权限")
+            inlineBanner = msg
+            transientModeToast = msg
+        }
+    }
+    val triggerCameraPhotoUpload: () -> Unit = {
+        if (context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            launchCameraPhotoCapture()
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
     val selectInputPanel: (RemoteDesktopInputPanel) -> Unit = { target ->
         if (ui.controlEnabled || target == RemoteDesktopInputPanel.None) {
             if (target != RemoteDesktopInputPanel.None) {
@@ -1395,12 +1438,20 @@ internal fun RemoteDesktopScreen(
             when (intent) {
                 RemoteDesktopVoiceCommitIntent.Inject -> {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    controller?.handleDirectKeyboardText(text)
+                    if (ui.isStageModeActive) {
+                        controller?.commitStageText(text)
+                    } else {
+                        controller?.handleDirectKeyboardText(text)
+                    }
                     voiceUndoReceipt = null
                 }
                 RemoteDesktopVoiceCommitIntent.InjectAndEnter -> {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    controller?.handleDirectKeyboardText(text)
+                    if (ui.isStageModeActive) {
+                        controller?.commitStageText(text)
+                    } else {
+                        controller?.handleDirectKeyboardText(text)
+                    }
                     controller?.sendKeyPress("Enter", emptyList(), consumeSticky = true)
                     voiceUndoReceipt = null
                 }
@@ -1441,7 +1492,7 @@ internal fun RemoteDesktopScreen(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
-            if (ui.controlEnabled && connected && supported) {
+            if (ui.controlEnabled && connected && supported && !isStageActive) {
                 voiceHoldBarOpen = true
             }
         } else {
@@ -1449,6 +1500,38 @@ internal fun RemoteDesktopScreen(
             inlineBanner = msg
             transientModeToast = msg
         }
+    }
+
+    val buildStageVoiceGestureCallbacks: (RemoteDesktopVoiceAnchor) -> RemoteDesktopVoiceGestureCallbacks = { anchor ->
+        RemoteDesktopVoiceGestureCallbacks(
+            onPressStart = {
+                if (ui.controlEnabled && connected && supported && !voiceController.isActive) {
+                    voiceHoldFromThumbPad = false
+                    voicePressTappedHandsFree = false
+                    if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                        voicePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    } else {
+                        startVoiceSession(RemoteDesktopVoiceCaptureMode.Hold)
+                    }
+                }
+            },
+            onPressDrag = { dxDp, dyDp ->
+                if (voiceController.updateHoldDrag(dxDp, dyDp, anchor)) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                }
+            },
+            onPressRelease = { _, _, dxDp, dyDp ->
+                if (voiceController.isActive && voiceController.captureMode == RemoteDesktopVoiceCaptureMode.Hold) {
+                    val resolved = resolveRemoteDesktopVoiceHoldIntent(dxDp, dyDp, anchor)
+                    voiceController.finish(resolved)
+                }
+            },
+            onPressCancel = {
+                if (voiceController.isActive && voiceController.captureMode == RemoteDesktopVoiceCaptureMode.Hold) {
+                    voiceController.cancel()
+                }
+            },
+        )
     }
 
     val holdPedalCallbacks = OrbisVoiceGestureCallbacks(
@@ -1920,6 +2003,16 @@ internal fun RemoteDesktopScreen(
             onSwitchToChat = onSwitchToChat,
             onDisconnect = leaveRemoteDesktop,
             onOpenClipboard = { clipboardSheetOpen = true },
+            onOpenFileInput = { fileInputSheetOpen = true },
+            voiceActive = voiceController.isActive,
+            voiceLiveText = voiceController.liveDisplayText,
+            voiceHoldCancelArmed = voiceController.isActive && voiceController.holdIntent == RemoteDesktopVoiceCommitIntent.Cancel,
+            voiceFinalizing = voiceController.isActive && voiceController.phase == VoiceCapturePhase.Finishing,
+            onBuildVoiceCallbacks = buildStageVoiceGestureCallbacks,
+            onCancelVoice = {
+                voiceController.cancel()
+                controller?.setVoiceCaptureDucking(false)
+            },
             onFeedback = onFeedback,
         )
     } else if (isImmersive) {
@@ -3366,6 +3459,49 @@ internal fun RemoteDesktopScreen(
             onDismiss = { fileInputSheetOpen = false },
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                NeumorphSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("remote-desktop-file-input-camera"),
+                    shape = RoundedCornerShape(14.dp),
+                    style = NeumorphStyle.Raised,
+                    shadowScale = 0.4f,
+                    enabled = canInputFiles,
+                    onClick = {
+                        fileInputSheetOpen = false
+                        pendingFilePasteMode = "auto"
+                        triggerCameraPhotoUpload()
+                    },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = if (canInputFiles) 0.12f else 0.05f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Rounded.PhotoCamera,
+                                contentDescription = null,
+                                tint = if (canInputFiles) MaterialTheme.colorScheme.primary else palette.faint,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                        Text(
+                            L10n.tr("拍照上传"),
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (canInputFiles) MaterialTheme.colorScheme.onSurface else palette.faint,
+                        )
+                    }
+                }
+
                 NeumorphSurface(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -8427,7 +8563,7 @@ private fun ImmersiveEdgeQuickRail(
 
 // ── RD-VOICE-01: 1st-Level Voice Input Gesture Surfaces & Non-Occluding Floating Capsule ──
 
-private data class RemoteDesktopVoiceGestureCallbacks(
+internal data class RemoteDesktopVoiceGestureCallbacks(
     val onPressStart: () -> Unit,
     val onPressDrag: (dxDp: Float, dyDp: Float) -> Unit,
     val onPressRelease: (elapsedMs: Long, maxDistDp: Float, dxDp: Float, dyDp: Float) -> Unit,
@@ -8435,7 +8571,7 @@ private data class RemoteDesktopVoiceGestureCallbacks(
 )
 
 @Composable
-private fun Modifier.remoteDesktopVoiceGesture(
+internal fun Modifier.remoteDesktopVoiceGesture(
     callbacks: RemoteDesktopVoiceGestureCallbacks,
 ): Modifier {
     val density = LocalDensity.current.density.coerceAtLeast(1f)

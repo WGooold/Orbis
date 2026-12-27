@@ -182,6 +182,7 @@ private struct RemoteDesktopSessionContent: View {
     @State private var hudRailInteractionTick: Int = 0
     @State private var hudRailDimmed: Bool = false
     @State private var photoPickerOpen = false
+    @State private var cameraPickerOpen = false
     @State private var pickedPhotoItems: [PhotosPickerItem] = []
     @State private var fileImporterOpen = false
     @State private var pendingFilePasteMode = "auto"
@@ -324,6 +325,15 @@ private struct RemoteDesktopSessionContent: View {
                     store: store,
                     desktop: desktop,
                     isForegroundVisible: isStageForegroundVisible,
+                    fileInputMenuItems: { fileInputMenuItems() },
+                    voiceActive: voiceController.isActive,
+                    voiceLiveText: voiceController.liveDisplayText,
+                    voiceHoldCancelArmed: voiceController.isActive && voiceController.holdIntent == .cancel,
+                    voiceFinalizing: voiceController.isActive && voiceController.isFinishing,
+                    onVoicePressStart: { anchor in handleStageVoicePressStart(anchor: anchor) },
+                    onVoicePressDrag: { dx, dy, anchor in handleStageVoicePressDrag(dx: dx, dy: dy, anchor: anchor) },
+                    onVoicePressRelease: { dx, dy, anchor in handleStageVoicePressRelease(dx: dx, dy: dy, anchor: anchor) },
+                    onVoicePressCancel: { handleStageVoicePressCancel() },
                     onSwitchToChat: onSwitchToChat ?? leavePage,
                     onDisconnect: leavePage
                 )
@@ -405,6 +415,18 @@ private struct RemoteDesktopSessionContent: View {
             case .failure:
                 break
             }
+        }
+        .fullScreenCover(isPresented: $cameraPickerOpen) {
+            RemoteDesktopCameraPicker(
+                onCapture: { image in
+                    cameraPickerOpen = false
+                    handleCapturedCameraImage(image)
+                },
+                onCancel: {
+                    cameraPickerOpen = false
+                }
+            )
+            .ignoresSafeArea()
         }
         .orbisTaskAfterArrival(id: "\(previewMode)|\(store.selectedHostId ?? "")|\(connected)|\(desktopSupported)|\(scenePhase == .active)") {
             guard !previewMode else { return }
@@ -939,6 +961,48 @@ private struct RemoteDesktopSessionContent: View {
         if voiceController.isActive && voiceController.captureMode == .hold {
             voiceController.cancel()
         }
+    }
+
+    private func handleStageVoicePressStart(anchor: RemoteDesktopVoiceAnchor) {
+        guard desktop.controlEnabled, connected, desktopSupported, !voiceController.isActive else { return }
+        voiceHoldFromThumbPad = false
+        voiceTappedWhileHandsFree = false
+        armVoiceUndoReceipt(nil)
+        OrbisHaptics.selectionChanged()
+        store.refreshVoiceWorkspaceContext()
+        if !RemoteDesktopVoiceController.hasImmediatePermissions {
+            VoiceInputController.prewarmPermissionsIfNeeded()
+            return
+        }
+        voiceController.start(
+            mode: .hold,
+            workspaceContext: store.voiceWorkspaceContext(),
+            onAudioDuckingChanged: { [weak desktop] active in
+                desktop?.setVoiceCaptureDucking(active)
+            },
+            onCommit: { text, intent in
+                handleVoiceCommit(text: text, intent: intent)
+            }
+        )
+    }
+
+    private func handleStageVoicePressDrag(dx: CGFloat, dy: CGFloat, anchor: RemoteDesktopVoiceAnchor) {
+        if voiceController.updateHoldDrag(dx: dx, dy: dy, anchor: anchor) {
+            OrbisHaptics.selectionChanged()
+        }
+    }
+
+    private func handleStageVoicePressRelease(dx: CGFloat, dy: CGFloat, anchor: RemoteDesktopVoiceAnchor) {
+        guard voiceController.isActive, voiceController.captureMode == .hold else { return }
+        let resolved = resolveRemoteDesktopVoiceHoldIntent(dx: Double(dx), dy: Double(dy), anchor: anchor)
+        voiceController.finish(intent: resolved)
+    }
+
+    private func handleStageVoicePressCancel() {
+        if voiceController.isActive && voiceController.captureMode == .hold {
+            voiceController.cancel()
+        }
+        desktop.setVoiceCaptureDucking(false)
     }
 
     private func handleVoiceAccessibilityActivate() {
@@ -1926,7 +1990,23 @@ private struct RemoteDesktopSessionContent: View {
 
     private func fileInputMenuItems(afterSelect: (() -> Void)? = nil) -> [OrbisMenuItem] {
         let locked = !desktop.controlEnabled || desktop.fileInputBusy
-        var items: [OrbisMenuItem] = [
+        var items: [OrbisMenuItem] = []
+        if UIImagePickerController.isSourceTypeAvailable(.camera) {
+            items.append(
+                OrbisMenuItem(
+                    title: L10n.tr("拍照上传"),
+                    symbol: "camera",
+                    disabled: locked,
+                    identifier: "rd-file-input-camera"
+                ) {
+                    OrbisHaptics.selectionChanged()
+                    afterSelect?()
+                    pendingFilePasteMode = "auto"
+                    cameraPickerOpen = true
+                }
+            )
+        }
+        items.append(contentsOf: [
             OrbisMenuItem(
                 title: L10n.tr("相册图片"),
                 symbol: "photo.on.rectangle",
@@ -1949,7 +2029,7 @@ private struct RemoteDesktopSessionContent: View {
                 pendingFilePasteMode = "auto"
                 fileImporterOpen = true
             },
-        ]
+        ])
         if UIPasteboard.general.hasImages {
             items.append(
                 OrbisMenuItem(
@@ -1978,6 +2058,44 @@ private struct RemoteDesktopSessionContent: View {
             }
         )
         return items
+    }
+
+    private func handleCapturedCameraImage(_ image: UIImage) {
+        Task.detached(priority: .userInitiated) {
+            guard let data = image.jpegData(compressionQuality: 0.90) else {
+                await MainActor.run {
+                    showTransientToast(L10n.tr("无法读取所选照片"))
+                }
+                return
+            }
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("orbis-rd-camera-\(UUID().uuidString)", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let filename = "camera_\(Int(Date().timeIntervalSince1970 * 1000)).jpg"
+                let dst = dir.appendingPathComponent(filename)
+                try data.write(to: dst, options: .atomic)
+                let staged = RemoteDesktopStagedInputFile(
+                    fileURL: dst,
+                    displayName: filename,
+                    cleanupURLs: [dir]
+                )
+                await MainActor.run {
+                    desktop.sendFilesToRemoteInput([staged], pasteMode: "auto") { res in
+                        if case .success = res {
+                            let msg = !desktop.lastFileInputPasted
+                                ? L10n.tr("已写入电脑剪贴板")
+                                : L10n.tr("已输入到电脑")
+                            showTransientToast(msg)
+                        }
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    showTransientToast(L10n.tr("无法读取所选照片"))
+                }
+            }
+        }
     }
 
     private func handlePickedPhotos(_ items: [PhotosPickerItem], pasteMode: String) {
@@ -7076,6 +7194,50 @@ private struct RemoteDesktopThumbHoldPadView: View {
         .offset(y: -bottomOffset)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("remote-desktop-voice-hold-bar")
+    }
+}
+
+private struct RemoteDesktopCameraPicker: UIViewControllerRepresentable {
+    let onCapture: (UIImage) -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onCapture: onCapture, onCancel: onCancel)
+    }
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.cameraCaptureMode = .photo
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
+
+    final class Coordinator: NSObject, UINavigationControllerDelegate, UIImagePickerControllerDelegate {
+        let onCapture: (UIImage) -> Void
+        let onCancel: () -> Void
+
+        init(onCapture: @escaping (UIImage) -> Void, onCancel: @escaping () -> Void) {
+            self.onCapture = onCapture
+            self.onCancel = onCancel
+        }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            onCancel()
+        }
+
+        func imagePickerController(
+            _ picker: UIImagePickerController,
+            didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
+        ) {
+            if let image = info[.originalImage] as? UIImage {
+                onCapture(image)
+            } else {
+                onCancel()
+            }
+        }
     }
 }
 #endif
