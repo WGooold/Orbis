@@ -133,10 +133,10 @@ internal fun MotionMenu(
                     .graphicsLayer {
                         transformOrigin = origin
                         alpha = progress.coerceIn(0f, 1f)
-                        scaleX = 0.86f + 0.14f * progress; scaleY = scaleX
-                        translationX = (origin.pivotFractionX - 0.5f) * 24.dp.toPx() * (1 - progress)
-                        translationY = (origin.pivotFractionY - 0.5f) * 16.dp.toPx() * (1 - progress)
-                        rotationX = (origin.pivotFractionY - 0.5f) * 12 * (1 - progress)
+                        scaleX = 0.95f + 0.05f * progress; scaleY = scaleX
+                        translationX = (origin.pivotFractionX - 0.5f) * 12.dp.toPx() * (1 - progress)
+                        translationY = (origin.pivotFractionY - 0.5f) * 8.dp.toPx() * (1 - progress)
+                        rotationX = (origin.pivotFractionY - 0.5f) * 4 * (1 - progress)
                         cameraDistance = 12 * density.density
                     },
                 ) {

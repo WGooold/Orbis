@@ -212,4 +212,28 @@ class CommandRejectionFeedbackTest {
             assertNotNull(failed.feedback.banner)
         }
     }
+
+    @Test fun `command result preserves readable host error while mapping sync timeout and opaque codes`() {
+        val syncState = online().copy(
+            sessionSyncCommands = mapOf("session-sync:1" to PendingSessionSync("agent", "session", "sync-1", range = "preview")),
+            pendingCommands = mapOf("session-sync:1" to "agent", "cmd-human" to "agent", "cmd-opaque" to "agent"),
+        )
+        val syncFailed = reducer.reduce(
+            syncState,
+            """{"type":"runtime.event","runtimeId":"agent","sequence":1,"event":{"type":"command.result","commandId":"session-sync:1","ok":false,"status":"failure","error":"session_sync_ack_timeout"}}""",
+        )
+        assertEquals(SESSION_SYNC_TIMEOUT_MESSAGE, syncFailed.sessionSyncFailures["agent"])
+
+        val humanFailed = reducer.reduce(
+            syncState,
+            """{"type":"runtime.event","runtimeId":"agent","sequence":2,"event":{"type":"command.result","commandId":"cmd-human","ok":false,"status":"failure","error":"Antigravity Desktop 中未找到该会话，请刷新会话列表或新建会话"}}""",
+        )
+        assertEquals("Antigravity Desktop 中未找到该会话，请刷新会话列表或新建会话", humanFailed.commandResults["cmd-human"]?.error)
+
+        val opaqueFailed = reducer.reduce(
+            syncState,
+            """{"type":"runtime.event","runtimeId":"agent","sequence":3,"event":{"type":"command.result","commandId":"cmd-opaque","ok":false,"status":"failure","error":"unregistered_opaque_code"}}""",
+        )
+        assertEquals(L10n.tr("命令执行失败"), opaqueFailed.commandResults["cmd-opaque"]?.error)
+    }
 }

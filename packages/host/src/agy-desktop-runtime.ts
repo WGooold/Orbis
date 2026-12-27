@@ -26,6 +26,7 @@ import {
   type RuntimeModelInfo,
   type RuntimeSlashCommand,
   type SessionConfigurationCatalog,
+  type SessionSourceEpoch,
   type ToolContentPage,
   type ToolContentReadRequest,
 } from "@orbis/protocol";
@@ -50,9 +51,13 @@ import {
   findAgyDesktopCatalogRecordFromDb,
   isAgyDesktopId,
   nativeAgyDesktopId,
+  parseAgyConversationAnnotationText,
   parseAgyWorkspaceUris,
   publicAgyDesktopId,
+  readAgyConversationAnnotation,
   readAgyDesktopCatalogFromDb,
+  readAllAgyConversationAnnotations,
+  writeAgyConversationAnnotationArchived,
 } from "./agy-desktop-catalog.js";
 import {
   AGY_DESKTOP_PLUGIN_SCHEMA_VERSION,
@@ -73,6 +78,7 @@ import {
 } from "./agy-desktop-transcript.js";
 import { AGY_APPROVAL_SETTING, isAgyApprovalMode, type AgyApprovalMode } from "./agy-permissions.js";
 import type { NativeTranscript, TranscriptMessage } from "./bot-transcript.js";
+import { SessionArchiveError } from "./session-archive.js";
 import { localHostname } from "./sessions.js";
 import { exitViewCapability, matchesViewExit } from "./shared-session-view.js";
 import { ActivationError } from "./spawner.js";
@@ -161,6 +167,7 @@ interface ActiveDesktopSession {
   nativeId?: string | undefined;
   row: AgentSessionSummary;
   entries: RemoteSessionEntry[];
+  liveTranscriptMessages: Map<string, string>;
   tools: Map<string, AgyDesktopToolRecord>;
   readonly source: RecoverableSessionSource;
   readonly preparer: SessionSyncPreparer;
@@ -187,7 +194,9 @@ interface ActiveDesktopSession {
   turnStopping: boolean;
   creatingConversation: boolean;
   syncingTranscript: boolean;
+  syncingTranscriptPromise?: Promise<void> | undefined;
   resyncRequested: boolean;
+  resyncFlushPending: boolean;
   sourceRevision: number;
   closing: boolean;
 }
@@ -212,33 +221,74 @@ export interface AgyDesktopRuntimeOptions {
 
 export type AgyDesktopAccountHint = "unauthenticated" | "quota_exhausted";
 
+function extractStructuredAgentApiError(raw: string | undefined): string {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return "";
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (isObject(parsed) && typeof parsed.error === "string" && parsed.error.trim()) {
+      return parsed.error.trim();
+    }
+  } catch {
+    // Non-JSON output; fall through.
+  }
+  return "";
+}
+
 export function formatAgyDesktopSidecarError(
   stderr: string,
   exitCode: number,
   accountHint?: AgyDesktopAccountHint,
+  stdout?: string,
 ): string {
-  const trimmed = stderr.trim();
+  const stderrTrimmed = stderr.trim();
+  const stdoutError = extractStructuredAgentApiError(stdout);
+  const stderrError = extractStructuredAgentApiError(stderrTrimmed);
+  // Node execFile populates `stderr` with "Command failed: <bin> ..." when process stderr was empty.
+  const effective =
+    stdoutError ||
+    stderrError ||
+    (stderrTrimmed && !/^Command failed:\s+/u.test(stderrTrimmed) ? stderrTrimmed : "") ||
+    stdout?.trim() ||
+    stderrTrimmed;
+
   if (
     /unauthenticated|not\s+logged\s+in|please\s+log\s*in|sign[\s-]*in\s+required|login\s+required|auth(?:entication)?\s+(?:failed|expired|missing)|\b401\b/iu.test(
-      trimmed,
+      effective,
     ) ||
-    (!trimmed && accountHint === "unauthenticated")
+    (!effective && accountHint === "unauthenticated")
   ) {
     return "Antigravity Desktop 尚未登录账号，请先在电脑端 Antigravity 完成登录";
   }
   if (
     /resource_exhausted|quota\s*(?:exceeded|exhausted)|insufficient\s+quota|out\s+of\s+quota|no\s+quota|rate[\s_-]*limit|\b429\b/iu.test(
-      trimmed,
+      effective,
     ) ||
-    (!trimmed && accountHint === "quota_exhausted")
+    (!effective && accountHint === "quota_exhausted")
   ) {
     return "当前所选模型的额度已用尽，请在会话设置中切换到其他有剩余额度的模型";
   }
-  return trimmed || `agentapi 执行失败 (exit ${exitCode})`;
+  if (/--as-user\s+can\s+only\s+be\s+used\s+by\s+a\s+sidecar/iu.test(effective)) {
+    return "Antigravity Desktop Sidecar 身份未就绪，请重启一次 Antigravity App 后重试";
+  }
+  if (/trajectory\s+not\s+found|\bcode\s*=\s*NotFound\b/iu.test(effective)) {
+    return "Antigravity Desktop 中未找到该会话，请刷新会话列表或新建会话";
+  }
+  return effective || `agentapi 执行失败 (exit ${exitCode})`;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isLiveDaemonPid(pid: unknown): boolean {
+  if (typeof pid !== "number" || !Number.isFinite(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "EPERM";
+  }
 }
 
 function validCwd(cwd: unknown): cwd is string {
@@ -453,7 +503,7 @@ function buildAskQuestionInteraction(
 
 export class AgyDesktopRuntime implements AgentBackend {
   readonly kind = AGY_DESKTOP_KIND;
-  readonly archivedCatalogSupported = false;
+  readonly archivedCatalogSupported = true;
 
   readonly #options: AgyDesktopRuntimeOptions;
   readonly #paths: AgyDesktopPaths;
@@ -465,6 +515,8 @@ export class AgyDesktopRuntime implements AgentBackend {
   readonly #aliasToNative = new Map<string, string>();
   readonly #hiddenBusyNativeIds = new Set<string>();
   readonly #hydratedToolKeys = new Map<string, string>();
+  readonly #knownArchivedNativeIds = new Set<string>();
+  readonly #annotationFileCache = new Map<string, { mtimeMs: number; size: number; archived: boolean }>();
 
   #toolStore: ToolContentStore | undefined;
   #hostId = "local";
@@ -480,6 +532,10 @@ export class AgyDesktopRuntime implements AgentBackend {
   #launchingApp: Promise<void> | undefined;
   #launchAbort: AbortController | undefined;
   #pollTimer: NodeJS.Timeout | undefined;
+  #pollTick = 0;
+  #pollingAnnotations = false;
+  #archiveWritesInFlight = 0;
+  #archiveWriteChain: Promise<void> = Promise.resolve();
   #modelCatalog: AgyModelCatalogSnapshot = {
     models: [],
     byId: new Map(),
@@ -489,9 +545,17 @@ export class AgyDesktopRuntime implements AgentBackend {
 
   onReadyChange?: () => void;
   onCatalogChange?: () => void;
+  onArchiveChange?: (sessionId: string, archived: boolean) => void;
   onMetadataChange?: (metadata: RuntimeMetadata) => void;
   onOffline?: (metadata: RuntimeMetadata, reason: string) => void;
   onStatusChange?: (status: AgyDesktopAttach) => void;
+  onDiagnostic?: (entry: {
+    readonly sessionId?: string | undefined;
+    readonly category: string;
+    readonly severity: "info" | "warning" | "error";
+    readonly message: string;
+    readonly detail?: Record<string, string> | undefined;
+  }) => void;
 
   readonly toolContents: ToolContentReader = {
     read: (owner, input, signal) => this.#readToolContent(owner, input, signal),
@@ -608,6 +672,14 @@ export class AgyDesktopRuntime implements AgentBackend {
     return this.#active.has(runtimeId);
   }
 
+  /** Host-local authority check; never inferred from the snapshot's own source fields. */
+  conversationSource(runtimeId: string, sessionId: string): SessionSourceEpoch | undefined {
+    if (!this.#started || this.#stopping) return undefined;
+    const session = this.#active.get(runtimeId);
+    if (!session || session.closing || session.publicId !== sessionId) return undefined;
+    return session.source.published().version;
+  }
+
   directoryEntries(): RuntimeMetadata[] {
     return [...this.#active.values()].filter(session => !session.closing).map(session => this.#metadata(session));
   }
@@ -640,6 +712,12 @@ export class AgyDesktopRuntime implements AgentBackend {
       geminiConfigDir: this.#paths.geminiConfigDir,
     });
     this.#hasCatalogHistory = initialDb.records.length > 0;
+    this.#knownArchivedNativeIds.clear();
+    this.#annotationFileCache.clear();
+    for (const [nativeId, annot] of readAllAgyConversationAnnotations(this.#paths.antigravityDataDir)) {
+      if (annot.archived) this.#knownArchivedNativeIds.add(nativeId);
+    }
+    this.#pollTick = 0;
     this.#started = true;
 
     const pollMs = Math.max(250, this.#options.transcriptPollMs ?? DEFAULT_TRANSCRIPT_POLL_MS);
@@ -673,6 +751,8 @@ export class AgyDesktopRuntime implements AgentBackend {
     this.#active.clear();
     this.#nativeToPublic.clear();
     this.#hiddenBusyNativeIds.clear();
+    this.#knownArchivedNativeIds.clear();
+    this.#annotationFileCache.clear();
     this.#needsAppRestartForFirstPluginLoad = false;
 
     await this.#bridge.stop();
@@ -733,10 +813,37 @@ export class AgyDesktopRuntime implements AgentBackend {
       }
     }
     if (!current.online) {
-      await this.#launchDesktopAppOnly(signal);
+      await this.#bridge.ensureEndpointFile().catch(() => {});
+      const appRunning = await this.#checkDesktopProcessRunning();
+      if (appRunning) {
+        // Antigravity Desktop is already open, but the Sidecar stopped polling (e.g., after a sidecar_manager config update).
+        // Refreshing the managed plugin config & sidecar manifest nudges sidecar_manager to relaunch bridge.mjs,
+        // whereas `open -g -a Antigravity.app` alone is a no-op for an already running macOS app.
+        this.#recordDiagnostic({
+          category: "backend.transport",
+          severity: "warning",
+          message: "Antigravity Desktop Sidecar offline while app is running; refreshing plugin config to wake sidecar",
+        });
+        try {
+          await installOrUpdateAgyDesktopPlugin(this.#paths, {
+            ...(this.#options.platform ? { platform: this.#options.platform } : {}),
+            ...(this.#install.appPath ? { appPath: this.#install.appPath } : {}),
+          });
+          await this.#bridge.ensureEndpointFile();
+        } catch (error) {
+          this.#options.log?.(
+            `Antigravity Desktop Sidecar 自动唤醒写入失败: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      } else {
+        await this.#launchDesktopAppOnly(signal);
+      }
     }
 
-    const deadline = Date.now() + Math.max(2_000, this.#options.launchTimeoutMs ?? DEFAULT_LAUNCH_TIMEOUT_MS);
+    const totalWaitMs = Math.max(2_000, this.#options.launchTimeoutMs ?? DEFAULT_LAUNCH_TIMEOUT_MS);
+    const startedAt = Date.now();
+    const deadline = startedAt + totalWaitMs;
+    let launchedFallback = false;
     while (Date.now() < deadline) {
       signal?.throwIfAborted();
       const presence = this.#bridge.sidecarPresence();
@@ -744,8 +851,23 @@ export class AgyDesktopRuntime implements AgentBackend {
       if (presence.online && !presence.agentapiAvailable) {
         throw new ActivationError("agent_unsupported", "Antigravity Desktop Sidecar 已连接，但未检测到 agentapi");
       }
+      if (!launchedFallback && !current.online && Date.now() - startedAt >= Math.min(4_000, Math.floor(totalWaitMs / 2))) {
+        launchedFallback = true;
+        if (!(await this.#checkDesktopProcessRunning())) {
+          await this.#launchDesktopAppOnly(signal).catch(() => {});
+        }
+      }
       await delay(200, undefined, signal ? { signal } : undefined);
     }
+    this.#recordDiagnostic({
+      category: "backend.transport",
+      severity: "error",
+      message: "Timed out waiting for Antigravity Desktop Sidecar connection",
+      detail: {
+        launchTimeoutMs: String(totalWaitMs),
+        installed: String(this.#install.installed),
+      },
+    });
     throw new ActivationError(
       "spawn_failed",
       "等待 Antigravity Desktop Sidecar 连接超时，请确认已打开 Antigravity App（首次启用插件需重启一次 App）",
@@ -783,13 +905,29 @@ export class AgyDesktopRuntime implements AgentBackend {
     return result.sessions;
   }
 
+  knownSessionIdentities(sessionId: string): readonly string[] {
+    const ids = new Set<string>([sessionId]);
+    const nativeId = this.#resolveNativeIdForSessionId(sessionId);
+    if (nativeId) {
+      ids.add(publicAgyDesktopId(nativeId));
+      const bound = this.#nativeToPublic.get(nativeId);
+      if (bound) ids.add(bound);
+      for (const [alias, target] of this.#aliasToNative) {
+        if (target === nativeId) ids.add(alias);
+      }
+    }
+    return [...ids];
+  }
+
   async catalogCoverage(archived = false): Promise<{ sessions: AgentSessionSummary[]; complete: boolean }> {
-    if (archived) return { sessions: [], complete: true };
     const dbResult = readAgyDesktopCatalogFromDb({
       antigravityDataDir: this.#paths.antigravityDataDir,
       geminiConfigDir: this.#paths.geminiConfigDir,
+      archived,
     });
-    this.#catalogComplete = dbResult.complete;
+    if (!archived) {
+      this.#catalogComplete = dbResult.complete;
+    }
     if (dbResult.records.length > 0 && !this.#hasCatalogHistory) {
       this.#hasCatalogHistory = true;
       this.onReadyChange?.();
@@ -803,6 +941,7 @@ export class AgyDesktopRuntime implements AgentBackend {
         if (active) {
           byId.set(boundPublicId, {
             ...active.row,
+            archived,
             name: active.row.name ?? rec.summary.name,
             modifiedAt: Math.max(active.row.modifiedAt, rec.summary.modifiedAt),
             messageCount: Math.max(active.row.messageCount, rec.summary.messageCount),
@@ -810,12 +949,16 @@ export class AgyDesktopRuntime implements AgentBackend {
           continue;
         }
       }
-      byId.set(rec.summary.sessionId, rec.summary);
+      byId.set(rec.summary.sessionId, { ...rec.summary, archived });
     }
 
     for (const [id, session] of this.#active) {
-      if (!byId.has(id)) {
-        byId.set(id, { ...session.row });
+      const sessionArchived = session.nativeId
+        ? this.#knownArchivedNativeIds.has(session.nativeId) || session.row.archived === true
+        : false;
+      if (sessionArchived !== archived) continue;
+      if (!byId.has(id) && (!session.nativeId || !byId.has(publicAgyDesktopId(session.nativeId)))) {
+        byId.set(id, { ...session.row, archived });
       }
     }
 
@@ -823,8 +966,77 @@ export class AgyDesktopRuntime implements AgentBackend {
     return { sessions, complete: dbResult.complete };
   }
 
-  async setArchived(): Promise<void> {
-    throw new Error("Antigravity Desktop 原生会话目录暂不支持归档操作");
+  async setArchived(
+    sessionId: string,
+    archived: boolean,
+    requireCurrent?: (cwd: string, modifiedAt?: number) => void,
+  ): Promise<void> {
+    if (!isAgyDesktopId(sessionId) && !this.#aliasToNative.has(sessionId)) {
+      throw new SessionArchiveError("session_not_found", "不属于 Antigravity Desktop 的会话");
+    }
+    const nativeId = this.#resolveNativeIdForSessionId(sessionId);
+    if (!nativeId) {
+      throw new SessionArchiveError("session_not_found", "会话尚未保存，发送首条消息后才能归档");
+    }
+
+    await this.#runSerializedArchiveWrite(async () => {
+      const directLookup = findAgyDesktopCatalogRecordFromDb({
+        antigravityDataDir: this.#paths.antigravityDataDir,
+        geminiConfigDir: this.#paths.geminiConfigDir,
+        nativeId,
+      });
+      if (!directLookup.dbReadable) {
+        throw new SessionArchiveError("session_conflict", "无法读取 Antigravity Desktop 会话数据库");
+      }
+      const matchedRecord = directLookup.record;
+      const nativeArtifactExists = this.#hasNativeSessionArtifacts(nativeId);
+      if (!matchedRecord && !nativeArtifactExists) {
+        throw new SessionArchiveError("session_not_found", "未找到对应的 Antigravity Desktop 会话");
+      }
+
+      const boundId = this.#nativeToPublic.get(nativeId);
+      const active = (boundId ? this.#active.get(boundId) : undefined) ?? this.#active.get(sessionId);
+      if (
+        active &&
+        (active.turnActive ||
+          active.creatingConversation ||
+          active.pendingInteractions.size > 0 ||
+          active.pendingSteers.length > 0 ||
+          active.followUpQueue.length > 0)
+      ) {
+        throw new SessionArchiveError("session_busy", "请等待当前任务完成后再归档");
+      }
+      if (archived && (matchedRecord?.notFullyIdle || this.#hiddenBusyNativeIds.has(nativeId))) {
+        throw new SessionArchiveError("session_busy", "请等待电脑端 Antigravity Desktop 完成当前任务后再归档");
+      }
+
+      if (requireCurrent) {
+        if (!matchedRecord || active || this.#hiddenBusyNativeIds.has(nativeId) || matchedRecord.notFullyIdle) {
+          throw new SessionArchiveError("session_busy", "Antigravity Desktop 会话在线或状态无法核对");
+        }
+        requireCurrent(matchedRecord.summary.cwd, matchedRecord.summary.modifiedAt);
+      }
+
+      const currentAnnot = readAgyConversationAnnotation(this.#paths.antigravityDataDir, nativeId);
+      if (currentAnnot.archived !== archived) {
+        await this.#persistNativeArchived(
+          nativeId,
+          archived,
+          matchedRecord?.summary.name ?? active?.row.name,
+        );
+      }
+
+      await this.#recordKnownArchivedState(nativeId, archived);
+
+      if (active) {
+        active.row = { ...active.row, archived };
+        if (archived) {
+          this.#detachArchivedSessionView(active);
+          return;
+        }
+      }
+      this.onCatalogChange?.();
+    });
   }
 
   async sessionConfiguration(cwd: string): Promise<SessionConfigurationCatalog> {
@@ -858,9 +1070,21 @@ export class AgyDesktopRuntime implements AgentBackend {
     target: { sessionId: string; cwd: string; archived?: boolean },
     limit: number,
   ): Promise<NativeTranscript | undefined> {
-    if (target.archived) return undefined;
     const nativeId = this.#resolveNativeIdForSessionId(target.sessionId);
     if (!nativeId) return undefined;
+    const directLookup = findAgyDesktopCatalogRecordFromDb({
+      antigravityDataDir: this.#paths.antigravityDataDir,
+      geminiConfigDir: this.#paths.geminiConfigDir,
+      nativeId,
+    });
+    if (!directLookup.dbReadable) return undefined;
+    if (directLookup.record) {
+      if (!sameWorkspaceCwd(directLookup.record.summary.cwd, target.cwd)) return undefined;
+      if (target.archived !== undefined && directLookup.record.archived !== target.archived) return undefined;
+    } else if (target.archived !== undefined) {
+      const annot = readAgyConversationAnnotation(this.#paths.antigravityDataDir, nativeId);
+      if (annot.archived !== target.archived) return undefined;
+    }
     const projected = await readAndProjectAgyDesktopTranscript({
       antigravityDataDir: this.#paths.antigravityDataDir,
       nativeId,
@@ -944,12 +1168,7 @@ export class AgyDesktopRuntime implements AgentBackend {
         nativeId,
       });
       const matchedRecord = directLookup.record;
-      const nativeArtifactExists = Boolean(
-        existsSync(join(this.#paths.antigravityDataDir, "brain", nativeId, ".system_generated", "logs", "transcript_full.jsonl")) ||
-        existsSync(join(this.#paths.antigravityDataDir, "brain", nativeId, ".system_generated", "logs", "transcript.jsonl")) ||
-        existsSync(join(this.#paths.antigravityDataDir, "conversations", `${nativeId}.db`)) ||
-        existsSync(join(this.#paths.antigravityDataDir, "conversations", `${nativeId}.pb`)),
-      );
+      const nativeArtifactExists = this.#hasNativeSessionArtifacts(nativeId);
       if (!matchedRecord && !nativeArtifactExists) {
         throw new ActivationError(
           directLookup.dbReadable ? "session_not_found" : "spawn_failed",
@@ -957,39 +1176,106 @@ export class AgyDesktopRuntime implements AgentBackend {
         );
       }
 
-      const cwd = normalizeWorkspaceCwd(
-        matchedRecord?.summary.cwd && existsSync(matchedRecord.summary.cwd)
-          ? matchedRecord.summary.cwd
-          : homedir(),
-      );
-      const row: AgentSessionSummary = matchedRecord
-        ? { ...matchedRecord.summary, sessionId: target.sessionId, cwd }
-        : {
-            sessionId: target.sessionId,
-            cwd,
-            agentKind: AGY_DESKTOP_KIND,
-            hostname: localHostname(),
-            createdAt: Date.now(),
-            modifiedAt: Date.now(),
-            messageCount: 0,
-          };
+      const wasArchivedBeforePreflight =
+        matchedRecord?.archived === true ||
+        readAgyConversationAnnotation(this.#paths.antigravityDataDir, nativeId).archived;
+      if (!wasArchivedBeforePreflight) {
+        const alreadyBoundPublicId = this.#nativeToPublic.get(nativeId);
+        if (alreadyBoundPublicId && this.#active.has(alreadyBoundPublicId)) {
+          return { sessionId: alreadyBoundPublicId, spawnMode: "headless" };
+        }
+      }
 
       const activation: BackendActivation = { sessionId: target.sessionId, spawnMode: "headless" };
       await context?.onCreated?.(activation);
       context?.requireCurrent?.();
 
-      const session = this.#createActiveSession({
-        publicId: target.sessionId,
-        nativeId,
-        row,
-        approvalMode,
-        ...(modelId ? { selectedModelId: modelId } : {}),
-        initiallyRunning: matchedRecord?.notFullyIdle === true,
+      const resumed = await this.#runSerializedArchiveWrite(async () => {
+        context?.requireCurrent?.();
+        const currentNativeId =
+          this.#resolveNativeIdForSessionId(target.sessionId) ?? nativeAgyDesktopId(target.sessionId)!;
+        this.#hiddenBusyNativeIds.delete(currentNativeId);
+        const alreadyBound = this.#nativeToPublic.get(currentNativeId);
+        if (alreadyBound && this.#active.has(alreadyBound)) {
+          return { existingId: alreadyBound, unarchived: false };
+        }
+        if (this.#active.has(target.sessionId)) {
+          return { existingId: target.sessionId, unarchived: false };
+        }
+
+        const latestLookup = findAgyDesktopCatalogRecordFromDb({
+          antigravityDataDir: this.#paths.antigravityDataDir,
+          geminiConfigDir: this.#paths.geminiConfigDir,
+          nativeId: currentNativeId,
+        });
+        const record = latestLookup.record ?? matchedRecord;
+        if (!record && !this.#hasNativeSessionArtifacts(currentNativeId)) {
+          throw new ActivationError(
+            latestLookup.dbReadable ? "session_not_found" : "spawn_failed",
+            "未找到对应的 Antigravity Desktop 会话",
+          );
+        }
+
+        const wasArchived =
+          readAgyConversationAnnotation(this.#paths.antigravityDataDir, currentNativeId).archived ||
+          record?.archived === true;
+        if (wasArchived) {
+          await this.#persistNativeArchived(currentNativeId, false, record?.summary.name);
+          await this.#recordKnownArchivedState(currentNativeId, false);
+        }
+
+        try {
+          context?.requireCurrent?.();
+        } catch (error) {
+          if (wasArchived) {
+            await this.#persistNativeArchived(currentNativeId, true, record?.summary.name).catch(() => undefined);
+            await this.#recordKnownArchivedState(currentNativeId, true).catch(() => undefined);
+          }
+          throw error;
+        }
+
+        const cwd = normalizeWorkspaceCwd(
+          record?.summary.cwd && existsSync(record.summary.cwd)
+            ? record.summary.cwd
+            : homedir(),
+        );
+        const row: AgentSessionSummary = record
+          ? { ...record.summary, sessionId: target.sessionId, cwd, archived: false }
+          : {
+              sessionId: target.sessionId,
+              cwd,
+              agentKind: AGY_DESKTOP_KIND,
+              hostname: localHostname(),
+              createdAt: Date.now(),
+              modifiedAt: Date.now(),
+              messageCount: 0,
+              archived: false,
+            };
+
+        const created = this.#createActiveSession({
+          publicId: target.sessionId,
+          nativeId: currentNativeId,
+          row,
+          approvalMode,
+          ...(modelId ? { selectedModelId: modelId } : {}),
+          initiallyRunning: record?.notFullyIdle === true,
+        });
+        return { session: created, unarchived: wasArchived };
       });
+
+      if ("existingId" in resumed && resumed.existingId) {
+        return { sessionId: resumed.existingId, spawnMode: "headless" };
+      }
+      const session = resumed.session!;
+      if (resumed.unarchived) {
+        this.onArchiveChange?.(target.sessionId, false);
+      }
       await this.#syncTranscript(session);
-      this.#publishMetadata(session);
-      this.#announceSession(session);
-      this.onCatalogChange?.();
+      if (this.#active.get(session.publicId) === session && !session.closing) {
+        this.#publishMetadata(session);
+        this.#announceSession(session);
+        this.onCatalogChange?.();
+      }
       return activation;
     }
 
@@ -1068,6 +1354,7 @@ export class AgyDesktopRuntime implements AgentBackend {
             leafId: session.entries.at(-1)?.entryId ?? null,
             request: command,
             source: session.source.published(),
+            revision: session.sourceRevision,
           }),
         );
         this.#announceSession(session);
@@ -1166,6 +1453,7 @@ export class AgyDesktopRuntime implements AgentBackend {
       ...(params.nativeId ? { nativeId: params.nativeId } : {}),
       row: { ...params.row },
       entries: [],
+      liveTranscriptMessages: new Map(),
       tools: new Map(),
       source,
       preparer: new SessionSyncPreparer(),
@@ -1197,6 +1485,7 @@ export class AgyDesktopRuntime implements AgentBackend {
       creatingConversation: false,
       syncingTranscript: false,
       resyncRequested: false,
+      resyncFlushPending: false,
       sourceRevision: 0,
       closing: false,
     };
@@ -1364,6 +1653,167 @@ export class AgyDesktopRuntime implements AgentBackend {
     this.onCatalogChange?.();
   }
 
+  #detachArchivedSessionView(session: ActiveDesktopSession): void {
+    if (session.closing || this.#active.get(session.publicId) !== session) return;
+    session.closing = true;
+    const metadataSnapshot = this.#metadata(session);
+    this.#clearPendingInteractions(session, "owner_closed");
+    this.#rejectQueuedMessages(session, "会话已归档");
+    for (const receipt of session.receipts.values()) {
+      if (receipt.status === "pending") receipt.status = "unconfirmed";
+    }
+    for (const cmdId of [...session.pendingTurnCommands]) {
+      session.pendingTurnCommands.delete(cmdId);
+      this.#commandResult(session, cmdId, "unconfirmed", "会话已归档");
+    }
+    for (const stopCmdId of [...session.pendingStopCommands]) {
+      session.pendingStopCommands.delete(stopCmdId);
+      this.#commandResult(session, stopCmdId, "unconfirmed", "会话已归档");
+    }
+    if (session.nativeId && session.turnActive) {
+      this.#hiddenBusyNativeIds.add(session.nativeId);
+    }
+    session.tasks?.dispose();
+    session.source.flushPending();
+    this.#active.delete(session.publicId);
+    if (session.nativeId) {
+      this.#nativeToPublic.delete(session.nativeId);
+    }
+    session.closing = false;
+    this.onOffline?.(metadataSnapshot, "session_archived");
+    this.onCatalogChange?.();
+  }
+
+  #hasNativeSessionArtifacts(nativeId: string): boolean {
+    return Boolean(
+      existsSync(join(this.#paths.antigravityDataDir, "brain", nativeId, ".system_generated", "logs", "transcript_full.jsonl")) ||
+      existsSync(join(this.#paths.antigravityDataDir, "brain", nativeId, ".system_generated", "logs", "transcript.jsonl")) ||
+      existsSync(join(this.#paths.antigravityDataDir, "conversations", `${nativeId}.db`)) ||
+      existsSync(join(this.#paths.antigravityDataDir, "conversations", `${nativeId}.pb`)),
+    );
+  }
+
+  async #runSerializedArchiveWrite<T>(task: () => Promise<T>): Promise<T> {
+    this.#archiveWritesInFlight += 1;
+    const run = this.#archiveWriteChain.then(task);
+    this.#archiveWriteChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    try {
+      return await run;
+    } finally {
+      this.#archiveWritesInFlight = Math.max(0, this.#archiveWritesInFlight - 1);
+    }
+  }
+
+  async #recordKnownArchivedState(nativeId: string, archived: boolean): Promise<void> {
+    if (archived) this.#knownArchivedNativeIds.add(nativeId);
+    else this.#knownArchivedNativeIds.delete(nativeId);
+    const fileName = `${nativeId}.pbtxt`;
+    const fullPath = join(this.#paths.antigravityDataDir, "annotations", fileName);
+    const info = await stat(fullPath).catch(() => undefined);
+    if (info) {
+      this.#annotationFileCache.set(fileName, { mtimeMs: info.mtimeMs, size: info.size, archived });
+    } else {
+      this.#annotationFileCache.delete(fileName);
+    }
+  }
+
+  async #listLiveHubCandidates(): Promise<Array<{ httpPort: number; csrfToken: string }>> {
+    const daemonDir = join(this.#paths.antigravityDataDir, "daemon");
+    const files = (await readdir(daemonDir).catch(() => [] as string[]))
+      .filter(name => name.startsWith("hub_") && name.endsWith(".json"));
+    const withStats = await Promise.all(
+      files.map(async name => {
+        const full = join(daemonDir, name);
+        const info = await stat(full).catch(() => undefined);
+        return info ? { full, mtimeMs: info.mtimeMs } : undefined;
+      }),
+    );
+    const sorted = withStats
+      .filter((item): item is { full: string; mtimeMs: number } => Boolean(item))
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+    const candidates: Array<{ httpPort: number; csrfToken: string }> = [];
+    for (const candidate of sorted) {
+      try {
+        const rawHub = JSON.parse(await readFile(candidate.full, "utf8")) as Record<string, unknown>;
+        if (!isLiveDaemonPid(rawHub.pid)) continue;
+        const httpPort = typeof rawHub.httpPort === "number" && rawHub.httpPort > 0 ? rawHub.httpPort : 0;
+        const csrfToken = typeof rawHub.csrfToken === "string" ? rawHub.csrfToken.trim() : "";
+        if (!httpPort || !csrfToken) continue;
+        candidates.push({ httpPort, csrfToken });
+      } catch {
+        // Ignore unreadable or malformed hub records.
+      }
+    }
+    return candidates;
+  }
+
+  async #updateConversationArchivedViaHub(nativeId: string, archived: boolean): Promise<boolean> {
+    const candidates = await this.#listLiveHubCandidates();
+    if (candidates.length === 0) return false;
+    const nowIso = new Date().toISOString();
+
+    for (const hub of candidates) {
+      const endpoint = [
+        "http",
+        `//127.0.0.1:${hub.httpPort}/exa.language_server_pb.LanguageServerService/UpdateConversationAnnotations`,
+      ].join(":");
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3_000);
+      timer.unref?.();
+      try {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-codeium-csrf-token": hub.csrfToken,
+          },
+          body: JSON.stringify({
+            cascadeId: nativeId,
+            cascadeIds: [nativeId],
+            mergeAnnotations: true,
+            annotations: {
+              archived,
+              archivalStatusTimestamp: nowIso,
+            },
+          }),
+          signal: controller.signal,
+        });
+        if (!res.ok) continue;
+        await res.text().catch(() => "");
+        return true;
+      } catch {
+        // Try next live hub record.
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return false;
+  }
+
+  async #persistNativeArchived(nativeId: string, archived: boolean, fallbackTitle?: string): Promise<void> {
+    const updatedViaHub = await this.#updateConversationArchivedViaHub(nativeId, archived);
+    const afterHub = updatedViaHub
+      ? readAgyConversationAnnotation(this.#paths.antigravityDataDir, nativeId)
+      : undefined;
+    if (!afterHub || afterHub.archived !== archived) {
+      await writeAgyConversationAnnotationArchived({
+        antigravityDataDir: this.#paths.antigravityDataDir,
+        nativeId,
+        archived,
+        ...(fallbackTitle ? { fallbackTitle } : {}),
+      });
+    }
+    const verified = readAgyConversationAnnotation(this.#paths.antigravityDataDir, nativeId);
+    if (verified.archived !== archived) {
+      throw new Error("Antigravity Desktop 会话归档状态写入后未能核验一致");
+    }
+  }
+
   #submitUserMessage(session: ActiveDesktopSession, commandId: string, command: PromptCommand): void {
     if (!command.text.trim() || command.attachments?.some(p => !validCwd(p))) {
       this.#commandResult(session, commandId, "failure", "无效的 Antigravity Desktop 消息");
@@ -1516,7 +1966,10 @@ export class AgyDesktopRuntime implements AgentBackend {
     } catch (error) {
       session.creatingConversation = false;
       const errMsg = error instanceof Error ? error.message : String(error);
-      this.#failDispatchedTurn(session, params, errMsg);
+      this.#failDispatchedTurn(session, params, errMsg, {
+        action: isNewConversation ? "new-conversation" : "send-message",
+        stage: "dispatch",
+      });
       return;
     }
 
@@ -1524,8 +1977,11 @@ export class AgyDesktopRuntime implements AgentBackend {
     if (this.#active.get(session.publicId) !== session || session.closing) return;
 
     if (!result.ok) {
-      const errMsg = formatAgyDesktopSidecarError(result.stderr, result.exitCode, this.#accountHint);
-      this.#failDispatchedTurn(session, params, errMsg);
+      const errMsg = formatAgyDesktopSidecarError(result.stderr, result.exitCode, this.#accountHint, result.stdout);
+      this.#failDispatchedTurn(session, params, errMsg, {
+        action: isNewConversation ? "new-conversation" : "send-message",
+        exitCode: String(result.exitCode),
+      });
       return;
     }
 
@@ -1554,13 +2010,39 @@ export class AgyDesktopRuntime implements AgentBackend {
       session.pendingTurnCommands.delete(cmdId);
       this.#commandResult(session, cmdId, "success");
     }
+
+    if (
+      this.#active.get(session.publicId) === session &&
+      !session.closing &&
+      session.nativeId &&
+      this.#knownArchivedNativeIds.has(session.nativeId)
+    ) {
+      session.row = { ...session.row, archived: true };
+      this.#detachArchivedSessionView(session);
+      this.onArchiveChange?.(session.publicId, true);
+    }
   }
 
   #failDispatchedTurn(
     session: ActiveDesktopSession,
     params: { userId: string; commandId?: string | undefined; queuedItem?: QueuedPrompt | undefined },
     errorMessage: string,
+    extraDetail?: Record<string, string>,
   ): void {
+    const presence = this.#bridge.sidecarPresence();
+    this.#recordDiagnostic({
+      sessionId: session.publicId,
+      category: "command",
+      severity: "error",
+      message: "Antigravity Desktop turn dispatch failed",
+      detail: {
+        error: errorMessage.slice(0, 512),
+        nativeId: session.nativeId ?? "",
+        sidecarOnline: String(presence.online),
+        ...(presence.pid !== undefined ? { sidecarPid: String(presence.pid) } : {}),
+        ...(extraDetail ?? {}),
+      },
+    });
     const receipt = session.receipts.get(params.userId);
     if (receipt) receipt.status = "failure";
     session.source.discardLiveMessage(params.userId);
@@ -1572,6 +2054,20 @@ export class AgyDesktopRuntime implements AgentBackend {
       this.#commandResult(session, cmdId, "failure", errorMessage);
     }
     this.#markTurnFinished(session, "failed");
+  }
+
+  #recordDiagnostic(entry: {
+    readonly sessionId?: string | undefined;
+    readonly category: string;
+    readonly severity: "info" | "warning" | "error";
+    readonly message: string;
+    readonly detail?: Record<string, string> | undefined;
+  }): void {
+    const detailSuffix = entry.detail
+      ? " " + Object.entries(entry.detail).map(([k, v]) => `${k}=${v}`).join(" ")
+      : "";
+    this.#options.log?.(`[agyDesktop] ${entry.message}${detailSuffix}`);
+    this.onDiagnostic?.(entry);
   }
 
   async #discoverNewlyCreatedConversationId(
@@ -1711,6 +2207,11 @@ export class AgyDesktopRuntime implements AgentBackend {
 
     this.#publishMetadata(session);
     this.onCatalogChange?.();
+
+    // Flush any pending live transcript tools/messages that never received a GENERIC step before turn end.
+    if (session.liveTranscriptMessages.size > 0 && session.nativeId && !session.closing) {
+      void this.#syncTranscript(session, { holdPendingTools: false });
+    }
 
     // Drain any remaining mid-turn steers (that missed PreInvocation) or queued followUp messages!
     if (outcome !== "failed" && !wasStopping && session.nativeId) {
@@ -1853,8 +2354,9 @@ export class AgyDesktopRuntime implements AgentBackend {
       case "Stop": {
         if (!isSubagent) {
           session.pendingQuestionnaireInjections.length = 0;
-          await this.#syncTranscript(session);
-          if (input.fullyIdle !== false && !input.continuationActive) {
+          const willFinish = input.fullyIdle !== false && !input.continuationActive;
+          await this.#syncTranscript(session, willFinish ? { holdPendingTools: false } : undefined);
+          if (willFinish) {
             const outcome = input.terminationReason === "ERROR" || Boolean(input.error)
               ? "failed"
               : session.turnStopping
@@ -2221,25 +2723,10 @@ export class AgyDesktopRuntime implements AgentBackend {
     let overrideToken: string | undefined;
 
     try {
-      const daemonDir = join(this.#paths.antigravityDataDir, "daemon");
-      const files = (await readdir(daemonDir).catch(() => [] as string[]))
-        .filter(name => name.startsWith("hub_") && name.endsWith(".json"));
-      const withStats = await Promise.all(
-        files.map(async name => {
-          const full = join(daemonDir, name);
-          const info = await stat(full).catch(() => undefined);
-          return info ? { full, mtimeMs: info.mtimeMs } : undefined;
-        }),
-      );
-      const sorted = withStats
-        .filter((item): item is { full: string; mtimeMs: number } => Boolean(item))
-        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+      const sorted = await this.#listLiveHubCandidates();
 
       for (const candidate of sorted) {
-        const rawHub = JSON.parse(await readFile(candidate.full, "utf8")) as Record<string, unknown>;
-        const httpPort = typeof rawHub.httpPort === "number" && rawHub.httpPort > 0 ? rawHub.httpPort : 0;
-        const csrfToken = typeof rawHub.csrfToken === "string" ? rawHub.csrfToken : "";
-        if (!httpPort || !csrfToken) continue;
+        const { httpPort, csrfToken } = candidate;
 
         const endpoint = ["http", `//127.0.0.1:${httpPort}/exa.language_server_pb.LanguageServerService/GetUserStatus`].join(":");
         const controller = new AbortController();
@@ -2373,6 +2860,10 @@ export class AgyDesktopRuntime implements AgentBackend {
 
   async #pollActiveTranscripts(): Promise<void> {
     if (!this.#started || this.#stopping) return;
+    this.#pollTick = (this.#pollTick + 1) % 4;
+    if (this.#pollTick === 0) {
+      await this.#pollAnnotationsChanges();
+    }
     for (const session of [...this.#active.values()]) {
       if (!session.nativeId || session.closing) continue;
       if (session.turnActive || session.entries.length === 0) {
@@ -2381,109 +2872,233 @@ export class AgyDesktopRuntime implements AgentBackend {
     }
   }
 
-  async #syncTranscript(session: ActiveDesktopSession): Promise<void> {
-    if (!session.nativeId || session.closing) return;
-    if (session.syncingTranscript) {
-      session.resyncRequested = true;
-      return;
-    }
-    session.syncingTranscript = true;
+  async #pollAnnotationsChanges(): Promise<void> {
+    if (this.#pollingAnnotations || this.#archiveWritesInFlight > 0 || !this.#started || this.#stopping) return;
+    this.#pollingAnnotations = true;
     try {
-      do {
-        session.resyncRequested = false;
-        const projected = await readAndProjectAgyDesktopTranscript({
-          antigravityDataDir: this.#paths.antigravityDataDir,
-          nativeId: session.nativeId,
-          sessionId: session.publicId,
-          hostId: this.#hostId,
-          toolContentReadable: Boolean(this.#toolStore),
-          explicitTranscriptPath: session.transcriptPath,
-          reconcileUserMessage: (stepIndex, cleanText) => {
-            const already = session.matchedSteps.get(stepIndex);
-            if (already) return already;
-            const norm = normalizeUserMatchText(cleanText);
-            const candidate = session.optimisticSends.find(
-              item => item.matchedStepIndex === undefined && item.normalizedText === norm,
-            );
-            if (!candidate) return undefined;
-            candidate.matchedStepIndex = stepIndex;
-            const binding = {
-              messageId: candidate.messageId,
-              ...(candidate.clientMessageId ? { clientMessageId: candidate.clientMessageId } : {}),
-            };
-            session.matchedSteps.set(stepIndex, binding);
-            return binding;
-          },
-        });
+      const dir = join(this.#paths.antigravityDataDir, "annotations");
+      const files = (await readdir(dir).catch(() => [] as string[])).filter(name => name.endsWith(".pbtxt"));
+      const seenFiles = new Set<string>();
+      const nextArchivedIds = new Set<string>();
 
-        if (this.#active.get(session.publicId) !== session || session.closing) return;
+      for (const file of files) {
+        if (this.#archiveWritesInFlight > 0 || !this.#started || this.#stopping) return;
+        const nativeId = file.slice(0, -".pbtxt".length);
+        if (!isAgyConversationId(nativeId)) continue;
+        seenFiles.add(file);
+        const fullPath = join(dir, file);
+        const info = await stat(fullPath).catch(() => undefined);
+        if (!info) continue;
+        const cached = this.#annotationFileCache.get(file);
+        let archived = cached?.archived ?? false;
+        if (!cached || cached.mtimeMs !== info.mtimeMs || cached.size !== info.size) {
+          const text = await readFile(fullPath, "utf8").catch(() => "");
+          archived = parseAgyConversationAnnotationText(text).archived;
+          this.#annotationFileCache.set(file, { mtimeMs: info.mtimeMs, size: info.size, archived });
+        }
+        if (archived) nextArchivedIds.add(nativeId);
+      }
 
-        let metadataChanged = false;
-        if (projected.model) {
-          const resolvedModel = this.#resolveModelInfo(projected.model);
-          if (resolvedModel.id !== session.model?.id || resolvedModel.name !== session.model?.name) {
-            session.model = resolvedModel;
-            metadataChanged = true;
+      for (const cachedFile of [...this.#annotationFileCache.keys()]) {
+        if (!seenFiles.has(cachedFile)) this.#annotationFileCache.delete(cachedFile);
+      }
+
+      if (this.#archiveWritesInFlight > 0 || !this.#started || this.#stopping) return;
+
+      const changed: Array<{ nativeId: string; archived: boolean }> = [];
+      for (const nativeId of nextArchivedIds) {
+        if (!this.#knownArchivedNativeIds.has(nativeId)) {
+          this.#knownArchivedNativeIds.add(nativeId);
+          changed.push({ nativeId, archived: true });
+        }
+      }
+      for (const prevId of [...this.#knownArchivedNativeIds]) {
+        if (!nextArchivedIds.has(prevId)) {
+          this.#knownArchivedNativeIds.delete(prevId);
+          changed.push({ nativeId: prevId, archived: false });
+        }
+      }
+
+      for (const delta of changed) {
+        const boundId = this.#nativeToPublic.get(delta.nativeId);
+        const publicId = boundId ?? publicAgyDesktopId(delta.nativeId);
+        const active = boundId ? this.#active.get(boundId) : undefined;
+        if (active) {
+          active.row = { ...active.row, archived: delta.archived };
+          if (delta.archived) {
+            this.#detachArchivedSessionView(active);
           }
         }
-        if (
-          projected.contextUsage &&
-          (projected.contextUsage.tokens !== session.contextUsage?.tokens ||
-            projected.contextUsage.contextWindow !== session.contextUsage?.contextWindow)
-        ) {
-          session.contextUsage = projected.contextUsage;
-          metadataChanged = true;
-        }
-        if (!session.row.name && projected.title) {
-          session.row.name = projected.title;
-          metadataChanged = true;
-        }
-
-        const prevLeaf = session.entries.at(-1)?.entryId ?? null;
-        const nextLeaf = projected.entries.at(-1)?.entryId ?? null;
-        const entriesChanged =
-          projected.entries.length !== session.entries.length ||
-          prevLeaf !== nextLeaf ||
-          this.#didTailEntryContentChange(session.entries, projected.entries);
-
-        session.tools = projected.tools;
-        if (entriesChanged) {
-          session.sourceRevision++;
-          session.entries = projected.entries;
-          session.row.messageCount = projected.entries.length;
-          session.row.modifiedAt = Date.now();
-          session.source.transaction(() => {
-            for (const opt of session.optimisticSends) {
-              if (opt.matchedStepIndex !== undefined) {
-                session.source.discardLiveMessage(opt.messageId);
-              }
-            }
-            session.source.reconcile(session.entries, nextLeaf);
-            session.source.setAvailability(true, true);
-          });
-          metadataChanged = true;
-        } else if (session.entries.length === 0) {
-          session.source.transaction(() => {
-            session.source.reconcile([], null);
-            session.source.setAvailability(true, true);
-          });
-        }
-
-        if (metadataChanged) {
-          this.#publishMetadata(session);
-        }
-      } while (session.resyncRequested);
+        this.onArchiveChange?.(publicId, delta.archived);
+      }
     } finally {
-      session.syncingTranscript = false;
+      this.#pollingAnnotations = false;
     }
   }
 
-  #didTailEntryContentChange(prev: readonly RemoteSessionEntry[], next: readonly RemoteSessionEntry[]): boolean {
-    if (prev.length === 0 || next.length === 0) return prev.length !== next.length;
-    const a = prev.at(-1)!;
-    const b = next.at(-1)!;
-    if (a.entryId !== b.entryId) return true;
-    return JSON.stringify(a.data) !== JSON.stringify(b.data);
+  async #syncTranscript(
+    session: ActiveDesktopSession,
+    options?: { holdPendingTools?: boolean | undefined },
+  ): Promise<void> {
+    if (!session.nativeId || session.closing) return;
+    if (session.syncingTranscriptPromise) {
+      session.resyncRequested = true;
+      if (options?.holdPendingTools === false) session.resyncFlushPending = true;
+      await session.syncingTranscriptPromise;
+      return;
+    }
+    let nextHold = options?.holdPendingTools;
+    const run = (async () => {
+      try {
+        do {
+          session.resyncRequested = false;
+          const flushPending = session.resyncFlushPending;
+          session.resyncFlushPending = false;
+          const holdPendingTools = flushPending ? false : (nextHold ?? session.turnActive);
+          nextHold = undefined;
+          const projected = await readAndProjectAgyDesktopTranscript({
+            antigravityDataDir: this.#paths.antigravityDataDir,
+            nativeId: session.nativeId!,
+            sessionId: session.publicId,
+            hostId: this.#hostId,
+            toolContentReadable: Boolean(this.#toolStore),
+            holdPendingTools,
+            explicitTranscriptPath: session.transcriptPath,
+            reconcileUserMessage: (stepIndex, cleanText) => {
+              const already = session.matchedSteps.get(stepIndex);
+              if (already) return already;
+              const norm = normalizeUserMatchText(cleanText);
+              const candidate = session.optimisticSends.find(
+                item => item.matchedStepIndex === undefined && item.normalizedText === norm,
+              );
+              if (!candidate) return undefined;
+              candidate.matchedStepIndex = stepIndex;
+              const binding = {
+                messageId: candidate.messageId,
+                ...(candidate.clientMessageId ? { clientMessageId: candidate.clientMessageId } : {}),
+              };
+              session.matchedSteps.set(stepIndex, binding);
+              return binding;
+            },
+          });
+
+          if (this.#active.get(session.publicId) !== session || session.closing) return;
+
+          let metadataChanged = false;
+          if (projected.model) {
+            const resolvedModel = this.#resolveModelInfo(projected.model);
+            if (resolvedModel.id !== session.model?.id || resolvedModel.name !== session.model?.name) {
+              session.model = resolvedModel;
+              metadataChanged = true;
+            }
+          }
+          if (
+            projected.contextUsage &&
+            (projected.contextUsage.tokens !== session.contextUsage?.tokens ||
+              projected.contextUsage.contextWindow !== session.contextUsage?.contextWindow)
+          ) {
+            session.contextUsage = projected.contextUsage;
+            metadataChanged = true;
+          }
+          if (!session.row.name && projected.title) {
+            session.row.name = projected.title;
+            metadataChanged = true;
+          }
+
+          const merged = this.#mergeCanonicalEntries(session.entries, projected.entries);
+          const nextLeaf = merged.entries.at(-1)?.entryId ?? null;
+          const nextLiveMap = new Map<string, string>();
+          const toUpsert: ChatMessage[] = [];
+          for (const msg of projected.liveMessages) {
+            const sig = JSON.stringify(msg);
+            nextLiveMap.set(msg.messageId, sig);
+            if (session.liveTranscriptMessages.get(msg.messageId) !== sig) {
+              toUpsert.push(msg);
+            }
+          }
+          const toDiscard: string[] = [];
+          for (const prevId of session.liveTranscriptMessages.keys()) {
+            if (!nextLiveMap.has(prevId)) toDiscard.push(prevId);
+          }
+          const liveChanged = toUpsert.length > 0 || toDiscard.length > 0;
+
+          session.tools = projected.tools;
+          if (merged.changed || liveChanged) {
+            if (merged.changed) {
+              session.sourceRevision++;
+              session.entries = merged.entries;
+              session.row.messageCount = merged.entries.length;
+              session.row.modifiedAt = Date.now();
+              metadataChanged = true;
+            }
+            session.liveTranscriptMessages = nextLiveMap;
+            session.source.transaction(() => {
+              if (merged.changed) {
+                for (const opt of session.optimisticSends) {
+                  if (opt.matchedStepIndex !== undefined) {
+                    session.source.discardLiveMessage(opt.messageId);
+                  }
+                }
+                session.source.reconcile(session.entries, nextLeaf);
+              }
+              for (const id of toDiscard) {
+                session.source.discardLiveMessage(id);
+              }
+              for (const msg of toUpsert) {
+                session.source.upsertMessage({ message: msg, finished: false, contentComplete: true });
+              }
+              session.source.setAvailability(true, true);
+            });
+          } else if (session.entries.length === 0 && session.liveTranscriptMessages.size === 0) {
+            session.source.transaction(() => {
+              session.source.reconcile([], null);
+              session.source.setAvailability(true, true);
+            });
+          }
+
+          if (metadataChanged) {
+            this.#publishMetadata(session);
+          }
+        } while (session.resyncRequested);
+      } finally {
+        session.syncingTranscriptPromise = undefined;
+        session.syncingTranscript = false;
+      }
+    })();
+    session.syncingTranscript = true;
+    session.syncingTranscriptPromise = run;
+    await run;
+  }
+
+  /**
+   * Preserves existing immutable entry object references across polls (ADR-0035 §2)
+   * so `RecoverableSessionSource.reconcile` skips O(N) fingerprinting on unchanged
+   * prefixes while still detecting edits anywhere in the entry list.
+   */
+  #mergeCanonicalEntries(
+    prev: readonly RemoteSessionEntry[],
+    next: readonly RemoteSessionEntry[],
+  ): { entries: RemoteSessionEntry[]; changed: boolean } {
+    let changed = prev.length !== next.length;
+    const merged: RemoteSessionEntry[] = new Array(next.length);
+    for (let i = 0; i < next.length; i++) {
+      const incoming = next[i]!;
+      const existing = prev[i];
+      if (
+        existing !== undefined &&
+        existing.entryId === incoming.entryId &&
+        existing.parentId === incoming.parentId &&
+        existing.type === incoming.type &&
+        existing.timestamp === incoming.timestamp &&
+        JSON.stringify(existing.data) === JSON.stringify(incoming.data)
+      ) {
+        merged[i] = existing;
+      } else {
+        merged[i] = incoming;
+        changed = true;
+      }
+    }
+    return { entries: changed ? merged : (prev as RemoteSessionEntry[]), changed };
   }
 
   async #readToolContent(owner: string, input: ToolContentReadRequest, signal?: AbortSignal): Promise<ToolContentPage> {

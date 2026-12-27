@@ -18,6 +18,10 @@ import { GEMINI_WEB_EXTENSION_VERSION, materializeGeminiWebExtension } from "./g
 import { GeminiWebRuntime } from "./gemini-web-runtime.js";
 import { GeminiWebSessionStore } from "./gemini-web-store.js";
 import { defaultComputerMcpHandle, GEMINI_WEB_MCP_SETTING, GEMINI_WEB_MODE_SETTING } from "./gemini-web-types.js";
+import { AgentConversationState } from "./agent-conversation-state.js";
+import { AgentStateRegistry, type StateScope } from "./agent-state-registry.js";
+import { AgentToolInventory } from "./agent-tool-inventory.js";
+import { ToolInventoryIngestion } from "./tool-inventory-ingestion.js";
 
 const directories: string[] = [];
 const runtimes: GeminiWebRuntime[] = [];
@@ -105,13 +109,24 @@ async function finishTask(baseUrl: string, token: string, taskId: string, text: 
   });
   expect(result.status).toBe(200);
 }
-async function makeRuntime(stateDir: string, options: { autoLaunchChrome?: boolean; extensionWaitTimeoutMs?: number; hostName?: string } = {}) {
+async function makeRuntime(
+  stateDir: string,
+  options: {
+    autoLaunchChrome?: boolean;
+    extensionWaitTimeoutMs?: number;
+    hostName?: string;
+    passiveWatchdogMs?: number;
+    mcpPostToolGraceMs?: number;
+  } = {},
+) {
   const runtime = new GeminiWebRuntime({
     stateDir,
     hostId: "gemini-web-test-host",
     getHostName: () => options.hostName ?? "DEV-BOX",
     autoLaunchChrome: options.autoLaunchChrome ?? false,
     extensionWaitTimeoutMs: options.extensionWaitTimeoutMs ?? 0,
+    ...(options.passiveWatchdogMs !== undefined ? { passiveWatchdogMs: options.passiveWatchdogMs } : {}),
+    ...(options.mcpPostToolGraceMs !== undefined ? { mcpPostToolGraceMs: options.mcpPostToolGraceMs } : {}),
     launchChromeTab: async () => undefined,
   });
   runtimes.push(runtime);
@@ -197,7 +212,8 @@ describe("Gemini Web extension materialization", () => {
     expect(content).toContain("document.execCommand(\"insertText\"");
     expect(content).toContain("beforeResponses");
     expect(content).toContain("await sleep(250)");
-    expect(content).toContain("stable >= 3");
+    expect(content).toContain("stable >= requiredStableTicks");
+    expect(content).toContain("awaiting_mcp_confirmation");
     expect(content).toContain("PASSIVE_TURN");
     expect(content).toContain("isAgentRoute");
     expect(content).toContain("attachMcpMentions");
@@ -238,7 +254,7 @@ describe("Gemini Web loopback bridge", () => {
   it("polls, streams progress, serves only staged references, stores artifacts, and finalizes a task", async () => {
     const stateDir = await temporaryDirectory();
     const progress: string[] = [];
-    const bridge = new GeminiWebBridge({ stateDir, onProgress: event => progress.push(event.responseText) });
+    const bridge = new GeminiWebBridge({ stateDir, onProgress: event => { progress.push(event.responseText); } });
     bridges.push(bridge);
     await bridge.start();
     const handle = bridge.createTask({
@@ -3761,6 +3777,726 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     expect(api.reconcileSidebarDeletions([{ chatId: "brand_new_chat" }, { chatId: "chat_top_pinned" }], 0)).toEqual([]);
     expect(api.reconcileSidebarDeletions([{ chatId: "brand_new_chat" }, { chatId: "chat_top_pinned" }], 0)).toEqual([]);
     expect(deletedReports).toHaveLength(2);
+
+    api.dispose();
+  });
+
+  it("prevents live wire truncation after 10+ MCP tool calls, renews passiveWatchdog across MCP & detached turns, defers mid-turn pre-tool completion, and handles chat-mode MCP confirmation cards without disconnecting", async () => {
+    const stateDir = await temporaryDirectory();
+    const { mkdir: fsMkdir } = await import("node:fs/promises");
+    const workspace = join(stateDir, "multi-tool-ws");
+    const externalDir = join(stateDir, "outside-ws");
+    await fsMkdir(workspace, { recursive: true });
+    await fsMkdir(externalDir, { recursive: true });
+
+    const { runtime, config } = await makeRuntime(stateDir, {
+      hostName: "Orbis · Workstation",
+      passiveWatchdogMs: 260,
+      mcpPostToolGraceMs: 240,
+    });
+    const registry = new AgentStateRegistry();
+    const convModel = new AgentConversationState(registry);
+    const toolInventory = new AgentToolInventory(registry);
+    const toolIngestion = new ToolInventoryIngestion(toolInventory);
+    const conversationRejections: string[] = [];
+    const events: Array<{ runtimeId: string; event: RuntimeEvent }> = [];
+    runtime.onOffline = meta => {
+      toolInventory.closeRuntime(meta.runtimeId);
+      toolIngestion.release(meta.runtimeId);
+      convModel.offline({ kind: "agent", key: { hostId: "gemini-web-test-host", agentKind: "geminiWeb", sessionId: meta.sessionId } });
+    };
+    runtime.setEventSink((event, rid) => {
+      events.push({ runtimeId: rid, event });
+      const agent = { hostId: "gemini-web-test-host", agentKind: "geminiWeb" as const, sessionId: rid };
+      const scope: StateScope = { kind: "agent", key: agent };
+      if (event.type === "session.tools.produced") {
+        expect(toolIngestion.accept(rid, agent, event)).toBe(true);
+      } else if (event.type === "session.patch" || event.type === "session.snapshot") {
+        convModel.accept(
+          scope,
+          event,
+          (ready, verifiedBaseline) =>
+            ready && event.source && event.live?.toolInventory
+              ? toolIngestion.prepare(rid, agent, event.source, event.live.toolInventory, verifiedBaseline)
+              : undefined,
+          reason => conversationRejections.push(`${event.type}:${reason}`),
+        );
+      }
+    });
+    await markExtensionOnline(config.serverUrl, config.token);
+
+    const act = await runtime.activate({ type: "new", cwd: workspace });
+    const runtimeId = act.sessionId!;
+    const webUrl = "https://gemini.google.com/app/5e25443c621ce2fe";
+    expect(runtime.dispatchCommand(runtimeId, "cmd-initial-sync", {
+      type: "session.sync",
+      sessionId: runtimeId,
+      syncId: "initial-sync",
+      range: "preview",
+    })).toBe("handled");
+    await eventually(() => events.find(e => e.event.type === "command.result" && e.event.commandId === "cmd-initial-sync" && e.event.status === "success"));
+
+    // Switch session to chat mode to match the live bug setup
+    expect(runtime.dispatchCommand(runtimeId, "cmd-mode-chat", {
+      type: "slash.execute",
+      name: "mode",
+      args: "chat",
+    })).toBe("handled");
+    await eventually(() => events.find(e => e.event.type === "command.result" && e.event.commandId === "cmd-mode-chat" && e.event.status === "success"));
+
+    // 1. Start passive turn & execute 12 MCP tools (each ~1.4 KB summary) + stream a 1,450-byte live assistant reply + 5,200-byte thinking block.
+    // Previously, finished tools accumulated inline in session.patch.live.tools (>8 KiB WIRE_LIVE_LIMIT_BYTES), chopping a 1,301-byte reply down to 512 bytes ("…（已截断，原始 1301 字节）"), and passiveWatchdog fired at 45s ("网页端生成已停止或中断").
+    const initProgress = await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: webUrl,
+      userText: "最新那个orbis stage的分支 APK和覆盖安装一下host",
+      thinkingText: "先检查分支与构建产物",
+      responseText: "收到，我现在按以下顺序执行：",
+      phase: "progress",
+      turnKey: "web-turn-bugfix-1",
+      liveObserved: true,
+      cwd: workspace,
+      mode: "chat",
+    });
+    expect(initProgress.status).toBe(200);
+    expect(initProgress.data).toMatchObject({ ok: true, mode: "chat" });
+
+    // Run 12 MCP tool calls spaced across 360ms (> passiveWatchdogMs = 260ms) WITHOUT any web progress ticks in between,
+    // including an out-of-workspace path (externalDir) that exercises sole-running local-MCP watchdog renewal!
+    for (let i = 0; i < 12; i++) {
+      const targetPath = i === 11 ? externalDir : join(workspace, `file-${i}.ts`);
+      const callId = `mcp-live-${i}`;
+      const t0 = Date.now();
+      runtime.recordGeminiMcpToolCall({
+        callId,
+        toolName: i % 2 === 0 ? "read_file" : "search_files",
+        args: { path: targetPath, query: "long_identifier_for_summary_padding_".repeat(4) },
+        phase: "start",
+        startedAt: t0,
+      });
+      if (i === 0) {
+        await eventually(() =>
+          toolInventory.reference({ hostId: "gemini-web-test-host", agentKind: "geminiWeb", sessionId: runtimeId })?.totalCount === 1 ? true : undefined,
+        );
+        expect(runtime.dispatchCommand(runtimeId, "cmd-sync-while-tool-running", {
+          type: "session.sync",
+          sessionId: runtimeId,
+          syncId: "sync-while-tool-running",
+          range: "preview",
+        })).toBe("handled");
+      }
+      await new Promise(resolve => setTimeout(resolve, 18));
+      runtime.recordGeminiMcpToolCall({
+        callId,
+        toolName: i % 2 === 0 ? "read_file" : "search_files",
+        args: { path: targetPath, query: "long_identifier_for_summary_padding_".repeat(4) },
+        phase: "finish",
+        startedAt: t0,
+        completedAt: Date.now(),
+        ok: true,
+        preview: ("Matched result line for tool " + i + ": ").repeat(8),
+        fullText: ("Full output for tool " + i + "\n").repeat(20),
+      });
+      await new Promise(resolve => setTimeout(resolve, 16));
+    }
+
+    // Total elapsed > 400ms (> passiveWatchdogMs 260ms), yet turn MUST still be running (not cancelled with "网页端生成已停止或中断")!
+    expect(runtime.directoryEntries().find(e => e.runtimeId === runtimeId)?.status).toBe("running");
+
+    // 2. Premature passive completion with unchanged pre-tool text ("收到，我现在按以下顺序执行：") right after tool finish MUST be deferred!
+    const prematureComplete = await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: webUrl,
+      userText: "最新那个orbis stage的分支 APK和覆盖安装一下host",
+      thinkingText: "先检查分支与构建产物",
+      responseText: "收到，我现在按以下顺序执行：",
+      phase: "completed",
+      turnKey: "web-turn-bugfix-1",
+      liveObserved: true,
+      cwd: workspace,
+      mode: "chat",
+    });
+    expect(prematureComplete.status).toBe(200);
+    expect(prematureComplete.data).toMatchObject({ ok: true, deferCompletion: true, mcpBusy: true });
+    expect(runtime.directoryEntries().find(e => e.runtimeId === runtimeId)?.status).toBe("running");
+
+    // 3. Now stream a 1,500-byte visible Chinese reply + 6,200-byte thinking block during live progress after 12 finished tools!
+    // The published session.patch.live visible text MUST NOT contain "已截断" (and live.tools must be empty because tools use toolInventory + evict on finish).
+    const fullVisibleReply = [
+      "收到，我现在按以下顺序执行：",
+      "- 备份当前 `/Applications/OrbisHost.app` 到 `/Applications/OrbisHost.app.bak-20261226-pre-stage`。",
+      "- 用 `stage-core` 的 `scripts/package-host-runtime.mjs` 打包新的 runtime 到临时目录确认成功，再原子替换，避免中途失败损坏现有安装。",
+      "- 校验所有 `@orbis/*` 工作区包与 ESM 入口均正常导入。",
+      "- 退出旧的 `Orbis Host` 进程并使用开发者证书签名后重新启动 `/Applications/OrbisHost.app`，最后核对 Relay 与 Gemini Web 扩展在线状态。",
+      "- 补充完整校验明细：" + "步骤验证通过，所有模块字节与签名全部匹配。".repeat(16),
+    ].join("\n");
+    expect(Buffer.byteLength(fullVisibleReply, "utf8")).toBeGreaterThan(1350);
+    const largeThinking = "深度推理链条：逐层核对会话同步预算与工具投影契约。\n".repeat(90);
+    expect(Buffer.byteLength(largeThinking, "utf8")).toBeGreaterThan(5500);
+
+    events.length = 0;
+    const richProgress = await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: webUrl,
+      userText: "最新那个orbis stage的分支 APK和覆盖安装一下host",
+      thinkingText: largeThinking,
+      responseText: fullVisibleReply,
+      phase: "progress",
+      turnKey: "web-turn-bugfix-1",
+      liveObserved: true,
+      cwd: workspace,
+      mode: "chat",
+    });
+    expect(richProgress.status).toBe(200);
+
+    const livePatchEvt = await eventually(() =>
+      events.find(e =>
+        e.runtimeId === runtimeId &&
+        e.event.type === "session.patch" &&
+        e.event.live.messages.some(m => m.message.content.some(c => c.type === "text" && c.text.includes("退出旧的"))),
+      ),
+    );
+    if (livePatchEvt.event.type !== "session.patch") throw new Error("expected session.patch");
+    expect(livePatchEvt.event.live.tools).toEqual([]);
+    const liveMessage = livePatchEvt.event.live.messages[0]?.message;
+    const liveTextBlock = liveMessage?.content.find(c => c.type === "text");
+    expect(liveTextBlock).toBeDefined();
+    if (liveTextBlock?.type === "text") {
+      expect(liveTextBlock.text).toBe(fullVisibleReply);
+      expect(liveTextBlock.text).not.toContain("已截断");
+      expect(liveTextBlock.truncated).toBeUndefined();
+    }
+    // Critical for iOS (`truncatedNonProseMessages`): NO block in live.messages (including `thinking`) may carry `truncated: true`,
+    // otherwise iOS renders a false "内容已截断" + "查看完整内容" banner under an untruncated prose reply!
+    for (const block of liveMessage?.content ?? []) {
+      expect("truncated" in block ? block.truncated : undefined).toBeUndefined();
+      if ("text" in block && typeof block.text === "string") {
+        expect(block.text).not.toContain("已截断");
+      }
+    }
+    // And if a client ever requests `readSessionEntry` on the live `gemini-live:<uuid>` message ID while streaming,
+    // it returns the complete untruncated thinking + prose blocks rather than `undefined` (`entry_not_found`).
+    expect(liveMessage?.messageId).toMatch(/^gemini-live:/);
+    const liveEntryRead = await runtime.readSessionEntry(runtimeId, runtimeId, liveMessage!.messageId);
+    expect(liveEntryRead?.entryId).toBe(liveMessage!.messageId);
+    expect(liveEntryRead?.data).toMatchObject({
+      message: {
+        messageId: liveMessage!.messageId,
+        role: "assistant",
+        content: [
+          { type: "thinking", text: largeThinking },
+          { type: "text", text: fullVisibleReply },
+        ],
+      },
+    });
+
+    // Also verify detached view passive progress renews passiveWatchdog without expiring
+    expect(runtime.dispatchCommand(runtimeId, "cmd-close-passive", { type: "slash.execute", name: "quit", args: "" })).toBe("handled");
+    expect(runtime.ownsRuntime(runtimeId)).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: webUrl,
+      userText: "最新那个orbis stage的分支 APK和覆盖安装一下host",
+      thinkingText: largeThinking,
+      responseText: fullVisibleReply,
+      phase: "progress",
+      turnKey: "web-turn-bugfix-1",
+      liveObserved: true,
+      cwd: workspace,
+      mode: "chat",
+    });
+    await new Promise(resolve => setTimeout(resolve, 160));
+
+    // Re-attach and complete the turn with updated post-tool responseText -> full text + full thinking persisted cleanly!
+    await runtime.activate({ type: "resume", sessionId: runtimeId });
+    expect(runtime.dispatchCommand(runtimeId, "cmd-resume-sync", {
+      type: "session.sync",
+      sessionId: runtimeId,
+      syncId: "resume-sync",
+      range: "preview",
+    })).toBe("handled");
+    const finalComplete = await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: webUrl,
+      userText: "最新那个orbis stage的分支 APK和覆盖安装一下host",
+      thinkingText: largeThinking,
+      responseText: fullVisibleReply,
+      phase: "completed",
+      turnKey: "web-turn-bugfix-1",
+      liveObserved: true,
+      cwd: workspace,
+      mode: "chat",
+    });
+    expect(finalComplete.status).toBe(200);
+    expect((finalComplete.data as { deferCompletion?: boolean }).deferCompletion).toBeUndefined();
+    expect(runtime.directoryEntries().find(e => e.runtimeId === runtimeId)?.status).toBe("idle");
+    expect(conversationRejections).toEqual([]);
+    toolInventory.dispose();
+
+    const tr = await runtime.readTranscript({ sessionId: runtimeId, cwd: workspace }, 10);
+    expect(tr?.messages).toEqual([
+      { role: "user", text: "最新那个orbis stage的分支 APK和覆盖安装一下host" },
+      { role: "assistant", text: fullVisibleReply },
+    ]);
+    // Verify out-of-workspace tool #11 renewed watchdog without polluting session entries on disk
+    const persisted = JSON.parse(await readFile(join(stateDir, "gemini-web", "sessions", `${runtimeId.slice("gemini-web:".length)}.json`), "utf8")) as {
+      entries: Array<{ data: { message?: { role?: string; toolCallId?: string } } }>;
+    };
+    const persistedToolIds = persisted.entries.map(e => e.data.message?.toolCallId).filter(Boolean);
+    expect(persistedToolIds).toHaveLength(11);
+    expect(persistedToolIds).not.toContain("mcp-live-11");
+
+    // 4. Verify content.js DOM behavior:
+    //    - chat-mode confirmation card does NOT get scraped by reconcileMissedBoundTailTurnIfNeeded or settled prematurely by observePassive
+    //    - 10s keepalive heartbeat fires while awaiting confirmation
+    //    - synthetic <user-query>允许</user-query> preserves original userText and never emits standalone confirmation card as assistant message
+    //    - deferCompletion: true from Host keeps activeTurnKey alive until post-tool response arrives
+    const extDir = await materializeGeminiWebExtension(stateDir, { serverUrl: config.serverUrl, token: config.token });
+    const contentJs = await readFile(join(extDir, "content.js"), "utf8");
+
+    class CardNode {
+      nodeType: number;
+      tagName: string;
+      attrs: Record<string, string>;
+      nodeValue: string | null;
+      childNodes: CardNode[] = [];
+      parentElement: CardNode | null = null;
+      style: Record<string, string> = {};
+      disabled = false;
+      clicked = 0;
+      constructor(type: number, tag = "div", attrs: Record<string, string> = {}, val: string | null = null) {
+        this.nodeType = type;
+        this.tagName = tag.toUpperCase();
+        this.attrs = { ...attrs };
+        this.nodeValue = val;
+      }
+      get isConnected(): boolean { return true; }
+      get id(): string { return this.attrs.id ?? ""; }
+      get className(): string { return this.attrs.class ?? ""; }
+      get classList() {
+        return { contains: (c: string) => (this.attrs.class ?? "").split(/\s+/).filter(Boolean).includes(c) };
+      }
+      get children(): CardNode[] { return this.childNodes.filter(c => c.nodeType === 1); }
+      get innerText(): string { return this.nodeType === 3 ? (this.nodeValue ?? "") : this.childNodes.map(c => c.innerText).join(""); }
+      get textContent(): string { return this.innerText; }
+      appendChild(c: CardNode): CardNode { c.parentElement = this; this.childNodes.push(c); return c; }
+      append(...nodes: CardNode[]): void { for (const n of nodes) this.appendChild(n); }
+      removeChild(c: CardNode): CardNode {
+        const idx = this.childNodes.indexOf(c);
+        if (idx >= 0) { this.childNodes.splice(idx, 1); c.parentElement = null; }
+        return c;
+      }
+      remove(): void {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.childNodes.indexOf(this);
+        if (idx >= 0) this.parentElement.childNodes.splice(idx, 1);
+      }
+      cloneNode(deep = false): CardNode {
+        const cp = new CardNode(this.nodeType, this.tagName, this.attrs, this.nodeValue);
+        cp.style = { ...this.style };
+        if (deep) for (const ch of this.childNodes) cp.appendChild(ch.cloneNode(true));
+        return cp;
+      }
+      contains(other: CardNode | null): boolean {
+        let cur = other;
+        while (cur) { if (cur === this) return true; cur = cur.parentElement; }
+        return false;
+      }
+      click(): void { this.clicked += 1; }
+      dispatchEvent(): boolean { return true; }
+      scrollIntoView(): void {}
+      getAttribute(k: string): string | null { return this.attrs[k] ?? null; }
+      hasAttribute(k: string): boolean { return k in this.attrs; }
+      setAttribute(k: string, v: string): void { this.attrs[k] = v; }
+      getBoundingClientRect() {
+        return this.style.display === "none"
+          ? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }
+          : { left: 40, top: 120, right: 820, bottom: 280, width: 780, height: 160 };
+      }
+      matchesSingle(s: string): boolean {
+        if (this.nodeType !== 1) return false;
+        let rem = s.trim();
+        const attrRe = /\[\s*([a-zA-Z0-9_-]+)(?:(\*=|=)"([^"]*)")?(?:\s+i)?\s*\]/g;
+        let m: RegExpExecArray | null;
+        while ((m = attrRe.exec(rem)) !== null) {
+          const val = this.attrs[m[1]!] ?? "";
+          if (!(m[1]! in this.attrs)) return false;
+          if (m[2] === "=" && val.toLowerCase() !== (m[3] ?? "").toLowerCase()) return false;
+          if (m[2] === "*=" && !val.toLowerCase().includes((m[3] ?? "").toLowerCase())) return false;
+        }
+        rem = rem.replace(attrRe, "");
+        const idM = /#([a-zA-Z0-9_-]+)/.exec(rem);
+        if (idM && this.id !== idM[1]) return false;
+        rem = rem.replace(/#[a-zA-Z0-9_-]+/g, "");
+        const clsList = (this.attrs.class ?? "").split(/\s+/).filter(Boolean);
+        for (const c of Array.from(rem.matchAll(/\.([a-zA-Z0-9_-]+)/g)).map(x => x[1]!)) {
+          if (!clsList.includes(c)) return false;
+        }
+        rem = rem.replace(/\.[a-zA-Z0-9_-]+/g, "").trim();
+        return !rem || rem === "*" || this.tagName === rem.toUpperCase();
+      }
+      matches(group: string): boolean {
+        for (const raw of group.split(",")) {
+          const parts = raw.trim().match(/(?:[^\s[\]]+|\[[^\]]*\])+/g) ?? [];
+          if (!parts.length || !this.matchesSingle(parts.at(-1)!)) continue;
+          let anc = this.parentElement;
+          let ok = true;
+          for (let i = parts.length - 2; i >= 0; i--) {
+            while (anc && !anc.matchesSingle(parts[i]!)) anc = anc.parentElement;
+            if (!anc) { ok = false; break; }
+            anc = anc.parentElement;
+          }
+          if (ok) return true;
+        }
+        return false;
+      }
+      closest(g: string): CardNode | null {
+        let cur: CardNode | null = this;
+        while (cur) { if (cur.nodeType === 1 && cur.matches(g)) return cur; cur = cur.parentElement; }
+        return null;
+      }
+      querySelectorAll(g: string): CardNode[] {
+        const out: CardNode[] = [];
+        const walk = (n: CardNode) => { for (const c of n.children) { if (c.matches(g)) out.push(c); walk(c); } };
+        walk(this);
+        return out;
+      }
+      querySelector(g: string): CardNode | null { return this.querySelectorAll(g)[0] ?? null; }
+      attachShadow() { return new CardNode(1, "shadow-root"); }
+    }
+
+    const mkUser = (txt: string) => {
+      const uq = new CardNode(1, "user-query");
+      const qt = new CardNode(1, "div", { class: "query-text" });
+      qt.appendChild(new CardNode(3, "", {}, txt));
+      uq.appendChild(qt);
+      return uq;
+    };
+    const mkResp = (mdTxt: string, withConfirmButtons = false) => {
+      const mr = new CardNode(1, "model-response");
+      const mc = new CardNode(1, "message-content");
+      const md = new CardNode(1, "div", { class: "markdown markdown-main-panel" });
+      for (const line of mdTxt.split("\n").filter(Boolean)) {
+        const p = new CardNode(1, "p");
+        p.appendChild(new CardNode(3, "", {}, line));
+        md.appendChild(p);
+      }
+      mc.appendChild(md);
+      mr.appendChild(mc);
+      let allowBtn: CardNode | null = null;
+      let denyBtn: CardNode | null = null;
+      if (withConfirmButtons) {
+        const card = new CardNode(1, "div", { class: "mcp-confirm-card" });
+        denyBtn = new CardNode(1, "button");
+        denyBtn.appendChild(new CardNode(3, "", {}, "取消"));
+        allowBtn = new CardNode(1, "button");
+        allowBtn.appendChild(new CardNode(3, "", {}, "允许"));
+        card.append(denyBtn, allowBtn);
+        mr.appendChild(card);
+      }
+      return { mr, allowBtn, denyBtn };
+    };
+
+    const cardMarkdown = "### Orbis Workstation\n\nLet Gemini use \"List Local Directory\" from Orbis Workstation\n\nTool: List Local Directory\n\n- path: /Volumes/WD1TB/Orbis/orbis";
+    const main = new CardNode(1, "main");
+    const uPrev = mkUser("上一轮");
+    const rPrev = mkResp("上一轮完成");
+    const uReal = mkUser("查看分支状态");
+    const rCard = mkResp(cardMarkdown, true);
+    main.append(uPrev, rPrev.mr, uReal, rCard.mr);
+    const body = new CardNode(1, "body");
+    body.appendChild(main);
+    const html = new CardNode(1, "html");
+    html.append(new CardNode(1, "head"), body);
+
+    let fakeNow = 1_800_000_000_000;
+    const MockDate = Object.assign(
+      function () { return new Date(fakeNow); },
+      { now: () => fakeNow },
+    );
+    const passiveSent: Array<Record<string, unknown>> = [];
+    let hostMode: "chat" | "task" = "chat";
+    let shouldDeferNextCompletion = true;
+
+    const win: Record<string, unknown> = { innerWidth: 1440, innerHeight: 900, getSelection: () => null };
+    const parsedUrl = new URL(webUrl);
+    runInNewContext(contentJs, {
+      window: win,
+      Date: MockDate,
+      URL,
+      MouseEvent: class {},
+      PointerEvent: class {},
+      KeyboardEvent: class {},
+      document: {
+        documentElement: html,
+        head: html.children[0]!,
+        body,
+        activeElement: body,
+        querySelector: (s: string) => html.querySelector(s),
+        querySelectorAll: (s: string) => html.querySelectorAll(s),
+        createElement: (t: string) => new CardNode(1, t),
+        createElementNS: (_ns: string, t: string) => new CardNode(1, t),
+        createTextNode: (t: string) => new CardNode(3, "", {}, t),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => true,
+      },
+      location: { href: webUrl, origin: parsedUrl.origin, pathname: parsedUrl.pathname, hostname: parsedUrl.hostname },
+      Node: { TEXT_NODE: 3, ELEMENT_NODE: 1, DOCUMENT_POSITION_FOLLOWING: 4 },
+      NodeFilter: { SHOW_TEXT: 4 },
+      getComputedStyle: (n: CardNode) => ({
+        display: n.style.display || "block",
+        visibility: "visible",
+        opacity: "1",
+        overflowY: "visible",
+        fontFamily: "sans-serif",
+        color: "rgb(0,0,0)",
+        backgroundColor: "rgb(255,255,255)",
+      }),
+      localStorage: { getItem: () => null, setItem: () => {} },
+      chrome: {
+        runtime: {
+          getManifest: () => ({ version: GEMINI_WEB_EXTENSION_VERSION }),
+          onMessage: { addListener: () => {}, removeListener: () => {} },
+          sendMessage: async (msg: Record<string, unknown>) => {
+            if (msg.type === "GET_ORBIS_CONTEXT") {
+              return {
+                ok: true,
+                context: {
+                  boundSessionId: runtimeId,
+                  cwd: workspace,
+                  mode: hostMode,
+                  model: "helium",
+                  lastUserText: "上一轮",
+                  lastAssistantText: "上一轮完成",
+                  resolvedMcps: ["Orbis Workstation"],
+                  availableMcps: ["Orbis Workstation"],
+                },
+              };
+            }
+            if (msg.type === "PASSIVE_TURN") {
+              const turn = msg.turn as Record<string, unknown>;
+              passiveSent.push(turn);
+              if (turn.phase === "completed" && shouldDeferNextCompletion) {
+                shouldDeferNextCompletion = false;
+                return { ok: true, deferCompletion: true, mcpBusy: true, mode: hostMode };
+              }
+              return { ok: true, mcpBusy: false, mode: hostMode };
+            }
+            return { ok: true };
+          },
+        },
+      },
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+    });
+
+    const api = win.__orbisGeminiWebBridge as { observePassive: () => void; dispose: () => void };
+    await new Promise(resolve => setTimeout(resolve, 35));
+    // Reconcile on mount MUST NOT scrape the unclicked MCP confirmation card as a completed turn!
+    expect(passiveSent.filter(t => t.phase === "completed")).toHaveLength(0);
+
+    // observePassive in chat mode enters progress (does NOT auto-click in chat mode and does NOT complete)
+    api.observePassive();
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(rCard.allowBtn!.clicked).toBe(0);
+    expect(passiveSent).toHaveLength(1);
+    expect(passiveSent[0]).toMatchObject({
+      phase: "progress",
+      userText: "查看分支状态",
+    });
+
+    // Advance 10.5s while still sitting on confirmation card -> emits 10s keepalive progress heartbeat!
+    fakeNow += 10_500;
+    hostMode = "task"; // User toggles mode to task in App!
+    api.observePassive();
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(passiveSent).toHaveLength(2);
+    expect(passiveSent[1]).toMatchObject({ phase: "progress", userText: "查看分支状态" });
+
+    // Next tick sees updated barState.context.mode === "task" and auto-clicks "允许"!
+    fakeNow += 400;
+    api.observePassive();
+    expect(rCard.allowBtn!.clicked).toBe(1);
+
+    // Simulate Gemini Web inserting synthetic <user-query>允许</user-query> + pre-tool responseText
+    rCard.allowBtn!.disabled = true;
+    rCard.denyBtn!.disabled = true;
+    const uSyntheticAllow = mkUser("允许");
+    const rPost = mkResp("先查看工作树分支…");
+    main.append(uSyntheticAllow, rPost.mr);
+
+    // Settle ticks over 1,600ms -> first completion attempt gets deferCompletion: true from Host, keeping turnKey open!
+    fakeNow += 4_200;
+    api.observePassive();
+    fakeNow += 1_700;
+    api.observePassive();
+    await new Promise(resolve => setTimeout(resolve, 25));
+    const firstCompletedAttempt = passiveSent.find(t => t.phase === "completed");
+    expect(firstCompletedAttempt).toMatchObject({
+      phase: "completed",
+      userText: "查看分支状态",
+      responseText: "先查看工作树分支…",
+    });
+
+    // Now post-tool full markdown arrives -> settles cleanly under the SAME turnKey and original userText ("查看分支状态", NOT "允许")!
+    const pFinal = new CardNode(1, "p");
+    pFinal.appendChild(new CardNode(3, "", {}, "所有分支与构建状态均已核实完成。"));
+    rPost.mr.querySelector(".markdown")!.appendChild(pFinal);
+
+    fakeNow += 400;
+    api.observePassive();
+    fakeNow += 1_700;
+    api.observePassive();
+    await new Promise(resolve => setTimeout(resolve, 25));
+
+    const completedTurns = passiveSent.filter(t => t.phase === "completed");
+    expect(completedTurns).toHaveLength(2);
+    expect(completedTurns[1]).toMatchObject({
+      phase: "completed",
+      turnKey: firstCompletedAttempt!.turnKey,
+      userText: "查看分支状态",
+      responseText: "先查看工作树分支…\n\n所有分支与构建状态均已核实完成。",
+    });
+
+    // 5. Verify chat-mode confirmation card decline ("取消"):
+    //    When buttons are disabled/dismissed without generating new text, observePassive sends phase: "cancelled"
+    //    after 6.5s and updates baselineUserNode so subsequent ticks do NOT re-open a phantom turn, and Host settles immediately to idle!
+    hostMode = "chat";
+    const uDecline = mkUser("修改敏感配置");
+    const rDeclineCard = mkResp(cardMarkdown, true);
+    main.append(uDecline, rDeclineCard.mr);
+    fakeNow += 1_000;
+    api.observePassive();
+    await new Promise(resolve => setTimeout(resolve, 25));
+    const declineProgress = passiveSent.at(-1)!;
+    expect(declineProgress).toMatchObject({ phase: "progress", userText: "修改敏感配置" });
+
+    // Mirror that passive progress to real Host runtime so Host enters running state
+    await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: webUrl,
+      userText: "修改敏感配置",
+      thinkingText: "",
+      responseText: cardMarkdown,
+      phase: "progress",
+      turnKey: String(declineProgress.turnKey),
+      liveObserved: true,
+      cwd: workspace,
+      mode: "chat",
+    });
+    expect(runtime.directoryEntries().find(e => e.runtimeId === runtimeId)?.status).toBe("running");
+
+    // User clicks "取消" on web page -> buttons become disabled, standalone confirmation card markdown remains
+    rDeclineCard.allowBtn!.disabled = true;
+    rDeclineCard.denyBtn!.disabled = true;
+    fakeNow += 500;
+    api.observePassive();
+    fakeNow += 6_800;
+    api.observePassive();
+    await new Promise(resolve => setTimeout(resolve, 25));
+    const cancelMsg = passiveSent.find(t => t.phase === "cancelled");
+    expect(cancelMsg).toMatchObject({
+      phase: "cancelled",
+      turnKey: declineProgress.turnKey,
+      userText: "修改敏感配置",
+      responseText: "",
+      cancelReason: "网页端已取消或未确认 MCP 工具调用",
+    });
+
+    // Forward phase: "cancelled" to real Host runtime -> Host settles immediately to idle without persisting raw confirmation card markdown!
+    const hostCancelRes = await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", cancelMsg!);
+    expect(hostCancelRes.status).toBe(200);
+    expect(runtime.directoryEntries().find(e => e.runtimeId === runtimeId)?.status).toBe("idle");
+    const trAfterDecline = await runtime.readTranscript({ sessionId: runtimeId, cwd: workspace }, 10);
+    expect(trAfterDecline?.messages.at(-1)?.text).toBe("网页端已取消或未确认 MCP 工具调用");
+    expect(trAfterDecline?.messages.at(-1)?.text).not.toContain("Let Gemini use");
+
+    // Subsequent observePassive ticks must NOT re-open a phantom turn on the declined DOM node!
+    const sentBeforeExtraTicks = passiveSent.length;
+    fakeNow += 1_000;
+    api.observePassive();
+    fakeNow += 7_000;
+    api.observePassive();
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(passiveSent).toHaveLength(sentBeforeExtraTicks);
+
+    // 6. Verify out-of-cwd fallback MCP tool call clears inFlightToolCalls even when a 2nd session starts concurrently mid-call!
+    const wsConcurrent2 = join(stateDir, "live-trunc-ws-2");
+    const act2 = await runtime.activate({ type: "new", cwd: wsConcurrent2 });
+    const runtimeId2 = act2.sessionId!;
+    const webUrl2 = "https://gemini.google.com/app/5e25443c621ce2ff";
+
+    // Start passive turn ONLY on session 1 first
+    await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: webUrl,
+      userText: "检查外部目录后汇总",
+      thinkingText: "",
+      responseText: "正在检查外部目录…",
+      phase: "progress",
+      turnKey: "web-concurrent-fallback-1",
+      liveObserved: true,
+      cwd: workspace,
+      mode: "task",
+    });
+    // Out-of-cwd tool starts while session 1 is the sole running session
+    runtime.recordGeminiMcpToolCall({
+      callId: "mcp-outside-concurrent",
+      toolName: "read_file",
+      args: { path: "/tmp/outside-both-workspaces.txt" },
+      phase: "start",
+      startedAt: Date.now(),
+    });
+    // Now session 2 starts running BEFORE mcp-outside-concurrent finishes!
+    await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: webUrl2,
+      userText: "并行任务二",
+      thinkingText: "",
+      responseText: "并行生成中…",
+      phase: "progress",
+      turnKey: "web-concurrent-fallback-2",
+      liveObserved: true,
+      cwd: wsConcurrent2,
+      mode: "task",
+    });
+    // Finish mcp-outside-concurrent while BOTH sessions are running -> #findInFlightToolOwner must pair & clear session 1!
+    runtime.recordGeminiMcpToolCall({
+      callId: "mcp-outside-concurrent",
+      toolName: "read_file",
+      args: { path: "/tmp/outside-both-workspaces.txt" },
+      phase: "finish",
+      startedAt: Date.now() - 25,
+      completedAt: Date.now(),
+      ok: true,
+      preview: "ok",
+      fullText: "ok",
+    });
+    // Complete session 1 with updated responseText -> must NOT be blocked by orphaned inFlightToolCalls!
+    const concComplete1 = await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: webUrl,
+      userText: "检查外部目录后汇总",
+      thinkingText: "",
+      responseText: "正在检查外部目录…\n\n外部目录检查完毕！",
+      phase: "completed",
+      turnKey: "web-concurrent-fallback-1",
+      liveObserved: true,
+      cwd: workspace,
+      mode: "task",
+    });
+    expect(concComplete1.status).toBe(200);
+    expect((concComplete1.data as { deferCompletion?: boolean }).deferCompletion).toBeUndefined();
+    expect(runtime.directoryEntries().find(e => e.runtimeId === runtimeId)?.status).toBe("idle");
+
+    // Cleanly settle session 2 as well
+    await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: webUrl2,
+      userText: "并行任务二",
+      thinkingText: "",
+      responseText: "并行任务二完成。",
+      phase: "completed",
+      turnKey: "web-concurrent-fallback-2",
+      liveObserved: true,
+      cwd: wsConcurrent2,
+      mode: "task",
+    });
+    expect(runtime.directoryEntries().find(e => e.runtimeId === runtimeId2)?.status).toBe("idle");
 
     api.dispose();
   });

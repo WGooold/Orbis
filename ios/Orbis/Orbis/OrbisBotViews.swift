@@ -223,6 +223,8 @@ private struct OrbisAnimatedBotAvatarImage: View {
 #endif
 
 struct OrbisBotCharacterAvatar: View {
+    @OrbisVisualActive private var visualActive
+    @Environment(\.scenePhase) private var phase
     let avatarId: String?
     var status: String = "idle"
     var size: CGFloat = 40
@@ -243,7 +245,7 @@ struct OrbisBotCharacterAvatar: View {
                 : status == "failed"
                     ? palette.error
                     : palette.faint
-        let shouldAnimate = animated && !reduceMotion && status != "offline"
+        let shouldAnimate = animated && visualActive && phase == .active && !reduceMotion && status != "offline"
         let avatarShape = RoundedRectangle(cornerRadius: size >= 44 ? 12 : 8, style: .continuous)
         let treatment = OrbisBotAvatarTreatment(dark: palette.dark, size: size, status: status, selected: selected)
         ZStack(alignment: .bottomTrailing) {
@@ -295,7 +297,6 @@ struct OrbisBotCharacterAvatar: View {
 struct OrbisBotStatusDot: View {
     let status: String
     let palette: OrbisPalette
-    @Environment(\.orbisReduceMotion) private var reduceMotion
 
     var body: some View {
         let color = status == "needs_you"
@@ -309,16 +310,8 @@ struct OrbisBotStatusDot: View {
             if status == "idle" || status == "offline" {
                 Circle().strokeBorder(palette.controlOutline, lineWidth: OrbisIconLegibility.statusStroke)
                     .frame(width: 8, height: 8)
-            } else if status == "running" && !reduceMotion {
-                Circle().fill(color).frame(width: 6, height: 6)
-                TimelineView(.animation) { timeline in
-                    let angle = (timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.2) / 1.2) * 360
-                    Circle()
-                        .trim(from: 0, to: 0.35)
-                        .stroke(color.opacity(0.65), style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
-                        .frame(width: 12, height: 12)
-                        .rotationEffect(.degrees(angle))
-                }
+            } else if status == "running" {
+                OrbisStatusDot(tone: color, working: true)
             } else {
                 Circle().fill(color).frame(width: 8, height: 8)
             }
@@ -4089,7 +4082,9 @@ struct OrbisBotSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.orbisReduceMotion) private var reduceMotion
+    @OrbisVisualActive private var visualActive
+    @Environment(\.scenePhase) private var phase
     @State private var allowDelegation = false
     @State private var savedAllowDelegation = false
     @State private var autoTidyUp = true
@@ -4615,8 +4610,9 @@ struct OrbisBotSettingsSheet: View {
                     OrbisHaptics.selectionChanged()
                     triggerDispatchPoolRefresh()
                 } label: {
-                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isRefreshingPool || reduceMotion)) { timeline in
-                        let angle = isRefreshingPool && !reduceMotion
+                    let spinning = isRefreshingPool && !reduceMotion && visualActive && phase == .active
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !spinning)) { timeline in
+                        let angle = spinning
                             ? (timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 0.9) / 0.9) * 360.0
                             : 0.0
                         Image(systemName: "arrow.clockwise")

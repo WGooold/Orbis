@@ -5592,7 +5592,25 @@ internal class HostConnection(
                 // a reducer's older snapshot can overwrite LAN with the previous Relay label.
                 relayStateLock.withLock {
                     if (currentGeneration != generation) return@launch
+                    val previousPath = mutableState.value.path
                     updateState { it.copy(path = path, pathRttMs = rttMs) }
+                    val latest = mutableState.value
+                    if ((previousPath == "p2p" || previousPath == "lan") && previousPath != path &&
+                        latest.e2eReady && latest.connection == RelayConnection.ONLINE
+                    ) {
+                        for ((cmdId, pending) in latest.pendingDownloads) {
+                            val task = latest.downloads[pending.taskId] ?: continue
+                            if (task.status == "queued" && task.transferId == null && task.commandId == cmdId) {
+                                when {
+                                    task.sourcePath != null ->
+                                        relay.downloadFile(pending.runtimeId, task.sourcePath, pending.offset, commandId = cmdId)
+                                    task.sourceArtifactId != null ->
+                                        relay.downloadArtifact(pending.runtimeId, task.sourceArtifactId, pending.offset, commandId = cmdId)
+                                }
+                            }
+                        }
+                        pullDownloads.onPathChanged()
+                    }
                 }
             }
         }

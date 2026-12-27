@@ -853,6 +853,16 @@ export class RemoteDesktopManager implements DesktopMcpController {
   #closed = false;
   #globalGeneration = 0;
   readonly #deviceGenerations = new Map<string, number>();
+  readonly #inFlightStarts = new Map<
+    string,
+    {
+      sessionId: string;
+      deviceGen: number;
+      globalGen: number;
+      requestedControl: boolean;
+      promise: Promise<void>;
+    }
+  >();
 
   #bumpDeviceGeneration(deviceId: string): number {
     const next = (this.#deviceGenerations.get(deviceId) ?? 0) + 1;
@@ -1015,6 +1025,14 @@ export class RemoteDesktopManager implements DesktopMcpController {
     return this.#transport?.hasDeviceFeature?.(deviceId, HOST_FEATURE_DESKTOP_STAGE) === true;
   }
 
+  #effectiveDisplayRefreshHz(deviceId: string, session: ActiveDesktopSession): number | undefined {
+    if (this.#stageController.isStageActiveFor(deviceId, session.sessionId)) {
+      const stageHz = this.#stageController.getStageRefreshHz();
+      if (stageHz !== undefined) return stageHz;
+    }
+    return this.#pickDisplay(session.displayId)?.refreshHz;
+  }
+
   get policy(): RemoteDesktopFullPolicy {
     return { ...this.#policy };
   }
@@ -1041,8 +1059,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
   }
 
   /**
-   * Verifies that `deviceId` currently holds an active, control-enabled Remote Desktop
-   * session permitted by Host policy to upload and paste files/images into the desktop.
+   * Verifies that `deviceId` currently holds an active (or actively starting),
+   * control-enabled Remote Desktop session permitted by Host policy to upload
+   * and paste files/images into the desktop.
    */
   canAcceptDeviceFileInput(deviceId: string): { ok: true } | { ok: false; error: string } {
     if (!this.#policy.enabled) {
@@ -1052,13 +1071,25 @@ export class RemoteDesktopManager implements DesktopMcpController {
       return { ok: false, error: "Remote desktop input is disabled by Host policy." };
     }
     const session = this.#sessions.get(deviceId);
-    if (!session) {
-      return { ok: false, error: "No active remote desktop session for this device." };
+    if (session) {
+      if (!session.controlEnabled) {
+        return { ok: false, error: "Remote desktop session is in view-only mode; file input is denied." };
+      }
+      return { ok: true };
     }
-    if (!session.controlEnabled) {
-      return { ok: false, error: "Remote desktop session is in view-only mode; file input is denied." };
+    const inFlight = this.#inFlightStarts.get(deviceId);
+    if (inFlight && this.#isStartCurrent(deviceId, inFlight.deviceGen, inFlight.globalGen)) {
+      const pendingKey = `${deviceId}|${inFlight.sessionId}`;
+      const starting = this.#startingSessions.get(pendingKey);
+      const effectiveControl = starting
+        ? starting.controlEnabled
+        : Boolean(inFlight.requestedControl && this.#policy.allowInput);
+      if (!effectiveControl) {
+        return { ok: false, error: "Remote desktop session is in view-only mode; file input is denied." };
+      }
+      return { ok: true };
     }
-    return { ok: true };
+    return { ok: false, error: "No active remote desktop session for this device." };
   }
 
   async ensureLoaded(): Promise<void> {
@@ -1289,7 +1320,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       explicitMaxDimension: session.explicitMaxDimension,
       explicitMaxFps: session.explicitMaxFps,
       clientMaxFps: session.clientMaxFps,
-      hostDisplayRefreshHz: this.#pickDisplay(session.displayId)?.refreshHz,
+      hostDisplayRefreshHz: this.#effectiveDisplayRefreshHz(deviceId, session),
     });
     session.ceilingProfile = profile;
     session.currentMaxDimension = profile.maxDimension;
@@ -1363,7 +1394,12 @@ export class RemoteDesktopManager implements DesktopMcpController {
     if (this.#policy.enabled) {
       probeError = await this.#probeHelperSafe();
     }
-    const existing = this.#sessions.get(deviceId);
+    const inFlight = this.#inFlightStarts.get(deviceId);
+    const existing =
+      this.#sessions.get(deviceId) ??
+      (inFlight && this.#isStartCurrent(deviceId, inFlight.deviceGen, inFlight.globalGen)
+        ? this.#startingSessions.get(`${deviceId}|${inFlight.sessionId}`)
+        : undefined);
     existing?.udp?.refreshCandidates();
     if (existing && existing.transportMode !== "udp_p2p" && existing.remoteUdpCandidates?.length) {
       existing.udp?.punchCandidates(existing.remoteUdpCandidates, {
@@ -1384,6 +1420,26 @@ export class RemoteDesktopManager implements DesktopMcpController {
     this.#preStartConfigures.delete(pendingKey);
     this.#pendingStartConfigures.set(pendingKey, [...preQueued]);
 
+    let initialRequestedControl = request.controlEnabled ?? true;
+    for (const cfg of preQueued) {
+      if (cfg.controlEnabled !== undefined) {
+        initialRequestedControl = Boolean(cfg.controlEnabled);
+      }
+    }
+
+    let resolveStart!: () => void;
+    const startPromise = new Promise<void>((resolve) => {
+      resolveStart = resolve;
+    });
+    const inFlightEntry = {
+      sessionId: request.sessionId,
+      deviceGen,
+      globalGen,
+      requestedControl: initialRequestedControl,
+      promise: startPromise,
+    };
+    this.#inFlightStarts.set(deviceId, inFlightEntry);
+
     try {
       await this.#handleStartInner(deviceId, request, deviceGen, globalGen, pendingKey);
     } finally {
@@ -1391,6 +1447,10 @@ export class RemoteDesktopManager implements DesktopMcpController {
       if (this.#startingSessions.get(pendingKey)?.sessionId === request.sessionId) {
         this.#startingSessions.delete(pendingKey);
       }
+      if (this.#inFlightStarts.get(deviceId) === inFlightEntry) {
+        this.#inFlightStarts.delete(deviceId);
+      }
+      resolveStart();
     }
   }
 
@@ -1547,6 +1607,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
         viewportPoints: session.stageViewportPoints,
         targetWindowId: session.stageTargetWindowId,
         privacyCover: session.stagePrivacyCover,
+        targetFps: session.explicitMaxFps ?? session.clientMaxFps ?? 120,
       });
       if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
         await this.#stageController.handleSessionStopped(deviceId, session.sessionId).catch(() => {});
@@ -1583,7 +1644,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
               explicitMaxDimension: session.explicitMaxDimension,
               explicitMaxFps: session.explicitMaxFps,
               clientMaxFps: session.clientMaxFps,
-              hostDisplayRefreshHz: this.#pickDisplay(session.displayId)?.refreshHz,
+              hostDisplayRefreshHz: this.#effectiveDisplayRefreshHz(deviceId, session),
             });
             session.ceilingProfile = directProfile;
             session.currentMaxDimension = directProfile.maxDimension;
@@ -1665,7 +1726,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
               explicitMaxDimension: session.explicitMaxDimension,
               explicitMaxFps: session.explicitMaxFps,
               clientMaxFps: session.clientMaxFps,
-              hostDisplayRefreshHz: this.#pickDisplay(session.displayId)?.refreshHz,
+              hostDisplayRefreshHz: this.#effectiveDisplayRefreshHz(deviceId, session),
             });
             session.ceilingProfile = fallbackProfile;
             session.currentMaxDimension = fallbackProfile.maxDimension;
@@ -1852,6 +1913,10 @@ export class RemoteDesktopManager implements DesktopMcpController {
       const pendingQueue = this.#pendingStartConfigures.get(pendingKey);
       if (pendingQueue) {
         pendingQueue.push(request);
+        const inFlight = this.#inFlightStarts.get(deviceId);
+        if (inFlight && inFlight.sessionId === request.sessionId && request.controlEnabled !== undefined) {
+          inFlight.requestedControl = Boolean(request.controlEnabled);
+        }
         const starting = this.#startingSessions.get(pendingKey);
         if (starting && starting.sessionId === request.sessionId) {
           if (request.udpNatKind !== undefined) starting.remoteUdpNatKind = request.udpNatKind;
@@ -1936,6 +2001,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
         viewportPoints: request.viewportPoints,
         targetWindowId: request.targetWindowId,
         privacyCover: request.privacyCover,
+        targetFps: request.maxFps ?? request.clientMaxFps ?? session.explicitMaxFps ?? session.clientMaxFps ?? 120,
       });
       if (!stageOutcome.superseded) {
         session.stageMode = stageOutcome.state.mode;
@@ -2034,7 +2100,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
         explicitMaxDimension: session.explicitMaxDimension,
         explicitMaxFps: session.explicitMaxFps,
         clientMaxFps: session.clientMaxFps,
-        hostDisplayRefreshHz: this.#pickDisplay(session.displayId)?.refreshHz,
+        hostDisplayRefreshHz: this.#effectiveDisplayRefreshHz(deviceId, session),
       });
       session.ceilingProfile = profile;
       session.currentMaxDimension = profile.maxDimension;
@@ -2113,6 +2179,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
         return;
       }
 
+      if (session.pendingE2eeRescueKeyframeSeq === undefined) {
+        session.udp?.noteMediaExpected();
+      }
       session.consecutivePliCount += 1;
       session.needsKeyframe = true;
       this.#requestHelperKeyframe(now, session.consecutivePliCount <= 2);
@@ -2142,13 +2211,16 @@ export class RemoteDesktopManager implements DesktopMcpController {
     }
 
     session.consecutivePliCount = 0;
-    if (
+    const rescuedViaE2ee =
       session.pendingE2eeRescueKeyframeSeq !== undefined &&
-      ack.lastSeq >= session.pendingE2eeRescueKeyframeSeq
-    ) {
+      ack.lastSeq >= session.pendingE2eeRescueKeyframeSeq;
+    if (rescuedViaE2ee) {
       session.pendingE2eeRescueKeyframeSeq = undefined;
     }
     session.udp?.noteFrameAck(ack.lastSeq);
+    if (rescuedViaE2ee || ack.lastSeq > session.lastAckedSeq) {
+      session.udp?.clearMediaExpected();
+    }
 
     let measuredRttMs: number | undefined;
     const remaining: InFlightFrameEntry[] = [];
@@ -2284,6 +2356,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
         } else if (ev.action === "up" || ev.action === "click" || ev.action === "double_click") {
           session.heldMouseButtons.delete(btn);
         }
+      } else if (ev.kind === "touch") {
+        session.lastClientPointerAtMs = now;
       }
     }
 
@@ -2292,6 +2366,12 @@ export class RemoteDesktopManager implements DesktopMcpController {
     const stageDisplayId = stageActive ? (this.#stageController.getVirtualDisplayId() ?? session.displayId) : undefined;
     const defaultDisplay = stageActive ? undefined : this.#pickDisplay(session.displayId);
     const enrichedEvents: DesktopHelperEnrichedInputEvent[] = request.events.map((event) => {
+      if (event.kind === "touch") {
+        return {
+          ...event,
+          ...(stageDisplayId ? { displayId: stageDisplayId } : event.displayId ? {} : { displayId: session.displayId }),
+        };
+      }
       if (event.kind !== "mouse") return event;
       if (stageActive) {
         if (stageShownArea && event.normX !== undefined && event.normY !== undefined) {
@@ -2344,7 +2424,18 @@ export class RemoteDesktopManager implements DesktopMcpController {
   }
 
   async #handleClipboard(deviceId: string, request: HostDesktopClipboardRequest): Promise<void> {
-    const session = this.#sessions.get(deviceId);
+    let session = this.#sessions.get(deviceId);
+    if (!session || session.sessionId !== request.sessionId) {
+      const inFlight = this.#inFlightStarts.get(deviceId);
+      if (
+        inFlight &&
+        inFlight.sessionId === request.sessionId &&
+        this.#isStartCurrent(deviceId, inFlight.deviceGen, inFlight.globalGen)
+      ) {
+        await inFlight.promise;
+        session = this.#sessions.get(deviceId);
+      }
+    }
     const deny = (error: string) => {
       this.#sendToDevice(deviceId, {
         type: "host.desktop.clipboard.result",
@@ -2822,6 +2913,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       session.lastKeyframeSentAtMs = now;
       if (rescueKeyframeViaE2ee) {
         session.pendingE2eeRescueKeyframeSeq = decoded.seq;
+        session.udp?.clearMediaExpected();
       }
     }
     session.sentFrames += 1;

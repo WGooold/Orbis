@@ -93,6 +93,8 @@ using std::min;
 #include <variant>
 #include <vector>
 
+#include "stage/stage_win_common.h"
+
 namespace {
 
 // CLSID_CMSH264EncoderMFT: {6CA50344-051A-4DED-9779-A43305165E35}
@@ -1520,11 +1522,21 @@ public:
         return processor_ && inW_ == inW && inH_ == inH && outW_ == outW && outH_ == outH;
     }
 
-    ID3D11Texture2D* process(ID3D11Texture2D* srcBgra) {
+    ID3D11Texture2D* process(ID3D11Texture2D* srcBgra, const std::optional<RECT>& srcCrop = std::nullopt) {
         if (!processor_ || !srcBgra || !sameD3d11Device(srcBgra, device_.get())) return nullptr;
         D3D11_TEXTURE2D_DESC desc{};
         srcBgra->GetDesc(&desc);
         if (static_cast<int>(desc.Width) != inW_ || static_cast<int>(desc.Height) != inH_) return nullptr;
+
+        RECT effectiveSrc{0, 0, inW_, inH_};
+        if (srcCrop.has_value()) {
+            const int cl = std::clamp<int>(srcCrop->left, 0, std::max(0, inW_ - 16));
+            const int ct = std::clamp<int>(srcCrop->top, 0, std::max(0, inH_ - 16));
+            const int cr = std::clamp<int>(srcCrop->right, cl + 16, inW_);
+            const int cb = std::clamp<int>(srcCrop->bottom, ct + 16, inH_);
+            effectiveSrc = RECT{cl, ct, cr, cb};
+        }
+        videoContext_->VideoProcessorSetStreamSourceRect(processor_.get(), 0, TRUE, &effectiveSrc);
 
         if (cachedInputRaw_ != srcBgra || !cachedInputView_) {
             cachedInputView_.reset();
@@ -2219,7 +2231,8 @@ public:
     std::optional<EncodedH264Frame> encodeTexture(
         ID3D11Texture2D* srcBgraTex,
         DxgiDuplicator& duplicator,
-        bool forceKeyframe) {
+        bool forceKeyframe,
+        const std::optional<RECT>& srcCrop = std::nullopt) {
         if (!mft_ || !srcBgraTex) return std::nullopt;
 
         if (supportsVram()) {
@@ -2238,7 +2251,7 @@ public:
                 if (!vramVp_.matches(inW, inH, width_, height_)) {
                     vramVp_.init(d3dDevice_.get(), d3dContext_.get(), inW, inH, width_, height_);
                 }
-                if (ID3D11Texture2D* nv12Tex = vramVp_.process(encBgraTex)) {
+                if (ID3D11Texture2D* nv12Tex = vramVp_.process(encBgraTex, srcCrop)) {
                     ComPtr<IMFMediaBuffer> dxgiBuf;
                     if (SUCCEEDED(MFCreateDXGISurfaceBuffer(
                             __uuidof(ID3D11Texture2D), nv12Tex, 0, FALSE, dxgiBuf.put())) && dxgiBuf) {
@@ -3358,6 +3371,8 @@ public:
         }
 
         stop();
+        uint32_t curPid = 0;
+        bool curStage = false;
         {
             std::lock_guard<std::mutex> lock(cfgMu_);
             display_ = *disp;
@@ -3372,13 +3387,30 @@ public:
             configGeneration_ = 1;
             appliedGeneration_ = 0;
             forceKeyframe_ = true;
+            pendingFreshCaptureKeyframe_ = true;
             seq_ = 0;
             audioEnabled_ = reqAudio;
+            curPid = stagePrimaryPid_;
+            curStage = stageActive_;
         }
 
         running_.store(true);
         worker_ = std::thread(&StreamController::runLoop, this);
-        audioCapturer_.setEnabled(reqAudio);
+        reconcileAudioBackend(reqAudio, curPid, curStage);
+        auto nudgeStageWindowRepaint = [](HWND p) {
+            if (!p || !IsWindow(p)) return;
+            RECT cl{};
+            if (GetClientRect(p, &cl) && cl.right > cl.left && cl.bottom > cl.top) {
+                DWORD_PTR dummy = 0;
+                const WPARAM wp = IsZoomed(p) ? SIZE_MAXIMIZED : SIZE_RESTORED;
+                SendMessageTimeoutW(p, WM_SIZE, wp, MAKELPARAM(cl.right - cl.left, std::max<LONG>(1, cl.bottom - cl.top - 1)), SMTO_ABORTIFHUNG, 25, &dummy);
+                SendMessageTimeoutW(p, WM_SIZE, wp, MAKELPARAM(cl.right - cl.left, cl.bottom - cl.top), SMTO_ABORTIFHUNG, 25, &dummy);
+            }
+            RedrawWindow(p, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+        };
+        if (curStage) {
+            nudgeStageWindowRepaint(orbis_stage_win::StageCoordinatorWin::instance().activePrimaryHwnd());
+        }
 
         JsonValue::Object res;
         res["started"] = true;
@@ -3442,7 +3474,9 @@ public:
             forceKeyframe_ = true;
         }
         if (rebuild) {
-            auto [outW, outH] = computeScaledDimensions(display_.physicalWidth, display_.physicalHeight, maxDimension_, true);
+            const int srcW = stageCropRect_.has_value() ? (stageCropRect_->right - stageCropRect_->left) : display_.physicalWidth;
+            const int srcH = stageCropRect_.has_value() ? (stageCropRect_->bottom - stageCropRect_->top) : display_.physicalHeight;
+            auto [outW, outH] = computeScaledDimensions(srcW, srcH, maxDimension_, true);
             targetWidth_ = outW;
             targetHeight_ = outH;
             ++configGeneration_;
@@ -3450,7 +3484,7 @@ public:
         }
 
         if (audioToggle.has_value()) {
-            audioCapturer_.setEnabled(*audioToggle);
+            reconcileAudioBackend(*audioToggle, stagePrimaryPid_, stageActive_);
         }
 
         JsonValue::Object res;
@@ -3462,7 +3496,80 @@ public:
         return true;
     }
 
+    // Hot-switches Stage capture target, 0.01ms GPU VRAM `sourceRect` crop, and Per-Process-Tree WASAPI audio!
+    void updateStageTarget(
+        const std::string& displayId,
+        const std::optional<orbis_stage_win::StageRect>& localCrop,
+        uint32_t primaryPid,
+        uint32_t /*secondaryPid*/) {
+        bool curAudioEnabled = false;
+        bool curStageActive = false;
+        {
+            std::lock_guard<std::mutex> lock(cfgMu_);
+            stageActive_ = !displayId.empty();
+            stagePrimaryPid_ = stageActive_ ? primaryPid : 0;
+            curStageActive = stageActive_;
+            if (localCrop.has_value() && localCrop->valid()) {
+                stageCropRect_ = RECT{
+                    localCrop->x,
+                    localCrop->y,
+                    localCrop->x + localCrop->width,
+                    localCrop->y + localCrop->height,
+                };
+            } else {
+                stageCropRect_.reset();
+            }
+
+            if (running_.load() && !displayId.empty()) {
+                bool dispChanged = (displayId != display_.id);
+                if (dispChanged) {
+                    auto displays = enumerateDisplaysCached(false);
+                    const DisplayInfo* resolved = resolveDisplay(displayId, displays);
+                    if (!resolved) {
+                        displays = enumerateDisplaysCached(true);
+                        resolved = resolveDisplay(displayId, displays);
+                    }
+                    if (resolved) {
+                        display_ = *resolved;
+                    } else {
+                        dispChanged = false;
+                    }
+                }
+                const int srcW = stageCropRect_.has_value() ? (stageCropRect_->right - stageCropRect_->left) : display_.physicalWidth;
+                const int srcH = stageCropRect_.has_value() ? (stageCropRect_->bottom - stageCropRect_->top) : display_.physicalHeight;
+                auto [outW, outH] = computeScaledDimensions(srcW, srcH, maxDimension_, true);
+                if (dispChanged || outW != targetWidth_ || outH != targetHeight_) {
+                    targetWidth_ = outW;
+                    targetHeight_ = outH;
+                    ++configGeneration_;
+                }
+                forceKeyframe_ = true;
+                pendingFreshCaptureKeyframe_ = true;
+                postSwitchBoostUntilMs_ = monotonicMillis() + 180;
+            } else if (running_.load() && displayId.empty()) {
+                // Exiting Stage: reset crop & request fresh keyframe
+                auto [outW, outH] = computeScaledDimensions(display_.physicalWidth, display_.physicalHeight, maxDimension_, true);
+                if (outW != targetWidth_ || outH != targetHeight_) {
+                    targetWidth_ = outW;
+                    targetHeight_ = outH;
+                    ++configGeneration_;
+                }
+                forceKeyframe_ = true;
+                pendingFreshCaptureKeyframe_ = true;
+            }
+            curAudioEnabled = running_.load() && audioEnabled_;
+        }
+        reconcileAudioBackend(curAudioEnabled, curStageActive ? primaryPid : 0, curStageActive);
+        if (curStageActive) {
+            if (HWND p = orbis_stage_win::StageCoordinatorWin::instance().activePrimaryHwnd(); p && IsWindow(p)) {
+                SetWindowPos(p, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                RedrawWindow(p, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+            }
+        }
+    }
+
     void stop() {
+        orbis_stage_win::StageProcessAudioWin::instance().stop();
         audioCapturer_.stop();
         running_.store(false);
         if (worker_.joinable()) {
@@ -3489,8 +3596,39 @@ private:
     uint64_t configGeneration_ = 0;
     uint64_t appliedGeneration_ = 0;
     bool forceKeyframe_ = true;
+    bool pendingFreshCaptureKeyframe_ = false;
+    uint64_t postSwitchBoostUntilMs_ = 0;
     bool audioEnabled_ = true;
+    bool stageActive_ = false;
+    uint32_t stagePrimaryPid_ = 0;
+    std::optional<RECT> stageCropRect_;
     uint32_t seq_ = 0;
+
+    void reconcileAudioBackend(bool enabled, uint32_t targetPid, bool stageActive) {
+        if (!enabled) {
+            orbis_stage_win::StageProcessAudioWin::instance().setTargetProcessAsync(0);
+            audioCapturer_.setEnabled(false);
+            return;
+        }
+        if (targetPid > 0 && stageActive && orbis_stage_win::StageProcessAudioWin::isSupportedOnCurrentOs()) {
+            audioCapturer_.setEnabled(false);
+            orbis_stage_win::StageProcessAudioWin::instance().setTargetProcessAsync(targetPid, [this]() {
+                if (running_.load()) {
+                    bool shouldFallback = false;
+                    {
+                        std::lock_guard<std::mutex> lock(cfgMu_);
+                        shouldFallback = audioEnabled_;
+                    }
+                    if (shouldFallback) {
+                        audioCapturer_.setEnabled(true);
+                    }
+                }
+            });
+            return;
+        }
+        orbis_stage_win::StageProcessAudioWin::instance().setTargetProcessAsync(0);
+        audioCapturer_.setEnabled(true);
+    }
 
     std::string detectCursorShape(HCURSOR hCur) const {
         static const HCURSOR kIBeam = LoadCursorW(nullptr, IDC_IBEAM);
@@ -3587,8 +3725,11 @@ private:
             DisplayInfo disp;
             std::string codec;
             int outW = 1920, outH = 1080, fps = 30, bitrate = 2400, quality = 68;
+            std::optional<RECT> stageCrop;
             bool needRebuild = false;
             bool forceKeyframe = false;
+            bool pendingFreshIdr = false;
+            bool inSwitchBoost = false;
             {
                 std::lock_guard<std::mutex> lock(cfgMu_);
                 disp = display_;
@@ -3598,6 +3739,7 @@ private:
                 fps = maxFps_;
                 bitrate = bitrateKbps_;
                 quality = quality_;
+                stageCrop = stageCropRect_;
                 if (appliedGeneration_ != configGeneration_) {
                     appliedGeneration_ = configGeneration_;
                     needRebuild = true;
@@ -3606,6 +3748,8 @@ private:
                     forceKeyframe = true;
                     forceKeyframe_ = false;
                 }
+                pendingFreshIdr = pendingFreshCaptureKeyframe_;
+                inSwitchBoost = (monotonicMillis() < postSwitchBoostUntilMs_);
             }
 
             if (needRebuild) {
@@ -3712,13 +3856,23 @@ private:
                 bool attemptedEncode = false;
                 if (st == CaptureStatus::FrameReady && gpuTex) {
                     hasEverCaptured = true;
-                    stillRefinementRemaining = forceKeyframe ? 3 : 6;
+                    const bool emitIdr = forceKeyframe || pendingFreshIdr;
+                    if (pendingFreshIdr) {
+                        std::lock_guard<std::mutex> lock(cfgMu_);
+                        pendingFreshCaptureKeyframe_ = false;
+                    }
+                    stillRefinementRemaining = emitIdr ? 4 : 6;
                     lastRefinementMs = monotonicMillis();
                     attemptedEncode = true;
-                    encoded = h264->encodeTexture(gpuTex, dxgi, forceKeyframe);
+                    encoded = h264->encodeTexture(gpuTex, dxgi, emitIdr, stageCrop);
+                    forceKeyframe = emitIdr;
                 } else if (!hasEverCaptured) {
                     // Completely motionless desktop on frame 0: grab 1 initial GDI snapshot to seed IDR immediately
-                    if (captureGdiBitBlt(disp.physLeft, disp.physTop, disp.physicalWidth, disp.physicalHeight, outW, outH, cachedBgra)) {
+                    const int gx = stageCrop ? (disp.physLeft + stageCrop->left) : disp.physLeft;
+                    const int gy = stageCrop ? (disp.physTop + stageCrop->top) : disp.physTop;
+                    const int gw = stageCrop ? (stageCrop->right - stageCrop->left) : disp.physicalWidth;
+                    const int gh = stageCrop ? (stageCrop->bottom - stageCrop->top) : disp.physicalHeight;
+                    if (captureGdiBitBlt(gx, gy, gw, gh, outW, outH, cachedBgra)) {
                         hasEverCaptured = true;
                         stillRefinementRemaining = 2;
                         lastRefinementMs = monotonicMillis();
@@ -3728,25 +3882,25 @@ private:
                 } else if (forceKeyframe) {
                     if (ID3D11Texture2D* lastGpu = dxgi.lastGpuTexture()) {
                         attemptedEncode = true;
-                        encoded = h264->encodeTexture(lastGpu, dxgi, true);
+                        encoded = h264->encodeTexture(lastGpu, dxgi, true, stageCrop);
                     } else if (!cachedBgra.empty()) {
                         attemptedEncode = true;
                         encoded = h264->encodeBgra(cachedBgra.data(), true);
                     }
                 } else if (h264->isHardware() && dxgi.lastGpuTexture() != nullptr) {
                     // Constant-cadence VRAM P_SKIP pacing (<0.2ms GPU, ~300-800B slice, 0% CPU):
-                    // run full cadence during the 6-frame static refinement window, then pace idle motionless
-                    // P_SKIP keepalives at <= 30fps when target fps > 60 so 120Hz idle GPU power stays near zero!
-                    if (stillRefinementRemaining > 0) {
-                        --stillRefinementRemaining;
-                        isStaticRefinement = true;
+                    // run full cadence during the 6-frame static refinement window (or 180ms post-switch boost),
+                    // then pace idle motionless P_SKIP keepalives at <= 30fps when target fps > 60.
+                    if (stillRefinementRemaining > 0 || inSwitchBoost) {
+                        if (stillRefinementRemaining > 0) --stillRefinementRemaining;
+                        isStaticRefinement = !inSwitchBoost;
                         lastRefinementMs = monotonicMillis();
                         attemptedEncode = true;
-                        encoded = h264->encodeTexture(dxgi.lastGpuTexture(), dxgi, false);
+                        encoded = h264->encodeTexture(dxgi.lastGpuTexture(), dxgi, false, stageCrop);
                     } else if (fps <= 60 || (monotonicMillis() - lastFrameMs >= 33)) {
                         lastRefinementMs = monotonicMillis();
                         attemptedEncode = true;
-                        encoded = h264->encodeTexture(dxgi.lastGpuTexture(), dxgi, false);
+                        encoded = h264->encodeTexture(dxgi.lastGpuTexture(), dxgi, false, stageCrop);
                     } else {
                         continue;
                     }
@@ -3756,7 +3910,7 @@ private:
                     isStaticRefinement = true;
                     if (ID3D11Texture2D* lastGpu = dxgi.lastGpuTexture()) {
                         attemptedEncode = true;
-                        encoded = h264->encodeTexture(lastGpu, dxgi, false);
+                        encoded = h264->encodeTexture(lastGpu, dxgi, false, stageCrop);
                     } else if (!cachedBgra.empty()) {
                         attemptedEncode = true;
                         encoded = h264->encodeBgra(cachedBgra.data(), false);
@@ -4603,6 +4757,66 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
         if (!ev.isObject()) continue;
         const std::string kind = ev.find("kind") ? ev.find("kind")->asString() : "";
 
+        if (kind == "touch") {
+            const std::string action = ev.find("action") ? ev.find("action")->asString() : "";
+            const auto* ptsVal = ev.find("touches");
+            if (!ptsVal) ptsVal = ev.find("points");
+            if (!ptsVal || !ptsVal->isArray() || ptsVal->asArray().empty()) {
+                outError = "invalid_touch_points";
+                return false;
+            }
+            std::string ptrType = ev.find("pointerType") ? ev.find("pointerType")->asString("touch") : "touch";
+            if (!ev.find("pointerType")) {
+                for (const auto& p : ptsVal->asArray()) {
+                    if (p.isObject() && p.find("pointerType")) {
+                        ptrType = p.find("pointerType")->asString("touch");
+                        break;
+                    }
+                }
+            }
+            orbis_stage_win::StageRect targetArea{};
+            if (const auto stageArea = orbis_stage_win::StageCoordinatorWin::instance().activePhysicalShownArea()) {
+                targetArea = *stageArea;
+            } else {
+                const std::string did = ev.find("displayId") ? ev.find("displayId")->asString() : "";
+                const DisplayInfo* disp = resolveDisplay(did, displays);
+                if (!disp && !did.empty()) {
+                    displays = enumerateDisplaysCached(true);
+                    disp = resolveDisplay(did, displays);
+                }
+                if (disp) {
+                    targetArea = orbis_stage_win::StageRect{disp->physLeft, disp->physTop, disp->physicalWidth, disp->physicalHeight};
+                }
+            }
+            if (!targetArea.valid()) {
+                outError = "display_not_found";
+                return false;
+            }
+            std::vector<orbis_stage_win::StageTouchContact> contacts;
+            contacts.reserve(ptsVal->asArray().size());
+            for (const auto& p : ptsVal->asArray()) {
+                if (!p.isObject()) continue;
+                orbis_stage_win::StageTouchContact c{};
+                c.id = p.find("id") ? p.find("id")->asInt(0) : 0;
+                c.normX = p.find("normX") ? p.find("normX")->asDouble(500.0) : 500.0;
+                c.normY = p.find("normY") ? p.find("normY")->asDouble(500.0) : 500.0;
+                c.pressure = p.find("pressure") ? p.find("pressure")->asDouble(0.5) : 0.5;
+                c.tiltX = p.find("tiltX") ? p.find("tiltX")->asInt(0) : 0;
+                c.tiltY = p.find("tiltY") ? p.find("tiltY")->asInt(0) : 0;
+                contacts.push_back(c);
+            }
+            if (!orbis_stage_win::StageInputManagerWin::instance().injectMultiTouch(
+                    action,
+                    ptrType,
+                    contacts,
+                    targetArea,
+                    outError)) {
+                return false;
+            }
+            ++outApplied;
+            continue;
+        }
+
         if (kind == "mouse") {
             const std::string action = ev.find("action") ? ev.find("action")->asString() : "";
             std::string btn = ev.find("button") ? ev.find("button")->asString("left") : "left";
@@ -4613,6 +4827,7 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
             double targetPhysX = cur.x;
             double targetPhysY = cur.y;
             bool hasPositionMove = false;
+            bool targetsStageDisplay = false;
 
             const auto* nx = ev.find("normX");
             const auto* ny = ev.find("normY");
@@ -4620,17 +4835,30 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
             const auto* lyNode = ev.find("y");
             if (nx && ny && nx->isNumber() && ny->isNumber()) {
                 const std::string did = ev.find("displayId") ? ev.find("displayId")->asString() : "";
-                const DisplayInfo* disp = resolveDisplay(did, displays);
-                if (!disp && !did.empty()) {
-                    displays = enumerateDisplaysCached(true);
-                    disp = resolveDisplay(did, displays);
+                if (orbis_stage_win::StageCoordinatorWin::instance().isStageActive() &&
+                    (did.empty() || orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualDisplayId(did))) {
+                    if (const auto stageArea = orbis_stage_win::StageCoordinatorWin::instance().activePhysicalShownArea()) {
+                        const double clampedX = std::clamp(nx->asDouble(), 0.0, 1000.0);
+                        const double clampedY = std::clamp(ny->asDouble(), 0.0, 1000.0);
+                        targetPhysX = stageArea->x + (clampedX / 1000.0) * std::max(1, stageArea->width - 1);
+                        targetPhysY = stageArea->y + (clampedY / 1000.0) * std::max(1, stageArea->height - 1);
+                        hasPositionMove = true;
+                        targetsStageDisplay = true;
+                    }
                 }
-                if (disp) {
-                    const double clampedX = std::clamp(nx->asDouble(), 0.0, 1000.0);
-                    const double clampedY = std::clamp(ny->asDouble(), 0.0, 1000.0);
-                    targetPhysX = disp->physLeft + (clampedX / 1000.0) * std::max(1, disp->physicalWidth - 1);
-                    targetPhysY = disp->physTop + (clampedY / 1000.0) * std::max(1, disp->physicalHeight - 1);
-                    hasPositionMove = true;
+                if (!hasPositionMove) {
+                    const DisplayInfo* disp = resolveDisplay(did, displays);
+                    if (!disp && !did.empty()) {
+                        displays = enumerateDisplaysCached(true);
+                        disp = resolveDisplay(did, displays);
+                    }
+                    if (disp) {
+                        const double clampedX = std::clamp(nx->asDouble(), 0.0, 1000.0);
+                        const double clampedY = std::clamp(ny->asDouble(), 0.0, 1000.0);
+                        targetPhysX = disp->physLeft + (clampedX / 1000.0) * std::max(1, disp->physicalWidth - 1);
+                        targetPhysY = disp->physTop + (clampedY / 1000.0) * std::max(1, disp->physicalHeight - 1);
+                        hasPositionMove = true;
+                    }
                 }
             } else if (lxNode && lyNode && lxNode->isNumber() && lyNode->isNumber()) {
                 const std::string did = ev.find("displayId") ? ev.find("displayId")->asString() : "";
@@ -4851,7 +5079,28 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
             for (auto it = mods.rbegin(); it != mods.rend(); ++it) {
                 appendVkInput(batch, it->first, it->second, true);
             }
+            bool preservePhysCursor = false;
+            if (targetsStageDisplay && (action == "click" || action == "double_click")) {
+                orbis_stage_win::StageCoordinatorWin::instance().noteRemoteInteraction();
+                HMONITOR curMon = MonitorFromPoint(cur, MONITOR_DEFAULTTONULL);
+                if (curMon && !orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualMonitor(curMon)) {
+                    preservePhysCursor = true;
+                }
+                orbis_stage_win::StageCoordinatorWin::instance().ensureStageTargetActiveFast(hitPt);
+            } else if (targetsStageDisplay && (action == "down" || action == "drag" || action == "scroll")) {
+                if (action != "scroll") {
+                    orbis_stage_win::StageCoordinatorWin::instance().noteRemoteInteraction();
+                }
+                orbis_stage_win::StageCoordinatorWin::instance().ensureStageTargetActiveFast(hitPt);
+            }
             sendInputWithDesktopRetry(batch);
+            if (preservePhysCursor) {
+                SetCursorPos(cur.x, cur.y);
+            }
+            if (targetsStageDisplay) {
+                orbis_stage_win::StageObserverManagerWin::instance().sampleAndEmitCursorIfChanged();
+                orbis_stage_win::StageObserverManagerWin::instance().scheduleDelayedCursorSample(18);
+            }
             ++outApplied;
         } else if (kind == "key") {
             const bool isBackground = ev.find("background") ? ev.find("background")->asBool(false) : false;
@@ -4901,6 +5150,11 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                 }
                 continue;
             }
+            if (orbis_stage_win::StageCoordinatorWin::instance().isStageActive()) {
+                orbis_stage_win::StageCoordinatorWin::instance().noteRemoteInteraction();
+                orbis_stage_win::StageCoordinatorWin::instance().ensureStageKeyboardTargetActiveFast();
+                orbis_stage_win::StageInputManagerWin::instance().ensureAsciiImeClosedFast(GetForegroundWindow());
+            }
             if (isDualUipiBlocked(nullptr)) {
                 outError = "uipi_permission_denied";
                 return false;
@@ -4923,6 +5177,7 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
             if (key.empty()) continue;
             auto mods = parseModifiers(ev.find("modifiers"));
             if (auto mapped = mapWinVirtualKey(key)) {
+                const bool hadExplicitMods = !mods.empty();
                 if (mapped->needsShift) {
                     bool hasShift = false;
                     for (const auto& [vk, _] : mods) {
@@ -4938,6 +5193,7 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                     }
                     appendVkInput(batch, mapped->vk, mapped->extended, false);
                     trackHeldKeyDown(mapped->vk, mapped->extended);
+                    sendInputWithDesktopRetry(batch);
                 } else if (action == "up") {
                     appendVkInput(batch, mapped->vk, mapped->extended, true);
                     trackHeldKeyUp(mapped->vk);
@@ -4945,17 +5201,29 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                         appendVkInput(batch, it->first, it->second, true);
                         trackHeldKeyUp(it->first);
                     }
+                    sendInputWithDesktopRetry(batch);
                 } else if (action == "press") {
+                    const bool splitDownUp =
+                        hadExplicitMods ||
+                        mapped->vk == VK_ESCAPE ||
+                        mapped->vk == VK_RETURN ||
+                        mapped->vk == VK_TAB ||
+                        (mapped->vk >= VK_F1 && mapped->vk <= VK_F24);
                     for (const auto& [vk, ext] : mods) appendVkInput(batch, vk, ext, false);
                     appendVkInput(batch, mapped->vk, mapped->extended, false);
+                    if (splitDownUp) {
+                        sendInputWithDesktopRetry(batch);
+                        batch.clear();
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    }
                     appendVkInput(batch, mapped->vk, mapped->extended, true);
                     for (auto it = mods.rbegin(); it != mods.rend(); ++it) {
                         appendVkInput(batch, it->first, it->second, true);
                     }
+                    sendInputWithDesktopRetry(batch);
                 } else {
                     continue;
                 }
-                sendInputWithDesktopRetry(batch);
                 ++outApplied;
             } else if (mods.empty() && action == "press") {
                 injectUnicodeText(key);
@@ -4993,6 +5261,10 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                 }
                 if (!wide.empty()) ++outApplied;
                 continue;
+            }
+            if (orbis_stage_win::StageCoordinatorWin::instance().isStageActive()) {
+                orbis_stage_win::StageCoordinatorWin::instance().noteRemoteInteraction();
+                orbis_stage_win::StageCoordinatorWin::instance().ensureStageKeyboardTargetActiveFast();
             }
             if (isDualUipiBlocked(nullptr)) {
                 outError = "uipi_permission_denied";
@@ -5074,7 +5346,9 @@ bool writeClipboardUtf8(const std::string& text) {
 enum class WinPasteTarget {
     RichApp,
     FileDialogPathEdit,
+    FileDialogNeedFocus,
     LegacyConsoleText,
+    ModernTerminalText,
     FileDropPreferred,
 };
 
@@ -5095,10 +5369,12 @@ WinPasteTarget detectWinForegroundPasteTarget() {
     if (fgCls == L"consolewindowclass") {
         return WinPasteTarget::LegacyConsoleText;
     }
-    if (fgCls == L"cabinetwclass" || fgCls == L"explorewclass" ||
-        fgCls == L"progman" || fgCls == L"workerw" ||
-        fgCls == L"cascadia_hosting_window_class" ||
+    if (fgCls == L"cascadia_hosting_window_class" ||
         fgCls == L"virtualconsoleclass" || fgCls == L"mintty") {
+        return WinPasteTarget::ModernTerminalText;
+    }
+    if (fgCls == L"cabinetwclass" || fgCls == L"explorewclass" ||
+        fgCls == L"progman" || fgCls == L"workerw") {
         return WinPasteTarget::FileDropPreferred;
     }
     if (fgCls == L"#32770") {
@@ -5110,6 +5386,12 @@ WinPasteTarget detectWinForegroundPasteTarget() {
             if (focusCls == L"edit" || focusCls == L"comboboxex32" || focusCls == L"combobox") {
                 return WinPasteTarget::FileDialogPathEdit;
             }
+        }
+        // Standard Win32 GetOpenFileNameW / Vista+ IFileDialog hosts cmb13 (0x047c), edt1 (0x0480), or DUIViewWndClassName.
+        if (GetDlgItem(fg, 0x047c) != nullptr ||
+            GetDlgItem(fg, 0x0480) != nullptr ||
+            FindWindowExW(fg, nullptr, L"DUIViewWndClassName", nullptr) != nullptr) {
+            return WinPasteTarget::FileDialogNeedFocus;
         }
     }
     return WinPasteTarget::RichApp;
@@ -5292,32 +5574,8 @@ bool setClipboardGlobalBytes(UINT format, const void* data, size_t size) {
     return true;
 }
 
-bool writeClipboardImageWin(const std::vector<uint8_t>& pngBytes, const std::vector<uint8_t>& dibBytes) {
-    syncThreadInputDesktop();
-    if (!openClipboardWithRetry()) return false;
-    if (!EmptyClipboard()) {
-        CloseClipboard();
-        return false;
-    }
-    bool ok = false;
-    if (!pngBytes.empty()) {
-        const UINT pngFmt = RegisterClipboardFormatW(L"PNG");
-        if (pngFmt != 0 && setClipboardGlobalBytes(pngFmt, pngBytes.data(), pngBytes.size())) {
-            ok = true;
-        }
-    }
-    if (!dibBytes.empty()) {
-        if (setClipboardGlobalBytes(CF_DIB, dibBytes.data(), dibBytes.size())) {
-            ok = true;
-        }
-    }
-    CloseClipboard();
-    return ok;
-}
-
-bool writeClipboardHdropWin(const std::vector<std::wstring>& widePaths) {
-    if (widePaths.empty()) return false;
-    syncThreadInputDesktop();
+std::vector<uint8_t> buildHdropBytesWin(const std::vector<std::wstring>& widePaths) {
+    if (widePaths.empty()) return {};
     size_t totalWchars = 1; // Final trailing NUL of double-NUL list
     for (const auto& p : widePaths) {
         totalWchars += p.size() + 1;
@@ -5333,6 +5591,58 @@ bool writeClipboardHdropWin(const std::vector<std::wstring>& widePaths) {
         cursor += p.size() + 1;
     }
     *cursor = L'\0';
+    return buf;
+}
+
+bool writeClipboardImageWin(
+    const std::vector<uint8_t>& pngBytes,
+    const std::vector<uint8_t>& dibBytes,
+    const std::vector<std::wstring>* optionalHdropPaths = nullptr,
+    const std::string* optionalUtf8Text = nullptr) {
+    syncThreadInputDesktop();
+    if (!openClipboardWithRetry()) return false;
+    if (!EmptyClipboard()) {
+        CloseClipboard();
+        return false;
+    }
+    bool ok = false;
+    if (optionalUtf8Text != nullptr) {
+        const std::wstring wide = utf8ToWide(*optionalUtf8Text);
+        const size_t textBytes = (wide.size() + 1) * sizeof(wchar_t);
+        if (setClipboardGlobalBytes(CF_UNICODETEXT, wide.c_str(), textBytes)) {
+            ok = true;
+        }
+    }
+    if (!pngBytes.empty()) {
+        const UINT pngFmt = RegisterClipboardFormatW(L"PNG");
+        if (pngFmt != 0 && setClipboardGlobalBytes(pngFmt, pngBytes.data(), pngBytes.size())) {
+            ok = true;
+        }
+    }
+    if (!dibBytes.empty()) {
+        if (setClipboardGlobalBytes(CF_DIB, dibBytes.data(), dibBytes.size())) {
+            ok = true;
+        }
+    }
+    if (optionalHdropPaths != nullptr && !optionalHdropPaths->empty()) {
+        const auto hdropBuf = buildHdropBytesWin(*optionalHdropPaths);
+        if (!hdropBuf.empty() && setClipboardGlobalBytes(CF_HDROP, hdropBuf.data(), hdropBuf.size())) {
+            ok = true;
+            const UINT effectFmt = RegisterClipboardFormatW(L"Preferred DropEffect");
+            if (effectFmt != 0) {
+                const DWORD copyEffect = DROPEFFECT_COPY;
+                setClipboardGlobalBytes(effectFmt, &copyEffect, sizeof(DWORD));
+            }
+        }
+    }
+    CloseClipboard();
+    return ok;
+}
+
+bool writeClipboardHdropWin(const std::vector<std::wstring>& widePaths) {
+    const auto buf = buildHdropBytesWin(widePaths);
+    if (buf.empty()) return false;
+    syncThreadInputDesktop();
 
     if (!openClipboardWithRetry()) return false;
     if (!EmptyClipboard()) {
@@ -5850,6 +6160,7 @@ bool launchTargetAsInteractiveUser(const std::wstring& target, bool isUrl) {
 
     std::wstring appPath;
     std::wstring cmdLine;
+    DWORD extraFlags = 0;
     if (isUrl) {
         for (wchar_t ch : target) {
             if (ch == L' ' || ch == L'\t') {
@@ -5862,19 +6173,39 @@ bool launchTargetAsInteractiveUser(const std::wstring& target, bool isUrl) {
         cmdLine = L"\"" + appPath + L"\" url.dll,FileProtocolHandler " + target;
     } else {
         const DWORD attrs = GetFileAttributesW(target.c_str());
-        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        bool isDirectStandaloneExe = false;
+        if (attrs != INVALID_FILE_ATTRIBUTES &&
+            (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+            (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+            target.size() >= 5) {
+            const std::wstring ext = target.substr(target.size() - 4);
+            if (_wcsicmp(ext.c_str(), L".exe") == 0) {
+                std::wstring lowerT = target;
+                for (wchar_t& wc : lowerT) wc = static_cast<wchar_t>(std::towlower(wc));
+                // Avoid System32 MSIX stub launch failures (mspaint/calc/notepad) under CreateProcessAsUserW;
+                // run them via interactive ShellExecute (`start "" "<target>"`) just like .lnk & WindowsApps aliases.
+                if (lowerT.find(L"\\windowsapps\\") == std::wstring::npos &&
+                    lowerT.find(L"\\mspaint.exe") == std::wstring::npos &&
+                    lowerT.find(L"\\calc.exe") == std::wstring::npos) {
+                    isDirectStandaloneExe = true;
+                }
+            }
+        }
+
+        if (isDirectStandaloneExe) {
             appPath = target;
             cmdLine = L"\"" + target + L"\"";
         } else {
-            wchar_t resolvedBuf[MAX_PATH]{};
-            const DWORD found = SearchPathW(nullptr, target.c_str(), L".exe", MAX_PATH, resolvedBuf, nullptr);
-            if (found > 0 && found < MAX_PATH) {
-                appPath = resolvedBuf;
-                cmdLine = L"\"" + appPath + L"\"";
-            } else {
-                appPath = std::wstring(winDir) + L"\\explorer.exe";
-                cmdLine = L"\"" + appPath + L"\" \"" + target + L"\"";
+            for (wchar_t ch : target) {
+                if (ch == L'&' || ch == L'|' || ch == L'<' || ch == L'>' || ch == L'^' || ch == L'%') {
+                    if (envBlock && sDestroyEnv) sDestroyEnv(envBlock);
+                    CloseHandle(hUserPrimary);
+                    return false;
+                }
             }
+            appPath = std::wstring(sysDir) + L"\\cmd.exe";
+            cmdLine = L"\"" + appPath + L"\" /d /s /c \"start \"\" \"" + target + L"\"\"";
+            extraFlags = CREATE_NO_WINDOW;
         }
     }
 
@@ -5883,7 +6214,7 @@ bool launchTargetAsInteractiveUser(const std::wstring& target, bool isUrl) {
     si.cb = sizeof(si);
     si.lpDesktop = desktopName;
     PROCESS_INFORMATION pi{};
-    const DWORD flags = (envBlock ? CREATE_UNICODE_ENVIRONMENT : 0);
+    const DWORD flags = (envBlock ? CREATE_UNICODE_ENVIRONMENT : 0) | extraFlags;
     const BOOL ok = CreateProcessAsUserW(
         hUserPrimary,
         appPath.empty() ? nullptr : appPath.c_str(),
@@ -6861,8 +7192,13 @@ bool isCoalesceableAbsoluteMoveBatch(const JsonValue& eventsVal, std::string& ou
     const auto& arr = eventsVal.asArray();
     if (arr.size() != 1 || !arr[0].isObject()) return false;
     const auto& ev = arr[0];
-    if (!ev.find("kind") || ev.find("kind")->asString() != "mouse") return false;
-    if (!ev.find("action") || ev.find("action")->asString() != "move") return false;
+    const std::string kind = ev.find("kind") ? ev.find("kind")->asString() : "";
+    const std::string action = ev.find("action") ? ev.find("action")->asString() : "";
+    if (kind == "touch" && action == "move") {
+        outDisplayId = "touch:" + (ev.find("displayId") ? ev.find("displayId")->asString() : "");
+        return true;
+    }
+    if (kind != "mouse" || action != "move") return false;
     const auto* nx = ev.find("normX");
     const auto* ny = ev.find("normY");
     if (!nx || !ny || !nx->isNumber() || !ny->isNumber()) return false;
@@ -6922,13 +7258,25 @@ public:
         return waiter.ok;
     }
 
+    void enqueueTask(std::function<void()> task) {
+        std::lock_guard<std::mutex> lock(mu_);
+        ensureStartedLocked();
+        WorkItem item{};
+        item.customTask = std::move(task);
+        queue_.push_back(std::move(item));
+        cv_.notify_one();
+    }
+
     void releaseButtonsAsync() {
         std::lock_guard<std::mutex> lock(mu_);
         if (!started_) {
             releaseHeldMouseButtons();
+            orbis_stage_win::StageInputManagerWin::instance().releaseAllTouchContacts();
             return;
         }
-        queue_.push_back(WorkItem{JsonValue{}, nullptr, true});
+        WorkItem item{};
+        item.releaseButtonsOnly = true;
+        queue_.push_back(std::move(item));
         cv_.notify_one();
     }
 
@@ -6972,6 +7320,7 @@ private:
         JsonValue events;
         SyncWaiter* syncWaiter = nullptr;
         bool releaseButtonsOnly = false;
+        std::function<void()> customTask;
     };
 
     std::mutex mu_;
@@ -6990,6 +7339,7 @@ private:
     }
 
     void run() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         while (true) {
             WorkItem nextItem;
             {
@@ -7002,8 +7352,14 @@ private:
                 nextItem = std::move(queue_.front());
                 queue_.pop_front();
             }
+            if (nextItem.customTask) {
+                syncThreadInputDesktop(false);
+                nextItem.customTask();
+                continue;
+            }
             if (nextItem.releaseButtonsOnly) {
                 releaseHeldMouseButtons();
+                orbis_stage_win::StageInputManagerWin::instance().releaseAllTouchContacts();
                 continue;
             }
             int applied = 0;
@@ -7019,20 +7375,191 @@ private:
             }
         }
         releaseHeldMouseButtons();
+        orbis_stage_win::StageInputManagerWin::instance().releaseAllTouchContacts();
     }
 };
+
+// Dedicated background worker lane for Stage Launcher & MenuBar queries (never blocks input or Stage layout!)
+class AsyncBackgroundLane {
+public:
+    ~AsyncBackgroundLane() { stop(); }
+
+    void enqueue(std::function<void()> job) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!started_) {
+            stopping_ = false;
+            started_ = true;
+            worker_ = std::thread(&AsyncBackgroundLane::run, this);
+        }
+        if (jobs_.size() >= 64) {
+            jobs_.pop_front();
+        }
+        jobs_.push_back(std::move(job));
+        cv_.notify_one();
+    }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!started_) return;
+            stopping_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        jobs_.clear();
+        started_ = false;
+    }
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> jobs_;
+    std::thread worker_;
+    bool started_ = false;
+    bool stopping_ = false;
+
+    void run() {
+        const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        while (true) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_.wait(lock, [&]() { return stopping_ || !jobs_.empty(); });
+                if (jobs_.empty()) {
+                    if (stopping_) break;
+                    continue;
+                }
+                job = std::move(jobs_.front());
+                jobs_.pop_front();
+            }
+            if (job) {
+                syncThreadInputDesktop(false);
+                job();
+            }
+        }
+        if (SUCCEEDED(comHr)) CoUninitialize();
+    }
+};
+
+JsonValue stageRectToJson(const orbis_stage_win::StageRect& r) {
+    JsonValue::Object o;
+    o["x"] = r.x;
+    o["y"] = r.y;
+    o["width"] = r.width;
+    o["height"] = r.height;
+    return JsonValue(std::move(o));
+}
+
+std::optional<orbis_stage_win::StageRect> parseStageRectParam(const JsonValue* v) {
+    if (!v || !v->isObject()) return std::nullopt;
+    const auto* x = v->find("x");
+    const auto* y = v->find("y");
+    const auto* w = v->find("width");
+    const auto* h = v->find("height");
+    if (!x || !y || !w || !h || !w->isNumber() || !h->isNumber()) return std::nullopt;
+    return orbis_stage_win::StageRect{x->asInt(0), y->asInt(0), w->asInt(0), h->asInt(0)};
+}
+
+std::optional<orbis_stage_win::StageViewport> parseStageViewportParam(const JsonValue* v) {
+    if (!v || !v->isObject()) return std::nullopt;
+    const auto* w = v->find("width");
+    const auto* h = v->find("height");
+    if (!w || !h || !w->isNumber() || !h->isNumber()) return std::nullopt;
+    orbis_stage_win::StageViewport vp{};
+    vp.width = std::clamp(w->asDouble(393.0), 1.0, 8192.0);
+    vp.height = std::clamp(h->asDouble(852.0), 1.0, 8192.0);
+    vp.scale = std::clamp(v->find("scale") ? v->find("scale")->asDouble(2.0) : 2.0, 1.0, 4.0);
+    return vp;
+}
 
 // ── Command Dispatcher ──
 
 class HelperServer {
 public:
-    explicit HelperServer(PacketWriter& writer) : writer_(writer), stream_(writer) {}
+    explicit HelperServer(PacketWriter& writer) : writer_(writer), stream_(writer) {
+        orbis_stage_win::StageInputManagerWin::instance().recoverStaleKeyboardJournal();
+
+        orbis_stage_win::StageHostBridge bridge{};
+        bridge.emitStageEvent = [this](const orbis_stage_win::StageEventPayload& ev) {
+            JsonValue::Object obj;
+            obj["event"] = "stage.event";
+            obj["eventKind"] = ev.eventKind;
+            if (!ev.windowId.empty()) obj["windowId"] = ev.windowId;
+            if (ev.pid > 0) obj["pid"] = static_cast<int64_t>(ev.pid);
+            if (!ev.appName.empty()) obj["appName"] = ev.appName;
+            if (!ev.bundleId.empty()) obj["bundleId"] = ev.bundleId;
+            if (ev.secondaryWindowId.has_value()) {
+                if (ev.secondaryWindowId->empty()) obj["secondaryWindowId"] = JsonValue(nullptr);
+                else obj["secondaryWindowId"] = *ev.secondaryWindowId;
+            }
+            if (ev.secondaryPid > 0) obj["secondaryPid"] = static_cast<int64_t>(ev.secondaryPid);
+            if (!ev.secondaryAppName.empty()) obj["secondaryAppName"] = ev.secondaryAppName;
+            if (ev.splitRatio.has_value()) obj["splitRatio"] = *ev.splitRatio;
+            if (ev.shownArea.has_value()) obj["shownArea"] = stageRectToJson(*ev.shownArea);
+            if (ev.originalFrame.has_value()) obj["originalFrame"] = stageRectToJson(*ev.originalFrame);
+            if (ev.wasMinimized.has_value()) obj["wasMinimized"] = *ev.wasMinimized;
+            if (ev.wasFullScreen.has_value()) obj["wasFullScreen"] = *ev.wasFullScreen;
+            if (ev.focused.has_value()) obj["focused"] = *ev.focused;
+            if (ev.caretNormRect.has_value()) {
+                JsonValue::Object cr;
+                cr["x"] = ev.caretNormRect->x;
+                cr["y"] = ev.caretNormRect->y;
+                cr["width"] = ev.caretNormRect->width;
+                cr["height"] = ev.caretNormRect->height;
+                obj["caretNormRect"] = JsonValue(std::move(cr));
+            }
+            if (ev.privacyCoverActive.has_value()) obj["privacyCoverActive"] = *ev.privacyCoverActive;
+            writer_.sendJson(JsonValue(std::move(obj)));
+        };
+        bridge.emitCursor = [this](const std::string& displayId, double normX, double normY, bool visible, const std::string& shape) {
+            JsonValue::Object c;
+            c["displayId"] = displayId;
+            c["normX"] = std::round(normX * 10.0) / 10.0;
+            c["normY"] = std::round(normY * 10.0) / 10.0;
+            c["visible"] = visible;
+            c["shape"] = shape;
+            JsonValue::Object env;
+            env["event"] = "cursor";
+            env["cursor"] = JsonValue(std::move(c));
+            writer_.sendJson(JsonValue(std::move(env)));
+        };
+        bridge.updateStreamStageTarget = [this](
+                                             const std::string& displayId,
+                                             const std::optional<orbis_stage_win::StageRect>& localCrop,
+                                             uint32_t primaryPid,
+                                             uint32_t secondaryPid) {
+            stream_.updateStageTarget(displayId, localCrop, primaryPid, secondaryPid);
+        };
+        bridge.sendAudioPacket = [this](
+                                     uint8_t codec,
+                                     uint8_t channels,
+                                     int sampleRateHz,
+                                     int sampleFrames,
+                                     uint16_t seq,
+                                     uint32_t timestampMs,
+                                     const uint8_t* encoded,
+                                     size_t len) {
+            return writer_.sendAudio(codec, channels, sampleRateHz, sampleFrames, seq, timestampMs, encoded, len);
+        };
+        bridge.launchInteractiveTarget = [](const std::wstring& target, bool isUrl) {
+            return launchTargetAsInteractiveUser(target, isUrl);
+        };
+        bridge.invalidateDisplayCache = []() {
+            enumerateDisplaysCached(true);
+        };
+        orbis_stage_win::StageCoordinatorWin::instance().attachBridge(std::move(bridge));
+    }
     ~HelperServer() { shutdown(); }
 
     void shutdown() {
+        launcherLane_.stop();
         inputWorker_.stop();
         overlay_.stop();
         stream_.stop();
+        orbis_stage_win::StageCoordinatorWin::instance().shutdown();
     }
 
     void handleLine(const std::string& rawLine) {
@@ -7120,6 +7647,138 @@ public:
             else writer_.sendError(id, err.empty() ? "inspect_failed" : err);
         } else if (cmd == "annotate") {
             handleAnnotate(id, params);
+        } else if (cmd == "stage.configure") {
+            handleStageConfigure(id, params);
+        } else if (cmd == "stage.window.action") {
+            handleStageWindowAction(id, params);
+        } else if (cmd == "stage.text.commit") {
+            const std::string text = params.find("text") ? params.find("text")->asString() : "";
+            const int bs = params.find("backspacesBefore") ? params.find("backspacesBefore")->asInt(0) : 0;
+            inputWorker_.enqueueTask([this, id, text, bs]() {
+                int ins = 0, appliedBs = 0;
+                std::string err;
+                if (orbis_stage_win::StageInputManagerWin::instance().commitTextAtomic(text, bs, ins, appliedBs, err)) {
+                    JsonValue::Object res;
+                    res["ok"] = true;
+                    res["insertedUtf16"] = ins;
+                    res["backspaces"] = appliedBs;
+                    writer_.sendOk(id, JsonValue(std::move(res)));
+                } else {
+                    writer_.sendError(id, err.empty() ? "text_commit_failed" : err);
+                }
+            });
+        } else if (cmd == "stage.launcher.list") {
+            const std::string query = params.find("query") ? params.find("query")->asString() : "";
+            const bool thumbs = params.find("includeThumbnails") ? params.find("includeThumbnails")->asBool(false) : false;
+            std::vector<std::string> knownIcons;
+            if (const auto* arr = params.find("knownIconAppIds"); arr && arr->isArray()) {
+                for (const auto& it : arr->asArray()) {
+                    if (it.isString()) knownIcons.push_back(it.asString());
+                }
+            }
+            launcherLane_.enqueue([this, id, query, thumbs, knownIcons = std::move(knownIcons)]() {
+                const auto listed = orbis_stage_win::queryStageLauncherWin(query, thumbs, knownIcons);
+                JsonValue::Array wArr;
+                for (const auto& w : listed.windows) {
+                    JsonValue::Object wo;
+                    wo["windowId"] = w.windowId;
+                    wo["pid"] = static_cast<int64_t>(w.pid);
+                    wo["appName"] = w.appName;
+                    if (!w.bundleId.empty()) wo["bundleId"] = w.bundleId;
+                    wo["title"] = w.title;
+                    if (!w.displayId.empty()) wo["displayId"] = w.displayId;
+                    wo["bounds"] = stageRectToJson(w.bounds);
+                    wo["isFocused"] = w.isFocused;
+                    wo["isMinimized"] = w.isMinimized;
+                    wo["isHidden"] = w.isHidden;
+                    if (!w.pinyinFull.empty()) wo["pinyinFull"] = w.pinyinFull;
+                    if (!w.pinyinInitials.empty()) wo["pinyinInitials"] = w.pinyinInitials;
+                    if (!w.iconPngBase64.empty()) wo["iconPngBase64"] = w.iconPngBase64;
+                    if (!w.thumbnailJpegBase64.empty()) wo["thumbnailJpegBase64"] = w.thumbnailJpegBase64;
+                    wArr.push_back(JsonValue(std::move(wo)));
+                }
+                JsonValue::Array aArr;
+                for (const auto& a : listed.apps) {
+                    JsonValue::Object ao;
+                    ao["appId"] = a.appId;
+                    ao["appName"] = a.appName;
+                    if (!a.bundleId.empty()) ao["bundleId"] = a.bundleId;
+                    if (a.pid > 0) ao["pid"] = static_cast<int64_t>(a.pid);
+                    ao["isRunning"] = a.isRunning;
+                    ao["windowCount"] = a.windowCount;
+                    if (a.dockIndex >= 0) ao["dockIndex"] = a.dockIndex;
+                    if (!a.pinyinFull.empty()) ao["pinyinFull"] = a.pinyinFull;
+                    if (!a.pinyinInitials.empty()) ao["pinyinInitials"] = a.pinyinInitials;
+                    if (!a.iconPngBase64.empty()) ao["iconPngBase64"] = a.iconPngBase64;
+                    aArr.push_back(JsonValue(std::move(ao)));
+                }
+                JsonValue::Object res;
+                res["windows"] = JsonValue(std::move(wArr));
+                res["apps"] = JsonValue(std::move(aArr));
+                if (!listed.error.empty()) res["error"] = listed.error;
+                writer_.sendOk(id, JsonValue(std::move(res)));
+            });
+        } else if (cmd == "stage.menu.list") {
+            const uint32_t pid = params.find("pid") ? static_cast<uint32_t>(std::max(0, params.find("pid")->asInt(0))) : 0;
+            const std::string query = params.find("query") ? params.find("query")->asString() : "";
+            std::vector<int> parentPath;
+            bool hasParent = false;
+            if (const auto* pp = params.find("parentPath"); pp && pp->isArray()) {
+                hasParent = true;
+                for (const auto& step : pp->asArray()) {
+                    if (step.isNumber()) parentPath.push_back(std::clamp(step.asInt(0), 0, 255));
+                }
+            }
+            launcherLane_.enqueue([this, id, pid, parentPath = std::move(parentPath), hasParent, query]() {
+                const auto menuOut = orbis_stage_win::queryStageMenuWin(pid, parentPath, hasParent, query);
+                JsonValue::Array items;
+                for (const auto& m : menuOut.items) {
+                    JsonValue::Object mo;
+                    mo["title"] = m.title;
+                    JsonValue::Array mp;
+                    for (int idx : m.menuPath) mp.push_back(idx);
+                    mo["menuPath"] = JsonValue(std::move(mp));
+                    mo["enabled"] = m.enabled;
+                    mo["hasSubmenu"] = m.hasSubmenu;
+                    if (m.isSeparator) mo["isSeparator"] = true;
+                    if (m.checked) mo["checked"] = true;
+                    if (!m.shortcut.empty()) mo["shortcut"] = m.shortcut;
+                    if (!m.breadcrumb.empty()) mo["breadcrumb"] = m.breadcrumb;
+                    if (!m.pinyinFull.empty()) mo["pinyinFull"] = m.pinyinFull;
+                    if (!m.pinyinInitials.empty()) mo["pinyinInitials"] = m.pinyinInitials;
+                    items.push_back(JsonValue(std::move(mo)));
+                }
+                JsonValue::Object res;
+                if (menuOut.pid > 0) res["pid"] = static_cast<int64_t>(menuOut.pid);
+                if (!menuOut.appName.empty()) res["appName"] = menuOut.appName;
+                if (menuOut.hasParentPath) {
+                    JsonValue::Array pp;
+                    for (int idx : menuOut.parentPath) pp.push_back(idx);
+                    res["parentPath"] = JsonValue(std::move(pp));
+                }
+                res["items"] = JsonValue(std::move(items));
+                if (!menuOut.error.empty()) res["error"] = menuOut.error;
+                writer_.sendOk(id, JsonValue(std::move(res)));
+            });
+        } else if (cmd == "stage.menu.invoke") {
+            const uint32_t pid = params.find("pid") ? static_cast<uint32_t>(std::max(0, params.find("pid")->asInt(0))) : 0;
+            std::vector<int> menuPath;
+            if (const auto* mp = params.find("menuPath"); mp && mp->isArray()) {
+                for (const auto& step : mp->asArray()) {
+                    if (step.isNumber()) menuPath.push_back(std::clamp(step.asInt(0), 0, 255));
+                }
+            }
+            launcherLane_.enqueue([this, id, pid, menuPath = std::move(menuPath)]() {
+                const auto inv = orbis_stage_win::invokeStageMenuWin(pid, menuPath);
+                if (!inv.ok) {
+                    writer_.sendError(id, inv.error.empty() ? "menu_invoke_failed" : inv.error);
+                    return;
+                }
+                JsonValue::Object res;
+                res["ok"] = true;
+                if (!inv.triggeredTitle.empty()) res["triggeredTitle"] = inv.triggeredTitle;
+                writer_.sendOk(id, JsonValue(std::move(res)));
+            });
         } else {
             writer_.sendError(id, "unknown_command");
         }
@@ -7129,7 +7788,106 @@ private:
     PacketWriter& writer_;
     StreamController stream_;
     AsyncInputWorker inputWorker_;
+    AsyncBackgroundLane launcherLane_;
     WinOverlayAnnotationController overlay_;
+
+    void handleStageConfigure(const std::string& id, const JsonValue& params) {
+        syncThreadInputDesktop(false);
+        orbis_stage_win::StageConfigureRequest req{};
+        req.stageMode = params.find("stageMode") ? params.find("stageMode")->asString("desktop") : "desktop";
+        req.viewportPoints = parseStageViewportParam(params.find("viewportPoints"));
+        if (const auto* tw = params.find("targetWindowId")) {
+            if (tw->isNull()) req.targetWindowId = std::string{};
+            else if (tw->isString()) req.targetWindowId = tw->asString();
+        }
+        if (const auto* tp = params.find("targetPid"); tp && tp->isNumber()) {
+            req.targetPid = static_cast<uint32_t>(std::max(0, tp->asInt(0)));
+        } else if (const auto* p = params.find("pid"); p && p->isNumber()) {
+            req.targetPid = static_cast<uint32_t>(std::max(0, p->asInt(0)));
+        }
+        req.privacyCover = params.find("privacyCover") ? params.find("privacyCover")->asBool(false) : false;
+        req.targetFps = params.find("targetFps") ? params.find("targetFps")->asInt(120) : 120;
+
+        const auto out = orbis_stage_win::StageCoordinatorWin::instance().configure(req);
+        JsonValue::Object res;
+        res["ok"] = out.ok;
+        res["mode"] = out.mode;
+        res["backend"] = out.backend;
+        if (!out.displayId.empty()) res["displayId"] = out.displayId;
+        if (out.activeWindowId.empty()) res["activeWindowId"] = JsonValue(nullptr);
+        else res["activeWindowId"] = out.activeWindowId;
+        if (out.activePid > 0) res["activePid"] = static_cast<int64_t>(out.activePid);
+        if (!out.activeAppName.empty()) res["activeAppName"] = out.activeAppName;
+        if (!out.activeBundleId.empty()) res["activeBundleId"] = out.activeBundleId;
+        if (out.secondaryWindowId.has_value()) {
+            if (out.secondaryWindowId->empty()) res["secondaryWindowId"] = JsonValue(nullptr);
+            else res["secondaryWindowId"] = *out.secondaryWindowId;
+        }
+        if (out.secondaryPid > 0) res["secondaryPid"] = static_cast<int64_t>(out.secondaryPid);
+        if (!out.secondaryAppName.empty()) res["secondaryAppName"] = out.secondaryAppName;
+        if (out.splitRatio.has_value()) res["splitRatio"] = *out.splitRatio;
+        if (out.dpiScalePercent > 0) res["dpiScalePercent"] = out.dpiScalePercent;
+        if (out.refreshRate > 0) res["refreshRate"] = out.refreshRate;
+        res["nativeTouch"] = out.nativeTouch;
+        if (out.shownArea.has_value()) res["shownArea"] = stageRectToJson(*out.shownArea);
+        res["privacyCoverActive"] = out.privacyCoverActive;
+        if (out.originalFrame.has_value()) res["originalFrame"] = stageRectToJson(*out.originalFrame);
+        if (out.wasMinimized.has_value()) res["wasMinimized"] = *out.wasMinimized;
+        if (out.wasFullScreen.has_value()) res["wasFullScreen"] = *out.wasFullScreen;
+        if (!out.error.empty()) res["error"] = out.error;
+        writer_.sendOk(id, JsonValue(std::move(res)));
+    }
+
+    void handleStageWindowAction(const std::string& id, const JsonValue& params) {
+        syncThreadInputDesktop(false);
+        orbis_stage_win::StageWindowActionRequest req{};
+        req.action = params.find("action") ? params.find("action")->asString("focus") : "focus";
+        req.windowId = params.find("windowId") ? params.find("windowId")->asString() : "";
+        req.pid = params.find("pid") ? static_cast<uint32_t>(std::max(0, params.find("pid")->asInt(0))) : 0;
+        req.bundleId = params.find("bundleId") ? params.find("bundleId")->asString() : "";
+        req.appId = params.find("appId") ? params.find("appId")->asString() : "";
+        req.appName = params.find("appName") ? params.find("appName")->asString() : "";
+        if (const auto* sr = params.find("splitRatio"); sr && sr->isNumber()) {
+            req.splitRatio = std::clamp(sr->asDouble(0.5), 0.25, 0.75);
+        }
+        req.viewportPoints = parseStageViewportParam(params.find("viewportPoints"));
+        req.originalFrame = parseStageRectParam(params.find("originalFrame"));
+        if (!req.originalFrame.has_value()) {
+            req.originalFrame = parseStageRectParam(params.find("restoreFrame"));
+        }
+        if (const auto* wm = params.find("wasMinimized"); wm && wm->isBool()) req.wasMinimized = wm->asBool();
+        if (const auto* wf = params.find("wasFullScreen"); wf && wf->isBool()) req.wasFullScreen = wf->asBool();
+
+        const auto out = orbis_stage_win::StageCoordinatorWin::instance().windowAction(req);
+        if (!out.ok) {
+            writer_.sendError(id, out.error.empty() ? "stage_window_action_failed" : out.error);
+            return;
+        }
+        JsonValue::Object res;
+        res["ok"] = true;
+        res["action"] = out.action;
+        if (!out.windowId.empty()) res["windowId"] = out.windowId;
+        if (out.pid > 0) res["pid"] = static_cast<int64_t>(out.pid);
+        if (!out.appName.empty()) res["appName"] = out.appName;
+        if (!out.bundleId.empty()) res["bundleId"] = out.bundleId;
+        if (!out.backend.empty()) res["backend"] = out.backend;
+        if (out.secondaryWindowId.has_value()) {
+            if (out.secondaryWindowId->empty()) res["secondaryWindowId"] = JsonValue(nullptr);
+            else res["secondaryWindowId"] = *out.secondaryWindowId;
+        }
+        if (out.secondaryPid > 0) res["secondaryPid"] = static_cast<int64_t>(out.secondaryPid);
+        if (!out.secondaryAppName.empty()) res["secondaryAppName"] = out.secondaryAppName;
+        if (out.splitRatio.has_value()) res["splitRatio"] = *out.splitRatio;
+        if (out.dpiScalePercent > 0) res["dpiScalePercent"] = out.dpiScalePercent;
+        if (out.refreshRate > 0) res["refreshRate"] = out.refreshRate;
+        res["nativeTouch"] = out.nativeTouch;
+        if (!out.displayId.empty()) res["displayId"] = out.displayId;
+        if (out.shownArea.has_value()) res["shownArea"] = stageRectToJson(*out.shownArea);
+        if (out.originalFrame.has_value()) res["originalFrame"] = stageRectToJson(*out.originalFrame);
+        if (out.wasMinimized.has_value()) res["wasMinimized"] = *out.wasMinimized;
+        if (out.wasFullScreen.has_value()) res["wasFullScreen"] = *out.wasFullScreen;
+        writer_.sendOk(id, JsonValue(std::move(res)));
+    }
 
     void handleAnnotate(const std::string& id, const JsonValue& params) {
         const bool clear = params.find("clear") ? params.find("clear")->asBool(false) : false;
@@ -7187,6 +7945,8 @@ private:
         caps.emplace_back("secure_field_mask");
         caps.emplace_back("background_input");
         caps.emplace_back("occlusion_guard");
+        caps.emplace_back("stage_core");
+        caps.emplace_back("win_idd_super_stage");
         const auto& selfPriv = getSelfPrivilege();
         if (selfPriv.integrityRid >= SECURITY_MANDATORY_SYSTEM_RID) {
             caps.emplace_back("system_privilege");
@@ -7256,7 +8016,8 @@ private:
         int srcPhysW = disp->physicalWidth;
         int srcPhysH = disp->physicalHeight;
 
-        if (const auto* reg = params.find("region"); reg && reg->isObject()) {
+        const auto* reg = params.find("region");
+        if (reg && reg->isObject()) {
             const auto* rx = reg->find("x");
             const auto* ry = reg->find("y");
             const auto* rw = reg->find("width");
@@ -7278,6 +8039,16 @@ private:
                 srcPhysY = disp->physTop + static_cast<int>(std::lround(ly * disp->scaleFactor));
                 srcPhysW = std::max(1, static_cast<int>(std::lround(lw * disp->scaleFactor)));
                 srcPhysH = std::max(1, static_cast<int>(std::lround(lh * disp->scaleFactor)));
+            }
+        } else if (orbis_stage_win::StageCoordinatorWin::instance().isStageActive() &&
+                   (orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualMonitor(disp->hMonitor) ||
+                    orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualDisplayId(disp->id))) {
+            if (const auto shown = orbis_stage_win::StageCoordinatorWin::instance().activePhysicalShownArea();
+                shown.has_value() && shown->valid()) {
+                srcPhysX = shown->x;
+                srcPhysY = shown->y;
+                srcPhysW = shown->width;
+                srcPhysH = shown->height;
             }
         }
 
@@ -7303,16 +8074,34 @@ private:
         // in ~6ms — avoiding ephemeral DuplicateOutput black-frame / VSync timeout races on static desktops
         // while preserving WDA_EXCLUDEFROMCAPTURE overlay invisibility — with DXGI fallback for exclusive D3D surfaces.
         captured = captureGdiBitBlt(srcPhysX, srcPhysY, srcPhysW, srcPhysH, outW, outH, bgra, true);
+        for (int retry = 0; retry < 3 && (!captured || isBgraNearlyAllZero(bgra)); ++retry) {
+            if (HWND p = orbis_stage_win::StageCoordinatorWin::instance().activePrimaryHwnd(); p && IsWindow(p)) {
+                SetWindowPos(p, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                RedrawWindow(p, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+            } else {
+                InvalidateRect(nullptr, nullptr, FALSE);
+            }
+            Sleep(120);
+            captured = captureGdiBitBlt(srcPhysX, srcPhysY, srcPhysW, srcPhysH, outW, outH, bgra, true);
+        }
         if ((!captured || isBgraNearlyAllZero(bgra)) &&
             srcPhysX == disp->physLeft && srcPhysY == disp->physTop &&
             srcPhysW == disp->physicalWidth && srcPhysH == disp->physicalHeight) {
             DxgiDuplicator dxgi;
             if (dxgi.init(disp->hMonitor)) {
+                if (HWND p = orbis_stage_win::StageCoordinatorWin::instance().activePrimaryHwnd(); p && IsWindow(p)) {
+                    RedrawWindow(p, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+                } else {
+                    InvalidateRect(nullptr, nullptr, FALSE);
+                }
                 std::vector<uint8_t> dxgiBgra;
-                if (dxgi.captureScaled(80, outW, outH, false, dxgiBgra) == CaptureStatus::FrameReady &&
-                    !isBgraNearlyAllZero(dxgiBgra)) {
-                    bgra = std::move(dxgiBgra);
-                    captured = true;
+                for (int attempt = 0; attempt < 3; ++attempt) {
+                    if (dxgi.captureScaled(150, outW, outH, false, dxgiBgra) == CaptureStatus::FrameReady &&
+                        !isBgraNearlyAllZero(dxgiBgra)) {
+                        bgra = std::move(dxgiBgra);
+                        captured = true;
+                        break;
+                    }
                 }
             }
         }
@@ -7406,20 +8195,33 @@ private:
             for (char& c : pasteMode) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
             const WinPasteTarget fgTarget = detectWinForegroundPasteTarget();
+            const bool isFileDialogTarget =
+                (fgTarget == WinPasteTarget::FileDialogPathEdit ||
+                 fgTarget == WinPasteTarget::FileDialogNeedFocus);
+            const bool isTerminalTarget =
+                (fgTarget == WinPasteTarget::LegacyConsoleText ||
+                 fgTarget == WinPasteTarget::ModernTerminalText);
+
             bool wroteOk = false;
             if (pasteMode == "path_text" ||
-                (pasteMode == "auto" && (fgTarget == WinPasteTarget::FileDialogPathEdit ||
-                                         fgTarget == WinPasteTarget::LegacyConsoleText))) {
-                const std::string formatted = formatWinPathsForTextPaste(
-                    utf8Paths,
-                    fgTarget == WinPasteTarget::FileDialogPathEdit);
-                wroteOk = writeClipboardUtf8(formatted);
+                (pasteMode == "auto" && (isFileDialogTarget || isTerminalTarget))) {
+                const std::string formatted = formatWinPathsForTextPaste(utf8Paths, isFileDialogTarget);
+                if (pasteMode == "auto" && fgTarget == WinPasteTarget::ModernTerminalText && widePaths.size() == 1) {
+                    std::vector<uint8_t> pngBytes;
+                    std::vector<uint8_t> dibBytes;
+                    if (decodeImageForWinClipboard(widePaths[0], pngBytes, dibBytes)) {
+                        wroteOk = writeClipboardImageWin(pngBytes, dibBytes, nullptr, &formatted);
+                    }
+                }
+                if (!wroteOk) {
+                    wroteOk = writeClipboardUtf8(formatted);
+                }
             } else {
                 if (widePaths.size() == 1 && fgTarget != WinPasteTarget::FileDropPreferred) {
                     std::vector<uint8_t> pngBytes;
                     std::vector<uint8_t> dibBytes;
                     if (decodeImageForWinClipboard(widePaths[0], pngBytes, dibBytes)) {
-                        wroteOk = writeClipboardImageWin(pngBytes, dibBytes);
+                        wroteOk = writeClipboardImageWin(pngBytes, dibBytes, nullptr, nullptr);
                     }
                 }
                 if (!wroteOk) {
@@ -7434,7 +8236,24 @@ private:
 
             bool didPaste = false;
             if (wantPaste && pasteMode != "clipboard_only") {
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                if (pasteMode == "auto" && fgTarget == WinPasteTarget::FileDialogNeedFocus) {
+                    // Focus the standard File Open dialog's File name box (Alt+N) before Ctrl+V so pasting
+                    // never copies the file into the currently browsed folder list view.
+                    JsonValue::Array altMods;
+                    altMods.emplace_back("alt");
+                    JsonValue::Object focusEv;
+                    focusEv["kind"] = "key";
+                    focusEv["action"] = "press";
+                    focusEv["key"] = "n";
+                    focusEv["modifiers"] = JsonValue(std::move(altMods));
+                    JsonValue::Array focusArr;
+                    focusArr.emplace_back(std::move(focusEv));
+                    int focusApplied = 0;
+                    std::string focusErr;
+                    inputWorker_.executeSync(JsonValue(std::move(focusArr)), focusApplied, focusErr);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(35));
+                }
                 JsonValue::Array mods;
                 mods.emplace_back("ctrl");
                 JsonValue::Object keyEv;
@@ -9123,6 +9942,26 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--uninstall-service") == 0) {
             return uninstallDesktopService(false);
         }
+        if (std::strcmp(argv[i], "--install-stage-driver") == 0) {
+            bool quiet = false;
+            for (int j = 1; j < argc; ++j) {
+                if (std::strcmp(argv[j], "--quiet") == 0) quiet = true;
+            }
+            const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            const int rc = orbis_stage_win::installStageIddDriverCli(quiet);
+            if (SUCCEEDED(hr)) CoUninitialize();
+            return rc;
+        }
+        if (std::strcmp(argv[i], "--uninstall-stage-driver") == 0) {
+            bool quiet = false;
+            for (int j = 1; j < argc; ++j) {
+                if (std::strcmp(argv[j], "--quiet") == 0) quiet = true;
+            }
+            const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            const int rc = orbis_stage_win::uninstallStageIddDriverCli(quiet);
+            if (SUCCEEDED(hr)) CoUninitialize();
+            return rc;
+        }
         if (std::strcmp(argv[i], "--privilege-status") == 0) {
             return printPrivilegeStatusJson();
         }
@@ -9157,6 +9996,15 @@ int main(int argc, char** argv) {
             const int rc = runSelfTestEncode();
             if (gdipInit) Gdiplus::GdiplusShutdown(gdiplusToken);
             if (mfInit) MFShutdown();
+            if (comInit) CoUninitialize();
+            return rc;
+        }
+        if (std::strcmp(argv[i], "--self-test-stage") == 0) {
+            ULONG_PTR gdiplusToken = 0;
+            Gdiplus::GdiplusStartupInput gdiInput;
+            const bool gdipInit = (Gdiplus::GdiplusStartup(&gdiplusToken, &gdiInput, nullptr) == Gdiplus::Ok);
+            const int rc = orbis_stage_win::runSelfTestStageWin();
+            if (gdipInit) Gdiplus::GdiplusShutdown(gdiplusToken);
             if (comInit) CoUninitialize();
             return rc;
         }

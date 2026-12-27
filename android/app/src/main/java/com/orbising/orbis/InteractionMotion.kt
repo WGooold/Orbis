@@ -102,13 +102,13 @@ internal object InteractionMotion {
         if (p < SendArrival) {
             val travel = p / SendArrival
             val center = sendPoint(source.center, landing.center, travel, 24f * density)
-            val narrow = sendEaseOut(travel / 0.25f)
+            val narrow = sendEaseOut(travel / 0.48f)
             val size = Size(source.width + (compact.width - source.width) * narrow,
                 source.height + (compact.height - source.height) * narrow)
             return Rect(center - Offset(size.width / 2, size.height / 2), size)
         }
         val t = (p - SendArrival) / (1 - SendArrival)
-        val eased = sendEaseOut(t)
+        val eased = t * t * (3 - 2 * t)
         val size = Size(compact.width + (target.width - compact.width) * eased,
             compact.height + (target.height - compact.height) * eased)
         return Rect(target.bottomRight - Offset(size.width, size.height), size)
@@ -129,10 +129,10 @@ internal object InteractionMotion {
     )
     fun revealRadius(origin: Offset, size: Size) = hypot(max(origin.x, size.width - origin.x), max(origin.y, size.height - origin.y))
     fun sendPoint(from: Offset, to: Offset, progress: Float, minimumRight: Float = 24f): Offset {
-        val p = progress.coerceIn(0f, 1f)
-        val bend = Offset(max(from.x + minimumRight, to.x), from.y)
-        return if (p < 0.25f) from + (bend - from) * sendEaseOut(p / 0.25f)
-        else bend + (to - bend) * sendEaseOut((p - 0.25f) / 0.75f)
+        // PW05. One quadratic, with a single eased clock and no pause at 25%.
+        val t = sendEaseOut(progress)
+        val control = Offset(max(from.x + minimumRight, to.x), from.y + (to.y - from.y) * 0.35f)
+        return from + (control - from) * (2 * t * (1 - t)) + (to - from) * (t * t)
     }
 }
 
@@ -359,3 +359,125 @@ internal fun androidx.compose.foundation.lazy.LazyItemScope.collectionMotion(): 
     placementSpec = tween(InteractionMotion.duration(InteractionMotion.Panel)),
     fadeOutSpec = tween(InteractionMotion.duration(InteractionMotion.State)),
 )
+
+/** ADR-0138 PW02–03. Identical UTF-16 phase across platforms and stable across list moves. */
+internal object PorcelainMotion {
+    fun lag(id: String): Float {
+        val seed = id.fold(0) { n, c -> (n * 31 + c.code) % 997 }
+        return (seed * 617 % 997) / 997f
+    }
+    fun wind(time: Float, period: Float, gust: Int): Float {
+        val rate = (2 * Math.PI / period).toFloat()
+        return time - sin(time * rate) * (gust / 100f) / rate
+    }
+    fun nib(start: Float, progress: Float): Float {
+        val t = (progress / 0.9f).coerceIn(0f, 1f)
+        return start + (1f - start) * t * t * (3f - 2f * t)
+    }
+    fun smoothstep(edge0: Float, edge1: Float, value: Float): Float {
+        if (edge0 == edge1) return if (value >= edge1) 1f else 0f
+        val t = ((value - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+    /** Smooth fade-in and fade-out envelope for one-way drifting cloud streams. */
+    fun streamFade(unit: Float, edgeIn: Float = 0.16f, edgeOut: Float = 0.84f): Float {
+        val u = unit.coerceIn(0f, 1f)
+        return smoothstep(0f, edgeIn, u) * smoothstep(1f, edgeOut, u)
+    }
+    /** Tapered gold tracer head position along [0, 1] with gentle deceleration into the curl. */
+    fun traceHead(unit: Float): Float {
+        val u = unit.coerceIn(0f, 1f)
+        return -0.05f + 1.24f * (1f - (1f - u).toDouble().let { Math.pow(it, 1.45) }.toFloat())
+    }
+    /** Smooth start/end opacity envelope for the running card gold tracer. */
+    fun traceFade(unit: Float): Float {
+        val u = unit.coerceIn(0f, 1f)
+        return smoothstep(0f, 0.09f, u) * (1f - smoothstep(0.84f, 1f, u))
+    }
+    /** Smooth left-to-right progress and edge fade for the recessed well bottom-lip highlight. */
+    fun glazeProgress(unit: Float): Float {
+        val u = unit.coerceIn(0f, 1f)
+        return u * u * (3f - 2f * u) * 0.32f + u * 0.68f
+    }
+    fun glazeFade(unit: Float): Float {
+        val u = unit.coerceIn(0f, 1f)
+        return sin((Math.PI * u).toFloat())
+    }
+}
+
+/** Preserves continuous cloud phase across scroll pauses and speed changes without reading the clock while paused. */
+internal class CloudWindContinuity(private val period: Float, private val fps: Float) {
+    var value: Float = 0f
+        private set
+    private var lastClock: Float = 0f
+    private var accumulated: Float = 0f
+    private var wasPaused: Boolean = false
+    private var initialized: Boolean = false
+
+    fun seed(origin: Float) {
+        if (!initialized) {
+            accumulated = ((origin % period) + period) % period
+            value = quantizeCloudWind(accumulated, 0f, period, fps)
+            initialized = true
+        }
+    }
+
+    fun sample(origin: Float, clock: () -> Float, paused: Boolean, speed: Float = 1f): Float {
+        if (paused && initialized) {
+            wasPaused = true
+            return value
+        }
+        val rawClock = clock()
+        val rate = if (speed.isFinite()) speed.coerceAtLeast(0f) else 1f
+        if (!initialized) {
+            accumulated = ((origin + rawClock) % period + period) % period
+        } else if (!wasPaused) {
+            val delta = ((rawClock - lastClock) % period + period) % period
+            accumulated = (accumulated + delta * rate) % period
+        }
+        wasPaused = false
+        lastClock = rawClock
+        val next = quantizeCloudWind(accumulated, 0f, period, fps)
+        value = next
+        initialized = true
+        return next
+    }
+}
+
+/** Critically damped envelope driving one-way voice cloud flow speed and gentle ripple depth. */
+internal class VoiceCloudEnvelope {
+    var energy: Float = 0f
+        private set
+    var velocity: Float = 0f
+        private set
+    var drift: Float = 0.5f
+        private set
+    var ripplePhase: Float = 0f
+        private set
+    var glazeTravel: Float = 0f
+        private set
+
+    val rippleAmplitude: Float get() = 0.28f + 0.72f * energy
+
+    fun step(target: Float, rawDt: Float, speed: Float = 1f) {
+        val dt = if (rawDt.isFinite()) rawDt.coerceIn(0f, 0.04f) else 0f
+        if (dt <= 0f) return
+        val clampedTarget = if (target.isFinite()) target.coerceIn(0f, 1f) else 0f
+        val rate = if (speed.isFinite()) speed.coerceIn(0.2f, 2.0f) else 1f
+        val stiffness = 14f
+        val damping = 7.6f
+        velocity += ((clampedTarget - energy) * stiffness - velocity * damping) * dt
+        energy = (energy + velocity * dt).coerceIn(0f, 1f)
+        drift = (drift + dt * (0.055f + 0.105f * energy) * rate) % 1f
+        ripplePhase += dt * (0.55f + 1.45f * energy) * rate
+        glazeTravel = (glazeTravel + dt * (0.16f + 0.22f * energy) * rate) % 1f
+    }
+
+    fun reset() {
+        energy = 0f
+        velocity = 0f
+        drift = 0.5f
+        ripplePhase = 0f
+        glazeTravel = 0f
+    }
+}

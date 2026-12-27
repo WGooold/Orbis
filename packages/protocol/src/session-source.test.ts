@@ -295,6 +295,27 @@ describe("recoverable source", () => {
     // 源端仍保留完整原文（截断只发生在发给设备的载荷上）。
     expect(source.snapshot().live.tools[0]?.detail).toEqual(big);
   });
+
+  // 同步发布 reconcile 换代边界帧时，published().version 必须已切到新 epoch + seq=1，
+  // 否则 HostService 在回调内即时核对当前生产者版本时会误判为过期而拒绝边界恢复。
+  it("exposes the new epoch and seq=1 during the synchronous reconcile boundary publish", () => {
+    const observed: Array<{ patch: SessionPatch; published: ReturnType<RecoverableSessionSource["published"]>["version"]; version: RecoverableSessionSource["version"] }> = [];
+    const source = new RecoverableSessionSource("session", patch => {
+      observed.push({ patch, published: source.published().version, version: source.version });
+    });
+    source.setAvailability(true, true);
+    source.reconcile([entry], entry.entryId);
+    const originalEpoch = source.version.epoch;
+    observed.length = 0;
+
+    source.reconcile([{ ...entry, data: { message: { role: "user", content: "rewritten" } } }], entry.entryId);
+    const boundary = observed.find(item => !item.patch.source.ready);
+    expect(boundary).toBeDefined();
+    expect(boundary!.patch.source.epoch).not.toBe(originalEpoch);
+    expect(boundary!.patch.source).toEqual({ epoch: boundary!.patch.source.epoch, seq: 1, ready: false });
+    expect(boundary!.published).toEqual(boundary!.patch.source);
+    expect(boundary!.version).toEqual(boundary!.patch.source);
+  });
 });
 
 // ADR-0035 §15：合并流式发布（默认关闭）。seq 仍然只在真正发布时前进，序列保持连续。

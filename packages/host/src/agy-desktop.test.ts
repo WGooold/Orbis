@@ -25,9 +25,17 @@ import {
 import {
   decodeAgyWorkspaceUri,
   findAgyDesktopCatalogRecordFromDb,
+  parseAgyConversationAnnotationText,
+  patchAgyConversationAnnotationText,
+  readAgyConversationAnnotation,
   readAgyDesktopCatalogFromDb,
+  writeAgyConversationAnnotationArchived,
 } from "./agy-desktop-catalog.js";
-import { agyDesktopToolPartContent, readAndProjectAgyDesktopTranscript } from "./agy-desktop-transcript.js";
+import {
+  agyDesktopToolPartContent,
+  projectAgyDesktopTranscriptText,
+  readAndProjectAgyDesktopTranscript,
+} from "./agy-desktop-transcript.js";
 import { AgyDesktopRuntime, formatAgyDesktopSidecarError } from "./agy-desktop-runtime.js";
 import { AGY_APPROVAL_SETTING } from "./agy-permissions.js";
 import { allowsAgent, deviceAgentView } from "./device-agent-visibility.js";
@@ -233,13 +241,19 @@ describe("Antigravity Desktop integration (ADR-0121)", () => {
     expect(result.records[0]?.summary.cwd).toBe("/Users/demo/my project");
   });
 
-  it("unwraps <USER_REQUEST>, splits >4 KiB UTF-8 segments, and serves ToolSummary + paged tool content", async () => {
+  it("unwraps <USER_REQUEST>, keeps normal >4 KiB replies intact, splits >18 KiB text on clean boundaries under WIRE_ENTRY_LIMIT_BYTES, and serves ToolSummary + paged tool content", async () => {
     const root = await makeTempRoot();
     const convId = "11111111-1111-4111-8111-111111111111";
     const brainConvDir = join(root, "brain", convId);
     await mkdir(brainConvDir, { recursive: true });
     const transcriptFile = join(brainConvDir, "transcript_full.jsonl");
-    const bigText = "甲乙丙丁".repeat(1500);
+    const normalChineseReply = "已完成修改并绑定新 Host（PID 41492），参见 [agy-desktop-runtime.ts](file:///repo/src/agy-desktop-runtime.ts)。\n\n".repeat(45);
+    expect(Buffer.byteLength(normalChineseReply, "utf8")).toBeGreaterThan(4096);
+    expect(Buffer.byteLength(normalChineseReply, "utf8")).toBeLessThan(18 * 1024);
+
+    const paragraph = "这是一段用于验证超长回复段落边界切分的完整中文说明，包含链接 [RemoteState.kt](file:///repo/src/RemoteState.kt) 与状态说明。\n\n";
+    const bigText = paragraph.repeat(180);
+    expect(Buffer.byteLength(bigText, "utf8")).toBeGreaterThan(24 * 1024);
     const lines = [
       JSON.stringify({
         type: "USER_INPUT",
@@ -252,6 +266,14 @@ describe("Antigravity Desktop integration (ADR-0121)", () => {
         type: "PLANNER_RESPONSE",
         stepIndex: 1,
         status: "DONE",
+        createdAt: "2026-12-19T12:00:01Z",
+        content: normalChineseReply,
+        model: "MODEL_PLACEHOLDER_M37",
+      }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        stepIndex: 2,
+        status: "DONE",
         createdAt: "2026-12-19T12:00:02Z",
         thinking: bigText,
         content: bigText,
@@ -263,7 +285,7 @@ describe("Antigravity Desktop integration (ADR-0121)", () => {
       }),
       JSON.stringify({
         type: "GENERIC",
-        stepIndex: 2,
+        stepIndex: 3,
         status: "DONE",
         createdAt: "2026-12-19T12:00:03Z",
         content: "PASS src/agy-desktop.test.ts\n" + "line\n".repeat(400),
@@ -285,10 +307,23 @@ describe("Antigravity Desktop integration (ADR-0121)", () => {
     expect(messages[0]?.role).toBe("user");
     expect(messages[0]?.content).toEqual([{ type: "text", text: "实现桌面远控桥接" }]);
 
+    // Step 1 (~5.5 KiB) must stay as a SINGLE intact assistant message, never split mid-sentence.
+    const step1Replies = messages.filter(m => m.messageId.startsWith("agy-desktop-msg:s1:a:"));
+    expect(step1Replies).toHaveLength(1);
+    expect(step1Replies[0]?.content).toEqual([{ type: "text", text: normalChineseReply.trim() }]);
+
+    // Step 2 (>24 KiB) splits cleanly on paragraph boundaries and every projected entry fits <= 24 KiB WIRE_ENTRY_LIMIT_BYTES.
     const thinkingMsgs = messages.filter(m => m.role === "assistant" && m.content.some(c => c.type === "thinking"));
-    const assistantTextMsgs = messages.filter(m => m.role === "assistant" && m.content.some(c => c.type === "text"));
+    const step2Replies = messages.filter(m => m.messageId.startsWith("agy-desktop-msg:s2:a:"));
     expect(thinkingMsgs.length).toBeGreaterThan(1);
-    expect(assistantTextMsgs.length).toBeGreaterThan(1);
+    expect(step2Replies.length).toBeGreaterThan(1);
+    expect(step2Replies.map(m => (m.content[0] as { text: string }).text).join("")).toBe(bigText.trim());
+    for (let i = 0; i < step2Replies.length - 1; i++) {
+      expect((step2Replies[i]!.content[0] as { text: string }).text.endsWith("\n\n")).toBe(true);
+    }
+    for (const entry of projected.entries) {
+      expect(Buffer.byteLength(JSON.stringify(entry), "utf8")).toBeLessThanOrEqual(24 * 1024);
+    }
 
     const toolMsg = messages.find(m => m.role === "tool");
     expect(toolMsg?.toolSummary?.toolName).toBe("run_command");
@@ -1013,6 +1048,774 @@ process.stdout.write(crypto.randomUUID() + "\\n");
       expect(calls[1]?.projectId).not.toBe(sidecarBridgeProjectId);
       expect(calls[1]?.sourceMetadata).toBeNull();
       expect(calls[1]?.lsAddress).toBe(sidecarGrpcAddress);
+    } finally {
+      await runtime.stop();
+    }
+  });
+
+  it("extracts structured stdout JSON errors from agentapi, wakes stale sidecar while app is open, and emits turn-failure diagnostics", async () => {
+    expect(
+      formatAgyDesktopSidecarError(
+        "Command failed: /Applications/Antigravity.app/Contents/Resources/bin/language_server agentapi send-message",
+        1,
+        undefined,
+        JSON.stringify({ response: {}, error: "--as-user can only be used by a sidecar, such as a scheduled automation" }),
+      ),
+    ).toContain("Sidecar 身份未就绪");
+    expect(
+      formatAgyDesktopSidecarError(
+        "",
+        1,
+        undefined,
+        JSON.stringify({ response: {}, error: "failed to send message: rpc error: code = NotFound desc = trajectory not found" }),
+      ),
+    ).toContain("未找到该会话");
+
+    const root = await makeTempRoot();
+    const stateDir = join(root, "state");
+    const configDir = join(root, "gemini-config");
+    const dataDir = join(root, "antigravity");
+    const binDir = join(dataDir, "bin");
+    const workspaceDir = join(root, "workspace");
+    await mkdir(binDir, { recursive: true });
+    await mkdir(workspaceDir, { recursive: true });
+
+    const fakeAgentApiJs = join(binDir, "agentapi.cjs");
+    await writeFile(
+      fakeAgentApiJs,
+      `const args = process.argv.slice(2);
+if (args[0] === "new-conversation") {
+  process.stdout.write(JSON.stringify({ response: {}, error: "rpc error: code = NotFound desc = trajectory not found: test" }) + "\\n");
+  process.exit(1);
+}
+process.stdout.write("ok\\n");
+`,
+      { mode: 0o755 },
+    );
+    const fakeAgentApi = process.platform === "win32" ? join(binDir, "agentapi.cmd") : join(binDir, "agentapi");
+    if (process.platform === "win32") {
+      await writeFile(fakeAgentApi, `@echo off\r\n"${process.execPath}" "${fakeAgentApiJs}" %*\r\n`, "utf8");
+    } else {
+      await writeFile(fakeAgentApi, `#!${process.execPath}\nrequire(${JSON.stringify(fakeAgentApiJs)});\n`, { mode: 0o755 });
+      await chmod(fakeAgentApi, 0o755);
+    }
+
+    const paths = resolveAgyDesktopPaths({ geminiConfigDir: configDir, antigravityDataDir: dataDir });
+    // Pre-install plugin so start() does not enter first-install restart detection mode.
+    await installOrUpdateAgyDesktopPlugin(paths);
+
+    const events: RuntimeEvent[] = [];
+    const diagnostics: Array<{ sessionId?: string; category: string; severity: string; message: string; detail?: Record<string, string> }> = [];
+    let launchCount = 0;
+    const runtime = new AgyDesktopRuntime({
+      stateDir,
+      paths,
+      launchTimeoutMs: 4_000,
+      detectInstall: async () => ({ installed: true, appPath: "/Applications/Antigravity.app", dataDirExists: true }),
+      isProcessRunning: async () => true,
+      launchApp: async () => { launchCount++; },
+    });
+    runtime.setEventSink(event => { events.push(event); });
+    runtime.onDiagnostic = entry => { diagnostics.push(entry); };
+
+    await runtime.start();
+    try {
+      // Simulate endpoint file disappearing while Antigravity Desktop stays open and Sidecar is offline.
+      await rm(paths.endpointFile, { force: true });
+      const bridgeScript = join(paths.pluginDir, "sidecars", "bridge", "bridge.mjs");
+      const childEnv = {
+        ...process.env,
+        ORBIS_AGY_AGENTAPI_BIN: fakeAgentApi,
+        ORBIS_AGY_DESKTOP_CONFIG_DIR: configDir,
+        ORBIS_AGY_DESKTOP_DATA_DIR: dataDir,
+      };
+
+      const act = await runtime.activate({ type: "new", cwd: workspaceDir });
+      const runtimeId = act.sessionId!;
+
+      // Spawn the bridge only after ensureSidecarReady() restores the endpoint file (simulating sidecar_manager wake-up).
+      const wakePromise = waitFor(() => existsSync(paths.endpointFile), ok => ok, 3_000).then(() => {
+        const sidecar = spawn(process.execPath, [bridgeScript], { env: childEnv, stdio: "ignore" });
+        children.push(sidecar);
+      });
+
+      expect(
+        runtime.dispatchCommand(runtimeId, "cmd-err", {
+          type: "user_message",
+          messageId: "msg-err",
+          text: "触发结构化 stdout 错误测试",
+        }),
+      ).toBe("handled");
+
+      await wakePromise;
+
+      const failedReceipt = await waitFor(
+        () =>
+          events.find(
+            (e): e is Extract<RuntimeEvent, { type: "command.result" }> =>
+              e.type === "command.result" && e.commandId === "cmd-err" && e.status === "failure",
+          ),
+        (ev): ev is Extract<RuntimeEvent, { type: "command.result" }> => Boolean(ev),
+      );
+      expect(launchCount).toBe(0);
+      expect(failedReceipt.error).toContain("未找到该会话");
+      expect(diagnostics.some(d => d.category === "backend.transport" && d.message.includes("wake sidecar"))).toBe(true);
+      expect(
+        diagnostics.some(
+          d => d.category === "command" && d.sessionId === runtimeId && d.detail?.error?.includes("未找到该会话"),
+        ),
+      ).toBe(true);
+    } finally {
+      await runtime.stop();
+    }
+  }, 15_000);
+
+  // Regression: in-flight PLANNER_RESPONSE tool calls without paired GENERIC outputs must stay in live.messages
+  // instead of mutating canonical entries on completion, preventing 64+ sourceEpoch rotations in long AGY turns.
+  it("keeps unpaired trailing tool calls in live messages during active turns so 70+ tool completions never rotate sourceEpoch", async () => {
+    const root = await makeTempRoot();
+    const stateDir = join(root, "state");
+    const configDir = join(root, "gemini-config");
+    const dataDir = join(root, "antigravity");
+    const convId = "1732bcf8-3b4b-4699-9db8-a4ef7fd23b4c";
+    const workspaceDir = join(root, "workspace");
+    const logsDir = join(dataDir, "brain", convId, ".system_generated", "logs");
+    const transcriptPath = join(logsDir, "transcript_full.jsonl");
+    await mkdir(logsDir, { recursive: true });
+    await mkdir(workspaceDir, { recursive: true });
+
+    // Unit check: holdPendingTools keeps unpaired trailing tools + trailing content behind pending tools + RUNNING step in liveMessages.
+    const runningStepProjection = projectAgyDesktopTranscriptText({
+      text: [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", status: "DONE", created_at: "2026-12-26T15:51:15Z", content: "<USER_REQUEST>\n检查云纹分支\n</USER_REQUEST>" }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-26T15:51:16Z",
+          thinking: "分析中",
+          tool_calls: [
+            { id: "c0", name: "read_file", args: { Path: "/a" } },
+            { id: "c1", name: "run_command", args: { CommandLine: "git status" } },
+          ],
+          content: "正在检查两个目标",
+        }),
+        JSON.stringify({ step_index: 2, type: "GENERIC", status: "DONE", created_at: "2026-12-26T15:51:17Z", content: "file-a" }),
+      ].join("\n") + "\n",
+      sessionId: `agy-desktop:${convId}`,
+      hostId: "host-1",
+      toolContentReadable: true,
+      holdPendingTools: true,
+    });
+    expect(runningStepProjection.entries.map(e => e.entryId)).toEqual([
+      "agy-desktop-entry:s0:u",
+      "agy-desktop-entry:s1:th:0",
+      "agy-desktop-entry:s1:tc:0",
+    ]);
+    expect(runningStepProjection.liveMessages.map(m => m.role)).toEqual(["tool", "assistant"]);
+    expect(runningStepProjection.liveMessages[0]?.toolSummary?.phase).toBe("running");
+    expect(runningStepProjection.liveMessages[0]?.toolSummary?.entryId).toBeUndefined();
+    expect(runningStepProjection.tools.size).toBe(2);
+
+    // Runtime end-to-end check: 70 sequential PLANNER_RESPONSE -> delayed GENERIC steps stay on 1 sourceEpoch.
+    const paths = resolveAgyDesktopPaths({ geminiConfigDir: configDir, antigravityDataDir: dataDir });
+    await installOrUpdateAgyDesktopPlugin(paths);
+    const events: RuntimeEvent[] = [];
+    const runtime = new AgyDesktopRuntime({
+      stateDir,
+      paths,
+      transcriptPollMs: 60_000,
+      detectInstall: async () => ({ installed: true, appPath: "/Applications/Antigravity.app", dataDirExists: true }),
+      isProcessRunning: async () => true,
+      launchApp: async () => {},
+    });
+    runtime.setEventSink(event => { events.push(event); });
+    await runtime.start();
+    try {
+      const endpoint = JSON.parse(await readFile(paths.endpointFile, "utf8")) as { url: string; token: string };
+      const postHook = async (payload: Record<string, unknown>) => {
+        const res = await fetch(`${endpoint.url}/v1/hook`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${endpoint.token}`, "content-type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        expect(res.status).toBe(200);
+      };
+
+      const lines: string[] = [
+        JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: "2026-12-26T15:51:15Z",
+          content: "<USER_REQUEST>\n修复云纹分支\n</USER_REQUEST>",
+        }),
+      ];
+      await writeFile(transcriptPath, lines.join("\n") + "\n", "utf8");
+      await postHook({
+        hookEventName: "PreInvocation",
+        conversationId: convId,
+        workspacePaths: [workspaceDir],
+        transcriptPath,
+        lastUserInput: "修复云纹分支",
+      });
+      const runtimeId = `agy-desktop:${convId}`;
+      expect(runtime.ownsRuntime(runtimeId)).toBe(true);
+
+      let stepIndex = 1;
+      for (let i = 0; i < 70; i++) {
+        const plannerIdx = stepIndex++;
+        const genericIdx = stepIndex++;
+        lines.push(JSON.stringify({
+          step_index: plannerIdx,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: new Date(1798300000000 + plannerIdx * 1000).toISOString(),
+          tool_calls: [{ id: `call-${i}`, name: "run_command", args: { CommandLine: `echo ${i}` } }],
+        }));
+        await writeFile(transcriptPath, lines.join("\n") + "\n", "utf8");
+        await postHook({
+          hookEventName: "PostInvocation",
+          conversationId: convId,
+          workspacePaths: [workspaceDir],
+          transcriptPath,
+        });
+
+        // Before GENERIC arrives, the running tool is published in live.messages (not canonical entries).
+        if (i === 0) {
+          const syncEventsBefore = events.length;
+          expect(runtime.dispatchCommand(runtimeId, "sync-live", {
+            type: "session.sync",
+            sessionId: runtimeId,
+            syncId: "sync-live",
+            range: "preview",
+            maxEntries: 20,
+          })).toBe("handled");
+          const liveSnap = events.slice(syncEventsBefore).find(
+            (e): e is Extract<RuntimeEvent, { type: "session.snapshot" }> => e.type === "session.snapshot" && e.syncId === "sync-live",
+          );
+          expect(liveSnap?.entries.map(e => e.entryId)).toEqual(["agy-desktop-entry:s0:u"]);
+          expect(liveSnap?.live?.messages.some(m => m.message.role === "tool" && m.message.toolSummary?.phase === "running")).toBe(true);
+        }
+
+        lines.push(JSON.stringify({
+          step_index: genericIdx,
+          type: "GENERIC",
+          status: "DONE",
+          created_at: new Date(1798300000000 + genericIdx * 1000).toISOString(),
+          content: `output-${i}`,
+        }));
+        await writeFile(transcriptPath, lines.join("\n") + "\n", "utf8");
+        await postHook({
+          hookEventName: "PostToolUse",
+          conversationId: convId,
+          workspacePaths: [workspaceDir],
+          transcriptPath,
+        });
+      }
+
+      // Add one trailing tool call that never gets a GENERIC step before Stop, and verify Stop flushes it to canonical entries.
+      const danglingPlannerIdx = stepIndex++;
+      lines.push(JSON.stringify({
+        step_index: danglingPlannerIdx,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: new Date(1798300000000 + danglingPlannerIdx * 1000).toISOString(),
+        tool_calls: [{ id: "call-dangling", name: "run_command", args: { CommandLine: "sleep 1" } }],
+      }));
+      await writeFile(transcriptPath, lines.join("\n") + "\n", "utf8");
+      await postHook({
+        hookEventName: "PostInvocation",
+        conversationId: convId,
+        workspacePaths: [workspaceDir],
+        transcriptPath,
+      });
+      await postHook({
+        hookEventName: "Stop",
+        conversationId: convId,
+        workspacePaths: [workspaceDir],
+        transcriptPath,
+        fullyIdle: true,
+      });
+
+      const snapStart = events.length;
+      expect(runtime.dispatchCommand(runtimeId, "sync-final", {
+        type: "session.sync",
+        sessionId: runtimeId,
+        syncId: "sync-final",
+        range: "preview",
+        maxEntries: 100,
+      })).toBe("handled");
+      const finalSnap = events.slice(snapStart).find(
+        (e): e is Extract<RuntimeEvent, { type: "session.snapshot" }> => e.type === "session.snapshot" && e.syncId === "sync-final",
+      );
+      expect(finalSnap?.source?.ready).toBe(true);
+      expect(finalSnap?.live?.messages ?? []).toHaveLength(0);
+      expect(finalSnap?.entries.at(-1)?.entryId).toBe(`agy-desktop-entry:s${danglingPlannerIdx}:tc:0`);
+      expect(finalSnap?.hasOlder).toBe(true);
+      expect((await runtime.catalog()).find(row => row.sessionId === runtimeId)?.messageCount).toBe(72); // 1 USER_INPUT + 70 completed tools + 1 flushed dangling tool
+
+      const patchEpochs = new Set(
+        events
+          .filter((e): e is Extract<RuntimeEvent, { type: "session.patch" }> => e.type === "session.patch")
+          .map(e => e.source.epoch),
+      );
+      expect(patchEpochs.size).toBe(1);
+    } finally {
+      await runtime.stop();
+    }
+  }, 15_000);
+
+  it("parses and patches pbtxt annotations without false matches inside quoted titles, syncs archive via Hub RPC & offline fallback, detaches idle views, and pushes Desktop archive changes", async () => {
+    // 1. Quoted string containing `archived:true` must NOT be misparsed as archived, and octal UTF-8 escapes decode cleanly.
+    const trickyPbtxt =
+      'title:"Fix archived:true bug in \\346\\226\\260\\345\\273\\272"  last_user_view_time:{seconds:1794852299  nanos:263000000}  permission_preset:AGENT_PERMISSION_PRESET_TURBO';
+    const parsedTricky = parseAgyConversationAnnotationText(trickyPbtxt);
+    expect(parsedTricky.archived).toBe(false);
+    expect(parsedTricky.title).toBe("Fix archived:true bug in 新建");
+
+    const patchedTrue = patchAgyConversationAnnotationText(trickyPbtxt, { archived: true, nowMs: 1_798_300_123_456 });
+    expect(parseAgyConversationAnnotationText(patchedTrue)).toEqual({
+      archived: true,
+      title: "Fix archived:true bug in 新建",
+    });
+    expect(patchedTrue).toContain("permission_preset:AGENT_PERMISSION_PRESET_TURBO");
+    expect(patchedTrue).toContain("last_user_view_time:{seconds:1794852299  nanos:263000000}");
+
+    const patchedFalse = patchAgyConversationAnnotationText(patchedTrue, { archived: false, nowMs: 1_798_300_999_000 });
+    expect(parseAgyConversationAnnotationText(patchedFalse)).toEqual({
+      archived: false,
+      title: "Fix archived:true bug in 新建",
+    });
+    expect(patchedFalse).toContain("permission_preset:AGENT_PERMISSION_PRESET_TURBO");
+
+    // Trailing `#` comment without trailing newline must never swallow newly appended archived/timestamp fields.
+    const trailingCommentPbtxt = 'title:"Commented Title"  # trailing comment without newline';
+    const patchedTrailingComment = patchAgyConversationAnnotationText(trailingCommentPbtxt, {
+      archived: true,
+      nowMs: 1_798_301_000_000,
+    });
+    expect(parseAgyConversationAnnotationText(patchedTrailingComment)).toEqual({
+      archived: true,
+      title: "Commented Title",
+    });
+    const commentOnlyPbtxt = "# standalone header comment";
+    const patchedCommentOnly = patchAgyConversationAnnotationText(commentOnlyPbtxt, {
+      archived: true,
+      nowMs: 1_798_301_111_000,
+      fallbackTitle: "Fallback # Title",
+    });
+    expect(parseAgyConversationAnnotationText(patchedCommentOnly)).toEqual({
+      archived: true,
+      title: "Fallback # Title",
+    });
+
+    // 2. End-to-end runtime archive/unarchive (Hub RPC + offline fallback + active view detach + busy rejection + Desktop->Mobile polling).
+    const root = await makeTempRoot();
+    const stateDir = join(root, "state");
+    const configDir = join(root, "gemini-config");
+    const dataDir = join(root, "antigravity");
+    const annotationsDir = join(dataDir, "annotations");
+    const daemonDir = join(dataDir, "daemon");
+    const workspaceDir = join(root, "workspace");
+    await mkdir(annotationsDir, { recursive: true });
+    await mkdir(daemonDir, { recursive: true });
+    await mkdir(workspaceDir, { recursive: true });
+
+    const convActive = "11111111-1111-4111-8111-111111111111";
+    const convPreArchived = "22222222-2222-4222-8222-222222222222";
+    const convBusyDesktop = "33333333-3333-4333-8333-333333333333";
+
+    const dbPath = join(dataDir, "conversation_summaries.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        step_count INTEGER,
+        last_modified_time TEXT,
+        workspace_uris TEXT,
+        status TEXT,
+        source TEXT,
+        project_id TEXT,
+        parent_conversation_id TEXT,
+        nesting_depth INTEGER,
+        not_fully_idle INTEGER,
+        killed INTEGER,
+        last_user_input_time TEXT
+      );
+    `);
+    const insert = db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    const wsJson = JSON.stringify([pathToFileURL(workspaceDir).href]);
+    insert.run(convActive, "Active Chat", "", 4, "2026-12-26T12:00:00Z", wsJson, "CASCADE_RUN_STATUS_IDLE", "", "", "", 0, 0, 0, "2026-12-26T11:50:00Z");
+    insert.run(convPreArchived, "Old Archived Chat", "", 6, "2026-12-25T10:00:00Z", wsJson, "CASCADE_RUN_STATUS_IDLE", "", "", "", 0, 0, 0, "2026-12-25T09:50:00Z");
+    insert.run(convBusyDesktop, "Running On Desktop", "", 2, "2026-12-26T12:05:00Z", wsJson, "CASCADE_RUN_STATUS_RUNNING", "", "", "", 0, 1, 0, "2026-12-26T12:04:00Z");
+    db.close();
+
+    // Seed transcripts for convActive and convPreArchived so readTranscript works for both active and archived rows.
+    for (const [cid, prompt, reply] of [
+      [convActive, "活跃问题", "活跃回答"],
+      [convPreArchived, "归档问题", "归档回答"],
+    ] as const) {
+      const logDir = join(dataDir, "brain", cid, ".system_generated", "logs");
+      await mkdir(logDir, { recursive: true });
+      await writeFile(
+        join(logDir, "transcript_full.jsonl"),
+        [
+          JSON.stringify({ step_index: 0, type: "USER_INPUT", status: "DONE", created_at: "2026-12-25T09:50:00Z", content: prompt }),
+          JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-12-25T09:50:05Z", content: reply }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+    }
+
+    await writeFile(
+      join(annotationsDir, `${convPreArchived}.pbtxt`),
+      'title:"Old Archived Chat"  archived:true  archival_status_timestamp:{seconds:1798200000  nanos:0}',
+      "utf8",
+    );
+
+    const hubCsrf = "archive-hub-csrf";
+    const hubRequests: Array<Record<string, unknown>> = [];
+    let hubOnline = true;
+    const hubServer = createServer((req, res) => {
+      if (!hubOnline) {
+        res.destroy();
+        return;
+      }
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", chunk => { body += chunk; });
+      req.on("end", () => {
+        if (req.headers["x-codeium-csrf-token"] !== hubCsrf) {
+          res.writeHead(403).end("bad csrf");
+          return;
+        }
+        if (req.url === "/exa.language_server_pb.LanguageServerService/UpdateConversationAnnotations") {
+          const parsed = JSON.parse(body || "{}") as {
+            cascadeId?: string;
+            cascadeIds?: string[];
+            mergeAnnotations?: boolean;
+            annotations?: { archived?: boolean };
+          };
+          hubRequests.push(parsed as Record<string, unknown>);
+          const targetId = parsed.cascadeIds?.[0] ?? parsed.cascadeId ?? "";
+          void writeAgyConversationAnnotationArchived({
+            antigravityDataDir: dataDir,
+            nativeId: targetId,
+            archived: parsed.annotations?.archived === true,
+          }).then(() => {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end("{}");
+          });
+          return;
+        }
+        res.writeHead(404).end();
+      });
+    });
+    servers.push(hubServer);
+    await new Promise<void>(r => hubServer.listen(0, "127.0.0.1", () => r()));
+    const hubPort = (hubServer.address() as { port: number }).port;
+    await writeFile(
+      join(daemonDir, "hub_live.json"),
+      JSON.stringify({ pid: process.pid, httpPort: hubPort, csrfToken: hubCsrf }),
+      "utf8",
+    );
+    await writeFile(
+      join(daemonDir, "hub_dead.json"),
+      JSON.stringify({ pid: 99_999_999, httpPort: 65530, csrfToken: "dead" }),
+      "utf8",
+    );
+
+    const paths = resolveAgyDesktopPaths({ geminiConfigDir: configDir, antigravityDataDir: dataDir });
+    await installOrUpdateAgyDesktopPlugin(paths);
+    const offlineReasons: Array<{ runtimeId: string; reason: string }> = [];
+    const archiveNotifications: Array<{ sessionId: string; archived: boolean }> = [];
+    const runtime = new AgyDesktopRuntime({
+      stateDir,
+      paths,
+      transcriptPollMs: 80,
+      detectInstall: async () => ({ installed: true, appPath: "/Applications/Antigravity.app", dataDirExists: true }),
+      isProcessRunning: async () => true,
+      launchApp: async () => {},
+    });
+    runtime.onOffline = (meta, reason) => { offlineReasons.push({ runtimeId: meta.runtimeId, reason }); };
+    runtime.onArchiveChange = (sessionId, archived) => { archiveNotifications.push({ sessionId, archived }); };
+
+    await runtime.start();
+    try {
+      expect(runtime.archivedCatalogSupported).toBe(true);
+      expect((await runtime.catalog(false)).map(s => s.sessionId)).toEqual([
+        `agy-desktop:${convBusyDesktop}`,
+        `agy-desktop:${convActive}`,
+      ]);
+      expect((await runtime.catalog(true)).map(s => s.sessionId)).toEqual([
+        `agy-desktop:${convPreArchived}`,
+      ]);
+
+      // readTranscript honors target.archived on both active and archived sessions.
+      const archivedTranscript = await runtime.readTranscript(
+        { sessionId: `agy-desktop:${convPreArchived}`, cwd: workspaceDir, archived: true },
+        10,
+      );
+      expect(archivedTranscript?.messages.map(m => m.text)).toEqual(["归档问题", "归档回答"]);
+      expect(
+        await runtime.readTranscript(
+          { sessionId: `agy-desktop:${convPreArchived}`, cwd: workspaceDir, archived: false },
+          10,
+        ),
+      ).toBeUndefined();
+
+      // Busy Desktop session (`not_fully_idle = 1`) refuses archiving with session_busy.
+      await expect(runtime.setArchived(`agy-desktop:${convBusyDesktop}`, true)).rejects.toMatchObject({
+        code: "session_busy",
+      });
+
+      // Unsaved brand-new draft session refuses archiving with session_not_found.
+      const unsaved = await runtime.activate({ type: "new", cwd: workspaceDir });
+      await expect(runtime.setArchived(unsaved.sessionId!, true)).rejects.toMatchObject({
+        code: "session_not_found",
+      });
+
+      // Resume convActive -> archive via Hub RPC -> detaches open mobile view (`session_archived`) and moves row to catalog(true).
+      await runtime.activate({ type: "resume", sessionId: `agy-desktop:${convActive}` });
+      expect(runtime.ownsRuntime(`agy-desktop:${convActive}`)).toBe(true);
+
+      await runtime.setArchived(`agy-desktop:${convActive}`, true);
+      expect(hubRequests).toHaveLength(1);
+      expect(hubRequests[0]).toMatchObject({
+        cascadeId: convActive,
+        cascadeIds: [convActive],
+        mergeAnnotations: true,
+        annotations: { archived: true },
+      });
+      expect(runtime.ownsRuntime(`agy-desktop:${convActive}`)).toBe(false);
+      expect(offlineReasons).toContainEqual({
+        runtimeId: `agy-desktop:${convActive}`,
+        reason: "session_archived",
+      });
+      expect((await runtime.catalog(true)).map(s => s.sessionId)).toEqual([
+        `agy-desktop:${convActive}`,
+        `agy-desktop:${convPreArchived}`,
+      ]);
+      // Mobile-initiated setArchived must NOT emit duplicate unsolicited onArchiveChange.
+      expect(archiveNotifications).toHaveLength(0);
+
+      // Offline fallback: shut down Hub server and unarchive convPreArchived purely via atomic pbtxt write.
+      hubOnline = false;
+      await runtime.setArchived(`agy-desktop:${convPreArchived}`, false);
+      expect(readAgyConversationAnnotation(dataDir, convPreArchived).archived).toBe(false);
+      expect((await runtime.catalog(false)).map(s => s.sessionId)).toContain(`agy-desktop:${convPreArchived}`);
+
+      // Desktop-initiated external archive change on disk is picked up by background polling and fires onArchiveChange!
+      await delay(50);
+      await writeAgyConversationAnnotationArchived({
+        antigravityDataDir: dataDir,
+        nativeId: convPreArchived,
+        archived: true,
+      });
+      await waitFor(
+        () => archiveNotifications.find(n => n.sessionId === `agy-desktop:${convPreArchived}` && n.archived === true),
+        Boolean,
+        4_000,
+      );
+
+      // Explicitly resuming an archived session auto-unarchives it and notifies listeners.
+      await runtime.activate({ type: "resume", sessionId: `agy-desktop:${convActive}` });
+      expect(readAgyConversationAnnotation(dataDir, convActive).archived).toBe(false);
+      expect(archiveNotifications).toContainEqual({
+        sessionId: `agy-desktop:${convActive}`,
+        archived: false,
+      });
+    } finally {
+      await runtime.stop();
+    }
+  });
+
+  it("detaches active mobile view before notifying archive change on mid-turn Desktop archive and serializes concurrent resume vs setArchived", async () => {
+    const root = await makeTempRoot();
+    const stateDir = join(root, "state");
+    const configDir = join(root, "gemini-config");
+    const dataDir = join(root, "antigravity");
+    const binDir = join(dataDir, "bin");
+    const annotationsDir = join(dataDir, "annotations");
+    const workspaceDir = join(root, "workspace");
+    await mkdir(binDir, { recursive: true });
+    await mkdir(annotationsDir, { recursive: true });
+    await mkdir(workspaceDir, { recursive: true });
+
+    const convStream = "44444444-4444-4444-8444-444444444444";
+    const convRace = "55555555-5555-4555-8555-555555555555";
+
+    const agentApiJs = join(binDir, "agentapi.cjs");
+    await writeFile(
+      agentApiJs,
+      `const args = process.argv.slice(2);
+if (args[0] === "get-conversation-metadata") {
+  process.stdout.write(JSON.stringify({ models: [{ model: "MODEL_PLACEHOLDER_M26", displayName: "Claude Opus 4.6 (Thinking)", isDefault: true }] }));
+  process.exit(0);
+}
+if (args[0] === "send-message") {
+  process.stdout.write("sent\\n");
+  process.exit(0);
+}
+process.exit(0);
+`,
+      "utf8",
+    );
+    const agentApiPath = process.platform === "win32" ? join(binDir, "agentapi.cmd") : join(binDir, "agentapi");
+    if (process.platform === "win32") {
+      await writeFile(agentApiPath, `@echo off\r\n"${process.execPath}" "${agentApiJs}" %*\r\n`, "utf8");
+    } else {
+      await writeFile(agentApiPath, `#!${process.execPath}\nrequire(${JSON.stringify(agentApiJs)});\n`, { mode: 0o755 });
+      await chmod(agentApiPath, 0o755);
+    }
+
+    const dbPath = join(dataDir, "conversation_summaries.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        step_count INTEGER,
+        last_modified_time TEXT,
+        workspace_uris TEXT,
+        status TEXT,
+        source TEXT,
+        project_id TEXT,
+        parent_conversation_id TEXT,
+        nesting_depth INTEGER,
+        not_fully_idle INTEGER,
+        killed INTEGER,
+        last_user_input_time TEXT
+      );
+    `);
+    const insert = db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    const wsJson = JSON.stringify([pathToFileURL(workspaceDir).href]);
+    insert.run(convStream, "Streaming Chat", "", 2, "2026-12-26T12:10:00Z", wsJson, "CASCADE_RUN_STATUS_IDLE", "", "", "", 0, 0, 0, "2026-12-26T12:09:00Z");
+    insert.run(convRace, "Race Chat", "", 2, "2026-12-26T12:11:00Z", wsJson, "CASCADE_RUN_STATUS_IDLE", "", "", "", 0, 0, 0, "2026-12-26T12:10:00Z");
+    db.close();
+
+    const paths = resolveAgyDesktopPaths({ geminiConfigDir: configDir, antigravityDataDir: dataDir });
+    await installOrUpdateAgyDesktopPlugin(paths);
+    const ordering: string[] = [];
+    const runtimeEvents: RuntimeEvent[] = [];
+    const runtime = new AgyDesktopRuntime({
+      stateDir,
+      paths,
+      transcriptPollMs: 60,
+      detectInstall: async () => ({ installed: true, appPath: "/Applications/Antigravity.app", dataDirExists: true }),
+      isProcessRunning: async () => true,
+      launchApp: async () => {},
+    });
+    runtime.setEventSink(event => { runtimeEvents.push(event); });
+    runtime.onOffline = (meta, reason) => { ordering.push(`offline:${meta.runtimeId}:${reason}`); };
+    runtime.onArchiveChange = (sessionId, archived) => { ordering.push(`archive:${sessionId}:${String(archived)}`); };
+
+    await runtime.start();
+    try {
+      const bridgeScript = join(paths.pluginDir, "sidecars", "bridge", "bridge.mjs");
+      const childEnv = {
+        ...process.env,
+        ORBIS_AGY_AGENTAPI_BIN: agentApiPath,
+        ORBIS_AGY_DESKTOP_CONFIG_DIR: configDir,
+        ORBIS_AGY_DESKTOP_DATA_DIR: dataDir,
+      };
+      const sidecar = spawn(process.execPath, [bridgeScript], { env: childEnv, stdio: "ignore" });
+      children.push(sidecar);
+      await waitFor(() => runtime.status().state, state => state === "attached");
+      // 1. Mid-turn native Desktop archive detaches active view (`session_archived`) BEFORE `onArchiveChange(id, true)`.
+      const streamPublicId = `agy-desktop:${convStream}`;
+      await runtime.activate({ type: "resume", sessionId: streamPublicId });
+      expect(
+        runtime.dispatchCommand(streamPublicId, "cmd-send-1", {
+          type: "user_message",
+          text: "running turn",
+          messageId: "msg-1",
+        }),
+      ).toBe("handled");
+      expect(
+        runtime.dispatchCommand(streamPublicId, "cmd-queue-1", {
+          type: "user_message",
+          text: "queued follow-up",
+          messageId: "msg-2",
+          delivery: "followUp",
+        }),
+      ).toBe("handled");
+      expect(
+        runtime.dispatchCommand(streamPublicId, "cmd-stop-1", {
+          type: "stop",
+        }),
+      ).toBe("handled");
+
+      await writeAgyConversationAnnotationArchived({
+        antigravityDataDir: dataDir,
+        nativeId: convStream,
+        archived: true,
+      });
+
+      await waitFor(
+        () => ordering.includes(`archive:${streamPublicId}:true`),
+        Boolean,
+        4_000,
+      );
+      const offlineIdx = ordering.indexOf(`offline:${streamPublicId}:session_archived`);
+      const archiveIdx = ordering.indexOf(`archive:${streamPublicId}:true`);
+      expect(offlineIdx).toBeGreaterThanOrEqual(0);
+      expect(offlineIdx).toBeLessThan(archiveIdx);
+      expect(runtime.ownsRuntime(streamPublicId)).toBe(false);
+      expect(
+        runtimeEvents.some(
+          e => e.type === "command.result" && e.commandId === "cmd-stop-1" && e.status === "unconfirmed",
+        ),
+      ).toBe(true);
+      expect(
+        runtimeEvents.some(
+          e => e.type === "message.queued" && e.queueId === "msg-2" && e.state === "rejected",
+        ),
+      ).toBe(true);
+
+      // 2. Revoked `activate(resume)` rolls back any native unarchive without leaving side effects.
+      const racePublicId = `agy-desktop:${convRace}`;
+      await runtime.setArchived(racePublicId, true);
+      expect(readAgyConversationAnnotation(dataDir, convRace).archived).toBe(true);
+      ordering.length = 0;
+
+      let checks = 0;
+      await expect(
+        runtime.activate(
+          { type: "resume", sessionId: racePublicId },
+          {
+            deviceId: "dev-1",
+            legacyCodexSpawn: false,
+            requireCurrent: () => {
+              checks += 1;
+              // Fail on the post-unarchive check inside #runSerializedArchiveWrite
+              if (checks >= 4) throw new Error("launch_revoked");
+            },
+          },
+        ),
+      ).rejects.toThrow("launch_revoked");
+      expect(readAgyConversationAnnotation(dataDir, convRace).archived).toBe(true);
+      expect(runtime.ownsRuntime(racePublicId)).toBe(false);
+      expect(ordering).toEqual([]);
+
+      // 3. Concurrent `setArchived(true)` and `activate(resume)` serialize cleanly so disk/catalog/active never diverge.
+      await runtime.setArchived(racePublicId, false);
+      const [archRes, actRes] = await Promise.all([
+        runtime.setArchived(racePublicId, true),
+        runtime.activate({ type: "resume", sessionId: racePublicId }),
+      ]);
+      expect(archRes).toBeUndefined();
+      expect(actRes.sessionId).toBe(racePublicId);
+      const diskArchived = readAgyConversationAnnotation(dataDir, convRace).archived;
+      const isOpen = runtime.ownsRuntime(racePublicId);
+      // Whichever acquired the serialized lock second wins consistently across disk, active table, and catalog:
+      expect(isOpen).toBe(!diskArchived);
+      expect((await runtime.catalog(true)).some(s => s.sessionId === racePublicId)).toBe(diskArchived);
+      expect((await runtime.catalog(false)).some(s => s.sessionId === racePublicId)).toBe(!diskArchived);
     } finally {
       await runtime.stop();
     }

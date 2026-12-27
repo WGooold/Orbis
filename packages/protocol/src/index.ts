@@ -385,6 +385,7 @@ export const HOST_FEATURE_IMPORT_TARGET = "external-import.target-v1";
 export const DEVICE_FEATURE_OPENCODE = "agent.opencode";
 export const DEVICE_FEATURE_AGY = "agent.agy";
 export const DEVICE_FEATURE_AGY_DESKTOP = "agent.agyDesktop";
+export const DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE = "agent.agyDesktop.archive";
 export const DEVICE_FEATURE_GEMINI_WEB = "agent.geminiWeb";
 const DeviceFeatureSchema = z.string().min(1).max(64).regex(/^[a-z][A-Za-z0-9.-]*$/);
 

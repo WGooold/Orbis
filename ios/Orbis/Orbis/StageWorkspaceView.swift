@@ -36,6 +36,8 @@ struct StageWorkspaceView: View {
     @State private var resetZoomToken: Int = 0
     @State private var launcherState: StageLauncherPresentation = .closed
     @State private var pullDragOffset: CGFloat = 0
+    @State private var pullDetentStage: Int = 0
+    @State private var isPullingBottomBar = false
     @State private var keyboardFocused = false
     @State private var keyboardVisibleHeight: CGFloat = 0
     @State private var composingPreview = ""
@@ -208,21 +210,44 @@ struct StageWorkspaceView: View {
                         .transition(.opacity)
                     }
 
-                    if launcherState == .quickPeek {
+                    if launcherState == .quickPeek || isPullingBottomBar {
+                        let livePullUp = max(0, -pullDragOffset)
+                        let peekEstimate: CGFloat = 330
+                        let interactiveProgress: CGFloat = launcherState == .quickPeek
+                            ? 1.0
+                            : min(1.32, livePullUp / 168.0)
+                        let previewTranslateY: CGFloat = launcherState == .quickPeek
+                            ? 0
+                            : max(0, peekEstimate * (1.0 - min(1.0, livePullUp / 136.0)))
+                        let detentBanner: String? = isPullingBottomBar ? {
+                            switch pullDetentStage {
+                            case 0: return L10n.tr("继续上拉 · 窗口与程序坞")
+                            case 1: return L10n.tr("松手停在半屏 · 继续上拉展开全部应用")
+                            default: return L10n.tr("松手展开 · 全部应用与搜索")
+                            }
+                        }() : nil
+
                         ZStack(alignment: .bottom) {
-                            Color.black.opacity(0.32)
+                            Color.black.opacity(0.36 * Double(min(1.0, interactiveProgress)))
                                 .ignoresSafeArea()
                                 .onTapGesture {
-                                    withAnimation(.easeOut(duration: 0.2)) {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
                                         launcherState = .closed
                                     }
                                 }
                             StageQuickPeekView(
                                 desktop: desktop,
+                                detentHint: detentBanner,
+                                isStrongDetent: pullDetentStage >= 2,
                                 onSelectWindow: { win in
                                     OrbisHaptics.selectionChanged()
-                                    withAnimation(.easeOut(duration: 0.2)) { launcherState = .closed }
+                                    withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) { launcherState = .closed }
                                     desktop.focusStageWindow(win)
+                                },
+                                onSnapSecondaryWindow: { win in
+                                    OrbisHaptics.commit()
+                                    withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) { launcherState = .closed }
+                                    _ = desktop.snapSecondaryStageWindow(win)
                                 },
                                 onCloseWindow: { win in
                                     OrbisHaptics.selectionChanged()
@@ -230,23 +255,29 @@ struct StageWorkspaceView: View {
                                 },
                                 onSelectApp: { app in
                                     OrbisHaptics.selectionChanged()
-                                    withAnimation(.easeOut(duration: 0.2)) { launcherState = .closed }
+                                    withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) { launcherState = .closed }
                                     desktop.openStageApp(app)
                                 },
                                 onExpandFull: {
-                                    OrbisHaptics.selectionChanged()
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                    OrbisHaptics.commit()
+                                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
                                         launcherState = .full
                                     }
                                 },
                                 onDismiss: {
-                                    withAnimation(.easeOut(duration: 0.2)) {
+                                    withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
                                         launcherState = .closed
                                     }
                                 }
                             )
+                            .offset(y: previewTranslateY)
+                            .scaleEffect(
+                                pullDetentStage >= 2 && isPullingBottomBar ? 1.015 : 1.0,
+                                anchor: .bottom
+                            )
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
+                        .allowsHitTesting(!isPullingBottomBar)
                         .zIndex(5)
                     }
                 }
@@ -258,6 +289,7 @@ struct StageWorkspaceView: View {
                 }
             }
             .ignoresSafeArea(.keyboard, edges: .bottom)
+            .ignoresSafeArea(.container, edges: .horizontal)
 
             // Floating single-row modifier & arrow bar OUTSIDE `.ignoresSafeArea(.keyboard)`
             // so it rides flush above the iOS soft keyboard.
@@ -295,6 +327,11 @@ struct StageWorkspaceView: View {
                         withAnimation(.easeOut(duration: 0.2)) { launcherState = .closed }
                         desktop.focusStageWindow(win)
                     },
+                    onSnapSecondaryWindow: { win in
+                        OrbisHaptics.commit()
+                        withAnimation(.easeOut(duration: 0.2)) { launcherState = .closed }
+                        _ = desktop.snapSecondaryStageWindow(win)
+                    },
                     onCloseWindow: { win in
                         OrbisHaptics.selectionChanged()
                         desktop.closeStageWindow(win)
@@ -311,11 +348,15 @@ struct StageWorkspaceView: View {
                     },
                     onSelectApp: { app in
                         OrbisHaptics.selectionChanged()
-                        withAnimation(.easeOut(duration: 0.2)) { launcherState = .closed }
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) { launcherState = .closed }
                         desktop.openStageApp(app)
                     },
+                    onCollapseToQuickPeek: {
+                        OrbisHaptics.selectionChanged()
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) { launcherState = .quickPeek }
+                    },
                     onDismiss: {
-                        withAnimation(.easeOut(duration: 0.2)) { launcherState = .closed }
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) { launcherState = .closed }
                     }
                 )
                 .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -380,8 +421,14 @@ struct StageWorkspaceView: View {
     private var portraitBottomBar: some View {
         VStack(spacing: 5) {
             Capsule()
-                .fill(Color.white.opacity(0.28))
-                .frame(width: 34, height: 3.5)
+                .fill(Color.white.opacity(isPullingBottomBar ? 0.86 : 0.28))
+                .frame(width: isPullingBottomBar ? 44 : 34, height: 4)
+                .onTapGesture {
+                    OrbisHaptics.selectionChanged()
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        launcherState = .quickPeek
+                    }
+                }
 
             HStack(spacing: 8) {
                 Button {
@@ -399,7 +446,7 @@ struct StageWorkspaceView: View {
                             size: 22,
                             cornerRadius: 6
                         )
-                        Text(desktop.currentStageAppName)
+                        Text(desktop.currentStageDisplayTitle)
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(Color.white)
                             .lineLimit(1)
@@ -415,6 +462,18 @@ struct StageWorkspaceView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(L10n.tr("应用与窗口"))
                 .accessibilityIdentifier("stage-app-pill")
+
+                if desktop.hasStageSecondaryWindow {
+                    stageCircleBarButton(
+                        symbol: "rectangle.compress.vertical",
+                        label: L10n.tr("退出分屏"),
+                        active: true,
+                        disabled: !desktop.controlEnabled
+                    ) {
+                        OrbisHaptics.commit()
+                        _ = desktop.unsnapSecondaryStageWindow()
+                    }
+                }
 
                 stageCircleBarButton(
                     symbol: "menubar.rectangle",
@@ -462,27 +521,54 @@ struct StageWorkspaceView: View {
             .background(StageGlassTokens.barFill, in: Capsule())
             .overlay(Capsule().strokeBorder(StageGlassTokens.barBorder, lineWidth: 0.75))
         }
-        .offset(y: min(0, pullDragOffset * 0.25))
+        .opacity(isPullingBottomBar ? max(0.0, 1.0 - Double(-pullDragOffset) / 96.0) : 1.0)
+        .offset(y: min(0, pullDragOffset * 0.22))
         .gesture(
-            DragGesture(minimumDistance: 8)
+            DragGesture(minimumDistance: 6)
                 .onChanged { value in
-                    if value.translation.height < 0 {
-                        pullDragOffset = value.translation.height
+                    let up = max(0, -value.translation.height)
+                    if !isPullingBottomBar && up > 2 {
+                        isPullingBottomBar = true
+                        pullDetentStage = 0
+                        keyboardFocused = false
+                        _ = desktop.requestStageLauncherList(includeThumbnails: true)
+                    }
+                    pullDragOffset = min(0, value.translation.height)
+                    let halfThreshold: CGFloat = 54
+                    let fullThreshold: CGFloat = 172
+                    let hyst: CGFloat = 12
+                    let nextStage: Int
+                    switch pullDetentStage {
+                    case 0:
+                        nextStage = up >= fullThreshold ? 2 : (up >= halfThreshold ? 1 : 0)
+                    case 1:
+                        nextStage = up >= fullThreshold ? 2 : (up < halfThreshold - hyst ? 0 : 1)
+                    default:
+                        nextStage = up < halfThreshold - hyst ? 0 : (up < fullThreshold - hyst * 1.4 ? 1 : 2)
+                    }
+                    if nextStage != pullDetentStage {
+                        pullDetentStage = nextStage
+                        if nextStage == 2 {
+                            OrbisHaptics.commit()
+                        } else {
+                            OrbisHaptics.selectionChanged()
+                        }
                     }
                 }
                 .onEnded { value in
-                    let dy = -value.translation.height
-                    let predicted = -value.predictedEndTranslation.height
-                    pullDragOffset = 0
-                    if dy >= 140 || predicted >= 190 {
-                        OrbisHaptics.selectionChanged()
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    let dy = max(0, -value.translation.height)
+                    let predicted = max(0, -value.predictedEndTranslation.height)
+                    let stageAtRelease = pullDetentStage
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                        isPullingBottomBar = false
+                        pullDragOffset = 0
+                        pullDetentStage = 0
+                        if stageAtRelease == 2 || (predicted >= 240 && dy >= 76) {
                             launcherState = .full
-                        }
-                    } else if dy >= 32 || predicted >= 60 {
-                        OrbisHaptics.selectionChanged()
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        } else if stageAtRelease == 1 || (predicted >= 96 && dy >= 24) {
                             launcherState = .quickPeek
+                        } else {
+                            launcherState = .closed
                         }
                     }
                 }
@@ -891,6 +977,14 @@ private struct StageMoreSheet: View {
                 .padding(.vertical, 10)
                 .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .accessibilityIdentifier("stage-privacy-cover-toggle")
+            }
+
+            // 3c. Windows Vertical Snap Split exit button when active
+            if desktop.hasStageSecondaryWindow {
+                actionButton(symbol: "rectangle.compress.vertical", title: L10n.tr("退出分屏"), disabled: !desktop.controlEnabled) {
+                    _ = desktop.unsnapSecondaryStageWindow()
+                    onDismiss()
+                }
             }
 
             // 4. Quality preset

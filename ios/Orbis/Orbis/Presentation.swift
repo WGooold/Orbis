@@ -578,6 +578,7 @@ func deviceAgentFeatures(_ ready: [String: Any], includeExtensions: Bool = mobil
         "agent.opencode",
         agyFeature,
         agyDesktopFeature,
+        agyDesktopArchiveFeature,
         geminiWebFeature,
         "agent.enablement.v1",
         agentDialReviewFeature,
@@ -619,6 +620,13 @@ let agyDesktopFeature = "agent.agyDesktop"
 func readyAdmitsAgyDesktop(_ ready: [String: Any]) -> Bool {
     (ready["hostFeatures"] as? [String] ?? []).contains(agyDesktopFeature) &&
         (ready["deviceFeatures"] as? [String] ?? []).contains(agyDesktopFeature)
+}
+
+let agyDesktopArchiveFeature = "agent.agyDesktop.archive"
+func readyAdmitsAgyDesktopArchive(_ ready: [String: Any]) -> Bool {
+    readyAdmitsAgyDesktop(ready) &&
+        (ready["hostFeatures"] as? [String] ?? []).contains(agyDesktopArchiveFeature) &&
+        (ready["deviceFeatures"] as? [String] ?? []).contains(agyDesktopArchiveFeature)
 }
 
 let geminiWebFeature = "agent.geminiWeb"
@@ -906,6 +914,7 @@ enum OrbisChatPreferences {
     @Published private(set) var colorMode = ""
     @Published private(set) var showToolOutput = OrbisChatPreferences.showToolOutput()
     @Published var stageForegroundVisible = false
+    @Published private(set) var cloudStyle = CloudStyleSettings.load()
     private var observer: NSObjectProtocol?
     private init() {
         reload()
@@ -919,13 +928,24 @@ enum OrbisChatPreferences {
         OrbisChatPreferences.setShowToolOutput(enabled)
         if showToolOutput != enabled { showToolOutput = enabled }
     }
+    func updateCloudStyle(_ transform: (CloudStyleSettings) -> CloudStyleSettings) {
+        let next = transform(cloudStyle).normalized()
+        next.save()
+        if cloudStyle != next { cloudStyle = next }
+    }
+    func resetCloudStyle() {
+        CloudStyleSettings.defaults.save()
+        if cloudStyle != CloudStyleSettings.defaults { cloudStyle = CloudStyleSettings.defaults }
+    }
     private func reload() {
         let appearance = UserDefaults.standard.string(forKey: "orbis.appearance") ?? OrbisAppearance.mist.rawValue
         let colorMode = UserDefaults.standard.string(forKey: "orbis.colorMode") ?? "system"
         let showToolOutput = OrbisChatPreferences.showToolOutput()
+        let cloudStyle = CloudStyleSettings.load()
         if appearance != self.appearance { self.appearance = appearance }
         if colorMode != self.colorMode { self.colorMode = colorMode }
         if showToolOutput != self.showToolOutput { self.showToolOutput = showToolOutput }
+        if cloudStyle != self.cloudStyle { self.cloudStyle = cloudStyle }
     }
 }
 
@@ -1022,6 +1042,7 @@ func desktopAttachTitle(_ state: String?) -> String {
 /// of those inputs, never per view update (Android remembers the same projection by its inputs);
 /// rebuilding it on every scroll frame kept the main thread busy on long sessions.
 struct ChatTranscript {
+    let hasVisibleToolWork: Bool
     let rows: [ChatRow]
     let firstMessageId: String?
     let rowIndex: [String: Int]
@@ -1044,6 +1065,7 @@ struct ChatTranscript {
          previous: ChatTranscript? = nil, excludedQuestions: Set<String> = [],
          showToolOutput: Bool = true, hasRunningTool: Bool = false,
          prepareToolText: (ChatContent, ChatMessage?) -> PreparedChatToolText = { PreparedChatToolText(content: $0, result: $1) }) {
+        hasVisibleToolWork = showToolOutput && hasRunningTool
         let presentation = chatPresentation(messages, showToolOutput: showToolOutput)
         let timings = turnTimings.values.sorted { ($0.startedAt, $0.turnId) < ($1.startedAt, $1.turnId) }
         let turnIds = Dictionary(timings.compactMap { timing in timing.messageId.map { ($0, timing.turnId) } }, uniquingKeysWith: { _, last in last })

@@ -334,6 +334,7 @@ internal fun SessionDrawer(
     onNextCatalogPage: (String?) -> Unit = {},
     onCatalogQuery: (String?, CatalogQuery) -> Unit = { _, _ -> },
     isOpen: Boolean = true,
+    drawerState: androidx.compose.material3.DrawerState? = null,
     preparedCatalog: List<CachedHostGroup>? = null,
     permanent: Boolean = false,
     onResumeCodex: (String, String, String) -> Unit = { host, session, _ -> onOpenSession(host, session) },
@@ -510,7 +511,13 @@ internal fun SessionDrawer(
         )
     }
 
-    DrawerPanel(modifier = Modifier.width(if (permanent) 320.dp else drawerWidth), permanent = permanent) {
+    val panel = Modifier.width(if (permanent) 320.dp else drawerWidth)
+    val shell = if (permanent) panel else panel.porcelainSeam(trailing = true) {
+        // A closed sheet still exists offscreen: do not let its shadow leak onto the list.
+        val offset = drawerState?.currentOffset ?: 0f
+        if (offset.isFinite()) (size.width + offset) / (CloudFeedback.edgeWidth * 4).dp.toPx() else 0f
+    }
+    DrawerPanel(modifier = shell, permanent = permanent) {
         Column(
             Modifier.fillMaxSize()
                 .imePadding()
@@ -786,7 +793,7 @@ internal fun SessionDrawer(
 private fun DrawerPanel(modifier: Modifier = Modifier, permanent: Boolean = false, content: @Composable () -> Unit) {
     OrbisMaterialTheme {
         if (permanent) Box(modifier.fillMaxHeight().statusBarsPadding().background(MaterialTheme.colorScheme.surface).testTag("drawer-panel")) { content() }
-        else         ModalDrawerSheet(
+        else ModalDrawerSheet(
             modifier = modifier.background(MaterialTheme.colorScheme.background, MaterialTheme.shapes.extraLarge).testTag("drawer-panel"),
             drawerShape = MaterialTheme.shapes.extraLarge,
             drawerTonalElevation = 0.dp,
@@ -973,10 +980,10 @@ private fun DrawerSessionRow(row: CachedSessionRow, runtimeStatus: String?, runt
 
 internal fun RemoteState.canArchiveSessionKind(agentKind: String?, sessionId: String): Boolean {
     if (agentKind == null) return false
-    if (agentKind in setOf("hermes", AGY_KIND, AGY_DESKTOP_KIND) ||
-        sessionId.startsWith("$AGY_KIND:") ||
-        sessionId.startsWith("agy-desktop:")
-    ) return false
+    if (agentKind in setOf("hermes", AGY_KIND) || sessionId.startsWith("$AGY_KIND:")) return false
+    if (agentKind == AGY_DESKTOP_KIND || sessionId.startsWith("agy-desktop:")) {
+        return agyDesktopNegotiated && agyDesktopArchiveNegotiated
+    }
     if (isCodexCatalogId(sessionId) && !unifiedCodexHistory) return false
     if (!supportsKimiCode(agentKind, sessionId)) return false
     if (agentKind == "openclaw" && !openClawNegotiated) return false
@@ -986,6 +993,7 @@ internal fun RemoteState.canArchiveSessionKind(agentKind: String?, sessionId: St
 internal fun drawerArchiveUnavailableReason(row: CachedSessionRow, state: RemoteState): String? = when {
     !state.e2eReady -> L10n.tr("连接电脑后可操作")
     row.agentKind == "openclaw" && !state.openClawNegotiated -> L10n.tr("连接电脑后可操作")
+    (row.agentKind == AGY_DESKTOP_KIND || row.sessionId.startsWith("agy-desktop:")) && !state.agyDesktopNegotiated -> L10n.tr("连接电脑后可操作")
     row.catalogEntry?.agentKind == null -> L10n.tr("尚未获取会话类型")
     row.sessionId in state.archivingSessionIds -> L10n.tr("处理中…")
     !state.canArchiveSessionKind(row.agentKind, row.sessionId) -> L10n.tr("不支持归档")

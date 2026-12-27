@@ -6,7 +6,11 @@ export const HOST_FEATURE_DESKTOP_STAGE = "host.desktop.stage.v1";
 export const RemoteDesktopStageModeSchema = z.enum(["desktop", "stage"]);
 export type RemoteDesktopStageMode = z.infer<typeof RemoteDesktopStageModeSchema>;
 
-export const RemoteDesktopStageBackendSchema = z.enum(["desktop", "cg_virtual_display"]);
+export const RemoteDesktopStageBackendSchema = z.enum([
+  "desktop",
+  "cg_virtual_display",
+  "win_idd_virtual_display",
+]);
 export type RemoteDesktopStageBackend = z.infer<typeof RemoteDesktopStageBackendSchema>;
 
 export const RemoteDesktopStageViewportSchema = z.strictObject({
@@ -39,6 +43,13 @@ export const RemoteDesktopStageStateSchema = z.strictObject({
   activePid: z.number().int().positive().optional(),
   activeAppName: z.string().max(256).optional(),
   activeBundleId: z.string().max(256).optional(),
+  secondaryWindowId: z.string().min(1).max(128).nullable().optional(),
+  secondaryPid: z.number().int().positive().optional(),
+  secondaryAppName: z.string().max(256).optional(),
+  splitRatio: z.number().finite().min(0.25).max(0.75).optional(),
+  dpiScalePercent: z.number().int().min(100).max(500).optional(),
+  refreshRate: z.number().int().min(1).max(500).optional(),
+  nativeTouch: z.boolean().optional(),
   shownArea: RemoteDesktopStageRectSchema.optional(),
   privacyCoverActive: z.boolean().optional(),
 });
@@ -102,7 +113,14 @@ export const HostDesktopStageLauncherListRequestSchema = z.strictObject({
 });
 export type HostDesktopStageLauncherListRequest = z.infer<typeof HostDesktopStageLauncherListRequestSchema>;
 
-export const StageWindowActionKindSchema = z.enum(["focus", "open_app", "new_window", "close"]);
+export const StageWindowActionKindSchema = z.enum([
+  "focus",
+  "open_app",
+  "new_window",
+  "close",
+  "snap_secondary",
+  "unsnap_secondary",
+]);
 export type StageWindowActionKind = z.infer<typeof StageWindowActionKindSchema>;
 
 export const HostDesktopStageWindowActionRequestSchema = z.strictObject({
@@ -115,6 +133,7 @@ export const HostDesktopStageWindowActionRequestSchema = z.strictObject({
   bundleId: z.string().min(1).max(256).optional(),
   appId: z.string().min(1).max(256).optional(),
   appName: z.string().min(1).max(256).optional(),
+  splitRatio: z.number().finite().min(0.25).max(0.75).optional(),
 });
 export type HostDesktopStageWindowActionRequest = z.infer<typeof HostDesktopStageWindowActionRequestSchema>;
 
@@ -220,6 +239,10 @@ export const HostDesktopStageEventMessageSchema = z.strictObject({
   pid: z.number().int().positive().optional(),
   appName: z.string().max(256).optional(),
   bundleId: z.string().max(256).optional(),
+  secondaryWindowId: z.string().min(1).max(128).nullable().optional(),
+  secondaryPid: z.number().int().positive().optional(),
+  secondaryAppName: z.string().max(256).optional(),
+  splitRatio: z.number().finite().min(0.25).max(0.75).optional(),
   shownArea: RemoteDesktopStageRectSchema.optional(),
   focused: z.boolean().optional(),
   caretNormRect: RemoteDesktopStageNormRectSchema.optional(),

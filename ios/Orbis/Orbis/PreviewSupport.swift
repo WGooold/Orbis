@@ -1910,6 +1910,11 @@ private final class PreviewTransport: OrbisTransport {
             if ProcessInfo.processInfo.arguments.contains("--preview-session-p2p") {
                 negotiatedFeatures.append(hostSessionP2PFeature)
             }
+            if ProcessInfo.processInfo.arguments.contains("--preview-agy-desktop-legacy-no-archive") {
+                negotiatedFeatures += [agyFeature, agyDesktopFeature]
+            } else if ProcessInfo.processInfo.arguments.contains("--preview-agy-desktop-archive") {
+                negotiatedFeatures += [agyFeature, agyDesktopFeature, agyDesktopArchiveFeature]
+            }
             if chatImageThumbnailsFixture {
                 ready["deviceId"] = "preview-device"
                 negotiatedFeatures += [ChatFilePreview.nativeFeature, ChatImageThumbnails.feature]

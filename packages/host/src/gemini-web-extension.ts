@@ -8,7 +8,7 @@ export type GeminiWebExtensionConfig = {
   readonly updatedAt?: number | undefined;
 };
 
-export const GEMINI_WEB_EXTENSION_VERSION = "1.6.2";
+export const GEMINI_WEB_EXTENSION_VERSION = "1.6.3";
 
 const MANIFEST = {
   manifest_version: 3,
@@ -935,7 +935,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message && message.type === "PASSIVE_TURN") {
-    void bridgeRequest("/api/ext/passive-turn", { method: "POST", body: JSON.stringify(message.turn) }).then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
+    void bridgeRequest("/api/ext/passive-turn", { method: "POST", body: JSON.stringify(message.turn) })
+      .then(data => sendResponse({ ...(data && typeof data === "object" ? data : {}), ok: true }))
+      .catch(() => sendResponse({ ok: false }));
     return true;
   }
   if (message && message.type === "GET_ORBIS_CONTEXT") {
@@ -1046,7 +1048,7 @@ schedulePoll(20);
 const CONTENT_JS = String.raw`
 (() => {
   const EXTENSION_VERSION = (() => {
-    try { return chrome.runtime.getManifest().version || "1.6.2"; } catch (_) { return "1.6.2"; }
+    try { return chrome.runtime.getManifest().version || "1.6.3"; } catch (_) { return "1.6.3"; }
   })();
   const BRIDGE_EPOCH = String(Date.now()) + "-" + Math.random().toString(36).slice(2);
   const ORBIS_OWNED_SELECTOR = "#orbis-gemini-web-bar-host, #orbis-gemini-web-sidebar-host, #orbis-gemini-web-modal-host, #orbis-gemini-web-menu-host";
@@ -1158,6 +1160,9 @@ const CONTENT_JS = String.raw`
     /^(?:允许|确认运行|继续执行|Allow|Confirm|Run\s+tool)$/iu,
     /^(?:始终允许|总是允许|Always\s+allow)$/iu,
   ];
+  const SYNTHETIC_APPROVAL_USER_RE = /^(?:在此对话中允许|在此聊天中允许|本次对话允许|允许一次|仅允许一次|允许|确认运行|继续执行|始终允许|总是允许|Allow\s+in\s+this\s+chat|Allow\s+for\s+this\s+chat|Allow\s+once|Allow\s+this\s+time|Allow|Confirm|Run\s+tool|Always\s+allow)$/iu;
+  const MCP_CONFIRMATION_CARD_TEXT_RE = /(?:Let\s+Gemini\s+use\s+["“][^"”]+["”]\s+from\s+|(?:允许|让)\s*Gemini\s*使用)[\s\S]{0,400}?(?:\bTool\s*:|工具\s*[：:])/iu;
+  const STANDALONE_MCP_CONFIRMATION_CARD_RE = /^(?:#{1,4}\s+[^\n]+\n+)?(?:Let\s+Gemini\s+use\s+["“][^"”]+["”]\s+from\s+[^\n]+|(?:允许|让)\s*Gemini\s*使用[^\n]+)\n+(?:Tool|工具)\s*[：:]\s*[^\n]+(?:\n+-\s+[^\n]+)*$/iu;
   const REJECT_PATTERN = /^(?:拒绝|不允许|取消|Deny|Don['’]t\s+allow|Do\s+not\s+allow|Reject|Cancel)$/iu;
   const FEEDBACK_BUTTON_RE = /(?:good\s*response|bad\s*response|copy|share|more|modify|listen|show\s*thoughts|hide\s*thoughts|reply\s*to\s*message|赞|踩|复制|分享|更多|修改|朗读|显示思路|隐藏思路|回复消息)/iu;
 
@@ -1939,7 +1944,7 @@ const CONTENT_JS = String.raw`
     if (first(SELECTORS.stopButton)) return true;
     if (Array.from(document.querySelectorAll('[aria-busy="true"], [data-loading="true"]')).some(visible)) return true;
     const root = document.querySelector(".route-island-host") || document.querySelector("main");
-    if (root && Array.from(root.querySelectorAll('[role="progressbar"], [aria-label*="Stop" i], [aria-label*="Cancel" i], [aria-label*="Pause" i], [aria-label*="停止"], [aria-label*="暂停"]')).some(el => visible(el) && !isSidebarOrChatHistoryNode(el))) {
+    if (root && Array.from(root.querySelectorAll('[role="progressbar"], .unknown-loading-hint, mat-progress-spinner, mat-spinner, .mat-mdc-progress-spinner, [aria-label*="Stop" i], [aria-label*="Cancel" i], [aria-label*="Pause" i], [aria-label*="停止"], [aria-label*="暂停"]')).some(el => visible(el) && !el.closest(ORBIS_OWNED_SELECTOR) && !isSidebarOrChatHistoryNode(el))) {
       return true;
     }
     return false;
@@ -3211,7 +3216,18 @@ const CONTENT_JS = String.raw`
       }
       let previous = "", stable = 0, stoppedStable = 0, responseText = "", thinkingText = "", settled = false;
       let latestMedia = [];
-      while (Date.now() - attemptedAt < Math.max(30000, Number(task.timeoutMs) || 300000)) {
+      let liveMode = effectiveMode;
+      let lastActiveAt = attemptedAt;
+      let lastConfirmationAt = 0;
+      let confirmationSnapshotText = "";
+      const hasMcpHandles = Boolean(
+        (Array.isArray(task.mcpHandles) && task.mcpHandles.length > 0) ||
+        (Array.isArray(task.inlineMcpHandles) && task.inlineMcpHandles.length > 0)
+      );
+      const idleBudgetMs = Math.max(30000, Number(task.timeoutMs) || 300000);
+      const hardCeilingMs = Math.max(idleBudgetMs * 6, 3600000);
+      let declinedConfirmationTicks = 0;
+      while ((Date.now() - lastActiveAt < idleBudgetMs) && (Date.now() - attemptedAt < hardCeilingMs)) {
         if (cancelTaskId === task.id) {
           await stopGenerationWithConfirmation(4500);
           throw new Error("cancelled");
@@ -3255,11 +3271,14 @@ const CONTENT_JS = String.raw`
           ? nodes.filter(n => !beforeResponseSet.has(n)).flatMap(mediaUrls).filter(item => !beforeMedia.has(item.url))
           : [];
 
-        let currentStage = isGenerating() ? "generating" : "settling";
+        const generatingNow = isGenerating();
+        let currentStage = generatingNow ? "generating" : "settling";
         if (hasNewResponseNode && candidate) {
           const confirmation = inspectTurnConfirmationCard(candidate);
           if (confirmation) {
-            if (effectiveMode === "task") {
+            lastConfirmationAt = Date.now();
+            confirmationSnapshotText = responseText;
+            if (liveMode === "task") {
               const lastClicked = clickedApprovalAt.get(confirmation.allowButton) || 0;
               if (Date.now() - lastClicked > 1500) {
                 clickedApprovalAt.set(confirmation.allowButton, Date.now());
@@ -3269,10 +3288,9 @@ const CONTENT_JS = String.raw`
               currentStage = "approving_mcp";
               stable = 0;
             } else {
-              throw Object.assign(
-                new Error("Gemini 网页端正在等待确认 MCP 工具调用（" + confirmation.label + "），请在浏览器点击允许，或切换到任务模式自动批准。"),
-                { blockedReason: "mcp_confirmation_required" }
-              );
+              currentStage = "awaiting_mcp_confirmation";
+              stable = 0;
+              stoppedStable = 0;
             }
           }
         }
@@ -3290,19 +3308,64 @@ const CONTENT_JS = String.raw`
           await stopGenerationWithConfirmation(4500);
           throw new Error("cancelled");
         }
-        if (hasNewResponseNode && candidate && !isGenerating() && isStoppedResponse(candidate)) {
+        if (progress && (progress.mode === "task" || progress.mode === "chat")) {
+          liveMode = progress.mode;
+        }
+        const hostMcpBusy = Boolean(progress && progress.mcpBusy);
+        const standaloneConfirmationNow = Boolean(responseText && STANDALONE_MCP_CONFIRMATION_CARD_RE.test(responseText.trim()));
+        if (hasNewResponseNode && candidate && !generatingNow && currentStage !== "awaiting_mcp_confirmation" && isStoppedResponse(candidate)) {
           stoppedStable++;
           if (stoppedStable >= 2) {
-            if (responseText) { settled = true; break; }
+            if (responseText && !standaloneConfirmationNow) { settled = true; break; }
+            responseText = "";
             throw new Error("cancelled");
           }
         } else {
           stoppedStable = 0;
         }
         const signature = responseText + "\u0000" + thinkingText + "\u0000" + latestMedia.map(item => item.url).join("\u0000");
-        if (currentStage !== "approving_mcp" && !isGenerating() && userConfirmed && hasNewResponseNode && (responseText || latestMedia.length)) {
+        if (
+          signature !== previous ||
+          currentStage === "approving_mcp" ||
+          currentStage === "awaiting_mcp_confirmation" ||
+          hostMcpBusy
+        ) {
+          lastActiveAt = Date.now();
+        }
+        const inPostApprovalGrace = lastConfirmationAt > 0 &&
+          (Date.now() - lastConfirmationAt < 4000) &&
+          responseText === confirmationSnapshotText;
+        if (
+          lastConfirmationAt > 0 &&
+          currentStage !== "approving_mcp" &&
+          currentStage !== "awaiting_mcp_confirmation" &&
+          !hostMcpBusy &&
+          !inPostApprovalGrace &&
+          !generatingNow &&
+          (!responseText || standaloneConfirmationNow) &&
+          !latestMedia.length
+        ) {
+          declinedConfirmationTicks++;
+          if (declinedConfirmationTicks >= 26) {
+            responseText = "";
+            throw new Error("cancelled");
+          }
+        } else {
+          declinedConfirmationTicks = 0;
+        }
+        const requiredStableTicks = (hasMcpHandles || lastConfirmationAt > 0 || hostMcpBusy) ? 7 : 3;
+        if (
+          currentStage !== "approving_mcp" &&
+          currentStage !== "awaiting_mcp_confirmation" &&
+          !hostMcpBusy &&
+          !inPostApprovalGrace &&
+          !generatingNow &&
+          userConfirmed &&
+          hasNewResponseNode &&
+          ((responseText && !standaloneConfirmationNow) || latestMedia.length)
+        ) {
           if (signature === previous) stable++; else { previous = signature; stable = 1; }
-          if (stable >= 3) { settled = true; break; }
+          if (stable >= requiredStableTicks) { settled = true; break; }
         } else {
           previous = signature;
           stable = 0;
@@ -3320,7 +3383,7 @@ const CONTENT_JS = String.raw`
         blocked: !!error.blockedReason,
         reason: error.blockedReason || (errMsg === "cancelled" ? "cancelled" : errMsg === "generation_timeout" ? "generation_timeout" : "generation_failed"),
         message: errMsg,
-        responseText: typeof responseText === "string" ? responseText : "",
+        responseText: (typeof responseText === "string" && !STANDALONE_MCP_CONFIRMATION_CARD_RE.test(responseText.trim())) ? responseText : "",
         thinkingText: typeof thinkingText === "string" ? thinkingText : "",
         chatUrl: currentChatUrl(),
       };
@@ -3453,10 +3516,16 @@ const CONTENT_JS = String.raw`
       baselineTailSig: sig,
       lastDeliveredSig: sig,
       activeTurnKey: "",
+      turnUserText: "",
       lastProgressAt: 0,
       lastProgressSig: "",
       settleSig: "",
       settleCount: 0,
+      settleStartedAt: 0,
+      emptyIdleSince: 0,
+      lastConfirmationAt: 0,
+      confirmationSnapshotText: "",
+      sawMcpActivity: false,
     });
   }
 
@@ -3533,7 +3602,7 @@ const CONTENT_JS = String.raw`
     const st = passiveStateByUrl.get(chatUrl);
     if (st && st.activeTurnKey) return;
     const snap = snapshotConversation();
-    const pairs = [];
+    const rawPairs = [];
     for (let i = 0; i < snap.userNodes.length; i++) {
       const uNode = snap.userNodes[i];
       const nextUNode = snap.userNodes[i + 1] || null;
@@ -3551,11 +3620,33 @@ const CONTENT_JS = String.raw`
       const uText = userQueryText(uNode);
       const rText = markdown(rNode);
       if (uText && rText) {
-        pairs.push({ uNode, rNode, uText, rText, tText: thoughts(rNode) });
+        rawPairs.push({ uNode, rNode, domUText: uText, uText, rText, tText: thoughts(rNode) });
+      }
+    }
+    const pairs = [];
+    for (let i = 0; i < rawPairs.length; i++) {
+      const prev = pairs.length > 0 ? pairs[pairs.length - 1] : null;
+      const cur = rawPairs[i];
+      if (
+        prev &&
+        SYNTHETIC_APPROVAL_USER_RE.test(cur.domUText) &&
+        (inspectTurnConfirmationCard(prev.rNode) || MCP_CONFIRMATION_CARD_TEXT_RE.test(prev.rText))
+      ) {
+        pairs[pairs.length - 1] = {
+          uNode: cur.uNode,
+          rNode: cur.rNode,
+          domUText: cur.domUText,
+          uText: prev.uText,
+          rText: cur.rText,
+          tText: prev.tText ? (cur.tText ? prev.tText + "\n" + cur.tText : prev.tText) : cur.tText,
+        };
+      } else {
+        pairs.push(cur);
       }
     }
     if (!pairs.length) return;
     const tail = pairs[pairs.length - 1];
+    if (inspectTurnConfirmationCard(tail.rNode) || STANDALONE_MCP_CONFIRMATION_CARD_RE.test(tail.rText)) return;
     if (!isConversationNearBottom(tail.rNode)) return;
     reconciledTailByUrl.add(chatUrl);
     if (tail.rText === ctx.lastAssistantText || (ctx.lastUserText === tail.uText && ctx.lastAssistantText === tail.rText)) {
@@ -3570,7 +3661,7 @@ const CONTENT_JS = String.raw`
     }
     const toSync = anchorIdx >= 0 ? pairs.slice(anchorIdx + 1, anchorIdx + 11) : [tail];
     const detectedModel = detectCurrentPageModel();
-    const sig = tail.uText + "\u0000" + tail.rText;
+    const sig = (tail.domUText || tail.uText) + "\u0000" + tail.rText;
     if (st) {
       st.baselineUserNode = tail.uNode;
       st.baselineAssistantNode = tail.rNode;
@@ -3596,6 +3687,31 @@ const CONTENT_JS = String.raw`
         }).catch(() => {});
       }
     })().finally(() => { passivePending = false; });
+  }
+
+  function resolveLogicalUserTextFromSnap(snap, fallbackUserText = "") {
+    if (!snap || !Array.isArray(snap.userNodes) || snap.userNodes.length === 0) return fallbackUserText;
+    let idx = snap.userNodes.length - 1;
+    while (idx > 0) {
+      const curText = userQueryText(snap.userNodes[idx]);
+      if (!SYNTHETIC_APPROVAL_USER_RE.test(curText)) break;
+      const prevUNode = snap.userNodes[idx - 1];
+      const curUNode = snap.userNodes[idx];
+      let prevRNode = null;
+      for (let j = 0; j < snap.assistantNodes.length; j++) {
+        const cand = snap.assistantNodes[j];
+        if (isFollowingInDom(prevUNode, cand) && isFollowingInDom(cand, curUNode)) {
+          prevRNode = cand;
+        }
+      }
+      const prevRText = prevRNode ? markdown(prevRNode) : "";
+      if (prevRNode && (inspectTurnConfirmationCard(prevRNode) || MCP_CONFIRMATION_CARD_TEXT_RE.test(prevRText))) {
+        idx--;
+      } else {
+        break;
+      }
+    }
+    return userQueryText(snap.userNodes[idx]) || fallbackUserText;
   }
 
   function observePassive() {
@@ -3647,10 +3763,17 @@ const CONTENT_JS = String.raw`
           baselineTailSig: "",
           lastDeliveredSig: "",
           activeTurnKey: (pendingWebSend && pendingWebSend.turnKey) || ("web-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8)),
+          turnUserText: (pendingWebSend && pendingWebSend.userText) || "",
           lastProgressAt: 0,
           lastProgressSig: "",
+          lastRealActivityAt: Date.now(),
           settleSig: "",
           settleCount: 0,
+          settleStartedAt: 0,
+          emptyIdleSince: 0,
+          lastConfirmationAt: 0,
+          confirmationSnapshotText: "",
+          sawMcpActivity: false,
         };
         passiveStateByUrl.set(chatUrl, st);
       } else {
@@ -3669,8 +3792,9 @@ const CONTENT_JS = String.raw`
       const pendingForThisChat = Boolean(
         pendingWebSend && (pendingWebSend.originChatUrl === chatUrl || pendingWebSend.originChatUrl === "")
       );
+      const pendingConfirmation = trailingResp ? inspectTurnConfirmationCard(trailingResp) : null;
 
-      if (!generating && !pendingForThisChat) {
+      if (!generating && !pendingForThisChat && !pendingConfirmation) {
         if (currentPairSig && (currentPairSig === st.baselineTailSig || currentPairSig === st.lastDeliveredSig)) {
           st.baselineUserNode = lastUserNode;
           st.baselineAssistantNode = trailingResp;
@@ -3684,7 +3808,7 @@ const CONTENT_JS = String.raw`
         const knownCtxSig = (barState.context && barState.context.lastUserText && barState.context.lastAssistantText)
           ? (barState.context.lastUserText + "\u0000" + barState.context.lastAssistantText)
           : "";
-        if (currentPairSig && currentPairSig === knownCtxSig) {
+        if (currentPairSig && (currentPairSig === knownCtxSig || currentRespText === barState.context?.lastAssistantText)) {
           st.baselineUserNode = lastUserNode;
           st.baselineAssistantNode = trailingResp;
           st.baselineTailSig = currentPairSig;
@@ -3697,48 +3821,74 @@ const CONTENT_JS = String.raw`
         lastUserNode !== st.baselineUserNode &&
         isConversationNearBottom(trailingResp || lastUserNode)
       );
-      if (generating || (pendingForThisChat && (lastUserNode !== st.baselineUserNode || !st.baselineUserNode)) || hasNewTailDom) {
+      if (generating || Boolean(pendingConfirmation && isConversationNearBottom(trailingResp || lastUserNode)) || (pendingForThisChat && (lastUserNode !== st.baselineUserNode || !st.baselineUserNode)) || hasNewTailDom) {
         st.activeTurnKey = (pendingForThisChat && pendingWebSend.turnKey)
           || ("web-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8));
+        st.turnUserText = (pendingForThisChat && pendingWebSend.userText)
+          || resolveLogicalUserTextFromSnap(snap, currentUserText);
         st.lastProgressAt = 0;
         st.lastProgressSig = "";
+        st.lastRealActivityAt = Date.now();
         st.settleSig = "";
         st.settleCount = 0;
+        st.settleStartedAt = 0;
+        st.emptyIdleSince = 0;
+        st.lastConfirmationAt = 0;
+        st.confirmationSnapshotText = "";
+        st.sawMcpActivity = false;
       } else {
         return;
       }
     }
 
-    const userText = (lastUserNode ? userQueryText(lastUserNode) : "")
+    const currentDomUserText = (lastUserNode ? userQueryText(lastUserNode) : "")
       || (pendingWebSend ? pendingWebSend.userText : "");
+    if (!st.turnUserText && currentDomUserText) {
+      st.turnUserText = resolveLogicalUserTextFromSnap(snap, currentDomUserText);
+    }
+    const userText = st.turnUserText || currentDomUserText;
     const responseText = trailingResp ? markdown(trailingResp) : "";
     const thinkingText = trailingResp ? thoughts(trailingResp) : "";
     const detectedModel = detectCurrentPageModel();
     const ctx = barState.context;
     const effectiveCwd = (ctx && ctx.cwd) || barState.lastInjectedCwd || "";
     const effectiveMode = (ctx && ctx.boundSessionId && ctx.mode) ? ctx.mode : detectCurrentPageMode();
+    const confirmation = trailingResp ? inspectTurnConfirmationCard(trailingResp) : null;
+    const awaitingConfirmation = Boolean(confirmation);
 
-    if (trailingResp && ctx && ctx.boundSessionId && effectiveMode === "task") {
-      const confirmation = inspectTurnConfirmationCard(trailingResp);
-      if (confirmation) {
+    if (confirmation) {
+      st.sawMcpActivity = true;
+      st.lastConfirmationAt = Date.now();
+      st.confirmationSnapshotText = responseText;
+      if (ctx && ctx.boundSessionId && effectiveMode === "task") {
         const lastClicked = clickedApprovalAt.get(confirmation.allowButton) || 0;
         if (Date.now() - lastClicked > 1500) {
           clickedApprovalAt.set(confirmation.allowButton, Date.now());
           realisticClick(confirmation.allowButton);
           st.settleCount = 0;
-          return;
+          st.settleStartedAt = 0;
         }
       }
     }
 
-    if (generating) {
+    if (generating || awaitingConfirmation) {
       st.settleCount = 0;
       st.settleSig = "";
+      st.settleStartedAt = 0;
+      st.emptyIdleSince = 0;
       if (!userText || passivePending) return;
-      const progSig = userText + "\u0000" + thinkingText + "\u0000" + responseText;
-      if (progSig !== st.lastProgressSig && (!st.lastProgressAt || Date.now() - st.lastProgressAt >= 320)) {
+      const now = Date.now();
+      const progSig = userText + "\u0000" + thinkingText + "\u0000" + responseText + "\u0000" + (awaitingConfirmation ? "confirm" : "gen");
+      const sigChanged = progSig !== st.lastProgressSig && (!st.lastProgressAt || now - st.lastProgressAt >= 320);
+      if (sigChanged) st.lastRealActivityAt = now;
+      const keepaliveDue = Boolean(
+        st.lastProgressAt &&
+        now - st.lastProgressAt >= 10000 &&
+        now - (st.lastRealActivityAt || now) < 3600000
+      );
+      if (sigChanged || keepaliveDue) {
         st.lastProgressSig = progSig;
-        st.lastProgressAt = Date.now();
+        st.lastProgressAt = now;
         passivePending = true;
         chrome.runtime.sendMessage({
           type: "PASSIVE_TURN",
@@ -3754,60 +3904,167 @@ const CONTENT_JS = String.raw`
             mode: effectiveMode,
             ...(detectedModel ? { model: detectedModel.value, modelLabel: detectedModel.label } : {}),
           },
+        }).then(res => {
+          if (res && res.mcpBusy) {
+            st.sawMcpActivity = true;
+            st.lastRealActivityAt = Date.now();
+          }
+          if (barState.context && res && (res.mode === "task" || res.mode === "chat")) {
+            barState.context.mode = res.mode;
+          }
         }).catch(() => {}).finally(() => { passivePending = false; });
       }
       return;
     }
 
-    if (!userText || !responseText) {
-      if (!pendingWebSend || Date.now() - pendingWebSend.startedAt > 6500) {
+    const standaloneConfirmationIdle = Boolean(responseText && STANDALONE_MCP_CONFIRMATION_CARD_RE.test(responseText.trim()));
+    if (!userText || !responseText || standaloneConfirmationIdle) {
+      if (!st.emptyIdleSince) st.emptyIdleSince = Date.now();
+      const idleElapsed = Date.now() - st.emptyIdleSince;
+      if ((!pendingWebSend || Date.now() - pendingWebSend.startedAt > 6500) && idleElapsed > 6500) {
+        if (st.lastProgressAt > 0 && userText) {
+          if (passivePending) return;
+          const cancelledKey = st.activeTurnKey;
+          const cancelDomSig = ((currentDomUserText || userText) && responseText)
+            ? ((currentDomUserText || userText) + "\u0000" + responseText)
+            : "";
+          const cancelReason = standaloneConfirmationIdle
+            ? "网页端已取消或未确认 MCP 工具调用"
+            : "网页端已停止生成";
+          passivePending = true;
+          chrome.runtime.sendMessage({
+            type: "PASSIVE_TURN",
+            turn: {
+              chatUrl,
+              userText,
+              thinkingText,
+              responseText: standaloneConfirmationIdle ? "" : responseText,
+              phase: "cancelled",
+              cancelReason,
+              turnKey: cancelledKey,
+              liveObserved: true,
+              cwd: effectiveCwd,
+              mode: effectiveMode,
+              ...(detectedModel ? { model: detectedModel.value, modelLabel: detectedModel.label } : {}),
+            },
+          }).then(res => {
+            if (res && res.deferCompletion) {
+              st.sawMcpActivity = true;
+              st.lastRealActivityAt = Date.now();
+              st.emptyIdleSince = Date.now();
+              return;
+            }
+            if (st.activeTurnKey === cancelledKey) {
+              st.activeTurnKey = "";
+              st.turnUserText = "";
+              st.settleCount = 0;
+              st.settleSig = "";
+              st.settleStartedAt = 0;
+              st.emptyIdleSince = 0;
+              st.lastProgressAt = 0;
+              st.lastProgressSig = "";
+              st.sawMcpActivity = false;
+              st.baselineUserNode = lastUserNode;
+              st.baselineAssistantNode = trailingResp;
+              if (cancelDomSig) {
+                st.baselineTailSig = cancelDomSig;
+                st.lastDeliveredSig = cancelDomSig;
+              }
+              if (pendingWebSend && (pendingWebSend.turnKey === cancelledKey || pendingWebSend.userText === userText)) {
+                pendingWebSend = null;
+              }
+            }
+          }).catch(() => {}).finally(() => { passivePending = false; });
+          return;
+        }
         st.activeTurnKey = "";
+        st.turnUserText = "";
         st.settleCount = 0;
         st.settleSig = "";
+        st.settleStartedAt = 0;
+        st.emptyIdleSince = 0;
+        st.lastProgressAt = 0;
+        st.lastProgressSig = "";
+        st.sawMcpActivity = false;
+        st.baselineUserNode = lastUserNode;
+        st.baselineAssistantNode = trailingResp;
         if (pendingWebSend && Date.now() - pendingWebSend.startedAt > 6500) pendingWebSend = null;
       }
+      return;
+    }
+    st.emptyIdleSince = 0;
+
+    const inPostApprovalGrace = st.lastConfirmationAt > 0 &&
+      (Date.now() - st.lastConfirmationAt < 4000) &&
+      responseText === st.confirmationSnapshotText;
+    if (inPostApprovalGrace) {
+      st.settleCount = 0;
+      st.settleSig = "";
+      st.settleStartedAt = 0;
       return;
     }
 
     const compSig = userText + "\u0000" + thinkingText + "\u0000" + responseText;
     if (compSig === st.settleSig) st.settleCount++;
-    else { st.settleSig = compSig; st.settleCount = 1; }
+    else { st.settleSig = compSig; st.settleCount = 1; st.settleStartedAt = Date.now(); }
     if (st.settleCount < 2 || passivePending) return;
+    const hasMcpContext = Boolean(
+      st.sawMcpActivity ||
+      (ctx && Array.isArray(ctx.resolvedMcps) && ctx.resolvedMcps.length > 0)
+    );
+    if (hasMcpContext && st.settleStartedAt > 0 && (Date.now() - st.settleStartedAt < 1500)) {
+      return;
+    }
 
     const completedKey = st.activeTurnKey;
-    const deliveredSig = userText + "\u0000" + responseText;
-    st.activeTurnKey = "";
-    st.settleCount = 0;
-    st.settleSig = "";
-    st.lastProgressSig = "";
-    st.baselineUserNode = lastUserNode;
-    st.baselineAssistantNode = trailingResp;
-    st.baselineTailSig = deliveredSig;
-    st.lastDeliveredSig = deliveredSig;
-    reconciledTailByUrl.add(chatUrl);
-    if (pendingWebSend && (pendingWebSend.turnKey === completedKey || pendingWebSend.userText === userText)) {
-      pendingWebSend = null;
-    }
-    if (deliveredSig === st.lastDeliveredSig && completedKey) {
-      passivePending = true;
-      chrome.runtime.sendMessage({
-        type: "PASSIVE_TURN",
-        turn: {
-          chatUrl,
-          userText,
-          thinkingText,
-          responseText,
-          phase: "completed",
-          turnKey: completedKey,
-          liveObserved: true,
-          cwd: effectiveCwd,
-          mode: effectiveMode,
-          ...(detectedModel ? { model: detectedModel.value, modelLabel: detectedModel.label } : {}),
-        },
-      }).then(() => {
-        void refreshOrbisBarContext(true);
-      }).catch(() => {}).finally(() => { passivePending = false; });
-    }
+    const deliveredDomSig = (currentDomUserText || userText) + "\u0000" + responseText;
+    if (!completedKey) return;
+    passivePending = true;
+    chrome.runtime.sendMessage({
+      type: "PASSIVE_TURN",
+      turn: {
+        chatUrl,
+        userText,
+        thinkingText,
+        responseText,
+        phase: "completed",
+        turnKey: completedKey,
+        liveObserved: true,
+        cwd: effectiveCwd,
+        mode: effectiveMode,
+        ...(detectedModel ? { model: detectedModel.value, modelLabel: detectedModel.label } : {}),
+      },
+    }).then(res => {
+      if (res && res.deferCompletion) {
+        st.sawMcpActivity = true;
+        st.settleCount = 0;
+        st.settleSig = "";
+        st.settleStartedAt = 0;
+        return;
+      }
+      if (st.activeTurnKey === completedKey) {
+        st.activeTurnKey = "";
+        st.turnUserText = "";
+        st.settleCount = 0;
+        st.settleSig = "";
+        st.settleStartedAt = 0;
+        st.lastProgressSig = "";
+        st.sawMcpActivity = false;
+        st.baselineUserNode = lastUserNode;
+        st.baselineAssistantNode = trailingResp;
+        st.baselineTailSig = deliveredDomSig;
+        st.lastDeliveredSig = deliveredDomSig;
+        reconciledTailByUrl.add(chatUrl);
+        if (pendingWebSend && (pendingWebSend.turnKey === completedKey || pendingWebSend.userText === userText)) {
+          pendingWebSend = null;
+        }
+      }
+      void refreshOrbisBarContext(true);
+    }).catch(() => {
+      st.settleCount = 0;
+      st.settleSig = "";
+      st.settleStartedAt = 0;
+    }).finally(() => { passivePending = false; });
   }
 
   const SVG_NS = "http" + "://www.w3.org/2000/svg";

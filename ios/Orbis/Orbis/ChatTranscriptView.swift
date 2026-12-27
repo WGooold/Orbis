@@ -710,7 +710,7 @@ private struct ChatJumpToLatestView: View {
         Group {
             if viewport.showJump && hasRows {
                 OrbisIconButton(symbol: "arrow.down", label: L10n.tr("跳到最新消息"), tint: accent, action: jump)
-                    .padding(16).transition(.opacity.combined(with: .scale(scale: 0.85)))
+                    .padding(16).transition(reduced ? .identity : .opacity.combined(with: .offset(y: 4)))
             }
         }.animation(reduced || activity?.active == false ? nil : .orbisFade, value: viewport.showJump)
     }

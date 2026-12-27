@@ -78,7 +78,7 @@ internal class DownloadFlight(private val scope: CoroutineScope) {
     }
 
     private suspend fun popTarget() {
-        pop.animateTo(1.12f, tween(90))
+        pop.animateTo(0.955f, tween(90))
         pop.animateTo(1f, OrbisMotion.pop())
     }
 

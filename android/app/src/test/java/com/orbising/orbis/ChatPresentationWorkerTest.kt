@@ -5,6 +5,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ChatPresentationWorkerTest {
+    // PW04: a hidden, cancelled, or already completed trace cannot claim the moving ink.
+    @Test fun `only a live visible tool claims the well`() = runBlocking {
+        val worker = ChatPresentationWorker()
+        val id = ChatPresentationIdentity("h", "r", "s", 1)
+        suspend fun observed(phase: String, visible: Boolean = true): Boolean {
+            val tools = mapOf("call" to ToolActivity("call", "read", phase))
+            return worker.resolve(ChatPresentationRequest(id, emptyList(), emptyMap(), tools,
+                emptyMap(), showToolOutput = visible)).hasVisibleToolWork
+        }
+        assertTrue(observed("running"))
+        assertFalse(observed("running", false))
+        assertFalse(observed("cancelled"))
+        assertFalse(observed("finished"))
+    }
+
     // Streaming admission runs during composition. A deep collection comparison here
     // would put transcript work back on Main even though resolve itself uses Default.
     @Test fun `admission never compares or hashes message collections`() {

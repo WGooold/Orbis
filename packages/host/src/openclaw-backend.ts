@@ -6,7 +6,7 @@ import { GatewayClientRequestError } from "@openclaw/gateway-client";
 import { readMissingScopeErrorDetails } from "@openclaw/gateway-protocol/gateway-error-details";
 import {
   RecoverableSessionSource, SessionSyncPreparer, type AgentSessionSummary, type RemoteSessionEntry,
-  type RuntimeCommand, type RuntimeEvent, type RuntimeMetadata, type SessionConfigurationCatalog,
+  type RuntimeCommand, type RuntimeEvent, type RuntimeMetadata, type SessionConfigurationCatalog, type SessionSourceEpoch,
 } from "@orbis/protocol";
 import type { AgentActivateContext, AgentActivateTarget, AgentBackend, BackendActivation, CommandDispatch, NativeRunningSession } from "./agent-backend.js";
 import { OpenClawGateway, openClawRecord, openClawUrl, type OpenClawConfig, type OpenClawGatewayEvents, type OpenClawMethod } from "./openclaw-gateway.js";
@@ -105,6 +105,11 @@ export class OpenClawBackend implements AgentBackend {
   }
   matchesSessionSource(id: string): boolean { return id.startsWith(this.#namespace) && /^[A-Za-z0-9_-]{43}$/u.test(id.slice(this.#namespace.length)); }
   ownsRuntime(runtimeId: string): boolean { return this.#sessions.has(runtimeId); }
+  conversationSource(runtimeId: string, sessionId: string): SessionSourceEpoch | undefined {
+    if (!this.isReady()) return undefined;
+    const session = this.#sessions.get(runtimeId);
+    return session && !session.closing && session.id === sessionId ? session.source.published().version : undefined;
+  }
   catalogComplete(): boolean { return this.#coverage.get(false) === true && this.#coverage.get(true) === true; }
 
   #publicId(nativeId: string, key: string, agentId?: string): string {

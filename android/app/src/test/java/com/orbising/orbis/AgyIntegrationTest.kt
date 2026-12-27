@@ -103,5 +103,24 @@ class AgyIntegrationTest {
             "headless",
             desktopHostState.sessionActivationRequest("req-2", resumeAgyDesktopByIdOnly)["spawnMode"]?.jsonPrimitive?.content,
         )
+
+        // Archive capability requires both `agent.agyDesktop` and `agent.agyDesktop.archive` so v0.1.36 Hosts stay gated.
+        val offerWithArchive = json("""{"hostFeatures":["device.features","agent.agyDesktop","agent.agyDesktop.archive"],"dshDesktop":null}""")
+        val ackWithArchive = json(
+            """{"hostFeatures":["device.features","agent.agyDesktop","agent.agyDesktop.archive"],"deviceFeatures":["agent.agyDesktop","agent.agyDesktop.archive"],"dshDesktop":null}""",
+        )
+        assertFalse(AGY_DESKTOP_ARCHIVE_FEATURE in deviceAgentFeatures(offer))
+        assertTrue(AGY_DESKTOP_ARCHIVE_FEATURE in requestedAgentFeatures(offerWithArchive))
+        assertFalse(readyAdmitsAgyDesktopArchive(offerWithArchive))
+        assertFalse(readyAdmitsAgyDesktopArchive(ack))
+        assertTrue(readyAdmitsAgyDesktopArchive(ackWithArchive))
+        assertTrue(requestedAgentFeatures(ackWithArchive).isEmpty())
+
+        val agyDesktopSessionId = "agy-desktop:11111111-1111-4111-8111-111111111111"
+        val oldHostState = base.copy(agyDesktopNegotiated = true, agyDesktopArchiveNegotiated = false)
+        val newHostState = base.copy(agyDesktopNegotiated = true, agyDesktopArchiveNegotiated = true)
+        assertFalse(oldHostState.canArchiveSessionKind(AGY_DESKTOP_KIND, agyDesktopSessionId))
+        assertTrue(newHostState.canArchiveSessionKind(AGY_DESKTOP_KIND, agyDesktopSessionId))
+        assertFalse(newHostState.canArchiveSessionKind(AGY_KIND, "agy:cli-1"))
     }
 }

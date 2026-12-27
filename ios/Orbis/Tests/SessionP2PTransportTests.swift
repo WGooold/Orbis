@@ -393,7 +393,11 @@ struct SessionP2PTransportTests {
             var hostDecryptChannel: E2EChannel?
             var hsEstablished = false
             let hostFrameDec = SessionP2PFrameDecoder()
-            let hostKcp = SessionP2PKcp(conv: conv) { compound in
+            let hostKcp = SessionP2PKcp(
+                conv: conv,
+                sndWnd: sessionP2PKcpWindow,
+                rcvWnd: sessionP2PKcpWindow
+            ) { compound in
                 guard var target = peerSin,
                       let pkt = try? RemoteDesktopUdpPacket.encodeKcpDatagram(compound, key: symKey) else {
                     return
@@ -500,6 +504,20 @@ struct SessionP2PTransportTests {
                                               let plain = try? decChan.open(v2.envelope),
                                               let str = String(data: plain, encoding: .utf8),
                                               str.contains("after-trickle") {
+                                        if let chan = hostChannel {
+                                            for burstIdx in 1...32 {
+                                                let burstPayload: [String: Any] = ["type": "burst.order", "idx": burstIdx]
+                                                if let bData = try? E2ECrypto.jsonData(burstPayload),
+                                                   let bEnv = try? chan.seal(kind: "data", room: hostId, from: hostId, to: deviceId, channel: "msg", payload: bData) {
+                                                    for bp in EnvelopePieces.fragment(bEnv) {
+                                                        if let v2Data = try? JSONEncoder().encode(V2Frame(type: "v2.frame", protocolVersion: orbisProtocolVersion, envelope: bp)) {
+                                                            let txt = String(decoding: v2Data, as: UTF8.self)
+                                                            hostKcp.send(encodeSessionP2PLengthPrefixedFrame(txt), nowMs: nowMs)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                         shared.markPostTrickleMsg()
                                     }
                                 }
@@ -538,8 +556,14 @@ struct SessionP2PTransportTests {
         var becameReady = false
         var wentDown = false
         var closeReason: String?
+        var receivedBurstSeqs: [Int] = []
         transport.state = { ready in
             if ready { becameReady = true } else { wentDown = true }
+        }
+        transport.receive = { _, _, binary, msg in
+            if !binary, msg?["type"] as? String == "burst.order", let idx = (msg?["idx"] as? NSNumber)?.intValue {
+                receivedBurstSeqs.append(idx)
+            }
         }
         transport.sendRelaySignaling = { msg in
             if msg["type"] as? String == "host.p2p.close" {
@@ -580,10 +604,12 @@ struct SessionP2PTransportTests {
             ])
             #expect(transport.send(["type": "after-trickle"]))
             let trickleDeadline = ContinuousClock.now + .seconds(1)
-            while !shared.didGetPostTrickleMsg() && ContinuousClock.now < trickleDeadline {
+            while (!shared.didGetPostTrickleMsg() || receivedBurstSeqs.count < 32) && ContinuousClock.now < trickleDeadline {
                 try await Task.sleep(nanoseconds: 15_000_000)
             }
             #expect(shared.didGetPostTrickleMsg())
+            #expect(receivedBurstSeqs == Array(1...32))
+            #expect(!wentDown)
 
             // Enable asymmetric Phone->Host KCP uplink blackhole while Host streams inbound deltas every 120ms!
             shared.enableUplinkKcpBlackhole()
@@ -700,5 +726,90 @@ struct SessionP2PTransportTests {
         transport.close()
         let firstOpenIdx = signalTypes.firstIndex(of: "host.p2p.open")
         #expect(firstOpenIdx == 0)
+    }
+
+    @Test("KCP scales high-BDP window across coalesced ACKs and tracks unsentBytes separately from in-flight pendingBytes")
+    func highBdpCoalescedAckScalingAndUnsentBytesAccounting() throws {
+        var rngState: UInt64 = 0x1234_5678_9ABC_DEF0
+        func nextRand() -> Double {
+            rngState = rngState &* 6364136223846793005 &+ 1442695040888963407
+            return Double((rngState >> 11) & 0x1F_FFFF_FFFF_FFFF) / Double(0x20_0000_0000_0000)
+        }
+
+        var wireAToB: [(deliverAt: UInt32, pkt: Data)] = []
+        var wireBToA: [(deliverAt: UInt32, pkt: Data)] = []
+        var now: UInt32 = 0
+
+        let sender = SessionP2PKcp(
+            conv: 0x2026_1226,
+            sndWnd: sessionP2PKcpWindow,
+            rcvWnd: sessionP2PKcpWindow
+        ) { pkt in
+            if nextRand() < 0.005 { return }
+            let jitter: UInt32 = nextRand() < 0.15 ? 3 : 0
+            wireAToB.append((now + 20 + jitter, pkt))
+        }
+        let receiver = SessionP2PKcp(
+            conv: 0x2026_1226,
+            sndWnd: sessionP2PKcpWindow,
+            rcvWnd: sessionP2PKcpWindow
+        ) { pkt in
+            if nextRand() < 0.005 { return }
+            wireBToA.append((now + 20, pkt))
+        }
+
+        let decoder = SessionP2PFrameDecoder()
+        let totalPieces = 240
+        var enqueued = 0
+        var received = 0
+        let sampleFrame = "{\"type\":\"v2.frame\",\"ct\":\"\(String(repeating: "A", count: 8192))\"}"
+        let encodedSample = encodeSessionP2PLengthPrefixedFrame(sampleFrame)
+
+        func pumpMux() {
+            while enqueued < totalPieces && sender.unsentBytes <= 64 * 1024 {
+                sender.send(encodedSample)
+                enqueued += 1
+            }
+        }
+
+        pumpMux()
+        #expect(sender.unsentBytes == sender.pendingBytes)
+        sender.flush(nowMs: 0)
+        // After flush promotes initial burst into sndBuf, unsentBytes drops while pendingBytes retains in-flight bytes!
+        #expect(sender.unsentBytes < sender.pendingBytes)
+        pumpMux()
+
+        while received < totalPieces && now < 4_000 {
+            now += 1
+            wireAToB.sort { $0.deliverAt < $1.deliverAt }
+            var gotInbound = false
+            while let first = wireAToB.first, first.deliverAt <= now {
+                wireAToB.removeFirst()
+                _ = receiver.input(first.pkt, nowMs: now)
+                gotInbound = true
+            }
+            if gotInbound {
+                if let chunk = receiver.recv() {
+                    received += try decoder.push(chunk).count
+                }
+                receiver.flush(nowMs: now)
+            }
+
+            wireBToA.sort { $0.deliverAt < $1.deliverAt }
+            var gotAck = false
+            while let first = wireBToA.first, first.deliverAt <= now {
+                wireBToA.removeFirst()
+                _ = sender.input(first.pkt, nowMs: now)
+                gotAck = true
+            }
+            if gotAck || (now % UInt32(sessionP2PPaceIntervalMs) == 0 && sender.needsBurstPacing) || now % 10 == 0 {
+                sender.flush(nowMs: now)
+                pumpMux()
+            }
+        }
+
+        #expect(received == totalPieces)
+        #expect(now < 1_500)
+        #expect(!sender.isDeadLink)
     }
 }

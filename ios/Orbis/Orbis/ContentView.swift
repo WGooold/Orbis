@@ -22,6 +22,55 @@ private enum RootTab: String, CaseIterable {
 
 private enum AppPage: Hashable { case chat, sessions, pairing, status, providers, resources, remoteDesktop, history, downloads, filePreview(UUID), downloadedFile(String) }
 
+/// YUN-05. The system symbol always measures the slot. Only the ink moves;
+/// badges, accessibility labels and the recessed key have independent lifetimes.
+private struct RootTabGlyph: View {
+    let tab: RootTab
+    let selected: Bool
+    let size: CGFloat
+    var body: some View {
+        CloudBeat(signal: selected, duration: CloudFeedback.tabMs) { progress, _ in
+            let moving = selected && progress < 1
+            switch tab {
+            case .bot: OrbisBotGlyph(filled: selected, size: size + 1)
+            case .chat:
+                Image(systemName: selected && !moving ? "bubble.left.fill" : tab.symbol)
+                    .overlay {
+                        if moving {
+                            Image(systemName: "bubble.left.fill").mask(alignment: .bottom) {
+                                Rectangle().scaleEffect(x: 1, y: cloudEase(progress / 0.88), anchor: .bottom)
+                            }.accessibilityHidden(true)
+                        }
+                    }
+            case .settings:
+                Image(systemName: selected ? "gearshape.fill" : tab.symbol)
+                    .rotationEffect(.degrees(moving ? -45 * pow(1 - progress, 3) * (1 + 2 * progress) : 0))
+            case .providers:
+                Image(systemName: tab.symbol).opacity(moving ? 0 : 1).overlay {
+                    if moving {
+                        Canvas { c, bounds in
+                            c.scaleBy(x: bounds.width / 22, y: bounds.height / 18)
+                            for i in 0..<3 {
+                                let ms = progress * Double(CloudFeedback.tabMs) - Double(i * CloudFeedback.sliderStepMs)
+                                let t = min(1, max(0, ms / Double(CloudFeedback.sliderTravelMs)))
+                                let travel = pow(abs(sin(.pi * pow(t, 0.81))), 1.45)
+                                let x = 11.0 + (i == 1 ? -1.0 : 1.0) * (3.65 - 6.3 * travel)
+                                let y = 2.4 + Double(i) * 6.6
+                                var rail = Path()
+                                rail.move(to: CGPoint(x: 1, y: y)); rail.addLine(to: CGPoint(x: x - 3, y: y))
+                                rail.move(to: CGPoint(x: x + 3, y: y)); rail.addLine(to: CGPoint(x: 21, y: y))
+                                c.stroke(rail, with: .foreground, style: StrokeStyle(lineWidth: 1.7, lineCap: .round))
+                                c.stroke(Path(roundedRect: CGRect(x: x - 2.9, y: y - 1.9, width: 5.8, height: 3.8), cornerRadius: 1.9),
+                                         with: .foreground, lineWidth: 1.35)
+                            }
+                        }
+                    }
+                }
+            }
+        }.font(.system(size: size)).allowsHitTesting(false)
+    }
+}
+
 /// The legacy Hub may still publish for other pages; this wrapper does no page construction.
 struct ContentView: View {
     @EnvironmentObject private var store: OrbisStore
@@ -166,6 +215,7 @@ private struct NavigationRoot: View, Equatable {
                     GeometryReader { geometry in
                         if let notice = facts.feedback.toast {
                             let scope = activeToastAnchorScope
+                            let approval = anchors.contains { $0.scope == scope && $0.approval }
                             let topmostMinY = anchors.compactMap { entry -> CGFloat? in
                                 guard entry.scope == scope else { return nil }
                                 let rect = geometry[entry.bounds]
@@ -178,7 +228,7 @@ private struct NavigationRoot: View, Equatable {
                                 .frame(maxWidth: 720)
                                 .padding(.bottom, clampedBottom)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                                .transition(reduceMotion ? .identity : InteractionMotion.notice)
+                                .transition(reduceMotion ? .identity : (approval ? .opacity : InteractionMotion.notice))
                                 .task(id: notice.id) { announceFeedback(notice.text) }
                         }
                     }
@@ -705,14 +755,7 @@ private struct NavigationRoot: View, Equatable {
                         }
                     } label: {
                         VStack(spacing: 2) {
-                            Group {
-                                if tab == .bot {
-                                    OrbisBotGlyph(filled: rootTab == tab, size: compactHeight ? 21 : 23)
-                                } else {
-                                    Image(systemName: tab == .chat && rootTab == tab ? "bubble.left.fill" : tab == .settings && rootTab == tab ? "gearshape.fill" : tab.symbol)
-                                        .font(.system(size: compactHeight ? 20 : 22))
-                                }
-                            }
+                            RootTabGlyph(tab: tab, selected: rootTab == tab, size: compactHeight ? 20 : 22)
                                 .overlay(alignment: .topTrailing) {
                                     if tab == .bot, let botBadge {
                                         Circle()
@@ -880,7 +923,7 @@ private struct NavigationRoot: View, Equatable {
         }
         .modifier(RootTabVisibility(active: active))
         .opacity(active ? 1 : 0)
-        .opacity(rootOpacity).offset(y: rootOffset)
+        .opacity(rootOpacity).offset(x: rootOffset)
         .allowsHitTesting(active && rootOpacity == 1)
         .orbisAccessibilitySubtree(hidden: !active)
         .tabItem { Label(tab.title, systemImage: tab.symbol) }
@@ -896,7 +939,9 @@ private struct NavigationRoot: View, Equatable {
         withAnimation(.timingCurve(0.4, 0, 1, 1, duration: 0.09)) { rootOpacity = 0 }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) {
             guard token == rootTransition else { return }
-            displayedRoot = next; rootOffset = 8
+            let order = RootTab.allCases
+            let direction = (order.firstIndex(of: next) ?? 0) - (order.firstIndex(of: displayedRoot) ?? 0)
+            displayedRoot = next; rootOffset = CGFloat(direction.signum() * CloudFeedback.pageShift)
             withAnimation(.timingCurve(0, 0, 0.2, 1, duration: 0.21)) { rootOpacity = 1; rootOffset = 0 }
         }
     }
@@ -1238,6 +1283,7 @@ private struct SessionDrawerModifier<Drawer: View>: ViewModifier {
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
                     }
+                    .overlay(alignment: .trailing) { PorcelainSeam(distance: width * progress, trailing: true) }
                     .offset(x: offset ?? 0)
                     .transition(.move(edge: .leading))
                     .accessibilityElement(children: .contain)
@@ -1400,6 +1446,7 @@ struct HomeView: View, Equatable {
     @Environment(\.orbisPersistentDirectory) private var persistentDirectory
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var selectedRuntimeIds: Set<String> = []
+    @State private var selectionAnchor: CGRect?
     @State private var swipeTranslations: [String: CGFloat] = [:]
     private struct ExitingCard {
         let card: HomeRuntimeCard
@@ -1411,6 +1458,7 @@ struct HomeView: View, Equatable {
     @State private var swipingRuntimeIds: Set<String> = []
     @State private var runtimeCardFrames: [String: CGRect] = [:]
     @State private var homeListGeometry = HomeListGeometry()
+    @State private var cloudPull = OrbisCloudPull()
     private struct CloseSwipeTarget {
         let hostId: String
         let card: HomeRuntimeCard
@@ -1460,9 +1508,14 @@ struct HomeView: View, Equatable {
                     .foregroundStyle(palette.text)
             } else {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Orbis").font(.orbisTitle())
-                        .foregroundStyle(palette.secondary)
-                        .shadow(color: palette.light, radius: 0, x: 1, y: 1)
+                    HStack(spacing: 0) {
+                        Text("Orbis").font(.orbisTitle())
+                            .foregroundStyle(palette.text)
+                            .shadow(color: palette.light, radius: 0, x: 1, y: 1)
+                            .layoutPriority(1)
+                        Color.clear.frame(maxWidth: 93).frame(height: 0)
+                            .overlay { OrbisCloudFinial(pull: cloudPull).frame(height: 34).padding(.leading, 8) }
+                    }
                     Text("Nothing But the Remote").font(.orbisCaption()).tracking(0.4)
                         .foregroundStyle(palette.secondary)
                         .lineLimit(1)
@@ -1514,6 +1567,8 @@ struct HomeView: View, Equatable {
                 }.frame(height: 48).padding(.horizontal, 20).padding(.bottom, 2)
             }
             homeSessionList
+                .cloudScroll(cloudPull)
+                .orbisCloudRhythm(.sessions, pull: selecting ? nil : cloudPull, quiet: selecting)
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(palette.base.ignoresSafeArea())
             .modifier(HomeSystemToolbarModifier(
@@ -1614,6 +1669,9 @@ struct HomeView: View, Equatable {
                                             tint: UIColor(OrbisPalette(scheme).secondary),
                                             refresh: store.refresh))
                 .coordinateSpace(name: "home-session-content")
+                .onGeometryChange(for: CGFloat.self) {
+                    min(1.3, max(0, $0.frame(in: .scrollView).minY / HomePullRefreshGesture.threshold))
+                } action: { cloudPull.fraction = $0 }
                 .onGeometryChange(for: CGPoint.self) { $0.frame(in: .global).origin } action: {
                     homeListGeometry.contentOrigin = $0
                 }
@@ -1758,6 +1816,7 @@ struct HomeView: View, Equatable {
 
     private func beginSelection(_ id: String) {
         guard selectableRuntimeIds.contains(id) else { return }
+        if !selecting { selectionAnchor = runtimeCardFrames[id] }
         if !selectedRuntimeIds.contains(id) { OrbisHaptics.beginSelection() }
         selectedRuntimeIds.insert(id)
     }
@@ -1836,8 +1895,15 @@ struct HomeView: View, Equatable {
         }
     }
 
+    // The press already captured row geometry. No row-index scan or new layout pass.
+    private func markerDistance(_ id: String) -> Int {
+        guard selecting, let anchor = selectionAnchor, let frame = runtimeCardFrames[id] else { return 0 }
+        return Int(min(4, (abs(frame.midY - anchor.midY) / max(1, anchor.height + 12)).rounded()))
+    }
+
     private func runtimeCard(_ card: HomeRuntimeCard, host: HostSnapshot) -> some View {
         let runtime = card.runtime
+        let cardInset = OrbisRadius.cardPadding + 4
         let selected = selectedRuntimeIds.contains(runtime.runtimeId)
         let translation = swipeTranslations[runtime.runtimeId] ?? 0
         let cardWidth = runtimeCardFrames[runtime.runtimeId]?.width ?? 0
@@ -1867,8 +1933,17 @@ struct HomeView: View, Equatable {
                             #endif
                         }
                     } label: {
-                        HomeCardContent(card: card, selected: selected, selecting: selecting).equatable()
-                    }.buttonStyle(OrbisSelectionButtonStyle(selected: selected, selecting: selecting, padding: OrbisRadius.cardPadding + 4))
+                        HomeCardContent(card: card, selected: selected, selecting: selecting,
+                                        distance: markerDistance(runtime.runtimeId)).equatable()
+                            .background {
+                                OrbisCardEngraving(kind: .init(card), selectionInset: selecting ? cardInset : nil,
+                                    settling: runtime.presentationStatus == "idle" && card.error == nil && translation == 0 && !closeSwipeActive,
+                                    session: runtime.sessionId ?? card.id, pull: cloudPull)
+                                    .id(runtime.sessionId).id(host.hostId)
+                                    .padding(-cardInset)
+                            }
+                    }.buttonStyle(OrbisSelectionButtonStyle(selected: selected, selecting: selecting, padding: cardInset,
+                        glaze: !closeSwipeActive && translation == 0 && !swipingRuntimeIds.contains(runtime.runtimeId)))
                         .offset(x: translation)
                         .highPriorityGesture(LongPressGesture().onEnded { _ in beginSelection(runtime.runtimeId) })
                         .accessibilityIdentifier("home-runtime-\(runtime.runtimeId)")
@@ -1905,10 +1980,11 @@ private struct HomeCardContent: View, Equatable {
     let card: HomeRuntimeCard
     let selected: Bool
     let selecting: Bool
+    let distance: Int
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var visualStyle
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.card == rhs.card && lhs.selected == rhs.selected && lhs.selecting == rhs.selecting
+        lhs.card == rhs.card && lhs.selected == rhs.selected && lhs.selecting == rhs.selecting && lhs.distance == rhs.distance
     }
     var body: some View {
         let runtime = card.runtime, kind = card.agentKind, pending = card.hasPendingInteraction
@@ -1927,7 +2003,7 @@ private struct HomeCardContent: View, Equatable {
                     } else { RuntimeStatusLabel(status: runtime.presentationStatus, title: runtime.presentationTitle) }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
-            OrbisSelectionIndicator(selected: selected, selecting: selecting)
+            OrbisSelectionIndicator(selected: selected, selecting: selecting, distance: distance)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -1992,21 +2068,26 @@ struct OrbisStatusDot: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var started = Date()
     var body: some View {
-        let animated = working && visible && !reduced && scenePhase == .active
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !animated)) { context in
-            ZStack {
-                Circle().fill(hollow ? .clear : tone).frame(width: working ? 6 : 8, height: working ? 6 : 8)
-                    .overlay {
-                        if hollow {
-                            let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance))
-                            Circle().strokeBorder(palette.controlOutline, lineWidth: OrbisIconLegibility.statusStroke)
-                        }
-                    }
-                if working {
-                    Circle().trim(from: 0.10, to: 0.80)
-                        .stroke(AngularGradient(colors: [tone.opacity(0), tone], center: .center), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-                        .rotationEffect(.degrees(animated ? VitalityGeometry.organicOrbitDegrees(elapsed: context.date.timeIntervalSince(started)) : 0))
+        let dot = Circle().fill(hollow ? .clear : tone).frame(width: working ? 6 : 8, height: working ? 6 : 8)
+            .overlay {
+                if hollow {
+                    let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance))
+                    Circle().strokeBorder(palette.controlOutline, lineWidth: OrbisIconLegibility.statusStroke)
                 }
+            }
+        Group {
+            if working {
+                let animated = visible && !reduced && scenePhase == .active
+                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !animated)) { context in
+                    ZStack {
+                        dot
+                        Circle().trim(from: 0.10, to: 0.80)
+                            .stroke(AngularGradient(colors: [tone.opacity(0), tone], center: .center), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                            .rotationEffect(.degrees(animated ? VitalityGeometry.organicOrbitDegrees(elapsed: context.date.timeIntervalSince(started)) : 0))
+                    }
+                }
+            } else {
+                dot
             }
         }.frame(width: 16, height: 16).accessibilityHidden(true)
     }
@@ -2056,6 +2137,7 @@ enum FeedbackAnchorScope: Equatable { case root, chat, history }
 struct FeedbackBottomAnchor {
     let scope: FeedbackAnchorScope
     let bounds: Anchor<CGRect>
+    var approval = false
 }
 
 /// Active bottom chrome (root tab bar, chat composer + bottom overlays, history preview) reports its

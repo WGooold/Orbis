@@ -9,7 +9,7 @@
  * ack）已删（ADR-0005）：它需要发送方持有窗口与重传定时器，而进度真相在接收方的磁盘上。
  */
 import { createHash, randomUUID } from "node:crypto";
-import { open, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { open, readFile, rename, stat, writeFile, type FileHandle } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 
 import {
@@ -36,6 +36,8 @@ const DEFAULT_MAX_CONCURRENT = 4;
 const MAX_INDEX_ENTRIES = 500;
 /** pull 传输多久没有任何 `artifact.read` 就回收（手机静默消失时的兜底）。 */
 const PULL_IDLE_TIMEOUT_MS = 60_000;
+/** 活跃拉取的只读文件句柄空闲自动释放时间（保留 pull 记录可续传，但不常驻占用 OS fd）。 */
+const PULL_HANDLE_IDLE_MS = 5_000;
 /** A preview transfer is released when its receiver stops asking for ranges; slow links keep it alive. */
 const PREVIEW_IDLE_MS = 30_000;
 /** Devices that may hold preview bodies at once. */
@@ -86,6 +88,10 @@ type ActivePull = {
   /** 已服务的范围请求数（含重传），用来在完成日志里说清「传了多少次」。 */
   reads: number;
   startedAt: number;
+  fileHandle?: FileHandle | undefined;
+  fileHandlePromise?: Promise<FileHandle | undefined> | undefined;
+  handleIdleTimer?: ReturnType<typeof setTimeout> | undefined;
+  inFlightReads?: number | undefined;
   preview?: { format: "web" | NativePreviewFormat; bytes: Uint8Array; deadline: ReturnType<typeof setTimeout>; page?: string; reply?: PreviewStarted };
 };
 
@@ -161,23 +167,18 @@ async function sha256File(path: string, size: number): Promise<string> {
 
 
 /**
- * 读一段连续字节。短读（文件被换掉/截断）返回 `undefined`——由调用方回 `read.failed`，
+ * 从已打开的只读句柄读取一段连续字节。短读（文件被截断）返回 `undefined`——由调用方回 `read.failed`，
  * 而不是把一段比请求短的字节当成成功发给设备。
  */
-async function readRange(path: string, offset: number, length: number): Promise<Uint8Array | undefined> {
-  const handle = await open(path, "r");
-  try {
-    const buffer = Buffer.alloc(length);
-    let filled = 0;
-    while (filled < length) {
-      const result = await handle.read(buffer, filled, length - filled, offset + filled);
-      if (result.bytesRead === 0) break;
-      filled += result.bytesRead;
-    }
-    return filled === length ? new Uint8Array(buffer) : undefined;
-  } finally {
-    await handle.close();
+async function readRangeFromHandle(handle: FileHandle, offset: number, length: number): Promise<Uint8Array | undefined> {
+  const buffer = Buffer.allocUnsafe(length);
+  let filled = 0;
+  while (filled < length) {
+    const result = await handle.read(buffer, filled, length - filled, offset + filled);
+    if (result.bytesRead === 0) break;
+    filled += result.bytesRead;
   }
+  return filled === length ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength) : undefined;
 }
 
 export class HostDownloadService {
@@ -189,6 +190,8 @@ export class HostDownloadService {
   readonly #preparingWeb = new Map<string, PreparingWebPreview>();
   /** artifactId → 元数据（含 path）。来源是各个 runtime 上报的 `artifact.started`。 */
   readonly #index = new Map<string, IndexedArtifact>();
+  readonly #inFlightReadTasks = new Set<Promise<void>>();
+  readonly #pendingHandleCloses = new Set<Promise<void>>();
   #indexWriteChain: Promise<void> = Promise.resolve();
   #indexTruncated = false;
   #indexLoaded = false;
@@ -498,14 +501,92 @@ export class HostDownloadService {
     return timer;
   }
 
+  #trackHandleClose(handle: FileHandle): void {
+    const closing = handle
+      .close()
+      .catch(() => undefined)
+      .finally(() => {
+        this.#pendingHandleCloses.delete(closing);
+      });
+    this.#pendingHandleCloses.add(closing);
+  }
+
+  #releasePullHandle(pull: ActivePull): void {
+    if (pull.handleIdleTimer !== undefined) {
+      clearTimeout(pull.handleIdleTimer);
+      pull.handleIdleTimer = undefined;
+    }
+    if ((pull.inFlightReads ?? 0) > 0) return;
+    const handle = pull.fileHandle;
+    pull.fileHandle = undefined;
+    pull.fileHandlePromise = undefined;
+    if (handle !== undefined) {
+      this.#trackHandleClose(handle);
+    }
+  }
+
+  #touchPullHandleIdleTimer(pull: ActivePull): void {
+    if (pull.handleIdleTimer !== undefined) {
+      clearTimeout(pull.handleIdleTimer);
+      pull.handleIdleTimer = undefined;
+    }
+    if (pull.cancelled || pull.fileHandle === undefined) return;
+    const timer = setTimeout(() => {
+      pull.handleIdleTimer = undefined;
+      this.#releasePullHandle(pull);
+    }, PULL_HANDLE_IDLE_MS);
+    timer.unref?.();
+    pull.handleIdleTimer = timer;
+  }
+
+  async #acquirePullHandle(pull: ActivePull): Promise<FileHandle | undefined> {
+    if (pull.cancelled) return undefined;
+    if (pull.fileHandle !== undefined) return pull.fileHandle;
+    if (pull.fileHandlePromise !== undefined) return pull.fileHandlePromise;
+    const opening = open(pull.artifact.path, "r")
+      .then((handle) => {
+        if (pull.cancelled || this.#pulls.get(pull.transferId) !== pull) {
+          this.#trackHandleClose(handle);
+          return undefined;
+        }
+        pull.fileHandle = handle;
+        return handle;
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (pull.fileHandlePromise === opening) {
+          pull.fileHandlePromise = undefined;
+        }
+      });
+    pull.fileHandlePromise = opening;
+    return opening;
+  }
+
   #removePull(pull: ActivePull): void {
     pull.cancelled = true;
     this.#pulls.delete(pull.transferId);
+    this.#releasePullHandle(pull);
     if (pull.preview) clearTimeout(pull.preview.deadline);
     else {
       this.#commands.set(pull.commandId, { transferId: pull.transferId, terminal: true });
       this.#trimCommands();
     }
+  }
+
+  /** Host 停止时等待所有在途读盘结束并关闭全部缓存只读句柄与预览定时器。 */
+  async close(): Promise<void> {
+    for (const pull of [...this.#pulls.values()]) {
+      this.#removePull(pull);
+    }
+    while (this.#inFlightReadTasks.size > 0 || this.#pendingHandleCloses.size > 0) {
+      if (this.#inFlightReadTasks.size > 0) {
+        await Promise.allSettled([...this.#inFlightReadTasks]);
+      }
+      if (this.#pendingHandleCloses.size > 0) {
+        await Promise.allSettled([...this.#pendingHandleCloses]);
+      }
+    }
+    await this.#indexWriteChain.catch(() => undefined);
   }
 
   /**
@@ -539,8 +620,37 @@ export class HostDownloadService {
       this.#publishReadFailed(active, request.requestId, "range_out_of_bounds");
       return;
     }
-    const data = active.preview ? active.preview.bytes.subarray(request.offset, end)
-      : await readRange(active.artifact.path, request.offset, request.length).catch(() => undefined);
+    let data: Uint8Array | undefined;
+    if (active.preview) {
+      data = active.preview.bytes.subarray(request.offset, end);
+    } else {
+      const readTask = (async (): Promise<Uint8Array | undefined> => {
+        active.inFlightReads = (active.inFlightReads ?? 0) + 1;
+        try {
+          const handle = await this.#acquirePullHandle(active);
+          return handle === undefined
+            ? undefined
+            : await readRangeFromHandle(handle, request.offset, request.length).catch(() => undefined);
+        } finally {
+          active.inFlightReads = Math.max(0, (active.inFlightReads ?? 1) - 1);
+          if (active.cancelled || this.#pulls.get(active.transferId) !== active) {
+            this.#releasePullHandle(active);
+          } else {
+            this.#touchPullHandleIdleTimer(active);
+          }
+        }
+      })();
+      const tracked = readTask.then(
+        () => undefined,
+        () => undefined,
+      );
+      this.#inFlightReadTasks.add(tracked);
+      try {
+        data = await readTask;
+      } finally {
+        this.#inFlightReadTasks.delete(tracked);
+      }
+    }
     // 读盘期间可能被取消/回收/换设备：结果作废，不发帧。
     if (this.#pulls.get(request.transferId) !== active || active.cancelled) return;
     if (data === undefined) {

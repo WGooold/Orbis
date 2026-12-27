@@ -907,6 +907,22 @@ struct LaunchLedgerTests {
         let retriedPayload = try #require(fixture.transport.activations.last)
         #expect(retriedPayload["requestId"] as? String != resumeReqId)
         #expect(retriedPayload["spawnMode"] as? String == "headless")
+
+        // Against a v0.1.36 Host without `agent.agyDesktop.archive`, archiving stays disabled.
+        #expect(!fixture.host.agyDesktopArchiveNegotiated)
+        #expect(!fixture.host.archive(existingSummary, archived: true))
+
+        // Once `agent.agyDesktop.archive` is negotiated, archiving & restoring `agyDesktop` sessions succeed through the ledger.
+        await fixture.transport.emit(["type": "device.ready", "modelEpoch": "epoch-2", "sessionConfiguration": 1, "runtimes": [],
+            "hostFeatures": ["device.features", "agent.agyDesktop", "agent.agyDesktop.archive", "runtime.close.v1", "runtime.view-close.v1"],
+            "deviceFeatures": ["agent.dshDesktop", "agent.agyDesktop", "agent.agyDesktop.archive", "runtime.close.v1", "runtime.view-close.v1"],
+            "dshDesktop": NSNull(), "agents": ["agyDesktop"], "launchableAgents": ["agyDesktop"]])
+        #expect(fixture.host.agyDesktopArchiveNegotiated)
+        #expect(fixture.host.archive(existingSummary, archived: true))
+        let archiveMsg = try #require(fixture.transport.sent.last { $0["type"] as? String == "session.archive" })
+        #expect(archiveMsg["agentKind"] as? String == "agyDesktop")
+        #expect(archiveMsg["sessionId"] as? String == existingSummary.sessionId)
+        #expect(archiveMsg["archived"] as? Bool == true)
     }
 
     @Test func configuredLaunchReopensWithTheOriginalIdentityAndDoesNotResendTheFirstSentence() async throws {

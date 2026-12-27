@@ -538,6 +538,7 @@ final class HostConnection: ObservableObject {
     @Published private(set) var openClawNegotiated = false
     @Published private(set) var agyNegotiated = false
     @Published private(set) var agyDesktopNegotiated = false
+    @Published private(set) var agyDesktopArchiveNegotiated = false
     @Published private(set) var geminiWebNegotiated = false
     // ADR-0090: only an authenticated Host that advertises `session.spawn.auto` changes the legacy default.
     private var defaultSessionSpawnMode = "tui"
@@ -2295,7 +2296,7 @@ final class HostConnection: ObservableObject {
             self.recordConnectionEvent(L10n.tr("连接：{0}", state.rawValue))
             self.transfers.setConnection(self.selectedHost, connected: state == .secured)
             if state != .secured {
-                self.openClawNegotiated = false; self.openClawBackendAdvice = nil; self.agyNegotiated = false; self.agyDesktopNegotiated = false; self.geminiWebNegotiated = false
+                self.openClawNegotiated = false; self.openClawBackendAdvice = nil; self.agyNegotiated = false; self.agyDesktopNegotiated = false; self.agyDesktopArchiveNegotiated = false; self.geminiWebNegotiated = false
                 self.kimiCodeSupported = false; self.kimiCodeDesktopSupported = false
                 self.hostState.setConnection(self.selectedHost, connected: false); self.agentState.setConnection(self.selectedHost, connected: false); self.notifications.setConnection(self.selectedHost, connected: false)
             }
@@ -3657,7 +3658,10 @@ final class HostConnection: ObservableObject {
     /// ADR-0049 §6.4 `archive`：卡片立即移到目标列表；回执、断线、期限与核对全部交给账本。
     @discardableResult
     func archive(_ session: SessionSummary, archived: Bool) -> Bool {
-        guard session.agentKind != "hermes", session.agentKind != "agy", session.agentKind != "agyDesktop", !session.sessionId.hasPrefix("agy:"), !session.sessionId.hasPrefix("agy-desktop:") else { return false }
+        guard session.agentKind != "hermes", session.agentKind != "agy", !session.sessionId.hasPrefix("agy:") else { return false }
+        if session.agentKind == "agyDesktop" || session.sessionId.hasPrefix("agy-desktop:") {
+            guard agyDesktopNegotiated && agyDesktopArchiveNegotiated else { return false }
+        }
         guard !session.sessionId.hasPrefix("codex-history:") || unifiedCodexHistory else { return false }
         if session.agentKind == "openclaw", !openClawNegotiated { return false }
         guard connection == .secured, let kind = session.agentKind, supportsKimiCode(kind: kind, id: session.sessionId, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported) else { return false }
@@ -4961,6 +4965,7 @@ final class HostConnection: ObservableObject {
                mobileAgentExtensionsEnabled && features.contains(agentExtensionsFeature) && !readyAdmitsAgentExtensions(message) ||
                features.contains(agyFeature) && !readyAdmitsAgy(message) ||
                features.contains(agyDesktopFeature) && !readyAdmitsAgyDesktop(message) ||
+               features.contains(agyDesktopArchiveFeature) && !readyAdmitsAgyDesktopArchive(message) ||
                features.contains(geminiWebFeature) && !readyAdmitsGeminiWeb(message) ||
                features.contains("agent.kimiCode") && !(message["deviceFeatures"] as? [String] ?? []).contains("agent.kimiCode") ||
                features.contains("agent.kimiCodeDesktop") && !(message["deviceFeatures"] as? [String] ?? []).contains("agent.kimiCodeDesktop") ||
@@ -5020,11 +5025,13 @@ final class HostConnection: ObservableObject {
             let displayVersionChanged = previousDisplayVersion != expectedMessageDisplayVersion
             let admittedAgy = readyAdmitsAgy(message)
             let admittedAgyDesktop = readyAdmitsAgyDesktop(message)
+            let admittedAgyDesktopArchive = readyAdmitsAgyDesktopArchive(message)
             let admittedGeminiWeb = readyAdmitsGeminiWeb(message)
-            let projectionChanged = agyNegotiated != admittedAgy || agyDesktopNegotiated != admittedAgyDesktop || geminiWebNegotiated != admittedGeminiWeb || openClawNegotiated != admittedOpenClaw || unifiedCodexHistory != admittedCodex
+            let projectionChanged = agyNegotiated != admittedAgy || agyDesktopNegotiated != admittedAgyDesktop || agyDesktopArchiveNegotiated != admittedAgyDesktopArchive || geminiWebNegotiated != admittedGeminiWeb || openClawNegotiated != admittedOpenClaw || unifiedCodexHistory != admittedCodex
             openClawNegotiated = admittedOpenClaw
             agyNegotiated = admittedAgy
             agyDesktopNegotiated = admittedAgyDesktop
+            agyDesktopArchiveNegotiated = admittedAgyDesktopArchive
             geminiWebNegotiated = admittedGeminiWeb
             unifiedCodexHistory = admittedCodex
             if projectionChanged { openClawBackendAdvice = nil; hostState.invalidateBackendProjection() }
@@ -5198,8 +5205,10 @@ final class HostConnection: ObservableObject {
             }
         case "device.path":
             guard let path = message["path"] as? String, ["lan", "p2p", "relay"].contains(path) else { return }
+            let previousPath = activePath
             activePath = path
             pathRTT = (message["rttMs"] as? NSNumber)?.doubleValue
+            transfers.handlePathTransition(from: previousPath, to: path)
             updateSyncing()
         case "runtime.git":
             guard let id = message["runtimeId"] as? String, let runtime = runtimes.first(where: { $0.runtimeId == id }),

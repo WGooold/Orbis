@@ -97,6 +97,7 @@ import {
   DEVICE_FEATURE_OPENCODE,
   DEVICE_FEATURE_AGY,
   DEVICE_FEATURE_AGY_DESKTOP,
+  DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE,
   DEVICE_FEATURE_GEMINI_WEB,
   DEVICE_FEATURE_KIMI_CODE,
   DEVICE_FEATURE_KIMI_CODE_DESKTOP,
@@ -1330,7 +1331,7 @@ export class HostService {
       acceptEditsApprovalGeneration: runtimeId => this.#claudeModsBridge.acceptEditsApprovalGeneration(runtimeId),
       onRuntimeOnline: runtime => this.#registerClaudeRuntime(runtime),
       onRuntimeOffline: (runtimeId, reason) => this.#unregisterClaudeRuntime(runtimeId, reason),
-      onEvent: (runtimeId, event) => this.#publishRuntimeEvent(runtimeId, event),
+      onEvent: (runtimeId, event) => this.#publishRuntimeEvent(runtimeId, event, this.#claudeBackend),
     });
     this.#claudeModsBridge = new ClaudeModsBridge({
       hostId: () => this.#identity.hostId,
@@ -1346,7 +1347,7 @@ export class HostService {
         this.#claudeBridge.cancelRaced(runtimeId);
         this.#unregisterClaudeRuntime(runtimeId, reason);
       },
-      onEvent: (runtimeId, event) => this.#publishRuntimeEvent(runtimeId, event),
+      onEvent: (runtimeId, event) => this.#publishRuntimeEvent(runtimeId, event, this.#claudeBackend),
       onWorkerEvidence: (runtimeId, claude) => {
         if (claude.type === "failure" && claude.authentication) {
           this.#notifications.outcome(runtimeId, { code: "claude.authentication", occurrenceId: claude.turnId ?? randomUUID(),
@@ -1376,7 +1377,7 @@ export class HostService {
         launcher: claudeOptions.launcher ?? new TerminalClaudeLauncher({ stateDir, configDir: claudeConfig }),
       }),
       onCommandResult: (runtimeId, event) => this.#publishRuntimeEvent(runtimeId, event),
-      onEvent: (runtimeId, event) => this.#publishRuntimeEvent(runtimeId, event),
+      onEvent: (runtimeId, event) => this.#publishRuntimeEvent(runtimeId, event, this.#claudeBackend),
       ...(options.log === undefined ? {} : { log: options.log }) });
     this.#piToolContents = new PiToolContentReader({
       send: (runtimeId, commandId, command) => this.#loopback?.sendCommand(runtimeId, commandId, command) ?? false,
@@ -1416,7 +1417,7 @@ export class HostService {
             .catch(() => undefined);
         },
       });
-      botBackend.setEventSink((event, runtimeId) => this.#publishRuntimeEvent(runtimeId, event));
+      botBackend.setEventSink((event, runtimeId) => this.#publishRuntimeEvent(runtimeId, event, botBackend));
       botBackend.onMetadataChange = (metadata) => {
         if (this.#providerFactsClosing || this.#serviceClosed) return;
         const { runtimeId, sessionId } = metadata;
@@ -1581,7 +1582,7 @@ export class HostService {
     this.#backends.push(runtime);
     lease.signal.addEventListener("abort", () => runtime.revoke(), { once: true });
     const current = () => lease.isCurrent() && this.#agy === runtime && !this.#providerFactsClosing;
-    runtime.setEventSink((event, id) => { if (current()) this.#publishRuntimeEvent(id, event); });
+    runtime.setEventSink((event, id) => { if (current()) this.#publishRuntimeEvent(id, event, runtime); });
     runtime.onCatalogChange = () => { if (current()) this.#invalidateCatalog(); };
     runtime.onMetadataChange = metadata => {
       if (!current()) return;
@@ -1717,8 +1718,13 @@ export class HostService {
     this.#agyDesktop = runtime;
     if (!this.#backends.includes(runtime)) this.#backends.push(runtime);
     if (this.#toolContentStore) runtime.setToolContentStore(this.#toolContentStore, this.#identity.hostId);
-    runtime.setEventSink((event, id) => { if (isCurrent() && this.#agyDesktop === runtime) this.#publishRuntimeEvent(id, event); });
+    runtime.setEventSink((event, id) => { if (isCurrent() && this.#agyDesktop === runtime) this.#publishRuntimeEvent(id, event, runtime); });
     runtime.onCatalogChange = () => { if (isCurrent() && this.#agyDesktop === runtime) this.#invalidateCatalog(); };
+    runtime.onArchiveChange = (sessionId, archived) => {
+      if (!isCurrent() || this.#agyDesktop !== runtime) return;
+      this.#invalidateCatalog();
+      this.#publishSessionArchive(runtime, sessionId, archived);
+    };
     runtime.onMetadataChange = metadata => {
       if (!isCurrent() || this.#agyDesktop !== runtime) return;
       const { runtimeId, sessionId } = metadata;
@@ -1737,13 +1743,25 @@ export class HostService {
       this.#invalidateCatalog();
       this.#broadcastDeviceReady(AGY_DESKTOP_KIND);
     };
+    runtime.onDiagnostic = entry => {
+      if (!isCurrent() || this.#agyDesktop !== runtime) return;
+      this.recordDiagnostic({
+        scope: entry.sessionId ? "agent" : "host",
+        agentKind: AGY_DESKTOP_KIND,
+        sessionId: entry.sessionId ?? null,
+        category: entry.category,
+        severity: entry.severity,
+        message: entry.message,
+        ...(entry.detail ? { detail: entry.detail } : {}),
+      });
+    };
   }
 
   #attachGeminiWebBackend(runtime: GeminiWebRuntimeController, isCurrent: () => boolean = () => !this.#providerFactsClosing): void {
     this.#geminiWeb = runtime;
     if (!this.#backends.includes(runtime)) this.#backends.push(runtime);
     if (this.#toolContentStore) runtime.setToolContentStore(this.#toolContentStore, this.#identity.hostId);
-    runtime.setEventSink((event, id) => { if (isCurrent() && this.#geminiWeb === runtime) this.#publishRuntimeEvent(id, event); });
+    runtime.setEventSink((event, id) => { if (isCurrent() && this.#geminiWeb === runtime) this.#publishRuntimeEvent(id, event, runtime); });
     runtime.onCatalogChange = () => { if (isCurrent() && this.#geminiWeb === runtime) this.#invalidateCatalog(); };
     runtime.onArchiveChange = (sessionId, archived) => {
       if (!isCurrent() || this.#geminiWeb !== runtime) return;
@@ -1884,7 +1902,7 @@ export class HostService {
   #attachKimiBackend(runtime: KimiRuntime, current = (): boolean => true): void {
     this.#backends.push(runtime);
     if (this.#toolContentStore) runtime.setToolContentStore(this.#toolContentStore, this.#identity.hostId);
-    runtime.setEventSink((event, id) => { if (current()) this.#publishRuntimeEvent(id, event); });
+    runtime.setEventSink((event, id) => { if (current()) this.#publishRuntimeEvent(id, event, runtime); });
     runtime.onCatalogChange = () => { if (current()) this.#invalidateCatalog(); };
     runtime.onReadyChange = () => {
       this.#desktopPresence.delete(runtime);
@@ -1948,7 +1966,7 @@ export class HostService {
           this.#agentFacts.observe(runtimeId, event);
           this.#broadcastDeviceMessage({ type: "runtime.online", runtime: event.metadata });
         }
-        this.#publishRuntimeEvent(runtimeId, event);
+        this.#publishRuntimeEvent(runtimeId, event, backend);
       });
     }
     this.#invalidateCatalog();
@@ -2029,7 +2047,7 @@ export class HostService {
         ...(event.persistedMessageId ? { anchorEntryId: event.persistedMessageId } : {}),
       }).catch(() => undefined);
     };
-    dsh.setEventSink((event, runtimeId) => this.#publishRuntimeEvent(runtimeId, event));
+    dsh.setEventSink((event, runtimeId) => this.#publishRuntimeEvent(runtimeId, event, dsh));
     dsh.onCatalogChange = () => this.#invalidateCatalog();
     dsh.onArchiveChange = (sessionId, archived) => {
       this.#invalidateCatalog();
@@ -2076,7 +2094,7 @@ export class HostService {
       hostId: this.#identity.hostId,
       onRuntimeOnline: runtime => { if (admitted()) this.#registerOpenCodeRuntime(runtime); },
       onRuntimeOffline: (runtimeId, reason) => this.#unregisterOpenCodeRuntime(runtimeId, reason),
-      onEvent: (runtimeId, event) => { if (admitted()) this.#publishRuntimeEvent(runtimeId, event); },
+      onEvent: (runtimeId, event) => { if (admitted()) this.#publishRuntimeEvent(runtimeId, event, backend); },
       onCatalogChange: () => { if (admitted()) this.#invalidateCatalog(); },
       onAvailabilityChange: () => { if (admitted()) this.#broadcastDeviceReady(OPENCODE_KIND); },
     });
@@ -3307,7 +3325,7 @@ export class HostService {
         HOST_FEATURE_RESOURCES,
         HOST_FEATURE_SHARED_WORKSPACE,
         HOST_FEATURE_REMOTE_DESKTOP,
-        ...(process.platform === "darwin" || this.#remoteDesktopManager.isStageSupported() ? [HOST_FEATURE_DESKTOP_STAGE] : []),
+        ...(process.platform === "darwin" || process.platform === "win32" || this.#remoteDesktopManager.isStageSupported() ? [HOST_FEATURE_DESKTOP_STAGE] : []),
         HOST_FEATURE_SESSION_P2P,
         ...(this.#options.preferAutoSessionSpawn === true ? [HOST_FEATURE_SESSION_SPAWN_AUTO] : []),
         DEVICE_FEATURE_EXPLICIT_TUI,
@@ -3316,7 +3334,7 @@ export class HostService {
         DEVICE_FEATURE_HERMES,
         DEVICE_FEATURE_OPENCODE,
         ...(this.#options.createAgyRuntime ? [DEVICE_FEATURE_AGY] : []),
-        ...(this.#agyDesktopConfigured() ? [DEVICE_FEATURE_AGY_DESKTOP] : []),
+        ...(this.#agyDesktopConfigured() ? [DEVICE_FEATURE_AGY_DESKTOP, DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE] : []),
         ...(this.#geminiWebConfigured() ? [DEVICE_FEATURE_GEMINI_WEB] : []),
         DEVICE_FEATURE_COMPACT_BOOTSTRAP,
         "session.catalog.scope.v1",
@@ -3328,7 +3346,7 @@ export class HostService {
         ...(this.#kimi[KIMI_DESKTOP_KIND] || this.#options.createKimiCodeRuntime && this.#options.kimiCodeDesktopSupported === true ? [DEVICE_FEATURE_KIMI_CODE_DESKTOP] : []),
       ],
       sessionConfiguration: 1,
-      ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_GEMINI_WEB) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || features.has(HOST_FEATURE_DESKTOP_STAGE) || features.has(HOST_FEATURE_SESSION_P2P) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && (features.has(HOST_FEATURE_BOT) || features.has(HOST_FEATURE_BOT_DISPATCH_POOL) || features.has(HOST_FEATURE_BOT_CONNECTORS) || features.has(HOST_FEATURE_BOT_SCHEDULES)))) ? { deviceFeatures: [...features] } : {}),
+      ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE) || features.has(DEVICE_FEATURE_GEMINI_WEB) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || features.has(HOST_FEATURE_DESKTOP_STAGE) || features.has(HOST_FEATURE_SESSION_P2P) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && (features.has(HOST_FEATURE_BOT) || features.has(HOST_FEATURE_BOT_DISPATCH_POOL) || features.has(HOST_FEATURE_BOT_CONNECTORS) || features.has(HOST_FEATURE_BOT_SCHEDULES)))) ? { deviceFeatures: [...features] } : {}),
     };
   }
 
@@ -6225,7 +6243,7 @@ export class HostService {
           this.#notifications.end(runtimeId); this.#markRuntimeOffline(runtimeId, reason);
           this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId, reason });
         },
-        event: (runtimeId, event) => { if (current()) this.#publishRuntimeEvent(runtimeId, event); },
+        event: (runtimeId, event) => { if (current()) this.#publishRuntimeEvent(runtimeId, event, backend); },
         ...(this.#options.log ? { log: this.#options.log } : {}),
       });
       if (!active()) { await backend.stop(); return; }
@@ -6333,6 +6351,7 @@ export class HostService {
       // 上传索引与 `.part` 句柄同样是脱离调用栈的写。进程退出前不等它们，下次启动就少一截
       // 可续传的状态——用户要重传的不是几个分片，是整个文件。
       await this.#uploads.flush();
+      await this.#downloads.close();
       await Promise.allSettled([...this.#providerFactsPending]);
       this.#modelLifecycle = "stopped";
       this.refreshHostFacts();
@@ -6581,7 +6600,7 @@ export class HostService {
       if (previous?.has(HOST_FEATURE_REMOTE_DESKTOP) && !message.features.includes(HOST_FEATURE_REMOTE_DESKTOP)) {
         this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
       }
-      const stageCapableHost = process.platform === "darwin" || this.#remoteDesktopManager.isStageSupported();
+      const stageCapableHost = process.platform === "darwin" || process.platform === "win32" || this.#remoteDesktopManager.isStageSupported();
       const nextDesktopStage = stageCapableHost && message.features.includes(HOST_FEATURE_DESKTOP_STAGE);
       const desktopStageChanged = !!previous?.has(HOST_FEATURE_DESKTOP_STAGE) !== nextDesktopStage;
       if (previous?.has(HOST_FEATURE_DESKTOP_STAGE) && !nextDesktopStage) {
@@ -6598,11 +6617,13 @@ export class HostService {
         !!previous?.has(DEVICE_FEATURE_AGY) !== message.features.includes(DEVICE_FEATURE_AGY) ||
         !!previous?.has(DEVICE_FEATURE_AGY_DESKTOP) !== message.features.includes(DEVICE_FEATURE_AGY_DESKTOP) ||
         !!previous?.has(DEVICE_FEATURE_GEMINI_WEB) !== message.features.includes(DEVICE_FEATURE_GEMINI_WEB));
+      const agyDesktopArchiveChanged = !!previous?.has(DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE) !== message.features.includes(DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE);
       this.#deviceFeatures.set(deviceId, new Set(message.features.filter(feature =>
         (feature !== HOST_FEATURE_DESKTOP_STAGE || stageCapableHost) &&
         (feature !== HOST_FEATURE_BOT_SCHEDULES || this.#options.botManager !== undefined) &&
         (feature !== DEVICE_FEATURE_AGY || this.#options.createAgyRuntime !== undefined) &&
         (feature !== DEVICE_FEATURE_AGY_DESKTOP || this.#agyDesktopConfigured()) &&
+        (feature !== DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE || this.#agyDesktopConfigured()) &&
         (feature !== DEVICE_FEATURE_GEMINI_WEB || this.#geminiWebConfigured()) &&
         (feature !== DEVICE_FEATURE_KIMI_CODE || this.#kimi[KIMI_KIND] !== undefined || this.#options.createKimiCodeRuntime !== undefined) &&
         (feature !== DEVICE_FEATURE_KIMI_CODE_DESKTOP || this.#kimi[KIMI_DESKTOP_KIND] !== undefined || this.#options.createKimiCodeRuntime !== undefined && this.#options.kimiCodeDesktopSupported === true))));
@@ -6614,7 +6635,7 @@ export class HostService {
         this.#historyInterests.set(deviceId, null);
       }
       const after = this.#agentView(deviceId);
-      if (before === after && !managementChanged && !extensionsChanged && !botChanged && !remoteDesktopChanged && !desktopStageChanged && !sessionP2pChanged && !codexViewChanged && !closeChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW)) return;
+      if (before === after && !managementChanged && !extensionsChanged && !botChanged && !remoteDesktopChanged && !desktopStageChanged && !sessionP2pChanged && !codexViewChanged && !closeChanged && !agyDesktopArchiveChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW)) return;
       if (codexViewChanged) this.#invalidateCatalog();
       this.#resetAgentView(deviceId);
       this.#sendToDevice(deviceId, { type: "device.ready", ...this.#deviceReadyPayload(deviceId) });
@@ -8242,6 +8263,8 @@ export class HostService {
       identities.add(native);
       identities.add(this.#codexHistory.id(backend.historyStore, native));
       for (const runtime of this.#codexRuntimes(backend.historyStore)) identities.add(runtime.legacySessionIdFor(native));
+    } else if (backend instanceof AgyDesktopRuntime) {
+      for (const aliasId of backend.knownSessionIdentities(sessionId)) identities.add(aliasId);
     }
     return identities;
   }
@@ -8263,7 +8286,7 @@ export class HostService {
     const manager = this.#options.botManager;
     const backend = this.#backends.find(b => b.kind === agentKind);
     // Only these adapters can recheck native identity and busy state at the write boundary.
-    if (!manager || !backend || !(backend instanceof PiBackend || backend instanceof ClaudeBackend || backend instanceof CodexRuntime || backend.kind === GEMINI_WEB_KIND)) {
+    if (!manager || !backend || !(backend instanceof PiBackend || backend instanceof ClaudeBackend || backend instanceof CodexRuntime || backend instanceof AgyDesktopRuntime || backend.kind === GEMINI_WEB_KIND)) {
       return skip("后端不支持安全核验归档");
     }
     if (isBotRuntimeId(sessionId) || isCodexHistoryId(sessionId as unknown)) return skip("不是普通会话目录身份");
@@ -8895,14 +8918,25 @@ export class HostService {
       sequence: this.#nextEventSequence(runtimeId, channelForDeviceMessage({ type: "runtime.event", event })), event };
   }
 
-  #isCurrentCodexSource(runtimeId: string, event: Extract<RuntimeEvent, { type: "session.patch" | "session.snapshot" }>,
-    producer?: CodexRuntime): boolean {
-    if (!producer || !event.source || this.#backends.find(backend => backend.isReady() && backend.ownsRuntime(runtimeId)) !== producer) return false;
+  #isCurrentConversationSource(
+    runtimeId: string,
+    event: Extract<RuntimeEvent, { type: "session.patch" | "session.snapshot" }>,
+    producer?: Pick<AgentBackend, "isReady" | "ownsRuntime" | "conversationSource">,
+  ): boolean {
+    if (!producer?.conversationSource || !event.source) return false;
+    const owner = this.#botBackend?.isReady() && this.#botBackend.ownsRuntime(runtimeId)
+      ? this.#botBackend
+      : this.#backends.find(backend => backend.isReady() && backend.ownsRuntime(runtimeId));
+    if (owner !== producer) return false;
     const current = producer.conversationSource(runtimeId, event.sessionId);
     return current?.epoch === event.source.epoch && current.seq === event.source.seq && current.ready === event.source.ready;
   }
 
-  #publishRuntimeEvent(runtimeId: string, event: RuntimeEvent, codex?: CodexRuntime): void {
+  #publishRuntimeEvent(
+    runtimeId: string,
+    event: RuntimeEvent,
+    producer?: Pick<AgentBackend, "isReady" | "ownsRuntime" | "conversationSource">,
+  ): void {
     if (event.type === "runtime.capabilities") {
       event = { ...event, capabilities: boundRuntimeCapabilities(event.capabilities) };
     }
@@ -8959,7 +8993,7 @@ export class HostService {
         }
         return;
       }
-      this.#sessionSync.handleEvent(runtimeId, event, event.range === "preview" && this.#isCurrentCodexSource(runtimeId, event, codex));
+      this.#sessionSync.handleEvent(runtimeId, event, event.range === "preview" && this.#isCurrentConversationSource(runtimeId, event, producer));
       return;
     }
     if (event.type === "command.result" && event.commandId.startsWith("host-process:")) {
@@ -8989,7 +9023,7 @@ export class HostService {
       let rejectionReason: string | undefined;
       if (!this.#acceptConversation(runtimeId, event, reason => { rejectionReason = reason; })) {
         if (rejectionReason?.startsWith("registry_source_epoch_limit:") &&
-          this.#isCurrentCodexSource(runtimeId, event, codex)) {
+          this.#isCurrentConversationSource(runtimeId, event, producer)) {
           // Don't serve the old cached preview after a confirmed native boundary.
           // Forward only the existing unknown boundary, never a rejected ready patch.
           const scope = this.#agentFacts.scopeOf(runtimeId);

@@ -61,6 +61,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -191,6 +192,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -273,6 +275,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         AppLocalization.configure(this)
         AppAppearance.configure(this)
+        AppCloudStyle.configure(this)
         AppChatPreferences.configure(this)
         OrbisAppModeState.ensureLoaded(this)
         AppUpdateController.configure(this)
@@ -729,8 +732,11 @@ internal fun RemoteApp(
             }
             Box(Modifier.weight(1f).fillMaxWidth().then(bottomConsumeModifier)) {
                 androidx.compose.animation.AnimatedContent(targetState = homeTab, transitionSpec = {
+                    val direction = if (targetState.ordinal > initialState.ordinal) 1 else -1
                     (fadeIn(tween(InteractionMotion.duration(InteractionMotion.FadeIn), delayMillis = InteractionMotion.duration(InteractionMotion.FadeOut))) +
-                        androidx.compose.animation.slideInVertically(tween(InteractionMotion.duration(InteractionMotion.FadeIn), delayMillis = InteractionMotion.duration(InteractionMotion.FadeOut))) { 8 })
+                        androidx.compose.animation.slideInHorizontally(tween(InteractionMotion.duration(InteractionMotion.FadeIn), delayMillis = InteractionMotion.duration(InteractionMotion.FadeOut))) {
+                            direction * with(density) { CloudFeedback.pageShift.dp.roundToPx() }
+                        })
                         .togetherWith(fadeOut(tween(InteractionMotion.duration(InteractionMotion.FadeOut))))
                         .using(null)
                 }, label = "root-destination") { displayedTab ->
@@ -795,7 +801,7 @@ internal fun RemoteApp(
                     homeUi = homeUi,
                     hosts = hosts,
                     model = model,
-                    isOpen = compactDrawerState.isOpen,
+                    drawerState = compactDrawerState,
                     onCloseDrawer = { rootScope.launch { compactDrawerState.close() } },
                     onCancelLaunchIntro = ::cancelLaunchIntro,
                     onAddHost = { addingHost = true },
@@ -1217,6 +1223,7 @@ internal fun RemoteApp(
                             notice = visibleToast,
                             bottom = true,
                             anchor = toastAnchor,
+                            quiet = page == HomeOverlay.Chat && !state.conversations[state.selectedRuntimeId]?.interactions.isNullOrEmpty(),
                             onDismiss = model::dismissToast,
                         ) { action ->
                             when (action) {
@@ -1309,7 +1316,7 @@ private fun RemoteAppCompactDrawerContent(
     homeUi: HomeUiSnapshot?,
     hosts: List<HostSnapshot>,
     model: RemoteViewModel,
-    isOpen: Boolean,
+    drawerState: DrawerState,
     onCloseDrawer: () -> Unit,
     onCancelLaunchIntro: () -> Unit,
     onAddHost: () -> Unit,
@@ -1369,7 +1376,7 @@ private fun RemoteAppCompactDrawerContent(
         )
     } else {
         SessionDrawer(
-            state = homeState, hosts = hosts, isOpen = isOpen,
+            state = homeState, hosts = hosts, isOpen = drawerState.isOpen, drawerState = drawerState,
             preparedCatalog = homeUi?.catalog,
             onSelectHost = { id -> onCancelLaunchIntro(); model.selectHost(id) },
             onUnpairHost = model::unpair,
@@ -1836,6 +1843,7 @@ internal fun RuntimeListScreen(
     }
     val selectedIds = selectedRuntimeIds.intersect(visibleIds).intersect(closableIds)
     val selecting = selectedIds.isNotEmpty()
+    var selectionOrigin by remember(activeHostId) { mutableStateOf(0) }
     LaunchedEffect(selecting) { onSelectingChanged(selecting) }
     LaunchedEffect(visibleIds, closableIds) { selectedRuntimeIds = selectedRuntimeIds.intersect(visibleIds).intersect(closableIds) }
     fun toggleSelection(id: String) {
@@ -1873,7 +1881,10 @@ internal fun RuntimeListScreen(
                         } else if (onBack != null) {
                             Text(L10n.tr("普通会话"), style = MaterialTheme.typography.titleLarge)
                         } else Column {
-                            OrbisWordmark()
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                OrbisWordmark()
+                                Spacer(Modifier.padding(start = 8.dp).size(85.dp, 26.dp).cloudFinial { pullRefreshState.distanceFraction })
+                            }
                             Text(
                                 "Nothing But the Remote",
                                 style = MaterialTheme.typography.labelMedium,
@@ -1923,7 +1934,15 @@ internal fun RuntimeListScreen(
                 )
             },
         ) { padding ->
-            Column(Modifier.fillMaxSize().padding(padding).padding(horizontal = RemoteUi.PagePadding)) {
+            val scrolling = homeListState.isScrollInProgress
+            val wind = rememberCloudWind(period = CloudCards.cycle, paused = scrolling)
+            val hasRunning = visibleRuntimes.any { it.card.engraving() == CardEngraving.Running }
+            val cardWind = if (hasRunning) rememberCloudWind(period = CloudCards.cycle, fps = 0f, paused = scrolling) else wind
+            val quiet = selecting || scrolling
+            val inkGain = rememberWindGain(quiet, wind != null)
+            Column(Modifier.fillMaxSize().padding(padding)
+                .cloudRhythm(CloudPlacement.Sessions, wind, quiet) { pullRefreshState.distanceFraction }
+                .padding(horizontal = RemoteUi.PagePadding)) {
                 // 一行固定高度：这一页是哪台电脑、怎么连着，以及首版列表发布后是否仍在同步；
                 // 多台电脑时电脑名就是切换入口。重试只在失败时加入这一行，不移动卡片。
                 val backgroundSync = if (state.homeRuntimesLoading) HomeSyncStatus.Idle else preparedSync ?: state.homeSyncStatus
@@ -2016,10 +2035,10 @@ internal fun RuntimeListScreen(
                             }
                         }
                     }
-                        items(
+                        itemsIndexed(
                             visibleRuntimes,
-                            key = { "${it.hostId}:${it.runtime.runtimeId}" },
-                        ) { row ->
+                            key = { _, row -> "${row.hostId}:${row.runtime.runtimeId}" },
+                        ) { rowIndex, row ->
                             val runtime = row.runtime
                             val departure = departing[runtime.runtimeId]
                             val cardCurrent = !draftOpen && departure == null && state.homeCardIsCurrent(row.card)
@@ -2028,6 +2047,7 @@ internal fun RuntimeListScreen(
                             val canSwipeClose = canClose || swipeExplainsBlock
                             val currentCardIsCurrent by rememberUpdatedState(cardCurrent)
                             var touchPressed by remember { mutableStateOf(false) }
+                            var touchOrigin by remember(runtime.sessionId) { mutableStateOf<Offset?>(null) }
                             var opening by remember { mutableStateOf(false) }
                             val currentOpenRuntime by rememberUpdatedState(onOpenRuntime)
                             LaunchedEffect(opening, selecting) {
@@ -2066,14 +2086,16 @@ internal fun RuntimeListScreen(
                                     needsReview = { state.closeImpact(runtime.runtimeId)?.needsConfirmation == true },
                                     viewOnly = runtime.viewOnlyClose, swipeExplainsBlock = swipeExplainsBlock,
                                 ) { swipe, dragging ->
+                                    val decorate = wind != null && cardCurrent && !dragging && !selecting
+                                    val contact = if (decorate) touchOrigin else null
                                     NeumorphSurface(
                                         modifier = swipe.graphicsLayer { alpha = if (draftOpen) 0.4f else 1f }
                                             .testTag("home-runtime-${runtime.runtimeId}")
                                             .semantics { selected = runtime.runtimeId in selectedIds }
-                                            .immediatePressFeedback(!selecting && cardCurrent) { touchPressed = it },
+                                            .immediatePressFeedback(!selecting && cardCurrent, onContact = { touchOrigin = it }) { touchPressed = it },
                                         shape = RoundedCornerShape(24.dp),
                                         enabled = cardCurrent,
-                                        shadowScale = 0.65f,
+                                        shadowScale = if (contact != null && touchPressed) 0.38f else 0.65f,
                                         style = if (!selecting && (touchPressed || opening)) NeumorphStyle.Pressed else NeumorphStyle.Raised,
                                         pressedColor = androidx.compose.ui.graphics.lerp(MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.onSurface, 0.05f),
                                         selectionSelected = runtime.runtimeId in selectedIds,
@@ -2084,12 +2106,17 @@ internal fun RuntimeListScreen(
                                         },
                                         onLongClick = if (!canClose) null else ({
                                             if (runtime.runtimeId !in selectedIds) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            if (!selecting) selectionOrigin = rowIndex
                                             selectedRuntimeIds = selectedIds + runtime.runtimeId
                                         }),
                                         contentInset = 16.dp,
                                     ) {
                                         Row(
-                                            modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                                .cloudEngraving(row.card.engraving(), cardWind, selecting && canClose,
+                                                    settling = decorate && row.card.error == null && runtime.presentationStatus == "idle",
+                                                    session = runtime.sessionId ?: runtime.runtimeId, gain = inkGain)
+                                                .cloudGlaze(contact, touchPressed) { if (!touchPressed) touchOrigin = null }.padding(16.dp),
                                             verticalAlignment = Alignment.Top,
                                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                                         ) {
@@ -2124,7 +2151,8 @@ internal fun RuntimeListScreen(
                                                     )
                                                 }
                                             }
-                                            OrbisSelectionIndicator(runtime.runtimeId in selectedIds, selecting && canClose)
+                                            OrbisSelectionIndicator(runtime.runtimeId in selectedIds, selecting && canClose,
+                                                kotlin.math.abs(rowIndex - selectionOrigin))
                                         }
                                     }
                                 }
@@ -2151,7 +2179,7 @@ internal fun RuntimeListScreen(
             gesturesEnabled = !selecting && !permanentDirectory,
             drawerContent = {
                 if (!permanentDirectory) SessionDrawer(
-                    state = state, hosts = hosts, isOpen = drawerState.isOpen, preparedCatalog = preparedCatalog,
+                    state = state, hosts = hosts, isOpen = drawerState.isOpen, drawerState = drawerState, preparedCatalog = preparedCatalog,
                     onSelectHost = onSelectHost, onUnpairHost = onUnpairHost, onAddHost = onAddHost,
                     onSetArchived = onSetArchived, onRequestProviders = onRequestProviders,
                     onCatalogVisibility = onCatalogVisibility, onNextCatalogPage = onNextCatalogPage, onCatalogQuery = onCatalogQuery,
@@ -2705,6 +2733,7 @@ internal fun ChatScreen(
     var pendingMcpTriggerIndex by remember(runtimeId, sessionId) { mutableStateOf<Int?>(null) }
     var restoreComposerFocus by remember(runtimeId, sessionId) { mutableStateOf(false) }
     var voiceBarMode by remember(runtimeId, sessionId) { mutableStateOf(false) }
+    var composerFocused by remember(runtimeId, sessionId) { mutableStateOf(false) }
     val composerFocusRequester = remember(runtimeId, sessionId) { FocusRequester() }
     LaunchedEffect(computerPathPickerOpen, mcpMentionPickerOpen, voiceBarMode) {
         if (!computerPathPickerOpen && !mcpMentionPickerOpen && !voiceBarMode && restoreComposerFocus) {
@@ -3351,6 +3380,10 @@ internal fun ChatScreen(
         open = downloadManagerOpen,
         underlay = { DownloadFlightHost(chatFlight) { MessageSendFlightHost(sendFlight,
             active = !historyOpen && !downloadManagerOpen && LocalPageActive.current) {
+    val ink = chatInk(runtime?.status == "running", conversation.interactions.isNotEmpty(),
+        conversation.streamingMessageIds.isNotEmpty(), projection?.hasVisibleToolWork == true,
+        voiceInput.phase == VoiceCapturePhase.Listening)
+    CompositionLocalProvider(LocalChatInk provides ink) {
     AttachmentReaderHost(presentationIdentity, attachedUploads) { openAttachment ->
     ChatFilePreviewHost(previewActions) {
     Row(Modifier.fillMaxSize()) {
@@ -3796,7 +3829,8 @@ internal fun ChatScreen(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .orbisAgentAuraWell(
-                                                    active = true,
+                                                    active = voiceInput.phase == VoiceCapturePhase.Listening,
+                                                    voice = true,
                                                     tint = waveColor,
                                                     shape = RoundedCornerShape(16.dp),
                                                     voiceLevel = effectiveVoiceLevel,
@@ -4621,8 +4655,7 @@ internal fun ChatScreen(
                                 model.respondHostBotDecision(decisionId, action, optionIds, note)
                             },
                         )
-                        val composerAuraActive = runtime?.status == "running" || voiceInput.phase == VoiceCapturePhase.Listening
-                        val composerVoiceLevel = if (voiceInput.phase == VoiceCapturePhase.Listening) voiceInput.audioLevel else 0f
+                        val composerAuraActive = ink == ChatInk.Waiting
                         Box(
                             Modifier
                                 .fillMaxWidth()
@@ -4637,7 +4670,7 @@ internal fun ChatScreen(
                                         active = composerAuraActive,
                                         tint = palette.accent,
                                         shape = RoundedCornerShape(24.dp),
-                                        voiceLevel = composerVoiceLevel,
+                                        focused = composerFocused,
                                     )
                                     .onGloballyPositioned { sendFlight.composer = it.boundsInWindow() },
                                 shape = RoundedCornerShape(24.dp),
@@ -4673,6 +4706,7 @@ internal fun ChatScreen(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .focusRequester(composerFocusRequester)
+                                                .onFocusChanged { composerFocused = it.isFocused }
                                                 .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
                                             enabled = composerFieldEnabled,
                                             readOnly = composerFieldReadOnly,
@@ -4740,8 +4774,7 @@ internal fun ChatScreen(
                             }
                         }
                     } else {
-                        val composerAuraActive = runtime?.status == "running" || voiceInput.phase == VoiceCapturePhase.Listening
-                        val composerVoiceLevel = if (voiceInput.phase == VoiceCapturePhase.Listening) voiceInput.audioLevel else 0f
+                        val composerAuraActive = ink == ChatInk.Waiting
                         if (voiceBarMode && input.isNotBlank() && voiceInput.phase == VoiceCapturePhase.Idle) {
                             Row(
                                 modifier = Modifier
@@ -4788,7 +4821,6 @@ internal fun ChatScreen(
                                             active = composerAuraActive,
                                             tint = MaterialTheme.colorScheme.primary,
                                             shape = RemoteUi.ControlShape,
-                                            voiceLevel = composerVoiceLevel,
                                         )
                                         .onGloballyPositioned { sendFlight.composer = it.boundsInWindow() },
                                     50.dp,
@@ -4797,12 +4829,14 @@ internal fun ChatScreen(
                                 OutlinedTextField(
                                     value = composerValue,
                                     onValueChange = onComposerValueChange,
-                                    modifier = Modifier.weight(1f).focusRequester(composerFocusRequester)
+                                    modifier = Modifier.weight(1f)
+                                        .focusRequester(composerFocusRequester)
+                                        .onFocusChanged { composerFocused = it.isFocused }
                                         .orbisAgentAuraWell(
                                             active = composerAuraActive,
                                             tint = MaterialTheme.colorScheme.primary,
                                             shape = RemoteUi.ControlShape,
-                                            voiceLevel = composerVoiceLevel,
+                                            focused = composerFocused,
                                         )
                                         .onGloballyPositioned { sendFlight.composer = it.boundsInWindow() },
                                     placeholder = { Text(L10n.tr(if (openClawComposer) "发给 {0}" else "发给 {0}，/ 命令", LocalAgentBrand.current.title), maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -4854,7 +4888,12 @@ internal fun ChatScreen(
         Box(
             Modifier
                 .fillMaxSize()
-                .padding(padding),
+                .padding(padding)
+                .cloudRhythm(
+                    CloudPlacement.Chat,
+                    quiet = !following || userScrolling || conversation.interactions.isNotEmpty(),
+                    scrolling = userScrolling,
+                ),
         ) {
         Box(Modifier.fillMaxSize()) {
             LazyColumn(
@@ -5090,6 +5129,9 @@ internal fun ChatScreen(
             ) {
                 AnimatedVisibility(
                     visible = showJumpToLatest,
+                    enter = fadeIn(tween(InteractionMotion.duration(InteractionMotion.State))) +
+                        androidx.compose.animation.slideInVertically(tween(InteractionMotion.duration(InteractionMotion.State))) { it / 12 },
+                    exit = fadeOut(tween(InteractionMotion.duration(InteractionMotion.Exit))),
                     modifier = Modifier.padding(end = 16.dp, bottom = 12.dp),
                 ) {
                     // 回到最新是可交互控件：凸起圆钮（平铺 FAB 会变成一块无影的染色圆）。
@@ -5157,7 +5199,7 @@ internal fun ChatScreen(
         )
     }
     }
-        } } } } },
+        } } } } } },
     ) { HostDownloadsScreen(state, model, onBack = { downloadManagerOpen = false }) }
         },
         content = historyPage,
@@ -6988,7 +7030,7 @@ private fun ChatActivityTrace(
         modifier = Modifier
             .fillMaxWidth()
             .orbisAgentAuraWell(
-                active = anyRunning,
+                active = anyRunning && LocalChatInk.current == ChatInk.Tool,
                 tint = MaterialTheme.colorScheme.primary,
                 shape = RoundedCornerShape(14.dp),
             ),
@@ -7864,7 +7906,7 @@ internal fun FeedbackBannerSlot(
 
 /** SC92: overlays retain the page geometry and never consume touches outside the Notice surface. */
 @Composable
-internal fun FeedbackOverlay(notice: AppFeedback?, bottom: Boolean, anchor: Float? = null, onDismiss: (String) -> Unit, onAction: (FeedbackAction) -> Unit) {
+internal fun FeedbackOverlay(notice: AppFeedback?, bottom: Boolean, anchor: Float? = null, quiet: Boolean = false, onDismiss: (String) -> Unit, onAction: (FeedbackAction) -> Unit) {
     var rootBottom by remember { mutableFloatStateOf(0f) }
     var rootHeight by remember { mutableFloatStateOf(0f) }
     val density = LocalDensity.current
@@ -7889,7 +7931,8 @@ internal fun FeedbackOverlay(notice: AppFeedback?, bottom: Boolean, anchor: Floa
         androidx.compose.animation.AnimatedContent(targetState = notice, transitionSpec = {
             (fadeIn(tween(InteractionMotion.duration(InteractionMotion.Panel))) +
                 androidx.compose.animation.slideInVertically(tween(InteractionMotion.duration(InteractionMotion.Panel))) {
-                    if (android.animation.ValueAnimator.areAnimatorsEnabled()) (if (bottom) 12 else -12) else 0
+                    if (quiet || !android.animation.ValueAnimator.areAnimatorsEnabled()) 0
+                    else with(density) { (if (bottom) 6.dp else (-6).dp).roundToPx() }
                 }).togetherWith(fadeOut(tween(InteractionMotion.duration(InteractionMotion.Exit))))
                 .using(null)
         }, label = if (bottom) "short-feedback" else "connection-banner") { shown ->
@@ -8073,7 +8116,7 @@ internal fun InteractionPanel(
         modifier = modifier.fillMaxWidth().padding(horizontal = if (compact) 16.dp else 12.dp, vertical = 8.dp),
     ) {
         NeumorphSurface(modifier = if (compact) Modifier.fillMaxWidth() else Modifier.fillMaxSize(), shape = RemoteUi.CardShape, contentInset = 12.dp) {
-            Column(Modifier.fillMaxWidth().then(if (compact) Modifier else Modifier.fillMaxHeight()).padding(12.dp),
+            Column(Modifier.fillMaxWidth().then(if (compact) Modifier.cloudEngraving(CardEngraving.Approval) else Modifier.fillMaxHeight()).padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 // 状态固定在标题行右侧：提交中、已提交、过期只替换这个位置的文字，按钮不移动（与 iOS 一致）。
                 Row(Modifier.fillMaxWidth().heightIn(min = 32.dp), verticalAlignment = Alignment.CenterVertically,

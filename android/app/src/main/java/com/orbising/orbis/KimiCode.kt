@@ -25,6 +25,7 @@ internal fun deviceAgentFeatures(
         "agent.opencode",
         AGY_FEATURE,
         AGY_DESKTOP_FEATURE,
+        AGY_DESKTOP_ARCHIVE_FEATURE,
         GEMINI_WEB_FEATURE,
         AGENT_ENABLEMENT_FEATURE,
         AGENT_DIAL_REVIEW_FEATURE,

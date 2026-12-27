@@ -1,0 +1,539 @@
+#include "stage_win_common.h"
+
+#include <objbase.h>
+#include <oleauto.h>
+#include <uiautomation.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <mutex>
+#include <thread>
+
+namespace orbis_stage_win {
+
+namespace {
+
+constexpr UINT kWmObsUpdateTarget = WM_USER + 201;
+constexpr UINT kWmObsStop = WM_USER + 202;
+constexpr UINT kWmObsScheduleCursor = WM_USER + 203;
+constexpr UINT_PTR kTimerTextFocus = 1;
+constexpr UINT_PTR kTimerLocation = 2;
+constexpr UINT_PTR kTimerCursorSample = 3;
+constexpr UINT_PTR kTimerAdoptCheck = 4;
+
+struct ObserverTargetConfig {
+    bool active = false;
+    HWND primaryHwnd = nullptr;
+    uint32_t primaryPid = 0;
+    HWND secondaryHwnd = nullptr;
+    uint32_t secondaryPid = 0;
+    StageDisplaySnapshot display{};
+    StageRect physShownArea{};
+};
+
+struct ObserverInternal {
+    std::mutex mu;
+    ObserverTargetConfig target{};
+    HWND pendingLocationHwnd = nullptr;
+    HWND pendingAdoptHwnd = nullptr;
+
+    std::thread staThread;
+    DWORD staThreadId = 0;
+    HWND msgHwnd = nullptr;
+    std::atomic<bool> threadReady{false};
+    std::atomic<bool> running{false};
+
+    std::mutex cursorMu;
+    std::string lastCursorShape;
+    std::string lastCursorDisplayId;
+};
+
+ObserverInternal& obsState() {
+    static ObserverInternal s;
+    return s;
+}
+
+std::optional<StageNormRect> normalizePhysRectToShownArea(const RECT& rc, const StageRect& area) {
+    if (area.width <= 0 || area.height <= 0) return std::nullopt;
+    const int left = std::max<int>(rc.left, area.x);
+    const int top = std::max<int>(rc.top, area.y);
+    const int right = std::min<int>(std::max<int>(rc.right, rc.left + 2), area.x + area.width);
+    const int bottom = std::min<int>(std::max<int>(rc.bottom, rc.top + 4), area.y + area.height);
+    if (right <= left || bottom <= top) return std::nullopt;
+
+    const double nx = std::clamp(((static_cast<double>(left - area.x)) / area.width) * 1000.0, 0.0, 1000.0);
+    const double ny = std::clamp(((static_cast<double>(top - area.y)) / area.height) * 1000.0, 0.0, 1000.0);
+    const double nw = std::clamp(((static_cast<double>(right - left)) / area.width) * 1000.0, 0.0, 1000.0 - nx);
+    const double nh = std::clamp(((static_cast<double>(bottom - top)) / area.height) * 1000.0, 0.0, 1000.0 - ny);
+    return StageNormRect{
+        std::round(nx * 10.0) / 10.0,
+        std::round(ny * 10.0) / 10.0,
+        std::round(nw * 10.0) / 10.0,
+        std::round(nh * 10.0) / 10.0,
+    };
+}
+
+void inspectAndEmitTextFocusOnSta(IUIAutomation* uia) {
+    ObserverTargetConfig cfg;
+    {
+        auto& st = obsState();
+        std::lock_guard<std::mutex> lock(st.mu);
+        cfg = st.target;
+    }
+    if (!cfg.active || !cfg.physShownArea.valid()) return;
+
+    HWND fg = GetForegroundWindow();
+    if (!fg || (fg != cfg.primaryHwnd && fg != cfg.secondaryHwnd)) {
+        HWND rootOwner = fg ? GetAncestor(fg, GA_ROOTOWNER) : nullptr;
+        if (!rootOwner || (rootOwner != cfg.primaryHwnd && rootOwner != cfg.secondaryHwnd)) {
+            return;
+        }
+    }
+
+    DWORD fgPid = 0;
+    const DWORD fgTid = GetWindowThreadProcessId(fg, &fgPid);
+
+    bool isTextFocused = false;
+    bool isPassword = false;
+    std::optional<RECT> caretPhysRect;
+
+    if (uia) {
+        IUIAutomationElement* focused = nullptr;
+        if (SUCCEEDED(uia->GetFocusedElement(&focused)) && focused) {
+            CONTROLTYPEID ctrlType = 0;
+            focused->get_CurrentControlType(&ctrlType);
+            BOOL pwd = FALSE;
+            if (SUCCEEDED(focused->get_CurrentIsPassword(&pwd)) && pwd) {
+                isPassword = true;
+                isTextFocused = true;
+            }
+
+            if (ctrlType == UIA_EditControlTypeId || ctrlType == UIA_DocumentControlTypeId) {
+                isTextFocused = true;
+            }
+
+            IUIAutomationValuePattern* valPat = nullptr;
+            if (!isTextFocused &&
+                SUCCEEDED(focused->GetCurrentPatternAs(
+                    UIA_ValuePatternId,
+                    __uuidof(IUIAutomationValuePattern),
+                    reinterpret_cast<void**>(&valPat))) &&
+                valPat) {
+                BOOL readOnly = TRUE;
+                if (SUCCEEDED(valPat->get_CurrentIsReadOnly(&readOnly)) && !readOnly) {
+                    isTextFocused = true;
+                }
+                valPat->Release();
+            }
+
+            if (!isPassword) {
+                IUIAutomationTextPattern2* tp2 = nullptr;
+                if (SUCCEEDED(focused->GetCurrentPatternAs(
+                        UIA_TextPattern2Id,
+                        __uuidof(IUIAutomationTextPattern2),
+                        reinterpret_cast<void**>(&tp2))) &&
+                    tp2) {
+                    isTextFocused = true;
+                    BOOL isActive = FALSE;
+                    IUIAutomationTextRange* caretRange = nullptr;
+                    if (SUCCEEDED(tp2->GetCaretRange(&isActive, &caretRange)) && caretRange) {
+                        SAFEARRAY* rects = nullptr;
+                        if (SUCCEEDED(caretRange->GetBoundingRectangles(&rects)) && rects) {
+                            LONG lb = 0, ub = -1;
+                            SafeArrayGetLBound(rects, 1, &lb);
+                            SafeArrayGetUBound(rects, 1, &ub);
+                            if (ub - lb + 1 >= 4) {
+                                double* data = nullptr;
+                                if (SUCCEEDED(SafeArrayAccessData(rects, reinterpret_cast<void**>(&data))) && data) {
+                                    caretPhysRect = RECT{
+                                        static_cast<LONG>(std::lround(data[0])),
+                                        static_cast<LONG>(std::lround(data[1])),
+                                        static_cast<LONG>(std::lround(data[0] + std::max(2.0, data[2]))),
+                                        static_cast<LONG>(std::lround(data[1] + std::max(8.0, data[3]))),
+                                    };
+                                    SafeArrayUnaccessData(rects);
+                                }
+                            }
+                            SafeArrayDestroy(rects);
+                        }
+                        caretRange->Release();
+                    }
+                    tp2->Release();
+                }
+            }
+
+            if (isTextFocused && !caretPhysRect.has_value()) {
+                RECT elemRc{};
+                if (SUCCEEDED(focused->get_CurrentBoundingRectangle(&elemRc)) &&
+                    elemRc.right > elemRc.left && elemRc.bottom > elemRc.top) {
+                    caretPhysRect = elemRc;
+                }
+            }
+            focused->Release();
+        }
+    }
+
+    // Win32 GUITHREADINFO caret fallback (classic Edit, RichEdit, console, custom IME hosts)
+    if (fgTid != 0 && (!caretPhysRect.has_value() || !isTextFocused)) {
+        GUITHREADINFO gti{};
+        gti.cbSize = sizeof(gti);
+        if (GetGUIThreadInfo(fgTid, &gti) && gti.hwndCaret &&
+            (gti.rcCaret.bottom > gti.rcCaret.top || gti.rcCaret.right > gti.rcCaret.left)) {
+            POINT tl{gti.rcCaret.left, gti.rcCaret.top};
+            POINT br{std::max<LONG>(gti.rcCaret.right, gti.rcCaret.left + 2),
+                     std::max<LONG>(gti.rcCaret.bottom, gti.rcCaret.top + 14)};
+            if (ClientToScreen(gti.hwndCaret, &tl) && ClientToScreen(gti.hwndCaret, &br)) {
+                isTextFocused = true;
+                caretPhysRect = RECT{tl.x, tl.y, br.x, br.y};
+            }
+        }
+    }
+
+    StageEventPayload ev{};
+    ev.eventKind = "text_focus";
+    ev.windowId = formatStageHwnd(fg);
+    ev.pid = fgPid;
+    ev.focused = isTextFocused;
+    if (isTextFocused && caretPhysRect.has_value()) {
+        ev.caretNormRect = normalizePhysRectToShownArea(*caretPhysRect, cfg.physShownArea);
+    }
+
+    if (const auto& br = StageCoordinatorWin::instance().bridge(); br.emitStageEvent) {
+        br.emitStageEvent(ev);
+    }
+}
+
+void CALLBACK stageWinEventProc(
+    HWINEVENTHOOK,
+    DWORD event,
+    HWND hwnd,
+    LONG idObject,
+    LONG,
+    DWORD,
+    DWORD) {
+    if (!hwnd) return;
+    auto& st = obsState();
+    HWND msgWnd = st.msgHwnd;
+    if (!msgWnd) return;
+
+    ObserverTargetConfig cfg;
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        cfg = st.target;
+    }
+    if (!cfg.active) return;
+
+    if (event == EVENT_OBJECT_DESTROY && idObject == OBJID_WINDOW) {
+        if (hwnd == cfg.primaryHwnd || (cfg.secondaryHwnd && hwnd == cfg.secondaryHwnd)) {
+            StageCoordinatorWin::instance().onObserverWindowClosed(hwnd);
+        }
+        return;
+    }
+
+    if (event == EVENT_OBJECT_SHOW && idObject == OBJID_WINDOW && GetParent(hwnd) == nullptr) {
+        StageCoordinatorWin::instance().onObserverWindowShown(hwnd);
+        {
+            std::lock_guard<std::mutex> lock(st.mu);
+            st.pendingAdoptHwnd = hwnd;
+        }
+        SetTimer(msgWnd, kTimerAdoptCheck, 75, nullptr);
+        return;
+    }
+
+    if (event == EVENT_SYSTEM_FOREGROUND) {
+        StageCoordinatorWin::instance().onObserverForegroundChanged(hwnd);
+        {
+            std::lock_guard<std::mutex> lock(st.mu);
+            st.pendingAdoptHwnd = hwnd;
+        }
+        SetTimer(msgWnd, kTimerAdoptCheck, 75, nullptr);
+        SetTimer(msgWnd, kTimerTextFocus, 55, nullptr);
+        return;
+    }
+
+    if (event == EVENT_OBJECT_LOCATIONCHANGE) {
+        if (idObject == OBJID_CARET) {
+            SetTimer(msgWnd, kTimerTextFocus, 50, nullptr);
+            return;
+        }
+        if (idObject == OBJID_WINDOW && (hwnd == cfg.primaryHwnd || hwnd == cfg.secondaryHwnd)) {
+            {
+                std::lock_guard<std::mutex> lock(st.mu);
+                st.pendingLocationHwnd = hwnd;
+            }
+            SetTimer(msgWnd, kTimerLocation, 80, nullptr);
+        }
+        return;
+    }
+
+    if (event == EVENT_SYSTEM_MOVESIZEEND && (hwnd == cfg.primaryHwnd || hwnd == cfg.secondaryHwnd)) {
+        {
+            std::lock_guard<std::mutex> lock(st.mu);
+            st.pendingLocationHwnd = hwnd;
+        }
+        SetTimer(msgWnd, kTimerLocation, 40, nullptr);
+        return;
+    }
+
+    if (event == EVENT_OBJECT_FOCUS || event == EVENT_OBJECT_TEXTSELECTIONCHANGED) {
+        if (event == EVENT_OBJECT_FOCUS) {
+            DWORD evPid = 0;
+            GetWindowThreadProcessId(hwnd, &evPid);
+            if (evPid != 0 && (evPid == cfg.primaryPid || (cfg.secondaryPid != 0 && evPid == cfg.secondaryPid))) {
+                StageInputManagerWin::instance().ensureAsciiImeClosedFast(GetForegroundWindow());
+            }
+        }
+        SetTimer(msgWnd, kTimerTextFocus, 50, nullptr);
+    }
+}
+
+std::string classifyWinCursorShape(HCURSOR hCur) {
+    static const HCURSOR kIBeam = LoadCursorW(nullptr, IDC_IBEAM);
+    static const HCURSOR kHand = LoadCursorW(nullptr, IDC_HAND);
+    static const HCURSOR kCross = LoadCursorW(nullptr, IDC_CROSS);
+    static const HCURSOR kSizeWE = LoadCursorW(nullptr, IDC_SIZEWE);
+    static const HCURSOR kSizeNS = LoadCursorW(nullptr, IDC_SIZENS);
+    static const HCURSOR kWait = LoadCursorW(nullptr, IDC_WAIT);
+    static const HCURSOR kAppStarting = LoadCursorW(nullptr, IDC_APPSTARTING);
+    if (hCur == kIBeam) return "ibeam";
+    if (hCur == kHand) return "pointing";
+    if (hCur == kCross) return "crosshair";
+    if (hCur == kSizeWE) return "resize_ew";
+    if (hCur == kSizeNS) return "resize_ns";
+    if (hCur == kWait || hCur == kAppStarting) return "busy";
+    return "arrow";
+}
+
+void ensureObserverStaThreadStarted() {
+    auto& st = obsState();
+    if (st.running.load()) return;
+    st.threadReady.store(false);
+    st.running.store(true);
+
+    st.staThread = std::thread([]() {
+        auto& s = obsState();
+        const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        IUIAutomation* uia = nullptr;
+        CoCreateInstance(
+            __uuidof(CUIAutomation),
+            nullptr,
+            CLSCTX_INPROC_SERVER,
+            __uuidof(IUIAutomation),
+            reinterpret_cast<void**>(&uia));
+
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"OrbisStageObserverMsgWnd";
+        RegisterClassExW(&wc);
+
+        HWND hwnd = CreateWindowExW(
+            0,
+            wc.lpszClassName,
+            L"",
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            nullptr,
+            wc.hInstance,
+            nullptr);
+
+        HWINEVENTHOOK hDestroy = SetWinEventHook(
+            EVENT_OBJECT_DESTROY,
+            EVENT_OBJECT_SHOW,
+            nullptr,
+            stageWinEventProc,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        HWINEVENTHOOK hFg = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_MOVESIZEEND,
+            nullptr,
+            stageWinEventProc,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        HWINEVENTHOOK hFocusAndLoc = SetWinEventHook(
+            EVENT_OBJECT_FOCUS,
+            EVENT_OBJECT_TEXTSELECTIONCHANGED,
+            nullptr,
+            stageWinEventProc,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+
+        s.staThreadId = GetCurrentThreadId();
+        s.msgHwnd = hwnd;
+        s.threadReady.store(true);
+
+        MSG msg{};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            if (msg.message == kWmObsStop) {
+                break;
+            }
+            if (msg.message == kWmObsUpdateTarget) {
+                SetTimer(hwnd, kTimerTextFocus, 60, nullptr);
+                continue;
+            }
+            if (msg.message == kWmObsScheduleCursor) {
+                const UINT delayMs = std::clamp<UINT>(static_cast<UINT>(msg.wParam), 8, 250);
+                SetTimer(hwnd, kTimerCursorSample, delayMs, nullptr);
+                continue;
+            }
+            if (msg.message == WM_TIMER && msg.hwnd == hwnd) {
+                KillTimer(hwnd, msg.wParam);
+                if (msg.wParam == kTimerTextFocus) {
+                    inspectAndEmitTextFocusOnSta(uia);
+                } else if (msg.wParam == kTimerLocation) {
+                    HWND targetHwnd = nullptr;
+                    {
+                        std::lock_guard<std::mutex> lock(s.mu);
+                        targetHwnd = s.pendingLocationHwnd;
+                        s.pendingLocationHwnd = nullptr;
+                    }
+                    if (targetHwnd) {
+                        StageCoordinatorWin::instance().onObserverLocationChanged(targetHwnd);
+                    }
+                } else if (msg.wParam == kTimerCursorSample) {
+                    StageObserverManagerWin::instance().sampleAndEmitCursorIfChanged();
+                } else if (msg.wParam == kTimerAdoptCheck) {
+                    HWND adoptHwnd = nullptr;
+                    {
+                        std::lock_guard<std::mutex> lock(s.mu);
+                        adoptHwnd = s.pendingAdoptHwnd;
+                        s.pendingAdoptHwnd = nullptr;
+                    }
+                    if (adoptHwnd && IsWindow(adoptHwnd)) {
+                        StageCoordinatorWin::instance().onObserverWindowShown(adoptHwnd);
+                    }
+                }
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if (hFocusAndLoc) UnhookWinEvent(hFocusAndLoc);
+        if (hFg) UnhookWinEvent(hFg);
+        if (hDestroy) UnhookWinEvent(hDestroy);
+        if (hwnd) DestroyWindow(hwnd);
+        s.msgHwnd = nullptr;
+        if (uia) uia->Release();
+        if (SUCCEEDED(comHr)) CoUninitialize();
+        s.running.store(false);
+    });
+
+    const uint64_t deadline = stageMonotonicMs() + 1500;
+    while (!st.threadReady.load() && stageMonotonicMs() < deadline) {
+        Sleep(10);
+    }
+}
+
+} // namespace
+
+StageObserverManagerWin& StageObserverManagerWin::instance() {
+    static StageObserverManagerWin inst;
+    return inst;
+}
+
+void StageObserverManagerWin::startObserving(
+    HWND primaryHwnd,
+    uint32_t primaryPid,
+    HWND secondaryHwnd,
+    uint32_t secondaryPid,
+    const StageDisplaySnapshot& display,
+    const StageRect& physShownArea) {
+    ensureObserverStaThreadStarted();
+    auto& st = obsState();
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        st.target.active = true;
+        st.target.primaryHwnd = primaryHwnd;
+        st.target.primaryPid = primaryPid;
+        st.target.secondaryHwnd = secondaryHwnd;
+        st.target.secondaryPid = secondaryPid;
+        st.target.display = display;
+        st.target.physShownArea = physShownArea;
+    }
+    if (st.staThreadId != 0) {
+        PostThreadMessageW(st.staThreadId, kWmObsUpdateTarget, 0, 0);
+    }
+}
+
+void StageObserverManagerWin::stopObserving() {
+    auto& st = obsState();
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        st.target = ObserverTargetConfig{};
+        st.pendingLocationHwnd = nullptr;
+        st.pendingAdoptHwnd = nullptr;
+    }
+    if (st.running.load() && st.staThreadId != 0) {
+        PostThreadMessageW(st.staThreadId, kWmObsStop, 0, 0);
+    }
+    if (st.staThread.joinable()) {
+        st.staThread.join();
+    }
+    st.staThreadId = 0;
+    {
+        std::lock_guard<std::mutex> lock(st.cursorMu);
+        st.lastCursorShape.clear();
+        st.lastCursorDisplayId.clear();
+    }
+}
+
+void StageObserverManagerWin::scheduleDelayedCursorSample(UINT delayMs) {
+    auto& st = obsState();
+    if (st.running.load() && st.staThreadId != 0) {
+        PostThreadMessageW(st.staThreadId, kWmObsScheduleCursor, static_cast<WPARAM>(delayMs), 0);
+    }
+}
+
+void StageObserverManagerWin::sampleAndEmitCursorIfChanged() {
+    auto& st = obsState();
+    ObserverTargetConfig cfg;
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        cfg = st.target;
+    }
+    if (!cfg.active || cfg.display.displayId.empty() || !cfg.physShownArea.valid()) return;
+
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    if (!GetCursorInfo(&ci)) return;
+
+    const std::string shape = classifyWinCursorShape(ci.hCursor);
+    {
+        std::lock_guard<std::mutex> lock(st.cursorMu);
+        if (shape == st.lastCursorShape && cfg.display.displayId == st.lastCursorDisplayId) {
+            return;
+        }
+        st.lastCursorShape = shape;
+        st.lastCursorDisplayId = cfg.display.displayId;
+    }
+
+    const double normX = std::clamp(
+        ((static_cast<double>(ci.ptScreenPos.x - cfg.physShownArea.x)) /
+         static_cast<double>(std::max(1, cfg.physShownArea.width))) *
+            1000.0,
+        0.0,
+        1000.0);
+    const double normY = std::clamp(
+        ((static_cast<double>(ci.ptScreenPos.y - cfg.physShownArea.y)) /
+         static_cast<double>(std::max(1, cfg.physShownArea.height))) *
+            1000.0,
+        0.0,
+        1000.0);
+    const bool visible = (ci.flags & CURSOR_SHOWING) != 0;
+    if (const auto& br = StageCoordinatorWin::instance().bridge(); br.emitCursor) {
+        br.emitCursor(cfg.display.displayId, normX, normY, visible, shape);
+    }
+}
+
+} // namespace orbis_stage_win

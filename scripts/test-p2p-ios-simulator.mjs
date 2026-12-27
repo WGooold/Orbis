@@ -1,31 +1,39 @@
 #!/usr/bin/env node
 /**
- * Real iOS Simulator End-to-End Dual-Host NAT Hole-Punching Interactive Regression
+ * Real iOS Simulator Full-Spectrum Multi-Network P2P & Live File-Download Regression (`S1..S9`)
  *
  * Boots a leased iOS Simulator from the shared device pool (`~/.orbis/tools/ui-regression/ios-simulator.py`),
- * installs & launches real `Orbis.app` paired simultaneously against TWO isolated `HostService` instances
- * (`lan: false`) behind real OS-socket stateful UDP NAT & impairment proxies:
- *   - Host A: Stateful APDF Port-Restricted Cone NAT (`NAT3`, 4ms delay, 2% packet loss)
- *   - Host B: Stateful APDF Sequential Easy-Symmetric NAT (`NAT4, Δ = +2`, 18ms jitter, 8% packet loss)
- *
- * Verifies:
- *   1. Real STUN `srflx` discovery + NAT classification via `DualPortStunResponder`;
- *   2. Simultaneous real Darwin C-socket UDP hole punching + 16-port linear prediction (`Δ = +2`);
- *   3. `ORBU kind=8` + `KcpSession` (locked 1200B MTU baseline) + `HS1..HS3` E2EE upgrade (`relay -> p2p`) on BOTH hosts;
- *   4. Real SwiftUI `"P2P"` connection indicator rendering (captured to `.artifacts/p2p-regression/*.png`);
- *   5. Real SpringBoard backgrounding -> `0ms` `reason="background"` sleep (`p2p -> relay` on both hosts) ->
- *      re-foregrounding automatic re-punch (`relay -> p2p` on both hosts).
+ * installs & launches real `Orbis.app`, and executes 9 end-to-end real OS-socket network topologies &
+ * multi-MB `file.download` transfers with Simulator-disk SHA-256 verification:
+ *   - S1: Cone NAT3 Broadband (`8ms` RTT, `0%` loss) + `4 MiB` P2P download
+ *   - S2: Cross-Carrier WAN + Wi-Fi/5G Packet Reordering (`40ms` RTT, `0.5%` loss, `20%` `4-14ms` reorder) + `4 MiB` P2P download
+ *   - S3: Positive-Step Sequential Easy-Symmetric NAT4 (`Δ = +2`, `50ms` RTT, `14ms` jitter, `3%` loss) + `3 MiB` P2P download
+ *   - S4: Negative-Step Easy-Symmetric NAT4 (`Δ = -3`, `30ms` RTT, `2%` loss) + Out-of-Order STUN RTT (`+45ms`) & Non-3478 STUN + `2 MiB` P2P download
+ *   - S5: Harsh Weak Wireless Edge (`15%` UDP packet loss + `35ms` heavy jitter) + `2 MiB` P2P download
+ *   - S6: Mid-Download Wi-Fi -> 5G NAT Port Rebinding / Roaming (`rebindWanPort()` mid-flight) + `4 MiB` seamless P2P download
+ *   - S7: VPN / PPPoE / TUN `> 600B` MTU Blackhole -> `~2.4s` Active Stall Detection & Seamless `p2p -> relay` `2 MiB` Download Continuity
+ *   - S8: Unpunchable Double Random Hard-Symmetric CGNAT (`NAT4 × NAT4`) -> Clean `relay` Fallback + `2 MiB` Relay download
+ *   - S9: SpringBoard `0ms` Background Sleep (`p2p -> relay`) -> Foreground Re-Punch (`relay -> p2p`) -> Local LAN Priority Takeover (`p2p -> lan`, `reason="lan_ready"`) + `4 MiB` LAN download
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { createSocket } from "node:dgram";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
-import { homedir, networkInterfaces, tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+import {
+  createDeterministicFixtures,
+  detectPhysicalLanIpv4,
+  GatedTcpLanProxy,
+  LocalControlledDualPortStun,
+  MobileHarnessHttpServer,
+  RealOsUdpNatProxy,
+  waitForCondition,
+} from "./p2p-multi-network-harness.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, "..");
@@ -52,6 +60,7 @@ if (typeof registerHooks === "function") {
     },
   });
 }
+
 const DEFAULT_SIM_UDID = process.env.ORBIS_P2P_SIM_UDID ?? "7FF4790F-0FF4-4072-A950-BD186648DDCE";
 const artifactsDir = join(repoRoot, ".artifacts", "p2p-regression");
 const derivedDataPath = join(repoRoot, "ios", "Orbis", "build", "DerivedData");
@@ -69,29 +78,6 @@ function parseArgs(argv) {
     }
   }
   return flags;
-}
-
-function detectPhysicalLanIpv4() {
-  const ifaces = networkInterfaces();
-  for (const [name, entries] of Object.entries(ifaces)) {
-    const lower = name.toLowerCase();
-    if (
-      lower.startsWith("utun") ||
-      lower.startsWith("tun") ||
-      lower.startsWith("tap") ||
-      lower.startsWith("bridge") ||
-      lower.startsWith("awdl") ||
-      lower.startsWith("llw")
-    ) {
-      continue;
-    }
-    for (const e of entries ?? []) {
-      if (e.family === "IPv4" && !e.internal && !e.address.startsWith("127.") && !e.address.startsWith("198.18.")) {
-        return e.address;
-      }
-    }
-  }
-  return "127.0.0.1";
 }
 
 function runCmd(cmd, args, opts = {}) {
@@ -121,15 +107,15 @@ function readSimulatorBundleId() {
 }
 
 function buildSimulatorAppIfNeeded(skipBuild) {
-  console.log("[p2p-sim] Compiling TypeScript workspaces (@orbis/protocol, @orbis/host, @orbis/relay, @orbis/e2e)...");
+  console.log("[p2p-ios-sim] Compiling TypeScript workspaces (@orbis/protocol, @orbis/host, @orbis/relay, @orbis/e2e)...");
   runCmd("npx", ["tsc", "-b"]);
 
   if (skipBuild && existsSync(appBundlePath)) {
-    console.log(`[p2p-sim] Reusing existing simulator bundle: ${appBundlePath}`);
+    console.log(`[p2p-ios-sim] Reusing existing simulator bundle: ${appBundlePath}`);
     return;
   }
 
-  console.log("[p2p-sim] Building Orbis.app for iphonesimulator (ad-hoc CODE_SIGN_IDENTITY=-, zero Keychain access)...");
+  console.log("[p2p-ios-sim] Building Orbis.app for iphonesimulator (ad-hoc CODE_SIGN_IDENTITY=-, zero Keychain access)...");
   const ownedBuild = join(homedir(), ".orbis", "tools", "ui-regression", "run-owned-build.py");
   const xcodeArgs = [
     "xcodebuild",
@@ -193,465 +179,850 @@ function buildSimulatorAppIfNeeded(skipBuild) {
   }
 }
 
-class RealOsUdpNatProxy {
-  constructor(config) {
-    this.config = config;
-    this.mappings = new Map();
-    this.usedPorts = new Set();
-    this.nextSeqIndex = 0;
-    this.deliverToHost = null;
-    this.closed = false;
-    this.rng = config.seed ?? 0x6d2b_79f5;
-
-    this.stats = {
-      mode: config.mode,
-      allocatedWanPorts: [],
-      outboundPackets: 0,
-      inboundDelivered: 0,
-      droppedByApdfFirewall: 0,
-      droppedBySimulatedLoss: 0,
-      kcpPacketsObserved: 0,
-      maxDatagramBytesObserved: 0,
-    };
-  }
-
-  nextRand() {
-    let x = this.rng | 0;
-    x ^= x << 13;
-    x ^= x >>> 17;
-    x ^= x << 5;
-    this.rng = x >>> 0;
-    return (this.rng >>> 0) / 0x1_0000_0000;
-  }
-
-  async prewarmPorts() {
-    if (this.config.mode === "cone") {
-      const sock = await this.#bindPort(0);
-      const entry = { socket: sock.socket, port: sock.port, conntrack: new Set() };
-      this.#attachInbound(entry);
-      this.mappings.set("*", entry);
-      this.stats.allocatedWanPorts.push(sock.port);
-      return;
-    }
-    const delta = this.config.portDelta ?? 2;
-    for (let attempt = 0; attempt < 40; attempt += 1) {
-      const basePort = 42_000 + attempt * 60;
-      const allocated = [];
-      let ok = true;
-      for (let i = 0; i < 22; i += 1) {
-        try {
-          const bound = await this.#bindPort(basePort + i * delta);
-          allocated.push(bound);
-        } catch {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) {
-        this.preallocatedPool = allocated;
-        return;
-      }
-      for (const item of allocated) {
-        try {
-          item.socket.close();
-        } catch {
-          // ignore
-        }
-      }
-    }
-    throw new Error("Unable to reserve sequential UDP port block for Easy-Symmetric NAT simulation");
-  }
-
-  #bindPort(port) {
-    return new Promise((res, rej) => {
-      const s = createSocket("udp4");
-      s.once("error", rej);
-      s.bind(port, this.config.bindIp, () => {
-        s.removeListener("error", rej);
-        s.on("error", () => {});
-        const addr = s.address();
-        res({ socket: s, port: typeof addr === "object" ? addr.port : port });
-      });
-    });
-  }
-
-  #attachInbound(entry) {
-    entry.socket.on("message", (msg, rinfo) => {
-      if (this.closed) return;
-      this.stats.maxDatagramBytesObserved = Math.max(this.stats.maxDatagramBytesObserved, msg.length);
-      const cleanSrc = rinfo.address.startsWith("::ffff:") ? rinfo.address.slice(7) : rinfo.address;
-      const tuple = `${cleanSrc}:${rinfo.port}`;
-      const isStun = msg.length >= 20 && msg.readUInt32BE(4) === 0x2112_a442;
-      if (!isStun && !entry.conntrack.has(tuple)) {
-        this.stats.droppedByApdfFirewall += 1;
-        return;
-      }
-      if (!isStun && (this.config.lossRate ?? 0) > 0 && this.nextRand() < this.config.lossRate) {
-        this.stats.droppedBySimulatedLoss += 1;
-        return;
-      }
-      if (msg.length >= 8 && msg[0] === 0x4f && msg[1] === 0x52 && msg[2] === 0x42 && msg[3] === 0x55 && msg[4] === 8) {
-        this.stats.kcpPacketsObserved += 1;
-      }
-      this.stats.inboundDelivered += 1;
-      const waitMs =
-        (this.config.baseDelayMs ?? 0) +
-        ((this.config.jitterMs ?? 0) > 0 ? Math.floor(this.nextRand() * this.config.jitterMs) : 0);
-      const copy = Buffer.from(msg);
-      const deliverNow = () => {
-        if (this.closed || !this.deliverToHost) return;
-        this.deliverToHost(copy, {
-          address: cleanSrc,
-          family: "IPv4",
-          port: rinfo.port,
-          size: copy.length,
-        });
-      };
-      if (waitMs <= 0) deliverNow();
-      else setTimeout(deliverNow, waitMs).unref?.();
-    });
-  }
-
-  #getOrCreateMapping(dstIp, dstPort) {
-    if (this.config.mode === "cone") {
-      return this.mappings.get("*");
-    }
-    const key = `${dstIp}:${dstPort}`;
-    let entry = this.mappings.get(key);
-    if (!entry) {
-      const slot = this.preallocatedPool[this.nextSeqIndex % this.preallocatedPool.length];
-      this.nextSeqIndex += 1;
-      entry = { socket: slot.socket, port: slot.port, conntrack: new Set() };
-      this.#attachInbound(entry);
-      this.mappings.set(key, entry);
-      this.stats.allocatedWanPorts.push(slot.port);
-    }
-    return entry;
-  }
-
-  sendFromHost(pkt, dstPort, dstAddr) {
-    if (this.closed) return;
-    this.stats.maxDatagramBytesObserved = Math.max(this.stats.maxDatagramBytesObserved, pkt.byteLength);
-    const cleanDst = dstAddr.startsWith("::ffff:") ? dstAddr.slice(7) : dstAddr;
-    if (cleanDst.includes(":")) return;
-    const entry = this.#getOrCreateMapping(cleanDst, dstPort);
-    if (!entry) return;
-    entry.conntrack.add(`${cleanDst}:${dstPort}`);
-    this.stats.outboundPackets += 1;
-
-    const isStun = pkt.length >= 20 && Buffer.from(pkt).readUInt32BE(4) === 0x2112_a442;
-    if (!isStun && (this.config.lossRate ?? 0) > 0 && this.nextRand() < this.config.lossRate) {
-      this.stats.droppedBySimulatedLoss += 1;
-      return;
-    }
-    if (pkt.length >= 8 && pkt[0] === 0x4f && pkt[1] === 0x52 && pkt[2] === 0x42 && pkt[3] === 0x55 && pkt[4] === 8) {
-      this.stats.kcpPacketsObserved += 1;
-    }
-    const copy = Buffer.from(pkt);
-    const waitMs =
-      (this.config.baseDelayMs ?? 0) +
-      ((this.config.jitterMs ?? 0) > 0 ? Math.floor(this.nextRand() * this.config.jitterMs) : 0);
-    const transmit = () => {
-      if (this.closed) return;
-      try {
-        entry.socket.send(copy, dstPort, cleanDst);
-      } catch {
-        // ignore closed socket
-      }
-    };
-    if (waitMs <= 0 || isStun) transmit();
-    else setTimeout(transmit, waitMs).unref?.();
-  }
-
-  close() {
-    this.closed = true;
-    for (const e of this.mappings.values()) {
-      try {
-        e.socket.close();
-      } catch {
-        // ignore
-      }
-    }
-    for (const p of this.preallocatedPool ?? []) {
-      try {
-        p.socket.close();
-      } catch {
-        // ignore
-      }
-    }
-  }
-}
-
-async function waitForCondition(label, predicate, timeoutMs = 25_000, pollMs = 100) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const val = await predicate();
-    if (val) return val;
-    await delay(pollMs);
-  }
-  throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${label}`);
-}
-
 function takeSimulatorScreenshot(udid, filename) {
   const target = join(artifactsDir, filename);
   execFileSync("xcrun", ["simctl", "io", udid, "screenshot", target], { stdio: "ignore" });
-  console.log(`[p2p-sim] Captured screenshot: ${target}`);
+  console.log(`[p2p-ios-sim] Captured screenshot: ${target}`);
   return target;
+}
+
+function assertVerifiedDownload(dlResult, fixture, scenarioId) {
+  if (!dlResult?.ok) {
+    throw new Error(`[${scenarioId}] Download failed: ${JSON.stringify(dlResult)}`);
+  }
+  if (dlResult.size !== fixture.size) {
+    throw new Error(`[${scenarioId}] Size mismatch: expected ${fixture.size}, got ${dlResult.size}`);
+  }
+  if (dlResult.sha256 !== fixture.sha256) {
+    throw new Error(
+      `[${scenarioId}] SHA-256 mismatch on Simulator disk! expected=${fixture.sha256}, actual=${dlResult.sha256}`,
+    );
+  }
 }
 
 async function runInsideSimulatorLease(udid) {
   await mkdir(artifactsDir, { recursive: true });
-  const tempRoot = await mkdtemp(join(tmpdir(), "orbis-p2p-ios-sim-"));
-  const lanIp = detectPhysicalLanIpv4();
-  console.log(`[p2p-sim] Running inside leased Simulator ${udid} (physical host IPv4=${lanIp})`);
+  const tempRoot = await mkdtemp(join(tmpdir(), "orbis-p2p-ios-multi-net-"));
+  const fixturesDir = join(tempRoot, "fixtures");
+  await mkdir(fixturesDir, { recursive: true });
 
+  const lanIp = detectPhysicalLanIpv4();
+  console.log(`[p2p-ios-sim] Running 9-scenario multi-network regression inside Simulator ${udid} (host IPv4=${lanIp})`);
+
+  const { decodeStunBindingRequest, encodeStunBindingSuccessResponse } = await import(
+    "../packages/protocol/dist/index.js"
+  );
   const { encodePairingQrText, loadOrCreateHostIdentity } = await import("../packages/e2e/dist/index.js");
   const { createRelayServer } = await import("../packages/relay/dist/index.js");
   const { HostService } = await import("../packages/host/dist/host-service.js");
-  const { createDualPortStunResponder } = await import("../packages/host/dist/remote-desktop-udp.js");
 
-  const stun = await createDualPortStunResponder({ host: lanIp });
-  const stunList = [
-    { host: lanIp, port: stun.ports[0] },
-    { host: lanIp, port: stun.ports[1] },
-  ];
-
-  const natA = new RealOsUdpNatProxy({
-    name: "HostA-Cone-NAT3-APDF",
-    mode: "cone",
-    bindIp: lanIp,
-    baseDelayMs: 4,
-    jitterMs: 6,
-    lossRate: 0.02,
-    seed: 0x1357_2468,
+  const fixtures = await createDeterministicFixtures(fixturesDir, [2, 3, 4]);
+  const stun = new LocalControlledDualPortStun({
+    host: lanIp,
+    decodeStunBindingRequest,
+    encodeStunBindingSuccessResponse,
   });
-  const natB = new RealOsUdpNatProxy({
-    name: "HostB-EasySym-NAT4-APDF-WeakNet",
-    mode: "easy_sym",
-    portDelta: 2,
-    bindIp: lanIp,
-    baseDelayMs: 6,
-    jitterMs: 18,
-    lossRate: 0.08,
-    seed: 0x2468_ace1,
-  });
-  await natA.prewarmPorts();
-  await natB.prewarmPorts();
+  await stun.start();
 
-  const dirA = join(tempRoot, "host-a");
-  const dirB = join(tempRoot, "host-b");
-  await mkdir(dirA, { recursive: true });
-  await mkdir(dirB, { recursive: true });
-  await loadOrCreateHostIdentity({ dir: dirA, hostName: "Workstation Cone NAT" });
-  await loadOrCreateHostIdentity({ dir: dirB, hostName: "Campus EasySym NAT" });
-
-  const relayA = await createRelayServer({
-    host: "127.0.0.1",
+  // Bind Relay on `lanIp` so `relayMobileStunHosts(relayUrl)` on iOS targets our local `(lanIp, 34780/34781)` STUN!
+  const relay = await createRelayServer({
+    host: lanIp,
     port: 0,
-    runtimeCredentials: ["sim-host-a-cred"],
-    adminToken: "sim-admin-a",
-  });
-  const relayB = await createRelayServer({
-    host: "127.0.0.1",
-    port: 0,
-    runtimeCredentials: ["sim-host-b-cred"],
-    adminToken: "sim-admin-b",
+    runtimeCredentials: [
+      "s1-cred",
+      "s2-cred",
+      "s3-cred",
+      "s4-cred",
+      "s5-cred",
+      "s6-cred",
+      "s7-cred",
+      "s8-cred",
+      "s9-cred",
+    ],
+    adminToken: "multi-net-admin",
   });
 
-  const logs = [];
-  const createNatHost = async (relay, dir, cred, adminToken, natProxy, tag) => {
-    const h = await HostService.create({
+  const harnessHttp = new MobileHarnessHttpServer({ bindIp: "127.0.0.1" });
+  await harnessHttp.start();
+
+  const bundleId = readSimulatorBundleId();
+  const hostLogs = [];
+  const scenarioResults = [];
+  const screenshots = {};
+
+  const createScenarioHost = async ({
+    id,
+    hostName,
+    cred,
+    natConfig,
+    stunServers = stun.defaultStunList,
+    enableLan = false,
+  }) => {
+    const dir = join(tempRoot, id);
+    await mkdir(dir, { recursive: true });
+    await loadOrCreateHostIdentity({ dir, hostName });
+    const nat = new RealOsUdpNatProxy({
+      name: `${id}-${natConfig.mode}`,
+      bindIp: lanIp,
+      ...natConfig,
+    });
+    await nat.prewarmPorts();
+
+    const host = await HostService.create({
       relayUrl: relay.url,
       credential: cred,
-      adminToken,
+      adminToken: "multi-net-admin",
       stateDir: dir,
       openClaw: false,
       opencodeConnection: false,
-      lan: false,
+      lan: enableLan,
+      ...(enableLan ? { lanPort: 0 } : {}),
       reconnect: true,
-      log: (line) => logs.push(`[${tag}] ${line}`),
+      log: (line) => hostLogs.push(`[${id}] ${line}`),
       sessionP2pUdpOptions: {
         bindAddress: "127.0.0.1",
         bindAddress6: false,
         includeLoopbackCandidates: false,
         interfaces: {},
-        stunServers: stunList,
-        stunTimeoutMs: 250,
+        stunServers,
+        stunTimeoutMs: 350,
         natPmpGateway: false,
         registerVirtualReceiver: (deliver) => {
-          natProxy.deliverToHost = deliver;
+          nat.deliverToHost = deliver;
         },
         sendHook: (_sock, pkt, dstPort, dstAddr) => {
-          natProxy.sendFromHost(pkt, dstPort, dstAddr);
+          nat.sendFromHost(pkt, dstPort, dstAddr);
         },
       },
     });
-    await h.start();
-    return h;
+    await host.start();
+
+    let lanGate = null;
+    if (enableLan) {
+      const realLanPort = host.lan?.port;
+      if (!realLanPort) throw new Error(`[${id}] Expected host.lan.port to be listening`);
+      lanGate = new GatedTcpLanProxy({
+        bindIp: lanIp,
+        targetHost: "127.0.0.1",
+        targetPort: realLanPort,
+        enabled: false,
+      });
+      await lanGate.start();
+      Object.defineProperty(host.lan, "endpoints", {
+        configurable: true,
+        get: () => [{ host: lanIp, port: lanGate.port }],
+      });
+    }
+
+    const cleanup = async () => {
+      await harnessHttp.sendCommand("unpair", { hostId: host.hostId }, 15_000).catch(() => {});
+      await lanGate?.close().catch(() => {});
+      await host.stop().catch(() => {});
+      nat.close();
+    };
+
+    return { host, nat, lanGate, cleanup };
   };
 
-  const bundleId = readSimulatorBundleId();
-  let hostA;
-  let hostB;
   try {
-    hostA = await createNatHost(relayA, dirA, "sim-host-a-cred", "sim-admin-a", natA, "HostA");
-    hostB = await createNatHost(relayB, dirB, "sim-host-b-cred", "sim-admin-b", natB, "HostB");
-
-    console.log(`[p2p-sim] Installing Orbis.app (${bundleId}) onto Simulator ${udid}...`);
+    console.log(`[p2p-ios-sim] Installing & launching Orbis.app (${bundleId}) with harness ${harnessHttp.baseUrl}...`);
     try {
       execFileSync("xcrun", ["simctl", "terminate", udid, bundleId], { stdio: "ignore" });
     } catch {
-      // ignore if app wasn't running
+      // ignore
     }
-
-    const winA = await hostA.openPairingWindow({ ttlSeconds: 180 });
-    const winB = await hostB.openPairingWindow({ ttlSeconds: 180 });
-    const qrA = encodePairingQrText(winA.payload);
-    const qrB = encodePairingQrText(winB.payload);
-    const multiQrB64 = Buffer.from(`${qrA}\n${qrB}`, "utf8").toString("base64");
-
     execFileSync("xcrun", ["simctl", "install", udid, appBundlePath], { stdio: "inherit" });
-
-    const tLaunch = Date.now();
-    console.log("[p2p-sim] Launching Orbis.app with dual-host auto-pairing (Host A Cone NAT3 + Host B Easy-Symmetric NAT4 Δ=+2)...");
     execFileSync(
       "xcrun",
-      [
-        "simctl",
-        "launch",
-        udid,
-        bundleId,
-        "--preview-reset-design",
-        "--preview-reduce-motion",
-      ],
+      ["simctl", "launch", udid, bundleId, "--preview-reset-design", "--preview-reduce-motion"],
       {
         stdio: "inherit",
         env: {
           ...process.env,
-          SIMCTL_CHILD_ORBIS_DEBUG_AUTOPAIR_QRS_B64: multiQrB64,
+          SIMCTL_CHILD_ORBIS_DEBUG_P2P_HARNESS_URL: harnessHttp.baseUrl,
         },
       },
     );
 
-    const { devA, devB } = await waitForCondition(
-      "Both Host A (Cone NAT3) and Host B (Easy-Symmetric NAT4 Δ=+2) reach activePath === 'p2p'",
-      () => {
-        const dA = hostA.devices.find((d) => !d.revoked);
-        const dB = hostB.devices.find((d) => !d.revoked);
-        if (!dA || !dB) return null;
-        const pathA = hostA.activePathOf(dA.deviceId);
-        const pathB = hostB.activePathOf(dB.deviceId);
-        if (pathA === "p2p" && pathB === "p2p") {
-          return { devA: dA, devB: dB };
+    await waitForCondition("iOS Orbis.app harness connected", () => harnessHttp.pollCount > 0, 20_000, 100);
+    const bootStatus = await harnessHttp.sendCommand("status");
+    console.log("[p2p-ios-sim] Harness ready:", JSON.stringify(bootStatus));
+
+    // =========================================================================
+    // S1: Cone NAT3 Broadband (8ms RTT, 0% loss) + 4 MiB P2P download
+    // =========================================================================
+    {
+      console.log("\n[p2p-ios-sim] === S1: Cone NAT3 Broadband (8ms RTT, 0% loss) + 4 MiB Download ===");
+      const ctx = await createScenarioHost({
+        id: "S1",
+        hostName: "S1 Cone NAT3 Broadband",
+        cred: "s1-cred",
+        natConfig: { mode: "cone", oneWayDelayMs: 4, jitterMs: 0, lossRate: 0, seed: 0x1111_0001 },
+      });
+      try {
+        const win = await ctx.host.openPairingWindow({ ttlSeconds: 180 });
+        const t0 = Date.now();
+        const pairRes = await harnessHttp.sendCommand("pair", { qr: encodePairingQrText(win.payload) });
+        if (!pairRes.ok) throw new Error(`S1 pair failed: ${JSON.stringify(pairRes)}`);
+        await waitForCondition(
+          "S1 activePath === 'p2p'",
+          () => {
+            const d = ctx.host.devices.find((x) => !x.revoked);
+            return d && ctx.host.activePathOf(d.deviceId) === "p2p" ? d : null;
+          },
+          20_000,
+        );
+        const punchMs = Date.now() - t0;
+        const fix4 = fixtures.get(4);
+        const dl = await harnessHttp.sendCommand("download", {
+          remotePath: fix4.path,
+          displayName: "s1-cone-4mib.bin",
+        });
+        assertVerifiedDownload(dl, fix4, "S1");
+        if (dl.finalActivePath !== "p2p" || ctx.nat.stats.maxDatagramBytesObserved > 1200) {
+          throw new Error(`S1 unexpected path/MTU: path=${dl.finalActivePath} maxB=${ctx.nat.stats.maxDatagramBytesObserved}`);
         }
-        return null;
-      },
-      35_000,
-      120,
-    );
-    const initialPunchElapsedMs = Date.now() - tLaunch;
-    console.log(
-      `[p2p-sim] Dual-Host P2P established in ${initialPunchElapsedMs}ms! ` +
-        `HostA(${devA.deviceId.slice(0, 8)})=p2p, HostB(${devB.deviceId.slice(0, 8)})=p2p`,
-    );
-
-    await delay(900);
-    const shotEstablished = takeSimulatorScreenshot(udid, "01-dual-host-p2p-established.png");
-
-    console.log("[p2p-sim] Backgrounding Orbis.app to SpringBoard to verify 0ms background P2P sleep...");
-    const tBg = Date.now();
-    execFileSync("xcrun", ["simctl", "launch", udid, "com.apple.springboard"], { stdio: "ignore" });
-
-    await waitForCondition(
-      "Both Host A and Host B fall back from 'p2p' to 'relay' on SpringBoard backgrounding",
-      () =>
-        hostA.activePathOf(devA.deviceId) === "relay" &&
-        hostB.activePathOf(devB.deviceId) === "relay",
-      10_000,
-      60,
-    );
-    const bgFallbackMs = Date.now() - tBg;
-    console.log(`[p2p-sim] Background sleep verified in ${bgFallbackMs}ms (both hosts cleanly on 'relay')!`);
-    await delay(400);
-    const shotBackground = takeSimulatorScreenshot(udid, "02-springboard-background-sleep.png");
-
-    console.log("[p2p-sim] Re-foregrounding Orbis.app to verify automatic P2P re-punch across Cone & Easy-Symmetric NATs...");
-    const tFg = Date.now();
-    execFileSync("xcrun", ["simctl", "launch", udid, bundleId], { stdio: "ignore" });
-
-    await waitForCondition(
-      "Both Host A and Host B re-punch and recover activePath === 'p2p' on foreground resume",
-      () =>
-        hostA.activePathOf(devA.deviceId) === "p2p" &&
-        hostB.activePathOf(devB.deviceId) === "p2p",
-      20_000,
-      100,
-    );
-    const fgRepunchMs = Date.now() - tFg;
-    console.log(`[p2p-sim] Foreground P2P re-punch recovered on BOTH hosts in ${fgRepunchMs}ms!`);
-    await delay(900);
-    const shotRecovered = takeSimulatorScreenshot(udid, "03-foreground-repunch-p2p-recovered.png");
-
-    if (natA.stats.kcpPacketsObserved < 4 || natB.stats.kcpPacketsObserved < 4) {
-      throw new Error(
-        `Expected bidirectional ORBU KCP packets through both NAT proxies; got A=${natA.stats.kcpPacketsObserved}, B=${natB.stats.kcpPacketsObserved}`,
-      );
+        screenshots.s1ConeNat3 = takeSimulatorScreenshot(udid, "s1-cone-nat3-4mib-p2p.png");
+        console.log(`[p2p-ios-sim] S1 PASSED: punch=${punchMs}ms, 4MiB=${dl.elapsedMs}ms (${dl.mibPerSec} MiB/s)`);
+        scenarioResults.push({
+          id: "S1",
+          topology: "Cone NAT3 Broadband (8ms RTT, 0% loss)",
+          punchMs,
+          fileSizeMiB: 4,
+          downloadMs: dl.elapsedMs,
+          throughputMiBs: dl.mibPerSec,
+          finalPath: dl.finalActivePath,
+          observedPaths: dl.observedPaths,
+          sha256Verified: true,
+          natStats: ctx.nat.stats,
+        });
+      } finally {
+        await ctx.cleanup();
+      }
     }
-    if (natA.stats.maxDatagramBytesObserved > 1200 || natB.stats.maxDatagramBytesObserved > 1200) {
-      throw new Error(
-        `Expected strict <=1200B UDP datagrams across both NAT proxies; got A=${natA.stats.maxDatagramBytesObserved}B, B=${natB.stats.maxDatagramBytesObserved}B`,
-      );
+
+    // =========================================================================
+    // S2: Cross-Carrier WAN + Wi-Fi/5G Packet Reordering (40ms RTT, 0.5% loss, 20% 4-14ms reorder) + 4 MiB
+    // =========================================================================
+    {
+      console.log("\n[p2p-ios-sim] === S2: Cross-Carrier WAN + 20% Reordering (40ms RTT, 0.5% loss) + 4 MiB Download ===");
+      const ctx = await createScenarioHost({
+        id: "S2",
+        hostName: "S2 Cross-Carrier Reorder",
+        cred: "s2-cred",
+        natConfig: {
+          mode: "cone",
+          oneWayDelayMs: 20,
+          jitterMs: 2,
+          lossRate: 0.005,
+          reorderRate: 0.2,
+          reorderMinMs: 4,
+          reorderMaxMs: 14,
+          seed: 0x2222_0002,
+        },
+      });
+      try {
+        const win = await ctx.host.openPairingWindow({ ttlSeconds: 180 });
+        const t0 = Date.now();
+        const pairRes = await harnessHttp.sendCommand("pair", { qr: encodePairingQrText(win.payload) });
+        if (!pairRes.ok) throw new Error(`S2 pair failed: ${JSON.stringify(pairRes)}`);
+        await waitForCondition(
+          "S2 activePath === 'p2p'",
+          () => {
+            const d = ctx.host.devices.find((x) => !x.revoked);
+            return d && ctx.host.activePathOf(d.deviceId) === "p2p" ? d : null;
+          },
+          20_000,
+        );
+        const punchMs = Date.now() - t0;
+        const fix4 = fixtures.get(4);
+        const dl = await harnessHttp.sendCommand("download", {
+          remotePath: fix4.path,
+          displayName: "s2-reorder-4mib.bin",
+        });
+        assertVerifiedDownload(dl, fix4, "S2");
+        if (dl.finalActivePath !== "p2p" || ctx.nat.stats.reorderedPackets < 20) {
+          throw new Error(
+            `S2 expected active P2P with real packet reordering; path=${dl.finalActivePath}, reordered=${ctx.nat.stats.reorderedPackets}`,
+          );
+        }
+        console.log(
+          `[p2p-ios-sim] S2 PASSED: punch=${punchMs}ms, 4MiB=${dl.elapsedMs}ms (${dl.mibPerSec} MiB/s), reordered=${ctx.nat.stats.reorderedPackets}`,
+        );
+        scenarioResults.push({
+          id: "S2",
+          topology: "Cross-Carrier WAN + 20% Packet Reordering (40ms RTT, 0.5% loss)",
+          punchMs,
+          fileSizeMiB: 4,
+          downloadMs: dl.elapsedMs,
+          throughputMiBs: dl.mibPerSec,
+          finalPath: dl.finalActivePath,
+          observedPaths: dl.observedPaths,
+          sha256Verified: true,
+          natStats: ctx.nat.stats,
+        });
+      } finally {
+        await ctx.cleanup();
+      }
+    }
+
+    // =========================================================================
+    // S3: Positive-Step Sequential Easy-Symmetric NAT4 (Δ=+2, 50ms RTT, 14ms jitter, 3% loss) + 3 MiB
+    // =========================================================================
+    {
+      console.log("\n[p2p-ios-sim] === S3: Easy-Symmetric NAT4 (Δ=+2, 50ms RTT, 14ms jitter, 3% loss) + 3 MiB Download ===");
+      const ctx = await createScenarioHost({
+        id: "S3",
+        hostName: "S3 EasySym Delta+2",
+        cred: "s3-cred",
+        natConfig: {
+          mode: "easy_sym",
+          portDelta: 2,
+          oneWayDelayMs: 25,
+          jitterMs: 14,
+          lossRate: 0.03,
+          seed: 0x3333_0003,
+        },
+      });
+      try {
+        const win = await ctx.host.openPairingWindow({ ttlSeconds: 180 });
+        const t0 = Date.now();
+        const pairRes = await harnessHttp.sendCommand("pair", { qr: encodePairingQrText(win.payload) });
+        if (!pairRes.ok) throw new Error(`S3 pair failed: ${JSON.stringify(pairRes)}`);
+        await waitForCondition(
+          "S3 EasySym Δ=+2 activePath === 'p2p'",
+          () => {
+            const d = ctx.host.devices.find((x) => !x.revoked);
+            return d && ctx.host.activePathOf(d.deviceId) === "p2p" ? d : null;
+          },
+          25_000,
+        );
+        const punchMs = Date.now() - t0;
+        const fix3 = fixtures.get(3);
+        const dl = await harnessHttp.sendCommand("download", {
+          remotePath: fix3.path,
+          displayName: "s3-easysym-plus2-3mib.bin",
+        });
+        assertVerifiedDownload(dl, fix3, "S3");
+        if (dl.finalActivePath !== "p2p") {
+          throw new Error(`S3 expected finalActivePath === 'p2p', got ${dl.finalActivePath}`);
+        }
+        screenshots.s3EasySymPlus2 = takeSimulatorScreenshot(udid, "s3-easysym-plus2-3mib-p2p.png");
+        console.log(`[p2p-ios-sim] S3 PASSED: punch=${punchMs}ms, 3MiB=${dl.elapsedMs}ms (${dl.mibPerSec} MiB/s)`);
+        scenarioResults.push({
+          id: "S3",
+          topology: "Easy-Symmetric NAT4 (Δ=+2, 50ms RTT, 14ms jitter, 3% loss)",
+          punchMs,
+          fileSizeMiB: 3,
+          downloadMs: dl.elapsedMs,
+          throughputMiBs: dl.mibPerSec,
+          finalPath: dl.finalActivePath,
+          observedPaths: dl.observedPaths,
+          sha256Verified: true,
+          natStats: ctx.nat.stats,
+        });
+      } finally {
+        await ctx.cleanup();
+      }
+    }
+
+    // =========================================================================
+    // S4: Negative-Step Easy-Symmetric NAT4 (Δ=-3) + Out-of-Order STUN RTT (+45ms) + Non-3478 STUN + 2 MiB
+    // =========================================================================
+    {
+      console.log("\n[p2p-ios-sim] === S4: Negative-Step Easy-Symmetric NAT4 (Δ=-3) + Out-of-Order STUN (+45ms) + 2 MiB ===");
+      stun.setOutOfOrderDelay({ portADelayMs: 45, portBDelayMs: 0 });
+      const prevCustomA = stun.stats.customPortARequests;
+      const prevCustomB = stun.stats.customPortBRequests;
+      const ctx = await createScenarioHost({
+        id: "S4",
+        hostName: "S4 EasySym Delta-3 Non3478",
+        cred: "s4-cred",
+        stunServers: stun.nonStandardStunList,
+        natConfig: {
+          mode: "easy_sym",
+          portDelta: -3,
+          oneWayDelayMs: 15,
+          jitterMs: 6,
+          lossRate: 0.02,
+          seed: 0x4444_0004,
+        },
+      });
+      try {
+        const win = await ctx.host.openPairingWindow({ ttlSeconds: 180 });
+        const t0 = Date.now();
+        const pairRes = await harnessHttp.sendCommand("pair", { qr: encodePairingQrText(win.payload) });
+        if (!pairRes.ok) throw new Error(`S4 pair failed: ${JSON.stringify(pairRes)}`);
+        await waitForCondition(
+          "S4 EasySym Δ=-3 activePath === 'p2p'",
+          () => {
+            const d = ctx.host.devices.find((x) => !x.revoked);
+            return d && ctx.host.activePathOf(d.deviceId) === "p2p" ? d : null;
+          },
+          25_000,
+        );
+        const punchMs = Date.now() - t0;
+        if (
+          stun.stats.customPortARequests <= prevCustomA ||
+          stun.stats.customPortBRequests <= prevCustomB
+        ) {
+          throw new Error("S4 expected non-3478 dual-port STUN responder to receive requests on both ports");
+        }
+        const fix2 = fixtures.get(2);
+        const dl = await harnessHttp.sendCommand("download", {
+          remotePath: fix2.path,
+          displayName: "s4-easysym-minus3-2mib.bin",
+        });
+        assertVerifiedDownload(dl, fix2, "S4");
+        if (dl.finalActivePath !== "p2p") {
+          throw new Error(`S4 expected finalActivePath === 'p2p', got ${dl.finalActivePath}`);
+        }
+        console.log(`[p2p-ios-sim] S4 PASSED: punch=${punchMs}ms, 2MiB=${dl.elapsedMs}ms (${dl.mibPerSec} MiB/s)`);
+        scenarioResults.push({
+          id: "S4",
+          topology: "Negative-Step Easy-Symmetric NAT4 (Δ=-3, +45ms out-of-order STUN, non-3478 STUN, 30ms RTT, 2% loss)",
+          punchMs,
+          fileSizeMiB: 2,
+          downloadMs: dl.elapsedMs,
+          throughputMiBs: dl.mibPerSec,
+          finalPath: dl.finalActivePath,
+          observedPaths: dl.observedPaths,
+          sha256Verified: true,
+          natStats: ctx.nat.stats,
+        });
+      } finally {
+        stun.setOutOfOrderDelay({ portADelayMs: 0, portBDelayMs: 0 });
+        await ctx.cleanup();
+      }
+    }
+
+    // =========================================================================
+    // S5: Harsh Weak Wireless Edge (15% random UDP loss + 35ms heavy jitter) + 2 MiB
+    // =========================================================================
+    {
+      console.log("\n[p2p-ios-sim] === S5: Harsh Weak Wireless Edge (15% UDP loss + 35ms jitter) + 2 MiB Download ===");
+      const ctx = await createScenarioHost({
+        id: "S5",
+        hostName: "S5 Harsh 15pct Loss",
+        cred: "s5-cred",
+        natConfig: {
+          mode: "cone",
+          oneWayDelayMs: 12,
+          jitterMs: 35,
+          lossRate: 0.15,
+          seed: 0x5555_0005,
+        },
+      });
+      try {
+        const win = await ctx.host.openPairingWindow({ ttlSeconds: 180 });
+        const t0 = Date.now();
+        const pairRes = await harnessHttp.sendCommand("pair", { qr: encodePairingQrText(win.payload) });
+        if (!pairRes.ok) throw new Error(`S5 pair failed: ${JSON.stringify(pairRes)}`);
+        await waitForCondition(
+          "S5 15% loss activePath === 'p2p'",
+          () => {
+            const d = ctx.host.devices.find((x) => !x.revoked);
+            return d && ctx.host.activePathOf(d.deviceId) === "p2p" ? d : null;
+          },
+          25_000,
+        );
+        const punchMs = Date.now() - t0;
+        const fix2 = fixtures.get(2);
+        const dl = await harnessHttp.sendCommand(
+          "download",
+          {
+            remotePath: fix2.path,
+            displayName: "s5-harsh-loss-2mib.bin",
+            timeoutMs: 90_000,
+          },
+          110_000,
+        );
+        assertVerifiedDownload(dl, fix2, "S5");
+        if (ctx.nat.stats.droppedBySimulatedLoss < 30) {
+          throw new Error(`S5 expected heavy packet drops, got ${ctx.nat.stats.droppedBySimulatedLoss}`);
+        }
+        console.log(
+          `[p2p-ios-sim] S5 PASSED: punch=${punchMs}ms, 2MiB=${dl.elapsedMs}ms (${dl.mibPerSec} MiB/s), dropped=${ctx.nat.stats.droppedBySimulatedLoss}, path=${dl.finalActivePath}`,
+        );
+        scenarioResults.push({
+          id: "S5",
+          topology: "Harsh Weak Wireless Edge (15% random UDP loss + 35ms heavy jitter)",
+          punchMs,
+          fileSizeMiB: 2,
+          downloadMs: dl.elapsedMs,
+          throughputMiBs: dl.mibPerSec,
+          finalPath: dl.finalActivePath,
+          observedPaths: dl.observedPaths,
+          sha256Verified: true,
+          natStats: ctx.nat.stats,
+        });
+      } finally {
+        await ctx.cleanup();
+      }
+    }
+
+    // =========================================================================
+    // S6: Mid-Download Wi-Fi -> 5G NAT Port Rebinding / Roaming + 4 MiB Download
+    // =========================================================================
+    {
+      console.log("\n[p2p-ios-sim] === S6: Mid-Download Wi-Fi -> 5G NAT Port Rebinding + 4 MiB Seamless P2P Download ===");
+      const ctx = await createScenarioHost({
+        id: "S6",
+        hostName: "S6 Mid-Download Roaming",
+        cred: "s6-cred",
+        natConfig: {
+          mode: "cone",
+          oneWayDelayMs: 12,
+          jitterMs: 4,
+          lossRate: 0.01,
+          seed: 0x6666_0006,
+        },
+      });
+      try {
+        const win = await ctx.host.openPairingWindow({ ttlSeconds: 180 });
+        const t0 = Date.now();
+        const pairRes = await harnessHttp.sendCommand("pair", { qr: encodePairingQrText(win.payload) });
+        if (!pairRes.ok) throw new Error(`S6 pair failed: ${JSON.stringify(pairRes)}`);
+        const dev = await waitForCondition(
+          "S6 activePath === 'p2p'",
+          () => {
+            const d = ctx.host.devices.find((x) => !x.revoked);
+            return d && ctx.host.activePathOf(d.deviceId) === "p2p" ? d : null;
+          },
+          20_000,
+        );
+        const punchMs = Date.now() - t0;
+        const baselineKcp = ctx.nat.stats.kcpPacketsObserved;
+        const fix4 = fixtures.get(4);
+        const dlPromise = harnessHttp.sendCommand("download", {
+          remotePath: fix4.path,
+          displayName: "s6-roaming-4mib.bin",
+          timeoutMs: 60_000,
+        });
+
+        await waitForCondition(
+          "S6 >= 100 KCP packets in flight before NAT port rebind",
+          () => ctx.nat.stats.kcpPacketsObserved - baselineKcp >= 100,
+          15_000,
+          15,
+        );
+        const rebindInfo = await ctx.nat.rebindWanPort();
+        console.log(`[p2p-ios-sim] S6 triggered live NAT WAN port rebind mid-download: ${rebindInfo.oldPort} -> ${rebindInfo.newPort}`);
+
+        const dl = await dlPromise;
+        assertVerifiedDownload(dl, fix4, "S6");
+        if (ctx.host.activePathOf(dev.deviceId) !== "p2p" || dl.finalActivePath !== "p2p") {
+          throw new Error(
+            `S6 expected P2P session to survive mid-download NAT port rebind without falling back; hostPath=${ctx.host.activePathOf(dev.deviceId)} appPath=${dl.finalActivePath}`,
+          );
+        }
+        console.log(
+          `[p2p-ios-sim] S6 PASSED: NAT rebound ${rebindInfo.oldPort}->${rebindInfo.newPort}, 4MiB=${dl.elapsedMs}ms (${dl.mibPerSec} MiB/s) on uninterrupted p2p!`,
+        );
+        scenarioResults.push({
+          id: "S6",
+          topology: "Mid-Download Wi-Fi -> 5G NAT Port Rebinding (20ms RTT, 1% loss)",
+          punchMs,
+          rebindInfo,
+          fileSizeMiB: 4,
+          downloadMs: dl.elapsedMs,
+          throughputMiBs: dl.mibPerSec,
+          finalPath: dl.finalActivePath,
+          observedPaths: dl.observedPaths,
+          sha256Verified: true,
+          natStats: ctx.nat.stats,
+        });
+      } finally {
+        await ctx.cleanup();
+      }
+    }
+
+    // =========================================================================
+    // S7: VPN / PPPoE / TUN >600B Large-Packet MTU Blackhole -> Active Stall Failover & 2 MiB Relay Continuity
+    // =========================================================================
+    {
+      console.log("\n[p2p-ios-sim] === S7: VPN/TUN >600B MTU Blackhole -> ~2.4s Stall Failover & Seamless 2 MiB Relay Download ===");
+      const ctx = await createScenarioHost({
+        id: "S7",
+        hostName: "S7 TUN MTU Blackhole",
+        cred: "s7-cred",
+        natConfig: {
+          mode: "cone",
+          oneWayDelayMs: 8,
+          jitterMs: 2,
+          lossRate: 0,
+          seed: 0x7777_0007,
+        },
+      });
+      try {
+        const win = await ctx.host.openPairingWindow({ ttlSeconds: 180 });
+        const t0 = Date.now();
+        const pairRes = await harnessHttp.sendCommand("pair", { qr: encodePairingQrText(win.payload) });
+        if (!pairRes.ok) throw new Error(`S7 pair failed: ${JSON.stringify(pairRes)}`);
+        const dev = await waitForCondition(
+          "S7 initial activePath === 'p2p'",
+          () => {
+            const d = ctx.host.devices.find((x) => !x.revoked);
+            return d && ctx.host.activePathOf(d.deviceId) === "p2p" ? d : null;
+          },
+          20_000,
+        );
+        const punchMs = Date.now() - t0;
+
+        // Enable 600B MTU blackhole AFTER P2P is established: <= 600B PING/ACK/read pass, 1200B KCP data segments drop!
+        ctx.nat.setMaxDatagramBytes(600);
+        const fix2 = fixtures.get(2);
+        const tBlackholeStart = Date.now();
+        const dlPromise = harnessHttp.sendCommand("download", {
+          remotePath: fix2.path,
+          displayName: "s7-mtu-blackhole-2mib.bin",
+          timeoutMs: 60_000,
+        });
+
+        await waitForCondition(
+          "S7 active stall detector downgrades Host path from 'p2p' to 'relay'",
+          () => ctx.nat.stats.droppedByMtuBlackhole > 0 && ctx.host.activePathOf(dev.deviceId) === "relay",
+          12_000,
+          60,
+        );
+        const stallFailoverMs = Date.now() - tBlackholeStart;
+        console.log(
+          `[p2p-ios-sim] S7 active KCP stall detected & downgraded p2p -> relay in ${stallFailoverMs}ms (droppedByMtuBlackhole=${ctx.nat.stats.droppedByMtuBlackhole})`,
+        );
+
+        const dl = await dlPromise;
+        assertVerifiedDownload(dl, fix2, "S7");
+        if (dl.finalActivePath !== "relay") {
+          throw new Error(`S7 expected download to finish on 'relay' after blackhole failover, got ${dl.finalActivePath}`);
+        }
+        screenshots.s7MtuBlackholeFailover = takeSimulatorScreenshot(udid, "s7-mtu-blackhole-relay-failover.png");
+        console.log(
+          `[p2p-ios-sim] S7 PASSED: stallFailover=${stallFailoverMs}ms, seamless 2MiB completed on relay in ${dl.elapsedMs}ms (paths=${JSON.stringify(dl.observedPaths)})`,
+        );
+        scenarioResults.push({
+          id: "S7",
+          topology: "VPN/PPPoE/TUN >600B MTU Blackhole -> Active Stall Failover to Relay",
+          punchMs,
+          stallFailoverMs,
+          fileSizeMiB: 2,
+          downloadMs: dl.elapsedMs,
+          throughputMiBs: dl.mibPerSec,
+          finalPath: dl.finalActivePath,
+          observedPaths: dl.observedPaths,
+          sha256Verified: true,
+          natStats: ctx.nat.stats,
+        });
+      } finally {
+        await ctx.cleanup();
+      }
+    }
+
+    // =========================================================================
+    // S8: Unpunchable Double Random Hard-Symmetric CGNAT (NAT4 × NAT4) -> Clean Relay Fallback + 2 MiB
+    // =========================================================================
+    {
+      console.log("\n[p2p-ios-sim] === S8: Unpunchable Double Hard-Symmetric CGNAT (NAT4 x NAT4) -> Clean Relay + 2 MiB ===");
+      const ctx = await createScenarioHost({
+        id: "S8",
+        hostName: "S8 Double HardSym CGNAT",
+        cred: "s8-cred",
+        natConfig: {
+          mode: "hard_sym",
+          oneWayDelayMs: 18,
+          jitterMs: 5,
+          lossRate: 0,
+          seed: 0x8888_0008,
+        },
+      });
+      try {
+        const win = await ctx.host.openPairingWindow({ ttlSeconds: 180 });
+        const pairRes = await harnessHttp.sendCommand("pair", { qr: encodePairingQrText(win.payload) });
+        if (!pairRes.ok) throw new Error(`S8 pair failed: ${JSON.stringify(pairRes)}`);
+        const dev = await waitForCondition(
+          "S8 device paired on relay",
+          () => ctx.host.devices.find((x) => !x.revoked) ?? null,
+          10_000,
+        );
+
+        // Wait through the 6s P2P handshake window to prove punch attempts occurred and timed out cleanly on relay
+        await waitForCondition(
+          "S8 real UDP punch probes blocked by Double Hard-Symmetric CGNAT APDF",
+          () => ctx.nat.stats.droppedByApdfFirewall > 0 && ctx.nat.stats.droppedByPeerCgnatApdf > 0,
+          10_000,
+          100,
+        );
+        await delay(6_500);
+        if (ctx.host.activePathOf(dev.deviceId) !== "relay") {
+          throw new Error(`S8 expected unpunchable CGNAT to remain on 'relay', got ${ctx.host.activePathOf(dev.deviceId)}`);
+        }
+
+        const fix2 = fixtures.get(2);
+        const dl = await harnessHttp.sendCommand("download", {
+          remotePath: fix2.path,
+          displayName: "s8-hardsym-relay-2mib.bin",
+        });
+        assertVerifiedDownload(dl, fix2, "S8");
+        if (dl.finalActivePath !== "relay") {
+          throw new Error(`S8 expected finalActivePath === 'relay', got ${dl.finalActivePath}`);
+        }
+        console.log(
+          `[p2p-ios-sim] S8 PASSED: stayed cleanly on 'relay' (apdfDrops=${ctx.nat.stats.droppedByApdfFirewall}, peerCgnatDrops=${ctx.nat.stats.droppedByPeerCgnatApdf}), 2MiB=${dl.elapsedMs}ms (${dl.mibPerSec} MiB/s)`,
+        );
+        scenarioResults.push({
+          id: "S8",
+          topology: "Unpunchable Double Random Hard-Symmetric CGNAT (NAT4 x NAT4) -> Relay Fallback",
+          punchMs: null,
+          fileSizeMiB: 2,
+          downloadMs: dl.elapsedMs,
+          throughputMiBs: dl.mibPerSec,
+          finalPath: dl.finalActivePath,
+          observedPaths: dl.observedPaths,
+          sha256Verified: true,
+          natStats: ctx.nat.stats,
+        });
+      } finally {
+        await ctx.cleanup();
+      }
+    }
+
+    // =========================================================================
+    // S9: App Lifecycle (0ms Background Sleep & Foreground Re-Punch) + Local LAN Takeover (p2p -> lan) + 4 MiB
+    // =========================================================================
+    {
+      console.log("\n[p2p-ios-sim] === S9: Background Sleep -> Foreground Re-Punch -> Local LAN Priority Takeover + 4 MiB ===");
+      const ctx = await createScenarioHost({
+        id: "S9",
+        hostName: "S9 Lifecycle & LAN Takeover",
+        cred: "s9-cred",
+        enableLan: true,
+        natConfig: {
+          mode: "cone",
+          oneWayDelayMs: 10,
+          jitterMs: 3,
+          lossRate: 0.01,
+          seed: 0x9999_0009,
+        },
+      });
+      try {
+        const win = await ctx.host.openPairingWindow({
+          lan: [{ host: lanIp, port: ctx.lanGate.port }],
+          ttlSeconds: 180,
+        });
+        const t0 = Date.now();
+        const pairRes = await harnessHttp.sendCommand("pair", { qr: encodePairingQrText(win.payload) });
+        if (!pairRes.ok) throw new Error(`S9 pair failed: ${JSON.stringify(pairRes)}`);
+        const dev = await waitForCondition(
+          "S9 initial activePath === 'p2p' while LAN gate is closed",
+          () => {
+            const d = ctx.host.devices.find((x) => !x.revoked);
+            return d && ctx.host.activePathOf(d.deviceId) === "p2p" ? d : null;
+          },
+          20_000,
+        );
+        const punchMs = Date.now() - t0;
+
+        // 9a. SpringBoard backgrounding -> immediate `p2p -> relay` (`reason="background"`)
+        const tBg = Date.now();
+        execFileSync("xcrun", ["simctl", "launch", udid, "com.apple.springboard"], { stdio: "ignore" });
+        await waitForCondition(
+          "S9 background sleep p2p -> relay",
+          () => ctx.host.activePathOf(dev.deviceId) === "relay",
+          10_000,
+          50,
+        );
+        const bgSleepMs = Date.now() - tBg;
+        await delay(350);
+        screenshots.s9BackgroundSleep = takeSimulatorScreenshot(udid, "s9a-springboard-background-sleep.png");
+
+        // 9b. Re-foregrounding -> automatic `relay -> p2p` re-punch
+        const tFg = Date.now();
+        execFileSync("xcrun", ["simctl", "launch", udid, bundleId], { stdio: "ignore" });
+        await waitForCondition(
+          "S9 foreground re-punch relay -> p2p",
+          () => ctx.host.activePathOf(dev.deviceId) === "p2p",
+          20_000,
+          80,
+        );
+        const fgRepunchMs = Date.now() - tFg;
+        await delay(400);
+        screenshots.s9ForegroundRepunch = takeSimulatorScreenshot(udid, "s9b-foreground-repunch-p2p.png");
+
+        // 9c. Enable Local LAN Gate -> automatic `p2p -> lan` priority takeover (`reason="lan_ready"`)
+        const tLan = Date.now();
+        ctx.lanGate.setEnabled(true);
+        await waitForCondition(
+          "S9 local LAN priority takeover p2p -> lan",
+          () => ctx.host.activePathOf(dev.deviceId) === "lan",
+          15_000,
+          80,
+        );
+        const lanTakeoverMs = Date.now() - tLan;
+        await waitForCondition(
+          "S9 app UI observes activePath === 'lan'",
+          async () => {
+            const st = await harnessHttp.sendCommand("status");
+            return st.activePath === "lan";
+          },
+          10_000,
+          150,
+        );
+
+        const fix4 = fixtures.get(4);
+        const dl = await harnessHttp.sendCommand("download", {
+          remotePath: fix4.path,
+          displayName: "s9-lan-takeover-4mib.bin",
+        });
+        assertVerifiedDownload(dl, fix4, "S9");
+        if (dl.finalActivePath !== "lan") {
+          throw new Error(`S9 expected download on 'lan', got ${dl.finalActivePath}`);
+        }
+        screenshots.s9LanTakeover = takeSimulatorScreenshot(udid, "s9c-lan-takeover-4mib.png");
+        console.log(
+          `[p2p-ios-sim] S9 PASSED: bgSleep=${bgSleepMs}ms, fgRepunch=${fgRepunchMs}ms, lanTakeover=${lanTakeoverMs}ms, 4MiB on LAN=${dl.elapsedMs}ms (${dl.mibPerSec} MiB/s)`,
+        );
+        scenarioResults.push({
+          id: "S9",
+          topology: "Lifecycle (0ms Background Sleep & Foreground Re-Punch) + Local LAN Priority Takeover (p2p -> lan)",
+          punchMs,
+          bgSleepMs,
+          fgRepunchMs,
+          lanTakeoverMs,
+          lanGateStats: ctx.lanGate.stats,
+          fileSizeMiB: 4,
+          downloadMs: dl.elapsedMs,
+          throughputMiBs: dl.mibPerSec,
+          finalPath: dl.finalActivePath,
+          observedPaths: dl.observedPaths,
+          sha256Verified: true,
+          natStats: ctx.nat.stats,
+        });
+      } finally {
+        await ctx.cleanup();
+      }
     }
 
     const report = {
       status: "passed",
+      platform: "iOS Simulator (iPhone 17 / iOS 27.0)",
       timestamp: new Date().toISOString(),
       simulatorUdid: udid,
       physicalHostIpv4: lanIp,
-      timingsMs: {
-        initialDualHostPairAndPunchMs: initialPunchElapsedMs,
-        backgroundSleepFallbackMs: bgFallbackMs,
-        foregroundRepunchRecoveryMs: fgRepunchMs,
-      },
-      hostA_ConeNat3Apdf: {
-        hostId: hostA.hostId,
-        deviceId: devA.deviceId,
-        finalPath: hostA.activePathOf(devA.deviceId),
-        natStats: natA.stats,
-      },
-      hostB_EasySymmetricNat4Delta2WeakNet: {
-        hostId: hostB.hostId,
-        deviceId: devB.deviceId,
-        finalPath: hostB.activePathOf(devB.deviceId),
-        natStats: natB.stats,
-      },
-      screenshots: {
-        dualHostP2pEstablished: shotEstablished,
-        springboardBackgroundSleep: shotBackground,
-        foregroundRepunchRecovered: shotRecovered,
-      },
+      stunStats: stun.stats,
+      scenariosPassed: scenarioResults.length,
+      scenarios: scenarioResults,
+      screenshots,
     };
-    const reportPath = join(artifactsDir, "simulator-report.json");
+    const reportPath = join(artifactsDir, "ios-simulator-multi-network-report.json");
     await writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
-    console.log(`[p2p-sim] PASSED! Report written to ${reportPath}`);
+    console.log(`\n[p2p-ios-sim] ALL ${scenarioResults.length}/9 SCENARIOS PASSED! Report: ${reportPath}`);
   } catch (err) {
     try {
-      takeSimulatorScreenshot(udid, "00-failure-state.png");
+      takeSimulatorScreenshot(udid, "00-ios-failure-state.png");
     } catch {
       // ignore
     }
-    console.error("[p2p-sim] DIAGNOSTICS ON FAILURE:");
-    console.error(
-      "  HostA devices:",
-      hostA?.devices.map((d) => ({ id: d.deviceId, path: hostA.activePathOf(d.deviceId), revoked: d.revoked })),
-    );
-    console.error(
-      "  HostB devices:",
-      hostB?.devices.map((d) => ({ id: d.deviceId, path: hostB.activePathOf(d.deviceId), revoked: d.revoked })),
-    );
-    console.error("  NAT A stats:", JSON.stringify(natA.stats));
-    console.error("  NAT B stats:", JSON.stringify(natB.stats));
-    console.error("  Host logs (last 40):", logs.slice(-40).join("\n    "));
+    console.error("[p2p-ios-sim] FAILURE DIAGNOSTICS (last 50 host logs):");
+    console.error(hostLogs.slice(-50).join("\n  "));
     throw err;
   } finally {
     try {
@@ -659,13 +1030,9 @@ async function runInsideSimulatorLease(udid) {
     } catch {
       // ignore
     }
-    await hostA?.stop().catch(() => {});
-    await hostB?.stop().catch(() => {});
-    await relayA.close().catch(() => {});
-    await relayB.close().catch(() => {});
+    await harnessHttp.close().catch(() => {});
+    await relay.close().catch(() => {});
     await stun.close().catch(() => {});
-    natA.close();
-    natB.close();
     await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
   }
 }
@@ -687,7 +1054,7 @@ async function main() {
   }
   const simLeaseDir = join(artifactsDir, "ios-simulator-lease");
   await rm(simLeaseDir, { recursive: true, force: true });
-  console.log(`[p2p-sim] Acquiring exclusive iOS Simulator lease for ${flags.udid}...`);
+  console.log(`[p2p-ios-sim] Acquiring exclusive iOS Simulator lease for ${flags.udid}...`);
   runCmd("python3", [
     simRunner,
     "--device",
@@ -695,7 +1062,7 @@ async function main() {
     "--worktree",
     repoRoot,
     "--task",
-    "p2p-multi-network-sim-regression",
+    "p2p-ios-9-network-regression",
     "--output",
     simLeaseDir,
     "run",
@@ -709,6 +1076,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error("[p2p-sim] FAILED:", err);
-  process.exit(1);
+  console.error("[p2p-ios-sim] FAILED:", err);
+  process.exitCode = 1;
 });

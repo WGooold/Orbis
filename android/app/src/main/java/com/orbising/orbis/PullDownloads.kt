@@ -48,6 +48,14 @@ internal class PullDownloads(
         return true
     }
 
+    fun onPathChanged() {
+        synchronized(lock) {
+            for (scheduler in schedulers.values) {
+                scheduler.onPathChanged()
+            }
+        }
+    }
+
     private fun tick() {
         val completed = synchronized(lock) {
             schedulers.mapNotNull { (transferId, scheduler) ->

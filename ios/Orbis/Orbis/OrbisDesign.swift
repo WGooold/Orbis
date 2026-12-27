@@ -51,6 +51,7 @@ import UIKit
 private struct OrbisAppearanceKey: EnvironmentKey { static let defaultValue = OrbisAppearance.mist.rawValue }
 private struct OrbisColorModeKey: EnvironmentKey { static let defaultValue = "system" }
 private struct OrbisShowToolOutputKey: EnvironmentKey { static let defaultValue = true }
+private struct OrbisCloudStyleKey: EnvironmentKey { static let defaultValue = CloudStyleSettings.defaults }
 private struct OrbisSystemVerticalBarKey: EnvironmentKey { static let defaultValue = false }
 private struct OrbisSystemRootActionsKey: EnvironmentKey { static let defaultValue = false }
 private struct OrbisPersistentDirectoryKey: EnvironmentKey { static let defaultValue = false }
@@ -67,6 +68,10 @@ extension EnvironmentValues {
     var orbisShowToolOutput: Bool {
         get { self[OrbisShowToolOutputKey.self] }
         set { self[OrbisShowToolOutputKey.self] = newValue }
+    }
+    var orbisCloudStyle: CloudStyleSettings {
+        get { self[OrbisCloudStyleKey.self] }
+        set { self[OrbisCloudStyleKey.self] = newValue }
     }
     /// True when the system places root tabs and toolbar items into a shared vertical sidebar.
     var orbisSystemVerticalBar: Bool {
@@ -94,6 +99,7 @@ struct OrbisDisplayPreferences: ViewModifier {
             .environment(\.orbisAppearance, settings.appearance)
             .environment(\.orbisColorMode, settings.colorMode)
             .environment(\.orbisShowToolOutput, settings.showToolOutput)
+            .environment(\.orbisCloudStyle, settings.cloudStyle)
     }
 }
 
@@ -637,6 +643,8 @@ struct NeuButtonStyle: ButtonStyle {
 /// Batch selection is a color change, never a change to the card's depth or layout.
 struct OrbisSelectionButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
+    @Environment(\.orbisReduceMotion) private var reduced
+    @OrbisVisualActive private var active
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var visualStyle
     @Environment(\.orbisSurface) private var parent
@@ -645,11 +653,13 @@ struct OrbisSelectionButtonStyle: ButtonStyle {
     var radius: CGFloat = OrbisRadius.card
     var padding: CGFloat = 0
     var recessed = false
+    var glaze = false
     @State private var touchOrigin: CGPoint?
 
     func makeBody(configuration: Configuration) -> some View {
         let shape = RoundedRectangle(cornerRadius: parent?.innerRadius ?? radius, style: .continuous)
         let accent = OrbisPalette(scheme).accent
+        let localPress = glaze && enabled && !selecting && active && !reduced && touchOrigin != nil
         configuration.label
             .environment(\.orbisGlyphPressed, configuration.isPressed && enabled)
             // Keep the opaque selection material below the label and above the surface.
@@ -658,8 +668,14 @@ struct OrbisSelectionButtonStyle: ButtonStyle {
                 OrbisSelectionFill(selected: selected, origin: touchOrigin,
                                    radius: parent?.innerRadius ?? radius, color: accent)
                     .padding(-padding)
+                if localPress, let origin = touchOrigin {
+                    CloudGlaze(origin: origin, pressed: configuration.isPressed, radius: radius)
+                        .padding(-padding)
+                }
             }
-            .neuSurface(inset: recessed || (!selecting && configuration.isPressed), radius: radius, intensity: enabled ? 0.65 : 0, padding: padding, press: configuration.isPressed)
+            .neuSurface(inset: recessed || (!selecting && configuration.isPressed), radius: radius,
+                        intensity: enabled ? (localPress && configuration.isPressed ? 0.38 : 0.65) : 0,
+                        padding: padding, press: configuration.isPressed)
             .background(OrbisTouchOrigin { touchOrigin = $0 })
             .contentShape(shape)
             .overlay { if !enabled { shape.strokeBorder(OrbisPalette(scheme).outline, lineWidth: 1) } }
@@ -674,8 +690,10 @@ struct OrbisSelectionIndicator: View {
     @Environment(\.orbisReduceMotion) private var reduced
     let selected: Bool
     let selecting: Bool
+    var distance: Int = 0
 
     var body: some View {
+        let wait = selecting ? Double(min(4, distance) * CloudFeedback.selectionStepMs) / 1000 : 0
         let p = OrbisPalette(scheme)
         Circle().fill(selected ? p.accent : .clear)
             .overlay {
@@ -689,7 +707,7 @@ struct OrbisSelectionIndicator: View {
             .frame(width: 24, height: 24)
             .opacity(selecting ? 1 : 0)
             .animation(reduced || !visualActive ? nil : InteractionMotion.state, value: selected)
-            .animation(reduced || !visualActive ? nil : InteractionMotion.state, value: selecting)
+            .animation(reduced || !visualActive ? nil : InteractionMotion.state.delay(wait), value: selecting)
             .allowsHitTesting(false).accessibilityHidden(true)
     }
 }
@@ -864,7 +882,7 @@ struct OrbisCheckbox: View {
     }
 }
 
-/// Neutral material track and rounded square thumb: accent belongs to the ink.
+/// The label and track keep a single toggle action and a single hit target.
 struct NeuToggleStyle: ToggleStyle {
     @OrbisVisualActive private var visualActive
     @Environment(\.colorScheme) private var scheme
@@ -877,9 +895,10 @@ struct NeuToggleStyle: ToggleStyle {
         return Button { configuration.isOn.toggle() } label: {
             HStack(spacing: 12) {
                 configuration.label.frame(maxWidth: .infinity, alignment: .leading)
-                neuSwitchTrack(on: on, enabled: enabled, palette: p, animate: !reduced && visualActive)
+                LatchTrack(travel: on ? 1 : 0, enabled: enabled, palette: p)
+                    .animation(!reduced && visualActive ? .timingCurve(0.33, 1, 0.68, 1, duration: 0.26) : nil, value: on)
             }.frame(minHeight: 48).contentShape(Rectangle())
-        }.buttonStyle(.plain)
+        }.buttonStyle(LatchPressStyle())
             .accessibilityAddTraits(.isToggle).accessibilityValue(on ? L10n.tr("开") : L10n.tr("关"))
     }
 }
@@ -896,50 +915,62 @@ struct NeuCompactToggleStyle: ToggleStyle {
         let p = OrbisPalette(scheme)
         let on = configuration.isOn
         return Button { configuration.isOn.toggle() } label: {
-            neuSwitchTrack(on: on, enabled: enabled, palette: p, animate: !reduced && visualActive)
+            LatchTrack(travel: on ? 1 : 0, enabled: enabled, palette: p)
+                    .animation(!reduced && visualActive ? .timingCurve(0.33, 1, 0.68, 1, duration: 0.26) : nil, value: on)
                 .frame(minWidth: 60, minHeight: 48)
                 .contentShape(Rectangle())
-        }.buttonStyle(.plain)
+        }.buttonStyle(LatchPressStyle())
             .accessibilityLabel(label)
             .accessibilityAddTraits(.isToggle)
             .accessibilityValue(on ? L10n.tr("开") : L10n.tr("关"))
     }
 }
 
-/// Unified mechanical latch pill switch (ADR-0109, matching Host AgentLatch.qml):
-/// 60x30 inset capsule track, 20pt right target socket ring, 24pt circular knob (22pt face + directional relief + 6pt dot).
-private func neuSwitchTrack(on: Bool, enabled: Bool, palette p: OrbisPalette, animate: Bool) -> some View {
-    ZStack(alignment: on ? .trailing : .leading) {
-        Color.clear
-        HStack {
-            Spacer(minLength: 0)
-            Circle()
-                .strokeBorder(enabled && on ? p.accent : p.outline, lineWidth: enabled && on ? 1.5 : 1)
-                .frame(width: 20, height: 20)
-                .padding(.trailing, 5)
-        }
-        ZStack {
-            Circle()
-                .fill(p.light.opacity(enabled ? 0.9 : 0.5))
-                .frame(width: 22, height: 22)
-                .offset(x: -2, y: -2)
-            Circle()
-                .fill(p.shadow.opacity(enabled ? 0.78 : 0.42))
-                .frame(width: 22, height: 22)
-                .offset(x: 2, y: 2)
-            Circle()
-                .fill(p.base)
-                .overlay { Circle().strokeBorder(p.outline, lineWidth: 1) }
-                .overlay { Circle().fill(enabled && on ? p.accent : p.faint).frame(width: 6, height: 6) }
-                .frame(width: 22, height: 22)
-        }
-        .frame(width: 24, height: 24)
-        .padding(.horizontal, 3)
+private struct LatchPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.environment(\.orbisGlyphPressed, configuration.isPressed)
     }
-    .frame(width: 60, height: 30)
-    .neuSurface(inset: true, radius: 15, intensity: enabled ? 0.4 : 0, concentric: false)
-    .overlay { if !enabled { Capsule().strokeBorder(p.outline, lineWidth: 1) } }
-    .animation(animate ? .timingCurve(0.33, 1, 0.68, 1, duration: 0.26) : nil, value: on)
+}
+
+/// ADR-0109/PW08. Reflect the finger, then let the relief settle at x=3 or x=33.
+private struct LatchTrack: View, Animatable {
+    var travel: CGFloat
+    let enabled: Bool
+    let palette: OrbisPalette
+    @Environment(\.orbisGlyphPressed) private var pressed
+    var animatableData: CGFloat {
+        get { travel }
+        set { travel = newValue }
+    }
+
+    var body: some View {
+        let t = min(1, max(0, travel))
+        let ink = enabled ? cloudEase(t) : 0
+        let relief = (pressed && enabled ? -1.0 : 1.0) * (2 + 1.6 * t * (1 - t))
+        let p = palette
+        ZStack(alignment: .leading) {
+            Circle().strokeBorder(p.outline, lineWidth: 1)
+                .overlay { Circle().strokeBorder(p.accent, lineWidth: 1.5).opacity(ink) }
+                .frame(width: 20, height: 20).offset(x: 35)
+            ZStack {
+                Circle().fill(p.light.opacity(enabled ? 0.9 : 0.5))
+                    .frame(width: 22, height: 22).offset(x: -relief, y: -relief)
+                Circle().fill(p.shadow.opacity(enabled ? 0.78 : 0.42))
+                    .frame(width: 22, height: 22).offset(x: relief, y: relief)
+                Circle().fill(p.base)
+                    .overlay { Circle().strokeBorder(p.outline, lineWidth: 1) }
+                    .overlay {
+                        Circle().fill(p.faint).overlay { Circle().fill(p.accent).opacity(ink) }
+                            .frame(width: 6, height: 6)
+                    }
+                    .frame(width: 22, height: 22)
+            }
+            .frame(width: 24, height: 24).offset(x: 3 + 30 * t)
+        }
+        .frame(width: 60, height: 30, alignment: .leading)
+        .neuSurface(inset: true, radius: 15, intensity: enabled ? 0.4 : 0, concentric: false)
+        .overlay { if !enabled { Capsule().strokeBorder(p.outline, lineWidth: 1) } }
+    }
 }
 
 /// Copy action whose glyph animates into success and restores after 2.5 seconds.
@@ -1178,6 +1209,7 @@ private final class OrbisSheetDetentObserver: ObservableObject {
 }
 
 private struct OrbisSheetRootView: View {
+    @Environment(\.orbisReduceMotion) private var reduced
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var visualStyle
     @Environment(\.orbisColorMode) private var colorMode
@@ -1200,8 +1232,9 @@ private struct OrbisSheetRootView: View {
     var body: some View {
         let palette = OrbisPalette(scheme)
         VStack(spacing: 0) {
-            Capsule().fill(.clear).frame(width: 36, height: 6)
+            Capsule().fill(.clear).frame(width: detentObserver.selectedDetent == .medium ? 44 : 36, height: 6)
                 .neuSurface(inset: true, radius: 3, intensity: 0.4, concentric: false)
+                .animation(reduced ? nil : InteractionMotion.state, value: detentObserver.selectedDetent)
                 .frame(maxWidth: .infinity).frame(height: 24)
                 .padding(.top, 4)
                 .accessibilityHidden(true)
@@ -2560,61 +2593,212 @@ private struct OrbisFrostedFloaterModifier: ViewModifier {
     }
 }
 
+private final class VoiceCloudBox {
+    var envelope = VoiceCloudEnvelope()
+    var lastTick: TimeInterval?
+
+    func advance(now: TimeInterval, target: Double, speed: Double) -> VoiceCloudEnvelope {
+        let dt = lastTick.map { now - $0 } ?? (1.0 / 30.0)
+        lastTick = now
+        envelope.step(target: target, dt: dt, speed: speed)
+        return envelope
+    }
+
+    func reset() {
+        lastTick = nil
+        envelope.reset()
+    }
+}
+
+private struct OrbisBottomGlazeCanvas: View {
+    let radius: CGFloat
+    let tint: Color
+    let palette: CloudPalette
+    let dark: Bool
+    let progress: Double
+    let glazeOpacity: Double
+    let bottomTintOpacity: Double
+
+    var body: some View {
+        Canvas(rendersAsynchronously: true) { context, size in
+            guard size.width > 4, size.height > 4 else { return }
+            let bounds = CGRect(origin: .zero, size: size)
+            let outerPath = RoundedRectangle(cornerRadius: radius, style: .continuous).path(in: bounds)
+            context.clip(to: outerPath)
+
+            // Soft bottom-biased inner tint along the lower bevel (top shadowed rim stays clean).
+            if bottomTintOpacity > 0.002 {
+                let tintHeight = min(size.height * 0.55, max(16, radius * 0.95))
+                let tintRect = CGRect(x: 0, y: size.height - tintHeight, width: size.width, height: tintHeight)
+                context.fill(
+                    Path(tintRect),
+                    with: .linearGradient(
+                        Gradient(colors: [.clear, tint.opacity(bottomTintOpacity)]),
+                        startPoint: CGPoint(x: 0, y: tintRect.minY),
+                        endPoint: CGPoint(x: 0, y: tintRect.maxY)
+                    )
+                )
+            }
+
+            // Bottom-lip grazing highlight gliding left-to-right inside the inner rim mask.
+            if glazeOpacity > 0.002 {
+                let lineWidth: CGFloat = 1.4
+                let insetRect = bounds.insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
+                let rimPath = RoundedRectangle(cornerRadius: max(0, radius - lineWidth / 2), style: .continuous).path(in: insetRect)
+                let cx = (-0.30 + 1.60 * CGFloat(progress)) * size.width
+                let rx = max(48, size.width * 0.34)
+                let ry = max(14, min(size.height * 0.62, radius * 1.15 + 6))
+                let peak = dark
+                    ? CloudCards.color(.glint, palette: palette, dark: true).opacity(0.76)
+                    : Color.white.opacity(0.88)
+                let gradient = Gradient(stops: [
+                    .init(color: peak, location: 0.0),
+                    .init(color: tint.opacity(dark ? 0.52 : 0.46), location: 0.42),
+                    .init(color: tint.opacity(dark ? 0.16 : 0.14), location: 0.75),
+                    .init(color: .clear, location: 1.0),
+                ])
+                var rimCtx = context
+                rimCtx.opacity *= glazeOpacity
+                rimCtx.clip(to: rimPath.strokedPath(StrokeStyle(lineWidth: lineWidth)))
+                rimCtx.translateBy(x: cx, y: size.height)
+                rimCtx.scaleBy(x: 1, y: ry / rx)
+                let ellipse = Path(ellipseIn: CGRect(x: -rx, y: -rx, width: rx * 2, height: rx * 2))
+                rimCtx.fill(
+                    ellipse,
+                    with: .radialGradient(gradient, center: .zero, startRadius: 0, endRadius: rx)
+                )
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
 private struct OrbisAgentAuraWellModifier: ViewModifier {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.orbisAccent) private var pageAccent
     @Environment(\.orbisReduceMotion) private var reduced
+    @Environment(\.orbisCloudStyle) private var cloudStyle
     @OrbisVisualActive private var visualActive
     let active: Bool
     let tint: Color?
     let voiceLevel: CGFloat
+    let voice: Bool
+    let focused: Bool
     let radius: CGFloat
     @State private var started = Date()
+    @State private var voiceBox = VoiceCloudBox()
 
     func body(content: Content) -> some View {
         let resolvedTint = tint ?? pageAccent ?? OrbisPalette(scheme).accent
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        let seepageAlpha = active ? VitalityGeometry.voiceAuraOpacity(level: voiceLevel, reducedMotion: reduced) : 0
-        let animateRing = active && visualActive && !reduced
+        let dark = scheme == .dark
+        let motionAllowed = !reduced && cloudStyle.animated
+        let animate = active && visualActive && scenePhase == .active && motionAllowed && contrast != .increased
+        let handoff = visualActive && motionAllowed ? Animation.easeOut(duration: Double(CloudFeedback.handoffMs) / 1000) : nil
+        let wakeSignal: Bool? = (!active && !voice && motionAllowed && contrast != .increased) ? focused : nil
+        let riverGain = min(1.35, cloudStyle.foregroundOpacity / 0.62)
         content
             .overlay {
-                if active {
-                    shape
-                        .strokeBorder(resolvedTint.opacity(seepageAlpha), lineWidth: 2.2)
-                        .blur(radius: 2.4)
-                        .clipShape(shape)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-            }
-            .overlay {
-                if animateRing {
-                    TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !animateRing)) { context in
-                        let elapsed = context.date.timeIntervalSince(started)
-                        let deg = VitalityGeometry.organicAuraDegrees(elapsed: elapsed)
-                        let breathe = 0.58 + 0.34 * (0.5 + 0.5 * sin(elapsed * .pi * 2.0 / VitalityGeometry.auraCycleDuration))
-                        shape.strokeBorder(
-                            AngularGradient(
-                                stops: [
-                                    .init(color: .clear, location: 0.0),
-                                    .init(color: resolvedTint.opacity(0.66), location: 0.16),
-                                    .init(color: OrbisPalette(scheme).light.opacity(0.75), location: 0.24),
-                                    .init(color: resolvedTint.opacity(0.32), location: 0.38),
-                                    .init(color: .clear, location: 0.62),
-                                    .init(color: .clear, location: 1.0),
-                                ],
-                                center: .center,
-                                angle: .degrees(deg)
-                            ),
-                            lineWidth: 1.4
-                        )
-                        .opacity(breathe)
+                // Keep handoff animation scoped to the decorative overlay so inner composer/tool content never animates.
+                ZStack {
+                    if active {
+                        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !animate)) { context in
+                            let now = context.date.timeIntervalSinceReferenceDate
+                            let elapsed = animate ? max(0, context.date.timeIntervalSince(started)) * cloudStyle.speed : 0
+                            let voiceState = (voice && animate) ? voiceBox.advance(now: now, target: Double(voiceLevel), speed: cloudStyle.speed) : nil
+                            let glazeU: Double = {
+                                guard animate else { return 0.5 }
+                                if let voiceState { return voiceState.glazeTravel }
+                                let raw = (elapsed / Double(CloudArtwork.glazeDuration)).truncatingRemainder(dividingBy: 1)
+                                return PorcelainMotion.glazeProgress(raw < 0 ? raw + 1 : raw)
+                            }()
+                            let glazeOpacity: Double = {
+                                guard animate else { return 0.42 }
+                                if let voiceState {
+                                    return PorcelainMotion.glazeFade(voiceState.glazeTravel) * (0.22 + 0.62 * voiceState.energy)
+                                }
+                                let raw = (elapsed / Double(CloudArtwork.glazeDuration)).truncatingRemainder(dividingBy: 1)
+                                return PorcelainMotion.glazeFade(raw < 0 ? raw + 1 : raw) * 0.82
+                            }()
+                            let bottomTint: Double = {
+                                if let voiceState {
+                                    return 0.10 + 0.16 * voiceState.energy
+                                }
+                                let base = VitalityGeometry.voiceAuraOpacity(level: voiceLevel, reducedMotion: !motionAllowed)
+                                if !animate { return base * 0.85 }
+                                let breathe = 0.68 + 0.32 * (0.5 + 0.5 * sin(elapsed * .pi * 2.0 / 4.2))
+                                return base * breathe
+                            }()
+                            ZStack {
+                                if contrast != .increased, cloudStyle.showsForeground {
+                                    if let voiceState {
+                                        OrbisCloudRiverCanvas(
+                                            time: 0,
+                                            dark: dark,
+                                            palette: cloudStyle.ink,
+                                            finish: cloudStyle.finish,
+                                            moving: true,
+                                            voiceDrift: voiceState.drift,
+                                            voiceRipplePhase: voiceState.ripplePhase,
+                                            voiceAmplitude: voiceState.rippleAmplitude,
+                                            voiceEnergy: voiceState.energy
+                                        )
+                                        .clipShape(shape)
+                                        .opacity((0.55 + 0.45 * voiceState.energy) * riverGain)
+                                    } else {
+                                        OrbisCloudRiverCanvas(
+                                            time: animate ? now * cloudStyle.speed : 0,
+                                            dark: dark,
+                                            palette: cloudStyle.ink,
+                                            finish: cloudStyle.finish,
+                                            moving: animate
+                                        )
+                                        .clipShape(shape)
+                                        .opacity((voice ? (0.42 + 0.58 * min(1, max(0, Double(voiceLevel)))) : 1) * riverGain)
+                                    }
+                                }
+                                OrbisBottomGlazeCanvas(
+                                    radius: radius,
+                                    tint: resolvedTint,
+                                    palette: cloudStyle.ink,
+                                    dark: dark,
+                                    progress: glazeU,
+                                    glazeOpacity: glazeOpacity,
+                                    bottomTintOpacity: bottomTint
+                                )
+                            }
+                        }
+                        .transition(.opacity)
+                    } else if wakeSignal != nil {
+                        CloudBeat(signal: wakeSignal, duration: CloudArtwork.glazeWakeMs, minimumInterval: 1.0 / 30) { phase, _ in
+                            if phase < 1 {
+                                OrbisBottomGlazeCanvas(
+                                    radius: radius,
+                                    tint: resolvedTint,
+                                    palette: cloudStyle.ink,
+                                    dark: dark,
+                                    progress: PorcelainMotion.glazeProgress(phase),
+                                    glazeOpacity: PorcelainMotion.glazeFade(phase) * 0.74,
+                                    bottomTintOpacity: 0
+                                )
+                            }
+                        }
                     }
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
                 }
+                .animation(handoff, value: active)
+                .onChange(of: active) { _, isActive in
+                    if isActive {
+                        started = Date()
+                    } else {
+                        voiceBox.reset()
+                    }
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
-            .animation(visualActive && !reduced ? InteractionMotion.state : nil, value: active)
     }
 }
 
@@ -2628,11 +2812,11 @@ private struct OrbisMicroStaggerModifier: ViewModifier {
         let skip = reduced || !visualActive
         content
             .opacity(skip || appeared ? 1 : 0)
-            .offset(y: skip || appeared ? 0 : 6)
+            .offset(y: skip || appeared ? 0 : 3)
             .onAppear {
                 guard !skip, !appeared else { appeared = true; return }
                 let delay = VitalityGeometry.staggerDelay(index: index, reducedMotion: reduced)
-                withAnimation(InteractionMotion.springKeycap.delay(delay)) {
+                withAnimation(InteractionMotion.state.delay(delay)) {
                     appeared = true
                 }
             }
@@ -2648,8 +2832,8 @@ extension View {
         modifier(OrbisFrostedFloaterModifier(radius: radius, padding: padding))
     }
 
-    func orbisAgentAuraWell(active: Bool, tint: Color? = nil, voiceLevel: CGFloat = 0, radius: CGFloat = OrbisRadius.control) -> some View {
-        modifier(OrbisAgentAuraWellModifier(active: active, tint: tint, voiceLevel: voiceLevel, radius: radius))
+    func orbisAgentAuraWell(active: Bool, tint: Color? = nil, voice: Bool = false, voiceLevel: CGFloat = 0, focused: Bool = false, radius: CGFloat = OrbisRadius.control) -> some View {
+        modifier(OrbisAgentAuraWellModifier(active: active, tint: tint, voiceLevel: voiceLevel, voice: voice, focused: focused, radius: radius))
     }
 
     func orbisMicroStagger(index: Int) -> some View {
@@ -2753,7 +2937,7 @@ final class DownloadFlight: ObservableObject {
 
     private func popTarget(generation: Int) {
         guard work.permits(generation) else { return }
-        withAnimation(.easeOut(duration: 0.09)) { pop = 1.12 }
+        withAnimation(.easeOut(duration: 0.09)) { pop = 0.955 }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) { [weak self] in
             guard let self, self.work.permits(generation) else { return }
             withAnimation(.orbisPop) { self.pop = 1 }
@@ -2865,9 +3049,10 @@ struct OrbisSkeleton: View {
                 .overlay {
                     if !reduced && visualActive {
                         GeometryReader { bounds in
-                            LinearGradient(colors: [.clear, OrbisPalette(scheme).light.opacity(0.32), .clear], startPoint: .leading, endPoint: .trailing)
+                            let period = Double(CloudFeedback.skeletonMs) / 1000
+                            LinearGradient(colors: [.clear, OrbisPalette(scheme).light.opacity(0.2), .clear], startPoint: .leading, endPoint: .trailing)
                                 .frame(width: bounds.size.width * 0.5)
-                                .offset(x: bounds.size.width * (CGFloat(context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.1) / 1.1) * 1.5 - 0.5))
+                                .offset(x: bounds.size.width * (CGFloat(context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: period) / period) * 1.5 - 0.5))
                         }.clipShape(RoundedRectangle(cornerRadius: radius))
                     }
                 }

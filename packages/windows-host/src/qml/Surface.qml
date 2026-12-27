@@ -75,7 +75,7 @@ NeuSurface {
             }
 
             NumberAnimation on auraPhase {
-                from: 0; to: 1; duration: Theme.durAura; loops: Animation.Infinite
+                from: 0; to: 1; duration: Math.max(Theme.durAura, 4800); loops: Animation.Infinite
                 running: root.activeAura && Theme.motionEnabled && root.visible
             }
             onAuraPhaseChanged: if (root.activeAura) vitalityCanvas.requestPaint()
@@ -103,6 +103,20 @@ NeuSurface {
                     ctx.closePath()
                 }
 
+                function traceRoundedRectCCW(ctx, x, y, w, h, r) {
+                    var rr = Math.max(0, Math.min(r, w / 2, h / 2))
+                    ctx.moveTo(x + rr, y)
+                    ctx.arcTo(x, y, x, y + rr, rr)
+                    ctx.lineTo(x, y + h - rr)
+                    ctx.arcTo(x, y + h, x + rr, y + h, rr)
+                    ctx.lineTo(x + w - rr, y + h)
+                    ctx.arcTo(x + w, y + h, x + w, y + h - rr, rr)
+                    ctx.lineTo(x + w, y + rr)
+                    ctx.arcTo(x + w, y, x + w - rr, y, rr)
+                    ctx.lineTo(x + rr, y)
+                    ctx.closePath()
+                }
+
                 onPaint: {
                     var ctx = getContext("2d")
                     ctx.clearRect(0, 0, width, height)
@@ -125,29 +139,39 @@ NeuSurface {
                     }
 
                     if (root.activeAura) {
-                        var u = Theme.motionEnabled ? vitalityFrame.auraPhase : 0.375
-                        var rad = (u * Math.PI * 2) + Math.sin(u * Math.PI * 2) * 0.45
-                        var cx = width / 2, cy = height / 2
-                        var gx0 = cx + Math.cos(rad) * cx
-                        var gy0 = cy + Math.sin(rad) * cy
-                        var gx1 = cx - Math.cos(rad) * cx
-                        var gy1 = cy - Math.sin(rad) * cy
-                        var auraGrad = ctx.createLinearGradient(gx0, gy0, gx1, gy1)
-                        auraGrad.addColorStop(0, Qt.alpha(root.auraColor, Theme.auraTintOpacity))
-                        auraGrad.addColorStop(0.55, Qt.alpha(root.auraColor, Theme.auraTintOpacity * 0.35))
-                        auraGrad.addColorStop(1, Qt.alpha(root.auraColor, 0))
+                        var u = Theme.motionEnabled ? vitalityFrame.auraPhase : 0.5
+                        var eased = u * u * (3 - 2 * u) * 0.32 + u * 0.68
+                        var edgeFade = Theme.motionEnabled ? Math.sin(Math.PI * u) : 0.52
 
-                        traceRoundedRect(ctx, 2, 2, width - 4, height - 4, Math.max(0, radius - 2))
-                        ctx.lineWidth = 4
-                        ctx.strokeStyle = auraGrad
-                        ctx.globalAlpha = 0.45
-                        ctx.stroke()
-                        ctx.globalAlpha = 1.0
+                        // Soft bottom-biased inner tint (top shadowed rim stays clean).
+                        var tintH = Math.min(height * 0.55, Math.max(14, radius * 0.95))
+                        var tintGrad = ctx.createLinearGradient(0, height - tintH, 0, height)
+                        tintGrad.addColorStop(0, Qt.alpha(root.auraColor, 0))
+                        tintGrad.addColorStop(1, Qt.alpha(root.auraColor, Theme.auraTintOpacity * 0.9))
+                        ctx.fillStyle = tintGrad
+                        ctx.fillRect(0, height - tintH, width, tintH)
 
-                        traceRoundedRect(ctx, 0.8, 0.8, width - 1.6, height - 1.6, Math.max(0, radius - 0.8))
-                        ctx.lineWidth = 1.6
-                        ctx.strokeStyle = auraGrad
-                        ctx.stroke()
+                        // Bottom-lip grazing highlight gliding strictly left-to-right along the inner rim.
+                        if (edgeFade > 0.004 && width > 3 && height > 3) {
+                            var cx = (-0.30 + 1.60 * eased) * width
+                            var rx = Math.max(44, width * 0.36)
+                            var ry = Math.max(12, Math.min(height * 0.62, radius * 1.15 + 6))
+                            var rimW = 1.5
+                            ctx.save()
+                            traceRoundedRect(ctx, 0, 0, width, height, radius)
+                            traceRoundedRectCCW(ctx, rimW, rimW, width - rimW * 2, height - rimW * 2, Math.max(0, radius - rimW))
+                            ctx.clip()
+                            ctx.translate(cx, height)
+                            ctx.scale(1, ry / rx)
+                            var graze = ctx.createRadialGradient(0, 0, 0, 0, 0, rx)
+                            graze.addColorStop(0, Qt.alpha(Theme.highlight, 0.84 * edgeFade))
+                            graze.addColorStop(0.42, Qt.alpha(root.auraColor, 0.48 * edgeFade))
+                            graze.addColorStop(0.76, Qt.alpha(root.auraColor, 0.14 * edgeFade))
+                            graze.addColorStop(1, Qt.alpha(root.auraColor, 0))
+                            ctx.fillStyle = graze
+                            ctx.fillRect(-rx, -rx, rx * 2, rx * 2)
+                            ctx.restore()
+                        }
                     }
 
                     if (root.showsGlazeRim) {

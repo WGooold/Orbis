@@ -42,6 +42,7 @@ export const DESKTOP_HELPER_PACKET_FRAME = 2 as const;
 export const DESKTOP_HELPER_PACKET_AUDIO = 3 as const;
 export const DESKTOP_HELPER_MAX_PACKET_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_DESKTOP_HELPER_IDLE_TIMEOUT_MS = 15_000;
+export const DARWIN_DESKTOP_HELPER_IDLE_TIMEOUT_MS = 300_000;
 export const DEFAULT_DESKTOP_HELPER_RPC_TIMEOUT_MS = 15_000;
 
 export type DesktopHelperCommandName =
@@ -348,6 +349,10 @@ export interface DesktopHelperStageEvent {
   pid?: number;
   appName?: string;
   bundleId?: string;
+  secondaryWindowId?: string | null;
+  secondaryPid?: number;
+  secondaryAppName?: string;
+  splitRatio?: number;
   shownArea?: RemoteDesktopStageRect;
   originalFrame?: RemoteDesktopStageRect;
   wasMinimized?: boolean;
@@ -364,6 +369,7 @@ export interface DesktopHelperStageConfigureParams {
   targetPid?: number;
   displayId?: string;
   privacyCover?: boolean;
+  targetFps?: number;
 }
 
 export interface DesktopHelperStageConfigureResult {
@@ -375,6 +381,13 @@ export interface DesktopHelperStageConfigureResult {
   activePid?: number;
   activeAppName?: string;
   activeBundleId?: string;
+  secondaryWindowId?: string | null;
+  secondaryPid?: number;
+  secondaryAppName?: string;
+  splitRatio?: number;
+  dpiScalePercent?: number;
+  refreshRate?: number;
+  nativeTouch?: boolean;
   shownArea?: RemoteDesktopStageRect;
   privacyCoverActive?: boolean;
   originalFrame?: RemoteDesktopStageRect;
@@ -404,6 +417,7 @@ export interface DesktopHelperStageWindowActionParams {
   bundleId?: string;
   appId?: string;
   appName?: string;
+  splitRatio?: number;
   viewportPoints?: RemoteDesktopStageViewport;
   originalFrame?: RemoteDesktopStageRect;
   wasMinimized?: boolean;
@@ -417,6 +431,14 @@ export interface DesktopHelperStageWindowActionResult {
   pid?: number;
   appName?: string;
   bundleId?: string;
+  backend?: RemoteDesktopStageBackend;
+  secondaryWindowId?: string | null;
+  secondaryPid?: number;
+  secondaryAppName?: string;
+  splitRatio?: number;
+  dpiScalePercent?: number;
+  refreshRate?: number;
+  nativeTouch?: boolean;
   displayId?: string;
   shownArea?: RemoteDesktopStageRect;
   originalFrame?: RemoteDesktopStageRect;
@@ -832,6 +854,17 @@ function parseStageEvent(raw: Record<string, unknown>): DesktopHelperStageEvent 
   const pid = parseStagePid(raw.pid);
   const appName = typeof raw.appName === "string" ? raw.appName.slice(0, 256) : undefined;
   const bundleId = typeof raw.bundleId === "string" && raw.bundleId.length > 0 ? raw.bundleId.slice(0, 256) : undefined;
+  const secondaryWindowId =
+    raw.secondaryWindowId === null
+      ? null
+      : parseStageWindowId(raw.secondaryWindowId);
+  const secondaryPid = parseStagePid(raw.secondaryPid);
+  const secondaryAppName = typeof raw.secondaryAppName === "string" && raw.secondaryAppName.length > 0
+    ? raw.secondaryAppName.slice(0, 256)
+    : undefined;
+  const splitRatio = typeof raw.splitRatio === "number" && Number.isFinite(raw.splitRatio)
+    ? Math.min(0.75, Math.max(0.25, raw.splitRatio))
+    : undefined;
   const shownArea = parseStageRect(raw.shownArea);
   const originalFrame = parseStageRect(raw.originalFrame);
   const wasMinimized = typeof raw.wasMinimized === "boolean" ? raw.wasMinimized : undefined;
@@ -845,6 +878,10 @@ function parseStageEvent(raw: Record<string, unknown>): DesktopHelperStageEvent 
     ...(pid !== undefined ? { pid } : {}),
     ...(appName !== undefined ? { appName } : {}),
     ...(bundleId !== undefined ? { bundleId } : {}),
+    ...(secondaryWindowId !== undefined ? { secondaryWindowId } : {}),
+    ...(secondaryPid !== undefined ? { secondaryPid } : {}),
+    ...(secondaryAppName !== undefined ? { secondaryAppName } : {}),
+    ...(splitRatio !== undefined ? { splitRatio } : {}),
     ...(shownArea !== undefined ? { shownArea } : {}),
     ...(originalFrame !== undefined ? { originalFrame } : {}),
     ...(wasMinimized !== undefined ? { wasMinimized } : {}),
@@ -947,7 +984,11 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
 
   constructor(options: RemoteDesktopHelperClientOptions = {}) {
     this.#options = options;
-    this.#idleTimeoutMs = Math.max(10, options.idleTimeoutMs ?? DEFAULT_DESKTOP_HELPER_IDLE_TIMEOUT_MS);
+    const defaultIdleMs =
+      (options.resolveOptions?.platform ?? process.platform) === "darwin"
+        ? DARWIN_DESKTOP_HELPER_IDLE_TIMEOUT_MS
+        : DEFAULT_DESKTOP_HELPER_IDLE_TIMEOUT_MS;
+    this.#idleTimeoutMs = Math.max(10, options.idleTimeoutMs ?? defaultIdleMs);
     this.#rpcTimeoutMs = Math.max(100, options.rpcTimeoutMs ?? DEFAULT_DESKTOP_HELPER_RPC_TIMEOUT_MS);
   }
 
@@ -1296,6 +1337,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       ...(params.targetPid !== undefined ? { pid: params.targetPid, targetPid: params.targetPid } : {}),
       ...(params.displayId !== undefined ? { displayId: params.displayId } : {}),
       ...(params.privacyCover !== undefined ? { privacyCover: params.privacyCover } : {}),
+      ...(params.targetFps !== undefined ? { targetFps: params.targetFps } : {}),
     });
     const obj = isRecord(raw) ? raw : {};
     const mode: RemoteDesktopStageMode =
@@ -1305,13 +1347,35 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
           ? "desktop"
           : params.stageMode;
     const backend: RemoteDesktopStageBackend =
-      obj.backend === "cg_virtual_display" ? "cg_virtual_display" : "desktop";
+      obj.backend === "cg_virtual_display"
+        ? "cg_virtual_display"
+        : obj.backend === "win_idd_virtual_display"
+          ? "win_idd_virtual_display"
+          : "desktop";
     const activeWindowId = parseStageWindowId(obj.activeWindowId) ?? null;
     const activePid = parseStagePid(obj.activePid);
     const activeAppName = typeof obj.activeAppName === "string" ? obj.activeAppName.slice(0, 256) : undefined;
     const activeBundleId = typeof obj.activeBundleId === "string" && obj.activeBundleId.length > 0
       ? obj.activeBundleId.slice(0, 256)
       : undefined;
+    const secondaryWindowId =
+      obj.secondaryWindowId === null
+        ? null
+        : parseStageWindowId(obj.secondaryWindowId);
+    const secondaryPid = parseStagePid(obj.secondaryPid);
+    const secondaryAppName = typeof obj.secondaryAppName === "string" && obj.secondaryAppName.length > 0
+      ? obj.secondaryAppName.slice(0, 256)
+      : undefined;
+    const splitRatio = typeof obj.splitRatio === "number" && Number.isFinite(obj.splitRatio)
+      ? Math.min(0.75, Math.max(0.25, obj.splitRatio))
+      : undefined;
+    const dpiScalePercent = typeof obj.dpiScalePercent === "number" && Number.isFinite(obj.dpiScalePercent)
+      ? Math.min(500, Math.max(100, Math.round(obj.dpiScalePercent)))
+      : undefined;
+    const refreshRate = typeof obj.refreshRate === "number" && Number.isFinite(obj.refreshRate)
+      ? Math.min(500, Math.max(1, Math.round(obj.refreshRate)))
+      : undefined;
+    const nativeTouch = typeof obj.nativeTouch === "boolean" ? obj.nativeTouch : undefined;
     const displayId = typeof obj.displayId === "string" && obj.displayId.length > 0 ? obj.displayId : undefined;
     const shownArea = parseStageRect(obj.shownArea);
     const originalFrame = parseStageRect(obj.originalFrame);
@@ -1324,6 +1388,13 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       ...(activePid !== undefined ? { activePid } : {}),
       ...(activeAppName !== undefined ? { activeAppName } : {}),
       ...(activeBundleId !== undefined ? { activeBundleId } : {}),
+      ...(secondaryWindowId !== undefined ? { secondaryWindowId } : {}),
+      ...(secondaryPid !== undefined ? { secondaryPid } : {}),
+      ...(secondaryAppName !== undefined ? { secondaryAppName } : {}),
+      ...(splitRatio !== undefined ? { splitRatio } : {}),
+      ...(dpiScalePercent !== undefined ? { dpiScalePercent } : {}),
+      ...(refreshRate !== undefined ? { refreshRate } : {}),
+      ...(nativeTouch !== undefined ? { nativeTouch } : {}),
       ...(shownArea !== undefined ? { shownArea } : {}),
       ...(typeof obj.privacyCoverActive === "boolean" ? { privacyCoverActive: obj.privacyCoverActive } : {}),
       ...(originalFrame !== undefined ? { originalFrame } : {}),
@@ -1364,6 +1435,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
         ...(params.bundleId !== undefined ? { bundleId: params.bundleId } : {}),
         ...(params.appId !== undefined ? { appId: params.appId } : {}),
         ...(params.appName !== undefined ? { appName: params.appName } : {}),
+        ...(params.splitRatio !== undefined ? { splitRatio: params.splitRatio } : {}),
         ...(params.viewportPoints !== undefined ? { viewportPoints: params.viewportPoints } : {}),
         ...(params.originalFrame !== undefined ? { restoreFrame: params.originalFrame, originalFrame: params.originalFrame } : {}),
         ...(params.wasMinimized !== undefined ? { wasMinimized: params.wasMinimized } : {}),
@@ -1387,6 +1459,32 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
         : undefined;
     const bundleId = rawBundleId !== undefined ? rawBundleId.slice(0, 256) : undefined;
     const displayId = typeof obj.displayId === "string" && obj.displayId.length > 0 ? obj.displayId : undefined;
+    const backend: RemoteDesktopStageBackend | undefined =
+      obj.backend === "cg_virtual_display"
+        ? "cg_virtual_display"
+        : obj.backend === "win_idd_virtual_display"
+          ? "win_idd_virtual_display"
+          : obj.backend === "desktop"
+            ? "desktop"
+            : undefined;
+    const secondaryWindowId =
+      obj.secondaryWindowId === null
+        ? null
+        : parseStageWindowId(obj.secondaryWindowId);
+    const secondaryPid = parseStagePid(obj.secondaryPid);
+    const secondaryAppName = typeof obj.secondaryAppName === "string" && obj.secondaryAppName.length > 0
+      ? obj.secondaryAppName.slice(0, 256)
+      : undefined;
+    const splitRatio = typeof obj.splitRatio === "number" && Number.isFinite(obj.splitRatio)
+      ? Math.min(0.75, Math.max(0.25, obj.splitRatio))
+      : undefined;
+    const dpiScalePercent = typeof obj.dpiScalePercent === "number" && Number.isFinite(obj.dpiScalePercent)
+      ? Math.min(500, Math.max(100, Math.round(obj.dpiScalePercent)))
+      : undefined;
+    const refreshRate = typeof obj.refreshRate === "number" && Number.isFinite(obj.refreshRate)
+      ? Math.min(500, Math.max(1, Math.round(obj.refreshRate)))
+      : undefined;
+    const nativeTouch = typeof obj.nativeTouch === "boolean" ? obj.nativeTouch : undefined;
     const shownArea = parseStageRect(obj.shownArea);
     const originalFrame = parseStageRect(obj.originalFrame);
     return {
@@ -1396,6 +1494,14 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       ...(pid !== undefined ? { pid } : {}),
       ...(appName !== undefined ? { appName } : {}),
       ...(bundleId !== undefined ? { bundleId } : {}),
+      ...(backend !== undefined ? { backend } : {}),
+      ...(secondaryWindowId !== undefined ? { secondaryWindowId } : {}),
+      ...(secondaryPid !== undefined ? { secondaryPid } : {}),
+      ...(secondaryAppName !== undefined ? { secondaryAppName } : {}),
+      ...(splitRatio !== undefined ? { splitRatio } : {}),
+      ...(dpiScalePercent !== undefined ? { dpiScalePercent } : {}),
+      ...(refreshRate !== undefined ? { refreshRate } : {}),
+      ...(nativeTouch !== undefined ? { nativeTouch } : {}),
       ...(displayId !== undefined ? { displayId } : {}),
       ...(shownArea !== undefined ? { shownArea } : {}),
       ...(originalFrame !== undefined ? { originalFrame } : {}),

@@ -173,7 +173,8 @@ internal fun ProviderDialScreen(state: RemoteState, hosts: List<HostSnapshot>, o
                     if (canEdit && agentRow != null && (agentWrite == null || agentQueued)) onAgentEnabled(hostId, agent, target, null, null)
                 },
                 onKind = { next -> if (kind != next) { chosenKind = next; previewId = "" } },
-                onBrowse = { previewId = providers.getOrNull(it)?.id.orEmpty() }, onMoving = { moving = it }, modifier = modifier)
+                onBrowse = { previewId = providers.getOrNull(it)?.id.orEmpty() }, onMoving = { moving = it },
+                modifier = modifier)
         }
         @Composable fun Controls(modifier: Modifier) {
             val brand = knownAgentBrand(kind)
@@ -323,6 +324,22 @@ internal fun ProviderDialScreen(state: RemoteState, hosts: List<HostSnapshot>, o
     }
 }
 
+/** Feedback is for crossing an actual detent, not for mounting the dial. */
+@Composable
+private fun rememberDialPop(owner: Any?, detent: Any, motion: Boolean, peak: Float, spec: AnimationSpec<Float>): State<Float> {
+    val scale = remember(owner) { Animatable(1f) }
+    var previous by remember(owner) { mutableStateOf(detent) }
+    LaunchedEffect(scale, detent, motion) {
+        val changed = previous != detent
+        previous = detent
+        if (motion && changed) {
+            scale.snapTo(peak)
+            scale.animateTo(1f, spec)
+        } else scale.snapTo(1f)
+    }
+    return scale.asState()
+}
+
 /** The neutral moat and hollow never claim a gesture; the starting ring owns it until release. */
 @Composable
 private fun DualProviderDial(kinds: List<String>, rows: Map<String, AgentEnablementRow>, statuses: Map<String, AgentDialStatus>,
@@ -349,6 +366,16 @@ private fun DualProviderDial(kinds: List<String>, rows: Map<String, AgentEnablem
     val currentEdit by rememberUpdatedState(canEdit)
     val currentPending by rememberUpdatedState(pending)
     val currentActiveSessions by rememberUpdatedState(activeSessionCount)
+    // The physical ring belongs to the host, not an Agent's replaceable pin or highlights.
+    // Keep its settle job alive across an Agent change until completion or the next touch.
+    val currentOnMoving by rememberUpdatedState(onMoving)
+    DisposableEffect(hostId, active) { onDispose { settleJob?.cancel(); currentOnMoving(false) } }
+    LaunchedEffect(hostId, kinds, kind, selectedIndex) {
+        if (grabbed == null && settleJob?.isActive != true) {
+            agentPosition = kinds.indexOf(kind).coerceAtLeast(0).toFloat()
+            itemPosition.floatValue = selectedIndex.toFloat()
+        }
+    }
     val toggle by rememberUpdatedState(onToggle)
     // AGENT-DIAL-10: state the gesture writes is not keyed by Agent. The pointer handler outlives Agent changes,
     // and a per-Agent state object would leave it writing the previous Agent's drag while the pin reads the new one.
@@ -386,63 +413,51 @@ private fun DualProviderDial(kinds: List<String>, rows: Map<String, AgentEnablem
     val pinRest = AgentDialPin.rest(pending, on)
     // Keyed by Agent: a newly docked Agent starts from its own rest, never mid-way from the previous Agent's pin.
     val pin = remember(hostId, kind) { Animatable(pinRest) }
-    LaunchedEffect(pin, pinRest) { pin.animateTo(pinRest, tween(InteractionMotion.duration(170), easing = InteractionMotion.Easing)) }
+    LaunchedEffect(pin, pinRest) { pin.animateTo(pinRest, tween(InteractionMotion.duration(CloudFeedback.pinMs), easing = InteractionMotion.Easing)) }
     val currentPin by rememberUpdatedState(pin)
     val currentPinRest by rememberUpdatedState(pinRest)
+    val motion = cloudMotionEnabled() && active
     val pendingSpin = rememberInfiniteTransition(label = "agent-pin-pending")
-    val spin by if (managed && pending != null && !queued && ValueAnimator.areAnimatorsEnabled()) pendingSpin.animateFloat(0f, 360f,
+    val spin by if (managed && pending != null && !queued && motion) pendingSpin.animateFloat(0f, 360f,
         infiniteRepeatable(tween(1100, easing = LinearEasing)), label = "agent-pin-spin") else rememberUpdatedState(0f)
     var ringLit by remember(hostId, kind) { mutableStateOf(on) }
-    val sweep = remember(hostId, kind) { Animatable(1f) }
-    val dimSweep = remember(hostId, kind) { Animatable(0f) }
+    // YUN-06. `on` is frozen at the previous value while a write is pending. A new
+    // host or Agent establishes a rest position, never a successful write.
+    val seat = rememberCloudBeat(if (motion && managed && !offline && conflictId == null) on else null,
+        CloudFeedback.seatMs, bothEdges = true, owner = pin)
+    val clearSeat = pending == null && pinDrag == null && grabbed == null && settleTarget == null
     // AGENT-DIAL-07: keyed by Agent, so turning the ring to another Agent shows its power at once; only the same
     // Agent's enablement change animates, slowly enough to read.
     val powerLevel = remember(hostId, kind) { Animatable(if (ringLit) 1f else 0f) }
     LaunchedEffect(powerLevel, ringLit) { powerLevel.animateTo(if (ringLit) 1f else 0f, tween(InteractionMotion.duration(600), easing = InteractionMotion.Easing)) }
     val power = powerLevel.value
-    LaunchedEffect(on) {
+    LaunchedEffect(hostId, kind, on, offline, managed) {
         if (managed && on && !ringLit && !offline) {
-            dimSweep.snapTo(0f)
-            delay(InteractionMotion.duration(170).toLong()); ringLit = true; haptic()
-            if (ValueAnimator.areAnimatorsEnabled()) { sweep.snapTo(0f); sweep.animateTo(1f, tween(900, easing = InteractionMotion.Easing)) }
-        } else if (managed && !on && ringLit && !offline) {
-            ringLit = false
-            if (ValueAnimator.areAnimatorsEnabled()) { dimSweep.snapTo(1f); dimSweep.animateTo(0f, tween(750, easing = InteractionMotion.Easing)) }
-        } else { ringLit = on; sweep.snapTo(1f); dimSweep.snapTo(0f) }
+            delay(InteractionMotion.duration(CloudFeedback.pinMs).toLong())
+            ringLit = true
+            haptic()
+        } else ringLit = on
     }
+    // PW01. The pin is still travelling when the catalogue first arrives. The
+    // scale and the nameplate must agree on which side owns the label slot.
+    val showProfiles = (!managed || ringLit) && providers.isNotEmpty()
+    val plate = rememberCloudBeat(if (motion && managed && !offline && conflictId == null) ringLit else null,
+        CloudFeedback.plateMs, owner = pin)
     val flowing = managed && on && !offline && (status.label.startsWith("准备") || status.label.startsWith("正在") || status.label.startsWith("安装"))
     val flowTransition = rememberInfiniteTransition(label = "agent-ring-flow")
-    val flowAngle by if (flowing && ValueAnimator.areAnimatorsEnabled()) flowTransition.animateFloat(0f, 360f,
+    val flowAngle by if (flowing && motion) flowTransition.animateFloat(0f, 360f,
         infiniteRepeatable(tween(1400, easing = LinearEasing)), label = "agent-ring-flow-angle") else rememberUpdatedState(0f)
     val currentProviders by rememberUpdatedState(if (ringLit) providers else emptyList())
     val currentOnKind by rememberUpdatedState(onKind)
     val currentOnBrowse by rememberUpdatedState(onBrowse)
-    val currentOnMoving by rememberUpdatedState(onMoving)
     val tick = rememberActionHaptic()
-    val pointerPop = remember { Animatable(1f) }
-    val agentPop = remember { Animatable(1f) }
-    LaunchedEffect(itemPosition.floatValue.roundToInt()) {
-        if (ValueAnimator.areAnimatorsEnabled()) {
-            pointerPop.snapTo(1.5f)
-            pointerPop.animateTo(1f, tween(InteractionMotion.duration(InteractionMotion.State)))
-        } else pointerPop.snapTo(1f)
-    }
-    LaunchedEffect(kind) {
-        if (ValueAnimator.areAnimatorsEnabled()) {
-            agentPop.snapTo(1.08f)
-            agentPop.animateTo(1f, tween(InteractionMotion.duration(InteractionMotion.Selection), easing = InteractionMotion.GlyphEase))
-        } else agentPop.snapTo(1f)
-    }
+    val pointerPop = rememberDialPop(pin, itemPosition.floatValue.roundToInt(), motion, 1.22f,
+        tween(InteractionMotion.duration(InteractionMotion.State)))
+    val agentPop = rememberDialPop(hostId, kind, motion, 1.045f,
+        tween(InteractionMotion.duration(InteractionMotion.Selection), easing = InteractionMotion.GlyphEase))
     val palette = LocalOrbisPalette.current
     val material = rememberNeumorphColors()
     val accent = knownAgentBrand(kind)?.accent() ?: MaterialTheme.colorScheme.primary
-    LaunchedEffect(hostId, kinds, kind, selectedIndex) {
-        if (grabbed == null && settleJob?.isActive != true) {
-            agentPosition = kinds.indexOf(kind).coerceAtLeast(0).toFloat()
-            itemPosition.floatValue = selectedIndex.toFloat()
-        }
-    }
-    DisposableEffect(hostId, active) { onDispose { settleJob?.cancel(); currentOnMoving(false) } }
     fun settle(ring: ProviderDialRing, target: Int) {
         settleJob?.cancel()
         val maxIndex = if (ring == ProviderDialRing.Agent) currentKinds.lastIndex.coerceAtLeast(0) else currentProviders.lastIndex.coerceAtLeast(0)
@@ -580,41 +595,15 @@ private fun DualProviderDial(kinds: List<String>, rows: Map<String, AgentEnablem
         }) {
             fun Modifier.disc(radius: Float) = wrapContentSize(Alignment.TopStart, unbounded = true)
                 .offset(x = (g.cx - radius).dp, y = (g.cy - radius).dp).requiredSize((radius * 2).dp)
+            Spacer(Modifier.matchParentSize().cloudRhythm(CloudPlacement.Dial))
             // These are the independent physical rings of the component, each with one frame.
             CompositionLocalProvider(LocalOrbisSurface provides null) {
                 NeumorphSurface(Modifier.disc(g.radius), CircleShape, style = if (managed && !ringLit) NeumorphStyle.Pressed else NeumorphStyle.Raised, shadowScale = if (ringLit) 1f else 0.4f) {}
-                if (managed && !offline && sweep.value in 0f..1f && sweep.value < 1f) {
-                    Canvas(Modifier.fillMaxSize()) {
-                        val radius = (g.radius - 12) * px
-                        val topLeft = Offset((g.cx - g.radius + 12) * px, (g.cy - g.radius + 12) * px)
-                        val size = androidx.compose.ui.geometry.Size(2 * radius, 2 * radius)
-                        val tint = accent.copy(alpha = sin(sweep.value * PI.toFloat()) * 0.7f)
-                        drawArc(tint, 0f, sweep.value * 110f, false, topLeft, size, style = Stroke(2.dp.toPx()))
-                        drawArc(tint, 0f, -sweep.value * 110f, false, topLeft, size, style = Stroke(2.dp.toPx()))
-                    }
-                }
-                if (managed && !offline && dimSweep.value > 0.01f) {
-                    Canvas(Modifier.fillMaxSize()) {
-                        val radius = (g.radius - 12) * px
-                        val topLeft = Offset((g.cx - g.radius + 12) * px, (g.cy - g.radius + 12) * px)
-                        val size = androidx.compose.ui.geometry.Size(2 * radius, 2 * radius)
-                        val tint = palette.faint.copy(alpha = sin(dimSweep.value * PI.toFloat()) * 0.55f)
-                        drawArc(tint, 0f, dimSweep.value * 110f, false, topLeft, size, style = Stroke(2.dp.toPx()))
-                        drawArc(tint, 0f, -dimSweep.value * 110f, false, topLeft, size, style = Stroke(2.dp.toPx()))
-                    }
-                }
-                if (flowing) {
-                    Canvas(Modifier.fillMaxSize()) {
-                        val radius = (g.radius - 12) * px
-                        val topLeft = Offset((g.cx - g.radius + 12) * px, (g.cy - g.radius + 12) * px)
-                        val size = androidx.compose.ui.geometry.Size(2 * radius, 2 * radius)
-                        drawArc(accent.copy(alpha = 0.55f), flowAngle - 36f, 72f, false, topLeft, size, style = Stroke(2.dp.toPx()))
-                    }
-                }
-                NeumorphSurface(Modifier.disc(g.seamRadius), CircleShape, NeumorphStyle.Pressed, shadowScale = 0.4f) {}
+                NeumorphSurface(Modifier.disc(g.seamRadius), CircleShape, NeumorphStyle.Pressed, shadowScale = 0.65f) {}
                 NeumorphSurface(Modifier.disc(g.hubRadius).graphicsLayer { alpha = if (grabbed == ProviderDialRing.Profile) 0.4f else 1f; compositingStrategy = CompositingStrategy.ModulateAlpha },
-                    CircleShape, shadowScale = if (grabbed == ProviderDialRing.Agent) 0.65f else 0.4f) {}
-                NeumorphSurface(Modifier.disc(g.holeRadius), CircleShape, NeumorphStyle.Pressed, shadowScale = 0.65f) {}
+                    CircleShape, shadowScale = if (grabbed == ProviderDialRing.Agent) 1f else 0.65f) {}
+                NeumorphSurface(Modifier.disc(g.holeRadius), CircleShape, NeumorphStyle.Pressed, shadowScale = 1f) {}
+                Spacer(Modifier.matchParentSize().dialBrocade(g, profilePosition = { itemPosition.floatValue }, agentPosition = { agentPosition }))
                 if (!managed) NeumorphSurface(Modifier.offset(x = (g.cx + g.agentRadius - 20).dp, y = (g.cy - 20).dp).size(40.dp)
                     .graphicsLayer { scaleX = agentPop.value; scaleY = agentPop.value },
                     CircleShape, NeumorphStyle.Pressed, shadowScale = 0.4f) {}
@@ -623,10 +612,27 @@ private fun DualProviderDial(kinds: List<String>, rows: Map<String, AgentEnablem
                 val centre = Offset(g.cx * px, g.cy * px)
                 fun point(r: Float, angle: Float) = centre + Offset(cos(angle) * r * px, sin(angle) * r * px)
                 val itemStep = Math.toRadians(g.profileStep.toDouble()).toFloat()
+                val rotation = itemPosition.floatValue * g.profileStep
+                val nearest = (rotation / 3).roundToInt()
+                val progress = if (clearSeat) seat?.value ?: 1f else 1f
+                val base = palette.faint.copy(alpha = if (offline) 0.32f else 0.28f + power * 0.72f)
                 for (i in 0 until 120) {
-                    val a = Math.toRadians((i * 3 - itemPosition.floatValue * g.profileStep).toDouble()).toFloat()
+                    val a = Math.toRadians((i * 3 - rotation).toDouble()).toFloat()
                     val length = if (i % 8 == 0) 18 else if (i % 4 == 0) 12 else 8
-                    drawLine(palette.faint.copy(alpha = if (offline) 0.32f else 0.28f + power * 0.72f), point(g.radius - length, a), point(g.radius - 6, a), strokeWidth = 1.dp.toPx())
+                    val start = point(g.radius - length, a)
+                    val end = point(g.radius - 6, a)
+                    drawLine(base, start, end, strokeWidth = px)
+                    if (progress >= 1f) continue
+                    // Follow the cuts themselves, including across the 119 -> 0 seam.
+                    val distance = abs((i - nearest + 60).mod(120) - 60)
+                    if (distance > 3) continue
+                    val step = if (on) distance else 3 - distance
+                    val elapsed = progress * CloudFeedback.seatMs - CloudFeedback.cutDelayMs - step * CloudFeedback.cutStepMs
+                    val peak = CloudFeedback.cutPeakMs
+                    val strength = cloudEase(elapsed / peak) * (1f - cloudEase((elapsed - peak) / (CloudFeedback.cutEndMs - peak))) * (1f - distance * 0.17f)
+                    val edge = Offset(sin(a), -cos(a)) * (0.98f * px)
+                    drawLine(if (on) accent else palette.faint, start, end, 1.55f * px, alpha = strength)
+                    drawLine(material.lightShadow, start + edge, end + edge, 0.68f * px, alpha = strength)
                 }
                 (if (ringLit) providers else emptyList()).forEachIndexed { index, provider ->
                     val a = (index - itemPosition.floatValue) * itemStep
@@ -656,7 +662,7 @@ private fun DualProviderDial(kinds: List<String>, rows: Map<String, AgentEnablem
                 }
                 val gateAccent = knownAgentBrand(gateKind)?.accent() ?: MaterialTheme.colorScheme.primary
                 NeumorphSurface(Modifier.offset((g.pinStart - 22).dp, (g.cy - 22).dp).size((g.pinTravel + 44).dp, 44.dp),
-                    RoundedCornerShape(22.dp), NeumorphStyle.Pressed, shadowScale = 0.55f) {}
+                    RoundedCornerShape(22.dp), NeumorphStyle.Pressed, shadowScale = 1f) {}
                 Canvas(Modifier.fillMaxSize()) {
                     val lit = socketLit.coerceIn(0f, 1f)
                     val socketColor = if (conflictId != null) palette.danger.copy(alpha = 0.75f)
@@ -694,9 +700,26 @@ private fun DualProviderDial(kinds: List<String>, rows: Map<String, AgentEnablem
                     .graphicsLayer { alpha = 0.4f + 0.6f * if (grabbed == ProviderDialRing.Profile) AgentDialPin.docked(distance) else gate; compositingStrategy = CompositingStrategy.ModulateAlpha }
                     .orbisKeyboardFocus().clickable(enabled = active,
                         interactionSource = remember { MutableInteractionSource() }, indication = null) { tick(); settle(ProviderDialRing.Agent, index) }, contentAlignment = Alignment.Center) {
-                    // The raised cap belongs to whichever Agent is docking, rising and sinking with ring position.
-                    if (managed && gate > 0.01f) NeumorphSurface(Modifier.size(40.dp).graphicsLayer { alpha = gate; compositingStrategy = CompositingStrategy.ModulateAlpha }, CircleShape,
-                        shadowScale = if (agentEnabled) 0.6f else 0.28f) {}
+                    // Keep the porcelain cap on the mark; only the rim rises at the gate.
+                    if (managed || gate < 1f) {
+                        NeumorphSurface(Modifier.size(36.dp).graphicsLayer {
+                            alpha = if (managed) 1f else 1f - gate
+                            compositingStrategy = CompositingStrategy.ModulateAlpha
+                        }, CircleShape, shadowScale = if (agentEnabled) 1f else 0.65f) {}
+                        if (managed && gate > 0.01f) Canvas(Modifier.size(39.dp)) {
+                            drawCircle(palette.accent.copy(alpha = 0.25f * gate), style = Stroke(1.dp.toPx()))
+                            val progress = if (selected && clearSeat) seat?.value ?: 1f else 1f
+                            if (progress < 1f) {
+                                val ms = progress * CloudFeedback.seatMs
+                                val light = 0.88f * gate * cloudEase((ms - 118) / 62) * (1f - cloudEase((ms - 180) / 155))
+                                val stroke = Stroke(1.4f * px, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                                drawArc(material.darkShadow, -21f, 42f, false, alpha = light, style = stroke)
+                                val inset = Offset(2 * px, 2 * px)
+                                val diameter = 35 * px
+                                drawArc(material.lightShadow, 159f, 42f, false, inset, androidx.compose.ui.geometry.Size(diameter, diameter), alpha = light, style = stroke)
+                            }
+                        }
+                    }
                     if (managed && selected && pending != null) {
                         val color = if (conflictId != null) palette.danger else accent
                         Canvas(Modifier.size(29.dp)) {
@@ -716,16 +739,20 @@ private fun DualProviderDial(kinds: List<String>, rows: Map<String, AgentEnablem
                 errorReason != null -> palette.danger
                 else -> palette.success
             }
-            providers.forEachIndexed { index, provider ->
+            if (showProfiles) providers.forEachIndexed { index, provider ->
                 val angle = Math.toRadians(((index - itemPosition.floatValue) * g.profileStep).toDouble())
                 val x = g.cx + (g.radius + 28) * cos(angle).toFloat()
                 val y = g.cy + (g.radius + 28) * sin(angle).toFloat()
                 if (y in -40f..(height + 40)) {
                     val selected = index == itemPosition.floatValue.roundToInt().coerceIn(0, providers.lastIndex)
                     Column(Modifier.offset(x = x.dp, y = (y - if (selected) 44 else 16).dp).width((width - x - 16).coerceIn(64f,136f).dp).heightIn(min = 48.dp)
-                        .graphicsLayer { alpha = if (grabbed == ProviderDialRing.Agent) 0.4f else if (selected) 1f else 0.6f }
                         .orbisKeyboardFocus().clickable(enabled = active,
-                            interactionSource = remember { MutableInteractionSource() }, indication = null) { settle(ProviderDialRing.Profile, index) },
+                            interactionSource = remember { MutableInteractionSource() }, indication = null) { settle(ProviderDialRing.Profile, index) }
+                        .graphicsLayer {
+                            val reveal = cloudEase(plate?.value ?: 1f)
+                            alpha = reveal * (if (grabbed == ProviderDialRing.Agent) 0.4f else if (selected) 1f else 0.6f)
+                            translationX = (reveal - 1f) * CloudFeedback.plateShift.dp.toPx()
+                        },
                         verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (selected) Text(label, style = MaterialTheme.typography.labelSmall, color = accent)
                         Text(provider.name, style = if (selected) MaterialTheme.typography.titleLarge else MaterialTheme.typography.labelMedium,
@@ -755,9 +782,13 @@ private fun DualProviderDial(kinds: List<String>, rows: Map<String, AgentEnablem
                     }
                 }
             }
-            if (managed && (!ringLit || providers.isEmpty()) && kind.isNotEmpty()) {
+            if (managed && !showProfiles && kind.isNotEmpty()) {
                 val x = g.cx + g.radius + 28
-                Column(Modifier.offset(x = x.dp, y = (g.cy - 31).dp).width((width - x - 12).coerceIn(64f, 150f).dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Column(Modifier.offset(x = x.dp, y = (g.cy - 31).dp).testTag("provider-nameplate")
+                    .graphicsLayer {
+                        alpha = if (on && !ringLit && motion && providers.isNotEmpty())
+                            1f - cloudEase(pin.value.coerceIn(0f, 1f)) else 1f
+                    }.width((width - x - 12).coerceIn(64f, 150f).dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(label, style = MaterialTheme.typography.labelSmall, color = if (on && !offline) accent else palette.faint)
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(L10n.tr(hint ?: status.label), style = MaterialTheme.typography.titleLarge,
@@ -855,6 +886,7 @@ private fun BoxScope.DialAgentBadges(kind: String, showStatusDot: Boolean, statu
                 status.tone == "error" -> palette.danger
                 else -> palette.faint
             }
+            drawCircle(palette.material.base, 5.5.dp.toPx())
             if (status.label == "可启动") drawCircle(dotColor, style = Stroke(1.5.dp.toPx()))
             else drawCircle(dotColor)
         }
@@ -899,7 +931,7 @@ private fun ProviderQuotaPair(state: RemoteState, kind: String, provider: AgentP
                 val low = percent != null && percent <= 20
                 val color = if (low) LocalOrbisPalette.current.danger else MaterialTheme.colorScheme.primary
                 val progress by animateFloatAsState(((percent ?: 0.0) / 100).toFloat(),
-                    tween(InteractionMotion.duration(InteractionMotion.State)), label = "quota-progress")
+                    tween(InteractionMotion.duration(CloudFeedback.inkMs), easing = InteractionMotion.GlyphEase), label = "quota-progress")
                 Column(Modifier.weight(1f).testTag("provider-quota-$name"), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(if (name == "five_hour") L10n.tr("5 小时") else L10n.tr("7 天"),

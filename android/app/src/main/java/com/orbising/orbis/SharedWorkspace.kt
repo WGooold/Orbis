@@ -1175,6 +1175,7 @@ internal fun SharedWorkspaceSheetContent(
         }
     }
 
+    val animateFavorite = cloudMotionEnabled()
     fun toggleFavorite(path: String, displayName: String = sharedWorkspaceFolderDisplayName(path)) {
         val wasFavorited = path in favoritePaths
         favoritePaths = SharedWorkspaceFavoritesStore.toggle(context, hostId, path)
@@ -1184,13 +1185,13 @@ internal fun SharedWorkspaceSheetContent(
             favoritePulseNonce++
             showToast(L10n.tr("已收藏「{0}」到快捷栏", displayName))
             scope.launch {
-                if (path == currentPath) {
+                if (animateFavorite && path == currentPath) {
                     launch {
-                        starScale.snapTo(1.32f)
+                        starScale.snapTo(1.09f)
                         starScale.animateTo(1f, OrbisMotion.pop())
                     }
                     launch {
-                        starRotation.snapTo(-22f)
+                        starRotation.snapTo(-6f)
                         starRotation.animateTo(0f, OrbisMotion.pop())
                     }
                 }
@@ -1201,9 +1202,9 @@ internal fun SharedWorkspaceSheetContent(
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             if (recentlyFavoritedPath == path) recentlyFavoritedPath = null
             showToast(L10n.tr("已取消收藏「{0}」", displayName))
-            if (path == currentPath) {
+            if (animateFavorite && path == currentPath) {
                 scope.launch {
-                    starScale.snapTo(0.84f)
+                    starScale.snapTo(0.95f)
                     starScale.animateTo(1f, OrbisMotion.pop())
                 }
             }
@@ -1738,12 +1739,12 @@ internal fun SharedWorkspaceSheetContent(
                             val selected = currentPath.isNotEmpty() && currentPath == pill.path
                             val isNewlyPinned = pill.isFavorite && recentlyFavoritedPath == pill.path
                             val pillScale by animateFloatAsState(
-                                targetValue = if (isNewlyPinned) 1.05f else 1f,
+                                targetValue = if (animateFavorite && isNewlyPinned) 1.015f else 1f,
                                 animationSpec = OrbisMotion.pop(),
                                 label = "sw-pill-scale",
                             )
                             val pulseBorder by animateColorAsState(
-                                targetValue = if (isNewlyPinned) accent.copy(alpha = 0.65f) else Color.Transparent,
+                                targetValue = if (isNewlyPinned) accent.copy(alpha = 0.4f) else Color.Transparent,
                                 animationSpec = tween(if (isNewlyPinned) 180 else 420),
                                 label = "sw-pill-pulse",
                             )

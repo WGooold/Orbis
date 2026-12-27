@@ -99,6 +99,7 @@ struct ConnectionStatusView: View {
                         }.frame(minHeight: 48).padding(.vertical, 4)
                     }
                     StatusSection(title: L10n.tr("外观"), verticalPadding: 16) { appearancePicker }
+                    StatusSection(title: L10n.tr("云纹"), verticalPadding: 16) { OrbisCloudStylePanel() }
                     StatusSection(title: L10n.tr("对话"), verticalPadding: 8) {
                         let showToolOutputTitle = L10n.tr("显示思考与工具调用")
                         HStack(spacing: 12) {
@@ -138,6 +139,7 @@ struct ConnectionStatusView: View {
                     SettingsVersionSection()
                 }.padding(.horizontal, 20).padding(.vertical, 16)
             }.accessibilityIdentifier("settings-page")
+                .orbisCloudRhythm(.settings)
         }.background(palette.base.ignoresSafeArea())
             .orbisRootSystemToolbar(enabled: useSystemBar, title: L10n.tr("设置"), titleColor: palette.text)
             .orbisBottomSheet(isPresented: $connectionOpen) { connectionSheet.orbisSheet([.medium, .large]) }
@@ -1045,6 +1047,8 @@ struct AgentProvidersView: View {
 }
 
 private struct ProviderQuotaCell: View {
+    @Environment(\.orbisReduceMotion) private var reduced
+    @OrbisVisualActive private var active
     @Environment(\.colorScheme) private var scheme
     let name: String
     let window: SubscriptionQuota.Window?
@@ -1067,7 +1071,10 @@ private struct ProviderQuotaCell: View {
             }
             GeometryReader { proxy in
                 Capsule().fill(.clear).neuSurface(inset: true, radius: 3, intensity: 0.4, concentric: false)
-                    .overlay(alignment: .leading) { Capsule().fill(ink).frame(width: proxy.size.width * min(1, max(0, (remaining ?? 0) / 100))) }
+                    .overlay(alignment: .leading) {
+                        Capsule().fill(ink).frame(width: proxy.size.width * min(1, max(0, (remaining ?? 0) / 100)))
+                            .animation(reduced || !active ? nil : .easeOut(duration: Double(CloudFeedback.inkMs) / 1000), value: remaining)
+                    }
             }.frame(height: 6)
             if loading { Text(L10n.tr("正在查询")).font(.orbisCaption()).foregroundStyle(p.secondary) }
             else if let reset = window?.resetsAt {
@@ -1115,8 +1122,6 @@ private struct ProviderDialView: View {
     let onToggle: (Bool) -> Void
     @State private var nudged = false
     @State private var recoil = 0.0
-    @State private var sweep = 1.0
-    @State private var dimSweep = 0.0
     @State private var showStatusInfo = false
     @State private var pinDrag: Double?
     @State private var pinOwner: String?
@@ -1153,6 +1158,7 @@ private struct ProviderDialView: View {
         GeometryReader { proxy in
             let g = ProviderDialGeometry.Layout(width: proxy.size.width, height: proxy.size.height)
             ZStack(alignment: .topLeading) {
+                OrbisCloudRhythm(.dial)
                 disc(radius: g.radius, inset: managed && !actualPower, intensity: actualPower ? 1 : 0.45)
                     .overlay { if keyboardHandle == .profile { Circle().stroke(palette.agent(kind), lineWidth: 2).padding(4) } }
                     .focusEffectDisabled()
@@ -1166,8 +1172,8 @@ private struct ProviderDialView: View {
                     .accessibilityIdentifier("provider-profile-keyboard")
                     .position(x: g.centerX, y: g.centerY)
                 profileScale(g)
-                disc(radius: g.hubRadius + 24, inset: true, intensity: 0.4).position(x: g.centerX, y: g.centerY)
-                let hubIntensity: CGFloat = handle == .agent ? 1 : 0.4
+                disc(radius: g.hubRadius + 24, inset: true, intensity: 0.65).position(x: g.centerX, y: g.centerY)
+                let hubIntensity: CGFloat = handle == .agent ? 1 : 0.65
                 disc(radius: g.hubRadius, intensity: hubIntensity)
                     .overlay { if keyboardHandle == .agent { Circle().stroke(palette.agent(kind), lineWidth: 2).padding(4) } }
                     .focusEffectDisabled()
@@ -1179,6 +1185,8 @@ private struct ProviderDialView: View {
                     .accessibilityElement().accessibilityLabel("Agent").accessibilityValue(agentTitle(kind))
                     .accessibilityIdentifier("provider-agent-keyboard")
                     .position(x: g.centerX, y: g.centerY)
+                disc(radius: g.holeRadius, inset: true, intensity: 1).position(x: g.centerX, y: g.centerY)
+                OrbisDialBrocade(g: g, profilePosition: profilePosition, agentPosition: groupPosition)
                 ForEach(0..<45, id: \.self) { tick in
                     let angle = Double(tick * 8) * .pi / 180
                     Circle().fill(palette.faint.opacity(0.5)).frame(width: 3, height: 3)
@@ -1189,24 +1197,22 @@ private struct ProviderDialView: View {
                 if managed && !kind.isEmpty { pinGroove(g) }
                 if !managed {
                     Color.clear.frame(width: 36, height: 36).neuSurface(inset: true, radius: 18, intensity: 0.4, concentric: false)
-                        .modifier(OrbisDialPulse(trigger: agentPulse, peak: 1.08))
+                        .modifier(OrbisDialPulse(trigger: agentPulse, peak: 1.045))
                         .position(x: g.centerX + g.agentRadius, y: g.centerY)
                 }
                 DialAgentRing(position: groupPosition, travel: selectedTravel, g: g, kinds: kinds, kind: kind, managed: managed,
                     dimmed: handle == .profile, rests: pinRests, palette: palette, conflict: conflictID != nil, recoil: recoil,
                     offline: offline, enabled: agentEnabled, onTap: settleAgent) { agent, gate in agentBead(agent, gate: gate) }
-                disc(radius: g.holeRadius, inset: true, intensity: 0.65).position(x: g.centerX, y: g.centerY)
                 Circle().fill(!managed ? palette.agent(kind) : actualPower && !offline && status == "已连接" ? statusColor : .clear)
                     .overlay { if managed && (!actualPower || offline || status != "已连接") { Circle().strokeBorder(actualPower && !offline ? statusColor : palette.faint, lineWidth: 1.1) } }
-                    .frame(width: 7, height: 7).modifier(OrbisDialPulse(trigger: profilePulse, peak: 1.5))
+                    .frame(width: 7, height: 7).modifier(OrbisDialPulse(trigger: profilePulse, peak: 1.22))
                     .position(x: g.centerX + g.radius + 8, y: g.centerY)
-                OrbisDialSweep(progress: sweep, tint: palette.agent(kind), geometry: g)
-                    .opacity(managed && !offline && !reduced ? 1 : 0).allowsHitTesting(false)
-                if dimSweep > 0.01 {
-                    OrbisDialSweep(progress: dimSweep, tint: palette.faint, geometry: g)
-                        .opacity(managed && !offline && !reduced ? 0.8 : 0).allowsHitTesting(false)
-                }
-                if managed && powered && !offline && !reduced && (status.hasPrefix("准备") || status.hasPrefix("正在") || status.hasPrefix("安装")) {
+                DialSeatLight(geometry: g, position: profilePosition, powered: powered,
+                    enabled: managed && !offline && visible && conflictID == nil,
+                    clear: pending == nil && handle == nil && pinDrag == nil && !dragging,
+                    tint: powered ? palette.agent(kind) : palette.faint, palette: palette)
+                    .id(kind).allowsHitTesting(false).accessibilityHidden(true)
+                if visible && scenePhase == .active && managed && powered && !offline && !reduced && (status.hasPrefix("准备") || status.hasPrefix("正在") || status.hasPrefix("安装")) {
                     TimelineView(.animation) { timeline in
                         let angle = (timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.4) / 1.4) * 360
                         Path { path in
@@ -1216,7 +1222,12 @@ private struct ProviderDialView: View {
                     }.allowsHitTesting(false)
                 }
                 if managed && !kind.isEmpty { pinAccessibility(g) }
-                if managed && profilesHidden && !kind.isEmpty { nameplate(g) }
+                if managed && profilesHidden && !kind.isEmpty {
+                    nameplate(g)
+                        .opacity(powered && !ringLit && !providers.isEmpty && !reduced ? 0 : 1)
+                        .animation(reduced ? nil : .easeOut(duration: Double(CloudFeedback.pinMs) / 1000), value: powered)
+                        .transition(.identity)
+                }
             }.frame(width: proxy.size.width, height: proxy.size.height).clipped()
                 .contentShape(Rectangle()).gesture(gesture(g))
                 .background {
@@ -1268,24 +1279,15 @@ private struct ProviderDialView: View {
             // AGENT-DIAL-07: power effects play only when the same Agent's enablement changes. Turning the ring to
             // another Agent shows that Agent's state at once; the effect is slow enough to read.
             .task(id: PowerKey(kind: kind, powered: powered)) {
-                if poweredKind != kind { poweredKind = kind; ringLit = powered; sweep = 1; dimSweep = 0; return }
+                if poweredKind != kind { poweredKind = kind; ringLit = powered; return }
                 if managed && powered && !ringLit && !offline {
-                    dimSweep = 0
-                    if !reduced { try? await Task.sleep(for: .milliseconds(170)) }
+                    if !reduced { try? await Task.sleep(for: .milliseconds(CloudFeedback.pinMs)) }
                     guard !Task.isCancelled else { return }
                     withAnimation(reduced ? nil : .easeOut(duration: 0.5)) { ringLit = true }
-                    if !reduced {
-                        sweep = 0
-                        withAnimation(.easeOut(duration: 0.9)) { sweep = 1 }
-                    }
                     OrbisHaptics.commit()
                 } else if managed && !powered && ringLit && !offline {
                     withAnimation(reduced ? nil : .easeOut(duration: 0.5)) { ringLit = false }
-                    if !reduced {
-                        dimSweep = 1
-                        withAnimation(.easeOut(duration: 0.75)) { dimSweep = 0 }
-                    }
-                } else { ringLit = powered; dimSweep = 0 }
+                } else { ringLit = powered }
             }
             .onChange(of: kind) { _, _ in
                 showStatusInfo = false
@@ -1296,7 +1298,7 @@ private struct ProviderDialView: View {
             .onChange(of: selected) { _, index in if handle == nil { profilePosition = Double(index) } }
             // A newly selected Agent starts from its own rest, never mid-way from the previous Agent's pin.
             .onChange(of: PinRestKey(kind: kind, rest: pinRest)) { old, new in
-                if old.kind == new.kind && !reduced { withAnimation(.easeOut(duration: 0.17)) { restTravel = new.rest } }
+                if old.kind == new.kind && !reduced { withAnimation(.easeOut(duration: Double(CloudFeedback.pinMs) / 1000)) { restTravel = new.rest } }
                 else { restTravel = new.rest }
             }
     }
@@ -1331,7 +1333,8 @@ private struct ProviderDialView: View {
                     } else {
                         Circle().fill(statusTone).frame(width: 7, height: 7)
                     }
-                }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).padding(5)
+                }.background { Circle().fill(palette.base).padding(-2) }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).padding(5)
             }
             if let variant = ProviderDialGeometry.variant(for: id) {
                 Circle().fill(.clear).frame(width: 14, height: 14)
@@ -1356,9 +1359,8 @@ private struct ProviderDialView: View {
             Canvas { context, _ in
                 for index in -60...60 {
                     let angle = (Double(index * 3) - profilePosition * g.profileStep) * .pi / 180
-                    let major = index % 6 == 0
                     var path = Path()
-                    let outer = g.radius - 10, inner = outer - (major ? 14 : index % 2 == 0 ? 9 : 5)
+                    let outer = g.radius - 10, inner = outer - ProviderDialGeometry.cutLength(index)
                     path.move(to: CGPoint(x: g.centerX + inner * cos(angle), y: g.centerY + inner * sin(angle)))
                     path.addLine(to: CGPoint(x: g.centerX + outer * cos(angle), y: g.centerY + outer * sin(angle)))
                     context.stroke(path, with: .color(palette.faint.opacity(offline ? 0.32 : actualPower ? 1 : 0.28)), lineWidth: 1)
@@ -1396,6 +1398,10 @@ private struct ProviderDialView: View {
                     }.frame(width: max(136, g.width - x - 8), alignment: .leading)
                         .opacity(handle == .agent ? 0.4 : max(0.25, 1 - abs(delta) * 0.22))
                         .position(x: x + max(136, g.width - x - 8) / 2, y: y)
+                        .transition(managed && visible && scenePhase == .active && !reduced && !offline && conflictID == nil && poweredKind == kind ? .asymmetric(
+                            insertion: .offset(x: -CGFloat(CloudFeedback.plateShift)).combined(with: .opacity)
+                                .animation(.easeOut(duration: Double(CloudFeedback.plateMs) / 1000)),
+                            removal: .identity) : .identity)
                         .onTapGesture { settleProfile(index) }
                     Circle().fill(provider.enabled ? palette.success : palette.faint).frame(width: 5, height: 5)
                         .position(x: g.centerX + (g.radius - 32) * cos(angle), y: g.centerY + (g.radius - 32) * sin(angle))
@@ -1432,7 +1438,7 @@ private struct ProviderDialView: View {
     }
     private func pinGroove(_ g: ProviderDialGeometry.Layout) -> some View {
         Capsule().fill(.clear).frame(width: g.pinTravel + 44, height: 44)
-            .neuSurface(inset: true, radius: 22, intensity: 0.55, concentric: false).environment(\.orbisSurface, nil)
+            .neuSurface(inset: true, radius: 22, intensity: 1, concentric: false).environment(\.orbisSurface, nil)
             .overlay {
                 if pinArmed { Capsule().strokeBorder(palette.agent(kind).opacity(0.8), lineWidth: 2) }
             }
@@ -1602,10 +1608,14 @@ private struct DialAgentRing<Bead: View>: View, Animatable {
                 let gate = ProviderDialGeometry.gate(distance)
                 if abs(distance) < 3.1 && centre.x >= 20 {
                     ZStack {
-                        // The raised cap belongs to whichever Agent is docking, rising and sinking with ring position.
-                        if managed && gate > 0.01 {
-                            Circle().fill(.clear).neuSurface(radius: 20, intensity: enabled(agent) ? 0.6 : 0.28, concentric: false)
-                                .environment(\.orbisSurface, nil).frame(width: 40, height: 40).opacity(gate)
+                        // A 36pt porcelain cap stays with the mark; only the docking rim rises at the gate.
+                        if managed || gate < 1 {
+                            Circle().fill(.clear).neuSurface(radius: 18, intensity: enabled(agent) ? 1 : 0.65, concentric: false)
+                                .environment(\.orbisSurface, nil).frame(width: 36, height: 36)
+                                .overlay {
+                                    if managed { Circle().stroke(palette.accent.opacity(0.25 * gate), lineWidth: 1).padding(-1.5) }
+                                }
+                                .opacity(managed ? 1 : 1 - gate).allowsHitTesting(false)
                         }
                         bead(agent, gate)
                     }.frame(width: 44, height: 44).contentShape(Rectangle())
@@ -1709,19 +1719,54 @@ struct StatusRow: View {
     }
 }
 
-private struct OrbisDialSweep: View, Animatable {
-    var progress: Double
-    let tint: Color
+/// YUN-06. One reflection at the gate, in place of the full ring sweep. The signal
+/// follows the same Agent's confirmed power, not a preview, a slot crossing or drag.
+private struct DialSeatLight: View {
     let geometry: ProviderDialGeometry.Layout
-    var animatableData: Double { get { progress } set { progress = newValue } }
+    let position: Double
+    let powered, enabled, clear: Bool
+    let tint: Color
+    let palette: OrbisPalette
+
     var body: some View {
-        Path { path in
-            for direction in [-1.0, 1.0] {
-                path.move(to: CGPoint(x: geometry.centerX + geometry.radius - 12, y: geometry.centerY))
-                path.addArc(center: CGPoint(x: geometry.centerX, y: geometry.centerY), radius: geometry.radius - 12,
-                            startAngle: .degrees(0), endAngle: .degrees(direction * 110 * progress), clockwise: direction < 0)
+        CloudBeat(signal: enabled ? powered : nil, duration: CloudFeedback.seatMs, bothEdges: true) { progress, _ in
+            if progress < 1 && clear {
+                Canvas { context, _ in
+                    let g = geometry, time = progress * Double(CloudFeedback.seatMs)
+                    let pin = CGPoint(x: g.pinStart + (powered ? g.pinTravel : 0), y: g.centerY)
+                    let contact = cloudEase((time - 118) / 62) * (1 - cloudEase((time - 180) / 155))
+                    for side in [0.0, 180.0] {
+                        var arc = Path()
+                        arc.addArc(center: pin, radius: side == 0 ? 20 : 17.5,
+                                   startAngle: .degrees(side - 21), endAngle: .degrees(side + 21), clockwise: false)
+                        let ink = side == 0 ? palette.shadow : palette.light
+                        context.stroke(arc, with: .color(ink.opacity(0.88 * contact)),
+                                       style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
+                    }
+                    let rotation = position * g.profileStep
+                    let nearest = Int((rotation / 3).rounded())
+                    for offset in -3...3 {
+                        let index = nearest + offset, distance = abs(offset)
+                        let step = powered ? distance : 3 - distance
+                        let elapsed = time - Double(CloudFeedback.cutDelayMs + step * CloudFeedback.cutStepMs)
+                        let peak = Double(CloudFeedback.cutPeakMs)
+                        let strength = cloudEase(elapsed / peak) * (1 - cloudEase((elapsed - peak) / (Double(CloudFeedback.cutEndMs) - peak)))
+                        guard strength > 0 else { continue }
+                        var cut = context
+                        cut.opacity = strength * (1 - Double(distance) * 0.17)
+                        cut.translateBy(x: g.centerX, y: g.centerY)
+                        cut.rotate(by: .degrees(Double(index * 3) - rotation))
+                        let x = g.radius - 10
+                        var line = Path()
+                        line.move(to: CGPoint(x: x - ProviderDialGeometry.cutLength(index), y: 0))
+                        line.addLine(to: CGPoint(x: x, y: 0))
+                        cut.stroke(line, with: .color(tint), lineWidth: 1.55)
+                        cut.translateBy(x: 0, y: -0.98)
+                        cut.stroke(line, with: .color(palette.light), lineWidth: 0.68)
+                    }
+                }
             }
-        }.stroke(tint.opacity(max(0, sin(progress * .pi)) * 0.7), lineWidth: 2)
+        }
     }
 }
 

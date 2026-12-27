@@ -11,7 +11,7 @@ import {
   SessionSyncPreparer,
   type AgentSessionSummary, type ChatMessage, type InteractionRequest, type RemoteSessionEntry,
   type RuntimeCapabilities, type RuntimeCommand, type RuntimeEvent, type RuntimeMetadata,
-  type SessionConfigurationCatalog,
+  type SessionConfigurationCatalog, type SessionSourceEpoch,
 } from "@orbis/protocol";
 import type { AgentActivateTarget, AgentActivateContext, AgentBackend, BackendActivation, CommandDispatch } from "./agent-backend.js";
 import { DshAcpClient, DshUnconfirmedError, dshPackageEntry, record, resolveDshCommand, type DshConnection, type DshRequest, type JsonObject } from "./dsh-client.js";
@@ -147,6 +147,11 @@ export class DshAcpRuntime implements AgentBackend {
   }
   isReady(): boolean { return this.#ready; }
   ownsRuntime(runtimeId: string): boolean { return this.#sessions.has(runtimeId); }
+  conversationSource(runtimeId: string, sessionId: string): SessionSourceEpoch | undefined {
+    const session = this.#sessions.get(runtimeId);
+    return this.#ready && session && !session.closing && publicId(session.id) === sessionId
+      ? session.source.published().version : undefined;
+  }
   directoryEntries(): RuntimeMetadata[] { return [...this.#sessions.values()].map(session => this.#metadata(session)); }
   hasActiveWork(): Promise<boolean> {
     return Promise.resolve(this.#activating.size > 0 || this.#approvals.size > 0
@@ -767,6 +772,9 @@ export class DshRuntime implements AgentBackend {
   async start(): Promise<void> { await this.#implementation.start?.(); }
   isReady(): boolean { return this.#implementation.isReady(); }
   ownsRuntime(runtimeId: string): boolean { return this.#implementation.ownsRuntime(runtimeId); }
+  conversationSource(runtimeId: string, sessionId: string): SessionSourceEpoch | undefined {
+    return this.#implementation.conversationSource?.(runtimeId, sessionId);
+  }
   catalog(archived = false): Promise<AgentSessionSummary[]> { return this.#implementation.catalog(archived); }
   setArchived(sessionId: string, archived: boolean): Promise<void> { return this.#implementation.setArchived(sessionId, archived); }
   activate(target: AgentActivateTarget, context?: AgentActivateContext): Promise<BackendActivation> {

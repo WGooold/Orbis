@@ -414,5 +414,75 @@ describe("remote-desktop protocol contract (ADR-0120)", () => {
     expect(
       privacyEventMsg.type === "host.desktop.stage.event" && privacyEventMsg.privacyCoverActive,
     ).toBe(false);
+
+    // ADR-0141 Windows Super-Stage protocol extensions (win_idd_virtual_display, multi-touch, vertical snap split)
+    const winStageState = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.state",
+      protocolVersion: PROTOCOL_VERSION,
+      platform: "win32",
+      policy: { enabled: true, allowInput: true },
+      permissions: { screenRecording: "granted", accessibility: "granted" },
+      displays: [],
+      supportedCodecs: ["h264"],
+      targetFps: 120,
+      stage: {
+        mode: "stage",
+        backend: "win_idd_virtual_display",
+        activeWindowId: "0x001204A0",
+        activePid: 8120,
+        activeAppName: "Code",
+        secondaryWindowId: "0x002408B2",
+        secondaryPid: 9412,
+        secondaryAppName: "WindowsTerminal",
+        splitRatio: 0.5,
+        dpiScalePercent: 225,
+        refreshRate: 120,
+        nativeTouch: true,
+        shownArea: { x: 3840, y: 0, width: 1178, height: 2400 },
+      },
+    });
+    expect(
+      winStageState.type === "host.desktop.state" && winStageState.stage?.backend,
+    ).toBe("win_idd_virtual_display");
+    expect(
+      winStageState.type === "host.desktop.state" && winStageState.stage?.dpiScalePercent,
+    ).toBe(225);
+
+    const multiTouchReq = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.input",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      events: [
+        {
+          kind: "touch",
+          action: "move",
+          pointerType: "touch",
+          points: [
+            { id: 0, normX: 320, normY: 410, pressure: 0.72 },
+            { id: 1, normX: 680, normY: 590, pressure: 0.75 },
+          ],
+        },
+      ],
+    });
+    expect(
+      multiTouchReq.type === "host.desktop.input" &&
+        multiTouchReq.events[0]?.kind === "touch" &&
+        multiTouchReq.events[0].points.length,
+    ).toBe(2);
+
+    const snapSecondaryReq = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.stage.window.action",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-snap-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      action: "snap_secondary",
+      windowId: "0x002408B2",
+      pid: 9412,
+      appName: "WindowsTerminal",
+      splitRatio: 0.5,
+    });
+    expect(
+      snapSecondaryReq.type === "host.desktop.stage.window.action" && snapSecondaryReq.action,
+    ).toBe("snap_secondary");
   });
 });

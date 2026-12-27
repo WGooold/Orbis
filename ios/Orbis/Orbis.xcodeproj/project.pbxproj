@@ -99,6 +99,8 @@
 		A00100010000000000000022 /* SessionViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000022 /* SessionViews.swift */; };
 		A00100010000000000000023 /* ChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000023 /* ChatView.swift */; };
 		A00100010000000000000024 /* StatusViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000024 /* StatusViews.swift */; };
+		C14D00010000000000000001 /* CloudRhythm.swift in Sources */ = {isa = PBXBuildFile; fileRef = C14D10010000000000000001 /* CloudRhythm.swift */; };
+		C14D00010000000000000002 /* CloudArtwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = C14D10010000000000000002 /* CloudArtwork.swift */; };
 		A00100010000000000000901 /* HostResources.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000901 /* HostResources.swift */; };
 		A00100010000000000000905 /* SharedWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000905 /* SharedWorkspace.swift */; };
 		A00100010000000000000906 /* WorkspaceOfflineBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000906 /* WorkspaceOfflineBundle.swift */; };
@@ -234,6 +236,8 @@
 		A00110010000000000000022 /* SessionViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionViews.swift; sourceTree = "<group>"; };
 		A00110010000000000000023 /* ChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
 		A00110010000000000000024 /* StatusViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusViews.swift; sourceTree = "<group>"; };
+		C14D10010000000000000001 /* CloudRhythm.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudRhythm.swift; sourceTree = "<group>"; };
+		C14D10010000000000000002 /* CloudArtwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudArtwork.swift; sourceTree = "<group>"; };
 		A00110010000000000000901 /* HostResources.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostResources.swift; sourceTree = "<group>"; };
 		A00110010000000000000905 /* SharedWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedWorkspace.swift; sourceTree = "<group>"; };
 		A00110010000000000000906 /* WorkspaceOfflineBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceOfflineBundle.swift; sourceTree = "<group>"; };
@@ -386,6 +390,8 @@
 				A00110010000000000000026 /* PreviewSupport.swift */,
 				A00110010000000000000025 /* HistoryBranchView.swift */,
 				A00110010000000000000024 /* StatusViews.swift */,
+				C14D10010000000000000001 /* CloudRhythm.swift */,
+				C14D10010000000000000002 /* CloudArtwork.swift */,
 				A00110010000000000000901 /* HostResources.swift */,
 				A00110010000000000000905 /* SharedWorkspace.swift */,
 				A00110010000000000000906 /* WorkspaceOfflineBundle.swift */,
@@ -656,6 +662,8 @@
 				A00100010000000000000026 /* PreviewSupport.swift in Sources */,
 				A00100010000000000000025 /* HistoryBranchView.swift in Sources */,
 				A00100010000000000000024 /* StatusViews.swift in Sources */,
+				C14D00010000000000000001 /* CloudRhythm.swift in Sources */,
+				C14D00010000000000000002 /* CloudArtwork.swift in Sources */,
 				A00100010000000000000901 /* HostResources.swift in Sources */,
 				A00100010000000000000905 /* SharedWorkspace.swift in Sources */,
 				A00100010000000000000906 /* WorkspaceOfflineBundle.swift in Sources */,

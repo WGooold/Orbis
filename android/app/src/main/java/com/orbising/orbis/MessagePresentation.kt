@@ -139,6 +139,17 @@ internal fun detectIndependentTurnStartIds(
  * all thinking + tool items inside the card merge into one unified leading activity capsule.
  */
 @Suppress("UNUSED_PARAMETER")
+private val SPLIT_ASSISTANT_SEGMENT_REGEX = Regex("""^(agy-desktop-msg:s\d+:a:)(\d+)$""")
+
+internal fun isSplitAssistantContinuation(previous: ChatMessage?, current: ChatMessage): Boolean {
+    if (previous == null || previous.role != "assistant" || current.role != "assistant") return false
+    val prevMatch = SPLIT_ASSISTANT_SEGMENT_REGEX.matchEntire(previous.messageId) ?: return false
+    val currMatch = SPLIT_ASSISTANT_SEGMENT_REGEX.matchEntire(current.messageId) ?: return false
+    val prevIdx = prevMatch.groupValues[2].toIntOrNull() ?: return false
+    val currIdx = currMatch.groupValues[2].toIntOrNull() ?: return false
+    return prevMatch.groupValues[1] == currMatch.groupValues[1] && currIdx == prevIdx + 1
+}
+
 internal fun buildChatListItems(
     messages: List<ChatMessage>,
     turnIdsByMessageId: Map<String, String> = emptyMap(),
@@ -274,6 +285,7 @@ internal fun buildChatListItems(
         ) {
             flushAssistantMessages()
         }
+        val isContinuationSegment = isSplitAssistantContinuation(assistantMessages.lastOrNull(), message)
         var start = 0
         message.content.forEachIndexed { index, block ->
             if (!isVisibleBlock(message, block)) return@forEachIndexed
@@ -282,14 +294,14 @@ internal fun buildChatListItems(
             val attachment = (block.type == "render" && block.renderKind == "file_reference") || block.type == "artifact"
             val substantiveProse = !tool && !thinking && !attachment
             val blockKey = partKey(message, index)
-            val knownProseStart = substantiveProse && proseCount > 0 && blockKey in previousKeys
-            if (knownProseStart || (substantiveProse && proseCount >= CHAT_CARD_PROSE_LIMIT)) {
+            val knownProseStart = !isContinuationSegment && substantiveProse && proseCount > 0 && blockKey in previousKeys
+            if (knownProseStart || (!isContinuationSegment && substantiveProse && proseCount >= CHAT_CARD_PROSE_LIMIT)) {
                 if (start < index) append(message, start, index)
                 flushAssistantMessages()
                 start = index
             }
             considerCardKey(blockKey)
-            if (substantiveProse) {
+            if (substantiveProse && !isContinuationSegment) {
                 proseCount++
             }
         }

@@ -14,9 +14,13 @@ import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -24,11 +28,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
@@ -78,23 +84,30 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -103,12 +116,15 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import kotlin.math.sqrt
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private object StageWorkspaceTokens {
     val CanvasBlack = Color(0xFF050506)
@@ -121,12 +137,6 @@ private object StageWorkspaceTokens {
     val TextMuted = Color.White.copy(alpha = 0.72f)
     val Handle = Color.White.copy(alpha = 0.28f)
     val SwitchScrim = Color(0xD2050506)
-}
-
-private enum class StageLauncherPresentation {
-    Hidden,
-    QuickPeek,
-    Full,
 }
 
 /**
@@ -445,7 +455,12 @@ internal fun StageWorkspace(
     val density = LocalDensity.current
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
+    val view = LocalView.current
     val hostActivity = remember(context) { context.findHostActivity() }
+    val launcherScope = rememberCoroutineScope()
+    val launcherSheetController = remember(launcherScope) {
+        StageLauncherSheetController(launcherScope)
+    }
 
     var launcherPresentation by remember { mutableStateOf(StageLauncherPresentation.Hidden) }
     var moreSheetOpen by remember { mutableStateOf(false) }
@@ -727,7 +742,7 @@ internal fun StageWorkspace(
                 )
             }
 
-            // Switching overlay: debounced by 140ms so fast local hot-switches cut cleanly without a dark flash
+            // Switching overlay: debounced by 220ms so fast window hot-switches cut cleanly without a dark flash
             val switching = ui.stageSwitchingTarget
             AnimatedVisibility(
                 visible = switching != null && ui.stageSwitchingOverlayVisible,
@@ -779,50 +794,113 @@ internal fun StageWorkspace(
 
         // Portrait bottom floating glass bar (hidden while IME is open)
         if (!isLandscape && !imeOpen) {
+            val barFade = (1f - (launcherSheetController.currentFractionToPeek * 1.45f)).coerceIn(0f, 1f)
+            val barLiftPx = -minOf(
+                with(density) { 18.dp.toPx() },
+                launcherSheetController.heightPx.value * 0.14f,
+            )
             StagePortraitBottomBar(
                 appKey = ui.activeStageAppId,
-                appName = ui.activeStageAppName ?: L10n.tr("应用与窗口"),
+                appName = ui.activeStageDisplayTitle ?: ui.activeStageAppName ?: L10n.tr("应用与窗口"),
                 iconPngBase64 = ui.activeStageIconBase64,
                 controlEnabled = ui.controlEnabled,
+                hasSecondarySplit = ui.hasStageSecondaryWindow,
                 showChatButton = onSwitchToChat != null,
-                onPullQuickPeek = { openLauncher(StageLauncherPresentation.QuickPeek) },
-                onOpenFullLauncher = { openLauncher(StageLauncherPresentation.Full) },
+                sheetController = launcherSheetController,
+                onPrefetchLauncher = {
+                    if (imeOpen || imeRequested) {
+                        imeRequested = false
+                        stageImeView?.hideKeyboard(hostActivity)
+                    }
+                    controller?.requestStageLauncher(includeThumbnails = true)
+                },
+                onCommitLauncherPresentation = { target ->
+                    launcherPresentation = target
+                    if (target != StageLauncherPresentation.Hidden) {
+                        controller?.requestStageLauncher(includeThumbnails = true)
+                    }
+                },
+                onOpenFullLauncher = {
+                    performStageHapticTick(view, strong = true)
+                    openLauncher(StageLauncherPresentation.Full)
+                },
+                onUnsnapSecondary = {
+                    performStageHapticTick(view, strong = true)
+                    controller?.performStageWindowAction(action = StageWindowActionKind.UnsnapSecondary)
+                },
                 onOpenMenu = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    performStageHapticTick(view, strong = false)
                     controller?.requestStageMenu()
                     menuSheetOpen = true
                 },
                 onToggleKeyboard = toggleKeyboard,
                 onSwitchToChat = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    performStageHapticTick(view, strong = false)
                     onSwitchToChat?.invoke()
                 },
                 onOpenMore = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    performStageHapticTick(view, strong = false)
                     moreSheetOpen = true
                 },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .graphicsLayer {
+                        alpha = barFade
+                        translationY = barLiftPx
+                    },
             )
         }
 
-        // Landscape compact right vertical rail (or edge reveal handle when hidden)
+        // Landscape compact right vertical rail (or edge reveal handle when hidden, both swipeable)
         if (isLandscape && !imeOpen) {
             if (landscapeRailHidden) {
+                var revealDragLeftPx by remember { mutableFloatStateOf(0f) }
+                var revealTicked by remember { mutableStateOf(false) }
+                val revealThresholdPx = with(density) { 22.dp.toPx() }
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
                         .displayCutoutPadding()
                         .padding(end = 6.dp)
-                        .width(24.dp)
-                        .height(64.dp)
+                        .graphicsLayer {
+                            translationX = -minOf(revealDragLeftPx * 0.65f, revealThresholdPx * 1.4f)
+                        }
+                        .width(26.dp)
+                        .height(68.dp)
                         .clip(CircleShape)
                         .background(StageWorkspaceTokens.GlassFill)
                         .border(0.8.dp, StageWorkspaceTokens.GlassBorder, CircleShape)
+                        .pointerInput(Unit) {
+                            detectHorizontalDragGestures(
+                                onDragStart = {
+                                    revealDragLeftPx = 0f
+                                    revealTicked = false
+                                },
+                                onHorizontalDrag = { change, dragAmount ->
+                                    change.consume()
+                                    revealDragLeftPx = (revealDragLeftPx - dragAmount).coerceAtLeast(0f)
+                                    if (!revealTicked && revealDragLeftPx >= revealThresholdPx) {
+                                        revealTicked = true
+                                        performStageHapticTick(view, strong = false)
+                                    }
+                                },
+                                onDragEnd = {
+                                    if (revealDragLeftPx >= revealThresholdPx) {
+                                        landscapeRailHidden = false
+                                    }
+                                    revealDragLeftPx = 0f
+                                    revealTicked = false
+                                },
+                                onDragCancel = {
+                                    revealDragLeftPx = 0f
+                                    revealTicked = false
+                                },
+                            )
+                        }
                         .clickable(role = Role.Button) {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            performStageHapticTick(view, strong = false)
                             landscapeRailHidden = false
                         }
                         .testTag("stage-landscape-rail-reveal"),
@@ -830,13 +908,18 @@ internal fun StageWorkspace(
                 ) {
                     Box(
                         modifier = Modifier
-                            .width(3.dp)
-                            .height(24.dp)
+                            .width(3.5.dp)
+                            .height(26.dp)
                             .clip(CircleShape)
-                            .background(StageWorkspaceTokens.Handle),
+                            .background(
+                                if (revealTicked) Color.White.copy(alpha = 0.85f) else StageWorkspaceTokens.Handle,
+                            ),
                     )
                 }
             } else {
+                var hideDragRightPx by remember { mutableFloatStateOf(0f) }
+                var hideTicked by remember { mutableStateOf(false) }
+                val hideThresholdPx = with(density) { 26.dp.toPx() }
                 StageLandscapeRightRail(
                     appKey = ui.activeStageAppId,
                     appName = ui.activeStageAppName ?: L10n.tr("应用与窗口"),
@@ -846,13 +929,13 @@ internal fun StageWorkspace(
                     showChatButton = onSwitchToChat != null,
                     onOpenLauncher = { openLauncher(StageLauncherPresentation.Full) },
                     onOpenMenu = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        performStageHapticTick(view, strong = false)
                         controller?.requestStageMenu()
                         menuSheetOpen = true
                     },
                     onToggleKeyboard = toggleKeyboard,
                     onTogglePointerMode = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        performStageHapticTick(view, strong = false)
                         val next = if (ui.pointerMode == RemoteDesktopPointerMode.DirectTouch) {
                             RemoteDesktopPointerMode.Trackpad
                         } else {
@@ -866,25 +949,56 @@ internal fun StageWorkspace(
                         }
                     },
                     onOpenClipboard = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        performStageHapticTick(view, strong = false)
                         onOpenClipboard()
                     },
                     onSwitchToChat = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        performStageHapticTick(view, strong = false)
                         onSwitchToChat?.invoke()
                     },
                     onHideRail = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        performStageHapticTick(view, strong = false)
                         landscapeRailHidden = true
                     },
                     onOpenMore = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        performStageHapticTick(view, strong = false)
                         moreSheetOpen = true
                     },
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
                         .displayCutoutPadding()
-                        .padding(end = 6.dp),
+                        .padding(end = 6.dp)
+                        .graphicsLayer {
+                            translationX = hideDragRightPx
+                            alpha = (1f - hideDragRightPx / (hideThresholdPx * 2.4f)).coerceIn(0.35f, 1f)
+                        }
+                        .pointerInput(Unit) {
+                            detectHorizontalDragGestures(
+                                onDragStart = {
+                                    hideDragRightPx = 0f
+                                    hideTicked = false
+                                },
+                                onHorizontalDrag = { change, dragAmount ->
+                                    change.consume()
+                                    hideDragRightPx = (hideDragRightPx + dragAmount).coerceAtLeast(0f)
+                                    if (!hideTicked && hideDragRightPx >= hideThresholdPx) {
+                                        hideTicked = true
+                                        performStageHapticTick(view, strong = false)
+                                    }
+                                },
+                                onDragEnd = {
+                                    if (hideDragRightPx >= hideThresholdPx) {
+                                        landscapeRailHidden = true
+                                    }
+                                    hideDragRightPx = 0f
+                                    hideTicked = false
+                                },
+                                onDragCancel = {
+                                    hideDragRightPx = 0f
+                                    hideTicked = false
+                                },
+                            )
+                        },
                 )
             }
         }
@@ -941,93 +1055,71 @@ internal fun StageWorkspace(
             }
         }
 
-        // Two-stage Launcher overlays (QuickPeek vs Full)
-        when (launcherPresentation) {
-            StageLauncherPresentation.QuickPeek -> {
-                StageQuickSwitcherSheet(
-                    launcher = ui.stageLauncher,
-                    activeWindowId = ui.activeStageWindowId,
-                    onSelectWindow = { win ->
-                        launcherPresentation = StageLauncherPresentation.Hidden
-                        controller?.performStageWindowAction(
-                            action = StageWindowActionKind.Focus,
-                            windowId = win.windowId,
-                            pid = win.pid,
-                            bundleId = win.bundleId,
-                            appName = win.appName,
-                        )
-                    },
-                    onCloseWindow = { win ->
-                        controller?.performStageWindowAction(
-                            action = StageWindowActionKind.Close,
-                            windowId = win.windowId,
-                            pid = win.pid,
-                            bundleId = win.bundleId,
-                            appName = win.appName,
-                        )
-                    },
-                    onOpenApp = { app ->
-                        launcherPresentation = StageLauncherPresentation.Hidden
-                        controller?.performStageWindowAction(
-                            action = StageWindowActionKind.OpenApp,
-                            pid = app.pid,
-                            bundleId = app.bundleId,
-                            appId = app.appId,
-                            appName = app.appName,
-                        )
-                    },
-                    onExpandFull = { launcherPresentation = StageLauncherPresentation.Full },
-                    onDismiss = { launcherPresentation = StageLauncherPresentation.Hidden },
+        // Unified 3-detent continuous interactive Stage Launcher (Hidden <-> QuickPeek <-> Full)
+        StageInteractiveLauncherOverlay(
+            presentation = launcherPresentation,
+            sheetController = launcherSheetController,
+            launcher = ui.stageLauncher,
+            activeWindowId = ui.activeStageWindowId,
+            secondaryWindowId = ui.hostState?.stage?.secondaryWindowId,
+            canSnapSecondary = ui.supportsStageSnapSplit && ui.activeStageWindowId != null && ui.controlEnabled,
+            onPresentationChange = { next ->
+                launcherPresentation = next
+                if (next != StageLauncherPresentation.Hidden) {
+                    controller?.requestStageLauncher(includeThumbnails = true)
+                }
+            },
+            onSelectWindow = { win ->
+                launcherPresentation = StageLauncherPresentation.Hidden
+                controller?.performStageWindowAction(
+                    action = StageWindowActionKind.Focus,
+                    windowId = win.windowId,
+                    pid = win.pid,
+                    bundleId = win.bundleId,
+                    appName = win.appName,
                 )
-            }
-            StageLauncherPresentation.Full -> {
-                StageLauncherSheet(
-                    launcher = ui.stageLauncher,
-                    activeWindowId = ui.activeStageWindowId,
-                    onSelectWindow = { win ->
-                        launcherPresentation = StageLauncherPresentation.Hidden
-                        controller?.performStageWindowAction(
-                            action = StageWindowActionKind.Focus,
-                            windowId = win.windowId,
-                            pid = win.pid,
-                            bundleId = win.bundleId,
-                            appName = win.appName,
-                        )
-                    },
-                    onCloseWindow = { win ->
-                        controller?.performStageWindowAction(
-                            action = StageWindowActionKind.Close,
-                            windowId = win.windowId,
-                            pid = win.pid,
-                            bundleId = win.bundleId,
-                            appName = win.appName,
-                        )
-                    },
-                    onNewWindowForApp = { bundleId, appId, appName ->
-                        launcherPresentation = StageLauncherPresentation.Hidden
-                        controller?.performStageWindowAction(
-                            action = StageWindowActionKind.NewWindow,
-                            bundleId = bundleId,
-                            appId = appId,
-                            appName = appName,
-                        )
-                    },
-                    onOpenApp = { app ->
-                        launcherPresentation = StageLauncherPresentation.Hidden
-                        controller?.performStageWindowAction(
-                            action = StageWindowActionKind.OpenApp,
-                            pid = app.pid,
-                            bundleId = app.bundleId,
-                            appId = app.appId,
-                            appName = app.appName,
-                        )
-                    },
-                    onRefresh = { controller?.requestStageLauncher(includeThumbnails = true) },
-                    onDismiss = { launcherPresentation = StageLauncherPresentation.Hidden },
+            },
+            onSnapSecondaryWindow = { win ->
+                launcherPresentation = StageLauncherPresentation.Hidden
+                controller?.performStageWindowAction(
+                    action = StageWindowActionKind.SnapSecondary,
+                    windowId = win.windowId,
+                    pid = win.pid,
+                    bundleId = win.bundleId,
+                    appName = win.appName,
+                    splitRatio = 0.5,
                 )
-            }
-            StageLauncherPresentation.Hidden -> Unit
-        }
+            },
+            onCloseWindow = { win ->
+                controller?.performStageWindowAction(
+                    action = StageWindowActionKind.Close,
+                    windowId = win.windowId,
+                    pid = win.pid,
+                    bundleId = win.bundleId,
+                    appName = win.appName,
+                )
+            },
+            onNewWindowForApp = { bundleId, appId, appName ->
+                launcherPresentation = StageLauncherPresentation.Hidden
+                controller?.performStageWindowAction(
+                    action = StageWindowActionKind.NewWindow,
+                    bundleId = bundleId,
+                    appId = appId,
+                    appName = appName,
+                )
+            },
+            onOpenApp = { app ->
+                launcherPresentation = StageLauncherPresentation.Hidden
+                controller?.performStageWindowAction(
+                    action = StageWindowActionKind.OpenApp,
+                    pid = app.pid,
+                    bundleId = app.bundleId,
+                    appId = app.appId,
+                    appName = app.appName,
+                )
+            },
+            onRefresh = { controller?.requestStageLauncher(includeThumbnails = true) },
+        )
 
         // Minimal Stage More sheet (ONLY Display mode, Pointer mode, Audio, Quality, Clipboard, Disconnect)
         if (moreSheetOpen) {
@@ -1048,6 +1140,15 @@ internal fun StageWorkspace(
                 onTogglePrivacyCover = { next ->
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     controller?.setStagePrivacyCover(next)
+                },
+                onUnsnapSecondary = if (ui.hasStageSecondaryWindow && ui.controlEnabled) {
+                    {
+                        moreSheetOpen = false
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        controller?.performStageWindowAction(action = StageWindowActionKind.UnsnapSecondary)
+                    }
+                } else {
+                    null
                 },
                 onSelectQuality = { preset ->
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -1103,9 +1204,13 @@ private fun StagePortraitBottomBar(
     appName: String,
     iconPngBase64: String?,
     controlEnabled: Boolean,
+    hasSecondarySplit: Boolean = false,
     showChatButton: Boolean,
-    onPullQuickPeek: () -> Unit,
+    sheetController: StageLauncherSheetController,
+    onPrefetchLauncher: () -> Unit,
+    onCommitLauncherPresentation: (StageLauncherPresentation) -> Unit,
     onOpenFullLauncher: () -> Unit,
+    onUnsnapSecondary: (() -> Unit)? = null,
     onOpenMenu: () -> Unit,
     onToggleKeyboard: () -> Unit,
     onSwitchToChat: () -> Unit,
@@ -1113,43 +1218,95 @@ private fun StagePortraitBottomBar(
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
-    val quickPullPx = with(density) { 44.dp.toPx() }
-    val fullPullPx = with(density) { 144.dp.toPx() }
+    val view = LocalView.current
+    val halfTriggerPx = with(density) { 54.dp.toPx() }
+    val fullTriggerPx = with(density) { 172.dp.toPx() }
+    val maxThumbPullPx = with(density) { 300.dp.toPx() }
+    val quickFlingVy = -with(density) { 420.dp.toPx() }
+    val fullFlingVy = -with(density) { 1380.dp.toPx() }
+    val minFlingPullPx = with(density) { 24.dp.toPx() }
+
+    val currentOnPrefetch by rememberUpdatedState(onPrefetchLauncher)
+    val currentOnCommit by rememberUpdatedState(onCommitLauncherPresentation)
     var dragUpPx by remember { mutableFloatStateOf(0f) }
+    val handleActive = sheetController.isDragging
+    val handleWidth by animateDpAsState(
+        targetValue = if (handleActive) 44.dp else 34.dp,
+        animationSpec = spring(stiffness = Spring.StiffnessMedium),
+        label = "bottomBarHandleWidth",
+    )
 
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .pointerInput(Unit) {
+            .pointerInput(sheetController) {
+                val velocityTracker = VelocityTracker()
                 detectVerticalDragGestures(
-                    onDragStart = { dragUpPx = 0f },
+                    onDragStart = {
+                        dragUpPx = 0f
+                        velocityTracker.resetTracking()
+                        sheetController.beginBottomBarPull(currentOnPrefetch)
+                    },
                     onVerticalDrag = { change, dragAmount ->
                         if (dragAmount < 0f || dragUpPx > 0f) {
                             change.consume()
+                            velocityTracker.addPosition(change.uptimeMillis, change.position)
                             dragUpPx = (dragUpPx - dragAmount).coerceAtLeast(0f)
+                            sheetController.updateBottomBarPull(
+                                rawPullUpPx = dragUpPx,
+                                halfTriggerPx = halfTriggerPx,
+                                fullTriggerPx = fullTriggerPx,
+                                maxThumbPullPx = maxThumbPullPx,
+                                view = view,
+                            )
                         }
                     },
                     onDragEnd = {
-                        when {
-                            dragUpPx >= fullPullPx -> onOpenFullLauncher()
-                            dragUpPx >= quickPullPx -> onPullQuickPeek()
-                        }
+                        val vy = velocityTracker.calculateVelocity().y
+                        sheetController.endBottomBarPull(
+                            rawPullUpPx = dragUpPx,
+                            velocityYPxPerSec = vy,
+                            quickFlingVy = quickFlingVy,
+                            fullFlingVy = fullFlingVy,
+                            minFlingPullPx = minFlingPullPx,
+                            onCommit = currentOnCommit,
+                        )
                         dragUpPx = 0f
                     },
-                    onDragCancel = { dragUpPx = 0f },
+                    onDragCancel = {
+                        dragUpPx = 0f
+                        sheetController.cancelDrag(StageLauncherPresentation.Hidden)
+                    },
                 )
             },
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        // Subtle drag handle
+        // Tactile drag handle (also tappable to peek Windows & Dock!)
         Box(
             modifier = Modifier
-                .width(34.dp)
-                .height(3.5.dp)
                 .clip(CircleShape)
-                .background(StageWorkspaceTokens.Handle),
-        )
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                ) {
+                    performStageHapticTick(view, strong = false)
+                    currentOnCommit(StageLauncherPresentation.QuickPeek)
+                    sheetController.animateToTarget(StageLauncherPresentation.QuickPeek)
+                }
+                .padding(horizontal = 16.dp, vertical = 2.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(handleWidth)
+                    .height(4.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (handleActive) Color.White.copy(alpha = 0.86f) else StageWorkspaceTokens.Handle,
+                    ),
+            )
+        }
 
         // Single clean floating glass capsule
         Row(
@@ -1194,6 +1351,15 @@ private fun StagePortraitBottomBar(
                     contentDescription = null,
                     tint = StageWorkspaceTokens.TextMuted,
                     modifier = Modifier.size(16.dp),
+                )
+            }
+
+            if (controlEnabled && hasSecondarySplit && onUnsnapSecondary != null) {
+                StageBarIconButton(
+                    icon = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = L10n.tr("退出分屏"),
+                    onClick = onUnsnapSecondary,
+                    modifier = Modifier.testTag("stage-bottom-unsnap"),
                 )
             }
 
@@ -1543,25 +1709,90 @@ private fun StageMoreSheet(
     onSelectPointerMode: (RemoteDesktopPointerMode) -> Unit,
     onToggleAudio: () -> Unit,
     onTogglePrivacyCover: (Boolean) -> Unit,
+    onUnsnapSecondary: (() -> Unit)? = null,
     onSelectQuality: (RemoteDesktopQualityPreset) -> Unit,
     onOpenClipboard: () -> Unit,
     onQuickPasteClipboard: () -> Unit,
     onDisconnect: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    BackHandler(onBack = onDismiss)
+    val density = LocalDensity.current
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
+    val enterProgress = remember { Animatable(0f) }
+    val dragOffsetY = remember { Animatable(0f) }
+    var isDragging by remember { mutableStateOf(false) }
+    var crossedDismiss by remember { mutableStateOf(false) }
+    var closing by remember { mutableStateOf(false) }
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
+    val dismissThresholdPx = with(density) { 72.dp.toPx() }
+    val flingDismissVy = with(density) { 780.dp.toPx() }
+
+    LaunchedEffect(Unit) {
+        enterProgress.animateTo(
+            targetValue = 1f,
+            animationSpec = spring(dampingRatio = 0.86f, stiffness = 460f),
+        )
+    }
+
+    fun animateDismiss() {
+        if (closing) return
+        closing = true
+        scope.launch {
+            enterProgress.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(durationMillis = 170, easing = FastOutLinearInEasing),
+            )
+            currentOnDismiss()
+        }
+    }
+
+    BackHandler(onBack = ::animateDismiss)
+
+    val handleWidth by animateDpAsState(
+        targetValue = when {
+            crossedDismiss -> 48.dp
+            isDragging -> 42.dp
+            else -> 36.dp
+        },
+        animationSpec = spring(stiffness = Spring.StiffnessMedium),
+        label = "moreSheetHandleWidth",
+    )
+
+    val dragProgress = (dragOffsetY.value.coerceAtLeast(0f) / (dismissThresholdPx * 3.2f)).coerceIn(0f, 1f)
+    val scrimAlpha = (0.54f * enterProgress.value * (1f - dragProgress * 0.75f)).coerceIn(0f, 0.54f)
+    val slideDistancePx = with(density) { 360.dp.toPx() }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0x88000000))
-            .clickable(onClick = onDismiss)
             .testTag("stage-more-sheet"),
     ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer { alpha = scrimAlpha }
+                .background(Color.Black)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = ::animateDismiss,
+                ),
+        )
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
+                .graphicsLayer {
+                    val entranceY = (1f - enterProgress.value) * slideDistancePx
+                    val dragY = if (dragOffsetY.value >= 0f) {
+                        dragOffsetY.value
+                    } else {
+                        -sqrt(-dragOffsetY.value) * 3.2f
+                    }
+                    translationY = entranceY + dragY
+                    alpha = enterProgress.value
+                }
                 .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
                 .background(Color(0xF7111319))
                 .border(
@@ -1569,6 +1800,54 @@ private fun StageMoreSheet(
                     color = StageWorkspaceTokens.GlassBorder,
                     shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
                 )
+                .pointerInput(Unit) {
+                    val velocityTracker = VelocityTracker()
+                    detectVerticalDragGestures(
+                        onDragStart = {
+                            if (closing) return@detectVerticalDragGestures
+                            velocityTracker.resetTracking()
+                            isDragging = true
+                            crossedDismiss = false
+                        },
+                        onVerticalDrag = { change, dragAmount ->
+                            if (closing) return@detectVerticalDragGestures
+                            change.consume()
+                            velocityTracker.addPosition(change.uptimeMillis, change.position)
+                            val next = dragOffsetY.value + dragAmount
+                            val nowCrossed = next >= dismissThresholdPx
+                            if (nowCrossed != crossedDismiss) {
+                                crossedDismiss = nowCrossed
+                                performStageHapticTick(view, strong = false)
+                            }
+                            scope.launch { dragOffsetY.snapTo(next) }
+                        },
+                        onDragEnd = {
+                            isDragging = false
+                            val vy = velocityTracker.calculateVelocity().y
+                            if (dragOffsetY.value >= dismissThresholdPx || vy >= flingDismissVy) {
+                                animateDismiss()
+                            } else {
+                                crossedDismiss = false
+                                scope.launch {
+                                    dragOffsetY.animateTo(
+                                        targetValue = 0f,
+                                        animationSpec = spring(dampingRatio = 0.82f, stiffness = 500f),
+                                    )
+                                }
+                            }
+                        },
+                        onDragCancel = {
+                            isDragging = false
+                            crossedDismiss = false
+                            scope.launch {
+                                dragOffsetY.animateTo(
+                                    targetValue = 0f,
+                                    animationSpec = spring(dampingRatio = 0.85f, stiffness = 500f),
+                                )
+                            }
+                        },
+                    )
+                }
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -1581,10 +1860,12 @@ private fun StageMoreSheet(
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterHorizontally)
-                    .width(36.dp)
-                    .height(4.dp)
+                    .width(handleWidth)
+                    .height(4.5.dp)
                     .clip(CircleShape)
-                    .background(StageWorkspaceTokens.Handle),
+                    .background(
+                        if (isDragging) Color.White.copy(alpha = 0.88f) else StageWorkspaceTokens.Handle,
+                    ),
             )
 
             // 1. Display mode
@@ -1676,6 +1957,26 @@ private fun StageMoreSheet(
                     Switch(
                         checked = ui.stagePrivacyCover,
                         onCheckedChange = onTogglePrivacyCover,
+                    )
+                }
+            }
+
+            if (onUnsnapSecondary != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color.White.copy(alpha = 0.10f))
+                        .clickable(role = Role.Button, onClick = onUnsnapSecondary)
+                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                        .testTag("stage-more-unsnap"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    Text(
+                        text = L10n.tr("退出分屏"),
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = StageWorkspaceTokens.TextPrimary,
                     )
                 }
             }
@@ -1800,7 +2101,38 @@ private fun StageAppMenuSheet(
     onInvokeItem: (StageMenuItemUi) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    BackHandler(onBack = onDismiss)
+    val density = LocalDensity.current
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
+    var expanded by remember { mutableStateOf(false) }
+    var isDragging by remember { mutableStateOf(false) }
+    var closing by remember { mutableStateOf(false) }
+    var detentNotch by remember { mutableStateOf(0) }
+    val enterProgress = remember { Animatable(0f) }
+    val dragDismissOffsetY = remember { Animatable(0f) }
+    val listScrollState = rememberScrollState()
+
+    LaunchedEffect(Unit) {
+        enterProgress.animateTo(
+            targetValue = 1f,
+            animationSpec = spring(dampingRatio = 0.86f, stiffness = 460f),
+        )
+    }
+
+    fun animateDismiss() {
+        if (closing) return
+        closing = true
+        scope.launch {
+            enterProgress.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(durationMillis = 170, easing = FastOutLinearInEasing),
+            )
+            currentOnDismiss()
+        }
+    }
+
+    BackHandler(onBack = ::animateDismiss)
     var searchQuery by remember { mutableStateOf("") }
     var selectedRootPath by remember { mutableStateOf<List<Int>?>(null) }
     var drillStack by remember { mutableStateOf<List<Pair<String, List<Int>>>>(emptyList()) }
@@ -1825,18 +2157,194 @@ private fun StageAppMenuSheet(
         }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0x88000000))
-            .clickable(onClick = onDismiss)
             .testTag("stage-app-menu-sheet"),
     ) {
+        val maxContainerPx = with(density) { maxHeight.toPx() }.coerceAtLeast(420f)
+        val compactPx = (maxContainerPx * 0.56f).coerceAtLeast(with(density) { 320.dp.toPx() })
+        val expandedPx = (maxContainerPx * 0.88f).coerceAtLeast(compactPx + 120f)
+        val sheetHeightPx = remember { Animatable(compactPx) }
+        val expandThresholdPx = with(density) { 54.dp.toPx() }
+        val dismissThresholdPx = with(density) { 68.dp.toPx() }
+        val flingVyThreshold = with(density) { 760.dp.toPx() }
+
+        LaunchedEffect(expanded, compactPx, expandedPx) {
+            if (!isDragging) {
+                val target = if (expanded) expandedPx else compactPx
+                sheetHeightPx.animateTo(
+                    targetValue = target,
+                    animationSpec = spring(dampingRatio = 0.85f, stiffness = 440f),
+                )
+            }
+        }
+
+        fun applyMenuDragDelta(dyPx: Float) {
+            if (closing) return
+            if (dragDismissOffsetY.value > 0f) {
+                val nextDown = dragDismissOffsetY.value + dyPx
+                if (nextDown >= 0f) {
+                    val nextNotch = if (nextDown >= dismissThresholdPx) -2 else 0
+                    if (nextNotch != detentNotch) {
+                        detentNotch = nextNotch
+                        performStageHapticTick(view, strong = false)
+                    }
+                    scope.launch { dragDismissOffsetY.snapTo(nextDown) }
+                } else {
+                    scope.launch {
+                        dragDismissOffsetY.snapTo(0f)
+                        sheetHeightPx.snapTo((compactPx - nextDown).coerceIn(compactPx, expandedPx))
+                    }
+                }
+            } else {
+                val candidateH = sheetHeightPx.value - dyPx
+                if (candidateH < compactPx) {
+                    val overflowDown = compactPx - candidateH
+                    val nextNotch = if (overflowDown >= dismissThresholdPx) -2 else 0
+                    if (nextNotch != detentNotch) {
+                        detentNotch = nextNotch
+                        performStageHapticTick(view, strong = false)
+                    }
+                    scope.launch {
+                        sheetHeightPx.snapTo(compactPx)
+                        dragDismissOffsetY.snapTo(overflowDown)
+                    }
+                } else {
+                    val clampedH = candidateH.coerceAtMost(expandedPx * 1.02f)
+                    val nextNotch = when {
+                        !expanded && clampedH >= compactPx + expandThresholdPx -> 1
+                        expanded && clampedH <= expandedPx - expandThresholdPx -> -1
+                        else -> 0
+                    }
+                    if (nextNotch != detentNotch) {
+                        detentNotch = nextNotch
+                        performStageHapticTick(view, strong = nextNotch == 1)
+                    }
+                    scope.launch { sheetHeightPx.snapTo(clampedH) }
+                }
+            }
+        }
+
+        fun finishMenuDrag(vyPxPerSec: Float) {
+            isDragging = false
+            val notch = detentNotch
+            detentNotch = 0
+            if (dragDismissOffsetY.value >= dismissThresholdPx || (!expanded && vyPxPerSec >= flingVyThreshold)) {
+                animateDismiss()
+                return
+            }
+            scope.launch {
+                dragDismissOffsetY.animateTo(
+                    targetValue = 0f,
+                    animationSpec = spring(dampingRatio = 0.85f, stiffness = 480f),
+                )
+            }
+            val nextExpanded = when {
+                notch == 1 || vyPxPerSec <= -flingVyThreshold -> true
+                notch == -1 || (expanded && vyPxPerSec >= flingVyThreshold) -> false
+                else -> sheetHeightPx.value >= (compactPx + expandedPx) * 0.5f
+            }
+            expanded = nextExpanded
+            val targetPx = if (nextExpanded) expandedPx else compactPx
+            scope.launch {
+                sheetHeightPx.animateTo(
+                    targetValue = targetPx,
+                    animationSpec = spring(dampingRatio = 0.85f, stiffness = 440f),
+                )
+            }
+        }
+
+        val headerDragModifier = Modifier.pointerInput(Unit) {
+            val velocityTracker = VelocityTracker()
+            detectVerticalDragGestures(
+                onDragStart = {
+                    if (closing) return@detectVerticalDragGestures
+                    velocityTracker.resetTracking()
+                    detentNotch = 0
+                    isDragging = true
+                },
+                onVerticalDrag = { change, dragAmount ->
+                    change.consume()
+                    velocityTracker.addPosition(change.uptimeMillis, change.position)
+                    applyMenuDragDelta(dragAmount)
+                },
+                onDragEnd = {
+                    finishMenuDrag(velocityTracker.calculateVelocity().y)
+                },
+                onDragCancel = {
+                    isDragging = false
+                    detentNotch = 0
+                    scope.launch {
+                        dragDismissOffsetY.animateTo(0f, spring(stiffness = 480f))
+                        sheetHeightPx.animateTo(if (expanded) expandedPx else compactPx, spring(stiffness = 440f))
+                    }
+                },
+            )
+        }
+
+        val menuNestedScroll = remember(listScrollState) {
+            object : NestedScrollConnection {
+                override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                    if (source != NestedScrollSource.UserInput) return Offset.Zero
+                    val atTop = listScrollState.value == 0
+                    val draggingSheet = dragDismissOffsetY.value > 0.5f ||
+                        (!expanded && available.y < 0f && sheetHeightPx.value < expandedPx - 1f)
+                    if ((atTop && available.y > 0f) || draggingSheet) {
+                        if (!isDragging) {
+                            detentNotch = 0
+                            isDragging = true
+                        }
+                        applyMenuDragDelta(available.y)
+                        return Offset(0f, available.y)
+                    }
+                    return Offset.Zero
+                }
+
+                override suspend fun onPreFling(available: Velocity): Velocity {
+                    if (isDragging) {
+                        finishMenuDrag(available.y)
+                        return available
+                    }
+                    return Velocity.Zero
+                }
+            }
+        }
+
+        val handleWidth by animateDpAsState(
+            targetValue = when {
+                detentNotch != 0 -> 48.dp
+                isDragging -> 42.dp
+                else -> 36.dp
+            },
+            animationSpec = spring(stiffness = Spring.StiffnessMedium),
+            label = "menuSheetHandleWidth",
+        )
+        val dragFade = (dragDismissOffsetY.value / (dismissThresholdPx * 3.0f)).coerceIn(0f, 1f)
+        val scrimAlpha = (0.54f * enterProgress.value * (1f - dragFade * 0.75f)).coerceIn(0f, 0.54f)
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer { alpha = scrimAlpha }
+                .background(Color.Black)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = ::animateDismiss,
+                ),
+        )
+
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .heightIn(min = 300.dp, max = 560.dp)
+                .height(with(density) { sheetHeightPx.value.toDp() })
+                .graphicsLayer {
+                    val entranceY = (1f - enterProgress.value) * compactPx
+                    translationY = entranceY + dragDismissOffsetY.value
+                    alpha = enterProgress.value
+                }
                 .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
                 .background(Color(0xF7111319))
                 .border(
@@ -1850,20 +2358,37 @@ private fun StageAppMenuSheet(
                     onClick = {},
                 )
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .align(Alignment.CenterHorizontally)
-                    .width(36.dp)
-                    .height(4.dp)
-                    .clip(CircleShape)
-                    .background(StageWorkspaceTokens.Handle),
-            )
+                    .fillMaxWidth()
+                    .then(headerDragModifier)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) {
+                        performStageHapticTick(view, strong = !expanded)
+                        expanded = !expanded
+                    }
+                    .padding(vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(handleWidth)
+                        .height(4.5.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (isDragging) Color.White.copy(alpha = 0.88f) else StageWorkspaceTokens.Handle,
+                        ),
+                )
+            }
 
             // Header
             Row(
+                modifier = Modifier.then(headerDragModifier),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -2008,8 +2533,9 @@ private fun StageAppMenuSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f, fill = false)
-                    .verticalScroll(rememberScrollState()),
+                    .weight(1f)
+                    .nestedScroll(menuNestedScroll)
+                    .verticalScroll(listScrollState),
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 if (displayedItems.isEmpty() && !ui.stageMenu.loading) {

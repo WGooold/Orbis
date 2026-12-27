@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct InteractionWorkspaceView: View, Equatable {
+    @Environment(\.orbisReduceMotion) private var reduced
+    @OrbisVisualActive private var active
     let model: ChatScreenModel
     let actions: ChatSessionActions
     @Environment(\.colorScheme) private var scheme
@@ -28,6 +30,12 @@ struct InteractionWorkspaceView: View, Equatable {
         Group {
             if inline, let request = requests.first {
                 requestView(request, inSheet: false).padding(.horizontal, 16).padding(.bottom, 10).fixedSize(horizontal: false, vertical: true)
+                    .transition(reduced || !active || !request.validForModel ? .identity : .asymmetric(
+                        insertion: .offset(y: 5).animation(.easeOut(duration: Double(CloudFeedback.handoffMs) / 1000)),
+                        removal: .identity))
+                    .anchorPreference(key: FeedbackBottomAnchorKey.self, value: .bounds) {
+                        [.init(scope: .chat, bounds: $0, approval: true)]
+                    }
             } else if !requests.isEmpty {
                 OrbisMotionButton { open = true } label: {
                     HStack(spacing: 10) {
@@ -195,6 +203,9 @@ private struct InteractionRequestView: View {
                 }
             }
             .frame(maxHeight: inSheet && isExpanded ? .infinity : nil, alignment: .top)
+            .background {
+                if !inSheet { OrbisCardEngraving(kind: .approval).padding(-OrbisRadius.cardPadding) }
+            }
             .neuSurface(inset: true, radius: OrbisRadius.card, intensity: 0.6, padding: compactSheet ? 10 : OrbisRadius.cardPadding)
         }.frame(maxHeight: inSheet ? .infinity : nil, alignment: .top)
         .onAppear {

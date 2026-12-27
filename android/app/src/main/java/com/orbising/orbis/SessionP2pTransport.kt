@@ -14,9 +14,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -39,6 +40,8 @@ internal const val SESSION_P2P_KCP_CMD_PUSH = 81
 internal const val SESSION_P2P_KCP_CMD_ACK = 82
 internal const val SESSION_P2P_KCP_CMD_WASK = 83
 internal const val SESSION_P2P_KCP_CMD_WINS = 84
+internal const val SESSION_P2P_KCP_WND = 1024
+internal const val SESSION_P2P_PACE_INTERVAL_MS = 2L
 
 private const val KCP_ASK_SEND = 1
 private const val KCP_ASK_TELL = 2
@@ -48,8 +51,14 @@ private const val KCP_MIN_RTO_MS = 30
 private const val KCP_INITIAL_RTO_MS = 120
 private const val KCP_MAX_RTO_MS = 2_000
 private const val KCP_FASTACK_LIMIT = 5
+private const val KCP_THRESH_INIT = 16
 private const val KCP_THRESH_MIN = 8
-private const val KCP_CWND_FLOOR = 12
+private const val KCP_CWND_FLOOR = 16
+private const val KCP_MIN_BURST_SEGMENTS = 12
+private const val KCP_INITIAL_BURST_SEGMENTS = 32
+private const val KCP_MAX_BURST_SEGMENTS = 64
+private const val KCP_MIN_RTT_WINDOW_MS = 10_000
+private const val KCP_BW_WINDOW_SLOTS = 8
 
 private fun timeDiff32(later: Int, earlier: Int): Int = later - earlier
 
@@ -103,7 +112,7 @@ internal class SessionP2pKcp(
         private set
     private var sndNxt = 0
     private var rcvNxt = 0
-    private var ssthresh = max(KCP_THRESH_MIN, sndWnd / 2)
+    private var ssthresh = max(KCP_THRESH_INIT, sndWnd / 2)
     private var rxRttval = 0
     private var rxSrtt = 0
     private var rxRto = KCP_INITIAL_RTO_MS
@@ -113,8 +122,21 @@ internal class SessionP2pKcp(
     private var probe = 0
     private var tsProbe = 0
     private var probeWait = 0
+    private var minRtt = 0
+    private var minRttStamp = 0
+    private var hasBwWindow = false
+    private var bwWindowStart = 0
+    private var bwWindowBytes = 0
+    private val bwSamples = DoubleArray(KCP_BW_WINDOW_SLOTS)
+    private var bwSampleIdx = 0
+    private var maxBwBytesPerMs = 0.0
+    private var inLossRecovery = false
+    private var lossRecoveryUntilSn = 0
+    private var rtoStreak = 0
 
     var pendingBytes: Int = 0
+        private set
+    var unsentBytes: Int = 0
         private set
     var readableBytes: Int = 0
         private set
@@ -134,6 +156,21 @@ internal class SessionP2pKcp(
                 rmtWnd == 0
             )
 
+    fun needsBurstPacing(): Boolean {
+        if (isDeadLink || sndQueue.isEmpty()) return false
+        return timeDiff32(sndNxt, sndUna + effectiveCwnd()) < 0
+    }
+
+    private fun effectiveCwnd(): Int {
+        val base = min(sndWnd, rmtWnd)
+        return if (noCongestionControl) base else min(base, cwnd)
+    }
+
+    private fun estimatedBdpSegments(): Int {
+        if (maxBwBytesPerMs <= 0.0 || minRtt <= 0) return 0
+        return min(sndWnd, kotlin.math.ceil((maxBwBytesPerMs * minRtt) / mss.toDouble()).toInt())
+    }
+
     fun send(data: ByteArray, nowMs: Long? = null) {
         if (data.isEmpty()) return
         var offset = 0
@@ -147,6 +184,7 @@ internal class SessionP2pKcp(
             sndQueue.removeLast()
             sndQueue.addLast(merged)
             pendingBytes += extend
+            unsentBytes += extend
             offset += extend
         }
         while (offset < data.size) {
@@ -154,6 +192,7 @@ internal class SessionP2pKcp(
             val slice = data.copyOfRange(offset, offset + size)
             sndQueue.addLast(slice)
             pendingBytes += size
+            unsentBytes += size
             offset += size
         }
         if (nowMs != null) {
@@ -179,6 +218,7 @@ internal class SessionP2pKcp(
         if (packet.size < SESSION_P2P_KCP_HEADER_BYTES) return false
         val buf = ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN)
         val prevUna = sndUna
+        val pendingBefore = pendingBytes
         var acceptedAny = false
         var offset = 0
         val now32 = (nowMs and 0xFFFFFFFFL).toInt()
@@ -213,7 +253,7 @@ internal class SessionP2pKcp(
                 SESSION_P2P_KCP_CMD_ACK -> {
                     val rtt = timeDiff32(now32, ts)
                     if (rtt in 0 until 60_000) {
-                        updateRtt(rtt)
+                        updateRtt(rtt, now32)
                     }
                     parseAck(sn)
                     parseFastAck(sn, ts)
@@ -235,14 +275,48 @@ internal class SessionP2pKcp(
             offset += len
         }
 
-        if (!noCongestionControl && timeDiff32(sndUna, prevUna) > 0) {
-            if (cwnd < rmtWnd) {
+        val newlyAckedBytes = max(0, pendingBefore - pendingBytes)
+        if (newlyAckedBytes > 0) {
+            rtoStreak = 0
+            if (!hasBwWindow) {
+                hasBwWindow = true
+                bwWindowStart = now32
+            }
+            bwWindowBytes += newlyAckedBytes
+            val winDur = timeDiff32(now32, bwWindowStart)
+            val sampleTargetMs = max(16, if (minRtt > 0) minRtt else if (rxSrtt > 0) rxSrtt else 20)
+            if (winDur >= sampleTargetMs) {
+                val sampleBw = bwWindowBytes.toDouble() / max(1, winDur).toDouble()
+                bwSamples[bwSampleIdx] = sampleBw
+                bwSampleIdx = (bwSampleIdx + 1) % KCP_BW_WINDOW_SLOTS
+                var peak = 0.0
+                for (sample in bwSamples) {
+                    if (sample > peak) peak = sample
+                }
+                maxBwBytesPerMs = peak
+                bwWindowStart = now32
+                bwWindowBytes = 0
+            }
+        }
+
+        if (inLossRecovery && timeDiff32(sndUna, lossRecoveryUntilSn) >= 0) {
+            inLossRecovery = false
+        }
+
+        val ackedSegments = timeDiff32(sndUna, prevUna)
+        if (!noCongestionControl && ackedSegments > 0) {
+            if (minRtt > 0 && rxSrtt > (minRtt * 5) / 4 + 4 && cwnd < ssthresh) {
+                ssthresh = max(KCP_THRESH_INIT, cwnd)
+            }
+            val steps = min(ackedSegments, sndWnd)
+            var step = 0
+            while (step < steps && cwnd < rmtWnd) {
                 if (cwnd < ssthresh) {
                     cwnd += 1
                     incr += mss
                 } else {
                     if (incr < mss) incr = mss
-                    incr += (mss * mss) / incr + (mss / 16)
+                    incr += (mss * mss) / incr + (mss / 8)
                     if ((cwnd + 1) * mss <= incr) {
                         cwnd = (incr + mss - 1) / mss
                     }
@@ -250,7 +324,9 @@ internal class SessionP2pKcp(
                 if (cwnd > rmtWnd) {
                     cwnd = rmtWnd
                     incr = rmtWnd * mss
+                    break
                 }
+                step += 1
             }
         }
         return acceptedAny
@@ -318,12 +394,19 @@ internal class SessionP2pKcp(
         }
         probe = 0
 
-        var cwndEff = min(sndWnd, rmtWnd)
-        if (!noCongestionControl) {
-            cwndEff = min(cwndEff, cwnd)
+        val cwndEff = effectiveCwnd()
+        val burstCap = when {
+            noCongestionControl -> sndWnd
+            maxBwBytesPerMs > 0.0 ->
+                kotlin.math.ceil((maxBwBytesPerMs * 1.35 * 2.5) / mss.toDouble())
+                    .toInt()
+                    .coerceIn(KCP_MIN_BURST_SEGMENTS, KCP_MAX_BURST_SEGMENTS)
+            else -> KCP_INITIAL_BURST_SEGMENTS
         }
-        while (sndQueue.isNotEmpty() && timeDiff32(sndNxt, sndUna + cwndEff) < 0) {
+        var promoted = 0
+        while (sndQueue.isNotEmpty() && timeDiff32(sndNxt, sndUna + cwndEff) < 0 && promoted < burstCap) {
             val data = sndQueue.removeFirst()
+            unsentBytes = max(0, unsentBytes - data.size)
             val sn = sndNxt
             sndNxt += 1
             sndBuf.add(
@@ -335,9 +418,18 @@ internal class SessionP2pKcp(
                     data = data,
                 ),
             )
+            promoted += 1
         }
 
         val resentThreshold = if (fastResend > 0) fastResend else Int.MAX_VALUE
+        val inflight = max(0, timeDiff32(sndNxt, sndUna))
+        val reorderGraceMs =
+            if (!noCongestionControl && inflight > 8 && rxSrtt > 0) {
+                max(rxRttval, rxSrtt shr 2).coerceIn(5, 16)
+            } else {
+                0
+            }
+        val wideGapThreshold = max(resentThreshold, min(48, inflight shr 1))
         var fastRetransmitted = false
         var timedOut = false
 
@@ -356,12 +448,17 @@ internal class SessionP2pKcp(
                 seg.rto = min(KCP_MAX_RTO_MS, seg.rto + max(10, step))
                 seg.resendts = current + seg.rto
                 timedOut = true
-            } else if (seg.fastack >= resentThreshold && seg.xmit <= KCP_FASTACK_LIMIT) {
+            } else if (
+                seg.fastack >= resentThreshold &&
+                seg.xmit <= KCP_FASTACK_LIMIT &&
+                (reorderGraceMs == 0 || seg.fastack >= wideGapThreshold || timeDiff32(current, seg.ts) >= rxSrtt + reorderGraceMs)
+            ) {
                 needSend = true
                 seg.xmit += 1
                 retransmitCount += 1
                 seg.fastack = 0
-                seg.resendts = current + seg.rto
+                val rtoMargin = max(seg.rto, rxSrtt + max(20, rxSrtt shr 1))
+                seg.resendts = current + rtoMargin
                 fastRetransmitted = true
             }
 
@@ -378,15 +475,33 @@ internal class SessionP2pKcp(
 
         if (!noCongestionControl) {
             val floor = min(sndWnd, KCP_CWND_FLOOR)
-            if (fastRetransmitted) {
-                val inflight = max(0, timeDiff32(sndNxt, sndUna))
-                ssthresh = max(KCP_THRESH_MIN, (inflight * 3) / 4)
-                cwnd = max(floor, ssthresh + fastResend)
-                incr = cwnd * mss
-            }
             if (timedOut) {
-                ssthresh = max(KCP_THRESH_MIN, cwndEff / 2)
-                cwnd = max(floor, ssthresh)
+                rtoStreak += 1
+                if (rtoStreak >= 2) {
+                    for (k in 0 until KCP_BW_WINDOW_SLOTS) {
+                        bwSamples[k] *= 0.5
+                    }
+                    maxBwBytesPerMs *= 0.5
+                    ssthresh = max(KCP_THRESH_MIN, max(floor, cwndEff / 2))
+                    cwnd = min(sndWnd, max(floor, ssthresh))
+                    incr = cwnd * mss
+                    inLossRecovery = true
+                    lossRecoveryUntilSn = sndNxt
+                } else if (!inLossRecovery) {
+                    inLossRecovery = true
+                    lossRecoveryUntilSn = sndNxt
+                    val rtoBdpFloor = (estimatedBdpSegments() * 7) / 10
+                    ssthresh = max(KCP_THRESH_MIN, max(floor, max(rtoBdpFloor, cwndEff / 2)))
+                    cwnd = min(sndWnd, max(floor, ssthresh))
+                    incr = cwnd * mss
+                }
+            } else if (fastRetransmitted && !inLossRecovery) {
+                inLossRecovery = true
+                lossRecoveryUntilSn = sndNxt
+                val bdpFloor = (estimatedBdpSegments() * 85) / 100
+                val target = max(floor, max(bdpFloor, (inflight * 3) / 4))
+                ssthresh = max(KCP_THRESH_MIN, target)
+                cwnd = min(sndWnd, max(floor, ssthresh + fastResend))
                 incr = cwnd * mss
             }
             if (cwnd < floor) {
@@ -399,7 +514,11 @@ internal class SessionP2pKcp(
     private fun unusedReceiveWindow(): Int =
         if (rcvQueue.size < rcvWnd) min(0xFFFF, rcvWnd - rcvQueue.size) else 0
 
-    private fun updateRtt(rtt: Int) {
+    private fun updateRtt(rtt: Int, now32: Int) {
+        if (minRtt == 0 || rtt <= minRtt || timeDiff32(now32, minRttStamp) > KCP_MIN_RTT_WINDOW_MS) {
+            minRtt = max(1, rtt)
+            minRttStamp = now32
+        }
         if (rxSrtt == 0) {
             rxSrtt = rtt
             rxRttval = rtt / 2
@@ -408,7 +527,7 @@ internal class SessionP2pKcp(
             rxRttval = (3 * rxRttval + delta) / 4
             rxSrtt = max(1, (7 * rxSrtt + rtt) / 8)
         }
-        val rto = rxSrtt + max(intervalMs, 4 * rxRttval)
+        val rto = rxSrtt + max(intervalMs * 2, 4 * rxRttval)
         rxRto = rto.coerceIn(KCP_MIN_RTO_MS, KCP_MAX_RTO_MS)
     }
 
@@ -661,7 +780,9 @@ internal class SessionP2pTransport(
     private var currentOffer: RemoteDesktopUdpOffer? = null
     private var channel: E2eChannel? = null
     private val stallTracker = SessionP2pOutboundStallTracker()
+    private val tickWake = Channel<Unit>(Channel.CONFLATED)
     private var tickJob: Job? = null
+    private var currentTickSleepMs: Long = 10L
 
     @Volatile
     var protocolVersion: Int = PROTOCOL_VERSION
@@ -778,7 +899,7 @@ internal class SessionP2pTransport(
                 sendRelaySignaling(trickleMsg)
             }
             // Handshake deadline: if P2P cannot complete HS1..HS3 within 6s (e.g. dual hard_sym), quietly stay on Relay
-            delay(6_000L)
+            kotlinx.coroutines.delay(6_000L)
             val timedOut = synchronized(lock) { !closed && channel == null }
             if (timedOut) {
                 close(sendCloseNotice = true, reason = "timeout")
@@ -811,6 +932,8 @@ internal class SessionP2pTransport(
             if (kcp == null) {
                 kcp = SessionP2pKcp(
                     conv = convLong.toInt(),
+                    sndWnd = SESSION_P2P_KCP_WND,
+                    rcvWnd = SESSION_P2P_KCP_WND,
                     onOutput = { compound ->
                         udpClient.sendKcpDatagram(compound)
                     },
@@ -884,8 +1007,9 @@ internal class SessionP2pTransport(
             val frameText = E2eJson.json.encodeToString(
                 V2Frame(type = "v2.frame", protocolVersion = protocolVersion, envelope = piece),
             )
-            activeKcp.send(encodeSessionP2pLengthPrefixedFrame(frameText), now)
+            activeKcp.send(encodeSessionP2pLengthPrefixedFrame(frameText))
         }
+        activeKcp.flush(now)
         ensureTickLoopLocked()
         return true
     }
@@ -1016,15 +1140,28 @@ internal class SessionP2pTransport(
 
     private fun ensureTickLoopLocked() {
         val activeKcp = kcp ?: return
-        if (closed || !activeKcp.hasPendingWork() || tickJob?.isActive == true) return
+        if (closed || !activeKcp.hasPendingWork()) return
+        if (tickJob?.isActive == true) {
+            if (activeKcp.needsBurstPacing() && currentTickSleepMs > SESSION_P2P_PACE_INTERVAL_MS) {
+                currentTickSleepMs = SESSION_P2P_PACE_INTERVAL_MS
+                tickWake.trySend(Unit)
+            }
+            return
+        }
+        val initialSleepMs = if (activeKcp.needsBurstPacing()) SESSION_P2P_PACE_INTERVAL_MS else 10L
+        currentTickSleepMs = initialSleepMs
         tickJob = scope.launch {
+            var nextSleepMs = initialSleepMs
             while (isActive) {
-                delay(10L)
+                withTimeoutOrNull(nextSleepMs) {
+                    tickWake.receive()
+                }
                 var stallFailure: String? = null
                 val keepRunning = synchronized(lock) {
                     val cur = kcp
                     if (closed || cur == null || !cur.hasPendingWork()) {
                         tickJob = null
+                        currentTickSleepMs = 10L
                         false
                     } else {
                         val now = monoMs()
@@ -1046,8 +1183,11 @@ internal class SessionP2pTransport(
                                     false
                                 } else if (!cur.hasPendingWork()) {
                                     tickJob = null
+                                    currentTickSleepMs = 10L
                                     false
                                 } else {
+                                    nextSleepMs = if (cur.needsBurstPacing()) SESSION_P2P_PACE_INTERVAL_MS else 10L
+                                    currentTickSleepMs = nextSleepMs
                                     true
                                 }
                             }

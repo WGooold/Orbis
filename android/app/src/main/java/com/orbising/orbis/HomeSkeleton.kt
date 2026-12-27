@@ -1,6 +1,5 @@
 package com.orbising.orbis
 
-import android.animation.ValueAnimator
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -21,8 +20,8 @@ import androidx.compose.ui.unit.dp
 
 @Composable
 internal fun rememberSkeletonShimmerPhase(): State<Float> =
-    if (ValueAnimator.areAnimatorsEnabled()) rememberInfiniteTransition(label = "skeleton").animateFloat(
-        -1f, 2f, infiniteRepeatable(tween(InteractionMotion.Loop, easing = LinearEasing)), label = "skeleton-highlight")
+    if (cloudMotionEnabled()) rememberInfiniteTransition(label = "skeleton").animateFloat(
+        -1f, 2f, infiniteRepeatable(tween(CloudFeedback.skeletonMs, easing = LinearEasing)), label = "skeleton-highlight")
     else rememberUpdatedState(0f)
 
 @Composable
@@ -35,7 +34,7 @@ internal fun SkeletonBar(
     NeumorphSurface(modifier, RoundedCornerShape(radius), NeumorphStyle.Pressed, shadowScale = 0.4f) {
         Box(Modifier.fillMaxSize().drawBehind {
             val x = size.width * phase
-            drawRect(Brush.linearGradient(listOf(Color.Transparent, highlight.copy(alpha = 0.55f), Color.Transparent),
+            drawRect(Brush.linearGradient(listOf(Color.Transparent, highlight.copy(alpha = 0.25f), Color.Transparent),
                 Offset(x - size.width / 2, 0f), Offset(x + size.width / 2, 0f)))
         })
     }

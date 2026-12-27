@@ -237,6 +237,21 @@ internal sealed interface RemoteDesktopInputEvent {
             put("text", text.take(4096))
         }
     }
+
+    data class Touch(
+        val action: String,
+        val displayId: String? = null,
+        val touches: List<RemoteDesktopTouchPoint>,
+    ) : RemoteDesktopInputEvent {
+        override fun toJsonObject(): JsonObject = buildJsonObject {
+            put("kind", "touch")
+            put("action", action)
+            displayId?.takeIf { it.isNotBlank() }?.let { put("displayId", it) }
+            put("touches", buildJsonArray {
+                touches.take(10).forEach { add(it.toJsonObject()) }
+            })
+        }
+    }
 }
 
 private val ALLOWED_WIRE_MODIFIERS = setOf("shift", "ctrl", "alt", "meta")
@@ -2371,7 +2386,14 @@ internal class RemoteDesktopUdpClient(
     }
 
     private fun launchStunProbeAsync(sock: DatagramSocket) {
-        for ((idx, entry) in CHINA_MAINLAND_STUN_HOSTS.withIndex()) {
+        val relayHosts = relayMobileStunHosts(relayUrl)
+        // When connected to a self-hosted private / Campus-L3 / Tailscale IPv4 Relay, probe the Relay's
+        // co-hosted non-3478 IPv4 STUN first so internal VLAN / NAT / SLIRP reflexive tuples are not
+        // shadowed by outer ISP public STUN replies (<160ms), falling back to public STUN if unhosted.
+        val preferRelayFirst = relayHosts.any { !it.first.contains(':') && isPrivateOrOverlayTarget(it.first) }
+        val tier0Hosts = if (preferRelayFirst) relayHosts else CHINA_MAINLAND_STUN_HOSTS
+        val tier1Hosts = if (preferRelayFirst) CHINA_MAINLAND_STUN_HOSTS else relayHosts
+        for ((idx, entry) in tier0Hosts.withIndex()) {
             val (host, port) = entry
             val baseOrder = (idx + 1) * 1000
             scope.launch(Dispatchers.IO) {
@@ -2386,13 +2408,12 @@ internal class RemoteDesktopUdpClient(
                 }
             }
         }
-        val fallbackHosts = relayMobileStunHosts(relayUrl)
-        if (fallbackHosts.isEmpty()) return
+        if (tier1Hosts.isEmpty()) return
         scope.launch(Dispatchers.IO) {
             delay(160L)
             if (closed.get() || sock.isClosed) return@launch
             if (srflxSamples.count { it.serverKey.startsWith("t0|") } < 2) {
-                for ((idx, entry) in fallbackHosts.withIndex()) {
+                for ((idx, entry) in tier1Hosts.withIndex()) {
                     val (host, port) = entry
                     val baseOrder = (101 + idx) * 1000
                     launch(Dispatchers.IO) {
@@ -2540,45 +2561,44 @@ internal class RemoteDesktopUdpClient(
                 // Campus-safe bounded linear prediction (<= 16 ports) when Host reports sequential EasySymmetric NAT4,
                 // plus bounded 8-offset adjacent prediction on public WAN `srflx` when Host NAT kind is unknown/symmetric.
                 val predictedTargets = buildList {
-                    if (detectedNatKind != "hard_sym") {
-                        val publicBase = filteredCandidates.lastOrNull {
-                            it.family == "ipv4" && !isPrivateOrOverlayTarget(it.address)
-                        }
-                        val fallbackBase = filteredCandidates.lastOrNull { it.family == "ipv4" }
-                        val delta = offer.portDelta
-                        if (
-                            offer.natKind == "easy_sym" &&
-                            delta != null &&
-                            delta != 0 &&
-                            kotlin.math.abs(delta) <= 64
-                        ) {
-                            val baseCand = publicBase ?: fallbackBase
-                            val baseAddr = baseCand?.let { runCatching { InetAddress.getByName(it.address) }.getOrNull() }
-                            if (baseCand != null && baseAddr != null) {
-                                val seenPorts = resolved
-                                    .filter { it.address == baseAddr }
-                                    .mapTo(HashSet()) { it.port }
-                                for (k in 1..16) {
-                                    val p = baseCand.port + delta * k
-                                    if (p in 1024..65_535 && seenPorts.add(p)) {
-                                        add(InetSocketAddress(baseAddr, p))
-                                    }
+                    val publicBase = filteredCandidates.lastOrNull {
+                        it.family == "ipv4" && !isPrivateOrOverlayTarget(it.address)
+                    }
+                    val fallbackBase = filteredCandidates.lastOrNull { it.family == "ipv4" }
+                    val delta = offer.portDelta
+                    if (
+                        offer.natKind == "easy_sym" &&
+                        delta != null &&
+                        delta != 0 &&
+                        kotlin.math.abs(delta) <= 64
+                    ) {
+                        val baseCand = publicBase ?: fallbackBase
+                        val baseAddr = baseCand?.let { runCatching { InetAddress.getByName(it.address) }.getOrNull() }
+                        if (baseCand != null && baseAddr != null) {
+                            val seenPorts = resolved
+                                .filter { it.address == baseAddr }
+                                .mapTo(HashSet()) { it.port }
+                            for (k in 1..16) {
+                                val p = baseCand.port + delta * k
+                                if (p in 1024..65_535 && seenPorts.add(p)) {
+                                    add(InetSocketAddress(baseAddr, p))
                                 }
                             }
-                        } else if (
-                            (offer.natKind == null || offer.natKind == "unknown" || offer.natKind == "hard_sym") &&
-                            publicBase != null
-                        ) {
-                            val baseAddr = runCatching { InetAddress.getByName(publicBase.address) }.getOrNull()
-                            if (baseAddr != null) {
-                                val seenPorts = resolved
-                                    .filter { it.address == baseAddr }
-                                    .mapTo(HashSet()) { it.port }
-                                for (off in intArrayOf(1, 2, 3, 4, 5, 6, -1, -2)) {
-                                    val p = publicBase.port + off
-                                    if (p in 1024..65_535 && seenPorts.add(p)) {
-                                        add(InetSocketAddress(baseAddr, p))
-                                    }
+                        }
+                    } else if (
+                        detectedNatKind != "hard_sym" &&
+                        (offer.natKind == null || offer.natKind == "unknown" || offer.natKind == "hard_sym") &&
+                        publicBase != null
+                    ) {
+                        val baseAddr = runCatching { InetAddress.getByName(publicBase.address) }.getOrNull()
+                        if (baseAddr != null) {
+                            val seenPorts = resolved
+                                .filter { it.address == baseAddr }
+                                .mapTo(HashSet()) { it.port }
+                            for (off in intArrayOf(1, 2, 3, 4, 5, 6, -1, -2)) {
+                                val p = publicBase.port + off
+                                if (p in 1024..65_535 && seenPorts.add(p)) {
+                                    add(InetSocketAddress(baseAddr, p))
                                 }
                             }
                         }
@@ -4350,10 +4370,35 @@ internal data class RemoteDesktopUiState(
     val stageLauncherRequestedOpen: Boolean = false,
 ) {
     val isStageSupported: Boolean
-        get() = stageNegotiated && (hostState == null || hostState.platform == "darwin")
+        get() = stageNegotiated && (hostState == null || hostState.platform == "darwin" || hostState.platform == "win32")
 
     val isStageModeActive: Boolean
         get() = isStageSupported && stageMode == RemoteDesktopStageMode.Stage
+
+    val supportsNativeStageTouch: Boolean
+        get() = isStageModeActive && (
+            hostState?.stage?.nativeTouch == true ||
+                hostState?.stage?.backend == RemoteDesktopStageBackend.WinIddVirtualDisplay
+            )
+
+    val supportsStageSnapSplit: Boolean
+        get() = isStageModeActive && (
+            hostState?.platform == "win32" ||
+                hostState?.stage?.backend == RemoteDesktopStageBackend.WinIddVirtualDisplay
+            )
+
+    val hasStageSecondaryWindow: Boolean
+        get() = !hostState?.stage?.secondaryWindowId.isNullOrBlank()
+
+    val activeStageDisplayTitle: String?
+        get() {
+            val primary = activeStageAppName ?: return null
+            val secName = hostState?.stage?.secondaryAppName?.takeIf { it.isNotBlank() }
+                ?: hostState?.stage?.secondaryWindowId?.let { wid ->
+                    stageLauncher.windows.firstOrNull { it.windowId == wid }?.appName?.takeIf { it.isNotBlank() }
+                }
+            return if (secName != null) "$primary + $secName" else primary
+        }
 
     val activeStageWindowId: String?
         get() = hostState?.stage?.activeWindowId ?: stageTargetWindowId
@@ -4668,12 +4713,17 @@ internal class RemoteDesktopController(
     ) {
         @Volatile var uploadId: String? = null
         @Volatile var lastActivityMs: Long = System.currentTimeMillis()
+        @Volatile var lastSentOffset: Long = -1L
+        @Volatile var lastSentLength: Int = 0
+        @Volatile var lastSentAtMs: Long = 0L
         val reading = AtomicBoolean(false)
         val result = CompletableDeferred<Result<String>>()
     }
 
     @Volatile private var activeFileUpload: ActiveDesktopFileUpload? = null
     @Volatile private var fileInputBatchJob: Job? = null
+    @Volatile var lastFileInputPasted: Boolean = true
+        private set
     private data class PendingMouseMove(
         val displayId: String?,
         val normX: Double,
@@ -4902,13 +4952,17 @@ internal class RemoteDesktopController(
         bundleId: String? = null,
         appId: String? = null,
         appName: String? = null,
+        splitRatio: Double? = null,
     ) {
         val cur = mutableUi.value
         val sid = cur.sessionId ?: return
         if (!cur.stageNegotiated || !isReady()) return
         val reqId = connectionRequestId()
         trackedRequestIds.add(reqId)
-        if (action == StageWindowActionKind.Focus || action == StageWindowActionKind.OpenApp || action == StageWindowActionKind.NewWindow) {
+        val triggersSwitchOverlay = action == StageWindowActionKind.Focus ||
+            action == StageWindowActionKind.OpenApp ||
+            action == StageWindowActionKind.NewWindow
+        if (triggersSwitchOverlay) {
             val lookupIcon = lookupCachedStageIcon(appId, bundleId, appName)
             latestStageWindowActionReqId = reqId
             stageSwitchConfirmedForFrame = false
@@ -4959,11 +5013,12 @@ internal class RemoteDesktopController(
                 bundleId = bundleId,
                 appId = appId,
                 appName = appName,
+                splitRatio = splitRatio,
             ),
         )
         if (!sent) {
             trackedRequestIds.remove(reqId)
-            if (action != StageWindowActionKind.Close) {
+            if (triggersSwitchOverlay) {
                 stageSwitchingTimeoutJob?.cancel()
                 stageSwitchingTimeoutJob = null
                 stageSwitchingOverlayDelayJob?.cancel()
@@ -6089,6 +6144,29 @@ internal class RemoteDesktopController(
         }
     }
 
+    fun sendTouchInput(
+        action: String,
+        touches: List<RemoteDesktopTouchPoint>,
+        displayId: String? = null,
+    ) {
+        val current = mutableUi.value
+        val sid = current.sessionId ?: return
+        if (!current.controlEnabled || touches.isEmpty() || !isReady()) return
+        touches.firstOrNull()?.let { first ->
+            noteLocalCursorActivity(first.normX.toFloat(), first.normY.toFloat())
+        }
+        val ev = RemoteDesktopInputEvent.Touch(
+            action = action,
+            displayId = displayId,
+            touches = touches.take(10),
+        )
+        dispatchRealtimeControl(
+            payload = buildHostDesktopInputPayload(sessionId = sid, events = listOf(ev)),
+            reliable = action != "move",
+            coalescableKey = if (action == "move") "touch_move" else null,
+        )
+    }
+
     fun sendKeyPress(
         key: String,
         extraModifiers: List<RemoteDesktopModifier> = emptyList(),
@@ -6259,6 +6337,34 @@ internal class RemoteDesktopController(
         }
     }
 
+    private fun sanitizeDesktopWireFileName(raw: String): String {
+        val cleaned = raw
+            .replace(Regex("[<>:\"/\\\\|?*\\x00-\\x1F\\x7F]"), "_")
+            .trim()
+            .trimEnd('.', ' ')
+            .let { if (it.isBlank() || it == "." || it == "..") "orbis-input.dat" else it }
+        if (cleaned.toByteArray(Charsets.UTF_8).size <= 200) return cleaned
+        val dot = cleaned.lastIndexOf('.')
+        val suffix = if (dot > 0) {
+            val cand = cleaned.substring(dot)
+            if (cand.toByteArray(Charsets.UTF_8).size <= 32) cand else ""
+        } else {
+            ""
+        }
+        val stemSrc = if (suffix.isNotEmpty()) cleaned.substring(0, cleaned.length - suffix.length) else cleaned
+        val suffixBytes = suffix.toByteArray(Charsets.UTF_8).size
+        val sb = StringBuilder()
+        var usedBytes = 0
+        for (ch in stemSrc) {
+            val cb = ch.toString().toByteArray(Charsets.UTF_8).size
+            if (usedBytes + cb + suffixBytes > 200) break
+            sb.append(ch)
+            usedBytes += cb
+        }
+        val finalStem = if (sb.isEmpty()) "file" else sb.toString()
+        return finalStem + suffix
+    }
+
     private fun computeSha256Hex(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
         file.inputStream().buffered(64 * 1024).use { stream ->
@@ -6367,11 +6473,12 @@ internal class RemoteDesktopController(
                     if (!isActive || liveUi.sessionId != sid || !liveUi.controlEnabled || !isReady()) {
                         throw IllegalStateException(L10n.tr("远程桌面未连接"))
                     }
+                    val safeWireName = sanitizeDesktopWireFileName(entry.staged.displayName)
                     val reqId = "host-desktop:upload:" + UUID.randomUUID().toString()
                     val upload = ActiveDesktopFileUpload(
                         requestId = reqId,
                         file = entry.staged.file,
-                        displayName = entry.staged.displayName,
+                        displayName = safeWireName,
                         size = entry.size,
                         sha256 = entry.sha256,
                         priorBatchBytes = completedBytes,
@@ -6381,7 +6488,7 @@ internal class RemoteDesktopController(
                     mutableUi.update {
                         it.copy(
                             fileInputBusy = true,
-                            fileInputLabel = entry.staged.displayName,
+                            fileInputLabel = safeWireName,
                             fileInputProgress = (completedBytes.toFloat() / totalBytes.coerceAtLeast(1L).toFloat()).coerceIn(0f, 0.99f),
                         )
                     }
@@ -6393,7 +6500,7 @@ internal class RemoteDesktopController(
                         put("requestId", reqId)
                         put("runtimeId", REMOTE_DESKTOP_BINARY_RUNTIME_ID)
                         put("directory", targetDir)
-                        put("fileName", entry.staged.displayName)
+                        put("fileName", safeWireName)
                         put("size", entry.size)
                         put("sha256", entry.sha256)
                         entry.staged.mimeType?.takeIf { it.isNotBlank() }?.let { put("mimeType", it) }
@@ -6510,12 +6617,22 @@ internal class RemoteDesktopController(
                 val offset = (message["offset"] as? JsonPrimitive)?.longOrNull ?: return true
                 val length = (message["length"] as? JsonPrimitive)?.intOrNull ?: return true
                 if (assigned == null || uid != assigned || offset !in 0L..upload.size ||
-                    length <= 0 || length.toLong() > upload.size - offset ||
-                    !upload.reading.compareAndSet(false, true)
+                    length <= 0 || length.toLong() > upload.size - offset
                 ) {
                     return true
                 }
-                upload.lastActivityMs = System.currentTimeMillis()
+                val nowMs = System.currentTimeMillis()
+                if (upload.lastSentOffset == offset &&
+                    upload.lastSentLength == length &&
+                    (nowMs - upload.lastSentAtMs) in 0L..1_499L
+                ) {
+                    // Suppress early duplicate read while the prior 1 MiB chunk is still draining in the 4 MiB transport queue.
+                    return true
+                }
+                if (!upload.reading.compareAndSet(false, true)) {
+                    return true
+                }
+                upload.lastActivityMs = nowMs
                 scope.launch(ioDispatcher) {
                     try {
                         if (activeFileUpload !== upload || upload.result.isCompleted) return@launch
@@ -6526,9 +6643,12 @@ internal class RemoteDesktopController(
                         }
                         if (activeFileUpload === upload && !upload.result.isCompleted) {
                             if (!sendUploadChunk(assigned, offset, buf)) {
-                                upload.result.complete(Result.failure(IllegalStateException(L10n.tr("文件输入失败"))))
+                                // ADR-0012: transient queue backpressure or path transition is non-fatal; Host will re-request this offset.
                                 return@launch
                             }
+                            upload.lastSentOffset = offset
+                            upload.lastSentLength = length
+                            upload.lastSentAtMs = System.currentTimeMillis()
                             val pct = ((upload.priorBatchBytes + offset + length).toFloat() / upload.totalBatchBytes.toFloat()).coerceIn(0f, 0.99f)
                             mutableUi.update { if (it.fileInputBusy) it.copy(fileInputProgress = pct) else it }
                         }
@@ -6793,6 +6913,9 @@ internal class RemoteDesktopController(
                     dispatchClipboardCallback { readCb(result) }
                 }
                 if (writeCb != null) {
+                    if (res.ok) {
+                        lastFileInputPasted = (res.pasted != false)
+                    }
                     val result = if (res.ok) {
                         Result.success(Unit)
                     } else {
@@ -6868,12 +6991,15 @@ internal class RemoteDesktopController(
                     telemetryJob?.cancel()
                     telemetryJob = null
                 }
+                stageSwitchingOverlayDelayJob?.cancel()
+                stageSwitchingOverlayDelayJob = null
                 mutableUi.update {
                     it.copy(
                         sessionId = if (isStartReq) null else it.sessionId,
                         connecting = false,
                         clipboardBusy = false,
                         stageSwitchingTarget = null,
+                        stageSwitchingOverlayVisible = false,
                         stageLauncher = it.stageLauncher.copy(loading = false),
                         error = errMsg,
                     )
@@ -6964,6 +7090,32 @@ internal class RemoteDesktopController(
                     when (res.action) {
                         StageWindowActionKind.Close -> {
                             requestStageLauncher(includeThumbnails = true)
+                        }
+                        StageWindowActionKind.SnapSecondary -> {
+                            mutableUi.update { it.copy(stageNotice = L10n.tr("已贴靠下半屏")) }
+                            requestStageLauncher(includeThumbnails = false)
+                        }
+                        StageWindowActionKind.UnsnapSecondary -> {
+                            mutableUi.update { current ->
+                                val prevHost = current.hostState
+                                val prevStage = prevHost?.stage
+                                current.copy(
+                                    hostState = if (prevHost != null && prevStage != null) {
+                                        prevHost.copy(
+                                            stage = prevStage.copy(
+                                                secondaryWindowId = null,
+                                                secondaryPid = null,
+                                                secondaryAppName = null,
+                                                splitRatio = null,
+                                            ),
+                                        )
+                                    } else {
+                                        prevHost
+                                    },
+                                    stageNotice = L10n.tr("已退出上下分屏"),
+                                )
+                            }
+                            requestStageLauncher(includeThumbnails = false)
                         }
                         StageWindowActionKind.Focus,
                         StageWindowActionKind.OpenApp,
@@ -7059,6 +7211,8 @@ internal class RemoteDesktopController(
                         mutableUi.update { current ->
                             val isActiveClosed = ev.windowId != null &&
                                 (ev.windowId == current.stageTargetWindowId || ev.windowId == current.hostState?.stage?.activeWindowId)
+                            val isSecondaryClosed = ev.windowId != null &&
+                                ev.windowId == current.hostState?.stage?.secondaryWindowId
                             if (isActiveClosed) {
                                 shouldOpenLauncher = true
                             }
@@ -7067,9 +7221,29 @@ internal class RemoteDesktopController(
                             } else {
                                 current.stageLauncher.windows
                             }
+                            val prevHost = current.hostState
+                            val prevStage = prevHost?.stage
+                            val nextHost = if (isSecondaryClosed && prevHost != null && prevStage != null) {
+                                prevHost.copy(
+                                    stage = prevStage.copy(
+                                        secondaryWindowId = null,
+                                        secondaryPid = null,
+                                        secondaryAppName = null,
+                                        splitRatio = null,
+                                    ),
+                                )
+                            } else {
+                                prevHost
+                            }
                             current.copy(
+                                hostState = nextHost,
                                 stageSwitchingTarget = if (isActiveClosed) null else current.stageSwitchingTarget,
-                                stageNotice = if (isActiveClosed) L10n.tr("窗口已关闭") else current.stageNotice,
+                                stageSwitchingOverlayVisible = if (isActiveClosed) false else current.stageSwitchingOverlayVisible,
+                                stageNotice = when {
+                                    isActiveClosed -> L10n.tr("窗口已关闭")
+                                    isSecondaryClosed -> L10n.tr("已退出上下分屏")
+                                    else -> current.stageNotice
+                                },
                                 stageLauncherRequestedOpen = if (isActiveClosed) true else current.stageLauncherRequestedOpen,
                                 stageLauncher = current.stageLauncher.copy(windows = remainingWindows),
                             )
@@ -7092,7 +7266,11 @@ internal class RemoteDesktopController(
                             } else {
                                 RemoteDesktopStageStateUi(
                                     mode = current.stageMode,
-                                    backend = RemoteDesktopStageBackend.CgVirtualDisplay,
+                                    backend = if (prevHost?.platform == "win32") {
+                                        RemoteDesktopStageBackend.WinIddVirtualDisplay
+                                    } else {
+                                        RemoteDesktopStageBackend.CgVirtualDisplay
+                                    },
                                     activeWindowId = ev.windowId,
                                     activePid = ev.pid,
                                     activeAppName = ev.appName,

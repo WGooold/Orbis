@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { RecoverableSessionSource, SessionSyncPreparer, type AgentSessionSummary, type ChatMessage, type InteractionRequest,
-  type RemoteSessionEntry, type RuntimeCapabilities, type RuntimeCommand, type RuntimeCommandStatus, type RuntimeEvent, type RuntimeMetadata, type SessionConfigurationCatalog, type SessionLiveTurn } from "@orbis/protocol";
+  type RemoteSessionEntry, type RuntimeCapabilities, type RuntimeCommand, type RuntimeCommandStatus, type RuntimeEvent, type RuntimeMetadata, type SessionConfigurationCatalog, type SessionLiveTurn, type SessionSourceEpoch } from "@orbis/protocol";
 import type { AgentBackend, AgentActivateContext, AgentActivateTarget, BackendActivation, CommandDispatch } from "./agent-backend.js";
 import { ActivationError } from "./spawner.js";
 import { OPENCODE_RUNTIME_PREFIX } from "./device-agent-visibility.js";
@@ -134,6 +134,12 @@ export class OpenCodeBackend implements AgentBackend {
 
   isReady(): boolean { return this.#ready && !this.#closed; }
   ownsRuntime(runtimeId: string): boolean { return runtimeId.startsWith(OPENCODE_RUNTIME_PREFIX); }
+  conversationSource(runtimeId: string, sessionId: string): SessionSourceEpoch | undefined {
+    if (!this.isReady() || !this.ownsRuntime(runtimeId)) return undefined;
+    const record = this.#records.get(runtimeId.slice(OPENCODE_RUNTIME_PREFIX.length));
+    return record?.runtime && !record.closing && record.runtime.sessionId === sessionId
+      ? record.source.published().version : undefined;
+  }
   directoryEntries(): RuntimeMetadata[] {
     return [...this.#records.values()].flatMap(record => record.runtime ? [record.runtime] : []);
   }

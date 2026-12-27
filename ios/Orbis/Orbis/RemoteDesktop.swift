@@ -315,6 +315,11 @@ enum RemoteDesktopInputEvent: Equatable, Sendable {
         modifiers: [RemoteDesktopModifier] = []
     )
     case text(String)
+    case touch(
+        action: String,
+        displayId: String? = nil,
+        touches: [RemoteDesktopTouchPoint]
+    )
 
     private static func orderedModifiers(_ list: [RemoteDesktopModifier]) -> [String] {
         guard !list.isEmpty else { return [] }
@@ -357,6 +362,17 @@ enum RemoteDesktopInputEvent: Equatable, Sendable {
                 "kind": "text",
                 "text": value,
             ]
+
+        case let .touch(action, displayId, touches):
+            var out: [String: Any] = [
+                "kind": "touch",
+                "action": action,
+                "touches": Array(touches.prefix(10)).map { $0.toWireObject() },
+            ]
+            if let displayId, !displayId.isEmpty {
+                out["displayId"] = String(displayId.prefix(128))
+            }
+            return out
         }
     }
 }
@@ -3550,13 +3566,16 @@ final class RemoteDesktopUdpClient {
         guard sock4 >= 0 else { return }
         let expectedPort4 = boundPort4
         let activeRelayUrl = relayUrlProvider?()
-        sendStunTierAsync(targets: RemoteDesktopStunCodec.chinaStunHosts, tierTag: "t0", expectedPort4: expectedPort4)
-        let fallbackTargets = RemoteDesktopStunCodec.relayStunHosts(relayUrl: activeRelayUrl)
-        guard !fallbackTargets.isEmpty else { return }
+        let relayTargets = RemoteDesktopStunCodec.relayStunHosts(relayUrl: activeRelayUrl)
+        let preferRelayFirst = relayTargets.contains { Self.isPrivateOrOverlayIpv4($0.host) }
+        let tier0Targets = preferRelayFirst ? relayTargets : RemoteDesktopStunCodec.chinaStunHosts
+        let tier1Targets = preferRelayFirst ? RemoteDesktopStunCodec.chinaStunHosts : relayTargets
+        sendStunTierAsync(targets: tier0Targets, tierTag: "t0", expectedPort4: expectedPort4)
+        guard !tier1Targets.isEmpty else { return }
         queue.asyncAfter(deadline: .now() + .milliseconds(160)) { [weak self] in
             guard let self, !self.stopped, self.sock4 >= 0, self.boundPort4 == expectedPort4 else { return }
             if self.srflxSamples.filter({ $0.serverKey.hasPrefix("t0|") }).count < 2 {
-                self.sendStunTierAsync(targets: fallbackTargets, tierTag: "t1", expectedPort4: expectedPort4)
+                self.sendStunTierAsync(targets: tier1Targets, tierTag: "t1", expectedPort4: expectedPort4)
             }
         }
     }
@@ -3671,7 +3690,6 @@ final class RemoteDesktopUdpClient {
         let sorted = rankRemoteDesktopUdpCandidates(offer.candidates, allowLoopback: true, maxCount: 16)
         candidateEndpoints = sorted.compactMap { Self.makeEndpoint(ip: $0.address, port: $0.port) }
         predictedEndpoints.removeAll()
-        guard detectedNatKind != "hard_sym" else { return }
         let publicBaseCand = sorted.last(where: { $0.family == "ipv4" && !Self.isPrivateOrOverlayIpv4($0.address) })
         let fallbackBaseCand = sorted.last(where: { $0.family == "ipv4" })
         if offer.natKind == "easy_sym",
@@ -3688,7 +3706,8 @@ final class RemoteDesktopUdpClient {
                     predictedEndpoints.append(ep)
                 }
             }
-        } else if (offer.natKind == nil || offer.natKind == "unknown" || offer.natKind == "hard_sym"),
+        } else if detectedNatKind != "hard_sym",
+                  (offer.natKind == nil || offer.natKind == "unknown" || offer.natKind == "hard_sym"),
                   let baseCand = publicBaseCand {
             var seenPorts = Set(candidateEndpoints.filter { !$0.isIPv6 && $0.address == baseCand.address }.map { Int($0.port) })
             for off in [1, 2, 3, 4, 5, 6, -1, -2] {
@@ -5144,6 +5163,35 @@ final class RemoteDesktopController: ObservableObject {
         supportsDesktopStage && (stageState?.mode ?? desiredStageMode) == .stage
     }
 
+    var supportsNativeStageTouch: Bool {
+        isStageModeActive && (stageState?.nativeTouch == true || stageState?.backend == .winIddVirtualDisplay)
+    }
+
+    var supportsStageSnapSplit: Bool {
+        isStageModeActive && (stateSnapshot?.platform == "win32" || stageState?.backend == .winIddVirtualDisplay)
+    }
+
+    var hasStageSecondaryWindow: Bool {
+        !(stageState?.secondaryWindowId ?? "").isEmpty
+    }
+
+    var currentStageDisplayTitle: String {
+        let primary = currentStageAppName
+        if let secondary = stageState?.secondaryAppName, !secondary.isEmpty {
+            return "\(primary) + \(secondary)"
+        }
+        if let secId = stageState?.secondaryWindowId, !secId.isEmpty,
+           let matched = stageLauncherWindows.first(where: { $0.windowId == secId }),
+           !matched.appName.isEmpty {
+            return "\(primary) + \(matched.appName)"
+        }
+        return primary
+    }
+
+    private var defaultStageVirtualBackend: RemoteDesktopStageBackend {
+        stateSnapshot?.platform == "win32" ? .winIddVirtualDisplay : .cgVirtualDisplay
+    }
+
     var activeStageWindow: StageLauncherWindow? {
         if let activeId = stageState?.activeWindowId,
            let match = stageLauncherWindows.first(where: { $0.windowId == activeId }) {
@@ -5189,8 +5237,8 @@ final class RemoteDesktopController: ObservableObject {
     private var stageSwitchingFrameRevealTask: Task<Void, Never>?
     private var stageSwitchingMinFrameCount: Int = 0
     private var stageSwitchingStateConfirmed = false
-    private var lastSentStageViewport: RemoteDesktopStageViewport?
     private var userPickedPointerMode = false
+    private var lastSentStageViewport: RemoteDesktopStageViewport?
 
     /// Non-published latest decoded frame so 24fps frames bypass SwiftUI view-tree diffing.
     private(set) var latestFrameImage: CGImage?
@@ -5258,6 +5306,9 @@ final class RemoteDesktopController: ObservableObject {
         var uploadId: String?
         var lastActivityAt: Date = Date()
         var isReadingChunk = false
+        var lastSentOffset: Int64 = -1
+        var lastSentLength: Int = 0
+        var lastSentAt: Date = .distantPast
         var continuation: CheckedContinuation<Result<String, Error>, Never>?
         var settledResult: Result<String, Error>?
 
@@ -5292,6 +5343,7 @@ final class RemoteDesktopController: ObservableObject {
     private var activeFileUpload: ActiveDesktopFileUpload?
     private var fileInputTask: Task<Void, Never>?
     private var pendingFilePasteCompletions: [String: (Result<[String], Error>) -> Void] = [:]
+    private(set) var lastFileInputPasted = true
     private var canUseDirectUdpControl: Bool {
         udpDirectActive && (stateSnapshot?.udpOffer?.supportsDirectControl == true)
     }
@@ -6110,6 +6162,10 @@ final class RemoteDesktopController: ObservableObject {
         dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: action != "move")
     }
 
+    private var pendingTouchMovePoints: [RemoteDesktopTouchPoint]?
+    private var lastTouchMoveSentNs: UInt64 = 0
+    private var touchMoveFlushTask: Task<Void, Never>?
+
     func sendDirectTap(normX: Double, normY: Double, button: String = "left", doubleClick: Bool = false) {
         guard controlEnabled, let sessionId = activeSessionId else { return }
         let clampedX = RemoteDesktopInputGeometry.clampNorm(normX)
@@ -6127,6 +6183,56 @@ final class RemoteDesktopController: ObservableObject {
             modifiers: mods
         )
         dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: true)
+    }
+
+    func sendTouchInput(action: String, touches: [RemoteDesktopTouchPoint]) {
+        guard controlEnabled, let sessionId = activeSessionId, !touches.isEmpty else { return }
+        if let first = touches.first {
+            localCursorNormX = RemoteDesktopInputGeometry.clampNorm(first.normX)
+            localCursorNormY = RemoteDesktopInputGeometry.clampNorm(first.normY)
+            lastLocalMoveNs = DispatchTime.now().uptimeNanoseconds
+        }
+        if action == "move" {
+            pendingTouchMovePoints = Array(touches.prefix(10))
+            let now = DispatchTime.now().uptimeNanoseconds
+            let intervalNs: UInt64 = canUseDirectUdpControl ? 8_000_000 : 12_000_000
+            if now - lastTouchMoveSentNs >= intervalNs {
+                flushPendingTouchMove()
+            } else if touchMoveFlushTask == nil {
+                let sleepMs: Int = canUseDirectUdpControl ? 8 : 12
+                touchMoveFlushTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(sleepMs))
+                    guard !Task.isCancelled else { return }
+                    self?.touchMoveFlushTask = nil
+                    self?.flushPendingTouchMove()
+                }
+            }
+            return
+        }
+        touchMoveFlushTask?.cancel()
+        touchMoveFlushTask = nil
+        pendingTouchMovePoints = nil
+        let ev: RemoteDesktopInputEvent = .touch(
+            action: action,
+            displayId: activeDisplay?.id,
+            touches: Array(touches.prefix(10))
+        )
+        dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: true)
+    }
+
+    private func flushPendingTouchMove() {
+        guard controlEnabled, let sessionId = activeSessionId, let pts = pendingTouchMovePoints, !pts.isEmpty else {
+            pendingTouchMovePoints = nil
+            return
+        }
+        pendingTouchMovePoints = nil
+        lastTouchMoveSentNs = DispatchTime.now().uptimeNanoseconds
+        let ev: RemoteDesktopInputEvent = .touch(
+            action: "move",
+            displayId: activeDisplay?.id,
+            touches: pts
+        )
+        dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: false)
     }
 
     func sendKeyPress(_ key: String, explicitModifiers: [RemoteDesktopModifier]? = nil) {
@@ -6251,13 +6357,47 @@ final class RemoteDesktopController: ObservableObject {
         fileInputProgress = nil
     }
 
+    private nonisolated static func sanitizeDesktopWireFileName(_ raw: String) -> String {
+        var scalars: [UnicodeScalar] = []
+        scalars.reserveCapacity(raw.unicodeScalars.count)
+        for s in raw.unicodeScalars {
+            if s.value < 0x20 || s.value == 0x7F || s == "/" || s == "\\" || s == ":" {
+                scalars.append("_")
+            } else {
+                scalars.append(s)
+            }
+        }
+        var cleaned = String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasSuffix(".") || cleaned.hasSuffix(" ") {
+            cleaned.removeLast()
+        }
+        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+            cleaned = "orbis-input.dat"
+        }
+        if cleaned.utf8.count <= 200 {
+            return cleaned
+        }
+        let ns = cleaned as NSString
+        let ext = ns.pathExtension
+        let suffix = (!ext.isEmpty && ext.utf8.count <= 31) ? ".\(ext)" : ""
+        let stemSource = suffix.isEmpty ? cleaned : ns.deletingPathExtension
+        var stem = ""
+        for ch in stemSource {
+            if (stem.utf8.count + String(ch).utf8.count + suffix.utf8.count) > 200 {
+                break
+            }
+            stem.append(ch)
+        }
+        return (stem.isEmpty ? "file" : stem) + suffix
+    }
+
     private nonisolated static func prepareStagedFileOnDisk(
         item: RemoteDesktopStagedInputFile,
         isWindowsHost: Bool
     ) throws -> (url: URL, name: String, mime: String?, size: Int64, sha256: String, extraCleanup: URL?) {
         let ext = item.fileURL.pathExtension.lowercased()
         var workingURL = item.fileURL
-        var workingName = item.displayName
+        var workingName = sanitizeDesktopWireFileName(item.displayName)
         var workingMime = item.mimeType
         var extraCleanup: URL? = nil
 
@@ -6279,7 +6419,7 @@ final class RemoteDesktopController: ObservableObject {
                 let orientedImage = maxDim > 0 ? CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) : nil
                 if let cg = orientedImage ?? rawImage {
                     let stem = (workingName as NSString).deletingPathExtension
-                    let pngName = (stem.isEmpty ? "photo" : stem) + ".png"
+                    let pngName = sanitizeDesktopWireFileName((stem.isEmpty ? "photo" : stem) + ".png")
                     let outURL = FileManager.default.temporaryDirectory
                         .appendingPathComponent("orbis-rd-win-\(UUID().uuidString)-\(pngName)")
                     if let dest = CGImageDestinationCreateWithURL(outURL as CFURL, UTType.png.identifier as CFString, 1, nil) {
@@ -6342,7 +6482,9 @@ final class RemoteDesktopController: ObservableObject {
             }
         }
         let allInputCleanups = files.flatMap(\.cleanupURLs)
-        guard controlEnabled, let sessionId = activeSessionId else {
+        let policyBlocksInput = (stateSnapshot?.policy.enabled == false) || (stateSnapshot?.policy.allowInput == false)
+        let readyNow = isReady?() ?? true
+        if userRequestedViewOnly || policyBlocksInput || (!screenMounted && (!controlEnabled || activeSessionId == nil || !readyNow)) {
             cleanupInputFiles(allInputCleanups)
             let err = NSError(domain: "OrbisRemoteDesktop", code: 3, userInfo: [NSLocalizedDescriptionKey: L10n.tr("请先开启操控模式")])
             showClipboardNotice(err.localizedDescription)
@@ -6360,7 +6502,6 @@ final class RemoteDesktopController: ObservableObject {
             cancelFileInput(sendCancel: true)
         }
 
-        let isWin = (stateSnapshot?.platform == "win32")
         fileInputBusy = true
         fileInputLabel = bounded[0].displayName
         fileInputProgress = 0.0
@@ -6373,6 +6514,34 @@ final class RemoteDesktopController: ObservableObject {
             }
             guard let self else { return }
             do {
+                var resolvedSessionId = self.activeSessionId
+                if resolvedSessionId == nil || !self.controlEnabled || !(self.isReady?() ?? true) {
+                    let deadline = Date().addingTimeInterval(12.0)
+                    while Date() < deadline {
+                        try Task.checkCancellation()
+                        if self.userRequestedViewOnly || self.stateSnapshot?.policy.allowInput == false || self.stateSnapshot?.policy.enabled == false {
+                            throw NSError(domain: "OrbisRemoteDesktop", code: 3, userInfo: [NSLocalizedDescriptionKey: L10n.tr("请先开启操控模式")])
+                        }
+                        if (self.isReady?() ?? true) && self.activeSessionId == nil && !self.isStarting && self.screenMounted {
+                            _ = self.startSession()
+                        }
+                        if (self.isReady?() ?? true),
+                           let sid = self.activeSessionId,
+                           self.controlEnabled,
+                           (self.isStreaming || self.stateSnapshot?.activeSessionId == sid) {
+                            resolvedSessionId = sid
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(100))
+                    }
+                }
+                guard let sessionId = resolvedSessionId ?? self.activeSessionId,
+                      self.controlEnabled,
+                      (self.isReady?() ?? true) else {
+                    throw NSError(domain: "OrbisRemoteDesktop", code: 3, userInfo: [NSLocalizedDescriptionKey: L10n.tr("请先开启操控模式")])
+                }
+
+                let isWin = (self.stateSnapshot?.platform == "win32")
                 let prepared = try await Task.detached(priority: .userInitiated) {
                     var list: [(url: URL, name: String, mime: String?, size: Int64, sha256: String, extraCleanup: URL?)] = []
                     for item in bounded {
@@ -6529,8 +6698,15 @@ final class RemoteDesktopController: ObservableObject {
                   !active.isReadingChunk else {
                 return true
             }
+            let now = Date()
+            if active.lastSentOffset == offset,
+               active.lastSentLength == length,
+               now.timeIntervalSince(active.lastSentAt) < 1.5 {
+                // Suppress early duplicate read while the prior 1 MiB chunk is still draining in the 4 MiB transport queue.
+                return true
+            }
             active.isReadingChunk = true
-            active.lastActivityAt = Date()
+            active.lastActivityAt = now
             let fileURL = active.fileURL
             Task { @MainActor [weak self, weak active] in
                 defer { active?.isReadingChunk = false }
@@ -6547,9 +6723,12 @@ final class RemoteDesktopController: ObservableObject {
                         bytes: slice
                     ).encoded()
                     guard self.sendBinary?(encoded) == true else {
-                        active.finish(.failure(NSError(domain: "OrbisRemoteDesktop", code: 10, userInfo: [NSLocalizedDescriptionKey: L10n.tr("文件输入失败")])))
+                        // ADR-0012: transient queue backpressure or path transition is non-fatal; Host will re-request this offset.
                         return
                     }
+                    active.lastSentOffset = offset
+                    active.lastSentLength = length
+                    active.lastSentAt = Date()
                     self.fileInputProgress = min(0.99, Double(active.priorBatchBytes + offset + Int64(length)) / Double(active.totalBatchBytes))
                 } catch {
                     active.finish(.failure(error))
@@ -6794,8 +6973,12 @@ final class RemoteDesktopController: ObservableObject {
         } else if action == "write" {
             showClipboardNotice(L10n.tr("已写入电脑剪贴板"))
         } else if action == "write_files" || action == "write_files_path" {
+            let didPaste = (result.pasted != false)
+            lastFileInputPasted = didPaste
             let notice: String
-            if action == "write_files_path" {
+            if !didPaste {
+                notice = L10n.tr("已写入电脑剪贴板")
+            } else if action == "write_files_path" {
                 notice = L10n.tr("已输入文件路径到电脑")
             } else if result.paths.count > 1 {
                 notice = L10n.tr("已输入 {0} 个文件到电脑", result.paths.count)
@@ -6949,14 +7132,23 @@ final class RemoteDesktopController: ObservableObject {
             stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
         }
         if let existing = stageState {
+            let next = existing
             stageState = RemoteDesktopStageState(
                 mode: mode,
-                backend: mode == .stage ? existing.backend : .desktop,
+                backend: mode == .stage ? (existing.backend == .desktop ? defaultStageVirtualBackend : existing.backend) : .desktop,
                 activeWindowId: existing.activeWindowId,
                 activePid: existing.activePid,
                 activeAppName: existing.activeAppName,
                 activeBundleId: existing.activeBundleId,
-                shownArea: existing.shownArea
+                shownArea: existing.shownArea,
+                privacyCoverActive: existing.privacyCoverActive,
+                secondaryWindowId: mode == .stage ? next.secondaryWindowId : nil,
+                secondaryPid: mode == .stage ? next.secondaryPid : nil,
+                secondaryAppName: mode == .stage ? next.secondaryAppName : nil,
+                splitRatio: mode == .stage ? next.splitRatio : nil,
+                dpiScalePercent: next.dpiScalePercent,
+                refreshRate: next.refreshRate,
+                nativeTouch: next.nativeTouch
             )
         }
         guard let sessionId = activeSessionId else { return }
@@ -7202,6 +7394,38 @@ final class RemoteDesktopController: ObservableObject {
         return send?(payload) ?? false
     }
 
+    @discardableResult
+    func snapSecondaryStageWindow(_ window: StageLauncherWindow, splitRatio: Double = 0.5) -> Bool {
+        guard supportsDesktopStage, let sessionId = activeSessionId else { return false }
+        let reqId = "host-desktop:stage:action:" + UUID().uuidString
+        latestStageActionRequestId = reqId
+        let payload = buildHostDesktopStageWindowActionMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            action: .snapSecondary,
+            windowId: window.windowId,
+            pid: window.pid,
+            bundleId: window.bundleId,
+            appId: window.bundleId,
+            appName: window.appName,
+            splitRatio: splitRatio
+        )
+        return send?(payload) ?? false
+    }
+
+    @discardableResult
+    func unsnapSecondaryStageWindow() -> Bool {
+        guard supportsDesktopStage, let sessionId = activeSessionId else { return false }
+        let reqId = "host-desktop:stage:action:" + UUID().uuidString
+        latestStageActionRequestId = reqId
+        let payload = buildHostDesktopStageWindowActionMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            action: .unsnapSecondary
+        )
+        return send?(payload) ?? false
+    }
+
     func setStagePrivacyCover(_ enabled: Bool) {
         guard supportsDesktopStage else { return }
         stagePrivacyCover = enabled
@@ -7358,6 +7582,19 @@ final class RemoteDesktopController: ObservableObject {
                 if let winId = result.windowId {
                     stageLauncherWindows.removeAll { $0.windowId == winId }
                 }
+            case .snapSecondary:
+                showStageNotice(L10n.tr("已贴靠下半屏"))
+                _ = requestStageLauncherList(includeThumbnails: false)
+            case .unsnapSecondary:
+                if var prev = stageState {
+                    prev.secondaryWindowId = nil
+                    prev.secondaryPid = nil
+                    prev.secondaryAppName = nil
+                    prev.splitRatio = nil
+                    stageState = prev
+                }
+                showStageNotice(L10n.tr("已退出上下分屏"))
+                _ = requestStageLauncherList(includeThumbnails: false)
             }
         } else {
             if isLatestAction {
@@ -7397,18 +7634,33 @@ final class RemoteDesktopController: ObservableObject {
                     let prev = stageState
                     stageState = RemoteDesktopStageState(
                         mode: prev?.mode ?? .stage,
-                        backend: prev?.backend ?? .cgVirtualDisplay,
+                        backend: prev?.backend ?? defaultStageVirtualBackend,
                         activeWindowId: nil,
                         activePid: nil,
                         activeAppName: nil,
                         activeBundleId: nil,
-                        shownArea: prev?.shownArea
+                        shownArea: prev?.shownArea,
+                        privacyCoverActive: prev?.privacyCoverActive,
+                        secondaryWindowId: nil,
+                        secondaryPid: nil,
+                        secondaryAppName: nil,
+                        splitRatio: nil,
+                        dpiScalePercent: prev?.dpiScalePercent,
+                        refreshRate: prev?.refreshRate,
+                        nativeTouch: prev?.nativeTouch
                     )
                     stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
                     stageTextResetToken &+= 1
                     showStageNotice(L10n.tr("窗口已关闭"))
                     stageRequestedLauncherOpenToken &+= 1
                     _ = requestStageLauncherList(includeThumbnails: true)
+                } else if stageState?.secondaryWindowId == closedId, var prev = stageState {
+                    prev.secondaryWindowId = nil
+                    prev.secondaryPid = nil
+                    prev.secondaryAppName = nil
+                    prev.splitRatio = nil
+                    stageState = prev
+                    showStageNotice(L10n.tr("已退出上下分屏"))
                 }
             }
         case .focusChanged:
@@ -7421,13 +7673,20 @@ final class RemoteDesktopController: ObservableObject {
             }
             stageState = RemoteDesktopStageState(
                 mode: prev?.mode ?? .stage,
-                backend: prev?.backend ?? .cgVirtualDisplay,
+                backend: prev?.backend ?? defaultStageVirtualBackend,
                 activeWindowId: event.windowId ?? prev?.activeWindowId,
                 activePid: event.pid ?? prev?.activePid,
                 activeAppName: event.appName ?? prev?.activeAppName,
                 activeBundleId: event.bundleId ?? prev?.activeBundleId,
                 shownArea: event.shownArea ?? prev?.shownArea,
-                privacyCoverActive: prev?.privacyCoverActive
+                privacyCoverActive: prev?.privacyCoverActive,
+                secondaryWindowId: prev?.secondaryWindowId,
+                secondaryPid: prev?.secondaryPid,
+                secondaryAppName: prev?.secondaryAppName,
+                splitRatio: prev?.splitRatio,
+                dpiScalePercent: prev?.dpiScalePercent,
+                refreshRate: prev?.refreshRate,
+                nativeTouch: prev?.nativeTouch
             )
             stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
             stageTextResetToken &+= 1
@@ -7442,12 +7701,20 @@ final class RemoteDesktopController: ObservableObject {
                 let prev = stageState
                 stageState = RemoteDesktopStageState(
                     mode: prev?.mode ?? .stage,
-                    backend: prev?.backend ?? .cgVirtualDisplay,
+                    backend: prev?.backend ?? defaultStageVirtualBackend,
                     activeWindowId: event.windowId ?? prev?.activeWindowId,
                     activePid: event.pid ?? prev?.activePid,
                     activeAppName: event.appName ?? prev?.activeAppName,
                     activeBundleId: event.bundleId ?? prev?.activeBundleId,
-                    shownArea: area
+                    shownArea: area,
+                    privacyCoverActive: prev?.privacyCoverActive,
+                    secondaryWindowId: prev?.secondaryWindowId,
+                    secondaryPid: prev?.secondaryPid,
+                    secondaryAppName: prev?.secondaryAppName,
+                    splitRatio: prev?.splitRatio,
+                    dpiScalePercent: prev?.dpiScalePercent,
+                    refreshRate: prev?.refreshRate,
+                    nativeTouch: prev?.nativeTouch
                 )
             }
         case .textFocus:

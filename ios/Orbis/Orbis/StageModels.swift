@@ -22,6 +22,42 @@ enum RemoteDesktopStageMode: String, Equatable, CaseIterable, Sendable {
 enum RemoteDesktopStageBackend: String, Equatable, Sendable {
     case desktop
     case cgVirtualDisplay = "cg_virtual_display"
+    case winIddVirtualDisplay = "win_idd_virtual_display"
+
+    var isWindowsSuperStage: Bool {
+        self == .winIddVirtualDisplay
+    }
+}
+
+struct RemoteDesktopTouchPoint: Equatable, Sendable {
+    let id: Int
+    let normX: Double
+    let normY: Double
+    var pressure: Double? = nil
+    var tiltX: Int? = nil
+    var tiltY: Int? = nil
+    var pointerType: String? = nil
+
+    func toWireObject() -> [String: Any] {
+        var out: [String: Any] = [
+            "id": min(15, max(0, id)),
+            "normX": RemoteDesktopInputGeometry.clampNorm(normX),
+            "normY": RemoteDesktopInputGeometry.clampNorm(normY),
+        ]
+        if let pressure, pressure.isFinite {
+            out["pressure"] = min(1.0, max(0.0, (pressure * 1000).rounded() / 1000))
+        }
+        if let tiltX {
+            out["tiltX"] = min(90, max(-90, tiltX))
+        }
+        if let tiltY {
+            out["tiltY"] = min(90, max(-90, tiltY))
+        }
+        if let pointerType, pointerType == "touch" || pointerType == "pen" {
+            out["pointerType"] = pointerType
+        }
+        return out
+    }
 }
 
 enum StageScrollPhase: String, Equatable, Sendable {
@@ -86,6 +122,13 @@ struct RemoteDesktopStageState: Equatable, Sendable {
     let activeBundleId: String?
     let shownArea: RemoteDesktopStageRect?
     var privacyCoverActive: Bool? = nil
+    var secondaryWindowId: String? = nil
+    var secondaryPid: Int? = nil
+    var secondaryAppName: String? = nil
+    var splitRatio: Double? = nil
+    var dpiScalePercent: Int? = nil
+    var refreshRate: Int? = nil
+    var nativeTouch: Bool? = nil
 }
 
 struct StageMenuItem: Identifiable, Equatable, Sendable {
@@ -166,6 +209,8 @@ enum StageWindowActionKind: String, Equatable, Sendable {
     case openApp = "open_app"
     case newWindow = "new_window"
     case close
+    case snapSecondary = "snap_secondary"
+    case unsnapSecondary = "unsnap_secondary"
 }
 
 struct StageLauncherStateSnapshot: Equatable, Sendable {
@@ -270,7 +315,8 @@ func buildHostDesktopStageWindowActionMessage(
     pid: Int? = nil,
     bundleId: String? = nil,
     appId: String? = nil,
-    appName: String? = nil
+    appName: String? = nil,
+    splitRatio: Double? = nil
 ) -> [String: Any] {
     var msg: [String: Any] = [
         "type": "host.desktop.stage.window.action",
@@ -284,6 +330,9 @@ func buildHostDesktopStageWindowActionMessage(
     if let bundleId, !bundleId.isEmpty { msg["bundleId"] = String(bundleId.prefix(256)) }
     if let appId, !appId.isEmpty { msg["appId"] = String(appId.prefix(256)) }
     if let appName, !appName.isEmpty { msg["appName"] = String(appName.prefix(256)) }
+    if let splitRatio, splitRatio.isFinite {
+        msg["splitRatio"] = min(0.8, max(0.2, (splitRatio * 1000).rounded() / 1000))
+    }
     return msg
 }
 
@@ -418,6 +467,13 @@ func parseRemoteDesktopStageState(_ raw: [String: Any]) -> RemoteDesktopStageSta
     let activeBundleId = stageString(raw["activeBundleId"])
     let shownArea = (raw["shownArea"] as? [String: Any]).flatMap(parseRemoteDesktopStageRect)
     let privacyCoverActive = raw["privacyCoverActive"] as? Bool
+    let secondaryWindowId = stageString(raw["secondaryWindowId"])
+    let secondaryPid = stageInt(raw["secondaryPid"]).flatMap { $0 > 0 ? $0 : nil }
+    let secondaryAppName = stageString(raw["secondaryAppName"])
+    let splitRatio = stageDouble(raw["splitRatio"]).flatMap { (0.2...0.8).contains($0) ? $0 : nil }
+    let dpiScalePercent = stageInt(raw["dpiScalePercent"]).flatMap { (100...500).contains($0) ? $0 : nil }
+    let refreshRate = stageInt(raw["refreshRate"]).flatMap { (30...240).contains($0) ? $0 : nil }
+    let nativeTouch = raw["nativeTouch"] as? Bool
     return RemoteDesktopStageState(
         mode: mode,
         backend: backend,
@@ -426,7 +482,14 @@ func parseRemoteDesktopStageState(_ raw: [String: Any]) -> RemoteDesktopStageSta
         activeAppName: activeAppName,
         activeBundleId: activeBundleId,
         shownArea: shownArea,
-        privacyCoverActive: privacyCoverActive
+        privacyCoverActive: privacyCoverActive,
+        secondaryWindowId: secondaryWindowId,
+        secondaryPid: secondaryPid,
+        secondaryAppName: secondaryAppName,
+        splitRatio: splitRatio,
+        dpiScalePercent: dpiScalePercent,
+        refreshRate: refreshRate,
+        nativeTouch: nativeTouch
     )
 }
 

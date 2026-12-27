@@ -16,6 +16,7 @@ import {
   type RuntimeCommand,
   type RuntimeEvent,
   type RuntimeMetadata,
+  type SessionSourceEpoch,
 } from "@orbis/protocol";
 import { HermesGatewayRpcError, type HermesGatewayEvent, type HermesGatewayRpcClient } from "./hermes-gateway-rpc.js";
 import type { HermesGatewayEndpoint, HermesGatewayRuntimeDescriptor } from "./hermes-gateway-bootstrap.js";
@@ -131,6 +132,12 @@ export class HermesAgentBackend implements AgentBackend {
   }
 
   ownsRuntime(runtimeId: string): boolean { return this.#byRuntime.has(runtimeId); }
+
+  conversationSource(runtimeId: string, sessionId: string): SessionSourceEpoch | undefined {
+    if (!this.isReady()) return undefined;
+    const session = this.#byRuntime.get(runtimeId);
+    return session && !session.closing && session.sessionId === sessionId ? session.source.published().version : undefined;
+  }
 
   get catalogComplete(): boolean { return this.#catalogComplete; }
 

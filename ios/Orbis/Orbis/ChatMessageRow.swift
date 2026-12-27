@@ -389,6 +389,7 @@ private struct PendingSendStatus: View {
 /// Unified Scheme-A activity trace: merges consecutive thinking and tool-call steps into one
 /// compact disclosure header and a flat 1-level semantic timeline without nested heavy boxes.
 private struct ChatActivityTrace: View {
+    @Environment(\.chatVisualActivity) private var activity
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var visualStyle
     @Environment(\.orbisReduceMotion) private var reduced
@@ -652,7 +653,7 @@ private struct ChatActivityTrace: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 4)
         .neuSurface(inset: true, radius: 13, intensity: 0.4)
-        .orbisAgentAuraWell(active: anyRunning, radius: 13)
+        .orbisAgentAuraWell(active: anyRunning && activity?.ink == .tool, radius: 13)
         .task(id: autoExpandTrigger) {
             guard expanded, !spans.isEmpty, let readContext else { return }
             let visibleFolded = items.prefix(visibleCount).compactMap { item -> SessionFoldedProcessSpan? in

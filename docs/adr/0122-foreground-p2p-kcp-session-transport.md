@@ -88,16 +88,16 @@ Host（TypeScript）、Android（Kotlin）与 iOS（Swift）内置字节级严�
 核心传输与拥塞参数固定如下：
 
 - **极速重传与平滑 RTO**：`nodelay = 1`，内部刷新粒度 `interval = 10ms`（**按需事件驱动定时器：当待发队列、在途未确认段与待回 ACK 均为空时自动停表休眠，空闲 CPU 开销为 0**），`fastresend = 2`（收到 2 个跨越某序号的后续 ACK 立即快速重传，无需等待 RTO 到期），`minRto = 30ms`（RTO 超时按 `1.5x` 温和退避，上限 `2,000ms`）；
-- **强制启用无线抗损拥塞窗口（`nc = 0`，Wireless-Resilient AIMD）**：发送窗口 `sndWnd = 256`（`~285 KiB`）、接收窗口 `rcvWnd = 256`（`~285 KiB`），维护慢启动阈值 `ssthresh` 与拥塞窗口 `cwnd`（快恢复按 `0.75x` 温和退避，RTO 超时退避保留 `cwnd >= min(sndWnd, 12)` 即 `~13.6 KiB` 在途保底窗口，既严禁关闭流控盲目喷包，又防止 5G 弱网随机丢包/乱序将 `cwnd` 压至 `1` 导致 `fastack >= 2` 单 RTT 快重传饥饿）；
-- **同包段聚合（Segment Coalescing）**：同一 `flush` 周期内产生的多条 `24 B` `ACK` 段与小 `PUSH` 段自动拼装进同一个 `<= 1164 B` 明文缓冲后执行一次 `ORBU` AES-GCM 封包发送，显著降低数据包速率（PPS）与系统调用开销。
+- **强制启用无线抗损拥塞窗口（`nc = 0`，NewReno + RACK-lite + 8-RTT BDP 保底）**：会话 P2P 协商窗口 `SESSION_P2P_KCP_WND = 1024`（`~1.11 MiB` 线上 BDP，同时保留底层 `KcpSession` 缺省 `256` 段并按 `min(sndWnd, rmtWnd)` 自动兼容旧端 `256` 告窗）；`input()` 按复合 ACK 包实际确认段数推进慢启动与拥塞避免（队列排队延迟超过 `1.25x minRtt + 4ms` 时平滑退出指数慢启动），结合 NewReno 单恢复窗单次退避、高在途（`inflight > 8`）RACK 微乱序宽限窗、8-RTT 滑动最大交付率 BDP 快恢复保底（`0.85x BDP`，连续未确认 RTO 时按半衰回落）以及单次 `flush` 速率比例微突发上限（`12..64` 段 + `2ms` `needsBurstPacing` 微节拍），既杜绝盲目喷包灌爆路由器队列，又彻底消除 Wi-Fi AMPDU / 5G HARQ 微乱序与随机丢包导致的 `cwnd` 塌缩；
+- **同包段聚合与跨分片流式拼包（Segment & Stream Coalescing）**：同一 `flush` 周期内产生的多条 `24 B` `ACK` 段与小 `PUSH` 段自动拼装进同一个 `<= 1164 B` 明文缓冲后执行一次 `ORBU` AES-GCM 封包发送；`msg` / `bulk` 多分片同步写入经微任务合并成完整 `1140 B` 满 MSS 段后再冲刷（`hs` / `ctl` 维持 0 延迟立即冲刷），显著降低数据包速率（PPS）与系统调用开销；iOS 客户端将 KCP 收包、`ACK` 冲刷与节拍定时器下沉至独立后台队列，避免 `@MainActor` UI 渲染阻塞放大有效 RTT。
 
-#### 3.3 `v2.frame` 长度前缀定界与 `OutboundChannelMux` `64 KiB` 水位联动
+#### 3.3 `v2.frame` 长度前缀定界与 `OutboundChannelMux` `64 KiB` 待进窗水位联动
 
 - **流内帧定界**：KCP 有序字节流上直接承载 `uint32BE(frameByteLength)`（硬护栏上限 `4 MiB`）+ `UTF-8 JSON`（`{ type: "v2.frame", protocolVersion, envelope }`），与 `HostLanServer` WebSocket 文本帧完全同构。UDP 打洞双向锁定（收到对端 `PING`/`PONG`）后，客户端立即在 KCP 流内发出 `HS1`，走完标准 `HS1 → HS2 → HS3` 握手后该 `"p2p"` 路径正式激活。
-- **与 `OutboundChannelMux` 的零爆仓背压耦合**：
-  - Host `PathSink.backlog()` 精确返回 `kcp.pendingBytes`（KCP 待发队列剩余字节 + 发送窗口内尚未被对端 `UNA/ACK` 确认的在途字节）；
-  - 由于 `OutboundChannelMux` 对 `msg`（含 `12 MiB` `session.sync` 快照）与 `bulk`（文件块）统一施加 `64 KiB` 低水位闸门（`DEFAULT_BULK_LOW_WATER_BYTES = 64 KiB`），上层每次仅向 KCP 注入几片 `8 KiB` `piece`，待在途字节随对端 ACK 回落至 `64 KiB` 以下才继续泵入下一批分片；
-  - 高优先级 `ctl` 帧（工具审批、中断执行、路径控制）不受 `64 KiB` 水位限制直接写入 KCP 流并在下一个 `10ms` / 立即冲刷周期发出，实现**大文件满速传输与控制面亚 RTT 响应兼得**。
+- **与 `OutboundChannelMux` 的待进窗队列解耦背压耦合**：
+  - Host `PathSink.backlog()` 返回 `kcp.unsentBytes`（仅统计 `#sndQueue` 中尚未进入发送窗口的待发排队字节，而 `kcp.pendingBytes` 继续统计未发 + 在途未确认总字节用于 `2,400ms` 断流黑洞检测）；
+  - `OutboundChannelMux` 对 `msg` 与 `bulk` 施加的 `64 KiB` 低水位闸门（`DEFAULT_BULK_LOW_WATER_BYTES = 64 KiB`）仅约束 KCP 待进窗队头积压，允许 `#sndBuf` 在途窗口按实测链路 BDP 自由扩展至百兆级吞吐；
+  - 高优先级 `ctl` 帧（工具审批、中断执行、路径控制）绕过 `64 KiB` 水位直接写入 KCP 流并同步立即冲刷，前面最多仅排 `<= 64 KiB` 未进窗字节，实现**跨网高 BDP 大文件满速下载与控制面亚 RTT 抢占响应兼得**。
 
 ### 4. 前台按需生命周期、断流快切与 UI 状态呈现
 

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
@@ -23,9 +24,17 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.boundsInWindow
@@ -34,8 +43,12 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.orbising.orbis.OrbisActionIcon as Icon
+import kotlin.math.PI
+import kotlin.math.pow
+import kotlin.math.sin
 
 /** S32 / SC51: these are peer roots, not pages pushed over the chat list. */
 internal enum class HomeTab(val key: String) { Chat("chat"), Bot("bot"), Providers("providers"), Settings("settings") }
@@ -66,7 +79,7 @@ internal fun HomeTabBar(
             onDispose { if (reportFeedbackAnchor) feedbackGeometry.tabsTop = null }
         }
         val selectedIndex = visibleTabs.indexOf(selected).coerceAtLeast(0)
-        val motionEnabled = android.animation.ValueAnimator.areAnimatorsEnabled()
+        val motionEnabled = cloudMotionEnabled()
         val animatedIndex by androidx.compose.animation.core.animateFloatAsState(
             targetValue = selectedIndex.toFloat(),
             animationSpec = InteractionMotion.keycapSpring(),
@@ -83,10 +96,8 @@ internal fun HomeTabBar(
             val itemWidth = ((maxWidth - gap * (count - 1)) / count).coerceAtLeast(0.dp)
             if (motionEnabled && itemWidth > 0.dp) {
                 NeumorphSurface(
-                    modifier = Modifier
-                        .width(itemWidth)
-                        .heightIn(min = 56.dp)
-                        .offset(x = (itemWidth + gap) * animatedIndex),
+                    modifier = Modifier.matchParentSize().wrapContentWidth(Alignment.Start).width(itemWidth)
+                        .offset { IntOffset(((itemWidth + gap) * animatedIndex).roundToPx(), 0) },
                     shape = RoundedCornerShape(16.dp),
                     style = NeumorphStyle.Pressed,
                     shadowScale = 0.4f,
@@ -96,7 +107,7 @@ internal fun HomeTabBar(
                 Modifier.fillMaxWidth().selectableGroup().testTag("home-tabs"),
                 horizontalArrangement = Arrangement.spacedBy(gap),
             ) {
-                visibleTabs.forEach { tab ->
+                visibleTabs.forEach { tab -> key(tab) {
                     val label = when (tab) {
                         HomeTab.Chat -> L10n.tr("聊天")
                         HomeTab.Bot -> "Bot"
@@ -115,6 +126,7 @@ internal fun HomeTabBar(
                         shape = RoundedCornerShape(16.dp),
                         style = if (active && !motionEnabled) NeumorphStyle.Pressed else NeumorphStyle.Raised,
                         flat = active && motionEnabled,
+                        recessBelow = true,
                         shadowScale = 0.4f,
                         interactionSource = interaction,
                     ) {
@@ -122,15 +134,7 @@ internal fun HomeTabBar(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Box {
-                            androidx.compose.animation.Crossfade(active,
-                                animationSpec = androidx.compose.animation.core.tween(InteractionMotion.duration(InteractionMotion.State)), label = "tab-glyph") { filled ->
-                                Icon(when (tab) {
-                                    HomeTab.Chat -> if (filled) OrbisSymbols.ChatBubbleFill else OrbisSymbols.ChatBubble
-                                    HomeTab.Bot -> if (active) OrbisSymbols.BotFilled else OrbisSymbols.Bot
-                                    HomeTab.Providers -> if (filled) OrbisSymbols.TuneFill else OrbisSymbols.Tune
-                                    HomeTab.Settings -> if (filled) OrbisSymbols.SettingsFill else OrbisSymbols.Settings
-                                }, contentDescription = null, tint = color, modifier = Modifier.size(22.dp))
-                            }
+                            HomeTabGlyph(tab, active, color, motionEnabled)
                             if (tab == HomeTab.Bot && botBadgeTone != null) {
                                 val dotColor = if (botBadgeTone == "warning") LocalOrbisPalette.current.warning else MaterialTheme.colorScheme.primary
                                 Box(
@@ -154,8 +158,54 @@ internal fun HomeTabBar(
                             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal)
                     }
                 }
-            }
+            } }
         }
+        }
+    }
+}
+
+/** YUN-05. Keep badges and the touch target still, and return to the original vector at rest. */
+@Composable
+private fun HomeTabGlyph(tab: HomeTab, active: Boolean, color: Color, motion: Boolean) {
+    val slot = Modifier.size(22.dp)
+    val beat = rememberCloudBeat(if (motion && tab != HomeTab.Bot) active else null, CloudFeedback.tabMs)
+    when (tab) {
+        HomeTab.Chat -> Box(slot) {
+            Icon(OrbisSymbols.ChatBubble, null, slot.drawWithContent {
+                if (!active || (beat?.value ?: 1f) < 0.88f) drawContent()
+            }, color)
+            if (active) Icon(OrbisSymbols.ChatBubbleFill, null, slot.drawWithContent {
+                val fill = cloudEase((beat?.value ?: 1f) / 0.88f)
+                clipRect(top = size.height * (1f - fill)) { this@drawWithContent.drawContent() }
+            }, color)
+        }
+        HomeTab.Settings -> Icon(if (active) OrbisSymbols.SettingsFill else OrbisSymbols.Settings, null,
+            slot.graphicsLayer {
+                val t = beat?.value ?: 1f
+                // One tooth on the six-tooth Material gear.
+                rotationZ = -60f * (1f - t).pow(3) * (1f + 2f * t)
+            }, color)
+        HomeTab.Providers -> Icon(if (active) OrbisSymbols.TuneFill else OrbisSymbols.Tune, null,
+            slot.drawWithContent {
+                val t = beat?.value ?: 1f
+                if (t >= 1f) return@drawWithContent drawContent()
+                // Same 960-unit tracks and gaps as TuneFill; stagger only the three knobs.
+                scale(size.width / 960, size.height / 960, Offset.Zero) {
+                    repeat(3) { i ->
+                        val ms = t * CloudFeedback.tabMs - i * CloudFeedback.sliderStepMs
+                        val p = (ms / CloudFeedback.sliderTravelMs).coerceIn(0f, 1f)
+                        val travel = sin(PI * p.pow(0.81f)).toFloat().coerceAtLeast(0f).pow(1.45f) * 175
+                        val x = when (i) { 0 -> 623f - travel; 1 -> 337f + travel; else -> 457f - travel }
+                        val y = 232f + i * 248
+                        drawLine(color, Offset(150f, y), Offset(if (i == 1) x else x - 120, y), 60f, StrokeCap.Round)
+                        drawLine(color, Offset(if (i == 1) x + 120 else x, y), Offset(810f, y), 60f, StrokeCap.Round)
+                        drawLine(color, Offset(x, y - 82.5f), Offset(x, y + 82.5f), 60f, StrokeCap.Round)
+                    }
+                }
+            }, color)
+        HomeTab.Bot -> androidx.compose.animation.Crossfade(active,
+            animationSpec = androidx.compose.animation.core.tween(InteractionMotion.duration(InteractionMotion.State)), label = "tab-glyph") { filled ->
+            Icon(if (filled) OrbisSymbols.BotFilled else OrbisSymbols.Bot, null, slot, color)
         }
     }
 }

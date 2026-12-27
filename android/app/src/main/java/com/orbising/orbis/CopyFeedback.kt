@@ -11,6 +11,8 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -78,13 +80,15 @@ internal fun CopyFeedbackIcon(
         Icon(OrbisSymbols.ContentCopy, contentDescription = null, tint = tint,
             modifier = Modifier.size(size).graphicsLayer {
                 alpha = 1f - progress
-                scaleX = 1f - 0.4f * progress
+                scaleX = 1f - 0.1f * progress
                 scaleY = scaleX
             })
         Icon(OrbisSymbols.Check, contentDescription = null, tint = tint,
-            modifier = Modifier.size(size).graphicsLayer {
+            modifier = Modifier.size(size).drawWithContent {
+                clipRect(right = this.size.width * progress) { this@drawWithContent.drawContent() }
+            }.graphicsLayer {
                 alpha = progress
-                scaleX = 0.5f + 0.5f * progress
+                scaleX = 0.9f + 0.1f * progress
                 scaleY = scaleX
             })
     }

@@ -5,6 +5,8 @@ import {
   LengthPrefixedFrameDecoder,
   PROTOCOL_VERSION,
   RelayWireProtocolVersionSchema,
+  SESSION_P2P_KCP_WND,
+  SESSION_P2P_PACE_INTERVAL_MS,
   V2FrameSchema,
   encodeLengthPrefixedFrame,
   type EnvelopeV2,
@@ -88,6 +90,9 @@ interface ActiveSessionP2pEntry {
   handshakeTimer: ReturnType<typeof setTimeout> | undefined;
   drainListener: (() => void) | undefined;
   tickTimer: ReturnType<typeof setInterval> | undefined;
+  tickIntervalMs: number;
+  microtaskFlushScheduled: boolean;
+  notifyingDrain: boolean;
   lastKcpInboundAt: number;
   outboundStallSince: number | undefined;
   closed: boolean;
@@ -264,6 +269,8 @@ export class SessionP2pManager {
 
     const kcp = new KcpSession({
       conv,
+      sndWnd: SESSION_P2P_KCP_WND,
+      rcvWnd: SESSION_P2P_KCP_WND,
       onOutput: (compoundPacket) => {
         udp.sendKcpDatagram(compoundPacket);
       },
@@ -278,13 +285,27 @@ export class SessionP2pManager {
         envelope,
       });
       const now = this.#now();
-      kcp.send(encodeLengthPrefixedFrame(frameText), now);
-      if (kcp.pendingBytes > 0 && entryRef.outboundStallSince === undefined) {
-        entryRef.outboundStallSince = now;
+      const wireBytes = encodeLengthPrefixedFrame(frameText);
+      const immediate = envelope.hdr.k === "hs" || envelope.hdr.ch === "ctl";
+      if (immediate) {
+        kcp.send(wireBytes, now);
+        if (kcp.pendingBytes > 0 && entryRef.outboundStallSince === undefined) {
+          entryRef.outboundStallSince = now;
+        }
+        if (kcp.isDeadLink) {
+          this.#destroyEntry(deviceId, entryRef, true, "timeout", true);
+          return;
+        }
+        this.#syncTimer(entryRef);
+      } else {
+        kcp.send(wireBytes);
+        if (kcp.pendingBytes > 0 && entryRef.outboundStallSince === undefined) {
+          entryRef.outboundStallSince = now;
+        }
+        this.#scheduleMicrotaskFlush(entryRef);
       }
-      this.#syncTimer(entryRef);
     };
-    sink.backlog = () => kcp.pendingBytes;
+    sink.backlog = () => kcp.unsentBytes;
     sink.onDrain = (listener) => {
       if (entryRef) {
         entryRef.drainListener = listener;
@@ -304,6 +325,9 @@ export class SessionP2pManager {
       handshakeTimer: undefined,
       drainListener: undefined,
       tickTimer: undefined,
+      tickIntervalMs: 0,
+      microtaskFlushScheduled: false,
+      notifyingDrain: false,
       lastKcpInboundAt: this.#now(),
       outboundStallSince: undefined,
       closed: false,
@@ -453,6 +477,7 @@ export class SessionP2pManager {
     if (entry.closed) return;
     const now = this.#now();
     const backlogBefore = entry.kcp.pendingBytes;
+    const unsentBefore = entry.kcp.unsentBytes;
     const unaBefore = entry.kcp.sndUna;
     if (!entry.kcp.input(compoundKcp, now)) {
       return;
@@ -473,7 +498,11 @@ export class SessionP2pManager {
 
     // Flush ACKs and newly unblocked window segments immediately on the same tick
     entry.kcp.flush(now);
-    const bytesDrained = Math.max(0, backlogBefore - entry.kcp.pendingBytes);
+    const bytesDrained = Math.max(
+      0,
+      backlogBefore - entry.kcp.pendingBytes,
+      unsentBefore - entry.kcp.unsentBytes,
+    );
     const headAdvanced = entry.kcp.sndUna !== unaBefore;
     if (entry.kcp.pendingBytes === 0) {
       entry.outboundStallSince = undefined;
@@ -488,12 +517,10 @@ export class SessionP2pManager {
       return;
     }
 
-    // Wake OutboundChannelMux immediately whenever KCP pendingBytes drained!
+    // Wake OutboundChannelMux immediately whenever KCP window or unsent queue drained!
     if (bytesDrained > 0) {
-      entry.drainListener?.();
-      if (!entry.closed && entry.kcp.pendingBytes > 0 && entry.outboundStallSince === undefined) {
-        entry.outboundStallSince = this.#now();
-      }
+      this.#notifyDrain(entry);
+      if (entry.closed) return;
     }
     this.#syncTimer(entry);
 
@@ -546,6 +573,29 @@ export class SessionP2pManager {
     }
   }
 
+  #scheduleMicrotaskFlush(entry: ActiveSessionP2pEntry): void {
+    if (entry.closed || entry.microtaskFlushScheduled) return;
+    entry.microtaskFlushScheduled = true;
+    queueMicrotask(() => {
+      entry.microtaskFlushScheduled = false;
+      if (entry.closed) return;
+      this.#flushAndSyncTimer(entry);
+    });
+  }
+
+  #notifyDrain(entry: ActiveSessionP2pEntry): void {
+    if (entry.closed || entry.notifyingDrain) return;
+    entry.notifyingDrain = true;
+    try {
+      entry.drainListener?.();
+    } finally {
+      entry.notifyingDrain = false;
+    }
+    if (!entry.closed && entry.kcp.pendingBytes > 0 && entry.outboundStallSince === undefined) {
+      entry.outboundStallSince = this.#now();
+    }
+  }
+
   #flushAndSyncTimer(entry: ActiveSessionP2pEntry): void {
     if (entry.closed) return;
     const now = this.#now();
@@ -558,12 +608,17 @@ export class SessionP2pManager {
     } else {
       entry.outboundStallSince = undefined;
     }
+    const unsentBefore = entry.kcp.unsentBytes;
     if (entry.kcp.hasPendingWork()) {
       entry.kcp.flush(now);
     }
     if (entry.kcp.isDeadLink) {
       this.#destroyEntry(entry.deviceId, entry, true, "timeout", true);
       return;
+    }
+    if (entry.kcp.unsentBytes < unsentBefore) {
+      this.#notifyDrain(entry);
+      if (entry.closed) return;
     }
     this.#syncTimer(entry);
   }
@@ -573,14 +628,23 @@ export class SessionP2pManager {
       if (entry.tickTimer !== undefined) {
         clearInterval(entry.tickTimer);
         entry.tickTimer = undefined;
+        entry.tickIntervalMs = 0;
       }
       return;
     }
+    const desiredInterval = entry.kcp.needsBurstPacing()
+      ? SESSION_P2P_PACE_INTERVAL_MS
+      : Math.max(5, entry.kcp.intervalMs ?? KCP_DEFAULT_INTERVAL_MS);
+    if (entry.tickTimer !== undefined && entry.tickIntervalMs !== desiredInterval) {
+      clearInterval(entry.tickTimer);
+      entry.tickTimer = undefined;
+      entry.tickIntervalMs = 0;
+    }
     if (entry.tickTimer === undefined) {
-      const interval = Math.max(5, entry.kcp.intervalMs ?? KCP_DEFAULT_INTERVAL_MS);
+      entry.tickIntervalMs = desiredInterval;
       entry.tickTimer = setInterval(() => {
         this.#flushAndSyncTimer(entry);
-      }, interval);
+      }, desiredInterval);
       entry.tickTimer.unref?.();
     }
   }
@@ -607,6 +671,7 @@ export class SessionP2pManager {
     if (current.tickTimer !== undefined) {
       clearInterval(current.tickTimer);
       current.tickTimer = undefined;
+      current.tickIntervalMs = 0;
     }
     current.decoder.reset();
     try {

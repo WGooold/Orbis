@@ -9,6 +9,7 @@ struct ChatNativeTranscriptEnvironment {
         let appearance: String
         let colorMode: String
         let showToolOutput: Bool
+        let cloudStyle: CloudStyleSettings
         let accent: Color?
         let surface: OrbisSurfaceContext?
         let colorScheme: ColorScheme
@@ -67,6 +68,7 @@ struct ChatNativeTranscriptEnvironment {
             .environment(\.orbisAppearance, values.appearance)
             .environment(\.orbisColorMode, values.colorMode)
             .environment(\.orbisShowToolOutput, values.showToolOutput)
+            .environment(\.orbisCloudStyle, values.cloudStyle)
             .environment(\.orbisAccent, values.accent)
             .environment(\.orbisSurface, values.surface)
             .environment(\.orbisKeyboardNavigation, values.keyboardNavigation)
@@ -100,6 +102,7 @@ struct ChatNativeTranscriptEnvironmentReader<Content: View>: View {
     @Environment(\.orbisAppearance) private var appearance
     @Environment(\.orbisColorMode) private var colorMode
     @Environment(\.orbisShowToolOutput) private var showToolOutput
+    @Environment(\.orbisCloudStyle) private var cloudStyle
     @Environment(\.orbisAccent) private var accent
     @Environment(\.orbisSurface) private var surface
     @Environment(\.orbisKeyboardNavigation) private var keyboardNavigation
@@ -119,7 +122,8 @@ struct ChatNativeTranscriptEnvironmentReader<Content: View>: View {
 
     var body: some View {
         content(ChatNativeTranscriptEnvironment(
-            values: .init(appearance: appearance, colorMode: colorMode, showToolOutput: showToolOutput, accent: accent,
+            values: .init(appearance: appearance, colorMode: colorMode, showToolOutput: showToolOutput,
+                          cloudStyle: cloudStyle, accent: accent,
                           surface: surface, colorScheme: colorScheme,
                           reduceMotion: reduceMotion, locale: locale,
                           layoutDirection: layoutDirection, dynamicTypeSize: dynamicTypeSize,

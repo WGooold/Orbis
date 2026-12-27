@@ -14,7 +14,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -61,10 +61,11 @@ async function main() {
   steps.push(runStep("TypeScript Workspace Build & Test Typecheck", "npm", ["run", "typecheck"]));
 
   steps.push(
-    runStep("Node Protocol & Host 10-Scenario Multi-Network P2P Matrix", "npx", [
+    runStep("Node Protocol & Host Multi-Network P2P + Download Matrix", "npx", [
       "vitest",
       "run",
       "packages/protocol/src/session-p2p.test.ts",
+      "packages/host/src/artifact-download.test.ts",
       "packages/host/src/remote-desktop-campus-nat.test.ts",
       "packages/host/src/session-p2p-manager.test.ts",
       "packages/host/src/session-p2p-network-matrix.test.ts",
@@ -82,6 +83,8 @@ async function main() {
       "SessionP2PTransportTests|RemoteDesktopTests",
     ];
     if (existsSync(ownedBuild)) {
+      const swiftLeaseDir = join(artifactsDir, "swift-unit-lease");
+      rmSync(swiftLeaseDir, { recursive: true, force: true });
       steps.push(
         runStep("iOS / Darwin Swift SessionP2PTransportTests + RemoteDesktopTests (Owned Build Lease)", "python3", [
           ownedBuild,
@@ -90,7 +93,7 @@ async function main() {
           "--resource",
           join(repoRoot, "ios", "Orbis", ".build"),
           "--output",
-          join(artifactsDir, "swift-unit-lease"),
+          swiftLeaseDir,
           "--cwd",
           repoRoot,
           "--",
@@ -123,6 +126,8 @@ async function main() {
       "-Dorg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g",
     ];
     if (existsSync(ownedBuild)) {
+      const androidLeaseDir = join(artifactsDir, "android-unit-lease");
+      rmSync(androidLeaseDir, { recursive: true, force: true });
       steps.push(
         runStep(
           "Android JUnit SessionP2pTransportTest + RemoteDesktopTest (Owned Build Lease)",
@@ -134,7 +139,7 @@ async function main() {
             "--resource",
             join(repoRoot, "android", "app", "build"),
             "--output",
-            join(artifactsDir, "android-unit-lease"),
+            androidLeaseDir,
             "--cwd",
             join(repoRoot, "android"),
             "--",
@@ -154,11 +159,22 @@ async function main() {
   }
 
   if (withSimulator) {
-    steps.push(
-      runStep("Real iOS Simulator Dual-Host NAT Hole-Punching Interactive Regression", process.execPath, [
-        join(repoRoot, "scripts", "test-p2p-ios-simulator.mjs"),
-      ]),
-    );
+    if (!skipIos && process.platform === "darwin") {
+      steps.push(
+        runStep("Real iOS Simulator 9-Scenario Multi-Network P2P & Live File-Download Regression", process.execPath, [
+          join(repoRoot, "scripts", "test-p2p-ios-simulator.mjs"),
+        ]),
+      );
+    }
+    if (!skipAndroid) {
+      steps.push(
+        runStep(
+          "Real Android 15 Emulator 9-Scenario Multi-Network P2P & Live File-Download Regression",
+          process.execPath,
+          [join(repoRoot, "scripts", "test-p2p-android-emulator.mjs")],
+        ),
+      );
+    }
   }
 
   const summaryPath = join(artifactsDir, "matrix-summary.json");

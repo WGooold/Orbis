@@ -182,8 +182,9 @@ struct SessionModelConfigurationView: View {
                         }
                         if let sessionId = runtime.sessionId, !sessionId.isEmpty,
                            let kind = runtime.agentKind,
-                           !["hermes", "agy", "agyDesktop", "pi", "claude"].contains(kind),
-                           !sessionId.hasPrefix("agy:"), !sessionId.hasPrefix("agy-desktop:"),
+                           !["hermes", "agy", "pi", "claude"].contains(kind),
+                           !sessionId.hasPrefix("agy:"),
+                           (kind != "agyDesktop" && !sessionId.hasPrefix("agy-desktop:") || (target.owner.agyDesktopNegotiated && target.owner.agyDesktopArchiveNegotiated)),
                            (!sessionId.hasPrefix("codex-history:") || target.owner.unifiedCodexHistory),
                            supportsKimiCode(kind: kind, id: sessionId, web: target.owner.kimiCodeSupported, desktop: target.owner.kimiCodeDesktopSupported),
                            (kind != "openclaw" || target.owner.openClawNegotiated) {

@@ -1687,6 +1687,7 @@ export class RemoteDesktopUdpTransport {
   #packetCounter = 0n;
   #lastVerifiedAt = 0;
   #lastMediaProgressAt = 0;
+  #mediaExpectedAt: number | null = null;
   #firstUdpFrameSeq: number | null = null;
   #lastUdpAckedSeq = -1;
   readonly #penalizedPeers = new Map<string, { untilMs: number; strikes: number }>();
@@ -1984,6 +1985,26 @@ export class RemoteDesktopUdpTransport {
   }
 
   /**
+   * Arms media-progress watchdog when the client sends an undecoded PLI (`requestKeyframe: true`) over UDP,
+   * guaranteeing failover to E2EE even if 0 outbound video frames are produced while 60B PING/mouse packets keep arriving.
+   */
+  noteMediaExpected(): void {
+    if (!this.#active || this.#closed) return;
+    if (this.#mediaExpectedAt === null) {
+      this.#mediaExpectedAt = this.#now();
+    }
+  }
+
+  /**
+   * Clears the pending PLI media-expectation watchdog when an E2EE rescue keyframe is dispatched
+   * or acknowledged by the client decoder (without resetting `#unackedUdpFrames` blackhole progress timestamps).
+   */
+  clearMediaExpected(): void {
+    if (!this.#active || this.#closed) return;
+    this.#mediaExpectedAt = null;
+  }
+
+  /**
    * Refreshes UDP peer liveness when an authenticated PLI / control feedback arrives from the client
    * even before a full keyframe has finished decoding.
    */
@@ -2037,6 +2058,7 @@ export class RemoteDesktopUdpTransport {
       const now = this.#now();
       this.#lastVerifiedAt = now;
       this.#lastMediaProgressAt = now;
+      this.#mediaExpectedAt = null;
       if (this.#peer) {
         this.#penalizedPeers.delete(this.#peer.address.trim().toLowerCase());
       }
@@ -2422,8 +2444,7 @@ export class RemoteDesktopUdpTransport {
     if (
       this.#socket &&
       publicTargetCand &&
-      (allowLoopback || !publicTargetCand.address.startsWith("127.")) &&
-      this.#natKind !== "hard_sym"
+      (allowLoopback || !publicTargetCand.address.startsWith("127."))
     ) {
       if (remoteNat?.natKind === "easy_sym" && delta !== undefined && delta !== 0 && Math.abs(delta) <= 64) {
         for (let k = 1; k <= REMOTE_DESKTOP_CAMPUS_MAX_PREDICT_PACKETS; k += 1) {
@@ -2436,6 +2457,7 @@ export class RemoteDesktopUdpTransport {
           if (predictedTargets.length >= REMOTE_DESKTOP_CAMPUS_MAX_PREDICT_PACKETS) break;
         }
       } else if (
+        this.#natKind !== "hard_sym" &&
         (remoteNat?.natKind === "hard_sym" || remoteNat?.natKind === "unknown" || !remoteNat?.natKind) &&
         !isPrivateOrOverlayIpv4(publicTargetCand.address)
       ) {
@@ -2557,6 +2579,21 @@ export class RemoteDesktopUdpTransport {
           this.#triggerFallback("liveness_timeout");
           return false;
         }
+      }
+    }
+    if (this.#mediaExpectedAt !== null) {
+      const blackholeTimeoutMs = Math.min(
+        this.#livenessTimeoutMs,
+        Math.max(this.#stallTimeoutMs, DEFAULT_REMOTE_DESKTOP_UDP_MEDIA_BLACKHOLE_TIMEOUT_MS),
+      );
+      if (now - this.#mediaExpectedAt >= blackholeTimeoutMs && this.#lastMediaProgressAt <= this.#mediaExpectedAt) {
+        // Penalize the peer IP only if UDP media datagrams were actually transmitted and blackholed on the wire;
+        // pure 0-frame Host encoder starvation (`#firstUdpFrameSeq === null`) must still fail over without blacklisting a healthy LAN peer!
+        if (this.#peer && this.#firstUdpFrameSeq !== null) {
+          this.#penalizeBlackholedPeer(this.#peer.address, now);
+        }
+        this.#triggerFallback("liveness_timeout");
+        return false;
       }
     }
     return true;
@@ -3105,6 +3142,9 @@ export class RemoteDesktopUdpTransport {
     if (this.#options.bindAddress === "127.0.0.1") {
       return relayStun.length > 0 ? [relayStun] : [];
     }
+    if (relayStun.some((s) => isPrivateOrOverlayIpv4(s.host) || s.host.startsWith("127."))) {
+      return [relayStun, DEFAULT_CHINA_STUN_SERVERS];
+    }
     // Tier 1: Fast domestic STUN (`3478`, bypasses Clash/Mihomo overseas rules via `GEOIP,CN,DIRECT`).
     // Tier 2: Relay non-3478 Dual-Port STUN (`34780/34781`, bypasses campus UDP 3478 blocks) + global Cloudflare STUN (`3478`) fallback for overseas/self-hosted deployments.
     const tier2 = [
@@ -3525,6 +3565,7 @@ export class RemoteDesktopUdpTransport {
     this.#lastVerifiedAt = now;
     if (!wasActive || peerChanged) {
       this.#lastMediaProgressAt = now;
+      this.#mediaExpectedAt = null;
     }
     this.#active = true;
     this.#clearPunchBurstTimers();
@@ -3576,6 +3617,7 @@ export class RemoteDesktopUdpTransport {
     this.#firstUdpFrameSeq = null;
     this.#lastUdpAckedSeq = -1;
     this.#lastMediaProgressAt = 0;
+    this.#mediaExpectedAt = null;
     this.#clearPendingPacer();
     this.#chunkCache.clear();
     this.#unackedUdpFrames.clear();

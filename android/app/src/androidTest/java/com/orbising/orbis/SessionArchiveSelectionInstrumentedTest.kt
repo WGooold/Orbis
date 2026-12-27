@@ -20,7 +20,7 @@ class SessionArchiveSelectionInstrumentedTest {
         sessionId = id, name = id, cwd = "/repo", agentKind = "codex", archived = false,
     )
 
-    private fun state() = RemoteState(hostId = "host", e2eReady = true,
+    private fun state() = RemoteState(hostId = "host", e2eReady = true, homeSnapshot = emptyList(),
         sessions = listOf("one", "two", "three").associateWith(::session))
 
     private fun host(state: RemoteState) = HostSnapshot(
@@ -145,5 +145,95 @@ class SessionArchiveSelectionInstrumentedTest {
         compose.runOnIdle { isOpen = false }
         compose.runOnIdle { isOpen = true }
         assertCleared()
+    }
+
+    @Test fun agyDesktopArchiveGatedByFeatureNegotiationAndSupportsBatchArchiveRestore() {
+        var state by mutableStateOf(
+            RemoteState(
+                hostId = "host",
+                e2eReady = true,
+                homeSnapshot = emptyList(),
+                agyNegotiated = true,
+                agyDesktopNegotiated = true,
+                agyDesktopArchiveNegotiated = false,
+                sessions = mapOf(
+                    "agy:cli-1" to SessionCatalogEntry(
+                        sessionId = "agy:cli-1",
+                        name = "AGY CLI",
+                        cwd = "/repo",
+                        agentKind = "agy",
+                        archived = false,
+                    ),
+                    "agy-desktop:desk-1" to SessionCatalogEntry(
+                        sessionId = "agy-desktop:desk-1",
+                        name = "AGY Desktop",
+                        cwd = "/repo",
+                        agentKind = "agyDesktop",
+                        archived = false,
+                    ),
+                ),
+            ),
+        )
+        val archivedCalls = mutableListOf<Triple<String, String, Boolean>>()
+        compose.setContent {
+            OrbisTheme {
+                SessionDrawer(
+                    state,
+                    listOf(host(state)),
+                    {},
+                    {},
+                    {},
+                    onOpenSession = { _, _ -> },
+                    onOpenHistory = { _, _ -> },
+                    onNewSession = { _, _ -> },
+                    onSetArchived = { hostId, id, value ->
+                        archivedCalls += Triple(hostId, id, value)
+                        state = state.copy(
+                            sessions = state.sessions + (id to state.sessions.getValue(id).copy(archived = value)),
+                        )
+                    },
+                )
+            }
+        }
+
+        // Legacy v0.1.36 Host without `agent.agyDesktop.archive`: agyDesktop row shows "不支持归档".
+        compose.onNodeWithTag("drawer-session-agy-desktop:desk-1").performTouchInput { longClick() }
+        compose.onAllNodesWithText("不支持归档").onFirst().assertIsDisplayed()
+        compose.onNodeWithContentDescription("归档选中会话").assertIsNotEnabled()
+
+        // Upgraded Host negotiating `agent.agyDesktop.archive`: agyDesktop archiving becomes enabled immediately.
+        compose.runOnIdle { state = state.copy(agyDesktopArchiveNegotiated = true) }
+        compose.onNodeWithContentDescription("归档选中会话").assertIsEnabled()
+
+        // Selecting an `agy` CLI row alongside `agyDesktop` still blocks batch archive.
+        compose.onNodeWithTag("drawer-session-agy:cli-1").performClick()
+        compose.onAllNodesWithText("不支持归档").onFirst().assertIsDisplayed()
+        compose.onNodeWithContentDescription("归档选中会话").assertIsNotEnabled()
+
+        // Unselect `agy` CLI row -> archive `agyDesktop` -> switch to Archived -> restore `agyDesktop`.
+        compose.onNodeWithTag("drawer-session-agy:cli-1").performClick()
+        compose.onNodeWithContentDescription("归档选中会话").assertIsEnabled().performClick()
+        compose.onNodeWithTag("drawer-session-agy-desktop:desk-1").assertDoesNotExist()
+        compose.onNodeWithTag("drawer-session-agy:cli-1").assertIsDisplayed()
+
+        compose.onNodeWithContentDescription("查看已归档会话").performClick()
+        compose.waitUntil(3_000) {
+            compose.onAllNodesWithTag("drawer-session-agy-desktop:desk-1").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("drawer-session-agy-desktop:desk-1").assertIsDisplayed().performTouchInput { longClick() }
+        compose.onNodeWithContentDescription("恢复选中会话").assertIsEnabled().performClick()
+        compose.waitUntil(3_000) {
+            compose.onAllNodesWithText("没有已归档的会话").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("没有已归档的会话").assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals(
+                listOf(
+                    Triple("host", "agy-desktop:desk-1", true),
+                    Triple("host", "agy-desktop:desk-1", false),
+                ),
+                archivedCalls,
+            )
+        }
     }
 }

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { RecoverableSessionSource, SessionSyncPreparer, createToolSummary, type AgentKey, type ChatMessage,
   type RemoteSessionEntry, type RuntimeEvent, type RuntimeTurnTiming, type SessionLiveMessage, type SessionLiveTool,
-  type SessionSyncRequest, type ToolContentLocator } from "@orbis/protocol";
+  type SessionSourceEpoch, type SessionSyncRequest, type ToolContentLocator } from "@orbis/protocol";
 import type { NativeToolPart } from "@orbis/runtime-bridge";
 import { kimiSessionPath } from "./kimi-sessions.js";
 import type { KimiWebClient } from "./kimi-web-client.js";
@@ -76,6 +76,7 @@ export class KimiConversation {
   get ready(): boolean { return this.#ready; }
   get runningTurn(): KimiTurn | undefined { return [...this.#turns.values()].find(turn => turn.status === "running"); }
   get epoch(): string { return this.#source.version.epoch; }
+  get sourceVersion(): SessionSourceEpoch { return this.#source.published().version; }
 
   #newSource(): RecoverableSessionSource {
     const id = this.options.agent().sessionId;

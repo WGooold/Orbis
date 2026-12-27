@@ -1,35 +1,50 @@
 package com.orbising.orbis
 
 import android.graphics.BitmapFactory
+import android.os.Build
 import android.util.Base64
 import android.util.LruCache
+import android.view.HapticFeedbackConstants
+import android.view.View
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.Canvas
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -39,24 +54,33 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -65,14 +89,185 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+internal enum class StageLauncherPresentation {
+    Hidden,
+    QuickPeek,
+    Full,
+}
+
+internal fun performStageHapticTick(view: View, strong: Boolean = false) {
+    val primary = if (strong) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            HapticFeedbackConstants.CONFIRM
+        } else {
+            HapticFeedbackConstants.CONTEXT_CLICK
+        }
+    } else {
+        HapticFeedbackConstants.CLOCK_TICK
+    }
+    if (!view.performHapticFeedback(primary)) {
+        val fallback = if (strong) {
+            HapticFeedbackConstants.LONG_PRESS
+        } else {
+            HapticFeedbackConstants.KEYBOARD_TAP
+        }
+        view.performHapticFeedback(fallback)
+    }
+}
+
+/**
+ * Shared 120Hz gesture & spring physics state driving the unified 3-detent Stage Launcher sheet:
+ * `Hidden (0)` <-> `QuickPeek (窗口与程序坞)` <-> `Full (全部应用与搜索)`.
+ */
+@Stable
+internal class StageLauncherSheetController(
+    private val scope: CoroutineScope,
+) {
+    val heightPx = Animatable(0f)
+    var peekTargetPx by mutableFloatStateOf(960f)
+    var fullTargetPx by mutableFloatStateOf(2000f)
+    var isDragging by mutableStateOf(false)
+    var dragStageHint by mutableIntStateOf(0)
+    var dragOrigin by mutableStateOf(StageLauncherPresentation.Hidden)
+
+    val currentFractionToPeek: Float
+        get() = if (peekTargetPx > 1f) (heightPx.value / peekTargetPx).coerceIn(0f, 1f) else 0f
+
+    val currentFullBlend: Float
+        get() {
+            val span = (fullTargetPx - peekTargetPx).coerceAtLeast(1f)
+            return ((heightPx.value - peekTargetPx * 1.04f) / (span * 0.58f)).coerceIn(0f, 1f)
+        }
+
+    fun updateAnchors(peekPx: Float, fullPx: Float, target: StageLauncherPresentation) {
+        peekTargetPx = peekPx.coerceAtLeast(180f)
+        fullTargetPx = fullPx.coerceAtLeast(peekTargetPx + 120f)
+        if (!isDragging) {
+            val dest = targetHeightFor(target)
+            if (kotlin.math.abs(heightPx.value - dest) > 1f && !heightPx.isRunning) {
+                scope.launch { heightPx.snapTo(dest) }
+            }
+        }
+    }
+
+    fun targetHeightFor(target: StageLauncherPresentation): Float = when (target) {
+        StageLauncherPresentation.Hidden -> 0f
+        StageLauncherPresentation.QuickPeek -> peekTargetPx
+        StageLauncherPresentation.Full -> fullTargetPx
+    }
+
+    fun animateToTarget(target: StageLauncherPresentation) {
+        val dest = targetHeightFor(target)
+        val stiffness = if (target == StageLauncherPresentation.Hidden) 520f else 430f
+        val damping = if (target == StageLauncherPresentation.Hidden) 0.92f else 0.85f
+        scope.launch {
+            heightPx.animateTo(
+                targetValue = dest,
+                animationSpec = spring(dampingRatio = damping, stiffness = stiffness),
+            )
+        }
+    }
+
+    fun beginBottomBarPull(onPrefetch: () -> Unit) {
+        dragOrigin = StageLauncherPresentation.Hidden
+        isDragging = true
+        dragStageHint = 0
+        onPrefetch()
+    }
+
+    fun updateBottomBarPull(
+        rawPullUpPx: Float,
+        halfTriggerPx: Float,
+        fullTriggerPx: Float,
+        maxThumbPullPx: Float,
+        view: View,
+    ) {
+        val clamped = rawPullUpPx.coerceAtLeast(0f)
+        val mapped = when {
+            clamped < halfTriggerPx -> {
+                val t = (clamped / halfTriggerPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                peekTargetPx * 0.60f * t
+            }
+            clamped < fullTriggerPx -> {
+                val span = (fullTriggerPx - halfTriggerPx).coerceAtLeast(1f)
+                val t = ((clamped - halfTriggerPx) / span).coerceIn(0f, 1f)
+                peekTargetPx * (0.60f + 0.40f * t)
+            }
+            else -> {
+                val span = (maxThumbPullPx - fullTriggerPx).coerceAtLeast(1f)
+                val t = ((clamped - fullTriggerPx) / span).coerceIn(0f, 1f)
+                val eased = 1f - (1f - t) * (1f - t)
+                peekTargetPx + (fullTargetPx - peekTargetPx) * eased
+            }
+        }
+        val hysteresis = halfTriggerPx * 0.22f
+        val nextStage = when (dragStageHint) {
+            0 -> when {
+                clamped >= fullTriggerPx -> 2
+                clamped >= halfTriggerPx -> 1
+                else -> 0
+            }
+            1 -> when {
+                clamped >= fullTriggerPx -> 2
+                clamped < (halfTriggerPx - hysteresis) -> 0
+                else -> 1
+            }
+            else -> when {
+                clamped < (halfTriggerPx - hysteresis) -> 0
+                clamped < (fullTriggerPx - hysteresis * 1.4f) -> 1
+                else -> 2
+            }
+        }
+        if (nextStage != dragStageHint) {
+            performStageHapticTick(view, strong = nextStage == 2)
+            dragStageHint = nextStage
+        }
+        scope.launch { heightPx.snapTo(mapped.coerceIn(0f, fullTargetPx)) }
+    }
+
+    fun endBottomBarPull(
+        rawPullUpPx: Float,
+        velocityYPxPerSec: Float,
+        quickFlingVy: Float,
+        fullFlingVy: Float,
+        minFlingPullPx: Float,
+        onCommit: (StageLauncherPresentation) -> Unit,
+    ) {
+        val stageAtRelease = dragStageHint
+        isDragging = false
+        dragStageHint = 0
+        val destination = when {
+            stageAtRelease == 2 -> StageLauncherPresentation.Full
+            velocityYPxPerSec <= fullFlingVy && rawPullUpPx >= minFlingPullPx * 1.8f -> {
+                StageLauncherPresentation.Full
+            }
+            stageAtRelease == 1 -> StageLauncherPresentation.QuickPeek
+            velocityYPxPerSec <= quickFlingVy && rawPullUpPx >= minFlingPullPx -> {
+                StageLauncherPresentation.QuickPeek
+            }
+            else -> StageLauncherPresentation.Hidden
+        }
+        onCommit(destination)
+        animateToTarget(destination)
+    }
+
+    fun cancelDrag(currentTarget: StageLauncherPresentation) {
+        isDragging = false
+        dragStageHint = 0
+        animateToTarget(currentTarget)
+    }
+}
 
 /**
  * In-memory LRU bitmap caches for Stage Core app icons and window thumbnails.
- * Keyed by `appId` + base64 hash so reopening quick-peek or full launcher never re-decodes icons.
  */
 internal object StageIconCache {
     private data class CachedEntry(
@@ -127,17 +322,19 @@ internal object StageIconCache {
 }
 
 private object StageSheetColors {
-    val Scrim = Color(0x9E000000)
     val SheetSurface = Color(0xF50B0C10)
     val CardSurface = Color(0xFF161820)
     val CardBorder = Color.White.copy(alpha = 0.12f)
     val ActiveBorder = Color.White.copy(alpha = 0.78f)
-    val Handle = Color.White.copy(alpha = 0.28f)
+    val Handle = Color.White.copy(alpha = 0.30f)
+    val HandleActive = Color.White.copy(alpha = 0.90f)
     val SearchFill = Color(0xFF1A1D26)
     val TextPrimary = Color.White
     val TextSecondary = Color.White.copy(alpha = 0.68f)
     val TextMuted = Color.White.copy(alpha = 0.48f)
     val RunningDot = Color(0xFF60A5FA)
+    val DetentPillFill = Color(0xFF1E2433)
+    val DetentPillAccent = Color(0xFF3B82F6)
 }
 
 @Composable
@@ -200,9 +397,11 @@ internal fun StageAppIcon(
 private fun StageWindowThumbnailCard(
     window: StageLauncherWindowUi,
     isActive: Boolean,
+    isSecondary: Boolean = false,
     width: Dp,
     height: Dp,
     onSelect: () -> Unit,
+    onSnapSecondary: (() -> Unit)? = null,
     onClose: () -> Unit,
 ) {
     var thumb by remember(window.windowId, window.thumbnailJpegBase64) {
@@ -248,7 +447,6 @@ private fun StageWindowThumbnailCard(
             }
         }
 
-        // Bottom readability scrim with title
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -284,203 +482,50 @@ private fun StageWindowThumbnailCard(
             }
         }
 
-        // Quick close window button (top-end)
-        Box(
+        Row(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(4.dp)
-                .size(24.dp)
-                .clip(CircleShape)
-                .background(Color(0xB80A0B0F))
-                .clickable(role = Role.Button, onClick = onClose)
-                .semantics { contentDescription = L10n.tr("关闭窗口") }
-                .testTag("stage-window-close-${window.windowId}"),
-            contentAlignment = Alignment.Center,
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                imageVector = OrbisSymbols.Close,
-                contentDescription = null,
-                tint = Color.White.copy(alpha = 0.88f),
-                modifier = Modifier.size(12.dp),
-            )
-        }
-    }
-}
-
-/**
- * Half-height quick switcher opened by a short pull-up on the bottom Stage bar.
- * Keeps the upper live window canvas visible while exposing recent windows and Dock apps.
- */
-@Composable
-internal fun StageQuickSwitcherSheet(
-    launcher: StageLauncherStateUi,
-    activeWindowId: String?,
-    onSelectWindow: (StageLauncherWindowUi) -> Unit,
-    onCloseWindow: (StageLauncherWindowUi) -> Unit,
-    onOpenApp: (StageLauncherAppUi) -> Unit,
-    onExpandFull: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val density = LocalDensity.current
-    val haptic = LocalHapticFeedback.current
-    val expandThresholdPx = with(density) { 64.dp.toPx() }
-    val dismissThresholdPx = with(density) { 56.dp.toPx() }
-    var dragAccumPx by remember { mutableFloatStateOf(0f) }
-
-    BackHandler(onBack = onDismiss)
-
-    val dockApps = remember(launcher.apps) { stageDockApps(launcher.apps) }
-    val orderedWindows = remember(launcher.windows, activeWindowId) {
-        launcher.windows.sortedWith(
-            compareByDescending<StageLauncherWindowUi> { it.windowId == activeWindowId }
-                .thenByDescending { it.isFocused }
-                .thenBy { it.isMinimized },
-        )
-    }
-
-    Box(modifier = Modifier.fillMaxSize().testTag("stage-quick-switcher")) {
-        // Upper dimmed scrim keeps canvas visible; tap to close
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color(0x52000000))
-                .clickable(onClick = onDismiss),
-        )
-
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
-                .background(StageSheetColors.SheetSurface)
-                .border(
-                    width = 0.8.dp,
-                    color = StageSheetColors.CardBorder,
-                    shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-                )
-                .navigationBarsPadding()
-                .padding(bottom = 14.dp),
-        ) {
-            // Pull handle area: drag up to expand full launcher, drag down to dismiss
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .pointerInput(Unit) {
-                        detectVerticalDragGestures(
-                            onDragStart = { dragAccumPx = 0f },
-                            onVerticalDrag = { change, dragAmount ->
-                                change.consume()
-                                dragAccumPx += dragAmount
-                            },
-                            onDragEnd = {
-                                when {
-                                    dragAccumPx < -expandThresholdPx -> {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onExpandFull()
-                                    }
-                                    dragAccumPx > dismissThresholdPx -> onDismiss()
-                                }
-                                dragAccumPx = 0f
-                            },
-                            onDragCancel = { dragAccumPx = 0f },
-                        )
-                    }
-                    .clickable(role = Role.Button, onClick = onExpandFull)
-                    .padding(top = 10.dp, bottom = 10.dp),
-                contentAlignment = Alignment.Center,
-            ) {
+            if (onSnapSecondary != null && !isActive && !isSecondary) {
                 Box(
                     modifier = Modifier
-                        .width(38.dp)
-                        .height(4.dp)
+                        .size(24.dp)
                         .clip(CircleShape)
-                        .background(StageSheetColors.Handle),
-                )
-            }
-
-            // Recent Windows strip
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = L10n.tr("窗口"),
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = StageSheetColors.TextSecondary,
-                )
-                Text(
-                    text = L10n.tr("全部应用"),
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = StageSheetColors.TextPrimary.copy(alpha = 0.85f),
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.10f))
-                        .clickable(role = Role.Button, onClick = onExpandFull)
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                )
-            }
-
-            Spacer(Modifier.height(10.dp))
-
-            if (orderedWindows.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(74.dp),
+                        .background(Color(0xB80A0B0F))
+                        .clickable(role = Role.Button, onClick = onSnapSecondary)
+                        .semantics { contentDescription = L10n.tr("下半屏贴靠") }
+                        .testTag("stage-window-snap-${window.windowId}"),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (launcher.loading) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(20.dp),
-                            strokeWidth = 2.dp,
-                            color = Color.White.copy(alpha = 0.72f),
-                        )
-                    } else {
-                        Text(
-                            text = L10n.tr("暂无打开窗口"),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = StageSheetColors.TextMuted,
-                        )
-                    }
-                }
-            } else {
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    items(orderedWindows, key = { it.windowId }) { win ->
-                        StageWindowThumbnailCard(
-                            window = win,
-                            isActive = win.windowId == activeWindowId,
-                            width = 138.dp,
-                            height = 92.dp,
-                            onSelect = { onSelectWindow(win) },
-                            onClose = { onCloseWindow(win) },
-                        )
-                    }
+                    Text(
+                        text = "⬓",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        color = Color.White.copy(alpha = 0.92f),
+                    )
                 }
             }
-
-            if (dockApps.isNotEmpty()) {
-                Spacer(Modifier.height(14.dp))
-                Text(
-                    text = L10n.tr("程序坞"),
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = StageSheetColors.TextSecondary,
-                    modifier = Modifier.padding(horizontal = 16.dp),
+            Box(
+                modifier = Modifier
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xB80A0B0F))
+                    .clickable(role = Role.Button, onClick = onClose)
+                    .semantics { contentDescription = L10n.tr("关闭窗口") }
+                    .testTag("stage-window-close-${window.windowId}"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = OrbisSymbols.Close,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.88f),
+                    modifier = Modifier.size(12.dp),
                 )
-                Spacer(Modifier.height(8.dp))
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    items(dockApps, key = { it.appId }) { app ->
-                        StageDockIconCell(app = app, onClick = { onOpenApp(app) })
-                    }
-                }
             }
         }
     }
@@ -517,381 +562,812 @@ private fun StageDockIconCell(
 }
 
 /**
- * Full Stage Core Launcher: grouped open windows, Dock row, 4-column All Apps grid,
- * and thumb-zone bottom search bar matching app name, title, `pinyinFull`, and `pinyinInitials`.
+ * Unified 3-detent continuous interactive Stage Launcher sheet (`Hidden` <-> `QuickPeek` <-> `Full`).
+ * Follows finger 1:1 from pixel 1 when pulling up from bottom bar, expanding from QuickPeek,
+ * or collapsing down from Full Launcher (via top header or list-at-top nested overscroll).
  */
 @Composable
-internal fun StageLauncherSheet(
+internal fun StageInteractiveLauncherOverlay(
+    presentation: StageLauncherPresentation,
+    sheetController: StageLauncherSheetController,
     launcher: StageLauncherStateUi,
     activeWindowId: String?,
+    secondaryWindowId: String? = null,
+    canSnapSecondary: Boolean = false,
+    onPresentationChange: (StageLauncherPresentation) -> Unit,
     onSelectWindow: (StageLauncherWindowUi) -> Unit,
+    onSnapSecondaryWindow: ((StageLauncherWindowUi) -> Unit)? = null,
     onCloseWindow: (StageLauncherWindowUi) -> Unit,
     onNewWindowForApp: (bundleId: String?, appId: String?, appName: String) -> Unit,
     onOpenApp: (StageLauncherAppUi) -> Unit,
     onRefresh: () -> Unit,
-    onDismiss: () -> Unit,
 ) {
-    var query by remember { mutableStateOf("") }
-    val filteredWindows = remember(launcher.windows, query) {
-        filterStageLauncherWindows(launcher.windows, query)
-    }
-    val filteredApps = remember(launcher.apps, query) {
-        filterStageLauncherApps(launcher.apps, query)
-    }
-    val windowGroups = remember(filteredWindows, launcher.apps, activeWindowId) {
-        groupStageWindowsByApp(filteredWindows, launcher.apps, activeWindowId)
-    }
-    val dockApps = remember(launcher.apps, query) {
-        if (query.isBlank()) stageDockApps(launcher.apps) else emptyList()
-    }
-    val appRows = remember(filteredApps) { filteredApps.chunked(4) }
+    val density = LocalDensity.current
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
+    val statusTopDp = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
-    BackHandler(onBack = onDismiss)
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val containerHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(360f)
+        val statusTopPx = with(density) { statusTopDp.toPx() }
+        val navBottomPx = with(density) { navBottomDp.toPx() }
+        val dockAppsAll = remember(launcher.apps) { stageDockApps(launcher.apps) }
+        val basePeekDp = if (dockAppsAll.isNotEmpty()) 328.dp else 232.dp
+        val computedPeekPx = (with(density) { basePeekDp.toPx() } + navBottomPx)
+            .coerceAtMost(containerHeightPx * 0.56f)
+        val computedFullPx = (containerHeightPx - statusTopPx - with(density) { 8.dp.toPx() })
+            .coerceAtLeast(computedPeekPx + 140f)
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(StageSheetColors.Scrim)
-            .testTag("stage-launcher-sheet"),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .padding(top = 8.dp)
-                .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
-                .background(StageSheetColors.SheetSurface)
-                .border(
-                    width = 0.8.dp,
-                    color = StageSheetColors.CardBorder,
-                    shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-                ),
-        ) {
-            // Top bar with drag handle, title, refresh, close
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 10.dp, start = 16.dp, end = 12.dp, bottom = 6.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .width(38.dp)
-                        .height(4.dp)
-                        .clip(CircleShape)
-                        .background(StageSheetColors.Handle),
-                )
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = L10n.tr("应用与窗口"),
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = StageSheetColors.TextPrimary,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (launcher.loading) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp).padding(end = 2.dp),
-                            strokeWidth = 2.dp,
-                            color = StageSheetColors.TextSecondary,
-                        )
-                        Spacer(Modifier.width(8.dp))
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .clickable(role = Role.Button, onClick = onRefresh)
-                                .semantics { contentDescription = L10n.tr("刷新") },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = OrbisSymbols.Refresh,
-                                contentDescription = null,
-                                tint = StageSheetColors.TextSecondary,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
+        LaunchedEffect(computedPeekPx, computedFullPx, presentation) {
+            sheetController.updateAnchors(computedPeekPx, computedFullPx, presentation)
+        }
+        LaunchedEffect(presentation) {
+            if (!sheetController.isDragging) {
+                sheetController.animateToTarget(presentation)
+            }
+        }
+
+        val visibleHeightPx = sheetController.heightPx.value
+        val isVisible = visibleHeightPx > 1.5f ||
+            sheetController.isDragging ||
+            presentation != StageLauncherPresentation.Hidden
+
+        if (isVisible) {
+            val currentPresentation by rememberUpdatedState(presentation)
+            BackHandler(enabled = presentation != StageLauncherPresentation.Hidden) {
+                val prev = if (currentPresentation == StageLauncherPresentation.Full) {
+                    StageLauncherPresentation.QuickPeek
+                } else {
+                    StageLauncherPresentation.Hidden
+                }
+                performStageHapticTick(view, strong = false)
+                onPresentationChange(prev)
+                sheetController.animateToTarget(prev)
+            }
+
+            val fullBlend = sheetController.currentFullBlend
+            val showFullContent = fullBlend >= 0.45f
+            val scrimAlpha = (0.34f * sheetController.currentFractionToPeek + 0.34f * fullBlend)
+                .coerceIn(0f, 0.72f)
+
+            val expandDeltaPx = with(density) { 62.dp.toPx() }
+            val dismissDeltaPx = with(density) { 56.dp.toPx() }
+            val fullToHalfDeltaPx = with(density) { 68.dp.toPx() }
+            val fullToCloseDeltaPx = with(density) { 216.dp.toPx() }
+            val flingVyThreshold = with(density) { 720.dp.toPx() }
+            val fastCloseVyThreshold = with(density) { 1650.dp.toPx() }
+
+            var sheetDragNotch by remember { mutableIntStateOf(0) }
+
+            fun applyOpenSheetDelta(dyPx: Float) {
+                val nextH = (sheetController.heightPx.value - dyPx)
+                    .coerceIn(0f, sheetController.fullTargetPx * 1.02f)
+                val origin = sheetController.dragOrigin
+                val nextNotch = if (origin == StageLauncherPresentation.QuickPeek) {
+                    when {
+                        nextH >= sheetController.peekTargetPx + expandDeltaPx -> 1
+                        nextH <= sheetController.peekTargetPx - dismissDeltaPx -> -1
+                        else -> 0
                     }
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .clickable(role = Role.Button, onClick = onDismiss)
-                            .semantics { contentDescription = L10n.tr("关闭") },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = OrbisSymbols.Close,
-                            contentDescription = null,
-                            tint = StageSheetColors.TextSecondary,
-                            modifier = Modifier.size(18.dp),
-                        )
+                } else {
+                    val pulledDown = sheetController.fullTargetPx - nextH
+                    when {
+                        pulledDown >= fullToCloseDeltaPx -> -2
+                        pulledDown >= fullToHalfDeltaPx -> -1
+                        else -> 0
+                    }
+                }
+                if (nextNotch != sheetDragNotch) {
+                    performStageHapticTick(view, strong = kotlin.math.abs(nextNotch) >= 1 && nextNotch != 0)
+                    sheetDragNotch = nextNotch
+                }
+                scope.launch { sheetController.heightPx.snapTo(nextH) }
+            }
+
+            fun finishOpenSheetDrag(vyPxPerSec: Float) {
+                val h = sheetController.heightPx.value
+                val origin = sheetController.dragOrigin
+                val notch = sheetDragNotch
+                sheetDragNotch = 0
+                sheetController.isDragging = false
+                val target = if (origin == StageLauncherPresentation.QuickPeek) {
+                    when {
+                        notch >= 1 || vyPxPerSec <= -flingVyThreshold -> StageLauncherPresentation.Full
+                        notch <= -1 || vyPxPerSec >= flingVyThreshold -> StageLauncherPresentation.Hidden
+                        h > (sheetController.peekTargetPx + sheetController.fullTargetPx) * 0.5f -> {
+                            StageLauncherPresentation.Full
+                        }
+                        h < sheetController.peekTargetPx * 0.55f -> StageLauncherPresentation.Hidden
+                        else -> StageLauncherPresentation.QuickPeek
+                    }
+                } else {
+                    val pulledDown = sheetController.fullTargetPx - h
+                    when {
+                        notch <= -2 || vyPxPerSec >= fastCloseVyThreshold -> {
+                            StageLauncherPresentation.Hidden
+                        }
+                        notch == -1 || vyPxPerSec >= flingVyThreshold || pulledDown >= fullToHalfDeltaPx -> {
+                            StageLauncherPresentation.QuickPeek
+                        }
+                        else -> StageLauncherPresentation.Full
+                    }
+                }
+                onPresentationChange(target)
+                sheetController.animateToTarget(target)
+            }
+
+            val directSheetDragModifier = Modifier.pointerInput(Unit) {
+                val velocityTracker = VelocityTracker()
+                detectVerticalDragGestures(
+                    onDragStart = {
+                        velocityTracker.resetTracking()
+                        sheetDragNotch = 0
+                        sheetController.dragOrigin = if (currentPresentation == StageLauncherPresentation.Hidden) {
+                            StageLauncherPresentation.QuickPeek
+                        } else {
+                            currentPresentation
+                        }
+                        sheetController.isDragging = true
+                    },
+                    onVerticalDrag = { change, dragAmount ->
+                        change.consume()
+                        velocityTracker.addPosition(change.uptimeMillis, change.position)
+                        applyOpenSheetDelta(dragAmount)
+                    },
+                    onDragEnd = {
+                        val vy = velocityTracker.calculateVelocity().y
+                        finishOpenSheetDrag(vy)
+                    },
+                    onDragCancel = {
+                        sheetDragNotch = 0
+                        sheetController.cancelDrag(currentPresentation)
+                    },
+                )
+            }
+
+            val fullListState = rememberLazyListState()
+            val nestedPullDownConnection = remember(fullListState) {
+                object : NestedScrollConnection {
+                    override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                        if (source != NestedScrollSource.UserInput) return Offset.Zero
+                        val atTop = fullListState.firstVisibleItemIndex == 0 &&
+                            fullListState.firstVisibleItemScrollOffset == 0
+                        val collapsedFromFull = sheetController.heightPx.value < sheetController.fullTargetPx - 1f
+                        if ((atTop && available.y > 0f) || collapsedFromFull) {
+                            if (!sheetController.isDragging) {
+                                sheetDragNotch = 0
+                                sheetController.dragOrigin = StageLauncherPresentation.Full
+                                sheetController.isDragging = true
+                            }
+                            applyOpenSheetDelta(available.y)
+                            return Offset(0f, available.y)
+                        }
+                        return Offset.Zero
+                    }
+
+                    override suspend fun onPreFling(available: Velocity): Velocity {
+                        if (sheetController.isDragging) {
+                            finishOpenSheetDrag(available.y)
+                            return available
+                        }
+                        return Velocity.Zero
                     }
                 }
             }
 
-            // Main scrollable content: Grouped Windows -> Dock -> 4-col All Apps grid
-            LazyColumn(
+            var query by remember { mutableStateOf("") }
+            LaunchedEffect(presentation) {
+                if (presentation != StageLauncherPresentation.Full && query.isNotEmpty()) {
+                    query = ""
+                }
+            }
+
+            val orderedWindows = remember(launcher.windows, activeWindowId) {
+                launcher.windows.sortedWith(
+                    compareByDescending<StageLauncherWindowUi> { it.windowId == activeWindowId }
+                        .thenByDescending { it.isFocused }
+                        .thenBy { it.isMinimized },
+                )
+            }
+            val filteredWindows = remember(launcher.windows, query) {
+                filterStageLauncherWindows(launcher.windows, query)
+            }
+            val filteredApps = remember(launcher.apps, query) {
+                filterStageLauncherApps(launcher.apps, query)
+            }
+            val windowGroups = remember(filteredWindows, launcher.apps, activeWindowId) {
+                groupStageWindowsByApp(filteredWindows, launcher.apps, activeWindowId)
+            }
+            val dockAppsFiltered = remember(launcher.apps, query) {
+                if (query.isBlank()) dockAppsAll else emptyList()
+            }
+            val appRows = remember(filteredApps) { filteredApps.chunked(4) }
+
+            val handleTargetWidth = when {
+                sheetController.isDragging && (sheetController.dragStageHint == 2 || sheetDragNotch == 1) -> 56.dp
+                sheetController.isDragging && (sheetController.dragStageHint == 1 || sheetDragNotch != 0) -> 46.dp
+                else -> 38.dp
+            }
+            val animatedHandleWidth by animateDpAsState(
+                targetValue = handleTargetWidth,
+                animationSpec = spring(stiffness = Spring.StiffnessMedium),
+                label = "stageLauncherHandleWidth",
+            )
+            val animatedHandleAlpha by animateFloatAsState(
+                targetValue = if (sheetController.isDragging) 0.92f else 0.34f,
+                animationSpec = spring(stiffness = Spring.StiffnessMedium),
+                label = "stageLauncherHandleAlpha",
+            )
+
+            val detentHintLabel: String? = if (!sheetController.isDragging) {
+                null
+            } else if (sheetController.dragOrigin == StageLauncherPresentation.Hidden) {
+                when (sheetController.dragStageHint) {
+                    0 -> L10n.tr("继续上拉 · 窗口与程序坞")
+                    1 -> L10n.tr("松手停在半屏 · 继续上拉展开全部应用")
+                    else -> L10n.tr("松手展开 · 全部应用与搜索")
+                }
+            } else if (sheetController.dragOrigin == StageLauncherPresentation.QuickPeek) {
+                when (sheetDragNotch) {
+                    1 -> L10n.tr("松手展开 · 全部应用与搜索")
+                    -1 -> L10n.tr("松手收起")
+                    else -> null
+                }
+            } else {
+                when (sheetDragNotch) {
+                    -1 -> L10n.tr("松手退回半屏 · 窗口与程序坞")
+                    -2 -> L10n.tr("松手关闭")
+                    else -> null
+                }
+            }
+
+            val rootTag = if (showFullContent) "stage-launcher-sheet" else "stage-quick-switcher"
+
+            Box(
                 modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentPadding = PaddingValues(top = 6.dp, bottom = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
+                    .fillMaxSize()
+                    .testTag(rootTag),
             ) {
-                if (windowGroups.isEmpty() && filteredApps.isEmpty() && !launcher.loading) {
-                    item(key = "empty") {
+                // Live proportional backdrop scrim
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = scrimAlpha }
+                        .background(Color.Black)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) {
+                            onPresentationChange(StageLauncherPresentation.Hidden)
+                            sheetController.animateToTarget(StageLauncherPresentation.Hidden)
+                        },
+                )
+
+                // Continuous height-driven sheet surface anchored to bottom edge
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(with(density) { visibleHeightPx.coerceAtLeast(1f).toDp() })
+                        .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+                        .background(StageSheetColors.SheetSurface)
+                        .border(
+                            width = 0.8.dp,
+                            color = StageSheetColors.CardBorder,
+                            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                        )
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {},
+                        )
+                        .then(if (!showFullContent) directSheetDragModifier else Modifier),
+                ) {
+                    // Shared tactile drag grip + live detent feedback pill
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(if (showFullContent) directSheetDragModifier else Modifier)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                            ) {
+                                val next = if (showFullContent) {
+                                    StageLauncherPresentation.QuickPeek
+                                } else {
+                                    StageLauncherPresentation.Full
+                                }
+                                performStageHapticTick(view, strong = next == StageLauncherPresentation.Full)
+                                onPresentationChange(next)
+                                sheetController.animateToTarget(next)
+                            }
+                            .padding(top = 10.dp, bottom = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
                         Box(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 64.dp),
-                            contentAlignment = Alignment.Center,
+                                .width(animatedHandleWidth)
+                                .height(4.5.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = animatedHandleAlpha)),
+                        )
+                        AnimatedVisibility(
+                            visible = detentHintLabel != null,
+                            enter = fadeIn(),
+                            exit = fadeOut(),
                         ) {
-                            Text(
-                                text = if (query.isNotBlank()) L10n.tr("未找到匹配项") else L10n.tr("暂无打开窗口"),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = StageSheetColors.TextMuted,
-                            )
+                            val accent = sheetController.dragStageHint == 2 || sheetDragNotch == 1
+                            Box(
+                                modifier = Modifier
+                                    .padding(top = 6.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (accent) {
+                                            StageSheetColors.DetentPillAccent.copy(alpha = 0.28f)
+                                        } else {
+                                            StageSheetColors.DetentPillFill
+                                        },
+                                    )
+                                    .border(
+                                        width = 0.7.dp,
+                                        color = if (accent) {
+                                            StageSheetColors.DetentPillAccent.copy(alpha = 0.75f)
+                                        } else {
+                                            Color.White.copy(alpha = 0.16f)
+                                        },
+                                        shape = CircleShape,
+                                    )
+                                    .padding(horizontal = 11.dp, vertical = 3.dp),
+                            ) {
+                                Text(
+                                    text = detentHintLabel.orEmpty(),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    color = StageSheetColors.TextPrimary.copy(alpha = 0.94f),
+                                    maxLines = 1,
+                                )
+                            }
                         }
                     }
-                }
 
-                if (windowGroups.isNotEmpty()) {
-                    item(key = "header-windows") {
-                        Text(
-                            text = L10n.tr("窗口"),
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = StageSheetColors.TextSecondary,
-                            modifier = Modifier.padding(horizontal = 16.dp),
-                        )
-                    }
-                    items(windowGroups, key = { "group-${it.groupKey}" }) { group ->
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!showFullContent) {
+                        // Stage 1 (Half / QuickPeek): Windows strip + Dock strip
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(top = 4.dp, bottom = 14.dp),
+                        ) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 16.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                StageAppIcon(
-                                    appKey = group.appId ?: group.groupKey,
-                                    appName = group.appName,
-                                    iconPngBase64 = group.iconPngBase64,
-                                    size = 22.dp,
+                                Text(
+                                    text = L10n.tr("窗口"),
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = StageSheetColors.TextSecondary,
                                 )
                                 Text(
-                                    text = group.appName,
-                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    color = StageSheetColors.TextPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false),
-                                )
-                                Box(
+                                    text = L10n.tr("全部应用") + " ⌃",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = StageSheetColors.TextPrimary.copy(alpha = 0.88f),
                                     modifier = Modifier
                                         .clip(CircleShape)
-                                        .background(Color.White.copy(alpha = 0.12f))
-                                        .padding(horizontal = 7.dp, vertical = 1.dp),
-                                ) {
-                                    Text(
-                                        text = group.windows.size.toString(),
-                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                        color = StageSheetColors.TextSecondary,
-                                    )
-                                }
-                                Spacer(Modifier.weight(1f))
-                                Box(
-                                    modifier = Modifier
-                                        .size(28.dp)
-                                        .clip(CircleShape)
-                                        .background(Color.White.copy(alpha = 0.08f))
+                                        .background(Color.White.copy(alpha = 0.10f))
                                         .clickable(role = Role.Button) {
-                                            onNewWindowForApp(group.bundleId, group.appId, group.appName)
+                                            performStageHapticTick(view, strong = true)
+                                            onPresentationChange(StageLauncherPresentation.Full)
+                                            sheetController.animateToTarget(StageLauncherPresentation.Full)
                                         }
-                                        .semantics { contentDescription = L10n.tr("新建窗口") },
+                                        .padding(horizontal = 11.dp, vertical = 5.dp),
+                                )
+                            }
+
+                            Spacer(Modifier.height(10.dp))
+
+                            if (orderedWindows.isEmpty()) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(78.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Icon(
-                                        imageVector = OrbisSymbols.Add,
-                                        contentDescription = null,
-                                        tint = StageSheetColors.TextSecondary,
-                                        modifier = Modifier.size(15.dp),
-                                    )
+                                    if (launcher.loading) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(20.dp),
+                                            strokeWidth = 2.dp,
+                                            color = Color.White.copy(alpha = 0.72f),
+                                        )
+                                    } else {
+                                        Text(
+                                            text = L10n.tr("暂无打开窗口"),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = StageSheetColors.TextMuted,
+                                        )
+                                    }
+                                }
+                            } else {
+                                LazyRow(
+                                    contentPadding = PaddingValues(horizontal = 16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    items(orderedWindows, key = { it.windowId }) { win ->
+                                        StageWindowThumbnailCard(
+                                            window = win,
+                                            isActive = win.windowId == activeWindowId,
+                                            isSecondary = win.windowId == secondaryWindowId,
+                                            width = 138.dp,
+                                            height = 92.dp,
+                                            onSelect = { onSelectWindow(win) },
+                                            onSnapSecondary = if (canSnapSecondary && onSnapSecondaryWindow != null) {
+                                                { onSnapSecondaryWindow(win) }
+                                            } else {
+                                                null
+                                            },
+                                            onClose = { onCloseWindow(win) },
+                                        )
+                                    }
                                 }
                             }
 
-                            LazyRow(
-                                contentPadding = PaddingValues(horizontal = 16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                items(group.windows, key = { it.windowId }) { win ->
-                                    StageWindowThumbnailCard(
-                                        window = win,
-                                        isActive = win.windowId == activeWindowId,
-                                        width = 156.dp,
-                                        height = 108.dp,
-                                        onSelect = { onSelectWindow(win) },
-                                        onClose = { onCloseWindow(win) },
-                                    )
+                            if (dockAppsAll.isNotEmpty()) {
+                                Spacer(Modifier.height(14.dp))
+                                Text(
+                                    text = L10n.tr("程序坞"),
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = StageSheetColors.TextSecondary,
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                LazyRow(
+                                    contentPadding = PaddingValues(horizontal = 16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    items(dockAppsAll, key = { it.appId }) { app ->
+                                        StageDockIconCell(app = app, onClick = { onOpenApp(app) })
+                                    }
                                 }
                             }
                         }
-                    }
-                }
-
-                if (dockApps.isNotEmpty()) {
-                    item(key = "section-dock") {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                text = L10n.tr("程序坞"),
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = StageSheetColors.TextSecondary,
-                                modifier = Modifier.padding(horizontal = 16.dp),
-                            )
-                            LazyRow(
-                                contentPadding = PaddingValues(horizontal = 16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                items(dockApps, key = { "dock-${it.appId}" }) { app ->
-                                    StageDockIconCell(app = app, onClick = { onOpenApp(app) })
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (appRows.isNotEmpty()) {
-                    item(key = "header-all-apps") {
-                        Text(
-                            text = L10n.tr("全部应用"),
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = StageSheetColors.TextSecondary,
-                            modifier = Modifier.padding(horizontal = 16.dp),
-                        )
-                    }
-                    items(appRows, key = { row -> "approw-${row.joinToString(",") { it.appId }}" }) { rowApps ->
+                    } else {
+                        // Stage 2 (Full Launcher): Header + Grouped Windows + Dock + 4-Col All Apps + Search
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                .then(directSheetDragModifier)
+                                .padding(start = 16.dp, end = 12.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            for (i in 0 until 4) {
-                                val app = rowApps.getOrNull(i)
-                                if (app != null) {
-                                    Column(
+                            Text(
+                                text = L10n.tr("应用与窗口"),
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = StageSheetColors.TextPrimary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (launcher.loading) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp).padding(end = 2.dp),
+                                    strokeWidth = 2.dp,
+                                    color = StageSheetColors.TextSecondary,
+                                )
+                                Spacer(Modifier.width(8.dp))
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(CircleShape)
+                                        .clickable(role = Role.Button, onClick = onRefresh)
+                                        .semantics { contentDescription = L10n.tr("刷新") },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = OrbisSymbols.Refresh,
+                                        contentDescription = null,
+                                        tint = StageSheetColors.TextSecondary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .clickable(role = Role.Button) {
+                                        onPresentationChange(StageLauncherPresentation.Hidden)
+                                        sheetController.animateToTarget(StageLauncherPresentation.Hidden)
+                                    }
+                                    .semantics { contentDescription = L10n.tr("关闭") },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = OrbisSymbols.Close,
+                                    contentDescription = null,
+                                    tint = StageSheetColors.TextSecondary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+
+                        LazyColumn(
+                            state = fullListState,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .nestedScroll(nestedPullDownConnection),
+                            contentPadding = PaddingValues(top = 6.dp, bottom = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
+                            if (windowGroups.isEmpty() && filteredApps.isEmpty() && !launcher.loading) {
+                                item(key = "empty") {
+                                    Box(
                                         modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .clickable(role = Role.Button) { onOpenApp(app) }
-                                            .padding(horizontal = 4.dp, vertical = 6.dp)
-                                            .testTag("stage-all-app-${app.appId}"),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                                            .fillMaxWidth()
+                                            .padding(vertical = 64.dp),
+                                        contentAlignment = Alignment.Center,
                                     ) {
-                                        StageAppIcon(
-                                            appKey = app.appId,
-                                            appName = app.appName,
-                                            iconPngBase64 = app.iconPngBase64,
-                                            size = 52.dp,
+                                        Text(
+                                            text = if (query.isNotBlank()) {
+                                                L10n.tr("未找到匹配项")
+                                            } else {
+                                                L10n.tr("暂无打开窗口")
+                                            },
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = StageSheetColors.TextMuted,
                                         )
+                                    }
+                                }
+                            }
+
+                            if (windowGroups.isNotEmpty()) {
+                                item(key = "header-windows") {
+                                    Text(
+                                        text = L10n.tr("窗口"),
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = StageSheetColors.TextSecondary,
+                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                    )
+                                }
+                                items(windowGroups, key = { "group-${it.groupKey}" }) { group ->
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 16.dp),
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
-                                            if (app.isRunning) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(4.dp)
-                                                        .clip(CircleShape)
-                                                        .background(StageSheetColors.RunningDot),
-                                                )
-                                            }
+                                            StageAppIcon(
+                                                appKey = group.appId ?: group.groupKey,
+                                                appName = group.appName,
+                                                iconPngBase64 = group.iconPngBase64,
+                                                size = 22.dp,
+                                            )
                                             Text(
-                                                text = app.appName,
-                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                                                color = StageSheetColors.TextPrimary.copy(alpha = 0.90f),
+                                                text = group.appName,
+                                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                color = StageSheetColors.TextPrimary,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
-                                                textAlign = TextAlign.Center,
+                                                modifier = Modifier.weight(1f, fill = false),
                                             )
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(CircleShape)
+                                                    .background(Color.White.copy(alpha = 0.12f))
+                                                    .padding(horizontal = 7.dp, vertical = 1.dp),
+                                            ) {
+                                                Text(
+                                                    text = group.windows.size.toString(),
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                    color = StageSheetColors.TextSecondary,
+                                                )
+                                            }
+                                            Spacer(Modifier.weight(1f))
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(28.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color.White.copy(alpha = 0.08f))
+                                                    .clickable(role = Role.Button) {
+                                                        onNewWindowForApp(group.bundleId, group.appId, group.appName)
+                                                    }
+                                                    .semantics { contentDescription = L10n.tr("新建窗口") },
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(
+                                                    imageVector = OrbisSymbols.Add,
+                                                    contentDescription = null,
+                                                    tint = StageSheetColors.TextSecondary,
+                                                    modifier = Modifier.size(15.dp),
+                                                )
+                                            }
+                                        }
+
+                                        LazyRow(
+                                            contentPadding = PaddingValues(horizontal = 16.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            items(group.windows, key = { it.windowId }) { win ->
+                                                StageWindowThumbnailCard(
+                                                    window = win,
+                                                    isActive = win.windowId == activeWindowId,
+                                                    isSecondary = win.windowId == secondaryWindowId,
+                                                    width = 156.dp,
+                                                    height = 108.dp,
+                                                    onSelect = { onSelectWindow(win) },
+                                                    onSnapSecondary = if (canSnapSecondary && onSnapSecondaryWindow != null) {
+                                                        { onSnapSecondaryWindow(win) }
+                                                    } else {
+                                                        null
+                                                    },
+                                                    onClose = { onCloseWindow(win) },
+                                                )
+                                            }
                                         }
                                     }
-                                } else {
-                                    Spacer(Modifier.weight(1f))
+                                }
+                            }
+
+                            if (dockAppsFiltered.isNotEmpty()) {
+                                item(key = "section-dock") {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text(
+                                            text = L10n.tr("程序坞"),
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                            color = StageSheetColors.TextSecondary,
+                                            modifier = Modifier.padding(horizontal = 16.dp),
+                                        )
+                                        LazyRow(
+                                            contentPadding = PaddingValues(horizontal = 16.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        ) {
+                                            items(dockAppsFiltered, key = { "dock-${it.appId}" }) { app ->
+                                                StageDockIconCell(app = app, onClick = { onOpenApp(app) })
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (appRows.isNotEmpty()) {
+                                item(key = "header-all-apps") {
+                                    Text(
+                                        text = L10n.tr("全部应用"),
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = StageSheetColors.TextSecondary,
+                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                    )
+                                }
+                                items(appRows, key = { row -> "approw-${row.joinToString(",") { it.appId }}" }) { rowApps ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        for (i in 0 until 4) {
+                                            val app = rowApps.getOrNull(i)
+                                            if (app != null) {
+                                                Column(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .clip(RoundedCornerShape(14.dp))
+                                                        .clickable(role = Role.Button) { onOpenApp(app) }
+                                                        .padding(horizontal = 4.dp, vertical = 6.dp)
+                                                        .testTag("stage-all-app-${app.appId}"),
+                                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                                ) {
+                                                    StageAppIcon(
+                                                        appKey = app.appId,
+                                                        appName = app.appName,
+                                                        iconPngBase64 = app.iconPngBase64,
+                                                        size = 52.dp,
+                                                    )
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                    ) {
+                                                        if (app.isRunning) {
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .size(4.dp)
+                                                                    .clip(CircleShape)
+                                                                    .background(StageSheetColors.RunningDot),
+                                                            )
+                                                        }
+                                                        Text(
+                                                            text = app.appName,
+                                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                                            color = StageSheetColors.TextPrimary.copy(alpha = 0.90f),
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            textAlign = TextAlign.Center,
+                                                        )
+                                                    }
+                                                }
+                                            } else {
+                                                Spacer(Modifier.weight(1f))
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                }
-            }
 
-            // Bottom thumb-zone search bar
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(StageSheetColors.SheetSurface)
-                    .imePadding()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 44.dp)
-                        .clip(CircleShape)
-                        .background(StageSheetColors.SearchFill)
-                        .border(0.8.dp, StageSheetColors.CardBorder, CircleShape)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(
-                        imageVector = OrbisSymbols.Search,
-                        contentDescription = null,
-                        tint = StageSheetColors.TextMuted,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Box(modifier = Modifier.weight(1f)) {
-                        if (query.isEmpty()) {
-                            Text(
-                                text = L10n.tr("搜索应用和窗口"),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = StageSheetColors.TextMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        BasicTextField(
-                            value = query,
-                            onValueChange = { query = it },
-                            singleLine = true,
-                            textStyle = MaterialTheme.typography.bodyMedium.copy(color = StageSheetColors.TextPrimary),
-                            cursorBrush = SolidColor(StageSheetColors.TextPrimary),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("stage-launcher-search"),
-                        )
-                    }
-                    if (query.isNotEmpty()) {
+                        // Bottom thumb-zone search bar
                         Box(
                             modifier = Modifier
-                                .size(22.dp)
-                                .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.14f))
-                                .clickable(role = Role.Button) { query = "" },
-                            contentAlignment = Alignment.Center,
+                                .fillMaxWidth()
+                                .background(StageSheetColors.SheetSurface)
+                                .imePadding()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
                         ) {
-                            Icon(
-                                imageVector = OrbisSymbols.Close,
-                                contentDescription = L10n.tr("清除"),
-                                tint = StageSheetColors.TextPrimary,
-                                modifier = Modifier.size(12.dp),
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 44.dp)
+                                    .clip(CircleShape)
+                                    .background(StageSheetColors.SearchFill)
+                                    .border(0.8.dp, StageSheetColors.CardBorder, CircleShape)
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = OrbisSymbols.Search,
+                                    contentDescription = null,
+                                    tint = StageSheetColors.TextMuted,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Box(modifier = Modifier.weight(1f)) {
+                                    if (query.isEmpty()) {
+                                        Text(
+                                            text = L10n.tr("搜索应用和窗口"),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = StageSheetColors.TextMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    BasicTextField(
+                                        value = query,
+                                        onValueChange = { query = it },
+                                        singleLine = true,
+                                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                            color = StageSheetColors.TextPrimary,
+                                        ),
+                                        cursorBrush = SolidColor(StageSheetColors.TextPrimary),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("stage-launcher-search"),
+                                    )
+                                }
+                                if (query.isNotEmpty()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(22.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.White.copy(alpha = 0.14f))
+                                            .clickable(role = Role.Button) { query = "" },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = OrbisSymbols.Close,
+                                            contentDescription = L10n.tr("清除"),
+                                            tint = StageSheetColors.TextPrimary,
+                                            modifier = Modifier.size(12.dp),
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

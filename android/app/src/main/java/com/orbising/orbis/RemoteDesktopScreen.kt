@@ -1263,6 +1263,7 @@ internal fun RemoteDesktopScreen(
                     res.onSuccess { paths ->
                         inlineBanner = null
                         val msg = when {
+                            !controller.lastFileInputPasted && pasteMode != "clipboard_only" -> L10n.tr("已写入电脑剪贴板")
                             pasteMode == "path_text" -> L10n.tr("已输入文件路径到电脑")
                             paths.size > 1 -> L10n.tr("已输入 {0} 个文件到电脑", paths.size)
                             else -> L10n.tr("已输入到电脑")
@@ -3470,7 +3471,7 @@ internal fun RemoteDesktopScreen(
                                 controller?.sendFilesToRemoteInput(listOf(staged), pasteMode = "auto") { res ->
                                     res.onSuccess {
                                         inlineBanner = null
-                                        val msg = L10n.tr("已输入到电脑")
+                                        val msg = if (controller.lastFileInputPasted) L10n.tr("已输入到电脑") else L10n.tr("已写入电脑剪贴板")
                                         transientModeToast = msg
                                         onFeedback?.invoke(msg)
                                     }.onFailure { err ->
@@ -4250,6 +4251,103 @@ internal fun RemoteDesktopViewport(
                     val vh = currentViewportSize.height.toFloat().coerceAtLeast(1f)
                     val wheelGainY = (if (currentIsMacHost) 36.0 else 120.0) / oneWheelNotchPx
                     val wheelGainX = (if (currentIsMacHost) 36.0 else -120.0) / oneWheelNotchPx
+
+                    // Native multi-touch / stylus forwarding for Windows Super-Stage (`win_idd_virtual_display` PT_TOUCH / PT_PEN)
+                    if (stageMode &&
+                        initialUi.supportsNativeStageTouch &&
+                        initialUi.controlEnabled &&
+                        currentController != null &&
+                        initialUi.pointerMode == RemoteDesktopPointerMode.DirectTouch &&
+                        !currentWheelModeLocked &&
+                        !initialUi.dragLocked &&
+                        zoomScale <= 1.01f
+                    ) {
+                        val activeCtrl = currentController!!
+                        val displayId = initialUi.activeDisplay?.id
+                        val slotByPointerId = LinkedHashMap<Long, Int>()
+                        fun slotFor(rawId: Long): Int = slotByPointerId.getOrPut(rawId) {
+                            (0 until 10).firstOrNull { !slotByPointerId.containsValue(it) } ?: (slotByPointerId.size % 10)
+                        }
+                        fun toTouchPoint(change: androidx.compose.ui.input.pointer.PointerInputChange, slot: Int): RemoteDesktopTouchPoint {
+                            val (nx, ny) = mapViewportPointToNormalized(
+                                change.position.x,
+                                change.position.y,
+                                vw,
+                                vh,
+                                currentFitRect,
+                                zoomScale,
+                                panX,
+                                panY + currentExtraPanY,
+                            )
+                            val isPen = change.type == androidx.compose.ui.input.pointer.PointerType.Stylus ||
+                                change.type == androidx.compose.ui.input.pointer.PointerType.Eraser
+                            return RemoteDesktopTouchPoint(
+                                id = slot,
+                                normX = nx.toDouble(),
+                                normY = ny.toDouble(),
+                                pressure = change.pressure.toDouble().takeIf { it.isFinite() && it > 0.0 },
+                                pointerType = if (isPen) "pen" else "touch",
+                            )
+                        }
+
+                        val firstSlot = slotFor(down.id.value)
+                        val firstPt = toTouchPoint(down, firstSlot)
+                        onTapNormPosition?.invoke(firstPt.normX.toFloat(), firstPt.normY.toFloat())
+                        down.consume()
+                        activeCtrl.sendTouchInput("down", listOf(firstPt), displayId)
+
+                        var completedCleanly = false
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val newlyDown = ArrayList<RemoteDesktopTouchPoint>()
+                                val movedOrHeld = ArrayList<RemoteDesktopTouchPoint>()
+                                val lifted = ArrayList<RemoteDesktopTouchPoint>()
+                                var anyMoved = false
+
+                                for (ch in event.changes) {
+                                    val rawId = ch.id.value
+                                    if (ch.pressed && !ch.previousPressed) {
+                                        val s = slotFor(rawId)
+                                        newlyDown.add(toTouchPoint(ch, s))
+                                    } else if (ch.pressed) {
+                                        val s = slotFor(rawId)
+                                        if (ch.positionChange() != Offset.Zero) anyMoved = true
+                                        movedOrHeld.add(toTouchPoint(ch, s))
+                                    } else if (!ch.pressed && ch.previousPressed) {
+                                        val s = slotByPointerId.remove(rawId)
+                                        if (s != null) {
+                                            lifted.add(toTouchPoint(ch, s))
+                                        }
+                                    }
+                                    ch.consume()
+                                }
+
+                                if (newlyDown.isNotEmpty()) {
+                                    activeCtrl.sendTouchInput("down", newlyDown, displayId)
+                                }
+                                if (anyMoved && movedOrHeld.isNotEmpty()) {
+                                    activeCtrl.sendTouchInput("move", movedOrHeld + newlyDown, displayId)
+                                }
+                                if (lifted.isNotEmpty()) {
+                                    activeCtrl.sendTouchInput("up", lifted, displayId)
+                                }
+                                if (slotByPointerId.isEmpty() || event.changes.none { it.pressed }) {
+                                    completedCleanly = true
+                                    break
+                                }
+                            }
+                        } finally {
+                            if (!completedCleanly && slotByPointerId.isNotEmpty()) {
+                                val cancelPts = slotByPointerId.values.map { slot ->
+                                    RemoteDesktopTouchPoint(id = slot, normX = localNormX.toDouble(), normY = localNormY.toDouble())
+                                }
+                                slotByPointerId.clear()
+                                activeCtrl.sendTouchInput("cancel", cancelPts, displayId)
+                            }
+                        }
+                        return@awaitEachGesture
+                    }
 
                     // Dedicated 1-finger Wheel Scroll mode ("滚轮" toggle) for effortless one-handed scrolling
                     if (currentWheelModeLocked && initialUi.controlEnabled && currentController != null) {
@@ -8107,7 +8205,7 @@ private fun ImmersiveEdgeQuickRail(
     val currentSide by rememberUpdatedState(dockSide)
     val railAlpha by animateFloatAsState(
         targetValue = if (dimmed) 0.42f else 1f,
-        animationSpec = tween(260),
+        animationSpec = tween(InteractionMotion.duration(if (dimmed) 320 else 120)),
         label = "immersiveQuickRailAlpha",
     )
 

@@ -206,14 +206,14 @@ enum MotionGeometry {
             let travel = p / sendArrival
             let center = sendPoint(from: CGPoint(x: source.midX, y: source.midY),
                                    to: CGPoint(x: landing.midX, y: landing.midY), progress: travel)
-            let narrow = sendEaseOut(travel / 0.25)
+            let narrow = sendEaseOut(travel / 0.48)
             let size = CGSize(width: source.width + (compact.width - source.width) * narrow,
                               height: source.height + (compact.height - source.height) * narrow)
             return CGRect(x: center.x - size.width / 2, y: center.y - size.height / 2,
                           width: size.width, height: size.height)
         }
         let t = (p - sendArrival) / (1 - sendArrival)
-        let eased = sendEaseOut(t)
+        let eased = t * t * (3 - 2 * t)
         let size = CGSize(width: compact.width + (target.width - compact.width) * eased,
                           height: compact.height + (target.height - compact.height) * eased)
         return CGRect(x: target.maxX - size.width, y: target.maxY - size.height,
@@ -230,14 +230,13 @@ enum MotionGeometry {
     }
 
     static func sendPoint(from: CGPoint, to: CGPoint, progress: CGFloat) -> CGPoint {
-        let p = min(1, max(0, progress))
-        let bend = CGPoint(x: max(from.x + 24, to.x), y: from.y)
-        if p < 0.25 {
-            let t = sendEaseOut(p / 0.25)
-            return CGPoint(x: from.x + (bend.x - from.x) * t, y: from.y)
-        }
-        let t = sendEaseOut((p - 0.25) / 0.75)
-        return CGPoint(x: bend.x + (to.x - bend.x) * t, y: from.y + (to.y - from.y) * t)
+        // PW05. One quadratic with a right-biased tangent, no stop at the old elbow.
+        let t = sendEaseOut(progress)
+        let x = max(from.x + 24, to.x)
+        let y = from.y + (to.y - from.y) * 0.35
+        let bend = 2 * t * (1 - t)
+        return CGPoint(x: from.x + (x - from.x) * bend + (to.x - from.x) * t * t,
+                       y: from.y + (y - from.y) * bend + (to.y - from.y) * t * t)
     }
 }
 
@@ -612,7 +611,7 @@ enum VitalityGeometry {
     static let orbitOrganicDuration: TimeInterval = 1.4
     static let microStaggerStep: TimeInterval = 0.018
     static let microStaggerMaxItems: Int = 6
-    static let latchPopScale: CGFloat = 1.15
+    static let latchPopScale: CGFloat = 1.065
     static let ceramicGrainLightOpacity: Double = 0.018
     static let ceramicGrainDarkOpacity: Double = 0.022
     static let frostedLightOpacity: Double = 0.78
@@ -647,5 +646,252 @@ enum VitalityGeometry {
         guard !reducedMotion, level.isFinite else { return 1.0 }
         let clamped = min(1.0, max(0.0, level))
         return 0.88 + clamped * 0.30
+    }
+}
+
+/// ADR-0138 PW02–03. Same UTF-16 phase on both clients; no dependence on list order.
+enum PorcelainMotion {
+    static func lag(_ id: String) -> Double {
+        let seed = id.utf16.reduce(0) { ($0 * 31 + Int($1)) % 997 }
+        return Double(seed * 617 % 997) / 997
+    }
+
+    /// A monotone clock with slow and quick stretches. No pause or reversal at the seam.
+    static func wind(_ time: Double, period: Double, gust: Int) -> Double {
+        let rate = 2 * Double.pi / period
+        return time - sin(time * rate) * (Double(gust) / 100) / rate
+    }
+
+    static func nib(_ start: Double, progress: Double) -> Double {
+        let t = min(1, max(0, progress / 0.9))
+        return start + (1 - start) * t * t * (3 - 2 * t)
+    }
+
+    static func smoothstep(_ edge0: Double, _ edge1: Double, _ value: Double) -> Double {
+        guard edge0 != edge1 else { return value >= edge1 ? 1 : 0 }
+        let t = min(1, max(0, (value - edge0) / (edge1 - edge0)))
+        return t * t * (3 - 2 * t)
+    }
+
+    /// Smooth fade-in and fade-out envelope for one-way drifting cloud streams.
+    static func streamFade(_ unit: Double, edgeIn: Double = 0.16, edgeOut: Double = 0.84) -> Double {
+        let u = min(1, max(0, unit))
+        return smoothstep(0, edgeIn, u) * smoothstep(1, edgeOut, u)
+    }
+
+    /// Tapered gold tracer head position along [0, 1] with gentle deceleration into the curl.
+    static func traceHead(_ unit: Double) -> Double {
+        let u = min(1, max(0, unit))
+        return -0.05 + 1.24 * (1 - pow(1 - u, 1.45))
+    }
+
+    /// Smooth start/end opacity envelope for the running card gold tracer.
+    static func traceFade(_ unit: Double) -> Double {
+        let u = min(1, max(0, unit))
+        return smoothstep(0, 0.09, u) * (1 - smoothstep(0.84, 1.0, u))
+    }
+
+    /// Smooth left-to-right progress and edge fade for the recessed well bottom-lip highlight.
+    static func glazeProgress(_ unit: Double) -> Double {
+        let u = min(1, max(0, unit))
+        return u * u * (3 - 2 * u) * 0.32 + u * 0.68
+    }
+
+    static func glazeFade(_ unit: Double) -> Double {
+        let u = min(1, max(0, unit))
+        return sin(Double.pi * u)
+    }
+}
+
+/// Cloud color palette, finish craft, and background pattern choices shared across mobile clients.
+enum CloudPalette: String, CaseIterable, Codable, Hashable {
+    case gold, china, cinnabar
+}
+
+enum CloudFinish: String, CaseIterable, Codable, Hashable {
+    case paint, line, relief
+}
+
+enum CloudPattern: String, CaseIterable, Codable, Hashable {
+    case breeze, seal, weave, plain
+}
+
+struct CloudStyleSettings: Equatable, Hashable, Codable {
+    var ink: CloudPalette = .gold
+    var finish: CloudFinish = .paint
+    var pattern: CloudPattern = .breeze
+    var enabled: Bool = true
+    var corners: Bool = true
+    var animated: Bool = true
+    var density: Int = 62
+    var depth: Int = 38
+    var speed: Double = 1.0
+
+    static let defaults = CloudStyleSettings()
+
+    var showsForeground: Bool { enabled && density > 0 }
+    var showsGround: Bool { enabled && depth > 0 && pattern != .plain }
+    var showsCorners: Bool { showsForeground && corners }
+    var foregroundOpacity: Double { Double(density) / 100.0 }
+    var depthScale: Double { Double(depth) / 38.0 }
+    var glazeMultiplier: Double { finish == .relief ? 0.69 : 1.0 }
+
+    func normalized() -> CloudStyleSettings {
+        var copy = self
+        copy.density = min(100, max(0, copy.density))
+        copy.depth = min(100, max(0, copy.depth))
+        let clampedSpeed = copy.speed.isFinite ? min(2.0, max(0.2, copy.speed)) : 1.0
+        copy.speed = (clampedSpeed * 10).rounded() / 10
+        return copy
+    }
+
+    func selectingInk(_ next: CloudPalette) -> CloudStyleSettings {
+        var copy = self
+        copy.ink = next
+        copy.enabled = true
+        if copy.density == 0 && (copy.depth == 0 || copy.pattern == .plain) {
+            copy.density = Self.defaults.density
+        }
+        return copy.normalized()
+    }
+
+    func selectingFinish(_ next: CloudFinish) -> CloudStyleSettings {
+        var copy = self
+        copy.finish = next
+        return copy.normalized()
+    }
+
+    func selectingPattern(_ next: CloudPattern) -> CloudStyleSettings {
+        var copy = self
+        copy.pattern = next
+        if next != .plain {
+            copy.enabled = true
+            if copy.depth == 0 { copy.depth = Self.defaults.depth }
+        }
+        return copy.normalized()
+    }
+
+    func settingDensity(_ next: Int) -> CloudStyleSettings {
+        var copy = self
+        copy.density = next
+        if next > 0 { copy.enabled = true }
+        return copy.normalized()
+    }
+
+    func settingDepth(_ next: Int) -> CloudStyleSettings {
+        var copy = self
+        copy.depth = next
+        if next > 0 { copy.enabled = true }
+        return copy.normalized()
+    }
+
+    func settingSpeed(_ next: Double) -> CloudStyleSettings {
+        var copy = self
+        copy.speed = next
+        copy.animated = true
+        return copy.normalized()
+    }
+
+    private enum Keys {
+        static let ink = "orbis.cloud.ink"
+        static let finish = "orbis.cloud.finish"
+        static let pattern = "orbis.cloud.pattern"
+        static let enabled = "orbis.cloud.enabled"
+        static let corners = "orbis.cloud.corners"
+        static let animated = "orbis.cloud.animated"
+        static let density = "orbis.cloud.density"
+        static let depth = "orbis.cloud.depth"
+        static let speed = "orbis.cloud.speed"
+    }
+
+    static func load(from store: UserDefaults = .standard) -> CloudStyleSettings {
+        var value = defaults
+        if let raw = store.string(forKey: Keys.ink), let ink = CloudPalette(rawValue: raw) { value.ink = ink }
+        if let raw = store.string(forKey: Keys.finish), let finish = CloudFinish(rawValue: raw) { value.finish = finish }
+        if let raw = store.string(forKey: Keys.pattern), let pattern = CloudPattern(rawValue: raw) { value.pattern = pattern }
+        if store.object(forKey: Keys.enabled) != nil { value.enabled = store.bool(forKey: Keys.enabled) }
+        if store.object(forKey: Keys.corners) != nil { value.corners = store.bool(forKey: Keys.corners) }
+        if store.object(forKey: Keys.animated) != nil { value.animated = store.bool(forKey: Keys.animated) }
+        if store.object(forKey: Keys.density) != nil { value.density = store.integer(forKey: Keys.density) }
+        if store.object(forKey: Keys.depth) != nil { value.depth = store.integer(forKey: Keys.depth) }
+        if store.object(forKey: Keys.speed) != nil { value.speed = store.double(forKey: Keys.speed) }
+        return value.normalized()
+    }
+
+    func save(to store: UserDefaults = .standard) {
+        let clean = normalized()
+        store.set(clean.ink.rawValue, forKey: Keys.ink)
+        store.set(clean.finish.rawValue, forKey: Keys.finish)
+        store.set(clean.pattern.rawValue, forKey: Keys.pattern)
+        store.set(clean.enabled, forKey: Keys.enabled)
+        store.set(clean.corners, forKey: Keys.corners)
+        store.set(clean.animated, forKey: Keys.animated)
+        store.set(clean.density, forKey: Keys.density)
+        store.set(clean.depth, forKey: Keys.depth)
+        store.set(clean.speed, forKey: Keys.speed)
+    }
+}
+
+/// Preserves continuous cloud phase across scroll pauses and speed adjustments so resuming never snaps.
+struct CloudPauseClock {
+    private(set) var lastTimestamp: TimeInterval?
+    private(set) var accumulated: TimeInterval = 0
+    private(set) var wasPaused = false
+
+    mutating func markPaused() {
+        wasPaused = true
+    }
+
+    mutating func sample(now: TimeInterval, paused: Bool, speed: Double = 1.0) -> TimeInterval {
+        guard now.isFinite else { return accumulated }
+        if paused {
+            wasPaused = true
+            lastTimestamp = now
+            return accumulated
+        }
+        let rate = speed.isFinite ? max(0, speed) : 1.0
+        if let last = lastTimestamp {
+            if !wasPaused {
+                accumulated += max(0, now - last) * rate
+            }
+        } else {
+            accumulated = now
+        }
+        wasPaused = false
+        lastTimestamp = now
+        return accumulated
+    }
+}
+
+/// Critically damped envelope driving one-way voice cloud flow speed and gentle ripple depth.
+struct VoiceCloudEnvelope {
+    private(set) var energy: Double = 0
+    private(set) var velocity: Double = 0
+    private(set) var drift: Double = 0.5
+    private(set) var ripplePhase: Double = 0
+    private(set) var glazeTravel: Double = 0
+
+    var rippleAmplitude: Double { 0.28 + 0.72 * energy }
+
+    mutating func step(target: Double, dt rawDt: Double, speed: Double = 1.0) {
+        let dt = min(0.04, max(0, rawDt.isFinite ? rawDt : 0))
+        guard dt > 0 else { return }
+        let clampedTarget = min(1, max(0, target.isFinite ? target : 0))
+        let rate = speed.isFinite ? min(2.0, max(0.2, speed)) : 1.0
+        let stiffness = 14.0
+        let damping = 7.6
+        velocity += ((clampedTarget - energy) * stiffness - velocity * damping) * dt
+        energy = min(1, max(0, energy + velocity * dt))
+        drift = (drift + dt * (0.055 + 0.105 * energy) * rate).truncatingRemainder(dividingBy: 1)
+        ripplePhase += dt * (0.55 + 1.45 * energy) * rate
+        glazeTravel = (glazeTravel + dt * (0.16 + 0.22 * energy) * rate).truncatingRemainder(dividingBy: 1)
+    }
+
+    mutating func reset() {
+        energy = 0
+        velocity = 0
+        drift = 0.5
+        ripplePhase = 0
+        glazeTravel = 0
     }
 }

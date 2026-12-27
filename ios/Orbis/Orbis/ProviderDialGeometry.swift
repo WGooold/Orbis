@@ -4,6 +4,7 @@ import Foundation
 /// SC57: the two handles are separated by a 24pt inactive moat. Hit testing is
 /// based on the initial point so a drag cannot change its owner halfway through.
 enum ProviderDialGeometry {
+    static func cutLength(_ index: Int) -> Double { index % 6 == 0 ? 14 : index % 2 == 0 ? 9 : 5 }
     enum Handle: Hashable { case agent, profile }
     struct Layout {
         let width: Double

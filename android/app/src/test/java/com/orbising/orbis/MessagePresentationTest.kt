@@ -539,4 +539,28 @@ class MessagePresentationTest {
         val thirdTurn = itemsThreeTurns.last() as ChatListItem.AssistantTurn
         assertEquals(setOf("a3"), thirdTurn.completedMessageIds)
     }
+
+    @Test
+    fun `split agy desktop reply continuation stays in the same assistant card past prose limit`() {
+        val messages = listOf(
+            ChatMessage("agy-desktop-msg:s10:a:0", "assistant", listOf(RemoteContent("text", "进度 1")), 1),
+            ChatMessage("agy-desktop-msg:s20:a:0", "assistant", listOf(RemoteContent("text", "进度 2")), 2),
+            ChatMessage("agy-desktop-msg:s30:a:0", "assistant", listOf(RemoteContent("text", "进度 3")), 3),
+            ChatMessage("agy-desktop-msg:s40:a:0", "assistant", listOf(RemoteContent("text", "新 Host（")), 4),
+            ChatMessage("agy-desktop-msg:s40:a:1", "assistant", listOf(RemoteContent("text", "PID 41492），Relay 连接正常。")), 4),
+        )
+        val items = buildChatListItems(messages)
+        assertEquals(1, items.size)
+        val turn = items.single() as ChatListItem.AssistantTurn
+        assertEquals(
+            listOf(
+                "agy-desktop-msg:s10:a:0",
+                "agy-desktop-msg:s20:a:0",
+                "agy-desktop-msg:s30:a:0",
+                "agy-desktop-msg:s40:a:0",
+                "agy-desktop-msg:s40:a:1",
+            ),
+            turn.messages.map(ChatMessage::messageId),
+        )
+    }
 }

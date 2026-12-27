@@ -667,6 +667,7 @@ data class RemoteState(
     val openClawNegotiated: Boolean = false,
     val agyNegotiated: Boolean = false,
     val agyDesktopNegotiated: Boolean = false,
+    val agyDesktopArchiveNegotiated: Boolean = false,
     val geminiWebNegotiated: Boolean = false,
     val prefersAutoSessionSpawn: Boolean = false,
     val sessionConfiguration: SessionConfigurationState = SessionConfigurationState(),
@@ -2581,8 +2582,10 @@ class RelayReducer(
                 val openClawNegotiated = readyAdmitsOpenClaw(message)
                 val agyNegotiated = readyAdmitsAgy(message)
                 val agyDesktopNegotiated = readyAdmitsAgyDesktop(message)
+                val agyDesktopArchiveNegotiated = readyAdmitsAgyDesktopArchive(message)
                 val unifiedCodexHistory = readyAdmitsCodexHistory(message)
                 val projectionChanged = state.agyNegotiated != agyNegotiated || state.agyDesktopNegotiated != agyDesktopNegotiated ||
+                    state.agyDesktopArchiveNegotiated != agyDesktopArchiveNegotiated ||
                     state.geminiWebNegotiated != geminiWebNegotiated || state.openClawNegotiated != openClawNegotiated || state.unifiedCodexHistory != unifiedCodexHistory
                 // 「这台电脑支持哪些 agent」只有 Host 说得准。中继那条种子 device.ready 发的是
                 // 显式 `null`（它不知道装没装 codex）；任何一种"不知道"都保持原判（未知 = 不限制）。
@@ -2694,6 +2697,7 @@ class RelayReducer(
                     openClawNegotiated = openClawNegotiated,
                     agyNegotiated = agyNegotiated,
                     agyDesktopNegotiated = agyDesktopNegotiated,
+                    agyDesktopArchiveNegotiated = agyDesktopArchiveNegotiated,
                     geminiWebNegotiated = geminiWebNegotiated,
                     unifiedCodexHistory = unifiedCodexHistory,
                     runtimeCloseNegotiated = readyAdmitsRuntimeClose(message),
@@ -4326,11 +4330,12 @@ class RelayReducer(
         "file_size_invalid" -> L10n.tr("电脑端文件大小无效")
         "artifact_changed" -> L10n.tr("电脑端文件已发生变化，请重新下载")
         "artifact_chunk_invalid", "artifact_size_mismatch" -> L10n.tr("文件传输数据不完整")
+        "session_sync_ack_timeout", "session_sync_lease_expired", "session_sync_expired" -> SESSION_SYNC_TIMEOUT_MESSAGE
         null, "" -> L10n.tr("命令执行失败")
         else -> geminiWebErrorText(code) ?: when {
             code.startsWith("ENOENT:") -> L10n.tr("电脑端文件不存在或已被删除")
             code.startsWith("EACCES:") || code.startsWith("EPERM:") -> L10n.tr("Orbis 无权读取电脑端文件")
-            else -> L10n.tr("命令执行失败")
+            else -> feedbackFailureText(code, L10n.tr("命令执行失败"))
         }
     }
 

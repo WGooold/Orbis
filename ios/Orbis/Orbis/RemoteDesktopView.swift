@@ -518,9 +518,7 @@ private struct RemoteDesktopSessionContent: View {
                         hudRailDimmed = false
                         try? await Task.sleep(for: .milliseconds(3500))
                         guard !Task.isCancelled else { return }
-                        withAnimation(.easeInOut(duration: 0.26)) {
-                            hudRailDimmed = true
-                        }
+                        hudRailDimmed = true
                     } else {
                         hudRailDimmed = false
                     }
@@ -1537,6 +1535,7 @@ private struct RemoteDesktopSessionContent: View {
         )
         .shadow(color: .black.opacity(0.32), radius: 10, y: 4)
         .opacity(dimmed ? 0.42 : 1.0)
+        .animation(reduced ? nil : .easeOut(duration: dimmed ? 0.32 : 0.12), value: dimmed)
         .simultaneousGesture(
             DragGesture(minimumDistance: 6, coordinateSpace: .global)
                 .onChanged { value in
@@ -1994,9 +1993,11 @@ private struct RemoteDesktopSessionContent: View {
                 }
                 desktop.sendFilesToRemoteInput(staged, pasteMode: pasteMode) { res in
                     if case .success(let paths) = res {
-                        let msg = pasteMode == "path_text"
-                            ? L10n.tr("已输入文件路径到电脑")
-                            : (paths.count > 1 ? L10n.tr("已输入 {0} 个文件到电脑", paths.count) : L10n.tr("已输入到电脑"))
+                        let msg = !desktop.lastFileInputPasted
+                            ? L10n.tr("已写入电脑剪贴板")
+                            : (pasteMode == "path_text"
+                                ? L10n.tr("已输入文件路径到电脑")
+                                : (paths.count > 1 ? L10n.tr("已输入 {0} 个文件到电脑", paths.count) : L10n.tr("已输入到电脑")))
                         showTransientToast(msg)
                     }
                 }
@@ -2037,9 +2038,11 @@ private struct RemoteDesktopSessionContent: View {
                 }
                 desktop.sendFilesToRemoteInput(staged, pasteMode: pasteMode) { res in
                     if case .success(let paths) = res {
-                        let msg = pasteMode == "path_text"
-                            ? L10n.tr("已输入文件路径到电脑")
-                            : (paths.count > 1 ? L10n.tr("已输入 {0} 个文件到电脑", paths.count) : L10n.tr("已输入到电脑"))
+                        let msg = !desktop.lastFileInputPasted
+                            ? L10n.tr("已写入电脑剪贴板")
+                            : (pasteMode == "path_text"
+                                ? L10n.tr("已输入文件路径到电脑")
+                                : (paths.count > 1 ? L10n.tr("已输入 {0} 个文件到电脑", paths.count) : L10n.tr("已输入到电脑")))
                         showTransientToast(msg)
                     }
                 }
@@ -2069,7 +2072,7 @@ private struct RemoteDesktopSessionContent: View {
                         pasteMode: "auto"
                     ) { res in
                         if case .success = res {
-                            showTransientToast(L10n.tr("已输入到电脑"))
+                            showTransientToast(desktop.lastFileInputPasted ? L10n.tr("已输入到电脑") : L10n.tr("已写入电脑剪贴板"))
                         }
                     }
                 }
@@ -4721,9 +4724,20 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     private var scrollFlingTask: Task<Void, Never>?
     private var directDragEdgeTask: Task<Void, Never>?
     private var activeDirectDragPoint: CGPoint?
+    private var activeNativeTouchSlots: [ObjectIdentifier: Int] = [:]
     private let cursorFollowMargin: CGFloat = 48.0
     private let directEdgeZone: CGFloat = 42.0
     private let directEdgeMaxStep: CGFloat = 11.0
+
+    private var shouldUseNativeTouchStream: Bool {
+        controlEnabled
+            && isStageMode
+            && pointerMode == .direct
+            && !wheelModeLocked
+            && !dragLocked
+            && scale <= 1.01
+            && (controller?.supportsNativeStageTouch == true)
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -4822,6 +4836,13 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         scrollAnchorNormY = nil
         pendingScrollX = 0
         pendingScrollY = 0
+        if !activeNativeTouchSlots.isEmpty {
+            let cancelPoints = activeNativeTouchSlots.values.sorted().map { slot in
+                RemoteDesktopTouchPoint(id: slot, normX: cursorNormX, normY: cursorNormY)
+            }
+            activeNativeTouchSlots.removeAll()
+            controller?.sendTouchInput(action: "cancel", touches: cancelPoints)
+        }
         cursorView.dragging = dragLocked
         for recognizer in gestureRecognizers ?? [] {
             if recognizer.state == .began || recognizer.state == .changed {
@@ -4913,13 +4934,138 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         CATransaction.commit()
     }
 
+    private func allocateTouchSlot(for touch: UITouch) -> Int {
+        let key = ObjectIdentifier(touch)
+        if let existing = activeNativeTouchSlots[key] {
+            return existing
+        }
+        let used = Set(activeNativeTouchSlots.values)
+        let slot = (0..<10).first(where: { !used.contains($0) }) ?? (activeNativeTouchSlots.count % 10)
+        activeNativeTouchSlots[key] = slot
+        return slot
+    }
+
+    private func buildNativeTouchPoint(for touch: UITouch, slot: Int) -> RemoteDesktopTouchPoint? {
+        let loc = touch.location(in: self)
+        let contentPoint = viewPointToContentPoint(loc)
+        let rect = fittedRect
+        guard rect.width > 0, rect.height > 0 else { return nil }
+        let clampedX = min(1000.0, max(0.0, Double((contentPoint.x - rect.minX) / rect.width) * 1000.0))
+        let clampedY = min(1000.0, max(0.0, Double((contentPoint.y - rect.minY) / rect.height) * 1000.0))
+        let isPencil = touch.type == .pencil || touch.type == .stylus
+        var pressure: Double? = nil
+        if touch.maximumPossibleForce > 0 {
+            pressure = min(1.0, max(0.02, Double(touch.force / touch.maximumPossibleForce)))
+        } else if isPencil {
+            pressure = 0.5
+        }
+        var tiltX: Int? = nil
+        var tiltY: Int? = nil
+        if isPencil {
+            let alt = Double(touch.altitudeAngle)
+            let az = Double(touch.azimuthAngle(in: self))
+            let tiltMag = max(0.0, (Double.pi * 0.5) - alt) * (180.0 / Double.pi)
+            tiltX = Int((cos(az) * tiltMag).rounded())
+            tiltY = Int((sin(az) * tiltMag).rounded())
+        }
+        return RemoteDesktopTouchPoint(
+            id: slot,
+            normX: clampedX,
+            normY: clampedY,
+            pressure: pressure,
+            tiltX: tiltX,
+            tiltY: tiltY,
+            pointerType: isPencil ? "pen" : "touch"
+        )
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         if scrollFlingTask != nil {
             scrollFlingTask?.cancel()
             scrollFlingTask = nil
             controller?.sendTrackpadScroll(deltaX: 0, deltaY: 0, scrollPhase: .cancelled)
         }
+        if shouldUseNativeTouchStream || !activeNativeTouchSlots.isEmpty {
+            var pts: [RemoteDesktopTouchPoint] = []
+            for touch in touches {
+                let slot = allocateTouchSlot(for: touch)
+                if let pt = buildNativeTouchPoint(for: touch, slot: slot) {
+                    pts.append(pt)
+                }
+            }
+            if let first = pts.first, activeNativeTouchSlots.count == pts.count {
+                onStageDirectTapNormY?(first.normY)
+            }
+            if !pts.isEmpty {
+                controller?.sendTouchInput(action: "down", touches: pts)
+            }
+            return
+        }
         super.touchesBegan(touches, with: event)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if !activeNativeTouchSlots.isEmpty {
+            let allActive = event?.allTouches?.filter { activeNativeTouchSlots[ObjectIdentifier($0)] != nil } ?? touches
+            var pts: [RemoteDesktopTouchPoint] = []
+            for touch in allActive {
+                guard let slot = activeNativeTouchSlots[ObjectIdentifier(touch)],
+                      let pt = buildNativeTouchPoint(for: touch, slot: slot) else { continue }
+                pts.append(pt)
+            }
+            if !pts.isEmpty {
+                controller?.sendTouchInput(action: "move", touches: pts)
+            }
+            return
+        }
+        super.touchesMoved(touches, with: event)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if !activeNativeTouchSlots.isEmpty {
+            var pts: [RemoteDesktopTouchPoint] = []
+            for touch in touches {
+                let key = ObjectIdentifier(touch)
+                guard let slot = activeNativeTouchSlots.removeValue(forKey: key) else { continue }
+                if let pt = buildNativeTouchPoint(for: touch, slot: slot) {
+                    pts.append(pt)
+                } else {
+                    pts.append(RemoteDesktopTouchPoint(id: slot, normX: cursorNormX, normY: cursorNormY))
+                }
+            }
+            if !pts.isEmpty {
+                controller?.sendTouchInput(action: "up", touches: pts)
+            }
+            return
+        }
+        super.touchesEnded(touches, with: event)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if !activeNativeTouchSlots.isEmpty {
+            var pts: [RemoteDesktopTouchPoint] = []
+            for touch in touches {
+                let key = ObjectIdentifier(touch)
+                guard let slot = activeNativeTouchSlots.removeValue(forKey: key) else { continue }
+                if let pt = buildNativeTouchPoint(for: touch, slot: slot) {
+                    pts.append(pt)
+                } else {
+                    pts.append(RemoteDesktopTouchPoint(id: slot, normX: cursorNormX, normY: cursorNormY))
+                }
+            }
+            if !pts.isEmpty {
+                controller?.sendTouchInput(action: "cancel", touches: pts)
+            }
+            return
+        }
+        super.touchesCancelled(touches, with: event)
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if shouldUseNativeTouchStream || !activeNativeTouchSlots.isEmpty {
+            return false
+        }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
     }
 
     func syncState(
@@ -5196,17 +5342,20 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap(_:)))
         singleTap.numberOfTouchesRequired = 1
         singleTap.numberOfTapsRequired = 1
+        singleTap.delegate = self
         addGestureRecognizer(singleTap)
 
         let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleTwoFingerTap(_:)))
         twoFingerTap.numberOfTouchesRequired = 2
         twoFingerTap.numberOfTapsRequired = 1
+        twoFingerTap.delegate = self
         addGestureRecognizer(twoFingerTap)
 
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
         longPress.minimumPressDuration = 0.26
         longPress.allowableMovement = 8
         longPress.numberOfTouchesRequired = 1
+        longPress.delegate = self
         addGestureRecognizer(longPress)
     }
 
@@ -5415,7 +5564,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                         let dist = hypot(loc.x - lastSingleTapLocation.x, loc.y - lastSingleTapLocation.y)
                         let isDoubleTapDrag = (now - lastSingleTapTime) <= 0.38 && dist <= 36
                         let contentPoint = viewPointToContentPoint(loc)
-                        if isStageMode && !isDoubleTapDrag {
+                        if isStageMode && !shouldUseNativeTouchStream && !isDoubleTapDrag {
                             // In Stage 1:1 Direct Touch mode, 1-finger swipe scrolls naturally (like native mobile Safari/lists),
                             // while press-and-hold (0.26s) or double-tap-drag performs 1:1 left-button drag.
                             scrollFlingTask?.cancel()

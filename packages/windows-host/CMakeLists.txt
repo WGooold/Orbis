@@ -154,9 +154,23 @@ if(APPLE)
     COMMAND /bin/sh -c "plist=\"$1\"; set_key() { /usr/libexec/PlistBuddy -c \"Set :$1 '$2'\" \"$plist\" 2>/dev/null || /usr/libexec/PlistBuddy -c \"Add :$1 string '$2'\" \"$plist\"; }; set_key NSAppleEventsUsageDescription 'Orbis opens agents in Terminal.'; set_key NSDesktopFolderUsageDescription 'Orbis accesses files in your Desktop folder for workspaces and MCP tools.'; set_key NSDownloadsFolderUsageDescription 'Orbis accesses files in your Downloads folder for workspaces and MCP tools.'; set_key NSDocumentsFolderUsageDescription 'Orbis accesses files in your Documents folder for workspaces and MCP tools.'; set_key NSRemovableVolumesUsageDescription 'Orbis accesses files on external drives for workspaces and MCP tools.'; set_key NSScreenCaptureUsageDescription 'Orbis captures your screen only during an authorized Remote Desktop session or MCP desktop tool request.'" -- "$<TARGET_BUNDLE_CONTENT_DIR:OrbisHost>/Info.plist"
     VERBATIM)
 elseif(WIN32)
-  add_executable(orbis-desktop-helper src/helper/orbis_desktop_helper_win.cpp)
+  add_executable(orbis-desktop-helper
+    src/helper/orbis_desktop_helper_win.cpp
+    src/helper/stage/stage_pinyin_win.cpp
+    src/helper/stage/stage_driver_win.cpp
+    src/helper/stage/stage_display_win.cpp
+    src/helper/stage/stage_input_win.cpp
+    src/helper/stage/stage_observer_win.cpp
+    src/helper/stage/stage_audio_win.cpp
+    src/helper/stage/stage_privacy_cover_win.cpp
+    src/helper/stage/stage_launcher_win.cpp
+    src/helper/stage/stage_menubar_win.cpp
+    src/helper/stage/stage_window_manager_win.cpp
+    src/helper/stage/stage_self_test_win.cpp)
+  target_include_directories(orbis-desktop-helper PRIVATE src/helper)
   target_link_libraries(orbis-desktop-helper PRIVATE
-    d3d11 dxgi mfplat mfuuid mf ole32 oleaut32 uuid gdiplus gdi32 user32 shcore wtsapi32 advapi32 winmm)
+    d3d11 dxgi mfplat mfuuid mf ole32 oleaut32 uuid gdiplus gdi32 user32 shcore wtsapi32 advapi32 winmm
+    crypt32 ncrypt setupapi cfgmgr32 newdev dwmapi shell32 imm32)
 endif()
 set_source_files_properties(src/qml/Main.qml PROPERTIES QT_RESOURCE_ALIAS Main.qml)
 set_source_files_properties(src/qml/Card.qml PROPERTIES QT_RESOURCE_ALIAS Card.qml)
