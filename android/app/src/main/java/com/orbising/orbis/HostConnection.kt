@@ -668,6 +668,10 @@ internal class HostConnection(
 
     private val device: DeviceCredential = initial.credential()
     private var reconnectJob: Job? = null
+    private val appForegroundLock = Any()
+    private var backgroundGraceGeneration = 0L
+    private var backgroundGraceJob: Job? = null
+    @Volatile private var wasAppBackgrounded = false
     /** ADR-0049：接受后 Runtime 一直空闲时没有新事件，到期后自己再核对一次。 */
     private var pendingSendCheckJob: Job? = null
     private var reconnectDelayMs = 500L
@@ -2861,6 +2865,11 @@ internal class HostConnection(
         pairingAwaitingAccept = false
         handshakeStalled = false
         generation += 1
+        synchronized(appForegroundLock) {
+            backgroundGraceGeneration += 1L
+            backgroundGraceJob?.cancel()
+            backgroundGraceJob = null
+        }
         reconnectJob?.cancel()
         relayEventJob?.cancel()
         relayEventJob = null
@@ -4586,19 +4595,78 @@ internal class HostConnection(
     }
 
     internal fun setTransferFeedbackScope(downloads: Boolean, uploadIds: Set<String>) { transferFeedbackScope = TransferFeedbackScope(downloads, uploadIds) }
-    fun setAppForeground(foreground: Boolean) {
-        relay.setForegroundActive(foreground)
+    fun setAppForeground(foreground: Boolean, backgroundGraceMs: Long = 0L) {
+        if (foreground) {
+            val returningFromBackground = synchronized(appForegroundLock) {
+                backgroundGraceGeneration += 1L
+                backgroundGraceJob?.cancel()
+                backgroundGraceJob = null
+                val wasBg = wasAppBackgrounded
+                wasAppBackgrounded = false
+                wasBg
+            }
+            relay.setForegroundActive(true)
+            wakeConnectionOnForeground(probeExistingSocket = returningFromBackground)
+        } else {
+            if (backgroundGraceMs > 0L) {
+                synchronized(appForegroundLock) {
+                    val gen = ++backgroundGraceGeneration
+                    wasAppBackgrounded = true
+                    backgroundGraceJob?.cancel()
+                    backgroundGraceJob = scope.launch {
+                        delay(backgroundGraceMs)
+                        val shouldDeactivate = synchronized(appForegroundLock) {
+                            if (backgroundGraceGeneration == gen && wasAppBackgrounded) {
+                                backgroundGraceJob = null
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        if (shouldDeactivate) {
+                            relay.setForegroundActive(false)
+                        }
+                    }
+                }
+            } else {
+                synchronized(appForegroundLock) {
+                    backgroundGraceGeneration += 1L
+                    wasAppBackgrounded = true
+                    backgroundGraceJob?.cancel()
+                    backgroundGraceJob = null
+                }
+                relay.setForegroundActive(false)
+            }
+        }
     }
-    fun setFeedbackVisible(visible: Boolean, appForeground: Boolean = visible) {
-        relay.setForegroundActive(appForeground)
+    fun setFeedbackVisible(visible: Boolean, appForeground: Boolean = visible, backgroundGraceMs: Long = 0L) {
+        setAppForeground(appForeground, backgroundGraceMs = if (!appForeground) backgroundGraceMs else 0L)
         if (!visible) {
             browserPreview.close()
             if (remoteDesktop.hasActiveOrPendingSession()) {
-                remoteDesktop.stopSession(sendStop = true, preservePreferences = true)
+                if (!appForeground && backgroundGraceMs > 0L) {
+                    remoteDesktop.onScreenBackgrounded(backgroundGraceMs)
+                } else {
+                    remoteDesktop.stopSession(sendStop = true, preservePreferences = true)
+                }
             }
+        } else if (remoteDesktop.isBackgroundSuspended()) {
+            remoteDesktop.onScreenStarted()
         }
         if (mutableState.value.feedback.foreground != visible) {
             updateState { it.copy(feedback = it.feedback.visible(visible)) }
+        }
+    }
+    private fun wakeConnectionOnForeground(probeExistingSocket: Boolean) {
+        reconnectDelayMs = 500L
+        if (!shouldConnect || pairingAwaitingAccept) return
+        val credential = device
+        if (reconnectJob?.isActive == true || (mutableState.value.connection != RelayConnection.ONLINE && !relay.hasActiveAttempt())) {
+            reconnectJob?.cancel()
+            reconnectJob = null
+            connect(credential)
+        } else {
+            relay.wakeOnForeground(probeExistingSocket = probeExistingSocket)
         }
     }
     fun clearFeedbackScope() {
@@ -5786,7 +5854,9 @@ internal class HostConnection(
                 // Transport loss is expected to recover; keep the alert channel for
                 // authentication, protocol, and other actionable failures.
                 updateState { it.markReconnecting() }
-                scheduleReconnect()
+                val immediateForegroundProbeDrop = !wasAppBackgrounded &&
+                    reason?.startsWith("foreground_") == true
+                scheduleReconnect(immediate = immediateForegroundProbeDrop)
             },
             // ★ 必须传：这是 E2E 材料（配对会话 / pskRoot 握手）进入连接的**唯一**入口。
             // 漏传的后果是静默且致命的——连接照常建立、device.authenticate 照常成功、中继照样回
@@ -6917,13 +6987,21 @@ internal class HostConnection(
         return if (message?.any { it in '\u4e00'..'\u9fff' } == true) message else fallback
     }
 
-    private fun scheduleReconnect() {
+    private fun scheduleReconnect(immediate: Boolean = false) {
         if (pairingAwaitingAccept) return
-        if (reconnectJob?.isActive == true) return
+        if (reconnectJob?.isActive == true) {
+            if (!immediate) return
+            reconnectJob?.cancel()
+            reconnectJob = null
+        }
         val credential = device ?: return
         reconnectJob = scope.launch {
-            delay(reconnectDelayMs)
-            reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(30_000)
+            if (immediate) {
+                reconnectDelayMs = 500L
+            } else {
+                delay(reconnectDelayMs)
+                reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(30_000)
+            }
             connect(credential)
         }
     }

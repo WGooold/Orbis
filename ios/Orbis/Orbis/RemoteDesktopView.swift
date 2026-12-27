@@ -430,7 +430,12 @@ private struct RemoteDesktopSessionContent: View {
         }
         .orbisTaskAfterArrival(id: "\(previewMode)|\(store.selectedHostId ?? "")|\(connected)|\(desktopSupported)|\(scenePhase == .active)") {
             guard !previewMode else { return }
-            desktop.setScreenMounted(scenePhase == .active)
+            if scenePhase == .active {
+                desktop.resumeFromBackground()
+                desktop.setScreenMounted(true)
+            } else if !desktop.isBackgroundSuspended {
+                desktop.setScreenMounted(false)
+            }
             guard connected, desktopSupported, scenePhase == .active else { return }
             desktop.readState()
             if desktop.activeSessionId == nil && desktop.endedReason == nil {
@@ -443,11 +448,16 @@ private struct RemoteDesktopSessionContent: View {
             if nextPhase != .active {
                 hudAutoHideTask?.cancel()
             }
-            if nextPhase == .active, !desktop.prefersStageOrientation, isStageForegroundVisible, immersiveRequested, !previewMode, !isPadDevice {
-                requestOrientation(.landscape)
-                DispatchQueue.main.async {
-                    if !desktop.prefersStageOrientation && isStageForegroundVisible && immersiveRequested && !previewMode && !isPadDevice {
-                        requestOrientation(.landscape)
+            if nextPhase == .active {
+                if !previewMode {
+                    desktop.resumeFromBackground()
+                }
+                if !desktop.prefersStageOrientation, isStageForegroundVisible, immersiveRequested, !previewMode, !isPadDevice {
+                    requestOrientation(.landscape)
+                    DispatchQueue.main.async {
+                        if !desktop.prefersStageOrientation && isStageForegroundVisible && immersiveRequested && !previewMode && !isPadDevice {
+                            requestOrientation(.landscape)
+                        }
                     }
                 }
             }
@@ -460,7 +470,9 @@ private struct RemoteDesktopSessionContent: View {
                 quickTextFocused = false
                 composingPreview = ""
                 wheelModeLocked = false
-                desktop.stopSession(sendStop: true, preserveViewOnlyPreference: true)
+                if !previewMode {
+                    desktop.enterBackgroundGrace()
+                }
             }
         }
         .onChange(of: desktop.controlEnabled) { _, next in

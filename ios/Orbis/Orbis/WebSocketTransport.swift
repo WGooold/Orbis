@@ -131,6 +131,7 @@ protocol OrbisTransport: AnyObject {
     @discardableResult func sendFilePreviewControl(_ object: [String: Any]) -> Bool
     @discardableResult func sendBinary(_ data: Data) -> Bool
     func setForegroundActive(_ active: Bool)
+    func wakeOnForeground(probeExistingSocket: Bool)
 }
 
 extension OrbisTransport {
@@ -140,6 +141,7 @@ extension OrbisTransport {
     func sendFilePreviewControl(_ object: [String: Any]) -> Bool { send(object) }
     @discardableResult func sendBinary(_ data: Data) -> Bool { false }
     func setForegroundActive(_ active: Bool) {}
+    func wakeOnForeground(probeExistingSocket: Bool) {}
 }
 
 /// One instance per path/handshake generation. No mutable cipher or reassembly state crosses
@@ -255,6 +257,7 @@ final class RelayTransport: NSObject, OrbisTransport {
     private var p2p: P2PSessionTransport?
     private var p2pRetryTask: Task<Void, Never>?
     private var foregroundActive = true
+    private var immediateReconnectUntilUptime: TimeInterval = 0
     private var sessionP2PNegotiated = false
     private var activePath: String?
     private let inbound = InboundFrameLanes()
@@ -385,6 +388,26 @@ final class RelayTransport: NSObject, OrbisTransport {
             stopP2PTransport(sendCloseNotice: true, reason: "background")
         } else {
             reconcileP2PTransport()
+        }
+    }
+
+    func wakeOnForeground(probeExistingSocket: Bool) {
+        if foregroundActive {
+            reconcileP2PTransport()
+        }
+        lan?.wakeOnForeground(probeExistingSocket: probeExistingSocket)
+        guard reconnect, pairing != nil else { return }
+        if socket == nil {
+            if retirement == nil {
+                reconnectTask?.cancel()
+                reconnectTask = nil
+                openSocket()
+            } else {
+                scheduleReconnect(immediate: true)
+            }
+        } else if probeExistingSocket {
+            immediateReconnectUntilUptime = ProcessInfo.processInfo.systemUptime + 4.5
+            socket?.probeLiveness(timeoutSeconds: 3.5)
         }
     }
 
@@ -675,6 +698,7 @@ final class RelayTransport: NSObject, OrbisTransport {
             }
             switch header.k {
             case "ping":
+                if payload.first == 0x44 { break }
                 guard queueEncrypted(payload, kind: "ping", lane: "ctl") else {
                     throw PairingError.relay(L10n.tr("加密心跳回应未能排队"))
                 }
@@ -922,10 +946,14 @@ final class RelayTransport: NSObject, OrbisTransport {
         scheduleReconnect()
     }
 
-    private func scheduleReconnect() {
+    private func scheduleReconnect(immediate: Bool = false) {
+        let skipDelay = immediate || ProcessInfo.processInfo.systemUptime <= immediateReconnectUntilUptime
+        immediateReconnectUntilUptime = 0
         reconnectTask?.cancel()
         reconnectTask = Task { [weak self] in
-            do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
+            if !skipDelay {
+                do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
+            }
             guard let self else { return }
             await self.retirement?.value
             guard !Task.isCancelled, self.reconnect, self.socket == nil else { return }
@@ -1057,6 +1085,7 @@ final class LANTransport: NSObject, URLSessionWebSocketDelegate {
     private var retry: Task<Void, Never>?
     private var timeout: Task<Void, Never>?
     private var heartbeat: Task<Void, Never>?
+    private var inboundEventSeq: UInt64 = 0
     private var closed = false
     private var endpointIndex = 0
     private var queue: [(String, String?)] = []
@@ -1144,6 +1173,7 @@ final class LANTransport: NSObject, URLSessionWebSocketDelegate {
     nonisolated func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
         Task { @MainActor [weak self] in
             guard let self, self.socket === webSocketTask, let handshake = self.handshake else { return }
+            self.inboundEventSeq &+= 1
             do { try self.sendHandshake(handshake.hs1()); self.read(webSocketTask) }
             catch { self.fail(webSocketTask) }
         }
@@ -1197,6 +1227,7 @@ final class LANTransport: NSObject, URLSessionWebSocketDelegate {
                 let decoder = self.decoder
                 do {
                     guard let message = RelayMessage(try result.get()) else { self.read(task); return }
+                    self.inboundEventSeq &+= 1
                     let decoded = try await decoder.decode(message, hostId: self.hostId, deviceId: self.deviceId,
                         keys: self.channel?.keys, relay: false)
                     guard self.socket === task, self.decoder === decoder else { return }
@@ -1224,6 +1255,7 @@ final class LANTransport: NSObject, URLSessionWebSocketDelegate {
             guard let channel else { throw PairingError.handshake(L10n.tr("局域网握手尚未完成")) }
             switch header.k {
             case "ping":
+                if bytes.first == 0x44 { break }
                 guard queueEncrypted(data: bytes, kind: "ping", lane: "ctl", keys: channel.keys) else {
                     throw PairingError.relay(L10n.tr("加密心跳回应未能排队"))
                 }
@@ -1246,12 +1278,43 @@ final class LANTransport: NSObject, URLSessionWebSocketDelegate {
                 do { try await Task.sleep(nanoseconds: 10_000_000_000) } catch { return }
                 guard let self, let socket = self.socket else { return }
                 socket.sendPing { [weak self, weak socket] error in
-                    Task { @MainActor in if let self, let socket, error != nil { self.fail(socket) } }
+                    Task { @MainActor in
+                        guard let self, let socket, self.socket === socket else { return }
+                        if error != nil { self.fail(socket) }
+                        else { self.inboundEventSeq &+= 1 }
+                    }
                 }
             }
         }
     }
-    private func fail(_ task: URLSessionWebSocketTask) {
+    func wakeOnForeground(probeExistingSocket: Bool) {
+        guard !closed, !urls.isEmpty else { return }
+        if socket == nil {
+            retry?.cancel()
+            retry = nil
+            open()
+        } else if probeExistingSocket, let probedSocket = socket {
+            let seqBefore = inboundEventSeq
+            probedSocket.sendPing { [weak self, weak probedSocket] error in
+                Task { @MainActor in
+                    guard let self, let probedSocket, self.socket === probedSocket, !self.closed else { return }
+                    if error != nil {
+                        self.fail(probedSocket, immediateRetry: true)
+                    } else {
+                        self.inboundEventSeq &+= 1
+                    }
+                }
+            }
+            Task { @MainActor [weak self, weak probedSocket] in
+                do { try await Task.sleep(nanoseconds: 3_500_000_000) } catch { return }
+                guard let self, let probedSocket, self.socket === probedSocket, !self.closed else { return }
+                if self.inboundEventSeq == seqBefore {
+                    self.fail(probedSocket, immediateRetry: true)
+                }
+            }
+        }
+    }
+    private func fail(_ task: URLSessionWebSocketTask, immediateRetry: Bool = false) {
         guard socket === task, !closed else { return }
         let wasReady = isReady
         outboundGeneration = UUID()
@@ -1262,7 +1325,7 @@ final class LANTransport: NSObject, URLSessionWebSocketDelegate {
         task.cancel(with: .goingAway, reason: nil)
         if wasReady { state?(false) }
         endpointIndex = wasReady ? 0 : (endpointIndex + 1) % urls.count
-        let delay: UInt64 = endpointIndex == 0 ? 5_000_000_000 : 0
+        let delay: UInt64 = immediateRetry ? 0 : (endpointIndex == 0 ? 5_000_000_000 : 0)
         retry?.cancel()
         retry = Task { [weak self] in
             do { if delay > 0 { try await Task.sleep(nanoseconds: delay) } } catch { return }

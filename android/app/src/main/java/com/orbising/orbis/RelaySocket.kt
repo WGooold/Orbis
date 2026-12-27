@@ -11,6 +11,7 @@ import okio.ByteString
 /** A single pre-auth WebSocket attempt. */
 internal interface RelaySocketConnection {
     val supportsHistoryStreams: Boolean get() = false
+    val isRealNetworkSocket: Boolean get() = false
     fun start()
     fun queueSize(): Long
     fun send(text: String): Boolean
@@ -35,6 +36,7 @@ internal class RelaySocket(
     private val listener: RelaySocketListener,
     private val wsFactory: (Request, WebSocketListener) -> WebSocket = http::newWebSocket,
 ) : RelaySocketConnection {
+    override val isRealNetworkSocket: Boolean get() = true
     private enum class State { NEW, CONNECTING, OPEN, CLOSED }
     private val lock = Any()
     private var state = State.NEW

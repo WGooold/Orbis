@@ -1866,4 +1866,103 @@ struct RemoteDesktopTests {
         )
         #expect(nanScale == .zero)
     }
+
+    @Test("background grace preserves Remote Desktop and P2P across short switches and inactive transitions")
+    func backgroundGracePreservesSessionOnShortSwitchAndExpiresCleanly() async throws {
+        final class TrackingTransport: OrbisTransport {
+            var sent: [[String: Any]] = []
+            var foregroundStates: [Bool] = []
+            var wakeProbes: [Bool] = []
+            var state: ((ConnectionState, String?) -> Void)?
+            var receiveHandler: (([String: Any], String?) -> Void)?
+            var deviceId = "test-device"
+            func pair(qr: PairingQR, deviceName: String, identity: DeviceIdentity, completion: @escaping (Result<HostPairing, Error>) -> Void) {
+                completion(.failure(PairingError.invalidQR))
+            }
+            func connect(pairing: HostPairing, identity: DeviceIdentity, receive: @escaping ([String: Any], String?) -> Void, state: @escaping (ConnectionState, String?) -> Void) {
+                self.receiveHandler = receive
+                self.deviceId = pairing.relay.deviceId
+                self.state = state
+                state(.secured, nil)
+                receive([
+                    "type": "device.ready",
+                    "protocolVersion": orbisProtocolVersion,
+                    "deviceId": pairing.relay.deviceId,
+                    "modelEpoch": "epoch-bg-1",
+                    "runtimes": [],
+                    "hostFeatures": ["device.features", "host.desktop.v1", "host.desktop.stage.v1"],
+                    "deviceFeatures": ["host.desktop.v1", "host.desktop.stage.v1"],
+                    "dshDesktop": NSNull(),
+                ], "ctl")
+            }
+            func disconnect() {}
+            func send(_ object: [String: Any]) -> Bool {
+                sent.append(object)
+                if (object["type"] as? String) == "device.features",
+                   let features = object["features"] as? [String] {
+                    receiveHandler?([
+                        "type": "device.ready",
+                        "protocolVersion": orbisProtocolVersion,
+                        "deviceId": deviceId,
+                        "modelEpoch": "epoch-bg-1",
+                        "runtimes": [],
+                        "hostFeatures": ["device.features", "host.desktop.v1", "host.desktop.stage.v1"],
+                        "deviceFeatures": features,
+                        "dshDesktop": NSNull(),
+                    ], "ctl")
+                }
+                return true
+            }
+            func setForegroundActive(_ active: Bool) {
+                foregroundStates.append(active)
+            }
+            func wakeOnForeground(probeExistingSocket: Bool) {
+                wakeProbes.append(probeExistingSocket)
+            }
+        }
+
+        let transport = TrackingTransport()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("orbis-bg-grace-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = OrbisStore(
+            secure: Storage(),
+            transport: transport,
+            autoConnect: true,
+            preferences: nil,
+            transferRoot: folder
+        )
+        for _ in 0..<40 where !store.supportsRemoteDesktop {
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        #expect(store.remoteDesktop.startSession())
+        let initialSid = store.remoteDesktop.activeSessionId
+        #expect(initialSid != nil)
+
+        // Control Center / `.inactive` must NOT drop transport foreground or stop Remote Desktop.
+        store.setFeedbackForeground(false)
+        #expect(!transport.foregroundStates.contains(false))
+        #expect(store.remoteDesktop.activeSessionId == initialSid)
+
+        // Short `.background -> .inactive -> .active` (< graceSeconds) keeps session & P2P alive and probes socket on return.
+        store.enterBackgroundGrace(graceSeconds: 5.0)
+        #expect(store.remoteDesktop.isBackgroundSuspended)
+        #expect(!transport.foregroundStates.contains(false))
+        #expect(!transport.sent.contains { ($0["type"] as? String) == "host.desktop.stop" })
+
+        store.activateForeground()
+        #expect(!store.remoteDesktop.isBackgroundSuspended)
+        #expect(store.remoteDesktop.activeSessionId == initialSid)
+        #expect(transport.wakeProbes == [true])
+        #expect(!transport.sent.contains { ($0["type"] as? String) == "host.desktop.stop" })
+
+        // Expired background grace cleanly stops Remote Desktop and puts P2P to sleep.
+        store.enterBackgroundGrace(graceSeconds: 1.0)
+        for _ in 0..<60 where store.remoteDesktop.activeSessionId != nil {
+            try await Task.sleep(nanoseconds: 30_000_000)
+        }
+        #expect(store.remoteDesktop.activeSessionId == nil)
+        #expect(transport.foregroundStates.contains(false))
+        #expect(transport.sent.contains { ($0["type"] as? String) == "host.desktop.stop" })
+        store.activateForeground()
+    }
 }

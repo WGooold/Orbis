@@ -1104,7 +1104,9 @@ internal class SessionP2pTransport(
                                     }
                                     "bin" -> binActions.add(bytes)
                                     "ping" -> {
-                                        sendEnvelopeLocked(crypto.seal("ping", hostId, deviceId, hostId, bytes, "ctl"))
+                                        if (bytes.isEmpty() || bytes[0] != FOREGROUND_PROBE_TAG_DEVICE) {
+                                            sendEnvelopeLocked(crypto.seal("ping", hostId, deviceId, hostId, bytes, "ctl"))
+                                        }
                                     }
                                 }
                             }

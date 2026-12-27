@@ -5,10 +5,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
@@ -47,6 +50,8 @@ internal class LanTransport(
 ) {
     private val urls = endpoints.mapNotNull { it.url() }.distinct()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val retryWake = Channel<Unit>(Channel.CONFLATED)
+    private val probeCounter = AtomicLong(0L)
     private val lock = Any()
     private var attempt: Attempt? = null
     private var closed = false
@@ -90,6 +95,7 @@ internal class LanTransport(
                         val ready = withTimeoutOrNull(4_000) { next.ready.await() } == true
                         if (ready) {
                             connected = true
+                            retryWake.tryReceive()
                             next.down.await()
                             break
                         }
@@ -101,7 +107,52 @@ internal class LanTransport(
                     }
                     if (connected) break // Prefer the first reachable address after a disconnect.
                 }
-                delay(5_000)
+                withTimeoutOrNull(5_000) { retryWake.receive() }
+            }
+        }
+    }
+
+    fun wakeOnForeground(probeExistingSocket: Boolean) {
+        val current = synchronized(lock) {
+            if (closed) return
+            val active = attempt
+            if (active == null || active.down.isCompleted) {
+                retryWake.trySend(Unit)
+                return
+            }
+            if (!probeExistingSocket || active.channel == null) return
+            active
+        }
+        val seqBefore = current.inboundFrameSeq.get()
+        val payload = ByteBuffer.allocate(9)
+            .put(FOREGROUND_PROBE_TAG_DEVICE)
+            .putLong(probeCounter.incrementAndGet())
+            .array()
+        if (!current.sealAndSend("ping", payload, "ctl")) {
+            var shouldWake = false
+            val notifyDown = synchronized(lock) {
+                if (!closed) {
+                    shouldWake = true
+                    if (attempt === current) current.failLocked("foreground_write_failed") else false
+                } else {
+                    false
+                }
+            }
+            if (notifyDown) onDown()
+            if (shouldWake) retryWake.trySend(Unit)
+            return
+        }
+        scope.launch {
+            delay(FOREGROUND_SOCKET_PROBE_TIMEOUT_MS)
+            var notifyDown = false
+            synchronized(lock) {
+                if (!closed && attempt === current && current.inboundFrameSeq.get() == seqBefore) {
+                    notifyDown = current.failLocked("foreground_liveness_timeout")
+                }
+            }
+            if (notifyDown) {
+                onDown()
+                retryWake.trySend(Unit)
             }
         }
     }
@@ -160,12 +211,14 @@ internal class LanTransport(
             oldSocket = old?.socket
         }
         oldSocket?.cancel()
+        retryWake.close()
         scope.cancel()
     }
 
     private inner class Attempt(@Volatile var protocolVersion: Int) : WebSocketListener() {
         val rxLock = Any()
         val txLock = Any()
+        val inboundFrameSeq = AtomicLong(0L)
         var failureReason: String? = null
         @Volatile var socket: WebSocket? = null
         @Volatile var channel: E2eChannel? = null
@@ -195,6 +248,7 @@ internal class LanTransport(
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            inboundFrameSeq.incrementAndGet()
             var becameReady = false
             var plainAction: Pair<String, String?>? = null
             var binAction: ByteArray? = null
@@ -262,6 +316,9 @@ internal class LanTransport(
                                 }
                                 "bin" -> binAction = bytes
                                 "ping" -> {
+                                    if (bytes.isNotEmpty() && bytes[0] == FOREGROUND_PROBE_TAG_DEVICE) {
+                                        return@runCatching
+                                    }
                                     val pongOk = synchronized(txLock) {
                                         val activePv = synchronized(lock) {
                                             if (!current()) -1 else protocolVersion

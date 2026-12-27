@@ -426,7 +426,7 @@ internal fun RemoteApp(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_START) model.setFeedbackVisible(true)
             if (event == Lifecycle.Event.ON_STOP && lifecycleHostActivity?.isChangingConfigurations != true) {
-                model.setFeedbackVisible(false)
+                model.setFeedbackVisible(false, backgroundGraceMs = BACKGROUND_CONNECTION_GRACE_MS)
             }
         }
         modelLifecycle.lifecycle.addObserver(observer)

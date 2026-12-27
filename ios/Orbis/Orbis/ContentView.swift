@@ -593,9 +593,12 @@ private struct NavigationRoot: View, Equatable {
         .onChange(of: scenePhase) { old, new in
             // OI-08: the Share Extension can only offer Sessions Orbis saw as it left the foreground.
             if old == .active && new != .active { externalImports.saveTargets(store.hosts.flatMap { $0.connection.externalImportChoices() }) }
-            if new == .background { LiveActivityCoordinator.shared.cancelQueuedOpen() }
+            if new == .background {
+                LiveActivityCoordinator.shared.cancelQueuedOpen()
+                store.enterBackgroundGrace()
+            }
             if new != .active { store.toolContent.close() }
-            if old == .background && new == .active { store.resumeForeground() }
+            if new == .active { store.activateForeground() }
         }
     }
 

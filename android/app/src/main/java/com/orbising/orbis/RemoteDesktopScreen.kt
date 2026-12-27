@@ -1975,7 +1975,7 @@ internal fun RemoteDesktopScreen(
                         wheelModeLocked = false
                         voiceController.cancel()
                         activeController?.setVoiceCaptureDucking(false)
-                        activeController?.onScreenStopped()
+                        activeController?.onScreenBackgrounded(BACKGROUND_CONNECTION_GRACE_MS)
                     }
                 }
                 else -> Unit

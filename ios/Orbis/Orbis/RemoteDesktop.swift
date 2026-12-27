@@ -4493,6 +4493,8 @@ final class RemoteDesktopVideoDecoder {
     private var activePPS: Data?
     private var formatDescription: CMVideoFormatDescription?
     private var decompressionSession: VTDecompressionSession?
+    private var backgroundSuspended = false
+    private var pendingBackgroundKeyframe: (sessionId: String, frame: RemoteDesktopMediaFrame)?
 
     var isAwaitingKeyframe: Bool {
         stateLock.lock()
@@ -4590,6 +4592,37 @@ final class RemoteDesktopVideoDecoder {
         }
     }
 
+    func setBackgroundSuspended(_ suspended: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.backgroundSuspended = suspended
+            if suspended {
+                if let session = self.decompressionSession {
+                    VTDecompressionSessionInvalidate(session)
+                    self.decompressionSession = nil
+                }
+                self.awaitingKeyframe = true
+                self.lastDecodedSeq = nil
+                return
+            }
+            guard let sid = self.currentSessionId else { return }
+            if let cached = self.pendingBackgroundKeyframe, cached.sessionId == sid {
+                self.pendingBackgroundKeyframe = nil
+                let latestSeen = self.lastProcessedSeq
+                self.lastProcessedSeq = cached.frame.seq > 0 ? cached.frame.seq - 1 : nil
+                self.decodeOnQueue(cached.frame, sessionId: sid)
+                if let latestSeen, latestSeen > cached.frame.seq {
+                    self.lastProcessedSeq = max(self.lastProcessedSeq ?? 0, latestSeen)
+                    self.awaitingKeyframe = true
+                    self.onFrameAck?(sid, Int(latestSeen), 0, true)
+                }
+            } else if let latestSeen = self.lastProcessedSeq {
+                self.awaitingKeyframe = true
+                self.onFrameAck?(sid, Int(latestSeen), 0, true)
+            }
+        }
+    }
+
     func enqueue(_ frame: RemoteDesktopMediaFrame, sessionId: String) {
         queue.async { [weak self] in
             self?.decodeOnQueue(frame, sessionId: sessionId)
@@ -4604,6 +4637,7 @@ final class RemoteDesktopVideoDecoder {
         activeSPS = nil
         activePPS = nil
         formatDescription = nil
+        pendingBackgroundKeyframe = nil
         if let session = decompressionSession {
             VTDecompressionSessionInvalidate(session)
             decompressionSession = nil
@@ -4617,6 +4651,21 @@ final class RemoteDesktopVideoDecoder {
 
         // Ignore duplicate deliveries (e.g., race between UDP P2P and E2EE fallback).
         if let lastSeq = lastProcessedSeq, frame.seq <= lastSeq, (lastSeq - frame.seq) < 32_768 {
+            return
+        }
+
+        if backgroundSuspended {
+            lastProcessedSeq = frame.seq
+            awaitingKeyframe = true
+            if frame.codec == .h264 {
+                let au = Self.extractH264AccessUnit(frame.data)
+                if let sps = au.sps { activeSPS = sps }
+                if let pps = au.pps { activePPS = pps }
+                if (frame.keyframe || au.hasIDR), activeSPS != nil, activePPS != nil {
+                    pendingBackgroundKeyframe = (sessionId, frame)
+                }
+            }
+            onFrameAck?(sessionId, Int(frame.seq), 0, false)
             return
         }
 
@@ -6021,6 +6070,9 @@ final class RemoteDesktopController: ObservableObject {
         !userRequestedViewOnly && (stateSnapshot?.policy.allowInput != false)
     }
 
+    private(set) var isBackgroundSuspended = false
+    private var backgroundStopTask: Task<Void, Never>?
+
     func setScreenMounted(_ mounted: Bool) {
         screenMounted = mounted
         if mounted {
@@ -6030,6 +6082,64 @@ final class RemoteDesktopController: ObservableObject {
             featureRetryTask?.cancel()
             featureRetryTask = nil
         }
+    }
+
+    var hasActiveOrPendingSession: Bool {
+        activeSessionId != nil || isStarting || pendingStartAfterNegotiation
+    }
+
+    func enterBackgroundGrace(graceSeconds: Double = 28.0) {
+        guard hasActiveOrPendingSession else {
+            setScreenMounted(false)
+            return
+        }
+        if dragLocked, controlEnabled, let sessionId = activeSessionId {
+            let upEv: RemoteDesktopInputEvent = .mouse(
+                action: "up",
+                button: "left",
+                displayId: activeDisplay?.id,
+                normX: localCursorNormX,
+                normY: localCursorNormY
+            )
+            _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: [upEv]))
+        }
+        dragLocked = false
+        stickyModifiers.clear()
+        if micEnabled {
+            setMicEnabled(false)
+        }
+        audioPlayer.setEnabled(false)
+        isBackgroundSuspended = true
+        decoder.setBackgroundSuspended(true)
+        backgroundStopTask?.cancel()
+        backgroundStopTask = Task { @MainActor [weak self] in
+            let ns = UInt64(max(1.0, graceSeconds) * 1_000_000_000)
+            do { try await Task.sleep(nanoseconds: ns) } catch { return }
+            self?.flushBackgroundStop()
+        }
+    }
+
+    func flushBackgroundStop() {
+        backgroundStopTask?.cancel()
+        backgroundStopTask = nil
+        let shouldStop = isBackgroundSuspended || activeSessionId != nil || isStarting
+        if isBackgroundSuspended {
+            isBackgroundSuspended = false
+            decoder.setBackgroundSuspended(false)
+        }
+        setScreenMounted(false)
+        if shouldStop {
+            stopSession(sendStop: true, preserveViewOnlyPreference: true)
+        }
+    }
+
+    func resumeFromBackground() {
+        backgroundStopTask?.cancel()
+        backgroundStopTask = nil
+        guard isBackgroundSuspended else { return }
+        isBackgroundSuspended = false
+        decoder.setBackgroundSuspended(false)
+        audioPlayer.setEnabled(audioEnabled)
     }
 
     func handleConnectionNegotiated() {
@@ -6191,6 +6301,12 @@ final class RemoteDesktopController: ObservableObject {
     }
 
     func stopSession(sendStop: Bool = true, preserveViewOnlyPreference: Bool = true) {
+        backgroundStopTask?.cancel()
+        backgroundStopTask = nil
+        if isBackgroundSuspended {
+            isBackgroundSuspended = false
+            decoder.setBackgroundSuspended(false)
+        }
         if dragLocked, controlEnabled, let sessionId = activeSessionId, sendStop {
             let upEv: RemoteDesktopInputEvent = .mouse(
                 action: "up",
@@ -7589,7 +7705,7 @@ final class RemoteDesktopController: ObservableObject {
         }
         if snapshot.activeSessionId == activeSessionId, let hostAudio = snapshot.audioEnabled, audioEnabled != hostAudio {
             audioEnabled = hostAudio
-            audioPlayer.setEnabled(hostAudio)
+            audioPlayer.setEnabled(!isBackgroundSuspended && hostAudio)
         }
 
         let nextControl = !userRequestedViewOnly && snapshot.policy.allowInput

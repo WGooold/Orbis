@@ -2064,6 +2064,52 @@ class RemoteDesktopTest {
         }
     }
 
+    @Test
+    fun backgroundGracePeriodKeepsRemoteDesktopSessionAliveOnShortSwitchAndStopsAfterExpiry() = kotlinx.coroutines.runBlocking {
+        val sent = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-bg-grace",
+            sendControl = { msg -> sent.add(msg); true },
+            isReady = { true },
+            ioDispatcher = Dispatchers.Default,
+            callbackDispatcher = Dispatchers.Default,
+        )
+        try {
+            controller.onScreenStarted()
+            val firstSid = controller.uiState.value.sessionId
+            assertNotNull(firstSid)
+            val deadlineStart = System.nanoTime() + 2_000_000_000L
+            while (sent.none { it["type"]?.jsonPrimitive?.content == "host.desktop.start" } && System.nanoTime() < deadlineStart) {
+                kotlinx.coroutines.delay(20L)
+            }
+            assertEquals(1, sent.count { it["type"]?.jsonPrimitive?.content == "host.desktop.start" })
+
+            // Short background switch (< graceMs): session stays alive with zero stop/restart.
+            controller.onScreenBackgrounded(graceMs = 5_000L)
+            assertTrue(controller.isBackgroundSuspended())
+            kotlinx.coroutines.delay(60L)
+            assertEquals(0, sent.count { it["type"]?.jsonPrimitive?.content == "host.desktop.stop" })
+            controller.onScreenStarted()
+            assertEquals(false, controller.isBackgroundSuspended())
+            assertEquals(firstSid, controller.uiState.value.sessionId)
+            assertEquals(1, sent.count { it["type"]?.jsonPrimitive?.content == "host.desktop.start" })
+
+            // Longer background switch (> graceMs): gracefully stops the session after grace expires.
+            controller.onScreenBackgrounded(graceMs = 80L)
+            val deadlineStop = System.nanoTime() + 2_000_000_000L
+            while (controller.uiState.value.sessionId != null && System.nanoTime() < deadlineStop) {
+                kotlinx.coroutines.delay(20L)
+            }
+            assertNull(controller.uiState.value.sessionId)
+            assertEquals(1, sent.count { it["type"]?.jsonPrimitive?.content == "host.desktop.stop" })
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
     private fun assertThrowsIllegalArg(block: () -> Unit) {
         var threw = false
         try {

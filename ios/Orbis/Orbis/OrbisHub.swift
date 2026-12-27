@@ -154,7 +154,7 @@ final class OrbisStore: ObservableObject {
             self.chatScreens.refresh()
         }
         connections[pairing.hostId] = connection
-        connection.setFeedbackForeground(feedbackForeground && pairing.hostId == selectedHostId, appForeground: feedbackForeground)
+        connection.setFeedbackForeground(feedbackForeground && pairing.hostId == selectedHostId, appForeground: transportForeground)
         observations[pairing.hostId] = connection.objectWillChange.sink { [weak self] _ in self?.publishChanges(hostId: pairing.hostId) }
         if connect { started.insert(pairing.hostId); connection.connect(hostId: pairing.hostId) }
     }
@@ -235,7 +235,7 @@ final class OrbisStore: ObservableObject {
             activeConnection.cancelQueuedAgentDial()
             activeConnection.transfers.browserPreview.close()
             activeConnection.toolContent.close(); activeConnection.turnFileChanges.closeViewer()
-            activeConnection.clearFeedbackScope(preservingConnectionConditions: true); activeConnection.setFeedbackForeground(false, appForeground: feedbackForeground)
+            activeConnection.clearFeedbackScope(preservingConnectionConditions: true); activeConnection.setFeedbackForeground(false, appForeground: transportForeground)
             connections[hostId]?.clearFeedbackScope(preservingConnectionConditions: true)
         }
         selectedHostId = hostId; pairingError = nil
@@ -347,10 +347,87 @@ final class OrbisStore: ObservableObject {
     func dismissFeedbackBanner() { activeConnection.dismissFeedbackBanner() }
     func dismissFeedbackToast() { activeConnection.dismissFeedbackToast() }
     private var feedbackForeground = true
+    private var transportForeground = true
+    private var wasAppBackgrounded = false
+    private var backgroundGraceTask: Task<Void, Never>?
+    #if canImport(UIKit)
+    private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
+    #endif
     func setFeedbackForeground(_ active: Bool) {
         feedbackForeground = active
-        for (id, connection) in connections { connection.setFeedbackForeground(active && id == selectedHostId, appForeground: active) }
-        emptyConnection.setFeedbackForeground(active && selectedHostId == nil, appForeground: active)
+        for (id, connection) in connections { connection.setFeedbackForeground(active && id == selectedHostId, appForeground: transportForeground) }
+        emptyConnection.setFeedbackForeground(active && selectedHostId == nil, appForeground: transportForeground)
+    }
+    func enterBackgroundGrace(graceSeconds: Double = 28.0) {
+        wasAppBackgrounded = true
+        for connection in connections.values where connection.remoteDesktop.hasActiveOrPendingSession {
+            connection.remoteDesktop.enterBackgroundGrace(graceSeconds: graceSeconds)
+        }
+        beginSystemBackgroundLease()
+        backgroundGraceTask?.cancel()
+        backgroundGraceTask = Task { @MainActor [weak self] in
+            let ns = UInt64(max(1.0, graceSeconds) * 1_000_000_000)
+            do { try await Task.sleep(nanoseconds: ns) } catch { return }
+            self?.expireBackgroundGrace()
+        }
+    }
+    func activateForeground() {
+        backgroundGraceTask?.cancel()
+        backgroundGraceTask = nil
+        endSystemBackgroundLease()
+        let returningFromBackground = wasAppBackgrounded
+        wasAppBackgrounded = false
+        transportForeground = true
+        for (id, connection) in connections {
+            connection.setTransportForeground(true)
+            connection.remoteDesktop.resumeFromBackground()
+            if returningFromBackground, started.contains(id), id != selectedHostId {
+                connection.wakeTransportOnForeground(probeExistingSocket: true)
+            }
+        }
+        emptyConnection.setTransportForeground(true)
+        if returningFromBackground {
+            resumeForeground()
+        }
+    }
+    private func expireBackgroundGrace() {
+        backgroundGraceTask?.cancel()
+        backgroundGraceTask = nil
+        if wasAppBackgrounded {
+            transportForeground = false
+            for connection in connections.values {
+                connection.remoteDesktop.flushBackgroundStop()
+                connection.setTransportForeground(false)
+            }
+            emptyConnection.setTransportForeground(false)
+        }
+        endSystemBackgroundLease()
+    }
+    private func beginSystemBackgroundLease() {
+        #if canImport(UIKit)
+        endSystemBackgroundLease()
+        backgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: "OrbisConnectionKeepAlive") { [weak self] in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.expireBackgroundGrace()
+                }
+            } else {
+                DispatchQueue.main.sync {
+                    MainActor.assumeIsolated {
+                        self?.expireBackgroundGrace()
+                    }
+                }
+            }
+        }
+        #endif
+    }
+    private func endSystemBackgroundLease() {
+        #if canImport(UIKit)
+        guard backgroundTaskId != .invalid else { return }
+        let id = backgroundTaskId
+        backgroundTaskId = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+        #endif
     }
     var isSyncing: Bool { activeConnection.isSyncing }
     var activatingSessionId: String? { activeConnection.activatingSessionId }

@@ -489,8 +489,16 @@ final class HostConnection: ObservableObject {
     func dismissFeedbackToast() { toastTimeout?.cancel(); toastTimeout = nil; feedback.dismissToast() }
     func setFeedbackForeground(_ active: Bool, appForeground: Bool? = nil) {
         feedback.setForeground(active)
-        transport.setForegroundActive(appForeground ?? active)
+        if let appForeground {
+            transport.setForegroundActive(appForeground)
+        }
         if !active { transfers.browserPreview.close(); toastTimeout?.cancel(); toastTimeout = nil }
+    }
+    func setTransportForeground(_ active: Bool) {
+        transport.setForegroundActive(active)
+    }
+    func wakeTransportOnForeground(probeExistingSocket: Bool) {
+        transport.wakeOnForeground(probeExistingSocket: probeExistingSocket)
     }
     func clearFeedbackScope(preservingConnectionConditions: Bool = false) {
         toastTimeout?.cancel(); toastTimeout = nil
@@ -2569,7 +2577,14 @@ final class HostConnection: ObservableObject {
     }
 
     func resumeForeground() {
-        guard connection == .secured else { reconnectSelectedHost(); return }
+        transport.setForegroundActive(true)
+        transport.wakeOnForeground(probeExistingSocket: true)
+        guard connection == .secured else {
+            if connection == .offline || connection == .error {
+                reconnectSelectedHost()
+            }
+            return
+        }
         hostState.reconcile()
         for runtime in runtimes { agentState.subscribe(runtime: runtime) }
         if let selectedRuntime {

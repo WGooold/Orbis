@@ -3397,7 +3397,45 @@ internal class RemoteDesktopDecoder(
     private var lastProcessedSeq = -1L
     private var lastDecodedH264Seq = -1L
     private var hadJpegBitmap = false
+    private var backgroundSuspended = false
     private val bufferInfo = MediaCodec.BufferInfo()
+
+    private fun resumeOnValidSurfaceInternal(sid: String) {
+        val cachedKf = pendingSurfaceKeyframe
+        pendingSurfaceKeyframe = null
+        if (cachedKf != null) {
+            val latestSeenSeq = lastProcessedSeq
+            lastProcessedSeq = cachedKf.seq - 1L
+            decodeInternal(sid, cachedKf)
+            if (latestSeenSeq > cachedKf.seq) {
+                lastProcessedSeq = maxOf(lastProcessedSeq, latestSeenSeq)
+                waitingForKeyframe = true
+                onFrameAck(sid, lastProcessedSeq, 0.0, true, false)
+            }
+        } else if (lastProcessedSeq >= 0L) {
+            waitingForKeyframe = true
+            onFrameAck(sid, lastProcessedSeq, 0.0, true, false)
+        }
+    }
+
+    fun setBackgroundSuspended(suspended: Boolean) {
+        if (closed.get()) return
+        executor.execute {
+            if (backgroundSuspended == suspended) return@execute
+            backgroundSuspended = suspended
+            if (suspended) {
+                releaseCodecInternal()
+                waitingForKeyframe = true
+                lastDecodedH264Seq = -1L
+                return@execute
+            }
+            val sid = activeSessionId
+            val curSurface = surface
+            if (sid != null && curSurface != null && curSurface.isValid) {
+                resumeOnValidSurfaceInternal(sid)
+            }
+        }
+    }
 
     fun resetForSession(sessionId: String?, clearSurface: Boolean = false) {
         if (closed.get()) return
@@ -3433,23 +3471,8 @@ internal class RemoteDesktopDecoder(
             waitingForKeyframe = true
             lastDecodedH264Seq = -1L
             val sid = activeSessionId
-            if (nextSurface != null && nextSurface.isValid && sid != null) {
-                val cachedKf = pendingSurfaceKeyframe
-                pendingSurfaceKeyframe = null
-                if (cachedKf != null) {
-                    val latestSeenSeq = lastProcessedSeq
-                    lastProcessedSeq = cachedKf.seq - 1L
-                    decodeInternal(sid, cachedKf)
-                    if (latestSeenSeq > cachedKf.seq) {
-                        // A delta P-frame arrived while TextureView was finishing layout:
-                        // we already painted cachedKf in 0ms above; now request a fresh IDR to resume live motion cleanly.
-                        lastProcessedSeq = maxOf(lastProcessedSeq, latestSeenSeq)
-                        waitingForKeyframe = true
-                        onFrameAck(sid, lastProcessedSeq, 0.0, true, false)
-                    }
-                } else if (lastProcessedSeq >= 0L) {
-                    onFrameAck(sid, lastProcessedSeq, 0.0, true, false)
-                }
+            if (!backgroundSuspended && nextSurface != null && nextSurface.isValid && sid != null) {
+                resumeOnValidSurfaceInternal(sid)
             }
         }
     }
@@ -3465,21 +3488,8 @@ internal class RemoteDesktopDecoder(
             waitingForKeyframe = true
             lastDecodedH264Seq = -1L
             val sid = activeSessionId
-            if (sid != null) {
-                val cachedKf = pendingSurfaceKeyframe
-                pendingSurfaceKeyframe = null
-                if (cachedKf != null) {
-                    val latestSeenSeq = lastProcessedSeq
-                    lastProcessedSeq = cachedKf.seq - 1L
-                    decodeInternal(sid, cachedKf)
-                    if (latestSeenSeq > cachedKf.seq) {
-                        lastProcessedSeq = maxOf(lastProcessedSeq, latestSeenSeq)
-                        waitingForKeyframe = true
-                        onFrameAck(sid, lastProcessedSeq, 0.0, true, false)
-                    }
-                } else if (lastProcessedSeq >= 0L) {
-                    onFrameAck(sid, lastProcessedSeq, 0.0, true, false)
-                }
+            if (!backgroundSuspended && sid != null) {
+                resumeOnValidSurfaceInternal(sid)
             }
         }
     }
@@ -3531,6 +3541,21 @@ internal class RemoteDesktopDecoder(
         }
         val prevSeq = lastProcessedSeq
         lastProcessedSeq = frame.seq
+
+        if (backgroundSuspended) {
+            if (frame.codec == "h264") {
+                extractAvcCodecConfig(frame.data)?.let { (sps, pps) ->
+                    cachedSps = sps
+                    cachedPps = pps
+                }
+                if (frame.keyframe && cachedSps != null && cachedPps != null) {
+                    pendingSurfaceKeyframe = frame
+                }
+            }
+            waitingForKeyframe = true
+            onFrameAck(sessionId, frame.seq, 0.0, false, false)
+            return
+        }
 
         if (frame.codec == "jpeg") {
             val t0 = SystemClock.elapsedRealtimeNanos()
@@ -5991,9 +6016,28 @@ internal class RemoteDesktopController(
         decoder.detachSurface(leavingSurface)
     }
 
+    private val backgroundLifecycleLock = Any()
+    private var backgroundStopGeneration = 0L
+    private var backgroundStopJob: Job? = null
+    @Volatile private var backgroundSuspended = false
+
+    fun isBackgroundSuspended(): Boolean = backgroundSuspended
+
     fun onScreenStarted() {
+        val wasSuspended = synchronized(backgroundLifecycleLock) {
+            backgroundStopGeneration += 1L
+            backgroundStopJob?.cancel()
+            backgroundStopJob = null
+            val prev = backgroundSuspended
+            backgroundSuspended = false
+            prev
+        }
         screenOpen = true
         featureRetryCount = 0
+        if (wasSuspended) {
+            decoder.setBackgroundSuspended(false)
+            audioPlayer.setEnabled(mutableUi.value.audioEnabled)
+        }
         val current = mutableUi.value
         if (current.sessionId != null && (current.connecting || current.streaming)) return
         if (isReady()) {
@@ -6001,7 +6045,53 @@ internal class RemoteDesktopController(
         }
     }
 
+    fun onScreenBackgrounded(graceMs: Long = BACKGROUND_CONNECTION_GRACE_MS) {
+        if (graceMs <= 0L) {
+            onScreenStopped()
+            return
+        }
+        if (!hasActiveOrPendingSession()) {
+            screenOpen = false
+            return
+        }
+        if (mutableUi.value.dragLocked) {
+            setDragLocked(false)
+        }
+        if (mutableUi.value.micEnabled) {
+            setMicEnabled(false)
+        }
+        audioPlayer.setEnabled(false)
+        decoder.setBackgroundSuspended(true)
+        synchronized(backgroundLifecycleLock) {
+            val gen = ++backgroundStopGeneration
+            backgroundSuspended = true
+            backgroundStopJob?.cancel()
+            backgroundStopJob = ioScope.launch {
+                delay(graceMs)
+                val shouldStop = synchronized(backgroundLifecycleLock) {
+                    if (backgroundStopGeneration == gen && backgroundSuspended) {
+                        backgroundStopJob = null
+                        backgroundSuspended = false
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldStop) {
+                    onScreenStopped()
+                }
+            }
+        }
+    }
+
     fun onScreenStopped() {
+        synchronized(backgroundLifecycleLock) {
+            backgroundStopGeneration += 1L
+            backgroundStopJob?.cancel()
+            backgroundStopJob = null
+            backgroundSuspended = false
+        }
+        decoder.setBackgroundSuspended(false)
         screenOpen = false
         needsFreshSurfaceOnNextStart = true
         stopSession(sendStop = true, preservePreferences = true, clearDecoderSurface = true)
@@ -6328,6 +6418,17 @@ internal class RemoteDesktopController(
         preservePreferences: Boolean = false,
         clearDecoderSurface: Boolean = false,
     ) {
+        val wasSuspended = synchronized(backgroundLifecycleLock) {
+            backgroundStopGeneration += 1L
+            backgroundStopJob?.cancel()
+            backgroundStopJob = null
+            val prev = backgroundSuspended
+            backgroundSuspended = false
+            prev
+        }
+        if (wasSuspended) {
+            decoder.setBackgroundSuspended(false)
+        }
         if (mutableUi.value.dragLocked) {
             setDragLocked(false)
         }
@@ -7753,7 +7854,7 @@ internal class RemoteDesktopController(
                     } else {
                         current.audioEnabled
                     }
-                    audioPlayer.setEnabled(nextAudio)
+                    audioPlayer.setEnabled(!backgroundSuspended && nextAudio)
                     val micLockedByPending = pendingMicReqId != null && nowWallMs < pendingMicDeadlineMs
                     val nextMicEnabled = when {
                         !nextControl || parsed.micSupported == false -> false
