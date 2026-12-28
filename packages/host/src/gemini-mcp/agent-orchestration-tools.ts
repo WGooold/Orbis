@@ -304,7 +304,7 @@ export const AGENT_ORCHESTRATION_MCP_TOOL_DEFINITIONS: readonly McpToolDefinitio
         },
         timeoutMs: {
           type: "number",
-          description: "Max inline wait duration in milliseconds (default 25000, clamped to 100..45000 for MCP gateway safety)",
+          description: "Max inline wait duration in milliseconds (default 18000, clamped to 100..20000 for MCP gateway safety)",
         },
         botId: OPTIONAL_BOT_ID_PROP,
       },
@@ -882,12 +882,14 @@ export function createBotFleetGeminiMcpOrchestrator(fleet: BotFleetManager): Gem
           const playbookMeta = resolvePlaybookInjection({ isRadar: false });
           const itemIds = asStringArray(args.itemIds);
           const waitMode = args.waitMode === "all" ? "all" : "any";
-          const timeoutMs = asOptionalNumber(args.timeoutMs);
+          // Default to 18s and clamp <=20s so Gemini Web Custom MCP (~25-30s HTTP RPC timeout) never hits DEADLINE_EXCEEDED.
+          const rawTimeoutMs = asOptionalNumber(args.timeoutMs);
+          const timeoutMs = Math.min(Math.max(rawTimeoutMs ?? 18_000, 100), 20_000);
           const result = await manager.waitWorkers(
             {
               ...(itemIds ? { itemIds } : {}),
               waitMode,
-              ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+              timeoutMs,
             },
             signal,
           );

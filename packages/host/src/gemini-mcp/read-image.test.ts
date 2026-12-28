@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer, request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -69,7 +69,12 @@ describe("Gemini MCP read_image", () => {
     expect(def).toBeDefined();
     expect(def?.annotations.readOnlyHint).toBe(true);
     expect(def?.inputSchema.required).toEqual(["path"]);
-    expect(Object.keys(def?.inputSchema.properties ?? {})).toEqual(["path", "max_dimension", "quality"]);
+    expect(Object.keys(def?.inputSchema.properties ?? {})).toEqual([
+      "path",
+      "max_dimension",
+      "quality",
+      "include_base64",
+    ]);
     expect(def?.description).toContain("PNG, JPEG, WebP, GIF, HEIC/HEIF");
     expect(def?.description).toContain("1568");
     expect(def?.description).toContain("2.5 MiB");
@@ -345,5 +350,225 @@ describe("Gemini MCP read_image", () => {
       data: pngBuf.toString("base64"),
     });
     expect(payload.result.content[1]?.type).toBe("text");
+    const meta = JSON.parse(payload.result.content[1]?.text ?? "{}") as {
+      image_download_url?: string;
+      image_url_expires_in_seconds?: number;
+      visual_inspection_hint?: string;
+    };
+    expect(meta.image_download_url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp-media\/[A-Za-z0-9_-]{32,64}\.png$/);
+    expect(meta.image_url_expires_in_seconds).toBe(300);
+    expect(meta.visual_inspection_hint).toContain("view_file");
+
+    // GET & HEAD on ephemeral /mcp-media/<token>.png return exact bytes without Bearer header or CORS ACAO exposure
+    const headRes = await fetch(meta.image_download_url!, {
+      method: "HEAD",
+      headers: { Origin: "https://gemini.google.com" },
+    });
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get("content-type")).toBe("image/png");
+    expect(headRes.headers.get("cache-control")).toContain("no-store");
+    expect(headRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(headRes.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(headRes.headers.get("cross-origin-resource-policy")).toBe("same-origin");
+    expect(headRes.headers.get("access-control-allow-origin")).toBeNull();
+
+    const mediaRes = await fetch(meta.image_download_url!);
+    expect(mediaRes.status).toBe(200);
+    expect(Buffer.from(await mediaRes.arrayBuffer())).toEqual(pngBuf);
+
+    // Non-GET/HEAD methods are rejected with 405, unknown tokens return 404
+    const postRes = await fetch(meta.image_download_url!, { method: "POST" });
+    expect(postRes.status).toBe(405);
+    const missingRes = await fetch(`${origin}/mcp-media/0123456789abcdef0123456789abcdef0123456789.png`);
+    expect(missingRes.status).toBe(404);
+
+    // Revoking grants immediately invalidates previously issued ephemeral media URLs
+    await mcp.revokeAllGrants();
+    const afterRevoke = await fetch(meta.image_download_url!);
+    expect(afterRevoke.status).toBe(404);
+  });
+
+  it("bridges multi-image Markdown (read_document) and pure-image responses without leaking URLs to onToolCallEvent", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "orbis-mcp-media-multi-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const img1 = makeSolidPng(4, 4, 200, 30, 30);
+    const img2 = makeSolidPng(6, 6, 30, 200, 60);
+
+    const observedTexts: string[] = [];
+    let origin = "";
+    let mode: "doc" | "pure_image" | "slow_search" = "doc";
+    let sawAbortedSignal = false;
+    let notifySlowStarted: (() => void) | undefined;
+    const slowStarted = new Promise<void>((resolve) => {
+      notifySlowStarted = resolve;
+    });
+
+    const mcp = new LocalGeminiMcpServer({
+      getOrigin: () => origin,
+      stateFile: join(dir, "grants.json"),
+      onToolCallEvent: (ev) => {
+        if (ev.phase === "finish" && ev.fullText) observedTexts.push(ev.fullText);
+      },
+      toolSession: () => ({
+        elevated: false,
+        execute: async (_name, _args, signal) => {
+          if (mode === "doc") {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: '[Document Summary] file="slides.pdf" | format=pdf | mode=visual\nattached_images (2): #1 Page 1, #2 Page 2\n\n## Slide 1 Body',
+                },
+                { type: "image", data: img1.toString("base64"), mimeType: "image/png" },
+                { type: "image", data: img2.toString("base64"), mimeType: "image/png" },
+              ],
+            };
+          }
+          if (mode === "pure_image") {
+            return {
+              content: [{ type: "image", data: img1.toString("base64"), mimeType: "image/png" }],
+            };
+          }
+          notifySlowStarted?.();
+          await new Promise<void>((resolve) => {
+            signal?.addEventListener("abort", () => {
+              sawAbortedSignal = true;
+              resolve();
+            }, { once: true });
+          });
+          return { content: [{ type: "text", text: "aborted" }], isError: true };
+        },
+      }),
+    });
+    const token = await mcp.issueGrant();
+    const server = createServer((req, res) => {
+      void mcp.handleHttpRequest(req, res);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const port = (server.address() as AddressInfo).port;
+    origin = `http://127.0.0.1:${port}`;
+
+    // 1. Multi-image Document Summary injects URLs right below header and keeps observer clean
+    const docRpc = await fetch(`${origin}/mcp`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: { name: "read_document", arguments: { path: "/tmp/slides.pdf", mode: "visual" } },
+      }),
+    });
+    const docJson = (await docRpc.json()) as {
+      result: { content: Array<{ type: string; text?: string; data?: string }> };
+    };
+    const docText = docJson.result.content[0]?.text ?? "";
+    const urlMatches = [...docText.matchAll(/http:\/\/127\.0\.0\.1:\d+\/mcp-media\/[A-Za-z0-9_-]+\.png/g)].map(
+      (m) => m[0],
+    );
+    expect(urlMatches).toHaveLength(2);
+    expect(docText.indexOf(urlMatches[0]!)).toBeLessThan(docText.indexOf("## Slide 1 Body"));
+    expect(observedTexts.join("\n")).not.toContain("/mcp-media/");
+    expect(Buffer.from(await (await fetch(urlMatches[0]!)).arrayBuffer())).toEqual(img1);
+    expect(Buffer.from(await (await fetch(urlMatches[1]!)).arrayBuffer())).toEqual(img2);
+
+    // 2. Pure-image tool result synthesizes JSON text fallback so Gemini Web never receives empty output
+    mode = "pure_image";
+    const pureRpc = await fetch(`${origin}/mcp`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 11,
+        method: "tools/call",
+        params: { name: "desktop_screenshot", arguments: {} },
+      }),
+    });
+    const pureJson = (await pureRpc.json()) as {
+      result: { content: Array<{ type: string; text?: string }> };
+    };
+    expect(pureJson.result.content).toHaveLength(2);
+    const pureMeta = JSON.parse(pureJson.result.content[1]?.text ?? "{}") as { image_download_url?: string };
+    expect(pureMeta.image_download_url).toMatch(/\/mcp-media\/[A-Za-z0-9_-]+\.png$/);
+
+    // 3. Base tools/call propagates HTTP client disconnect via reqAbort.signal
+    mode = "slow_search";
+    const rawReq = httpRequest({
+      host: "127.0.0.1",
+      port,
+      path: "/mcp",
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    });
+    rawReq.on("error", () => {});
+    rawReq.end(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 12,
+        method: "tools/call",
+        params: { name: "search_files", arguments: { query: "needle" } },
+      }),
+    );
+    await slowStarted;
+    rawReq.destroy();
+    const deadline = Date.now() + 2_000;
+    while (!sawAbortedSignal && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(sawAbortedSignal).toBe(true);
+  });
+
+  it("supports include_base64 fallback, search_files .artifacts/binary skipping, and list_directory pagination", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "orbis-mcp-tools-guard-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const pngPath = join(dir, "icon.png");
+    const pngBuf = makeSolidPng(10, 10);
+    await writeFile(pngPath, pngBuf);
+
+    // include_base64=true embeds base64 for small offline images
+    const b64Res = await executeLocalMcpTool("read_image", { path: pngPath, include_base64: true });
+    expect(b64Res.isError).toBeFalsy();
+    const b64Meta = JSON.parse(b64Res.content[1]?.type === "text" ? b64Res.content[1].text : "{}") as {
+      image_base64?: string;
+    };
+    expect(b64Meta.image_base64).toBe(pngBuf.toString("base64"));
+
+    // search_files skips .artifacts and binary extensions on content grep, but matches binary filenames on query
+    await mkdir(join(dir, ".artifacts"), { recursive: true });
+    await writeFile(join(dir, ".artifacts", "leak.ts"), "FIND_ME_TOKEN\n");
+    await writeFile(join(dir, "fake-asset.png"), "FIND_ME_TOKEN\n");
+    await writeFile(join(dir, "real.ts"), "export const x = 'FIND_ME_TOKEN';\n");
+
+    const grepRes = await executeLocalMcpTool("search_files", {
+      path: dir,
+      content_pattern: "FIND_ME_TOKEN",
+    });
+    const grepParsed = JSON.parse(grepRes.content[0]?.type === "text" ? grepRes.content[0].text : "{}") as {
+      matches: string[];
+    };
+    expect(grepParsed.matches).toEqual([join(dir, "real.ts")]);
+
+    const nameRes = await executeLocalMcpTool("search_files", {
+      path: dir,
+      query: "fake-asset.png",
+    });
+    const nameParsed = JSON.parse(nameRes.content[0]?.type === "text" ? nameRes.content[0].text : "{}") as {
+      matches: string[];
+    };
+    expect(nameParsed.matches).toEqual([join(dir, "fake-asset.png")]);
+
+    // list_directory offset + limit pagination
+    const page1 = await executeLocalMcpTool("list_directory", { path: dir, offset: 0, limit: 2 });
+    const page1Parsed = JSON.parse(page1.content[0]?.type === "text" ? page1.content[0].text : "{}") as {
+      entries: Array<{ name: string }>;
+      total_entries?: number;
+      truncated?: boolean;
+      next_offset?: number;
+    };
+    expect(page1Parsed.entries).toHaveLength(2);
+    expect(page1Parsed.total_entries).toBe(4);
+    expect(page1Parsed.truncated).toBe(true);
+    expect(page1Parsed.next_offset).toBe(2);
   });
 });
