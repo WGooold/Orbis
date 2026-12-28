@@ -55,6 +55,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -75,6 +76,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -133,6 +135,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -3583,8 +3586,8 @@ private fun StageMoreSheet(
     var crossedDismiss by remember { mutableStateOf(false) }
     var closing by remember { mutableStateOf(false) }
     val currentOnDismiss by rememberUpdatedState(onDismiss)
-    val dismissThresholdPx = with(density) { 52.dp.toPx() }
-    val flingDismissVy = with(density) { 520.dp.toPx() }
+    val dismissThresholdPx = with(density) { 44.dp.toPx() }
+    val flingDismissVy = with(density) { 420.dp.toPx() }
 
     LaunchedEffect(Unit) {
         enterProgress.animateTo(
@@ -3631,7 +3634,7 @@ private fun StageMoreSheet(
         }
     }
 
-    val handleDragModifier = Modifier.pointerInput(Unit) {
+    fun makeHandleDragModifier(): Modifier = Modifier.pointerInput(Unit) {
         val velocityTracker = VelocityTracker()
         detectVerticalDragGestures(
             onDragStart = {
@@ -3703,9 +3706,10 @@ private fun StageMoreSheet(
     val dragProgress = (dragOffsetY.value.coerceAtLeast(0f) / (dismissThresholdPx * 3.0f)).coerceIn(0f, 1f)
     val scrimAlpha = (0.36f * enterProgress.value * (1f - dragProgress * 0.75f)).coerceIn(0f, 0.36f)
     val slideDistancePx = with(density) { 360.dp.toPx() }
-    val maxSheetHeight = (configuration.screenHeightDp * 0.88f).coerceAtLeast(320f).dp
-    val sheetShape = RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp)
-    val cardShape = RoundedCornerShape(20.dp)
+    val maxSheetHeight = (configuration.screenHeightDp * 0.92f).coerceAtLeast(320f).dp
+    val inlineSegmentWidth = (configuration.screenWidthDp - 156).coerceIn(144, 174).dp
+    val sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    val cardShape = RoundedCornerShape(18.dp)
     val cardRimBrush = Brush.verticalGradient(
         listOf(
             palette.material.lightShadow.copy(alpha = if (dark) 0.28f else 0.70f),
@@ -3782,17 +3786,17 @@ private fun StageMoreSheet(
                 )
                 .navigationBarsPadding(),
         ) {
-            // Dedicated non-scrolling top grab zone (36dp touch height, zero scroll contention)
+            // Dedicated non-scrolling top grab zone (26dp touch height, zero scroll contention)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(36.dp)
-                    .then(handleDragModifier),
+                    .height(26.dp)
+                    .then(makeHandleDragModifier()),
                 contentAlignment = Alignment.Center,
             ) {
                 StageRecessedGrip(
                     width = handleWidth,
-                    height = 4.5.dp,
+                    height = 4.dp,
                     emphasized = crossedDismiss,
                 )
             }
@@ -3802,46 +3806,46 @@ private fun StageMoreSheet(
                     .fillMaxWidth()
                     .nestedScroll(moreNestedScroll)
                     .verticalScroll(contentScrollState)
-                    .padding(start = 20.dp, end = 20.dp, top = 2.dp, bottom = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                    .padding(start = 18.dp, end = 18.dp, top = 0.dp, bottom = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(9.dp),
             ) {
                 // 1. Open Architectural Header (Directly on Porcelain Base — No Outer Box)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .then(handleDragModifier)
+                        .then(makeHandleDragModifier())
                         .orbisMicroStagger(0),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     if (ui.isStageModeActive) {
                         StageAppIcon(
                             appKey = ui.activeStageAppId,
                             appName = focusTitle,
                             iconPngBase64 = ui.activeStageIconBase64,
-                            size = 38.dp,
+                            size = 36.dp,
                         )
                     } else {
                         Box(
                             modifier = Modifier
-                                .size(38.dp)
-                                .clip(RoundedCornerShape(11.dp))
+                                .size(36.dp)
+                                .clip(RoundedCornerShape(10.dp))
                                 .background(palette.material.lift)
-                                .border(0.7.dp, cardRimBrush, RoundedCornerShape(11.dp)),
+                                .border(0.7.dp, cardRimBrush, RoundedCornerShape(10.dp)),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
                                 imageVector = OrbisSymbols.Computer,
                                 contentDescription = null,
                                 tint = palette.accent,
-                                modifier = Modifier.size(20.dp),
+                                modifier = Modifier.size(19.dp),
                             )
                         }
                     }
 
                     Column(
                         modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalArrangement = Arrangement.spacedBy(1.dp),
                     ) {
                         Text(
                             text = focusTitle,
@@ -3874,39 +3878,33 @@ private fun StageMoreSheet(
                     }
 
                     if (onSwitchToChat != null) {
-                        CompositionLocalProvider(LocalOrbisSurface provides null) {
-                            NeumorphSurface(
-                                modifier = Modifier
-                                    .height(34.dp)
-                                    .testTag("stage-more-chat"),
-                                shape = CircleShape,
-                                style = NeumorphStyle.Raised,
-                                shadowScale = 0.34f,
-                                onClick = onSwitchToChat,
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxHeight()
-                                        .padding(horizontal = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = OrbisSymbols.ChatBubble,
-                                        contentDescription = null,
-                                        tint = palette.accent,
-                                        modifier = Modifier.size(14.dp),
-                                    )
-                                    Text(
-                                        text = L10n.tr("切到对话"),
-                                        style = MaterialTheme.typography.labelMedium.copy(
-                                            fontWeight = FontWeight.SemiBold,
-                                        ),
-                                        color = palette.ink,
-                                        maxLines = 1,
-                                    )
-                                }
-                            }
+                        Row(
+                            modifier = Modifier
+                                .heightIn(min = 32.dp)
+                                .clip(CircleShape)
+                                .background(palette.material.lift)
+                                .border(0.7.dp, cardRimBrush, CircleShape)
+                                .clickable(role = Role.Button, onClick = onSwitchToChat)
+                                .padding(horizontal = 12.dp, vertical = 5.dp)
+                                .testTag("stage-more-chat"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(
+                                imageVector = OrbisSymbols.ChatBubble,
+                                contentDescription = null,
+                                tint = palette.accent,
+                                modifier = Modifier.size(13.5.dp),
+                            )
+                            Text(
+                                text = L10n.tr("切到对话"),
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                color = palette.ink,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                     }
                 }
@@ -3928,9 +3926,9 @@ private fun StageMoreSheet(
                         ),
                         selectedValue = ui.stageMode,
                         onSelect = onSelectDisplayMode,
-                        trackCorner = 15.dp,
-                        slotCorner = 11.5.dp,
-                        slotHeight = 38.dp,
+                        trackCorner = 14.dp,
+                        slotCorner = 11.dp,
+                        slotHeight = 35.dp,
                     )
                 }
 
@@ -3939,12 +3937,12 @@ private fun StageMoreSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .orbisMicroStagger(2),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (ui.isStageModeActive) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(11.dp),
+                            horizontalArrangement = Arrangement.spacedBy(9.dp),
                         ) {
                             StageMoreHardwareTile(
                                 icon = if (ui.audioEnabled) {
@@ -3953,6 +3951,7 @@ private fun StageMoreSheet(
                                     Icons.AutoMirrored.Rounded.VolumeOff
                                 },
                                 label = L10n.tr("电脑声音"),
+                                statusText = if (ui.audioEnabled) L10n.tr("开") else L10n.tr("静音"),
                                 checked = ui.audioEnabled,
                                 activeTint = palette.accent,
                                 rimBrush = cardRimBrush,
@@ -3962,6 +3961,7 @@ private fun StageMoreSheet(
                             StageMoreHardwareTile(
                                 icon = Icons.Rounded.VisibilityOff,
                                 label = L10n.tr("隐私黑屏"),
+                                statusText = if (ui.stagePrivacyCover) L10n.tr("开") else L10n.tr("关"),
                                 checked = ui.stagePrivacyCover,
                                 activeTint = palette.accent,
                                 rimBrush = cardRimBrush,
@@ -3980,7 +3980,7 @@ private fun StageMoreSheet(
                                 Icons.AutoMirrored.Rounded.VolumeOff
                             },
                             title = L10n.tr("电脑声音"),
-                            subtitle = null,
+                            subtitle = if (ui.audioEnabled) L10n.tr("开") else L10n.tr("静音"),
                             checked = ui.audioEnabled,
                             activeTint = palette.accent,
                             rimBrush = cardRimBrush,
@@ -4025,17 +4025,18 @@ private fun StageMoreSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 15.dp, end = 10.dp, top = 9.dp, bottom = 9.dp),
+                            .padding(start = 14.dp, end = 9.dp, top = 7.dp, bottom = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
                             text = L10n.tr("触控方式"),
                             style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                             color = palette.ink,
                             maxLines = 1,
-                            modifier = Modifier.weight(1f),
+                            softWrap = false,
                         )
+                        Spacer(Modifier.weight(1f))
                         StageSlidingSegmentedBar(
                             options = listOf(
                                 StageSegmentOption(RemoteDesktopPointerMode.DirectTouch, L10n.tr("直点")),
@@ -4043,17 +4044,17 @@ private fun StageMoreSheet(
                             ),
                             selectedValue = ui.pointerMode,
                             onSelect = onSelectPointerMode,
-                            modifier = Modifier.width(176.dp),
+                            modifier = Modifier.width(inlineSegmentWidth),
                             trackCorner = 11.dp,
                             slotCorner = 8.dp,
-                            slotHeight = 30.dp,
+                            slotHeight = 29.dp,
                         )
                     }
 
                     Box(
                         Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 15.dp)
+                            .padding(horizontal = 14.dp)
                             .height(0.55.dp)
                             .background(palette.hairline.copy(alpha = 0.55f)),
                     )
@@ -4061,17 +4062,18 @@ private fun StageMoreSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 15.dp, end = 10.dp, top = 9.dp, bottom = 9.dp),
+                            .padding(start = 14.dp, end = 9.dp, top = 7.dp, bottom = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
                             text = L10n.tr("画质"),
                             style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                             color = palette.ink,
                             maxLines = 1,
-                            modifier = Modifier.weight(1f),
+                            softWrap = false,
                         )
+                        Spacer(Modifier.weight(1f))
                         StageSlidingSegmentedBar(
                             options = listOf(
                                 StageSegmentOption(RemoteDesktopQualityPreset.Auto, L10n.tr("自动")),
@@ -4080,134 +4082,193 @@ private fun StageMoreSheet(
                             ),
                             selectedValue = ui.quality,
                             onSelect = onSelectQuality,
-                            modifier = Modifier.width(176.dp),
+                            modifier = Modifier.width(inlineSegmentWidth),
                             trackCorner = 11.dp,
                             slotCorner = 8.dp,
-                            slotHeight = 30.dp,
+                            slotHeight = 29.dp,
                         )
                     }
                 }
 
-                // 5. Utility & Contextual Window Actions + Quiet Dignified Session Footer
+                // 5. Unified Porcelain Tools Card (Workspace + Split Clipboard Actions)
+                val showWorkspaceRow = supportsSharedWorkspace && onOpenSharedWorkspace != null
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .orbisMicroStagger(4),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .orbisMicroStagger(4)
+                        .clip(cardShape)
+                        .background(palette.material.lift)
+                        .border(0.7.dp, cardRimBrush, cardShape),
                 ) {
-                    if (supportsSharedWorkspace && onOpenSharedWorkspace != null) {
+                    if (showWorkspaceRow && onOpenSharedWorkspace != null) {
                         val docName = if (ui.isStageModeActive) {
                             stageActiveDocumentDisplayName(activeDocumentPath)
                         } else {
                             null
                         }
-                        CompositionLocalProvider(LocalOrbisSurface provides null) {
-                            NeumorphSurface(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(44.dp)
-                                    .testTag("stage-more-workspace"),
-                                shape = RoundedCornerShape(14.dp),
-                                style = NeumorphStyle.Raised,
-                                shadowScale = 0.38f,
-                                onClick = onOpenSharedWorkspace,
-                            ) {
-                                Row(
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 42.dp)
+                                .clickable(role = Role.Button, onClick = onOpenSharedWorkspace)
+                                .padding(horizontal = 14.dp, vertical = 8.dp)
+                                .testTag("stage-more-workspace"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = OrbisSymbols.Folder,
+                                contentDescription = null,
+                                tint = palette.accent,
+                                modifier = Modifier.size(17.dp),
+                            )
+                            Text(
+                                text = L10n.tr("电脑工作区"),
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                                color = palette.ink,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                            Spacer(Modifier.weight(1f))
+                            if (!docName.isNullOrBlank()) {
+                                Text(
+                                    text = docName,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Medium,
+                                    ),
+                                    color = palette.accent,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(horizontal = 14.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = OrbisSymbols.Folder,
-                                        contentDescription = null,
-                                        tint = palette.accent,
-                                        modifier = Modifier.size(17.dp),
-                                    )
-                                    Text(
-                                        text = L10n.tr("电脑工作区"),
-                                        style = MaterialTheme.typography.labelLarge.copy(
-                                            fontWeight = FontWeight.SemiBold,
-                                        ),
-                                        color = palette.ink,
-                                        maxLines = 1,
-                                    )
-                                    Spacer(Modifier.weight(1f))
-                                    if (!docName.isNullOrBlank()) {
-                                        Text(
-                                            text = docName,
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                fontWeight = FontWeight.Medium,
-                                            ),
-                                            color = palette.accent,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier
-                                                .clip(CircleShape)
-                                                .background(palette.material.lift)
-                                                .border(0.6.dp, palette.hairline.copy(alpha = 0.55f), CircleShape)
-                                                .padding(horizontal = 9.dp, vertical = 3.dp),
-                                        )
-                                    }
-                                }
+                                        .widthIn(max = 124.dp)
+                                        .clip(CircleShape)
+                                        .background(palette.material.base)
+                                        .border(0.6.dp, palette.hairline.copy(alpha = 0.55f), CircleShape)
+                                        .padding(horizontal = 8.dp, vertical = 2.5.dp),
+                                )
                             }
+                            Icon(
+                                imageVector = Icons.Rounded.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = palette.muted,
+                                modifier = Modifier.size(17.dp),
+                            )
                         }
+
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp)
+                                .height(0.55.dp)
+                                .background(palette.hairline.copy(alpha = 0.55f)),
+                        )
                     }
 
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Min),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        StageMoreActionPill(
-                            icon = Icons.Rounded.ContentPaste,
-                            label = L10n.tr("剪贴板"),
-                            iconTint = palette.muted,
-                            textColor = palette.ink,
-                            onClick = onOpenClipboard,
-                            onLongClick = onQuickPasteClipboard,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (ui.controlEnabled) {
-                            StageMoreActionPill(
-                                icon = RemoteDesktopSymbols.ClipboardToPc,
-                                label = L10n.tr("发送手机剪贴板"),
-                                iconTint = palette.accent,
-                                textColor = palette.ink,
-                                onClick = onQuickPasteClipboard,
-                                modifier = Modifier.weight(1f),
+                        Row(
+                            modifier = Modifier
+                                .weight(if (ui.controlEnabled) 0.82f else 1f)
+                                .heightIn(min = 40.dp)
+                                .combinedClickable(
+                                    role = Role.Button,
+                                    onClick = onOpenClipboard,
+                                    onLongClick = onQuickPasteClipboard,
+                                )
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentPaste,
+                                contentDescription = null,
+                                tint = palette.muted,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Text(
+                                text = L10n.tr("剪贴板"),
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                                color = palette.ink,
+                                maxLines = 1,
+                                softWrap = false,
                             )
                         }
-                    }
 
-                    if (hasWindowSubActions) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            if (onUnsnapSecondary != null) {
-                                StageMoreActionPill(
-                                    icon = Icons.Rounded.KeyboardArrowDown,
-                                    label = L10n.tr("退出分屏"),
-                                    iconTint = palette.accent,
-                                    textColor = palette.ink,
-                                    onClick = onUnsnapSecondary,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("stage-more-unsnap"),
+                        if (ui.controlEnabled) {
+                            Box(
+                                Modifier
+                                    .width(0.55.dp)
+                                    .fillMaxHeight()
+                                    .padding(vertical = 8.dp)
+                                    .background(palette.hairline.copy(alpha = 0.55f)),
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .weight(1.18f)
+                                    .heightIn(min = 40.dp)
+                                    .clickable(role = Role.Button, onClick = onQuickPasteClipboard)
+                                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+                            ) {
+                                Icon(
+                                    imageVector = RemoteDesktopSymbols.ClipboardToPc,
+                                    contentDescription = null,
+                                    tint = palette.accent,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Text(
+                                    text = L10n.tr("发送手机剪贴板"),
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                                    color = palette.ink,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
+                        }
+                    }
+                }
+
+                // 6. Contextual Window & Session Exit Footer (Clear Hierarchy — Zero Duplicate Red Power Bars)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .orbisMicroStagger(5),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val disconnectBg = lerp(palette.material.lift, palette.danger, if (dark) 0.14f else 0.055f)
+                    val disconnectBorder = palette.danger.copy(alpha = if (dark) 0.34f else 0.24f)
+
+                    if (onUnsnapSecondary != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(9.dp),
+                        ) {
+                            StageMoreActionPill(
+                                icon = Icons.Rounded.KeyboardArrowDown,
+                                label = L10n.tr("退出分屏"),
+                                iconTint = palette.accent,
+                                textColor = palette.ink,
+                                rimBrush = cardRimBrush,
+                                onClick = onUnsnapSecondary,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("stage-more-unsnap"),
+                            )
                             if (onQuitActiveApp != null) {
-                                val quitText = if (dualWindowSubActions) {
-                                    L10n.tr("结束应用")
-                                } else {
-                                    L10n.tr("结束当前应用与后台")
-                                }
                                 StageMoreActionPill(
-                                    icon = Icons.Rounded.PowerSettingsNew,
-                                    label = quitText,
-                                    iconTint = palette.danger,
-                                    textColor = palette.danger,
+                                    icon = Icons.Rounded.Close,
+                                    label = L10n.tr("结束应用"),
+                                    iconTint = palette.muted,
+                                    textColor = palette.ink,
+                                    rimBrush = cardRimBrush,
                                     onClick = onQuitActiveApp,
                                     modifier = Modifier
                                         .weight(1f)
@@ -4218,36 +4279,110 @@ private fun StageMoreSheet(
                                 )
                             }
                         }
-                    }
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(44.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(palette.material.lift)
-                            .border(
-                                width = 0.75.dp,
-                                color = palette.danger.copy(alpha = if (dark) 0.30f else 0.22f),
-                                shape = RoundedCornerShape(14.dp),
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 40.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(disconnectBg)
+                                .border(0.75.dp, disconnectBorder, RoundedCornerShape(14.dp))
+                                .clickable(role = Role.Button, onClick = onDisconnect)
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                                .testTag("stage-disconnect"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PowerSettingsNew,
+                                contentDescription = null,
+                                tint = palette.danger,
+                                modifier = Modifier.size(15.5.dp),
                             )
-                            .clickable(role = Role.Button, onClick = onDisconnect)
-                            .testTag("stage-disconnect"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PowerSettingsNew,
-                            contentDescription = null,
-                            tint = palette.danger,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = L10n.tr("关闭会话"),
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                            color = palette.danger,
-                            maxLines = 1,
-                        )
+                            Text(
+                                text = L10n.tr("关闭会话"),
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = palette.danger,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    } else if (onQuitActiveApp != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(9.dp),
+                        ) {
+                            StageMoreActionPill(
+                                icon = Icons.Rounded.Close,
+                                label = L10n.tr("结束应用"),
+                                iconTint = palette.muted,
+                                textColor = palette.ink,
+                                rimBrush = cardRimBrush,
+                                onClick = onQuitActiveApp,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .semantics {
+                                        contentDescription = L10n.tr("结束当前应用与后台")
+                                    }
+                                    .testTag("stage-more-quit-app"),
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 40.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(disconnectBg)
+                                    .border(0.75.dp, disconnectBorder, RoundedCornerShape(14.dp))
+                                    .clickable(role = Role.Button, onClick = onDisconnect)
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                                    .testTag("stage-disconnect"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PowerSettingsNew,
+                                    contentDescription = null,
+                                    tint = palette.danger,
+                                    modifier = Modifier.size(15.5.dp),
+                                )
+                                Text(
+                                    text = L10n.tr("关闭会话"),
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = palette.danger,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 40.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(disconnectBg)
+                                .border(0.75.dp, disconnectBorder, RoundedCornerShape(14.dp))
+                                .clickable(role = Role.Button, onClick = onDisconnect)
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                                .testTag("stage-disconnect"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PowerSettingsNew,
+                                contentDescription = null,
+                                tint = palette.danger,
+                                modifier = Modifier.size(15.5.dp),
+                            )
+                            Text(
+                                text = L10n.tr("关闭会话"),
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = palette.danger,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
                     }
                 }
             }
@@ -4259,6 +4394,7 @@ private fun StageMoreSheet(
 private fun StageMoreHardwareTile(
     icon: ImageVector,
     label: String,
+    statusText: String,
     checked: Boolean,
     activeTint: Color,
     rimBrush: Brush,
@@ -4266,84 +4402,84 @@ private fun StageMoreHardwareTile(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalOrbisPalette.current
-    val tileShape = RoundedCornerShape(20.dp)
-    if (checked) {
-        CompositionLocalProvider(LocalOrbisSurface provides null) {
-            NeumorphSurface(
-                modifier = modifier.height(82.dp),
-                shape = tileShape,
-                style = NeumorphStyle.Raised,
-                shadowScale = 0.42f,
-                onClick = onToggle,
-            ) {
-                StageMoreHardwareTileContent(
-                    icon = icon,
-                    label = label,
-                    checked = true,
-                    activeTint = activeTint,
-                    onToggle = onToggle,
-                )
-            }
-        }
+    val dark = LocalOrbisDarkTheme.current
+    val tileShape = RoundedCornerShape(18.dp)
+    val bgColor = if (checked) {
+        lerp(palette.material.lift, activeTint, if (dark) 0.12f else 0.048f)
     } else {
-        Box(
-            modifier = modifier
-                .height(82.dp)
-                .clip(tileShape)
-                .background(palette.material.lift)
-                .border(0.7.dp, rimBrush, tileShape)
-                .clickable(role = Role.Switch, onClick = onToggle),
-        ) {
-            StageMoreHardwareTileContent(
-                icon = icon,
-                label = label,
-                checked = false,
-                activeTint = activeTint,
-                onToggle = onToggle,
-            )
-        }
+        palette.material.lift
     }
-}
+    val borderMod = if (checked) {
+        Modifier.border(0.75.dp, activeTint.copy(alpha = if (dark) 0.34f else 0.20f), tileShape)
+    } else {
+        Modifier.border(0.7.dp, rimBrush, tileShape)
+    }
+    val badgeBg = if (checked) {
+        activeTint.copy(alpha = if (dark) 0.20f else 0.11f)
+    } else {
+        palette.material.base
+    }
 
-@Composable
-private fun StageMoreHardwareTileContent(
-    icon: ImageVector,
-    label: String,
-    checked: Boolean,
-    activeTint: Color,
-    onToggle: () -> Unit,
-) {
-    val palette = LocalOrbisPalette.current
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.SpaceBetween,
+        modifier = modifier
+            .clip(tileShape)
+            .background(bgColor)
+            .then(borderMod)
+            .clickable(role = Role.Switch, onClick = onToggle)
+            .padding(horizontal = 13.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = if (checked) activeTint else palette.muted,
-                modifier = Modifier.size(20.dp),
+            Box(
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(badgeBg),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = if (checked) activeTint else palette.muted,
+                    modifier = Modifier.size(17.dp),
+                )
+            }
+            Box(
+                modifier = Modifier.height(28.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                NeumorphSwitch(
+                    checked = checked,
+                    onCheckedChange = { onToggle() },
+                    tint = activeTint,
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                color = palette.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
-            NeumorphSwitch(
-                checked = checked,
-                onCheckedChange = { onToggle() },
-                tint = activeTint,
+            Text(
+                text = statusText,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                color = if (checked) activeTint else palette.muted,
+                maxLines = 1,
+                softWrap = false,
             )
         }
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-            color = if (checked) palette.ink else palette.muted,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 }
 
@@ -4359,72 +4495,79 @@ private fun StageMoreWideToggleTile(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalOrbisPalette.current
-    val tileShape = RoundedCornerShape(20.dp)
-    val content: @Composable () -> Unit = {
-        Row(
+    val dark = LocalOrbisDarkTheme.current
+    val tileShape = RoundedCornerShape(18.dp)
+    val bgColor = if (checked) {
+        lerp(palette.material.lift, activeTint, if (dark) 0.12f else 0.048f)
+    } else {
+        palette.material.lift
+    }
+    val borderMod = if (checked) {
+        Modifier.border(0.75.dp, activeTint.copy(alpha = if (dark) 0.34f else 0.20f), tileShape)
+    } else {
+        Modifier.border(0.7.dp, rimBrush, tileShape)
+    }
+    val badgeBg = if (checked) {
+        activeTint.copy(alpha = if (dark) 0.20f else 0.11f)
+    } else {
+        palette.material.base
+    }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(tileShape)
+            .background(bgColor)
+            .then(borderMod)
+            .clickable(role = Role.Switch, onClick = onToggle)
+            .padding(horizontal = 13.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(11.dp),
+    ) {
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 15.dp, vertical = if (subtitle != null) 11.dp else 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                .size(32.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .background(badgeBg),
+            contentAlignment = Alignment.Center,
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
                 tint = if (checked) activeTint else palette.muted,
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(17.5.dp),
             )
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.5.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                color = palette.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!subtitle.isNullOrBlank()) {
                 Text(
-                    text = title,
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                    color = palette.ink,
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (checked) activeTint else palette.muted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (!subtitle.isNullOrBlank()) {
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (checked) activeTint else palette.muted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
             }
+        }
+        Box(
+            modifier = Modifier.height(28.dp),
+            contentAlignment = Alignment.Center,
+        ) {
             NeumorphSwitch(
                 checked = checked,
                 onCheckedChange = { onToggle() },
                 tint = activeTint,
             )
-        }
-    }
-
-    if (checked) {
-        CompositionLocalProvider(LocalOrbisSurface provides null) {
-            NeumorphSurface(
-                modifier = modifier.fillMaxWidth(),
-                shape = tileShape,
-                style = NeumorphStyle.Raised,
-                shadowScale = 0.42f,
-                onClick = onToggle,
-            ) {
-                content()
-            }
-        }
-    } else {
-        Box(
-            modifier = modifier
-                .fillMaxWidth()
-                .clip(tileShape)
-                .background(palette.material.lift)
-                .border(0.7.dp, rimBrush, tileShape)
-                .clickable(role = Role.Switch, onClick = onToggle),
-        ) {
-            content()
         }
     }
 }
@@ -4436,41 +4579,42 @@ private fun StageMoreActionPill(
     label: String,
     iconTint: Color,
     textColor: Color,
+    rimBrush: Brush,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    CompositionLocalProvider(LocalOrbisSurface provides null) {
-        NeumorphSurface(
-            modifier = modifier.height(42.dp),
-            shape = RoundedCornerShape(14.dp),
-            style = NeumorphStyle.Raised,
-            shadowScale = 0.36f,
-            onClick = onClick,
-            onLongClick = onLongClick,
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = iconTint,
-                    modifier = Modifier.size(16.dp),
-                )
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = textColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
+    val palette = LocalOrbisPalette.current
+    val shape = RoundedCornerShape(14.dp)
+    Row(
+        modifier = modifier
+            .heightIn(min = 40.dp)
+            .clip(shape)
+            .background(palette.material.lift)
+            .border(0.7.dp, rimBrush, shape)
+            .combinedClickable(
+                role = Role.Button,
+                onClick = onClick,
+                onLongClick = onLongClick,
+            )
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = iconTint,
+            modifier = Modifier.size(15.5.dp),
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+            color = textColor,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
