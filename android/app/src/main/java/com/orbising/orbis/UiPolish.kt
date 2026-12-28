@@ -4,6 +4,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -16,9 +17,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
@@ -37,6 +41,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.input.InputMode
 import androidx.compose.foundation.layout.offset
+import java.text.BreakIterator
+import java.util.Locale
 import kotlin.math.sqrt
 
 internal object OrbisMotion {
@@ -89,27 +95,110 @@ internal fun OrbisCollapseLayout(
     }
 }
 
-/** Keep the extension as a separate, untruncated run; only the basename may ellipsize. */
+private val COMPOUND_FILE_EXTENSIONS = listOf(
+    ".d.ts", ".d.mts", ".d.cts",
+    ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst",
+    ".test.tsx", ".test.ts", ".spec.tsx", ".spec.ts",
+    ".module.css",
+)
+
+/** Middle-ellipsizes the stem while keeping single and compound extensions intact (S09). */
 @Composable
 internal fun FileNameText(
     name: String,
     modifier: Modifier = Modifier,
     style: TextStyle = MaterialTheme.typography.bodyMedium,
+    color: Color = Color.Unspecified,
     fontWeight: FontWeight? = null,
+    accessibilityText: String = name,
 ) {
-    val (base, extension) = fileNameParts(name)
-    Row(modifier.clearAndSetSemantics { text = AnnotatedString(name) }) {
-        Text(base, Modifier.weight(1f, fill = false), style = style, fontWeight = fontWeight,
-            maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (extension.isNotEmpty()) Text(extension, Modifier, style = style,
-            fontWeight = fontWeight, maxLines = 1, softWrap = false)
+    val mergedStyle = if (fontWeight != null) style.copy(fontWeight = fontWeight) else style
+    val density = LocalDensity.current
+    BoxWithConstraints(
+        modifier.clearAndSetSemantics {
+            text = AnnotatedString(accessibilityText)
+            contentDescription = accessibilityText
+        },
+    ) {
+        val measurer = rememberTextMeasurer()
+        val width = constraints.maxWidth
+        val shown = remember(name, width, mergedStyle, density, measurer) {
+            middleEllipsizedFileName(name, width) {
+                measurer.measure(it, mergedStyle, softWrap = false, maxLines = 1).size.width
+            }
+        }
+        Text(
+            text = shown,
+            style = mergedStyle,
+            color = color,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Clip,
+            modifier = Modifier.clearAndSetSemantics {},
+        )
     }
 }
 
 internal fun fileNameParts(name: String): Pair<String, String> {
-    val dot = name.lastIndexOf('.')
-    return if (dot > 0 && dot < name.lastIndex) name.substring(0, dot) to name.substring(dot)
-        else name to ""
+    val slash = maxOf(name.lastIndexOf('/'), name.lastIndexOf('\\'))
+    val rawLeaf = if (slash >= 0) name.substring(slash + 1) else name
+    val leaf = if (slash < 0 && rawLeaf.startsWith('@') && rawLeaf.length > 1) rawLeaf.substring(1) else rawLeaf
+    if (leaf.isEmpty()) return name to ""
+    if (!leaf.startsWith('.') || leaf.drop(1).contains('.')) {
+        val suffix = COMPOUND_FILE_EXTENSIONS.firstOrNull {
+            leaf.endsWith(it, ignoreCase = true) && leaf.length > it.length
+        }
+        if (suffix != null) {
+            return name.dropLast(suffix.length) to name.takeLast(suffix.length)
+        }
+    }
+    val dot = leaf.lastIndexOf('.')
+    return if (dot > 0 && dot < leaf.lastIndex) {
+        val extLen = leaf.length - dot
+        name.dropLast(extLen) to name.takeLast(extLen)
+    } else name to ""
+}
+
+internal fun graphemeBoundaries(text: String): List<Int> {
+    val breaks = BreakIterator.getCharacterInstance(Locale.ROOT).apply { setText(text) }
+    val boundaries = mutableListOf(0)
+    var next = breaks.next()
+    while (next != BreakIterator.DONE) {
+        boundaries += next
+        next = breaks.next()
+    }
+    return boundaries
+}
+
+/** Middle-ellipsizes [name] within [maxWidth] while keeping any recognized file extension intact (S09). */
+internal fun middleEllipsizedFileName(name: String, maxWidth: Int, width: (String) -> Int): String {
+    if (maxWidth <= 0) return ""
+    if (width(name) <= maxWidth) return name
+    if (width("…") > maxWidth) return ""
+    val (stem, extension) = fileNameParts(name)
+    if (extension.isEmpty()) return middleEllipsized(name, maxWidth, width)
+    val boundaries = graphemeBoundaries(stem)
+    val count = boundaries.lastIndex
+    var low = 1
+    var high = count - 1
+    var best: String? = null
+    while (low <= high) {
+        val keep = (low + high) / 2
+        val head = (keep + 1) / 2
+        val tail = keep - head
+        val candidate = stem.substring(0, boundaries[head]) + "…" + stem.substring(boundaries[count - tail]) + extension
+        if (width(candidate) <= maxWidth) {
+            best = candidate
+            low = keep + 1
+        } else {
+            high = keep - 1
+        }
+    }
+    if (best != null) return best
+    val ellipsisExt = "…" + extension
+    if (width(ellipsisExt) <= maxWidth) return ellipsisExt
+    if (width(extension) <= maxWidth) return extension
+    return middleEllipsized(name, maxWidth, width)
 }
 
 /** Pixel distances, not row counts: one assistant row can span hundreds of lines. */

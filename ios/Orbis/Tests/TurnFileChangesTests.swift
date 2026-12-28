@@ -338,8 +338,13 @@ struct TurnFileChangesTests {
         #expect(parser.lines.dropFirst(2).allSatisfy { $0.continuation })
     }
     @Test func extensionPartsPreserveCompoundNamesAndUnicode() {
-        #expect(reviewFileNameParts("very-long-module.d.ts").ext == ".d.ts")
-        #expect(reviewFileNameParts("archive.tar.gz").ext == ".tar.gz")
+        #expect(fileNameParts("very-long-module.d.ts").ext == ".d.ts")
+        #expect(fileNameParts("archive.tar.gz") == ("archive", ".tar.gz"))
+        #expect(fileNameParts("Orbis-0.1.67-stage-v27-universal.apk") == ("Orbis-0.1.67-stage-v27-universal", ".apk"))
+        #expect(fileNameParts("@Orbis-0.1.67-stage-v27.apk") == ("@Orbis-0.1.67-stage-v27", ".apk"))
+        #expect(fileNameParts("@.DS_Store").ext.isEmpty)
+        #expect(fileNameParts("/Users/wgooold/.orbis/v0.1.67/workspace").ext.isEmpty)
+        #expect(fileNameParts("../assets/release-bundle.tar.gz") == ("../assets/release-bundle", ".tar.gz"))
         #expect(reviewFileNameParts("👩🏽‍💻模块.swift").stem == "👩🏽‍💻模块")
         #expect(reviewFileNameParts(".gitignore").ext.isEmpty)
         #expect(reviewFileNameParts("file.").ext.isEmpty)

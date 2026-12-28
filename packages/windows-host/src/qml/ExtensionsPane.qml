@@ -1160,7 +1160,9 @@ ColumnLayout {
                                     text: (skillRow.modelData.description && skillRow.modelData.description.length)
                                         ? skillRow.modelData.description
                                         : ("~/.agents/skills/" + skillRow.modelData.directory)
-                                    color: Theme.inkMuted; font.pixelSize: Theme.caption; elide: Text.ElideRight; Layout.fillWidth: true
+                                    color: Theme.inkMuted; font.pixelSize: Theme.caption
+                                    elide: (skillRow.modelData.description && skillRow.modelData.description.length) ? Text.ElideRight : Text.ElideMiddle
+                                    Layout.fillWidth: true
                                 }
                             }
                             RowLayout {

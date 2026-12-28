@@ -14,6 +14,7 @@
 - 性能优化保持既有体验与同步语义，见 [ADR-0060](docs/adr/0060-mobile-relay-history-performance.md)；业务结果未确认时先核对。
 - 兼容性仅以已发版 Git tag（已有用户运行的版本）为边界，覆盖已发布 Host、Relay、App 与 Pi／Claude 等适配器的交叉版本组合及回退，见 [ADR-0064](docs/adr/0064-protocol-compatibility.md)。尚未进入任何已发版 tag 的提交直接按目标形态修改或替换，不保留过渡兼容层；已发版契约新增字段与能力按对端实际解析规则协商，注册帧与后续更新统一适配，可选字段和相同协议号仍须验证已发版旧端能否接收。
 - APP UI 避免解释性、补充性文案；确需提供时，须判断并采用低干扰的呈现形式，例如通过不显眼的 info 图标按钮点击后展示提示。
+- **路径与文件名中间省略保后缀（`S09`）**：单行或受限宽度展示目录路径、文件路径与文件名时，严禁直接对整串做尾部截断（`TextOverflow.Ellipsis` / `.truncationMode(.tail)` / `Text.ElideRight`）吃掉末级目录或扩展名。纯目录路径从中间省略并保留末级目录名（Android `MiddleEllipsizedText`、iOS `.truncationMode(.middle)`、Qt `Text.ElideMiddle`）；文件名及带文件名的路径必须**省略主名中间、完整保留扩展名**（含 `.tar.gz`、`.d.ts` 等复合扩展名，形如 `主名前缀…主名末尾.扩展名`，无扩展名或 `.DS_Store` 等点文件直接对全名中间省略），同时在读屏语义（`contentDescription` / `accessibilityLabel`）与桌面悬停提示中保留未省略全名。各端统一复用 `FileNameText` / `MiddleEllipsizedText` 等共用组件，禁止在工作区、附件、下载、变更清单等视图裸写尾部省略文本。
 - 新 feature / 场景使用新 ID，行为变化同步简述、实现及相关测试。
 - 跨端共享目录与资产统一在 `shared/` 维护唯一事实源并由脚本生成，禁止手改各端生成产物或分散硬编码：Agent 目录改 `shared/agent-catalog.json` 后运行 `python3 scripts/generate-agent-catalog.py`；Bot 头像与固定入口图标改 `shared/bot-avatar-catalog.json`、`shared/bot-avatars/` 及 `localization/mobile.json` 后运行 `python3 scripts/generate-bot-avatar-catalog.py` 与 `python3 scripts/generate-mobile-localizations.py`（CI 通过 `--check` 校验一致）。
 
@@ -30,3 +31,4 @@
 - 按实际依赖限定触发、构建和缓存失效范围，避免重复检查、编译和传输。
 - 用端到端耗时定位关键路径，独立任务并行，按历史耗时均衡分片。
 - 仅复用同一提交完整通过的检查和来源、哈希均已核验的制品；存疑时重新验证，保留发布门禁与回滚能力。见 [ADR-0113](docs/adr/0113-release-critical-path-and-build-isolation.md)。
+- **macOS 本地构建单证书签名**：本地打包或覆盖安装 macOS `OrbisHost.app` 时，严禁使用 ad-hoc 签名（`codesign --sign -`），必须运行 `python3 scripts/macos-dev-sign.py --app <OrbisHost.app>`，使用本机唯一固定开发证书（通过 `~/.orbis/dev-sign-identity` 或 `ORBIS_DEV_SIGN_IDENTITY` 锁定）完成由内到外分层签名与非 `cdhash` 校验，确保屏幕录制、系统音频与辅助功能（TCC）授权跨构建持久保留。

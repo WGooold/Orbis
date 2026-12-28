@@ -154,8 +154,8 @@ internal fun RemoteDirectoryBrowser(
                             contentDescription = if (entry.isDir) L10n.tr("目录") else L10n.tr("文件"),
                             tint = if (entry.hasSessions || selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(20.dp))
-                        if (entry.isDir) Text(entry.name, style = MaterialTheme.typography.bodyMedium,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        if (entry.isDir) MiddleEllipsizedText(entry.name, style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f))
                         else FileNameText(entry.name, Modifier.weight(1f))
                         if (entry.isDir && entry.hasSessions) {
                             Text(L10n.tr("有历史"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
@@ -348,8 +348,12 @@ internal fun DownloadFileSheet(
                     onSelectFile = toggleFile, onSelectDirectory = toggleDirectory.takeIf { isPickerMode },
                 )
                 if (!isMultiDirPicker) {
-                    FileNameText((selectedName ?: if (directoriesOnly) currentDirPath else null).orEmpty(), Modifier.fillMaxWidth().height(24.dp),
-                        style = MaterialTheme.typography.labelSmall)
+                    if (selectedName != null) {
+                        FileNameText(selectedName, Modifier.fillMaxWidth().height(24.dp), style = MaterialTheme.typography.labelSmall)
+                    } else {
+                        MiddleEllipsizedText((if (directoriesOnly) currentDirPath else null).orEmpty(),
+                            style = MaterialTheme.typography.labelSmall, modifier = Modifier.fillMaxWidth().height(24.dp))
+                    }
                 }
                 NeumorphActionButton(
                     text = when {

@@ -2368,7 +2368,11 @@ struct AgentExtensionsSheetView: View {
                     Divider().overlay(palette.outline.opacity(0.5)).padding(.top, 8)
                     HStack(spacing: 8) {
                         originBadge(item.origin)
-                        Text("~/.agents/skills/\(item.directory)").font(.orbisCaption(mono: true)).foregroundStyle(palette.secondary).lineLimit(1)
+                        Text("~/.agents/skills/\(item.directory)")
+                            .font(.orbisCaption(mono: true))
+                            .foregroundStyle(palette.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
                     if let desc = item.description, !desc.isEmpty {
                         Text(desc).font(.orbisCaption()).foregroundStyle(palette.secondary)

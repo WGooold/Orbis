@@ -264,11 +264,7 @@ struct ReviewFileNameText: View {
     let name: String
     let fullPath: String
     var body: some View {
-        let parts = reviewFileNameParts(name)
-        HStack(spacing: 0) {
-            Text(parts.stem).lineLimit(1).truncationMode(.middle)
-            if !parts.ext.isEmpty { Text(parts.ext).lineLimit(1).fixedSize() }
-        }.accessibilityElement(children: .ignore).accessibilityLabel(fullPath)
+        FileNameText(name: name, accessibilityText: fullPath)
     }
 }
 

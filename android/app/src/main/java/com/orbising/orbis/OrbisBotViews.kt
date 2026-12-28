@@ -1068,8 +1068,8 @@ internal fun OrbisBotProjectDirsSection(
                         ) {
                             Icon(OrbisSymbols.FolderFill, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                                Text(base, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium, color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(dir, style = MaterialTheme.typography.labelSmall, color = palette.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                MiddleEllipsizedText(base, style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium), color = palette.ink)
+                                MiddleEllipsizedText(dir, style = MaterialTheme.typography.labelSmall, color = palette.muted)
                             }
                             NeumorphIconButton(
                                 onClick = { onSelectedDirsChange(selectedDirs.filterNot { it == dir }) },

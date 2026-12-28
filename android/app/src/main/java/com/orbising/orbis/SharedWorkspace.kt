@@ -2577,11 +2577,9 @@ private fun SharedWorkspaceFilePreview(
                     compact = true,
                 )
                 Column(Modifier.weight(1f)) {
-                    Text(
+                    FileNameText(
                         previewFile.name,
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         metaLine,
@@ -3083,16 +3081,14 @@ private fun SharedWorkspaceFilePreview(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(
+                                FileNameText(
                                     "@${previewFile.name}",
+                                    modifier = Modifier.weight(1f),
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontFamily = FontFamily.Monospace,
                                         fontWeight = FontWeight.SemiBold,
                                     ),
                                     color = accent,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
                                 )
                                 Text(
                                     L10n.tr("收起"),
@@ -3617,18 +3613,14 @@ private fun SharedWorkspaceDependenciesOverlay(
                                                 .padding(horizontal = 6.dp, vertical = 2.dp),
                                         )
                                         Column(Modifier.weight(1f)) {
-                                            Text(
+                                            FileNameText(
                                                 dep.name,
                                                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
                                             )
-                                            Text(
+                                            FileNameText(
                                                 dep.reference,
                                                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         }
                                         if (!dep.exists) {
@@ -3988,12 +3980,17 @@ private fun SharedWorkspaceGridCard(
                     }
                 }
 
-                Text(
-                    entry.name,
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (entry.isDirectory) {
+                    MiddleEllipsizedText(
+                        entry.name,
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    )
+                } else {
+                    FileNameText(
+                        entry.name,
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    )
+                }
 
                 Text(
                     sharedEntrySubtitle(entry),
@@ -4116,13 +4113,19 @@ private fun SharedWorkspaceListRow(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text(
-                            entry.name,
-                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
+                        if (entry.isDirectory) {
+                            MiddleEllipsizedText(
+                                entry.name,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                        } else {
+                            FileNameText(
+                                entry.name,
+                                modifier = Modifier.weight(1f, fill = false),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            )
+                        }
                         if (entry.isRecentlyGenerated()) {
                             Text(
                                 L10n.tr("新生成"),
