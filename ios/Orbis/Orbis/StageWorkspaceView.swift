@@ -2,12 +2,6 @@
 import SwiftUI
 import UIKit
 
-enum StageLauncherPresentation: Equatable {
-    case closed
-    case quickPeek
-    case full
-}
-
 // MARK: - Shared Stage Core Tactile Porcelain & Frosted Jade Helpers (v1.5 / ADR-0125 / ADR-0139)
 
 /// Single-material Mist Porcelain Light/Dark palette for Stage Core.
@@ -229,10 +223,9 @@ struct StageWorkspaceView: View {
     @State private var openFullLauncherInDockEdit = false
     @State private var dockCustomState: StageDockCustomState = StageDockCustomState()
     @State private var pullDragOffset: CGFloat = 0
-    @State private var pullDetentStage: Int = 0
     @State private var isPullingBottomBar = false
     @State private var activeSheetDragHeightPt: CGFloat? = nil
-    @State private var sheetDragNotch: Int = 0
+    @State private var dragDetentZone: StageLauncherPresentation = .closed
     @State private var keyboardFocused = false
     @State private var keyboardVisibleHeight: CGFloat = 0
     @State private var composingPreview = ""
@@ -357,34 +350,26 @@ struct StageWorkspaceView: View {
                 let bedCorner: CGFloat = isLandscape ? 8 : 12
                 let bedShape = RoundedRectangle(cornerRadius: bedCorner, style: .continuous)
                 let dockAppsCount = stageDockApps(from: desktop.stageLauncherApps, custom: dockCustomState).count
-                let bgAppsCount = stageBackgroundRunningApps(
-                    from: desktop.stageLauncherApps,
-                    windows: desktop.stageLauncherWindows
-                ).count
+                let hasLauncherWindows = !desktop.stageLauncherWindows.isEmpty
                 let showLauncherDock = dockAppsCount > 0 || !desktop.stageLauncherApps.isEmpty
                 let basePeekPt: CGFloat = {
-                    if showLauncherDock && bgAppsCount > 0 { return 424 }
-                    if showLauncherDock { return 356 }
-                    if bgAppsCount > 0 { return 316 }
+                    if showLauncherDock && hasLauncherWindows { return 372 }
+                    if showLauncherDock { return 324 }
                     return 248
                 }()
-                let containerTotalHeightPt = max(360, geo.size.height + geo.safeAreaInsets.bottom)
-                let launcherPeekTargetPt = min(
-                    containerTotalHeightPt * 0.64,
-                    basePeekPt + geo.safeAreaInsets.bottom
-                )
                 let launcherFullTargetPt = max(
-                    launcherPeekTargetPt + 140,
+                    260,
                     geo.size.height + geo.safeAreaInsets.bottom - 8
+                )
+                let launcherPeekTargetPt = max(
+                    min(200, launcherFullTargetPt),
+                    min(launcherFullTargetPt * 0.66, basePeekPt + geo.safeAreaInsets.bottom)
                 )
                 let liveLauncherHeightPt: CGFloat = {
                     if isPullingBottomBar {
-                        return mapStageBottomBarPullToHeight(
-                            rawPullUpPt: max(0, -pullDragOffset),
-                            peekPt: launcherPeekTargetPt,
-                            fullPt: launcherFullTargetPt,
-                            peekPullPt: 104,
-                            fullPullPt: 268
+                        return clampStageSheetHeight(
+                            unclampedHeightPt: max(0, -pullDragOffset),
+                            fullPt: launcherFullTargetPt
                         )
                     }
                     if let draggingH = activeSheetDragHeightPt {
@@ -521,6 +506,8 @@ struct StageWorkspaceView: View {
                             portraitBottomBar(
                                 p: p,
                                 viewportSize: geo.size,
+                                peekTargetPt: launcherPeekTargetPt,
+                                fullTargetPt: launcherFullTargetPt,
                                 barFade: keyboardActive ? 0 : barFade,
                                 barLiftPt: barLift
                             )
@@ -634,7 +621,7 @@ struct StageWorkspaceView: View {
                         .accessibilityIdentifier("stage-keyboard-radial-fan")
                     }
 
-                    // Unified 3-detent continuous interactive Stage Launcher (closed <-> quickPeek <-> full)
+                    // Single-surface 3-detent Stage Launcher (closed <-> quickPeek <-> full)
                     if launcherState != .closed || isPullingBottomBar || activeSheetDragHeightPt != nil || liveLauncherHeightPt > 1 {
                         StageInteractiveLauncherSheetView(
                             desktop: desktop,
@@ -643,70 +630,52 @@ struct StageWorkspaceView: View {
                             peekTargetPt: launcherPeekTargetPt,
                             fullTargetPt: launcherFullTargetPt,
                             isDraggingExternal: isPullingBottomBar,
-                            externalDetentStage: isPullingBottomBar ? pullDetentStage : sheetDragNotch,
+                            externalDetentZone: dragDetentZone,
+                            keyboardBottomInset: keyboardVisibleHeight,
                             dockCustomState: dockCustomState,
                             initialEditingDock: openFullLauncherInDockEdit,
                             onSheetDragChanged: { translationY, origin in
                                 let originHeight: CGFloat = origin == .full ? launcherFullTargetPt : launcherPeekTargetPt
-                                let nextH = clampStageOpenSheetHeight(
+                                let nextH = clampStageSheetHeight(
                                     unclampedHeightPt: originHeight - translationY,
                                     fullPt: launcherFullTargetPt
                                 )
                                 activeSheetDragHeightPt = nextH
-                                let nextNotch: Int
-                                if origin == .quickPeek {
-                                    if nextH >= launcherPeekTargetPt + 62 {
-                                        nextNotch = 2
-                                    } else if nextH <= launcherPeekTargetPt - 56 {
-                                        nextNotch = -1
-                                    } else {
-                                        nextNotch = 0
-                                    }
-                                } else {
-                                    let pulledDown = launcherFullTargetPt - nextH
-                                    if pulledDown >= 216 {
-                                        nextNotch = -2
-                                    } else if pulledDown >= 68 {
-                                        nextNotch = -1
-                                    } else {
-                                        nextNotch = 0
-                                    }
-                                }
-                                if nextNotch != sheetDragNotch {
-                                    sheetDragNotch = nextNotch
-                                    if abs(nextNotch) >= 2 {
+                                let nextZone = resolveStageLauncherDetent(
+                                    heightPt: nextH,
+                                    velocityUpPtPerSec: 0,
+                                    peekPt: launcherPeekTargetPt,
+                                    fullPt: launcherFullTargetPt,
+                                    origin: origin,
+                                    stepFlingVelocityPtPerSec: 340,
+                                    fastFlingVelocityPtPerSec: 1350,
+                                    minFlingPullPt: 18
+                                )
+                                if nextZone != dragDetentZone {
+                                    dragDetentZone = nextZone
+                                    if nextZone == .full {
                                         OrbisHaptics.commit()
                                     } else {
                                         OrbisHaptics.selectionChanged()
                                     }
                                 }
                             },
-                            onSheetDragEnded: { translationY, predictedY, origin in
+                            onSheetDragEnded: { translationY, velocityUpPtPerSec, origin in
                                 let originHeight: CGFloat = origin == .full ? launcherFullTargetPt : launcherPeekTargetPt
-                                let currentH = activeSheetDragHeightPt ?? clampStageOpenSheetHeight(
+                                let currentH = activeSheetDragHeightPt ?? clampStageSheetHeight(
                                     unclampedHeightPt: originHeight - translationY,
                                     fullPt: launcherFullTargetPt
                                 )
-                                let notch = sheetDragNotch
-                                let target: StageLauncherPresentation
-                                if origin == .quickPeek {
-                                    if notch >= 2 || predictedY <= -120 || currentH > (launcherPeekTargetPt + launcherFullTargetPt) * 0.5 {
-                                        target = .full
-                                    } else if notch <= -1 || predictedY >= 110 || currentH < launcherPeekTargetPt * 0.55 {
-                                        target = .closed
-                                    } else {
-                                        target = .quickPeek
-                                    }
-                                } else {
-                                    let pulledDown = launcherFullTargetPt - currentH
-                                    if notch <= -2 || predictedY >= 340 {
-                                        target = .closed
-                                    } else if notch == -1 || pulledDown >= 68 || predictedY >= 136 {
-                                        target = .quickPeek
-                                    } else {
-                                        target = .full
-                                    }
-                                }
+                                let target = resolveStageLauncherDetent(
+                                    heightPt: currentH,
+                                    velocityUpPtPerSec: velocityUpPtPerSec,
+                                    peekPt: launcherPeekTargetPt,
+                                    fullPt: launcherFullTargetPt,
+                                    origin: origin,
+                                    stepFlingVelocityPtPerSec: 340,
+                                    fastFlingVelocityPtPerSec: 1350,
+                                    minFlingPullPt: 18
+                                )
                                 let destH: CGFloat = {
                                     switch target {
                                     case .closed: return 0
@@ -715,9 +684,7 @@ struct StageWorkspaceView: View {
                                     }
                                 }()
                                 let distance = max(1, abs(destH - currentH))
-                                // Approximate release velocity from SwiftUI predictedEndTranslation tail
-                                let approxVy = (predictedY - translationY) * 4.5
-                                let initialSpringVel = min(6.0, max(-6.0, (-approxVy / distance) * (destH >= currentH ? 1 : -1)))
+                                let initialSpringVel = min(6.0, max(-6.0, (velocityUpPtPerSec / distance) * (destH >= currentH ? 1 : -1)))
                                 if target != .full {
                                     openFullLauncherInDockEdit = false
                                 }
@@ -732,7 +699,7 @@ struct StageWorkspaceView: View {
                                         )
                                 ) {
                                     activeSheetDragHeightPt = nil
-                                    sheetDragNotch = 0
+                                    dragDetentZone = target
                                     launcherState = target
                                 }
                             },
@@ -749,7 +716,7 @@ struct StageWorkspaceView: View {
                                         )
                                 ) {
                                     activeSheetDragHeightPt = nil
-                                    sheetDragNotch = 0
+                                    dragDetentZone = next
                                     launcherState = next
                                 }
                             },
@@ -957,6 +924,8 @@ struct StageWorkspaceView: View {
     private func portraitBottomBar(
         p: OrbisPalette,
         viewportSize: CGSize,
+        peekTargetPt: CGFloat,
+        fullTargetPt: CGFloat,
         barFade: Double = 1.0,
         barLiftPt: CGFloat = 0
     ) -> some View {
@@ -971,7 +940,7 @@ struct StageWorkspaceView: View {
                     palette: p,
                     width: isPullingBottomBar ? 46 : 36,
                     height: 4.5,
-                    emphasized: isPullingBottomBar && pullDetentStage >= 2
+                    emphasized: isPullingBottomBar && dragDetentZone == .full
                 )
                 .padding(.bottom, 6)
             }
@@ -1106,26 +1075,26 @@ struct StageWorkspaceView: View {
                     let up = max(0, -value.translation.height)
                     if !isPullingBottomBar && up > 2 {
                         isPullingBottomBar = true
-                        pullDetentStage = 0
+                        dragDetentZone = .closed
                         keyboardFocused = false
                         _ = desktop.requestStageLauncherList(includeThumbnails: true)
                     }
+                    guard isPullingBottomBar else { return }
                     pullDragOffset = min(0, value.translation.height)
-                    let halfThreshold: CGFloat = 38
-                    let fullThreshold: CGFloat = 148
-                    let hyst: CGFloat = 10
-                    let nextStage: Int
-                    switch pullDetentStage {
-                    case 0:
-                        nextStage = up >= fullThreshold ? 2 : (up >= halfThreshold ? 1 : 0)
-                    case 1:
-                        nextStage = up >= fullThreshold ? 2 : (up < halfThreshold - hyst ? 0 : 1)
-                    default:
-                        nextStage = up < halfThreshold - hyst ? 0 : (up < fullThreshold - hyst * 1.4 ? 1 : 2)
-                    }
-                    if nextStage != pullDetentStage {
-                        pullDetentStage = nextStage
-                        if nextStage == 2 {
+                    let clampedH = clampStageSheetHeight(unclampedHeightPt: up, fullPt: fullTargetPt)
+                    let nextZone = resolveStageLauncherDetent(
+                        heightPt: clampedH,
+                        velocityUpPtPerSec: 0,
+                        peekPt: peekTargetPt,
+                        fullPt: fullTargetPt,
+                        origin: .closed,
+                        stepFlingVelocityPtPerSec: 340,
+                        fastFlingVelocityPtPerSec: 1350,
+                        minFlingPullPt: 18
+                    )
+                    if nextZone != dragDetentZone {
+                        dragDetentZone = nextZone
+                        if nextZone == .full {
                             OrbisHaptics.commit()
                         } else {
                             OrbisHaptics.selectionChanged()
@@ -1133,19 +1102,32 @@ struct StageWorkspaceView: View {
                     }
                 }
                 .onEnded { value in
-                    let dy = max(0, -value.translation.height)
-                    let predicted = max(0, -value.predictedEndTranslation.height)
-                    let stageAtRelease = pullDetentStage
-                    let destination: StageLauncherPresentation
-                    if stageAtRelease == 2 || (predicted >= 200 && dy >= 58) {
-                        destination = .full
-                    } else if stageAtRelease == 1 || (predicted >= 72 && dy >= 14) {
-                        destination = .quickPeek
-                    } else {
-                        destination = .closed
+                    guard isPullingBottomBar else {
+                        pullDragOffset = 0
+                        return
                     }
-                    let approxUpVy = max(0, predicted - dy) * 4.5
-                    let initialSpringVel = min(5.5, max(0, approxUpVy / 280.0))
+                    let up = max(0, -value.translation.height)
+                    let clampedH = clampStageSheetHeight(unclampedHeightPt: up, fullPt: fullTargetPt)
+                    let velocityUp = -value.velocity.height
+                    let destination = resolveStageLauncherDetent(
+                        heightPt: clampedH,
+                        velocityUpPtPerSec: velocityUp,
+                        peekPt: peekTargetPt,
+                        fullPt: fullTargetPt,
+                        origin: .closed,
+                        stepFlingVelocityPtPerSec: 340,
+                        fastFlingVelocityPtPerSec: 1350,
+                        minFlingPullPt: 18
+                    )
+                    let destH: CGFloat = {
+                        switch destination {
+                        case .closed: return 0
+                        case .quickPeek: return peekTargetPt
+                        case .full: return fullTargetPt
+                        }
+                    }()
+                    let distance = max(1, abs(destH - clampedH))
+                    let initialSpringVel = min(6.0, max(-6.0, (velocityUp / distance) * (destH >= clampedH ? 1 : -1)))
                     withAnimation(
                         reduced
                             ? nil
@@ -1153,12 +1135,12 @@ struct StageWorkspaceView: View {
                                 mass: 1.0,
                                 stiffness: destination == .closed ? 360 : 300,
                                 damping: destination == .closed ? 36 : 31,
-                                initialVelocity: destination == .closed ? 0 : initialSpringVel
+                                initialVelocity: initialSpringVel
                             )
                     ) {
                         isPullingBottomBar = false
                         pullDragOffset = 0
-                        pullDetentStage = 0
+                        dragDetentZone = destination
                         launcherState = destination
                     }
                 }
@@ -1319,7 +1301,7 @@ struct StageWorkspaceView: View {
                 VStack(spacing: 6) {
                     railButton(p: p, symbol: "square.grid.2x2", label: L10n.tr("应用与窗口")) {
                         withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
-                            launcherState = .quickPeek
+                            launcherState = .full
                         }
                     }
                     railButton(p: p, symbol: "menubar.rectangle", label: L10n.tr("应用菜单"), active: menuSheetOpen, disabled: !desktop.controlEnabled) {

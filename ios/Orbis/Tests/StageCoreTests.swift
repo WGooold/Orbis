@@ -1204,59 +1204,77 @@ struct StageCoreTests {
         desktop.stopSession(sendStop: false)
     }
 
-    @Test("Launcher pull kinematics and cross-stage morph progress stay C¹-continuous without slope kink or pop")
+    @Test("Single-surface launcher kinematics track 1:1 linearly and resolve 3 detents cleanly")
     func launcherPullKinematicsAndMorphContinuity() {
-        let peekPt: CGFloat = 360
+        let peekPt: CGFloat = 368
         let fullPt: CGFloat = 812
-        let u1: CGFloat = 104
-        let u2: CGFloat = 268
+        let stepV: CGFloat = 340
+        let fastV: CGFloat = 1350
+        let minPull: CGFloat = 18
 
-        #expect(mapStageBottomBarPullToHeight(rawPullUpPt: 0, peekPt: peekPt, fullPt: fullPt, peekPullPt: u1, fullPullPt: u2) == 0)
-        #expect(abs(mapStageBottomBarPullToHeight(rawPullUpPt: u1, peekPt: peekPt, fullPt: fullPt, peekPullPt: u1, fullPullPt: u2) - peekPt) < 0.5)
-        #expect(abs(mapStageBottomBarPullToHeight(rawPullUpPt: u2, peekPt: peekPt, fullPt: fullPt, peekPullPt: u1, fullPullPt: u2) - fullPt) < 0.5)
+        // 1:1 linear tracking across [0, fullPt] with gentle bounded rubber-band above fullPt
+        #expect(clampStageSheetHeight(unclampedHeightPt: -20, fullPt: fullPt) == 0)
+        #expect(clampStageSheetHeight(unclampedHeightPt: 0, fullPt: fullPt) == 0)
+        #expect(clampStageSheetHeight(unclampedHeightPt: 180, fullPt: fullPt) == 180)
+        #expect(clampStageSheetHeight(unclampedHeightPt: peekPt, fullPt: fullPt) == peekPt)
+        #expect(clampStageSheetHeight(unclampedHeightPt: fullPt, fullPt: fullPt) == fullPt)
+        let overH = clampStageSheetHeight(unclampedHeightPt: fullPt + 240, fullPt: fullPt)
+        #expect(overH > fullPt && overH <= fullPt + 28.5)
 
-        var prev: CGFloat = 0
-        for step in 1...360 {
-            let pull = CGFloat(step) * 1.0
-            let h = mapStageBottomBarPullToHeight(
-                rawPullUpPt: pull,
-                peekPt: peekPt,
-                fullPt: fullPt,
-                peekPullPt: u1,
-                fullPullPt: u2
-            )
-            #expect(h >= prev - 0.01)
-            #expect((h - prev) < 12.0)
-            prev = h
-        }
+        // Monotonic backdrop scrim alpha
+        #expect(abs(computeStageLauncherScrimAlpha(heightPt: 0, peekPt: peekPt, fullPt: fullPt) - 0) < 0.001)
+        #expect(abs(computeStageLauncherScrimAlpha(heightPt: peekPt, peekPt: peekPt, fullPt: fullPt) - 0.28) < 0.001)
+        #expect(abs(computeStageLauncherScrimAlpha(heightPt: fullPt, peekPt: peekPt, fullPt: fullPt) - 0.42) < 0.001)
 
-        let overH = mapStageBottomBarPullToHeight(
-            rawPullUpPt: u2 + 240,
-            peekPt: peekPt,
-            fullPt: fullPt,
-            peekPullPt: u1,
-            fullPullPt: u2
+        // Detent resolution across slow drag, reversal, step flick, and fast fling
+        #expect(
+            resolveStageLauncherDetent(
+                heightPt: 60, velocityUpPtPerSec: 0, peekPt: peekPt, fullPt: fullPt,
+                origin: .closed, stepFlingVelocityPtPerSec: stepV, fastFlingVelocityPtPerSec: fastV, minFlingPullPt: minPull
+            ) == .closed
         )
-        #expect(overH > fullPt && overH <= fullPt + 36.5)
-        #expect(clampStageOpenSheetHeight(unclampedHeightPt: fullPt, fullPt: fullPt) == fullPt)
-        #expect(clampStageOpenSheetHeight(unclampedHeightPt: fullPt + 200, fullPt: fullPt) <= fullPt + 36.5)
-
-        let atPeek = computeStageLauncherMorphProgress(heightPt: peekPt, peekPt: peekPt, fullPt: fullPt)
-        #expect(abs(atPeek.peekProgress - 1) < 0.001)
-        #expect(abs(atPeek.fullProgress - 0) < 0.001)
-        #expect(abs(atPeek.peekContentAlpha - 1) < 0.001)
-        #expect(abs(atPeek.fullContentAlpha - 0) < 0.001)
-        #expect(atPeek.showQuickPeekLayer && !atPeek.showFullLayer && !atPeek.fullLayerInteractive)
-
-        let atMid = computeStageLauncherMorphProgress(heightPt: (peekPt + fullPt) * 0.5, peekPt: peekPt, fullPt: fullPt)
-        #expect(atMid.showQuickPeekLayer && atMid.showFullLayer)
-        #expect(atMid.peekContentAlpha + atMid.fullContentAlpha > 0.75)
-
-        let atFull = computeStageLauncherMorphProgress(heightPt: fullPt, peekPt: peekPt, fullPt: fullPt)
-        #expect(abs(atFull.fullProgress - 1) < 0.001)
-        #expect(abs(atFull.peekContentAlpha - 0) < 0.001)
-        #expect(abs(atFull.fullContentAlpha - 1) < 0.001)
-        #expect(!atFull.showQuickPeekLayer && atFull.showFullLayer && atFull.fullLayerInteractive)
+        #expect(
+            resolveStageLauncherDetent(
+                heightPt: 180, velocityUpPtPerSec: 0, peekPt: peekPt, fullPt: fullPt,
+                origin: .closed, stepFlingVelocityPtPerSec: stepV, fastFlingVelocityPtPerSec: fastV, minFlingPullPt: minPull
+            ) == .quickPeek
+        )
+        #expect(
+            resolveStageLauncherDetent(
+                heightPt: 640, velocityUpPtPerSec: 0, peekPt: peekPt, fullPt: fullPt,
+                origin: .closed, stepFlingVelocityPtPerSec: stepV, fastFlingVelocityPtPerSec: fastV, minFlingPullPt: minPull
+            ) == .full
+        )
+        #expect(
+            resolveStageLauncherDetent(
+                heightPt: 40, velocityUpPtPerSec: 520, peekPt: peekPt, fullPt: fullPt,
+                origin: .closed, stepFlingVelocityPtPerSec: stepV, fastFlingVelocityPtPerSec: fastV, minFlingPullPt: minPull
+            ) == .quickPeek
+        )
+        #expect(
+            resolveStageLauncherDetent(
+                heightPt: 40, velocityUpPtPerSec: 1500, peekPt: peekPt, fullPt: fullPt,
+                origin: .closed, stepFlingVelocityPtPerSec: stepV, fastFlingVelocityPtPerSec: fastV, minFlingPullPt: minPull
+            ) == .full
+        )
+        #expect(
+            resolveStageLauncherDetent(
+                heightPt: peekPt + 24, velocityUpPtPerSec: 460, peekPt: peekPt, fullPt: fullPt,
+                origin: .quickPeek, stepFlingVelocityPtPerSec: stepV, fastFlingVelocityPtPerSec: fastV, minFlingPullPt: minPull
+            ) == .full
+        )
+        #expect(
+            resolveStageLauncherDetent(
+                heightPt: fullPt - 40, velocityUpPtPerSec: -500, peekPt: peekPt, fullPt: fullPt,
+                origin: .full, stepFlingVelocityPtPerSec: stepV, fastFlingVelocityPtPerSec: fastV, minFlingPullPt: minPull
+            ) == .quickPeek
+        )
+        #expect(
+            resolveStageLauncherDetent(
+                heightPt: fullPt - 40, velocityUpPtPerSec: -1600, peekPt: peekPt, fullPt: fullPt,
+                origin: .full, stepFlingVelocityPtPerSec: stepV, fastFlingVelocityPtPerSec: fastV, minFlingPullPt: minPull
+            ) == .closed
+        )
     }
 
     @Test("Active Stage window document/folder path parses, updates on title/folder navigation, and clears on non-document focus or close")

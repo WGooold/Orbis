@@ -1623,49 +1623,60 @@ class StageCoreTest {
     }
 
     @Test
-    fun launcherPullKinematicsAndMorphProgressStayContinuousWithoutSlopeKinkOrAlphaPop() {
+    fun launcherSingleSurfaceKinematicsTrackOneToOneAndResolveDetentsCleanly() {
         val peekPx = 960f
         val fullPx = 2200f
-        val u1 = 312f
-        val u2 = 804f
+        val stepV = 1000f
+        val fastV = 3800f
+        val minPull = 48f
 
-        assertEquals(0f, mapStageBottomBarPullToHeight(0f, peekPx, fullPx, u1, u2), 0.01f)
-        assertEquals(peekPx, mapStageBottomBarPullToHeight(u1, peekPx, fullPx, u1, u2), 0.5f)
-        assertEquals(fullPx, mapStageBottomBarPullToHeight(u2, peekPx, fullPx, u1, u2), 0.5f)
+        // 1:1 linear tracking across [0, fullPx] with gentle bounded rubber-band above fullPx
+        assertEquals(0f, clampStageSheetHeight(-20f, fullPx), 0.01f)
+        assertEquals(0f, clampStageSheetHeight(0f, fullPx), 0.01f)
+        assertEquals(420f, clampStageSheetHeight(420f, fullPx), 0.01f)
+        assertEquals(peekPx, clampStageSheetHeight(peekPx, fullPx), 0.01f)
+        assertEquals(fullPx, clampStageSheetHeight(fullPx, fullPx), 0.01f)
+        val overH = clampStageSheetHeight(fullPx + 400f, fullPx)
+        assertTrue(overH > fullPx && overH <= fullPx + 28.5f)
 
-        // Strictly monotonic & C¹-smooth across u1 and u2 junctions (no sudden jump or derivative kink)
-        var prev = 0f
-        for (step in 1..450) {
-            val pull = step * 2.2f
-            val h = mapStageBottomBarPullToHeight(pull, peekPx, fullPx, u1, u2)
-            assertTrue("Expected monotonic height at pull=$pull: $h >= $prev", h >= prev - 0.01f)
-            assertTrue("Expected smooth incremental delta at pull=$pull: ${h - prev}", (h - prev) < 32f)
-            prev = h
-        }
-        // Rubber-band overscroll stays bounded gently above fullPx
-        val overH = mapStageBottomBarPullToHeight(u2 + 500f, peekPx, fullPx, u1, u2)
-        assertTrue(overH > fullPx && overH <= fullPx + 36.5f)
-        assertEquals(fullPx, clampStageOpenSheetHeight(fullPx, fullPx), 0.01f)
-        assertTrue(clampStageOpenSheetHeight(fullPx + 400f, fullPx) <= fullPx + 36.5f)
+        // Monotonic backdrop scrim alpha
+        assertEquals(0f, computeStageLauncherScrimAlpha(0f, peekPx, fullPx), 0.001f)
+        assertEquals(0.28f, computeStageLauncherScrimAlpha(peekPx, peekPx, fullPx), 0.001f)
+        assertEquals(0.42f, computeStageLauncherScrimAlpha(fullPx, peekPx, fullPx), 0.001f)
 
-        // Cross-stage morphing: QuickPeek is 100% opaque at peekPx, Full is 100% opaque at fullPx,
-        // and the mid-transition overlap keeps combined visual presence smooth with zero blank frame.
-        val atPeek = computeStageLauncherMorphProgress(peekPx, peekPx, fullPx)
-        assertEquals(1f, atPeek.peekProgress, 0.001f)
-        assertEquals(0f, atPeek.fullProgress, 0.001f)
-        assertEquals(1f, atPeek.peekContentAlpha, 0.001f)
-        assertEquals(0f, atPeek.fullContentAlpha, 0.001f)
-        assertTrue(atPeek.showQuickPeekLayer && !atPeek.showFullLayer && !atPeek.fullLayerInteractive)
-
-        val atMid = computeStageLauncherMorphProgress((peekPx + fullPx) * 0.5f, peekPx, fullPx)
-        assertTrue(atMid.showQuickPeekLayer && atMid.showFullLayer)
-        assertTrue(atMid.peekContentAlpha + atMid.fullContentAlpha > 0.75f)
-
-        val atFull = computeStageLauncherMorphProgress(fullPx, peekPx, fullPx)
-        assertEquals(1f, atFull.fullProgress, 0.001f)
-        assertEquals(0f, atFull.peekContentAlpha, 0.001f)
-        assertEquals(1f, atFull.fullContentAlpha, 0.001f)
-        assertTrue(!atFull.showQuickPeekLayer && atFull.showFullLayer && atFull.fullLayerInteractive)
+        // Detent resolution: slow drag, reversal, step flick, and fast fling
+        assertEquals(
+            StageLauncherPresentation.Hidden,
+            resolveStageLauncherDetent(120f, 0f, peekPx, fullPx, StageLauncherPresentation.Hidden, stepV, fastV, minPull),
+        )
+        assertEquals(
+            StageLauncherPresentation.QuickPeek,
+            resolveStageLauncherDetent(420f, 0f, peekPx, fullPx, StageLauncherPresentation.Hidden, stepV, fastV, minPull),
+        )
+        assertEquals(
+            StageLauncherPresentation.Full,
+            resolveStageLauncherDetent(1700f, 0f, peekPx, fullPx, StageLauncherPresentation.Hidden, stepV, fastV, minPull),
+        )
+        assertEquals(
+            StageLauncherPresentation.QuickPeek,
+            resolveStageLauncherDetent(120f, stepV * 1.3f, peekPx, fullPx, StageLauncherPresentation.Hidden, stepV, fastV, minPull),
+        )
+        assertEquals(
+            StageLauncherPresentation.Full,
+            resolveStageLauncherDetent(120f, fastV * 1.1f, peekPx, fullPx, StageLauncherPresentation.Hidden, stepV, fastV, minPull),
+        )
+        assertEquals(
+            StageLauncherPresentation.Full,
+            resolveStageLauncherDetent(peekPx + 40f, stepV * 1.2f, peekPx, fullPx, StageLauncherPresentation.QuickPeek, stepV, fastV, minPull),
+        )
+        assertEquals(
+            StageLauncherPresentation.QuickPeek,
+            resolveStageLauncherDetent(fullPx - 120f, -stepV * 1.2f, peekPx, fullPx, StageLauncherPresentation.Full, stepV, fastV, minPull),
+        )
+        assertEquals(
+            StageLauncherPresentation.Hidden,
+            resolveStageLauncherDetent(fullPx - 120f, -fastV * 1.1f, peekPx, fullPx, StageLauncherPresentation.Full, stepV, fastV, minPull),
+        )
     }
 
     @Test

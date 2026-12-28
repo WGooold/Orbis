@@ -1393,7 +1393,7 @@ private fun StageWorkspaceContent(
             val barFade = (1f - (launcherSheetController.currentFractionToPeek * 1.45f)).coerceIn(0f, 1f)
             val barLiftPx = -minOf(
                 with(density) { 18.dp.toPx() },
-                launcherSheetController.heightPx.value * 0.14f,
+                launcherSheetController.currentHeightPx * 0.14f,
             )
             StagePortraitBottomBar(
                 appKey = ui.activeStageAppId,
@@ -1567,7 +1567,7 @@ private fun StageWorkspaceContent(
                 voiceActive = voiceActive,
                 virtualMicEnabled = ui.micEnabled,
                 virtualMicLevel = ui.micLevel,
-                onOpenLauncher = { openLauncher(StageLauncherPresentation.QuickPeek) },
+                onOpenLauncher = { openLauncher(StageLauncherPresentation.Full) },
                 onOpenMenu = {
                     performStageHapticTick(view, strong = false)
                     controller?.requestStageMenu()
@@ -2122,17 +2122,12 @@ private fun StagePortraitBottomBar(
     val palette = LocalOrbisPalette.current
     val density = LocalDensity.current
     val view = LocalView.current
-    val halfTriggerPx = with(density) { 38.dp.toPx() }
-    val fullTriggerPx = with(density) { 148.dp.toPx() }
-    val peekPullPx = with(density) { 88.dp.toPx() }
-    val fullPullPx = with(density) { 244.dp.toPx() }
-    val quickFlingVy = -with(density) { 320.dp.toPx() }
-    val fullFlingVy = -with(density) { 1180.dp.toPx() }
-    val minFlingPullPx = with(density) { 14.dp.toPx() }
+    val stepFlingVy = with(density) { 340.dp.toPx() }
+    val fastFlingVy = with(density) { 1350.dp.toPx() }
+    val minFlingPullPx = with(density) { 18.dp.toPx() }
 
     val currentOnPrefetch by rememberUpdatedState(onPrefetchLauncher)
     val currentOnCommit by rememberUpdatedState(onCommitLauncherPresentation)
-    var dragUpPx by remember { mutableFloatStateOf(0f) }
     val handleActive = sheetController.isDragging
     val handleWidth by animateDpAsState(
         targetValue = if (handleActive) 46.dp else 36.dp,
@@ -2148,42 +2143,50 @@ private fun StagePortraitBottomBar(
             .fillMaxWidth()
             .pointerInput(sheetController) {
                 val velocityTracker = VelocityTracker()
+                var pullStarted = false
                 detectVerticalDragGestures(
                     onDragStart = {
-                        dragUpPx = 0f
+                        pullStarted = false
                         velocityTracker.resetTracking()
-                        sheetController.beginBottomBarPull(currentOnPrefetch)
                     },
                     onVerticalDrag = { change, dragAmount ->
-                        if (dragAmount < 0f || dragUpPx > 0f) {
+                        if (dragAmount < 0f || pullStarted) {
+                            if (!pullStarted) {
+                                pullStarted = true
+                                sheetController.beginDrag(
+                                    origin = StageLauncherPresentation.Hidden,
+                                    onPrefetch = currentOnPrefetch,
+                                )
+                            }
                             change.consume()
                             velocityTracker.addPosition(change.uptimeMillis, change.position)
-                            dragUpPx = (dragUpPx - dragAmount).coerceAtLeast(0f)
-                            sheetController.updateBottomBarPull(
-                                rawPullUpPx = dragUpPx,
-                                halfTriggerPx = halfTriggerPx,
-                                fullTriggerPx = fullTriggerPx,
-                                peekPullPx = peekPullPx,
-                                fullPullPx = fullPullPx,
+                            sheetController.updateDragBy(
+                                deltaUpPx = -dragAmount,
+                                stepFlingVelocityPxPerSec = stepFlingVy,
+                                fastFlingVelocityPxPerSec = fastFlingVy,
+                                minFlingPullPx = minFlingPullPx,
                                 view = view,
                             )
                         }
                     },
                     onDragEnd = {
-                        val vy = velocityTracker.calculateVelocity().y
-                        sheetController.endBottomBarPull(
-                            rawPullUpPx = dragUpPx,
-                            velocityYPxPerSec = vy,
-                            quickFlingVy = quickFlingVy,
-                            fullFlingVy = fullFlingVy,
-                            minFlingPullPx = minFlingPullPx,
-                            onCommit = currentOnCommit,
-                        )
-                        dragUpPx = 0f
+                        if (pullStarted) {
+                            val vy = velocityTracker.calculateVelocity().y
+                            sheetController.endDrag(
+                                velocityUpPxPerSec = -vy,
+                                stepFlingVelocityPxPerSec = stepFlingVy,
+                                fastFlingVelocityPxPerSec = fastFlingVy,
+                                minFlingPullPx = minFlingPullPx,
+                                onCommit = currentOnCommit,
+                            )
+                        }
+                        pullStarted = false
                     },
                     onDragCancel = {
-                        dragUpPx = 0f
-                        sheetController.cancelDrag(StageLauncherPresentation.Hidden)
+                        if (pullStarted) {
+                            sheetController.cancelDrag(StageLauncherPresentation.Hidden)
+                        }
+                        pullStarted = false
                     },
                 )
             },
@@ -2210,7 +2213,7 @@ private fun StagePortraitBottomBar(
             StageRecessedGrip(
                 width = handleWidth,
                 height = 4.5.dp,
-                emphasized = handleActive && sheetController.dragStageHint >= 2,
+                emphasized = handleActive && sheetController.activeDetentZone == StageLauncherPresentation.Full,
             )
         }
 

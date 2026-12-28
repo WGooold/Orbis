@@ -1184,141 +1184,102 @@ internal fun resolveStageRadialFanTouchHit(
     )
 }
 
-// ── Continuous 3-Detent Stage Launcher Kinematics & Cross-Stage Morphing ──
+// ── Unified Single-Surface 3-Detent Stage Launcher Kinematics ──
 
-internal data class StageLauncherMorphProgress(
-    val peekProgress: Float,
-    val fullProgress: Float,
-    val peekContentAlpha: Float,
-    val fullContentAlpha: Float,
-    val peekTranslateYFactor: Float,
-    val fullTranslateYFactor: Float,
-    val scrimAlpha: Float,
-) {
-    val showQuickPeekLayer: Boolean
-        get() = peekContentAlpha > 0.004f
-
-    val showFullLayer: Boolean
-        get() = fullContentAlpha > 0.004f
-
-    val fullLayerInteractive: Boolean
-        get() = fullProgress >= 0.52f
-}
-
-private fun stageSmoothstep01(x: Float): Float {
-    val t = x.coerceIn(0f, 1f)
-    return t * t * (3f - 2f * t)
+internal enum class StageLauncherPresentation {
+    Hidden,
+    QuickPeek,
+    Full,
 }
 
 /**
- * C¹-continuous thumb-pull -> sheet-height curve (`Hidden` -> `QuickPeek` -> `Full`) with smooth
- * asymptotic rubber-band resistance above `fullPx` (zero slope kinks at detent thresholds).
+ * Pure 1:1 linear sheet height tracking in `[0, fullPx]` with gentle rubber-band resistance above `fullPx`.
  */
-internal fun mapStageBottomBarPullToHeight(
-    rawPullUpPx: Float,
-    peekPx: Float,
-    fullPx: Float,
-    peekPullPx: Float,
-    fullPullPx: Float,
-): Float {
-    if (!rawPullUpPx.isFinite() || rawPullUpPx <= 0f) return 0f
-    val safePeek = peekPx.coerceAtLeast(180f)
-    val safeFull = fullPx.coerceAtLeast(safePeek + 120f)
-    val u1 = peekPullPx.coerceAtLeast(36f)
-    val u2 = fullPullPx.coerceAtLeast(u1 + 72f)
-    val span = (safeFull - safePeek).coerceAtLeast(1f)
-    val du = (u2 - u1).coerceAtLeast(1f)
-    val s1 = (safePeek / u1).coerceAtLeast(1f)
-    val s2 = (span / du).coerceAtLeast(0.4f)
-    // Shared junction slope keeps C¹ continuity while staying monotonic across both segments.
-    val k1 = minOf(s1, s2, (2f * s1 + s2) / 3f)
-    val k2 = (0.65f * s2).coerceAtMost(1.8f * s2)
-
-    return when {
-        rawPullUpPx <= u1 -> {
-            val t = (rawPullUpPx / u1).coerceIn(0f, 1f)
-            val m0 = u1 * (1.28f * s1).coerceAtLeast(k1)
-            val m1 = u1 * k1
-            val h10 = t * t * t - 2f * t * t + t
-            val h01 = -2f * t * t * t + 3f * t * t
-            val h11 = t * t * t - t * t
-            (h10 * m0 + h01 * safePeek + h11 * m1).coerceIn(0f, safePeek)
-        }
-        rawPullUpPx <= u2 -> {
-            val t = ((rawPullUpPx - u1) / du).coerceIn(0f, 1f)
-            val m0 = du * k1
-            val m1 = du * k2
-            val h00 = 2f * t * t * t - 3f * t * t + 1f
-            val h10 = t * t * t - 2f * t * t + t
-            val h01 = -2f * t * t * t + 3f * t * t
-            val h11 = t * t * t - t * t
-            val delta = h00 * 0f + h10 * m0 + h01 * span + h11 * m1
-            (safePeek + delta).coerceIn(safePeek, safeFull)
-        }
-        else -> {
-            val over = rawPullUpPx - u2
-            val maxRubber = minOf(safeFull * 0.035f, 36f).coerceAtLeast(6f)
-            val slope = k2.coerceAtLeast(0.25f)
-            val stretch = maxRubber * (1f - 1f / (1f + (over * slope) / maxRubber))
-            safeFull + stretch
-        }
-    }
-}
-
-/**
- * Applies smooth asymptotic rubber-band resistance above `fullPx` when dragging an already-open sheet.
- */
-internal fun clampStageOpenSheetHeight(
+internal fun clampStageSheetHeight(
     unclampedHeightPx: Float,
     fullPx: Float,
 ): Float {
     if (!unclampedHeightPx.isFinite() || unclampedHeightPx <= 0f) return 0f
-    val safeFull = fullPx.coerceAtLeast(300f)
+    val safeFull = fullPx.coerceAtLeast(240f)
     if (unclampedHeightPx <= safeFull) return unclampedHeightPx
     val over = unclampedHeightPx - safeFull
-    val maxRubber = minOf(safeFull * 0.035f, 36f).coerceAtLeast(6f)
-    val stretch = maxRubber * (1f - 1f / (1f + (over * 0.45f) / maxRubber))
+    val maxRubber = minOf(safeFull * 0.035f, 28f).coerceAtLeast(6f)
+    val stretch = maxRubber * (1f - 1f / (1f + (over * 0.35f) / maxRubber))
     return safeFull + stretch
 }
 
 /**
- * Computes continuous, zero-pop cross-stage morphing weights between `QuickPeek` and `Full`
- * directly from live sheet height `heightPx`.
+ * Monotonic backdrop scrim opacity proportional to live sheet height (`0 -> 0.28` at `peekPx`, `-> 0.42` at `fullPx`).
  */
-internal fun computeStageLauncherMorphProgress(
+internal fun computeStageLauncherScrimAlpha(
     heightPx: Float,
     peekPx: Float,
     fullPx: Float,
-): StageLauncherMorphProgress {
+): Float {
     val safePeek = peekPx.coerceAtLeast(180f)
     val safeFull = fullPx.coerceAtLeast(safePeek + 120f)
     val h = if (heightPx.isFinite()) heightPx.coerceAtLeast(0f) else 0f
     val peekProgress = (h / safePeek).coerceIn(0f, 1f)
+    val fullProgress = ((h - safePeek) / (safeFull - safePeek).coerceAtLeast(1f)).coerceIn(0f, 1f)
+    return (0.28f * peekProgress + 0.14f * fullProgress).coerceIn(0f, 0.42f)
+}
+
+/**
+ * Resolves the release target detent (`Hidden` / `QuickPeek` / `Full`) from live sheet height and upward velocity.
+ */
+internal fun resolveStageLauncherDetent(
+    heightPx: Float,
+    velocityUpPxPerSec: Float,
+    peekPx: Float,
+    fullPx: Float,
+    origin: StageLauncherPresentation,
+    stepFlingVelocityPxPerSec: Float,
+    fastFlingVelocityPxPerSec: Float,
+    minFlingPullPx: Float,
+): StageLauncherPresentation {
+    val safePeek = peekPx.coerceAtLeast(180f)
+    val safeFull = fullPx.coerceAtLeast(safePeek + 120f)
+    val h = if (heightPx.isFinite()) heightPx.coerceAtLeast(0f) else 0f
+    val vUp = if (velocityUpPxPerSec.isFinite()) velocityUpPxPerSec else 0f
+    val stepV = stepFlingVelocityPxPerSec.coerceAtLeast(1f)
+    val fastV = fastFlingVelocityPxPerSec.coerceAtLeast(stepV * 1.5f)
+
+    if (vUp >= fastV && h >= minFlingPullPx) {
+        return StageLauncherPresentation.Full
+    }
+    if (vUp <= -fastV) {
+        return StageLauncherPresentation.Hidden
+    }
+    if (vUp >= stepV && h >= minFlingPullPx) {
+        return if (origin == StageLauncherPresentation.Hidden && h < safePeek * 0.85f) {
+            StageLauncherPresentation.QuickPeek
+        } else {
+            StageLauncherPresentation.Full
+        }
+    }
+    if (vUp <= -stepV) {
+        return if (origin == StageLauncherPresentation.Full && h > safePeek * 0.85f) {
+            StageLauncherPresentation.QuickPeek
+        } else {
+            StageLauncherPresentation.Hidden
+        }
+    }
+
     val span = (safeFull - safePeek).coerceAtLeast(1f)
-    val fullLinear = ((h - safePeek) / span).coerceIn(0f, 1f)
-    val fullProgress = stageSmoothstep01(fullLinear)
-
-    // Overlapping smoothstep crossfade window centered symmetrically at fullLinear = 0.46
-    // so combined opacity stays ~1.0 throughout the cross-stage morph (zero blank dip or pop).
-    val peekFadeOut = stageSmoothstep01((fullLinear - 0.14f) / 0.64f)
-    val peekAppear = stageSmoothstep01((peekProgress - 0.04f) / 0.34f)
-    val peekContentAlpha = ((1f - peekFadeOut) * peekAppear).coerceIn(0f, 1f)
-    val fullContentAlpha = stageSmoothstep01((fullLinear - 0.14f) / 0.64f).coerceIn(0f, 1f)
-
-    // Subtle opposing vertical parallax (-1..+1 scaled by 18-24dp in UI) so QuickPeek recedes
-    // upward while Full Launcher rises into place inside the same expanding porcelain surface.
-    val peekTranslateYFactor = -fullProgress
-    val fullTranslateYFactor = 1f - fullProgress
-    val scrimAlpha = (0.28f * peekProgress + 0.14f * fullProgress).coerceIn(0f, 0.42f)
-
-    return StageLauncherMorphProgress(
-        peekProgress = peekProgress,
-        fullProgress = fullProgress,
-        peekContentAlpha = peekContentAlpha,
-        fullContentAlpha = fullContentAlpha,
-        peekTranslateYFactor = peekTranslateYFactor,
-        fullTranslateYFactor = fullTranslateYFactor,
-        scrimAlpha = scrimAlpha,
-    )
+    val lowThreshold = when (origin) {
+        StageLauncherPresentation.Hidden -> safePeek * 0.32f
+        StageLauncherPresentation.QuickPeek -> safePeek * 0.65f
+        StageLauncherPresentation.Full -> safePeek * 0.55f
+    }
+    val highThreshold = when (origin) {
+        StageLauncherPresentation.Hidden -> (safePeek + safeFull) * 0.5f
+        StageLauncherPresentation.QuickPeek -> safePeek + span * 0.32f
+        StageLauncherPresentation.Full -> safeFull - span * 0.25f
+    }
+    return when {
+        h < lowThreshold -> StageLauncherPresentation.Hidden
+        h < highThreshold -> StageLauncherPresentation.QuickPeek
+        else -> StageLauncherPresentation.Full
+    }
 }
 
