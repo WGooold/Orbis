@@ -2195,6 +2195,144 @@ class RemoteDesktopTest {
         )
     }
 
+    @Test
+    fun stageBackgroundKeepaliveSuppressesPliStormAvoidsHiddenGhostAutostartAndPreservesPrivacyCover() = kotlinx.coroutines.runBlocking {
+        val sent = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-stage-bg",
+            sendControl = { msg -> sent.add(msg); true },
+            isReady = { true },
+            ioDispatcher = Dispatchers.Default,
+            callbackDispatcher = Dispatchers.Default,
+        )
+        try {
+            controller.setStageFeatureNegotiated(true)
+            controller.updateStageViewport(390f, 780f, 3f)
+            controller.onScreenStarted(allowAutoStart = true)
+            val firstSid = controller.uiState.value.sessionId
+            assertNotNull(firstSid)
+
+            val deadlineStart = System.nanoTime() + 2_000_000_000L
+            while (sent.none { it["type"]?.jsonPrimitive?.content == "host.desktop.start" } && System.nanoTime() < deadlineStart) {
+                kotlinx.coroutines.delay(20L)
+            }
+
+            // Authoritative Stage state confirms focused window + active privacy cover.
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.state")
+                    put("protocolVersion", PROTOCOL_VERSION)
+                    put("platform", "darwin")
+                    put("policy", buildJsonObject { put("enabled", true); put("allowInput", true) })
+                    put("permissions", buildJsonObject { put("screenRecording", "granted"); put("accessibility", "granted") })
+                    put("activeSessionId", firstSid!!)
+                    put(
+                        "displays",
+                        kotlinx.serialization.json.JsonArray(
+                            listOf(
+                                buildJsonObject {
+                                    put("id", "stage-vdisp")
+                                    put("name", "Orbis Stage")
+                                    put("width", 1170)
+                                    put("height", 2340)
+                                    put("isPrimary", false)
+                                },
+                            ),
+                        ),
+                    )
+                    put(
+                        "stage",
+                        buildJsonObject {
+                            put("mode", "stage")
+                            put("backend", "cg_virtual_display")
+                            put("activeWindowId", "win-88")
+                            put("privacyCoverActive", true)
+                        },
+                    )
+                },
+            )
+            assertEquals(true, controller.uiState.value.stagePrivacyCover)
+            assertEquals("win-88", controller.uiState.value.stageTargetWindowId)
+
+            // 1. Background grace must NOT spam `requestKeyframe: true` while suspended.
+            sent.clear()
+            controller.onScreenBackgrounded(graceMs = 10_000L)
+            assertTrue(controller.isBackgroundSuspended())
+            kotlinx.coroutines.delay(650L)
+            val bgPliCount = sent.count {
+                it["type"]?.jsonPrimitive?.content == "host.desktop.configure" &&
+                    it["requestKeyframe"]?.jsonPrimitive?.content == "true"
+            }
+            assertEquals(0, bgPliCount)
+
+            // 2. Resuming from background immediately dispatches a reliable `ctl` keyframe request.
+            controller.onScreenStarted(allowAutoStart = true)
+            val deadlineWake = System.nanoTime() + 1_500_000_000L
+            while (
+                sent.none {
+                    it["type"]?.jsonPrimitive?.content == "host.desktop.configure" &&
+                        it["requestKeyframe"]?.jsonPrimitive?.content == "true"
+                } && System.nanoTime() < deadlineWake
+            ) {
+                kotlinx.coroutines.delay(20L)
+            }
+            assertTrue(
+                sent.any {
+                    it["type"]?.jsonPrimitive?.content == "host.desktop.configure" &&
+                        it["requestKeyframe"]?.jsonPrimitive?.content == "true"
+                },
+            )
+
+            // 3. After background grace expires while suspended to Chat (`allowAutoStart = false`),
+            //    returning to app foreground must NOT ghost-autostart a new Stage session in the background!
+            controller.onScreenBackgrounded(graceMs = 70L)
+            val deadlineStop = System.nanoTime() + 2_000_000_000L
+            while (controller.uiState.value.sessionId != null && System.nanoTime() < deadlineStop) {
+                kotlinx.coroutines.delay(20L)
+            }
+            sent.clear()
+            controller.onScreenStarted(allowAutoStart = false)
+            kotlinx.coroutines.delay(220L)
+            assertNull(controller.uiState.value.sessionId)
+            assertEquals(0, sent.count { it["type"]?.jsonPrimitive?.content == "host.desktop.start" })
+
+            // 4. When user actually opens Stage (`allowAutoStart = true`), new `host.desktop.start`
+            //    preserves both `targetWindowId` and `privacyCover`, even across a non-authoritative `desktop` snapshot.
+            controller.onScreenStarted(allowAutoStart = true)
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.state")
+                    put("protocolVersion", PROTOCOL_VERSION)
+                    put("platform", "darwin")
+                    put("policy", buildJsonObject { put("enabled", true); put("allowInput", true) })
+                    put("permissions", buildJsonObject { put("screenRecording", "granted"); put("accessibility", "granted") })
+                    put(
+                        "stage",
+                        buildJsonObject {
+                            put("mode", "desktop")
+                            put("backend", "desktop")
+                            put("privacyCoverActive", false)
+                        },
+                    )
+                },
+            )
+            assertEquals(true, controller.uiState.value.stagePrivacyCover)
+            val deadlineRestart = System.nanoTime() + 2_000_000_000L
+            while (sent.none { it["type"]?.jsonPrimitive?.content == "host.desktop.start" } && System.nanoTime() < deadlineRestart) {
+                kotlinx.coroutines.delay(20L)
+            }
+            val restartPayload = sent.last { it["type"]?.jsonPrimitive?.content == "host.desktop.start" }
+            assertEquals("stage", restartPayload["stageMode"]?.jsonPrimitive?.content)
+            assertEquals("win-88", restartPayload["targetWindowId"]?.jsonPrimitive?.content)
+            assertEquals("true", restartPayload["privacyCover"]?.jsonPrimitive?.content)
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
     private fun assertThrowsIllegalArg(block: () -> Unit) {
         var threw = false
         try {

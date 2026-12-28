@@ -916,6 +916,25 @@ internal fun RemoteApp(
     val page = overlayLayers.active
     val activeDesktopController = model.remoteDesktopFor(state.hostId)
     val activeDesktopUi by (activeDesktopController?.uiState?.collectAsState() ?: remember { mutableStateOf(RemoteDesktopUiState()) })
+    LaunchedEffect(
+        remoteDesktopOpen,
+        remoteDesktopSuspendedToChat,
+        activeDesktopUi.sessionId,
+        activeDesktopUi.connecting,
+        activeDesktopUi.streaming,
+    ) {
+        if (
+            remoteDesktopOpen &&
+            remoteDesktopSuspendedToChat &&
+            activeDesktopUi.sessionId == null &&
+            !activeDesktopUi.connecting &&
+            !activeDesktopUi.streaming &&
+            activeDesktopController?.isBackgroundSuspended() != true
+        ) {
+            remoteDesktopSuspendedToChat = false
+            remoteDesktopOpen = false
+        }
+    }
     val remoteDesktopDarkStage = page == HomeOverlay.RemoteDesktop && (remoteDesktopImmersive || activeDesktopUi.isStageModeActive)
     OrbisSystemBars(
         surface = if (remoteDesktopDarkStage) {
@@ -1243,7 +1262,11 @@ internal fun RemoteApp(
                                     )
                                 }
                             }
-                            if (remoteDesktopOpen && remoteDesktopSuspendedToChat) {
+                            if (
+                                remoteDesktopOpen &&
+                                remoteDesktopSuspendedToChat &&
+                                (activeDesktopUi.sessionId != null || activeDesktopUi.connecting || activeDesktopUi.streaming)
+                            ) {
                                 val pillDark = LocalOrbisDarkTheme.current
                                 val pillPalette = remember(pillDark) { orbisPalette(dark = pillDark, appearance = OrbisMaterial.Mist) }
                                 CompositionLocalProvider(

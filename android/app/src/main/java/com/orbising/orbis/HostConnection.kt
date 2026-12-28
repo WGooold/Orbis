@@ -4651,7 +4651,7 @@ internal class HostConnection(
                 }
             }
         } else if (remoteDesktop.isBackgroundSuspended()) {
-            remoteDesktop.onScreenStarted()
+            remoteDesktop.onScreenStarted(allowAutoStart = false)
         }
         if (mutableState.value.feedback.foreground != visible) {
             updateState { it.copy(feedback = it.feedback.visible(visible)) }

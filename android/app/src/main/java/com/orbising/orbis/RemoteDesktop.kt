@@ -381,6 +381,7 @@ internal fun buildHostDesktopStartPayload(
     viewportPoints: RemoteDesktopStageViewport? = null,
     targetWindowId: String? = null,
     clearTargetWindowId: Boolean = false,
+    privacyCover: Boolean? = null,
 ): JsonObject {
     require(isRemoteDesktopTransferId(sessionId) && sessionId.length in 16..128) {
         "sessionId must start with $REMOTE_DESKTOP_TRANSFER_PREFIX"
@@ -413,6 +414,7 @@ internal fun buildHostDesktopStartPayload(
         } else {
             targetWindowId?.takeIf { it.isNotBlank() }?.let { put("targetWindowId", it.take(128)) }
         }
+        privacyCover?.let { put("privacyCover", it) }
     }
 }
 
@@ -2655,6 +2657,37 @@ internal class RemoteDesktopUdpClient(
         return reboundResult
     }
 
+    fun wakeOnForeground(): List<RemoteDesktopUdpCandidate>? {
+        if (closed.get()) return null
+        val changedCandidates = checkNetworkChangeAndReprobe()
+        if (!changedCandidates.isNullOrEmpty()) {
+            return changedCandidates
+        }
+        penalizedPeerIps.clear()
+        val peer = verifiedPeer
+        if (signaledActive.get() && peer != null) {
+            runCatching {
+                txExecutor.execute {
+                    if (closed.get()) return@execute
+                    val fallbackSock = socket?.takeIf { !it.isClosed } ?: return@execute
+                    val activeSock = verifiedSocket?.takeIf { !it.isClosed }
+                        ?: socketsForProbingTarget(peer, fallbackSock).firstOrNull()
+                        ?: fallbackSock
+                    sendImmediateProbeTo(activeSock, peer)
+                }
+            }
+        } else {
+            val offer = synchronized(lock) { currentOffer }
+            if (offer != null && probeJob?.isActive != true) {
+                synchronized(lock) {
+                    activeOfferSignature = null
+                }
+                applyOffer(offer)
+            }
+        }
+        return null
+    }
+
     fun applyOffer(offer: RemoteDesktopUdpOffer) {
         if (closed.get()) return
         val signature = "${offer.sessionKey}|${offer.token}|${offer.natKind}|${offer.portDelta}|${offer.candidates.joinToString(",") { "${it.address}:${it.port}" }}"
@@ -3399,17 +3432,29 @@ internal class RemoteDesktopDecoder(
     private var lastDecodedH264Seq = -1L
     private var hadJpegBitmap = false
     private var backgroundSuspended = false
+    private var pendingSurfaceKeyframeAcked = false
+    private var lastGoodKeyframe: RemoteDesktopMediaFrame? = null
+    private var lastGoodSps: ByteArray? = null
+    private var lastGoodPps: ByteArray? = null
     private val bufferInfo = MediaCodec.BufferInfo()
 
     private fun resumeOnValidSurfaceInternal(sid: String) {
-        val cachedKf = pendingSurfaceKeyframe
+        val pendingKf = pendingSurfaceKeyframe
+        val pendingAlreadyAcked = pendingSurfaceKeyframeAcked
         pendingSurfaceKeyframe = null
+        pendingSurfaceKeyframeAcked = false
+        val cachedKf = pendingKf ?: lastGoodKeyframe
         if (cachedKf != null) {
+            if (cachedSps == null) cachedSps = lastGoodSps
+            if (cachedPps == null) cachedPps = lastGoodPps
             val latestSeenSeq = lastProcessedSeq
+            val hasNewerSeq = latestSeenSeq > cachedKf.seq
+            val isReplay = pendingKf == null || pendingAlreadyAcked || hasNewerSeq
             lastProcessedSeq = cachedKf.seq - 1L
-            decodeInternal(sid, cachedKf)
-            if (latestSeenSeq > cachedKf.seq) {
+            decodeInternal(sid, cachedKf, isReplay = isReplay, suppressErrorAck = hasNewerSeq)
+            if (hasNewerSeq) {
                 lastProcessedSeq = maxOf(lastProcessedSeq, latestSeenSeq)
+                lastDecodedH264Seq = -1L
                 waitingForKeyframe = true
                 onFrameAck(sid, lastProcessedSeq, 0.0, true, false)
             }
@@ -3449,6 +3494,10 @@ internal class RemoteDesktopDecoder(
             cachedSps = null
             cachedPps = null
             pendingSurfaceKeyframe = null
+            pendingSurfaceKeyframeAcked = false
+            lastGoodKeyframe = null
+            lastGoodSps = null
+            lastGoodPps = null
             waitingForKeyframe = true
             consecutiveUnrenderedKeyframes = 0
             consecutiveUnrenderedFrames = 0
@@ -3531,7 +3580,12 @@ internal class RemoteDesktopDecoder(
         }
     }
 
-    private fun decodeInternal(sessionId: String, frame: RemoteDesktopMediaFrame) {
+    private fun decodeInternal(
+        sessionId: String,
+        frame: RemoteDesktopMediaFrame,
+        isReplay: Boolean = false,
+        suppressErrorAck: Boolean = false,
+    ) {
         if (closed.get()) return
         if (activeSessionId != null && activeSessionId != sessionId) return
         if (activeSessionId == null) activeSessionId = sessionId
@@ -3549,8 +3603,14 @@ internal class RemoteDesktopDecoder(
                     cachedSps = sps
                     cachedPps = pps
                 }
-                if (frame.keyframe && cachedSps != null && cachedPps != null) {
+                val sps = cachedSps
+                val pps = cachedPps
+                if (frame.keyframe && sps != null && pps != null) {
                     pendingSurfaceKeyframe = frame
+                    pendingSurfaceKeyframeAcked = true
+                    lastGoodKeyframe = frame
+                    lastGoodSps = sps
+                    lastGoodPps = pps
                 }
             }
             waitingForKeyframe = true
@@ -3570,7 +3630,9 @@ internal class RemoteDesktopDecoder(
                 onVideoGeometry(bitmap.width, bitmap.height, "jpeg")
                 onJpegFrame(bitmap.asImageBitmap())
             }
-            onFrameAck(sessionId, frame.seq, decodeMs, false, bitmap != null)
+            if (!isReplay) {
+                onFrameAck(sessionId, frame.seq, decodeMs, false, bitmap != null)
+            }
             return
         }
 
@@ -3586,9 +3648,12 @@ internal class RemoteDesktopDecoder(
         if (targetSurface == null || !targetSurface.isValid || sps == null || pps == null) {
             if (frame.keyframe && sps != null && pps != null) {
                 pendingSurfaceKeyframe = frame
+                pendingSurfaceKeyframeAcked = false
             }
             waitingForKeyframe = true
-            onFrameAck(sessionId, frame.seq, 0.0, true, false)
+            if (!suppressErrorAck) {
+                onFrameAck(sessionId, frame.seq, 0.0, true, false)
+            }
             return
         }
 
@@ -3596,10 +3661,13 @@ internal class RemoteDesktopDecoder(
             (prevSeq >= 0L && frame.seq != prevSeq + 1L && !frame.keyframe)
         if ((waitingForKeyframe || hasSeqGap) && !frame.keyframe) {
             waitingForKeyframe = true
-            onFrameAck(sessionId, frame.seq, 0.0, true, false)
+            if (!suppressErrorAck) {
+                onFrameAck(sessionId, frame.seq, 0.0, true, false)
+            }
             return
         }
         pendingSurfaceKeyframe = null
+        pendingSurfaceKeyframeAcked = false
 
         val t0 = SystemClock.elapsedRealtimeNanos()
         try {
@@ -3613,7 +3681,9 @@ internal class RemoteDesktopDecoder(
             }
             val codec = mediaCodec ?: run {
                 waitingForKeyframe = true
-                onFrameAck(sessionId, frame.seq, 0.0, true, false)
+                if (!suppressErrorAck) {
+                    onFrameAck(sessionId, frame.seq, 0.0, true, false)
+                }
                 return
             }
 
@@ -3623,13 +3693,17 @@ internal class RemoteDesktopDecoder(
                 drainOutputBuffers(codec)
                 if (!frame.keyframe) {
                     waitingForKeyframe = true
-                    onFrameAck(sessionId, frame.seq, 0.0, true, false)
+                    if (!suppressErrorAck) {
+                        onFrameAck(sessionId, frame.seq, 0.0, true, false)
+                    }
                     return
                 }
                 val retryIndex = codec.dequeueInputBuffer(15_000L)
                 if (retryIndex < 0) {
                     waitingForKeyframe = true
-                    onFrameAck(sessionId, frame.seq, 0.0, true, false)
+                    if (!suppressErrorAck) {
+                        onFrameAck(sessionId, frame.seq, 0.0, true, false)
+                    }
                     return
                 }
                 queueAccessUnit(codec, retryIndex, frame)
@@ -3650,7 +3724,9 @@ internal class RemoteDesktopDecoder(
                     releaseCodecInternal()
                     waitingForKeyframe = true
                     lastDecodedH264Seq = -1L
-                    onFrameAck(sessionId, frame.seq, 0.0, true, false)
+                    if (!suppressErrorAck) {
+                        onFrameAck(sessionId, frame.seq, 0.0, true, false)
+                    }
                     return
                 }
                 scheduleDeferredOutputDrain(sessionId, codec, frame.width, frame.height)
@@ -3660,6 +3736,11 @@ internal class RemoteDesktopDecoder(
             }
             waitingForKeyframe = false
             lastDecodedH264Seq = frame.seq
+            if (frame.keyframe) {
+                lastGoodKeyframe = frame
+                lastGoodSps = sps
+                lastGoodPps = pps
+            }
             if (rendered) {
                 if (hadJpegBitmap) {
                     hadJpegBitmap = false
@@ -3668,12 +3749,15 @@ internal class RemoteDesktopDecoder(
                 onVideoGeometry(frame.width, frame.height, "h264")
             }
             val decodeMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
-            onFrameAck(sessionId, frame.seq, decodeMs, false, rendered)
+            if (!isReplay) {
+                onFrameAck(sessionId, frame.seq, decodeMs, false, rendered)
+            }
         } catch (_: Throwable) {
             val hadCodecAlready = mediaCodec != null
             releaseCodecInternal()
             if (frame.keyframe && sps != null && pps != null) {
                 pendingSurfaceKeyframe = frame
+                pendingSurfaceKeyframeAcked = false
             }
             if (!hadCodecAlready) {
                 // Configure failed on a stale/abandoned Surface (common after Android background -> foreground):
@@ -3683,7 +3767,9 @@ internal class RemoteDesktopDecoder(
             }
             waitingForKeyframe = true
             lastDecodedH264Seq = -1L
-            onFrameAck(sessionId, frame.seq, 0.0, true, false)
+            if (!suppressErrorAck) {
+                onFrameAck(sessionId, frame.seq, 0.0, true, false)
+            }
         }
     }
 
@@ -5650,10 +5736,12 @@ internal class RemoteDesktopController(
             beginStageLayoutSettling(cur.hostState?.stage?.shownArea, timeoutMs = 1_100L)
         } else {
             clearStageLayoutSettling()
+            desiredStagePrivacyCover = false
         }
         mutableUi.update { current ->
             current.copy(
                 stageMode = mode,
+                stagePrivacyCover = if (mode == RemoteDesktopStageMode.Desktop) false else current.stagePrivacyCover,
                 stageSwitchingTarget = null,
                 stageSwitchingOverlayVisible = false,
                 stageTextFocus = StageTextFocusUi(),
@@ -5723,10 +5811,12 @@ internal class RemoteDesktopController(
 
     private var latestStageMenuSearchReqId: String? = null
     private val pendingStageQuitNames = java.util.concurrent.ConcurrentHashMap<String, String>()
+    @Volatile private var desiredStagePrivacyCover: Boolean = false
 
     fun setStagePrivacyCover(enabled: Boolean) {
         val cur = mutableUi.value
         if (!cur.isStageSupported) return
+        desiredStagePrivacyCover = enabled
         mutableUi.update { it.copy(stagePrivacyCover = enabled) }
         val sid = cur.sessionId ?: return
         if (startDispatchedSessionId != sid || !isReady()) return
@@ -6168,7 +6258,7 @@ internal class RemoteDesktopController(
 
     fun isBackgroundSuspended(): Boolean = backgroundSuspended
 
-    fun onScreenStarted() {
+    fun onScreenStarted(allowAutoStart: Boolean = true) {
         val wasSuspended = synchronized(backgroundLifecycleLock) {
             backgroundStopGeneration += 1L
             backgroundStopJob?.cancel()
@@ -6177,15 +6267,36 @@ internal class RemoteDesktopController(
             backgroundSuspended = false
             prev
         }
-        screenOpen = true
+        if (allowAutoStart) {
+            screenOpen = true
+        }
         featureRetryCount = 0
         if (wasSuspended) {
             decoder.setBackgroundSuspended(false)
             audioPlayer.setEnabled(mutableUi.value.audioEnabled)
+            val resumedSid = mutableUi.value.sessionId
+            if (resumedSid != null) {
+                scope.launch(Dispatchers.IO) {
+                    val refreshedCands = udpClient?.wakeOnForeground()
+                    if (mutableUi.value.sessionId != resumedSid || startDispatchedSessionId != resumedSid || !isReady()) {
+                        return@launch
+                    }
+                    val reqId = connectionRequestId()
+                    trackedRequestIds.add(reqId)
+                    sendControl(
+                        buildHostDesktopConfigurePayload(
+                            sessionId = resumedSid,
+                            requestId = reqId,
+                            requestKeyframe = true,
+                            udpCandidates = refreshedCands?.takeIf { it.isNotEmpty() },
+                        ),
+                    )
+                }
+            }
         }
         val current = mutableUi.value
         if (current.sessionId != null && (current.connecting || current.streaming)) return
-        if (isReady()) {
+        if (allowAutoStart && isReady()) {
             startOrResumeSession()
         }
     }
@@ -6244,6 +6355,7 @@ internal class RemoteDesktopController(
 
     fun onScreenExited() {
         userRequestedViewOnly = false
+        desiredStagePrivacyCover = false
         onScreenStopped()
     }
 
@@ -6278,12 +6390,17 @@ internal class RemoteDesktopController(
         }
         val activeSurfaceEpoch = surfaceEpochCounter
         val sessionId = newRemoteDesktopSessionId()
+        val startReqId = connectionRequestId()
         val current = mutableUi.value
         val control = resolveDesiredControl(current.hostState?.policy)
         val audio = current.audioEnabled
 
         startDispatchedSessionId = null
-        startRequestId = null
+        startRequestId = startReqId
+        if (current.isStageSupported) {
+            pendingStageModeReqId = startReqId
+            pendingStageModeDeadlineMs = clockMs() + 6_000L
+        }
         locallyStoppedSessionId = null
         healedControlSessionId = null
         featureRetryJob?.cancel()
@@ -6409,6 +6526,7 @@ internal class RemoteDesktopController(
                 var lastPliAtMs = 0L
                 while (isActive && mutableUi.value.sessionId == sessionId) {
                     delay(180L)
+                    if (backgroundSuspended) continue
                     val cur = mutableUi.value
                     if (cur.sessionId != sessionId) break
                     if (startDispatchedSessionId != sessionId || !isReady()) continue
@@ -6438,6 +6556,7 @@ internal class RemoteDesktopController(
             var tick = 0
             while (isActive && mutableUi.value.sessionId == sessionId) {
                 delay(1_000L)
+                if (backgroundSuspended) continue
                 tick += 1
                 statsTracker.sampleIdleFps()?.let { idleFps ->
                     mutableUi.update { current ->
@@ -6506,13 +6625,24 @@ internal class RemoteDesktopController(
             } else {
                 null
             }
+            val effectivePrivacyCover = if (
+                sendStageFields &&
+                latest.stageMode == RemoteDesktopStageMode.Stage &&
+                desiredStagePrivacyCover
+            ) {
+                true
+            } else {
+                null
+            }
             audioPlayer.setEnabled(effectiveAudio)
             val stateReqId = connectionRequestId()
-            val startReqId = connectionRequestId()
             startRequestId = startReqId
             if (effectiveStageMode != null) {
                 pendingStageModeReqId = startReqId
                 pendingStageModeDeadlineMs = clockMs() + 6_000L
+            } else {
+                pendingStageModeReqId = null
+                pendingStageModeDeadlineMs = 0L
             }
             trackedRequestIds.add(stateReqId)
             trackedRequestIds.add(startReqId)
@@ -6538,6 +6668,7 @@ internal class RemoteDesktopController(
                     stageMode = effectiveStageMode,
                     viewportPoints = effectiveStageViewport,
                     targetWindowId = effectiveTargetWindowId,
+                    privacyCover = effectivePrivacyCover,
                 ),
             )
             if (!sent) {
@@ -6601,6 +6732,7 @@ internal class RemoteDesktopController(
                 userRequestedViewOnly = false
                 userPickedPointerMode = false
                 userPickedStageMode = false
+                desiredStagePrivacyCover = false
             }
             prevSessionId = mutableUi.value.sessionId
             if (prevSessionId != null) {
@@ -6622,6 +6754,7 @@ internal class RemoteDesktopController(
                     stageNegotiated = current.stageNegotiated,
                     stageMode = if (preservePreferences) current.stageMode else RemoteDesktopStageMode.Stage,
                     stageTargetWindowId = if (preservePreferences) current.stageTargetWindowId else null,
+                    stagePrivacyCover = if (preservePreferences) desiredStagePrivacyCover else false,
                     stageLauncher = if (preservePreferences) current.stageLauncher.copy(loading = false) else StageLauncherStateUi(),
                 )
             }
@@ -8042,6 +8175,19 @@ internal class RemoteDesktopController(
                             matchedSwitchInState = true
                         }
                     }
+                    val nextStagePrivacyCover = when {
+                        nextStageMode == RemoteDesktopStageMode.Desktop -> {
+                            desiredStagePrivacyCover = false
+                            false
+                        }
+                        !stageModeLockedByPending &&
+                            isAuthoritativeSessionState &&
+                            parsedStage?.privacyCoverActive != null -> {
+                            desiredStagePrivacyCover = parsedStage.privacyCoverActive
+                            parsedStage.privacyCoverActive
+                        }
+                        else -> current.stagePrivacyCover
+                    }
                     current.copy(
                         hostState = parsed,
                         selectedDisplayId = nextDisplay,
@@ -8061,8 +8207,7 @@ internal class RemoteDesktopController(
                         error = parsed.error,
                         stageMode = nextStageMode,
                         stageTargetWindowId = nextStageTargetWindowId,
-                        stagePrivacyCover = parsed.stage?.privacyCoverActive
-                            ?: if (nextStageMode == RemoteDesktopStageMode.Desktop) false else current.stagePrivacyCover,
+                        stagePrivacyCover = nextStagePrivacyCover,
                         stageMenu = if (parsed.stage?.activePid != current.stageMenu.cachedPid) {
                             StageMenuStateUi(cachedPid = parsed.stage?.activePid)
                         } else {
@@ -8659,6 +8804,7 @@ internal class RemoteDesktopController(
                     }
                     StageEventKind.PrivacyCoverChanged -> {
                         val active = ev.privacyCoverActive ?: false
+                        desiredStagePrivacyCover = active
                         mutableUi.update { current ->
                             val wasActive = current.stagePrivacyCover
                             val prevHost = current.hostState

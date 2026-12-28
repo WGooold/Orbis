@@ -3259,6 +3259,19 @@ final class RemoteDesktopUdpClient {
         }
     }
 
+    func wakeOnForeground() {
+        queue.async { [weak self] in
+            guard let self, !self.stopped, self.activeOffer != nil else { return }
+            self.penalizedPeersUntilNs.removeAll()
+            if self.markedActive, let peer = self.verifiedPeer {
+                self.sendPing(to: [peer])
+            } else {
+                self.pingCount = 0
+                self.probeAllCandidates(includePredicted: true)
+            }
+        }
+    }
+
     /// Binds physical + IPv6 UDP sockets ahead of `host.p2p.open`, triggers STUN discovery,
     /// and collects initial local + `srflx` candidates within `maxWaitMs` while reusing the exact
     /// same bound sockets when `connect(offer:)` arrives.
@@ -4591,6 +4604,7 @@ final class RemoteDesktopVideoDecoder {
     private var decompressionSession: VTDecompressionSession?
     private var backgroundSuspended = false
     private var pendingBackgroundKeyframe: (sessionId: String, frame: RemoteDesktopMediaFrame)?
+    private var lastDecodedKeyframe: (sessionId: String, sps: Data, pps: Data, frame: RemoteDesktopMediaFrame)?
 
     var isAwaitingKeyframe: Bool {
         stateLock.lock()
@@ -4691,6 +4705,7 @@ final class RemoteDesktopVideoDecoder {
     func setBackgroundSuspended(_ suspended: Bool) {
         queue.async { [weak self] in
             guard let self else { return }
+            guard self.backgroundSuspended != suspended else { return }
             self.backgroundSuspended = suspended
             if suspended {
                 if let session = self.decompressionSession {
@@ -4705,10 +4720,25 @@ final class RemoteDesktopVideoDecoder {
             if let cached = self.pendingBackgroundKeyframe, cached.sessionId == sid {
                 self.pendingBackgroundKeyframe = nil
                 let latestSeen = self.lastProcessedSeq
+                let hasNewerSeq = (latestSeen ?? 0) > cached.frame.seq
                 self.lastProcessedSeq = cached.frame.seq > 0 ? cached.frame.seq - 1 : nil
-                self.decodeOnQueue(cached.frame, sessionId: sid)
-                if let latestSeen, latestSeen > cached.frame.seq {
+                self.decodeOnQueue(cached.frame, sessionId: sid, isReplay: true, suppressErrorAck: hasNewerSeq)
+                if let latestSeen, hasNewerSeq {
                     self.lastProcessedSeq = max(self.lastProcessedSeq ?? 0, latestSeen)
+                    self.lastDecodedSeq = nil
+                    self.awaitingKeyframe = true
+                    self.onFrameAck?(sid, Int(latestSeen), 0, true)
+                }
+            } else if let prevKf = self.lastDecodedKeyframe, prevKf.sessionId == sid {
+                let latestSeen = self.lastProcessedSeq
+                let hasNewerSeq = (latestSeen ?? 0) > prevKf.frame.seq
+                if self.activeSPS == nil { self.activeSPS = prevKf.sps }
+                if self.activePPS == nil { self.activePPS = prevKf.pps }
+                self.lastProcessedSeq = prevKf.frame.seq > 0 ? prevKf.frame.seq - 1 : nil
+                self.decodeOnQueue(prevKf.frame, sessionId: sid, isReplay: true, suppressErrorAck: hasNewerSeq)
+                if let latestSeen, hasNewerSeq {
+                    self.lastProcessedSeq = max(self.lastProcessedSeq ?? 0, latestSeen)
+                    self.lastDecodedSeq = nil
                     self.awaitingKeyframe = true
                     self.onFrameAck?(sid, Int(latestSeen), 0, true)
                 }
@@ -4734,13 +4764,19 @@ final class RemoteDesktopVideoDecoder {
         activePPS = nil
         formatDescription = nil
         pendingBackgroundKeyframe = nil
+        lastDecodedKeyframe = nil
         if let session = decompressionSession {
             VTDecompressionSessionInvalidate(session)
             decompressionSession = nil
         }
     }
 
-    private func decodeOnQueue(_ frame: RemoteDesktopMediaFrame, sessionId: String) {
+    private func decodeOnQueue(
+        _ frame: RemoteDesktopMediaFrame,
+        sessionId: String,
+        isReplay: Bool = false,
+        suppressErrorAck: Bool = false
+    ) {
         if currentSessionId != sessionId {
             resetOnQueue(sessionId: sessionId)
         }
@@ -4757,8 +4793,9 @@ final class RemoteDesktopVideoDecoder {
                 let au = Self.extractH264AccessUnit(frame.data)
                 if let sps = au.sps { activeSPS = sps }
                 if let pps = au.pps { activePPS = pps }
-                if (frame.keyframe || au.hasIDR), activeSPS != nil, activePPS != nil {
+                if (frame.keyframe || au.hasIDR), let sps = activeSPS, let pps = activePPS {
                     pendingBackgroundKeyframe = (sessionId, frame)
+                    lastDecodedKeyframe = (sessionId, sps, pps, frame)
                 }
             }
             onFrameAck?(sessionId, Int(frame.seq), 0, false)
@@ -4776,8 +4813,10 @@ final class RemoteDesktopVideoDecoder {
             ]
             guard let source = CGImageSourceCreateWithData(frame.data as CFData, nil),
                   let cgImage = CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary) else {
-                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
-                onFrameAck?(sessionId, Int(frame.seq), elapsed, true)
+                if !suppressErrorAck {
+                    let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+                    onFrameAck?(sessionId, Int(frame.seq), elapsed, true)
+                }
                 return
             }
             lastDecodedSeq = frame.seq
@@ -4797,7 +4836,9 @@ final class RemoteDesktopVideoDecoder {
                 displaySampleBuffer: displaySB
             )
             onDecodedFrame?(out)
-            onFrameAck?(sessionId, Int(frame.seq), decodeMs, false)
+            if !isReplay {
+                onFrameAck?(sessionId, Int(frame.seq), decodeMs, false)
+            }
 
         case .h264:
             let au = Self.extractH264AccessUnit(frame.data)
@@ -4825,16 +4866,20 @@ final class RemoteDesktopVideoDecoder {
             let nextPPS = au.pps ?? activePPS
             guard let sps = nextSPS, let pps = nextPPS, !au.avccData.isEmpty else {
                 awaitingKeyframe = true
-                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
-                onFrameAck?(sessionId, Int(frame.seq), elapsed, true)
+                if !suppressErrorAck {
+                    let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+                    onFrameAck?(sessionId, Int(frame.seq), elapsed, true)
+                }
                 return
             }
 
             if sps != activeSPS || pps != activePPS || formatDescription == nil {
                 guard let newDesc = Self.makeH264FormatDescription(sps: sps, pps: pps) else {
                     awaitingKeyframe = true
-                    let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
-                    onFrameAck?(sessionId, Int(frame.seq), elapsed, true)
+                    if !suppressErrorAck {
+                        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+                        onFrameAck?(sessionId, Int(frame.seq), elapsed, true)
+                    }
                     return
                 }
                 activeSPS = sps
@@ -4849,8 +4894,10 @@ final class RemoteDesktopVideoDecoder {
 
             guard let fmt = formatDescription else {
                 awaitingKeyframe = true
-                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
-                onFrameAck?(sessionId, Int(frame.seq), elapsed, true)
+                if !suppressErrorAck {
+                    let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+                    onFrameAck?(sessionId, Int(frame.seq), elapsed, true)
+                }
                 return
             }
 
@@ -4861,8 +4908,10 @@ final class RemoteDesktopVideoDecoder {
             guard let session = decompressionSession,
                   let sampleBuffer = Self.makeAVCCSampleBuffer(avccData: au.avccData, formatDescription: fmt, timestampMs: frame.timestampMs) else {
                 awaitingKeyframe = true
-                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
-                onFrameAck?(sessionId, Int(frame.seq), elapsed, true)
+                if !suppressErrorAck {
+                    let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+                    onFrameAck?(sessionId, Int(frame.seq), elapsed, true)
+                }
                 return
             }
 
@@ -4888,8 +4937,10 @@ final class RemoteDesktopVideoDecoder {
                 VTDecompressionSessionInvalidate(session)
                 decompressionSession = nil
                 awaitingKeyframe = true
-                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
-                onFrameAck?(sessionId, Int(frame.seq), elapsed, true)
+                if !suppressErrorAck {
+                    let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+                    onFrameAck?(sessionId, Int(frame.seq), elapsed, true)
+                }
                 return
             }
 
@@ -4898,6 +4949,9 @@ final class RemoteDesktopVideoDecoder {
             let displaySB = Self.makeDisplaySampleBuffer(pixelBuffer: pixelBuffer, timestampMs: frame.timestampMs)
             awaitingKeyframe = false
             lastDecodedSeq = frame.seq
+            if isIDR {
+                lastDecodedKeyframe = (sessionId, sps, pps, frame)
+            }
             let decodeMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
 
             let out = DecodedDesktopFrame(
@@ -4913,7 +4967,9 @@ final class RemoteDesktopVideoDecoder {
                 displaySampleBuffer: displaySB
             )
             onDecodedFrame?(out)
-            onFrameAck?(sessionId, Int(frame.seq), decodeMs, false)
+            if !isReplay {
+                onFrameAck?(sessionId, Int(frame.seq), decodeMs, false)
+            }
         }
     }
 
@@ -5720,6 +5776,8 @@ final class RemoteDesktopController: ObservableObject {
     @Published private(set) var stageRequestedLauncherOpenToken: Int = 0
     @Published private(set) var lastStageViewport: RemoteDesktopStageViewport?
     @Published private(set) var stagePrivacyCover = false
+    private var desiredStagePrivacyCover = false
+    private var lastStageTargetWindowId: String?
     @Published private(set) var stageMenuTopItems: [StageMenuItem] = []
     @Published private(set) var stageMenuChildrenByPathKey: [String: [StageMenuItem]] = [:]
     @Published private(set) var stageMenuSearchItems: [StageMenuItem] = []
@@ -6245,6 +6303,17 @@ final class RemoteDesktopController: ObservableObject {
         isBackgroundSuspended = false
         decoder.setBackgroundSuspended(false)
         audioPlayer.setEnabled(audioEnabled)
+        udpClient.wakeOnForeground()
+        if let sessionId = activeSessionId,
+           startDispatchedSessionId == sessionId,
+           (isReady?() ?? true) {
+            let kfReqId = "host-desktop:cfg:wake-idr:" + UUID().uuidString
+            _ = send?(buildHostDesktopConfigureMessage(
+                requestId: kfReqId,
+                sessionId: sessionId,
+                requestKeyframe: true
+            ))
+        }
     }
 
     func handleConnectionNegotiated() {
@@ -6311,6 +6380,7 @@ final class RemoteDesktopController: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard !Task.isCancelled, let self, self.activeSessionId == sessionId else { break }
+                guard !self.isBackgroundSuspended else { continue }
                 tick += 1
                 if let idleFps = self.statsTracker.sampleIdleFps(), self.isStreaming, self.fps != idleFps {
                     self.fps = idleFps
@@ -6328,6 +6398,7 @@ final class RemoteDesktopController: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(180))
                 guard !Task.isCancelled, let self, self.activeSessionId == sessionId else { break }
+                guard !self.isBackgroundSuspended else { continue }
                 guard self.startDispatchedSessionId == sessionId else { continue }
                 let rttGuess = min(400, max(15, self.rttMs ?? 45))
                 let stuckThresholdMs = max(180, rttGuess * 2 + 60)
@@ -6370,7 +6441,11 @@ final class RemoteDesktopController: ObservableObject {
             pendingStageModeDeadlineNs = 0
         }
         let initialViewport = useStage ? lastStageViewport : nil
-        let initialTargetWindow = useStage ? stageState?.activeWindowId : nil
+        let initialTargetWindow = useStage ? (stageState?.activeWindowId ?? lastStageTargetWindowId) : nil
+        let initialPrivacyCover: Bool? = (useStage && desiredStagePrivacyCover) ? true : nil
+        if useStage {
+            stagePrivacyCover = desiredStagePrivacyCover
+        }
         let payload = buildHostDesktopStartMessage(
             requestId: reqId,
             sessionId: sessionId,
@@ -6384,7 +6459,8 @@ final class RemoteDesktopController: ObservableObject {
             audioEnabled: audioEnabled,
             stageMode: useStage ? .stage : nil,
             viewportPoints: initialViewport,
-            targetWindowId: initialTargetWindow
+            targetWindowId: initialTargetWindow,
+            privacyCover: initialPrivacyCover
         )
         let ok = send(payload)
         if ok {
@@ -6509,6 +6585,9 @@ final class RemoteDesktopController: ObservableObject {
         featureRetryCount = 0
         userPickedStageMode = false
         desiredStageMode = .stage
+        desiredStagePrivacyCover = false
+        stagePrivacyCover = false
+        lastStageTargetWindowId = nil
         stopSession(sendStop: true, preserveViewOnlyPreference: false)
     }
 
@@ -6530,7 +6609,7 @@ final class RemoteDesktopController: ObservableObject {
         stageState = nil
         stageLauncherWindows = []
         stageLauncherApps = []
-        stagePrivacyCover = false
+        stagePrivacyCover = desiredStagePrivacyCover
         stageMenuTopItems = []
         stageMenuChildrenByPathKey = [:]
         stageMenuSearchItems = []
@@ -7742,15 +7821,25 @@ final class RemoteDesktopController: ObservableObject {
                     stageState = snapshot.stage
                     if isAuthoritativeSession, let actualMode = snapshot.stage?.mode {
                         desiredStageMode = actualMode
+                        if actualMode == .stage {
+                            lastStageTargetWindowId = snapshot.stage?.activeWindowId
+                            if let cover = snapshot.stage?.privacyCoverActive {
+                                desiredStagePrivacyCover = cover
+                                stagePrivacyCover = cover
+                            }
+                        } else {
+                            lastStageTargetWindowId = nil
+                            desiredStagePrivacyCover = false
+                            stagePrivacyCover = false
+                        }
+                    } else if let wid = snapshot.stage?.activeWindowId {
+                        lastStageTargetWindowId = wid
                     }
                 } else if activeSessionId == nil && desiredStageMode == .desktop {
                     stageState = snapshot.stage
+                    desiredStagePrivacyCover = false
+                    stagePrivacyCover = false
                 }
-            }
-            if let cover = snapshot.stage?.privacyCoverActive {
-                stagePrivacyCover = cover
-            } else if snapshot.stage?.mode == .desktop {
-                stagePrivacyCover = false
             }
             if snapshot.stage?.activePid != prevPid {
                 stageMenuTopItems = []
@@ -8241,6 +8330,9 @@ final class RemoteDesktopController: ObservableObject {
         if mode == .desktop {
             clearStageLayoutSettling()
             stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
+            desiredStagePrivacyCover = false
+            stagePrivacyCover = false
+            lastStageTargetWindowId = nil
         } else {
             beginStageLayoutSettling(prevShownArea: stageState?.shownArea, timeoutMs: 1_100)
         }
@@ -8507,6 +8599,7 @@ final class RemoteDesktopController: ObservableObject {
     @discardableResult
     func focusStageWindow(_ window: StageLauncherWindow) -> Bool {
         guard supportsDesktopStage, let sessionId = activeSessionId else { return false }
+        lastStageTargetWindowId = window.windowId
         let target = StageSwitchingTarget(
             appId: window.bundleId ?? window.canonicalAppKey,
             bundleId: window.bundleId,
@@ -8718,6 +8811,7 @@ final class RemoteDesktopController: ObservableObject {
 
     func setStagePrivacyCover(_ enabled: Bool) {
         guard supportsDesktopStage else { return }
+        desiredStagePrivacyCover = enabled
         stagePrivacyCover = enabled
         guard let sessionId = activeSessionId else { return }
         let reqId = "host-desktop:cfg:privacy:" + UUID().uuidString
@@ -8937,6 +9031,9 @@ final class RemoteDesktopController: ObservableObject {
                     clearStageSwitchingState()
                 }
                 stageLauncherWindows.removeAll { $0.windowId == closedId }
+                if lastStageTargetWindowId == closedId {
+                    lastStageTargetWindowId = nil
+                }
                 if stageState?.activeWindowId == closedId {
                     let prev = stageState
                     stageState = RemoteDesktopStageState(
@@ -8983,6 +9080,9 @@ final class RemoteDesktopController: ObservableObject {
                 if let wid = event.windowId, wid != prev?.activeWindowId { return nil }
                 return prev?.activeDocumentPath
             }()
+            if let wid = event.windowId {
+                lastStageTargetWindowId = wid
+            }
             stageState = RemoteDesktopStageState(
                 mode: prev?.mode ?? .stage,
                 backend: prev?.backend ?? defaultStageVirtualBackend,
@@ -9042,6 +9142,7 @@ final class RemoteDesktopController: ObservableObject {
         case .privacyCoverChanged:
             let active = event.privacyCoverActive ?? false
             let wasActive = stagePrivacyCover
+            desiredStagePrivacyCover = active
             stagePrivacyCover = active
             if let prev = stageState {
                 stageState = RemoteDesktopStageState(

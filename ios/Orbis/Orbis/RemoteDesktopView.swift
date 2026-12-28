@@ -460,15 +460,15 @@ private struct RemoteDesktopSessionContent: View {
             )
             .ignoresSafeArea()
         }
-        .orbisTaskAfterArrival(id: "\(previewMode)|\(store.selectedHostId ?? "")|\(connected)|\(desktopSupported)|\(scenePhase == .active)") {
+        .orbisTaskAfterArrival(id: "\(previewMode)|\(store.selectedHostId ?? "")|\(connected)|\(desktopSupported)|\(scenePhase == .active)|\(isStageForegroundVisible)") {
             guard !previewMode else { return }
             if scenePhase == .active {
                 desktop.resumeFromBackground()
-                desktop.setScreenMounted(true)
+                desktop.setScreenMounted(isStageForegroundVisible)
             } else if !desktop.isBackgroundSuspended {
                 desktop.setScreenMounted(false)
             }
-            guard connected, desktopSupported, scenePhase == .active else { return }
+            guard connected, desktopSupported, scenePhase == .active, isStageForegroundVisible else { return }
             desktop.readState()
             if desktop.activeSessionId == nil && desktop.endedReason == nil {
                 _ = desktop.startSession()

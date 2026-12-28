@@ -2058,4 +2058,92 @@ struct RemoteDesktopTests {
         #expect(hLock == .horizontal)
         #expect(vLock == .vertical)
     }
+
+    @Test("Stage background keepalive suppresses PLI storm and preserves targetWindowId + privacyCover across reconnects")
+    func stageBackgroundKeepaliveSuppressesPliStormAndPreservesStageContext() async throws {
+        var sent: [[String: Any]] = []
+        let desktop = RemoteDesktopController()
+        desktop.isReady = { true }
+        desktop.send = { msg in
+            sent.append(msg)
+            return true
+        }
+        desktop.setSupportsDesktopStage(true)
+        desktop.setScreenMounted(true)
+        desktop.updateStageViewport(width: 390, height: 780, scale: 3.0)
+        #expect(desktop.startSession())
+        let firstSid = try #require(desktop.activeSessionId)
+
+        // Authoritative Stage state confirms focused window + active privacy cover.
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "platform": "darwin",
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "stage-vdisp", "name": "Orbis Stage", "width": 1170, "height": 2340, "isPrimary": false]],
+            "activeSessionId": firstSid,
+            "activeDisplayId": "stage-vdisp",
+            "stage": [
+                "mode": "stage",
+                "backend": "cg_virtual_display",
+                "activeWindowId": "win-42",
+                "activePid": 777,
+                "activeAppName": "Finder",
+                "activeBundleId": "com.apple.finder",
+                "privacyCoverActive": true,
+            ],
+        ])
+        #expect(desktop.stagePrivacyCover == true)
+        #expect(desktop.stageState?.activeWindowId == "win-42")
+
+        // Enter background grace: `idrWatchdogTask` must NOT spam `requestKeyframe: true` while suspended!
+        sent.removeAll()
+        desktop.enterBackgroundGrace(graceSeconds: 10.0)
+        #expect(desktop.isBackgroundSuspended == true)
+        try await Task.sleep(nanoseconds: 650_000_000)
+        let bgPliCount = sent.filter {
+            ($0["type"] as? String) == "host.desktop.configure" && ($0["requestKeyframe"] as? Bool) == true
+        }.count
+        #expect(bgPliCount == 0)
+
+        // Returning to foreground immediately issues a reliable `ctl` recovery keyframe request.
+        desktop.resumeFromBackground()
+        #expect(desktop.isBackgroundSuspended == false)
+        let wakePliCount = sent.filter {
+            ($0["type"] as? String) == "host.desktop.configure" && ($0["requestKeyframe"] as? Bool) == true
+        }.count
+        #expect(wakePliCount >= 1)
+
+        // Simulate half-open liveness probe drop -> `resetHostResources()` (`setSupportsDesktopStage(false)` + `handleDisconnect()`),
+        // followed by a non-authoritative idle `desktop` state snapshot during reconnect.
+        sent.removeAll()
+        desktop.setSupportsDesktopStage(false)
+        desktop.handleDisconnect()
+        #expect(desktop.stagePrivacyCover == true)
+        desktop.setSupportsDesktopStage(true)
+        desktop.handleConnectionNegotiated()
+
+        let restartMsg = try #require(sent.last { ($0["type"] as? String) == "host.desktop.start" })
+        #expect((restartMsg["stageMode"] as? String) == "stage")
+        #expect((restartMsg["targetWindowId"] as? String) == "win-42")
+        #expect((restartMsg["privacyCover"] as? Bool) == true)
+
+        // Stale sessionless `desktop` snapshot arriving right before `host.desktop.start` completes must NOT clobber privacyCover!
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "platform": "darwin",
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "1", "name": "Main", "width": 1920, "height": 1080, "isPrimary": true]],
+            "stage": [
+                "mode": "desktop",
+                "backend": "desktop",
+                "privacyCoverActive": false,
+            ],
+        ])
+        #expect(desktop.stagePrivacyCover == true)
+        desktop.exitScreen()
+    }
 }

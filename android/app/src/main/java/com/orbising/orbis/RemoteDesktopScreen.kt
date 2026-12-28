@@ -1986,7 +1986,9 @@ internal fun RemoteDesktopScreen(
             when (event) {
                 Lifecycle.Event.ON_START -> {
                     foregroundResumeEpoch += 1
-                    activeController?.onScreenStarted()
+                    if (currentStageActiveVisible || activeController?.isBackgroundSuspended() == true) {
+                        activeController?.onScreenStarted(allowAutoStart = currentStageActiveVisible)
+                    }
                 }
                 Lifecycle.Event.ON_RESUME -> {
                     if (!currentStageActiveVisible || currentIsStageActive) {
@@ -2033,8 +2035,8 @@ internal fun RemoteDesktopScreen(
         onDispose { view.keepScreenOn = prevKeepScreenOn }
     }
 
-    LaunchedEffect(connected, supported, controller, foregroundResumeEpoch, ui.sessionId, ui.endedReason) {
-        if (connected && supported && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+    LaunchedEffect(connected, supported, controller, foregroundResumeEpoch, ui.sessionId, ui.endedReason, stageActiveVisible) {
+        if (stageActiveVisible && connected && supported && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
             if (ui.sessionId == null && ui.endedReason == null) {
                 controller?.onConnectionReady()
             }

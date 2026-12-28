@@ -351,6 +351,15 @@ private struct NavigationRoot: View, Equatable {
                 OrbisDisplaySettings.shared.stageForegroundVisible = active
             }
         }
+        .onChange(of: store.remoteDesktop.activeSessionId) { _, nextSessionId in
+            if stageOverlayMounted,
+               !stageOverlayVisible,
+               nextSessionId == nil,
+               !store.remoteDesktop.hasActiveOrPendingSession,
+               !store.remoteDesktop.isBackgroundSuspended {
+                stageOverlayMounted = false
+            }
+        }
         .onDisappear {
             if OrbisDisplaySettings.shared.stageForegroundVisible {
                 OrbisDisplaySettings.shared.stageForegroundVisible = false
@@ -598,7 +607,14 @@ private struct NavigationRoot: View, Equatable {
                 store.enterBackgroundGrace()
             }
             if new != .active { store.toolContent.close() }
-            if new == .active { store.activateForeground() }
+            if new == .active {
+                store.activateForeground()
+                if stageOverlayMounted,
+                   !stageOverlayVisible,
+                   !store.remoteDesktop.hasActiveOrPendingSession {
+                    stageOverlayMounted = false
+                }
+            }
         }
     }
 
