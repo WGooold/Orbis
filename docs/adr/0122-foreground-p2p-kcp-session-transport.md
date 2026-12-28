@@ -101,9 +101,10 @@ Host（TypeScript）、Android（Kotlin）与 iOS（Swift）内置字节级严�
 
 ### 4. 前台按需生命周期、断流快切与 UI 状态呈现
 
-- **前台按需启用、退后台零耗电休眠**：
+- **短时后台保活宽限、到期休眠与前台 0ms 唤醒（2026-12-28 修订，`bf7eb8c4` / `04550241`，详见 [ADR-0144](0144-mobile-background-keepalive-grace-and-wake-probe.md)）**：
   - 移动端仅在 **App 处于前台活跃态 + Host 与客户端均支持 `"host.p2p.v1"` + `lan` 未就绪** 时启动 `P2pSessionTransport`；
-  - 一旦 App 退入后台（iOS `willResignActive` / `didEnterBackground`，Android Activity/App 退后台）或本地 `lan` WebSocket 握手就绪，客户端立即经 `ctl` 发送 `host.p2p.close` 并销毁本地 UDP 套接字，零后台心跳唤醒耗电；切回前台后自动重新打洞并在 `~250ms` 内无感升回 `"p2p"`。
+  - *原策略（退后台立即发送 `host.p2p.close` 并销毁 UDP 套接字）已由 `bf7eb8c4` 取代*：App 切入后台后进入有界保活宽限窗口（Android `30s`；iOS `28s` + `UIApplication.beginBackgroundTask`），期间保持 Relay/LAN WebSocket 与 Session P2P 存活、修复 iOS `.inactive` 误拆 P2P 的问题，同时在远控/Stage 侧暂停音频、释放拖拽/修饰键/麦克风并挂起 H.264 硬解；宽限超时后再发送 `host.p2p.close` 并销毁本地 UDP 套接字；
+  - 切回前台时抢占休眠重连退避定时器（`0ms` 唤醒）并触发 `3.5s` 死连接探针（Android `0x44` 加密 ping、iOS RFC 6455 `sendPing`），以及 `0ms` 前台 UDP 唤醒探测。
 - **黑洞快切与业务连续性**：
   - 当 KCP 单段重传次数达到 `deadLink = 20`，或有在途未确认数据且连续 `2,400ms` 无入站进展（空闲期 `6,000ms` `PING/PONG` 超时），本端立即判定 `"p2p"` 路径失效并执行 `detach("p2p")`；直连路径（`lan` / `p2p`）在已认证会话内切换时保留已协商的 `"host.p2p.v1"` 能力标记，确保手机在 Wi-Fi 边缘瞬断闪切时能立即重打洞升回 `"p2p"`；
   - `PathSelector` 立即回落至一直保持长连接的 `"relay"` 路径，Host 自动触发 `#scheduleBootstrapReplay` 补发状态，正在进行的 `session.sync`（[ADR-0037](0037-session-sync-transaction-contract.md)）与文件分片读写（[ADR-0005](0005-receiver-driven-range-download.md)）按既有幂等事务机制自动续传，用户会话无感知不断线。
@@ -123,3 +124,9 @@ Host（TypeScript）、Android（Kotlin）与 iOS（Swift）内置字节级严�
 - Host ↔ 客户端真实 UDP 双套接字端到端集成测试（`host.p2p.open/offer` → 打洞 → KCP `HS1..HS3` → `PathSelector` `lan > p2p > relay` 升降级 → 模拟丢包/乱序下多 MB `session.sync` 与 `bulk` + `ctl` 并发插队 → `host.p2p.close` 退后台 `0ms` 回落 Relay → 黑洞断流自动回落及 v18/未协商客户端兼容隔离）：`packages/host/src/session-p2p-manager.test.ts`、`packages/host/src/host-protocol-compatibility.test.ts`
 - Android JUnit 单测（KCP 互通测试向量、丢包乱序恢复、`RelayClient` P2P 选路与退后台回落）：`android/app/src/test/java/com/orbising/orbis/SessionP2pTransportTest.kt`
 - iOS Swift Testing 单测（KCP 互通测试向量、丢包乱序恢复、`P2PSessionTransport` 握手与回落）：`ios/Orbis/Tests/SessionP2PTransportTests.swift`
+
+## 2026-12-24 – 12-28 架构修订记录
+
+- **主动回退 DPLPMTUD 与 DSCP CS4（`172f0569`，2026-12-24）**：移除此前试验性的 RFC 8899 DPLPMTUD 动态探测与 DSCP CS4 标记，解决公网运营商对 CS4 的 QoS 限速以及 DPLPMTUD 黑洞循环问题，统一回归 **`1200 B` MTU 安全基线**（KCP `MSS = 1140 B`），并补充标准化多网络 NAT 与模拟器回归矩阵。
+- **KCP BDP/RACK 吞吐与失效切换续传优化（`c024eb33`，2026-12-26）**：解耦 `KcpSession.unsentBytes` 与 `pendingBytes` 供 `OutboundChannelMux` `64 KiB` 背压闸门使用（`ctl` 抢占 `<120ms`）；将 `SESSION_P2P_KCP_WND` 升至 `1024`（线协议兼容 `v0.1.36` `wnd=256`）；修复聚合 ACK 下 `cwnd` 增长并补齐 NewReno / RACK / `2ms` 微突发节拍（iOS 移出 `@MainActor`）；`HostDownloadService` 缓存只读 `FileHandle`（5s 空闲释放），并在 `p2p/lan -> relay` 切换时按原 `commandId` 幂等重放队列与在途 `PullScheduler` 分片；同时优化私有/校园三层/Tailscale Relay 上的同机 IPv4 STUN 优先级与 `hard_sym -> easy_sym` `<=16` 端口线性预测。
+- **后台保活宽限与前台 `0ms` 唤醒（`bf7eb8c4`、`04550241`，2026-12-28）**：详见上文 §4 与 [ADR-0144](0144-mobile-background-keepalive-grace-and-wake-probe.md)。

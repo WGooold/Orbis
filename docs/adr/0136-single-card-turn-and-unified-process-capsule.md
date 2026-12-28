@@ -53,6 +53,12 @@ Android 与 iOS 对所有后端统一取消“工具后出现思考或正文”�
 - **无用户气泡分隔的独立后台轮次切卡（Orbis Bot 定时任务 / 连接器静默唤醒 / 后台通知）**：当 Orbis Bot 通过 `silentUserBubble: true`（定时任务、连接器静默触发）或 `bot-notice:` 连续产出多轮无 `role == "user"` 分隔的助手回复时，Host 在每个独立静默轮次的首段助手消息（以及冷待机恢复 `buildSegmentedStandbyEntries` 中非用户前导轮次的首段切片）打上 `bot-turn:` 身份前缀（同轮后续 4 KiB 分段保持普通身份），同时双端投影层对“前序无工具纯正文轮次已完结、后续消息属于更晚的新 `turnId`”识别为独立轮次起点。分卡器据此将各次静默唤醒切为独立卡片与独立耗时（避免合并跨小时空闲时间），同时保证带工具接力的 Pi / Claude / DSH 多子轮次（无论是否开启过程展示）始终收敛为单张卡片，且不贴合未出字的静默后台空轮次（`[[SILENT]]`）。
 - **超长推理截断的「查看完整内容」入口保留（ADR-0038 协同）**：`display-entries.ts` 回填条目级 `wireTruncation` 时优先标记可见 `text` 块再回退 `thinking` 块；iOS `ChatMessageRow` 在将 `thinking` 块抽离至顶部 `Process` 胶囊后，对截断标记落在非正文块上的源消息仍按去重后的源 `messageId` 渲染 `TruncatedMessageContent`，确保超长推理或混合消息始终可按需取回完整原文。
 
+### 6. 工具前轻量旁白并入统一过程轨迹（`Commentary-in-Trace`，`4ace3f19`，2026-12-27）
+
+- 通过反向 `O(N)` 扫描识别工具执行前的轻量过渡旁白（`<= 200` Unicode 标量、`<= 4` 非空行，且不含代码块、标题、表格、artifact、wire 截断或 `4 KiB` 溢出尾段），按时间序作为 `Commentary` 条目折入顶部唯一 `Process` 胶囊时间轴。
+- 已折叠旁白不计入 `CHAT_CARD_PROSE_LIMIT` 外层卡片拆分预算，且在存在实质最终正文时从卡片级 `Copy Reply` 中排除。
+- 在折叠态 `ChatActivityTrace` 副标题中实时透出最新旁白（覆盖工具前思考、执行中与工具间推理），并在最终正文开始流式或回合结束时立即收口；当 `showToolOutput` 为 `false` 时防止仅含工具的隐藏自治轮次跨轮泄漏孤立 `completedMessageIds`。
+
 ## Implementation
 
 | 入口 | 职责 |

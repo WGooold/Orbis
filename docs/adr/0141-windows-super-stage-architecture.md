@@ -242,3 +242,11 @@ flowchart LR
   - **原生 `PT_TOUCH` 注入、光标不变性与原子文本（`WSC-03` / `WSC-09`）**：修复 `InjectSyntheticPointerInput` 时间戳归零约束及 DWM 合成触控后光标保护，单击与长按呼出 Win11 宽松触控右键菜单前后物理主屏光标恒为 `(1920, 1080)`（`cursorPreservedAfterTouchTap: true`、`cursorPreservedAfterLongPress: true`）；`stage.text.commit` 单次注入 101 个 UTF-16 码元（含中文与 `🚀` Emoji）零丢字。
   - **纯显存 120fps 硬编、进程树音频与双栈菜单/启动器（`WSC-05` / `WSC-07` / `WSC-08` / `WSC-10`）**：修复 MinGW WIDL `IActivateAudioInterfaceCompletionHandler` COM 接口继承顺序，RTX 5060 Ti `startStream(maxFps: 120, audio: true)` 稳定输出 `2556×1180` H.264 帧（约 0.9s 采集 **87 帧**，`h264KeyframeSeen: true`），观测器推送 14 条事件驱动 `stage.event`；Win11 Notepad UIA 菜单读取 `["文件","编辑","查看"]`，启动器枚举 98 个应用（94 个高清 PNG 图标）并命中拼音首字母 `zyglq -> 文件资源管理器`。
 
+## 9. 合入 `main`（`a84136d2`）前的稳定性加固与关联（2026-12-27 – 12-28）
+
+- **采集 PnP 热拔插恢复与跨平台能力统一（`14984929`）**：重连期间解耦虚拟屏租约生命周期，resize 时复用 DXGI 输出以避免 PnP 抖动；进程退出前串行化 `Stop()` 消除 D3D11/MF/WASAPI 析构崩溃；新增 DWM 实时 Mirror HUD 与移动端重连后的陈旧流自愈。
+- **桌面通知默认开启与 Windows `WAL-shm` 检测（`427ffa90`）**：修复 Windows 下 `WAL-shm` 状态检测并默认开启桌面通知推送。
+- **WinEvent 观测器与 Helper 生命周期修复（`2f5412d3`）**：修复 WinEvent 回调重入死锁、窗口劫持及空闲 Helper 误回收。
+- **`#32770` 模态对话框抖动与左边界裁切修复（`983c21df`）**：目标已就位时跳过冗余 `SetWindowPos`/`InvalidateRect` 与观测器重启；两阶段可见边界摆放中计入不可见 DWM 边框，避免混合 DPI 文件选择器与受限对话框左缘裁切或振荡。
+- **自定义标题栏应用菜单适配**：见 [ADR-0143](0143-windows-stage-app-menu-resilient-dual-layer-adaptation.md)（`f4142aa8`）。
+

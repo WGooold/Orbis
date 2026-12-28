@@ -46,3 +46,8 @@ We need a vendor-neutral, deterministic, Host-owned automatic subscription failo
 
 - Default `enabled: false` preserves 100% deterministic behavior for existing single-account setups and pre-existing quota-exhaustion tests until opted in.
 - Paired iOS and Android clients receive real-time switch/exhaustion outcome banners (`subscription.auto_switch`) and updated provider catalogs (`providersChanged`) with full v18/v19 strict-schema compatibility.
+
+## 2026-12-27 Update: Seamless Zero-Jank Account Hot-Switching (`3abf383a`)
+
+- Extended account switching beyond automatic quota failover to cover manual/automatic **zero-jank hot-switching** across Codex (`codex-runtime.ts`, `codex-desktop-bridge.ts`), Antigravity (`agy-runtime.ts`), Claude Code (`claude-launcher.ts`, `claude-mods-bridge.ts`), `provider-manager.ts`, `host-service.ts`, and Desktop Qt Host (`HostController.{h,cpp}`).
+- Added regression coverage in `packages/host/src/seamless-account-switch.test.ts` (14 files changed, +1278/-63).

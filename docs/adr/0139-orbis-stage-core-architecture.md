@@ -1,7 +1,7 @@
 # ADR-0139：Orbis Stage Core —— 轻量、事件驱动的掌上单窗远控重构架构
 
 - 日期：2026-12-26
-- 状态：Proposed（架构设计；实现、部署、自动验证与用户验收分别记录）
+- 状态：Accepted（已合入本地 `main` @ `a84136d2`；部署、自动验证与用户验收分别记录）
 - 分支 / 工作树：`feat/stage-core`（基于 `main` 全新重构；旧原型 `feat/orbis-stage` 仅作只读参考）
 - 关联：[ADR-0051](0051-ui-style-motion-and-visual-stability-freeze.md)、[ADR-0064](0064-protocol-compatibility.md)、[ADR-0104](0104-host-memory-footprint-and-tray-resources.md)、[ADR-0120](0120-lightweight-remote-desktop-and-mcp.md)、[ADR-0130](0130-remote-desktop-fullscreen-lifecycle-zoom-and-session-resume.md)
 
@@ -292,3 +292,17 @@ Host 侧新增独立的 `StageController`（位于 `packages/host/src/stage/`）
 | **自动验证** | 已通过 | 静态校验确认 Stage Core 四核心文件零硬编码深黑锁死、零 Material3 `Switch`、零菜单 `·` 分隔符且全部无障碍/测试标识完整保留；iOS SwiftPM `StageCoreTests\|RemoteDesktopTests` **25/25** 通过（`.artifacts/stage-porcelain/swift-tests.log/`）；iOS Simulator Debug `xcodebuild` 编译通过且本轮改动文件零错误零告警（`.artifacts/stage-porcelain/ios-sim-build.log/`）；Android Gradle `:app:testDebugUnitTest --tests 'com.orbising.orbis.StageCoreTest'` 编译与 **16/16** 单测通过（`.artifacts/stage-porcelain/android-tests-clean/`）。（`generate-mobile-localizations.py --check` 未新增缺译键；分支既有未提交改动中 `RemoteDesktopView.swift` 含待补翻译键 `'拍照上传'`。） |
 | **部署** | 未执行 | 本轮仅更新移动端 UI 与设计文档，未重新打包或覆盖安装真机 App / Host。 |
 | **用户验收** | 待验收 | 待安装新构建的 Android / iOS 客户端后，在真实手机浅色与深色模式下完成 Stage Core 画布承托、磨砂玉底栏/横屏侧轨、三态启动器、更多面板滑移分段与门栓开关、应用菜单及键盘瓷键帽的视觉与手感验收。 |
+
+### 2026-12-28 合入 `main`（`a84136d2`）前的关键演进
+
+| 提交 | 架构/交互演进摘要 |
+|---|---|
+| `e1ca8357` | 支持后台应用识别、`quit_app` 动作与 `open_app` 时的托盘原位唤醒。 |
+| `37175e92` | 新增 Fit-Height 宽窗画布与跨轴单指平移/滚动。 |
+| `f34aabae` | 将 Workspace Hub 集成至 Stage 菜单栏，并支持 `activeDocumentPath` 快速定位。 |
+| `ddfd13ac` | 重构活瓷 `StageMoreSheet` 层级并修复磁贴裁切。 |
+| `1e493374` | 将启动器简化为单面 1:1 三段（3-detent）Sheet。 |
+| `04550241` | 硬化后台保活与前台恢复（`idrWatchdog` 与遥测轮询门控于 `!backgroundSuspended`、前台自动启动门控于 `isStageForegroundVisible` / `stageActiveVisible`、保留 `desiredStagePrivacyCover` 与 `targetWindowId`、缓存 last-IDR 重放及 `0ms` 前台 UDP 唤醒，详见 [ADR-0144](0144-mobile-background-keepalive-grace-and-wake-probe.md)）。 |
+| `d0b46299` | 修复 macOS 零长度 AX 光标边界并移除过高的容器回退逻辑。 |
+| `42c249ae` | 统一 macOS 竖屏落位与 Android/iOS `fitBoth` 等比全屏构图；测量未裁切的叶控件内容包络（避免 `AXScrollArea` 高水位棘轮）并在分栏收起时自动缩窗；跨屏 `kAXPositionAttribute` 移动后让出 `18ms` 并重设高度；支持 `<1.0x` 总览缩放与 `1.2s` 自动隐藏 `remote-desktop-wide-overview-pill`。 |
+| `a84136d2` | 将 `feat/stage-core`（含 [ADR-0141](0141-windows-super-stage-architecture.md) 与 [ADR-0143](0143-windows-stage-app-menu-resilient-dual-layer-adaptation.md)）合入本地 `main`。 |

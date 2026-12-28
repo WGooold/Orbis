@@ -44,6 +44,12 @@ Status: accepted
    - 同时支持新建会话与活跃会话内实时切换模型（`/model`：`Auto / Fast / Thinking / Pro`）、思考深度（`/thinking`：`默认 / 标准 / 深度`）、执行模式（`permissions.update` / `/mode`）与附带 MCP（`permissions.update` / `/mcp`），并补齐 `GeminiWebRuntime.directoryEntries()` 使 `device.ready` 始终保留活跃 `gemini-web:*` 会话不丢焦点。
    - Chrome `content.js` 发送前非致命对齐网页端任务模式开关（防反向误关）与新版模型胶囊选择器，通过 `@` 自动补全列表挂载真实 MCP 扩展芯片（无弹窗时优雅回退 `@<Handle> ` 文本前缀，且自动对用户已手写的 `@` 提及去重、对被动同步剥离注入前缀），并将网页回复严格收敛至 `message-content .markdown` 语义根节点以输出完整 GFM 表格分隔行、代码块语言标签与 LaTeX 公式。
 
+7. **多账号感知与本地上下文交接、`v1.6.5` 扩展路由与链路硬化（`GWEB-07`，2026-12-25 – 12-28）**：
+   - **扩展安装向导与持久化配对（`62bd86fe`、`a48bccb5`）**：提供 2 步浏览器扩展安装向导（高亮父目录）、扩展热重载与多 Chromium 浏览器路由；持久化已配对浏览器，并在会话激活时自动预热标签页/窗口。
+   - **`/agent` 任务模式路由与工作区侧边栏（`9f5f5fde`、`9dc4f581`）**：将任务模式路由至 `/agent` 并提供 `composer_unavailable` 回退，自动发现所有自定义 MCP、注入工作区条并提供按目录分组的网页侧边栏。
+   - **链路截断修复、历史与版本校验（`89b697d5`、`7cd53271`）**：消除 `8 KiB` 实时传输截断、误报的 iOS 截断横幅与回合中断线；防止 bot/home CWD 冲突，支持线性历史并检测过期扩展。
+   - **多账号感知与本地上下文交接（`098b5668`，`GEMINI_WEB_EXTENSION_VERSION` 在 `a84136d2` 中合入为 `"1.6.5"`）**：在 `GeminiWebSession` 与扩展心跳中记录并归一化 Google 账号（`normalizeGeminiAccount`、`accountSlotFromUrl`）；检测到浏览器当前账号与会话绑定账号不一致或存在 `pendingHandoff` 时，在新 Gemini 对话中注入 `buildAccountHandoffPrefix`（裁剪摘要后接管原 Orbis 会话），同时按账号作用域处理网页侧删除与绑定，避免跨账号串线。
+
 ## Code Pointers
 
 - 目录与协议：`shared/agent-catalog.json`、`packages/protocol/src/host-model-domains.ts`、`packages/protocol/src/index.ts`、`packages/host/src/device-agent-visibility.ts`

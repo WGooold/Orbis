@@ -119,3 +119,7 @@ Status: accepted
 
 1. **已有会话恢复 `spawnMode` 归一与全量目录回退**：`agyDesktop` 本质为附着桌面窗口会话，Android 恢复会话（`session.activate` `resume`）默认下发 `"spawnMode": "tui"` 时，`HostService` 与 `AgyDesktopRuntime.activate` 统一将其归一为 `"headless"`（同时 Android `HostConnection.activateSession`/`retryLaunch` 与 iOS `OrbisStore` 显式下发 `"headless"`），确保已发版移动端升级 Host 后即可直接进入已有对话；恢复查找改为按主键直查 `conversation_summaries.db` 并兼容 `conversations/<id>.db`/`.pb` 与 `<geminiConfigDir>/projects/<project_id>.json` 工作区路径补全。
 2. **Windows 百分号编码 URI 解码、项目重名消歧与 Sidecar 连接保护**：`bridge.mjs` 将 `~/.gemini/config/projects/*.json` 中的 `folderUri`（含 Windows `file:///d%3A/...` 盘符编码、非 ASCII 路径编码及外层 Git 仓库根目录）统一解码为规范本机路径匹配既有非 Sidecar 项目；新建未建项目录时对 `CreateProject` 项目名执行不区分大小写的重名消歧（`basename`、`basename (parent)`、`basename N`），过滤失效 PID 的 `daemon/hub_*.json` 并保留宿主注入的 `ANTIGRAVITY_LS_ADDRESS`，彻底避免因 URI 不匹配或同名冲突静默回退到 `orbis-agy-desktop/bridge` Sidecar 项目。
+
+## 11. 端到端会话归档与桌面标注同步（`7d8ea6fb`，2026-12-27）
+
+- 跨 `@orbis/protocol`、`packages/host`（`agy-desktop-catalog.ts`、`agy-desktop-runtime.ts`、`host-service.ts`）、Android（`AgentFeatureNegotiation.kt`、`RemoteState.kt`、`SessionDrawer.kt`、`HomeUiSnapshot.kt`）与 iOS（`OrbisStore.swift`、`Presentation.swift`、`SessionViews.swift`、`ChatConfigurationViews.swift`）落地 `agyDesktop` 端到端会话归档与取消归档及桌面标注同步（22 文件，+1944/-109），配套 `agy-desktop.test.ts`、`bot-e2e.test.ts`、`SessionArchiveSelectionInstrumentedTest.kt`、`OrbisUITests.swift` 回归验证。

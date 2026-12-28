@@ -215,3 +215,9 @@ Orbis 已提供对本机 Coding Agent 会话、工具审批、共享工作区与
 - MCP 桌面工具与 macOS 原生 Helper 集成测试：`packages/host/src/gemini-mcp/desktop-mcp.test.ts`、`packages/host/src/remote-desktop-helper.native.test.ts`
 - Android JUnit 单测与 arm64 正式签名包构建：`android/app/src/test/java/com/orbising/orbis/RemoteDesktopTest.kt`、`android/app/src/test/java/com/orbising/orbis/InboundFrameLanesTest.kt`
 - iOS Swift Testing 单测与构建校验：`ios/Orbis/Tests/RemoteDesktopTests.swift`、`ios/Orbis/Tests/InboundTransportTests.swift`
+
+## 2026-12-24 – 12-28 修订记录
+
+- **主动移除 `png_tile` 无损叠层、DPLPMTUD 与 DSCP CS4（`172f0569`，2026-12-24）**：删除此前叠加在远程桌面视频流上的 `png_tile` 无损补丁层以及试验性 DPLPMTUD / DSCP CS4 路径，收敛传输与渲染复杂度，统一回到 `1200 B` MTU 安全 UDP 基线并强化 NAT 打洞与多网络模拟器回归。
+- **macOS 4K >60Hz `VTCompression` 与零拆建 `SCStream` resize（`70bc7016`，2026-12-27）**：修复 macOS 4K 高刷新率下 `VTCompression -12902` 冻结、实现 `SCStream` 零拆建尺寸变更，并消除 `0-FPS` PLI 死锁。
+- **后台保活宽限与 IDR 缓存恢复（`bf7eb8c4`、`04550241`，2026-12-28）**：详见 [ADR-0144](0144-mobile-background-keepalive-grace-and-wake-probe.md)。
