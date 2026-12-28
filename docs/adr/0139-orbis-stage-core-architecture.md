@@ -3,7 +3,7 @@
 - 日期：2026-12-26
 - 状态：Accepted（已合入本地 `main` @ `a84136d2`；部署、自动验证与用户验收分别记录）
 - 分支 / 工作树：`feat/stage-core`（基于 `main` 全新重构；旧原型 `feat/orbis-stage` 仅作只读参考）
-- 关联：[ADR-0051](0051-ui-style-motion-and-visual-stability-freeze.md)、[ADR-0064](0064-protocol-compatibility.md)、[ADR-0104](0104-host-memory-footprint-and-tray-resources.md)、[ADR-0120](0120-lightweight-remote-desktop-and-mcp.md)、[ADR-0130](0130-remote-desktop-fullscreen-lifecycle-zoom-and-session-resume.md)
+- 关联：[ADR-0051](0051-ui-style-motion-and-visual-stability-freeze.md)、[ADR-0064](0064-protocol-compatibility.md)、[ADR-0104](0104-host-memory-footprint-and-tray-resources.md)、[ADR-0120](0120-lightweight-remote-desktop-and-mcp.md)、[ADR-0130](0130-remote-desktop-fullscreen-lifecycle-zoom-and-session-resume.md)、[ADR-0141](0141-windows-super-stage-architecture.md)、[ADR-0144](0144-mobile-background-keepalive-grace-and-wake-probe.md)、[ADR-0146](0146-decoupled-session-lease-and-freshness-first-foreground-recovery.md)、[ADR-0148](0148-stage-spatial-boundary-and-derived-surface-closure.md)
 
 ---
 
@@ -106,14 +106,13 @@ Host 侧新增独立的 `StageController`（位于 `packages/host/src/stage/`）
    - **进入/切换**：若目标窗口隐藏、最小化或处于系统全屏，执行一次恢复；写入目标位置与尺寸，单次短等待（上限 120ms，窗口坐标进入虚拟屏且可读即放行）→ 立即激活目标窗并提交 `shownArea` 推流，同时立即返回响应让手机切入画面。
    - **异步收敛**：落位后若应用因为最小尺寸限制或打开子面板（如保存对话框）实际边界与目标不符，`AXObserver` 的 `kAXResizedNotification` / `kAXMovedNotification` 会在 80ms 去抖后触发一次二次重算（单次目标最多修正 2 次，相同受限尺寸即收敛停止，杜绝振荡）。
 
-### 4.2 `SCStream` 热切换与按应用捕获
+### 4.2 `SCStream` 热切换与虚拟屏采集过滤
 
-1. **按应用过滤虚拟屏（根治弹窗不可见问题）**：
-   - 虚拟屏在任一时刻仅承载当前前台目标窗口。采集过滤采用 **`SCContentFilter(display: virtualScreen, including: [targetApp], exceptingWindows: [])`**（`targetApp` 为对应 PID 的 `SCRunningApplication`）。
-   - 该方式同时获得两个关键优势：
-     - 目标应用弹出的右键菜单、下拉列表、Popover、Tooltip、打开/保存 Sheet、同进程悬浮面板**自动进入画面**，不再依赖脆弱的静态 `panelIDs` 列表。
-     - 物理屏上或其他无关进程意外漂移的窗口被系统合成器隔离在流外。
-   - `config.sourceRect` 对齐当前可见区 `shownArea`（当弹出面板超出窗口矩形且仍在虚拟屏内时，扩大 `shownArea` 覆盖并集）；开启 `showsCursor = false`（客户端本地合成低延迟光标）。
+1. **虚拟屏采集过滤演进（从单 PID 过滤演进为整块虚拟屏表面采集 + `sourceRect` 裁剪）**：
+   - 初版设计采用按目标应用过滤 `SCContentFilter(display: virtualScreen, including: [targetApp], exceptingWindows: [])`；在合入 `main` 的最终实现（`orbis-desktop-helper.swift` `buildSCFilterAndConfigLocked`）中，演进为**整块专属虚拟屏采集 `SCContentFilter(display: scDisplay, excludingWindows: [])` 配合 `config.sourceRect = localShownArea`**：
+     - 跨进程系统配套面板（如 `openAndSavePanelService` 打开/保存面板、`SafariPlatformSupport.Helper` 自动填充、系统分享面板、QuickLook 与输入法候选框）**100% 天然入画**，不再被单进程 PID 过滤剔除；
+     - 同虚拟屏切窗完全省去 `~200ms` 的 `SCShareableContent` 枚举与 `updateContentFilter` IPC 开销，仅需原地 `stream.updateConfiguration(config)`（旧窗口在切窗期先停靠至 `(2512, 2512)` 视野外隔离区随后立即归位回物理屏，防止毛玻璃侧边栏透底）。
+   - `config.sourceRect` 对齐当前可见区 `shownArea`（当 `AXSheet` 或同进程独立 `CGWindow` 级联子菜单/Popover 超出主窗口矩形时，按 [ADR-0148](0148-stage-spatial-boundary-and-derived-surface-closure.md) 合并可见浮层包围盒并仅扩 `shownArea` 而不强拉主窗口 `AXSize`）；开启 `showsCursor = false`（客户端本地合成低延迟光标）。
 
 2. **热切换不销毁流与编码器**：
    - 同一虚拟屏内切换窗口或更新 `shownArea` 时：
@@ -306,3 +305,12 @@ Host 侧新增独立的 `StageController`（位于 `packages/host/src/stage/`）
 | `d0b46299` | 修复 macOS 零长度 AX 光标边界并移除过高的容器回退逻辑。 |
 | `42c249ae` | 统一 macOS 竖屏落位与 Android/iOS `fitBoth` 等比全屏构图；测量未裁切的叶控件内容包络（避免 `AXScrollArea` 高水位棘轮）并在分栏收起时自动缩窗；跨屏 `kAXPositionAttribute` 移动后让出 `18ms` 并重设高度；支持 `<1.0x` 总览缩放与 `1.2s` 自动隐藏 `remote-desktop-wide-overview-pill`。 |
 | `a84136d2` | 将 `feat/stage-core`（含 [ADR-0141](0141-windows-super-stage-architecture.md) 与 [ADR-0143](0143-windows-stage-app-menu-resilient-dual-layer-adaptation.md)）合入本地 `main`。 |
+
+### 2026-12-28 合入 `main` 后的增量演进与架构约束补充
+
+| 提交 / ADR | 架构与交互演进摘要 |
+|---|---|
+| `8039ebf5` ([ADR-0146](0146-decoupled-session-lease-and-freshness-first-foreground-recovery.md)) | 解耦 `60s` Host 设备会话租约与单条物理传输路径重握手，新鲜入站证明优先选路，移动端单调时钟分级零阻塞前台恢复，杜绝辅助路径重连误杀保活中的 Stage 会话。 |
+| `bfce0542` (`9266f392` / `92b3c188`) | 集成手机无线外设工作台：支持手机摄像头经硬件 H.264 `ORBU` UDP 上行驱动 macOS CoreMediaIO 虚拟相机（`StageVirtualCamera` / `OrbisVirtualCameraExtension`）与 CoreAudio 虚拟麦克风、剪贴板自动同步，以及 `scripts/macos-dev-sign.py` 单开发证书分层签名持久化 TCC 授权。 |
+| `5ac161c0` & 多形态视口适配 | 用户态显示模式文案统一收敛为「`原生模式` / `桌面模式`」（替代原 `一窗一屏` / `完整桌面` 表述）；横屏悬浮控制轨支持左/右贴边切换与极坐标轮盘扇区镜像；`stageInitialExpandedSplitSeedWidth` 仅对 `< 640pt` 的窄竖屏启用 `1.54x` 双栏初始保宽种子，折叠屏展开态与平板竖屏（`>= 640pt`）保持原生 `1:1` 点缩放。 |
+| [ADR-0148](0148-stage-spatial-boundary-and-derived-surface-closure.md) | 确立 **`2560×2560` 常驻虚拟屏物理底座不可回退约束**（严禁切窗调用 `CGVirtualDisplay.applySettings:` 缩成小屏幕，以防锁死 `42c249ae` 跨屏拉高与分栏自伸缩、触发 `WindowServer` 全局重配及丢失 `(2512, 2512)` 旧窗停靠区），并通过 `CGWindowList` 合成树越界浮层并集、`AXMenuOpened/Closed` 事件驱动与 `layer 0/3/8` 获焦辅助面板入 `modalParentStack` 闭合越界二级菜单及派生子窗盲区。 |

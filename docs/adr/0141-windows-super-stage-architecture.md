@@ -3,7 +3,7 @@
 - 日期：2026-12-26
 - 状态：Accepted（已全栈实现并在 Windows 11 实机 与 Orbis Workstation 完成 `WSC-01` – `WSC-12` 实机验收）
 - 分支 / 工作树：`feat/stage-core-win`（基于最新 `main` 与 [ADR-0139](0139-orbis-stage-core-architecture.md) Stage Core 跨平台协议基线构建）
-- 关联：[ADR-0051](0051-ui-style-motion-and-visual-stability-freeze.md)、[ADR-0064](0064-protocol-compatibility.md)、[ADR-0104](0104-host-memory-footprint-and-tray-resources.md)、[ADR-0120](0120-lightweight-remote-desktop-and-mcp.md)、[ADR-0130](0130-remote-desktop-fullscreen-lifecycle-zoom-and-session-resume.md)、[ADR-0139](0139-orbis-stage-core-architecture.md)
+- 关联：[ADR-0051](0051-ui-style-motion-and-visual-stability-freeze.md)、[ADR-0064](0064-protocol-compatibility.md)、[ADR-0104](0104-host-memory-footprint-and-tray-resources.md)、[ADR-0120](0120-lightweight-remote-desktop-and-mcp.md)、[ADR-0130](0130-remote-desktop-fullscreen-lifecycle-zoom-and-session-resume.md)、[ADR-0139](0139-orbis-stage-core-architecture.md)、[ADR-0143](0143-windows-stage-app-menu-resilient-dual-layer-adaptation.md)、[ADR-0144](0144-mobile-background-keepalive-grace-and-wake-probe.md)、[ADR-0146](0146-decoupled-session-lease-and-freshness-first-foreground-recovery.md)、[ADR-0148](0148-stage-spatial-boundary-and-derived-surface-closure.md)
 
 ---
 
@@ -248,5 +248,8 @@ flowchart LR
 - **桌面通知默认开启与 Windows `WAL-shm` 检测（`427ffa90`）**：修复 Windows 下 `WAL-shm` 状态检测并默认开启桌面通知推送。
 - **WinEvent 观测器与 Helper 生命周期修复（`2f5412d3`）**：修复 WinEvent 回调重入死锁、窗口劫持及空闲 Helper 误回收。
 - **`#32770` 模态对话框抖动与左边界裁切修复（`983c21df`）**：目标已就位时跳过冗余 `SetWindowPos`/`InvalidateRect` 与观测器重启；两阶段可见边界摆放中计入不可见 DWM 边框，避免混合 DPI 文件选择器与受限对话框左缘裁切或振荡。
+- **竖屏 `1.82x` 免热插拔宽画布背板与直角切片（`37175e92`）**：为消除窄窗与多栏桌面软件（如文件资源管理器、任务管理器、注册表、7-Zip 或 `minLogicalW > 1.35 * portraitLogicalW` 窗口）切换时增删 `SudoVDA` 显示器目标引发的 `400–900ms` PnP 拓扑重排与 `DXGI_ERROR_ACCESS_LOST`，并避免为塞入 `1:1` 竖屏强降 DPI 导致字号过小，竖屏下 `StageDisplayManagerWin` 统一预置 `targetPhysW = even(round(basePhysW * 1.82))` 宽虚拟显示器（锚定于物理桌面最右下外顶点 `(m*.right, m*.bottom)` 以实现物理鼠标 `0` 共享边防误滑）：常规窗口与竖屏上下双窗贴靠置于左侧 `1.0x` 切片 `portraitWork` 并通过 `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND` 收为直角，多栏宽应用则零热插拔直铺整块 `1.82x` `fullWork`。
 - **自定义标题栏应用菜单适配**：见 [ADR-0143](0143-windows-stage-app-menu-resilient-dual-layer-adaptation.md)（`f4142aa8`）。
+- **会话租约解耦与外设虚拟相机扩展（`8039ebf5`、`740b2c96`、`6115601a`、`92b3c188`、`bfce0542`、`5ac161c0`）**：Host `60s` 设备会话租约保障网络路径切换不断 Stage（[ADR-0146](0146-decoupled-session-lease-and-freshness-first-foreground-recovery.md)）；新增 Win10/Win11 DirectShow 虚拟摄像头滤镜 `OrbisVirtualCamera.dll` 与非阻塞 Media Foundation H.264 `ORBU` 硬件解码及剪贴板自动同步；客户端显示模式文案统一为「`原生模式` / `桌面模式`」。
+- **竖屏 `1.0x` 切片工作区围栏与越界浮层闭包（[ADR-0148](0148-stage-spatial-boundary-and-derived-surface-closure.md)）**：明确**严禁将竖屏 `1.82x` 物理虚拟屏改回随切窗动态插拔分辨率**；针对 `1.82x` 背板右侧 `0.82x` 空白区导致常规窗口右上角二级级联菜单越界被裁切的问题，统一在不改变 `IddCx` 物理分辨率的前提下，通过 `< 0.5ms` `SystemParametersInfoW(SPI_SETWORKAREA, 0, &activeWork, 0)`（`fWinIni = 0`）按当前窗口是 `1.0x` 还是 `1.82x` 动态收放虚拟屏 `mi.rcWork` 左右围栏，并配合 `computePrimaryShownAreaWithPopups` 与 `EVENT_SYSTEM_MENUPOPUPSTART/END` 做合成框并集兜底。
 
