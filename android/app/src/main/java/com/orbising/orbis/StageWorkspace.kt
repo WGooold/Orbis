@@ -929,7 +929,9 @@ private fun StageWorkspaceContent(
         imeBottomPx = effectiveImeOverlapPx,
         keyRowHeightPx = keyRowHeightPx,
         focusNormY = focusNormY,
-        breathingMarginPx = with(density) { 48.dp.toPx() },
+        // Keep enough clearance below the caret so multi-line composers with a bottom action row
+        // (e.g. +, folder, mic) stay completely visible above the floating modifier bar.
+        breathingMarginPx = with(density) { 88.dp.toPx() },
     )
     val animatedImePanY by animateFloatAsState(
         targetValue = targetImePanY,

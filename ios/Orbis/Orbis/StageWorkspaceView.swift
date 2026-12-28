@@ -283,7 +283,8 @@ struct StageWorkspaceView: View {
             canvasHeight: canvasViewportSize.height,
             keyboardHeight: effectiveKeyboardOverlap,
             keyRowHeight: keyboardVisibleHeight > 0 ? 44 : 0,
-            focusNormY: focusNormY
+            focusNormY: focusNormY,
+            breathingMargin: 88.0
         )
     }
 
