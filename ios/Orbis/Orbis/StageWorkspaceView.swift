@@ -1865,11 +1865,11 @@ private struct StageMoreSheet: View {
             startPoint: .top,
             endPoint: .bottom
         )
-        let focusTitle = desktop.isStageModeActive ? desktop.currentStageDisplayTitle : L10n.tr("完整桌面")
+        let focusTitle = desktop.isStageModeActive ? desktop.currentStageDisplayTitle : L10n.tr("桌面模式")
         let focusStatusLabel: String = {
             if !desktop.controlEnabled { return L10n.tr("仅查看") }
             if desktop.isStageModeActive && desktop.hasStageSecondaryWindow { return L10n.tr("双窗分屏") }
-            return desktop.isStageModeActive ? L10n.tr("一窗一屏") : L10n.tr("完整桌面")
+            return desktop.isStageModeActive ? L10n.tr("原生模式") : L10n.tr("桌面模式")
         }()
         let focusDotColor: Color = {
             if !desktop.controlEnabled { return p.secondary }
@@ -1960,8 +1960,8 @@ private struct StageMoreSheet: View {
                     StageSlidingSegmentedControl(
                         palette: p,
                         options: [
-                            StageSlidingSegmentedOption(id: true, title: L10n.tr("一窗一屏")),
-                            StageSlidingSegmentedOption(id: false, title: L10n.tr("完整桌面")),
+                            StageSlidingSegmentedOption(id: true, title: L10n.tr("原生模式")),
+                            StageSlidingSegmentedOption(id: false, title: L10n.tr("桌面模式")),
                         ],
                         selection: desktop.isStageModeActive,
                         trackCorner: 14,

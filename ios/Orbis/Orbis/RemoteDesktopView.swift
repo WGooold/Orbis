@@ -2594,7 +2594,7 @@ private struct RemoteDesktopSessionContent: View {
                 VStack(alignment: .leading, spacing: 18) {
                     if desktop.supportsDesktopStage {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text(L10n.tr("显示模式"))
+                            Text(L10n.tr("视图"))
                                 .font(.orbisCaption(.semibold))
                                 .foregroundStyle(palette.secondary)
 
@@ -2604,7 +2604,7 @@ private struct RemoteDesktopSessionContent: View {
                                     settingsSheetOpen = false
                                     desktop.setStageMode(.stage)
                                 } label: {
-                                    Text(L10n.tr("一窗一屏"))
+                                    Text(L10n.tr("原生模式"))
                                         .font(.orbisLabel(.semibold))
                                         .foregroundStyle(desktop.isStageModeActive ? palette.accent : palette.text)
                                         .frame(maxWidth: .infinity, minHeight: 42)
@@ -2617,7 +2617,7 @@ private struct RemoteDesktopSessionContent: View {
                                     settingsSheetOpen = false
                                     desktop.setStageMode(.desktop)
                                 } label: {
-                                    Text(L10n.tr("完整桌面"))
+                                    Text(L10n.tr("桌面模式"))
                                         .font(.orbisLabel(.semibold))
                                         .foregroundStyle(!desktop.isStageModeActive ? palette.accent : palette.text)
                                         .frame(maxWidth: .infinity, minHeight: 42)

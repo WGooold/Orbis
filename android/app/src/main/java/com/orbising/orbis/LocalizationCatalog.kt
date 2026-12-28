@@ -26,6 +26,7 @@ internal object LocalizationCatalog {
         putAll(part20())
         putAll(part21())
         putAll(part22())
+        putAll(part23())
     }
     private fun part0(): Map<String, String> = mapOf(
         "\n\n附件路径：\n" to "\n\nAttachment paths:\n",
@@ -291,7 +292,6 @@ internal object LocalizationCatalog {
         "一" to "M",
         "一人编码，另一模型只读把关" to "One codes, another reviews read-only",
         "一次最多发送 {0} 个文件" to "Send up to {0} files at a time",
-        "一窗一屏" to "Single window",
         "三" to "W",
         "上一个 Agent" to "Previous Agent",
         "上一个供应商" to "Previous provider",
@@ -330,9 +330,9 @@ internal object LocalizationCatalog {
         "上传续传位置无效。" to "Invalid upload resume position.",
         "上传缓存已存在" to "Upload cache already exists",
         "上传缓存无法创建" to "Could not create upload cache",
+        "上传请求未送达。" to "Upload request was not delivered.",
     )
     private fun part2(): Map<String, String> = mapOf(
-        "上传请求未送达。" to "Upload request was not delivered.",
         "上传读取偏移超出文件" to "Upload read offset exceeds the file",
         "上传读取范围无效" to "Invalid upload read range",
         "上传运行实例标识无效" to "Invalid upload runtime ID",
@@ -478,12 +478,14 @@ internal object LocalizationCatalog {
         "仅在说出“不对 / 哦不是 / 算了改成”时修正前半句口误" to "Only rewrites false starts when spoken self-correction phrases are detected",
         "仅查看" to "Read-only",
         "仅查看模式" to "View-only mode",
+        "仅查看模式下无法使用扫码输入" to "Scan input is unavailable in view-only mode",
+        "仅查看模式下无法开启手机摄像头" to "Phone camera is unavailable in view-only mode",
         "仅查看模式下无法开启电脑麦克风" to "Cannot enable computer microphone in view-only mode",
         "仅查看模式（点击恢复操控）" to "Read-only · Tap to control",
         "仅用户" to "User only",
-        "仅草稿" to "Draft only",
     )
     private fun part3(): Map<String, String> = mapOf(
+        "仅草稿" to "Draft only",
         "仅记录 Codex 文件工具变更" to "Only Codex file tool changes are recorded",
         "仅记录部分范围" to "Only part of the scope is recorded",
         "仅输入文件路径" to "Insert file path",
@@ -633,9 +635,9 @@ internal object LocalizationCatalog {
         "修改" to "Modified",
         "修改失败" to "Change failed",
         "修改设置" to "Change settings",
-        "候选方案" to "Candidate",
     )
     private fun part4(): Map<String, String> = mapOf(
+        "候选方案" to "Candidate",
         "值班中" to "On duty",
         "偏好与准则" to "Preferences and rules",
         "偏好与规则" to "Preferences & rules",
@@ -764,8 +766,10 @@ internal object LocalizationCatalog {
         "写 + 审" to "Write + Review",
         "写 {0} 文件" to "{0} writes",
         "写入" to "Write",
+        "写入电脑剪贴板" to "Copy to PC Clipboard",
         "写入电脑剪贴板失败" to "Failed to write computer clipboard",
         "写剪贴板" to "Send clipboard",
+        "写电脑剪贴板" to "Copy to PC Clipboard",
         "准则与记忆" to "Rules & memory",
         "分享" to "Share",
         "分享与导出" to "Share & Export",
@@ -783,11 +787,11 @@ internal object LocalizationCatalog {
         "切回桌面" to "Switch to desktop",
         "切换" to "Switch",
         "切换 Bot" to "Switch Bot",
+    )
+    private fun part5(): Map<String, String> = mapOf(
         "切换 OpenCode Agent" to "Switch OpenCode agent",
         "切换 {0} 供应商" to "Switch {0} provider",
         "切换 {0} 到 {1}？" to "Switch {0} to {1}?",
-    )
-    private fun part5(): Map<String, String> = mapOf(
         "切换中" to "Switching",
         "切换为列表" to "Switch to list view",
         "切换为网格" to "Switch to grid view",
@@ -806,15 +810,18 @@ internal object LocalizationCatalog {
         "切换执行模型" to "Switch execution agent",
         "切换执行模型（零 Token 即时生效）" to "Switch execution model (0-token instant change)",
         "切换执行模式（当前 {0}）" to "Switch execution mode (current: {0})",
+        "切换整窗预览" to "Toggle Window Fit",
         "切换显示器" to "Switch display",
         "切换未完成：" to "Switch did not complete: ",
         "切换模型" to "Switch model",
         "切换模型（当前 {0}）" to "Switch model (current: {0})",
         "切换电脑" to "Switch computer",
         "切换电脑，当前 {0}" to "Switch computer, currently {0}",
+        "切换镜头" to "Switch Camera",
         "切标签页" to "Next tab",
         "切窗口" to "Switch window",
         "切输入法" to "Switch IME",
+        "切镜头" to "Flip",
         "列表" to "List",
         "刚刚" to "Just now",
         "创建" to "Create",
@@ -846,6 +853,9 @@ internal object LocalizationCatalog {
         "前往原会话处理" to "Handle in session",
         "前往设置" to "Open Settings",
         "前景" to "Foreground",
+        "前置" to "Front",
+        "前置中" to "Front On",
+        "前置摄像头实时传画面至电脑" to "Streaming front camera live to PC",
         "前置操作已失效" to "Prerequisite operation expired",
         "前置检查" to "Precheck",
         "前置检查命令" to "Precheck command",
@@ -891,6 +901,7 @@ internal object LocalizationCatalog {
         "协议模式" to "Protocol mode",
         "单指滑动移动光标，轻点左键" to "Drag to move cursor, tap to left-click",
         "单指滚轮中 · 单指上下滑动滚动" to "Wheel scroll · Slide one finger to scroll",
+        "单指移动点按  双指滚动与右键" to "1-finger move & tap · 2-finger scroll & right-click",
         "单次" to "Once",
         "单次 {0}" to "Once at {0}",
         "单次提醒" to "One-time reminder",
@@ -928,6 +939,8 @@ internal object LocalizationCatalog {
         "历史范围未推进，请重试。" to "History range made no progress. Try again.",
         "历史补齐范围已经失效。" to "History catch-up range expired.",
         "历史补齐范围无法确认。" to "Could not confirm the history catch-up range.",
+    )
+    private fun part6(): Map<String, String> = mapOf(
         "历史补齐读取失败。" to "History catch-up read failed.",
         "历史记录加载失败" to "History failed to load",
         "历史记录加载失败：{0}" to "History failed to load: {0}",
@@ -938,8 +951,6 @@ internal object LocalizationCatalog {
         "历史读取暂未完成，请重试。" to "History read is incomplete. Try again.",
         "历史读取请求未送达。" to "History request was not delivered.",
         "历史读取队列繁忙，正在重新同步。" to "History read queue is busy. Syncing again.",
-    )
-    private fun part6(): Map<String, String> = mapOf(
         "历史页不能替换来源" to "History page cannot replace the source",
         "历史页仍在等待响应" to "History page is still awaiting a response",
         "历史页条目超限" to "History page entry limit exceeded",
@@ -963,6 +974,7 @@ internal object LocalizationCatalog {
         "原生权限预设：未知。预设名称只标识配置，实际范围以原生报告的权限事实为准。" to "Native permission preset: Unknown. The name only identifies a configuration; the effective scope is determined by native permission facts.",
         "原生权限预设：自动审查。预设名称只标识配置，实际范围以原生报告的权限事实为准。" to "Native permission preset: Automatic review. The name only identifies a configuration; the effective scope is determined by native permission facts.",
         "原生权限预设：自定义。预设名称只标识配置，实际范围以原生报告的权限事实为准。" to "Native permission preset: Custom. The name only identifies a configuration; the effective scope is determined by native permission facts.",
+        "原生模式" to "Native",
         "原路径 {0}" to "Original path {0}",
         "原路径：" to "Original path: ",
         "参数" to "Arguments",
@@ -988,6 +1000,7 @@ internal object LocalizationCatalog {
         "发送到会话" to "Send to session",
         "发送失败" to "Send failed",
         "发送并回车" to "Send and press Enter",
+        "发送并粘贴到电脑" to "Send & Paste to PC",
         "发送异常" to "Send error",
         "发送手机剪贴板" to "Send to computer",
         "发送文件到电脑" to "Send files to computer",
@@ -1051,6 +1064,7 @@ internal object LocalizationCatalog {
         "同步失败" to "Sync failed",
         "同步暂未完成，请重试" to "Sync is incomplete. Try again.",
         "同步暂未完成，请重试。" to "Sync is incomplete. Try again.",
+        "同步电脑剪贴板" to "Sync PC Clipboard",
         "同题赛马" to "Parallel Race",
         "名称" to "Name",
         "后台任务尚未结束，暂不能关闭会话。" to "Background tasks are still active. This session cannot be closed yet.",
@@ -1071,9 +1085,14 @@ internal object LocalizationCatalog {
         "后续轮次设置" to "Settings for later turns",
         "后续选择" to "Next request selection",
         "后续：{0}" to "Next: {0}",
+        "后置" to "Rear",
+        "后置中" to "Rear On",
+        "后置摄像头实时传画面至电脑" to "Streaming rear camera live to PC",
         "向 {0} 交代任务或提问…" to "Assign a task or ask {0}…",
         "向 {0} 发送指令或提问…" to "Message {0} or assign a task…",
         "向内拉停用" to "Pull in to disable",
+    )
+    private fun part7(): Map<String, String> = mapOf(
         "向前删除" to "Forward delete",
         "向外推启用" to "Push out to enable",
         "含 {0} 个较大依赖" to "{0} large dependencies",
@@ -1090,8 +1109,6 @@ internal object LocalizationCatalog {
         "启动结果待核对" to "Launch result unconfirmed",
         "启动配置已失效，请返回新建卡片刷新" to "Startup settings are no longer available. Return to the new-session card and refresh.",
         "启用" to "Enable",
-    )
-    private fun part7(): Map<String, String> = mapOf(
         "启用 {0}" to "Enable {0}",
         "启用供应商" to "Enable provider",
         "启用后可查询官方额度" to "Enable the official provider to check its quota",
@@ -1154,6 +1171,8 @@ internal object LocalizationCatalog {
         "在工作区查看" to "View in Workspace",
         "在工作区查看所在目录" to "Show in Workspace",
         "在手机或电脑上查看并决定。" to "Review and decide on your phone or computer.",
+        "在此手写签名，发送后自动转为透明背景 PNG 粘贴到电脑" to "Sign here to send and paste as a transparent PNG on your PC",
+        "在此手写签名，导出透明底 PNG 直贴电脑" to "Sign here to paste as a transparent PNG on your PC",
         "在此目录新建 {0} 会话" to "New {0} session in this folder",
         "在此目录新建会话" to "New session in this folder",
         "在浏览器打开" to "Open in browser",
@@ -1222,9 +1241,10 @@ internal object LocalizationCatalog {
         "完成" to "Completed",
         "完成后发送" to "Send when done",
         "完整内容" to "Full content",
-        "完整桌面" to "Full desktop",
         "官方" to "Official",
         "官方 · " to "Official · ",
+    )
+    private fun part8(): Map<String, String> = mapOf(
         "官方供应商" to "Official provider",
         "官方配置" to "Official profile",
         "定位到原消息" to "Go to original message",
@@ -1242,8 +1262,6 @@ internal object LocalizationCatalog {
         "审批处理者：自动审查。由 Codex 自动审查风险并决定是否允许。" to "Approval reviewer: Automatic review. Codex automatically reviews the risk and decides whether to allow the operation.",
         "审批策略未知" to "Approval policy unknown",
         "审批：ask：受限操作会请求审批，单次批准仅适用于当前操作。" to "Approval: ask. Restricted operations request approval, and each approval applies only to the current operation.",
-    )
-    private fun part8(): Map<String, String> = mapOf(
         "审批：auto：由 DSH 自动审查操作并决定是否放行，审查仍可能拒绝。" to "Approval: auto. DSH automatically reviews operations and decides whether to allow them; it may still reject them.",
         "审批：never：不会请求额外审批，受限操作会直接失败；这不代表自动批准所有操作。" to "Approval: never. No additional approval is requested; restricted operations fail directly. This does not automatically approve all operations.",
         "审批：不可信操作先询问。可信的读取操作直接执行，其他操作先申请审批。" to "Approval: Ask before untrusted operations. Trusted read operations run directly. Other operations request approval first.",
@@ -1260,6 +1278,7 @@ internal object LocalizationCatalog {
         "审查闭环" to "Review Loop",
         "审查闭环  第 {0}/{1} 轮" to "Review Loop  Round {0}/{1}",
         "密文短于认证标签长度" to "Ciphertext is shorter than the authentication tag",
+        "对准二维码或条形码，识别后可直接输入到电脑光标处" to "Point at a QR code or barcode to type it directly at your PC cursor",
         "对方 X25519 公钥必须是 {0} 字节" to "Peer X25519 public key must be {0} bytes",
         "对话" to "Conversation",
         "对话模式" to "Chat mode",
@@ -1274,6 +1293,7 @@ internal object LocalizationCatalog {
         "导出已取消" to "Export cancelled",
         "导出已取消。" to "Export cancelled.",
         "导出当前部分" to "Export this section",
+        "导出签名失败" to "Failed to export signature",
         "导出达到 64 MiB 上限" to "Export reached the 64 MiB limit",
         "导出达到 64 MiB 上限。" to "Export reached the 64 MiB limit.",
         "将 {0} {1}。" to "{0} {1}.",
@@ -1373,7 +1393,10 @@ internal object LocalizationCatalog {
         "左方向键" to "Left arrow",
         "左桌面" to "Left desktop",
         "左滑取消" to "Slide Left to Cancel",
+        "左键" to "Left Click",
         "差异所属会话已变化，请重新打开" to "The diff's session changed. Reopen it.",
+    )
+    private fun part9(): Map<String, String> = mapOf(
         "差异版本不匹配，请重新打开。" to "Diff version mismatch. Reopen it.",
         "差异版本已变化，请关闭后重新打开" to "Diff version changed. Close and reopen it.",
         "差异版本已更新，请重新打开。" to "Diff version updated. Reopen it.",
@@ -1394,12 +1417,14 @@ internal object LocalizationCatalog {
         "已保存（留空保持不变）" to "Saved (leave blank to keep unchanged)",
         "已停止" to "Stopped",
         "已停用" to "Disabled",
-    )
-    private fun part9(): Map<String, String> = mapOf(
         "已停用 {0}" to "Disabled {0}",
         "已全部下载" to "All downloaded",
+        "已关闭" to "Off",
+        "已关闭手机摄像头" to "Phone camera turned off",
         "已关闭电脑麦克风" to "Computer microphone turned off",
         "已写入电脑剪贴板" to "Sent to computer clipboard",
+        "已切换至前置摄像头" to "Switched to front camera",
+        "已切换至后置摄像头" to "Switched to rear camera",
         "已到当前末尾，工具可能仍在运行" to "Reached the current end. The tool may still be running.",
         "已到当前读取范围末尾" to "Reached the end of the loaded range",
         "已加入下载队列" to "Added to downloads",
@@ -1497,6 +1522,7 @@ internal object LocalizationCatalog {
         "已跳过" to "Skipped",
         "已输入 {0} 个文件到电脑" to "Inserted {0} files on computer",
         "已输入到电脑" to "Inserted on computer",
+        "已输入扫码结果到电脑" to "Typed scanned code to PC",
         "已输入文件路径到电脑" to "Inserted file path on computer",
         "已达到此文件 8 MiB 阅读上限，已加载内容仍可查看。" to "Reached this file's 8 MiB reading limit. Loaded content is still available.",
         "已过期" to "Expired",
@@ -1521,6 +1547,8 @@ internal object LocalizationCatalog {
         "已锁定" to "Locked",
         "已阅结项" to "Acknowledged",
         "已限定 {0} 个模型" to "Restricted to {0} models",
+    )
+    private fun part10(): Map<String, String> = mapOf(
         "已驳回" to "Rejected",
         "帧率" to "Frame rate",
         "常用编辑" to "Editing",
@@ -1546,8 +1574,6 @@ internal object LocalizationCatalog {
         "开启后电脑微信/会议/浏览器可直接听见手机麦克风（{0}）" to "Lets desktop apps, meetings, and browsers hear your phone microphone directly ({0})",
         "开启后，总管可替子会话单次批准权限请求；你仍可在手机端亲自拍板。" to "When enabled, Orbis Bot can grant one-time permissions for child sessions. You can still approve or deny on your phone.",
         "开启新对话" to "Start fresh chat",
-    )
-    private fun part10(): Map<String, String> = mapOf(
         "开启电脑声音" to "Unmute computer audio",
         "开始 {0}" to "Start {0}",
         "开始执行" to "Start execution",
@@ -1656,6 +1682,7 @@ internal object LocalizationCatalog {
         "待拍板" to "Decision needed",
         "待查询" to "Not queried",
         "待核对" to "Needs checking",
+        "待检测" to "Checking",
         "待登录" to "Sign in required",
         "待确认" to "Needs confirmation",
         "待确认  {0}" to "Needs confirmation · {0}",
@@ -1672,6 +1699,8 @@ internal object LocalizationCatalog {
         "思考深度（任务模式不支持）" to "Reasoning effort (unavailable in task mode)",
         "思考级别" to "Reasoning level",
         "思考过程" to "Reasoning",
+    )
+    private fun part11(): Map<String, String> = mapOf(
         "急停" to "Stop",
         "急停协作组" to "Stop Group",
         "总管" to "Bot",
@@ -1686,6 +1715,7 @@ internal object LocalizationCatalog {
         "总结画面要点" to "Summarize visual layout",
         "总结这份文件的核心职责与近期改动" to "Summarize the core responsibilities and recent changes in this file",
         "总结这张图片展示的核心界面结构与要点" to "Summarize the key layout structure and highlights shown in this image",
+        "恢复 1:1 视图" to "Restore 1:1 View",
         "恢复全部工作区" to "All workspaces",
         "恢复另一个 Codex 会话" to "Resume a different Codex session",
         "恢复未完成：" to "Restore did not complete: ",
@@ -1698,8 +1728,6 @@ internal object LocalizationCatalog {
         "所有操作都不再询问" to "No operations request approval",
         "所选 Session 已不可用" to "Selected session is no longer available",
         "所选会话已不可用" to "The selected session is no longer available",
-    )
-    private fun part11(): Map<String, String> = mapOf(
         "所选助手尚未就绪，请在电脑端检查" to "The selected assistant is not ready. Check it on your computer.",
         "所选参数已不可用，请重新选择" to "Selected argument is no longer available. Select again.",
         "所选受管进程及其子进程树将被立即终止。" to "Selected managed processes and their process trees will be terminated.",
@@ -1711,6 +1739,7 @@ internal object LocalizationCatalog {
         "所选模型已不可用" to "Selected model is no longer available",
         "所选路径不是普通文件" to "Selected path is not a regular file",
         "所选：{0}" to "Selected: {0}",
+        "手写签名" to "Handwritten Signature",
         "手动审批" to "Manual approval",
         "手动拍板" to "Manual approval",
         "手动触发" to "Manual",
@@ -1719,8 +1748,12 @@ internal object LocalizationCatalog {
         "手机作为电脑麦克风" to "Use phone as computer microphone",
         "手机剪贴板为空" to "Phone clipboard is empty",
         "手机剪贴板图片" to "Clipboard image",
+        "手机已作为电脑摄像头" to "Phone is now PC camera",
+        "手机已作为电脑摄像头（{0}）" to "Phone is now PC camera ({0})",
         "手机已作为电脑麦克风" to "Phone active as computer microphone",
         "手机已作为电脑麦克风（{0}）" to "Phone active as computer microphone ({0})",
+        "手机摄像头" to "Phone Camera",
+        "手机摄像头启动失败，已自动关闭" to "Phone camera failed to start and was turned off",
         "手机无法安全处理此下载项，请在电脑端处理" to "This download cannot be handled safely on the phone. Use the computer.",
         "手机无法安全处理此运行时事件，请在电脑端处理" to "This runtime event cannot be handled safely on the phone. Use the computer.",
         "手机无法安全渲染此交互，请在电脑端处理。" to "This interaction cannot be displayed safely on the phone. Use the computer.",
@@ -1729,6 +1762,8 @@ internal object LocalizationCatalog {
         "手机输入法" to "Phone IME",
         "手机麦克风" to "Phone mic",
         "手机麦克风采集异常，已自动关闭" to "Phone microphone capture failed and was turned off",
+        "手电筒" to "Flashlight",
+        "手电筒已开" to "Flashlight On",
         "打包分享 (.zip)" to "Share Bundle (.zip)",
         "打开" to "Open",
         "打开下载" to "Open downloads",
@@ -1760,8 +1795,11 @@ internal object LocalizationCatalog {
         "扩展配置已在其他设备或桌面端更新，请刷新后重试" to "Extension settings changed on another device or on the computer. Refresh and try again.",
         "扩展配置已在其他设备更新，请确认后重试" to "Extension settings changed on another device. Review and retry.",
         "扩展配置已被并发修改，请刷新后重试" to "Extension settings were modified concurrently. Refresh and try again.",
+        "扫到后自动输入电脑光标" to "Auto-type into PC cursor",
+        "扫到直接输入" to "Auto-type on scan",
         "扫描依赖中…" to "Scanning dependencies…",
         "扫描配对二维码" to "Scan pairing QR code",
+        "扫码输入" to "Scan Input",
         "扫码配对" to "Scan to pair",
         "批准一次" to "Approve once",
         "批准继续" to "Approve",
@@ -1770,6 +1808,7 @@ internal object LocalizationCatalog {
         "找人审查" to "Request review",
         "承载 Agent" to "Backing Agent",
         "技能内容已更新，待重新同步" to "Skill content changed and needs resyncing.",
+        "折痕操控台" to "Foldable Control Deck",
         "拆解并行" to "Parallel split",
         "拍照上传" to "Take photo",
         "拒绝" to "Deny",
@@ -1812,6 +1851,8 @@ internal object LocalizationCatalog {
         "提交失败" to "Submission failed",
         "提交答案" to "Submit answers",
         "提及 @MCP" to "Mention @MCP",
+    )
+    private fun part12(): Map<String, String> = mapOf(
         "提示" to "Notice",
         "插入" to "Insert",
         "插入当前任务" to "Interrupt current task",
@@ -1850,8 +1891,6 @@ internal object LocalizationCatalog {
         "操作未完成，请稍后重试" to "Operation did not complete. Try again shortly.",
         "操作未完成，请重试" to "The action did not complete. Try again.",
         "操作未送达，请连接后重试。" to "Operation was not delivered. Connect and try again.",
-    )
-    private fun part12(): Map<String, String> = mapOf(
         "操作超时，请刷新以确认实际状态" to "Operation timed out. Refresh to check its actual state.",
         "操控" to "Control",
         "操控中" to "Controlling",
@@ -1881,6 +1920,7 @@ internal object LocalizationCatalog {
         "收起较早会话" to "Hide earlier sessions",
         "收起这个分支" to "Collapse this branch",
         "收起键盘" to "Dismiss keyboard",
+        "收音中" to "Listening",
         "改 {0} 文件" to "{0} edits",
         "改用 {0} 并重新连接" to "Use {0} and reconnect",
         "放回输入框" to "Restore to composer",
@@ -1890,6 +1930,7 @@ internal object LocalizationCatalog {
         "敏捷" to "Low",
         "数据" to "Data",
         "整理中" to "Organizing",
+        "整窗" to "Fit Window",
         "文件" to "File",
         "文件、剪贴板与连接" to "Files, Clipboard & Session",
         "文件下载参数无效，请更新电脑端。" to "Invalid file download parameters. Update the Host.",
@@ -1962,6 +2003,8 @@ internal object LocalizationCatalog {
         "无工具" to "No tools",
         "无效条目" to "Invalid entry",
         "无本地依赖" to "No local dependencies",
+    )
+    private fun part13(): Map<String, String> = mapOf(
         "无法保存上传记录" to "Could not save upload records",
         "无法保存下载记录" to "Could not save download records",
         "无法保存传输进度：{0}" to "Could not save transfer progress: {0}",
@@ -1976,10 +2019,13 @@ internal object LocalizationCatalog {
         "无法创建导出文件。" to "Could not create the export file.",
         "无法创建手机下载文件" to "Could not create the download file on the phone",
         "无法发送测试请求" to "Unable to send test request",
+        "无法启动手机摄像头" to "Unable to start phone camera",
+        "无法启动手机摄像头，请检查相机权限" to "Unable to start phone camera. Please check camera permission.",
         "无法启动手机麦克风" to "Unable to start phone microphone",
         "无法启动手机麦克风，请检查录音权限" to "Unable to start phone microphone. Check microphone permission",
         "无法启动相机" to "Unable to open camera",
         "无法启动相机，可返回粘贴配对内容。" to "Could not start the camera. Go back to paste the pairing data.",
+        "无法启动硬件 H.264 视频编码器" to "Unable to start hardware H.264 video encoder",
         "无法在电脑端 Chrome 打开 Gemini 标签页" to "Could not open the Gemini tab in Chrome on your computer",
         "无法定位目标路径" to "Cannot locate path",
         "无法打开网页，请在电脑端完成操作。" to "Could not open the webpage. Complete this action on the computer.",
@@ -2002,8 +2048,6 @@ internal object LocalizationCatalog {
         "日" to "S",
         "旧 {0}" to "Old {0}",
         "时区" to "Time zone",
-    )
-    private fun part13(): Map<String, String> = mapOf(
         "昨天 HH:mm" to "'Yesterday' HH:mm",
         "显示上限" to "Display limit",
         "显示与操控" to "Display & control",
@@ -2019,7 +2063,6 @@ internal object LocalizationCatalog {
         "显示更多工具（剩余 {0} 项）" to "Show more tools ({0} remaining)",
         "显示更多步骤（剩余 {0} 项）" to "Show more steps ({0} remaining)",
         "显示桌面" to "Show desktop",
-        "显示模式" to "Display mode",
         "显示电脑全部会话列表 按单个会话直连交互与通知" to "Shows all computer sessions with per-session interaction and notifications",
         "显示自带" to "Show built-ins",
         "显示自带 ({0})" to "Show built-ins ({0})",
@@ -2112,6 +2155,8 @@ internal object LocalizationCatalog {
         "未收到保存确认，请刷新后核对负责目录" to "Save not confirmed. Refresh and check the assigned folders.",
         "未收到新会话确认" to "No confirmation from the new session yet",
         "未收到电脑回复，请检查连接后重试" to "No reply from the computer. Check the connection and try again.",
+    )
+    private fun part14(): Map<String, String> = mapOf(
         "未收到电脑确认" to "No confirmation from the computer yet",
         "未核对" to "Not checked",
         "未检测到虚拟声卡（推荐 VB-Cable）" to "No virtual audio driver detected (VB-Cable recommended)",
@@ -2154,8 +2199,6 @@ internal object LocalizationCatalog {
         "本地历史范围无效：{0}" to "Invalid local history range: {0}",
         "本地历史读取失败，请重试。" to "Local history read failed. Try again.",
         "本地没有可用的历史缓存" to "No local history cache available",
-    )
-    private fun part14(): Map<String, String> = mapOf(
         "本地进度与文件长度不一致。" to "Local progress does not match the file length.",
         "本地首屏存在缺口，等待源端恢复" to "Initial local page has gaps. Waiting for source recovery.",
         "本地首屏存在缺口，请连接后重试" to "Initial local page has gaps. Connect and try again.",
@@ -2264,6 +2307,8 @@ internal object LocalizationCatalog {
         "查询订阅配额" to "Check subscription quota",
         "标准" to "Standard",
         "标准模式" to "Standard mode",
+    )
+    private fun part15(): Map<String, String> = mapOf(
         "样式" to "Stylesheet",
         "核" to "cores",
         "核对会话状态" to "Check session status",
@@ -2275,6 +2320,7 @@ internal object LocalizationCatalog {
         "桌面启动" to "Open in Desktop",
         "桌面应用托管" to "Managed by Desktop App",
         "桌面托管" to "Desktop-managed",
+        "桌面模式" to "Desktop",
         "桌面版" to "Desktop",
         "桌面画面采集异常" to "Screen capture error",
         "桌面界面" to "Desktop UI",
@@ -2306,9 +2352,9 @@ internal object LocalizationCatalog {
         "正在下载" to "Downloading",
         "正在下载 {0}/{1}" to "Downloading {0}/{1}",
         "正在下载更新…" to "Downloading update…",
-    )
-    private fun part15(): Map<String, String> = mapOf(
         "正在下载更新（{0}%）" to "Downloading update ({0}%)",
+        "正在传输前置画面" to "Streaming front camera",
+        "正在传输后置画面" to "Streaming rear camera",
         "正在使用" to "In use",
         "正在使用 {0}" to "Using {0}",
         "正在保存设置…" to "Saving settings…",
@@ -2400,6 +2446,7 @@ internal object LocalizationCatalog {
         "正在连接电脑…" to "Connecting to computer…",
         "正在连接远程桌面…" to "Connecting to remote desktop…",
         "正在重新检测电脑端内置虚拟麦克风…" to "Rechecking built-in virtual microphone on computer…",
+        "正在重新检测电脑端虚拟摄像头…" to "Re-checking PC virtual camera…",
         "正在重新连接" to "Reconnecting",
         "正在预览" to "Previewing",
         "此 Host 不支持这个状态领域" to "This Host does not support this state domain",
@@ -2412,6 +2459,8 @@ internal object LocalizationCatalog {
         "此内容已加入其他会话草稿" to "This import already belongs to another session draft",
         "此提问已超时" to "This question timed out",
         "此文件无法预览" to "This file can’t be previewed",
+    )
+    private fun part16(): Map<String, String> = mapOf(
         "此文件没有文本差异" to "No text diff for this file",
         "此文件类型不支持文本差异" to "Text diffs are unsupported for this file type",
         "此文件类型暂不支持文本差异。" to "Text diffs are not yet supported for this file type.",
@@ -2458,8 +2507,6 @@ internal object LocalizationCatalog {
         "没有可显示的 Skill" to "No Skills to display",
         "没有可读取的会话" to "No readable sessions",
         "没有已启用的 Agent" to "No Agents enabled",
-    )
-    private fun part16(): Map<String, String> = mapOf(
         "没有已归档的会话" to "No archived sessions",
         "没有待发送的内容" to "Nothing waiting to send",
         "没有找到匹配的目录或会话" to "No matching folders or sessions",
@@ -2564,6 +2611,8 @@ internal object LocalizationCatalog {
         "版本不兼容，请更新手机和电脑端 Orbis" to "The versions are incompatible. Update Orbis on your phone and computer.",
         "物理内存" to "Total RAM",
         "物理屏隐私黑屏" to "Mac privacy screen",
+    )
+    private fun part17(): Map<String, String> = mapOf(
         "状态" to "Status",
         "状态待核对" to "Status needs checking",
         "状态待核对，显示最后已知信息" to "Status unconfirmed. Showing last known information.",
@@ -2596,6 +2645,7 @@ internal object LocalizationCatalog {
         "电脑其他运行会话 {0} 个" to "{0} other active computer sessions",
         "电脑其他运行会话（{0}）" to "Other active computer sessions ({0})",
         "电脑声音" to "Computer audio",
+        "电脑复制后自动同步到手机" to "Auto-sync PC clipboard to phone",
         "电脑尚未报告这个状态领域" to "The computer has not reported this state domain",
         "电脑尚未核对" to "Not yet checked by computer",
         "电脑尚未核对可用命令，请稍后重试" to "The computer has not checked available commands. Try again shortly.",
@@ -2610,8 +2660,6 @@ internal object LocalizationCatalog {
         "电脑常用目录（可多选）" to "Recent computer folders (multi-select)",
         "电脑微信、会议、浏览器可直接收音" to "Desktop chat, meetings, and browsers can record directly",
         "电脑总管" to "Host Bot",
-    )
-    private fun part17(): Map<String, String> = mapOf(
         "电脑文件" to "Computer files",
         "电脑文件的完整路径" to "Full file path on the computer",
         "电脑无法读取该文件的这一段" to "The computer cannot read this part of the file",
@@ -2715,6 +2763,8 @@ internal object LocalizationCatalog {
         "目标路径冲突" to "Target path conflict.",
         "目标运行实例已离线" to "Target runtime is offline",
         "盯守" to "Watched",
+    )
+    private fun part18(): Map<String, String> = mapOf(
         "盯守 {0} 个外部会话" to "Watching {0} external sessions",
         "直接交代跨仓库任务、代码排查或巡检安排，子任务进度会收纳在顶部任务条中" to "Describe cross-repo work, debugging, or checks here. Dispatched tasks stay organized in the top bar",
         "直接发给 {0}，无需切回聊天" to "Send directly to {0} without leaving preview",
@@ -2762,8 +2812,6 @@ internal object LocalizationCatalog {
         "稍后提醒" to "Later",
         "空格" to "Space",
         "空闲" to "Idle",
-    )
-    private fun part18(): Map<String, String> = mapOf(
         "空闲 · {0}" to "Idle · {0}",
         "空闲定期检查" to "Idle checks",
         "空闲巡检" to "Idle look-around",
@@ -2815,6 +2863,7 @@ internal object LocalizationCatalog {
         "筛选历史" to "Filter history",
         "签名密钥（仅显示一次）" to "Signing secret (shown once)",
         "签名密钥（留空自动生成）" to "Signing secret (leave blank to auto-generate)",
+        "签名已粘贴到电脑" to "Signature pasted to PC",
         "简体中文" to "Simplified Chinese",
         "简明解释这份文件的关键实现逻辑" to "Briefly explain the key implementation logic of this file",
         "管理供应商" to "Manage providers",
@@ -2866,6 +2915,8 @@ internal object LocalizationCatalog {
         "编辑定时任务" to "Edit scheduled task",
         "编辑工作渠道" to "Edit work channel",
         "编辑文件和运行命令前会请求权限" to "Requests permission before editing files or running commands",
+    )
+    private fun part19(): Map<String, String> = mapOf(
         "编辑这条消息并重新开始" to "Edit this message and restart",
         "缺少 OpenClaw Gateway 令牌。此连接由环境变量管理，请在电脑为 Orbis Host 设置 ORBIS_OPENCLAW_TOKEN，再重启 Host。" to "OpenClaw Gateway token missing. This connection is managed by environment variables. Set ORBIS_OPENCLAW_TOKEN for Orbis Host and restart Host.",
         "缺少 OpenClaw Gateway 令牌。请在电脑的 Orbis Host → OpenClaw 填入 Gateway 令牌并应用。" to "OpenClaw Gateway token missing. On your computer, open Orbis Host → OpenClaw, enter the Gateway token, and apply the change.",
@@ -2914,8 +2965,6 @@ internal object LocalizationCatalog {
         "自动模式" to "Automatic mode",
         "自动模式使用 WS" to "Automatic mode uses WS.",
         "自动模式需在电脑终端确认，按 Shift+Tab 可切回手机审批" to "Auto mode prompts stay on your computer. Press Shift+Tab there for phone approvals.",
-    )
-    private fun part19(): Map<String, String> = mapOf(
         "自定义" to "Custom",
         "自定义 Cron" to "Custom Cron",
         "自定义 IMAP/SMTP" to "Custom IMAP/SMTP",
@@ -2945,6 +2994,7 @@ internal object LocalizationCatalog {
         "补充要求（可选）" to "Instructions (optional)",
         "补充说明" to "Add note",
         "补充说明（可选）" to "Additional notes (optional)",
+        "补光灯" to "Flashlight",
         "补齐历史无法保存，请重试。" to "Could not save catch-up history. Try again.",
         "补齐目标缺失" to "Catch-up target missing",
         "补齐范围未推进，请重试" to "Catch-up range made no progress. Try again.",
@@ -2952,6 +3002,7 @@ internal object LocalizationCatalog {
         "要开启新的总管对话吗？当前对话仍保留在历史记录中。" to "Start a new foreman conversation? Your current conversation stays in history.",
         "要开启新的总管对话吗？系统会为你创建一个全新的总管会话。" to "Start a new Host Bot conversation? A fresh Bot session will be created for you.",
         "规划" to "Planner",
+        "视图" to "View",
         "角色 {0}" to "Role {0}",
         "角色模板" to "Role templates",
         "解绑当前 Gemini Web 网页会话" to "Unbind current Gemini Web conversation",
@@ -3016,6 +3067,8 @@ internal object LocalizationCatalog {
         "请先开启操控模式" to "Enable control mode first",
         "请先恢复这个已归档会话" to "Restore this archived session first",
         "请先核对上一次启动及首句结果" to "Check the previous launch and first message before starting another session.",
+    )
+    private fun part20(): Map<String, String> = mapOf(
         "请先绑定项目仓库。" to "Link a project repository first.",
         "请先读取并确认启动配置" to "Load and confirm the startup settings first.",
         "请先连接已配对的电脑" to "Connect to the paired computer first",
@@ -3066,8 +3119,6 @@ internal object LocalizationCatalog {
         "读取失败：" to "Read failed: ",
         "读取失败：{0}" to "Read failed: {0}",
         "读取差异…" to "Loading diff…",
-    )
-    private fun part20(): Map<String, String> = mapOf(
         "读取已暂停。" to "Read paused.",
         "读取归属已失效" to "Read ownership expired",
         "读取归属已经失效" to "Read ownership expired",
@@ -3130,6 +3181,7 @@ internal object LocalizationCatalog {
         "辅助子进程" to "Helper Processes",
         "输入" to "Type",
         "输入内容" to "Enter text",
+        "输入到光标" to "Type at Cursor",
         "输入图片或文件" to "Insert image or file",
         "输入或语音转文字，发到电脑…" to "Type or dictate text to send to computer…",
         "输入文字…" to "Type text…",
@@ -3167,6 +3219,8 @@ internal object LocalizationCatalog {
         "返回" to "Back",
         "返回上一文件" to "Back to previous file",
         "返回会话目录" to "Back to sessions",
+    )
+    private fun part21(): Map<String, String> = mapOf(
         "返回会话筛选" to "Back to session filters",
         "返回全部" to "All agents",
         "返回新建" to "Back to new session",
@@ -3218,8 +3272,6 @@ internal object LocalizationCatalog {
         "远程桌面请求失败" to "Remote desktop request failed",
         "远程跳过" to "Skipped (remote)",
         "连接" to "Connect",
-    )
-    private fun part21(): Map<String, String> = mapOf(
         "连接中" to "Connecting",
         "连接你的电脑" to "Connect your computer",
         "连接协议" to "Connection protocol",
@@ -3319,6 +3371,8 @@ internal object LocalizationCatalog {
         "配对未完成：连接在电脑确认之前断开。请确认电脑上的配对窗口还开着，再扫一次" to "Pairing incomplete: disconnected before the computer confirmed. Make sure its pairing window is open and scan again.",
         "配对材料无效，请重新扫码" to "Invalid pairing material. Scan again.",
         "配对没有完成：电脑没有回确认（配对窗口可能已关闭或过期）。" to "Pairing incomplete: the computer did not confirm. The pairing window may be closed or expired.",
+    )
+    private fun part22(): Map<String, String> = mapOf(
         "配对状态" to "Pairing status",
         "配对电脑 hostId {0}    名称 {1}" to "Paired computer hostId {0}    Name {1}",
         "配对电脑 hostPub {0}" to "Paired computer hostPub {0}",
@@ -3370,12 +3424,11 @@ internal object LocalizationCatalog {
         "重试上传" to "Retry upload",
         "重试历史加载" to "Retry history load",
         "重试工具清单" to "Retry tool inventory",
-    )
-    private fun part22(): Map<String, String> = mapOf(
         "重试读取" to "Retry loading",
         "重跑节点" to "Retry Node",
         "重转" to "Retry",
         "钉钉" to "DingTalk",
+        "铺满全屏" to "Fill Screen",
         "链接" to "Link",
         "键盘" to "Keyboard",
         "长按修饰键可锁定" to "Long-press modifier to lock",
@@ -3443,33 +3496,6 @@ internal object LocalizationCatalog {
         "飞书邮箱" to "Feishu Mail",
         "驱动底座" to "Engine",
         "驱动引擎" to "Agent engine",
-        "手机摄像头" to "Phone camera",
-        "前置中" to "Front",
-        "后置中" to "Back",
-        "收音中" to "Live",
-        "未就绪" to "Not ready",
-        "前置摄像头实时传画面至电脑" to "Streaming front camera live to computer",
-        "后置摄像头实时传画面至电脑" to "Streaming rear camera live to computer",
-        "切镜头" to "Flip",
-        "拍照输入" to "Photo",
-        "扫码输入" to "Scan",
-        "手写签名" to "Sign",
-        "补光灯" to "Flash",
-        "扫到后自动输入电脑光标" to "Auto-type scanned result at cursor",
-        "输入到光标" to "Type at cursor",
-        "写入电脑剪贴板" to "Copy to computer",
-        "在此手写签名，导出透明底 PNG 直贴电脑" to "Sign here to paste a transparent PNG to your computer",
-        "发送并粘贴到电脑" to "Send & paste to computer",
-        "同步电脑剪贴板" to "Sync Computer Clipboard",
-        "电脑复制后自动同步到手机" to "Auto-copy computer clipboard to phone",
-        "仅查看模式下无法开启手机摄像头" to "Cannot enable phone camera in view-only mode",
-        "仅查看模式下无法使用扫码输入" to "Cannot use barcode scanner in view-only mode",
-        "无法启动手机摄像头，请检查相机权限" to "Unable to start phone camera. Check camera permission",
-        "手机已作为电脑摄像头" to "Phone active as computer camera",
-        "已关闭手机摄像头" to "Phone camera turned off",
-        "已切换至前置摄像头" to "Switched to front camera",
-        "已切换至后置摄像头" to "Switched to rear camera",
-        "已输入扫码结果到电脑" to "Typed scanned result to computer",
         "驳回" to "Reject",
         "高画质" to "High quality",
         "高级与权限设置" to "Advanced & access policy",
@@ -3497,6 +3523,8 @@ internal object LocalizationCatalog {
         "，此会话无头（电脑上无窗口）" to ", headless session (no window on the computer)",
         "，进行中" to ", in progress",
         "，重置 " to ", resets ",
+    )
+    private fun part23(): Map<String, String> = mapOf(
         "：" to ": ",
         "：{0}" to ": {0}",
     )

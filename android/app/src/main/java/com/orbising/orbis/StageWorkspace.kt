@@ -3737,13 +3737,13 @@ private fun StageMoreSheet(
     val focusTitle = if (ui.isStageModeActive) {
         ui.activeStageDisplayTitle ?: ui.activeStageAppName ?: L10n.tr("应用与窗口")
     } else {
-        L10n.tr("完整桌面")
+        L10n.tr("桌面模式")
     }
     val focusStatusLabel = when {
         !ui.controlEnabled -> L10n.tr("仅查看")
         ui.isStageModeActive && ui.hasStageSecondaryWindow -> L10n.tr("双窗分屏")
-        ui.isStageModeActive -> L10n.tr("一窗一屏")
-        else -> L10n.tr("完整桌面")
+        ui.isStageModeActive -> L10n.tr("原生模式")
+        else -> L10n.tr("桌面模式")
     }
     val focusDotColor = when {
         !ui.controlEnabled -> palette.muted
@@ -3932,12 +3932,12 @@ private fun StageMoreSheet(
                         options = listOf(
                             StageSegmentOption(
                                 RemoteDesktopStageMode.Stage,
-                                L10n.tr("一窗一屏"),
+                                L10n.tr("原生模式"),
                                 testTag = "stage-mode-single",
                             ),
                             StageSegmentOption(
                                 RemoteDesktopStageMode.Desktop,
-                                L10n.tr("完整桌面"),
+                                L10n.tr("桌面模式"),
                                 testTag = "stage-mode-desktop",
                             ),
                         ),

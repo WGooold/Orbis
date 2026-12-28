@@ -3272,7 +3272,7 @@ internal fun RemoteDesktopScreen(
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (ui.isStageSupported) {
                     Text(
-                        L10n.tr("显示模式"),
+                        L10n.tr("视图"),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -3281,8 +3281,8 @@ internal fun RemoteDesktopScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         listOf(
-                            RemoteDesktopStageMode.Stage to L10n.tr("一窗一屏"),
-                            RemoteDesktopStageMode.Desktop to L10n.tr("完整桌面"),
+                            RemoteDesktopStageMode.Stage to L10n.tr("原生模式"),
+                            RemoteDesktopStageMode.Desktop to L10n.tr("桌面模式"),
                         ).forEach { (mode, label) ->
                             val selected = ui.stageMode == mode
                             NeumorphSurface(

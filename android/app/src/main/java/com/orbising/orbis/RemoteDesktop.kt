@@ -5218,7 +5218,7 @@ internal data class RemoteDesktopUiState(
 
     /**
      * Keeps device orientation free (`UNSPECIFIED`, seamless portrait & landscape) whenever
-     * Stage ("一窗一屏") is the active or default desired mode — including during initial
+     * Stage ("原生模式") is the active or default desired mode — including during initial
      * connection/feature negotiation so entering Remote Desktop never forces a 90° landscape spin.
      */
     val prefersStageOrientation: Boolean

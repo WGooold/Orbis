@@ -6087,7 +6087,7 @@ final class RemoteDesktopController: ObservableObject {
     }
 
     /// Keeps iPhone/iPad orientation unlocked (`.allButUpsideDown`, seamless portrait & landscape)
-    /// whenever Stage ("一窗一屏") is the default or selected mode — including during initial connection
+    /// whenever Stage ("原生模式") is the default or selected mode — including during initial connection
     /// and feature negotiation so entering Remote Desktop never triggers a forced 90° landscape spin.
     var prefersStageOrientation: Bool {
         guard desiredStageMode == .stage else { return false }
