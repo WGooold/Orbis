@@ -708,6 +708,11 @@ void applyStageSquareWindowCorners(HWND hwnd, bool square) {
     }
     constexpr DWORD kDwmwaWindowCornerPreference = 33;
     const DWORD pref = square ? 1U /* DWMWCP_DONOTROUND */ : 0U /* DWMWCP_DEFAULT */;
+    DWORD curPref = ~0U;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, kDwmwaWindowCornerPreference, &curPref, sizeof(curPref))) &&
+        curPref == pref) {
+        return;
+    }
     DwmSetWindowAttribute(hwnd, kDwmwaWindowCornerPreference, &pref, sizeof(pref));
 }
 
@@ -794,6 +799,7 @@ bool isTransientIgnoredPopupClass(const wchar_t* clsName) {
         _wcsicmp(clsName, L"Windows.UI.Core.CoreWindow") == 0 ||
         _wcsicmp(clsName, L"Chrome_WidgetWin_0") == 0 ||
         _wcsicmp(clsName, L"SysShadow") == 0 ||
+        _wcsicmp(clsName, L"tooltips_class32") == 0 ||
         _wcsicmp(clsName, L"IME") == 0 ||
         _wcsicmp(clsName, L"MSCTFIME UI") == 0 ||
         _wcsicmp(clsName, L"DummyDWMListenerWindow") == 0;
@@ -907,6 +913,36 @@ StageRect computePrimaryShownAreaWithPopups(
     const int outW = std::max(64, std::min(right - left, (mon.x + mon.width) - left) & ~1);
     const int outH = std::max(64, std::min(bottom - top, (mon.y + mon.height) - top) & ~1);
     return StageRect{left, top, outW, outH};
+}
+
+StageRect resolveCanonicalPrimaryShownArea(
+    HWND primaryHwnd,
+    uint32_t primaryPid,
+    HMONITOR stageMon,
+    const StageRect& fullMon,
+    const StageRect& targetWork,
+    const StageRect& curVis) {
+    const StageRect effWork = targetWork.valid() ? targetWork : fullMon;
+    const StageRect evenWork{effWork.x, effWork.y, effWork.width & ~1, effWork.height & ~1};
+    if (!curVis.valid()) {
+        return evenWork;
+    }
+    if (std::abs(curVis.x - effWork.x) <= 4 &&
+        std::abs(curVis.y - effWork.y) <= 4 &&
+        std::abs(curVis.width - effWork.width) <= 4 &&
+        std::abs(curVis.height - effWork.height) <= 4) {
+        return evenWork;
+    }
+    const StageRect unionArea = computePrimaryShownAreaWithPopups(
+        primaryHwnd,
+        primaryPid,
+        stageMon,
+        effWork,
+        curVis);
+    if (unionArea.width >= 120 && unionArea.height >= 120) {
+        return unionArea;
+    }
+    return evenWork;
 }
 
 void restoreHiddenSavedPlacementQuietly(const SavedWinPlacementRecord& rec) {
@@ -1498,11 +1534,27 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
         const HMONITOR curMon = MonitorFromWindow(snap.primaryHwnd, MONITOR_DEFAULTTONULL);
         if (curMon && curMon == snap.display.hMonitor && !IsIconic(snap.primaryHwnd)) {
             const StageRect curVis = getWindowVisibleBoundsPhys(snap.primaryHwnd);
-            if (curVis.valid() &&
+            const bool matchesWorkNow =
+                curVis.valid() &&
                 std::abs(curVis.x - workNow.x) <= 4 &&
                 std::abs(curVis.y - workNow.y) <= 4 &&
                 std::abs(curVis.width - workNow.width) <= 4 &&
-                std::abs(curVis.height - workNow.height) <= 4) {
+                std::abs(curVis.height - workNow.height) <= 4;
+            const bool matchesSettledClamp =
+                !matchesWorkNow &&
+                curVis.valid() &&
+                snap.primaryHwnd == snap.lastLaidOutPrimaryHwnd &&
+                snap.lastLaidOutWork.valid() &&
+                std::abs(snap.lastLaidOutWork.x - workNow.x) <= 4 &&
+                std::abs(snap.lastLaidOutWork.y - workNow.y) <= 4 &&
+                std::abs(snap.lastLaidOutWork.width - workNow.width) <= 4 &&
+                std::abs(snap.lastLaidOutWork.height - workNow.height) <= 4 &&
+                snap.lastAchievedPrimaryVis.valid() &&
+                std::abs(curVis.x - snap.lastAchievedPrimaryVis.x) <= 4 &&
+                std::abs(curVis.y - snap.lastAchievedPrimaryVis.y) <= 4 &&
+                std::abs(curVis.width - snap.lastAchievedPrimaryVis.width) <= 4 &&
+                std::abs(curVis.height - snap.lastAchievedPrimaryVis.height) <= 4;
+            if (matchesWorkNow || matchesSettledClamp) {
                 applyStageSquareWindowCorners(snap.primaryHwnd, workNow.width < fullWork.width - 4);
                 if (!isActivePopupOfPrimaryOnMonitor(GetForegroundWindow(), snap.primaryHwnd, snap.primaryPid, snap.display.hMonitor)) {
                     raiseWindowToTopOfBand(snap.primaryHwnd);
@@ -1517,7 +1569,13 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
                 snap.lastLaidOutPrimaryHwnd = snap.primaryHwnd;
                 snap.lastLaidOutWork = workNow;
                 snap.lastAchievedPrimaryVis = curVis;
-                snap.physShownArea = StageRect{workNow.x, workNow.y, workNow.width & ~1, workNow.height & ~1};
+                snap.physShownArea = resolveCanonicalPrimaryShownArea(
+                    snap.primaryHwnd,
+                    snap.primaryPid,
+                    snap.display.hMonitor,
+                    fullWork,
+                    workNow,
+                    curVis);
                 return snap.physShownArea;
             }
         }
@@ -1606,10 +1664,11 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
             }
         }
 
-        // If the window clamped itself smaller than `workNow` (e.g. an Electron frameless modal with WS_THICKFRAME
-        // or an app enforcing a maximum size), center it cleanly on `workNow` instead of pinning top-left!
+        // If the window clamped itself noticeably smaller than `workNow` (e.g. an Electron frameless modal
+        // with WS_THICKFRAME or an app enforcing a maximum size, beyond minor <=32px DPI rounding),
+        // center it cleanly on `workNow` with a 2-pass visible-bounds refinement so mixed-DPI borders never clip!
         if (vis.valid() && !IsZoomed(snap.primaryHwnd) &&
-            (vis.width < workNow.width - 8 || vis.height < workNow.height - 8)) {
+            (vis.width < workNow.width - 32 || vis.height < workNow.height - 32)) {
             const StageRect rawCur = getWindowRawRectPhys(snap.primaryHwnd);
             if (rawCur.valid()) {
                 const int padL = vis.x - rawCur.x;
@@ -1625,6 +1684,25 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
                     rawCur.height,
                     SWP_NOSIZE | SWP_SHOWWINDOW | swpNoActivateFlag);
                 vis = getWindowVisibleBoundsPhys(snap.primaryHwnd);
+                if (primarySyncOk && vis.valid()) {
+                    const StageRect rawAfter = getWindowRawRectPhys(snap.primaryHwnd);
+                    const int targetVisX2 = workNow.x + std::max(0, (workNow.width - vis.width) / 2);
+                    const int targetVisY2 = workNow.y + std::max(0, (workNow.height - vis.height) / 2);
+                    if (rawAfter.valid() &&
+                        (std::abs(vis.x - targetVisX2) > 2 || std::abs(vis.y - targetVisY2) > 2)) {
+                        const int padL2 = vis.x - rawAfter.x;
+                        const int padT2 = vis.y - rawAfter.y;
+                        SetWindowPos(
+                            snap.primaryHwnd,
+                            HWND_TOP,
+                            targetVisX2 - padL2,
+                            targetVisY2 - padT2,
+                            rawAfter.width,
+                            rawAfter.height,
+                            SWP_NOSIZE | SWP_NOZORDER | swpNoActivateFlag);
+                        vis = getWindowVisibleBoundsPhys(snap.primaryHwnd);
+                    }
+                }
             }
         }
 
@@ -1639,20 +1717,13 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
         snap.lastLaidOutPrimaryHwnd = snap.primaryHwnd;
         snap.lastLaidOutWork = workNow;
         snap.lastAchievedPrimaryVis = vis;
-
-        if (vis.valid() && (std::abs(vis.width - workNow.width) > 2 || std::abs(vis.height - workNow.height) > 2)) {
-            const StageRect unionArea = computePrimaryShownAreaWithPopups(
-                snap.primaryHwnd,
-                snap.primaryPid,
-                snap.display.hMonitor,
-                workNow,
-                vis);
-            if (unionArea.width >= 120 && unionArea.height >= 120) {
-                snap.physShownArea = unionArea;
-                return snap.physShownArea;
-            }
-        }
-        snap.physShownArea = StageRect{workNow.x, workNow.y, workNow.width & ~1, workNow.height & ~1};
+        snap.physShownArea = resolveCanonicalPrimaryShownArea(
+            snap.primaryHwnd,
+            snap.primaryPid,
+            snap.display.hMonitor,
+            fullWork,
+            workNow,
+            vis);
         return snap.physShownArea;
     }
 
@@ -1676,32 +1747,54 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
         }
     }
     const StageRect raw = getWindowRawRectPhys(snap.primaryHwnd);
-    const int cx = portraitWork.x + std::max(0, (portraitWork.width - raw.width) / 2);
-    const int cy = portraitWork.y + std::max(0, (portraitWork.height - raw.height) / 2);
-    SetWindowPos(
-        snap.primaryHwnd,
-        HWND_TOP,
-        cx,
-        cy,
-        raw.width,
-        raw.height,
-        SWP_NOSIZE | SWP_SHOWWINDOW | swpNoActivateFlag);
-
-    const StageRect rawAfter = getWindowRawRectPhys(snap.primaryHwnd);
-    const StageRect visAfterMove = getWindowVisibleBoundsPhys(snap.primaryHwnd);
-    if (rawAfter.valid() && visAfterMove.valid()) {
-        const int padL = visAfterMove.x - rawAfter.x;
-        const int padT = visAfterMove.y - rawAfter.y;
-        const int targetVisX = portraitWork.x + std::max(0, (portraitWork.width - visAfterMove.width) / 2);
-        const int targetVisY = portraitWork.y + std::max(0, (portraitWork.height - visAfterMove.height) / 2);
+    const StageRect visBefore = getWindowVisibleBoundsPhys(snap.primaryHwnd);
+    const bool alreadyVisibleCentered =
+        MonitorFromWindow(snap.primaryHwnd, MONITOR_DEFAULTTONULL) == snap.display.hMonitor &&
+        !IsIconic(snap.primaryHwnd) &&
+        visBefore.valid() &&
+        std::abs(visBefore.x - (portraitWork.x + std::max(0, (portraitWork.width - visBefore.width) / 2))) <= 4 &&
+        std::abs(visBefore.y - (portraitWork.y + std::max(0, (portraitWork.height - visBefore.height) / 2))) <= 4;
+    if (!alreadyVisibleCentered) {
+        int padL = 0;
+        int padT = 0;
+        int visW = raw.width;
+        int visH = raw.height;
+        if (raw.valid() && visBefore.valid()) {
+            padL = visBefore.x - raw.x;
+            padT = visBefore.y - raw.y;
+            visW = visBefore.width;
+            visH = visBefore.height;
+        }
+        const int targetVisX = portraitWork.x + std::max(0, (portraitWork.width - visW) / 2);
+        const int targetVisY = portraitWork.y + std::max(0, (portraitWork.height - visH) / 2);
         SetWindowPos(
             snap.primaryHwnd,
             HWND_TOP,
             targetVisX - padL,
             targetVisY - padT,
-            rawAfter.width,
-            rawAfter.height,
+            raw.width,
+            raw.height,
             SWP_NOSIZE | SWP_SHOWWINDOW | swpNoActivateFlag);
+
+        const StageRect rawAfter = getWindowRawRectPhys(snap.primaryHwnd);
+        const StageRect visAfterMove = getWindowVisibleBoundsPhys(snap.primaryHwnd);
+        if (rawAfter.valid() && visAfterMove.valid()) {
+            const int padLAfter = visAfterMove.x - rawAfter.x;
+            const int padTAfter = visAfterMove.y - rawAfter.y;
+            const int targetVisXAfter = portraitWork.x + std::max(0, (portraitWork.width - visAfterMove.width) / 2);
+            const int targetVisYAfter = portraitWork.y + std::max(0, (portraitWork.height - visAfterMove.height) / 2);
+            if (std::abs(visAfterMove.x - targetVisXAfter) > 2 ||
+                std::abs(visAfterMove.y - targetVisYAfter) > 2) {
+                SetWindowPos(
+                    snap.primaryHwnd,
+                    HWND_TOP,
+                    targetVisXAfter - padLAfter,
+                    targetVisYAfter - padTAfter,
+                    rawAfter.width,
+                    rawAfter.height,
+                    SWP_NOSIZE | SWP_SHOWWINDOW | swpNoActivateFlag);
+            }
+        }
     }
     if (!isActivePopupOfPrimaryOnMonitor(GetForegroundWindow(), snap.primaryHwnd, snap.primaryPid, snap.display.hMonitor)) {
         raiseWindowToTopOfBand(snap.primaryHwnd);
@@ -3787,6 +3880,7 @@ void StageCoordinatorWin::onObserverWindowHidden(HWND hiddenHwnd) {
         uint32_t primPid = 0;
         HMONITOR stageMon = nullptr;
         StageRect work{};
+        StageRect targetWork{};
         {
             auto& st = coordState();
             std::lock_guard<std::mutex> lock(st.mu);
@@ -3795,12 +3889,21 @@ void StageCoordinatorWin::onObserverWindowHidden(HWND hiddenHwnd) {
                 primPid = st.primaryPid;
                 stageMon = st.display.hMonitor;
                 work = st.display.physicalMonitorRect();
+                targetWork = (st.lastLaidOutPrimaryHwnd == st.primaryHwnd && st.lastLaidOutWork.valid())
+                    ? st.lastLaidOutWork
+                    : work;
             }
         }
         if (prim && IsWindow(prim)) {
             const StageRect curVis = getWindowVisibleBoundsPhys(prim);
-            if (curVis.valid() && (std::abs(curVis.width - work.width) > 2 || std::abs(curVis.height - work.height) > 2)) {
-                const StageRect nextArea = computePrimaryShownAreaWithPopups(prim, primPid, stageMon, work, curVis);
+            if (curVis.valid()) {
+                const StageRect nextArea = resolveCanonicalPrimaryShownArea(
+                    prim,
+                    primPid,
+                    stageMon,
+                    work,
+                    targetWork,
+                    curVis);
                 auto& st = coordState();
                 std::lock_guard<std::mutex> lock(st.mu);
                 if (st.active && st.primaryHwnd == prim && nextArea != st.physShownArea) {
@@ -3879,17 +3982,21 @@ void StageCoordinatorWin::onObserverLocationChanged(HWND movedHwnd) {
     const StageRect curVis = getWindowVisibleBoundsPhys(movedHwnd);
     if (!curVis.valid()) return;
 
-    const bool matchesFullWork =
-        std::abs(curVis.x - work.x) <= 4 &&
-        std::abs(curVis.y - work.y) <= 4 &&
-        std::abs(curVis.width - work.width) <= 4 &&
-        std::abs(curVis.height - work.height) <= 4;
     const bool lastWorkWithinDisplay =
         lastLaidOutWork.valid() &&
         lastLaidOutWork.x >= work.x - 4 &&
         lastLaidOutWork.y >= work.y - 4 &&
         lastLaidOutWork.x + lastLaidOutWork.width <= work.x + work.width + 4 &&
         lastLaidOutWork.y + lastLaidOutWork.height <= work.y + work.height + 4;
+    const StageRect effectiveWork =
+        (movedHwnd == lastLaidOutPrim && lastWorkWithinDisplay)
+            ? lastLaidOutWork
+            : work;
+    const bool matchesTargetWork =
+        std::abs(curVis.x - effectiveWork.x) <= 4 &&
+        std::abs(curVis.y - effectiveWork.y) <= 4 &&
+        std::abs(curVis.width - effectiveWork.width) <= 4 &&
+        std::abs(curVis.height - effectiveWork.height) <= 4;
     const bool matchesSettledClamp =
         movedHwnd == lastLaidOutPrim &&
         lastWorkWithinDisplay &&
@@ -3903,11 +4010,14 @@ void StageCoordinatorWin::onObserverLocationChanged(HWND movedHwnd) {
     PendingSubsystemSync sync{};
     bool changed = false;
 
-    if (matchesFullWork || matchesSettledClamp) {
-        StageRect next = StageRect{work.x, work.y, work.width & ~1, work.height & ~1};
-        if (!matchesFullWork && (std::abs(curVis.width - work.width) > 2 || std::abs(curVis.height - work.height) > 2)) {
-            next = computePrimaryShownAreaWithPopups(prim, primPid, stageMon, work, curVis);
-        }
+    if (matchesTargetWork || matchesSettledClamp) {
+        const StageRect next = resolveCanonicalPrimaryShownArea(
+            prim,
+            primPid,
+            stageMon,
+            work,
+            effectiveWork,
+            curVis);
         if (next != prevShownArea) {
             auto& st = coordState();
             std::lock_guard<std::mutex> lock(st.mu);
@@ -4103,16 +4213,32 @@ bool tryAdoptObserverWindow(HWND candHwnd, bool isForegroundEvent) {
     if (!isStandard && !isModalDialog) {
         if (curPrimary && IsWindow(curPrimary) &&
             isPopupAssociatedWithPrimary(candHwnd, curPrimary, curPrimaryPid)) {
-            const StageRect work = disp.physicalMonitorRect();
+            const StageRect fullWork = disp.physicalMonitorRect();
+            StageRect effectiveWork = fullWork;
+            {
+                std::lock_guard<std::mutex> lock(st.mu);
+                if (st.lastLaidOutPrimaryHwnd == curPrimary && st.lastLaidOutWork.valid()) {
+                    effectiveWork = st.lastLaidOutWork;
+                }
+            }
             HMONITOR pMon = MonitorFromWindow(candHwnd, MONITOR_DEFAULTTONULL);
-            if (pMon != disp.hMonitor && sinceRemoteMs <= 3000) {
+            const bool ownedByPrimary =
+                GetWindow(candHwnd, GW_OWNER) == curPrimary ||
+                GetAncestor(candHwnd, GA_ROOTOWNER) == curPrimary;
+            if (pMon != disp.hMonitor && ownedByPrimary && sinceRemoteMs <= 3000) {
                 const StageRect pRaw = getWindowRawRectPhys(candHwnd);
                 if (pRaw.width >= 32 && pRaw.height >= 24 &&
-                    pRaw.width <= work.width && pRaw.height <= work.height) {
+                    pRaw.width <= effectiveWork.width && pRaw.height <= effectiveWork.height) {
                     const StageRect primVis = getWindowVisibleBoundsPhys(curPrimary);
-                    const StageRect anchor = primVis.valid() ? primVis : work;
-                    const int nx = std::clamp(anchor.x + (anchor.width - pRaw.width) / 2, work.x, work.x + std::max(0, work.width - pRaw.width));
-                    const int ny = std::clamp(anchor.y + (anchor.height - pRaw.height) / 2, work.y, work.y + std::max(0, work.height - pRaw.height));
+                    const StageRect anchor = primVis.valid() ? primVis : effectiveWork;
+                    const int nx = std::clamp(
+                        anchor.x + (anchor.width - pRaw.width) / 2,
+                        effectiveWork.x,
+                        effectiveWork.x + std::max(0, effectiveWork.width - pRaw.width));
+                    const int ny = std::clamp(
+                        anchor.y + (anchor.height - pRaw.height) / 2,
+                        effectiveWork.y,
+                        effectiveWork.y + std::max(0, effectiveWork.height - pRaw.height));
                     const UINT popupAsync = isWindowQueueResponsiveForSyncCall(candHwnd, 60) ? 0U : SWP_ASYNCWINDOWPOS;
                     SetWindowPos(candHwnd, HWND_TOP, nx, ny, pRaw.width, pRaw.height, SWP_NOSIZE | SWP_NOACTIVATE | popupAsync);
                     pMon = MonitorFromWindow(candHwnd, MONITOR_DEFAULTTONULL);
@@ -4120,12 +4246,13 @@ bool tryAdoptObserverWindow(HWND candHwnd, bool isForegroundEvent) {
             }
             if (curSecondary == nullptr && pMon == disp.hMonitor) {
                 const StageRect curVis = getWindowVisibleBoundsPhys(curPrimary);
-                if (curVis.valid() && (std::abs(curVis.width - work.width) > 2 || std::abs(curVis.height - work.height) > 2)) {
-                    const StageRect nextArea = computePrimaryShownAreaWithPopups(
+                if (curVis.valid()) {
+                    const StageRect nextArea = resolveCanonicalPrimaryShownArea(
                         curPrimary,
                         curPrimaryPid,
                         disp.hMonitor,
-                        work,
+                        fullWork,
+                        effectiveWork,
                         curVis);
                     bool layoutChanged = false;
                     {

@@ -48,8 +48,10 @@ struct ObserverTargetConfig {
     bool active = false;
     HWND primaryHwnd = nullptr;
     uint32_t primaryPid = 0;
+    DWORD primaryTid = 0;
     HWND secondaryHwnd = nullptr;
     uint32_t secondaryPid = 0;
+    DWORD secondaryTid = 0;
     StageDisplaySnapshot display{};
     StageRect physShownArea{};
 };
@@ -63,6 +65,11 @@ struct ObserverInternal {
     std::vector<DelayedAdoptItem> pendingDelayedAdopts;
     bool drainPosted = false;
     int taskbarSweepStep = 0;
+
+    bool hasLastTextFocus = false;
+    std::string lastTextFocusWindowId;
+    bool lastTextFocused = false;
+    std::optional<StageNormRect> lastCaretNormRect;
 
     std::thread staThread;
     std::atomic<DWORD> staThreadId{0};
@@ -226,6 +233,28 @@ void inspectAndEmitTextFocusOnSta(IUIAutomation* uia) {
         ev.caretNormRect = normalizePhysRectToShownArea(*caretPhysRect, cfg.physShownArea);
     }
 
+    {
+        auto& st = obsState();
+        std::lock_guard<std::mutex> lock(st.mu);
+        const bool sameCaret =
+            ev.caretNormRect.has_value() == st.lastCaretNormRect.has_value() &&
+            (!ev.caretNormRect.has_value() ||
+             (std::abs(ev.caretNormRect->x - st.lastCaretNormRect->x) <= 2.0 &&
+              std::abs(ev.caretNormRect->y - st.lastCaretNormRect->y) <= 2.0 &&
+              std::abs(ev.caretNormRect->width - st.lastCaretNormRect->width) <= 2.0 &&
+              std::abs(ev.caretNormRect->height - st.lastCaretNormRect->height) <= 2.0));
+        if (st.hasLastTextFocus &&
+            st.lastTextFocusWindowId == ev.windowId &&
+            st.lastTextFocused == isTextFocused &&
+            sameCaret) {
+            return;
+        }
+        st.hasLastTextFocus = true;
+        st.lastTextFocusWindowId = ev.windowId;
+        st.lastTextFocused = isTextFocused;
+        st.lastCaretNormRect = ev.caretNormRect;
+    }
+
     if (const auto& br = StageCoordinatorWin::instance().bridge(); br.emitStageEvent) {
         br.emitStageEvent(ev);
     }
@@ -284,7 +313,7 @@ void CALLBACK stageWinEventProc(
     HWND hwnd,
     LONG idObject,
     LONG,
-    DWORD,
+    DWORD idEventThread,
     DWORD) {
     if (!hwnd) return;
     auto& st = obsState();
@@ -319,7 +348,10 @@ void CALLBACK stageWinEventProc(
     if (event == EVENT_OBJECT_DESTROY && idObject == OBJID_WINDOW) {
         if (hwnd == cfg.primaryHwnd || (cfg.secondaryHwnd && hwnd == cfg.secondaryHwnd)) {
             enqueueDeferredObsEvent(st, msgWnd, DeferredObsEventKind::WindowClosed, hwnd);
-        } else if (cfg.primaryHwnd) {
+        } else if (
+            cfg.primaryHwnd &&
+            ((cfg.primaryTid != 0 && idEventThread == cfg.primaryTid) ||
+             (cfg.secondaryTid != 0 && idEventThread == cfg.secondaryTid))) {
             {
                 std::lock_guard<std::mutex> lock(st.mu);
                 st.pendingLocationHwnd = cfg.primaryHwnd;
@@ -658,20 +690,40 @@ void StageObserverManagerWin::startObserving(
     auto& st = obsState();
     std::lock_guard<std::mutex> lifeLock(st.lifecycleMu);
     ensureObserverStaThreadStartedLocked(st);
+    const DWORD primTid = (primaryHwnd && IsWindow(primaryHwnd))
+        ? GetWindowThreadProcessId(primaryHwnd, nullptr)
+        : 0;
+    const DWORD secTid = (secondaryHwnd && IsWindow(secondaryHwnd))
+        ? GetWindowThreadProcessId(secondaryHwnd, nullptr)
+        : 0;
+    bool targetIdentityChanged = false;
     {
         std::lock_guard<std::mutex> lock(st.mu);
+        targetIdentityChanged =
+            !st.target.active ||
+            st.target.primaryHwnd != primaryHwnd ||
+            st.target.secondaryHwnd != secondaryHwnd ||
+            st.target.display.hMonitor != display.hMonitor ||
+            st.target.display.displayId != display.displayId;
+        if (targetIdentityChanged) {
+            st.hasLastTextFocus = false;
+        }
         st.target.active = true;
         st.target.primaryHwnd = primaryHwnd;
         st.target.primaryPid = primaryPid;
+        st.target.primaryTid = primTid;
         st.target.secondaryHwnd = secondaryHwnd;
         st.target.secondaryPid = secondaryPid;
+        st.target.secondaryTid = secTid;
         st.target.display = display;
         st.target.physShownArea = physShownArea;
     }
-    if (HWND mw = st.msgHwnd.load(); mw && IsWindow(mw)) {
-        PostMessageW(mw, kWmObsUpdateTarget, 0, 0);
-    } else if (DWORD tid = st.staThreadId.load(); tid != 0) {
-        PostThreadMessageW(tid, kWmObsUpdateTarget, 0, 0);
+    if (targetIdentityChanged) {
+        if (HWND mw = st.msgHwnd.load(); mw && IsWindow(mw)) {
+            PostMessageW(mw, kWmObsUpdateTarget, 0, 0);
+        } else if (DWORD tid = st.staThreadId.load(); tid != 0) {
+            PostThreadMessageW(tid, kWmObsUpdateTarget, 0, 0);
+        }
     }
 }
 
@@ -685,6 +737,7 @@ void StageObserverManagerWin::stopObserving() {
         st.deferredEvents.clear();
         st.pendingDelayedAdopts.clear();
         st.drainPosted = false;
+        st.hasLastTextFocus = false;
     }
     st.stopRequested.store(true);
     if (HWND mw = st.msgHwnd.load(); mw && IsWindow(mw)) {

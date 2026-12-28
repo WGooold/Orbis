@@ -4357,21 +4357,36 @@ public:
         uint32_t /*secondaryPid*/) {
         bool curAudioEnabled = false;
         bool curStageActive = false;
+        bool shouldRedrawPrimary = false;
+        const HWND activePrimary = !displayId.empty()
+            ? orbis_stage_win::StageCoordinatorWin::instance().activePrimaryHwnd()
+            : nullptr;
         {
             std::lock_guard<std::mutex> lock(cfgMu_);
+            const bool wasStageActive = stageActive_;
             stageActive_ = !displayId.empty();
             stagePrimaryPid_ = stageActive_ ? primaryPid : 0;
             curStageActive = stageActive_;
+            const bool primaryHwndChanged = (activePrimary != stagePrimaryHwnd_);
+            stagePrimaryHwnd_ = stageActive_ ? activePrimary : nullptr;
+
+            std::optional<RECT> nextCrop;
             if (localCrop.has_value() && localCrop->valid()) {
-                stageCropRect_ = RECT{
+                nextCrop = RECT{
                     localCrop->x,
                     localCrop->y,
                     localCrop->x + localCrop->width,
                     localCrop->y + localCrop->height,
                 };
-            } else {
-                stageCropRect_.reset();
             }
+            const bool cropChanged =
+                nextCrop.has_value() != stageCropRect_.has_value() ||
+                (nextCrop.has_value() &&
+                 (nextCrop->left != stageCropRect_->left ||
+                  nextCrop->top != stageCropRect_->top ||
+                  nextCrop->right != stageCropRect_->right ||
+                  nextCrop->bottom != stageCropRect_->bottom));
+            stageCropRect_ = nextCrop;
 
             if (running_.load() && !displayId.empty()) {
                 bool dispChanged = (displayId != display_.id);
@@ -4396,9 +4411,12 @@ public:
                     targetHeight_ = outH;
                     ++configGeneration_;
                 }
-                forceKeyframe_ = true;
-                pendingFreshCaptureKeyframe_ = true;
-                postSwitchBoostUntilMs_ = monotonicMillis() + 180;
+                if (!wasStageActive || dispChanged || cropChanged || primaryHwndChanged) {
+                    forceKeyframe_ = true;
+                    pendingFreshCaptureKeyframe_ = true;
+                    postSwitchBoostUntilMs_ = monotonicMillis() + 180;
+                }
+                shouldRedrawPrimary = (!wasStageActive || dispChanged || primaryHwndChanged);
             } else if (running_.load() && displayId.empty()) {
                 // Exiting Stage: immediately switch capture back to primary physical monitor before virtual display unplugs!
                 bool dispChanged = false;
@@ -4430,11 +4448,8 @@ public:
             curAudioEnabled = running_.load() && audioEnabled_;
         }
         reconcileAudioBackend(curAudioEnabled, curStageActive ? primaryPid : 0, curStageActive);
-        if (curStageActive) {
-            if (HWND p = orbis_stage_win::StageCoordinatorWin::instance().activePrimaryHwnd(); p && IsWindow(p)) {
-                SetWindowPos(p, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-                RedrawWindow(p, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
-            }
+        if (curStageActive && shouldRedrawPrimary && activePrimary && IsWindow(activePrimary)) {
+            RedrawWindow(activePrimary, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
         }
     }
 
@@ -4470,6 +4485,7 @@ private:
     uint64_t postSwitchBoostUntilMs_ = 0;
     bool audioEnabled_ = true;
     bool stageActive_ = false;
+    HWND stagePrimaryHwnd_ = nullptr;
     uint32_t stagePrimaryPid_ = 0;
     std::optional<RECT> stageCropRect_;
     uint32_t seq_ = 0;
