@@ -30,6 +30,7 @@ final class StageObserver: @unchecked Sendable {
         kAXFocusedUIElementChangedNotification as String,
         kAXSelectedTextChangedNotification as String,
         kAXValueChangedNotification as String,
+        kAXLayoutChangedNotification as String,
     ]
 
     private static let windowNotificationNames: [String] = [
@@ -37,6 +38,7 @@ final class StageObserver: @unchecked Sendable {
         kAXMovedNotification as String,
         kAXResizedNotification as String,
         kAXTitleChangedNotification as String,
+        kAXLayoutChangedNotification as String,
     ]
 
     private let stateLock = NSLock()
@@ -52,10 +54,12 @@ final class StageObserver: @unchecked Sendable {
     private var lastTextFocusSignature: String = ""
 
     private var layoutDebounceWork: DispatchWorkItem? = nil
+    private var splitCollapseDebounceWork: DispatchWorkItem? = nil
     private var textDebounceWork: DispatchWorkItem? = nil
     private var documentDebounceWork: DispatchWorkItem? = nil
     private var postInteractionFastWork: DispatchWorkItem? = nil
     private var postInteractionSlowWork: DispatchWorkItem? = nil
+    private var postInteractionSettleWork: DispatchWorkItem? = nil
     private var postPlacementFastWork: DispatchWorkItem? = nil
     private var postPlacementSlowWork: DispatchWorkItem? = nil
 
@@ -94,6 +98,8 @@ final class StageObserver: @unchecked Sendable {
         observerQueue.sync {
             self.layoutDebounceWork?.cancel()
             self.layoutDebounceWork = nil
+            self.splitCollapseDebounceWork?.cancel()
+            self.splitCollapseDebounceWork = nil
             self.textDebounceWork?.cancel()
             self.textDebounceWork = nil
             self.documentDebounceWork?.cancel()
@@ -102,6 +108,8 @@ final class StageObserver: @unchecked Sendable {
             self.postInteractionFastWork = nil
             self.postInteractionSlowWork?.cancel()
             self.postInteractionSlowWork = nil
+            self.postInteractionSettleWork?.cancel()
+            self.postInteractionSettleWork = nil
             self.postPlacementFastWork?.cancel()
             self.postPlacementFastWork = nil
             self.postPlacementSlowWork?.cancel()
@@ -492,6 +500,7 @@ final class StageObserver: @unchecked Sendable {
                let pid = cur.pid,
                isWindowStillLiveOnscreen(windowId: wid, pid: pid) {
                 scheduleLayoutReflow()
+                scheduleSplitColumnCheck()
                 return
             }
 
@@ -523,6 +532,10 @@ final class StageObserver: @unchecked Sendable {
             if notification == (kAXResizedNotification as String) {
                 scheduleTextFocusCheck()
             }
+            scheduleSplitColumnCheck()
+
+        case kAXLayoutChangedNotification:
+            scheduleSplitColumnCheck()
 
         case kAXTitleChangedNotification:
             scheduleDocumentPathCheck()
@@ -539,6 +552,9 @@ final class StageObserver: @unchecked Sendable {
 
         case kAXFocusedUIElementChangedNotification, kAXSelectedTextChangedNotification:
             scheduleTextFocusCheck()
+            if notification == (kAXFocusedUIElementChangedNotification as String) {
+                scheduleSplitColumnCheck()
+            }
 
         case kAXValueChangedNotification:
             stateLock.lock()
@@ -595,6 +611,7 @@ final class StageObserver: @unchecked Sendable {
             guard let self else { return }
             self.postInteractionFastWork?.cancel()
             self.postInteractionSlowWork?.cancel()
+            self.postInteractionSettleWork?.cancel()
             let fast = DispatchWorkItem { [weak self] in
                 self?.reconcileActiveAppWindowsAndModals()
                 self?.scheduleDocumentPathCheck()
@@ -602,13 +619,84 @@ final class StageObserver: @unchecked Sendable {
             }
             let slow = DispatchWorkItem { [weak self] in
                 self?.reconcileActiveAppWindowsAndModals()
+                self?.reconcilePortraitSplitColumns()
                 self?.scheduleDocumentPathCheck()
                 self?.scheduleTextFocusCheck()
             }
+            let settle = DispatchWorkItem { [weak self] in
+                self?.reconcilePortraitSplitColumns()
+            }
             self.postInteractionFastWork = fast
             self.postInteractionSlowWork = slow
+            self.postInteractionSettleWork = settle
             self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(110), execute: fast)
-            self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(380), execute: slow)
+            self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(560), execute: slow)
+            self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(880), execute: settle)
+        }
+    }
+
+    private func scheduleSplitColumnCheck() {
+        guard let cur = StageRuntime.shared.currentTarget(),
+              cur.mode == "stage",
+              cur.isResizable,
+              !cur.isModalDialog,
+              cur.viewport.height > cur.viewport.width * 1.15,
+              cur.localShownArea.width > cur.viewport.width + 16.0 else {
+            return
+        }
+        observerQueue.async { [weak self] in
+            guard let self else { return }
+            self.splitCollapseDebounceWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.reconcilePortraitSplitColumns()
+            }
+            self.splitCollapseDebounceWork = work
+            self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(560), execute: work)
+        }
+    }
+
+    /// Detects when a portrait non-whitelist window (`!prefersWideCanvas`) either expands an internal multi-column
+    /// split / overflows its current frame (without firing `kAXResizedNotification`) or collapses a split sidebar
+    /// back to a single column, keeping the window tightly fitted without internal clipping.
+    private func reconcilePortraitSplitColumns() {
+        guard AXIsProcessTrusted(),
+              !StageRuntime.shared.hasInFlightOpenApp(),
+              !stageIsSystemWindowOverlayActive(),
+              let cur = StageRuntime.shared.currentTarget(),
+              cur.mode == "stage",
+              cur.isResizable,
+              !cur.isModalDialog,
+              cur.viewport.height > cur.viewport.width * 1.15,
+              !stagePrefersWidePortraitCanvas(bundleId: cur.bundleId, viewport: cur.viewport, isModal: cur.isModalDialog),
+              let wid = cur.windowID,
+              let pid = cur.pid,
+              let axWin = StageWindowIdentity(id: wid, pid: pid).resolve() else {
+            return
+        }
+        let liveFrame = axCopyBounds(axWin) ?? StageWindowIdentity(id: wid, pid: pid).frame() ?? cur.globalShownArea
+        let unclippedW = stageMeasureUnclippedContentMinWidth(axWin, windowFrame: liveFrame)
+        let hasInternalOverflow = unclippedW > liveFrame.width + 4.0
+        let splitState = stageWindowSplitColumnsState(axWin, windowFrame: liveFrame)
+        if splitState == .indeterminate && !hasInternalOverflow {
+            return
+        }
+        let hasExpandedSplitNow = (splitState == .expanded)
+        let canTryShrink = !hasInternalOverflow &&
+            !hasExpandedSplitNow &&
+            cur.localShownArea.width > cur.viewport.width + 16.0 &&
+            (cur.hadExpandedSplitColumns || cur.clampedPortraitMinWidth == nil)
+        guard hasInternalOverflow || cur.hadExpandedSplitColumns != hasExpandedSplitNow || canTryShrink else {
+            return
+        }
+        let shouldProbeShrink = canTryShrink && !hasInternalOverflow
+        let streamRef = self.stream
+        let writerRef = self.writer
+        stageQueue.async {
+            StageWindowManager.shared.reconcileLayoutDrift(
+                stream: streamRef,
+                writer: writerRef,
+                probePortraitShrink: shouldProbeShrink
+            )
         }
     }
 

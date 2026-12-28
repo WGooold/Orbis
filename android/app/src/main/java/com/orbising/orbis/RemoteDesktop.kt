@@ -4381,41 +4381,89 @@ internal fun computeFittedDesktopRect(
         DesktopFitRect(left = (vw - w) / 2f, top = 0f, width = w, height = h)
     }
 
-    if (!stageMode ||
-        stageState?.backend == RemoteDesktopStageBackend.Desktop ||
-        vh <= vw * 1.05f ||
-        contentAspect <= viewAspect * 1.06f
-    ) {
-        return fitBoth
-    }
-
-    val safeDensity = if (viewportDensity.isFinite() && viewportDensity > 0f) viewportDensity else 1f
-    val logicalDp = computeStageLogicalSizeDp(stageState)
-    val targetH = if (logicalDp != null) {
-        val logicalWidthPx = logicalDp.first * safeDensity
-        val logicalHeightPx = logicalDp.second * safeDensity
-        if (logicalWidthPx <= vw * 1.16f) {
-            return fitBoth
-        }
-        maxOf(fitBoth.height, minOf(vh, logicalHeightPx * 1.12f))
-    } else {
-        if (ch < cw * 0.50f) {
-            return fitBoth
-        }
-        vh
-    }
-    val targetW = maxOf(fitBoth.width, targetH * contentAspect)
-    return DesktopFitRect(
-        left = (vw - targetW) / 2f,
-        top = (vh - targetH) / 2f,
-        width = targetW,
-        height = targetH,
-    )
+    @Suppress("UNUSED_PARAMETER")
+    val unusedStageFlags = stageMode to (stageState to viewportDensity)
+    return fitBoth
 }
 
-internal fun clampDesktopZoom(scale: Float): Float {
+internal data class StageWideViewportIndicator(
+    val minZoom: Float,
+    val startFraction: Float,
+    val endFraction: Float,
+    val isOverview: Boolean,
+)
+
+internal fun computeMinDesktopZoom(
+    viewportWidth: Float,
+    viewportHeight: Float,
+    fitRect: DesktopFitRect,
+): Float {
+    val vw = if (viewportWidth.isFinite()) viewportWidth.coerceAtLeast(1f) else 1f
+    val vh = if (viewportHeight.isFinite()) viewportHeight.coerceAtLeast(1f) else 1f
+    val fw = if (fitRect.width.isFinite()) fitRect.width.coerceAtLeast(1f) else vw
+    val fh = if (fitRect.height.isFinite()) fitRect.height.coerceAtLeast(1f) else vh
+    if (fw <= vw + 1f && fh <= vh + 1f) return 1.0f
+    return minOf(1.0f, vw / fw, vh / fh).coerceIn(0.25f, 1.0f)
+}
+
+internal fun clampDesktopZoom(scale: Float, minScale: Float = 1.0f): Float {
+    val floor = if (minScale.isFinite()) minScale.coerceIn(0.25f, 1.0f) else 1.0f
     if (!scale.isFinite()) return 1.0f
-    return scale.coerceIn(1.0f, 5.0f)
+    return scale.coerceIn(floor, 5.0f)
+}
+
+internal fun snapDesktopZoomAfterPinch(
+    scale: Float,
+    minScale: Float,
+): Float {
+    val floor = if (minScale.isFinite()) minScale.coerceIn(0.25f, 1.0f) else 1.0f
+    val clamped = clampDesktopZoom(scale, floor)
+    if (floor < 0.96f && clamped <= floor + 0.03f) {
+        return floor
+    }
+    if (clamped in 0.94f..1.05f) {
+        return 1.0f
+    }
+    return clamped
+}
+
+internal fun computeStageWideViewportIndicator(
+    stageMode: Boolean,
+    viewportWidth: Float,
+    viewportHeight: Float,
+    fitRect: DesktopFitRect,
+    scale: Float,
+    panX: Float,
+): StageWideViewportIndicator? {
+    val vw = if (viewportWidth.isFinite()) viewportWidth.coerceAtLeast(1f) else 1f
+    val vh = if (viewportHeight.isFinite()) viewportHeight.coerceAtLeast(1f) else 1f
+    if (!stageMode || !fitRect.width.isFinite() || fitRect.width <= vw + 12f) {
+        return null
+    }
+    val minZoom = computeMinDesktopZoom(vw, vh, fitRect)
+    if (minZoom >= 0.975f) return null
+    val s = clampDesktopZoom(scale, minZoom)
+    val scaledWidth = (fitRect.width * s).coerceAtLeast(1f)
+    val isOverview = s <= minZoom + 0.035f || scaledWidth <= vw + 1.5f
+    if (isOverview) {
+        return StageWideViewportIndicator(
+            minZoom = minZoom,
+            startFraction = 0f,
+            endFraction = 1f,
+            isOverview = true,
+        )
+    }
+    val safePanX = clampDesktopPan(panX, 0f, vw, vh, fitRect, s).first
+    val visibleFrac = (vw / scaledWidth).coerceIn(0.08f, 1f)
+    val rawStart = (((scaledWidth - vw) * 0.5f) - safePanX) / scaledWidth
+    val startFrac = rawStart.coerceIn(0f, (1f - visibleFrac).coerceAtLeast(0f))
+    val endFrac = (startFrac + visibleFrac).coerceIn(startFrac, 1f)
+    return StageWideViewportIndicator(
+        minZoom = minZoom,
+        startFraction = startFrac,
+        endFraction = endFrac,
+        isOverview = false,
+    )
 }
 
 internal fun clampDesktopPan(
@@ -4426,9 +4474,10 @@ internal fun clampDesktopPan(
     fitRect: DesktopFitRect,
     scale: Float,
 ): Pair<Float, Float> {
-    val s = clampDesktopZoom(scale)
     val vw = if (viewportWidth.isFinite()) viewportWidth.coerceAtLeast(1f) else 1f
     val vh = if (viewportHeight.isFinite()) viewportHeight.coerceAtLeast(1f) else 1f
+    val minZoom = computeMinDesktopZoom(vw, vh, fitRect)
+    val s = clampDesktopZoom(scale, minZoom)
     val maxX = maxOf((fitRect.width * s - vw) / 2f, fitRect.width * (s - 1f) / 2f).coerceAtLeast(0f)
     val maxY = maxOf((fitRect.height * s - vh) / 2f, fitRect.height * (s - 1f) / 2f).coerceAtLeast(0f)
     if (s <= 1.001f && maxX <= 0.5f && maxY <= 0.5f) return 0f to 0f
@@ -4450,12 +4499,13 @@ internal fun stepDesktopPinchZoomPan(
     viewportHeight: Float,
     fitRect: DesktopFitRect,
 ): Triple<Float, Float, Float> {
-    val baseScale = clampDesktopZoom(prevScale)
-    val safeZoom = if (zoomChange.isFinite() && zoomChange > 0f) zoomChange else 1f
-    val nextScale = clampDesktopZoom(baseScale * safeZoom)
-    val ratio = nextScale / baseScale.coerceAtLeast(1f)
     val vw = if (viewportWidth.isFinite()) viewportWidth.coerceAtLeast(1f) else 1f
     val vh = if (viewportHeight.isFinite()) viewportHeight.coerceAtLeast(1f) else 1f
+    val minZoom = computeMinDesktopZoom(vw, vh, fitRect)
+    val baseScale = clampDesktopZoom(prevScale, minZoom)
+    val safeZoom = if (zoomChange.isFinite() && zoomChange > 0f) zoomChange else 1f
+    val nextScale = clampDesktopZoom(baseScale * safeZoom, minZoom)
+    val ratio = nextScale / baseScale.coerceAtLeast(0.1f)
     val cx = vw / 2f
     val cy = vh / 2f
     val ax = if (centroidX.isFinite()) centroidX else cx
@@ -4484,7 +4534,8 @@ internal fun mapViewportPointToNormalized(
     panX: Float,
     panY: Float,
 ): Pair<Float, Float> {
-    val s = clampDesktopZoom(scale)
+    val minZoom = computeMinDesktopZoom(viewportWidth, viewportHeight, fitRect)
+    val s = clampDesktopZoom(scale, minZoom)
     val cx = viewportWidth / 2f
     val cy = viewportHeight / 2f
     val bx = (sx - panX - cx) / s + cx
@@ -4507,7 +4558,8 @@ internal fun mapNormalizedToViewportPoint(
     panX: Float,
     panY: Float,
 ): Pair<Float, Float> {
-    val s = clampDesktopZoom(scale)
+    val minZoom = computeMinDesktopZoom(viewportWidth, viewportHeight, fitRect)
+    val s = clampDesktopZoom(scale, minZoom)
     val cx = viewportWidth / 2f
     val cy = viewportHeight / 2f
     val u = (normX / 1000f).coerceIn(0f, 1f)
@@ -4536,9 +4588,10 @@ internal fun followDesktopPanToCursor(
     scale: Float,
     edgeMarginPx: Float,
 ): Pair<Float, Float> {
-    val s = clampDesktopZoom(scale)
     val vw = viewportWidth.coerceAtLeast(1f)
     val vh = viewportHeight.coerceAtLeast(1f)
+    val minZoom = computeMinDesktopZoom(vw, vh, fitRect)
+    val s = clampDesktopZoom(scale, minZoom)
     if (s <= 1.001f && fitRect.width * s <= vw + 1f && fitRect.height * s <= vh + 1f) return 0f to 0f
     val (sx, sy) = mapNormalizedToViewportPoint(
         normX = normX,
@@ -4615,9 +4668,10 @@ internal fun stepDirectTouchEdgeAutoPan(
     edgeZonePx: Float,
     maxStepPx: Float,
 ): DirectTouchEdgePanStep {
-    val s = clampDesktopZoom(scale)
     val vw = viewportWidth.coerceAtLeast(1f)
     val vh = viewportHeight.coerceAtLeast(1f)
+    val minZoom = computeMinDesktopZoom(vw, vh, fitRect)
+    val s = clampDesktopZoom(scale, minZoom)
     if (s <= 1.02f && fitRect.width * s <= vw + 2f && fitRect.height * s <= vh + 2f) {
         val (nx, ny) = mapViewportPointToNormalized(touchX, touchY, vw, vh, fitRect, s, panX, panY)
         return DirectTouchEdgePanStep(panX, panY, nx, ny, moved = false)
@@ -4679,7 +4733,7 @@ internal fun stepTrackpadCursor(
     displayLogicalHeight: Int,
     gain: Float = 1.25f,
 ): TrackpadMoveResult {
-    val s = clampDesktopZoom(scale)
+    val s = clampDesktopZoom(scale, 0.25f)
     val effectiveW = (fitRect.width * s).coerceAtLeast(1f)
     val effectiveH = (fitRect.height * s).coerceAtLeast(1f)
     val dNormX = (dragDxPx / effectiveW) * 1000f * gain

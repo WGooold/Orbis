@@ -193,66 +193,97 @@ func stageFitFrame(viewport: CGSize, in usable: CGRect, after measured: StageWin
     return CGRect(x: origin.x, y: origin.y, width: width, height: height)
 }
 
-private let stageWidePortraitPreferredBundlePrefixes: [String] = [
-    "com.apple.finder",
-    "com.apple.activitymonitor",
-    "com.apple.diskutility",
-    "com.apple.console",
-    "com.apple.keychainaccess",
-    "com.binarynights.forklift",
-    "com.cocoatech.pathfinder",
-    "com.eltima.cmd1",
-    "org.yanex.marta",
-    "info.filesmanager.files",
-    "ch.sudo.cyberduck",
-    "com.panic.transmit",
-    "org.jkiss.dbeaver",
-    "com.tinyapp.tableplus",
-]
-
 func stagePrefersWidePortraitCanvas(bundleId: String?, viewport: CGSize, isModal: Bool) -> Bool {
-    guard !isModal, viewport.width > 0, viewport.height > viewport.width * 1.15 else {
-        return false
-    }
-    guard let raw = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-          !raw.isEmpty else {
-        return false
-    }
-    return stageWidePortraitPreferredBundlePrefixes.contains { prefix in
-        raw == prefix || raw.hasPrefix(prefix + ".") || raw.hasPrefix(prefix + "-")
-    }
+    _ = bundleId
+    _ = viewport
+    _ = isModal
+    return false
 }
 
-/// Portrait wide-window Fit-Height placement:
-/// - Keeps portrait-friendly and responsive web windows (`Mw <= Vw * 1.38`) in standard proportional fit.
-/// - Grants multi-column file/table managers (`prefersWideCanvas`) or wide-minimum windows (`Mw > Vw * 1.38`)
-///   a comfortable ~1.82x horizontal canvas while preserving 1:1 readable portrait height (`max(Vh, Mh)`).
+/// Pure proportional full-screen Stage placement (ADR-0139 §4.1):
+/// Always elongates resizable windows to match the mobile viewport's exact aspect ratio
+/// (`Mw × round(Mw * Vh / Vw)` within `usable`, covering up to ~1155pt width on the 2560pt virtual display),
+/// so every window fills 100% of the phone screen edge-to-edge with zero left/right cutoff and zero horizontal pan.
+/// Only clamps height to `usable.height` when a >1155pt ultra-wide window hits the virtual display height ceiling.
 func stageFitPortraitWideAwareFrame(
     viewport: CGSize,
     in usable: CGRect,
     after measured: StageWindowGeometry? = nil,
     prefersWideCanvas: Bool = false
 ) -> CGRect {
-    guard viewport.width > 0, viewport.height > 0, usable.width > 0, usable.height > 0 else {
-        return usable
+    _ = prefersWideCanvas
+    let proportional = stageFitFrame(viewport: viewport, in: usable, after: measured)
+    let minW = measured?.visible.width ?? 0.0
+    guard minW > proportional.width + 1.0, usable.width > 0 else {
+        return proportional
     }
-    let isPortrait = viewport.height > viewport.width * 1.15
-    let minimum = measured?.visible.size ?? .zero
-    let wideTriggerWidth = viewport.width * 1.38
-    guard isPortrait && (prefersWideCanvas || minimum.width > wideTriggerWidth) else {
-        return stageFitFrame(viewport: viewport, in: usable, after: measured)
+    let unclampedW = min(usable.width, minW.rounded())
+    return CGRect(x: proportional.minX, y: proportional.minY, width: unclampedW, height: proportional.height)
+}
+
+/// Pure geometry classifier for `AXSplitGroup` multi-column state across both classic AppKit `NSSplitView`
+/// (side-by-side non-overlapping panes) and macOS Tahoe SwiftUI `NavigationSplitView` (Liquid Glass detail
+/// `AXHostingView` spanning full width behind a translucent sidebar `AXHostingView` + interior vertical `AXSplitter`).
+/// Rejects single-column collapsed sidebars (`AXSplitter` parked near the left/right boundary with <= 1 visible pane)
+/// and top/bottom horizontal split views.
+func stageSplitGroupHasExpandedColumns(
+    splitBounds: CGRect,
+    children: [(role: String, bounds: CGRect)]
+) -> Bool {
+    guard stageValidFrame(splitBounds),
+          splitBounds.width >= 320.0,
+          splitBounds.height >= 160.0 else {
+        return false
     }
-    let comfortableWideW = prefersWideCanvas ? max(viewport.width * 1.82, 680.0) : viewport.width
-    let width = max(1.0, min(usable.width, max(comfortableWideW, minimum.width).rounded()))
-    let height = max(1.0, min(usable.height, max(viewport.height, minimum.height).rounded()))
-    var origin = usable.origin
-    if let measured {
-        let overhangX = max(0.0, measured.frame.minX - measured.visible.minX)
-        let overhangY = max(0.0, measured.frame.minY - measured.visible.minY)
-        origin.x += min(max(0.0, usable.width - width), overhangX)
-        origin.y += min(max(0.0, usable.height - height), overhangY)
+    let minInteriorX = splitBounds.minX + 64.0
+    let maxInteriorX = splitBounds.maxX - 80.0
+    let minVerticalSplitterH = max(64.0, splitBounds.height * 0.35)
+    let clipEnvelope = splitBounds.insetBy(dx: -2.0, dy: -2.0)
+    let minPaneHeight = max(80.0, splitBounds.height * 0.40)
+    var visiblePanes: [CGRect] = []
+
+    for child in children {
+        guard child.bounds.origin.x.isFinite,
+              child.bounds.origin.y.isFinite,
+              child.bounds.size.width.isFinite,
+              child.bounds.size.height.isFinite,
+              child.bounds.size.width >= 0.0,
+              child.bounds.size.height >= 1.0 else {
+            continue
+        }
+        if child.role == "AXSplitter" {
+            let isVerticalDivider = child.bounds.height >= minVerticalSplitterH &&
+                child.bounds.width <= 28.0 &&
+                child.bounds.height > max(1.0, child.bounds.width) * 2.0
+            let dividerX = child.bounds.midX
+            if isVerticalDivider && dividerX >= minInteriorX && dividerX <= maxInteriorX {
+                return true
+            }
+            continue
+        }
+        guard stageValidFrame(child.bounds) else { continue }
+        let clipped = child.bounds.intersection(clipEnvelope)
+        guard !clipped.isNull,
+              clipped.width >= 80.0,
+              clipped.height >= minPaneHeight else {
+            continue
+        }
+        visiblePanes.append(clipped)
     }
-    return CGRect(x: origin.x, y: origin.y, width: width, height: height)
+
+    guard visiblePanes.count >= 2 else { return false }
+    let minVerticalOverlap = splitBounds.height * 0.30
+    for i in 0..<(visiblePanes.count - 1) {
+        for j in (i + 1)..<visiblePanes.count {
+            let a = visiblePanes[i]
+            let b = visiblePanes[j]
+            let overlapY = min(a.maxY, b.maxY) - max(a.minY, b.minY)
+            if overlapY >= minVerticalOverlap && min(a.width, b.width) <= splitBounds.width - 80.0 {
+                return true
+            }
+        }
+    }
+    return false
 }
 
 // MARK: - Square HiDPI Virtual Display (`CGVirtualDisplay`)

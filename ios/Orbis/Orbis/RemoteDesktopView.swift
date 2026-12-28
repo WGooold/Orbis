@@ -4926,9 +4926,11 @@ struct RemoteDesktopCanvasRepresentable: View {
     let wheelModeLocked: Bool
     @Binding var zoomScale: CGFloat
     let resetZoomToken: Int
+    var toggleOverviewToken: Int = 0
     var imePanY: CGFloat = 0
     var isStageMode: Bool = false
     var onStageDirectTapNormY: ((Double) -> Void)? = nil
+    var onWideViewportChanged: ((RemoteDesktopInputGeometry.StageWideViewportIndicator?) -> Void)? = nil
     var armedMouseButton: String? = nil
     var onConsumeArmedMouseButton: (() -> Void)? = nil
 
@@ -4939,9 +4941,11 @@ struct RemoteDesktopCanvasRepresentable: View {
             wheelModeLocked: wheelModeLocked,
             zoomScale: $zoomScale,
             resetZoomToken: resetZoomToken,
+            toggleOverviewToken: toggleOverviewToken,
             imePanY: imePanY,
             isStageMode: isStageMode,
             onStageDirectTapNormY: onStageDirectTapNormY,
+            onWideViewportChanged: onWideViewportChanged,
             armedMouseButton: armedMouseButton,
             onConsumeArmedMouseButton: onConsumeArmedMouseButton
         )
@@ -4955,9 +4959,11 @@ private struct RemoteDesktopCanvasHostRepresentable: UIViewRepresentable {
     let wheelModeLocked: Bool
     @Binding var zoomScale: CGFloat
     let resetZoomToken: Int
+    var toggleOverviewToken: Int = 0
     var imePanY: CGFloat = 0
     var isStageMode: Bool = false
     var onStageDirectTapNormY: ((Double) -> Void)? = nil
+    var onWideViewportChanged: ((RemoteDesktopInputGeometry.StageWideViewportIndicator?) -> Void)? = nil
     var armedMouseButton: String? = nil
     var onConsumeArmedMouseButton: (() -> Void)? = nil
 
@@ -4975,7 +4981,11 @@ private struct RemoteDesktopCanvasHostRepresentable: UIViewRepresentable {
     func makeUIView(context: Context) -> RemoteDesktopCanvasUIView {
         let coordinator = context.coordinator
         let view = RemoteDesktopCanvasUIView()
-        view.seedInitialZoomState(initialScale: zoomScale, resetZoomToken: resetZoomToken)
+        view.seedInitialZoomState(
+            initialScale: zoomScale,
+            resetZoomToken: resetZoomToken,
+            toggleOverviewToken: toggleOverviewToken
+        )
         view.bind(controller: desktop, onZoomChanged: { [weak coordinator] nextZoom in
             DispatchQueue.main.async {
                 guard let coordinator else { return }
@@ -5002,10 +5012,12 @@ private struct RemoteDesktopCanvasHostRepresentable: UIViewRepresentable {
             cursorVisible: desktop.cursorState?.visible ?? true,
             videoSize: desktop.frameSize,
             resetZoomToken: resetZoomToken,
+            toggleOverviewToken: toggleOverviewToken,
             imePanY: imePanY,
             isStageMode: isStageMode,
             stageState: desktop.stageState,
             onStageDirectTapNormY: onStageDirectTapNormY,
+            onWideViewportChanged: onWideViewportChanged,
             armedMouseButton: armedMouseButton,
             onConsumeArmedMouseButton: onConsumeArmedMouseButton
         )
@@ -5039,6 +5051,8 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     private var cursorNormY: Double = 500
     private var cursorVisible = true
     private var appliedResetToken: Int = 0
+    private var appliedToggleOverviewToken: Int = 0
+    private var lastReportedWideIndicator: RemoteDesktopInputGeometry.StageWideViewportIndicator? = nil
 
     private var scale: CGFloat = 1.0
     private var translation: CGPoint = .zero
@@ -5048,6 +5062,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     private var lastFramedStageWindowId: String? = nil
     private var wasBaseHorizontallyPannable = false
     private var onStageDirectTapNormY: ((Double) -> Void)?
+    private var onWideViewportChanged: ((RemoteDesktopInputGeometry.StageWideViewportIndicator?) -> Void)?
     private var armedMouseButton: String?
     private var onConsumeArmedMouseButton: (() -> Void)?
     private var scrollSentBegan = false
@@ -5227,11 +5242,12 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         for recognizer in gestureRecognizers ?? [] where !recognizer.isEnabled {
             recognizer.isEnabled = true
         }
-        if !scale.isFinite || scale < 1.0 {
+        let minScale = RemoteDesktopInputGeometry.minViewportScale(containerSize: bounds.size, videoRect: fittedRect)
+        if !scale.isFinite || scale < minScale - 0.001 {
             scale = 1.0
             translation = .zero
         } else {
-            scale = min(5.0, max(1.0, scale))
+            scale = RemoteDesktopInputGeometry.clampViewportScale(scale, minScale: minScale)
         }
         if !translation.x.isFinite || !translation.y.isFinite {
             translation = .zero
@@ -5244,9 +5260,10 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         onZoomChanged?(scale)
     }
 
-    func seedInitialZoomState(initialScale: CGFloat, resetZoomToken: Int) {
+    func seedInitialZoomState(initialScale: CGFloat, resetZoomToken: Int, toggleOverviewToken: Int = 0) {
         appliedResetToken = resetZoomToken
-        let clamped = initialScale.isFinite ? min(5.0, max(1.0, initialScale)) : 1.0
+        appliedToggleOverviewToken = toggleOverviewToken
+        let clamped = initialScale.isFinite ? min(5.0, max(0.25, initialScale)) : 1.0
         scale = clamped
         if clamped <= 1.001 {
             translation = .zero
@@ -5464,10 +5481,12 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         cursorVisible: Bool,
         videoSize: CGSize,
         resetZoomToken: Int,
+        toggleOverviewToken: Int = 0,
         imePanY: CGFloat = 0,
         isStageMode: Bool = false,
         stageState: RemoteDesktopStageState? = nil,
         onStageDirectTapNormY: ((Double) -> Void)? = nil,
+        onWideViewportChanged: ((RemoteDesktopInputGeometry.StageWideViewportIndicator?) -> Void)? = nil,
         armedMouseButton: String? = nil,
         onConsumeArmedMouseButton: (() -> Void)? = nil
     ) {
@@ -5502,6 +5521,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         self.isStageMode = isStageMode
         self.stageState = stageState
         self.onStageDirectTapNormY = onStageDirectTapNormY
+        self.onWideViewportChanged = onWideViewportChanged
         self.armedMouseButton = armedMouseButton
         self.onConsumeArmedMouseButton = onConsumeArmedMouseButton
         if stageChanged {
@@ -5531,6 +5551,10 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         if resetZoomToken != appliedResetToken {
             appliedResetToken = resetZoomToken
             resetZoom(animated: true)
+        }
+        if toggleOverviewToken != appliedToggleOverviewToken {
+            appliedToggleOverviewToken = toggleOverviewToken
+            toggleWideOverview(animated: true)
         }
 
         cursorView.shape = cursorShape ?? .arrow
@@ -5611,10 +5635,16 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
 
     private func syncStageWideWindowInitialFraming(fitted: CGRect) {
         guard bounds.width > 0, bounds.height > 0 else { return }
+        let minScale = RemoteDesktopInputGeometry.minViewportScale(containerSize: bounds.size, videoRect: fitted)
+        let clampedScale = RemoteDesktopInputGeometry.clampViewportScale(scale, minScale: minScale)
+        if abs(clampedScale - scale) > 0.001 {
+            scale = clampedScale
+            onZoomChanged?(scale)
+        }
         let baseMaxOffsetX = max(0, (fitted.width - bounds.width) * 0.5)
         let activeWinId = stageState?.activeWindowId
         if isStageMode && baseMaxOffsetX > 2.0 {
-            if scale <= 1.02 && (!wasBaseHorizontallyPannable || activeWinId != lastFramedStageWindowId) {
+            if scale >= 0.96 && scale <= 1.02 && (!wasBaseHorizontallyPannable || activeWinId != lastFramedStageWindowId) {
                 translation.x = baseMaxOffsetX
             }
             wasBaseHorizontallyPannable = true
@@ -5634,13 +5664,38 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         guard rect.width > 0, rect.height > 0 else { return }
         let x = rect.minX + CGFloat(cursorNormX / 1000.0) * rect.width
         let y = rect.minY + CGFloat(cursorNormY / 1000.0) * rect.height
-        let invScale = 1.0 / max(1.0, scale)
+        let invScale = 1.0 / max(0.25, scale)
         cursorView.transform = .identity
         cursorView.frame = CGRect(x: x - 12, y: y - 12, width: 28, height: 28)
         cursorView.transform = CGAffineTransform(scaleX: invScale, y: invScale)
     }
 
     // MARK: - Zoom & Transform Math
+
+    private func toggleWideOverview(animated: Bool) {
+        let fitted = fittedRect
+        let minScale = RemoteDesktopInputGeometry.minViewportScale(containerSize: bounds.size, videoRect: fitted)
+        guard isStageMode, minScale < 0.975 else {
+            resetZoom(animated: animated)
+            return
+        }
+        if scale <= minScale + 0.035 {
+            resetZoom(animated: animated)
+            return
+        }
+        scale = minScale
+        translation = .zero
+        let apply = {
+            self.applyViewportTransform()
+            self.updateCursorOverlayPosition()
+        }
+        if animated {
+            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState], animations: apply)
+        } else {
+            apply()
+        }
+        onZoomChanged?(scale)
+    }
 
     private func resetZoom(animated: Bool) {
         scale = 1.0
@@ -5736,13 +5791,46 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         let transform = CGAffineTransform(translationX: translation.x, y: effectiveY)
             .scaledBy(x: scale, y: scale)
         contentContainer.transform = transform
+        reportWideViewportStateIfNeeded()
+    }
+
+    private func reportWideViewportStateIfNeeded() {
+        guard let cb = onWideViewportChanged else { return }
+        let next = (bounds.width > 0 && bounds.height > 0 && controller?.hasReceivedFrame == true)
+            ? RemoteDesktopInputGeometry.computeStageWideViewportIndicator(
+                isStageMode: isStageMode,
+                containerSize: bounds.size,
+                videoRect: fittedRect,
+                scale: scale,
+                translationX: translation.x
+            )
+            : nil
+        let changed: Bool
+        switch (lastReportedWideIndicator, next) {
+        case (nil, nil):
+            changed = false
+        case (let a?, let b?):
+            changed = a.isOverview != b.isOverview
+                || abs(a.minZoom - b.minZoom) > 0.006
+                || abs(a.startFraction - b.startFraction) > 0.008
+                || abs(a.endFraction - b.endFraction) > 0.008
+        default:
+            changed = true
+        }
+        if changed {
+            lastReportedWideIndicator = next
+            DispatchQueue.main.async {
+                cb(next)
+            }
+        }
     }
 
     private func viewPointToContentPoint(_ pointInSelf: CGPoint) -> CGPoint {
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
         let effectiveY = translation.y + imePanY
-        let dx = (pointInSelf.x - center.x - translation.x) / max(1.0, scale)
-        let dy = (pointInSelf.y - center.y - effectiveY) / max(1.0, scale)
+        let safeScale = max(0.25, scale.isFinite ? scale : 1.0)
+        let dx = (pointInSelf.x - center.x - translation.x) / safeScale
+        let dy = (pointInSelf.y - center.y - effectiveY) / safeScale
         return CGPoint(x: center.x + dx, y: center.y + dy)
     }
 
@@ -5952,6 +6040,8 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
+        let fitted = fittedRect
+        let minScale = RemoteDesktopInputGeometry.minViewportScale(containerSize: bounds.size, videoRect: fitted)
         switch recognizer.state {
         case .began:
             isPinching = true
@@ -5960,7 +6050,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         case .changed:
             let recScale = (recognizer.scale.isFinite && recognizer.scale > 0) ? recognizer.scale : 1.0
             let baseScale = scale.isFinite ? scale : 1.0
-            let nextScale = min(5.0, max(1.0, baseScale * recScale))
+            let nextScale = RemoteDesktopInputGeometry.clampViewportScale(baseScale * recScale, minScale: minScale)
             recognizer.scale = 1.0
             let centroid = recognizer.location(in: self)
             let center = CGPoint(x: bounds.midX, y: bounds.midY)
@@ -5977,8 +6067,19 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             onZoomChanged?(scale)
         case .ended, .cancelled, .failed:
             isPinching = false
-            if !scale.isFinite || scale < 1.01 {
+            if !scale.isFinite {
                 resetZoom(animated: true)
+            } else {
+                let snapped = RemoteDesktopInputGeometry.snapViewportScaleAfterPinch(scale, minScale: minScale)
+                if abs(snapped - scale) > 0.001 {
+                    scale = snapped
+                    clampTranslation()
+                    UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut, .beginFromCurrentState]) {
+                        self.applyViewportTransform()
+                        self.updateCursorOverlayPosition()
+                    }
+                    onZoomChanged?(scale)
+                }
             }
         default:
             break
@@ -6161,7 +6262,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                     controller?.sendMouseDragEvent(action: "move", button: "left", normX: norm.normX, normY: norm.normY)
                 }
             } else if controlEnabled && pointerMode == .trackpad {
-                let adjustedDelta = CGSize(width: dx / max(1.0, scale), height: dy / max(1.0, scale))
+                let adjustedDelta = CGSize(width: dx / max(0.25, scale), height: dy / max(0.25, scale))
                 controller?.sendTrackpadMove(viewDelta: adjustedDelta, videoRectSize: fittedRect.size)
                 if let ctrl = controller {
                     cursorNormX = ctrl.localCursorNormX

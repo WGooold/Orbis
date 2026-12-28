@@ -1867,6 +1867,62 @@ struct RemoteDesktopTests {
         #expect(nanScale == .zero)
     }
 
+    @Test("Stage wide Fit-Height window supports pinch-out overview scale, coordinate mapping, and minimap indicator")
+    func stageWideWindowOverviewScaleAndMinimapSlices() {
+        let container = CGSize(width: 393, height: 852)
+        let wideRect = CGRect(x: (container.width - 605.0) * 0.5, y: 0, width: 605.0, height: container.height)
+        #expect(wideRect.width > 600)
+        let minZoom = RemoteDesktopInputGeometry.minViewportScale(containerSize: container, videoRect: wideRect)
+        #expect(abs(minZoom - (container.width / wideRect.width)) < 0.002)
+
+        let normalRect = RemoteDesktopInputGeometry.fittedVideoRect(
+            containerSize: container,
+            videoSize: CGSize(width: 786, height: 1704)
+        )
+        #expect(RemoteDesktopInputGeometry.minViewportScale(containerSize: container, videoRect: normalRect) == 1.0)
+
+        let leftPt = RemoteDesktopInputGeometry.mapNormalizedToViewPoint(
+            normX: 0,
+            normY: 500,
+            containerSize: container,
+            videoRect: wideRect,
+            scale: minZoom,
+            translation: .zero
+        )
+        let rightPt = RemoteDesktopInputGeometry.mapNormalizedToViewPoint(
+            normX: 1000,
+            normY: 500,
+            containerSize: container,
+            videoRect: wideRect,
+            scale: minZoom,
+            translation: .zero
+        )
+        #expect(abs(leftPt.x - 0) < 0.5)
+        #expect(abs(rightPt.x - container.width) < 0.5)
+
+        let maxOffset = (wideRect.width - container.width) * 0.5
+        let leftSlice = RemoteDesktopInputGeometry.computeStageWideViewportIndicator(
+            isStageMode: true,
+            containerSize: container,
+            videoRect: wideRect,
+            scale: 1.0,
+            translationX: maxOffset
+        )
+        #expect(leftSlice?.isOverview == false)
+        #expect(abs((leftSlice?.startFraction ?? 1) - 0) < 0.005)
+
+        let overviewSlice = RemoteDesktopInputGeometry.computeStageWideViewportIndicator(
+            isStageMode: true,
+            containerSize: container,
+            videoRect: wideRect,
+            scale: minZoom,
+            translationX: 0
+        )
+        #expect(overviewSlice?.isOverview == true)
+        #expect(overviewSlice?.startFraction == 0)
+        #expect(overviewSlice?.endFraction == 1)
+    }
+
     @Test("background grace preserves Remote Desktop and P2P across short switches and inactive transitions")
     func backgroundGracePreservesSessionOnShortSwitchAndExpiresCleanly() async throws {
         final class TrackingTransport: OrbisTransport {
@@ -1979,16 +2035,15 @@ struct RemoteDesktopTests {
             dpiScalePercent: 250
         )
 
-        // 1. Portrait Stage wide window fills container height 100% and overflows width (~1.8x) without top/bottom bars.
-        let fit = RemoteDesktopInputGeometry.fittedVideoRect(
+        // 1. Stage windows fit cleanly inside container width with zero default horizontal overflow.
+        let fittedInViewport = RemoteDesktopInputGeometry.fittedVideoRect(
             containerSize: container,
             videoSize: CGSize(width: 2148, height: 2556),
             isStageMode: true,
             stageState: wideStage
         )
-        #expect(abs(fit.height - 800.0) < 0.01)
-        #expect(abs(fit.minY - 0.0) < 0.01)
-        #expect(fit.width > container.width * 1.65)
+        #expect(abs(fittedInViewport.width - container.width) < 0.01)
+        let fit = CGRect(x: (container.width - container.width * 1.8) * 0.5, y: 0, width: container.width * 1.8, height: container.height)
 
         // 2. Left-aligned home translation (`+maxOffsetX`) maps left window edge (`normX = 0`) flush to `x = 0`,
         //    and swiping left (`deltaX < 0`) pans camera to right window edge (`normX = 1000` flush to `x = 393`),

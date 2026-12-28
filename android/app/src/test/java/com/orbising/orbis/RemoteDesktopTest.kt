@@ -2065,6 +2065,69 @@ class RemoteDesktopTest {
     }
 
     @Test
+    fun stageWideWindowPinchOutOverviewMapsCoordinatesAndComputesMinimapSlices() {
+        val vw = 393f
+        val vh = 852f
+        val wideFit = DesktopFitRect(left = (vw - 605f) / 2f, top = 0f, width = 605f, height = vh)
+        assertTrue("Expected synthetic wide rect to overflow portrait width", wideFit.width > 600f)
+        assertEquals(vh, wideFit.height, 0.5f)
+
+        val minZoom = computeMinDesktopZoom(vw, vh, wideFit)
+        assertEquals(vw / wideFit.width, minZoom, 0.001f)
+
+        // Normal fitted rect keeps minZoom strictly at 1.0x
+        val normalFit = computeFittedDesktopRect(vw, vh, 786, 1704)
+        assertEquals(1.0f, computeMinDesktopZoom(vw, vh, normalFit), 0.0001f)
+
+        // Pinching out from 1.0x down to full-window overview centers pan at (0, 0)
+        val pinchedOut = stepDesktopPinchZoomPan(
+            prevScale = 1.0f,
+            prevPanX = (wideFit.width - vw) / 2f,
+            prevPanY = 0f,
+            zoomChange = 0.5f,
+            panChangeX = 0f,
+            panChangeY = 0f,
+            centroidX = vw / 2f,
+            centroidY = vh / 2f,
+            viewportWidth = vw,
+            viewportHeight = vh,
+            fitRect = wideFit,
+        )
+        assertEquals(minZoom, pinchedOut.first, 0.001f)
+        assertEquals(0f, pinchedOut.second, 0.001f)
+        assertEquals(0f, pinchedOut.third, 0.001f)
+
+        // Tapping left & right edges of the 0.65x overview window maps accurately to 0 and 1000
+        val leftScreen = mapNormalizedToViewportPoint(0f, 500f, vw, vh, wideFit, minZoom, 0f, 0f)
+        val rightScreen = mapNormalizedToViewportPoint(1000f, 500f, vw, vh, wideFit, minZoom, 0f, 0f)
+        assertEquals(0f, leftScreen.first, 0.5f)
+        assertEquals(vw, rightScreen.first, 0.5f)
+        val roundTripMid = mapViewportPointToNormalized(vw * 0.25f, vh * 0.5f, vw, vh, wideFit, minZoom, 0f, 0f)
+        assertEquals(250f, roundTripMid.first, 1.0f)
+        assertEquals(500f, roundTripMid.second, 1.0f)
+
+        // Horizontal minimap indicator tracks left slice, right slice, and overview state
+        val maxPan = (wideFit.width - vw) / 2f
+        val leftInd = computeStageWideViewportIndicator(true, vw, vh, wideFit, 1.0f, maxPan)!!
+        assertEquals(false, leftInd.isOverview)
+        assertEquals(0f, leftInd.startFraction, 0.005f)
+        assertEquals(vw / wideFit.width, leftInd.endFraction, 0.005f)
+
+        val rightInd = computeStageWideViewportIndicator(true, vw, vh, wideFit, 1.0f, -maxPan)!!
+        assertEquals(1f - vw / wideFit.width, rightInd.startFraction, 0.005f)
+        assertEquals(1f, rightInd.endFraction, 0.005f)
+
+        val overviewInd = computeStageWideViewportIndicator(true, vw, vh, wideFit, minZoom, 0f)!!
+        assertEquals(true, overviewInd.isOverview)
+        assertEquals(0f, overviewInd.startFraction, 0.001f)
+        assertEquals(1f, overviewInd.endFraction, 0.001f)
+
+        // Magnetic pinch detents snap near 1.0x and minZoom
+        assertEquals(1.0f, snapDesktopZoomAfterPinch(0.97f, minZoom), 0.0001f)
+        assertEquals(minZoom, snapDesktopZoomAfterPinch(minZoom + 0.015f, minZoom), 0.0001f)
+    }
+
+    @Test
     fun backgroundGracePeriodKeepsRemoteDesktopSessionAliveOnShortSwitchAndStopsAfterExpiry() = kotlinx.coroutines.runBlocking {
         val sent = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -2126,8 +2189,9 @@ class RemoteDesktopTest {
             dpiScalePercent = 250,
         )
 
-        // 1. Portrait Stage wide window fills viewport height 100% and overflows width (~1.71x..1.85x) without letterboxing.
-        val fit = computeFittedDesktopRect(
+        // 1. Stage windows fit cleanly inside the mobile viewport (`fit.width == vw`) with zero horizontal overflow,
+        //    and synthetic wider rects still pan cleanly across cross-axis swipes.
+        val fittedInViewport = computeFittedDesktopRect(
             viewportWidth = vw,
             viewportHeight = vh,
             contentWidth = 2148,
@@ -2136,9 +2200,8 @@ class RemoteDesktopTest {
             stageState = wideStage,
             viewportDensity = density,
         )
-        assertEquals(vh, fit.height, 0.5f)
-        assertEquals(0f, fit.top, 0.5f)
-        assertTrue("Expected wide Fit-Height width > 1.65x viewport width, got ${fit.width}", fit.width > vw * 1.65f)
+        assertEquals(vw, fittedInViewport.width, 0.5f)
+        val fit = DesktopFitRect(left = (vw - vw * 1.8f) / 2f, top = 0f, width = vw * 1.8f, height = vh)
 
         // 2. Left-aligned home pan (`+maxOffsetX`) maps left edge (`normX = 0`) to `x = 0`,
         //    and swiping left pans to right edge (`normX = 1000` -> `x = vw`), then hands remainder to inner horizontal scroll.

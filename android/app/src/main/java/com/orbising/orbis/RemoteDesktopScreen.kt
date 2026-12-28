@@ -4533,10 +4533,12 @@ internal fun RemoteDesktopViewport(
         if (viewportSize.width <= 0 || viewportSize.height <= 0) return@LaunchedEffect
         val vw = viewportSize.width.toFloat()
         val vh = viewportSize.height.toFloat()
+        val minZoom = computeMinDesktopZoom(vw, vh, fitRect)
+        zoomScale = clampDesktopZoom(zoomScale, minZoom)
         val baseMaxPanX = ((fitRect.width - vw) / 2f).coerceAtLeast(0f)
         val activeWinId = stageState?.activeWindowId
         if (stageMode && baseMaxPanX > 4f) {
-            if (zoomScale <= 1.02f && (!wasBaseHorizontallyPannable || activeWinId != lastFramedStageWindowId)) {
+            if (zoomScale in 0.96f..1.02f && (!wasBaseHorizontallyPannable || activeWinId != lastFramedStageWindowId)) {
                 panX = baseMaxPanX
                 panY = 0f
             } else {
@@ -4588,8 +4590,13 @@ internal fun RemoteDesktopViewport(
         cameraFlingJob = null
         isGestureDragging = false
         directDragTouchPos = null
-        zoomScale = clampDesktopZoom(zoomScale)
         val sz = currentViewportSize
+        val minZoom = if (sz.width > 0 && sz.height > 0) {
+            computeMinDesktopZoom(sz.width.toFloat(), sz.height.toFloat(), currentFitRect)
+        } else {
+            1.0f
+        }
+        zoomScale = clampDesktopZoom(zoomScale, minZoom)
         if (sz.width > 0 && sz.height > 0) {
             val clamped = clampDesktopPan(
                 panX = panX,
@@ -5513,6 +5520,17 @@ internal fun RemoteDesktopViewport(
                             }
                         }
 
+                        if (pinchLatched) {
+                            val minZoom = computeMinDesktopZoom(vw, vh, currentFitRect)
+                            val snapped = snapDesktopZoomAfterPinch(zoomScale, minZoom)
+                            if (abs(snapped - zoomScale) > 0.001f) {
+                                zoomScale = snapped
+                                val clamped = clampDesktopPan(panX, panY, vw, vh, currentFitRect, snapped)
+                                panX = clamped.first
+                                panY = clamped.second
+                            }
+                        }
+
                         if (scrollLatched && snapshotUi.controlEnabled && activeCtrl != null) {
                             val tailX = pendingScrollX.roundToInt()
                             val tailY = pendingScrollY.roundToInt()
@@ -6012,7 +6030,12 @@ internal fun RemoteDesktopViewport(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    val safeScale = clampDesktopZoom(zoomScale)
+                    val minZoom = if (viewportSize.width > 0 && viewportSize.height > 0) {
+                        computeMinDesktopZoom(viewportSize.width.toFloat(), viewportSize.height.toFloat(), fitRect)
+                    } else {
+                        1.0f
+                    }
+                    val safeScale = clampDesktopZoom(zoomScale, minZoom)
                     val safeExtraY = if (extraPanY.isFinite()) extraPanY else 0f
                     scaleX = safeScale
                     scaleY = safeScale
@@ -6189,6 +6212,31 @@ internal fun RemoteDesktopViewport(
                 modeDismissAction = null
             }
         }
+        val wideIndicator = if (viewportSize.width > 0 && viewportSize.height > 0 && ui.streaming) {
+            computeStageWideViewportIndicator(
+                stageMode = stageMode,
+                viewportWidth = viewportSize.width.toFloat(),
+                viewportHeight = viewportSize.height.toFloat(),
+                fitRect = fitRect,
+                scale = zoomScale,
+                panX = panX,
+            )
+        } else {
+            null
+        }
+        var widePillVisible by remember { mutableStateOf(false) }
+        val panBucket = (panX / 8f).roundToInt()
+        val zoomBucket = (zoomScale * 40f).roundToInt()
+        LaunchedEffect(wideIndicator != null, wideIndicator?.isOverview, panBucket, zoomBucket) {
+            if (wideIndicator == null) {
+                widePillVisible = false
+            } else {
+                widePillVisible = true
+                delay(1_200L)
+                widePillVisible = false
+            }
+        }
+
         if (modeHint != null) {
             Row(
                 modifier = Modifier
@@ -6224,6 +6272,68 @@ internal fun RemoteDesktopViewport(
                     )
                 }
             }
+        } else if (wideIndicator != null) {
+            AnimatedVisibility(
+                visible = widePillVisible,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 6.dp),
+                enter = fadeIn(tween(durationMillis = 140)),
+                exit = fadeOut(tween(durationMillis = 220)),
+            ) {
+                val toggleActionLabel = if (wideIndicator.isOverview) L10n.tr("恢复 1:1 视图") else L10n.tr("切换整窗预览")
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = 24.dp)
+                        .clip(CircleShape)
+                        .background(RemoteDesktopTokens.HudGlassFill.copy(alpha = 0.68f))
+                        .border(0.75.dp, RemoteDesktopTokens.HudGlassBorder, CircleShape)
+                        .clickable(role = Role.Button) {
+                            if (wideIndicator.isOverview) {
+                                zoomScale = 1f
+                                panX = ((fitRect.width - viewportSize.width.toFloat()) / 2f).coerceAtLeast(0f)
+                                panY = 0f
+                            } else {
+                                zoomScale = wideIndicator.minZoom
+                                panX = 0f
+                                panY = 0f
+                            }
+                        }
+                        .semantics { contentDescription = toggleActionLabel }
+                        .padding(horizontal = 9.dp, vertical = 3.5.dp)
+                        .testTag("remote-desktop-wide-overview-pill"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val trackWidthDp = 28f
+                    val spanFrac = (wideIndicator.endFraction - wideIndicator.startFraction).coerceIn(0.16f, 1f)
+                    val thumbOffsetDp = (trackWidthDp * wideIndicator.startFraction).coerceIn(0f, trackWidthDp * (1f - spanFrac))
+                    val thumbWidthDp = (trackWidthDp * spanFrac).coerceIn(4.5f, trackWidthDp)
+                    Box(
+                        modifier = Modifier
+                            .size(width = trackWidthDp.dp, height = 4.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.24f)),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .offset(x = thumbOffsetDp.dp)
+                                .size(width = thumbWidthDp.dp, height = 4.dp)
+                                .clip(CircleShape)
+                                .background(RemoteDesktopTokens.HudOnDark.copy(alpha = 0.94f)),
+                        )
+                    }
+                    Text(
+                        text = if (wideIndicator.isOverview) "1:1" else L10n.tr("整窗"),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        color = RemoteDesktopTokens.HudOnDark,
+                        maxLines = 1,
+                    )
+                }
+            }
         }
 
         // Connecting indicator overlay before first frame arrives
@@ -6252,7 +6362,8 @@ internal fun RemoteDesktopViewport(
         } else {
             null
         }
-        if (zoomScale > 1.02f || telemetryText != null) {
+        val showZoomResetBadge = zoomScale > 1.02f || (wideIndicator == null && abs(zoomScale - 1f) > 0.03f)
+        if (showZoomResetBadge || telemetryText != null) {
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -6261,7 +6372,7 @@ internal fun RemoteDesktopViewport(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (zoomScale > 1.02f) {
+                if (showZoomResetBadge) {
                     val zoomLabel = String.format(Locale.US, "%.1f×", zoomScale)
                     Row(
                         modifier = Modifier

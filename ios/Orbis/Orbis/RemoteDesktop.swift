@@ -725,36 +725,9 @@ enum RemoteDesktopInputGeometry {
             height: fitBothH
         )
 
-        guard isStageMode,
-              (stageState == nil || stageState?.backend != .desktop),
-              containerSize.height > containerSize.width * 1.05 else {
-            return fitBothRect
-        }
-        let viewAspect = containerSize.width / containerSize.height
-        let videoAspect = videoSize.width / videoSize.height
-        guard videoAspect > viewAspect * 1.06 else {
-            return fitBothRect
-        }
-
-        let targetHeight: CGFloat
-        if let logical = stageLogicalSize(from: stageState) {
-            if logical.width <= containerSize.width * 1.16 {
-                return fitBothRect
-            }
-            targetHeight = max(fitBothH, min(containerSize.height, logical.height * 1.12))
-        } else {
-            guard videoSize.height >= videoSize.width * 0.50 else {
-                return fitBothRect
-            }
-            targetHeight = containerSize.height
-        }
-        let targetWidth = max(fitBothW, targetHeight * videoAspect)
-        return CGRect(
-            x: (containerSize.width - targetWidth) * 0.5,
-            y: (containerSize.height - targetHeight) * 0.5,
-            width: targetWidth,
-            height: targetHeight
-        )
+        _ = isStageMode
+        _ = stageState
+        return fitBothRect
     }
 
     static func stepStageHorizontalPanAndScroll(
@@ -785,18 +758,97 @@ enum RemoteDesktopInputGeometry {
         return (clampNorm(rawX), clampNorm(rawY))
     }
 
+    struct StageWideViewportIndicator: Equatable {
+        let minZoom: CGFloat
+        let startFraction: CGFloat
+        let endFraction: CGFloat
+        let isOverview: Bool
+    }
+
+    static func minViewportScale(containerSize: CGSize, videoRect: CGRect) -> CGFloat {
+        let vw = containerSize.width.isFinite ? max(1.0, containerSize.width) : 1.0
+        let vh = containerSize.height.isFinite ? max(1.0, containerSize.height) : 1.0
+        let fw = videoRect.width.isFinite ? max(1.0, videoRect.width) : vw
+        let fh = videoRect.height.isFinite ? max(1.0, videoRect.height) : vh
+        if fw <= vw + 1.0 && fh <= vh + 1.0 {
+            return 1.0
+        }
+        return min(1.0, max(0.25, min(vw / fw, vh / fh)))
+    }
+
+    static func clampViewportScale(_ scale: CGFloat, minScale: CGFloat = 1.0) -> CGFloat {
+        let floor = minScale.isFinite ? min(1.0, max(0.25, minScale)) : 1.0
+        guard scale.isFinite else { return 1.0 }
+        return min(5.0, max(floor, scale))
+    }
+
+    static func snapViewportScaleAfterPinch(_ scale: CGFloat, minScale: CGFloat) -> CGFloat {
+        let floor = minScale.isFinite ? min(1.0, max(0.25, minScale)) : 1.0
+        let clamped = clampViewportScale(scale, minScale: floor)
+        if floor < 0.96 && clamped <= floor + 0.03 {
+            return floor
+        }
+        if clamped >= 0.94 && clamped <= 1.05 {
+            return 1.0
+        }
+        return clamped
+    }
+
+    static func computeStageWideViewportIndicator(
+        isStageMode: Bool,
+        containerSize: CGSize,
+        videoRect: CGRect,
+        scale: CGFloat,
+        translationX: CGFloat
+    ) -> StageWideViewportIndicator? {
+        let vw = containerSize.width.isFinite ? max(1.0, containerSize.width) : 1.0
+        let vh = containerSize.height.isFinite ? max(1.0, containerSize.height) : 1.0
+        guard isStageMode, videoRect.width.isFinite, videoRect.width > vw + 12.0 else {
+            return nil
+        }
+        let minZoom = minViewportScale(containerSize: CGSize(width: vw, height: vh), videoRect: videoRect)
+        guard minZoom < 0.975 else { return nil }
+        let s = clampViewportScale(scale, minScale: minZoom)
+        let scaledWidth = max(1.0, videoRect.width * s)
+        let isOverview = s <= minZoom + 0.035 || scaledWidth <= vw + 1.5
+        if isOverview {
+            return StageWideViewportIndicator(
+                minZoom: minZoom,
+                startFraction: 0.0,
+                endFraction: 1.0,
+                isOverview: true
+            )
+        }
+        let clampedPan = clampViewportTranslation(
+            CGPoint(x: translationX, y: 0),
+            containerSize: CGSize(width: vw, height: vh),
+            videoRect: videoRect,
+            scale: s
+        )
+        let visibleFrac = min(1.0, max(0.08, vw / scaledWidth))
+        let rawStart = (((scaledWidth - vw) * 0.5) - clampedPan.x) / scaledWidth
+        let startFrac = min(max(0.0, 1.0 - visibleFrac), max(0.0, rawStart))
+        let endFrac = min(1.0, max(startFrac, startFrac + visibleFrac))
+        return StageWideViewportIndicator(
+            minZoom: minZoom,
+            startFraction: startFrac,
+            endFraction: endFrac,
+            isOverview: false
+        )
+    }
+
     static func clampViewportTranslation(
         _ translation: CGPoint,
         containerSize: CGSize,
         videoRect: CGRect,
         scale: CGFloat
     ) -> CGPoint {
-        let finiteScale = scale.isFinite ? scale : 1.0
-        let s = min(5.0, max(1.0, finiteScale))
         guard containerSize.width.isFinite, containerSize.height.isFinite,
               containerSize.width > 0, containerSize.height > 0 else {
             return .zero
         }
+        let minZoom = minViewportScale(containerSize: containerSize, videoRect: videoRect)
+        let s = clampViewportScale(scale, minScale: minZoom)
         let maxOffsetX = max(0, max((videoRect.width * s - containerSize.width) * 0.5, videoRect.width * (s - 1.0) * 0.5))
         let maxOffsetY = max(0, max((videoRect.height * s - containerSize.height) * 0.5, videoRect.height * (s - 1.0) * 0.5))
         guard s > 1.001 || maxOffsetX > 0.5 || maxOffsetY > 0.5 else {
@@ -818,7 +870,8 @@ enum RemoteDesktopInputGeometry {
         scale: CGFloat,
         translation: CGPoint
     ) -> CGPoint {
-        let s = min(5.0, max(1.0, scale))
+        let minZoom = minViewportScale(containerSize: containerSize, videoRect: videoRect)
+        let s = clampViewportScale(scale, minScale: minZoom)
         let cx = containerSize.width * 0.5
         let cy = containerSize.height * 0.5
         let u = CGFloat(clampNorm(normX) / 1000.0)
@@ -838,7 +891,8 @@ enum RemoteDesktopInputGeometry {
         scale: CGFloat,
         translation: CGPoint
     ) -> (normX: Double, normY: Double)? {
-        let s = min(5.0, max(1.0, scale))
+        let minZoom = minViewportScale(containerSize: containerSize, videoRect: videoRect)
+        let s = clampViewportScale(scale, minScale: minZoom)
         let cx = containerSize.width * 0.5
         let cy = containerSize.height * 0.5
         let contentPoint = CGPoint(
@@ -857,7 +911,8 @@ enum RemoteDesktopInputGeometry {
         scale: CGFloat,
         edgeMargin: CGFloat
     ) -> CGPoint {
-        let s = min(5.0, max(1.0, scale))
+        let minZoom = minViewportScale(containerSize: containerSize, videoRect: videoRect)
+        let s = clampViewportScale(scale, minScale: minZoom)
         guard containerSize.width > 0, containerSize.height > 0, videoRect.width > 0, videoRect.height > 0,
               (s > 1.001 || videoRect.width * s > containerSize.width + 1.0 || videoRect.height * s > containerSize.height + 1.0) else {
             return .zero
@@ -917,7 +972,8 @@ enum RemoteDesktopInputGeometry {
         edgeZone: CGFloat,
         maxStep: CGFloat
     ) -> (translation: CGPoint, normX: Double, normY: Double, moved: Bool) {
-        let s = min(5.0, max(1.0, scale))
+        let minZoom = minViewportScale(containerSize: containerSize, videoRect: videoRect)
+        let s = clampViewportScale(scale, minScale: minZoom)
         let vw = max(1, containerSize.width)
         let vh = max(1, containerSize.height)
         let canAutoPan = s > 1.02 || videoRect.width * s > vw + 2.0 || videoRect.height * s > vh + 2.0

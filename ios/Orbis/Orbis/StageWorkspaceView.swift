@@ -219,6 +219,10 @@ struct StageWorkspaceView: View {
     @Environment(\.displayScale) private var displayScale
     @State private var zoomScale: CGFloat = 1.0
     @State private var resetZoomToken: Int = 0
+    @State private var toggleOverviewToken: Int = 0
+    @State private var wideViewportIndicator: RemoteDesktopInputGeometry.StageWideViewportIndicator? = nil
+    @State private var widePillVisible: Bool = false
+    @State private var widePillHideTask: Task<Void, Never>? = nil
     @State private var launcherState: StageLauncherPresentation = .closed
     @State private var openFullLauncherInDockEdit = false
     @State private var dockCustomState: StageDockCustomState = StageDockCustomState()
@@ -432,16 +436,79 @@ struct StageWorkspaceView: View {
                                 wheelModeLocked: false,
                                 zoomScale: $zoomScale,
                                 resetZoomToken: resetZoomToken,
+                                toggleOverviewToken: toggleOverviewToken,
                                 imePanY: activeImePanY,
                                 isStageMode: true,
                                 onStageDirectTapNormY: { normY in
                                     desktop.recordStageTapNormY(normY)
+                                },
+                                onWideViewportChanged: { indicator in
+                                    wideViewportIndicator = indicator
+                                    widePillHideTask?.cancel()
+                                    if indicator != nil {
+                                        withAnimation(.easeOut(duration: 0.14)) {
+                                            widePillVisible = true
+                                        }
+                                        widePillHideTask = Task { @MainActor in
+                                            try? await Task.sleep(for: .milliseconds(1200))
+                                            guard !Task.isCancelled else { return }
+                                            withAnimation(.easeOut(duration: 0.22)) {
+                                                widePillVisible = false
+                                            }
+                                        }
+                                    } else {
+                                        widePillVisible = false
+                                    }
                                 },
                                 armedMouseButton: armedMouseButton,
                                 onConsumeArmedMouseButton: {
                                     armedMouseButton = nil
                                 }
                             )
+
+                            if let wide = wideViewportIndicator,
+                               widePillVisible,
+                               composingPreview.isEmpty,
+                               desktop.stageSwitchingTarget == nil,
+                               !desktop.stageLayoutSettling,
+                               desktop.hasReceivedFrame,
+                               desktop.stageState?.mode == .stage {
+                                VStack {
+                                    Button {
+                                        toggleOverviewToken += 1
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            let trackW: CGFloat = 28.0
+                                            let spanFrac = min(1.0, max(0.16, wide.endFraction - wide.startFraction))
+                                            let thumbOffset = min(trackW * (1.0 - spanFrac), max(0.0, trackW * wide.startFraction))
+                                            let thumbW = min(trackW, max(4.5, trackW * spanFrac))
+                                            ZStack(alignment: .leading) {
+                                                Capsule()
+                                                    .fill(Color.white.opacity(0.24))
+                                                    .frame(width: trackW, height: 4)
+                                                Capsule()
+                                                    .fill(Color.white.opacity(0.94))
+                                                    .frame(width: thumbW, height: 4)
+                                                    .offset(x: thumbOffset)
+                                            }
+                                            Text(wide.isOverview ? "1:1" : L10n.tr("整窗"))
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                                .foregroundStyle(Color.white)
+                                        }
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(Color.black.opacity(0.58), in: Capsule())
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityIdentifier("remote-desktop-wide-overview-pill")
+                                    .padding(.top, 6)
+                                    Spacer()
+                                }
+                            }
 
                             if desktop.stageSwitchingTarget != nil
                                 || desktop.stageLayoutSettling
