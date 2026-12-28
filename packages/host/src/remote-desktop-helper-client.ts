@@ -64,6 +64,7 @@ export type DesktopHelperCommandName =
   | "stage.menu.list"
   | "stage.menu.invoke"
   | "mic.configure"
+  | "camera.configure"
   | "notifications.configure";
 
 export interface DesktopHelperWindowBounds {
@@ -105,6 +106,7 @@ export interface DesktopHelperProbeResult {
   frontmostWindow?: DesktopHelperWindowInfo;
   capabilities?: string[];
   virtualMicDeviceName?: string;
+  virtualCameraDeviceName?: string;
 }
 
 export interface DesktopHelperMicConfigureParams {
@@ -116,6 +118,29 @@ export interface DesktopHelperMicConfigureResult {
   active: boolean;
   deviceName?: string;
   error?: string;
+}
+
+export interface DesktopHelperCameraConfigureParams {
+  enabled: boolean;
+  facing?: "front" | "back";
+}
+
+export interface DesktopHelperCameraConfigureResult {
+  ok: boolean;
+  active: boolean;
+  deviceName?: string;
+  error?: string;
+}
+
+export interface DesktopHelperCameraFrameParams {
+  dataBase64: string;
+  codec?: "jpeg" | "h264";
+  isKeyframe?: boolean;
+  width: number;
+  height: number;
+  rotation?: number;
+  facing?: "front" | "back";
+  seq?: number;
 }
 
 export interface DesktopHelperNotificationsConfigureParams {
@@ -370,6 +395,7 @@ export interface DesktopHelperClipboardParams {
   paths?: string[];
   paste?: boolean;
   pasteMode?: RemoteDesktopClipboardPasteMode;
+  skipSensitive?: boolean;
 }
 
 export interface DesktopHelperClipboardResult {
@@ -559,6 +585,8 @@ export interface DesktopHelperDriver {
   stageMenuInvoke?(params: DesktopHelperStageMenuInvokeParams): Promise<DesktopHelperStageMenuInvokeResult>;
   configureMic?(params: DesktopHelperMicConfigureParams): Promise<DesktopHelperMicConfigureResult>;
   sendMicAudioFast?(rawOrbaPacket: Uint8Array): boolean;
+  configureCamera?(params: DesktopHelperCameraConfigureParams): Promise<DesktopHelperCameraConfigureResult>;
+  sendCameraFrameFast?(params: DesktopHelperCameraFrameParams): boolean;
   configureNotifications?(
     params: DesktopHelperNotificationsConfigureParams,
   ): Promise<DesktopHelperNotificationsConfigureResult>;
@@ -1155,6 +1183,10 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       typeof obj.virtualMicDeviceName === "string" && obj.virtualMicDeviceName.trim().length > 0
         ? obj.virtualMicDeviceName.trim().slice(0, 256)
         : undefined;
+    const virtualCameraDeviceName =
+      typeof obj.virtualCameraDeviceName === "string" && obj.virtualCameraDeviceName.trim().length > 0
+        ? obj.virtualCameraDeviceName.trim().slice(0, 256)
+        : undefined;
     return {
       displays,
       permissions,
@@ -1166,6 +1198,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       ...(frontmostWindow ? { frontmostWindow } : {}),
       ...(capabilities && capabilities.length > 0 ? { capabilities } : {}),
       ...(virtualMicDeviceName ? { virtualMicDeviceName } : {}),
+      ...(virtualCameraDeviceName ? { virtualCameraDeviceName } : {}),
     };
   }
 
@@ -1396,6 +1429,62 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
     }
   }
 
+  async configureCamera(
+    params: DesktopHelperCameraConfigureParams,
+  ): Promise<DesktopHelperCameraConfigureResult> {
+    const raw = await this.#call("camera.configure", {
+      enabled: Boolean(params.enabled),
+      ...(params.facing ? { facing: params.facing } : {}),
+    });
+    const obj = isRecord(raw) ? raw : {};
+    const deviceName =
+      typeof obj.deviceName === "string" && obj.deviceName.trim().length > 0
+        ? obj.deviceName.trim().slice(0, 256)
+        : undefined;
+    const error =
+      typeof obj.error === "string" && obj.error.trim().length > 0
+        ? obj.error.trim().slice(0, 512)
+        : undefined;
+    return {
+      ok: obj.ok !== false,
+      active: obj.active === true,
+      ...(deviceName ? { deviceName } : {}),
+      ...(error ? { error } : {}),
+    };
+  }
+
+  sendCameraFrameFast(params: DesktopHelperCameraFrameParams): boolean {
+    if (
+      this.#stoppingPromise !== undefined ||
+      !this.#child?.stdin ||
+      this.#child.stdin.destroyed ||
+      this.#child.stdin.writableLength >= 512 * 1024
+    ) {
+      return false;
+    }
+    this.#clearIdleTimer();
+    try {
+      const payload = JSON.stringify({
+        cmd: "camera.frame",
+        params: {
+          dataBase64: params.dataBase64,
+          ...(params.codec ? { codec: params.codec } : {}),
+          ...(params.isKeyframe !== undefined ? { isKeyframe: params.isKeyframe } : {}),
+          width: params.width,
+          height: params.height,
+          ...(params.rotation !== undefined ? { rotation: params.rotation } : {}),
+          ...(params.facing ? { facing: params.facing } : {}),
+          ...(params.seq !== undefined ? { seq: params.seq } : {}),
+        },
+      });
+      this.#child.stdin.write(`${payload}\n`, "utf8");
+      this.#refreshIdleTimer();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async configureNotifications(
     params: DesktopHelperNotificationsConfigureParams,
   ): Promise<DesktopHelperNotificationsConfigureResult> {
@@ -1453,6 +1542,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       ...(params.paths !== undefined ? { paths: params.paths } : {}),
       ...(params.paste !== undefined ? { paste: params.paste } : {}),
       ...(params.pasteMode !== undefined ? { pasteMode: params.pasteMode } : {}),
+      ...(params.skipSensitive !== undefined ? { skipSensitive: params.skipSensitive } : {}),
     });
     const obj = isRecord(raw) ? raw : {};
     const paths = Array.isArray(obj.paths)

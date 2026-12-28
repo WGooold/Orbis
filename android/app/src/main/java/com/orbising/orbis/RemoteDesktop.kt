@@ -90,6 +90,8 @@ internal const val ORBU_KIND_CONTROL = 0x06
 internal const val ORBU_KIND_CONTROL_ACK = 0x07
 internal const val ORBU_KIND_KCP = 0x08
 internal const val ORBU_KIND_MIC_AUDIO = 0x09
+internal const val ORBU_KIND_CAMERA_VIDEO = 0x0A
+internal const val ORBU_CAMERA_MAX_SLICE_BYTES = 1150
 internal const val ORBU_CONTROL_FLAG_REQUIRES_ACK = 0x01
 internal const val ORBU_MAX_NACK_ENTRIES = 16
 internal const val ORBU_MAX_CHUNK_RETRANSMITS = 4
@@ -302,6 +304,11 @@ internal data class HostDesktopStateUi(
     val micSupported: Boolean? = null,
     val micDeviceName: String? = null,
     val micEnabled: Boolean? = null,
+    val cameraSupported: Boolean? = null,
+    val cameraDeviceName: String? = null,
+    val cameraEnabled: Boolean? = null,
+    val cameraFacing: String? = null,
+    val clipboardSyncEnabled: Boolean? = null,
     val transportMode: String? = null,
     val targetBitrateKbps: Int? = null,
     val targetFps: Int? = null,
@@ -336,6 +343,7 @@ internal data class HostDesktopClipboardResultUi(
     val text: String? = null,
     val paths: List<String> = emptyList(),
     val pasted: Boolean? = null,
+    val autoSync: Boolean = false,
     val error: String? = null,
 )
 
@@ -374,6 +382,9 @@ internal fun buildHostDesktopStartPayload(
     controlEnabled: Boolean = true,
     audioEnabled: Boolean? = null,
     micEnabled: Boolean? = null,
+    cameraEnabled: Boolean? = null,
+    cameraFacing: String? = null,
+    clipboardSyncEnabled: Boolean? = null,
     udpCandidates: List<RemoteDesktopUdpCandidate>? = null,
     udpNatKind: String? = null,
     udpPortDelta: Int? = null,
@@ -402,6 +413,9 @@ internal fun buildHostDesktopStartPayload(
         put("controlEnabled", controlEnabled)
         audioEnabled?.let { put("audioEnabled", it) }
         micEnabled?.let { put("micEnabled", it) }
+        cameraEnabled?.let { put("cameraEnabled", it) }
+        cameraFacing?.takeIf { it == "front" || it == "back" }?.let { put("cameraFacing", it) }
+        clipboardSyncEnabled?.let { put("clipboardSyncEnabled", it) }
         udpCandidates?.take(16)?.takeIf { it.isNotEmpty() }?.let { candidates ->
             put("udpCandidates", encodeUdpCandidatesJson(candidates))
         }
@@ -432,6 +446,9 @@ internal fun buildHostDesktopConfigurePayload(
     controlEnabled: Boolean? = null,
     audioEnabled: Boolean? = null,
     micEnabled: Boolean? = null,
+    cameraEnabled: Boolean? = null,
+    cameraFacing: String? = null,
+    clipboardSyncEnabled: Boolean? = null,
     requestKeyframe: Boolean? = null,
     udpCandidates: List<RemoteDesktopUdpCandidate>? = null,
     udpNatKind: String? = null,
@@ -454,6 +471,9 @@ internal fun buildHostDesktopConfigurePayload(
     controlEnabled?.let { put("controlEnabled", it) }
     audioEnabled?.let { put("audioEnabled", it) }
     micEnabled?.let { put("micEnabled", it) }
+    cameraEnabled?.let { put("cameraEnabled", it) }
+    cameraFacing?.takeIf { it == "front" || it == "back" }?.let { put("cameraFacing", it) }
+    clipboardSyncEnabled?.let { put("clipboardSyncEnabled", it) }
     requestKeyframe?.let { put("requestKeyframe", it) }
     udpCandidates?.take(16)?.takeIf { it.isNotEmpty() }?.let { candidates ->
         put("udpCandidates", encodeUdpCandidatesJson(candidates))
@@ -490,6 +510,31 @@ internal fun buildHostDesktopMicFramePayload(
     put("protocolVersion", protocolVersion)
     put("sessionId", sessionId)
     put("dataBase64", dataBase64)
+}
+
+internal fun buildHostDesktopCameraFramePayload(
+    sessionId: String,
+    dataBase64: String,
+    width: Int,
+    height: Int,
+    rotation: Int,
+    facing: String,
+    seq: Long,
+    codec: String = "jpeg",
+    isKeyframe: Boolean? = null,
+    protocolVersion: Int = PROTOCOL_VERSION,
+): JsonObject = buildJsonObject {
+    put("type", "host.desktop.camera.frame")
+    put("protocolVersion", protocolVersion)
+    put("sessionId", sessionId)
+    put("dataBase64", dataBase64)
+    put("codec", codec)
+    isKeyframe?.let { put("isKeyframe", it) }
+    put("width", width)
+    put("height", height)
+    put("rotation", rotation)
+    put("facing", facing)
+    put("seq", seq)
 }
 
 internal fun buildHostDesktopFrameAckPayload(
@@ -657,6 +702,11 @@ internal fun parseHostDesktopStateMessage(obj: JsonObject): HostDesktopStateUi {
         micSupported = (obj["micSupported"] as? JsonPrimitive)?.booleanOrNull,
         micDeviceName = obj.str("micDeviceName"),
         micEnabled = (obj["micEnabled"] as? JsonPrimitive)?.booleanOrNull,
+        cameraSupported = (obj["cameraSupported"] as? JsonPrimitive)?.booleanOrNull,
+        cameraDeviceName = obj.str("cameraDeviceName"),
+        cameraEnabled = (obj["cameraEnabled"] as? JsonPrimitive)?.booleanOrNull,
+        cameraFacing = obj.str("cameraFacing"),
+        clipboardSyncEnabled = (obj["clipboardSyncEnabled"] as? JsonPrimitive)?.booleanOrNull,
         transportMode = obj.str("transportMode"),
         targetBitrateKbps = (obj["targetBitrateKbps"] as? JsonPrimitive)?.intOrNull,
         targetFps = (obj["targetFps"] as? JsonPrimitive)?.intOrNull,
@@ -703,6 +753,7 @@ internal fun parseHostDesktopClipboardResultMessage(obj: JsonObject): HostDeskto
         (el as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.takeIf { it.isNotBlank() }
     }
     val pasted = (obj["pasted"] as? JsonPrimitive)?.booleanOrNull
+    val autoSync = (obj["autoSync"] as? JsonPrimitive)?.booleanOrNull ?: false
     val error = (obj["error"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
     return HostDesktopClipboardResultUi(
         requestId = requestId,
@@ -711,6 +762,7 @@ internal fun parseHostDesktopClipboardResultMessage(obj: JsonObject): HostDeskto
         text = text,
         paths = paths,
         pasted = pasted,
+        autoSync = autoSync,
         error = error,
     )
 }
@@ -1260,6 +1312,79 @@ internal fun encodeOrbuMicAudioPacket(
     val plaintext = ByteArray(tokenBytes.size + orbaPayload.size)
     tokenBytes.copyInto(plaintext, 0)
     orbaPayload.copyInto(plaintext, tokenBytes.size)
+    val sealed = Crypto.sealAead(sessionKey, nonce, aad, plaintext)
+    val out = ByteArray(ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + sealed.size)
+    aad.copyInto(out, 0)
+    nonce.copyInto(out, ORBU_CONTROL_HEADER_BYTES)
+    sealed.copyInto(out, ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES)
+    return out
+}
+
+internal fun buildOrbcCameraPacket(
+    payload: ByteArray,
+    width: Int,
+    height: Int,
+    rotation: Int,
+    facing: String,
+    seq: Long,
+    isKeyframe: Boolean,
+    codecCode: Int = 0,
+): ByteArray {
+    val normRot = ((rotation % 360) + 360) % 360
+    val rotIdx = (normRot / 90) and 0x03
+    val flags = (if (isKeyframe) 0x01 else 0x00) or
+        (if (facing == "front") 0x02 else 0x00) or
+        (rotIdx shl 2)
+    val out = ByteArray(16 + payload.size)
+    out[0] = 'O'.code.toByte()
+    out[1] = 'R'.code.toByte()
+    out[2] = 'B'.code.toByte()
+    out[3] = 'C'.code.toByte()
+    out[4] = 1.toByte()
+    out[5] = flags.toByte()
+    out[6] = ((width shr 8) and 0xFF).toByte()
+    out[7] = (width and 0xFF).toByte()
+    out[8] = ((height shr 8) and 0xFF).toByte()
+    out[9] = (height and 0xFF).toByte()
+    val seq32 = (seq and 0xFFFFFFFFL).toInt()
+    out[10] = ((seq32 ushr 24) and 0xFF).toByte()
+    out[11] = ((seq32 ushr 16) and 0xFF).toByte()
+    out[12] = ((seq32 ushr 8) and 0xFF).toByte()
+    out[13] = (seq32 and 0xFF).toByte()
+    out[14] = ((codecCode shr 8) and 0xFF).toByte()
+    out[15] = (codecCode and 0xFF).toByte()
+    payload.copyInto(out, 16)
+    return out
+}
+
+internal fun encodeOrbuCameraChunkPacket(
+    sessionKey: ByteArray,
+    frameId: Int,
+    chunkIndex: Int,
+    chunkCount: Int,
+    src: ByteArray,
+    srcOffset: Int,
+    srcLen: Int,
+    nonce: ByteArray = Crypto.randomBytes(ORBU_NONCE_BYTES),
+): ByteArray {
+    val aad = byteArrayOf(
+        'O'.code.toByte(),
+        'R'.code.toByte(),
+        'B'.code.toByte(),
+        'U'.code.toByte(),
+        ORBU_KIND_CAMERA_VIDEO.toByte(),
+        0,
+        0,
+        0,
+    )
+    val plaintext = ByteArray(6 + srcLen)
+    plaintext[0] = ((frameId shr 8) and 0xFF).toByte()
+    plaintext[1] = (frameId and 0xFF).toByte()
+    plaintext[2] = ((chunkIndex shr 8) and 0xFF).toByte()
+    plaintext[3] = (chunkIndex and 0xFF).toByte()
+    plaintext[4] = ((chunkCount shr 8) and 0xFF).toByte()
+    plaintext[5] = (chunkCount and 0xFF).toByte()
+    src.copyInto(plaintext, 6, srcOffset, srcOffset + srcLen)
     val sealed = Crypto.sealAead(sessionKey, nonce, aad, plaintext)
     val out = ByteArray(ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + sealed.size)
     aad.copyInto(out, 0)
@@ -2918,6 +3043,44 @@ internal class RemoteDesktopUdpClient(
         val key = sessionKeyBytes ?: return false
         val pktBytes = runCatching { encodeOrbuKcpPacket(key, compoundKcp) }.getOrNull() ?: return false
         dispatchControlDatagram(pktBytes)
+        return true
+    }
+
+    private val cameraFrameIdCounter = AtomicInteger(0)
+
+    fun sendCameraVideoPacket(orbcPayload: ByteArray): Boolean {
+        if (closed.get() || !signaledActive.get() || verifiedPeer == null) return false
+        val key = sessionKeyBytes ?: return false
+        if (orbcPayload.size <= 16) return false
+        val chunkCount = (orbcPayload.size + ORBU_CAMERA_MAX_SLICE_BYTES - 1) / ORBU_CAMERA_MAX_SLICE_BYTES
+        if (chunkCount < 1 || chunkCount > 256) return false
+        val frameId = cameraFrameIdCounter.incrementAndGet() and 0xFFFF
+        val packets = ArrayList<ByteArray>(chunkCount)
+        var offset = 0
+        for (idx in 0 until chunkCount) {
+            val len = minOf(ORBU_CAMERA_MAX_SLICE_BYTES, orbcPayload.size - offset)
+            val pkt = runCatching {
+                encodeOrbuCameraChunkPacket(key, frameId, idx, chunkCount, orbcPayload, offset, len)
+            }.getOrNull() ?: return false
+            packets.add(pkt)
+            offset += len
+        }
+        runCatching {
+            txExecutor.execute {
+                if (closed.get()) return@execute
+                val peer = verifiedPeer ?: return@execute
+                val fallbackSock = socket?.takeIf { !it.isClosed } ?: return@execute
+                val activeSock = verifiedSocket?.takeIf { !it.isClosed }
+                    ?: socketsForProbingTarget(peer, fallbackSock).firstOrNull()
+                    ?: fallbackSock
+                for (pkt in packets) {
+                    if (closed.get()) break
+                    runCatching {
+                        activeSock.send(DatagramPacket(pkt, pkt.size, peer))
+                    }
+                }
+            }
+        }
         return true
     }
 
@@ -5010,6 +5173,11 @@ internal data class RemoteDesktopUiState(
     val audioEnabled: Boolean = true,
     val micEnabled: Boolean = false,
     val micLevel: Float = 0f,
+    val cameraEnabled: Boolean = false,
+    val cameraFacing: String = "back",
+    val clipboardSyncEnabled: Boolean = true,
+    val lastAutoSyncedClipboardText: String? = null,
+    val lastAutoSyncedClipboardSeq: Long = 0L,
     val dragLocked: Boolean = false,
     val pointerMode: RemoteDesktopPointerMode = RemoteDesktopPointerMode.Trackpad,
     val stickyModifiers: Set<RemoteDesktopModifier> = emptySet(),
@@ -5151,6 +5319,12 @@ internal data class RemoteDesktopUiState(
 
     val micDeviceName: String?
         get() = hostState?.micDeviceName?.takeIf { it.isNotBlank() }
+
+    val isCameraSupported: Boolean
+        get() = hostState?.cameraSupported != false
+
+    val cameraDeviceName: String?
+        get() = hostState?.cameraDeviceName?.takeIf { it.isNotBlank() }
 
     val desktopNotificationsEnabled: Boolean
         get() = hostState?.policy?.forwardNotifications ?: true
@@ -7098,6 +7272,129 @@ internal class RemoteDesktopController(
     fun toggleMic(): Boolean =
         setMicEnabled(!mutableUi.value.micEnabled)
 
+    private var cameraFrameSeq: Long = 0L
+
+    fun sendCameraH264Frame(
+        annexB: ByteArray,
+        isKeyframe: Boolean,
+        width: Int,
+        height: Int,
+        rotation: Int,
+        facing: String,
+    ) {
+        val current = mutableUi.value
+        val sid = current.sessionId ?: return
+        if (!current.cameraEnabled || !current.controlEnabled || !isReady()) return
+        if (annexB.isEmpty() || annexB.size > 240_000) return
+        val seq = ++cameraFrameSeq
+        val orbc = buildOrbcCameraPacket(
+            payload = annexB,
+            width = width,
+            height = height,
+            rotation = rotation,
+            facing = facing,
+            seq = seq,
+            isKeyframe = isKeyframe,
+            codecCode = 0,
+        )
+        if (udpClient?.sendCameraVideoPacket(orbc) == true) {
+            return
+        }
+        // Fallback when UDP P2P is inactive (e.g. Relay): send compact H.264 Annex-B over E2EE control.
+        val b64 = android.util.Base64.encodeToString(annexB, android.util.Base64.NO_WRAP)
+        sendControlOffMainThread(
+            payload = buildHostDesktopCameraFramePayload(
+                sessionId = sid,
+                dataBase64 = b64,
+                width = width,
+                height = height,
+                rotation = rotation,
+                facing = facing,
+                seq = seq,
+                codec = "h264",
+                isKeyframe = isKeyframe,
+            ),
+            coalescableKey = if (isKeyframe) null else "camera_frame",
+        )
+    }
+
+    fun sendCameraFrame(
+        dataBase64: String,
+        width: Int,
+        height: Int,
+        rotation: Int,
+        facing: String,
+    ) {
+        val current = mutableUi.value
+        val sid = current.sessionId ?: return
+        if (!current.cameraEnabled || !current.controlEnabled || !isReady()) return
+        val seq = ++cameraFrameSeq
+        sendControlOffMainThread(
+            payload = buildHostDesktopCameraFramePayload(
+                sessionId = sid,
+                dataBase64 = dataBase64,
+                width = width,
+                height = height,
+                rotation = rotation,
+                facing = facing,
+                seq = seq,
+            ),
+            coalescableKey = "camera_frame",
+        )
+    }
+
+    fun setCameraEnabled(enabled: Boolean, facing: String? = null): Boolean {
+        val current = mutableUi.value
+        val nextFacing = facing ?: current.cameraFacing
+        if (enabled && (!current.controlEnabled || current.hostState?.policy?.allowInput == false)) {
+            val msg = L10n.tr("仅查看模式下无法开启手机摄像头")
+            mutableUi.update { it.copy(stageNotice = msg, clipboardNotice = msg) }
+            return false
+        }
+        mutableUi.update { it.copy(cameraEnabled = enabled, cameraFacing = nextFacing) }
+        val sid = current.sessionId
+        if (sid != null && startDispatchedSessionId == sid && isReady()) {
+            val reqId = connectionRequestId()
+            trackedRequestIds.add(reqId)
+            sendControlOffMainThread(
+                buildHostDesktopConfigurePayload(
+                    sessionId = sid,
+                    requestId = reqId,
+                    cameraEnabled = enabled,
+                    cameraFacing = nextFacing,
+                ),
+            )
+        }
+        return true
+    }
+
+    fun toggleCamera(): Boolean =
+        setCameraEnabled(!mutableUi.value.cameraEnabled)
+
+    fun switchCameraFacing(): Boolean {
+        val current = mutableUi.value
+        val nextFacing = if (current.cameraFacing == "front") "back" else "front"
+        return setCameraEnabled(current.cameraEnabled, nextFacing)
+    }
+
+    fun setClipboardSyncEnabled(enabled: Boolean) {
+        val current = mutableUi.value
+        if (current.clipboardSyncEnabled == enabled) return
+        mutableUi.update { it.copy(clipboardSyncEnabled = enabled) }
+        val sid = current.sessionId
+        if (sid != null && startDispatchedSessionId == sid && isReady()) {
+            val reqId = connectionRequestId()
+            trackedRequestIds.add(reqId)
+            sendControlOffMainThread(
+                buildHostDesktopConfigurePayload(
+                    sessionId = sid,
+                    requestId = reqId,
+                    clipboardSyncEnabled = enabled,
+                ),
+            )
+        }
+    }
+
     fun setVoiceCaptureDucking(active: Boolean) {
         audioPlayer.setMutedForVoiceCapture(active)
         micBackend.setPausedForDictation(active)
@@ -8389,6 +8686,19 @@ internal class RemoteDesktopController(
                 val readCb = pendingClipboardReads.remove(res.requestId)
                 val writeCb = pendingClipboardWrites.remove(res.requestId)
                 mutableUi.update { it.copy(clipboardBusy = false) }
+                if (res.autoSync && res.ok) {
+                    val syncedText = res.text.orEmpty()
+                    if (syncedText.isNotEmpty() && mutableUi.value.clipboardSyncEnabled) {
+                        mutableUi.update {
+                            it.copy(
+                                lastAutoSyncedClipboardText = syncedText,
+                                lastAutoSyncedClipboardSeq = it.lastAutoSyncedClipboardSeq + 1L,
+                                stageNotice = L10n.tr("已复制到手机剪贴板"),
+                            )
+                        }
+                    }
+                    return true
+                }
                 if (readCb != null) {
                     val result = if (res.ok) {
                         Result.success(res.text.orEmpty())

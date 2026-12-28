@@ -8816,9 +8816,12 @@ public:
             writer_.sendOk(id, JsonValue(std::move(res)));
         } else if (cmd == "camera.frame") {
             if (const auto* b64 = params.find("dataBase64"); b64 && b64->isString()) {
+                const std::string codec = params.find("codec") ? params.find("codec")->asString() : "jpeg";
+                const bool isKeyframe = params.find("isKeyframe") ? params.find("isKeyframe")->asBool(false) : false;
                 const int rotation = params.find("rotation") ? static_cast<int>(params.find("rotation")->asInt(0)) : 0;
                 const std::string facing = params.find("facing") ? params.find("facing")->asString() : "";
-                orbis_win_cam::WinVirtualCameraController::instance().ingestJpegBase64(b64->asString(), rotation, facing);
+                orbis_win_cam::WinVirtualCameraController::instance().ingestFrameBase64(
+                    b64->asString(), codec, isKeyframe, rotation, facing);
             }
         } else if (cmd == "notifications.configure") {
             const bool enabled = params.find("enabled") ? params.find("enabled")->asBool(false) : false;

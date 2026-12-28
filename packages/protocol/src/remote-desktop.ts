@@ -180,6 +180,9 @@ export const HostDesktopStartRequestSchema = z.strictObject({
   controlEnabled: z.boolean().default(true),
   audioEnabled: z.boolean().optional(),
   micEnabled: z.boolean().optional(),
+  cameraEnabled: z.boolean().optional(),
+  cameraFacing: z.enum(["front", "back"]).optional(),
+  clipboardSyncEnabled: z.boolean().optional(),
   udpCandidates: z.array(RemoteDesktopUdpCandidateSchema).max(16).optional(),
   udpNatKind: RemoteDesktopNatKindSchema.optional(),
   udpPortDelta: z.number().int().min(-64).max(64).optional(),
@@ -202,6 +205,9 @@ export const HostDesktopConfigureRequestSchema = z.strictObject({
   controlEnabled: z.boolean().optional(),
   audioEnabled: z.boolean().optional(),
   micEnabled: z.boolean().optional(),
+  cameraEnabled: z.boolean().optional(),
+  cameraFacing: z.enum(["front", "back"]).optional(),
+  clipboardSyncEnabled: z.boolean().optional(),
   requestKeyframe: z.boolean().optional(),
   udpCandidates: z.array(RemoteDesktopUdpCandidateSchema).max(16).optional(),
   udpNatKind: RemoteDesktopNatKindSchema.optional(),
@@ -244,6 +250,24 @@ export const HostDesktopMicFrameRequestSchema = z.strictObject({
 });
 export type HostDesktopMicFrameRequest = z.infer<typeof HostDesktopMicFrameRequestSchema>;
 
+export const RemoteDesktopCameraFacingSchema = z.enum(["front", "back"]);
+export type RemoteDesktopCameraFacing = z.infer<typeof RemoteDesktopCameraFacingSchema>;
+
+export const HostDesktopCameraFrameRequestSchema = z.strictObject({
+  type: z.literal("host.desktop.camera.frame"),
+  sessionId: z.string().min(16).max(128),
+  /** Base64-encoded JPEG or Annex-B H.264 frame from mobile front/back camera (<= 256 KiB raw). */
+  dataBase64: z.string().min(16).max(360_000),
+  codec: z.enum(["jpeg", "h264"]).optional(),
+  isKeyframe: z.boolean().optional(),
+  width: z.number().int().positive().max(3840),
+  height: z.number().int().positive().max(2160),
+  rotation: z.number().int().min(0).max(270).optional(),
+  facing: RemoteDesktopCameraFacingSchema.optional(),
+  seq: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+});
+export type HostDesktopCameraFrameRequest = z.infer<typeof HostDesktopCameraFrameRequestSchema>;
+
 export const RemoteDesktopClipboardPasteModeSchema = z.enum(["auto", "clipboard_only", "path_text"]);
 export type RemoteDesktopClipboardPasteMode = z.infer<typeof RemoteDesktopClipboardPasteModeSchema>;
 
@@ -277,6 +301,11 @@ export const HostDesktopStateMessageSchema = z.strictObject({
   micEnabled: z.boolean().optional(),
   micSupported: z.boolean().optional(),
   micDeviceName: z.string().min(1).max(256).optional(),
+  cameraEnabled: z.boolean().optional(),
+  cameraSupported: z.boolean().optional(),
+  cameraFacing: RemoteDesktopCameraFacingSchema.optional(),
+  cameraDeviceName: z.string().min(1).max(256).optional(),
+  clipboardSyncEnabled: z.boolean().optional(),
   transportMode: RemoteDesktopTransportModeSchema.optional(),
   targetBitrateKbps: z.number().int().positive().max(100_000).optional(),
   targetFps: z.number().int().positive().max(120).optional(),
@@ -310,6 +339,7 @@ export const HostDesktopClipboardResultMessageSchema = z.strictObject({
   text: z.string().max(262_144).optional(),
   paths: z.array(z.string().min(1).max(4096)).max(16).optional(),
   pasted: z.boolean().optional(),
+  autoSync: z.boolean().optional(),
   error: z.string().max(512).optional(),
 });
 export type HostDesktopClipboardResultMessage = z.infer<typeof HostDesktopClipboardResultMessageSchema>;

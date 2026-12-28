@@ -2,20 +2,20 @@ package com.orbising.orbis
 
 import android.graphics.Bitmap
 import android.graphics.Canvas as AndroidCanvas
-import android.graphics.ImageFormat
 import android.graphics.Paint as AndroidPaint
 import android.graphics.Path as AndroidPath
-import android.graphics.Rect
-import android.graphics.YuvImage
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
 import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
-import android.util.Base64
 import android.util.Size
+import android.view.Surface
 import androidx.annotation.OptIn
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
@@ -91,19 +91,20 @@ import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
-// ── 1. Headless Phone Camera Uplink Streamer (CameraX ImageAnalysis -> JPEG Base64) ──
+// ── 1. Headless Phone Camera Uplink Streamer (CameraX Preview -> Hardware MediaCodec Surface H.264) ──
 
 @Composable
 internal fun PhoneCameraUplinkEffect(
     enabled: Boolean,
     facing: String,
-    onFrame: (dataBase64: String, width: Int, height: Int, rotation: Int, facing: String) -> Unit,
+    onH264Frame: (annexB: ByteArray, isKeyframe: Boolean, width: Int, height: Int, rotation: Int, facing: String) -> Unit,
     onError: (String) -> Unit,
 ) {
     if (!enabled) return
@@ -112,52 +113,150 @@ internal fun PhoneCameraUplinkEffect(
 
     DisposableEffect(enabled, facing) {
         val executor = Executors.newSingleThreadExecutor()
-        val lastFrameMs = AtomicLong(0L)
+        val running = AtomicBoolean(true)
+        val rotationDeg = AtomicInteger(if (facing == "front") 270 else 90)
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
         var provider: ProcessCameraProvider? = null
-        var disposed = false
+        var encoder: MediaCodec? = null
+        var inputSurface: Surface? = null
+        var drainThread: Thread? = null
+
+        fun createHardwareH264Encoder(): Triple<MediaCodec, Surface, Pair<Int, Int>>? {
+            val presets = listOf(
+                Triple(1280, 720, 900_000),
+                Triple(640, 480, 500_000),
+            )
+            for ((w, h, bitrate) in presets) {
+                var codec: MediaCodec? = null
+                try {
+                    codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+                        setInteger(
+                            MediaFormat.KEY_COLOR_FORMAT,
+                            MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+                        )
+                        setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                        setInteger(MediaFormat.KEY_FRAME_RATE, 24)
+                        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                        setInteger(MediaFormat.KEY_PRIORITY, 0)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            setInteger(MediaFormat.KEY_LATENCY, 0)
+                        }
+                    }
+                    codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    val surface = codec.createInputSurface()
+                    codec.start()
+                    return Triple(codec, surface, w to h)
+                } catch (_: Throwable) {
+                    runCatching { codec?.release() }
+                }
+            }
+            return null
+        }
 
         cameraProviderFuture.addListener(
             {
-                if (disposed) return@addListener
+                if (!running.get()) return@addListener
                 try {
                     val cp = cameraProviderFuture.get()
                     provider = cp
+                    val created = createHardwareH264Encoder()
+                    if (created == null) {
+                        onError(L10n.tr("无法启动硬件 H.264 视频编码器"))
+                        return@addListener
+                    }
+                    val (codec, surface, dims) = created
+                    val (encW, encH) = dims
+                    encoder = codec
+                    inputSurface = surface
+
+                    drainThread = Thread(
+                        {
+                            val info = MediaCodec.BufferInfo()
+                            var csdBytes: ByteArray? = null
+                            while (running.get()) {
+                                val outIdx = try {
+                                    codec.dequeueOutputBuffer(info, 20_000L)
+                                } catch (_: Throwable) {
+                                    break
+                                }
+                                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                                    val fmt = runCatching { codec.outputFormat }.getOrNull()
+                                    val sps = fmt?.getByteBuffer("csd-0")?.toByteArrayCopy()
+                                    val pps = fmt?.getByteBuffer("csd-1")?.toByteArrayCopy()
+                                    if (sps != null && sps.isNotEmpty()) {
+                                        csdBytes = if (pps != null && pps.isNotEmpty()) {
+                                            sps + pps
+                                        } else {
+                                            sps
+                                        }
+                                    }
+                                    continue
+                                }
+                                if (outIdx < 0) continue
+                                try {
+                                    val buf = codec.getOutputBuffer(outIdx)
+                                    if (buf != null && info.size > 0) {
+                                        buf.position(info.offset)
+                                        buf.limit(info.offset + info.size)
+                                        val chunk = ByteArray(info.size)
+                                        buf.get(chunk)
+
+                                        val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                                        if (isConfig) {
+                                            csdBytes = chunk
+                                        } else {
+                                            val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                                            val payload = if (isKey && csdBytes != null && !containsAnnexBSps(chunk)) {
+                                                csdBytes!! + chunk
+                                            } else {
+                                                chunk
+                                            }
+                                            onH264Frame(
+                                                payload,
+                                                isKey,
+                                                encW,
+                                                encH,
+                                                rotationDeg.get(),
+                                                facing,
+                                            )
+                                        }
+                                    }
+                                } catch (_: Throwable) {
+                                    // Ignore transient output buffer errors
+                                } finally {
+                                    runCatching { codec.releaseOutputBuffer(outIdx, false) }
+                                }
+                            }
+                        },
+                        "orbis-cam-h264-drain",
+                    ).apply {
+                        isDaemon = true
+                        start()
+                    }
+
                     val selector = if (facing == "front") {
                         CameraSelector.DEFAULT_FRONT_CAMERA
                     } else {
                         CameraSelector.DEFAULT_BACK_CAMERA
                     }
                     @Suppress("DEPRECATION")
-                    val analysis = ImageAnalysis.Builder()
-                        .setTargetResolution(Size(640, 480))
-                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    val preview = Preview.Builder()
+                        .setTargetResolution(Size(encW, encH))
                         .build()
-                    analysis.setAnalyzer(executor) { imageProxy ->
-                        try {
-                            val now = SystemClock.elapsedRealtime()
-                            if (now - lastFrameMs.get() >= 83L) {
-                                lastFrameMs.set(now)
-                                val jpeg = imageProxyToJpegBytes(imageProxy, quality = 55)
-                                if (jpeg != null && jpeg.size <= 140_000) {
-                                    val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
-                                    onFrame(
-                                        b64,
-                                        imageProxy.width,
-                                        imageProxy.height,
-                                        imageProxy.imageInfo.rotationDegrees,
-                                        facing,
-                                    )
-                                }
-                            }
-                        } catch (_: Throwable) {
-                            // Ignore transient frame drop
-                        } finally {
-                            imageProxy.close()
+                    preview.setSurfaceProvider(executor) { request ->
+                        request.setTransformationInfoListener(executor) { transformInfo ->
+                            rotationDeg.set(transformInfo.rotationDegrees)
+                        }
+                        if (running.get() && surface.isValid) {
+                            request.provideSurface(surface, executor) { _ -> }
+                        } else {
+                            request.willNotProvideSurface()
                         }
                     }
                     cp.unbindAll()
-                    cp.bindToLifecycle(lifecycleOwner, selector, analysis)
+                    val cam = cp.bindToLifecycle(lifecycleOwner, selector, preview)
+                    rotationDeg.set(cam.cameraInfo.sensorRotationDegrees)
                 } catch (_: Throwable) {
                     onError(L10n.tr("无法启动手机摄像头，请检查相机权限"))
                 }
@@ -166,79 +265,44 @@ internal fun PhoneCameraUplinkEffect(
         )
 
         onDispose {
-            disposed = true
-            try {
-                provider?.unbindAll()
-            } catch (_: Throwable) {
-            }
+            running.set(false)
+            runCatching { provider?.unbindAll() }
+            runCatching { encoder?.signalEndOfInputStream() }
+            runCatching { drainThread?.join(250L) }
+            runCatching { encoder?.stop() }
+            runCatching { encoder?.release() }
+            runCatching { inputSurface?.release() }
             executor.shutdown()
         }
     }
 }
 
-private fun imageProxyToJpegBytes(image: ImageProxy, quality: Int): ByteArray? {
-    if (image.format != ImageFormat.YUV_420_888) return null
-    val width = image.width
-    val height = image.height
-    if (width <= 0 || height <= 0) return null
-    val nv21 = ByteArray(width * height * 3 / 2)
+private fun ByteBuffer.toByteArrayCopy(): ByteArray {
+    val dup = duplicate()
+    dup.position(0)
+    val out = ByteArray(dup.remaining())
+    dup.get(out)
+    return out
+}
 
-    val yPlane = image.planes[0]
-    val uPlane = image.planes[1]
-    val vPlane = image.planes[2]
-    val yBuf = yPlane.buffer
-    val uBuf = uPlane.buffer
-    val vBuf = vPlane.buffer
-    val yRowStride = yPlane.rowStride
-    val yPixelStride = yPlane.pixelStride
-    val vRowStride = vPlane.rowStride
-    val vPixelStride = vPlane.pixelStride
-    val uRowStride = uPlane.rowStride
-    val uPixelStride = uPlane.pixelStride
-
-    // 1. Copy Y plane tightly (strip any rowStride alignment padding)
-    var dstPos = 0
-    if (yPixelStride == 1 && yRowStride == width) {
-        yBuf.position(0)
-        yBuf.get(nv21, 0, width * height)
-        dstPos = width * height
-    } else if (yPixelStride == 1) {
-        for (row in 0 until height) {
-            yBuf.position(row * yRowStride)
-            yBuf.get(nv21, dstPos, width)
-            dstPos += width
-        }
-    } else {
-        for (row in 0 until height) {
-            val rowStart = row * yRowStride
-            for (col in 0 until width) {
-                nv21[dstPos++] = yBuf.get(rowStart + col * yPixelStride)
+private fun containsAnnexBSps(data: ByteArray): Boolean {
+    var i = 0
+    val n = data.size
+    while (i + 4 < n) {
+        if (data[i] == 0.toByte() && data[i + 1] == 0.toByte()) {
+            val nalIdx = when {
+                data[i + 2] == 1.toByte() -> i + 3
+                data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte() -> i + 4
+                else -> -1
+            }
+            if (nalIdx in 0 until n) {
+                val nalType = data[nalIdx].toInt() and 0x1F
+                if (nalType == 7) return true
             }
         }
+        i++
     }
-
-    // 2. Copy interleaved VU chroma plane tightly (NV21 = V then U per 2x2 block)
-    val chromaHeight = height / 2
-    val chromaWidth = width / 2
-    val vLimit = vBuf.limit()
-    val uLimit = uBuf.limit()
-    for (row in 0 until chromaHeight) {
-        val vRowStart = row * vRowStride
-        val uRowStart = row * uRowStride
-        for (col in 0 until chromaWidth) {
-            val vIdx = vRowStart + col * vPixelStride
-            val uIdx = uRowStart + col * uPixelStride
-            nv21[dstPos++] = if (vIdx < vLimit) vBuf.get(vIdx) else 128.toByte()
-            nv21[dstPos++] = if (uIdx < uLimit) uBuf.get(uIdx) else 128.toByte()
-        }
-    }
-
-    val yuv = YuvImage(nv21, ImageFormat.NV21, width, height, null)
-    val out = ByteArrayOutputStream()
-    if (!yuv.compressToJpeg(Rect(0, 0, width, height), quality, out)) {
-        return null
-    }
-    return out.toByteArray()
+    return false
 }
 
 // ── 2. Wireless Barcode / QR Scanner -> Computer Cursor Sheet ──

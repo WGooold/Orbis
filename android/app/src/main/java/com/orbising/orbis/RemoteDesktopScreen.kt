@@ -1037,6 +1037,9 @@ internal fun RemoteDesktopScreen(
     var settingsSheetOpen by remember { mutableStateOf(false) }
     var clipboardSheetOpen by remember { mutableStateOf(false) }
     var fileInputSheetOpen by remember { mutableStateOf(false) }
+    var barcodeScannerSheetOpen by remember { mutableStateOf(false) }
+    var signaturePadSheetOpen by remember { mutableStateOf(false) }
+    var pendingCameraPeripheralAction by remember { mutableStateOf<String?>(null) }
     var stageSharedWorkspaceOpen by rememberSaveable { mutableStateOf(false) }
     var stageSharedWorkspaceFullScreen by rememberSaveable { mutableStateOf(false) }
     val canUseSharedWorkspace = connected && state.supportsSharedWorkspace && sharedWorkspaceSheetContent != null
@@ -1645,6 +1648,73 @@ internal fun RemoteDesktopScreen(
         }
     }
 
+    val peripheralCameraPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val action = pendingCameraPeripheralAction
+        pendingCameraPeripheralAction = null
+        if (!granted) {
+            val msg = L10n.tr("请在系统设置中允许相机权限")
+            inlineBanner = msg
+            transientModeToast = msg
+            return@rememberLauncherForActivityResult
+        }
+        when (action) {
+            "stream" -> {
+                if (controller?.setCameraEnabled(true) == true) {
+                    transientModeToast = L10n.tr("手机已作为电脑摄像头")
+                }
+            }
+            "barcode" -> {
+                barcodeScannerSheetOpen = true
+            }
+        }
+    }
+
+    val toggleVirtualCamera: () -> Unit = {
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        if (ui.cameraEnabled) {
+            controller?.setCameraEnabled(false)
+            transientModeToast = L10n.tr("已关闭手机摄像头")
+        } else if (!connected || !supported) {
+            transientModeToast = L10n.tr("电脑尚未连接")
+        } else if (!ui.controlEnabled) {
+            val msg = L10n.tr("仅查看模式下无法开启手机摄像头")
+            inlineBanner = msg
+            transientModeToast = msg
+        } else if (context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            pendingCameraPeripheralAction = "stream"
+            peripheralCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        } else if (controller?.setCameraEnabled(true) == true) {
+            transientModeToast = L10n.tr("手机已作为电脑摄像头")
+        }
+    }
+
+    val switchCameraFacing: () -> Unit = {
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        controller?.switchCameraFacing()
+        transientModeToast = if (ui.cameraFacing == "front") {
+            L10n.tr("已切换至后置摄像头")
+        } else {
+            L10n.tr("已切换至前置摄像头")
+        }
+    }
+
+    val openBarcodeScanner: () -> Unit = {
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        if (!ui.controlEnabled) {
+            transientModeToast = L10n.tr("仅查看模式下无法使用扫码输入")
+        } else if (context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            pendingCameraPeripheralAction = "barcode"
+            peripheralCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        } else {
+            if (ui.cameraEnabled) {
+                controller?.setCameraEnabled(false)
+            }
+            barcodeScannerSheetOpen = true
+        }
+    }
+
     val buildStageVoiceGestureCallbacks: (RemoteDesktopVoiceAnchor) -> RemoteDesktopVoiceGestureCallbacks = { anchor ->
         RemoteDesktopVoiceGestureCallbacks(
             onPressStart = {
@@ -1928,6 +1998,17 @@ internal fun RemoteDesktopScreen(
         controller?.clearClipboardNotice()
     }
 
+    LaunchedEffect(ui.lastAutoSyncedClipboardSeq) {
+        val text = ui.lastAutoSyncedClipboardText
+        if (ui.lastAutoSyncedClipboardSeq > 0L && !text.isNullOrEmpty() && ui.clipboardSyncEnabled) {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("Orbis", text))
+            val msg = L10n.tr("已复制到手机剪贴板")
+            transientModeToast = msg
+            onFeedback?.invoke(msg)
+        }
+    }
+
     LaunchedEffect(ui.controlEnabled) {
         if (!ui.controlEnabled) {
             voiceController.cancel()
@@ -2133,6 +2214,51 @@ internal fun RemoteDesktopScreen(
         )
     }
 
+    PhoneCameraUplinkEffect(
+        enabled = ui.cameraEnabled && connected && supported && !barcodeScannerSheetOpen,
+        facing = ui.cameraFacing,
+        onH264Frame = { annexB, isKey, w, h, rot, facing ->
+            controller?.sendCameraH264Frame(annexB, isKey, w, h, rot, facing)
+        },
+        onError = { msg ->
+            controller?.setCameraEnabled(false)
+            inlineBanner = msg
+            transientModeToast = msg
+        },
+    )
+
+    if (barcodeScannerSheetOpen) {
+        PhoneBarcodeScannerSheet(
+            onTypeToCursor = { scanned ->
+                controller?.sendUnicodeText(scanned)
+                val msg = L10n.tr("已输入扫码结果到电脑")
+                transientModeToast = msg
+                onFeedback?.invoke(msg)
+            },
+            onCopyToComputerClipboard = { scanned ->
+                controller?.writeRemoteClipboard(scanned) { res ->
+                    res.onSuccess {
+                        val msg = L10n.tr("已写入电脑剪贴板")
+                        transientModeToast = msg
+                        onFeedback?.invoke(msg)
+                    }.onFailure { err ->
+                        inlineBanner = err.message ?: L10n.tr("写入电脑剪贴板失败")
+                    }
+                }
+            },
+            onDismiss = { barcodeScannerSheetOpen = false },
+        )
+    }
+
+    if (signaturePadSheetOpen) {
+        PhoneSignaturePadSheet(
+            onSendSignatureUri = { uri ->
+                dispatchUrisToRemoteInput(listOf(uri), "auto")
+            },
+            onDismiss = { signaturePadSheetOpen = false },
+        )
+    }
+
     if (isStageActive) {
         StageWorkspace(
             state = state,
@@ -2170,6 +2296,13 @@ internal fun RemoteDesktopScreen(
                 controller?.setVoiceCaptureDucking(false)
             },
             onToggleVirtualMic = toggleVirtualMic,
+            onToggleVirtualCamera = toggleVirtualCamera,
+            onSwitchCameraFacing = switchCameraFacing,
+            onOpenBarcodeScanner = openBarcodeScanner,
+            onOpenSignaturePad = {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                signaturePadSheetOpen = true
+            },
             onFeedback = onFeedback,
         )
     } else if (isImmersive) {

@@ -189,8 +189,8 @@ inline void RgbToYuv601(uint8_t r, uint8_t g, uint8_t b, uint8_t& y, uint8_t& u,
     v = ClampU8(((112 * ri - 94 * gi - 18 * bi + 128) >> 8) + 128);
 }
 
-// Renders either live BGRA32 shared-memory frame (aspect-preserving fit) or dark standby frame.
-void RenderFrameToOutput(const uint8_t* srcBgra, int srcW, int srcH, int srcStride, bool hasLiveFrame,
+// Renders either live BGRA32 shared-memory frame (aspect-preserving fit + on-the-fly rotation) or dark standby frame.
+void RenderFrameToOutput(const uint8_t* srcBgra, int srcW, int srcH, int srcStride, int rotationDeg, bool hasLiveFrame,
                          uint8_t* dst, int dstW, int dstH, bool isYuy2, bool bottomUpRgb) {
     if (!hasLiveFrame || !srcBgra || srcW <= 0 || srcH <= 0) {
         if (isYuy2) {
@@ -221,12 +221,17 @@ void RenderFrameToOutput(const uint8_t* srcBgra, int srcW, int srcH, int srcStri
         return;
     }
 
+    // Compute logical dimensions after clockwise rotation (0/90/180/270).
+    const int rot = ((rotationDeg % 360) + 360) % 360;
+    const int effW = (rot == 90 || rot == 270) ? srcH : srcW;
+    const int effH = (rot == 90 || rot == 270) ? srcW : srcH;
+
     // Compute aspect-preserving letterbox/pillarbox destination rectangle.
-    const double scaleX = static_cast<double>(dstW) / static_cast<double>(srcW);
-    const double scaleY = static_cast<double>(dstH) / static_cast<double>(srcH);
+    const double scaleX = static_cast<double>(dstW) / static_cast<double>(effW);
+    const double scaleY = static_cast<double>(dstH) / static_cast<double>(effH);
     const double scale = (scaleX < scaleY) ? scaleX : scaleY;
-    const int drawW = std::max(2, static_cast<int>(std::lround(srcW * scale)) & ~1);
-    const int drawH = std::max(2, static_cast<int>(std::lround(srcH * scale)));
+    const int drawW = std::max(2, static_cast<int>(std::lround(effW * scale)) & ~1);
+    const int drawH = std::max(2, static_cast<int>(std::lround(effH * scale)));
     const int offX = (dstW - drawW) / 2;
     const int offY = (dstH - drawH) / 2;
 
@@ -235,8 +240,20 @@ void RenderFrameToOutput(const uint8_t* srcBgra, int srcW, int srcH, int srcStri
             r = 16; g = 18; b = 22;
             return;
         }
-        const int sx = std::min(srcW - 1, ((dx - offX) * srcW) / drawW);
-        const int sy = std::min(srcH - 1, ((dy - offY) * srcH) / drawH);
+        const int lx = std::min(effW - 1, ((dx - offX) * effW) / drawW);
+        const int ly = std::min(effH - 1, ((dy - offY) * effH) / drawH);
+        int sx = lx;
+        int sy = ly;
+        if (rot == 90) {
+            sx = ly;
+            sy = srcH - 1 - lx;
+        } else if (rot == 180) {
+            sx = srcW - 1 - lx;
+            sy = srcH - 1 - ly;
+        } else if (rot == 270) {
+            sx = srcW - 1 - ly;
+            sy = lx;
+        }
         const uint8_t* p = srcBgra + static_cast<size_t>(sy) * srcStride + static_cast<size_t>(sx) * 4;
         b = p[0];
         g = p[1];
@@ -1095,7 +1112,8 @@ void OrbisCamPin::WorkerLoop() {
                             srcH = static_cast<int>(hdr.height);
                             srcStride = static_cast<int>(hdr.strideBytes);
                             cachedOutBuf_.resize(static_cast<size_t>(outBytes));
-                            RenderFrameToOutput(localCopyBuf_.data(), srcW, srcH, srcStride, true,
+                            const int rotDeg = static_cast<int>(hdr.reserved0);
+                            RenderFrameToOutput(localCopyBuf_.data(), srcW, srcH, srcStride, rotDeg, true,
                                                 cachedOutBuf_.data(), dstW, dstH, isYuy2, bottomUp);
                             cachedSeq_ = liveSeq;
                             cachedWasLive_ = true;
@@ -1115,7 +1133,7 @@ void OrbisCamPin::WorkerLoop() {
                                          (cachedOutYuy2_ != isYuy2) || (cachedOutBottomUp_ != bottomUp);
                 if (needStandby) {
                     cachedOutBuf_.resize(static_cast<size_t>(outBytes));
-                    RenderFrameToOutput(nullptr, 0, 0, 0, false,
+                    RenderFrameToOutput(nullptr, 0, 0, 0, 0, false,
                                         cachedOutBuf_.data(), dstW, dstH, isYuy2, bottomUp);
                     cachedSeq_ = UINT64_MAX;
                     cachedWasLive_ = false;
