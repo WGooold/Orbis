@@ -2716,11 +2716,17 @@ struct SharedWorkspaceSheetView: View {
                     }
                 }
 
-                Text(entry.name)
-                    .font(.orbisLabel(.semibold))
-                    .foregroundStyle(palette.text)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                if entry.isDirectory {
+                    Text(entry.name)
+                        .font(.orbisLabel(.semibold))
+                        .foregroundStyle(palette.text)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else {
+                    FileNameText(name: entry.name)
+                        .font(.orbisLabel(.semibold))
+                        .foregroundStyle(palette.text)
+                }
 
                 Text(entrySubtitle(entry))
                     .font(.orbisCaption().monospacedDigit())
@@ -2787,11 +2793,17 @@ struct SharedWorkspaceSheetView: View {
 
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Text(entry.name)
-                                .font(.orbisBody(.semibold))
-                                .foregroundStyle(palette.text)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                            if entry.isDirectory {
+                                Text(entry.name)
+                                    .font(.orbisBody(.semibold))
+                                    .foregroundStyle(palette.text)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            } else {
+                                FileNameText(name: entry.name)
+                                    .font(.orbisBody(.semibold))
+                                    .foregroundStyle(palette.text)
+                            }
                             if entry.isRecentlyGenerated() {
                                 Text(L10n.tr("新生成"))
                                     .font(.orbisCaption(.semibold))
@@ -3065,11 +3077,9 @@ struct SharedWorkspaceSheetView: View {
                 .accessibilityIdentifier("sw-preview-back")
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(file.name)
+                    FileNameText(name: file.name)
                         .font(.orbisBody(.semibold))
                         .foregroundStyle(palette.text)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
                     Text(metaLine)
                         .font(.orbisCaption(mono: true).monospacedDigit())
                         .foregroundStyle(palette.secondary)
@@ -3441,11 +3451,9 @@ struct SharedWorkspaceSheetView: View {
                 if quickAskExpanded, onQuickAsk != nil {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("@\(file.name)")
+                            FileNameText(name: "@\(file.name)")
                                 .font(.orbisCaption(.semibold, mono: true))
                                 .foregroundStyle(accent)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
                             Spacer()
                             Button(L10n.tr("收起")) {
                                 withAnimation(.orbisFade) {
@@ -3926,16 +3934,12 @@ private struct WorkspaceDependencySheetView: View {
                                         .background(palette.lift, in: Capsule())
 
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(dep.name)
+                                        FileNameText(name: dep.name)
                                             .font(.orbisLabel(.semibold))
                                             .foregroundStyle(dep.exists ? palette.text : palette.secondary)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                        Text(dep.reference)
+                                        FileNameText(name: dep.reference)
                                             .font(.orbisCaption(mono: true))
                                             .foregroundStyle(palette.secondary)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
                                     }
 
                                     Spacer(minLength: 4)

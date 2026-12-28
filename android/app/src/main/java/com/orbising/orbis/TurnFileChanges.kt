@@ -369,43 +369,31 @@ class UnifiedDiffProjection private constructor(
 internal fun unifiedDiffProjection(text: String, eof: Boolean): UnifiedDiffProjection = UnifiedDiffProjection.EMPTY.append(text, eof)
 internal fun unifiedDiffLines(text: String, eof: Boolean): List<UnifiedDiffLine> = unifiedDiffProjection(text, eof)
 
-/** Preserve compound extensions and grapheme boundaries when the available width is small. */
-internal fun changeFileNameParts(name: String): Pair<String, String> {
-    val suffixes = listOf(".d.ts", ".d.mts", ".d.cts", ".tar.gz", ".tar.bz2", ".tar.xz", ".test.tsx", ".test.ts", ".spec.ts", ".module.css")
-    val suffix = suffixes.firstOrNull { name.endsWith(it, ignoreCase = true) && name.length > it.length }
-    return if (suffix != null) name.dropLast(suffix.length) to name.takeLast(suffix.length) else fileNameParts(name)
-}
+/** Preserve compound extensions and grapheme boundaries when the available width is small (S09). */
+internal fun changeFileNameParts(name: String): Pair<String, String> = fileNameParts(name)
+
 internal fun elideChangeFileName(path: String, fits: (String) -> Boolean): String {
     // Directory prefixes must never consume the recognizable start of the filename.
     // The composable keeps the original path in its accessibility semantics.
     val name = path.substringAfterLast('/').substringAfterLast('\\')
     if (fits(name)) return name
     val (base, extension) = changeFileNameParts(name)
-    val iterator = BreakIterator.getCharacterInstance(Locale.ROOT).apply { setText(base) }
-    val boundaries = mutableListOf(0)
-    var boundary = iterator.next()
-    while (boundary != BreakIterator.DONE) { boundaries += boundary; boundary = iterator.next() }
-    if (extension.isEmpty()) {
-        val count = boundaries.lastIndex
-        if (count < 3) return name
-        fun middle(kept: Int): String {
-            val leading = (kept + 1) / 2
-            val trailing = kept / 2
-            return base.substring(0, boundaries[leading]) + "…" + base.substring(boundaries[count - trailing])
-        }
-        if (!fits(middle(2))) return name
-        var low = 2; var high = count - 1
-        while (low < high) {
-            val mid = (low + high + 1) / 2
-            if (fits(middle(mid))) low = mid else high = mid - 1
-        }
-        return middle(low)
+    val boundaries = graphemeBoundaries(base)
+    val count = boundaries.lastIndex
+    val minKept = if (extension.isEmpty()) 2 else 1
+    if (count <= minKept) return name
+    fun middle(kept: Int): String {
+        val leading = (kept + 1) / 2
+        val trailing = kept - leading
+        return base.substring(0, boundaries[leading]) + "…" + base.substring(boundaries[count - trailing]) + extension
     }
-    var low = 0; var high = boundaries.lastIndex
+    // Let the native text wrap if a recognizable prefix plus the intact extension cannot fit.
+    if (!fits(middle(minKept))) return name
+    var low = minKept
+    var high = count - 1
     while (low < high) {
         val mid = (low + high + 1) / 2
-        if (fits(base.substring(0, boundaries[mid]) + "…" + extension)) low = mid else high = mid - 1
+        if (fits(middle(mid))) low = mid else high = mid - 1
     }
-    // Let the native text wrap if a prefix plus the intact extension cannot fit.
-    return if (low == 0) name else base.substring(0, boundaries[low]) + "…" + extension
+    return middle(low)
 }

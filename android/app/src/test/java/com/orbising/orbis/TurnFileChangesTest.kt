@@ -166,23 +166,24 @@ class TurnFileChangesTest {
     }
 
     @Test fun `middle elision preserves compound extensions leading name and Unicode`() {
-        assertEquals("alphabett….ts", elideChangeFileName("alphabettest.ts") { it.length <= 13 })
-        val compound = elideChangeFileName("LongComponent.test.tsx") { it.length <= 16 }
-        assertTrue(compound.startsWith("Long")); assertTrue(compound.endsWith(".test.tsx"))
+        assertEquals("alpha…test.ts", elideChangeFileName("alphabettest.ts") { it.length <= 13 })
+        val compound = elideChangeFileName("LongComponent.test.tsx") { it.length <= 18 }
+        assertTrue(compound.startsWith("Long")); assertTrue(compound.endsWith("ent.test.tsx"))
         assertEquals(".gitignore" to "", changeFileNameParts(".gitignore"))
         assertEquals("hello." to "", changeFileNameParts("hello."))
         val emoji = elideChangeFileName("😀😀😀😀.kt") { it.length <= 9 }
         assertFalse(emoji.substringBefore('…').lastOrNull()?.isHighSurrogate() == true)
+        assertFalse(emoji.substringAfter('…').firstOrNull()?.isLowSurrogate() == true)
     }
 
     @Test fun `long directories cannot displace the filename prefix or compound suffix`() {
         val name = "ImportantComponent.test.ts"
-        val expected = elideChangeFileName(name) { it.length <= 18 }
+        val expected = elideChangeFileName(name) { it.length <= 20 }
         listOf("very-long-directory/another-long-directory/$name", "C:\\very-long-directory\\another-long-directory\\$name").forEach { path ->
-            val display = elideChangeFileName(path) { it.length <= 18 }
+            val display = elideChangeFileName(path) { it.length <= 20 }
             assertEquals(expected, display)
-            assertTrue(display.startsWith("Important"))
-            assertTrue(display.endsWith(".test.ts"))
+            assertTrue(display.startsWith("Import"))
+            assertTrue(display.endsWith("nent.test.ts"))
             assertFalse(display.contains("directory"))
         }
         assertEquals("Short.kt", elideChangeFileName("very-long-directory/Short.kt") { it.length <= 10 })

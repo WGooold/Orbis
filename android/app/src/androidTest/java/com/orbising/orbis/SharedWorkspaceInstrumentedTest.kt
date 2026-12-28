@@ -121,6 +121,40 @@ class SharedWorkspaceInstrumentedTest {
         compose.runOnIdle { assertEquals(2, cancellations) }
     }
 
+    // S09: long shared-prefix package names in Workspace must middle-ellipsize their stem while
+    // keeping extensions (.apk, .tar.gz) intact and exposing full names to screen readers.
+    @Test
+    fun workspaceLongFilenamesMiddleEllipsizeAndPreserveExtension() {
+        val entries = listOf(
+            SharedWorkspaceEntryUi("Orbis-0.1.67-stage-v27-universal.apk", "/Desktop/Orbis-0.1.67-stage-v27-universal.apk", "file", 33_951_424, 0, "application/vnd.android.package-archive", "none", null),
+            SharedWorkspaceEntryUi("Orbis-0.1.67-stage-v27.apk", "/Desktop/Orbis-0.1.67-stage-v27.apk", "file", 18_418_307, 0, "application/vnd.android.package-archive", "none", null),
+            SharedWorkspaceEntryUi(".DS_Store", "/Desktop/.DS_Store", "file", 16_384, 0, null, "none", null),
+            SharedWorkspaceEntryUi("Orbis-0.1.67-source-bundle-20261228.tar.gz", "/Desktop/Orbis-0.1.67-source-bundle-20261228.tar.gz", "file", 9_437_184, 0, "application/gzip", "none", null),
+        )
+        compose.setContent {
+            OrbisTheme {
+                SharedWorkspaceSheetContent(
+                    roots = emptyList(), entries = entries, currentPath = "M:\\Desktop",
+                    loading = false, error = null, previewFile = null, previewLoading = false,
+                    onRefreshRoots = {}, onListDirectory = {}, onOpenFile = {}, onClosePreview = {},
+                    onQuickAsk = {}, onClose = {},
+                )
+            }
+        }
+        compose.waitForIdle()
+        entries.forEach { compose.onNodeWithText(it.name).assertIsDisplayed() }
+        capture("s09-workspace-grid")
+        compose.onNodeWithContentDescription(L10n.tr("切换为列表")).performClick()
+        compose.waitForIdle()
+        val density = InstrumentationRegistry.getInstrumentation().targetContext.resources.displayMetrics.density
+        entries.forEach { entry ->
+            compose.onNodeWithText(entry.name).assertIsDisplayed()
+            val bounds = compose.onNodeWithText(entry.name, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+            assertTrue("Filename wrapped onto multiple lines: ${entry.name} -> $bounds", bounds.height <= 30 * density)
+        }
+        capture("s09-workspace-list")
+    }
+
     private data class WorkspaceFixtureData(
         val roots: List<SharedWorkspaceRootUi>,
         val entriesByPath: MutableMap<String, List<SharedWorkspaceEntryUi>>,

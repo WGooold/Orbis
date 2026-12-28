@@ -1104,21 +1104,19 @@ private struct FullMessageView: View {
     }
 }
 
-/// A file name that truncates only the end of its stem; the extension always stays visible.
+/// Middle-truncates the stem while keeping single and compound extensions intact (S09).
 struct FileNameText: View {
     let name: String
+    var accessibilityText: String? = nil
     var body: some View {
         let parts = fileNameParts(name)
         HStack(spacing: 0) {
-            Text(parts.stem).lineLimit(1).truncationMode(.tail)
-            if !parts.ext.isEmpty { Text(parts.ext).lineLimit(1).fixedSize() }
-        }.accessibilityElement(children: .ignore).accessibilityLabel(name)
+            Text(parts.stem).lineLimit(1).truncationMode(.middle)
+            if !parts.ext.isEmpty {
+                Text(parts.ext).lineLimit(1).truncationMode(.middle).layoutPriority(1)
+            }
+        }.accessibilityElement(children: .ignore).accessibilityLabel(accessibilityText ?? name)
     }
-}
-
-func fileNameParts(_ name: String) -> (stem: String, ext: String) {
-    guard let dot = name.lastIndex(of: "."), dot != name.startIndex, dot < name.index(before: name.endIndex) else { return (name, "") }
-    return (String(name[..<dot]), String(name[dot...]))
 }
 
 struct CompactDisclosure<Content: View>: View {

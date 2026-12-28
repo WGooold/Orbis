@@ -341,10 +341,12 @@ private fun DiffFileHeader(file: FileChangeMetadata) {
             ChangeFileName(file.path, Modifier.weight(1f))
             ChangeCounts(file.additions, file.deletions, changeShortStatus(file.detail))
         }
-        if (directory.isNotEmpty()) Text(directory, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
-            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (file.oldPath != null) Text(L10n.tr("原路径 {0}", file.oldPath), style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (directory.isNotEmpty()) MiddleEllipsizedText(directory,
+            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (file.oldPath != null) FileNameText(L10n.tr("原路径 {0}", file.oldPath),
+            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

@@ -16,13 +16,18 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -96,18 +101,36 @@ private fun LocationFact(icon: ImageVector, description: String, text: String, m
     }
 }
 
-/** Shared native text measurement preserves a path's final directory and full accessible label. */
+/** Shared native text measurement preserves a path's final directory and full accessible label (S09). */
 @Composable
-internal fun MiddleEllipsizedText(text: String, style: androidx.compose.ui.text.TextStyle,
-    color: androidx.compose.ui.graphics.Color, modifier: Modifier = Modifier) {
-    BoxWithConstraints(modifier) {
+internal fun MiddleEllipsizedText(
+    text: String,
+    style: androidx.compose.ui.text.TextStyle = MaterialTheme.typography.bodyMedium,
+    color: Color = Color.Unspecified,
+    modifier: Modifier = Modifier,
+    accessibilityText: String = text,
+) {
+    val density = LocalDensity.current
+    BoxWithConstraints(
+        modifier.clearAndSetSemantics {
+            this.text = AnnotatedString(accessibilityText)
+            contentDescription = accessibilityText
+        },
+    ) {
         val measurer = rememberTextMeasurer()
         val width = constraints.maxWidth
-        val shown = remember(text, width, style, measurer) {
-            middleEllipsized(text, width) { measurer.measure(it, style, maxLines = 1).size.width }
+        val shown = remember(text, width, style, density, measurer) {
+            middleEllipsized(text, width) { measurer.measure(it, style, softWrap = false, maxLines = 1).size.width }
         }
-        Text(shown, style = style, color = color, maxLines = 1, overflow = TextOverflow.Clip,
-            modifier = Modifier.semantics { contentDescription = text })
+        Text(
+            text = shown,
+            style = style,
+            color = color,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Clip,
+            modifier = Modifier.clearAndSetSemantics {},
+        )
     }
 }
 
@@ -116,13 +139,7 @@ internal fun middleEllipsized(text: String, maxWidth: Int, width: (String) -> In
     if (maxWidth <= 0) return ""
     if (width(text) <= maxWidth) return text
     if (width("…") > maxWidth) return ""
-    val breaks = BreakIterator.getCharacterInstance(Locale.ROOT).apply { setText(text) }
-    val boundaries = mutableListOf(0)
-    var next = breaks.next()
-    while (next != BreakIterator.DONE) {
-        boundaries += next
-        next = breaks.next()
-    }
+    val boundaries = graphemeBoundaries(text)
     val count = boundaries.size - 1
     var low = 0
     var high = count - 1

@@ -558,15 +558,39 @@ func turnChangeKindTitle(_ kind: String) -> String {
     ["added": L10n.tr("新增"), "modified": L10n.tr("修改"), "deleted": L10n.tr("删除"), "renamed": L10n.tr("重命名"), "type-changed": L10n.tr("类型变化")][kind] ?? L10n.tr("变化")
 }
 
-func reviewFileNameParts(_ name: String) -> (stem: String, ext: String) {
-    guard !name.isEmpty, !name.hasPrefix(".") || name.dropFirst().contains(".") else { return (name, "") }
-    let lower = name.lowercased()
-    for ext in [".d.ts", ".d.mts", ".d.cts", ".tar.gz", ".tar.bz2", ".tar.xz", ".test.tsx", ".test.ts", ".spec.tsx", ".spec.ts"] where lower.hasSuffix(ext) && name.count > ext.count {
+private let compoundFileExtensions = [
+    ".d.ts", ".d.mts", ".d.cts",
+    ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst",
+    ".test.tsx", ".test.ts", ".spec.tsx", ".spec.ts",
+    ".module.css",
+]
+
+func fileNameParts(_ name: String) -> (stem: String, ext: String) {
+    guard !name.isEmpty else { return ("", "") }
+    let slashIndex = name.lastIndex { $0 == "/" || $0 == "\\" }
+    let rawLeaf = slashIndex.map { String(name[name.index(after: $0)...]) } ?? name
+    let leaf: String
+    if slashIndex == nil, rawLeaf.hasPrefix("@"), rawLeaf.count > 1 {
+        leaf = String(rawLeaf.dropFirst())
+    } else {
+        leaf = rawLeaf
+    }
+    guard !leaf.isEmpty, !leaf.hasPrefix(".") || leaf.dropFirst().contains(".") else { return (name, "") }
+    let lower = leaf.lowercased()
+    for ext in compoundFileExtensions where lower.hasSuffix(ext) && leaf.count > ext.count {
         let split = name.index(name.endIndex, offsetBy: -ext.count)
         return (String(name[..<split]), String(name[split...]))
     }
-    guard let dot = name.lastIndex(of: "."), dot != name.startIndex, dot < name.index(before: name.endIndex) else { return (name, "") }
-    return (String(name[..<dot]), String(name[dot...]))
+    guard let dot = leaf.lastIndex(of: "."), dot != leaf.startIndex, dot < leaf.index(before: leaf.endIndex) else {
+        return (name, "")
+    }
+    let extCount = leaf.distance(from: dot, to: leaf.endIndex)
+    let split = name.index(name.endIndex, offsetBy: -extCount)
+    return (String(name[..<split]), String(name[split...]))
+}
+
+func reviewFileNameParts(_ name: String) -> (stem: String, ext: String) {
+    fileNameParts(name)
 }
 
 func turnChangeScopeTitle(_ scope: String) -> String {

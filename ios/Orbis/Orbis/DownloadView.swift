@@ -345,7 +345,7 @@ struct DownloadBrowserView: View {
                     OrbisActionSymbol(systemName: entry.isDir ? (isSelected ? "folder.fill" : "folder") : "doc")
                         .foregroundStyle(OrbisPalette(scheme).accent)
                     Group {
-                        if entry.isDir { Text(entry.name).lineLimit(1) }
+                        if entry.isDir { Text(entry.name).lineLimit(1).truncationMode(.middle) }
                         else { FileNameText(name: entry.name) }
                     }
                     .font(.orbisBody(isSelected && entry.isDir ? .semibold : .regular))
