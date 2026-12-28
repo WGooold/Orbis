@@ -1476,7 +1476,7 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
     // 1. Standard resizable/maximizable window -> portrait slice for mobile-compatible apps, or full ~1.82x
     //    wide Fit-Height canvas for File Explorer / wide desktop apps (0 DWM shadow, 0 black bars, 0 hot-plug!).
     if (isWindowResizableOrMaximizable(snap.primaryHwnd)) {
-        const bool wantWideCanvas =
+        bool wantWideCanvas =
             !snap.primaryIsModalDialog &&
             prefersWideStageCanvasWin(
                 snap.primaryHwnd,
@@ -1484,7 +1484,17 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
                 portraitWork.width,
                 snap.display.scaleFactor);
         StageRect workNow = wantWideCanvas ? fullWork : portraitWork;
-        applyStageSquareWindowCorners(snap.primaryHwnd, workNow.width < fullWork.width - 4);
+        if (!wantWideCanvas && workNow.width < fullWork.width - 4) {
+            const POINT preMinTrack = queryWindowMinTrackSizePhys(snap.primaryHwnd);
+            if (preMinTrack.x > portraitWork.width + 6) {
+                if (preMinTrack.x > static_cast<int>(std::lround(static_cast<double>(portraitWork.width) * 1.35))) {
+                    workNow = fullWork;
+                    wantWideCanvas = true;
+                } else {
+                    workNow.width = std::min(fullWork.width, static_cast<int>((preMinTrack.x + 1) & ~1));
+                }
+            }
+        }
         const HMONITOR curMon = MonitorFromWindow(snap.primaryHwnd, MONITOR_DEFAULTTONULL);
         if (curMon && curMon == snap.display.hMonitor && !IsIconic(snap.primaryHwnd)) {
             const StageRect curVis = getWindowVisibleBoundsPhys(snap.primaryHwnd);
@@ -1493,6 +1503,7 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
                 std::abs(curVis.y - workNow.y) <= 4 &&
                 std::abs(curVis.width - workNow.width) <= 4 &&
                 std::abs(curVis.height - workNow.height) <= 4) {
+                applyStageSquareWindowCorners(snap.primaryHwnd, workNow.width < fullWork.width - 4);
                 if (!isActivePopupOfPrimaryOnMonitor(GetForegroundWindow(), snap.primaryHwnd, snap.primaryPid, snap.display.hMonitor)) {
                     raiseWindowToTopOfBand(snap.primaryHwnd);
                     if (allowActivateStage) {
@@ -1524,7 +1535,6 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
             vis.width > workNow.width + 6) {
             if (vis.width > static_cast<int>(std::lround(static_cast<double>(portraitWork.width) * 1.35))) {
                 workNow = fullWork;
-                applyStageSquareWindowCorners(snap.primaryHwnd, false);
                 placeWindowExactVisiblePhys(snap.primaryHwnd, workNow, allowActivateStage);
                 vis = getWindowVisibleBoundsPhys(snap.primaryHwnd);
             } else {
@@ -1557,13 +1567,13 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
                         dispErr)) {
                     const StageRect refreshedFull = snap.display.physicalMonitorRect();
                     workNow = refreshedFull;
-                    applyStageSquareWindowCorners(snap.primaryHwnd, false);
                     placeWindowExactVisiblePhys(snap.primaryHwnd, workNow, allowActivateStage);
                     vis = getWindowVisibleBoundsPhys(snap.primaryHwnd);
                 }
             }
         }
 
+        applyStageSquareWindowCorners(snap.primaryHwnd, workNow.width < fullWork.width - 4);
         const StageRect dispWorkArea = snap.display.physicalWorkRect();
         const bool workMatchesFullMonitor =
             std::abs(dispWorkArea.x - workNow.x) <= 4 &&
@@ -3874,9 +3884,15 @@ void StageCoordinatorWin::onObserverLocationChanged(HWND movedHwnd) {
         std::abs(curVis.y - work.y) <= 4 &&
         std::abs(curVis.width - work.width) <= 4 &&
         std::abs(curVis.height - work.height) <= 4;
+    const bool lastWorkWithinDisplay =
+        lastLaidOutWork.valid() &&
+        lastLaidOutWork.x >= work.x - 4 &&
+        lastLaidOutWork.y >= work.y - 4 &&
+        lastLaidOutWork.x + lastLaidOutWork.width <= work.x + work.width + 4 &&
+        lastLaidOutWork.y + lastLaidOutWork.height <= work.y + work.height + 4;
     const bool matchesSettledClamp =
         movedHwnd == lastLaidOutPrim &&
-        lastLaidOutWork == work &&
+        lastWorkWithinDisplay &&
         lastAchievedVis.valid() &&
         std::abs(curVis.x - lastAchievedVis.x) <= 4 &&
         std::abs(curVis.y - lastAchievedVis.y) <= 4 &&
