@@ -83,6 +83,7 @@ using std::min;
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <cwctype>
 #include <functional>
 #include <future>
 #include <iomanip>
@@ -98,6 +99,7 @@ using std::min;
 #include <vector>
 
 #include "stage/stage_win_common.h"
+#include "stage/stage_camera_win.h"
 
 namespace {
 
@@ -8715,7 +8717,7 @@ public:
 
         const std::string id = parsed->find("id") ? parsed->find("id")->asString() : "";
         const std::string cmd = parsed->find("cmd") ? parsed->find("cmd")->asString() : "";
-        if (cmd.empty() || (cmd != "input" && cmd != "mic.audio" && id.empty())) {
+        if (cmd.empty() || (cmd != "input" && cmd != "mic.audio" && cmd != "camera.frame" && id.empty())) {
             if (!id.empty()) writer_.sendError(id, "invalid_command");
             return;
         }
@@ -8800,6 +8802,23 @@ public:
         } else if (cmd == "mic.audio") {
             if (const auto* b64 = params.find("dataBase64"); b64 && b64->isString()) {
                 WinVirtualMicController::instance().ingestOrbaBase64(b64->asString());
+            }
+        } else if (cmd == "camera.configure") {
+            const bool enabled = params.find("enabled") ? params.find("enabled")->asBool(false) : false;
+            const std::string facing = params.find("facing") ? params.find("facing")->asString() : "back";
+            std::string devName, err;
+            const bool ok = orbis_win_cam::WinVirtualCameraController::instance().configure(enabled, facing, devName, err);
+            JsonValue::Object res;
+            res["ok"] = ok;
+            res["active"] = (ok && enabled);
+            if (!devName.empty()) res["deviceName"] = devName;
+            if (!err.empty()) res["error"] = err;
+            writer_.sendOk(id, JsonValue(std::move(res)));
+        } else if (cmd == "camera.frame") {
+            if (const auto* b64 = params.find("dataBase64"); b64 && b64->isString()) {
+                const int rotation = params.find("rotation") ? static_cast<int>(params.find("rotation")->asInt(0)) : 0;
+                const std::string facing = params.find("facing") ? params.find("facing")->asString() : "";
+                orbis_win_cam::WinVirtualCameraController::instance().ingestJpegBase64(b64->asString(), rotation, facing);
             }
         } else if (cmd == "notifications.configure") {
             const bool enabled = params.find("enabled") ? params.find("enabled")->asBool(false) : false;
@@ -9149,6 +9168,7 @@ private:
         if (micPair.has_value()) {
             caps.emplace_back("virtual_mic");
         }
+        caps.emplace_back("virtual_camera");
         const auto& selfPriv = getSelfPrivilege();
         if (selfPriv.integrityRid >= SECURITY_MANDATORY_SYSTEM_RID) {
             caps.emplace_back("system_privilege");
@@ -9171,6 +9191,7 @@ private:
         if (micPair.has_value() && !micPair->friendlyName.empty()) {
             res["virtualMicDeviceName"] = micPair->friendlyName;
         }
+        res["virtualCameraDeviceName"] = orbis_win_cam::WinVirtualCameraController::instance().deviceName();
         if (deskOk) {
             const auto wins = enumerateWinWindows(false);
             const WinWindowRecord* front = nullptr;
