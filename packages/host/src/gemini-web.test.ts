@@ -1,6 +1,6 @@
 import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -20,6 +20,7 @@ import { GeminiWebRuntime } from "./gemini-web-runtime.js";
 import { GeminiWebSessionStore } from "./gemini-web-store.js";
 import {
   defaultComputerMcpHandle,
+  GEMINI_WEB_INTERACTION_EXTENSION_ID,
   GEMINI_WEB_MCP_SETTING,
   GEMINI_WEB_MODE_SETTING,
   isGeminiWebExtensionOutdated,
@@ -5058,5 +5059,1317 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     expect((poll2.data as Record<string, unknown>).forceReload).toBeUndefined();
     expect(runtime.extensionUpdateInfo().outdated).toBe(false);
     expect(runtime.status().reason).toBe("已连接 Chrome Gemini 网页");
+  });
+});
+
+describe("Gemini Web interactive requests, waiting_local_interaction lifecycle, mode preservation, and MCP correlation", () => {
+  it("preserves bound task mode on /app subscriber pages without native Chat/Task segmented buttons when syncing web model", async () => {
+    const stateDir = await temporaryDirectory();
+    const workspace = join(stateDir, "workspace-subscriber");
+    await mkdir(workspace, { recursive: true });
+    const { runtime, config } = await makeRuntime(stateDir, { hostName: "Orbis Workstation" });
+    const subUrl = "https://gemini.google.com/app/5e25443c621ce2fe";
+
+    const act = await runtime.activate({ type: "new", cwd: workspace });
+    const sessionId = act.sessionId!;
+    await markExtensionOnline(config.serverUrl, config.token);
+
+    // Bind the task-mode session to an /app subscriber thread URL
+    const runTurn = (async () => {
+      const task = await pollUntilTask(config.serverUrl, config.token);
+      expect(task.mode).toBe("task");
+      await finishTask(config.serverUrl, config.token, String(task.id), "initial task reply", subUrl);
+    })();
+    runtime.dispatchCommand(sessionId, "cmd-bind-sub", { type: "user_message", text: "你好" });
+    await runTurn;
+    expect(runtime.directoryEntries()[0]?.permissions?.approvalPolicy).toBe("task");
+
+    // Mount content.js on /app/5e25443c621ce2fe with a native mode picker ("快速" / helium) and NO Chat|Task segmented toggle
+    const extDir = await materializeGeminiWebExtension(stateDir, { serverUrl: config.serverUrl, token: config.token });
+    expect(GEMINI_WEB_EXTENSION_VERSION).toBe("1.7.0");
+    const contentJs = await readFile(join(extDir, "content.js"), "utf8");
+
+    const sentContextUpdates: Array<Record<string, unknown>> = [];
+    class SubDomNode {
+      nodeType: number;
+      tagName: string;
+      attrs: Record<string, string>;
+      nodeValue: string | null;
+      childNodes: SubDomNode[] = [];
+      parentElement: SubDomNode | null = null;
+      styleObj: Record<string, string> = {};
+      constructor(nodeType: number, tag = "div", attrs: Record<string, string> = {}, val: string | null = null) {
+        this.nodeType = nodeType;
+        this.tagName = tag.toUpperCase();
+        this.attrs = { ...attrs };
+        this.nodeValue = val;
+      }
+      get style() {
+        return new Proxy(this.styleObj, {
+          get(t, p: string) {
+            if (p === "setProperty") return (k: string, v: string) => { t[k] = v; };
+            if (p === "removeProperty") return (k: string) => { delete t[k]; };
+            return t[p] ?? "";
+          },
+          set(t, p: string, v: string) { t[p] = v; return true; },
+        });
+      }
+      get isConnected() { return true; }
+      get id() { return this.attrs.id ?? ""; }
+      set id(v: string) { this.attrs.id = v; }
+      get className() { return this.attrs.class ?? ""; }
+      set className(v: string) { this.attrs.class = v; }
+      get classList() { return { contains: (c: string) => (this.attrs.class ?? "").split(/\s+/).includes(c) }; }
+      get children() { return this.childNodes.filter(c => c.nodeType === 1); }
+      get innerText(): string { return this.nodeType === 3 ? (this.nodeValue ?? "") : this.childNodes.map(c => c.innerText).join(""); }
+      get textContent(): string { return this.innerText; }
+      set textContent(v: string) { this.childNodes = [new SubDomNode(3, "", {}, v)]; }
+      appendChild(c: SubDomNode) { c.parentElement = this; this.childNodes.push(c); return c; }
+      insertBefore(c: SubDomNode, _ref: SubDomNode | null) { return this.appendChild(c); }
+      removeChild(c: SubDomNode) { const i = this.childNodes.indexOf(c); if (i >= 0) { this.childNodes.splice(i, 1); c.parentElement = null; } return c; }
+      remove() { if (this.parentElement) this.parentElement.removeChild(this); }
+      cloneNode(deep = false): SubDomNode {
+        const cp = new SubDomNode(this.nodeType, this.tagName, this.attrs, this.nodeValue);
+        if (deep) for (const ch of this.childNodes) cp.appendChild(ch.cloneNode(true));
+        return cp;
+      }
+      contains(o: SubDomNode | null): boolean { let c = o; while (c) { if (c === this) return true; c = c.parentElement; } return false; }
+      getAttribute(k: string) { return this.attrs[k] ?? null; }
+      hasAttribute(k: string) { return k in this.attrs; }
+      setAttribute(k: string, v: string) { this.attrs[k] = v; }
+      removeAttribute(k: string) { delete this.attrs[k]; }
+      addEventListener() {}
+      removeEventListener() {}
+      getBoundingClientRect() { return { left: 10, top: 10, right: 310, bottom: 46, width: 300, height: 36 }; }
+      attachShadow() { return new SubDomNode(1, "shadow-root"); }
+      matchesSingle(s: string): boolean {
+        if (this.nodeType !== 1) return false;
+        let rem = s.trim();
+        const attrRe = /\[\s*([a-zA-Z0-9_-]+)(?:(\*=|=)"([^"]*)")?(?:\s+i)?\s*\]/g;
+        let m: RegExpExecArray | null;
+        while ((m = attrRe.exec(rem)) !== null) {
+          const val = this.attrs[m[1]!] ?? "";
+          if (!(m[1]! in this.attrs)) return false;
+          if (m[2] === "=" && val.toLowerCase() !== (m[3] ?? "").toLowerCase()) return false;
+          if (m[2] === "*=" && !val.toLowerCase().includes((m[3] ?? "").toLowerCase())) return false;
+        }
+        rem = rem.replace(attrRe, "");
+        const idM = /#([a-zA-Z0-9_-]+)/.exec(rem);
+        if (idM && this.id !== idM[1]) return false;
+        rem = rem.replace(/#[a-zA-Z0-9_-]+/g, "");
+        const clsList = (this.attrs.class ?? "").split(/\s+/).filter(Boolean);
+        for (const c of Array.from(rem.matchAll(/\.([a-zA-Z0-9_-]+)/g)).map(x => x[1]!)) {
+          if (!clsList.includes(c)) return false;
+        }
+        rem = rem.replace(/\.[a-zA-Z0-9_-]+/g, "").trim();
+        return !rem || rem === "*" || this.tagName === rem.toUpperCase();
+      }
+      matches(group: string): boolean {
+        return group.split(",").some(raw => {
+          const parts = raw.trim().match(/(?:[^\s[\]]+|\[[^\]]*\])+/g) ?? [];
+          if (!parts.length || !this.matchesSingle(parts.at(-1)!)) return false;
+          let anc = this.parentElement;
+          for (let i = parts.length - 2; i >= 0; i--) {
+            while (anc && !anc.matchesSingle(parts[i]!)) anc = anc.parentElement;
+            if (!anc) return false;
+            anc = anc.parentElement;
+          }
+          return true;
+        });
+      }
+      closest(g: string): SubDomNode | null {
+        let cur: SubDomNode | null = this;
+        while (cur) { if (cur.nodeType === 1 && cur.matches(g)) return cur; cur = cur.parentElement; }
+        return null;
+      }
+      querySelectorAll(g: string): SubDomNode[] {
+        const out: SubDomNode[] = [];
+        const walk = (n: SubDomNode) => { for (const c of n.children) { if (c.matches(g)) out.push(c); walk(c); } };
+        walk(this);
+        return out;
+      }
+      querySelector(g: string): SubDomNode | null { return this.querySelectorAll(g)[0] ?? null; }
+      compareDocumentPosition(other: SubDomNode): number {
+        const all: SubDomNode[] = [];
+        const walk = (n: SubDomNode) => { all.push(n); for (const c of n.childNodes) walk(c); };
+        let root: SubDomNode = this;
+        while (root.parentElement) root = root.parentElement;
+        walk(root);
+        return all.indexOf(other) > all.indexOf(this) ? 4 : 2;
+      }
+    }
+
+    const docRoot = new SubDomNode(1, "html");
+    const body = new SubDomNode(1, "body");
+    docRoot.appendChild(body);
+    const main = new SubDomNode(1, "main");
+    body.appendChild(main);
+    const switcher = new SubDomNode(1, "bard-mode-switcher");
+    const modeBtn = new SubDomNode(1, "button", { "aria-label": "打开模式选择器，当前已选：快速" });
+    modeBtn.textContent = "快速";
+    switcher.appendChild(modeBtn);
+    main.appendChild(switcher);
+
+    const winObj: Record<string, unknown> = {};
+    const docObj = {
+      documentElement: docRoot,
+      body,
+      activeElement: body,
+      createElement: (tag: string) => new SubDomNode(1, tag),
+      createElementNS: (_ns: string, tag: string) => new SubDomNode(1, tag),
+      createTextNode: (v: string) => new SubDomNode(3, "", {}, v),
+      querySelectorAll: (s: string) => docRoot.querySelectorAll(s),
+      querySelector: (s: string) => docRoot.querySelector(s),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => true,
+    };
+    const sandbox = {
+      window: winObj,
+      document: docObj,
+      Node: { TEXT_NODE: 3, ELEMENT_NODE: 1, DOCUMENT_POSITION_FOLLOWING: 4 },
+      location: { href: subUrl, origin: "https://gemini.google.com", hostname: "gemini.google.com", pathname: "/app/5e25443c621ce2fe" },
+      navigator: { platform: "MacIntel", userAgent: "Chrome/136.0" },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1", overflowY: "visible", backgroundColor: "rgb(255,255,255)", borderRadius: "16px", flexDirection: "row", justifyContent: "flex-start" }),
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      Promise,
+      chrome: {
+        runtime: {
+          getManifest: () => ({ version: "1.7.0" }),
+          onMessage: { addListener: () => {}, removeListener: () => {} },
+          sendMessage: async (msg: Record<string, unknown>) => {
+            if (msg.type === "GET_ORBIS_CONTEXT") {
+              const res = await requestJson(config.serverUrl, config.token, `/api/ext/context?chatUrl=${encodeURIComponent(String(msg.chatUrl || ""))}`, "GET");
+              return { ok: true, context: (res.data as { context: unknown }).context };
+            }
+            if (msg.type === "SET_ORBIS_CONTEXT") {
+              const update = (msg.update ?? {}) as Record<string, unknown>;
+              sentContextUpdates.push(update);
+              const res = await requestJson(config.serverUrl, config.token, "/api/ext/context", "POST", update);
+              return { ok: true, context: (res.data as { context: unknown }).context };
+            }
+            return { ok: true };
+          },
+        },
+        storage: { local: { get: async () => ({}) } },
+      },
+    };
+    Object.assign(winObj, sandbox);
+    runInNewContext(contentJs, sandbox);
+    const bridgeApi = winObj.__orbisGeminiWebBridge as { dispose: () => void };
+
+    try {
+      await eventually(() => (sentContextUpdates.length >= 1 ? true : undefined));
+      expect(sentContextUpdates[0]).toMatchObject({ model: "helium", modelLabel: "快速" });
+      expect(sentContextUpdates[0]?.mode).toBeUndefined();
+
+      // Bound session remains in "task" mode and syncs helium model cleanly
+      const meta = runtime.directoryEntries()[0]!;
+      expect(meta.permissions?.approvalPolicy).toBe("task");
+      expect(meta.model?.id).toBe("helium");
+    } finally {
+      bridgeApi.dispose();
+    }
+  });
+
+  it("transitions active RUN_TASK turns to waiting_local_interaction and completes full interaction.respond lifecycles for MCP confirm and ask_question questionnaire", async () => {
+    const stateDir = await temporaryDirectory();
+    const workspace = join(stateDir, "workspace-active-interact");
+    await mkdir(workspace, { recursive: true });
+    const { runtime, config } = await makeRuntime(stateDir, { hostName: "Orbis Workstation" });
+    const events: RuntimeEvent[] = [];
+    const metadataStatuses: string[] = [];
+    runtime.setEventSink(event => events.push(event));
+    runtime.onMetadataChange = meta => metadataStatuses.push(meta.status);
+
+    const act = await runtime.activate({ type: "new", cwd: workspace });
+    const runtimeId = act.sessionId!;
+    await markExtensionOnline(config.serverUrl, config.token);
+
+    // Switch session to chat mode so MCP confirmations require explicit user approval
+    runtime.dispatchCommand(runtimeId, "cmd-mode-chat", {
+      type: "permissions.update",
+      settingId: GEMINI_WEB_MODE_SETTING,
+      value: "chat",
+    });
+    await eventually(() => (runtime.directoryEntries()[0]?.permissions?.approvalPolicy === "chat" ? true : undefined));
+    events.length = 0;
+
+    runtime.dispatchCommand(runtimeId, "cmd-turn-1", { type: "user_message", text: "帮我执行 pwd 查看目录" });
+    const task = await pollUntilTask(config.serverUrl, config.token);
+    const taskId = String(task.id);
+    expect(task.mode).toBe("chat");
+
+    // 1. Report MCP confirmation card in waiting_interaction stage (collapsed details initially)
+    const prog1 = await requestJson(config.serverUrl, config.token, `/api/ext/tasks/${encodeURIComponent(taskId)}/progress`, "POST", {
+      stage: "waiting_interaction",
+      responseText: "我先帮你查看当前目录：",
+      thinkingText: "准备调用 Run Local Command",
+      chatUrl: CHAT_URL,
+      interaction: {
+        fingerprint: "gw-mcp-pwd-1",
+        subkind: "mcp_tool",
+        kind: "confirm",
+        title: "Orbis Workstation · 使用“Run Local Command”来执行操作",
+        toolName: "Run Local Command",
+        confirmLabel: "允许",
+        cancelLabel: "取消",
+      },
+    });
+    expect(prog1.status).toBe(200);
+
+    const reqEvent1 = events.find((e): e is Extract<RuntimeEvent, { type: "interaction.requested" }> => e.type === "interaction.requested");
+    expect(reqEvent1).toBeDefined();
+    expect(reqEvent1!.request).toMatchObject({
+      runtimeId,
+      extensionId: GEMINI_WEB_INTERACTION_EXTENSION_ID,
+      kind: "confirm",
+      title: "Orbis Workstation · 使用“Run Local Command”来执行操作",
+      toolName: "Run Local Command",
+      confirmLabel: "允许",
+      cancelLabel: "取消",
+      expiresAt: Number.MAX_SAFE_INTEGER,
+    });
+    expect(runtime.directoryEntries()[0]?.status).toBe("waiting_local_interaction");
+    expect(metadataStatuses.at(-1)).toBe("waiting_local_interaction");
+
+    // Enriching argumentSummary after "显示详情" expands updates snapshot with the SAME requestId
+    const requestId1 = reqEvent1!.request.requestId;
+    await requestJson(config.serverUrl, config.token, `/api/ext/tasks/${encodeURIComponent(taskId)}/progress`, "POST", {
+      stage: "waiting_interaction",
+      responseText: "我先帮你查看当前目录：",
+      thinkingText: "准备调用 Run Local Command",
+      chatUrl: CHAT_URL,
+      interaction: {
+        fingerprint: "gw-mcp-pwd-1",
+        subkind: "mcp_tool",
+        kind: "confirm",
+        title: "Orbis Workstation · 使用“Run Local Command”来执行操作",
+        toolName: "Run Local Command",
+        argumentSummary: `command: "pwd"\ncwd: "${workspace}"`,
+        confirmLabel: "允许",
+        cancelLabel: "取消",
+      },
+    });
+    const enrichedSnap = [...events].reverse().find((e): e is Extract<RuntimeEvent, { type: "interaction.snapshot" }> => e.type === "interaction.snapshot");
+    expect(enrichedSnap?.requests).toHaveLength(1);
+    expect(enrichedSnap?.requests[0]?.requestId).toBe(requestId1);
+    expect(enrichedSnap?.requests[0]?.argumentSummary).toContain("pwd");
+
+    // 2. Mobile responds with confirm=true -> single-claim delivery via progress response -> ack resolves interaction remotely
+    expect(runtime.dispatchCommand(runtimeId, "cmd-approve-1", {
+      type: "interaction.respond",
+      requestId: requestId1,
+      extensionId: GEMINI_WEB_INTERACTION_EXTENSION_ID,
+      response: { kind: "confirm", value: true },
+    })).toBe("handled");
+
+    const claimProg = await requestJson(config.serverUrl, config.token, `/api/ext/tasks/${encodeURIComponent(taskId)}/progress`, "POST", {
+      stage: "waiting_interaction",
+      responseText: "我先帮你查看当前目录：",
+      thinkingText: "准备调用 Run Local Command",
+      chatUrl: CHAT_URL,
+      interaction: {
+        fingerprint: "gw-mcp-pwd-1",
+        subkind: "mcp_tool",
+        kind: "confirm",
+        title: "Orbis Workstation · 使用“Run Local Command”来执行操作",
+        toolName: "Run Local Command",
+        confirmLabel: "允许",
+        cancelLabel: "取消",
+      },
+    });
+    const claimedAction = (claimProg.data as { interactionAction?: { actionId: string; fingerprint: string; response: unknown } }).interactionAction;
+    expect(claimedAction).toMatchObject({
+      fingerprint: "gw-mcp-pwd-1",
+      response: { kind: "confirm", value: true },
+    });
+
+    // Second progress before ack must NOT double-claim the same action
+    const secondProg = await requestJson(config.serverUrl, config.token, `/api/ext/tasks/${encodeURIComponent(taskId)}/progress`, "POST", {
+      stage: "waiting_interaction",
+      responseText: "我先帮你查看当前目录：",
+      thinkingText: "准备调用 Run Local Command",
+      chatUrl: CHAT_URL,
+    });
+    expect((secondProg.data as { interactionAction?: unknown }).interactionAction).toBeUndefined();
+
+    const ack1 = await requestJson(config.serverUrl, config.token, "/api/ext/interactions/ack", "POST", {
+      actionId: claimedAction!.actionId,
+      ok: true,
+      applied: true,
+    });
+    expect(ack1.status).toBe(200);
+
+    await eventually(() => events.find(
+      e => e.type === "interaction.resolved" && e.requestId === requestId1 && e.source === "remote",
+    ));
+    expect(runtime.directoryEntries()[0]?.status).toBe("running");
+    expect(events).toContainEqual({ type: "command.result", commandId: "cmd-approve-1", ok: true, status: "success" });
+
+    // 3. Same turn later asks a structured 2-question ask_question questionnaire (with allowOther + multiSelect)
+    await requestJson(config.serverUrl, config.token, `/api/ext/tasks/${encodeURIComponent(taskId)}/progress`, "POST", {
+      stage: "waiting_interaction",
+      responseText: "请确认部署偏好：",
+      thinkingText: "",
+      chatUrl: CHAT_URL,
+      interaction: {
+        fingerprint: "gw-ask-q-1",
+        subkind: "questionnaire",
+        kind: "questionnaire",
+        title: "需要确认 2 个问题",
+        questions: [
+          {
+            id: "q_1",
+            question: "目标部署环境是什么？",
+            options: [
+              { value: "opt_1", label: "Staging" },
+              { value: "opt_2", label: "Production" },
+            ],
+            allowOther: true,
+          },
+          {
+            id: "q_2",
+            question: "需要包含哪些模块？",
+            options: [
+              { value: "opt_1", label: "Bridge" },
+              { value: "opt_2", label: "Runtime" },
+            ],
+            multiSelect: true,
+          },
+        ],
+      },
+    });
+
+    const qReq = [...events].reverse().find((e): e is Extract<RuntimeEvent, { type: "interaction.requested" }> => e.type === "interaction.requested");
+    expect(qReq?.request.kind).toBe("questionnaire");
+    expect(runtime.directoryEntries()[0]?.status).toBe("waiting_local_interaction");
+
+    // Invalid multi-values on single-select question is rejected synchronously
+    runtime.dispatchCommand(runtimeId, "cmd-q-bad", {
+      type: "interaction.respond",
+      requestId: qReq!.request.requestId,
+      extensionId: GEMINI_WEB_INTERACTION_EXTENSION_ID,
+      response: {
+        kind: "questionnaire",
+        answers: [{ id: "q_1", values: ["opt_1", "opt_2"] }],
+      },
+    });
+    expect(events).toContainEqual({
+      type: "command.result",
+      commandId: "cmd-q-bad",
+      ok: false,
+      status: "failure",
+      error: "invalid_interaction_response",
+    });
+
+    // Partial (missing q_2) or duplicate question ID answers are also rejected synchronously
+    runtime.dispatchCommand(runtimeId, "cmd-q-partial", {
+      type: "interaction.respond",
+      requestId: qReq!.request.requestId,
+      extensionId: GEMINI_WEB_INTERACTION_EXTENSION_ID,
+      response: {
+        kind: "questionnaire",
+        answers: [{ id: "q_1", values: ["opt_1"] }],
+      },
+    });
+    runtime.dispatchCommand(runtimeId, "cmd-q-dup-id", {
+      type: "interaction.respond",
+      requestId: qReq!.request.requestId,
+      extensionId: GEMINI_WEB_INTERACTION_EXTENSION_ID,
+      response: {
+        kind: "questionnaire",
+        answers: [
+          { id: "q_1", values: ["opt_1"] },
+          { id: "q_1", values: ["opt_2"] },
+        ],
+      },
+    });
+    expect(events).toContainEqual({
+      type: "command.result",
+      commandId: "cmd-q-partial",
+      ok: false,
+      status: "failure",
+      error: "invalid_interaction_response",
+    });
+    expect(events).toContainEqual({
+      type: "command.result",
+      commandId: "cmd-q-dup-id",
+      ok: false,
+      status: "failure",
+      error: "invalid_interaction_response",
+    });
+
+    // Valid questionnaire answer with free-text "other" + multi-select values succeeds
+    runtime.dispatchCommand(runtimeId, "cmd-q-good", {
+      type: "interaction.respond",
+      requestId: qReq!.request.requestId,
+      extensionId: GEMINI_WEB_INTERACTION_EXTENSION_ID,
+      response: {
+        kind: "questionnaire",
+        answers: [
+          { id: "q_1", values: [], other: "Canary 灰度环境" },
+          { id: "q_2", values: ["opt_1", "opt_2"] },
+        ],
+      },
+    });
+
+    const qClaim = await requestJson(config.serverUrl, config.token, `/api/ext/tasks/${encodeURIComponent(taskId)}/progress`, "POST", {
+      stage: "waiting_interaction",
+      responseText: "请确认部署偏好：",
+      thinkingText: "",
+      chatUrl: CHAT_URL,
+    });
+    const qAction = (qClaim.data as { interactionAction?: { actionId: string } }).interactionAction;
+    expect(qAction?.actionId).toBeTruthy();
+    await requestJson(config.serverUrl, config.token, "/api/ext/interactions/ack", "POST", {
+      actionId: qAction!.actionId,
+      ok: true,
+      applied: true,
+    });
+    await eventually(() => events.find(
+      e => e.type === "interaction.resolved" && e.requestId === qReq!.request.requestId && e.source === "remote",
+    ));
+
+    await finishTask(config.serverUrl, config.token, taskId, "已完成灰度环境 Bridge + Runtime 部署。");
+    await eventually(() => (runtime.directoryEntries()[0]?.status === "idle" ? true : undefined));
+  });
+
+  it("handles passive web waiting turns without collapsing to idle, delivers poll interactionActions, detects local browser resolution, and avoids duplicate user bubbles", async () => {
+    const stateDir = await temporaryDirectory();
+    const workspace = join(stateDir, "workspace-passive-interact");
+    await mkdir(workspace, { recursive: true });
+    const { runtime, config } = await makeRuntime(stateDir, { hostName: "Orbis Workstation" });
+    const events: RuntimeEvent[] = [];
+    runtime.setEventSink(event => events.push(event));
+
+    const passiveUrl = "https://gemini.google.com/app/passive_wait_777";
+    const act = await runtime.activate({ type: "new", cwd: workspace });
+    const runtimeId = act.sessionId!;
+
+    // 1. Passive turn enters waiting state on a 1P Deep Research confirmation card ("开始研究" / "修改计划")
+    const p1 = await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: passiveUrl,
+      userText: "深度调研 WebRTC KCP 拥塞控制",
+      thinkingText: "正在生成研究计划",
+      responseText: "以下是研究方案：",
+      phase: "progress",
+      turnKey: "web-passive-1",
+      liveObserved: true,
+      cwd: workspace,
+      mode: "task",
+      interaction: {
+        fingerprint: "gw-deep-research-1",
+        subkind: "action_confirm",
+        kind: "confirm",
+        title: "深度研究方案已就绪",
+        description: "1. 对比 BBR 与 NewReno\n2. 评估移动端弱网丢包恢复",
+        confirmLabel: "开始研究",
+        cancelLabel: "修改计划",
+      },
+    });
+    expect(p1.status).toBe(200);
+    expect(runtime.directoryEntries()[0]?.status).toBe("waiting_local_interaction");
+    const req1 = events.find((e): e is Extract<RuntimeEvent, { type: "interaction.requested" }> => e.type === "interaction.requested");
+    expect(req1?.request).toMatchObject({
+      kind: "confirm",
+      title: "深度研究方案已就绪",
+      confirmLabel: "开始研究",
+      cancelLabel: "修改计划",
+    });
+
+    // 2. Remote mobile user approves passive interaction -> delivered via /api/ext/poll interactionActions
+    runtime.dispatchCommand(runtimeId, "cmd-passive-approve", {
+      type: "interaction.respond",
+      requestId: req1!.request.requestId,
+      extensionId: GEMINI_WEB_INTERACTION_EXTENSION_ID,
+      response: { kind: "confirm", value: true },
+    });
+
+    const pollRes = await requestJson(config.serverUrl, config.token, "/api/ext/poll", "POST", {
+      activeTabs: 1,
+      hasGeminiTab: true,
+      activeChatUrls: [passiveUrl],
+      blockedReason: "",
+      account: "orbis-test@example.com",
+      extensionVersion: "1.7.0",
+    });
+    const polledActions = (pollRes.data as { interactionActions?: Array<{ actionId: string; chatUrl: string; fingerprint: string }> }).interactionActions;
+    expect(polledActions).toHaveLength(1);
+    expect(polledActions![0]).toMatchObject({
+      chatUrl: passiveUrl,
+      fingerprint: "gw-deep-research-1",
+    });
+
+    await requestJson(config.serverUrl, config.token, "/api/ext/interactions/ack", "POST", {
+      actionId: polledActions![0]!.actionId,
+      ok: true,
+      applied: true,
+    });
+    await eventually(() => events.find(
+      e => e.type === "interaction.resolved" && e.requestId === req1!.request.requestId && e.source === "remote",
+    ));
+    expect(runtime.directoryEntries()[0]?.status).toBe("running");
+
+    // 3. Second interaction card appears in same passive turn and user clicks Allow locally in Chrome -> interaction: null resolves with source: "local"
+    await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: passiveUrl,
+      userText: "深度调研 WebRTC KCP 拥塞控制",
+      thinkingText: "准备保存研究报告",
+      responseText: "以下是研究方案：",
+      phase: "progress",
+      turnKey: "web-passive-1",
+      liveObserved: true,
+      cwd: workspace,
+      mode: "task",
+      interaction: {
+        fingerprint: "gw-save-doc-2",
+        subkind: "action_confirm",
+        kind: "confirm",
+        title: "创建 Google 文档",
+        confirmLabel: "创建",
+        cancelLabel: "取消",
+      },
+    });
+    expect(runtime.directoryEntries()[0]?.status).toBe("waiting_local_interaction");
+    const req2 = [...events].reverse().find((e): e is Extract<RuntimeEvent, { type: "interaction.requested" }> => e.type === "interaction.requested");
+    expect(req2?.request.title).toBe("创建 Google 文档");
+
+    await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: passiveUrl,
+      userText: "深度调研 WebRTC KCP 拥塞控制",
+      thinkingText: "正在写入报告...",
+      responseText: "研究报告已创建完成。",
+      phase: "progress",
+      turnKey: "web-passive-1",
+      liveObserved: true,
+      cwd: workspace,
+      mode: "task",
+      interaction: null,
+    });
+    expect(events).toContainEqual({
+      type: "interaction.resolved",
+      requestId: req2!.request.requestId,
+      source: "local",
+    });
+    expect(runtime.directoryEntries()[0]?.status).toBe("running");
+
+    await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: passiveUrl,
+      userText: "深度调研 WebRTC KCP 拥塞控制",
+      thinkingText: "正在写入报告...",
+      responseText: "研究报告已创建完成。",
+      phase: "completed",
+      turnKey: "web-passive-1",
+      liveObserved: true,
+      cwd: workspace,
+      mode: "task",
+    });
+    expect(runtime.directoryEntries()[0]?.status).toBe("idle");
+
+    const transcript = await runtime.readTranscript({ sessionId: runtimeId, cwd: workspace }, 20);
+    expect(transcript?.messages.map(m => ({ role: m.role, text: m.text }))).toEqual([
+      { role: "user", text: "深度调研 WebRTC KCP 拥塞控制" },
+      { role: "assistant", text: "研究报告已创建完成。" },
+    ]);
+  });
+
+  it("recognizes MCP confirm/select, 1P action cards, and ask_question questionnaires in content.js DOM, strips card chrome from markdown(), and replays responses in DOM", async () => {
+    const stateDir = await temporaryDirectory();
+    const extDir = await materializeGeminiWebExtension(stateDir, {
+      serverUrl: "http://127.0.0.1:54321",
+      token: "cd".repeat(32),
+    });
+    const contentJs = await readFile(join(extDir, "content.js"), "utf8");
+
+    class TestDomNode {
+      nodeType: number;
+      tagName: string;
+      attrs: Record<string, string>;
+      nodeValue: string | null;
+      childNodes: TestDomNode[] = [];
+      parentElement: TestDomNode | null = null;
+      styleObj: Record<string, string> = {};
+      disabled = false;
+      checked = false;
+      value = "";
+      clicks = 0;
+      onClickHook: (() => void) | null = null;
+      constructor(nodeType: number, tag = "div", attrs: Record<string, string> = {}, val: string | null = null) {
+        this.nodeType = nodeType;
+        this.tagName = tag.toUpperCase();
+        this.attrs = { ...attrs };
+        this.nodeValue = val;
+      }
+      get style() {
+        return new Proxy(this.styleObj, {
+          get(t, p: string) {
+            if (p === "setProperty") return (k: string, v: string) => { t[k] = v; };
+            if (p === "removeProperty") return (k: string) => { delete t[k]; };
+            return t[p] ?? "";
+          },
+          set(t, p: string, v: string) { t[p] = v; return true; },
+        });
+      }
+      get isConnected() { return true; }
+      get id() { return this.attrs.id ?? ""; }
+      set id(v: string) { this.attrs.id = v; }
+      get className() { return this.attrs.class ?? ""; }
+      set className(v: string) { this.attrs.class = v; }
+      get classList() {
+        return {
+          contains: (c: string) => (this.attrs.class ?? "").split(/\s+/).filter(Boolean).includes(c),
+        };
+      }
+      get children() { return this.childNodes.filter(c => c.nodeType === 1); }
+      get nextElementSibling(): TestDomNode | null {
+        if (!this.parentElement) return null;
+        const sibs = this.parentElement.children;
+        const idx = sibs.indexOf(this);
+        return idx >= 0 && idx + 1 < sibs.length ? sibs[idx + 1]! : null;
+      }
+      get innerText(): string { return this.nodeType === 3 ? (this.nodeValue ?? "") : this.childNodes.map(c => c.innerText).join(""); }
+      get textContent(): string { return this.innerText; }
+      set textContent(v: string) { this.childNodes = [new TestDomNode(3, "", {}, v)]; }
+      appendChild(c: TestDomNode) { c.parentElement = this; this.childNodes.push(c); return c; }
+      replaceWith(c: TestDomNode) {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.childNodes.indexOf(this);
+        if (idx >= 0) { c.parentElement = this.parentElement; this.parentElement.childNodes[idx] = c; this.parentElement = null; }
+      }
+      insertBefore(c: TestDomNode, _ref: TestDomNode | null) { return this.appendChild(c); }
+      removeChild(c: TestDomNode) { const i = this.childNodes.indexOf(c); if (i >= 0) { this.childNodes.splice(i, 1); c.parentElement = null; } return c; }
+      remove() { if (this.parentElement) this.parentElement.removeChild(this); }
+      focus() {}
+      click() {
+        this.clicks += 1;
+        this.onClickHook?.();
+      }
+      dispatchEvent() { return true; }
+      scrollIntoView() {}
+      cloneNode(deep = false): TestDomNode {
+        const cp = new TestDomNode(this.nodeType, this.tagName, this.attrs, this.nodeValue);
+        cp.styleObj = { ...this.styleObj };
+        cp.disabled = this.disabled;
+        cp.checked = this.checked;
+        cp.value = this.value;
+        if (deep) for (const ch of this.childNodes) cp.appendChild(ch.cloneNode(true));
+        return cp;
+      }
+      contains(o: TestDomNode | null): boolean { let c = o; while (c) { if (c === this) return true; c = c.parentElement; } return false; }
+      getAttribute(k: string) { return this.attrs[k] ?? null; }
+      hasAttribute(k: string) { return k in this.attrs; }
+      setAttribute(k: string, v: string) { this.attrs[k] = v; }
+      removeAttribute(k: string) { delete this.attrs[k]; }
+      addEventListener() {}
+      removeEventListener() {}
+      getBoundingClientRect() {
+        return this.styleObj.display === "none"
+          ? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }
+          : { left: 20, top: 20, right: 420, bottom: 60, width: 400, height: 40 };
+      }
+      attachShadow() { return new TestDomNode(1, "shadow-root"); }
+      matchesSingle(s: string): boolean {
+        if (this.nodeType !== 1) return false;
+        let rem = s.trim();
+        while (/:not\(([^)]+)\)/.test(rem)) {
+          const m = /:not\(([^)]+)\)/.exec(rem)!;
+          if (this.matchesSingle(m[1]!)) return false;
+          rem = rem.slice(0, m.index) + rem.slice(m.index + m[0].length);
+        }
+        const attrRe = /\[\s*([a-zA-Z0-9_-]+)(?:(\*=|=)"([^"]*)")?(?:\s+i)?\s*\]/g;
+        let m: RegExpExecArray | null;
+        while ((m = attrRe.exec(rem)) !== null) {
+          const val = this.attrs[m[1]!] ?? "";
+          if (!(m[1]! in this.attrs)) return false;
+          if (m[2] === "=" && val.toLowerCase() !== (m[3] ?? "").toLowerCase()) return false;
+          if (m[2] === "*=" && !val.toLowerCase().includes((m[3] ?? "").toLowerCase())) return false;
+        }
+        rem = rem.replace(attrRe, "");
+        const idM = /#([a-zA-Z0-9_-]+)/.exec(rem);
+        if (idM && this.id !== idM[1]) return false;
+        rem = rem.replace(/#[a-zA-Z0-9_-]+/g, "");
+        const clsList = (this.attrs.class ?? "").split(/\s+/).filter(Boolean);
+        for (const c of Array.from(rem.matchAll(/\.([a-zA-Z0-9_-]+)/g)).map(x => x[1]!)) {
+          if (!clsList.includes(c)) return false;
+        }
+        rem = rem.replace(/\.[a-zA-Z0-9_-]+/g, "").trim();
+        return !rem || rem === "*" || this.tagName === rem.toUpperCase();
+      }
+      matches(group: string): boolean {
+        return group.split(",").some(raw => {
+          const parts = raw.trim().match(/(?:[^\s[\]()]+|\([^)]*\)|\[[^\]]*\])+/g) ?? [];
+          if (!parts.length || !this.matchesSingle(parts.at(-1)!)) return false;
+          let anc = this.parentElement;
+          for (let i = parts.length - 2; i >= 0; i--) {
+            while (anc && !anc.matchesSingle(parts[i]!)) anc = anc.parentElement;
+            if (!anc) return false;
+            anc = anc.parentElement;
+          }
+          return true;
+        });
+      }
+      closest(g: string): TestDomNode | null {
+        let cur: TestDomNode | null = this;
+        while (cur) { if (cur.nodeType === 1 && cur.matches(g)) return cur; cur = cur.parentElement; }
+        return null;
+      }
+      querySelectorAll(g: string): TestDomNode[] {
+        const out: TestDomNode[] = [];
+        const walk = (n: TestDomNode) => { for (const c of n.children) { if (c.matches(g)) out.push(c); walk(c); } };
+        walk(this);
+        return out;
+      }
+      querySelector(g: string): TestDomNode | null { return this.querySelectorAll(g)[0] ?? null; }
+      compareDocumentPosition(other: TestDomNode): number {
+        const all: TestDomNode[] = [];
+        const walk = (n: TestDomNode) => { all.push(n); for (const c of n.childNodes) walk(c); };
+        let root: TestDomNode = this;
+        while (root.parentElement) root = root.parentElement;
+        walk(root);
+        return all.indexOf(other) > all.indexOf(this) ? 4 : 2;
+      }
+    }
+
+    const docRoot = new TestDomNode(1, "html");
+    const body = new TestDomNode(1, "body");
+    docRoot.appendChild(body);
+    const main = new TestDomNode(1, "main");
+    body.appendChild(main);
+    const conv = new TestDomNode(1, "div", { class: "conversation-container" });
+    main.appendChild(conv);
+    const userQ = new TestDomNode(1, "user-query");
+    const userP = new TestDomNode(1, "p", { class: "query-text" });
+    userP.textContent = "帮我执行 pwd";
+    userQ.appendChild(userP);
+    conv.appendChild(userQ);
+
+    const modelResp = new TestDomNode(1, "model-response");
+    const msgContent = new TestDomNode(1, "message-content");
+    const mdDiv = new TestDomNode(1, "div", { class: "markdown markdown-main-panel" });
+    const proseP = new TestDomNode(1, "p");
+    proseP.textContent = "我先检查当前工作目录：";
+    mdDiv.appendChild(proseP);
+
+    // Mount Chinese MCP confirmation card inside markdown panel (reproducing exact live DOM leak & collapsed details)
+    const mcpCard = new TestDomNode(1, "div", { class: "mcp-confirmation-card" });
+    const hHeader = new TestDomNode(1, "div");
+    hHeader.textContent = "Orbis Workstation";
+    const hAction = new TestDomNode(1, "div");
+    hAction.textContent = "使用“Run Local Command”来执行操作";
+    const detailsBox = new TestDomNode(1, "pre");
+    detailsBox.styleObj.display = "none";
+    detailsBox.textContent = "command: pwd";
+    const showDetailsBtn = new TestDomNode(1, "button", { "aria-expanded": "false" });
+    showDetailsBtn.textContent = "显示详情";
+    showDetailsBtn.onClickHook = () => {
+      showDetailsBtn.setAttribute("aria-expanded", "true");
+      detailsBox.styleObj.display = "block";
+    };
+    const cancelBtn = new TestDomNode(1, "button");
+    cancelBtn.textContent = "取消";
+    const allowBtn = new TestDomNode(1, "button");
+    allowBtn.textContent = "允许";
+    mcpCard.appendChild(hHeader);
+    mcpCard.appendChild(hAction);
+    mcpCard.appendChild(showDetailsBtn);
+    mcpCard.appendChild(detailsBox);
+    mcpCard.appendChild(cancelBtn);
+    mcpCard.appendChild(allowBtn);
+    mdDiv.appendChild(mcpCard);
+    msgContent.appendChild(mdDiv);
+    modelResp.appendChild(msgContent);
+    conv.appendChild(modelResp);
+
+    const composerForm = new TestDomNode(1, "form", { class: "input-area-container" });
+    const richTa = new TestDomNode(1, "rich-textarea");
+    const editor = new TestDomNode(1, "div", { contenteditable: "true", role: "textbox" });
+    richTa.appendChild(editor);
+    composerForm.appendChild(richTa);
+    main.appendChild(composerForm);
+
+    class FakeEvent { constructor(public type: string, public init?: unknown) {} }
+    const winObj: Record<string, unknown> = {};
+    const sandbox = {
+      window: winObj,
+      document: {
+        documentElement: docRoot,
+        body,
+        activeElement: body,
+        createElement: (tag: string) => new TestDomNode(1, tag),
+        createElementNS: (_ns: string, tag: string) => new TestDomNode(1, tag),
+        createTextNode: (v: string) => new TestDomNode(3, "", {}, v),
+        querySelectorAll: (s: string) => docRoot.querySelectorAll(s),
+        querySelector: (s: string) => docRoot.querySelector(s),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => true,
+      },
+      Node: { TEXT_NODE: 3, ELEMENT_NODE: 1, DOCUMENT_POSITION_FOLLOWING: 4 },
+      Event: FakeEvent,
+      InputEvent: FakeEvent,
+      MouseEvent: FakeEvent,
+      PointerEvent: FakeEvent,
+      KeyboardEvent: FakeEvent,
+      location: { href: CHAT_URL, origin: "https://gemini.google.com", hostname: "gemini.google.com", pathname: "/app/thread_123" },
+      navigator: { platform: "MacIntel", userAgent: "Chrome/136.0" },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      getComputedStyle: (el: TestDomNode) => ({
+        display: el?.styleObj?.display ?? "block",
+        visibility: el?.styleObj?.visibility ?? "visible",
+        opacity: "1",
+        overflowY: "visible",
+        backgroundColor: "rgb(255,255,255)",
+        borderRadius: "16px",
+        flexDirection: "row",
+        justifyContent: "flex-start",
+      }),
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      Promise,
+      chrome: {
+        runtime: {
+          getManifest: () => ({ version: "1.7.0" }),
+          onMessage: { addListener: () => {}, removeListener: () => {} },
+          sendMessage: async () => ({ ok: false }),
+        },
+        storage: { local: { get: async () => ({}) } },
+      },
+    };
+    Object.assign(winObj, sandbox);
+    runInNewContext(contentJs, sandbox);
+    const api = winObj.__orbisGeminiWebBridge as {
+      extractMarkdown: (node: TestDomNode) => string;
+      inspectTurnInteractiveRequest: (turnNode: TestDomNode | null, lastUserNode?: TestDomNode | null) => {
+        interaction: Record<string, unknown>;
+      } | null;
+      applyInteractionActionInDom: (action: Record<string, unknown>) => Promise<{ ok: boolean; applied?: boolean }>;
+      dispose: () => void;
+    };
+
+    try {
+      // Case A: MCP confirm card -> expands details once, strips card chrome from markdown(), and clicks Allow on confirm=true
+      const detectedMcp = api.inspectTurnInteractiveRequest(modelResp, userQ);
+      expect(showDetailsBtn.clicks).toBe(1);
+      expect(detectedMcp?.interaction).toMatchObject({
+        subkind: "mcp_tool",
+        kind: "confirm",
+        toolName: "Run Local Command",
+        confirmLabel: "允许",
+        cancelLabel: "取消",
+        argumentSummary: "command: pwd",
+      });
+      expect(api.extractMarkdown(modelResp)).toBe("我先检查当前工作目录：");
+
+      const appliedMcp = await api.applyInteractionActionInDom({
+        fingerprint: detectedMcp!.interaction.fingerprint,
+        response: { kind: "confirm", value: true },
+      });
+      expect(appliedMcp).toEqual({ ok: true, applied: true });
+      expect(allowBtn.clicks).toBe(1);
+      // Even after buttons disappear post-approval, stamped card chrome never leaks into markdown()
+      cancelBtn.remove();
+      allowBtn.remove();
+      expect(api.extractMarkdown(modelResp)).toBe("我先检查当前工作目录：");
+      mcpCard.remove();
+
+      // Case B: Multi-scope English MCP card mounted inside spark-thinking-steps -> detected as kind="select"
+      const sparkSteps = new TestDomNode(1, "spark-thinking-steps");
+      const engCard = new TestDomNode(1, "div", { class: "tool-step-card" });
+      const engTitle = new TestDomNode(1, "div");
+      engTitle.textContent = 'Let Gemini use "Edit Local File"';
+      const denyBtn = new TestDomNode(1, "button");
+      denyBtn.textContent = "Deny";
+      const onceBtn = new TestDomNode(1, "button");
+      onceBtn.textContent = "Allow once";
+      const chatAllowBtn = new TestDomNode(1, "button");
+      chatAllowBtn.textContent = "Allow in this chat";
+      engCard.appendChild(engTitle);
+      engCard.appendChild(denyBtn);
+      engCard.appendChild(onceBtn);
+      engCard.appendChild(chatAllowBtn);
+      sparkSteps.appendChild(engCard);
+      modelResp.appendChild(sparkSteps);
+
+      const detectedSelect = api.inspectTurnInteractiveRequest(modelResp, userQ);
+      expect(detectedSelect?.interaction).toMatchObject({
+        subkind: "mcp_tool",
+        kind: "select",
+        toolName: "Edit Local File",
+      });
+      const opts = detectedSelect!.interaction.options as Array<{ value: string; label: string }>;
+      expect(opts.map(o => o.label)).toEqual(["Allow in this chat", "Allow once", "Deny"]);
+
+      const appliedSelect = await api.applyInteractionActionInDom({
+        fingerprint: detectedSelect!.interaction.fingerprint,
+        response: { kind: "select", value: opts[0]!.value },
+      });
+      expect(appliedSelect).toEqual({ ok: true, applied: true });
+      expect(chatAllowBtn.clicks).toBe(1);
+      sparkSteps.remove();
+
+      // Case C: Structured ask_question card (radio group with "其他" free-text input + checkbox multi-select group + disabled-until-checked Submit)
+      const qCard = new TestDomNode(1, "div", { class: "ask-question-widget" });
+      const submitQBtn = new TestDomNode(1, "button", { "aria-disabled": "true" });
+      submitQBtn.disabled = true;
+      submitQBtn.textContent = "提交";
+
+      const q1Group = new TestDomNode(1, "mat-radio-group", { role: "radiogroup" });
+      const q1Title = new TestDomNode(1, "div", { class: "question-title" });
+      q1Title.textContent = "选择目标平台";
+      const r1 = new TestDomNode(1, "mat-radio-button", { role: "radio", "aria-checked": "false" });
+      r1.textContent = "macOS";
+      r1.onClickHook = () => { r1.setAttribute("aria-checked", "true"); submitQBtn.disabled = false; submitQBtn.setAttribute("aria-disabled", "false"); };
+      const r2 = new TestDomNode(1, "mat-radio-button", { role: "radio", "aria-checked": "false" });
+      r2.textContent = "Windows";
+      const rOther = new TestDomNode(1, "mat-radio-button", { role: "radio", "aria-checked": "false" });
+      const rOtherLbl = new TestDomNode(1, "span");
+      rOtherLbl.textContent = "其他";
+      const rOtherInput = new TestDomNode(1, "input", { type: "text", placeholder: "输入其他平台" });
+      rOther.appendChild(rOtherLbl);
+      rOther.appendChild(rOtherInput);
+      rOther.onClickHook = () => { rOther.setAttribute("aria-checked", "true"); submitQBtn.disabled = false; submitQBtn.setAttribute("aria-disabled", "false"); };
+      q1Group.appendChild(q1Title);
+      q1Group.appendChild(r1);
+      q1Group.appendChild(r2);
+      q1Group.appendChild(rOther);
+
+      const q2Group = new TestDomNode(1, "div", { class: "question-group" });
+      const q2Title = new TestDomNode(1, "div", { class: "question-title" });
+      q2Title.textContent = "启用哪些特性";
+      const c1 = new TestDomNode(1, "mat-checkbox", { role: "checkbox", "aria-checked": "false" });
+      c1.textContent = "远程审批";
+      c1.onClickHook = () => { c1.setAttribute("aria-checked", "true"); };
+      const c2 = new TestDomNode(1, "mat-checkbox", { role: "checkbox", "aria-checked": "false" });
+      c2.textContent = "问卷交互";
+      c2.onClickHook = () => { c2.setAttribute("aria-checked", "true"); };
+      q2Group.appendChild(q2Title);
+      q2Group.appendChild(c1);
+      q2Group.appendChild(c2);
+
+      qCard.appendChild(q1Group);
+      qCard.appendChild(q2Group);
+      qCard.appendChild(submitQBtn);
+      mdDiv.appendChild(qCard);
+
+      const detectedQ = api.inspectTurnInteractiveRequest(modelResp, userQ);
+      expect(detectedQ?.interaction).toMatchObject({
+        subkind: "questionnaire",
+        kind: "questionnaire",
+        title: "需要确认 2 个问题",
+      });
+      const parsedQs = detectedQ!.interaction.questions as Array<{
+        id: string;
+        question: string;
+        allowOther?: boolean;
+        multiSelect?: boolean;
+        options: Array<{ value: string; label: string }>;
+      }>;
+      expect(parsedQs).toHaveLength(2);
+      expect(parsedQs[0]).toMatchObject({
+        id: "q_1",
+        question: "选择目标平台",
+        allowOther: true,
+        options: [
+          { value: "opt_1", label: "macOS" },
+          { value: "opt_2", label: "Windows" },
+        ],
+      });
+      expect(parsedQs[1]).toMatchObject({
+        id: "q_2",
+        question: "启用哪些特性",
+        multiSelect: true,
+        options: [
+          { value: "opt_1", label: "远程审批" },
+          { value: "opt_2", label: "问卷交互" },
+        ],
+      });
+      expect(api.extractMarkdown(modelResp)).toBe("我先检查当前工作目录：");
+
+      const appliedQ = await api.applyInteractionActionInDom({
+        fingerprint: detectedQ!.interaction.fingerprint,
+        response: {
+          kind: "questionnaire",
+          answers: [
+            { id: "q_1", values: [], other: "iOS + Android 双端" },
+            { id: "q_2", values: ["opt_1", "opt_2"] },
+          ],
+        },
+      });
+      expect(appliedQ).toEqual({ ok: true, applied: true });
+      expect(rOther.clicks).toBe(1);
+      expect(rOtherInput.value).toBe("iOS + Android 双端");
+      expect(c1.clicks).toBe(1);
+      expect(c2.clicks).toBe(1);
+      expect(submitQBtn.clicks).toBe(1);
+      qCard.remove();
+
+      // Case D: 3-button Deep Research card ("开始研究" / "修改计划" / "取消") wrapped inside a shared div alongside .markdown,
+      // plus an immersive Canvas chip with generic "保存" / "编辑" buttons that must NOT false-positive.
+      const immersiveChip = new TestDomNode(1, "div", { class: "immersive-entry-chip" });
+      const immSave = new TestDomNode(1, "button");
+      immSave.textContent = "保存";
+      const immCancel = new TestDomNode(1, "button");
+      immCancel.textContent = "取消";
+      immersiveChip.appendChild(immSave);
+      immersiveChip.appendChild(immCancel);
+      modelResp.appendChild(immersiveChip);
+      expect(api.inspectTurnInteractiveRequest(modelResp, userQ)).toBeNull();
+
+      const sharedBody = new TestDomNode(1, "div", { class: "response-body-shell" });
+      mdDiv.remove();
+      sharedBody.appendChild(mdDiv);
+      const researchCard = new TestDomNode(1, "div", { class: "research-plan-card" });
+      const planHeader = new TestDomNode(1, "div");
+      planHeader.textContent = "深度研究计划：Gemini Web 交互协议";
+      const btnStart = new TestDomNode(1, "button");
+      btnStart.textContent = "开始研究";
+      const btnEditPlan = new TestDomNode(1, "button");
+      btnEditPlan.textContent = "修改计划";
+      const btnCancelPlan = new TestDomNode(1, "button");
+      btnCancelPlan.textContent = "取消";
+      researchCard.appendChild(planHeader);
+      researchCard.appendChild(btnEditPlan);
+      researchCard.appendChild(btnCancelPlan);
+      researchCard.appendChild(btnStart);
+      sharedBody.appendChild(researchCard);
+      msgContent.appendChild(sharedBody);
+
+      const detectedResearch = api.inspectTurnInteractiveRequest(modelResp, userQ);
+      expect(detectedResearch?.interaction).toMatchObject({
+        subkind: "action_confirm",
+        kind: "select",
+        title: "深度研究计划：Gemini Web 交互协议",
+        options: [
+          { value: "allow", label: "开始研究" },
+          { value: "secondary_1", label: "修改计划" },
+          { value: "reject", label: "取消" },
+        ],
+      });
+      // Stamping researchCard must NEVER stamp sharedBody (which contains .markdown) or blank assistant text!
+      expect(sharedBody.getAttribute("data-orbis-interaction-card")).toBeNull();
+      expect(api.extractMarkdown(modelResp)).toBe("我先检查当前工作目录：");
+      const appliedEditPlan = await api.applyInteractionActionInDom({
+        fingerprint: detectedResearch!.interaction.fingerprint,
+        response: { kind: "select", value: "secondary_1" },
+      });
+      expect(appliedEditPlan).toEqual({ ok: true, applied: true });
+      expect(btnEditPlan.clicks).toBe(1);
+      expect(btnStart.clicks).toBe(0);
+      expect(btnCancelPlan.clicks).toBe(0);
+      researchCard.remove();
+
+      // Case E: 1P Workspace card mentioning quoted resource name (`Use "Work Calendar"`) stays action_confirm (never mcp_tool),
+      // and MCP card fingerprint stays invariant across deferred `显示详情` expansion.
+      const workspaceCard = new TestDomNode(1, "div", { class: "workspace-confirm-card" });
+      const wsHeader = new TestDomNode(1, "div");
+      wsHeader.textContent = 'Send email and Use "Work Calendar" invite';
+      const wsSend = new TestDomNode(1, "button");
+      wsSend.textContent = "Send";
+      const wsCancel = new TestDomNode(1, "button");
+      wsCancel.textContent = "Cancel";
+      workspaceCard.appendChild(wsHeader);
+      workspaceCard.appendChild(wsCancel);
+      workspaceCard.appendChild(wsSend);
+      sharedBody.appendChild(workspaceCard);
+
+      const detectedWs = api.inspectTurnInteractiveRequest(modelResp, userQ);
+      expect(detectedWs?.interaction).toMatchObject({
+        subkind: "action_confirm",
+        kind: "confirm",
+        confirmLabel: "Send",
+        cancelLabel: "Cancel",
+      });
+      expect(detectedWs?.interaction.toolName).toBeUndefined();
+      workspaceCard.remove();
+
+      const deferredMcpCard = new TestDomNode(1, "div", { class: "mcp-confirm-card" });
+      const deferredTitle = new TestDomNode(1, "div");
+      deferredTitle.textContent = "使用“Read Local File”来执行操作";
+      const deferredExpand = new TestDomNode(1, "button");
+      deferredExpand.textContent = "显示详情";
+      const deferredCancel = new TestDomNode(1, "button");
+      deferredCancel.textContent = "取消";
+      const deferredAllow = new TestDomNode(1, "button");
+      deferredAllow.textContent = "允许";
+      deferredMcpCard.appendChild(deferredTitle);
+      deferredMcpCard.appendChild(deferredExpand);
+      deferredMcpCard.appendChild(deferredCancel);
+      deferredMcpCard.appendChild(deferredAllow);
+      sharedBody.appendChild(deferredMcpCard);
+
+      // First scan clicks 显示详情 asynchronously (DOM updates on next tick)
+      const beforeExpand = api.inspectTurnInteractiveRequest(modelResp, userQ);
+      expect(deferredExpand.clicks).toBe(1);
+      const fpBefore = beforeExpand?.interaction.fingerprint;
+      expect(beforeExpand?.interaction).toMatchObject({
+        subkind: "mcp_tool",
+        toolName: "Read Local File",
+      });
+      deferredExpand.remove();
+      const detailsPre = new TestDomNode(1, "pre");
+      detailsPre.textContent = '{\n  "path": "/tmp/demo-repo/package.json"\n}';
+      deferredMcpCard.appendChild(detailsPre);
+
+      const afterExpand = api.inspectTurnInteractiveRequest(modelResp, userQ);
+      expect(afterExpand?.interaction.fingerprint).toBe(fpBefore);
+      expect(afterExpand?.interaction).toMatchObject({
+        subkind: "mcp_tool",
+        toolName: "Read Local File",
+        argumentSummary: '{\n"path": "/tmp/demo-repo/package.json"\n}',
+      });
+      deferredMcpCard.remove();
+    } finally {
+      api.dispose();
+    }
+  });
+
+  it("correlates MCP tool calls across linked Git worktrees, repoPath/workers, ~ paths, and approved out-of-repo hints while isolating unapproved external directories", async () => {
+    const stateDir = await temporaryDirectory();
+    const repoMain = join(stateDir, "orbis-main");
+    const gitWorktreeMeta = join(repoMain, ".git", "worktrees", "feat-wt");
+    const linkedWorktree = join(stateDir, "worktrees", "feat-wt");
+    const otherRepo = join(stateDir, "other-project");
+    const approvedExternalDir = join(stateDir, "approved-app-bundle");
+    const unapprovedExternalDir = join(stateDir, "unapproved-secret-dir");
+
+    await mkdir(gitWorktreeMeta, { recursive: true });
+    await writeFile(join(gitWorktreeMeta, "commondir"), "../..\n", "utf8");
+    await mkdir(join(linkedWorktree, "src"), { recursive: true });
+    await writeFile(join(linkedWorktree, ".git"), `gitdir: ${gitWorktreeMeta}\n`, "utf8");
+    await mkdir(join(otherRepo, ".git"), { recursive: true });
+    await mkdir(approvedExternalDir, { recursive: true });
+    await mkdir(unapprovedExternalDir, { recursive: true });
+
+    const { runtime, config } = await makeRuntime(stateDir, { hostName: "Orbis Workstation" });
+    const patchEvents: Array<{ runtimeId: string; raw: string }> = [];
+    runtime.setEventSink((event, rid) => {
+      if (event.type === "session.patch") {
+        patchEvents.push({ runtimeId: rid, raw: JSON.stringify(event) });
+      }
+    });
+    const hasFinishedTool = (rid: string, callId: string, toolName: string): boolean =>
+      patchEvents.some(p =>
+        p.runtimeId === rid &&
+        p.raw.includes(`"toolCallId":"${callId}"`) &&
+        p.raw.includes(`"toolName":"${toolName}"`) &&
+        p.raw.includes(`"phase":"finished"`),
+      );
+
+    const actA = await runtime.activate({ type: "new", cwd: repoMain });
+    const actB = await runtime.activate({ type: "new", cwd: otherRepo });
+    const sessionA = actA.sessionId!;
+    const sessionB = actB.sessionId!;
+    const urlA = "https://gemini.google.com/app/corr_session_a";
+    const urlB = "https://gemini.google.com/app/corr_session_b";
+
+    // Start concurrent passive turns in both Session A (repoMain) and Session B (otherRepo)
+    await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: urlA,
+      userText: "@Orbis Workstation 检查 worktree 状态",
+      thinkingText: "checking worktree",
+      responseText: "",
+      phase: "progress",
+      turnKey: "corr-a",
+      liveObserved: true,
+      cwd: repoMain,
+      mode: "task",
+    });
+    await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: urlB,
+      userText: "@Orbis Workstation 检查 otherRepo",
+      thinkingText: "checking other",
+      responseText: "",
+      phase: "progress",
+      turnKey: "corr-b",
+      liveObserved: true,
+      cwd: otherRepo,
+      mode: "task",
+    });
+
+    const fireTool = async (callId: string, toolName: string, args: Record<string, unknown>) => {
+      const now = Date.now();
+      runtime.recordGeminiMcpToolCall({ callId, toolName, args, phase: "start", startedAt: now });
+      runtime.recordGeminiMcpToolCall({ callId, toolName, args, phase: "finish", startedAt: now, completedAt: now + 5, ok: true, preview: "ok" });
+      await new Promise(resolve => setTimeout(resolve, 90));
+    };
+
+    // 1. Linked Git worktree path correlates to Session A (sharing repoMain/.git commondir) even while Session B is also running!
+    await fireTool("call-linked-wt", "read_file", { path: join(linkedWorktree, "src", "index.ts") });
+    await eventually(() => hasFinishedTool(sessionA, "call-linked-wt", "read_file") || undefined);
+    expect(hasFinishedTool(sessionB, "call-linked-wt", "read_file")).toBe(false);
+
+    // 2. agent_radar / agent_dispatch with repoPath & workers[].cwd correlates to Session A
+    await fireTool("call-repo-path", "agent_radar", { repoPath: repoMain });
+    await fireTool("call-worker-cwd", "agent_dispatch", { workers: [{ title: "review", prompt: "audit", cwd: linkedWorktree }] });
+    await eventually(() => (
+      hasFinishedTool(sessionA, "call-repo-path", "agent_radar") &&
+      hasFinishedTool(sessionA, "call-worker-cwd", "agent_dispatch")
+    ) || undefined);
+
+    // 3. Unapproved external directory is strictly isolated from BOTH concurrent sessions
+    await fireTool("call-unapproved-ext", "list_directory", { path: unapprovedExternalDir });
+    expect(hasFinishedTool(sessionA, "call-unapproved-ext", "list_directory")).toBe(false);
+    expect(hasFinishedTool(sessionB, "call-unapproved-ext", "list_directory")).toBe(false);
+
+    // 4. Approved out-of-repo MCP hint on Session A (even when Session B finishes so Session A is the ONLY active session!)
+    // rejects unapproved external paths without consuming the real hint, then correlates the approved path to Session A.
+    await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: urlB,
+      userText: "@Orbis Workstation 检查 otherRepo",
+      thinkingText: "done",
+      responseText: "otherRepo 检查完毕。",
+      phase: "completed",
+      turnKey: "corr-b",
+      liveObserved: true,
+      cwd: otherRepo,
+      mode: "task",
+    });
+    const approvedPlist = join(approvedExternalDir, "Info.plist");
+    const unapprovedSecret = join(unapprovedExternalDir, "secret-token.json");
+    await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: urlA,
+      userText: "@Orbis Workstation 检查 worktree 状态",
+      thinkingText: "approved external read",
+      responseText: "",
+      phase: "progress",
+      turnKey: "corr-a",
+      liveObserved: true,
+      cwd: repoMain,
+      mode: "task",
+      approvedMcp: {
+        toolName: "Read Local File",
+        argumentSummary: `path: ${approvedPlist}`,
+      },
+    });
+    await fireTool("call-single-session-unapproved", "read_file", { path: unapprovedSecret });
+    expect(hasFinishedTool(sessionA, "call-single-session-unapproved", "read_file")).toBe(false);
+    await fireTool("call-approved-ext", "read_file", { path: approvedPlist });
+    await eventually(() => hasFinishedTool(sessionA, "call-approved-ext", "read_file") || undefined);
+    expect(hasFinishedTool(sessionB, "call-approved-ext", "read_file")).toBe(false);
+
+    // 5. ~-prefixed path correlates cleanly when a session workspace is under homedir()
+    const homeSessionAct = await runtime.activate({ type: "new", cwd: homedir() });
+    const homeSessionId = homeSessionAct.sessionId!;
+    const urlHome = "https://gemini.google.com/app/corr_home_c";
+    await requestJson(config.serverUrl, config.token, "/api/ext/passive-turn", "POST", {
+      chatUrl: urlHome,
+      userText: "@Orbis Workstation 查看 ~/.orbis",
+      thinkingText: "checking home",
+      responseText: "",
+      phase: "progress",
+      turnKey: "corr-home",
+      liveObserved: true,
+      cwd: homedir(),
+      mode: "task",
+    });
+    await fireTool("call-tilde-home", "list_directory", { path: "~/.orbis" });
+    await eventually(() => hasFinishedTool(homeSessionId, "call-tilde-home", "list_directory") || undefined);
   });
 });

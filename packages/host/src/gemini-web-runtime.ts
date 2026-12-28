@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
+  InteractionRequestSchema,
   RecoverableSessionSource,
   SessionSyncPreparer,
   WIRE_LIVE_LIMIT_BYTES,
@@ -12,6 +14,8 @@ import {
   type AgentSessionSummary,
   type ChatMessage,
   type GeminiWebAttach,
+  type InteractionRequest,
+  type InteractionResponse,
   type RemoteContent,
   type RemoteSessionEntry,
   type RuntimeCapabilities,
@@ -19,6 +23,7 @@ import {
   type RuntimeEvent,
   type RuntimeCommandStatus,
   type RuntimeMetadata,
+  type RuntimeStatus,
   type SessionConfigurationCatalog,
   type ToolContentLocator,
   type ToolContentPage,
@@ -30,6 +35,7 @@ import { ToolContentReadError, type ToolContentReader, type ToolContentStore } f
 import type { AgentActivateContext, AgentActivateTarget, AgentBackend, BackendActivation, CommandDispatch } from "./agent-backend.js";
 import {
   defaultComputerMcpHandle,
+  GEMINI_WEB_INTERACTION_EXTENSION_ID,
   GEMINI_WEB_MCP_SETTING,
   GEMINI_WEB_MODE_SETTING,
   isGeminiWebExtensionOutdated,
@@ -37,6 +43,8 @@ import {
   normalizeGeminiWebModelId,
   normalizeGeminiWebThinkingLevel,
   type GeminiMcpToolCallEvent,
+  type GeminiWebApprovedMcpHint,
+  type GeminiWebDetectedInteraction,
   type GeminiWebDirectoryBrowseResult,
   type GeminiWebExtensionUpdateInfo,
   type GeminiWebMode,
@@ -205,8 +213,38 @@ function parseModeArg(raw: string): GeminiWebMode | undefined {
   if (normalized === "chat" || normalized === "对话" || normalized === "对话模式") return "chat";
   return undefined;
 }
-function normalizePathForCompare(rawPath: string): string {
+function expandCandidatePath(rawPath: string): string | undefined {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.length > 4096 || /[\r\n\0]/u.test(trimmed)) return undefined;
+  if (trimmed === "~") return resolve(homedir());
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return resolve(homedir(), trimmed.slice(2));
+  }
+  if (!isAbsolute(trimmed)) return undefined;
+  return resolve(trimmed);
+}
+function canonicalizeExistingAncestor(rawPath: string): string {
   const resolved = resolve(rawPath);
+  const trailingParts: string[] = [];
+  let probe = resolved;
+  for (let depth = 0; depth < 24; depth++) {
+    try {
+      if (existsSync(probe)) {
+        const realBase = realpathSync.native(probe);
+        return trailingParts.length > 0 ? resolve(realBase, ...trailingParts.reverse()) : realBase;
+      }
+    } catch {
+      break;
+    }
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    trailingParts.push(basename(probe));
+    probe = parent;
+  }
+  return resolved;
+}
+function normalizePathForCompare(rawPath: string): string {
+  const resolved = canonicalizeExistingAncestor(rawPath);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 function isPathInsideWorkspace(workspacePath: string, candidatePath: string): boolean {
@@ -214,6 +252,112 @@ function isPathInsideWorkspace(workspacePath: string, candidatePath: string): bo
   const candidate = normalizePathForCompare(candidatePath);
   const rel = relative(workspace, candidate);
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+function resolveGitCommonDirSync(startPath: string, cache: Map<string, string | null>): string | null {
+  const visited: string[] = [];
+  let cur = canonicalizeExistingAncestor(startPath);
+  try {
+    if (existsSync(cur) && !statSync(cur).isDirectory()) {
+      cur = dirname(cur);
+    }
+  } catch {
+    cur = dirname(cur);
+  }
+  let result: string | null = null;
+  for (let depth = 0; depth < 24; depth++) {
+    const key = process.platform === "win32" ? cur.toLowerCase() : cur;
+    if (cache.has(key)) {
+      result = cache.get(key) ?? null;
+      break;
+    }
+    visited.push(key);
+    const dotGit = join(cur, ".git");
+    try {
+      if (existsSync(dotGit)) {
+        const st = statSync(dotGit);
+        let gitDir: string | undefined;
+        if (st.isDirectory()) {
+          gitDir = dotGit;
+        } else if (st.isFile()) {
+          const content = readFileSync(dotGit, "utf8").trim();
+          const match = /^gitdir:\s*(.+)$/imu.exec(content);
+          if (match?.[1]) {
+            gitDir = resolve(cur, match[1].trim());
+          }
+        }
+        if (gitDir) {
+          gitDir = canonicalizeExistingAncestor(gitDir);
+          let commonDir = gitDir;
+          const commonDirFile = join(gitDir, "commondir");
+          if (existsSync(commonDirFile) && statSync(commonDirFile).isFile()) {
+            const relCommon = readFileSync(commonDirFile, "utf8").trim();
+            if (relCommon) commonDir = resolve(gitDir, relCommon);
+          }
+          result = normalizePathForCompare(commonDir);
+          break;
+        }
+      }
+    } catch {
+      // Ignore inaccessible intermediate directories.
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  for (const key of visited) {
+    cache.set(key, result);
+  }
+  if (cache.size > 512) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  return result;
+}
+function isCandidatePathMentionedInSummary(summary: string, candidatePath: string): boolean {
+  const summaryNorm = summary.replace(/\\/gu, "/").toLowerCase();
+  const fullNorm = candidatePath.replace(/\\/gu, "/").toLowerCase();
+  const canonicalNorm = canonicalizeExistingAncestor(candidatePath).replace(/\\/gu, "/").toLowerCase();
+  if ((fullNorm && summaryNorm.includes(fullNorm)) || (canonicalNorm && summaryNorm.includes(canonicalNorm))) {
+    return true;
+  }
+  const homeNorm = resolve(homedir()).replace(/\\/gu, "/").toLowerCase();
+  if (homeNorm && fullNorm.startsWith(`${homeNorm}/`)) {
+    const tildeRel = `~/${fullNorm.slice(homeNorm.length + 1)}`;
+    if (summaryNorm.includes(tildeRel)) return true;
+  }
+  const segments = fullNorm.split("/").filter(Boolean);
+  if (segments.length >= 2) {
+    const twoSeg = `${segments[segments.length - 2]}/${segments[segments.length - 1]}`;
+    if (twoSeg.length >= 5) {
+      const twoSegRe = new RegExp(`(?:^|[\\s"'\`:=/])${escapeRegex(twoSeg)}(?:$|[\\s"'\`,.:;)\\]}])`, "iu");
+      if (twoSegRe.test(summaryNorm)) return true;
+    }
+  }
+  const baseLower = basename(candidatePath).toLowerCase();
+  if (baseLower.length >= 6) {
+    const boundedRe = new RegExp(`(?:^|[\\s"'\`:=/])${escapeRegex(baseLower)}(?:$|[\\s"'\`,.:;)\\]}])`, "iu");
+    if (boundedRe.test(summaryNorm)) return true;
+  }
+  return false;
+}
+function normalizeToolHintTokens(raw: string): string {
+  return raw
+    .replace(/[_-]+/gu, " ")
+    .replace(/([a-z])([A-Z])/gu, "$1 $2")
+    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim()
+    .toLowerCase();
+}
+function toolNamesLikelyMatch(hintToolName: string | undefined, eventToolName: string): boolean {
+  if (!hintToolName) return false;
+  const hintNorm = normalizeToolHintTokens(hintToolName);
+  const eventNorm = normalizeToolHintTokens(eventToolName);
+  if (!hintNorm || !eventNorm) return false;
+  if (hintNorm === eventNorm || hintNorm.includes(eventNorm) || eventNorm.includes(hintNorm)) return true;
+  const eventTokens = eventNorm.split(" ").filter(tok => tok.length >= 2);
+  const hintTokenSet = new Set(hintNorm.split(" ").filter(Boolean));
+  return eventTokens.length > 0 && eventTokens.every(tok => hintTokenSet.has(tok));
 }
 
 const MAX_TURN_TEXT = 500_000;
@@ -235,6 +379,25 @@ type PendingTurnCommand = {
   cancelled: boolean;
 };
 type DeliveryQueueEvent = Extract<RuntimeEvent, { type: "message.queued" }>;
+type PendingTurnInteraction = {
+  request: InteractionRequest;
+  readonly fingerprint: string;
+  readonly subkind: GeminiWebDetectedInteraction["subkind"];
+  sawNullWhileSubmitted?: boolean | undefined;
+  submitted?: {
+    readonly responseKey: string;
+    readonly isApproval: boolean;
+    readonly isCancel: boolean;
+    readonly commandIds: Set<string>;
+  } | undefined;
+};
+type ApprovedMcpHintRecord = {
+  readonly sessionId: string;
+  readonly runtimeId: string;
+  readonly toolName?: string | undefined;
+  readonly argumentSummary?: string | undefined;
+  readonly expiresAt: number;
+};
 type Turn = {
   readonly turnId: string;
   readonly commandId: string;
@@ -258,6 +421,8 @@ type Turn = {
   lastToolFinishedAt: number;
   responseTextAtLastTool: string;
   workspacePromptCwdCandidate?: string | undefined;
+  pendingInteraction?: PendingTurnInteraction | undefined;
+  recentlyResolvedFingerprints?: Map<string, number> | undefined;
   settlePromise?: Promise<void> | undefined;
 };
 type ActiveSession = {
@@ -411,6 +576,8 @@ export class GeminiWebRuntime implements AgentBackend {
   readonly #toolOrderBySession = new Map<string, number>();
   readonly #liveModelLabels = new Map<string, string>();
   readonly #recentCompletedPassiveKeys = new Set<string>();
+  readonly #gitCommonDirCache = new Map<string, string | null>();
+  readonly #recentApprovedMcpHints: ApprovedMcpHintRecord[] = [];
   #passiveChain: Promise<void> = Promise.resolve();
   #started = false;
   #stopping = false;
@@ -505,6 +672,7 @@ export class GeminiWebRuntime implements AgentBackend {
         clearTimeout(turn.passiveWatchdog);
         turn.passiveWatchdog = undefined;
         turn.interrupted = true;
+        this.#clearTurnInteraction(active, turn, "disconnected");
         if (turn.taskId) this.#bridge.cancelTask(turn.taskId);
         if (!turn.settling) {
           settlements.push(this.#settleTurn(active, turn, "cancelled", "Host stopped"));
@@ -522,6 +690,8 @@ export class GeminiWebRuntime implements AgentBackend {
     this.#taskSessions.clear();
     this.#toolCalls.clear();
     this.#recentCompletedPassiveKeys.clear();
+    this.#gitCommonDirCache.clear();
+    this.#recentApprovedMcpHints.length = 0;
     this.#started = false;
     this.#stopping = false;
     this.#registeredExtension = undefined;
@@ -718,6 +888,15 @@ export class GeminiWebRuntime implements AgentBackend {
     return this.openExtensionSetup(targetBrowser, { update: true });
   }
 
+  syncNotifications(runtimeId: string): void {
+    const active = this.#active.get(runtimeId);
+    if (!active || !this.#isActiveView(active)) return;
+    this.#emit(active, {
+      type: "interaction.snapshot",
+      requests: this.#pendingInteractionRequests(active),
+    });
+  }
+
   announce(runtimeId?: string): void {
     const sessions = runtimeId === undefined ? [...this.#active.values()] : this.#active.has(runtimeId) ? [this.#active.get(runtimeId)!] : [];
     for (const active of sessions) {
@@ -727,7 +906,7 @@ export class GeminiWebRuntime implements AgentBackend {
       this.#emit(active, { type: "runtime.metadata", metadata });
       this.#emit(active, { type: "runtime.capabilities", capabilities: this.#capabilities(active) });
       this.#emitDeliverySnapshot(active);
-      this.#emit(active, { type: "interaction.snapshot", requests: [] });
+      this.#emit(active, { type: "interaction.snapshot", requests: this.#pendingInteractionRequests(active) });
     }
   }
 
@@ -1264,6 +1443,9 @@ export class GeminiWebRuntime implements AgentBackend {
         }
         return "unsupported";
       }
+      case "interaction.respond":
+        this.#handleInteractionRespond(active, commandId, command);
+        return "handled";
       case "session.close":
         return "unsupported";
       default:
@@ -1797,6 +1979,450 @@ export class GeminiWebRuntime implements AgentBackend {
     return { commands };
   }
 
+  #runtimeStatus(active: ActiveSession): RuntimeStatus {
+    if (active.turn && !active.turn.settled && active.turn.pendingInteraction) {
+      return "waiting_local_interaction";
+    }
+    return this.#isSessionBusy(active) ? "running" : "idle";
+  }
+
+  #pendingInteractionRequests(active: ActiveSession): InteractionRequest[] {
+    const pending = active.turn && !active.turn.settled ? active.turn.pendingInteraction : undefined;
+    if (!pending) return [];
+    return [{
+      ...pending.request,
+      ...(pending.submitted ? { submitted: true } : {}),
+    }];
+  }
+
+  #toInteractionRequest(active: ActiveSession, detected: GeminiWebDetectedInteraction, requestId: string = randomUUID()): InteractionRequest | undefined {
+    const externalUrl = active.session.chatUrl && /^https?:\/\//iu.test(active.session.chatUrl)
+      ? active.session.chatUrl
+      : undefined;
+    const base = {
+      runtimeId: active.session.runtimeId,
+      requestId,
+      extensionId: GEMINI_WEB_INTERACTION_EXTENSION_ID,
+      title: detected.title,
+      ...(detected.description ? { description: detected.description } : {}),
+      ...(detected.toolName ? { toolName: detected.toolName } : {}),
+      ...(detected.argumentSummary ? { argumentSummary: detected.argumentSummary } : {}),
+      ...(externalUrl ? { externalUrl } : {}),
+      expiresAt: Number.MAX_SAFE_INTEGER,
+    };
+    let candidate: unknown;
+    switch (detected.kind) {
+      case "confirm":
+        candidate = {
+          ...base,
+          kind: "confirm",
+          ...(detected.confirmLabel ? { confirmLabel: detected.confirmLabel } : {}),
+          ...(detected.cancelLabel ? { cancelLabel: detected.cancelLabel } : {}),
+        };
+        break;
+      case "select":
+        candidate = {
+          ...base,
+          kind: "select",
+          options: (detected.options ?? []).map(opt => ({
+            value: opt.value,
+            label: opt.label,
+            ...(opt.description ? { description: opt.description } : {}),
+          })),
+        };
+        break;
+      case "multi-select":
+        candidate = {
+          ...base,
+          kind: "multi-select",
+          options: (detected.options ?? []).map(opt => ({
+            value: opt.value,
+            label: opt.label,
+            ...(opt.description ? { description: opt.description } : {}),
+          })),
+          ...(detected.minSelections !== undefined ? { minSelections: detected.minSelections } : {}),
+          ...(detected.maxSelections !== undefined ? { maxSelections: detected.maxSelections } : {}),
+        };
+        break;
+      case "input":
+        candidate = {
+          ...base,
+          kind: "input",
+          ...(detected.placeholder ? { placeholder: detected.placeholder } : {}),
+        };
+        break;
+      case "questionnaire":
+        candidate = {
+          ...base,
+          kind: "questionnaire",
+          questions: (detected.questions ?? []).map(q => ({
+            id: q.id,
+            question: q.question,
+            options: q.options.map(opt => ({
+              value: opt.value,
+              label: opt.label,
+              ...(opt.description ? { description: opt.description } : {}),
+            })),
+            ...(q.header ? { header: q.header } : {}),
+            ...(q.multiSelect ? { multiSelect: true } : {}),
+            ...(q.allowOther ? { allowOther: true } : {}),
+          })),
+        };
+        break;
+    }
+    const parsed = InteractionRequestSchema.safeParse(candidate);
+    return parsed.success ? parsed.data : undefined;
+  }
+
+  #rememberApprovedMcpHint(active: ActiveSession, hint: GeminiWebApprovedMcpHint | undefined): void {
+    const now = Date.now();
+    for (let i = this.#recentApprovedMcpHints.length - 1; i >= 0; i--) {
+      if (this.#recentApprovedMcpHints[i]!.expiresAt <= now) {
+        this.#recentApprovedMcpHints.splice(i, 1);
+      }
+    }
+    if (!hint || (!hint.toolName && !hint.argumentSummary)) return;
+    this.#recentApprovedMcpHints.push({
+      sessionId: active.session.sessionId,
+      runtimeId: active.session.runtimeId,
+      ...(hint.toolName ? { toolName: hint.toolName } : {}),
+      ...(hint.argumentSummary ? { argumentSummary: hint.argumentSummary } : {}),
+      expiresAt: now + 20_000,
+    });
+    if (this.#recentApprovedMcpHints.length > 32) {
+      this.#recentApprovedMcpHints.splice(0, this.#recentApprovedMcpHints.length - 32);
+    }
+  }
+
+  #markTurnFingerprintResolved(turn: Turn, fingerprint: string, ttlMs = 3_500): void {
+    const now = Date.now();
+    if (!turn.recentlyResolvedFingerprints) {
+      turn.recentlyResolvedFingerprints = new Map();
+    }
+    for (const [k, expiresAt] of turn.recentlyResolvedFingerprints) {
+      if (expiresAt <= now) turn.recentlyResolvedFingerprints.delete(k);
+    }
+    turn.recentlyResolvedFingerprints.set(fingerprint, now + ttlMs);
+  }
+
+  #isTurnFingerprintRecentlyResolved(turn: Turn, fingerprint: string): boolean {
+    if (!turn.recentlyResolvedFingerprints) return false;
+    const until = turn.recentlyResolvedFingerprints.get(fingerprint);
+    if (!until) return false;
+    if (until <= Date.now()) {
+      turn.recentlyResolvedFingerprints.delete(fingerprint);
+      return false;
+    }
+    return true;
+  }
+
+  #clearTurnInteraction(
+    active: ActiveSession,
+    turn: Turn,
+    reason: "cancelled" | "timeout" | "disconnected" | "owner_closed",
+  ): void {
+    const sessionUuid = active.session.sessionId.startsWith("gemini-web:")
+      ? active.session.sessionId.slice("gemini-web:".length)
+      : "";
+    if (UUID.test(sessionUuid)) {
+      this.#bridge.cancelInteractionActionsForSession(sessionUuid);
+    }
+    const pending = turn.pendingInteraction;
+    if (!pending) return;
+    turn.pendingInteraction = undefined;
+    this.#emit(active, {
+      type: "interaction.cancelled",
+      requestId: pending.request.requestId,
+      reason,
+    });
+    for (const cmdId of pending.submitted?.commandIds ?? []) {
+      this.#commandResult(active, cmdId, false, "unconfirmed", "本轮已结束，交互结果未确认");
+    }
+  }
+
+  #syncTurnInteraction(
+    active: ActiveSession,
+    turn: Turn,
+    detected: GeminiWebDetectedInteraction | null | undefined,
+    approvedMcp?: GeminiWebApprovedMcpHint,
+  ): void {
+    if (approvedMcp) {
+      this.#rememberApprovedMcpHint(active, approvedMcp);
+    }
+    if (detected === undefined || turn.settled || turn.settling) return;
+
+    if (detected === null) {
+      const prev = turn.pendingInteraction;
+      if (!prev) return;
+      if (prev.submitted) {
+        prev.sawNullWhileSubmitted = true;
+        return;
+      }
+      turn.pendingInteraction = undefined;
+      if (turn.isPassive) {
+        this.#armPassiveWatchdog(active, turn);
+      }
+      this.#emit(active, {
+        type: "interaction.resolved",
+        requestId: prev.request.requestId,
+        source: "local",
+      });
+      this.#emit(active, { type: "runtime.status", status: this.#runtimeStatus(active) });
+      this.#notifyMetadataChange(active);
+      return;
+    }
+
+    if (this.#isTurnFingerprintRecentlyResolved(turn, detected.fingerprint)) {
+      return;
+    }
+
+    const existing = turn.pendingInteraction;
+    if (existing && existing.fingerprint === detected.fingerprint) {
+      existing.sawNullWhileSubmitted = false;
+      if (turn.isPassive && turn.passiveWatchdog) {
+        clearTimeout(turn.passiveWatchdog);
+        turn.passiveWatchdog = undefined;
+      }
+      if (!existing.request.argumentSummary && detected.argumentSummary) {
+        const enriched = this.#toInteractionRequest(active, detected, existing.request.requestId);
+        if (enriched) {
+          existing.request = enriched;
+          this.#emit(active, { type: "interaction.requested", request: enriched });
+          this.syncNotifications(active.session.runtimeId);
+        }
+      }
+      return;
+    }
+
+    const nextRequest = this.#toInteractionRequest(active, detected);
+    if (!nextRequest) return;
+
+    if (existing) {
+      this.#bridge.cancelInteractionActionForRequest(existing.request.requestId);
+      if (existing.subkind === "mcp_tool" && existing.submitted?.isApproval) {
+        this.#rememberApprovedMcpHint(active, {
+          toolName: existing.request.toolName,
+          argumentSummary: existing.request.argumentSummary,
+        });
+      }
+      const wasSubmitted = Boolean(existing.submitted);
+      if (existing.submitted?.isCancel) {
+        this.#emit(active, {
+          type: "interaction.cancelled",
+          requestId: existing.request.requestId,
+          reason: "cancelled",
+        });
+      } else {
+        this.#emit(active, {
+          type: "interaction.resolved",
+          requestId: existing.request.requestId,
+          source: wasSubmitted ? "remote" : "local",
+        });
+      }
+      for (const cmdId of existing.submitted?.commandIds ?? []) {
+        this.#commandResult(active, cmdId, true, "success");
+      }
+    }
+
+    turn.pendingInteraction = {
+      request: nextRequest,
+      fingerprint: detected.fingerprint,
+      subkind: detected.subkind,
+    };
+    if (turn.isPassive && turn.passiveWatchdog) {
+      clearTimeout(turn.passiveWatchdog);
+      turn.passiveWatchdog = undefined;
+    }
+    this.#emit(active, { type: "interaction.requested", request: nextRequest });
+    this.#emit(active, { type: "runtime.status", status: "waiting_local_interaction" });
+    this.#notifyMetadataChange(active);
+  }
+
+  #validateInteractionResponse(request: InteractionRequest, response: InteractionResponse): boolean {
+    if (response.kind === "cancel") return true;
+    if (response.kind !== request.kind) return false;
+    switch (request.kind) {
+      case "confirm":
+        return response.kind === "confirm" && typeof response.value === "boolean";
+      case "select":
+        return response.kind === "select" && request.options.some(opt => opt.value === response.value);
+      case "multi-select": {
+        if (response.kind !== "multi-select") return false;
+        if (new Set(response.values).size !== response.values.length) return false;
+        if (!response.values.every(val => request.options.some(opt => opt.value === val))) return false;
+        if (request.minSelections !== undefined && response.values.length < request.minSelections) return false;
+        if (request.maxSelections !== undefined && response.values.length > request.maxSelections) return false;
+        return true;
+      }
+      case "input": {
+        if (response.kind !== "input" || typeof response.value !== "string" || response.value.trim().length === 0) return false;
+        if (request.minLength !== undefined && response.value.length < request.minLength) return false;
+        if (request.maxLength !== undefined && response.value.length > request.maxLength) return false;
+        return true;
+      }
+      case "questionnaire": {
+        if (response.kind !== "questionnaire") return false;
+        const seenQuestionIds = new Set<string>();
+        for (const ans of response.answers) {
+          if (seenQuestionIds.has(ans.id)) return false;
+          const q = request.questions.find(item => item.id === ans.id);
+          if (!q) return false;
+          if (new Set(ans.values).size !== ans.values.length) return false;
+          if (!ans.values.every(v => q.options.some(opt => opt.value === v))) return false;
+          const hasOther = Boolean(ans.other?.trim());
+          if (!q.multiSelect && (ans.values.length > 1 || (ans.values.length === 1 && hasOther))) return false;
+          if (hasOther && !q.allowOther) return false;
+          if (ans.values.length === 0 && !hasOther) return false;
+          seenQuestionIds.add(ans.id);
+        }
+        return seenQuestionIds.size === request.questions.length;
+      }
+      default:
+        return false;
+    }
+  }
+
+  #handleInteractionRespond(
+    active: ActiveSession,
+    commandId: string,
+    command: Extract<RuntimeCommand, { type: "interaction.respond" }>,
+  ): void {
+    const turn = active.turn;
+    const pending = turn && !turn.settled && !turn.settling ? turn.pendingInteraction : undefined;
+    if (!turn || !pending || pending.request.requestId !== command.requestId) {
+      this.#commandResult(active, commandId, false, "failure", "interaction_not_found");
+      return;
+    }
+    if (command.extensionId !== GEMINI_WEB_INTERACTION_EXTENSION_ID) {
+      this.#commandResult(active, commandId, false, "failure", "interaction_extension_mismatch");
+      return;
+    }
+    if (!this.#validateInteractionResponse(pending.request, command.response)) {
+      this.#commandResult(active, commandId, false, "failure", "invalid_interaction_response");
+      return;
+    }
+    const responseKey = JSON.stringify(command.response);
+    if (pending.submitted) {
+      if (pending.submitted.responseKey === responseKey) {
+        pending.submitted.commandIds.add(commandId);
+        this.#commandResult(active, commandId, true, "pending");
+      } else {
+        this.#commandResult(active, commandId, false, "failure", "interaction_already_submitting");
+      }
+      return;
+    }
+    const sessionUuid = active.session.sessionId.startsWith("gemini-web:")
+      ? active.session.sessionId.slice("gemini-web:".length)
+      : "";
+    if (!UUID.test(sessionUuid)) {
+      this.#commandResult(active, commandId, false, "failure", "invalid_session_uuid");
+      return;
+    }
+    const isApprovalResponse = (
+      (command.response.kind === "confirm" && command.response.value) ||
+      (command.response.kind === "select" && (command.response.value === "allow" || command.response.value.startsWith("allow_")))
+    );
+    const submission = {
+      responseKey,
+      isApproval: isApprovalResponse,
+      isCancel: command.response.kind === "cancel",
+      commandIds: new Set<string>([commandId]),
+    };
+    pending.submitted = submission;
+    this.#commandResult(active, commandId, true, "pending");
+    this.syncNotifications(active.session.runtimeId);
+
+    let queued;
+    try {
+      queued = this.#bridge.queueInteractionAction({
+        requestId: pending.request.requestId,
+        sessionUuid,
+        ...(turn.taskId ? { taskId: turn.taskId } : {}),
+        chatUrl: active.session.chatUrl ?? turn.pendingChatUrl ?? "",
+        fingerprint: pending.fingerprint,
+        response: command.response,
+      }, 10_000);
+    } catch (error) {
+      pending.submitted = undefined;
+      this.syncNotifications(active.session.runtimeId);
+      this.#commandResult(active, commandId, false, "failure", error instanceof Error ? error.message : "interaction_dispatch_failed");
+      return;
+    }
+
+    void queued.result.then(ack => {
+      if (turn.settled || active.turn !== turn || turn.pendingInteraction !== pending || pending.submitted !== submission) {
+        return;
+      }
+      if (ack.ok) {
+        this.#markTurnFingerprintResolved(turn, pending.fingerprint, 3_500);
+        const approvedMcp = pending.subkind === "mcp_tool" && submission.isApproval;
+        if (approvedMcp) {
+          this.#rememberApprovedMcpHint(active, {
+            toolName: pending.request.toolName,
+            argumentSummary: pending.request.argumentSummary,
+          });
+        }
+        turn.pendingInteraction = undefined;
+        if (turn.isPassive) {
+          this.#armPassiveWatchdog(active, turn);
+        }
+        if (command.response.kind === "cancel") {
+          this.#emit(active, {
+            type: "interaction.cancelled",
+            requestId: pending.request.requestId,
+            reason: "cancelled",
+          });
+        } else {
+          this.#emit(active, {
+            type: "interaction.resolved",
+            requestId: pending.request.requestId,
+            source: ack.alreadyResolved ? "local" : "remote",
+          });
+        }
+        this.syncNotifications(active.session.runtimeId);
+        this.#emit(active, { type: "runtime.status", status: this.#runtimeStatus(active) });
+        this.#notifyMetadataChange(active);
+        for (const id of submission.commandIds) {
+          this.#commandResult(active, id, true, "success");
+        }
+        return;
+      }
+
+      const sawDisappear = Boolean(pending.sawNullWhileSubmitted);
+      pending.submitted = undefined;
+      pending.sawNullWhileSubmitted = false;
+      const errCode = ack.error || "interaction_apply_failed";
+      if (errCode === "interaction_changed" || sawDisappear) {
+        turn.pendingInteraction = undefined;
+        if (turn.isPassive) {
+          this.#armPassiveWatchdog(active, turn);
+        }
+        if (sawDisappear && errCode !== "interaction_changed") {
+          this.#emit(active, {
+            type: "interaction.resolved",
+            requestId: pending.request.requestId,
+            source: "local",
+          });
+        } else {
+          this.#emit(active, {
+            type: "interaction.cancelled",
+            requestId: pending.request.requestId,
+            reason: "cancelled",
+          });
+        }
+        this.syncNotifications(active.session.runtimeId);
+        this.#emit(active, { type: "runtime.status", status: this.#runtimeStatus(active) });
+        this.#notifyMetadataChange(active);
+      } else {
+        this.syncNotifications(active.session.runtimeId);
+      }
+      const resultStatus: RuntimeCommandStatus = sawDisappear && errCode !== "interaction_changed" ? "unconfirmed" : "failure";
+      for (const id of submission.commandIds) {
+        this.#commandResult(active, id, false, resultStatus, errCode);
+      }
+    });
+  }
+
   #metadata(active: ActiveSession): RuntimeMetadata {
     const models = this.#availableModels(active.session.model);
     const normalizedModel = normalizeGeminiWebModelId(active.session.model);
@@ -1809,7 +2435,7 @@ export class GeminiWebRuntime implements AgentBackend {
       name: metadataName(active.session),
       ...(active.session.name ? { sessionName: active.session.name } : {}),
       cwd: active.session.cwd,
-      status: this.#isSessionBusy(active) ? "running" : "idle",
+      status: this.#runtimeStatus(active),
       sessionGraphSync: true,
       sessionLeafId: active.entries.at(-1)?.entryId ?? null,
       hostname: localHostname(),
@@ -2193,6 +2819,7 @@ export class GeminiWebRuntime implements AgentBackend {
         this.#log(`Gemini chat binding failed: ${error instanceof Error ? error.message : String(error)}`);
       });
     }
+    this.#syncTurnInteraction(active, turn, progress.interaction, progress.approvedMcp);
     if (this.#isActiveView(active)) {
       const { complete, tools } = this.#liveRunningTools(active);
       const content = this.#liveAssistantContent(turn.thinkingText, turn.responseText);
@@ -2346,6 +2973,7 @@ export class GeminiWebRuntime implements AgentBackend {
     if (turn.settled) return;
     clearTimeout(turn.passiveWatchdog);
     turn.passiveWatchdog = undefined;
+    this.#clearTurnInteraction(active, turn, "cancelled");
     turn.settled = true;
     turn.settling = false;
     if (turn.taskId) this.#taskSessions.delete(turn.taskId);
@@ -2460,9 +3088,13 @@ export class GeminiWebRuntime implements AgentBackend {
 
   #armPassiveWatchdog(active: ActiveSession, turn: Turn): void {
     clearTimeout(turn.passiveWatchdog);
+    if (turn.pendingInteraction) {
+      turn.passiveWatchdog = undefined;
+      return;
+    }
     const watchdogMs = this.#options.passiveWatchdogMs ?? DEFAULT_PASSIVE_WATCHDOG_MS;
     turn.passiveWatchdog = setTimeout(() => {
-      if (active.turn !== turn || turn.settled || turn.settling) return;
+      if (active.turn !== turn || turn.settled || turn.settling || turn.pendingInteraction) return;
       const now = Date.now();
       this.#pruneStaleInFlightTools(turn, now);
       if (turn.inFlightToolCalls.size > 0 || (turn.lastToolActivityAt > 0 && now - turn.lastToolActivityAt < watchdogMs)) {
@@ -2615,9 +3247,12 @@ export class GeminiWebRuntime implements AgentBackend {
       if ((!active || !this.#isActiveView(active)) && detached?.turn?.isPassive && !detached.turn.settled && !detached.turn.settling) {
         const detachedTurn = detached.turn;
         if (detachedTurn.passiveKey === passiveKey) {
-          this.#armPassiveWatchdog(detached, detachedTurn);
           detachedTurn.thinkingText = turn.thinkingText.slice(0, MAX_TURN_TEXT);
           detachedTurn.responseText = turn.responseText.slice(0, MAX_TURN_TEXT);
+          this.#syncTurnInteraction(detached, detachedTurn, turn.interaction, turn.approvedMcp);
+          if (!detachedTurn.pendingInteraction) {
+            this.#armPassiveWatchdog(detached, detachedTurn);
+          }
           return {
             mcpBusy: this.#isTurnMcpBusy(detachedTurn, turn.responseText),
             mode: detached.session.mode,
@@ -2630,7 +3265,18 @@ export class GeminiWebRuntime implements AgentBackend {
       }
       if (!active.turn) {
         const now = Date.now();
-        const userMessageId = randomUUID();
+        const tailEntry = active.entries.at(-1);
+        const tailUserMsg = tailEntry && object(tailEntry.data.message) && tailEntry.data.message.role === "user"
+          ? tailEntry.data.message
+          : undefined;
+        const reuseTrailingUser = Boolean(
+          tailEntry &&
+          tailUserMsg &&
+          entryRoleText(tailEntry, "user") === cleanedUserText &&
+          typeof tailUserMsg.messageId === "string" &&
+          tailUserMsg.messageId.length > 0,
+        );
+        const userMessageId = reuseTrailingUser ? String(tailUserMsg!.messageId) : randomUUID();
         const passiveTurn: Turn = {
           turnId: randomUUID(),
           commandId: `passive:${randomUUID()}`,
@@ -2651,20 +3297,24 @@ export class GeminiWebRuntime implements AgentBackend {
         };
         active.turn = passiveTurn;
         active.toolSummaries.clear();
-        this.#armPassiveWatchdog(active, passiveTurn);
-        const userMessage: ChatMessage = {
-          messageId: userMessageId,
-          role: "user",
-          content: [{ type: "text", text: cleanedUserText }],
-          timestamp: now,
-        };
-        await this.#store.addMessage(active.session.sessionId, userMessage);
-        const reloaded = await this.#store.get(active.session.sessionId);
-        if (!reloaded || active.turn !== passiveTurn || passiveTurn.settled) return;
-        active.entries = [...reloaded.entries];
-        active.session.entries = active.entries;
-        active.session.modifiedAt = reloaded.modifiedAt;
-        active.preparer.invalidate();
+        if (!turn.interaction) {
+          this.#armPassiveWatchdog(active, passiveTurn);
+        }
+        if (!reuseTrailingUser) {
+          const userMessage: ChatMessage = {
+            messageId: userMessageId,
+            role: "user",
+            content: [{ type: "text", text: cleanedUserText }],
+            timestamp: now,
+          };
+          await this.#store.addMessage(active.session.sessionId, userMessage);
+          const reloaded = await this.#store.get(active.session.sessionId);
+          if (!reloaded || active.turn !== passiveTurn || passiveTurn.settled) return;
+          active.entries = [...reloaded.entries];
+          active.session.entries = active.entries;
+          active.session.modifiedAt = reloaded.modifiedAt;
+          active.preparer.invalidate();
+        }
         const content = this.#liveAssistantContent(passiveTurn.thinkingText, passiveTurn.responseText);
         active.source.transaction(() => {
           active.source.reconcile(active.entries, active.entries.at(-1)?.entryId ?? null);
@@ -2688,6 +3338,7 @@ export class GeminiWebRuntime implements AgentBackend {
         this.onCatalogChange?.();
         this.#emit(active, { type: "runtime.status", status: "running" });
         this.#notifyMetadataChange(active);
+        this.#syncTurnInteraction(active, passiveTurn, turn.interaction, turn.approvedMcp);
         return {
           mcpBusy: this.#isTurnMcpBusy(passiveTurn, turn.responseText),
           mode: active.session.mode,
@@ -2695,9 +3346,12 @@ export class GeminiWebRuntime implements AgentBackend {
       }
       if (active.turn.isPassive && !active.turn.settled && !active.turn.settling) {
         const passiveTurn = active.turn;
-        this.#armPassiveWatchdog(active, passiveTurn);
         passiveTurn.thinkingText = turn.thinkingText.slice(0, MAX_TURN_TEXT);
         passiveTurn.responseText = turn.responseText.slice(0, MAX_TURN_TEXT);
+        this.#syncTurnInteraction(active, passiveTurn, turn.interaction, turn.approvedMcp);
+        if (!passiveTurn.pendingInteraction) {
+          this.#armPassiveWatchdog(active, passiveTurn);
+        }
         const { complete, tools } = this.#liveRunningTools(active);
         const content = this.#liveAssistantContent(passiveTurn.thinkingText, passiveTurn.responseText);
         active.source.replaceLive({
@@ -2815,12 +3469,19 @@ export class GeminiWebRuntime implements AgentBackend {
     this.#rememberCompletedPassiveKey(turn.turnKey);
 
     const now = Date.now();
+    const tailEntry = currentEntries.at(-1);
+    const hasUnansweredMatchingUserTail = Boolean(
+      tailEntry && entryRoleText(tailEntry, "user") === cleanedUserText,
+    );
     const userMessage: ChatMessage = { messageId: randomUUID(), role: "user", content: [{ type: "text", text: cleanedUserText }], timestamp: now };
     const assistantContent: RemoteContent[] = [];
     if (turn.thinkingText) assistantContent.push({ type: "thinking", text: turn.thinkingText });
     assistantContent.push({ type: "text", text: cleanedResponseText });
     const assistantMessage: ChatMessage = { messageId: randomUUID(), role: "assistant", content: assistantContent, timestamp: now };
-    await this.#store.appendMessages(persisted.sessionId, [userMessage, assistantMessage]);
+    await this.#store.appendMessages(
+      persisted.sessionId,
+      hasUnansweredMatchingUserTail ? [assistantMessage] : [userMessage, assistantMessage],
+    );
     this.onCatalogChange?.();
     if (!active || !this.#isActiveView(active)) return;
     const reloaded = await this.#store.get(active.session.sessionId);
@@ -2863,20 +3524,118 @@ export class GeminiWebRuntime implements AgentBackend {
     return candidates.size === 1 ? [...candidates][0] : undefined;
   }
 
+  #extractToolEventPaths(args: Record<string, unknown>): string[] {
+    const rawCandidates: unknown[] = [
+      args.cwd,
+      args.path,
+      args.repoPath,
+      args.repo_path,
+      args.worktreePath,
+      args.worktree_path,
+    ];
+    if (Array.isArray(args.workers)) {
+      for (const worker of args.workers.slice(0, 4)) {
+        if (object(worker)) {
+          rawCandidates.push(worker.cwd, worker.repoPath);
+        }
+      }
+    }
+    if (Array.isArray(args.attachments)) {
+      for (const att of args.attachments.slice(0, 2)) {
+        rawCandidates.push(att);
+      }
+    }
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of rawCandidates) {
+      if (typeof item !== "string") continue;
+      const expanded = expandCandidatePath(item);
+      if (!expanded) continue;
+      const key = normalizePathForCompare(expanded);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(expanded);
+    }
+    return out;
+  }
+
+  #findSessionByApprovedMcpHint(
+    candidates: readonly ActiveSession[],
+    event: GeminiMcpToolCallEvent,
+    candidatePaths: readonly string[],
+  ): ActiveSession | undefined {
+    const now = Date.now();
+    for (let i = this.#recentApprovedMcpHints.length - 1; i >= 0; i--) {
+      if (this.#recentApprovedMcpHints[i]!.expiresAt <= now) {
+        this.#recentApprovedMcpHints.splice(i, 1);
+      }
+    }
+    if (this.#recentApprovedMcpHints.length === 0) return undefined;
+
+    const bySession = new Map<string, ActiveSession>();
+    for (const active of candidates) {
+      bySession.set(active.session.sessionId, active);
+    }
+
+    const matchedSessions = new Set<ActiveSession>();
+    const matchedIndices: number[] = [];
+    for (let i = this.#recentApprovedMcpHints.length - 1; i >= 0; i--) {
+      const hint = this.#recentApprovedMcpHints[i]!;
+      const active = bySession.get(hint.sessionId);
+      if (!active) continue;
+      const toolOk = !hint.toolName || toolNamesLikelyMatch(hint.toolName, event.toolName);
+      if (!toolOk) continue;
+      if (candidatePaths.length > 0 && hint.argumentSummary) {
+        const pathMentioned = candidatePaths.some(p => isCandidatePathMentionedInSummary(hint.argumentSummary!, p));
+        if (!pathMentioned) continue;
+      }
+      matchedSessions.add(active);
+      matchedIndices.push(i);
+    }
+    if (matchedSessions.size !== 1) return undefined;
+    if (matchedIndices[0] !== undefined) {
+      this.#recentApprovedMcpHints.splice(matchedIndices[0], 1);
+    }
+    return [...matchedSessions][0];
+  }
+
   #selectToolSession(event: GeminiMcpToolCallEvent): ActiveSession | undefined {
-    const cwdValue = event.args.cwd ?? event.args.path;
-    const cwd = typeof cwdValue === "string" && isAbsolute(cwdValue) ? resolve(cwdValue) : undefined;
     const candidates = [...this.#active.values(), ...this.#detachedRunning.values()].filter(active => this.#turnAllowsLocalHostMcp(active));
     if (candidates.length === 0) return undefined;
-    if (cwd) {
-      const matched = candidates.flatMap(active => {
-        if (!isPathInsideWorkspace(active.session.cwd, cwd)) return [];
+    const candidatePaths = this.#extractToolEventPaths(event.args);
+    if (candidatePaths.length > 0) {
+      const directMatched = candidates.flatMap(active => {
+        const inside = candidatePaths.some(p => isPathInsideWorkspace(active.session.cwd, p));
+        if (!inside) return [];
         return [{ active, workspaceLength: normalizePathForCompare(active.session.cwd).length }];
       }).sort((left, right) => right.workspaceLength - left.workspaceLength);
-      if (matched.length === 1 || (matched.length > 1 && matched[0]!.workspaceLength > matched[1]!.workspaceLength)) {
-        return matched[0]!.active;
+      if (directMatched.length === 1 || (directMatched.length > 1 && directMatched[0]!.workspaceLength > directMatched[1]!.workspaceLength)) {
+        return directMatched[0]!.active;
       }
+
+      const candidateGitDirs = new Set(
+        candidatePaths
+          .map(p => resolveGitCommonDirSync(p, this.#gitCommonDirCache))
+          .filter((d): d is string => d !== null),
+      );
+      if (candidateGitDirs.size > 0) {
+        const gitMatched = candidates.filter(active => {
+          const sessionGitDir = resolveGitCommonDirSync(active.session.cwd, this.#gitCommonDirCache);
+          return sessionGitDir !== null && candidateGitDirs.has(sessionGitDir);
+        });
+        if (gitMatched.length === 1) {
+          return gitMatched[0];
+        }
+      }
+
+      const hintMatched = this.#findSessionByApprovedMcpHint(candidates, event, candidatePaths);
+      if (hintMatched) return hintMatched;
       return undefined;
+    }
+
+    if (candidates.length > 1) {
+      const hintMatched = this.#findSessionByApprovedMcpHint(candidates, event, []);
+      if (hintMatched) return hintMatched;
     }
     return candidates.length === 1 ? candidates[0] : undefined;
   }
@@ -3438,6 +4197,7 @@ export class GeminiWebRuntime implements AgentBackend {
           clearTimeout(runningTurn.passiveWatchdog);
           runningTurn.passiveWatchdog = undefined;
           runningTurn.interrupted = true;
+          this.#clearTurnInteraction(active, runningTurn, "owner_closed");
           if (runningTurn.taskId) {
             this.#bridge.cancelTask(runningTurn.taskId);
             this.#taskSessions.delete(runningTurn.taskId);

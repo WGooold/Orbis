@@ -13,8 +13,14 @@ import { GEMINI_WEB_EXTENSION_VERSION } from "./gemini-web-extension.js";
 import { GEMINI_BOUND_URL_RE } from "./gemini-web-store.js";
 import {
   isGeminiWebExtensionOutdated,
+  type GeminiWebApprovedMcpHint,
   type GeminiWebControlSync,
+  type GeminiWebDetectedInteraction,
   type GeminiWebDirectoryBrowseResult,
+  type GeminiWebInteractionAck,
+  type GeminiWebInteractionAction,
+  type GeminiWebInteractionOption,
+  type GeminiWebInteractionQuestion,
   type GeminiWebMode,
   type GeminiWebModelChoice,
   type GeminiWebPageContextSnapshot,
@@ -71,6 +77,8 @@ export type GeminiWebBridgeProgress = {
   readonly thinkingText: string;
   readonly responseText: string;
   readonly chatUrl: string;
+  readonly interaction?: GeminiWebDetectedInteraction | null | undefined;
+  readonly approvedMcp?: GeminiWebApprovedMcpHint | undefined;
 };
 export type GeminiWebBridgeProgressControl = {
   readonly mcpBusy?: boolean | undefined;
@@ -90,6 +98,8 @@ export type GeminiWebPassiveTurn = {
   readonly model?: string | undefined;
   readonly modelLabel?: string | undefined;
   readonly account?: string | undefined;
+  readonly interaction?: GeminiWebDetectedInteraction | null | undefined;
+  readonly approvedMcp?: GeminiWebApprovedMcpHint | undefined;
 };
 export type GeminiWebPassiveTurnControl = {
   readonly deferCompletion?: boolean | undefined;
@@ -142,6 +152,16 @@ type MutableTask = {
   resultResolved: boolean;
   timer: NodeJS.Timeout | undefined;
 };
+const INTERACTION_CLAIM_LEASE_MS = 3_500;
+
+type PendingInteractionDispatch = {
+  action: GeminiWebInteractionAction;
+  claimedAt: number;
+  settled: boolean;
+  resolve: (ack: GeminiWebInteractionAck) => void;
+  result: Promise<GeminiWebInteractionAck>;
+  timer: NodeJS.Timeout | undefined;
+};
 type JsonRecord = Record<string, unknown>;
 
 function object(value: unknown): value is JsonRecord {
@@ -149,6 +169,126 @@ function object(value: unknown): value is JsonRecord {
 }
 function text(value: unknown, maximum: number): string | undefined {
   return typeof value === "string" && value.length <= maximum ? value : undefined;
+}
+function cleanSingleLine(value: unknown, maximum: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const cleaned = value.replace(/[\r\n\0]+/gu, " ").replace(/\s+/gu, " ").trim();
+  return cleaned && cleaned.length <= maximum ? cleaned : undefined;
+}
+function cleanMultiLine(value: unknown, maximum: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const cleaned = value.replace(/\0+/gu, "").trim();
+  return cleaned ? cleaned.slice(0, maximum) : undefined;
+}
+function parseInteractionOptions(raw: unknown): GeminiWebInteractionOption[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: GeminiWebInteractionOption[] = [];
+  for (const item of raw) {
+    if (!object(item)) continue;
+    const value = cleanSingleLine(item.value, 256);
+    const label = cleanSingleLine(item.label, 512);
+    const description = cleanMultiLine(item.description, 2000);
+    if (!value || !label || seen.has(value)) continue;
+    seen.add(value);
+    out.push({
+      value,
+      label,
+      ...(description ? { description } : {}),
+    });
+    if (out.length >= 32) break;
+  }
+  return out;
+}
+function parseInteractionQuestions(raw: unknown): GeminiWebInteractionQuestion[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: GeminiWebInteractionQuestion[] = [];
+  for (const item of raw) {
+    if (!object(item)) continue;
+    const id = cleanSingleLine(item.id, 256);
+    const question = cleanMultiLine(item.question, 4000);
+    const header = cleanSingleLine(item.header, 100);
+    if (!id || !question || seen.has(id)) continue;
+    const options = parseInteractionOptions(item.options);
+    const allowOther = item.allowOther === true;
+    const multiSelect = item.multiSelect === true;
+    if (options.length === 0 && !allowOther) continue;
+    seen.add(id);
+    out.push({
+      id,
+      question,
+      options,
+      ...(header ? { header } : {}),
+      ...(multiSelect ? { multiSelect: true } : {}),
+      ...(allowOther ? { allowOther: true } : {}),
+    });
+    if (out.length >= 16) break;
+  }
+  return out;
+}
+function parseDetectedInteraction(raw: unknown): GeminiWebDetectedInteraction | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (!object(raw)) return null;
+  const fingerprint = cleanSingleLine(raw.fingerprint, 256);
+  const title = cleanMultiLine(raw.title, 512);
+  const subkind = raw.subkind;
+  const kind = raw.kind;
+  if (
+    !fingerprint ||
+    !title ||
+    (subkind !== "mcp_tool" && subkind !== "action_confirm" && subkind !== "questionnaire" && subkind !== "input") ||
+    (kind !== "confirm" && kind !== "select" && kind !== "multi-select" && kind !== "input" && kind !== "questionnaire")
+  ) {
+    return null;
+  }
+  const description = cleanMultiLine(raw.description, 4000);
+  const toolName = cleanSingleLine(raw.toolName, 256);
+  const argumentSummary = cleanMultiLine(raw.argumentSummary, 4000);
+  const confirmLabel = cleanSingleLine(raw.confirmLabel, 128);
+  const cancelLabel = cleanSingleLine(raw.cancelLabel, 128);
+  const placeholder = cleanSingleLine(raw.placeholder, 256);
+  const base: Omit<GeminiWebDetectedInteraction, "options" | "questions" | "minSelections" | "maxSelections"> = {
+    fingerprint,
+    subkind,
+    kind,
+    title,
+    ...(description ? { description } : {}),
+    ...(toolName ? { toolName } : {}),
+    ...(argumentSummary ? { argumentSummary } : {}),
+    ...(confirmLabel ? { confirmLabel } : {}),
+    ...(cancelLabel ? { cancelLabel } : {}),
+    ...(placeholder ? { placeholder } : {}),
+  };
+  if (kind === "confirm" || kind === "input") {
+    return base;
+  }
+  if (kind === "select" || kind === "multi-select") {
+    const options = parseInteractionOptions(raw.options);
+    if (options.length === 0) return null;
+    const minSel = typeof raw.minSelections === "number" && Number.isInteger(raw.minSelections) && raw.minSelections >= 0 ? raw.minSelections : undefined;
+    const maxSel = typeof raw.maxSelections === "number" && Number.isInteger(raw.maxSelections) && raw.maxSelections >= 1 ? raw.maxSelections : undefined;
+    return {
+      ...base,
+      options,
+      ...(kind === "multi-select" && minSel !== undefined ? { minSelections: minSel } : {}),
+      ...(kind === "multi-select" && maxSel !== undefined && (minSel === undefined || maxSel >= minSel) ? { maxSelections: maxSel } : {}),
+    };
+  }
+  const questions = parseInteractionQuestions(raw.questions);
+  if (questions.length === 0) return null;
+  return { ...base, questions };
+}
+function parseApprovedMcpHint(raw: unknown): GeminiWebApprovedMcpHint | undefined {
+  if (!object(raw)) return undefined;
+  const toolName = cleanSingleLine(raw.toolName, 256);
+  const argumentSummary = cleanMultiLine(raw.argumentSummary, 4000);
+  if (!toolName && !argumentSummary) return undefined;
+  return {
+    ...(toolName ? { toolName } : {}),
+    ...(argumentSummary ? { argumentSummary } : {}),
+  };
 }
 function parseModelChoice(item: unknown): GeminiWebModelChoice | undefined {
   if (!object(item)) return undefined;
@@ -449,6 +589,7 @@ export class GeminiWebBridge {
   readonly #tasks = new Map<string, MutableTask>();
   readonly #queue: string[] = [];
   readonly #controlSyncQueue: GeminiWebControlSync[] = [];
+  readonly #interactionDispatches = new Map<string, PendingInteractionDispatch>();
   readonly #pendingCancels = new Map<string, number>();
   #server: Server | undefined;
   #token = "";
@@ -564,6 +705,10 @@ export class GeminiWebBridge {
     for (const task of this.#tasks.values()) {
       if (task.status === "queued" || task.status === "running") this.#settle(task, "cancelled", { errorCode: "host_stopped", errorMessage: "Gemini Web bridge stopped" });
     }
+    for (const item of this.#interactionDispatches.values()) {
+      this.#settleInteractionDispatch(item, { actionId: item.action.actionId, ok: false, error: "host_stopped" });
+    }
+    this.#interactionDispatches.clear();
     this.#pendingCancels.clear();
     this.#controlSyncQueue.length = 0;
     const server = this.#server;
@@ -705,13 +850,87 @@ export class GeminiWebBridge {
     this.#armRunningTaskTimer(task);
   }
 
-  #armRunningTaskTimer(task: MutableTask): void {
+  queueInteractionAction(
+    input: Omit<GeminiWebInteractionAction, "actionId">,
+    timeoutMs = 8_000,
+  ): { readonly actionId: string; readonly result: Promise<GeminiWebInteractionAck> } {
+    if (!this.#server || this.#stopped) throw new Error("gemini_web_bridge_not_started");
+    if (!UUID.test(input.sessionUuid)) throw new Error("invalid_session_uuid");
+    const cleanChatUrl = (input.chatUrl ?? "").trim().split("#")[0] ?? "";
+    if (cleanChatUrl && !GEMINI_CHAT_URL.test(cleanChatUrl)) throw new Error("invalid_gemini_chat_url");
+    for (const existing of [...this.#interactionDispatches.values()]) {
+      if (existing.action.sessionUuid === input.sessionUuid || existing.action.requestId === input.requestId) {
+        this.#settleInteractionDispatch(existing, { actionId: existing.action.actionId, ok: false, error: "superseded" });
+      }
+    }
+    const actionId = randomUUID();
+    const action: GeminiWebInteractionAction = {
+      actionId,
+      requestId: input.requestId,
+      sessionUuid: input.sessionUuid,
+      ...(input.taskId ? { taskId: input.taskId } : {}),
+      chatUrl: cleanChatUrl,
+      fingerprint: input.fingerprint,
+      response: input.response,
+    };
+    let resolveAck!: (ack: GeminiWebInteractionAck) => void;
+    const result = new Promise<GeminiWebInteractionAck>(resolve => { resolveAck = resolve; });
+    const entry: PendingInteractionDispatch = {
+      action,
+      claimedAt: 0,
+      settled: false,
+      resolve: resolveAck,
+      result,
+      timer: undefined,
+    };
+    const effectiveTimeout = Math.min(30_000, Math.max(1_000, timeoutMs));
+    entry.timer = setTimeout(() => {
+      this.#settleInteractionDispatch(entry, { actionId, ok: false, error: "interaction_dispatch_timeout" });
+    }, effectiveTimeout);
+    entry.timer.unref();
+    this.#interactionDispatches.set(actionId, entry);
+    return { actionId, result };
+  }
+
+  cancelInteractionActionsForSession(sessionUuid: string): void {
+    for (const entry of [...this.#interactionDispatches.values()]) {
+      if (entry.action.sessionUuid === sessionUuid) {
+        this.#settleInteractionDispatch(entry, { actionId: entry.action.actionId, ok: false, error: "cancelled" });
+      }
+    }
+  }
+
+  cancelInteractionActionForRequest(requestId: string): void {
+    for (const entry of [...this.#interactionDispatches.values()]) {
+      if (entry.action.requestId === requestId) {
+        this.#settleInteractionDispatch(entry, { actionId: entry.action.actionId, ok: false, error: "superseded" });
+      }
+    }
+  }
+
+  #isInteractionDispatchClaimed(entry: PendingInteractionDispatch, now = Date.now()): boolean {
+    return entry.claimedAt > 0 && now - entry.claimedAt < INTERACTION_CLAIM_LEASE_MS;
+  }
+
+  #settleInteractionDispatch(entry: PendingInteractionDispatch, ack: GeminiWebInteractionAck): void {
+    if (entry.settled) return;
+    entry.settled = true;
+    clearTimeout(entry.timer);
+    entry.timer = undefined;
+    this.#interactionDispatches.delete(entry.action.actionId);
+    entry.resolve(ack);
+  }
+
+  #armRunningTaskTimer(task: MutableTask, stage = "generating"): void {
     if (task.status !== "running") return;
     clearTimeout(task.timer);
     const baseTimeoutMs = task.input.timeoutMs ?? 300_000;
     const runningGraceMs = Math.min(15_000, Math.max(1_000, Math.floor(baseTimeoutMs * 0.5)));
     const remainingHardMs = Math.max(1_000, task.hardDeadlineAt - Date.now());
-    const delayMs = Math.min(remainingHardMs, baseTimeoutMs + runningGraceMs);
+    const wantedMs = stage === "waiting_interaction" || stage === "awaiting_mcp_confirmation"
+      ? Math.max(baseTimeoutMs + runningGraceMs, 30 * 60_000)
+      : baseTimeoutMs + runningGraceMs;
+    const delayMs = Math.min(remainingHardMs, wantedMs);
     task.timer = setTimeout(() => {
       if (task.status === "running") {
         task.cancelRequested = true;
@@ -762,6 +981,15 @@ export class GeminiWebBridge {
     task.timer = undefined;
     task.status = status;
     task.settledAt = Date.now();
+    for (const entry of [...this.#interactionDispatches.values()]) {
+      if (entry.action.taskId === task.id) {
+        this.#settleInteractionDispatch(entry, {
+          actionId: entry.action.actionId,
+          ok: false,
+          error: status === "cancelled" ? "cancelled" : "task_settled",
+        });
+      }
+    }
     if (task.input.refs?.length) {
       task.input = { ...task.input, refs: [] };
     }
@@ -1057,7 +1285,19 @@ export class GeminiWebBridge {
           ...[...this.#tasks.values()].filter(item => item.cancelRequested && item.status === "running").map(item => item.id),
           ...this.#pendingCancels.keys(),
         ])].slice(0, 64);
-        const controlSync = !task && this.#controlSyncQueue.length > 0
+        const pollNow = Date.now();
+        const interactionActions: GeminiWebInteractionAction[] = [];
+        for (const entry of this.#interactionDispatches.values()) {
+          if (entry.settled || this.#isInteractionDispatchClaimed(entry, pollNow)) continue;
+          if (entry.action.taskId) {
+            const ownerTask = this.#tasks.get(entry.action.taskId);
+            if (ownerTask && ownerTask.status === "running" && !ownerTask.cancelRequested) continue;
+          }
+          entry.claimedAt = pollNow;
+          interactionActions.push(entry.action);
+          if (interactionActions.length >= 16) break;
+        }
+        const controlSync = !task && interactionActions.length === 0 && this.#controlSyncQueue.length > 0
           ? this.#controlSyncQueue.shift()!
           : null;
         let forceReload = false;
@@ -1078,11 +1318,38 @@ export class GeminiWebBridge {
           } : null,
           cancelTaskIds,
           controlSync,
+          ...(interactionActions.length > 0 ? { interactionActions } : {}),
           contextRevision: this.#contextRevision,
           expectedExtensionVersion: GEMINI_WEB_EXTENSION_VERSION,
           ...(forceReload ? { forceReload: true } : {}),
           ...(warmupUrl ? { warmupUrl } : {}),
         }, origin);
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/ext/interactions/ack") {
+        const body = await readJson(req);
+        const actionId = text(body.actionId, 128)?.trim() ?? "";
+        if (!UUID.test(actionId)) {
+          reply(res, 400, { error: "invalid_action_id" }, origin);
+          return;
+        }
+        const entry = this.#interactionDispatches.get(actionId);
+        if (!entry) {
+          reply(res, 200, { ok: true, alreadySettled: true }, origin);
+          return;
+        }
+        const ok = body.ok === true;
+        const applied = body.applied === true;
+        const alreadyResolved = body.alreadyResolved === true;
+        const error = cleanSingleLine(body.error, 256);
+        this.#settleInteractionDispatch(entry, {
+          actionId,
+          ok,
+          ...(applied ? { applied: true } : {}),
+          ...(alreadyResolved ? { alreadyResolved: true } : {}),
+          ...(error ? { error } : {}),
+        });
+        reply(res, 200, { ok: true }, origin);
         return;
       }
       const taskRoute = /^\/api\/ext\/tasks\/([^/]+)(?:\/(progress|finish|artifact)|\/ref\/([^/]+))?$/u.exec(url.pathname);
@@ -1126,19 +1393,42 @@ export class GeminiWebBridge {
             return;
           }
           const textAdvanced = thinkingText !== task.thinkingText || responseText !== task.responseText;
-          const waitingInteractive = stage === "approving_mcp" || stage === "awaiting_mcp_confirmation";
+          const waitingInteractive = stage === "approving_mcp" || stage === "waiting_interaction" || stage === "awaiting_mcp_confirmation";
+          const interaction = parseDetectedInteraction(body.interaction);
+          const approvedMcp = parseApprovedMcpHint(body.approvedMcp);
           task.thinkingText = thinkingText;
           task.responseText = responseText;
           if (chatUrl) task.chatUrl = chatUrl;
-          const control = this.#options.onProgress?.({ taskId: task.id, stage, thinkingText, responseText, chatUrl: task.chatUrl });
-          if ((textAdvanced || waitingInteractive || control?.mcpBusy === true) && !task.cancelRequested) {
-            this.#armRunningTaskTimer(task);
+          const control = this.#options.onProgress?.({
+            taskId: task.id,
+            stage,
+            thinkingText,
+            responseText,
+            chatUrl: task.chatUrl,
+            ...(interaction !== undefined ? { interaction } : {}),
+            ...(approvedMcp ? { approvedMcp } : {}),
+          });
+          if ((textAdvanced || waitingInteractive || interaction !== undefined || control?.mcpBusy === true) && !task.cancelRequested) {
+            this.#armRunningTaskTimer(task, stage);
+          }
+          let interactionAction: GeminiWebInteractionAction | undefined;
+          if (!task.cancelRequested) {
+            const progressNow = Date.now();
+            for (const entry of this.#interactionDispatches.values()) {
+              if (entry.settled || this.#isInteractionDispatchClaimed(entry, progressNow)) continue;
+              if (entry.action.taskId === task.id || entry.action.sessionUuid === task.input.sessionUuid) {
+                entry.claimedAt = progressNow;
+                interactionAction = entry.action;
+                break;
+              }
+            }
           }
           reply(res, 200, {
             ok: true,
             cancelRequested: task.cancelRequested,
             ...(control?.mcpBusy ? { mcpBusy: true } : {}),
             ...(control?.mode ? { mode: control.mode } : {}),
+            ...(interactionAction ? { interactionAction } : {}),
           }, origin);
           return;
         }
@@ -1227,6 +1517,8 @@ export class GeminiWebBridge {
         const rawModelLabel = text(body.modelLabel, 64)?.trim();
         const modelLabel = rawModelLabel && !/[\r\n\0]/u.test(rawModelLabel) ? rawModelLabel : undefined;
         const account = text(body.account, 256);
+        const interaction = phase === "progress" ? parseDetectedInteraction(body.interaction) : null;
+        const approvedMcp = parseApprovedMcpHint(body.approvedMcp);
         if (this.#heartbeat) this.#heartbeat = { ...this.#heartbeat, at: Date.now() };
         const passiveControl = await this.#options.onPassiveTurn?.({
           chatUrl,
@@ -1242,6 +1534,8 @@ export class GeminiWebBridge {
           ...(model !== undefined ? { model } : {}),
           ...(modelLabel !== undefined ? { modelLabel } : {}),
           ...(account !== undefined ? { account } : {}),
+          ...(interaction !== undefined ? { interaction } : {}),
+          ...(approvedMcp ? { approvedMcp } : {}),
         });
         reply(res, 200, {
           ok: true,

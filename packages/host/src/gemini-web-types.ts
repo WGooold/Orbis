@@ -1,6 +1,7 @@
 import type {
   AgentKind,
   GeminiWebAttach,
+  InteractionResponse,
   RuntimeEvent,
   RuntimeMetadata,
 } from "@orbis/protocol";
@@ -12,8 +13,64 @@ export const GEMINI_WEB_KIND = "geminiWeb" as const satisfies AgentKind;
 export const GEMINI_WEB_RUNTIME_PREFIX = "gemini-web:";
 export const GEMINI_WEB_MODE_SETTING = "geminiWeb.mode";
 export const GEMINI_WEB_MCP_SETTING = "geminiWeb.mcp";
+export const GEMINI_WEB_INTERACTION_EXTENSION_ID = "orbis.gemini.web";
 
 export type GeminiWebMode = "task" | "chat";
+
+export type GeminiWebInteractionOption = {
+  readonly value: string;
+  readonly label: string;
+  readonly description?: string | undefined;
+};
+
+export type GeminiWebInteractionQuestion = {
+  readonly id: string;
+  readonly header?: string | undefined;
+  readonly question: string;
+  readonly options: readonly GeminiWebInteractionOption[];
+  readonly multiSelect?: boolean | undefined;
+  readonly allowOther?: boolean | undefined;
+};
+
+export type GeminiWebDetectedInteraction = {
+  readonly fingerprint: string;
+  readonly subkind: "mcp_tool" | "action_confirm" | "questionnaire" | "input";
+  readonly kind: "confirm" | "select" | "multi-select" | "input" | "questionnaire";
+  readonly title: string;
+  readonly description?: string | undefined;
+  readonly toolName?: string | undefined;
+  readonly argumentSummary?: string | undefined;
+  readonly confirmLabel?: string | undefined;
+  readonly cancelLabel?: string | undefined;
+  readonly placeholder?: string | undefined;
+  readonly minSelections?: number | undefined;
+  readonly maxSelections?: number | undefined;
+  readonly options?: readonly GeminiWebInteractionOption[] | undefined;
+  readonly questions?: readonly GeminiWebInteractionQuestion[] | undefined;
+};
+
+export type GeminiWebApprovedMcpHint = {
+  readonly toolName?: string | undefined;
+  readonly argumentSummary?: string | undefined;
+};
+
+export type GeminiWebInteractionAction = {
+  readonly actionId: string;
+  readonly requestId: string;
+  readonly sessionUuid: string;
+  readonly taskId?: string | undefined;
+  readonly chatUrl: string;
+  readonly fingerprint: string;
+  readonly response: InteractionResponse;
+};
+
+export type GeminiWebInteractionAck = {
+  readonly actionId: string;
+  readonly ok: boolean;
+  readonly applied?: boolean | undefined;
+  readonly alreadyResolved?: boolean | undefined;
+  readonly error?: string | undefined;
+};
 
 export type GeminiWebModelChoice = {
   readonly value: string;

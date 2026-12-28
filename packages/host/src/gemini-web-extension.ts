@@ -8,7 +8,7 @@ export type GeminiWebExtensionConfig = {
   readonly updatedAt?: number | undefined;
 };
 
-export const GEMINI_WEB_EXTENSION_VERSION = "1.6.5";
+export const GEMINI_WEB_EXTENSION_VERSION = "1.7.0";
 
 const MANIFEST = {
   manifest_version: 3,
@@ -457,6 +457,85 @@ async function dispatchControlSync(controls) {
     await chrome.tabs.sendMessage(targetTab.id, { type: "APPLY_WEB_CONTROLS", controls }).catch(() => {});
   } catch (_) {}
 }
+function extractGeminiChatKeyForMatch(raw) {
+  try {
+    const parsed = new URL(raw || "");
+    if (parsed.hostname !== "gemini.google.com") return "";
+    const match = /^\/(?:u\/\d+\/)?(app|agent)\/([A-Za-z0-9_-]+)(?:\/|$)/i.exec(parsed.pathname);
+    return match ? (match[1].toLowerCase() + ":" + match[2]) : "";
+  } catch (_) {
+    return "";
+  }
+}
+async function ackInteractionAction(ack) {
+  if (!ack || typeof ack.actionId !== "string" || !ack.actionId) return;
+  try {
+    await bridgeRequest("/api/ext/interactions/ack", {
+      method: "POST",
+      body: JSON.stringify(ack),
+      timeoutMs: 8000,
+    }, false);
+  } catch (_) {}
+}
+async function dispatchInteractionActions(actions) {
+  if (!Array.isArray(actions) || actions.length === 0) return;
+  const found = await pageTabs().catch(() => ({ tabs: [] }));
+  for (const action of actions) {
+    if (!action || typeof action.actionId !== "string") continue;
+    try {
+      let targetTab = null;
+      if (action.taskId && activeTaskId === action.taskId && typeof activeTabId === "number") {
+        targetTab = found.tabs.find(tab => tab.id === activeTabId) || { id: activeTabId };
+      }
+      const wantedUrl = typeof action.chatUrl === "string" ? action.chatUrl.trim().split("#")[0] : "";
+      if (!targetTab && wantedUrl) {
+        const wantedChatKey = extractGeminiChatKeyForMatch(wantedUrl);
+        targetTab = found.tabs.find(tab => {
+          const tabClean = (tab.url || "").split("#")[0];
+          if (tabClean === wantedUrl) return true;
+          return Boolean(wantedChatKey && extractGeminiChatKeyForMatch(tabClean) === wantedChatKey);
+        }) || null;
+        if (!targetTab) {
+          await ackInteractionAction({ actionId: action.actionId, ok: false, error: "tab_not_found" });
+          continue;
+        }
+      }
+      if (!targetTab) {
+        if (found.tabs.length === 1) {
+          targetTab = found.tabs[0];
+        } else {
+          targetTab = found.tabs.find(tab => tab.active && (isAppHomeUrl(tab.url || "") || isAgentHomeUrl(tab.url || ""))) || null;
+          if (!targetTab && found.tabs.length > 1) {
+            await ackInteractionAction({ actionId: action.actionId, ok: false, error: "ambiguous_gemini_tabs" });
+            continue;
+          }
+        }
+      }
+      if (!targetTab || typeof targetTab.id !== "number") {
+        await ackInteractionAction({ actionId: action.actionId, ok: false, error: "tab_not_found" });
+        continue;
+      }
+      await ensureContentScript(targetTab.id);
+      const res = await chrome.tabs.sendMessage(targetTab.id, { type: "RESOLVE_INTERACTION", action }).catch(err => ({
+        ok: false,
+        error: String(err && err.message || err || "tab_message_failed"),
+      }));
+      await ackInteractionAction({
+        actionId: action.actionId,
+        ok: Boolean(res && res.ok),
+        ...(res && res.applied ? { applied: true } : {}),
+        ...(res && res.alreadyResolved ? { alreadyResolved: true } : {}),
+        ...(res && res.error ? { error: String(res.error).slice(0, 256) } : {}),
+      });
+    } catch (err) {
+      await ackInteractionAction({
+        actionId: action.actionId,
+        ok: false,
+        error: String(err && err.message || err || "dispatch_failed").slice(0, 256),
+      });
+    }
+  }
+}
 function isAgentThreadUrl(raw) {
   try {
     const parsed = new URL(raw || "");
@@ -838,6 +917,9 @@ async function poll() {
         await chrome.tabs.sendMessage(activeTabId, { type: "CANCEL_TASK", taskId }).catch(() => {});
       }
     }
+    if (Array.isArray(response.interactionActions) && response.interactionActions.length > 0) {
+      void dispatchInteractionActions(response.interactionActions);
+    }
     if (response.controlSync && !response.task && !activeTaskId) {
       void dispatchControlSync(response.controlSync);
     }
@@ -1009,7 +1091,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
   if (message && message.type === "TASK_PROGRESS") {
-    void reportProgress(message.taskId, { stage: message.stage || "generating", chatUrl: message.chatUrl || "", thinkingText: message.thinkingText || "", responseText: message.responseText || "" }).then(value => sendResponse(value));
+    const progressPayload = {
+      stage: message.stage || "generating",
+      chatUrl: message.chatUrl || "",
+      thinkingText: message.thinkingText || "",
+      responseText: message.responseText || "",
+      ...(message.interaction !== undefined ? { interaction: message.interaction } : {}),
+      ...(message.approvedMcp ? { approvedMcp: message.approvedMcp } : {}),
+    };
+    void reportProgress(message.taskId, progressPayload).then(value => sendResponse(value));
+    return true;
+  }
+  if (message && message.type === "INTERACTION_ACK") {
+    void ackInteractionAction(message.ack).then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
     return true;
   }
   if (message && message.type === "PASSIVE_TURN") {
@@ -1159,7 +1253,7 @@ schedulePoll(20);
 const CONTENT_JS = String.raw`
 (() => {
   const EXTENSION_VERSION = (() => {
-    try { return chrome.runtime.getManifest().version || "1.6.5"; } catch (_) { return "1.6.5"; }
+    try { return chrome.runtime.getManifest().version || "1.7.0"; } catch (_) { return "1.7.0"; }
   })();
   function isExtensionVersionOlder(currentRaw, expectedRaw) {
     const parse = v => {
@@ -1286,14 +1380,38 @@ const CONTENT_JS = String.raw`
   const ALLOW_PATTERNS = [
     /^(?:在此对话中允许|在此聊天中允许|本次对话允许|Allow\s+in\s+this\s+chat|Allow\s+for\s+this\s+chat)$/iu,
     /^(?:允许一次|仅允许一次|Allow\s+once|Allow\s+this\s+time)$/iu,
-    /^(?:允许|确认运行|继续执行|Allow|Confirm|Run\s+tool)$/iu,
+    /^(?:允许|确认运行|继续执行|运行工具|Allow|Run\s+tool)$/iu,
     /^(?:始终允许|总是允许|Always\s+allow)$/iu,
   ];
   const SYNTHETIC_APPROVAL_USER_RE = /^(?:在此对话中允许|在此聊天中允许|本次对话允许|允许一次|仅允许一次|允许|确认运行|继续执行|始终允许|总是允许|Allow\s+in\s+this\s+chat|Allow\s+for\s+this\s+chat|Allow\s+once|Allow\s+this\s+time|Allow|Confirm|Run\s+tool|Always\s+allow)$/iu;
   const MCP_CONFIRMATION_CARD_TEXT_RE = /(?:Let\s+Gemini\s+use\s+["“][^"”]+["”]\s+from\s+|(?:允许|让)\s*Gemini\s*使用)[\s\S]{0,400}?(?:\bTool\s*:|工具\s*[：:])/iu;
   const STANDALONE_MCP_CONFIRMATION_CARD_RE = /^(?:#{1,4}\s+[^\n]+\n+)?(?:Let\s+Gemini\s+use\s+["“][^"”]+["”]\s+from\s+[^\n]+|(?:允许|让)\s*Gemini\s*使用[^\n]+)\n+(?:Tool|工具)\s*[：:]\s*[^\n]+(?:\n+-\s+[^\n]+)*$/iu;
-  const REJECT_PATTERN = /^(?:拒绝|不允许|取消|Deny|Don['’]t\s+allow|Do\s+not\s+allow|Reject|Cancel)$/iu;
-  const FEEDBACK_BUTTON_RE = /(?:good\s*response|bad\s*response|copy|share|more|modify|listen|show\s*thoughts|hide\s*thoughts|reply\s*to\s*message|赞|踩|复制|分享|更多|修改|朗读|显示思路|隐藏思路|回复消息)/iu;
+  const ACTION_CONFIRM_PATTERNS = [
+    /^(?:开始研究|开始深度研究|Start\s+research|Begin\s+research)$/iu,
+    /^(?:确认并继续|确认执行|允许操作|批准|授权|发送邮件|发送消息|创建日程|创建活动|更新日程|拨打电话|开始通话|开始执行|开始任务|Confirm\s+and\s+continue|Approve|Authorize|Send\s+(?:email|message)|Create\s+event|Update\s+event|Place\s+call|Start\s+(?:call|task))$/iu,
+    /^(?:发送|创建|更新|保存|删除|回复|继续|确认|确定|是|Send|Create|Update|Save|Delete|Reply|Call|Start|Continue|Confirm|Yes)$/iu,
+  ];
+  const EXPLICIT_CONFIRM_CARD_SELECTOR = [
+    'tool-confirmation',
+    'action-confirmation',
+    'mat-card',
+    '.mat-mdc-card',
+    '[role="dialog"]',
+    '[role="alertdialog"]',
+    '[class*="confirm"]',
+    '[class*="approval"]',
+    '[class*="permission"]',
+    '[class*="workspace"]',
+    '[class*="tool-call"]',
+    '[data-test-id*="confirm"]',
+  ].join(", ");
+  const REJECT_PATTERN = /^(?:拒绝|不允许|取消|不发送|不创建|不保存|放弃|跳过|否|不，谢谢|停止|Deny|Don['’]t\s+(?:allow|send|call)|Do\s+not\s+allow|Reject|Cancel|Discard|Decline|Skip|No(?:,\s*thanks)?|Dismiss)$/iu;
+  const ACTION_SECONDARY_PATTERN = /^(?:修改计划|编辑计划|调整计划|编辑|修改|Edit(?:\s+plan)?|Modify(?:\s+plan)?|Change\s+plan)$/iu;
+  const DETAILS_TOGGLE_PATTERN = /^(?:显示详情|查看详情|展开详情|隐藏详情|收起详情|详情|Show\s+details|Hide\s+details|View\s+details|Details)$/iu;
+  const QUESTION_SUBMIT_PATTERN = /^(?:提交|继续|下一步|完成|确认|确定|发送|应用|Submit|Continue|Next|Done|Confirm|Send|Apply)$/iu;
+  const QUESTION_SKIP_PATTERN = /^(?:跳过|取消|暂不回答|Skip|Cancel|Dismiss)$/iu;
+  const OTHER_OPTION_LABEL_PATTERN = /^(?:其他|其它|自定义|自行输入|填写其他|输入其他(?:内容)?|Other|Something\s+else|Custom|Type\s+your\s+own|None\s+of\s+the\s+above)(?:[：:….\s].*)?$/iu;
+  const FEEDBACK_BUTTON_RE = /^(?:good\s*response|bad\s*response|helpful|not\s*helpful|copy(?:\s*(?:code|response|table))?|run\s*code|share(?:\s*(?:response|conversation))?|export\s*to(?:\s+\S+)*|open\s*in\s*(?:docs|sheets|gmail|colab)|double-?check(?:\s*response)?|google\s*it|more(?:\s*options|\s*actions)?|modify\s*response|listen|read\s*aloud|show\s*thoughts|hide\s*thoughts|reply\s*to\s*message|赞|踩|有帮助|没帮助|复制(?:代码|回答|表格)?|运行代码|分享(?:回答|对话)?|导出到.*|在\s*(?:Docs|Sheets|Gmail|Colab)\s*中打开|核查回答|更多(?:选项|操作)?|修改回答|调整回答|朗读|收听|显示思路|隐藏思路|回复(?:此)?消息)$/iu;
 
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   let disposed = false;
@@ -1317,6 +1435,12 @@ const CONTENT_JS = String.raw`
   let discoveredMcps = new Set();
   let discoveredModels = [];
   const clickedApprovalAt = new WeakMap();
+  const autoClickCountByButton = new WeakMap();
+  const autoExpandedDetails = new WeakSet();
+  const resolvedInteractionUntilByFp = new Map();
+  let postInteractionGraceUntil = 0;
+  let pendingApprovedMcpHint = null;
+  const SIG_SEP = String.fromCharCode(0);
   const MAX_TEXT = 500000;
 
   try {
@@ -1631,6 +1755,7 @@ const CONTENT_JS = String.raw`
   }
   function markdown(node) {
     if (!node) return "";
+    try { inspectTurnInteractiveRequest(node, null, { expandDetails: false }); } catch (_) {}
     const mdSelector = 'message-content .markdown, .markdown.markdown-main-panel';
     const rawCandidates = [
       ...(node.matches && node.matches(mdSelector) ? [node] : []),
@@ -1664,6 +1789,9 @@ const CONTENT_JS = String.raw`
       'model-thoughts',
       'spark-thinking-steps',
       'spark-waiting-for-user-banner',
+      'tool-confirmation',
+      'action-confirmation',
+      '[data-orbis-interaction-card="1"]',
       '[data-test-id*="thought"]',
       '.thoughts-container',
       'button',
@@ -2083,45 +2211,1074 @@ const CONTENT_JS = String.raw`
     const raw = text(turnNode);
     return /(?:You stopped this response|你已停止此回答|已停止生成)/iu.test(raw);
   }
-  function inspectTurnConfirmationCard(turnNode) {
-    if (!turnNode || !turnNode.querySelectorAll) return null;
-    const buttons = Array.from(turnNode.querySelectorAll('button, [role="button"]')).filter(btn => {
+  function hashInteractionKey(raw) {
+    const str = String(raw || "");
+    let h1 = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) {
+      h1 ^= str.charCodeAt(i);
+      h1 = Math.imul(h1, 0x01000193);
+    }
+    return "gw-" + (h1 >>> 0).toString(16).padStart(8, "0") + "-" + str.length.toString(36);
+  }
+  function markResolvedInteractionFingerprint(fp, ttlMs = 3000) {
+    if (!fp) return;
+    const now = Date.now();
+    for (const [k, until] of resolvedInteractionUntilByFp.entries()) {
+      if (until <= now) resolvedInteractionUntilByFp.delete(k);
+    }
+    resolvedInteractionUntilByFp.set(fp, now + ttlMs);
+  }
+  function isRecentlyResolvedFingerprint(fp) {
+    if (!fp) return false;
+    const until = resolvedInteractionUntilByFp.get(fp);
+    if (!until) return false;
+    if (until <= Date.now()) {
+      resolvedInteractionUntilByFp.delete(fp);
+      return false;
+    }
+    return true;
+  }
+  function cleanButtonShortLabel(btn) {
+    if (!btn) return "";
+    let raw = "";
+    if (typeof btn.cloneNode === "function") {
+      const clone = btn.cloneNode(true);
+      if (clone.querySelectorAll) {
+        for (const ic of clone.querySelectorAll('mat-icon, gem-icon, .mat-icon, .google-symbols, .material-icons, [aria-hidden="true"], .cdk-visually-hidden, .sr-only, svg')) {
+          ic.remove();
+        }
+      }
+      raw = (clone.innerText || clone.textContent || "").replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+    }
+    if (!raw) {
+      raw = (text(btn) || (btn.getAttribute && btn.getAttribute("aria-label")) || "").replace(/\s+/g, " ").trim();
+    }
+    return raw;
+  }
+  function isExcludedTurnControl(el, composerBox) {
+    if (!el || !el.isConnected) return true;
+    if (el.closest && el.closest(ORBIS_OWNED_SELECTOR)) return true;
+    if (isSidebarOrChatHistoryNode(el)) return true;
+    if (composerBox && composerBox !== document.body && (composerBox === el || (composerBox.contains && composerBox.contains(el)))) return true;
+    if (el.closest && el.closest([
+      'user-query',
+      '[data-message-author-role="user"]',
+      'model-thoughts',
+      '.thinking-header',
+      'message-actions',
+      '.response-footer',
+      '.response-container-footer',
+      'sources-list',
+      'code-block',
+      '.code-block',
+      '.code-block-decoration',
+      'immersive-editor',
+      'immersive-panel',
+      'immersive-entry-chip',
+      'canvas-panel',
+      '[class*="immersive"]',
+      '[data-test-id*="immersive"]',
+      '[data-test-id*="canvas"]',
+      '.follow-up-suggestions',
+      '[class*="follow-up"]',
+      '[class*="upsell"]',
+      '[data-test-id*="suggestion"]',
+      '[data-test-id*="upsell"]',
+      '[data-test-id*="sign-in"]',
+    ].join(", "))) {
+      return true;
+    }
+    const aria = (el.getAttribute && el.getAttribute("aria-label")) || "";
+    const lbl = cleanButtonShortLabel(el);
+    if ((aria && FEEDBACK_BUTTON_RE.test(aria)) || (lbl && FEEDBACK_BUTTON_RE.test(lbl))) return true;
+    return false;
+  }
+  const PROTECTED_TURN_CONTENT_SELECTOR = 'model-response, section[data-test-id="model-response"], response-container, message-content, .markdown, .markdown-main-panel, user-query, rich-textarea';
+  function isSafeCardBoundary(el) {
+    if (!el || el === document.body || el === document.documentElement) return true;
+    const tag = String(el.tagName || "").toLowerCase();
+    if (tag === "main" || tag === "mat-sidenav-content" || tag === "model-response" || tag === "response-container" || tag === "message-content") {
+      return true;
+    }
+    if (el.matches && el.matches('section[data-test-id="model-response"], .markdown, .markdown-main-panel, .conversation-container, [data-turn-id], .route-island-host')) {
+      return true;
+    }
+    if (el.querySelector && el.querySelector(PROTECTED_TURN_CONTENT_SELECTOR)) {
+      return true;
+    }
+    return false;
+  }
+  function stampInteractionCardElement(cardEl, scopeBoundary) {
+    if (!cardEl || cardEl === scopeBoundary || isSafeCardBoundary(cardEl)) return;
+    if (cardEl.querySelector && cardEl.querySelector(PROTECTED_TURN_CONTENT_SELECTOR)) return;
+    try { cardEl.setAttribute("data-orbis-interaction-card", "1"); } catch (_) {}
+  }
+  function resolveTurnInspectionRoots(turnNode, lastUserNode) {
+    const roots = [];
+    const pushRoot = candidate => {
+      if (!candidate || !candidate.querySelectorAll || roots.includes(candidate)) return;
+      if (candidate.closest && candidate.closest(ORBIS_OWNED_SELECTOR)) return;
+      roots.push(candidate);
+    };
+    if (turnNode) {
+      pushRoot(turnNode);
+      const turnShell = turnNode.closest && turnNode.closest('model-response, section[data-test-id="model-response"], response-container, .conversation-container, [data-turn-id]');
+      if (turnShell && turnShell !== turnNode) {
+        const userQueriesInside = turnShell.querySelectorAll ? Array.from(turnShell.querySelectorAll("user-query")).filter(visible) : [];
+        if (userQueriesInside.length <= 1 && (!userQueriesInside[0] || !lastUserNode || userQueriesInside[0] === lastUserNode)) {
+          pushRoot(turnShell);
+        }
+      }
+    }
+    if (lastUserNode) {
+      const convWrapper = lastUserNode.closest && lastUserNode.closest('.conversation-container, [class*="conversation-container"], [data-turn-id]');
+      if (convWrapper) {
+        const uqs = convWrapper.querySelectorAll ? Array.from(convWrapper.querySelectorAll("user-query")).filter(visible) : [];
+        if (uqs.length <= 1) pushRoot(convWrapper);
+      }
+      let row = convWrapper || lastUserNode;
+      if (row.parentElement && row.parentElement !== document.body) {
+        let sib = row.nextElementSibling;
+        let steps = 0;
+        while (sib && steps < 4) {
+          if (sib.querySelector && (sib.querySelector("user-query") || sib.querySelector("rich-textarea"))) break;
+          if (!sib.closest || !sib.closest(ORBIS_OWNED_SELECTOR)) pushRoot(sib);
+          sib = sib.nextElementSibling;
+          steps++;
+        }
+      }
+    }
+    return roots;
+  }
+  function isControlChecked(el) {
+    if (!el) return false;
+    if (typeof el.checked === "boolean" && (el.tagName === "INPUT")) return el.checked;
+    if (el.getAttribute) {
+      const ariaChecked = el.getAttribute("aria-checked");
+      if (ariaChecked === "true") return true;
+      if (ariaChecked === "false") return false;
+      const ariaSelected = el.getAttribute("aria-selected");
+      if (ariaSelected === "true") return true;
+    }
+    const innerInput = el.querySelector && el.querySelector('input[type="radio"], input[type="checkbox"]');
+    if (innerInput && typeof innerInput.checked === "boolean") return innerInput.checked;
+    const cls = String(el.className || "");
+    return /\b(?:mat-mdc-radio-checked|mat-radio-checked|mat-mdc-checkbox-checked|mat-checkbox-checked|mdc-checkbox--selected|mdc-list-item--selected|selected|checked|is-checked)\b/i.test(cls);
+  }
+  function extractCardTextLines(cardEl, excludeButtons = [], options = {}) {
+    if (!cardEl || typeof cardEl.cloneNode !== "function") return [];
+    const excludedLabels = new Set(excludeButtons.map(cleanButtonShortLabel).filter(Boolean));
+    const clone = cardEl.cloneNode(true);
+    if (clone.querySelectorAll) {
+      const junkSelector = options && options.headerOnly
+        ? 'button, [role="button"], pre, code, details, [class*="detail"], [class*="param"], [class*="arg"], mat-icon, gem-icon, .mat-icon, .google-symbols, .material-icons, [aria-hidden="true"], .cdk-visually-hidden, .sr-only, [hidden], svg'
+        : 'button, [role="button"], mat-icon, gem-icon, .mat-icon, .google-symbols, .material-icons, [aria-hidden="true"], .cdk-visually-hidden, .sr-only, [hidden], svg';
+      for (const junk of clone.querySelectorAll(junkSelector)) {
+        junk.remove();
+      }
+    }
+    const raw = extractDetachedBlockText(clone);
+    if (!raw) return [];
+    return raw
+      .split(/\r?\n/)
+      .map(line => line.replace(/\s+/g, " ").trim())
+      .filter(line => line && !excludedLabels.has(line) && !DETAILS_TOGGLE_PATTERN.test(line));
+  }
+  function parseMcpToolCardMetadata(headerLines) {
+    const joined = headerLines.slice(0, 6).join("\n");
+    const zhUse = /(?:使用|调用|运行)\s*[“"「『']([^”"」』'\n]{1,120})[”"」』']\s*(?:来执行操作|执行操作|工具)/u.exec(joined);
+    const enUse = /(?:Let\s+Gemini\s+use|Allow\s+Gemini\s+to\s+use|Run\s+tool)\s+[“"']([^”"'\n]{1,120})[”"']/iu.exec(joined);
+    const toolLineMatch = /(?:^|\n)(?:Tool|工具)\s*[：:]\s*([^\n]{1,120})/iu.exec(joined);
+    const knownMcps = [
+      ...Array.from(discoveredMcps),
+      ...((barState && barState.context && Array.isArray(barState.context.availableMcps)) ? barState.context.availableMcps : []),
+    ];
+    const hasKnownMcpHeader = headerLines.slice(0, 4).some(line => {
+      const stripped = line.replace(/^#{1,6}\s+/, "").trim();
+      const norm = normalizeMcpName(stripped);
+      if (!norm) return false;
+      if (/^orbis\b/i.test(stripped) || /\bmcp\b/i.test(stripped)) return true;
+      return knownMcps.some(m => normalizeMcpName(m) === norm);
+    });
+    const toolName = (zhUse && zhUse[1] ? zhUse[1].trim() : "")
+      || (enUse && enUse[1] ? enUse[1].trim() : "")
+      || (hasKnownMcpHeader && toolLineMatch && toolLineMatch[1] ? toolLineMatch[1].trim() : "");
+    const isMcpCard = Boolean(
+      toolName ||
+      hasKnownMcpHeader ||
+      MCP_CONFIRMATION_CARD_TEXT_RE.test(joined) ||
+      STANDALONE_MCP_CONFIRMATION_CARD_RE.test(joined) ||
+      /(?:使用.+来执行操作|Let\s+Gemini\s+use|Allow\s+Gemini\s+to\s+use|Allow\s+in\s+this\s+chat|在此对话中允许|在此聊天中允许|MCP\s*工具)/iu.test(joined)
+    );
+    return { isMcpCard, toolName };
+  }
+  function findQuestionSubmitButton(scopeEl, composerBox) {
+    if (!scopeEl || !scopeEl.querySelectorAll) return null;
+    const btns = Array.from(scopeEl.querySelectorAll('button, [role="button"]')).filter(btn =>
+      visible(btn) && !isExcludedTurnControl(btn, composerBox)
+    );
+    return btns.find(btn => QUESTION_SUBMIT_PATTERN.test(cleanButtonShortLabel(btn))) || null;
+  }
+  function findQuestionSkipButton(scopeEl, composerBox, excludeBtn) {
+    if (!scopeEl || !scopeEl.querySelectorAll) return null;
+    const btns = Array.from(scopeEl.querySelectorAll('button, [role="button"]')).filter(btn =>
+      btn !== excludeBtn && visible(btn) && !btn.disabled && btn.getAttribute("aria-disabled") !== "true" && !isExcludedTurnControl(btn, composerBox)
+    );
+    return btns.find(btn => QUESTION_SKIP_PATTERN.test(cleanButtonShortLabel(btn)) || REJECT_PATTERN.test(cleanButtonShortLabel(btn))) || null;
+  }
+  function inspectQuestionnaireInRoot(root, lastUserNode, composerBox) {
+    if (!root || !root.querySelectorAll) return null;
+    const rawOptionNodes = Array.from(root.querySelectorAll([
+      'mat-radio-button',
+      'mat-checkbox',
+      'mat-list-option[role="option"]',
+      '[role="radio"]',
+      '[role="checkbox"]',
+      'input[type="radio"]',
+      'input[type="checkbox"]',
+    ].join(", "))).filter(el => {
+      if (isExcludedTurnControl(el, composerBox)) return false;
+      if (lastUserNode && !isFollowingInDom(lastUserNode, el)) return false;
+      if (el.tagName === "INPUT") {
+        const wrapper = el.closest('mat-radio-button, mat-checkbox, [role="radio"], [role="checkbox"], label');
+        return wrapper ? visible(wrapper) : visible(el);
+      }
+      return visible(el);
+    });
+
+    const normalizedControls = [];
+    const seenControlEls = new Set();
+    for (const rawEl of rawOptionNodes) {
+      const target = (rawEl.closest && rawEl.closest('mat-radio-button, mat-checkbox, mat-list-option[role="option"], [role="radio"], [role="checkbox"]'))
+        || (rawEl.tagName === "INPUT" && rawEl.closest ? (rawEl.closest("label") || rawEl) : rawEl);
+      if (!target || seenControlEls.has(target)) continue;
+      if (target.disabled || (target.getAttribute && target.getAttribute("aria-disabled") === "true")) continue;
+      seenControlEls.add(target);
+      const isMulti = Boolean(
+        (target.matches && target.matches('mat-checkbox, [role="checkbox"], input[type="checkbox"]')) ||
+        (target.querySelector && target.querySelector('input[type="checkbox"]')) ||
+        (target.closest && target.closest('mat-selection-list[multiple], [aria-multiselectable="true"]'))
+      );
+      normalizedControls.push({ el: target, isMulti });
+    }
+
+    if (normalizedControls.length === 0) {
+      const questionContainers = Array.from(root.querySelectorAll([
+        'ask-question',
+        'question-card',
+        '[data-test-id*="question"]',
+        '[class*="question-card"]',
+        '[class*="ask-question"]',
+      ].join(", "))).filter(box =>
+        visible(box) &&
+        !isExcludedTurnControl(box, composerBox) &&
+        (!lastUserNode || isFollowingInDom(lastUserNode, box))
+      );
+      for (const qBox of questionContainers) {
+        const allBtns = Array.from(qBox.querySelectorAll('button, [role="button"]')).filter(btn =>
+          visible(btn) &&
+          !btn.disabled &&
+          btn.getAttribute("aria-disabled") !== "true" &&
+          !isExcludedTurnControl(btn, composerBox) &&
+          !DETAILS_TOGGLE_PATTERN.test(cleanButtonShortLabel(btn))
+        );
+        const submitBtn = allBtns.find(b => QUESTION_SUBMIT_PATTERN.test(cleanButtonShortLabel(b))) || null;
+        const skipBtn = allBtns.find(b => b !== submitBtn && (QUESTION_SKIP_PATTERN.test(cleanButtonShortLabel(b)) || REJECT_PATTERN.test(cleanButtonShortLabel(b)))) || null;
+        const optBtns = allBtns.filter(b => b !== submitBtn && b !== skipBtn);
+        const textInputs = Array.from(qBox.querySelectorAll('textarea:not([disabled]):not([readonly]), input[type="text"]:not([disabled]):not([readonly]), input:not([type]):not([disabled]):not([readonly])'))
+          .filter(inp => visible(inp) && !isExcludedTurnControl(inp, composerBox));
+        if (optBtns.length >= 2 && optBtns.length <= 8) {
+          const options = [];
+          const optMap = new Map();
+          let otherBtn = null;
+          for (let i = 0; i < optBtns.length; i++) {
+            const btn = optBtns[i];
+            const lbl = cleanButtonShortLabel(btn);
+            if (!lbl || lbl.length > 300) continue;
+            if (OTHER_OPTION_LABEL_PATTERN.test(lbl) && (textInputs.length > 0 || i === optBtns.length - 1)) {
+              otherBtn = btn;
+              continue;
+            }
+            const val = "opt_" + (options.length + 1);
+            options.push({ value: val, label: lbl });
+            optMap.set(val, btn);
+          }
+          const allowOther = Boolean(textInputs.length > 0 || otherBtn);
+          if (options.length >= 2 || (options.length >= 1 && allowOther)) {
+            const lines = extractCardTextLines(qBox, allBtns);
+            const qPrompt = lines[0] || "请选择一个选项";
+            const qId = "q_1";
+            const questionTargets = new Map([[qId, {
+              root: qBox,
+              multiSelect: false,
+              isButtonOptions: true,
+              options: optMap,
+              otherOptionEl: otherBtn,
+              otherInputEl: textInputs[0] || null,
+            }]]);
+            const questions = [{
+              id: qId,
+              question: qPrompt,
+              options,
+              ...(allowOther ? { allowOther: true } : {}),
+            }];
+            const fp = hashInteractionKey("questionnaire:" + JSON.stringify(questions));
+            stampInteractionCardElement(qBox, root);
+            return {
+              cardRoot: qBox,
+              submitButton: submitBtn,
+              rejectButton: skipBtn,
+              rejectLabel: skipBtn ? cleanButtonShortLabel(skipBtn) : "",
+              questionTargets,
+              interaction: {
+                fingerprint: fp,
+                subkind: "questionnaire",
+                kind: "questionnaire",
+                title: qPrompt.slice(0, 140),
+                questions,
+              },
+            };
+          }
+        }
+      }
+      return null;
+    }
+
+    const groupMap = new Map();
+    const groupOrder = [];
+    for (const item of normalizedControls) {
+      const explicitGroup = item.el.closest && item.el.closest([
+        '[role="radiogroup"]',
+        'mat-radio-group',
+        'mat-selection-list',
+        'fieldset',
+        '[data-question-id]',
+        '[class*="question-group"]',
+        '[class*="question-item"]',
+        '[class*="question-block"]',
+      ].join(", "));
+      let groupEl = explicitGroup;
+      if (!groupEl) {
+        let cur = item.el.parentElement;
+        for (let d = 0; cur && d < 4 && !isSafeCardBoundary(cur); d++, cur = cur.parentElement) {
+          const countInCur = normalizedControls.filter(c => cur.contains(c.el)).length;
+          if (countInCur >= 2) {
+            groupEl = cur;
+            break;
+          }
+        }
+        if (!groupEl) groupEl = item.el.parentElement || root;
+      }
+      if (!groupMap.has(groupEl)) {
+        groupMap.set(groupEl, []);
+        groupOrder.push(groupEl);
+      }
+      groupMap.get(groupEl).push(item);
+    }
+
+    let cardRoot = groupOrder[0];
+    for (let i = 1; i < groupOrder.length; i++) {
+      cardRoot = lowestCommonAncestorWithin(cardRoot, groupOrder[i], root) || root;
+    }
+    let climb = cardRoot;
+    for (let d = 0; climb && climb.parentElement && d < 5 && !isSafeCardBoundary(climb.parentElement); d++) {
+      const parent = climb.parentElement;
+      if (parent.querySelector && parent.querySelector(PROTECTED_TURN_CONTENT_SELECTOR)) break;
+      const hasSubmitInParent = Boolean(findQuestionSubmitButton(parent, composerBox));
+      climb = parent;
+      if (hasSubmitInParent) {
+        cardRoot = parent;
+        break;
+      }
+    }
+
+    const questions = [];
+    const questionTargets = new Map();
+    for (let qIdx = 0; qIdx < groupOrder.length && questions.length < 16; qIdx++) {
+      const groupEl = groupOrder[qIdx];
+      const items = groupMap.get(groupEl) || [];
+      if (!items.length) continue;
+      const multiSelect = items.some(it => it.isMulti);
+      const options = [];
+      const optMap = new Map();
+      let otherOptionEl = null;
+      let otherInputEl = null;
+
+      const groupInputs = Array.from((groupEl.querySelectorAll ? groupEl : cardRoot).querySelectorAll(
+        'textarea:not([disabled]):not([readonly]), input[type="text"]:not([disabled]):not([readonly]), input:not([type]):not([disabled]):not([readonly])'
+      )).filter(inp => visible(inp) && !isExcludedTurnControl(inp, composerBox));
+      if (groupInputs.length > 0) {
+        otherInputEl = groupInputs[0];
+      }
+
+      for (let oIdx = 0; oIdx < items.length && options.length < 32; oIdx++) {
+        const ctrl = items[oIdx].el;
+        const embeddedInput = (ctrl.querySelector && ctrl.querySelector('textarea, input[type="text"], input:not([type]):not([type="radio"]):not([type="checkbox"])'))
+          || (ctrl.parentElement && ctrl.parentElement !== groupEl && ctrl.parentElement.querySelector
+            ? ctrl.parentElement.querySelector('textarea, input[type="text"], input:not([type]):not([type="radio"]):not([type="checkbox"])')
+            : null);
+        const clone = ctrl.cloneNode(true);
+        if (clone.querySelectorAll) {
+          for (const junk of clone.querySelectorAll('input, textarea, mat-icon, gem-icon, .mat-icon, .google-symbols, .material-icons, [aria-hidden="true"], .cdk-visually-hidden, .sr-only, svg')) {
+            junk.remove();
+          }
+        }
+        const optLines = extractDetachedBlockText(clone).split(/\r?\n/).map(l => l.replace(/\s+/g, " ").trim()).filter(Boolean);
+        const label = optLines[0] || ((ctrl.getAttribute && ctrl.getAttribute("aria-label")) || "").trim();
+        const desc = optLines.length > 1 ? optLines.slice(1).join(" ").slice(0, 500) : "";
+        if (embeddedInput || (label && OTHER_OPTION_LABEL_PATTERN.test(label))) {
+          otherOptionEl = ctrl;
+          if (embeddedInput) otherInputEl = embeddedInput;
+          continue;
+        }
+        if (!label) continue;
+        const val = "opt_" + (options.length + 1);
+        options.push({
+          value: val,
+          label: label.slice(0, 500),
+          ...(desc ? { description: desc } : {}),
+        });
+        optMap.set(val, ctrl);
+      }
+
+      if (!otherInputEl && groupOrder.length === 1 && cardRoot && cardRoot.querySelectorAll) {
+        const cardInputs = Array.from(cardRoot.querySelectorAll(
+          'textarea:not([disabled]):not([readonly]), input[type="text"]:not([disabled]):not([readonly]), input:not([type]):not([disabled]):not([readonly])'
+        )).filter(inp => visible(inp) && !isExcludedTurnControl(inp, composerBox));
+        if (cardInputs.length > 0) otherInputEl = cardInputs[0];
+      }
+      const allowOther = Boolean(otherOptionEl || otherInputEl);
+      if (options.length === 0 && !allowOther) continue;
+
+      let questionPrompt = "";
+      const promptScope = (groupEl !== root && groupEl.parentElement && groupOrder.length > 1) ? groupEl : (cardRoot || groupEl);
+      const firstCtrl = items[0].el;
+      if (promptScope && promptScope.querySelectorAll) {
+        const headingEls = Array.from(promptScope.querySelectorAll('legend, h1, h2, h3, h4, h5, p, [class*="question-title"], [class*="question-text"], [class*="prompt"], .gds-title-m, .gds-body-l, div, span'))
+          .filter(el => {
+            if (!visible(el) || el.contains(firstCtrl) || firstCtrl.contains(el)) return false;
+            if (items.some(it => el.contains(it.el) || it.el.contains(el))) return false;
+            if (el.closest('button, [role="button"], mat-radio-button, mat-checkbox, label')) return false;
+            if (!isFollowingInDom(el, firstCtrl)) return false;
+            return true;
+          });
+        for (let hIdx = headingEls.length - 1; hIdx >= 0; hIdx--) {
+          const lines = extractCleanNodeLines(headingEls[hIdx]);
+          const candidateLine = lines.find(l => l.length >= 2 && !DETAILS_TOGGLE_PATTERN.test(l) && !QUESTION_SUBMIT_PATTERN.test(l));
+          if (candidateLine) {
+            questionPrompt = candidateLine;
+            break;
+          }
+        }
+      }
+      if (!questionPrompt && groupEl.getAttribute) {
+        questionPrompt = (groupEl.getAttribute("aria-label") || "").trim();
+      }
+      if (!questionPrompt) {
+        questionPrompt = groupOrder.length > 1 ? ("问题 " + (questions.length + 1)) : "请选择一个选项";
+      }
+
+      const qId = "q_" + (questions.length + 1);
+      questions.push({
+        id: qId,
+        question: questionPrompt.slice(0, 2000),
+        options,
+        ...(multiSelect ? { multiSelect: true } : {}),
+        ...(allowOther ? { allowOther: true } : {}),
+      });
+      questionTargets.set(qId, {
+        root: groupEl,
+        multiSelect,
+        options: optMap,
+        otherOptionEl,
+        otherInputEl,
+      });
+    }
+
+    if (questions.length === 0) return null;
+    const submitBtn = findQuestionSubmitButton(cardRoot || root, composerBox);
+    const skipBtn = findQuestionSkipButton(cardRoot || root, composerBox, submitBtn);
+    const title = questions.length === 1
+      ? questions[0].question.slice(0, 140)
+      : ("需要确认 " + questions.length + " 个问题");
+    const fp = hashInteractionKey("questionnaire:" + JSON.stringify(questions));
+    stampInteractionCardElement(cardRoot, root);
+    return {
+      cardRoot: cardRoot || root,
+      submitButton: submitBtn,
+      rejectButton: skipBtn,
+      rejectLabel: skipBtn ? cleanButtonShortLabel(skipBtn) : "",
+      questionTargets,
+      interaction: {
+        fingerprint: fp,
+        subkind: "questionnaire",
+        kind: "questionnaire",
+        title,
+        questions,
+      },
+    };
+  }
+  function inspectStandaloneInputInRoot(root, lastUserNode, composerBox) {
+    if (!root || !root.querySelectorAll) return null;
+    const inputs = Array.from(root.querySelectorAll(
+      'textarea:not([disabled]):not([readonly]), input[type="text"]:not([disabled]):not([readonly]), input:not([type]):not([disabled]):not([readonly])'
+    )).filter(inp => {
+      if (!visible(inp) || isExcludedTurnControl(inp, composerBox)) return false;
+      if (lastUserNode && !isFollowingInDom(lastUserNode, inp)) return false;
+      return true;
+    });
+    for (const inp of inputs) {
+      let card = inp.parentElement;
+      for (let d = 0; card && d < 5 && !isSafeCardBoundary(card); d++, card = card.parentElement) {
+        if (card.querySelector && card.querySelector("user-query, rich-textarea")) break;
+        const submitBtn = findQuestionSubmitButton(card, composerBox);
+        if (!submitBtn) continue;
+        const cancelBtn = findQuestionSkipButton(card, composerBox, submitBtn);
+        const lines = extractCardTextLines(card, [submitBtn, cancelBtn].filter(Boolean));
+        const placeholder = ((inp.getAttribute && (inp.getAttribute("placeholder") || inp.getAttribute("aria-label"))) || "").trim();
+        const title = lines[0] || placeholder || "请输入补充信息";
+        const description = lines.length > 1 ? lines.slice(1).join("\n").slice(0, 1500) : "";
+        const fp = hashInteractionKey("input:" + title + ":" + placeholder);
+        stampInteractionCardElement(card, root);
+        return {
+          cardRoot: card,
+          inputElement: inp,
+          submitButton: submitBtn,
+          rejectButton: cancelBtn,
+          rejectLabel: cancelBtn ? cleanButtonShortLabel(cancelBtn) : "",
+          interaction: {
+            fingerprint: fp,
+            subkind: "input",
+            kind: "input",
+            title: title.slice(0, 160),
+            ...(description ? { description } : {}),
+            ...(placeholder ? { placeholder: placeholder.slice(0, 200) } : {}),
+          },
+        };
+      }
+    }
+    return null;
+  }
+  function inspectConfirmationInRoot(root, lastUserNode, composerBox, options = {}) {
+    if (!root || !root.querySelectorAll) return null;
+    const expandDetails = options.expandDetails !== false;
+    const buttons = Array.from(root.querySelectorAll('button, [role="button"]')).filter(btn => {
       if (!visible(btn) || btn.disabled || btn.getAttribute("aria-disabled") === "true") return false;
-      if (btn.closest("model-thoughts, spark-thinking-steps, message-actions, .response-footer, .response-container-footer")) return false;
-      const aria = btn.getAttribute("aria-label") || "";
-      if (aria && FEEDBACK_BUTTON_RE.test(aria)) return false;
+      if (isExcludedTurnControl(btn, composerBox)) return false;
+      if (lastUserNode && !isFollowingInDom(lastUserNode, btn)) return false;
       return true;
     });
     if (buttons.length < 2) return null;
-    let bestAllow = null;
-    let bestPriority = 999;
+
+    let bestCandidate = null;
     for (const btn of buttons) {
-      const btnText = text(btn) || (btn.getAttribute("aria-label") || "").trim();
-      if (!btnText || btnText.length > 48) continue;
-      for (let prio = 0; prio < ALLOW_PATTERNS.length; prio++) {
-        if (ALLOW_PATTERNS[prio].test(btnText) && prio < bestPriority) {
-          let card = btn.parentElement;
-          let depth = 0;
-          let pairedReject = false;
-          while (card && card !== turnNode && depth < 6) {
-            const siblings = Array.from(card.querySelectorAll('button, [role="button"]')).filter(visible);
-            if (siblings.some(other => other !== btn && REJECT_PATTERN.test(text(other) || (other.getAttribute("aria-label") || "").trim()))) {
-              const hasQuestionInputs = card.querySelector('[role="radio"], [role="checkbox"], input[type="radio"], input[type="checkbox"], textarea, input[type="text"]');
-              if (!hasQuestionInputs) pairedReject = true;
-              break;
-            }
-            card = card.parentElement;
-            depth++;
+      const btnText = cleanButtonShortLabel(btn);
+      if (!btnText || btnText.length > 56 || DETAILS_TOGGLE_PATTERN.test(btnText)) continue;
+      let mcpPrio = -1;
+      for (let i = 0; i < ALLOW_PATTERNS.length; i++) {
+        if (ALLOW_PATTERNS[i].test(btnText)) { mcpPrio = i; break; }
+      }
+      let actionPrio = -1;
+      if (mcpPrio < 0) {
+        for (let i = 0; i < ACTION_CONFIRM_PATTERNS.length; i++) {
+          if (ACTION_CONFIRM_PATTERNS[i].test(btnText)) { actionPrio = i; break; }
+        }
+      }
+      if (mcpPrio < 0 && actionPrio < 0) continue;
+
+      let card = btn.parentElement;
+      let matchedCard = null;
+      let rejectBtn = null;
+      let rejectButtons = [];
+      let secondaryButtons = [];
+      let cardActionButtons = [];
+      for (let depth = 0; card && depth < 7; depth++) {
+        if (isSafeCardBoundary(card)) break;
+        const hasQuestionInputs = card.querySelector && card.querySelector('mat-radio-button, mat-checkbox, [role="radio"], [role="checkbox"], input[type="radio"], input[type="checkbox"]');
+        if (hasQuestionInputs) break;
+        const siblings = Array.from(card.querySelectorAll('button, [role="button"]')).filter(other =>
+          visible(other) &&
+          !other.disabled &&
+          other.getAttribute("aria-disabled") !== "true" &&
+          !isExcludedTurnControl(other, composerBox) &&
+          !DETAILS_TOGGLE_PATTERN.test(cleanButtonShortLabel(other))
+        );
+        const foundRejects = siblings.filter(other => other !== btn && REJECT_PATTERN.test(cleanButtonShortLabel(other)));
+        const foundSecondaries = actionPrio >= 0
+          ? siblings.filter(other => other !== btn && !foundRejects.includes(other) && ACTION_SECONDARY_PATTERN.test(cleanButtonShortLabel(other)))
+          : [];
+        const allowSecondaryAsReject = actionPrio >= 0 && actionPrio < 2 && siblings.length === 2;
+        const primaryReject = foundRejects[0] || (allowSecondaryAsReject ? foundSecondaries[0] : null) || null;
+        if (primaryReject && siblings.length <= 5) {
+          matchedCard = card;
+          rejectBtn = primaryReject;
+          rejectButtons = foundRejects;
+          secondaryButtons = foundSecondaries;
+          cardActionButtons = siblings;
+          let up = card.parentElement;
+          for (let extra = 0; up && extra < 3 && !isSafeCardBoundary(up); extra++, up = up.parentElement) {
+            const upQuestionInputs = up.querySelector && up.querySelector('mat-radio-button, mat-checkbox, [role="radio"], [role="checkbox"], input[type="radio"], input[type="checkbox"]');
+            if (upQuestionInputs) break;
+            const upActionBtns = Array.from(up.querySelectorAll('button, [role="button"]')).filter(other =>
+              visible(other) &&
+              !other.disabled &&
+              other.getAttribute("aria-disabled") !== "true" &&
+              !isExcludedTurnControl(other, composerBox) &&
+              !DETAILS_TOGGLE_PATTERN.test(cleanButtonShortLabel(other))
+            );
+            if (upActionBtns.length > cardActionButtons.length) break;
+            matchedCard = up;
           }
-          if (pairedReject) {
-            bestAllow = btn;
-            bestPriority = prio;
+          break;
+        }
+        card = card.parentElement;
+      }
+
+      if (!matchedCard || !rejectBtn) continue;
+      if (mcpPrio < 0 && actionPrio === 2) {
+        const inExplicitConfirmCard = Boolean(
+          (matchedCard.matches && matchedCard.matches(EXPLICIT_CONFIRM_CARD_SELECTOR)) ||
+          (matchedCard.closest && matchedCard.closest(EXPLICIT_CONFIRM_CARD_SELECTOR))
+        );
+        const cardRawLen = ((matchedCard.textContent || "").trim()).length;
+        if (!inExplicitConfirmCard && (rejectButtons.length === 0 || cardActionButtons.length > 4 || cardRawLen > 1600)) {
+          continue;
+        }
+      }
+      const rank = mcpPrio >= 0 ? mcpPrio : (10 + actionPrio);
+      if (!bestCandidate || rank < bestCandidate.rank) {
+        bestCandidate = {
+          rank,
+          isMcpAllow: mcpPrio >= 0,
+          confirmBtn: btn,
+          confirmLabel: btnText,
+          rejectBtn,
+          rejectLabel: cleanButtonShortLabel(rejectBtn),
+          rejectButtons,
+          secondaryButtons,
+          cardRoot: matchedCard,
+          actionButtons: cardActionButtons,
+        };
+      }
+    }
+
+    if (!bestCandidate) return null;
+    const { cardRoot, confirmBtn, confirmLabel, rejectBtn, rejectLabel, rejectButtons, secondaryButtons, actionButtons } = bestCandidate;
+    stampInteractionCardElement(cardRoot, root);
+
+    const headerLinesBeforeExpand = extractCardTextLines(cardRoot, actionButtons, { headerOnly: true });
+    if (expandDetails && cardRoot.querySelectorAll) {
+      const toggleBtn = Array.from(cardRoot.querySelectorAll('button, [role="button"]')).find(b => {
+        if (!visible(b) || autoExpandedDetails.has(b)) return false;
+        const lbl = cleanButtonShortLabel(b);
+        if (!/^(?:显示详情|查看详情|展开详情|Show\s+details|View\s+details|Details)$/iu.test(lbl)) return false;
+        return b.getAttribute("aria-expanded") !== "true";
+      });
+      if (toggleBtn) {
+        autoExpandedDetails.add(toggleBtn);
+        try { realisticClick(toggleBtn); } catch (_) {}
+      }
+    }
+
+    let fullLines = extractCardTextLines(cardRoot, actionButtons);
+    let headerLines = headerLinesBeforeExpand.length > 0 ? headerLinesBeforeExpand : fullLines;
+    let mcpMeta = parseMcpToolCardMetadata(headerLines);
+    if (bestCandidate.isMcpAllow && !mcpMeta.isMcpCard) {
+      const explicitMcpContainer = Boolean(
+        (cardRoot.matches && cardRoot.matches('tool-confirmation, [class*="mcp" i]')) ||
+        (cardRoot.closest && cardRoot.closest('tool-confirmation, [class*="mcp" i]'))
+      );
+      const rootAllLines = extractCardTextLines(root, actionButtons);
+      const rootJoined = rootAllLines.join("\n");
+      const rootMeta = parseMcpToolCardMetadata(rootAllLines);
+      if (rootMeta.isMcpCard || MCP_CONFIRMATION_CARD_TEXT_RE.test(rootJoined) || STANDALONE_MCP_CONFIRMATION_CARD_RE.test(rootJoined) || explicitMcpContainer) {
+        const fallbackToolMatch = /(?:^|\n)(?:Tool|工具)\s*[：:]\s*([^\n]{1,120})/iu.exec(rootJoined);
+        mcpMeta = {
+          isMcpCard: true,
+          toolName: rootMeta.toolName || (fallbackToolMatch && fallbackToolMatch[1] ? fallbackToolMatch[1].trim() : ""),
+        };
+        if (headerLines.length === 0 && rootAllLines.length > 0) {
+          const startIdx = rootAllLines.findIndex(line => {
+            const stripped = line.replace(/^#{1,6}\s+/, "").trim();
+            return /^orbis\b/i.test(stripped) || /\bmcp\b/i.test(stripped) ||
+              /(?:Let\s+Gemini\s+use|Allow\s+Gemini\s+to\s+use|(?:允许|让)\s*Gemini\s*使用|使用.+来执行操作|^(?:Tool|工具)\s*[：:])/iu.test(stripped);
+          });
+          const cardSlice = (startIdx >= 0 ? rootAllLines.slice(startIdx) : rootAllLines.slice(-6))
+            .map(l => l.replace(/^#{1,6}\s+/, "").trim())
+            .filter(Boolean);
+          if (cardSlice.length > 0) {
+            fullLines = cardSlice;
+            headerLines = cardSlice.filter(l => !/^-\s+/.test(l) && !/^(?:Tool|工具)\s*[：:]/iu.test(l));
+            if (headerLines.length === 0) headerLines = cardSlice.slice(0, 2);
           }
         }
       }
     }
-    if (!bestAllow) return null;
-    return { allowButton: bestAllow, label: text(bestAllow) || bestAllow.getAttribute("aria-label") || "Allow" };
+    const subkind = (bestCandidate.isMcpAllow && mcpMeta.isMcpCard)
+      ? "mcp_tool"
+      : "action_confirm";
+    const toolName = subkind === "mcp_tool" ? (mcpMeta.toolName || "") : "";
+    let title = "";
+    let detailLines = fullLines;
+    if (subkind === "mcp_tool") {
+      const actionLineIdx = headerLines.findIndex(l => /(?:使用.+来执行操作|Let\s+Gemini\s+use|Allow\s+Gemini\s+to\s+use|(?:允许|让)\s*Gemini\s*使用)/iu.test(l));
+      if (actionLineIdx >= 0) {
+        const prefix = actionLineIdx > 0 ? (headerLines[0] + " · ") : "";
+        title = prefix + headerLines[actionLineIdx];
+        const usedSet = new Set([headerLines[0], headerLines[actionLineIdx]]);
+        detailLines = fullLines.filter(l => !usedSet.has(l));
+      } else if (headerLines.length >= 2) {
+        title = headerLines[0] + " · " + headerLines[1];
+        const usedSet = new Set([headerLines[0], headerLines[1]]);
+        detailLines = fullLines.filter(l => !usedSet.has(l));
+      } else {
+        title = headerLines[0] || (toolName ? ("允许使用 " + toolName) : "允许执行 MCP 工具");
+        detailLines = headerLines[0] ? fullLines.filter(l => l !== headerLines[0]) : fullLines;
+      }
+    } else {
+      const head0 = headerLines[0] || fullLines[0] || "";
+      title = head0 || ("确认操作（" + confirmLabel + "）");
+      detailLines = head0 ? fullLines.filter((l, idx) => !(idx === 0 && l === head0)) : fullLines;
+    }
+    const argumentSummary = detailLines.join("\n").slice(0, 3500);
+    const rejectSet = new Set(rejectButtons.length > 0 ? rejectButtons : [rejectBtn]);
+    const secondarySet = new Set(secondaryButtons.filter(b => !rejectSet.has(b)));
+    const allowScopeButtons = actionButtons.filter(b => !rejectSet.has(b) && !secondarySet.has(b));
+
+    if (actionButtons.length >= 3 && (allowScopeButtons.length >= 2 || (allowScopeButtons.length >= 1 && secondarySet.size >= 1))) {
+      const selectOptions = [];
+      const optionTargets = new Map();
+      const ordered = [...allowScopeButtons].sort((a, b) => {
+        const la = cleanButtonShortLabel(a);
+        const lb = cleanButtonShortLabel(b);
+        const pa = ALLOW_PATTERNS.findIndex(re => re.test(la));
+        const pb = ALLOW_PATTERNS.findIndex(re => re.test(lb));
+        return (pa < 0 ? 99 : pa) - (pb < 0 ? 99 : pb);
+      });
+      for (let i = 0; i < ordered.length; i++) {
+        const b = ordered[i];
+        const lbl = cleanButtonShortLabel(b);
+        if (!lbl) continue;
+        const val = i === 0 ? "allow" : ("allow_" + (i + 1));
+        selectOptions.push({ value: val, label: lbl });
+        optionTargets.set(val, { element: b, isAllow: true, label: lbl });
+      }
+      let secIdx = 0;
+      for (const secBtn of secondarySet) {
+        const lbl = cleanButtonShortLabel(secBtn);
+        if (!lbl) continue;
+        secIdx += 1;
+        const val = "secondary_" + secIdx;
+        selectOptions.push({ value: val, label: lbl });
+        optionTargets.set(val, { element: secBtn, isAllow: false, isSecondary: true, label: lbl });
+      }
+      let rejIdx = 0;
+      for (const rBtn of rejectSet) {
+        const lbl = cleanButtonShortLabel(rBtn);
+        if (!lbl) continue;
+        const val = rejIdx === 0 ? "reject" : ("reject_" + (rejIdx + 1));
+        rejIdx += 1;
+        selectOptions.push({ value: val, label: lbl });
+        optionTargets.set(val, { element: rBtn, isAllow: false, label: lbl });
+      }
+      const fp = hashInteractionKey(subkind + ":select:" + title + ":" + toolName + ":" + selectOptions.map(o => o.label).join("|"));
+      return {
+        cardRoot,
+        allowButton: ordered[0] || confirmBtn,
+        confirmButton: ordered[0] || confirmBtn,
+        rejectButton: rejectBtn,
+        label: cleanButtonShortLabel(ordered[0] || confirmBtn) || confirmLabel,
+        rejectLabel,
+        optionTargets,
+        interaction: {
+          fingerprint: fp,
+          subkind,
+          kind: "select",
+          title: title.slice(0, 240),
+          ...(toolName ? { toolName } : {}),
+          ...(argumentSummary ? { argumentSummary, description: argumentSummary.slice(0, 1200) } : {}),
+          options: selectOptions,
+        },
+      };
+    }
+
+    const fp = hashInteractionKey(subkind + ":confirm:" + title + ":" + toolName + ":" + confirmLabel + ":" + rejectLabel);
+    return {
+      cardRoot,
+      allowButton: confirmBtn,
+      confirmButton: confirmBtn,
+      rejectButton: rejectBtn,
+      label: confirmLabel,
+      rejectLabel,
+      interaction: {
+        fingerprint: fp,
+        subkind,
+        kind: "confirm",
+        title: title.slice(0, 240),
+        confirmLabel,
+        cancelLabel: rejectLabel,
+        ...(toolName ? { toolName } : {}),
+        ...(argumentSummary ? { argumentSummary, description: argumentSummary.slice(0, 1200) } : {}),
+      },
+    };
+  }
+  function inspectTurnInteractiveRequest(turnNode, lastUserNode = null, options = {}) {
+    const roots = resolveTurnInspectionRoots(turnNode, lastUserNode);
+    if (roots.length === 0) return null;
+    const composer = findComposer();
+    const composerBox = composer ? composerContainer(composer) : null;
+    for (const root of roots) {
+      const confirmDetected = inspectConfirmationInRoot(root, lastUserNode, composerBox, options);
+      if (confirmDetected && !isRecentlyResolvedFingerprint(confirmDetected.interaction.fingerprint)) {
+        return confirmDetected;
+      }
+      const questionnaireDetected = inspectQuestionnaireInRoot(root, lastUserNode, composerBox);
+      if (questionnaireDetected && !isRecentlyResolvedFingerprint(questionnaireDetected.interaction.fingerprint)) {
+        return questionnaireDetected;
+      }
+      const inputDetected = inspectStandaloneInputInRoot(root, lastUserNode, composerBox);
+      if (inputDetected && !isRecentlyResolvedFingerprint(inputDetected.interaction.fingerprint)) {
+        return inputDetected;
+      }
+    }
+    return null;
+  }
+  function inspectTurnConfirmationCard(turnNode, lastUserNode = null) {
+    const detected = inspectTurnInteractiveRequest(turnNode, lastUserNode, { expandDetails: false });
+    if (!detected || (detected.interaction.subkind !== "mcp_tool" && detected.interaction.subkind !== "action_confirm")) {
+      return null;
+    }
+    return detected;
+  }
+  async function applyInteractionActionInDom(action) {
+    if (!action || !action.response) return { ok: false, error: "invalid_action" };
+    const snap = snapshotConversation();
+    const lastUserNode = snap.userNodes.at(-1) || null;
+    const trailingResp = findTrailingResponseAfterUser(lastUserNode, snap);
+    const detected = inspectTurnInteractiveRequest(trailingResp, lastUserNode, { expandDetails: false });
+    if (!detected) {
+      return { ok: true, applied: false, alreadyResolved: true };
+    }
+    if (action.fingerprint && detected.interaction.fingerprint !== action.fingerprint) {
+      return { ok: false, applied: false, error: "interaction_changed" };
+    }
+    const resp = action.response;
+    const fp = detected.interaction.fingerprint;
+    const composer = findComposer();
+    const composerBox = composer ? composerContainer(composer) : null;
+
+    if (resp.kind === "cancel") {
+      const canClickReject = Boolean(
+        detected.rejectButton &&
+        (detected.interaction.subkind === "mcp_tool" ||
+         REJECT_PATTERN.test(detected.rejectLabel || "") ||
+         QUESTION_SKIP_PATTERN.test(detected.rejectLabel || ""))
+      );
+      markResolvedInteractionFingerprint(fp, 2800);
+      postInteractionGraceUntil = Math.max(postInteractionGraceUntil, Date.now() + 2400);
+      if (canClickReject) {
+        realisticClick(detected.rejectButton);
+        await sleep(140);
+        return { ok: true, applied: true };
+      }
+      return { ok: true, applied: false };
+    }
+
+    if (resp.kind === "confirm") {
+      const targetBtn = resp.value ? detected.confirmButton : detected.rejectButton;
+      if (!targetBtn) return { ok: false, applied: false, error: "button_not_found" };
+      if (targetBtn.disabled || targetBtn.getAttribute("aria-disabled") === "true") {
+        return { ok: false, applied: false, error: "button_disabled" };
+      }
+      if (resp.value && detected.interaction.subkind === "mcp_tool") {
+        pendingApprovedMcpHint = {
+          ...(detected.interaction.toolName ? { toolName: detected.interaction.toolName } : {}),
+          ...(detected.interaction.argumentSummary ? { argumentSummary: detected.interaction.argumentSummary } : {}),
+        };
+      }
+      markResolvedInteractionFingerprint(fp, 3200);
+      postInteractionGraceUntil = Math.max(postInteractionGraceUntil, Date.now() + (resp.value ? 6000 : 2400));
+      realisticClick(targetBtn);
+      await sleep(160);
+      return { ok: true, applied: true };
+    }
+
+    if (resp.kind === "select") {
+      const optTarget = detected.optionTargets && detected.optionTargets.get(resp.value);
+      if (!optTarget || !optTarget.element) return { ok: false, applied: false, error: "option_not_found" };
+      if (optTarget.element.disabled || optTarget.element.getAttribute("aria-disabled") === "true") {
+        return { ok: false, applied: false, error: "option_disabled" };
+      }
+      if (optTarget.isAllow && detected.interaction.subkind === "mcp_tool") {
+        pendingApprovedMcpHint = {
+          ...(detected.interaction.toolName ? { toolName: detected.interaction.toolName } : {}),
+          ...(detected.interaction.argumentSummary ? { argumentSummary: detected.interaction.argumentSummary } : {}),
+        };
+      }
+      markResolvedInteractionFingerprint(fp, 3200);
+      postInteractionGraceUntil = Math.max(postInteractionGraceUntil, Date.now() + (optTarget.isAllow !== false || optTarget.isSecondary ? 6000 : 2400));
+      realisticClick(optTarget.element);
+      await sleep(140);
+      if (detected.submitButton && !detected.submitButton.disabled && detected.submitButton.getAttribute("aria-disabled") !== "true") {
+        realisticClick(detected.submitButton);
+        await sleep(120);
+      }
+      return { ok: true, applied: true };
+    }
+
+    if (resp.kind === "multi-select") {
+      const values = Array.isArray(resp.values) ? resp.values : [];
+      if (!detected.optionTargets) return { ok: false, applied: false, error: "options_unavailable" };
+      for (const val of values) {
+        const optTarget = detected.optionTargets.get(val);
+        if (optTarget && optTarget.element && !isControlChecked(optTarget.element)) {
+          realisticClick(optTarget.element);
+          await sleep(70);
+        }
+      }
+      let submitBtn = detected.submitButton || findQuestionSubmitButton(detected.cardRoot, composerBox);
+      if (submitBtn) {
+        const waitStart = Date.now();
+        while ((submitBtn.disabled || submitBtn.getAttribute("aria-disabled") === "true") && Date.now() - waitStart < 550) {
+          await sleep(60);
+          submitBtn = findQuestionSubmitButton(detected.cardRoot, composerBox) || submitBtn;
+        }
+      }
+      if (!submitBtn) return { ok: false, applied: false, error: "submit_button_not_found" };
+      if (submitBtn.disabled || submitBtn.getAttribute("aria-disabled") === "true") {
+        return { ok: false, applied: false, error: "submit_button_disabled" };
+      }
+      markResolvedInteractionFingerprint(fp, 3200);
+      postInteractionGraceUntil = Math.max(postInteractionGraceUntil, Date.now() + 6000);
+      realisticClick(submitBtn);
+      await sleep(140);
+      return { ok: true, applied: true };
+    }
+
+    if (resp.kind === "input") {
+      const inputEl = detected.inputElement;
+      if (!inputEl) return { ok: false, applied: false, error: "input_not_found" };
+      inputEl.focus();
+      if (isTextInputControl(inputEl)) {
+        setNativeInputValue(inputEl, String(resp.value || ""));
+      } else {
+        await insertTextSingleShot(inputEl, String(resp.value || ""));
+      }
+      await sleep(120);
+      let submitBtn = detected.submitButton || findQuestionSubmitButton(detected.cardRoot, composerBox);
+      if (submitBtn) {
+        const waitStart = Date.now();
+        while ((submitBtn.disabled || submitBtn.getAttribute("aria-disabled") === "true") && Date.now() - waitStart < 550) {
+          await sleep(60);
+          submitBtn = findQuestionSubmitButton(detected.cardRoot, composerBox) || submitBtn;
+        }
+        if (submitBtn.disabled || submitBtn.getAttribute("aria-disabled") === "true") {
+          return { ok: false, applied: false, error: "submit_button_disabled" };
+        }
+        markResolvedInteractionFingerprint(fp, 3200);
+        postInteractionGraceUntil = Math.max(postInteractionGraceUntil, Date.now() + 6000);
+        realisticClick(submitBtn);
+      } else {
+        markResolvedInteractionFingerprint(fp, 3200);
+        postInteractionGraceUntil = Math.max(postInteractionGraceUntil, Date.now() + 6000);
+        inputEl.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+      }
+      await sleep(140);
+      return { ok: true, applied: true };
+    }
+
+    if (resp.kind === "questionnaire") {
+      const answers = Array.isArray(resp.answers) ? resp.answers : [];
+      if (!detected.questionTargets) return { ok: false, applied: false, error: "questions_unavailable" };
+      let lastTouchedInput = null;
+      let clickedSelfSubmittingButton = false;
+      for (const ans of answers) {
+        if (!ans || typeof ans.id !== "string") continue;
+        const qTarget = detected.questionTargets.get(ans.id);
+        if (!qTarget) continue;
+        const values = Array.isArray(ans.values) ? ans.values : [];
+        const otherText = typeof ans.other === "string" ? ans.other.trim() : "";
+
+        if (qTarget.multiSelect) {
+          const desired = new Set(values);
+          for (const [optVal, optEl] of qTarget.options.entries()) {
+            const checked = isControlChecked(optEl);
+            if (desired.has(optVal) !== checked) {
+              realisticClick(optEl);
+              await sleep(65);
+            }
+          }
+        } else if (values.length > 0 && !otherText) {
+          const optEl = qTarget.options.get(values[0]);
+          if (optEl && !isControlChecked(optEl)) {
+            realisticClick(optEl);
+            if (qTarget.isButtonOptions && !detected.submitButton) {
+              clickedSelfSubmittingButton = true;
+            }
+            await sleep(75);
+          }
+        }
+
+        if (otherText) {
+          if (qTarget.otherOptionEl && (!isControlChecked(qTarget.otherOptionEl) || !qTarget.multiSelect)) {
+            realisticClick(qTarget.otherOptionEl);
+            await sleep(95);
+          }
+          let targetInput = qTarget.otherInputEl;
+          if (!targetInput || !visible(targetInput)) {
+            const searchScope = qTarget.root || detected.cardRoot;
+            if (searchScope && searchScope.querySelectorAll) {
+              const newlyVisible = Array.from(searchScope.querySelectorAll(
+                'textarea:not([disabled]):not([readonly]), input[type="text"]:not([disabled]):not([readonly]), input:not([type]):not([disabled]):not([readonly])'
+              )).find(inp => visible(inp) && !isExcludedTurnControl(inp, composerBox));
+              if (newlyVisible) targetInput = newlyVisible;
+            }
+          }
+          if (targetInput) {
+            targetInput.focus();
+            if (isTextInputControl(targetInput)) {
+              setNativeInputValue(targetInput, otherText);
+            } else {
+              await insertTextSingleShot(targetInput, otherText);
+            }
+            lastTouchedInput = targetInput;
+            await sleep(90);
+          }
+        }
+      }
+
+      let submitBtn = detected.submitButton || findQuestionSubmitButton(detected.cardRoot, composerBox);
+      if (submitBtn) {
+        const waitStart = Date.now();
+        while ((submitBtn.disabled || submitBtn.getAttribute("aria-disabled") === "true") && Date.now() - waitStart < 550) {
+          await sleep(60);
+          submitBtn = findQuestionSubmitButton(detected.cardRoot, composerBox) || submitBtn;
+        }
+        if (submitBtn.disabled || submitBtn.getAttribute("aria-disabled") === "true") {
+          return { ok: false, applied: false, error: "submit_button_disabled" };
+        }
+        markResolvedInteractionFingerprint(fp, 3200);
+        postInteractionGraceUntil = Math.max(postInteractionGraceUntil, Date.now() + 6000);
+        realisticClick(submitBtn);
+        await sleep(160);
+        return { ok: true, applied: true };
+      }
+      if (lastTouchedInput) {
+        markResolvedInteractionFingerprint(fp, 3200);
+        postInteractionGraceUntil = Math.max(postInteractionGraceUntil, Date.now() + 6000);
+        lastTouchedInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+        await sleep(140);
+        return { ok: true, applied: true };
+      }
+      if (clickedSelfSubmittingButton) {
+        markResolvedInteractionFingerprint(fp, 3200);
+        postInteractionGraceUntil = Math.max(postInteractionGraceUntil, Date.now() + 6000);
+        return { ok: true, applied: true };
+      }
+      return { ok: false, applied: false, error: "submit_button_not_found" };
+    }
+
+    return { ok: false, applied: false, error: "unsupported_response_kind" };
   }
   function blocked() {
     if (location.hostname === "accounts.google.com" || /\/signin/i.test(location.pathname)) return { reason: "session_expired", message: "Google session expired" };
@@ -2607,6 +3764,9 @@ const CONTENT_JS = String.raw`
     if (isAgentRoute()) return "task";
     const seg = findNativeChatTaskButtons();
     if (seg) return seg.activeMode === "task" ? "task" : "chat";
+    if (barState && barState.context && barState.context.boundSessionId && (barState.context.mode === "task" || barState.context.mode === "chat")) {
+      return barState.context.mode;
+    }
     return "chat";
   }
   async function tryDismissOnboardingGate() {
@@ -3388,6 +4548,31 @@ const CONTENT_JS = String.raw`
           }
         }
 
+        const generatingNow = isGenerating();
+        if (generatingNow && postInteractionGraceUntil > 0) {
+          postInteractionGraceUntil = 0;
+        }
+
+        let detectedReq = null;
+        if (userConfirmed && (hasNewResponseNode || hasNewUserNode)) {
+          const autoMcpCandidate = liveMode === "task"
+            ? inspectTurnInteractiveRequest(hasNewResponseNode ? candidate : null, hasNewUserNode ? currentLastUser : null, { expandDetails: false })
+            : null;
+          if (autoMcpCandidate && autoMcpCandidate.interaction.subkind === "mcp_tool" && autoMcpCandidate.confirmButton) {
+            const attempts = autoClickCountByButton.get(autoMcpCandidate.confirmButton) || 0;
+            if (attempts < 2) {
+              detectedReq = autoMcpCandidate;
+            }
+          }
+          if (!detectedReq) {
+            detectedReq = inspectTurnInteractiveRequest(
+              hasNewResponseNode ? candidate : null,
+              hasNewUserNode ? currentLastUser : null,
+              { expandDetails: true }
+            );
+          }
+        }
+
         const sameExisting = candidate && candidate === beforeLast;
         const raw = candidate ? markdown(candidate) : "";
         responseText = candidate
@@ -3400,27 +4585,40 @@ const CONTENT_JS = String.raw`
           ? nodes.filter(n => !beforeResponseSet.has(n)).flatMap(mediaUrls).filter(item => !beforeMedia.has(item.url))
           : [];
 
-        const generatingNow = isGenerating();
         let currentStage = generatingNow ? "generating" : "settling";
-        if (hasNewResponseNode && candidate) {
-          const confirmation = inspectTurnConfirmationCard(candidate);
-          if (confirmation) {
-            lastConfirmationAt = Date.now();
-            confirmationSnapshotText = responseText;
-            if (liveMode === "task") {
-              const lastClicked = clickedApprovalAt.get(confirmation.allowButton) || 0;
-              if (Date.now() - lastClicked > 1500) {
-                clickedApprovalAt.set(confirmation.allowButton, Date.now());
-                realisticClick(confirmation.allowButton);
-                await sleep(180);
-              }
-              currentStage = "approving_mcp";
-              stable = 0;
-            } else {
-              currentStage = "awaiting_mcp_confirmation";
-              stable = 0;
-              stoppedStable = 0;
+        let progressInteraction = null;
+        let approvedMcpPayload = pendingApprovedMcpHint;
+        pendingApprovedMcpHint = null;
+
+        if (detectedReq) {
+          lastConfirmationAt = Date.now();
+          confirmationSnapshotText = responseText;
+          const canAutoApproveMcp = Boolean(
+            liveMode === "task" &&
+            detectedReq.interaction.subkind === "mcp_tool" &&
+            detectedReq.confirmButton &&
+            (autoClickCountByButton.get(detectedReq.confirmButton) || 0) < 2
+          );
+          if (canAutoApproveMcp) {
+            const lastClicked = clickedApprovalAt.get(detectedReq.confirmButton) || 0;
+            if (Date.now() - lastClicked > 1500) {
+              clickedApprovalAt.set(detectedReq.confirmButton, Date.now());
+              autoClickCountByButton.set(detectedReq.confirmButton, (autoClickCountByButton.get(detectedReq.confirmButton) || 0) + 1);
+              approvedMcpPayload = {
+                ...(detectedReq.interaction.toolName ? { toolName: detectedReq.interaction.toolName } : {}),
+                ...(detectedReq.interaction.argumentSummary ? { argumentSummary: detectedReq.interaction.argumentSummary } : {}),
+              };
+              postInteractionGraceUntil = Math.max(postInteractionGraceUntil, Date.now() + 4500);
+              realisticClick(detectedReq.confirmButton);
+              await sleep(180);
             }
+            currentStage = "approving_mcp";
+            stable = 0;
+          } else {
+            currentStage = "waiting_interaction";
+            progressInteraction = detectedReq.interaction;
+            stable = 0;
+            stoppedStable = 0;
           }
         }
 
@@ -3431,6 +4629,8 @@ const CONTENT_JS = String.raw`
           chatUrl: currentChatUrl(),
           thinkingText,
           responseText,
+          interaction: progressInteraction,
+          ...(approvedMcpPayload ? { approvedMcp: approvedMcpPayload } : {}),
         });
         if (progress && progress.cancelRequested) {
           cancelTaskId = task.id;
@@ -3441,8 +4641,28 @@ const CONTENT_JS = String.raw`
           liveMode = progress.mode;
         }
         const hostMcpBusy = Boolean(progress && progress.mcpBusy);
+        if (progress && progress.interactionAction) {
+          const applied = await applyInteractionActionInDom(progress.interactionAction);
+          await chrome.runtime.sendMessage({
+            type: "INTERACTION_ACK",
+            ack: {
+              actionId: progress.interactionAction.actionId,
+              ok: Boolean(applied && applied.ok),
+              ...(applied && applied.applied ? { applied: true } : {}),
+              ...(applied && applied.alreadyResolved ? { alreadyResolved: true } : {}),
+              ...(applied && applied.error ? { error: applied.error } : {}),
+            },
+          }).catch(() => {});
+          lastConfirmationAt = Date.now();
+          confirmationSnapshotText = responseText;
+          lastActiveAt = Date.now();
+          stable = 0;
+          await sleep(180);
+          continue;
+        }
+        const isWaitingStage = currentStage === "waiting_interaction" || currentStage === "awaiting_mcp_confirmation";
         const standaloneConfirmationNow = Boolean(responseText && STANDALONE_MCP_CONFIRMATION_CARD_RE.test(responseText.trim()));
-        if (hasNewResponseNode && candidate && !generatingNow && currentStage !== "awaiting_mcp_confirmation" && isStoppedResponse(candidate)) {
+        if (hasNewResponseNode && candidate && !isGenerating() && !isWaitingStage && isStoppedResponse(candidate)) {
           stoppedStable++;
           if (stoppedStable >= 2) {
             if (responseText && !standaloneConfirmationNow) { settled = true; break; }
@@ -3452,22 +4672,23 @@ const CONTENT_JS = String.raw`
         } else {
           stoppedStable = 0;
         }
-        const signature = responseText + "\u0000" + thinkingText + "\u0000" + latestMedia.map(item => item.url).join("\u0000");
+        const signature = responseText + SIG_SEP + thinkingText + SIG_SEP + latestMedia.map(item => item.url).join(SIG_SEP);
         if (
           signature !== previous ||
           currentStage === "approving_mcp" ||
-          currentStage === "awaiting_mcp_confirmation" ||
+          isWaitingStage ||
           hostMcpBusy
         ) {
           lastActiveAt = Date.now();
         }
-        const inPostApprovalGrace = lastConfirmationAt > 0 &&
-          (Date.now() - lastConfirmationAt < 4000) &&
-          responseText === confirmationSnapshotText;
+        const inPostApprovalGrace = (
+          (lastConfirmationAt > 0 && (Date.now() - lastConfirmationAt < 4000)) ||
+          Date.now() < postInteractionGraceUntil
+        ) && responseText === confirmationSnapshotText;
         if (
           lastConfirmationAt > 0 &&
           currentStage !== "approving_mcp" &&
-          currentStage !== "awaiting_mcp_confirmation" &&
+          !isWaitingStage &&
           !hostMcpBusy &&
           !inPostApprovalGrace &&
           !generatingNow &&
@@ -3485,10 +4706,10 @@ const CONTENT_JS = String.raw`
         const requiredStableTicks = (hasMcpHandles || lastConfirmationAt > 0 || hostMcpBusy) ? 7 : 3;
         if (
           currentStage !== "approving_mcp" &&
-          currentStage !== "awaiting_mcp_confirmation" &&
+          !isWaitingStage &&
           !hostMcpBusy &&
           !inPostApprovalGrace &&
-          !generatingNow &&
+          !isGenerating() &&
           userConfirmed &&
           hasNewResponseNode &&
           ((responseText && !standaloneConfirmationNow) || latestMedia.length)
@@ -3648,6 +4869,7 @@ const CONTENT_JS = String.raw`
       turnUserText: "",
       lastProgressAt: 0,
       lastProgressSig: "",
+      lastInteractionFp: "",
       settleSig: "",
       settleCount: 0,
       settleStartedAt: 0,
@@ -3759,7 +4981,7 @@ const CONTENT_JS = String.raw`
       if (
         prev &&
         SYNTHETIC_APPROVAL_USER_RE.test(cur.domUText) &&
-        (inspectTurnConfirmationCard(prev.rNode) || MCP_CONFIRMATION_CARD_TEXT_RE.test(prev.rText))
+        (inspectTurnInteractiveRequest(prev.rNode, prev.uNode, { expandDetails: false }) || MCP_CONFIRMATION_CARD_TEXT_RE.test(prev.rText))
       ) {
         pairs[pairs.length - 1] = {
           uNode: cur.uNode,
@@ -3775,7 +4997,7 @@ const CONTENT_JS = String.raw`
     }
     if (!pairs.length) return;
     const tail = pairs[pairs.length - 1];
-    if (inspectTurnConfirmationCard(tail.rNode) || STANDALONE_MCP_CONFIRMATION_CARD_RE.test(tail.rText)) return;
+    if (inspectTurnInteractiveRequest(tail.rNode, tail.uNode, { expandDetails: false }) || STANDALONE_MCP_CONFIRMATION_CARD_RE.test(tail.rText)) return;
     if (!isConversationNearBottom(tail.rNode)) return;
     reconciledTailByUrl.add(chatUrl);
     if (tail.rText === ctx.lastAssistantText || (ctx.lastUserText === tail.uText && ctx.lastAssistantText === tail.rText)) {
@@ -3834,7 +5056,7 @@ const CONTENT_JS = String.raw`
         }
       }
       const prevRText = prevRNode ? markdown(prevRNode) : "";
-      if (prevRNode && (inspectTurnConfirmationCard(prevRNode) || MCP_CONFIRMATION_CARD_TEXT_RE.test(prevRText))) {
+      if (prevRNode && (inspectTurnInteractiveRequest(prevRNode, prevUNode, { expandDetails: false }) || MCP_CONFIRMATION_CARD_TEXT_RE.test(prevRText))) {
         idx--;
       } else {
         break;
@@ -3880,12 +5102,20 @@ const CONTENT_JS = String.raw`
     }
 
     const trailingResp = findTrailingResponseAfterUser(lastUserNode, snap);
+    if (generating && postInteractionGraceUntil > 0) {
+      postInteractionGraceUntil = 0;
+    }
+    const nearBottomNow = isConversationNearBottom(trailingResp || lastUserNode);
+    const preDetectedInteraction = (lastUserNode && nearBottomNow)
+      ? inspectTurnInteractiveRequest(trailingResp, lastUserNode, { expandDetails: false })
+      : null;
+
     let st = passiveStateByUrl.get(chatUrl);
     if (!st) {
       const matchesPending = Boolean(
         pendingWebSend && (pendingWebSend.originChatUrl === "" || pendingWebSend.originChatUrl === chatUrl)
       );
-      if (matchesPending || generating) {
+      if (matchesPending || generating || preDetectedInteraction) {
         st = {
           baselineUserNode: null,
           baselineAssistantNode: null,
@@ -3895,6 +5125,7 @@ const CONTENT_JS = String.raw`
           turnUserText: (pendingWebSend && pendingWebSend.userText) || "",
           lastProgressAt: 0,
           lastProgressSig: "",
+          lastInteractionFp: "",
           lastRealActivityAt: Date.now(),
           settleSig: "",
           settleCount: 0,
@@ -3917,13 +5148,12 @@ const CONTENT_JS = String.raw`
     if (!st.activeTurnKey) {
       const currentUserText = lastUserNode ? userQueryText(lastUserNode) : "";
       const currentRespText = trailingResp ? markdown(trailingResp) : "";
-      const currentPairSig = (currentUserText && currentRespText) ? (currentUserText + "\u0000" + currentRespText) : "";
+      const currentPairSig = (currentUserText && currentRespText) ? (currentUserText + SIG_SEP + currentRespText) : "";
       const pendingForThisChat = Boolean(
         pendingWebSend && (pendingWebSend.originChatUrl === chatUrl || pendingWebSend.originChatUrl === "")
       );
-      const pendingConfirmation = trailingResp ? inspectTurnConfirmationCard(trailingResp) : null;
 
-      if (!generating && !pendingForThisChat && !pendingConfirmation) {
+      if (!generating && !pendingForThisChat && !preDetectedInteraction) {
         if (currentPairSig && (currentPairSig === st.baselineTailSig || currentPairSig === st.lastDeliveredSig)) {
           st.baselineUserNode = lastUserNode;
           st.baselineAssistantNode = trailingResp;
@@ -3932,10 +5162,9 @@ const CONTENT_JS = String.raw`
           }
           return;
         }
-        const nearBottom = isConversationNearBottom(trailingResp || lastUserNode);
-        if (!nearBottom) return;
+        if (!nearBottomNow) return;
         const knownCtxSig = (barState.context && barState.context.lastUserText && barState.context.lastAssistantText)
-          ? (barState.context.lastUserText + "\u0000" + barState.context.lastAssistantText)
+          ? (barState.context.lastUserText + SIG_SEP + barState.context.lastAssistantText)
           : "";
         if (currentPairSig && (currentPairSig === knownCtxSig || currentRespText === barState.context?.lastAssistantText)) {
           st.baselineUserNode = lastUserNode;
@@ -3948,15 +5177,16 @@ const CONTENT_JS = String.raw`
       const hasNewTailDom = Boolean(
         lastUserNode &&
         lastUserNode !== st.baselineUserNode &&
-        isConversationNearBottom(trailingResp || lastUserNode)
+        nearBottomNow
       );
-      if (generating || Boolean(pendingConfirmation && isConversationNearBottom(trailingResp || lastUserNode)) || (pendingForThisChat && (lastUserNode !== st.baselineUserNode || !st.baselineUserNode)) || hasNewTailDom) {
+      if (generating || preDetectedInteraction || (pendingForThisChat && (lastUserNode !== st.baselineUserNode || !st.baselineUserNode)) || hasNewTailDom) {
         st.activeTurnKey = (pendingForThisChat && pendingWebSend.turnKey)
           || ("web-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8));
         st.turnUserText = (pendingForThisChat && pendingWebSend.userText)
           || resolveLogicalUserTextFromSnap(snap, currentUserText);
         st.lastProgressAt = 0;
         st.lastProgressSig = "";
+        st.lastInteractionFp = "";
         st.lastRealActivityAt = Date.now();
         st.settleSig = "";
         st.settleCount = 0;
@@ -3976,38 +5206,172 @@ const CONTENT_JS = String.raw`
       st.turnUserText = resolveLogicalUserTextFromSnap(snap, currentDomUserText);
     }
     const userText = st.turnUserText || currentDomUserText;
-    const responseText = trailingResp ? markdown(trailingResp) : "";
-    const thinkingText = trailingResp ? thoughts(trailingResp) : "";
     const detectedModel = detectCurrentPageModel();
     const ctx = barState.context;
     const effectiveCwd = (ctx && ctx.cwd) || barState.lastInjectedCwd || "";
     const effectiveMode = (ctx && ctx.boundSessionId && ctx.mode) ? ctx.mode : detectCurrentPageMode();
-    const confirmation = trailingResp ? inspectTurnConfirmationCard(trailingResp) : null;
-    const awaitingConfirmation = Boolean(confirmation);
 
-    if (confirmation) {
-      st.sawMcpActivity = true;
-      st.lastConfirmationAt = Date.now();
-      st.confirmationSnapshotText = responseText;
-      if (ctx && ctx.boundSessionId && effectiveMode === "task") {
-        const lastClicked = clickedApprovalAt.get(confirmation.allowButton) || 0;
-        if (Date.now() - lastClicked > 1500) {
-          clickedApprovalAt.set(confirmation.allowButton, Date.now());
-          realisticClick(confirmation.allowButton);
-          st.settleCount = 0;
-          st.settleStartedAt = 0;
+    let detectedReq = null;
+    if (lastUserNode) {
+      const canAutoMcpInPassive = Boolean(
+        effectiveMode === "task" &&
+        ((ctx && ctx.boundSessionId) || isAgentRoute())
+      );
+      if (canAutoMcpInPassive && preDetectedInteraction && preDetectedInteraction.interaction.subkind === "mcp_tool" && preDetectedInteraction.confirmButton) {
+        const attempts = autoClickCountByButton.get(preDetectedInteraction.confirmButton) || 0;
+        if (attempts < 2) {
+          detectedReq = preDetectedInteraction;
         }
+      }
+      if (!detectedReq) {
+        detectedReq = inspectTurnInteractiveRequest(trailingResp, lastUserNode, { expandDetails: true });
       }
     }
 
-    if (generating || awaitingConfirmation) {
+    const responseText = trailingResp ? markdown(trailingResp) : "";
+    const thinkingText = trailingResp ? thoughts(trailingResp) : "";
+    const handlePassiveControlResponse = res => {
+      if (res && res.mcpBusy) {
+        st.sawMcpActivity = true;
+        st.lastRealActivityAt = Date.now();
+      }
+      if (barState.context && res && (res.mode === "task" || res.mode === "chat")) {
+        barState.context.mode = res.mode;
+      }
+    };
+
+    if (detectedReq) {
+      st.settleCount = 0;
+      st.settleSig = "";
+      st.settleStartedAt = 0;
+      st.emptyIdleSince = 0;
+      st.lastConfirmationAt = Date.now();
+      st.confirmationSnapshotText = responseText;
+      if (detectedReq.interaction.subkind === "mcp_tool") {
+        st.sawMcpActivity = true;
+      }
+
+      const canAutoApprovePassiveMcp = Boolean(
+        effectiveMode === "task" &&
+        ((ctx && ctx.boundSessionId) || isAgentRoute()) &&
+        detectedReq.interaction.subkind === "mcp_tool" &&
+        detectedReq.confirmButton &&
+        (autoClickCountByButton.get(detectedReq.confirmButton) || 0) < 2
+      );
+      if (canAutoApprovePassiveMcp) {
+        const lastClicked = clickedApprovalAt.get(detectedReq.confirmButton) || 0;
+        if (Date.now() - lastClicked > 1500) {
+          clickedApprovalAt.set(detectedReq.confirmButton, Date.now());
+          autoClickCountByButton.set(detectedReq.confirmButton, (autoClickCountByButton.get(detectedReq.confirmButton) || 0) + 1);
+          pendingApprovedMcpHint = {
+            ...(detectedReq.interaction.toolName ? { toolName: detectedReq.interaction.toolName } : {}),
+            ...(detectedReq.interaction.argumentSummary ? { argumentSummary: detectedReq.interaction.argumentSummary } : {}),
+          };
+          postInteractionGraceUntil = Math.max(postInteractionGraceUntil, Date.now() + 4500);
+          realisticClick(detectedReq.confirmButton);
+        }
+        if (userText && (pendingApprovedMcpHint || st.lastInteractionFp)) {
+          const approvedToSend = pendingApprovedMcpHint;
+          pendingApprovedMcpHint = null;
+          st.lastInteractionFp = "";
+          st.lastProgressAt = Date.now();
+          chrome.runtime.sendMessage({
+            type: "PASSIVE_TURN",
+            turn: {
+              chatUrl,
+              userText,
+              thinkingText,
+              responseText,
+              phase: "progress",
+              turnKey: st.activeTurnKey,
+              liveObserved: true,
+              cwd: effectiveCwd,
+              mode: effectiveMode,
+              interaction: null,
+              ...(approvedToSend ? { approvedMcp: approvedToSend } : {}),
+              ...(detectedModel ? { model: detectedModel.value, modelLabel: detectedModel.label } : {}),
+            },
+          }).then(handlePassiveControlResponse).catch(() => {});
+        }
+        return;
+      }
+
+      if (!userText || passivePending) return;
+      const now = Date.now();
+      const waitSig = userText + SIG_SEP + thinkingText + SIG_SEP + responseText + SIG_SEP +
+        detectedReq.interaction.fingerprint + SIG_SEP + (detectedReq.interaction.argumentSummary || "");
+      const sigChanged = waitSig !== st.lastProgressSig || st.lastInteractionFp !== detectedReq.interaction.fingerprint;
+      if (sigChanged) st.lastRealActivityAt = now;
+      const keepaliveDue = Boolean(
+        !st.lastProgressAt ||
+        (now - st.lastProgressAt >= 10000 && now - (st.lastRealActivityAt || now) < 3600000)
+      );
+      if (sigChanged || Boolean(pendingApprovedMcpHint) || keepaliveDue) {
+        const approvedToSend = pendingApprovedMcpHint;
+        pendingApprovedMcpHint = null;
+        st.lastProgressSig = waitSig;
+        st.lastInteractionFp = detectedReq.interaction.fingerprint;
+        st.lastProgressAt = now;
+        passivePending = true;
+        chrome.runtime.sendMessage({
+          type: "PASSIVE_TURN",
+          turn: {
+            chatUrl,
+            userText,
+            thinkingText,
+            responseText,
+            phase: "progress",
+            turnKey: st.activeTurnKey,
+            liveObserved: true,
+            cwd: effectiveCwd,
+            mode: effectiveMode,
+            interaction: detectedReq.interaction,
+            ...(approvedToSend ? { approvedMcp: approvedToSend } : {}),
+            ...(detectedModel ? { model: detectedModel.value, modelLabel: detectedModel.label } : {}),
+          },
+        }).then(handlePassiveControlResponse).catch(() => {}).finally(() => { passivePending = false; });
+      }
+      return;
+    }
+
+    const hadActiveInteraction = Boolean(st.lastInteractionFp);
+    const standaloneConfirmationIdle = Boolean(responseText && STANDALONE_MCP_CONFIRMATION_CARD_RE.test(responseText.trim()));
+    if (hadActiveInteraction) {
+      st.lastInteractionFp = "";
+      st.lastConfirmationAt = Date.now();
+      st.confirmationSnapshotText = responseText;
+      if (!generating && userText && responseText && !standaloneConfirmationIdle) {
+        const approvedToSend = pendingApprovedMcpHint;
+        pendingApprovedMcpHint = null;
+        st.lastProgressAt = Date.now();
+        chrome.runtime.sendMessage({
+          type: "PASSIVE_TURN",
+          turn: {
+            chatUrl,
+            userText,
+            thinkingText,
+            responseText,
+            phase: "progress",
+            turnKey: st.activeTurnKey,
+            liveObserved: true,
+            cwd: effectiveCwd,
+            mode: effectiveMode,
+            interaction: null,
+            ...(approvedToSend ? { approvedMcp: approvedToSend } : {}),
+            ...(detectedModel ? { model: detectedModel.value, modelLabel: detectedModel.label } : {}),
+          },
+        }).then(handlePassiveControlResponse).catch(() => {});
+      }
+    }
+
+    if (generating) {
       st.settleCount = 0;
       st.settleSig = "";
       st.settleStartedAt = 0;
       st.emptyIdleSince = 0;
       if (!userText || passivePending) return;
       const now = Date.now();
-      const progSig = userText + "\u0000" + thinkingText + "\u0000" + responseText + "\u0000" + (awaitingConfirmation ? "confirm" : "gen");
+      const progSig = userText + SIG_SEP + thinkingText + SIG_SEP + responseText + SIG_SEP + "gen";
       const sigChanged = progSig !== st.lastProgressSig && (!st.lastProgressAt || now - st.lastProgressAt >= 320);
       if (sigChanged) st.lastRealActivityAt = now;
       const keepaliveDue = Boolean(
@@ -4015,7 +5379,9 @@ const CONTENT_JS = String.raw`
         now - st.lastProgressAt >= 10000 &&
         now - (st.lastRealActivityAt || now) < 3600000
       );
-      if (sigChanged || keepaliveDue) {
+      if (hadActiveInteraction || Boolean(pendingApprovedMcpHint) || sigChanged || keepaliveDue) {
+        const approvedToSend = pendingApprovedMcpHint;
+        pendingApprovedMcpHint = null;
         st.lastProgressSig = progSig;
         st.lastProgressAt = now;
         passivePending = true;
@@ -4031,22 +5397,15 @@ const CONTENT_JS = String.raw`
             liveObserved: true,
             cwd: effectiveCwd,
             mode: effectiveMode,
+            interaction: null,
+            ...(approvedToSend ? { approvedMcp: approvedToSend } : {}),
             ...(detectedModel ? { model: detectedModel.value, modelLabel: detectedModel.label } : {}),
           },
-        }).then(res => {
-          if (res && res.mcpBusy) {
-            st.sawMcpActivity = true;
-            st.lastRealActivityAt = Date.now();
-          }
-          if (barState.context && res && (res.mode === "task" || res.mode === "chat")) {
-            barState.context.mode = res.mode;
-          }
-        }).catch(() => {}).finally(() => { passivePending = false; });
+        }).then(handlePassiveControlResponse).catch(() => {}).finally(() => { passivePending = false; });
       }
       return;
     }
 
-    const standaloneConfirmationIdle = Boolean(responseText && STANDALONE_MCP_CONFIRMATION_CARD_RE.test(responseText.trim()));
     if (!userText || !responseText || standaloneConfirmationIdle) {
       if (!st.emptyIdleSince) st.emptyIdleSince = Date.now();
       const idleElapsed = Date.now() - st.emptyIdleSince;
@@ -4055,7 +5414,7 @@ const CONTENT_JS = String.raw`
           if (passivePending) return;
           const cancelledKey = st.activeTurnKey;
           const cancelDomSig = ((currentDomUserText || userText) && responseText)
-            ? ((currentDomUserText || userText) + "\u0000" + responseText)
+            ? ((currentDomUserText || userText) + SIG_SEP + responseText)
             : "";
           const cancelReason = standaloneConfirmationIdle
             ? "网页端已取消或未确认 MCP 工具调用"
@@ -4092,6 +5451,7 @@ const CONTENT_JS = String.raw`
               st.emptyIdleSince = 0;
               st.lastProgressAt = 0;
               st.lastProgressSig = "";
+              st.lastInteractionFp = "";
               st.sawMcpActivity = false;
               st.baselineUserNode = lastUserNode;
               st.baselineAssistantNode = trailingResp;
@@ -4114,6 +5474,7 @@ const CONTENT_JS = String.raw`
         st.emptyIdleSince = 0;
         st.lastProgressAt = 0;
         st.lastProgressSig = "";
+        st.lastInteractionFp = "";
         st.sawMcpActivity = false;
         st.baselineUserNode = lastUserNode;
         st.baselineAssistantNode = trailingResp;
@@ -4123,9 +5484,10 @@ const CONTENT_JS = String.raw`
     }
     st.emptyIdleSince = 0;
 
-    const inPostApprovalGrace = st.lastConfirmationAt > 0 &&
-      (Date.now() - st.lastConfirmationAt < 4000) &&
-      responseText === st.confirmationSnapshotText;
+    const inPostApprovalGrace = (
+      (st.lastConfirmationAt > 0 && (Date.now() - st.lastConfirmationAt < 4000)) ||
+      Date.now() < postInteractionGraceUntil
+    ) && responseText === st.confirmationSnapshotText;
     if (inPostApprovalGrace) {
       st.settleCount = 0;
       st.settleSig = "";
@@ -4133,7 +5495,7 @@ const CONTENT_JS = String.raw`
       return;
     }
 
-    const compSig = userText + "\u0000" + thinkingText + "\u0000" + responseText;
+    const compSig = userText + SIG_SEP + thinkingText + SIG_SEP + responseText;
     if (compSig === st.settleSig) st.settleCount++;
     else { st.settleSig = compSig; st.settleCount = 1; st.settleStartedAt = Date.now(); }
     if (st.settleCount < 2 || passivePending) return;
@@ -4146,8 +5508,10 @@ const CONTENT_JS = String.raw`
     }
 
     const completedKey = st.activeTurnKey;
-    const deliveredDomSig = (currentDomUserText || userText) + "\u0000" + responseText;
+    const deliveredDomSig = (currentDomUserText || userText) + SIG_SEP + responseText;
     if (!completedKey) return;
+    const approvedToSend = pendingApprovedMcpHint;
+    pendingApprovedMcpHint = null;
     passivePending = true;
     chrome.runtime.sendMessage({
       type: "PASSIVE_TURN",
@@ -4161,6 +5525,7 @@ const CONTENT_JS = String.raw`
         liveObserved: true,
         cwd: effectiveCwd,
         mode: effectiveMode,
+        ...(approvedToSend ? { approvedMcp: approvedToSend } : {}),
         ...(detectedModel ? { model: detectedModel.value, modelLabel: detectedModel.label } : {}),
       },
     }).then(res => {
@@ -4178,6 +5543,7 @@ const CONTENT_JS = String.raw`
         st.settleSig = "";
         st.settleStartedAt = 0;
         st.lastProgressSig = "";
+        st.lastInteractionFp = "";
         st.sawMcpActivity = false;
         st.baselineUserNode = lastUserNode;
         st.baselineAssistantNode = trailingResp;
@@ -4617,10 +5983,31 @@ const CONTENT_JS = String.raw`
 
   async function applyContextUpdate(partialUpdate) {
     const url = currentChatUrl() || location.href.split("#")[0];
-    const mode = partialUpdate.mode || detectCurrentPageMode();
+    const incoming = partialUpdate || {};
+    const explicitMode = incoming.mode === "task" || incoming.mode === "chat" ? incoming.mode : undefined;
+    const isUnboundContext = !barState.context || !barState.context.boundSessionId;
+    let inferredMode;
+    if (explicitMode) {
+      inferredMode = explicitMode;
+    } else if (isUnboundContext) {
+      if (isAgentRoute()) {
+        inferredMode = "task";
+      } else {
+        const seg = findNativeChatTaskButtons();
+        if (seg && (seg.activeMode === "task" || seg.activeMode === "chat")) {
+          inferredMode = seg.activeMode;
+        }
+      }
+    }
+    const updatePayload = {
+      chatUrl: url,
+      ...incoming,
+    };
+    if (inferredMode) updatePayload.mode = inferredMode;
+    else delete updatePayload.mode;
     const res = await chrome.runtime.sendMessage({
       type: "SET_ORBIS_CONTEXT",
-      update: { chatUrl: url, mode, ...partialUpdate },
+      update: updatePayload,
     }).catch(() => null);
     if (disposed || isBridgeSuperseded()) return false;
     if (res && res.ok && res.context) {
@@ -6435,10 +7822,34 @@ const CONTENT_JS = String.raw`
     }
   }
 
+  function trackLocalMcpApprovalClick(targetNode) {
+    if (!targetNode || !targetNode.closest) return;
+    const btn = targetNode.closest('button, [role="button"]');
+    if (!btn || btn.disabled || btn.getAttribute("aria-disabled") === "true") return;
+    const lbl = cleanButtonShortLabel(btn);
+    if (!lbl || !ALLOW_PATTERNS.some(re => re.test(lbl))) return;
+    const snap = snapshotConversation();
+    const lastUserNode = snap.userNodes.at(-1) || null;
+    const trailingResp = findTrailingResponseAfterUser(lastUserNode, snap);
+    const detected = inspectTurnInteractiveRequest(trailingResp, lastUserNode, { expandDetails: false });
+    if (!detected || detected.interaction.subkind !== "mcp_tool") return;
+    const isAllowTarget = detected.confirmButton === btn || Boolean(
+      detected.optionTargets && Array.from(detected.optionTargets.values()).some(t => t && t.isAllow && t.element === btn)
+    );
+    if (isAllowTarget) {
+      pendingApprovedMcpHint = {
+        ...(detected.interaction.toolName ? { toolName: detected.interaction.toolName } : {}),
+        ...(detected.interaction.argumentSummary ? { argumentSummary: detected.interaction.argumentSummary } : {}),
+      };
+      postInteractionGraceUntil = Math.max(postInteractionGraceUntil, Date.now() + 5500);
+    }
+  }
+
   function onDocumentClickCapture(event) {
     if (isBridgeSuperseded()) return;
     lastUserInteractionAt = Date.now();
     trackNativeConversationDeleteInteraction(event.target);
+    try { trackLocalMcpApprovalClick(event.target); } catch (_) {}
     if (barState.mcpMenuOpen && !isEventInsideOrbisControls(event)) {
       closeMcpMenu();
       renderOrbisBar();
@@ -6512,6 +7923,12 @@ const CONTENT_JS = String.raw`
       void cancel(message.taskId).then(() => sendResponse({ ok: true }));
       return true;
     }
+    if (message && message.type === "RESOLVE_INTERACTION") {
+      void applyInteractionActionInDom(message.action)
+        .then(res => sendResponse(res))
+        .catch(err => sendResponse({ ok: false, error: String(err && err.message || err) }));
+      return true;
+    }
     if (message && message.type === "FETCH_ARTIFACT") {
       fetch(message.url, { credentials: "include", cache: "no-store" })
         .then(response => { if (!response.ok) throw new Error("artifact_http_" + response.status); return response.blob(); })
@@ -6556,6 +7973,9 @@ const CONTENT_JS = String.raw`
     recordOverlayModels,
     applyWebControls,
     observePassive,
+    inspectTurnInteractiveRequest,
+    inspectTurnConfirmationCard,
+    applyInteractionActionInDom,
     decorateNativeSidebarChats,
     resolveNativeChatRow,
     syncNativeFolderBtnOffset,
