@@ -69,6 +69,14 @@ struct ConnectionStatusView: View {
                                 action: onOpenRemoteDesktop
                             )
                         }
+                        if store.supportsDesktopNotifications {
+                            settingsRowDivider(palette)
+                            DesktopNotificationsToggleRow(
+                                desktop: store.remoteDesktop,
+                                isConnected: store.connection == .secured,
+                                palette: palette
+                            )
+                        }
                     }
                     StatusSection(title: L10n.tr("隐私"), verticalPadding: 8) {
                         let telemetryTitle = L10n.tr("设备使用统计")
@@ -359,6 +367,50 @@ struct ConnectionStatusView: View {
         let title = choice == .system ? L10n.tr("跟随系统") : choice == .chinese ? "简体中文" : "English"
         return OrbisChoiceRow(title: title, subtitle: "", selected: selected) { AppLocalization.shared.select(choice) }
             .accessibilityIdentifier("language-\(choice.rawValue)")
+    }
+}
+
+private struct DesktopNotificationsToggleRow: View {
+    @ObservedObject var desktop: RemoteDesktopController
+    let isConnected: Bool
+    let palette: OrbisPalette
+
+    var body: some View {
+        let title = L10n.tr("电脑通知推送")
+        let macAccessibilityDenied = desktop.desktopNotificationsEnabled &&
+            desktop.stateSnapshot?.platform == "darwin" &&
+            desktop.stateSnapshot?.permissions.accessibility == "denied"
+        let subtitle = macAccessibilityDenied
+            ? L10n.tr("需在电脑系统设置中授予辅助功能权限")
+            : L10n.tr("捕获电脑系统通知并实时推送到此手机")
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.orbisBody(.semibold))
+                    .foregroundStyle(palette.text)
+                    .accessibilityHidden(true)
+                Text(subtitle)
+                    .font(.orbisLabel())
+                    .foregroundStyle(macAccessibilityDenied ? palette.warning : palette.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Toggle(title, isOn: Binding(
+                get: { desktop.desktopNotificationsEnabled },
+                set: { requested in
+                    #if canImport(UIKit) && canImport(UserNotifications)
+                    if requested {
+                        ReplyCompletionNotifications.shared.prepare()
+                    }
+                    #endif
+                    _ = desktop.setDesktopNotificationsEnabled(requested)
+                }
+            ))
+            .toggleStyle(NeuCompactToggleStyle(label: title))
+            .disabled(!isConnected)
+            .accessibilityIdentifier("settings-desktop-notifications")
+        }
+        .frame(minHeight: 56)
+        .padding(.vertical, 4)
     }
 }
 
@@ -743,7 +795,7 @@ struct AgentProvidersView: View {
         }
         if k == "geminiWeb" {
             guard owner.geminiWebNegotiated else { return ("等待接入", palette.secondary) }
-            if let status = geminiWebDialStatus(owner.geminiWeb?.state) {
+            if let status = geminiWebDialStatus(owner.geminiWeb?.state, reason: owner.geminiWeb?.reason) {
                 let color = status.tone == "success" ? palette.success : status.tone == "warning" ? palette.warning : palette.error
                 return (status.label, color)
             }
@@ -879,6 +931,8 @@ struct AgentProvidersView: View {
             owner.codexDesktop?.reason
         } else if kind == "agyDesktop" && powered && online && (sourceStatus.1 == palette.error || owner.agyDesktop?.reason.contains("首次启用插件") == true) {
             owner.agyDesktop?.reason
+        } else if kind == "geminiWeb" && powered && online && (["waitingExtension", "blocked", "error"].contains(owner.geminiWeb?.state) || owner.geminiWeb?.extensionOutdated == true) {
+            owner.geminiWeb?.reason
         } else { unauthenticatedReason }
         let pinRests = Dictionary(uniqueKeysWithValues: kinds.map { k in
             (k, ProviderDialGeometry.pinRest(pendingTarget: owner.agentDialChoice(k)?.target, enabled: rows.first { $0.id == k }?.enabled == true))

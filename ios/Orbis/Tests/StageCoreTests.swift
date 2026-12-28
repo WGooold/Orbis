@@ -1,0 +1,1365 @@
+import Foundation
+import CoreGraphics
+import Testing
+@testable import OrbisCore
+
+@Suite("Orbis Stage Core protocol, fence text composition, keyboard avoidance & store routing (ADR-0139)")
+@MainActor
+struct StageCoreTests {
+    private final class Storage: SecureStorage {
+        var hosts = [HostPairing(
+            hostId: "host-stage-1",
+            hostName: "MacBook Pro",
+            hostPub: "test-public-key",
+            pskRoot: Base64URL.encode(Data(repeating: 9, count: 32)),
+            relay: RelayCredential(relayUrl: "wss://relay.example", deviceId: "stage-device", credential: "test-only"),
+            lan: []
+        )]
+        func deviceIdentity() throws -> DeviceIdentity { .generate() }
+        func savePairings(_ pairings: [HostPairing]) throws { hosts = pairings }
+        func pairings() -> [HostPairing] { hosts }
+    }
+
+    @MainActor
+    private final class Transport: OrbisTransport {
+        var sent: [[String: Any]] = []
+        var drain: (() async -> Void)?
+        var receive: (([String: Any], String?) -> Void)?
+        var state: ((ConnectionState, String?) -> Void)?
+        func pair(qr: PairingQR, deviceName: String, identity: DeviceIdentity, completion: @escaping (Result<HostPairing, Error>) -> Void) {
+            completion(.failure(PairingError.invalidQR))
+        }
+        func connect(pairing: HostPairing, identity: DeviceIdentity, receive: @escaping ([String: Any], String?) -> Void, state: @escaping (ConnectionState, String?) -> Void) {
+            self.receive = receive
+            self.state = state
+            state(.connecting, nil)
+        }
+        func disconnect() {}
+        func send(_ object: [String: Any]) -> Bool {
+            sent.append(object)
+            return true
+        }
+        func emit(_ object: [String: Any], channel: String = "ctl") async {
+            receive?(object, channel)
+            await drain?()
+        }
+    }
+
+    // MARK: - StageModels Protocol Builders & Parsers
+
+    @Test("Negotiates host.desktop.stage.v1 capability and preserves legacy v0.1.36 compatibility")
+    func capabilityAndLegacyCompatibility() throws {
+        #expect(hostDesktopStageFeature == "host.desktop.stage.v1")
+
+        let hostOnly: [String: Any] = [
+            "hostFeatures": ["device.features", hostRemoteDesktopFeature, hostDesktopStageFeature],
+            "deviceFeatures": [hostRemoteDesktopFeature],
+        ]
+        #expect(!readyAdmitsDesktopStage(hostOnly))
+
+        let bothAdmitted: [String: Any] = [
+            "hostFeatures": ["device.features", hostRemoteDesktopFeature, hostDesktopStageFeature],
+            "deviceFeatures": [hostRemoteDesktopFeature, hostDesktopStageFeature],
+        ]
+        #expect(readyAdmitsDesktopStage(bothAdmitted))
+
+        let legacyStart = buildHostDesktopStartMessage(
+            requestId: "req-legacy",
+            sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000"
+        )
+        #expect(legacyStart["stageMode"] == nil)
+        #expect(legacyStart["viewportPoints"] == nil)
+        #expect(legacyStart["targetWindowId"] == nil)
+
+        let stageStart = buildHostDesktopStartMessage(
+            requestId: "req-stage",
+            sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+            stageMode: .stage,
+            viewportPoints: RemoteDesktopStageViewport(width: 390, height: 780, scale: 3),
+            targetWindowId: "1024"
+        )
+        #expect(stageStart["stageMode"] as? String == "stage")
+        let vp = try #require(stageStart["viewportPoints"] as? [String: Any])
+        #expect(vp["width"] as? Double == 390)
+        #expect(vp["height"] as? Double == 780)
+        #expect(vp["scale"] as? Double == 3)
+        #expect(stageStart["targetWindowId"] as? String == "1024")
+
+        let scrollEvent = RemoteDesktopInputEvent.mouse(
+            action: "scroll",
+            normX: 500,
+            normY: 500,
+            scrollX: 0,
+            scrollY: -24,
+            scrollPhase: .began
+        )
+        let scrollWire = scrollEvent.toWireObject()
+        #expect(scrollWire["scrollPhase"] as? String == "began")
+        #expect(scrollWire["scrollY"] as? Double == -24)
+
+        let plainScroll = RemoteDesktopInputEvent.mouse(action: "scroll", normX: 500, normY: 500, scrollY: -10)
+        #expect(plainScroll.toWireObject()["scrollPhase"] == nil)
+    }
+
+    @Test("Builds and parses Stage Core launcher, window action, text commit, state & events")
+    func stageWireCodecRoundtrip() throws {
+        let sid = "orbis-desktop:550e8400-e29b-41d4-a716-446655440000"
+
+        let listReq = buildHostDesktopStageLauncherListMessage(
+            requestId: "req-list-1",
+            sessionId: sid,
+            query: "safari",
+            includeThumbnails: true,
+            knownIconAppIds: ["com.apple.finder"]
+        )
+        #expect(listReq["type"] as? String == "host.desktop.stage.launcher.list")
+        #expect(listReq["protocolVersion"] as? Int == orbisProtocolVersion)
+        #expect(listReq["query"] as? String == "safari")
+        #expect(listReq["includeThumbnails"] as? Bool == true)
+        #expect(listReq["knownIconAppIds"] as? [String] == ["com.apple.finder"])
+
+        let actionReq = buildHostDesktopStageWindowActionMessage(
+            requestId: "req-act-1",
+            sessionId: sid,
+            action: .openApp,
+            bundleId: "com.apple.Safari",
+            appName: "Safari"
+        )
+        #expect(actionReq["type"] as? String == "host.desktop.stage.window.action")
+        #expect(actionReq["action"] as? String == "open_app")
+        #expect(actionReq["bundleId"] as? String == "com.apple.Safari")
+        #expect(actionReq["windowId"] == nil)
+
+        let textReq = buildHostDesktopStageTextCommitMessage(
+            requestId: "req-txt-1",
+            sessionId: sid,
+            text: "你好",
+            backspacesBefore: 2
+        )
+        #expect(textReq["type"] as? String == "host.desktop.stage.text.commit")
+        #expect(textReq["text"] as? String == "你好")
+        #expect(textReq["backspacesBefore"] as? Int == 2)
+
+        let state = try #require(parseHostDesktopStateMessage([
+            "type": "host.desktop.state",
+            "platform": "darwin",
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [],
+            "supportedCodecs": ["h264"],
+            "stage": [
+                "mode": "stage",
+                "backend": "cg_virtual_display",
+                "activeWindowId": "1024",
+                "activePid": 4201,
+                "activeAppName": "Finder",
+                "activeBundleId": "com.apple.finder",
+                "shownArea": ["x": 0, "y": 24, "width": 780, "height": 1560],
+            ],
+        ]))
+        #expect(state.stage?.mode == .stage)
+        #expect(state.stage?.backend == .cgVirtualDisplay)
+        #expect(state.stage?.activeWindowId == "1024")
+        #expect(state.stage?.activePid == 4201)
+        #expect(state.stage?.activeAppName == "Finder")
+        #expect(state.stage?.activeBundleId == "com.apple.finder")
+        #expect(state.stage?.shownArea == RemoteDesktopStageRect(x: 0, y: 24, width: 780, height: 1560))
+
+        let launcherState = try #require(parseHostDesktopStageLauncherStateMessage([
+            "type": "host.desktop.stage.launcher.state",
+            "requestId": "req-list-1",
+            "sessionId": sid,
+            "windows": [
+                [
+                    "windowId": "w1",
+                    "pid": 100,
+                    "appName": "备忘录",
+                    "bundleId": "com.apple.Notes",
+                    "title": "待办事项",
+                    "bounds": ["x": 0, "y": 0, "width": 800, "height": 1200],
+                    "isFocused": true,
+                    "isMinimized": false,
+                    "pinyinFull": "beiwanglu",
+                    "pinyinInitials": "bwl",
+                ],
+                [
+                    "windowId": "w2",
+                    "pid": 100,
+                    "appName": "备忘录",
+                    "bundleId": "com.apple.Notes",
+                    "title": "会议纪要",
+                    "bounds": ["x": 0, "y": 0, "width": 800, "height": 1200],
+                    "isFocused": false,
+                    "isMinimized": false,
+                    "pinyinFull": "beiwanglu",
+                    "pinyinInitials": "bwl",
+                ],
+            ],
+            "apps": [
+                [
+                    "appId": "com.apple.Safari",
+                    "appName": "Safari",
+                    "bundleId": "com.apple.Safari",
+                    "isRunning": true,
+                    "windowCount": 1,
+                    "dockIndex": 2,
+                ],
+                [
+                    "appId": "com.apple.finder",
+                    "appName": "访达",
+                    "bundleId": "com.apple.finder",
+                    "isRunning": true,
+                    "windowCount": 1,
+                    "dockIndex": 0,
+                    "pinyinFull": "fangda",
+                    "pinyinInitials": "fd",
+                ],
+            ],
+        ]))
+        #expect(launcherState.windows.count == 2)
+        #expect(launcherState.apps.count == 2)
+
+        let groups = groupStageLauncherWindows(launcherState.windows)
+        #expect(groups.count == 1)
+        #expect(groups[0].windows.count == 2)
+
+        let dock = stageDockApps(from: launcherState.apps)
+        #expect(dock.map(\.appId) == ["com.apple.finder", "com.apple.Safari"])
+
+        #expect(filterStageLauncherWindows(launcherState.windows, query: "bwl").count == 2)
+        #expect(filterStageLauncherWindows(launcherState.windows, query: "会议").map(\.windowId) == ["w2"])
+        #expect(filterStageLauncherApps(launcherState.apps, query: "fangda").map(\.appId) == ["com.apple.finder"])
+        #expect(filterStageLauncherApps(launcherState.apps, query: "fd").map(\.appId) == ["com.apple.finder"])
+
+        let actionRes = try #require(parseHostDesktopStageWindowActionResultMessage([
+            "type": "host.desktop.stage.window.action.result",
+            "requestId": "req-act-1",
+            "sessionId": sid,
+            "ok": true,
+            "action": "open_app",
+            "windowId": "w9",
+            "pid": 555,
+        ]))
+        #expect(actionRes.ok)
+        #expect(actionRes.action == .openApp)
+        #expect(actionRes.windowId == "w9")
+
+        let textRes = try #require(parseHostDesktopStageTextCommitResultMessage([
+            "type": "host.desktop.stage.text.commit.result",
+            "requestId": "req-txt-1",
+            "sessionId": sid,
+            "ok": true,
+            "insertedUtf16": 2,
+            "backspaces": 2,
+        ]))
+        #expect(textRes.ok)
+        #expect(textRes.insertedUtf16 == 2)
+
+        let focusEvent = try #require(parseHostDesktopStageEventMessage([
+            "type": "host.desktop.stage.event",
+            "sessionId": sid,
+            "eventKind": "text_focus",
+            "focused": true,
+            "caretNormRect": ["x": 200, "y": 800, "width": 4, "height": 40],
+        ]))
+        #expect(focusEvent.eventKind == .textFocus)
+        #expect(focusEvent.focused == true)
+        #expect(focusEvent.caretNormRect?.centerNormY == 820)
+    }
+
+    // MARK: - StageTextComposition Fence Logic
+
+    @Test("StageTextComposition computes minimal deltas and protects sealed fence on Return/Tab")
+    func textCompositionFenceLogic() throws {
+        var comp = StageTextComposition()
+
+        let rawD1 = comp.applyExternalTextEdit(newFullText: "hello")
+        let d1 = try #require(rawD1)
+        #expect(d1 == StageTextCommitDelta(backspacesBefore: 0, text: "hello"))
+        #expect(comp.committedBuffer == "hello")
+
+        // Dictation/autocorrect revises the tail before any Return/Tab
+        let rawD2 = comp.applyExternalTextEdit(newFullText: "help!")
+        let d2 = try #require(rawD2)
+        #expect(d2 == StageTextCommitDelta(backspacesBefore: 2, text: "p!"))
+        #expect(comp.committedBuffer == "help!")
+
+        // Commit Return advances the fence watermark
+        let ret = comp.commitSpecialKey(.returnKey)
+        #expect(ret == StageTextCommitDelta(backspacesBefore: 0, text: "\n"))
+        #expect(comp.fenceIndex == comp.committedBuffer.count)
+
+        // Attempt to edit before the sealed fence must be rejected
+        let rejected = comp.applyExternalTextEdit(newFullText: "hel")
+        #expect(rejected == nil)
+        #expect(comp.committedBuffer == "help!\n")
+
+        // Deleting at the fence boundary returns nil so caller emits raw Backspace
+        #expect(comp.deleteBackward() == nil)
+
+        // New text after fence works and supports CJK revision
+        let rawD3 = comp.applyExternalTextEdit(newFullText: "help!\n你好")
+        let d3 = try #require(rawD3)
+        #expect(d3 == StageTextCommitDelta(backspacesBefore: 0, text: "你好"))
+
+        let rawD4 = comp.applyExternalTextEdit(newFullText: "help!\n你们好")
+        let d4 = try #require(rawD4)
+        #expect(d4 == StageTextCommitDelta(backspacesBefore: 1, text: "们好"))
+
+        // Backspace inside editable region after fence produces atomic delta
+        let rawBs = comp.deleteBackward()
+        let bs = try #require(rawBs)
+        #expect(bs == StageTextCommitDelta(backspacesBefore: 1, text: ""))
+        #expect(comp.committedBuffer == "help!\n你们")
+
+        // Inline Tab advances fence too
+        let rawTab = comp.applyExternalTextEdit(newFullText: "help!\n你们\t")
+        let tabDelta = try #require(rawTab)
+        #expect(tabDelta == StageTextCommitDelta(backspacesBefore: 0, text: "\t"))
+        #expect(comp.deleteBackward() == nil)
+    }
+
+    // MARK: - Zero-Reflow Keyboard Avoidance Math
+
+    @Test("computeStageImePanY lifts occluded caret above modifier bar and aligns with touch inverse transform")
+    func keyboardAvoidanceMathAndCoordinateAlignment() throws {
+        // Closed keyboard or missing focus -> 0
+        #expect(computeStageImePanY(canvasHeight: 800, keyboardHeight: 0, keyRowHeight: 44, focusNormY: 850) == 0)
+        #expect(computeStageImePanY(canvasHeight: 800, keyboardHeight: 300, keyRowHeight: 44, focusNormY: nil) == 0)
+        #expect(computeStageImePanY(canvasHeight: 0, keyboardHeight: 300, keyRowHeight: 44, focusNormY: 850) == 0)
+
+        // Caret already safely above keyboard + keyRow + 48pt margin -> 0
+        // visibleHeight = 800 - 344 = 456, targetY = 456 - 48 = 408
+        #expect(computeStageImePanY(canvasHeight: 800, keyboardHeight: 300, keyRowHeight: 44, focusNormY: 300) == 0)
+        #expect(computeStageImePanY(canvasHeight: 800, keyboardHeight: 300, keyRowHeight: 44, focusNormY: 500) == 0)
+
+        // Caret in lower half (normY = 750 -> y = 600) shifts to y = 408 => panY = -192
+        let panPortrait = computeStageImePanY(canvasHeight: 800, keyboardHeight: 300, keyRowHeight: 44, focusNormY: 750)
+        #expect(abs(panPortrait - (-192)) < 0.01)
+
+        // Bottom-most input (normY = 1000 -> y = 800) clamps flush to modifier bar top (-344 -> y = 456)
+        let panBottom = computeStageImePanY(canvasHeight: 800, keyboardHeight: 300, keyRowHeight: 44, focusNormY: 1000)
+        #expect(abs(panBottom - (-344)) < 0.01)
+
+        // Cramped landscape viewport never pushes caret above top edge (y >= 0)
+        let panCramped = computeStageImePanY(canvasHeight: 300, keyboardHeight: 220, keyRowHeight: 40, focusNormY: 900)
+        #expect(panCramped < 0)
+        let shiftedCrampedY = 0.9 * 300.0 + panCramped
+        #expect(shiftedCrampedY >= 0 && shiftedCrampedY <= 40)
+
+        // Verify touch hit-testing and video rendering share exact (scale, panX, panY + imePanY) transform
+        let container = CGSize(width: 390, height: 800)
+        let videoRect = RemoteDesktopInputGeometry.fittedVideoRect(containerSize: container, videoSize: CGSize(width: 780, height: 1600))
+        let combinedTranslation = CGPoint(x: 0, y: panPortrait)
+        let renderedPt = RemoteDesktopInputGeometry.mapNormalizedToViewPoint(
+            normX: 420,
+            normY: 750,
+            containerSize: container,
+            videoRect: videoRect,
+            scale: 1.0,
+            translation: combinedTranslation
+        )
+        let mappedBack = try #require(RemoteDesktopInputGeometry.mapViewPointToNormalized(
+            renderedPt,
+            containerSize: container,
+            videoRect: videoRect,
+            scale: 1.0,
+            translation: combinedTranslation
+        ))
+        #expect(abs(mappedBack.normX - 420) < 0.01)
+        #expect(abs(mappedBack.normY - 750) < 0.01)
+    }
+
+    // MARK: - Store Negotiation & Stage Message Routing
+
+    @Test("OrbisStore negotiates host.desktop.stage.v1 and routes all 4 host.desktop.stage.* messages")
+    func storeNegotiationAndMessageRouting() async throws {
+        let transport = Transport()
+        let store = OrbisStore(secure: Storage(), transport: transport, preferences: nil)
+        transport.drain = { [weak store] in await store?.waitForPendingEvents() }
+
+        // 1. Filtered ready advertising both desktop + stage triggers device.features with host.desktop.stage.v1
+        await transport.emit([
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "modelEpoch": "epoch-stage-1",
+            "runtimes": [],
+            "hostFeatures": ["device.features", hostRemoteDesktopFeature, hostDesktopStageFeature],
+            "deviceFeatures": [],
+            "dshDesktop": NSNull(),
+        ])
+        let featureMsg = try #require(transport.sent.last { $0["type"] as? String == "device.features" })
+        let declared = featureMsg["features"] as? [String] ?? []
+        #expect(declared.contains(hostRemoteDesktopFeature))
+        #expect(declared.contains(hostDesktopStageFeature))
+
+        // 2. Confirmed ready unlocks supportsDesktopStage on Store & RemoteDesktopController
+        await transport.emit([
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "modelEpoch": "epoch-stage-1",
+            "runtimes": [],
+            "hostFeatures": ["device.features", hostRemoteDesktopFeature, hostDesktopStageFeature],
+            "deviceFeatures": [hostRemoteDesktopFeature, hostDesktopStageFeature],
+            "dshDesktop": NSNull(),
+        ])
+        #expect(store.supportsRemoteDesktop)
+        #expect(store.supportsDesktopStage)
+        #expect(store.remoteDesktop.supportsDesktopStage)
+        #expect(store.remoteDesktop.isStageModeActive)
+        // Stage defaults to Direct Touch (.direct) for 1st-tap precision unless user explicitly picked Trackpad
+        #expect(store.remoteDesktop.pointerMode == .direct)
+        store.remoteDesktop.setPointerMode(.trackpad)
+        #expect(store.remoteDesktop.pointerMode == .trackpad)
+        store.remoteDesktop.setPointerMode(.direct)
+
+        // Start session and verify stageMode is attached
+        store.remoteDesktop.updateStageViewport(width: 390, height: 780, scale: 3)
+        #expect(store.remoteDesktop.startSession())
+        let sid = try #require(store.remoteDesktop.activeSessionId)
+        let startMsg = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.start" })
+        #expect(startMsg["stageMode"] as? String == "stage")
+        #expect((startMsg["viewportPoints"] as? [String: Any])?["width"] as? Double == 390)
+
+        // 3. Route host.desktop.stage.launcher.state
+        await transport.emit([
+            "type": "host.desktop.stage.launcher.state",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": "req-launcher-1",
+            "sessionId": sid,
+            "windows": [[
+                "windowId": "win-42",
+                "pid": 888,
+                "appName": "Safari",
+                "bundleId": "com.apple.Safari",
+                "title": "Orbis",
+                "bounds": ["x": 0, "y": 24, "width": 780, "height": 1560],
+                "isFocused": true,
+                "isMinimized": false,
+            ]],
+            "apps": [[
+                "appId": "com.apple.Safari",
+                "appName": "Safari",
+                "bundleId": "com.apple.Safari",
+                "isRunning": true,
+                "windowCount": 1,
+                "dockIndex": 1,
+            ]],
+        ])
+        #expect(store.remoteDesktop.stageLauncherWindows.map(\.windowId) == ["win-42"])
+        #expect(store.remoteDesktop.stageLauncherApps.map(\.appId) == ["com.apple.Safari"])
+
+        // 4. Route host.desktop.stage.event (text_focus, focus_changed, window_closed)
+        let resetBefore = store.remoteDesktop.stageTextResetToken
+        await transport.emit([
+            "type": "host.desktop.stage.event",
+            "protocolVersion": orbisProtocolVersion,
+            "sessionId": sid,
+            "eventKind": "focus_changed",
+            "windowId": "win-42",
+            "pid": 888,
+            "appName": "Safari",
+            "bundleId": "com.apple.Safari",
+        ])
+        #expect(store.remoteDesktop.stageState?.activeWindowId == "win-42")
+        #expect(store.remoteDesktop.stageTextResetToken == resetBefore &+ 1)
+
+        await transport.emit([
+            "type": "host.desktop.stage.event",
+            "protocolVersion": orbisProtocolVersion,
+            "sessionId": sid,
+            "eventKind": "text_focus",
+            "focused": true,
+            "caretNormRect": ["x": 100, "y": 700, "width": 2, "height": 20],
+        ])
+        #expect(store.remoteDesktop.stageTextFocus.focused)
+        #expect(store.remoteDesktop.stageTextFocus.caretNormRect?.centerNormY == 710)
+
+        // 5. Route window.action.result & text.commit.result without unknown_message errors
+        await transport.emit([
+            "type": "host.desktop.stage.window.action.result",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": "req-act-1",
+            "sessionId": sid,
+            "ok": true,
+            "action": "focus",
+            "windowId": "win-42",
+            "pid": 888,
+        ])
+        await transport.emit([
+            "type": "host.desktop.stage.text.commit.result",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": "req-txt-1",
+            "sessionId": sid,
+            "ok": true,
+            "insertedUtf16": 4,
+            "backspaces": 0,
+        ])
+
+        // 6. window_closed clears active window and requests launcher open
+        let openTokenBefore = store.remoteDesktop.stageRequestedLauncherOpenToken
+        await transport.emit([
+            "type": "host.desktop.stage.event",
+            "protocolVersion": orbisProtocolVersion,
+            "sessionId": sid,
+            "eventKind": "window_closed",
+            "windowId": "win-42",
+        ])
+        #expect(store.remoteDesktop.stageLauncherWindows.isEmpty)
+        #expect(store.remoteDesktop.stageState?.activeWindowId == nil)
+        #expect(store.remoteDesktop.stageRequestedLauncherOpenToken == openTokenBefore &+ 1)
+
+        // 7. Legacy Host without host.desktop.stage.v1 never advertises stage
+        let legacyTransport = Transport()
+        let legacyStore = OrbisStore(secure: Storage(), transport: legacyTransport, preferences: nil)
+        legacyTransport.drain = { [weak legacyStore] in await legacyStore?.waitForPendingEvents() }
+        await legacyTransport.emit([
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "modelEpoch": "epoch-v0136",
+            "runtimes": [],
+            "hostFeatures": ["device.features", hostRemoteDesktopFeature],
+            "deviceFeatures": [],
+            "dshDesktop": NSNull(),
+        ])
+        let legacyFeatureMsg = try #require(legacyTransport.sent.last { $0["type"] as? String == "device.features" })
+        let legacyDeclared = legacyFeatureMsg["features"] as? [String] ?? []
+        #expect(legacyDeclared.contains(hostRemoteDesktopFeature))
+        #expect(!legacyDeclared.contains(hostDesktopStageFeature))
+
+        // 8. Route menu.state, menu.invoke.result, privacy_cover_changed, and Stage virtual-display cursor shape
+        await transport.emit([
+            "type": "host.desktop.stage.menu.state",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": "req-menu-top",
+            "sessionId": sid,
+            "pid": 888,
+            "appName": "Finder",
+            "items": [
+                ["title": "文件", "menuPath": [1], "enabled": true, "hasSubmenu": true],
+            ],
+        ])
+        #expect(store.remoteDesktop.stageMenuTopItems.count == 1)
+        #expect(store.remoteDesktop.stageMenuTopItems.first?.title == "文件")
+
+        store.remoteDesktop.setStagePrivacyCover(true)
+        #expect(store.remoteDesktop.stagePrivacyCover == true)
+        await transport.emit([
+            "type": "host.desktop.stage.event",
+            "protocolVersion": orbisProtocolVersion,
+            "sessionId": sid,
+            "eventKind": "privacy_cover_changed",
+            "privacyCoverActive": false,
+        ])
+        #expect(store.remoteDesktop.stagePrivacyCover == false)
+
+        await transport.emit([
+            "type": "host.desktop.cursor",
+            "protocolVersion": orbisProtocolVersion,
+            "sessionId": sid,
+            "cursor": [
+                "displayId": "virtual-display-99",
+                "normX": 420.0,
+                "normY": 580.0,
+                "visible": true,
+                "shape": "ibeam",
+            ],
+        ])
+        #expect(store.remoteDesktop.cursorState?.shape == .ibeam)
+    }
+
+    @Test("ADR-0141 Windows Super-Stage: win_idd_virtual_display, multi-touch wire serialization, and vertical snap split")
+    func windowsSuperStageParsingTouchAndSnapSplit() async throws {
+        let parsed = try #require(parseRemoteDesktopStageState([
+            "mode": "stage",
+            "backend": "win_idd_virtual_display",
+            "activeWindowId": "hwnd-0x1024",
+            "activePid": 4320,
+            "activeAppName": "Chrome",
+            "secondaryWindowId": "hwnd-0x2048",
+            "secondaryPid": 5120,
+            "secondaryAppName": "Notepad",
+            "splitRatio": 0.5,
+            "dpiScalePercent": 225,
+            "refreshRate": 120,
+            "nativeTouch": true,
+            "shownArea": ["x": 0.0, "y": 0.0, "width": 1179.0, "height": 2358.0],
+        ]))
+        #expect(parsed.backend == .winIddVirtualDisplay)
+        #expect(parsed.backend.isWindowsSuperStage)
+        #expect(parsed.secondaryWindowId == "hwnd-0x2048")
+        #expect(parsed.secondaryAppName == "Notepad")
+        #expect(parsed.splitRatio == 0.5)
+        #expect(parsed.dpiScalePercent == 225)
+        #expect(parsed.refreshRate == 120)
+        #expect(parsed.nativeTouch == true)
+
+        let snapMsg = buildHostDesktopStageWindowActionMessage(
+            requestId: "req-snap-1",
+            sessionId: "orbis-desktop:win-1",
+            action: .snapSecondary,
+            windowId: "hwnd-0x2048",
+            pid: 5120,
+            appName: "Notepad",
+            splitRatio: 0.5
+        )
+        #expect(snapMsg["action"] as? String == "snap_secondary")
+        #expect(snapMsg["windowId"] as? String == "hwnd-0x2048")
+        #expect(snapMsg["splitRatio"] as? Double == 0.5)
+
+        let unsnapMsg = buildHostDesktopStageWindowActionMessage(
+            requestId: "req-unsnap-1",
+            sessionId: "orbis-desktop:win-1",
+            action: .unsnapSecondary
+        )
+        #expect(unsnapMsg["action"] as? String == "unsnap_secondary")
+
+        let touchInput = buildHostDesktopInputMessage(
+            sessionId: "orbis-desktop:win-1",
+            events: [
+                .touch(
+                    action: "down",
+                    displayId: "sudovda-stage-1",
+                    touches: [
+                        RemoteDesktopTouchPoint(id: 0, normX: 250.0, normY: 400.0, pressure: 0.65, pointerType: "touch"),
+                        RemoteDesktopTouchPoint(id: 1, normX: 750.0, normY: 600.0, pressure: 0.8, tiltX: 12, tiltY: -8, pointerType: "pen"),
+                    ]
+                ),
+            ]
+        )
+        let wireEvents = try #require(touchInput["events"] as? [[String: Any]])
+        #expect(wireEvents.count == 1)
+        #expect(wireEvents[0]["kind"] as? String == "touch")
+        #expect(wireEvents[0]["action"] as? String == "down")
+        #expect(wireEvents[0]["pointerType"] as? String == "pen")
+        let wirePoints = try #require(wireEvents[0]["points"] as? [[String: Any]])
+        #expect(wirePoints.count == 2)
+        #expect(wirePoints[0]["id"] as? Int == 0)
+        #expect(wirePoints[0]["pointerType"] == nil)
+        #expect(wirePoints[1]["tiltX"] as? Int == 12)
+    }
+
+    @Test("RemoteDesktopController preserves Stage Mode on win32 across pre-start state.read and in-flight RTT reads")
+    @MainActor
+    func controllerPreservesWin32StageModeAcrossReadsAndToggles() throws {
+        var sent: [[String: Any]] = []
+        let desktop = RemoteDesktopController()
+        desktop.isReady = { true }
+        desktop.send = { msg in
+            sent.append(msg)
+            return true
+        }
+        desktop.setSupportsDesktopStage(true)
+        #expect(desktop.isStageModeActive)
+
+        // Pre-start host.desktop.state.read from win32 (activeSessionId = nil, stage.mode = desktop)
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": 1,
+            "requestId": "pre-start-read",
+            "platform": "win32",
+            "policy": ["enabled": true, "allowInput": true, "mcpMode": "observe"],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "DISPLAY1", "name": "Main", "width": 2560, "height": 1440, "scaleFactor": 1.0, "isPrimary": true]],
+            "supportedCodecs": ["h264"],
+            "stage": ["mode": "desktop", "backend": "desktop", "activeWindowId": NSNull()],
+        ])
+        #expect(desktop.isStageModeActive)
+
+        desktop.setScreenMounted(true)
+        #expect(desktop.startSession())
+        let sid = try #require(desktop.activeSessionId)
+        let startMsg = try #require(sent.last { ($0["type"] as? String) == "host.desktop.start" })
+        #expect(startMsg["stageMode"] as? String == "stage")
+
+        // Stale RTT read arriving before start ack must not flip Stage back to Desktop
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": 1,
+            "requestId": "rtt-stale-1",
+            "platform": "win32",
+            "policy": ["enabled": true, "allowInput": true, "mcpMode": "observe"],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "DISPLAY1", "name": "Main", "width": 2560, "height": 1440, "scaleFactor": 1.0, "isPrimary": true]],
+            "supportedCodecs": ["h264"],
+            "activeSessionId": sid,
+            "stage": ["mode": "desktop", "backend": "desktop", "activeWindowId": NSNull()],
+        ])
+        #expect(desktop.isStageModeActive)
+
+        // Start ack with win_idd_virtual_display settles cleanly in Stage mode
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": 1,
+            "requestId": startMsg["requestId"] as? String ?? "",
+            "platform": "win32",
+            "policy": ["enabled": true, "allowInput": true, "mcpMode": "observe"],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "sudovda-stage-1", "name": "Stage", "width": 1179, "height": 2556, "scaleFactor": 2.25, "isPrimary": false]],
+            "supportedCodecs": ["h264"],
+            "activeSessionId": sid,
+            "activeDisplayId": "sudovda-stage-1",
+            "stage": [
+                "mode": "stage",
+                "backend": "win_idd_virtual_display",
+                "activeWindowId": "132512",
+                "activePid": 12580,
+                "activeAppName": "Gemini",
+                "refreshRate": 120,
+                "nativeTouch": true,
+            ],
+        ])
+        #expect(desktop.isStageModeActive)
+        #expect(desktop.supportsNativeStageTouch)
+        #expect(desktop.supportsStageSnapSplit)
+        desktop.stopSession(sendStop: false)
+    }
+
+    @Test("RemoteDesktopController defaults to Stage orientation without landscape spin and auto-upgrades late negotiation")
+    @MainActor
+    func controllerDefaultsToStageOrientationAndUpgradesLateNegotiation() throws {
+        var sent: [[String: Any]] = []
+        let desktop = RemoteDesktopController()
+        desktop.isReady = { true }
+        desktop.send = { msg in
+            sent.append(msg)
+            return true
+        }
+        // Before feature negotiation completes, prefersStageOrientation is already true (no forced landscape spin)
+        #expect(desktop.prefersStageOrientation)
+        desktop.updateStageViewport(width: 852, height: 393, scale: 3)
+        desktop.setScreenMounted(true)
+        #expect(desktop.startSession())
+        let sid = try #require(desktop.activeSessionId)
+
+        // Late negotiation arrives after startSession -> automatically sends configure(stageMode: .stage)
+        desktop.setSupportsDesktopStage(true)
+        #expect(desktop.isStageModeActive)
+        #expect(desktop.prefersStageOrientation)
+        let upgradeMsg = try #require(sent.last {
+            ($0["type"] as? String) == "host.desktop.configure" && ($0["stageMode"] as? String) == "stage"
+        })
+        #expect(upgradeMsg["sessionId"] as? String == sid)
+        desktop.exitScreen()
+    }
+
+    @Test("Stage Dock customization pins, unpins, hides/restores host dock apps, and persists per host")
+    func stageDockCustomizationAndPersistence() throws {
+        let finder = StageLauncherApp(appId: "com.apple.finder", appName: "Finder", bundleId: "com.apple.finder", pid: 101, isRunning: true, windowCount: 1, dockIndex: 0, pinyinFull: nil, pinyinInitials: nil, iconPngBase64: nil)
+        let safari = StageLauncherApp(appId: "com.apple.Safari", appName: "Safari", bundleId: "com.apple.Safari", pid: 102, isRunning: true, windowCount: 1, dockIndex: 1, pinyinFull: nil, pinyinInitials: nil, iconPngBase64: nil)
+        let wechat = StageLauncherApp(appId: "com.tencent.xinWeChat", appName: "WeChat", bundleId: "com.tencent.xinWeChat", pid: nil, isRunning: false, windowCount: 0, dockIndex: nil, pinyinFull: nil, pinyinInitials: nil, iconPngBase64: nil)
+        let cursor = StageLauncherApp(appId: "com.todesktop.cursor", appName: "Cursor", bundleId: "com.todesktop.cursor", pid: nil, isRunning: false, windowCount: 0, dockIndex: nil, pinyinFull: nil, pinyinInitials: nil, iconPngBase64: nil)
+        let allApps = [finder, safari, wechat, cursor]
+
+        // Default: host dock apps only
+        #expect(stageDockApps(from: allApps).map(\.appId) == ["com.apple.finder", "com.apple.Safari"])
+        #expect(isAppInStageDock(finder))
+        #expect(!isAppInStageDock(wechat))
+
+        // Pin WeChat & Cursor from All Apps
+        let (s1, added1) = toggleStageDockApp(wechat, custom: StageDockCustomState())
+        #expect(added1)
+        let (s2, added2) = toggleStageDockApp(cursor, custom: s1)
+        #expect(added2)
+        #expect(stageDockApps(from: allApps, custom: s2).map(\.appId) == [
+            "com.apple.finder", "com.apple.Safari", "com.tencent.xinWeChat", "com.todesktop.cursor",
+        ])
+
+        // Hide host-docked Safari
+        let (s3, added3) = toggleStageDockApp(safari, custom: s2)
+        #expect(!added3)
+        #expect(!isAppInStageDock(safari, custom: s3))
+        #expect(stageDockApps(from: allApps, custom: s3).map(\.appId) == [
+            "com.apple.finder", "com.tencent.xinWeChat", "com.todesktop.cursor",
+        ])
+
+        // Restore Safari -> back in original host dock order
+        let (s4, added4) = toggleStageDockApp(safari, custom: s3)
+        #expect(added4)
+        #expect(isAppInStageDock(safari, custom: s4))
+        #expect(stageDockApps(from: allApps, custom: s4).map(\.appId) == [
+            "com.apple.finder", "com.apple.Safari", "com.tencent.xinWeChat", "com.todesktop.cursor",
+        ])
+
+        // Unpin WeChat
+        let (s5, added5) = toggleStageDockApp(wechat, custom: s4)
+        #expect(!added5)
+        #expect(!isAppInStageDock(wechat, custom: s5))
+        #expect(stageDockApps(from: allApps, custom: s5).map(\.appId) == [
+            "com.apple.finder", "com.apple.Safari", "com.todesktop.cursor",
+        ])
+
+        // Per-host UserDefaults persistence & reset
+        let suiteName = "orbis.test.stage.dock.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        StageDockStore.save(s3, hostId: "host-mac-1", defaults: defaults)
+        #expect(StageDockStore.load(hostId: "host-mac-1", defaults: defaults) == s3)
+        #expect(StageDockStore.load(hostId: "host-win-2", defaults: defaults) == StageDockCustomState())
+
+        let resetState = StageDockStore.reset(hostId: "host-mac-1", defaults: defaults)
+        #expect(resetState == StageDockCustomState())
+        #expect(StageDockStore.load(hostId: "host-mac-1", defaults: defaults) == StageDockCustomState())
+    }
+
+    @Test("Tactile Porcelain radial dial on [⌨] resolves bounded sectors, clamped center, and strict outside cancel")
+    func polarRadialDialHitTestingAndClamping() {
+        let dead = resolveStageRadialFanHit(dxPt: 0, dyPt: -22, isLandscape: false)
+        #expect(dead.inDeadZone)
+        #expect(!dead.isOutside)
+        #expect(dead.action == nil)
+
+        func polarHit(_ deg: CGFloat, _ radius: CGFloat, landscape: Bool) -> StageRadialFanHit {
+            let rad = Double(deg) * Double.pi / 180.0
+            return resolveStageRadialFanHit(
+                dxPt: CGFloat(cos(rad)) * radius,
+                dyPt: CGFloat(sin(rad)) * radius,
+                isLandscape: landscape
+            )
+        }
+
+        // Portrait upward 5 inner wedges + outer 2nd-ring crown
+        #expect(polarHit(-150, 78, landscape: false).action == .undo)
+        #expect(polarHit(-120, 78, landscape: false).action == .copySync)
+        #expect(polarHit(-90, 78, landscape: false).action == .paste)
+        #expect(polarHit(-60, 78, landscape: false).action == .rightClick)
+        #expect(polarHit(-30, 78, landscape: false).action == .middleClick)
+        #expect(polarHit(-90, 150, landscape: false).action == .pasteFromPhone)
+
+        // Moving past outer arc strictly cancels (no ray-line extension!)
+        let pastUndo = polarHit(-150, 138, landscape: false)
+        #expect(pastUndo.action == nil)
+        #expect(pastUndo.isOutside)
+        let pastCrown = polarHit(-90, 188, landscape: false)
+        #expect(pastCrown.action == nil)
+        #expect(pastCrown.isOutside)
+        #expect(polarHit(90, 80, landscape: false).action == nil)
+
+        // Landscape leftward 5 wedges + outer crown + outside cancel
+        #expect(polarHit(240, 78, landscape: true).action == .undo)
+        #expect(polarHit(210, 78, landscape: true).action == .copySync)
+        #expect(polarHit(180, 78, landscape: true).action == .paste)
+        #expect(polarHit(150, 78, landscape: true).action == .rightClick)
+        #expect(polarHit(120, 78, landscape: true).action == .middleClick)
+        #expect(polarHit(180, 150, landscape: true).action == .pasteFromPhone)
+        #expect(polarHit(240, 138, landscape: true).action == nil)
+        #expect(polarHit(180, 188, landscape: true).action == nil)
+        #expect(polarHit(0, 80, landscape: true).action == nil)
+
+        let clamped = clampStageRadialFanCenter(
+            anchor: CGPoint(x: 290, y: 768),
+            viewportSize: CGSize(width: 360, height: 780),
+            isLandscape: false
+        )
+        #expect(abs(clamped.x - 220) < 0.01)
+        #expect(abs(clamped.y - 738) < 0.01)
+        let touchHit = resolveStageRadialFanTouchHit(
+            anchor: CGPoint(x: 290, y: 768),
+            fingerPoint: CGPoint(x: clamped.x, y: clamped.y - 78),
+            viewportSize: CGSize(width: 360, height: 780),
+            isLandscape: false
+        )
+        #expect(touchHit.action == .paste)
+    }
+
+    @Test("Desktop notifications feature negotiation, bidirectional Settings toggle sync, push delivery, and tap target")
+    func desktopNotificationsNegotiationToggleSyncAndDelivery() async throws {
+        let transport = Transport()
+        let store = OrbisStore(secure: Storage(), transport: transport, preferences: nil)
+        transport.drain = { [weak store] in await store?.waitForPendingEvents() }
+
+        // 1. Host advertising host.desktop.notifications.v1 triggers device.features negotiation
+        await transport.emit([
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "modelEpoch": "epoch-notif-1",
+            "runtimes": [],
+            "hostFeatures": ["device.features", hostRemoteDesktopFeature, hostDesktopNotificationsFeature],
+            "deviceFeatures": [],
+            "dshDesktop": NSNull(),
+        ])
+        let featureMsg = try #require(transport.sent.last { $0["type"] as? String == "device.features" })
+        let declared = featureMsg["features"] as? [String] ?? []
+        #expect(declared.contains(hostRemoteDesktopFeature))
+        #expect(declared.contains(hostDesktopNotificationsFeature))
+
+        // 2. Confirmed device.ready unlocks supportsDesktopNotifications
+        await transport.emit([
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "modelEpoch": "epoch-notif-1",
+            "runtimes": [],
+            "hostFeatures": ["device.features", hostRemoteDesktopFeature, hostDesktopNotificationsFeature],
+            "deviceFeatures": [hostRemoteDesktopFeature, hostDesktopNotificationsFeature],
+            "dshDesktop": NSNull(),
+        ])
+        #expect(store.supportsRemoteDesktop)
+        #expect(store.supportsDesktopNotifications)
+        #expect(store.remoteDesktop.supportsDesktopNotifications)
+        #expect(store.remoteDesktop.desktopNotificationsEnabled)
+
+        // 3. Toggle OFF and back ON from iOS Settings sends host.desktop.notifications.set
+        #expect(store.remoteDesktop.setDesktopNotificationsEnabled(false))
+        #expect(!store.remoteDesktop.desktopNotificationsEnabled)
+        let offMsg = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.notifications.set" })
+        #expect(offMsg["enabled"] as? Bool == false)
+
+        #expect(store.remoteDesktop.setDesktopNotificationsEnabled(true))
+        #expect(store.remoteDesktop.desktopNotificationsEnabled)
+        let setMsg = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.notifications.set" })
+        #expect(setMsg["enabled"] as? Bool == true)
+
+        // 4. Inbound host.desktop.notification parses & routes cleanly
+        await transport.emit([
+            "type": "host.desktop.notification",
+            "protocolVersion": orbisProtocolVersion,
+            "notificationId": "mac-nc:uuid-88",
+            "appName": "飞书",
+            "bundleId": "com.electron.lark",
+            "title": "Stage Core",
+            "subtitle": "通知测试",
+            "body": "电脑通知已推送到 iPhone",
+            "createdAt": 1_798_372_700_000,
+        ])
+        #expect(store.remoteDesktop.lastDesktopNotification?.notificationId == "mac-nc:uuid-88")
+        #expect(store.remoteDesktop.lastDesktopNotification?.appName == "飞书")
+        #expect(store.remoteDesktop.lastDesktopNotification?.body == "电脑通知已推送到 iPhone")
+
+        // 5. Desktop Host toggling OFF syncs iOS switch back to false via host.desktop.state
+        await transport.emit([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "platform": "darwin",
+            "policy": [
+                "enabled": true,
+                "allowInput": true,
+                "mcpMode": "full_control",
+                "forwardNotifications": false,
+            ],
+            "permissions": [
+                "screenRecording": "granted",
+                "accessibility": "granted",
+            ],
+            "displays": [],
+            "supportedCodecs": ["h264"],
+            "activeSessionId": NSNull(),
+            "activeDisplayId": NSNull(),
+            "activeCodec": NSNull(),
+        ])
+        #expect(!store.remoteDesktop.desktopNotificationsEnabled)
+
+        // 6. Tapping a local desktop notification banner produces an openRemoteDesktop target
+        let target = try #require(PushNotificationOpenTarget([
+            "orbis": [
+                "v": 1,
+                "category": "desktop-notification",
+                "hostId": "host-mac-1",
+                "pairingKey": "pk-123",
+            ],
+        ]))
+        #expect(target.hostId == "host-mac-1")
+        #expect(target.openRemoteDesktop)
+    }
+
+    @Test("Copy syncs remote selection back to phone clipboard, and phone paste waits for write ACK")
+    @MainActor
+    func copySelectionSyncsToPhoneAndPhonePasteWaitsForAck() {
+        let controller = RemoteDesktopController()
+        var sent: [[String: Any]] = []
+        var phoneClipboard = "initial-phone"
+        controller.send = { msg in
+            sent.append(msg)
+            return true
+        }
+        controller.isReady = { true }
+        controller.readSystemClipboard = { phoneClipboard }
+        controller.writeSystemClipboard = { next in phoneClipboard = next }
+        controller.setSupportsDesktopStage(true)
+        #expect(controller.startSession())
+        let sid = controller.activeSessionId ?? ""
+        controller.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "platform": "darwin",
+            "activeSessionId": sid,
+            "controlEnabled": true,
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [],
+        ])
+
+        sent.removeAll()
+        #expect(controller.copySelectionAndSyncClipboard(delayMs: 0))
+        #expect(sent.contains { ($0["type"] as? String) == "host.desktop.input" })
+        let readMsg = sent.first {
+            ($0["type"] as? String) == "host.desktop.clipboard" && ($0["action"] as? String) == "read"
+        }
+        #expect(readMsg != nil)
+        if let reqId = readMsg?["requestId"] as? String {
+            controller.consumeClipboardResult([
+                "type": "host.desktop.clipboard.result",
+                "protocolVersion": orbisProtocolVersion,
+                "requestId": reqId,
+                "sessionId": sid,
+                "ok": true,
+                "text": "copied-from-mac",
+            ])
+        }
+        #expect(phoneClipboard == "copied-from-mac")
+
+        // Phone paste writes clipboard first and only sends Cmd+V upon ok result
+        phoneClipboard = "paste-me-from-iphone"
+        sent.removeAll()
+        #expect(controller.writeHostClipboardFromSystemAndPaste())
+        #expect(sent.count == 1)
+        #expect((sent.first?["action"] as? String) == "write")
+        #expect((sent.first?["text"] as? String) == "paste-me-from-iphone")
+        if let writeReqId = sent.first?["requestId"] as? String {
+            controller.consumeClipboardResult([
+                "type": "host.desktop.clipboard.result",
+                "protocolVersion": orbisProtocolVersion,
+                "requestId": writeReqId,
+                "sessionId": sid,
+                "ok": true,
+            ])
+        }
+        #expect(sent.contains { ($0["type"] as? String) == "host.desktop.input" })
+    }
+
+    @Test("Background-running apps filter excludes OS shells, supports Pinyin query, and quitStageApp terminates optimistically")
+    @MainActor
+    func backgroundRunningAppsAndQuitStageAppFlow() throws {
+        let finder = StageLauncherApp(
+            appId: "com.apple.finder",
+            appName: "访达",
+            bundleId: "com.apple.finder",
+            pid: 301,
+            isRunning: true,
+            windowCount: 0,
+            dockIndex: 0,
+            pinyinFull: "fangda",
+            pinyinInitials: "fd",
+            iconPngBase64: nil
+        )
+        let explorer = StageLauncherApp(
+            appId: "C:\\Windows\\explorer.exe",
+            appName: "File Explorer",
+            bundleId: "C:\\Windows\\explorer.exe",
+            pid: 302,
+            isRunning: true,
+            windowCount: 0,
+            dockIndex: 1,
+            pinyinFull: nil,
+            pinyinInitials: nil,
+            iconPngBase64: nil
+        )
+        let qqTray = StageLauncherApp(
+            appId: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+            appName: "QQ",
+            bundleId: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+            pid: 4100,
+            isRunning: true,
+            windowCount: 0,
+            dockIndex: 2,
+            pinyinFull: "qq",
+            pinyinInitials: "qq",
+            iconPngBase64: nil
+        )
+        let clashTray = StageLauncherApp(
+            appId: "D:\\ClashVerge\\clash-verge.exe",
+            appName: "Clash Verge",
+            bundleId: "D:\\ClashVerge\\clash-verge.exe",
+            pid: 5200,
+            isRunning: true,
+            windowCount: 0,
+            dockIndex: nil,
+            pinyinFull: "clash verge",
+            pinyinInitials: "cv",
+            iconPngBase64: nil
+        )
+        let safariWindowed = StageLauncherApp(
+            appId: "com.apple.Safari",
+            appName: "Safari",
+            bundleId: "com.apple.Safari",
+            pid: 6100,
+            isRunning: true,
+            windowCount: 1,
+            dockIndex: 3,
+            pinyinFull: "safari",
+            pinyinInitials: "safari",
+            iconPngBase64: nil
+        )
+        let safariWin = StageLauncherWindow(
+            windowId: "w-safari-1",
+            pid: 6100,
+            appName: "Safari",
+            bundleId: "com.apple.Safari",
+            title: "Orbis Stage",
+            displayId: "1",
+            bounds: RemoteDesktopStageRect(x: 0, y: 0, width: 900, height: 700),
+            isFocused: true,
+            isMinimized: false,
+            isHidden: false,
+            pinyinFull: nil,
+            pinyinInitials: nil,
+            iconPngBase64: nil,
+            thumbnailJpegBase64: nil
+        )
+
+        #expect(isStageProtectedShellApp(bundleId: "com.apple.finder", appId: nil, appName: "访达"))
+        #expect(isStageProtectedShellApp(bundleId: "C:\\Windows\\explorer.exe", appId: nil, appName: "File Explorer"))
+        #expect(isStageProtectedShellApp(bundleId: "com.orbis.host", appId: nil, appName: "OrbisHost"))
+        #expect(!isStageProtectedShellApp(bundleId: qqTray.bundleId, appId: qqTray.appId, appName: qqTray.appName))
+
+        let allApps = [finder, explorer, qqTray, clashTray, safariWindowed]
+        let bgAll = stageBackgroundRunningApps(from: allApps, windows: [safariWin])
+        #expect(bgAll.map(\.appName) == ["QQ", "Clash Verge"])
+        #expect(stageBackgroundRunningApps(from: allApps, windows: [safariWin], query: "cv").map(\.appName) == ["Clash Verge"])
+
+        // Verify quitStageApp refuses protected OS shells and optimistically clears running user apps + windows
+        var sent: [[String: Any]] = []
+        let desktop = RemoteDesktopController()
+        desktop.isReady = { true }
+        desktop.send = { msg in
+            sent.append(msg)
+            return true
+        }
+        desktop.setSupportsDesktopStage(true)
+        #expect(desktop.startSession())
+        let sid = try #require(desktop.activeSessionId)
+
+        desktop.consumeStageLauncherState([
+            "type": "host.desktop.stage.launcher.state",
+            "requestId": "req-bg-list",
+            "sessionId": sid,
+            "windows": [
+                [
+                    "windowId": "w-safari-1",
+                    "pid": 6100,
+                    "appName": "Safari",
+                    "bundleId": "com.apple.Safari",
+                    "title": "Orbis Stage",
+                    "bounds": ["x": 0, "y": 0, "width": 900, "height": 700],
+                    "isFocused": true,
+                    "isMinimized": false,
+                ],
+            ],
+            "apps": [
+                [
+                    "appId": "com.apple.finder",
+                    "appName": "访达",
+                    "bundleId": "com.apple.finder",
+                    "pid": 301,
+                    "isRunning": true,
+                    "windowCount": 0,
+                    "dockIndex": 0,
+                ],
+                [
+                    "appId": "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+                    "appName": "QQ",
+                    "bundleId": "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+                    "pid": 4100,
+                    "isRunning": true,
+                    "windowCount": 0,
+                    "dockIndex": 2,
+                ],
+                [
+                    "appId": "com.apple.Safari",
+                    "appName": "Safari",
+                    "bundleId": "com.apple.Safari",
+                    "pid": 6100,
+                    "isRunning": true,
+                    "windowCount": 1,
+                    "dockIndex": 3,
+                ],
+            ],
+        ])
+
+        sent.removeAll()
+        #expect(!desktop.quitStageApp(pid: 301, bundleId: "com.apple.finder", appId: "com.apple.finder", appName: "访达"))
+        #expect(sent.isEmpty)
+
+        #expect(desktop.quitStageApp(
+            pid: 4100,
+            bundleId: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+            appId: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+            appName: "QQ"
+        ))
+        let quitWire = try #require(sent.last)
+        #expect(quitWire["type"] as? String == "host.desktop.stage.window.action")
+        #expect(quitWire["action"] as? String == "quit_app")
+        #expect(quitWire["pid"] as? Int == 4100)
+        #expect(desktop.stageLauncherApps.first { $0.appName == "QQ" }?.isRunning == false)
+
+        desktop.consumeStageWindowActionResult([
+            "type": "host.desktop.stage.window.action.result",
+            "requestId": quitWire["requestId"] as? String ?? "",
+            "sessionId": sid,
+            "ok": true,
+            "action": "quit_app",
+            "pid": 4100,
+        ])
+        #expect(desktop.stageNotice?.contains("QQ") == true)
+        desktop.stopSession(sendStop: false)
+    }
+
+    @Test("Single-surface launcher kinematics track 1:1 linearly and resolve 3 detents cleanly")
+    func launcherPullKinematicsAndMorphContinuity() {
+        let peekPt: CGFloat = 368
+        let fullPt: CGFloat = 812
+        let stepV: CGFloat = 340
+        let fastV: CGFloat = 1350
+        let minPull: CGFloat = 18
+
+        // 1:1 linear tracking across [0, fullPt] with gentle bounded rubber-band above fullPt
+        #expect(clampStageSheetHeight(unclampedHeightPt: -20, fullPt: fullPt) == 0)
+        #expect(clampStageSheetHeight(unclampedHeightPt: 0, fullPt: fullPt) == 0)
+        #expect(clampStageSheetHeight(unclampedHeightPt: 180, fullPt: fullPt) == 180)
+        #expect(clampStageSheetHeight(unclampedHeightPt: peekPt, fullPt: fullPt) == peekPt)
+        #expect(clampStageSheetHeight(unclampedHeightPt: fullPt, fullPt: fullPt) == fullPt)
+        let overH = clampStageSheetHeight(unclampedHeightPt: fullPt + 240, fullPt: fullPt)
+        #expect(overH > fullPt && overH <= fullPt + 28.5)
+
+        // Monotonic backdrop scrim alpha
+        #expect(abs(computeStageLauncherScrimAlpha(heightPt: 0, peekPt: peekPt, fullPt: fullPt) - 0) < 0.001)
+        #expect(abs(computeStageLauncherScrimAlpha(heightPt: peekPt, peekPt: peekPt, fullPt: fullPt) - 0.28) < 0.001)
+        #expect(abs(computeStageLauncherScrimAlpha(heightPt: fullPt, peekPt: peekPt, fullPt: fullPt) - 0.42) < 0.001)
+
+        // Detent resolution across slow drag, reversal, step flick, and fast fling
+        #expect(
+            resolveStageLauncherDetent(
+                heightPt: 60, velocityUpPtPerSec: 0, peekPt: peekPt, fullPt: fullPt,
+                origin: .closed, stepFlingVelocityPtPerSec: stepV, fastFlingVelocityPtPerSec: fastV, minFlingPullPt: minPull
+            ) == .closed
+        )
+        #expect(
+            resolveStageLauncherDetent(
+                heightPt: 180, velocityUpPtPerSec: 0, peekPt: peekPt, fullPt: fullPt,
+                origin: .closed, stepFlingVelocityPtPerSec: stepV, fastFlingVelocityPtPerSec: fastV, minFlingPullPt: minPull
+            ) == .quickPeek
+        )
+        #expect(
+            resolveStageLauncherDetent(
+                heightPt: 640, velocityUpPtPerSec: 0, peekPt: peekPt, fullPt: fullPt,
+                origin: .closed, stepFlingVelocityPtPerSec: stepV, fastFlingVelocityPtPerSec: fastV, minFlingPullPt: minPull
+            ) == .full
+        )
+        #expect(
+            resolveStageLauncherDetent(
+                heightPt: 40, velocityUpPtPerSec: 520, peekPt: peekPt, fullPt: fullPt,
+                origin: .closed, stepFlingVelocityPtPerSec: stepV, fastFlingVelocityPtPerSec: fastV, minFlingPullPt: minPull
+            ) == .quickPeek
+        )
+        #expect(
+            resolveStageLauncherDetent(
+                heightPt: 40, velocityUpPtPerSec: 1500, peekPt: peekPt, fullPt: fullPt,
+                origin: .closed, stepFlingVelocityPtPerSec: stepV, fastFlingVelocityPtPerSec: fastV, minFlingPullPt: minPull
+            ) == .full
+        )
+        #expect(
+            resolveStageLauncherDetent(
+                heightPt: peekPt + 24, velocityUpPtPerSec: 460, peekPt: peekPt, fullPt: fullPt,
+                origin: .quickPeek, stepFlingVelocityPtPerSec: stepV, fastFlingVelocityPtPerSec: fastV, minFlingPullPt: minPull
+            ) == .full
+        )
+        #expect(
+            resolveStageLauncherDetent(
+                heightPt: fullPt - 40, velocityUpPtPerSec: -500, peekPt: peekPt, fullPt: fullPt,
+                origin: .full, stepFlingVelocityPtPerSec: stepV, fastFlingVelocityPtPerSec: fastV, minFlingPullPt: minPull
+            ) == .quickPeek
+        )
+        #expect(
+            resolveStageLauncherDetent(
+                heightPt: fullPt - 40, velocityUpPtPerSec: -1600, peekPt: peekPt, fullPt: fullPt,
+                origin: .full, stepFlingVelocityPtPerSec: stepV, fastFlingVelocityPtPerSec: fastV, minFlingPullPt: minPull
+            ) == .closed
+        )
+    }
+
+    @Test("Active Stage window document/folder path parses, updates on title/folder navigation, and clears on non-document focus or close")
+    @MainActor
+    func activeStageDocumentPathLifecycle() throws {
+        #expect(stageActiveDocumentDisplayName(nil) == nil)
+        #expect(stageActiveDocumentDisplayName("   ") == nil)
+        #expect(stageActiveDocumentDisplayName("/") == "/")
+        #expect(stageActiveDocumentDisplayName("d:/") == "D:\\")
+        #expect(stageActiveDocumentDisplayName("/Users/demo/Desktop/report.pdf") == "report.pdf")
+        #expect(stageActiveDocumentDisplayName("/Users/demo/Downloads/") == "Downloads")
+        #expect(stageActiveDocumentDisplayName("C:\\Projects\\Orbis\\spec.docx") == "spec.docx")
+
+        let desktop = RemoteDesktopController()
+        desktop.isReady = { true }
+        desktop.send = { _ in true }
+        desktop.setSupportsDesktopStage(true)
+        #expect(desktop.startSession())
+        let sid = try #require(desktop.activeSessionId)
+
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "platform": "darwin",
+            "activeSessionId": sid,
+            "policy": ["enabled": true, "allowInput": true, "mcpMode": "observe"],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "1", "name": "Built-in", "width": 1512, "height": 982, "scaleFactor": 2.0, "isPrimary": true]],
+            "supportedCodecs": ["h264"],
+            "stage": [
+                "mode": "stage",
+                "backend": "cg_virtual_display",
+                "activeWindowId": "w-preview-1",
+                "activePid": 701,
+                "activeAppName": "Preview",
+                "activeBundleId": "com.apple.Preview",
+                "activeDocumentPath": "/Users/demo/Documents/architecture.pdf",
+            ],
+        ])
+        #expect(desktop.currentStageDocumentPath == "/Users/demo/Documents/architecture.pdf")
+
+        // Document-only layout_updated (e.g. Finder navigating to subfolder without window resize)
+        desktop.consumeStageEvent([
+            "type": "host.desktop.stage.event",
+            "sessionId": sid,
+            "eventKind": "layout_updated",
+            "windowId": "w-preview-1",
+            "activeDocumentPath": "/Users/demo/Documents/v23-notes.md",
+        ])
+        #expect(desktop.currentStageDocumentPath == "/Users/demo/Documents/v23-notes.md")
+
+        // focus_changed to a non-document window explicitly clears activeDocumentPath via NSNull
+        desktop.consumeStageEvent([
+            "type": "host.desktop.stage.event",
+            "sessionId": sid,
+            "eventKind": "focus_changed",
+            "windowId": "w-safari-2",
+            "pid": 802,
+            "appName": "Safari",
+            "bundleId": "com.apple.Safari",
+            "activeDocumentPath": NSNull(),
+        ])
+        #expect(desktop.currentStageDocumentPath == nil)
+
+        // focus_changed to Finder folder sets directory path, then window_closed clears it
+        desktop.consumeStageEvent([
+            "type": "host.desktop.stage.event",
+            "sessionId": sid,
+            "eventKind": "focus_changed",
+            "windowId": "w-finder-3",
+            "pid": 301,
+            "appName": "Finder",
+            "bundleId": "com.apple.finder",
+            "activeDocumentPath": "/Users/demo/Desktop",
+        ])
+        #expect(desktop.currentStageDocumentPath == "/Users/demo/Desktop")
+
+        desktop.consumeStageEvent([
+            "type": "host.desktop.stage.event",
+            "sessionId": sid,
+            "eventKind": "window_closed",
+            "windowId": "w-finder-3",
+        ])
+        #expect(desktop.currentStageDocumentPath == nil)
+        desktop.stopSession(sendStop: false)
+    }
+}
+

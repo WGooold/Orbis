@@ -58,6 +58,7 @@ internal class HomeUiWorker {
             agentEnablementRevision = source.agentEnablementRevision, agentEnablementRows = source.agentEnablementRows,
             capabilities = source.capabilities, currentProviders = source.currentProviders,
             supportsRemoteDesktop = source.supportsRemoteDesktop,
+            supportsDesktopNotifications = source.supportsDesktopNotifications,
             desktopCapabilitiesConfirmed = source.desktopCapabilitiesConfirmed,
             lastConfirmedRemoteDesktop = source.lastConfirmedRemoteDesktop,
             supportsHostBot = source.supportsHostBot, supportsHostBotConnectors = source.supportsHostBotConnectors, supportsHostBotSchedules = source.supportsHostBotSchedules,

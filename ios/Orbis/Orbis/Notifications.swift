@@ -654,6 +654,17 @@ final class ReplyCompletionNotifications: NSObject, UNUserNotificationCenterDele
             }
         }, remove: { UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: $0) })
 
+    private static func activeSystemDarkHint() -> Bool {
+        let windowStyle = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive })?
+            .traitCollection.userInterfaceStyle
+        let resolved = (windowStyle != nil && windowStyle != .unspecified)
+            ? windowStyle!
+            : UITraitCollection.current.userInterfaceStyle
+        return resolved == .dark
+    }
+
     func bind(_ store: OrbisStore, foreground: Bool) { cleanup.bind(store); cleanup.setForeground(foreground) }
     func setForeground(_ active: Bool) { cleanup.setForeground(active) }
 
@@ -663,11 +674,15 @@ final class ReplyCompletionNotifications: NSObject, UNUserNotificationCenterDele
         let inputs = pairings.map { NotificationSource.Input(hostId: $0.hostId, name: $0.hostName,
             pairingKey: PushNotificationIdentity.pairingKey($0)) }
         let language = AppLocalization.shared.language.rawValue
+        let currentStyle = OrbisSystemSurfaceStyle.currentFromDefaults(
+            systemDark: Self.activeSystemDarkHint()
+        )
         // Serial, atomic writes keep an older pairing snapshot from overwriting
         // a newer removal. All filesystem work runs away from the main thread.
         sourceQueue.async { [weak self] in
             let directory = NotificationSourceDirectory(language: language, hosts: NotificationSource.make(inputs, language: language))
             if let url = NotificationSourceDirectory.sharedURL() { try? directory.write(to: url) }
+            if let styleURL = OrbisSystemSurfaceStyle.notificationStyleURL() { try? currentStyle.write(to: styleURL) }
             Task { @MainActor in
                 guard let self, self.sourceRevision == revision else { return }
                 self.sources = directory
@@ -698,8 +713,84 @@ final class ReplyCompletionNotifications: NSObject, UNUserNotificationCenterDele
         content.sound = .default
         content.userInfo = ["orbis": ["v": 1, "category": "task-completed", "hostId": hostId,
             "sessionId": sessionId, "pairingKey": pairingKey]]
+        let systemDark = Self.activeSystemDarkHint()
+        let surfaceStyle = OrbisSystemSurfaceStyle.currentFromDefaults(systemDark: systemDark)
+        if let styleURL = OrbisSystemSurfaceStyle.notificationStyleURL() { try? surfaceStyle.write(to: styleURL) }
+        if let attachment = PorcelainCloudPlaqueRenderer.makeNotificationAttachment(
+            identifier: "orbis-task-seal",
+            style: surfaceStyle,
+            dark: systemDark,
+            kind: .completed
+        ) {
+            content.attachments = [attachment]
+        }
         // Use an identity key so repeated delivery replaces the same OS notification.
         let identifier = Data((hostId + "\u{0}" + sessionId + "\u{0}" + epoch + "\u{0}" + turnId).utf8).base64EncodedString()
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+    }
+    private var seenDesktopNotifications: [String] = []
+    private var seenDesktopNotificationSet: Set<String> = []
+    func postDesktopNotification(hostId: String, hostName: String?, pairingKey: String, event: HostDesktopNotificationEvent) {
+        let dedupKey = hostId + "\u{0}" + event.notificationId
+        guard !seenDesktopNotificationSet.contains(dedupKey) else { return }
+        seenDesktopNotificationSet.insert(dedupKey)
+        seenDesktopNotifications.append(dedupKey)
+        while seenDesktopNotifications.count > 256 {
+            let oldest = seenDesktopNotifications.removeFirst()
+            seenDesktopNotificationSet.remove(oldest)
+        }
+        let cleanApp = event.appName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTitle = event.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSubtitle = event.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanBody = event.body?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHostName = hostName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? hostName!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : sources.source(hostId: hostId).name
+        let content = UNMutableNotificationContent()
+        if let app = cleanApp, !app.isEmpty, !cleanTitle.isEmpty, app.caseInsensitiveCompare(cleanTitle) != .orderedSame {
+            content.title = "\(app) · \(cleanTitle)"
+        } else if !cleanTitle.isEmpty {
+            content.title = cleanTitle
+        } else if let app = cleanApp, !app.isEmpty {
+            content.title = app
+        } else {
+            content.title = resolvedHostName
+        }
+        if let sub = cleanSubtitle, !sub.isEmpty {
+            content.subtitle = "\(resolvedHostName) · \(sub)"
+        } else {
+            content.subtitle = resolvedHostName
+        }
+        if let body = cleanBody, !body.isEmpty {
+            content.body = body
+        } else if let sub = cleanSubtitle, !sub.isEmpty {
+            content.body = sub
+        } else {
+            content.body = cleanTitle
+        }
+        content.threadIdentifier = NotificationSource.threadIdentifier(hostId)
+        content.sound = .default
+        var envelope: [String: Any] = [
+            "v": 1,
+            "category": "desktop-notification",
+            "hostId": hostId,
+        ]
+        if !pairingKey.isEmpty {
+            envelope["pairingKey"] = pairingKey
+        }
+        content.userInfo = ["orbis": envelope]
+        let systemDark = Self.activeSystemDarkHint()
+        let surfaceStyle = OrbisSystemSurfaceStyle.currentFromDefaults(systemDark: systemDark)
+        if let styleURL = OrbisSystemSurfaceStyle.notificationStyleURL() { try? surfaceStyle.write(to: styleURL) }
+        if let attachment = PorcelainCloudPlaqueRenderer.makeNotificationAttachment(
+            identifier: "orbis-desktop-seal",
+            style: surfaceStyle,
+            dark: systemDark,
+            kind: .running
+        ) {
+            content.attachments = [attachment]
+        }
+        let identifier = "desktop-" + NotificationSource.digest(dedupKey)
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
     }
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,

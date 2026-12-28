@@ -9,6 +9,7 @@ import { RUNTIME_VIEW_CLOSE_CAPABILITY, type RuntimeEvent, type ToolContentReadR
 import {
   clearGeminiWebBrowserCache,
   detectInstalledChromiumBrowsers,
+  inspectRegisteredGeminiWebExtension,
   openChromiumBrowserUrl,
   parseGeminiWebBrowserKind,
   spawnDetachedGuiProcess,
@@ -21,6 +22,7 @@ import {
   defaultComputerMcpHandle,
   GEMINI_WEB_MCP_SETTING,
   GEMINI_WEB_MODE_SETTING,
+  isGeminiWebExtensionOutdated,
   normalizeGeminiAccount,
 } from "./gemini-web-types.js";
 import { AgentConversationState } from "./agent-conversation-state.js";
@@ -2280,8 +2282,16 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     expect(chromeSetupHtml).toContain("右上角 · 开发者模式");
     expect(chromeSetupHtml).toContain("扩展管理页右上角 → 打开「开发者模式」开关");
 
-    const statusBefore = await (await fetch(`${baseUrl}/api/setup-status`)).json() as { connected: boolean; browserKind: string | null };
-    expect(statusBefore).toEqual({ ok: true, connected: false, hasGeminiTab: false, browserKind: null });
+    const statusBefore = await (await fetch(`${baseUrl}/api/setup-status`)).json() as Record<string, unknown>;
+    expect(statusBefore).toEqual({
+      ok: true,
+      connected: false,
+      hasGeminiTab: false,
+      browserKind: null,
+      extensionVersion: null,
+      expectedExtensionVersion: GEMINI_WEB_EXTENSION_VERSION,
+      extensionOutdated: false,
+    });
 
     // 2. Cross-site Origin or Sec-Fetch-Site probes to /api/setup-status must destroy socket without HTTP response
     await expect(new Promise<number>((resolve, reject) => {
@@ -2321,8 +2331,16 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
       state: "attached",
       reason: "已连接 Edge Gemini 网页",
     });
-    const statusAfter = await (await fetch(`${baseUrl}/api/setup-status`)).json() as { connected: boolean; hasGeminiTab: boolean; browserKind: string | null };
-    expect(statusAfter).toEqual({ ok: true, connected: true, hasGeminiTab: true, browserKind: "edge" });
+    const statusAfter = await (await fetch(`${baseUrl}/api/setup-status`)).json() as Record<string, unknown>;
+    expect(statusAfter).toEqual({
+      ok: true,
+      connected: true,
+      hasGeminiTab: true,
+      browserKind: "edge",
+      extensionVersion: GEMINI_WEB_EXTENSION_VERSION,
+      expectedExtensionVersion: GEMINI_WEB_EXTENSION_VERSION,
+      extensionOutdated: false,
+    });
 
     launched.length = 0;
     await runtime.openGeminiWebTab("chrome");
@@ -4768,9 +4786,9 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     const bridge = new GeminiWebBridge({
       stateDir,
       onHeartbeat: () => undefined,
-      onDeleteWebChats: (chatIds, _chatUrl, account) => {
-        deletedReports.push({ chatIds, account });
-        return 0;
+      onDeleteWebChats: async (chatIds, _chatUrl, account) => {
+        deletedReports.push({ chatIds: [...chatIds], ...(account !== undefined ? { account } : {}) });
+        return {} as never;
       },
     });
     bridges.push(bridge);
@@ -4942,5 +4960,103 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     });
 
     suspendWorker?.();
+  });
+
+  it("detects outdated browser extensions via both offline Chromium preferences and live heartbeats, surfaces update reminders, and delivers forceReload", async () => {
+    expect(isGeminiWebExtensionOutdated("1.5.1", "1.6.4")).toBe(true);
+    expect(isGeminiWebExtensionOutdated("1.6.4", "1.6.4")).toBe(false);
+    expect(isGeminiWebExtensionOutdated("1.7.0", "1.6.4")).toBe(false);
+    expect(isGeminiWebExtensionOutdated("", "1.6.4")).toBe(false);
+
+    const extWinPath = "C:\\Users\\alice\\.orbis\\gemini-web\\chrome-extension";
+    const detectedReg = await inspectRegisteredGeminiWebExtension(extWinPath, {
+      deps: {
+        platform: "win32",
+        homeDir: "C:\\Users\\alice",
+        env: { LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local" },
+        pathExists: async candidate => candidate.includes("Google\\Chrome\\User Data"),
+        readTextFile: async filePath => {
+          if (!filePath.endsWith("Default\\Secure Preferences")) return undefined;
+          return JSON.stringify({
+            extensions: {
+              settings: {
+                gghdcidjhmmdkaaaeompiblfdnelhlbh: {
+                  state: 1,
+                  path: extWinPath,
+                  service_worker_registration_info: { version: "1.5.1" },
+                },
+              },
+            },
+          });
+        },
+      },
+    });
+    expect(detectedReg).toEqual({ browserKind: "chrome", registeredVersion: "1.5.1" });
+
+    const stateDir = await temporaryDirectory();
+    const launchedUrls: string[] = [];
+    const runtime = new GeminiWebRuntime({
+      stateDir,
+      autoLaunchChrome: false,
+      launchChromeTab: async url => {
+        launchedUrls.push(url);
+        return "chrome";
+      },
+    });
+    runtimes.push(runtime);
+    await runtime.start();
+    const cfg = JSON.parse(await readFile(join(runtime.extensionPath, "bridge-config.json"), "utf8")) as {
+      serverUrl: string;
+      token: string;
+    };
+
+    // Outdated live heartbeat -> surfaces update reminder in status.reason & extensionUpdateInfo()
+    await requestJson(cfg.serverUrl, cfg.token, "/api/ext/poll", "POST", {
+      activeTabs: 1,
+      hasGeminiTab: true,
+      activeChatUrls: [CHAT_URL],
+      extensionVersion: "1.5.1",
+      browserKind: "chrome",
+    });
+    expect(runtime.extensionUpdateInfo()).toEqual({
+      outdated: true,
+      installedVersion: "1.5.1",
+      expectedVersion: GEMINI_WEB_EXTENSION_VERSION,
+      browserKind: "chrome",
+    });
+    expect(runtime.status().state).toBe("attached");
+    expect(runtime.status().reason).toContain("v1.5.1");
+    expect(runtime.status().reason).toContain(`可更新至 v${GEMINI_WEB_EXTENSION_VERSION}`);
+
+    const setupStatus = await (await fetch(`${cfg.serverUrl}/api/setup-status`)).json() as Record<string, unknown>;
+    expect(setupStatus).toMatchObject({
+      connected: true,
+      extensionVersion: "1.5.1",
+      expectedExtensionVersion: GEMINI_WEB_EXTENSION_VERSION,
+      extensionOutdated: true,
+    });
+
+    // Triggering requestExtensionReload delivers one-shot forceReload on the next poll
+    runtime.requestExtensionReload();
+    const poll1 = await requestJson(cfg.serverUrl, cfg.token, "/api/ext/poll", "POST", {
+      activeTabs: 1,
+      hasGeminiTab: true,
+      activeChatUrls: [CHAT_URL],
+      extensionVersion: "1.5.1",
+      browserKind: "chrome",
+    });
+    expect((poll1.data as Record<string, unknown>).forceReload).toBe(true);
+
+    // Once reloaded to current version, outdated clears cleanly
+    const poll2 = await requestJson(cfg.serverUrl, cfg.token, "/api/ext/poll", "POST", {
+      activeTabs: 1,
+      hasGeminiTab: true,
+      activeChatUrls: [CHAT_URL],
+      extensionVersion: GEMINI_WEB_EXTENSION_VERSION,
+      browserKind: "chrome",
+    });
+    expect((poll2.data as Record<string, unknown>).forceReload).toBeUndefined();
+    expect(runtime.extensionUpdateInfo().outdated).toBe(false);
+    expect(runtime.status().reason).toBe("已连接 Chrome Gemini 网页");
   });
 });

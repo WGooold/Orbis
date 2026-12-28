@@ -30,14 +30,14 @@ private let kOrbaHeaderBytes = 16
 private let kMaxMediaFrameBytes = 960 * 1024 // Matches REMOTE_DESKTOP_MAX_FRAME_BYTES in protocol
 private let kMaxAudioPacketBytes = 16 * 1024
 private let kMaxScreenshotBytes = 2_500_000
-private let kOrbisEventUserData: Int64 = 0x4F52_4253 // "ORBS"
+let kOrbisEventUserData: Int64 = 0x4F52_4253 // "ORBS"
 private let kHeldInputLeaseMs: UInt64 = 15_000
 
-private struct HelperError: Error {
+struct HelperError: Error {
     let code: String
 }
 
-private func monotonicMillis() -> UInt64 {
+func monotonicMillis() -> UInt64 {
     var info = mach_timebase_info_data_t()
     mach_timebase_info(&info)
     let ticks = mach_absolute_time()
@@ -235,24 +235,46 @@ private func buildOrhPacket(kind: UInt8, payload: Data) -> Data? {
     return packet
 }
 
-// MARK: - Thread-Safe Binary Packet Writer
+// MARK: - Thread-Safe Non-Blocking Priority Binary Packet Writer
 
-private final class PacketWriter: @unchecked Sendable {
+final class PacketWriter: @unchecked Sendable {
     private let fd: Int32
     private let lock = NSLock()
+    private let writeQueue = DispatchQueue(label: "com.orbis.desktop.helper.writer", qos: .userInteractive)
+    private var controlQueue: [Data] = []
+    private var mediaQueue: [Data] = []
+    private var audioQueue: [Data] = []
+    private var drainScheduled = false
+    private var closed = false
+    private var onMediaDrained: (() -> Void)? = nil
+    private var onMediaDropped: (() -> Void)? = nil
+
+    private static let maxQueuedMediaSoft = 2
+    private static let maxQueuedMediaKeyframe = 4
+    private static let maxQueuedMediaHard = 8
+    private static let maxQueuedAudio = 32
 
     init(fd: Int32) {
         self.fd = fd
     }
 
-    func sendRawPacket(kind: UInt8, payload: Data) {
-        guard let packet = buildOrhPacket(kind: kind, payload: payload) else {
-            return
-        }
+    func setMediaFlowCallbacks(onDrained: (() -> Void)?, onDropped: (() -> Void)?) {
+        lock.lock()
+        self.onMediaDrained = onDrained
+        self.onMediaDropped = onDropped
+        lock.unlock()
+    }
+
+    func hasMediaWriteRoom(isKeyframe: Bool) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        packet.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return }
+        let limit = isKeyframe ? Self.maxQueuedMediaKeyframe : Self.maxQueuedMediaSoft
+        return !closed && mediaQueue.count < limit
+    }
+
+    private func writeAllBlocking(_ packet: Data) -> Bool {
+        return packet.withUnsafeBytes { rawBuf -> Bool in
+            guard let base = rawBuf.baseAddress else { return true }
             var written = 0
             let total = rawBuf.count
             while written < total {
@@ -262,9 +284,117 @@ private final class PacketWriter: @unchecked Sendable {
                 } else if n < 0 && errno == EINTR {
                     continue
                 } else {
-                    break
+                    return false
                 }
             }
+            return true
+        }
+    }
+
+    private func drainLoopOnWriteQueue() {
+        while true {
+            var nextPacket: Data? = nil
+            var notifyMediaDrained: (() -> Void)? = nil
+
+            lock.lock()
+            if closed {
+                controlQueue.removeAll()
+                mediaQueue.removeAll()
+                audioQueue.removeAll()
+                drainScheduled = false
+                lock.unlock()
+                return
+            }
+            // Control JSON responses & Stage/focus events always jump ahead of video/audio frames.
+            if !controlQueue.isEmpty {
+                nextPacket = controlQueue.removeFirst()
+            } else if !audioQueue.isEmpty {
+                nextPacket = audioQueue.removeFirst()
+            } else if !mediaQueue.isEmpty {
+                nextPacket = mediaQueue.removeFirst()
+                if mediaQueue.isEmpty {
+                    notifyMediaDrained = onMediaDrained
+                }
+            } else {
+                drainScheduled = false
+                lock.unlock()
+                return
+            }
+            lock.unlock()
+
+            if let pkt = nextPacket {
+                if !writeAllBlocking(pkt) {
+                    lock.lock()
+                    closed = true
+                    controlQueue.removeAll()
+                    mediaQueue.removeAll()
+                    audioQueue.removeAll()
+                    drainScheduled = false
+                    lock.unlock()
+                    return
+                }
+            }
+            notifyMediaDrained?()
+        }
+    }
+
+    @discardableResult
+    func sendRawPacket(kind: UInt8, payload: Data, isKeyframe: Bool = true) -> Bool {
+        guard let packet = buildOrhPacket(kind: kind, payload: payload) else {
+            return false
+        }
+        var shouldSchedule = false
+        var droppedCallback: (() -> Void)? = nil
+        var accepted = true
+
+        lock.lock()
+        if closed {
+            lock.unlock()
+            return false
+        }
+        switch kind {
+        case kPacketKindJson:
+            controlQueue.append(packet)
+        case kPacketKindAudio:
+            if audioQueue.count >= Self.maxQueuedAudio {
+                audioQueue.removeFirst(audioQueue.count - Self.maxQueuedAudio + 1)
+            }
+            audioQueue.append(packet)
+        default:
+            if mediaQueue.count >= Self.maxQueuedMediaHard {
+                if isKeyframe {
+                    // Self-contained IDR keyframe safely supersedes stale queued frames.
+                    mediaQueue.removeAll(keepingCapacity: true)
+                    mediaQueue.append(packet)
+                    droppedCallback = onMediaDropped
+                } else {
+                    // Never enqueue an orphan P-frame after dropping its DPB reference frames;
+                    // reject without advancing `seq` and request a compact IDR next.
+                    accepted = false
+                    droppedCallback = onMediaDropped
+                }
+            } else {
+                mediaQueue.append(packet)
+            }
+        }
+        if accepted && !drainScheduled {
+            drainScheduled = true
+            shouldSchedule = true
+        }
+        lock.unlock()
+
+        droppedCallback?()
+        if shouldSchedule {
+            writeQueue.async { [weak self] in
+                self?.drainLoopOnWriteQueue()
+            }
+        }
+        return accepted
+    }
+
+    func flushSync() {
+        writeQueue.sync { [weak self] in
+            self?.drainLoopOnWriteQueue()
         }
     }
 
@@ -314,8 +444,7 @@ private final class PacketWriter: @unchecked Sendable {
         ) else {
             return false
         }
-        sendRawPacket(kind: kPacketKindMedia, payload: orbd)
-        return true
+        return sendRawPacket(kind: kPacketKindMedia, payload: orbd, isKeyframe: keyframe)
     }
 
     @discardableResult
@@ -346,7 +475,7 @@ private final class PacketWriter: @unchecked Sendable {
 
 // MARK: - Display Enumeration
 
-private struct DisplayInfo {
+struct DisplayInfo {
     let cgId: CGDirectDisplayID
     let id: String
     let name: String
@@ -384,14 +513,67 @@ private struct DisplayInfo {
     }
 }
 
-private func runOnMainSync<T>(_ block: () -> T) -> T {
+func runOnMainSync<T>(_ block: () -> T) -> T {
     if Thread.isMainThread {
         return block()
     }
     return DispatchQueue.main.sync(execute: block)
 }
 
-private func enumerateDisplays() -> [DisplayInfo] {
+private func displayReconfigCallback(
+    _ display: CGDirectDisplayID,
+    _ flags: CGDisplayChangeSummaryFlags,
+    _ userInfo: UnsafeMutableRawPointer?
+) {
+    DisplayCache.shared.invalidate()
+}
+
+final class DisplayCache: @unchecked Sendable {
+    static let shared = DisplayCache()
+    private let lock = NSLock()
+    private var cached: [DisplayInfo] = []
+    private var cachedAtMs: UInt64 = 0
+    private var callbackRegistered = false
+    private static let ttlMs: UInt64 = 1_500
+
+    private func ensureCallbackRegisteredLocked() {
+        guard !callbackRegistered else { return }
+        callbackRegistered = true
+        CGDisplayRegisterReconfigurationCallback(displayReconfigCallback, nil)
+    }
+
+    func invalidate() {
+        lock.lock()
+        cached.removeAll(keepingCapacity: true)
+        cachedAtMs = 0
+        lock.unlock()
+    }
+
+    func getIfFresh() -> [DisplayInfo]? {
+        lock.lock()
+        defer { lock.unlock() }
+        ensureCallbackRegisteredLocked()
+        guard !cached.isEmpty else { return nil }
+        let now = monotonicMillis()
+        guard now >= cachedAtMs && (now - cachedAtMs) <= Self.ttlMs else {
+            return nil
+        }
+        return cached
+    }
+
+    func store(_ displays: [DisplayInfo]) {
+        lock.lock()
+        ensureCallbackRegisteredLocked()
+        cached = displays
+        cachedAtMs = monotonicMillis()
+        lock.unlock()
+    }
+}
+
+func enumerateDisplays(allowCached: Bool = false) -> [DisplayInfo] {
+    if allowCached, let hit = DisplayCache.shared.getIfFresh() {
+        return hit
+    }
     var count: UInt32 = 0
     guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else {
         return []
@@ -500,6 +682,7 @@ private func enumerateDisplays() -> [DisplayInfo] {
         if a.originX != b.originX { return a.originX < b.originX }
         return a.originY < b.originY
     }
+    DisplayCache.shared.store(result)
     return result
 }
 
@@ -521,7 +704,7 @@ private func resolveDisplay(displayId: String?, displays: [DisplayInfo]) -> Disp
 
 // MARK: - Image Utilities & Hashing
 
-private func computeScaledDimensions(srcWidth: Int, srcHeight: Int, maxDimension: Int, forceEven: Bool) -> (Int, Int) {
+func computeScaledDimensions(srcWidth: Int, srcHeight: Int, maxDimension: Int, forceEven: Bool) -> (Int, Int) {
     let clampedMax = max(64, maxDimension)
     let longest = max(srcWidth, srcHeight)
     var outW = srcWidth
@@ -543,7 +726,7 @@ private func computeScaledDimensions(srcWidth: Int, srcHeight: Int, maxDimension
     return (outW, outH)
 }
 
-private func resizeCGImage(_ image: CGImage, width: Int, height: Int) -> CGImage? {
+func resizeCGImage(_ image: CGImage, width: Int, height: Int) -> CGImage? {
     if image.width == width && image.height == height {
         return image
     }
@@ -565,7 +748,7 @@ private func resizeCGImage(_ image: CGImage, width: Int, height: Int) -> CGImage
     return ctx.makeImage()
 }
 
-private func encodeCGImage(_ image: CGImage, format: String, quality: Int, maxBytes: Int) -> (data: Data, mimeType: String)? {
+func encodeCGImage(_ image: CGImage, format: String, quality: Int, maxBytes: Int) -> (data: Data, mimeType: String)? {
     let isPng = (format.lowercased() == "png")
     if isPng {
         let out = NSMutableData()
@@ -836,7 +1019,7 @@ private func isMacSessionLocked() -> Bool {
     return false
 }
 
-private func isAxElementSecure(_ elem: AXUIElement) -> Bool {
+func isAxElementSecure(_ elem: AXUIElement) -> Bool {
     var roleRef: CFTypeRef?
     if AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleRef) == .success,
        let role = roleRef as? String,
@@ -1559,12 +1742,13 @@ private final class SCStreamOutputBridge: NSObject, SCStreamOutput, SCStreamDele
     }
 }
 
-private final class StreamController: @unchecked Sendable {
+final class StreamController: @unchecked Sendable {
     private let writer: PacketWriter
     private let queue = DispatchQueue(label: "com.orbis.desktop.helper.stream", qos: .userInteractive)
 
     private var active = false
     private var display: DisplayInfo?
+    private var stageCapture: StageCaptureTarget? = nil
     private var codec: String = "h264"
     private var maxDimension: Int = 1920
     private var maxFps: Int = 24
@@ -1582,6 +1766,8 @@ private final class StreamController: @unchecked Sendable {
     private var lastEncodeFailureAtMs: UInt64 = 0
     private var stillRefinementRemaining: Int = 0
     private var refinementGen: UInt64 = 0
+    private var deferredFreshFramePending: Bool = false
+    private var deferredFrameGen: UInt64 = 0
 
     private var h264Encoder: H264AnnexBEncoder?
     private var scStreamRef: AnyObject?
@@ -1603,6 +1789,20 @@ private final class StreamController: @unchecked Sendable {
 
     init(writer: PacketWriter) {
         self.writer = writer
+        writer.setMediaFlowCallbacks(
+            onDrained: { [weak self] in
+                self?.queue.async { [weak self] in
+                    self?.flushDeferredFreshFrameLocked()
+                }
+            },
+            onDropped: { [weak self] in
+                self?.queue.async { [weak self] in
+                    guard let self = self, self.active else { return }
+                    self.forceKeyframePending = true
+                    self.deferredFreshFramePending = true
+                }
+            }
+        )
     }
 
     func start(params: [String: Any]) -> Result<[String: Any], HelperError> {
@@ -1632,7 +1832,18 @@ private final class StreamController: @unchecked Sendable {
         return queue.sync { () -> Result<[String: Any], HelperError> in
             stopLocked()
             var activeCodec = reqCodec
-            self.display = targetDisplay
+            let activeStage = self.stageCapture
+            let effectiveDisplay: DisplayInfo
+            if let st = activeStage,
+               st.mode == "stage",
+               let vdid = st.displayID,
+               params["displayId"] == nil,
+               let vDisp = displays.first(where: { $0.cgId == vdid }) {
+                effectiveDisplay = vDisp
+            } else {
+                effectiveDisplay = targetDisplay
+            }
+            self.display = effectiveDisplay
             self.codec = activeCodec
             self.maxDimension = reqMaxDim
             self.maxFps = reqMaxFps
@@ -1649,14 +1860,11 @@ private final class StreamController: @unchecked Sendable {
             self.lastEncodeFailureAtMs = 0
             self.stillRefinementRemaining = 0
             self.refinementGen &+= 1
+            self.deferredFreshFramePending = false
+            self.deferredFrameGen &+= 1
             self.lastCursorKey = ""
 
-            let (outW, outH) = computeScaledDimensions(
-                srcWidth: targetDisplay.physicalWidth,
-                srcHeight: targetDisplay.physicalHeight,
-                maxDimension: reqMaxDim,
-                forceEven: true
-            )
+            let (outW, outH) = computeOutputDimensionsLocked(display: effectiveDisplay, maxDim: reqMaxDim)
             self.targetWidth = outW
             self.targetHeight = outH
 
@@ -1675,17 +1883,17 @@ private final class StreamController: @unchecked Sendable {
             self.minFrameIntervalMs = UInt64(max(1, 1000 / max(1, effectiveFps)))
 
             self.active = true
-            startCaptureBackendLocked(display: targetDisplay, width: outW, height: outH, fps: effectiveFps)
+            startCaptureBackendLocked(display: effectiveDisplay, width: outW, height: outH, fps: effectiveFps)
             startCursorPollingLocked()
-            kickImmediateInitialFrameLocked(display: targetDisplay, width: outW, height: outH, requireNativeSize: false)
+            kickImmediateInitialFrameLocked(display: effectiveDisplay, width: outW, height: outH, requireNativeSize: false)
 
             return .success([
                 "started": true,
-                "displayId": targetDisplay.id,
+                "displayId": effectiveDisplay.id,
                 "codec": activeCodec,
                 "width": outW,
                 "height": outH,
-                "scalePercent": targetDisplay.scalePercent,
+                "scalePercent": effectiveDisplay.scalePercent,
             ])
         }
     }
@@ -1753,12 +1961,7 @@ private final class StreamController: @unchecked Sendable {
                 h264Encoder?.invalidate()
                 h264Encoder = nil
                 self.display = targetDisplay
-                let (outW, outH) = computeScaledDimensions(
-                    srcWidth: targetDisplay.physicalWidth,
-                    srcHeight: targetDisplay.physicalHeight,
-                    maxDimension: maxDimension,
-                    forceEven: true
-                )
+                let (outW, outH) = computeOutputDimensionsLocked(display: targetDisplay, maxDim: maxDimension)
                 self.targetWidth = outW
                 self.targetHeight = outH
                 self.lastFrameHash = nil
@@ -1779,12 +1982,7 @@ private final class StreamController: @unchecked Sendable {
                 startCaptureBackendLocked(display: targetDisplay, width: outW, height: outH, fps: effectiveFps)
                 kickImmediateInitialFrameLocked(display: targetDisplay, width: outW, height: outH, requireNativeSize: false)
             } else if needsResizeStream {
-                let (outW, outH) = computeScaledDimensions(
-                    srcWidth: targetDisplay.physicalWidth,
-                    srcHeight: targetDisplay.physicalHeight,
-                    maxDimension: maxDimension,
-                    forceEven: true
-                )
+                let (outW, outH) = computeOutputDimensionsLocked(display: targetDisplay, maxDim: maxDimension)
                 let dimsChanged = (outW != targetWidth || outH != targetHeight)
                 self.targetWidth = outW
                 self.targetHeight = outH
@@ -1792,6 +1990,8 @@ private final class StreamController: @unchecked Sendable {
                 self.forceKeyframePending = true
                 self.stillRefinementRemaining = 0
                 self.refinementGen &+= 1
+                self.deferredFreshFramePending = false
+                self.deferredFrameGen &+= 1
                 var effectiveFps = maxFps
                 if codec == "h264" {
                     if dimsChanged || h264Encoder == nil {
@@ -1851,6 +2051,156 @@ private final class StreamController: @unchecked Sendable {
         }
     }
 
+    private func computeOutputDimensionsLocked(display: DisplayInfo, maxDim: Int) -> (Int, Int) {
+        if let st = stageCapture, st.mode == "stage", st.displayID == display.cgId {
+            let srcPhysW = max(16, Int((Double(st.localShownArea.width) * display.scaleFactor).rounded()))
+            let srcPhysH = max(16, Int((Double(st.localShownArea.height) * display.scaleFactor).rounded()))
+            var effectiveMaxDim = maxDim
+            let vpLong = Double(max(st.viewport.width, st.viewport.height))
+            if vpLong >= 100.0 {
+                let clientScale = max(1.0, min(4.0, StageRuntime.shared.currentScale()))
+                let viewportPhysCap = max(1280, Int((vpLong * clientScale * 1.15).rounded()))
+                effectiveMaxDim = min(maxDim, viewportPhysCap)
+            }
+            return computeScaledDimensions(srcWidth: srcPhysW, srcHeight: srcPhysH, maxDimension: effectiveMaxDim, forceEven: true)
+        }
+        return computeScaledDimensions(
+            srcWidth: display.physicalWidth,
+            srcHeight: display.physicalHeight,
+            maxDimension: maxDim,
+            forceEven: true
+        )
+    }
+
+    @available(macOS 12.3, *)
+    private func buildSCConfigOnlyLocked(
+        display: DisplayInfo,
+        width: Int,
+        height: Int,
+        fps: Int
+    ) -> SCStreamConfiguration {
+        let config = SCStreamConfiguration()
+        if let st = stageCapture, st.mode == "stage", st.displayID == display.cgId {
+            config.sourceRect = st.localShownArea
+            config.scalesToFit = true
+        }
+        config.width = width
+        config.height = height
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.queueDepth = 4
+        config.showsCursor = false
+        if #available(macOS 13.0, *) {
+            config.capturesAudio = audioEnabled
+            config.sampleRate = 24_000
+            config.channelCount = 2
+            config.excludesCurrentProcessAudio = false
+        }
+        return config
+    }
+
+    @available(macOS 12.3, *)
+    private func buildSCFilterAndConfigLocked(
+        content: SCShareableContent,
+        display: DisplayInfo,
+        width: Int,
+        height: Int,
+        fps: Int
+    ) -> (filter: SCContentFilter, config: SCStreamConfiguration)? {
+        guard let scDisplay = content.displays.first(where: { $0.displayID == display.cgId }) else {
+            return nil
+        }
+        // Capture the entire dedicated virtual display surface (cropped to `sourceRect`) rather than
+        // filtering to a single PID, so out-of-process macOS Open/Save panels (`openAndSavePanelService`),
+        // Share sheets, QuickLook, and IME candidate popups are 100% visible AND same-display window
+        // hot-switches never pay a ~200ms `SCShareableContent` + `updateContentFilter` IPC penalty.
+        let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+        let config = buildSCConfigOnlyLocked(display: display, width: width, height: height, fps: fps)
+        return (filter, config)
+    }
+
+    /// Hot-switches SCStream configuration in-place on the same virtual display without stopping capture,
+    /// fetching `SCShareableContent`, or interrupting audio; only recreates VTCompressionSession if dimensions change.
+    @discardableResult
+    func applyStageCapture(_ next: StageCaptureTarget?) -> Bool {
+        return queue.sync {
+            self.stageCapture = next
+            guard self.active else { return true }
+
+            let displays = enumerateDisplays()
+            let targetDisplay: DisplayInfo
+            if let next, next.mode == "stage", let vdid = next.displayID,
+               let vDisp = displays.first(where: { $0.cgId == vdid }) {
+                targetDisplay = vDisp
+            } else if let cur = self.display,
+                      displays.contains(where: { $0.cgId == cur.cgId && CGDisplayVendorNumber($0.cgId) != StageDisplay.vendor }) {
+                targetDisplay = cur
+            } else if let primary = displays.first(where: { $0.isPrimary }) ?? displays.first {
+                targetDisplay = primary
+            } else {
+                return false
+            }
+
+            let (outW, outH) = computeOutputDimensionsLocked(display: targetDisplay, maxDim: maxDimension)
+            let sameDisplay = (self.display?.cgId == targetDisplay.cgId)
+
+            if #available(macOS 12.3, *), sameDisplay, let stream = scStreamRef as? SCStream {
+                let dimsChanged = (outW != self.targetWidth || outH != self.targetHeight)
+                self.display = targetDisplay
+                self.targetWidth = outW
+                self.targetHeight = outH
+                self.lastPixelBuffer = nil
+                self.lastFrameHash = nil
+                self.forceKeyframePending = true
+                self.stillRefinementRemaining = 0
+                self.refinementGen &+= 1
+                self.deferredFreshFramePending = false
+                self.deferredFrameGen &+= 1
+
+                if dimsChanged && codec == "h264" {
+                    h264Encoder?.invalidate()
+                    h264Encoder = makeEncoderLocked(width: outW, height: outH, bitrateKbps: bitrateKbps, maxFps: maxFps)
+                }
+
+                let effFps = self.h264Encoder?.effectiveMaxFps ?? maxFps
+                self.minFrameIntervalMs = UInt64(max(1, 1000 / max(1, effFps)))
+                let config = buildSCConfigOnlyLocked(
+                    display: targetDisplay,
+                    width: outW,
+                    height: outH,
+                    fps: effFps
+                )
+                let semConfig = DispatchSemaphore(value: 0)
+                stream.updateConfiguration(config) { _ in semConfig.signal() }
+                _ = semConfig.wait(timeout: .now() + 0.5)
+                kickImmediateInitialFrameLocked(display: targetDisplay, width: outW, height: outH, requireNativeSize: false)
+                return true
+            }
+
+            // Different display (e.g. desktop <-> virtual display transition): rebuild stream cleanly.
+            stopCaptureBackendLocked()
+            h264Encoder?.invalidate()
+            h264Encoder = nil
+            self.display = targetDisplay
+            self.targetWidth = outW
+            self.targetHeight = outH
+            self.lastFrameHash = nil
+            self.lastPixelBuffer = nil
+            self.forceKeyframePending = true
+            self.stillRefinementRemaining = 0
+            self.refinementGen &+= 1
+            var effFps = maxFps
+            if codec == "h264" {
+                self.h264Encoder = makeEncoderLocked(width: outW, height: outH, bitrateKbps: bitrateKbps, maxFps: maxFps)
+                effFps = self.h264Encoder?.effectiveMaxFps ?? maxFps
+            }
+            self.minFrameIntervalMs = UInt64(max(1, 1000 / max(1, effFps)))
+            startCaptureBackendLocked(display: targetDisplay, width: outW, height: outH, fps: effFps)
+            kickImmediateInitialFrameLocked(display: targetDisplay, width: outW, height: outH, requireNativeSize: false)
+            return true
+        }
+    }
+
     func stop() {
         queue.sync {
             stopLocked()
@@ -1898,10 +2248,12 @@ private final class StreamController: @unchecked Sendable {
         h264PacerTimer?.cancel()
         h264PacerTimer = nil
         guard codec == "h264" else { return }
-        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
-        let pacerFps = min(60, max(1, fps))
-        let intervalUs = max(4_000, 1_000_000 / pacerFps)
-        timer.schedule(deadline: .now() + .microseconds(intervalUs), repeating: .microseconds(intervalUs), leeway: .microseconds(500))
+        // Lightweight idle recovery & 1 Hz keepalive watchdog only:
+        // live motion is 100% VSync event-driven by SCStream (up to 120 FPS) + trailing deferred flush + bounded static refinement,
+        // so this timer never competes with SCStream during scrolling or floods stdout at 60 FPS when static.
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let intervalMs = 250
+        timer.schedule(deadline: .now() + .milliseconds(intervalMs), repeating: .milliseconds(intervalMs), leeway: .milliseconds(30))
         timer.setEventHandler { [weak self] in
             guard let self = self,
                   self.active,
@@ -1913,22 +2265,11 @@ private final class StreamController: @unchecked Sendable {
             if self.lastEncodeFailureAtMs > 0 && nowMs >= self.lastEncodeFailureAtMs && (nowMs - self.lastEncodeFailureAtMs) < 250 {
                 return
             }
-            let jitterSlackMs = max(UInt64(4), self.minFrameIntervalMs / 5)
-            if !self.forceKeyframePending && (nowMs - self.lastEmitMs + jitterSlackMs < self.minFrameIntervalMs) {
-                return
-            }
-            let forceIdr = self.forceKeyframePending
-            self.forceKeyframePending = false
-            self.lastEmitMs = nowMs
-            let ok = self.h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: forceIdr) ?? false
-            if ok {
-                self.lastEncodeFailureAtMs = 0
-            } else {
-                self.lastEncodeFailureAtMs = nowMs
-                if forceIdr {
-                    self.forceKeyframePending = true
-                }
-            }
+            let idleElapsedMs = nowMs >= self.lastEmitMs ? (nowMs - self.lastEmitMs) : 0
+            let needsEmit = self.forceKeyframePending || self.deferredFreshFramePending || idleElapsedMs >= 1_000
+            guard needsEmit else { return }
+            guard self.writer.hasMediaWriteRoom(isKeyframe: self.forceKeyframePending) else { return }
+            self.encodeH264PixelBufferLocked(pb, nowMs: nowMs, scheduleRefinement: false)
         }
         self.h264PacerTimer = timer
         timer.resume()
@@ -1938,8 +2279,21 @@ private final class StreamController: @unchecked Sendable {
         snapshotGeneration &+= 1
         let expectedGen = snapshotGeneration
         let startSeq = self.seq
+        let fallbackRect: CGRect? = (self.stageCapture?.mode == "stage" && self.stageCapture?.displayID == display.cgId)
+            ? self.stageCapture?.localShownArea
+            : nil
         snapshotQueue.async { [weak self] in
-            guard let pb = captureImmediatePixelBuffer(display: display, width: width, height: height) else {
+            let capturedPb: CVPixelBuffer?
+            if let fallbackRect {
+                if let img = captureScreenshotImage(display: display, localRect: fallbackRect, maxDimension: max(width, height)) {
+                    capturedPb = drawCGImageIntoPixelBuffer(img, width: width, height: height)
+                } else {
+                    capturedPb = nil
+                }
+            } else {
+                capturedPb = captureImmediatePixelBuffer(display: display, width: width, height: height)
+            }
+            guard let pb = capturedPb else {
                 return
             }
             self?.queue.async { [weak self] in
@@ -1983,8 +2337,21 @@ private final class StreamController: @unchecked Sendable {
                CVPixelBufferGetHeight(cur) == height {
                 return
             }
+            let fallbackRect: CGRect? = (self.stageCapture?.mode == "stage" && self.stageCapture?.displayID == display.cgId)
+                ? self.stageCapture?.localShownArea
+                : nil
             self.snapshotQueue.async { [weak self] in
-                guard let pb = captureImmediatePixelBuffer(display: display, width: width, height: height) else {
+                let capturedPb: CVPixelBuffer?
+                if let fallbackRect {
+                    if let img = captureScreenshotImage(display: display, localRect: fallbackRect, maxDimension: max(width, height)) {
+                        capturedPb = drawCGImageIntoPixelBuffer(img, width: width, height: height)
+                    } else {
+                        capturedPb = nil
+                    }
+                } else {
+                    capturedPb = captureImmediatePixelBuffer(display: display, width: width, height: height)
+                }
+                guard let pb = capturedPb else {
                     return
                 }
                 self?.queue.async { [weak self] in
@@ -2012,7 +2379,7 @@ private final class StreamController: @unchecked Sendable {
     private func startSCStreamLocked(display: DisplayInfo, width: Int, height: Int, fps: Int) -> Bool {
         guard let content = ShareableContentCache.shared.fetch(forceRefresh: false)
                 ?? ShareableContentCache.shared.fetch(forceRefresh: true),
-              let scDisplay = content.displays.first(where: { $0.displayID == display.cgId }) else {
+              content.displays.contains(where: { $0.displayID == display.cgId }) else {
             return false
         }
         final class SetupBox: @unchecked Sendable {
@@ -2023,20 +2390,17 @@ private final class StreamController: @unchecked Sendable {
         let box = SetupBox()
         let sem = DispatchSemaphore(value: 0)
 
-        let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
-        let config = SCStreamConfiguration()
-        config.width = width
-        config.height = height
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
-        config.pixelFormat = kCVPixelFormatType_32BGRA
-        config.queueDepth = 4
-        config.showsCursor = false
-        if #available(macOS 13.0, *) {
-            config.capturesAudio = self.audioEnabled
-            config.sampleRate = 24_000
-            config.channelCount = 2
-            config.excludesCurrentProcessAudio = false
+        guard let built = self.buildSCFilterAndConfigLocked(
+            content: content,
+            display: display,
+            width: width,
+            height: height,
+            fps: fps
+        ) else {
+            return false
         }
+        let filter = built.filter
+        let config = built.config
 
         let bridge = SCStreamOutputBridge(
             onScreenSample: { [weak self] sampleBuffer in
@@ -2105,6 +2469,10 @@ private final class StreamController: @unchecked Sendable {
             config.pixelFormat = kCVPixelFormatType_32BGRA
             config.queueDepth = 4
             config.showsCursor = false
+            if let st = stageCapture, st.mode == "stage", st.displayID == display?.cgId {
+                config.sourceRect = st.localShownArea
+                config.scalesToFit = true
+            }
             if #available(macOS 13.0, *) {
                 config.capturesAudio = audioEnabled
                 config.sampleRate = 24_000
@@ -2280,25 +2648,97 @@ private final class StreamController: @unchecked Sendable {
         }
     }
 
+    private func encodeH264PixelBufferLocked(_ pb: CVPixelBuffer, nowMs: UInt64, scheduleRefinement: Bool) {
+        deferredFreshFramePending = false
+        deferredFrameGen &+= 1
+        let forceIdr = forceKeyframePending
+        forceKeyframePending = false
+        lastEmitMs = nowMs
+        let ok = h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: forceIdr) ?? false
+        if ok {
+            lastEncodeFailureAtMs = 0
+            if scheduleRefinement {
+                stillRefinementRemaining = forceIdr ? 1 : 2
+                scheduleStaticRefinementLocked()
+            }
+        } else {
+            lastEncodeFailureAtMs = nowMs
+            if forceIdr {
+                forceKeyframePending = true
+            }
+        }
+    }
+
+    private func scheduleDeferredFreshFrameLocked(delayMs: Int) {
+        deferredFrameGen &+= 1
+        let expectedGen = deferredFrameGen
+        let clampedMs = max(2, min(50, delayMs))
+        queue.asyncAfter(deadline: .now() + .milliseconds(clampedMs)) { [weak self] in
+            guard let self = self,
+                  self.active,
+                  self.deferredFrameGen == expectedGen else {
+                return
+            }
+            self.flushDeferredFreshFrameLocked()
+        }
+    }
+
+    private func flushDeferredFreshFrameLocked() {
+        guard active,
+              codec == "h264",
+              (deferredFreshFramePending || forceKeyframePending),
+              let pb = lastPixelBuffer else {
+            return
+        }
+        let nowMs = monotonicMillis()
+        if lastEncodeFailureAtMs > 0 && nowMs >= lastEncodeFailureAtMs && (nowMs - lastEncodeFailureAtMs) < 250 {
+            return
+        }
+        let jitterSlackMs = max(UInt64(2), minFrameIntervalMs / 4)
+        if !forceKeyframePending && nowMs >= lastEmitMs && (nowMs - lastEmitMs + jitterSlackMs < minFrameIntervalMs) {
+            let remaining = Int(minFrameIntervalMs - (nowMs - lastEmitMs))
+            scheduleDeferredFreshFrameLocked(delayMs: remaining)
+            return
+        }
+        guard writer.hasMediaWriteRoom(isKeyframe: forceKeyframePending) else {
+            return
+        }
+        encodeH264PixelBufferLocked(pb, nowMs: nowMs, scheduleRefinement: true)
+    }
+
     private func scheduleStaticRefinementLocked() {
         guard active, codec == "h264", stillRefinementRemaining > 0 else { return }
         refinementGen &+= 1
         let expectedGen = refinementGen
-        let delayMs = Int(max(24, min(60, minFrameIntervalMs + 6)))
+        let delayMs = Int(max(28, min(60, minFrameIntervalMs * 2)))
         queue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
             guard let self = self,
                   self.active,
                   self.refinementGen == expectedGen,
                   self.codec == "h264",
+                  !self.deferredFreshFramePending,
                   self.stillRefinementRemaining > 0,
                   let pb = self.lastPixelBuffer else {
                 return
             }
-            self.stillRefinementRemaining -= 1
-            self.lastEmitMs = monotonicMillis()
-            _ = self.h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: false)
-            if self.stillRefinementRemaining > 0 {
-                self.scheduleStaticRefinementLocked()
+            let nowMs = monotonicMillis()
+            if self.lastEncodeFailureAtMs > 0 && nowMs >= self.lastEncodeFailureAtMs && (nowMs - self.lastEncodeFailureAtMs) < 250 {
+                return
+            }
+            guard self.writer.hasMediaWriteRoom(isKeyframe: false) else {
+                return
+            }
+            let ok = self.h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: false) ?? false
+            if ok {
+                self.lastEncodeFailureAtMs = 0
+                self.lastEmitMs = nowMs
+                self.stillRefinementRemaining -= 1
+                if self.stillRefinementRemaining > 0 {
+                    self.scheduleStaticRefinementLocked()
+                }
+            } else {
+                self.lastEncodeFailureAtMs = nowMs
+                self.stillRefinementRemaining = 0
             }
         }
     }
@@ -2306,31 +2746,33 @@ private final class StreamController: @unchecked Sendable {
     private func processCapturedPixelBufferLocked(_ pb: CVPixelBuffer) {
         guard active, let disp = display else { return }
         let nowMs = monotonicMillis()
+        // Any newly captured frame supersedes pending static refinement passes.
+        stillRefinementRemaining = 0
+        refinementGen &+= 1
         let jitterSlackMs = max(UInt64(2), minFrameIntervalMs / 4)
-        if !forceKeyframePending && (nowMs - lastEmitMs + jitterSlackMs < minFrameIntervalMs) {
+        if !forceKeyframePending && nowMs >= lastEmitMs && (nowMs - lastEmitMs + jitterSlackMs < minFrameIntervalMs) {
             lastPixelBuffer = pb
+            if codec == "h264" {
+                deferredFreshFramePending = true
+                let remaining = Int(minFrameIntervalMs - (nowMs - lastEmitMs))
+                scheduleDeferredFreshFrameLocked(delayMs: remaining)
+            }
             return
         }
 
         if codec == "h264" {
+            lastPixelBuffer = pb
             if lastEncodeFailureAtMs > 0 && nowMs >= lastEncodeFailureAtMs && (nowMs - lastEncodeFailureAtMs) < 250 {
-                lastPixelBuffer = pb
+                deferredFreshFramePending = true
+                return
+            }
+            guard writer.hasMediaWriteRoom(isKeyframe: forceKeyframePending) else {
+                // Stdout pipe currently has >= 2 frames in flight; keep latest IOSurface without stalling VT or breaking P-frame seq!
+                deferredFreshFramePending = true
                 return
             }
             // Pure IOSurface -> VideoToolbox zero-copy path (no CPU CVPixelBufferLockBaseAddress readback!)
-            lastPixelBuffer = pb
-            lastEmitMs = nowMs
-            let forceIdr = forceKeyframePending
-            forceKeyframePending = false
-            let ok = h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: forceIdr) ?? false
-            if ok {
-                lastEncodeFailureAtMs = 0
-            } else {
-                lastEncodeFailureAtMs = nowMs
-                if forceIdr {
-                    forceKeyframePending = true
-                }
-            }
+            encodeH264PixelBufferLocked(pb, nowMs: nowMs, scheduleRefinement: true)
             return
         }
 
@@ -2376,18 +2818,30 @@ private final class StreamController: @unchecked Sendable {
     private func pollCursorLocked() {
         guard active, let activeDisp = display else { return }
         guard let loc = CGEvent(source: nil)?.location else { return }
-        let displays = enumerateDisplays()
-        let containing = displays.first { d in
-            loc.x >= CGFloat(d.originX) && loc.x < CGFloat(d.originX + d.width) &&
-                loc.y >= CGFloat(d.originY) && loc.y < CGFloat(d.originY + d.height)
-        } ?? activeDisp
 
-        let normX = max(0.0, min(1000.0, ((Double(loc.x) - Double(containing.originX)) / Double(max(1, containing.width))) * 1000.0))
-        let normY = max(0.0, min(1000.0, ((Double(loc.y) - Double(containing.originY)) / Double(max(1, containing.height))) * 1000.0))
+        let normX: Double
+        let normY: Double
+        let reportDisplayId: String
+        if let st = stageCapture, st.mode == "stage", st.displayID == activeDisp.cgId {
+            let resolved = StageCursor.shared.resolveNormPosition(livePoint: loc, in: st.globalShownArea)
+            normX = resolved.normX
+            normY = resolved.normY
+            reportDisplayId = activeDisp.id
+        } else {
+            let displays = enumerateDisplays(allowCached: true)
+            let containing = displays.first { d in
+                loc.x >= CGFloat(d.originX) && loc.x < CGFloat(d.originX + d.width) &&
+                    loc.y >= CGFloat(d.originY) && loc.y < CGFloat(d.originY + d.height)
+            } ?? activeDisp
+            normX = max(0.0, min(1000.0, ((Double(loc.x) - Double(containing.originX)) / Double(max(1, containing.width))) * 1000.0))
+            normY = max(0.0, min(1000.0, ((Double(loc.y) - Double(containing.originY)) / Double(max(1, containing.height))) * 1000.0))
+            reportDisplayId = containing.id
+        }
         let visible = true
+        let shape = StageCursor.shared.latestShape
         let qx = Int((normX * 10.0).rounded())
         let qy = Int((normY * 10.0).rounded())
-        let key = "\(containing.id):\(qx):\(qy):\(visible)"
+        let key = "\(reportDisplayId):\(qx):\(qy):\(visible):\(shape)"
         guard key != lastCursorKey else { return }
         lastCursorKey = key
 
@@ -2396,11 +2850,11 @@ private final class StreamController: @unchecked Sendable {
         writer.sendJsonObject([
             "event": "cursor",
             "cursor": [
-                "displayId": containing.id,
+                "displayId": reportDisplayId,
                 "normX": roundedX,
                 "normY": roundedY,
                 "visible": visible,
-                "shape": "arrow",
+                "shape": shape,
             ],
         ])
     }
@@ -2424,6 +2878,10 @@ private final class StreamController: @unchecked Sendable {
     private func stopLocked() {
         active = false
         snapshotGeneration &+= 1
+        refinementGen &+= 1
+        deferredFrameGen &+= 1
+        stillRefinementRemaining = 0
+        deferredFreshFramePending = false
         lastEncodeFailureAtMs = 0
         if let ct = cursorTimer {
             ct.cancel()
@@ -2457,7 +2915,12 @@ private final class StreamController: @unchecked Sendable {
                 return nil
             }
             var working = fullImg
-            if let rect = localRect, curDisp.width > 0, curDisp.height > 0 {
+            if let st = stageCapture, st.mode == "stage", st.displayID == curDisp.cgId {
+                // In Stage mode, `pb` is already cropped to `st.localShownArea`; avoid double-cropping by `pbW / curDisp.width`.
+                if let rect = localRect, !stageSameFrame(rect, st.localShownArea, tolerance: 2.0) {
+                    return nil
+                }
+            } else if let rect = localRect, curDisp.width > 0, curDisp.height > 0 {
                 let sx = Double(fullImg.width) / Double(curDisp.width)
                 let sy = Double(fullImg.height) / Double(curDisp.height)
                 let crop = CGRect(
@@ -2487,9 +2950,10 @@ private final class StreamController: @unchecked Sendable {
 // MARK: - Input Injection (CGEvent)
 
 private final class InputInjector: @unchecked Sendable {
-    private let lock = NSLock()
+    private let lock = NSRecursiveLock()
     private var heldButtons: Set<String> = []
     private var heldKeys: Set<CGKeyCode> = []
+    private var lastPointerLocation: CGPoint? = nil
     private var lastInjectedAtMs: UInt64 = 0
     private var lastBackgroundPid: pid_t = 0
     private var leaseGeneration: UInt64 = 0
@@ -2545,7 +3009,15 @@ private final class InputInjector: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        let displays = enumerateDisplays()
+        var lazyDisplays: [DisplayInfo]? = nil
+        func displaysIfNeeded() -> [DisplayInfo] {
+            if let existing = lazyDisplays {
+                return existing
+            }
+            let fetched = enumerateDisplays(allowCached: true)
+            lazyDisplays = fetched
+            return fetched
+        }
         let src = CGEventSource(stateID: .hidSystemState)
         var applied = 0
 
@@ -2555,6 +3027,16 @@ private final class InputInjector: @unchecked Sendable {
             let explicitPid = (ev["targetPid"] as? NSNumber)?.int32Value ?? 0
             switch kind {
             case "mouse":
+                let isStageForeground: Bool = {
+                    guard !isBackground,
+                          let t = StageRuntime.shared.currentTarget(),
+                          t.mode == "stage",
+                          t.displayID != nil else {
+                        return false
+                    }
+                    return true
+                }()
+                let displays = isStageForeground ? [] : displaysIfNeeded()
                 switch applyMouse(ev, displays: displays, source: src) {
                 case .success(let didApply):
                     if didApply {
@@ -2567,6 +3049,11 @@ private final class InputInjector: @unchecked Sendable {
                     return .failure(err)
                 }
             case "key":
+                if !isBackground,
+                   let st = StageRuntime.shared.currentTarget(),
+                   st.mode == "stage" {
+                    StageInput.shared.ensureKeyboardTargetFocusedIfNeeded(target: st)
+                }
                 let targetPid: pid_t? = isBackground
                     ? (explicitPid > 0 ? pid_t(explicitPid) : (lastBackgroundPid > 0 ? lastBackgroundPid : nil))
                     : nil
@@ -2592,6 +3079,11 @@ private final class InputInjector: @unchecked Sendable {
                     }
                 }
             case "text":
+                if !isBackground,
+                   let st = StageRuntime.shared.currentTarget(),
+                   st.mode == "stage" {
+                    StageInput.shared.ensureKeyboardTargetFocusedIfNeeded(target: st)
+                }
                 let targetPid: pid_t? = isBackground
                     ? (explicitPid > 0 ? pid_t(explicitPid) : (lastBackgroundPid > 0 ? lastBackgroundPid : nil))
                     : nil
@@ -2769,6 +3261,15 @@ private final class InputInjector: @unchecked Sendable {
         if clickState > 0 {
             event.setIntegerValueField(.mouseEventClickState, value: clickState)
         }
+        if targetPid == nil {
+            if let prev = lastPointerLocation {
+                let dx = Int64((point.x - prev.x).rounded())
+                let dy = Int64((point.y - prev.y).rounded())
+                event.setIntegerValueField(.mouseEventDeltaX, value: dx)
+                event.setIntegerValueField(.mouseEventDeltaY, value: dy)
+            }
+            lastPointerLocation = point
+        }
         if let pid = targetPid, pid > 0 {
             event.postToPid(pid)
         } else {
@@ -2781,8 +3282,22 @@ private final class InputInjector: @unchecked Sendable {
         let btnName = (ev["button"] as? String) ?? "left"
         let (btn, downType, upType, dragType) = buttonTypes(btnName)
         let flags = modifierFlags(from: ev["modifiers"])
-        let pt = resolveMousePoint(ev, displays: displays)
         let isBackground = (ev["background"] as? Bool) ?? false
+        let stageTarget: StageCaptureTarget? = {
+            guard !isBackground,
+                  let t = StageRuntime.shared.currentTarget(),
+                  t.mode == "stage",
+                  t.displayID != nil else {
+                return nil
+            }
+            return t
+        }()
+        let pt: CGPoint = {
+            if let stageTarget {
+                return StageInput.shared.resolveStageMousePoint(ev, target: stageTarget)
+            }
+            return resolveMousePoint(ev, displays: displays)
+        }()
         let checkOcclusion = (ev["checkOcclusion"] as? Bool) ?? false
         let explicitPid = (ev["targetPid"] as? NSNumber)?.int32Value ?? 0
         let explicitWinId = ((ev["windowId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2802,6 +3317,23 @@ private final class InputInjector: @unchecked Sendable {
                 return .failure(HelperError(code: "window_not_found"))
             }
             lastBackgroundPid = validPid
+        } else if let stageTarget {
+            // Stage virtual display foreground trust boundary:
+            // never reject clicks on popups/dropdowns/sheets via occlusion or panelIDs;
+            // on discrete pointer click/down/drag start (never scroll, which WindowServer delivers natively to the window under `pt`),
+            // warp/move pointer onto `pt` inside the Stage virtual display FIRST so apps that inspect
+            // `NSEvent.mouseLocation` inside `applicationDidBecomeActive:` (e.g. Gemini.app) stay on Stage,
+            // then fast-activate target app if not frontmost.
+            let isDiscretePointerStart = (action == "down" || action == "click" || action == "double_click" || action == "drag")
+            if isDiscretePointerStart {
+                StageRuntime.shared.recordSyntheticCursorWarp()
+                CGWarpMouseCursorPosition(pt)
+                CGAssociateMouseAndMouseCursorPosition(1)
+                lastPointerLocation = pt
+                postMouseEvent(source: source, type: .mouseMoved, point: pt, button: .left, clickState: 0, flags: flags)
+                usleep(4_000)
+                StageInput.shared.ensureTargetActiveFastIfNeeded(target: stageTarget)
+            }
         } else if checkOcclusion && (action == "click" || action == "double_click" || action == "down" || action == "drag") {
             let expectedPid: pid_t? = explicitPid > 0
                 ? pid_t(explicitPid)
@@ -2819,16 +3351,26 @@ private final class InputInjector: @unchecked Sendable {
                 return .success(true)
             }
             let moveType: CGEventType
+            let moveBtn: CGMouseButton
+            let moveClickState: Int64
             if heldButtons.contains("left") {
                 moveType = .leftMouseDragged
+                moveBtn = .left
+                moveClickState = 1
             } else if heldButtons.contains("right") {
                 moveType = .rightMouseDragged
+                moveBtn = .right
+                moveClickState = 1
             } else if heldButtons.contains("middle") {
                 moveType = .otherMouseDragged
+                moveBtn = .center
+                moveClickState = 1
             } else {
                 moveType = .mouseMoved
+                moveBtn = btn
+                moveClickState = 0
             }
-            postMouseEvent(source: source, type: moveType, point: pt, button: btn, clickState: 0, flags: flags)
+            postMouseEvent(source: source, type: moveType, point: pt, button: moveBtn, clickState: moveClickState, flags: flags)
             return .success(true)
         case "down":
             if !isBackground {
@@ -2868,14 +3410,17 @@ private final class InputInjector: @unchecked Sendable {
         case "drag":
             var endPt = pt
             if let endNormX = (ev["endNormX"] as? NSNumber)?.doubleValue,
-               let endNormY = (ev["endNormY"] as? NSNumber)?.doubleValue,
-               let resolvedEnd = resolvePointFromNorm(
-                   normX: endNormX,
-                   normY: endNormY,
-                   displayId: (ev["endDisplayId"] as? String) ?? (ev["displayId"] as? String),
-                   displays: displays
-               ) {
-                endPt = resolvedEnd
+               let endNormY = (ev["endNormY"] as? NSNumber)?.doubleValue {
+                if let stageTarget {
+                    endPt = stageTarget.mapNormalizedPoint(normX: endNormX, normY: endNormY)
+                } else if let resolvedEnd = resolvePointFromNorm(
+                    normX: endNormX,
+                    normY: endNormY,
+                    displayId: (ev["endDisplayId"] as? String) ?? (ev["displayId"] as? String),
+                    displays: displays
+                ) {
+                    endPt = resolvedEnd
+                }
             } else if let ex = (ev["endX"] as? NSNumber)?.doubleValue,
                       let ey = (ev["endY"] as? NSNumber)?.doubleValue {
                 endPt = CGPoint(x: ex, y: ey)
@@ -2909,31 +3454,15 @@ private final class InputInjector: @unchecked Sendable {
             postMouseEvent(source: source, type: upType, point: endPt, button: btn, clickState: 1, flags: flags, targetPid: bgPid)
             return .success(true)
         case "scroll":
-            if !isBackground && ev["normX"] != nil && ev["normY"] != nil {
-                postMouseEvent(source: source, type: .mouseMoved, point: pt, button: .left, clickState: 0, flags: flags)
-            }
-            let sy = Int32(((ev["scrollY"] as? NSNumber)?.doubleValue ?? 0.0).rounded())
-            let sx = Int32(((ev["scrollX"] as? NSNumber)?.doubleValue ?? 0.0).rounded())
-            guard let scrollEv = CGEvent(
-                scrollWheelEvent2Source: source,
-                units: .pixel,
-                wheelCount: 2,
-                wheel1: sy,
-                wheel2: sx,
-                wheel3: 0
-            ) else {
-                return .success(false)
-            }
-            scrollEv.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
-            if !flags.isEmpty {
-                scrollEv.flags = flags
-            }
-            if let pid = bgPid, pid > 0 {
-                scrollEv.postToPid(pid)
-            } else {
-                scrollEv.post(tap: .cghidEventTap)
-            }
-            return .success(true)
+            let ok = StageInput.shared.postSmoothScroll(
+                ev: ev,
+                point: pt,
+                flags: flags,
+                source: source,
+                isStageActive: stageTarget != nil,
+                targetPid: bgPid
+            )
+            return .success(ok)
         default:
             return .success(false)
         }
@@ -3026,8 +3555,9 @@ private final class InputInjector: @unchecked Sendable {
     func releaseHeldButtons() {
         lock.lock()
         defer { lock.unlock() }
-        guard !heldButtons.isEmpty || !heldKeys.isEmpty else { return }
         let source = CGEventSource(stateID: .hidSystemState)
+        StageInput.shared.endActiveScroll(source: source)
+        guard !heldButtons.isEmpty || !heldKeys.isEmpty else { return }
         let pt = CGEvent(source: nil)?.location ?? .zero
         let buttons = heldButtons
         heldButtons.removeAll()
@@ -3203,7 +3733,7 @@ private func mapMacVirtualKey(_ rawKey: String) -> (code: CGKeyCode, needsShift:
 
 // MARK: - Window Management, Accessibility Tree & Skydive Overlay Annotations
 
-private func axCopyString(_ elem: AXUIElement, _ attr: String) -> String? {
+func axCopyString(_ elem: AXUIElement, _ attr: String) -> String? {
     var ref: CFTypeRef?
     guard AXUIElementCopyAttributeValue(elem, attr as CFString, &ref) == .success, let val = ref else {
         return nil
@@ -3213,7 +3743,7 @@ private func axCopyString(_ elem: AXUIElement, _ attr: String) -> String? {
     return nil
 }
 
-private func axCopyBool(_ elem: AXUIElement, _ attr: String) -> Bool? {
+func axCopyBool(_ elem: AXUIElement, _ attr: String) -> Bool? {
     var ref: CFTypeRef?
     guard AXUIElementCopyAttributeValue(elem, attr as CFString, &ref) == .success, let val = ref else {
         return nil
@@ -3223,7 +3753,7 @@ private func axCopyBool(_ elem: AXUIElement, _ attr: String) -> Bool? {
     return nil
 }
 
-private func axCopyBounds(_ elem: AXUIElement) -> CGRect? {
+func axCopyBounds(_ elem: AXUIElement) -> CGRect? {
     var posRef: CFTypeRef?
     var sizeRef: CFTypeRef?
     guard AXUIElementCopyAttributeValue(elem, kAXPositionAttribute as CFString, &posRef) == .success,
@@ -3243,7 +3773,7 @@ private func axCopyBounds(_ elem: AXUIElement) -> CGRect? {
     return CGRect(origin: pt, size: sz)
 }
 
-private func axCopyChildren(_ elem: AXUIElement, _ attr: String = kAXChildrenAttribute as String) -> [AXUIElement] {
+func axCopyChildren(_ elem: AXUIElement, _ attr: String = kAXChildrenAttribute as String) -> [AXUIElement] {
     var ref: CFTypeRef?
     guard AXUIElementCopyAttributeValue(elem, attr as CFString, &ref) == .success,
           let arr = ref as? [AXUIElement] else {
@@ -3252,7 +3782,7 @@ private func axCopyChildren(_ elem: AXUIElement, _ attr: String = kAXChildrenAtt
     return arr
 }
 
-private func findDisplayIdForBounds(_ rect: CGRect, displays: [DisplayInfo]) -> String? {
+func findDisplayIdForBounds(_ rect: CGRect, displays: [DisplayInfo]) -> String? {
     let cx = rect.midX
     let cy = rect.midY
     for d in displays {
@@ -4177,16 +4707,27 @@ private func runSelfTestEncode() -> Int32 {
 private final class HelperServer: @unchecked Sendable {
     private let writer: PacketWriter
     private let stream: StreamController
+    private let stageQueue: DispatchQueue
+    private let stageObserver: StageObserver
     private let inputInjector = InputInjector()
     private let overlayController = MacOverlayAnnotationController()
     private let inputQueue = DispatchQueue(label: "com.orbis.desktop.helper.input", qos: .userInteractive)
+    private let micAudioQueue = DispatchQueue(label: "com.orbis.desktop.helper.mic", qos: .userInteractive)
+    private let launcherQueue = DispatchQueue(label: "com.orbis.desktop.helper.launcher", qos: .utility)
+    private let openAppQueue = DispatchQueue(label: "com.orbis.desktop.helper.openapp", qos: .userInitiated)
     private let coalescedMoveLock = NSLock()
     private var pendingCoalescedMove: [String: Any]? = nil
     private var moveDrainScheduled = false
 
-    init(writer: PacketWriter) {
+    init(writer: PacketWriter, stageQueue: DispatchQueue) {
         self.writer = writer
+        self.stageQueue = stageQueue
         self.stream = StreamController(writer: writer)
+        self.stageObserver = StageObserver(writer: writer, stream: self.stream, stageQueue: stageQueue)
+        let injector = self.inputInjector
+        StageRuntime.shared.setPhysicalInputIdleProvider {
+            UInt64(max(0, injector.physicalInputIdleMs()))
+        }
     }
 
     func shutdown() {
@@ -4198,7 +4739,147 @@ private final class HelperServer: @unchecked Sendable {
             self.inputInjector.releaseHeldButtons()
         }
         overlayController.clearAll()
+        StageNotifications.shared.teardown()
+        StageVirtualMic.shared.teardown()
         stream.stop()
+        StageWindowManager.shared.exitStage(stream: stream, observer: stageObserver)
+    }
+
+    /// Four-lane fast dispatcher invoked directly on `stdinQueue` (non-blocking):
+    /// - ALL `"input"` (fire-and-forget AND with `id`) + `"stage.text.commit"` -> `inputQueue` (`userInteractive`)
+    /// - `"stage.launcher.list"` -> `launcherQueue` (`utility`)
+    /// - Everything else returns `false` so `stdinQueue` routes it to `stageQueue` (`userInitiated`).
+    func tryHandleFastLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let data = trimmed.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let cmd = obj["cmd"] as? String else {
+            return false
+        }
+        let id = (obj["id"] as? String) ?? ""
+        let params = (obj["params"] as? [String: Any]) ?? [:]
+
+        switch cmd {
+        case "input":
+            handleInput(id: id, params: params)
+            return true
+        case "mic.audio":
+            if let b64 = params["dataBase64"] as? String, !b64.isEmpty {
+                micAudioQueue.async {
+                    StageVirtualMic.shared.ingestOrbaBase64(b64)
+                }
+            }
+            return true
+        case "mic.configure":
+            guard !id.isEmpty else { return true }
+            let enabled = (params["enabled"] as? Bool) ?? false
+            micAudioQueue.async { [weak self] in
+                let res = StageVirtualMic.shared.configure(enabled: enabled)
+                self?.writer.sendOk(id: id, result: res)
+            }
+            return true
+        case "notifications.configure":
+            guard !id.isEmpty else { return true }
+            let enabled = (params["enabled"] as? Bool) ?? false
+            launcherQueue.async { [weak self] in
+                guard let self else { return }
+                let res = StageNotifications.shared.configure(enabled: enabled, writer: self.writer)
+                self.writer.sendOk(id: id, result: res)
+            }
+            return true
+        case "stage.text.commit":
+            guard !id.isEmpty else { return true }
+            inputQueue.async { [weak self] in
+                guard let self else { return }
+                self.flushPendingMoveOnInputQueue()
+                switch StageInput.shared.handleTextCommit(params: params) {
+                case .success(let res): self.writer.sendOk(id: id, result: res)
+                case .failure(let err): self.writer.sendError(id: id, error: err.code)
+                }
+            }
+            return true
+        case "stage.launcher.list":
+            guard !id.isEmpty else { return true }
+            launcherQueue.async { [weak self] in
+                guard let self else { return }
+                let result = autoreleasepool { StageLauncher.shared.handleList(params: params) }
+                self.writer.sendOk(id: id, result: result)
+            }
+            return true
+        case "stage.menu.list":
+            guard !id.isEmpty else { return true }
+            launcherQueue.async { [weak self] in
+                guard let self else { return }
+                let result = autoreleasepool { StageMenuBar.shared.handleList(params: params) }
+                self.writer.sendOk(id: id, result: result)
+            }
+            return true
+        case "stage.menu.invoke":
+            guard !id.isEmpty else { return true }
+            launcherQueue.async { [weak self] in
+                guard let self else { return }
+                switch StageMenuBar.shared.handleInvoke(
+                    params: params,
+                    stageQueue: self.stageQueue,
+                    stream: self.stream,
+                    observer: self.stageObserver,
+                    writer: self.writer
+                ) {
+                case .success(let res): self.writer.sendOk(id: id, result: res)
+                case .failure(let err): self.writer.sendError(id: id, error: err.code)
+                }
+            }
+            return true
+        case "stage.configure":
+            // Bump open-app generation on mode exit or explicit window target change so slow cold launches abort within <=40ms,
+            // while allowing passive viewport/FPS/privacy updates to coexist with an in-flight `open_app`.
+            let reqMode = ((params["stageMode"] as? String) ?? "desktop").lowercased()
+            let hasExplicitTarget = (params["targetWindowId"] != nil)
+            if reqMode != "stage" || hasExplicitTarget || !StageRuntime.shared.hasInFlightOpenApp() {
+                _ = StageRuntime.shared.nextOpenAppGeneration()
+            }
+            return false
+        case "stage.window.action":
+            let act = ((params["action"] as? String) ?? "").lowercased()
+            if act == "open_app" {
+                guard !id.isEmpty else { return true }
+                let gen = StageRuntime.shared.beginOpenAppGeneration()
+                openAppQueue.async { [weak self] in
+                    defer { StageRuntime.shared.finishOpenAppGeneration(gen) }
+                    guard let self else { return }
+                    let res = StageWindowManager.shared.handleActionOpenAppAsync(
+                        params: params,
+                        gen: gen,
+                        stageQueue: self.stageQueue,
+                        stream: self.stream,
+                        observer: self.stageObserver,
+                        writer: self.writer
+                    )
+                    switch res {
+                    case .success(let payload): self.writer.sendOk(id: id, result: payload)
+                    case .failure(let err): self.writer.sendError(id: id, error: err.code)
+                    }
+                }
+                return true
+            }
+            if act == "focus" || act == "new_window" || act == "quit_app" {
+                _ = StageRuntime.shared.nextOpenAppGeneration()
+            }
+            return false
+        default:
+            return false
+        }
+    }
+
+    private func flushPendingMoveOnInputQueue() {
+        coalescedMoveLock.lock()
+        let flushedMove = pendingCoalescedMove
+        pendingCoalescedMove = nil
+        coalescedMoveLock.unlock()
+        if let flushedMove {
+            _ = inputInjector.apply(events: [flushedMove])
+        }
     }
 
     func handleLine(_ line: String) {
@@ -4209,7 +4890,7 @@ private final class HelperServer: @unchecked Sendable {
             return
         }
         let id = (obj["id"] as? String) ?? ""
-        guard let cmd = obj["cmd"] as? String, (!id.isEmpty || cmd == "input") else {
+        guard let cmd = obj["cmd"] as? String, (!id.isEmpty || cmd == "input" || cmd == "mic.audio") else {
             if !id.isEmpty {
                 writer.sendError(id: id, error: "invalid_command")
             }
@@ -4236,8 +4917,61 @@ private final class HelperServer: @unchecked Sendable {
             inputQueue.async { [weak self] in
                 self?.inputInjector.releaseHeldButtons()
             }
+            StagePrivacyCover.shared.teardown()
+            StageCursor.shared.reset()
             stream.stop()
             writer.sendOk(id: id, result: ["stopped": true])
+        case "stage.configure":
+            switch StageWindowManager.shared.handleConfigure(
+                params: params,
+                stream: stream,
+                observer: stageObserver,
+                writer: writer,
+                bumpGeneration: false
+            ) {
+            case .success(let res): writer.sendOk(id: id, result: res)
+            case .failure(let err): writer.sendError(id: id, error: err.code)
+            }
+        case "stage.window.action":
+            switch StageWindowManager.shared.handleWindowAction(params: params, stream: stream, observer: stageObserver, writer: writer) {
+            case .success(let res): writer.sendOk(id: id, result: res)
+            case .failure(let err): writer.sendError(id: id, error: err.code)
+            }
+        case "stage.launcher.list":
+            launcherQueue.async { [weak self] in
+                guard let self else { return }
+                let result = autoreleasepool { StageLauncher.shared.handleList(params: params) }
+                self.writer.sendOk(id: id, result: result)
+            }
+        case "stage.menu.list":
+            launcherQueue.async { [weak self] in
+                guard let self else { return }
+                let result = autoreleasepool { StageMenuBar.shared.handleList(params: params) }
+                self.writer.sendOk(id: id, result: result)
+            }
+        case "stage.menu.invoke":
+            launcherQueue.async { [weak self] in
+                guard let self else { return }
+                switch StageMenuBar.shared.handleInvoke(
+                    params: params,
+                    stageQueue: self.stageQueue,
+                    stream: self.stream,
+                    observer: self.stageObserver,
+                    writer: self.writer
+                ) {
+                case .success(let res): self.writer.sendOk(id: id, result: res)
+                case .failure(let err): self.writer.sendError(id: id, error: err.code)
+                }
+            }
+        case "stage.text.commit":
+            inputQueue.async { [weak self] in
+                guard let self else { return }
+                self.flushPendingMoveOnInputQueue()
+                switch StageInput.shared.handleTextCommit(params: params) {
+                case .success(let res): self.writer.sendOk(id: id, result: res)
+                case .failure(let err): self.writer.sendError(id: id, error: err.code)
+                }
+            }
         case "input":
             handleInput(id: id, params: params)
         case "input.release":
@@ -4256,6 +4990,25 @@ private final class HelperServer: @unchecked Sendable {
             }
         case "annotate":
             handleAnnotate(id: id, params: params)
+        case "mic.configure":
+            let enabled = (params["enabled"] as? Bool) ?? false
+            micAudioQueue.async { [weak self] in
+                let res = StageVirtualMic.shared.configure(enabled: enabled)
+                self?.writer.sendOk(id: id, result: res)
+            }
+        case "mic.audio":
+            if let b64 = params["dataBase64"] as? String, !b64.isEmpty {
+                micAudioQueue.async {
+                    StageVirtualMic.shared.ingestOrbaBase64(b64)
+                }
+            }
+        case "notifications.configure":
+            let enabled = (params["enabled"] as? Bool) ?? false
+            launcherQueue.async { [weak self] in
+                guard let self else { return }
+                let res = StageNotifications.shared.configure(enabled: enabled, writer: self.writer)
+                self.writer.sendOk(id: id, result: res)
+            }
         default:
             writer.sendError(id: id, error: "unknown_command")
         }
@@ -4265,6 +5018,27 @@ private final class HelperServer: @unchecked Sendable {
         let screenGranted = CGPreflightScreenCaptureAccess()
         let axGranted = AXIsProcessTrusted()
         let displays = enumerateDisplays().map { $0.toDict() }
+        let micCap = StageVirtualMic.shared.probeCapability()
+        var caps: [String] = [
+            "ocr",
+            "windows",
+            "inspect",
+            "annotate",
+            "release_inputs",
+            "secure_field_guard",
+            "secure_field_mask",
+            "exclude_apps",
+            "background_input",
+            "occlusion_guard",
+            "stage_core",
+            "stage_menu",
+            "stage_privacy_cover",
+            "stage_cursor_shape",
+            "desktop_notifications",
+        ]
+        if micCap.supported {
+            caps.append("virtual_mic")
+        }
         var payload: [String: Any] = [
             "platform": "darwin",
             "permissions": [
@@ -4275,19 +5049,11 @@ private final class HelperServer: @unchecked Sendable {
             "displays": displays,
             "sessionLocked": isMacSessionLocked(),
             "lastPhysicalInputAgeMs": inputInjector.physicalInputIdleMs(),
-            "capabilities": [
-                "ocr",
-                "windows",
-                "inspect",
-                "annotate",
-                "release_inputs",
-                "secure_field_guard",
-                "secure_field_mask",
-                "exclude_apps",
-                "background_input",
-                "occlusion_guard",
-            ],
+            "capabilities": caps,
         ]
+        if let micName = micCap.deviceName {
+            payload["virtualMicDeviceName"] = micName
+        }
         if let front = getFrontmostWindowSummary() {
             payload["frontmostWindow"] = front
         }
@@ -4430,12 +5196,43 @@ private final class HelperServer: @unchecked Sendable {
         return ev
     }
 
+    private func scheduleCursorSampleIfPointer(_ events: [[String: Any]]) {
+        guard let lastMouse = events.last(where: { ev in
+            guard (ev["kind"] as? String) == "mouse" else { return false }
+            let act = ((ev["action"] as? String) ?? "").lowercased()
+            return act != "scroll"
+        }) else {
+            return
+        }
+        let dispId = lastMouse["displayId"] as? String
+        let nx = (lastMouse["normX"] as? NSNumber)?.doubleValue
+        let ny = (lastMouse["normY"] as? NSNumber)?.doubleValue
+        StageCursor.shared.scheduleSampleAfterPointerInput(
+            writer: writer,
+            fallbackDisplayId: dispId,
+            normX: nx,
+            normY: ny
+        )
+    }
+
     private func handleInput(id: String, params: [String: Any]) {
         guard let events = params["events"] as? [[String: Any]] else {
             if !id.isEmpty {
                 writer.sendError(id: id, error: "invalid_events")
             }
             return
+        }
+        let hasDiscreteAction = events.contains { ev in
+            let kind = (ev["kind"] as? String) ?? ""
+            if kind == "key" || kind == "text" { return true }
+            if kind == "mouse" {
+                let act = ((ev["action"] as? String) ?? "").lowercased()
+                return act == "click" || act == "double_click" || act == "down" || act == "up"
+            }
+            return false
+        }
+        if hasDiscreteAction {
+            StageRuntime.shared.markRemoteInteraction()
         }
         if id.isEmpty {
             if let moveEv = isSingleAbsMove(events) {
@@ -4456,39 +5253,32 @@ private final class HelperServer: @unchecked Sendable {
                         self.coalescedMoveLock.unlock()
                         if let latest {
                             _ = self.inputInjector.apply(events: [latest])
+                            self.scheduleCursorSampleIfPointer([latest])
                         }
                     }
                 }
             } else {
                 inputQueue.async { [weak self] in
                     guard let self = self else { return }
-                    self.coalescedMoveLock.lock()
-                    let flushedMove = self.pendingCoalescedMove
-                    self.pendingCoalescedMove = nil
-                    self.coalescedMoveLock.unlock()
-                    if let flushedMove {
-                        _ = self.inputInjector.apply(events: [flushedMove])
-                    }
+                    self.flushPendingMoveOnInputQueue()
                     _ = self.inputInjector.apply(events: events)
+                    self.scheduleCursorSampleIfPointer(events)
                 }
             }
             return
         }
-        let syncResult: Result<Int, HelperError> = inputQueue.sync {
-            self.coalescedMoveLock.lock()
-            let flushedMove = self.pendingCoalescedMove
-            self.pendingCoalescedMove = nil
-            self.coalescedMoveLock.unlock()
-            if let flushedMove {
-                _ = self.inputInjector.apply(events: [flushedMove])
+        // Non-empty `id`: still dispatch asynchronously onto `inputQueue` so stdin never stalls
+        // and input never queues behind `stageQueue`!
+        inputQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.flushPendingMoveOnInputQueue()
+            switch self.inputInjector.apply(events: events) {
+            case .success(let count):
+                self.scheduleCursorSampleIfPointer(events)
+                self.writer.sendOk(id: id, result: ["applied": count])
+            case .failure(let err):
+                self.writer.sendError(id: id, error: err.code)
             }
-            return self.inputInjector.apply(events: events)
-        }
-        switch syncResult {
-        case .success(let count):
-            writer.sendOk(id: id, result: ["applied": count])
-        case .failure(let err):
-            writer.sendError(id: id, error: err.code)
         }
     }
 
@@ -5071,88 +5861,125 @@ private func runSampleFootprintsCli() -> Int32 {
     return 0
 }
 
-if CommandLine.arguments.contains("--sample-footprints") {
-    exit(runSampleFootprintsCli())
-}
+@main
+enum OrbisDesktopHelperMain {
+    private static var signalSources: [DispatchSourceSignal] = []
 
-if CommandLine.arguments.contains("--self-test-encode") {
-    exit(runSelfTestEncode())
-}
+    static func main() {
+        if CommandLine.arguments.contains("--sample-footprints") {
+            exit(runSampleFootprintsCli())
+        }
 
-if let pdfOpIndex = CommandLine.arguments.firstIndex(of: "--pdf-op"),
-   pdfOpIndex + 1 < CommandLine.arguments.count {
-    exit(runPdfOpCli(requestPath: CommandLine.arguments[pdfOpIndex + 1]))
-}
+        if CommandLine.arguments.contains("--self-test-encode") {
+            exit(runSelfTestEncode())
+        }
 
-Darwin.signal(SIGPIPE, SIG_IGN)
-fflush(stdout)
-let rawOutFd = Darwin.dup(STDOUT_FILENO)
-guard rawOutFd >= 0 else {
-    fputs("Failed to duplicate stdout fd\n", stderr)
-    exit(1)
-}
-_ = Darwin.dup2(STDERR_FILENO, STDOUT_FILENO)
+        if CommandLine.arguments.contains("--self-test-stage") {
+            exit(runSelfTestStage())
+        }
 
-// Prohibit Dock icon or menu bar activation while keeping NSScreen / NSPasteboard operational
-_ = NSApplication.shared
-NSApp.setActivationPolicy(.prohibited)
+        if let pdfOpIndex = CommandLine.arguments.firstIndex(of: "--pdf-op"),
+           pdfOpIndex + 1 < CommandLine.arguments.count {
+            exit(runPdfOpCli(requestPath: CommandLine.arguments[pdfOpIndex + 1]))
+        }
 
-private let packetWriter = PacketWriter(fd: rawOutFd)
-private let server = HelperServer(writer: packetWriter)
+        Darwin.signal(SIGPIPE, SIG_IGN)
+        fflush(stdout)
+        let rawOutFd = Darwin.dup(STDOUT_FILENO)
+        guard rawOutFd >= 0 else {
+            fputs("Failed to duplicate stdout fd\n", stderr)
+            exit(1)
+        }
+        _ = Darwin.dup2(STDERR_FILENO, STDOUT_FILENO)
 
-// Pre-warm VideoToolbox trust/CMIO anchors and ShareableContentCache asynchronously on boot so the
-// first stream.start never blocks 750-1100ms on cold SecTrustCopyAppleTrustAnchors / SCShareableContent IPC.
-DispatchQueue.global(qos: .utility).async {
-    var warmSession: VTCompressionSession?
-    let spec: [CFString: Any] = [
-        kVTVideoEncoderSpecification_EnableLowLatencyRateControl: kCFBooleanTrue as Any,
-    ]
-    if VTCompressionSessionCreate(
-        allocator: kCFAllocatorDefault,
-        width: 128,
-        height: 128,
-        codecType: kCMVideoCodecType_H264,
-        encoderSpecification: spec as CFDictionary,
-        imageBufferAttributes: nil,
-        compressedDataAllocator: nil,
-        outputCallback: nil,
-        refcon: nil,
-        compressionSessionOut: &warmSession
-    ) == noErr, let s = warmSession {
-        VTCompressionSessionInvalidate(s)
-    }
-    if #available(macOS 12.3, *), CGPreflightScreenCaptureAccess() {
-        _ = ShareableContentCache.shared.fetch(forceRefresh: true)
-    }
-}
+        // Pre-warm VideoToolbox trust/CMIO anchors and ShareableContentCache asynchronously on boot so the
+        // first stream.start never blocks 750-1100ms on cold SecTrustCopyAppleTrustAnchors / SCShareableContent IPC.
+        DispatchQueue.global(qos: .utility).async {
+            var warmSession: VTCompressionSession?
+            let spec: [CFString: Any] = [
+                kVTVideoEncoderSpecification_EnableLowLatencyRateControl: kCFBooleanTrue as Any,
+            ]
+            if VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                width: 128,
+                height: 128,
+                codecType: kCMVideoCodecType_H264,
+                encoderSpecification: spec as CFDictionary,
+                imageBufferAttributes: nil,
+                compressedDataAllocator: nil,
+                outputCallback: nil,
+                refcon: nil,
+                compressionSessionOut: &warmSession
+            ) == noErr, let s = warmSession {
+                VTCompressionSessionInvalidate(s)
+            }
+            if #available(macOS 12.3, *), CGPreflightScreenCaptureAccess() {
+                _ = ShareableContentCache.shared.fetch(forceRefresh: true)
+            }
+        }
 
-private let stdinQueue = DispatchQueue(label: "com.orbis.desktop.helper.stdin", qos: .userInitiated)
-stdinQueue.async {
-    var buffer = Data()
-    var chunk = [UInt8](repeating: 0, count: 16_384)
-    while true {
-        let n = Darwin.read(STDIN_FILENO, &chunk, chunk.count)
-        if n > 0 {
-            buffer.append(chunk, count: n)
-            while let nlIndex = buffer.firstIndex(of: 0x0A) {
-                let lineData = buffer.subdata(in: 0..<nlIndex)
-                buffer.removeSubrange(0...nlIndex)
-                if let line = String(data: lineData, encoding: .utf8) {
-                    server.handleLine(line)
+        // Accessory policy avoids Dock icon / menu bar while pumping NSScreen & CGVirtualDisplay updates.
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.accessory)
+
+        let stageQueue = DispatchQueue(label: "com.orbis.desktop.helper.stage", qos: .userInitiated)
+        let packetWriter = PacketWriter(fd: rawOutFd)
+        let server = HelperServer(writer: packetWriter, stageQueue: stageQueue)
+
+        let terminateHelper = {
+            server.shutdown()
+            packetWriter.flushSync()
+            Darwin.close(rawOutFd)
+            exit(0)
+        }
+
+        signalSources = [SIGTERM, SIGINT].map { sig -> DispatchSourceSignal in
+            Darwin.signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: stageQueue)
+            source.setEventHandler { terminateHelper() }
+            source.resume()
+            return source
+        }
+
+        stageQueue.async {
+            StageInput.shared.recoverStaleKeyboardSource()
+            StageVirtualMic.shared.recoverStaleDefaultInput()
+        }
+
+        let stdinQueue = DispatchQueue(label: "com.orbis.desktop.helper.stdin", qos: .userInteractive)
+        stdinQueue.async {
+            var buffer = Data()
+            var chunk = [UInt8](repeating: 0, count: 16_384)
+            while true {
+                let n = Darwin.read(STDIN_FILENO, &chunk, chunk.count)
+                if n > 0 {
+                    buffer.append(chunk, count: n)
+                    while let nlIndex = buffer.firstIndex(of: 0x0A) {
+                        let lineData = buffer.subdata(in: 0..<nlIndex)
+                        buffer.removeSubrange(0...nlIndex)
+                        if let line = String(data: lineData, encoding: .utf8) {
+                            let handledFast = autoreleasepool { server.tryHandleFastLine(line) }
+                            if !handledFast {
+                                stageQueue.async { autoreleasepool { server.handleLine(line) } }
+                            }
+                        }
+                    }
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
                 }
             }
-        } else if n < 0 && errno == EINTR {
-            continue
-        } else {
-            break
+            if !buffer.isEmpty, let tail = String(data: buffer, encoding: .utf8) {
+                let handledFast = autoreleasepool { server.tryHandleFastLine(tail) }
+                if !handledFast {
+                    stageQueue.async { autoreleasepool { server.handleLine(tail) } }
+                }
+            }
+            stageQueue.sync { terminateHelper() }
         }
-    }
-    if !buffer.isEmpty, let tail = String(data: buffer, encoding: .utf8) {
-        server.handleLine(tail)
-    }
-    server.shutdown()
-    Darwin.close(rawOutFd)
-    exit(0)
-}
 
-RunLoop.main.run()
+        // AppKit runloop pumps screen configuration events for CGVirtualDisplay as well as AXObserver & NSWorkspace.
+        NSApp.run()
+    }
+}

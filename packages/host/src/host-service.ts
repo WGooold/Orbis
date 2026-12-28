@@ -123,6 +123,8 @@ import {
   HOST_FEATURE_RESOURCES,
   HOST_FEATURE_SHARED_WORKSPACE,
   HOST_FEATURE_REMOTE_DESKTOP,
+  HOST_FEATURE_DESKTOP_NOTIFICATIONS,
+  HOST_FEATURE_DESKTOP_STAGE,
   HOST_FEATURE_SESSION_P2P,
   REMOTE_DESKTOP_BINARY_RUNTIME_ID,
   MESSAGE_FILE_PREFIX,
@@ -196,7 +198,7 @@ import { buildDiagnosticsPageMessage } from "./diagnostic-page-message.js";
 import { HostStateFacts, providerSwitchingFact } from "./host-state-facts.js";
 import { HostDownloadService, hostArtifactIndexPath } from "./artifact-download.js";
 import { normalizeDeviceRequest } from "./device-protocol.js";
-import { RemoteDesktopManager, isHostDesktopDeviceRequest, sanitizeDesktopUploadFileName } from "./remote-desktop-manager.js";
+import { RemoteDesktopManager, isHostDesktopDeviceRequest, isHostDesktopStageDeviceRequest, sanitizeDesktopUploadFileName } from "./remote-desktop-manager.js";
 import { SessionP2pManager, isHostP2pDeviceRequest, type SessionP2pManagerOptions } from "./session-p2p-manager.js";
 import { FieldTrafficMeter } from "./field-traffic-meter.js";
 import { SessionWireContent } from "./session-wire-content.js";
@@ -1221,6 +1223,7 @@ export class HostService {
       getDevicePath: (deviceId) => this.#links.get(deviceId)?.active,
       getDeviceLabel: (deviceId) => findActiveDeviceRecord(this.#store, deviceId)?.label,
       getRelayUrl: () => this.#options.relayUrl,
+      hasDeviceFeature: (deviceId, feature) => this.#deviceFeatures.get(deviceId)?.has(feature) === true,
     });
     this.#sessionP2pManager = new SessionP2pManager({
       resolveDevice: (deviceId) => findActiveDeviceRecord(this.#store, deviceId),
@@ -3013,6 +3016,12 @@ export class HostService {
     if (envelope.type?.startsWith("host.desktop.") && !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP)) {
       return undefined;
     }
+    if (envelope.type?.startsWith("host.desktop.stage.") && !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_STAGE)) {
+      return undefined;
+    }
+    if (envelope.type === "host.desktop.notification" && !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_NOTIFICATIONS)) {
+      return undefined;
+    }
     if (envelope.type?.startsWith("host.p2p.") && !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_SESSION_P2P)) {
       return undefined;
     }
@@ -3074,6 +3083,32 @@ export class HostService {
       visObj = { ...visObj, snapshot: legacySnapshot };
       visible = visObj;
     }
+    if (
+      visObj.type === "host.desktop.state" &&
+      !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_STAGE) &&
+      ("stage" in visObj || "micSupported" in visObj || "micEnabled" in visObj || "micDeviceName" in visObj)
+    ) {
+      const legacyDesktopState: Record<string, unknown> = { ...visObj };
+      delete legacyDesktopState.stage;
+      delete legacyDesktopState.micSupported;
+      delete legacyDesktopState.micEnabled;
+      delete legacyDesktopState.micDeviceName;
+      visObj = legacyDesktopState;
+      visible = visObj;
+    }
+    if (
+      visObj.type === "host.desktop.state" &&
+      !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_NOTIFICATIONS) &&
+      visObj.policy &&
+      typeof visObj.policy === "object" &&
+      !Array.isArray(visObj.policy) &&
+      "forwardNotifications" in (visObj.policy as Record<string, unknown>)
+    ) {
+      const legacyPolicy: Record<string, unknown> = { ...(visObj.policy as Record<string, unknown>) };
+      delete legacyPolicy.forwardNotifications;
+      visObj = { ...visObj, policy: legacyPolicy };
+      visible = visObj;
+    }
     if (visObj.type === "device.ready" && Array.isArray(visObj.runtimes)) {
       const filteredRuntimes = visObj.runtimes.filter((row): row is { runtimeId: string } & Record<string, unknown> =>
         Boolean(row && typeof row === "object" && typeof (row as { runtimeId?: unknown }).runtimeId === "string" &&
@@ -3082,7 +3117,7 @@ export class HostService {
     }
     // Policy visibility never changes the set of parsers negotiated by this device.
     const ready = message as { type?: string; deviceFeatures?: string[] };
-    const projected = (this.#managedPolicy || this.#options.extensionManager || this.#options.botManager || this.#unifiedCodex(deviceId) || this.#deviceFeatures.get(deviceId)?.has(RUNTIME_CLOSE_FEATURE) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_SESSION_P2P)) && ready.type === "device.ready" ? {
+    const projected = (this.#managedPolicy || this.#options.extensionManager || this.#options.botManager || this.#unifiedCodex(deviceId) || this.#deviceFeatures.get(deviceId)?.has(RUNTIME_CLOSE_FEATURE) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_STAGE) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_NOTIFICATIONS) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_SESSION_P2P)) && ready.type === "device.ready" ? {
       ...visible,
       ...(ready.deviceFeatures ? { deviceFeatures: ready.deviceFeatures } : {}),
       ...(this.#disabledSources.has("dshDesktop") && this.#deviceFeatures.get(deviceId)?.has(negotiatedAgentFeature("dshDesktop")!) ? { dshDesktop: null } : {}),
@@ -3389,6 +3424,8 @@ export class HostService {
         HOST_FEATURE_RESOURCES,
         HOST_FEATURE_SHARED_WORKSPACE,
         HOST_FEATURE_REMOTE_DESKTOP,
+        ...(process.platform === "darwin" || process.platform === "win32" || this.#remoteDesktopManager.isStageSupported() ? [HOST_FEATURE_DESKTOP_STAGE] : []),
+        ...(process.platform === "darwin" || process.platform === "win32" || this.#remoteDesktopManager.isNotificationsSupported() ? [HOST_FEATURE_DESKTOP_NOTIFICATIONS] : []),
         HOST_FEATURE_SESSION_P2P,
         ...(this.#options.preferAutoSessionSpawn === true ? [HOST_FEATURE_SESSION_SPAWN_AUTO] : []),
         DEVICE_FEATURE_EXPLICIT_TUI,
@@ -3409,7 +3446,7 @@ export class HostService {
         ...(this.#kimi[KIMI_DESKTOP_KIND] || this.#options.createKimiCodeRuntime && this.#options.kimiCodeDesktopSupported === true ? [DEVICE_FEATURE_KIMI_CODE_DESKTOP] : []),
       ],
       sessionConfiguration: 1,
-      ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE) || features.has(DEVICE_FEATURE_GEMINI_WEB) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || features.has(HOST_FEATURE_SESSION_P2P) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && (features.has(HOST_FEATURE_BOT) || features.has(HOST_FEATURE_BOT_DISPATCH_POOL) || features.has(HOST_FEATURE_BOT_CONNECTORS) || features.has(HOST_FEATURE_BOT_SCHEDULES)))) ? { deviceFeatures: [...features] } : {}),
+      ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE) || features.has(DEVICE_FEATURE_GEMINI_WEB) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || features.has(HOST_FEATURE_DESKTOP_STAGE) || features.has(HOST_FEATURE_DESKTOP_NOTIFICATIONS) || features.has(HOST_FEATURE_SESSION_P2P) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && (features.has(HOST_FEATURE_BOT) || features.has(HOST_FEATURE_BOT_DISPATCH_POOL) || features.has(HOST_FEATURE_BOT_CONNECTORS) || features.has(HOST_FEATURE_BOT_SCHEDULES)))) ? { deviceFeatures: [...features] } : {}),
     };
   }
 
@@ -3497,6 +3534,7 @@ export class HostService {
       });
     }
     this.#attachBotManager();
+    void this.#remoteDesktopManager.recoverStageOrphans().catch(() => undefined);
     await this.#seedBotOwnedTargets().catch(() => undefined);
     await this.#options.botManager?.warmup().catch(() => undefined);
     await this.#botBackend?.warmupAllEnabled().catch(() => undefined);
@@ -6671,6 +6709,22 @@ export class HostService {
       if (previous?.has(HOST_FEATURE_REMOTE_DESKTOP) && !message.features.includes(HOST_FEATURE_REMOTE_DESKTOP)) {
         this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
       }
+      const stageCapableHost = process.platform === "darwin" || process.platform === "win32" || this.#remoteDesktopManager.isStageSupported();
+      const nextDesktopStage = stageCapableHost && message.features.includes(HOST_FEATURE_DESKTOP_STAGE);
+      const desktopStageChanged = !!previous?.has(HOST_FEATURE_DESKTOP_STAGE) !== nextDesktopStage;
+      if (previous?.has(HOST_FEATURE_DESKTOP_STAGE) && !nextDesktopStage) {
+        this.#remoteDesktopManager.handleDeviceStageWithdrawn(deviceId);
+      }
+      const notifCapableHost = process.platform === "darwin" || process.platform === "win32" || this.#remoteDesktopManager.isNotificationsSupported();
+      const nextDesktopNotifications =
+        notifCapableHost &&
+        message.features.includes(HOST_FEATURE_REMOTE_DESKTOP) &&
+        message.features.includes(HOST_FEATURE_DESKTOP_NOTIFICATIONS);
+      const desktopNotificationsChanged =
+        !!previous?.has(HOST_FEATURE_DESKTOP_NOTIFICATIONS) !== nextDesktopNotifications;
+      if (!nextDesktopNotifications) {
+        this.#remoteDesktopManager.setDeviceNotificationsCapable(deviceId, false);
+      }
       const sessionP2pChanged = !!previous?.has(HOST_FEATURE_SESSION_P2P) !== message.features.includes(HOST_FEATURE_SESSION_P2P);
       if (previous?.has(HOST_FEATURE_SESSION_P2P) && !message.features.includes(HOST_FEATURE_SESSION_P2P)) {
         this.#sessionP2pManager.handleDeviceDisconnected(deviceId);
@@ -6684,6 +6738,8 @@ export class HostService {
         !!previous?.has(DEVICE_FEATURE_GEMINI_WEB) !== message.features.includes(DEVICE_FEATURE_GEMINI_WEB));
       const agyDesktopArchiveChanged = !!previous?.has(DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE) !== message.features.includes(DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE);
       this.#deviceFeatures.set(deviceId, new Set(message.features.filter(feature =>
+        (feature !== HOST_FEATURE_DESKTOP_STAGE || stageCapableHost) &&
+        (feature !== HOST_FEATURE_DESKTOP_NOTIFICATIONS || (notifCapableHost && message.features.includes(HOST_FEATURE_REMOTE_DESKTOP))) &&
         (feature !== HOST_FEATURE_BOT_SCHEDULES || this.#options.botManager !== undefined) &&
         (feature !== DEVICE_FEATURE_AGY || this.#options.createAgyRuntime !== undefined) &&
         (feature !== DEVICE_FEATURE_AGY_DESKTOP || this.#agyDesktopConfigured()) &&
@@ -6699,10 +6755,16 @@ export class HostService {
         this.#historyInterests.set(deviceId, null);
       }
       const after = this.#agentView(deviceId);
-      if (before === after && !managementChanged && !extensionsChanged && !botChanged && !remoteDesktopChanged && !sessionP2pChanged && !codexViewChanged && !closeChanged && !agyDesktopArchiveChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW)) return;
+      if (before === after && !managementChanged && !extensionsChanged && !botChanged && !remoteDesktopChanged && !desktopStageChanged && !desktopNotificationsChanged && !sessionP2pChanged && !codexViewChanged && !closeChanged && !agyDesktopArchiveChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW)) return;
       if (codexViewChanged) this.#invalidateCatalog();
       this.#resetAgentView(deviceId);
       this.#sendToDevice(deviceId, { type: "device.ready", ...this.#deviceReadyPayload(deviceId) });
+      if (nextDesktopNotifications) {
+        this.#remoteDesktopManager.setDeviceNotificationsCapable(deviceId, true);
+        if (desktopNotificationsChanged) {
+          this.#remoteDesktopManager.pushCachedStateToNotificationDevice(deviceId);
+        }
+      }
       for (const runtime of this.#runtimesSnapshot()) {
         if (!allowedRuntimesBefore.has(runtime.runtimeId) && this.#allowsDeviceRuntime(deviceId, runtime.runtimeId)) {
           this.#sendToDevice(deviceId, this.#notifications.snapshot(runtime.runtimeId, deviceId));
@@ -6994,6 +7056,20 @@ export class HostService {
     }
     if (isHostDesktopDeviceRequest(message)) {
       if (!this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP)) {
+        this.#rejectAgentFeature(deviceId, message as { requestId?: unknown; commandId?: unknown });
+        return;
+      }
+      if (
+        isHostDesktopStageDeviceRequest(message) &&
+        !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_STAGE)
+      ) {
+        this.#rejectAgentFeature(deviceId, message as { requestId?: unknown; commandId?: unknown });
+        return;
+      }
+      if (
+        message.type === "host.desktop.notifications.set" &&
+        !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_NOTIFICATIONS)
+      ) {
         this.#rejectAgentFeature(deviceId, message as { requestId?: unknown; commandId?: unknown });
         return;
       }
@@ -7856,11 +7932,11 @@ export class HostService {
     const botOwned = await this.#seedBotOwnedTargets();
     const isInsideBotHome = (cwd: string | undefined): boolean =>
       Boolean(cwd && botOwned.homeDirs.some((dir) => isWorkspaceSubpathOrSame(cwd, dir)));
-    const isHiddenBotSession = (entry: { sessionId: string; cwd?: string }): boolean =>
+    const isHiddenBotSession = (entry: { sessionId: string; agentKind?: AgentKind; cwd?: string }): boolean =>
       isBotRuntimeId(entry.sessionId) ||
       botOwned.sessionIds.has(entry.sessionId) ||
       botOwned.runtimeIds.has(entry.sessionId) ||
-      isInsideBotHome(entry.cwd);
+      (entry.agentKind !== GEMINI_WEB_KIND && isInsideBotHome(entry.cwd));
     const rawVisible = sessions.filter(entry =>
       (entry.agentKind !== "codex" || !desktopIds.has(entry.sessionId)) &&
       !isHiddenBotSession(entry)

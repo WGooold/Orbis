@@ -38,6 +38,22 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+internal fun isBotInternalWorkspacePath(rawPath: String?): Boolean {
+    val trimmed = rawPath?.trim().orEmpty()
+    if (trimmed.isEmpty()) return false
+    return Regex("""[\\/]\.orbis(?:-[^\\/]+)?[\\/]bots?(?:[\\/]|$)""", RegexOption.IGNORE_CASE)
+        .containsMatchIn(trimmed)
+}
+
+internal fun isEligibleUserDraftRuntime(runtime: RuntimeSummary): Boolean =
+    runtime.cwd.isNotBlank() &&
+        runtime.botRole == null &&
+        runtime.runtimeId != "orbis-bot" &&
+        !runtime.runtimeId.startsWith("orbis-bot:") &&
+        runtime.sessionId != "orbis-bot" &&
+        runtime.sessionId?.startsWith("orbis-bot:") != true &&
+        !isBotInternalWorkspacePath(runtime.cwd)
+
 internal class LocalSessionDraft(agent: String = "codex", cwd: String = "", text: String = "") {
     val agent = mutableStateOf(agent)
     val cwd = mutableStateOf(cwd)
@@ -155,13 +171,26 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
     }
     LaunchedEffect(open, presetCwd, state.hostId) {
         if (open && !importMode) {
-            if (presetCwd != null) cwd = presetCwd
-            if (cwd.isBlank()) cwd = state.runtimes.values.firstOrNull()?.cwd
-                ?: state.sessions.values.firstOrNull { it.cwd.isNotBlank() }?.cwd.orEmpty()
+            if (presetCwd != null) {
+                cwd = presetCwd
+            } else if (isBotInternalWorkspacePath(cwd)) {
+                cwd = ""
+            }
+            if (cwd.isBlank()) {
+                cwd = state.runtimes.values.firstOrNull(::isEligibleUserDraftRuntime)?.cwd
+                    ?: state.sessions.values.firstOrNull {
+                        it.cwd.isNotBlank() && !isBotInternalWorkspacePath(it.cwd)
+                    }?.cwd.orEmpty()
+            }
             if (cwd.isBlank() && workDirectory == null) onBrowse(null)
         }
     }
-    LaunchedEffect(workDirectory?.path) { if (!importMode && cwd.isBlank()) cwd = workDirectory?.path.orEmpty() }
+    LaunchedEffect(workDirectory?.path) {
+        val browsedPath = workDirectory?.path.orEmpty()
+        if (!importMode && cwd.isBlank() && !isBotInternalWorkspacePath(browsedPath)) {
+            cwd = browsedPath
+        }
+    }
     var allowUnavailableOpenCode by remember(state.hostId) { mutableStateOf(false) }
     var opened by remember(state.hostId) { mutableStateOf(false) }
     val configInProgress = state.supportsSessionConfiguration(kind) && (config?.requestId != null || config?.error != null)

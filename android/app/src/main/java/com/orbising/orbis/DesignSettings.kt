@@ -50,6 +50,11 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
     var telemetryBusy by remember(state.hostId) { mutableStateOf(false) }
     val telemetryScope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
+    val desktopController = remember(model, state.hostId) { model?.remoteDesktopFor(state.hostId) }
+    val desktopUi = desktopController?.uiState?.collectAsState()?.value
+    val notificationPermissionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
+    ) { _ -> }
     var voiceInputOpen by rememberSaveable { mutableStateOf(false) }
     var voiceInputSummary by remember { mutableStateOf(OrbisCloudVoiceStore.currentStatusSummary(context)) }
     LaunchedEffect(model, state.hostId, state.connection) {
@@ -154,6 +159,59 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                         tag = "settings-remote-desktop",
                         onClick = { if (onOpenRemoteDesktop != null) onOpenRemoteDesktop() else fallbackRemoteDesktopOpen = true },
                     )
+                }
+                if (state.supportsDesktopNotifications && desktopController != null) {
+                    SettingsRowDivider()
+                    val desktopNotifTitle = L10n.tr("电脑通知推送")
+                    val desktopNotifChecked = desktopUi?.desktopNotificationsEnabled ?: true
+                    val macAccessibilityDenied = desktopNotifChecked &&
+                        desktopUi?.hostState?.platform == "darwin" &&
+                        desktopUi.hostState.permissions.accessibility == "denied"
+                    val desktopNotifHint = if (macAccessibilityDenied) {
+                        L10n.tr("需在电脑系统设置中授予辅助功能权限")
+                    } else {
+                        L10n.tr("捕获电脑系统通知并实时推送到此手机")
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                desktopNotifTitle,
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            Text(
+                                desktopNotifHint,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (macAccessibilityDenied) LocalOrbisPalette.current.warning
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        NeumorphSwitch(
+                            checked = desktopNotifChecked,
+                            enabled = state.e2eReady && state.connection != RelayConnection.OFFLINE,
+                            onCheckedChange = { requested ->
+                                if (
+                                    requested &&
+                                    android.os.Build.VERSION.SDK_INT >= 33 &&
+                                    androidx.core.content.ContextCompat.checkSelfPermission(
+                                        context,
+                                        android.Manifest.permission.POST_NOTIFICATIONS,
+                                    ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    notificationPermissionLauncher.launch(
+                                        android.Manifest.permission.POST_NOTIFICATIONS,
+                                    )
+                                }
+                                desktopController.setDesktopNotificationsEnabled(requested)
+                            },
+                            modifier = Modifier
+                                .testTag("settings-desktop-notifications")
+                                .semantics { contentDescription = desktopNotifTitle },
+                        )
+                    }
                 }
             }
 

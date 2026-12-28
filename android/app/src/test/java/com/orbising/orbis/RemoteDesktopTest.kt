@@ -2064,6 +2064,338 @@ class RemoteDesktopTest {
         }
     }
 
+    @Test
+    fun stageWideWindowPinchOutOverviewMapsCoordinatesAndComputesMinimapSlices() {
+        val vw = 393f
+        val vh = 852f
+        val wideFit = DesktopFitRect(left = (vw - 605f) / 2f, top = 0f, width = 605f, height = vh)
+        assertTrue("Expected synthetic wide rect to overflow portrait width", wideFit.width > 600f)
+        assertEquals(vh, wideFit.height, 0.5f)
+
+        val minZoom = computeMinDesktopZoom(vw, vh, wideFit)
+        assertEquals(vw / wideFit.width, minZoom, 0.001f)
+
+        // Normal fitted rect keeps minZoom strictly at 1.0x
+        val normalFit = computeFittedDesktopRect(vw, vh, 786, 1704)
+        assertEquals(1.0f, computeMinDesktopZoom(vw, vh, normalFit), 0.0001f)
+
+        // Pinching out from 1.0x down to full-window overview centers pan at (0, 0)
+        val pinchedOut = stepDesktopPinchZoomPan(
+            prevScale = 1.0f,
+            prevPanX = (wideFit.width - vw) / 2f,
+            prevPanY = 0f,
+            zoomChange = 0.5f,
+            panChangeX = 0f,
+            panChangeY = 0f,
+            centroidX = vw / 2f,
+            centroidY = vh / 2f,
+            viewportWidth = vw,
+            viewportHeight = vh,
+            fitRect = wideFit,
+        )
+        assertEquals(minZoom, pinchedOut.first, 0.001f)
+        assertEquals(0f, pinchedOut.second, 0.001f)
+        assertEquals(0f, pinchedOut.third, 0.001f)
+
+        // Tapping left & right edges of the 0.65x overview window maps accurately to 0 and 1000
+        val leftScreen = mapNormalizedToViewportPoint(0f, 500f, vw, vh, wideFit, minZoom, 0f, 0f)
+        val rightScreen = mapNormalizedToViewportPoint(1000f, 500f, vw, vh, wideFit, minZoom, 0f, 0f)
+        assertEquals(0f, leftScreen.first, 0.5f)
+        assertEquals(vw, rightScreen.first, 0.5f)
+        val roundTripMid = mapViewportPointToNormalized(vw * 0.25f, vh * 0.5f, vw, vh, wideFit, minZoom, 0f, 0f)
+        assertEquals(250f, roundTripMid.first, 1.0f)
+        assertEquals(500f, roundTripMid.second, 1.0f)
+
+        // Horizontal minimap indicator tracks left slice, right slice, and overview state
+        val maxPan = (wideFit.width - vw) / 2f
+        val leftInd = computeStageWideViewportIndicator(true, vw, vh, wideFit, 1.0f, maxPan)!!
+        assertEquals(false, leftInd.isOverview)
+        assertEquals(0f, leftInd.startFraction, 0.005f)
+        assertEquals(vw / wideFit.width, leftInd.endFraction, 0.005f)
+
+        val rightInd = computeStageWideViewportIndicator(true, vw, vh, wideFit, 1.0f, -maxPan)!!
+        assertEquals(1f - vw / wideFit.width, rightInd.startFraction, 0.005f)
+        assertEquals(1f, rightInd.endFraction, 0.005f)
+
+        val overviewInd = computeStageWideViewportIndicator(true, vw, vh, wideFit, minZoom, 0f)!!
+        assertEquals(true, overviewInd.isOverview)
+        assertEquals(0f, overviewInd.startFraction, 0.001f)
+        assertEquals(1f, overviewInd.endFraction, 0.001f)
+
+        // Magnetic pinch detents snap near 1.0x and minZoom
+        assertEquals(1.0f, snapDesktopZoomAfterPinch(0.97f, minZoom), 0.0001f)
+        assertEquals(minZoom, snapDesktopZoomAfterPinch(minZoom + 0.015f, minZoom), 0.0001f)
+    }
+
+    @Test
+    fun backgroundGracePeriodKeepsRemoteDesktopSessionAliveOnShortSwitchAndStopsAfterExpiry() = kotlinx.coroutines.runBlocking {
+        val sent = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-bg-grace",
+            sendControl = { msg -> sent.add(msg); true },
+            isReady = { true },
+            ioDispatcher = Dispatchers.Default,
+            callbackDispatcher = Dispatchers.Default,
+        )
+        try {
+            controller.onScreenStarted()
+            val firstSid = controller.uiState.value.sessionId
+            assertNotNull(firstSid)
+            val deadlineStart = System.nanoTime() + 2_000_000_000L
+            while (sent.none { it["type"]?.jsonPrimitive?.content == "host.desktop.start" } && System.nanoTime() < deadlineStart) {
+                kotlinx.coroutines.delay(20L)
+            }
+            assertEquals(1, sent.count { it["type"]?.jsonPrimitive?.content == "host.desktop.start" })
+
+            // Short background switch (< graceMs): session stays alive with zero stop/restart.
+            controller.onScreenBackgrounded(graceMs = 5_000L)
+            assertTrue(controller.isBackgroundSuspended())
+            kotlinx.coroutines.delay(60L)
+            assertEquals(0, sent.count { it["type"]?.jsonPrimitive?.content == "host.desktop.stop" })
+            controller.onScreenStarted()
+            assertEquals(false, controller.isBackgroundSuspended())
+            assertEquals(firstSid, controller.uiState.value.sessionId)
+            assertEquals(1, sent.count { it["type"]?.jsonPrimitive?.content == "host.desktop.start" })
+
+            // Longer background switch (> graceMs): gracefully stops the session after grace expires.
+            controller.onScreenBackgrounded(graceMs = 80L)
+            val deadlineStop = System.nanoTime() + 2_000_000_000L
+            while (controller.uiState.value.sessionId != null && System.nanoTime() < deadlineStop) {
+                kotlinx.coroutines.delay(20L)
+            }
+            assertNull(controller.uiState.value.sessionId)
+            assertEquals(1, sent.count { it["type"]?.jsonPrimitive?.content == "host.desktop.stop" })
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun stageWideWindowFitHeightAndCrossAxisPanGeometry() {
+        val vw = 1179f
+        val vh = 2400f
+        val density = 3.0f
+        val wideStage = RemoteDesktopStageStateUi(
+            mode = RemoteDesktopStageMode.Stage,
+            backend = RemoteDesktopStageBackend.WinIddVirtualDisplay,
+            activeWindowId = "0x1042",
+            activePid = 4200,
+            activeAppName = "File Explorer",
+            activeBundleId = "C:\\Windows\\explorer.exe",
+            shownArea = RemoteDesktopStageRect(x = 0.0, y = 0.0, width = 2148.0, height = 2556.0),
+            dpiScalePercent = 250,
+        )
+
+        // 1. Stage windows fit cleanly inside the mobile viewport (`fit.width == vw`) with zero horizontal overflow,
+        //    and synthetic wider rects still pan cleanly across cross-axis swipes.
+        val fittedInViewport = computeFittedDesktopRect(
+            viewportWidth = vw,
+            viewportHeight = vh,
+            contentWidth = 2148,
+            contentHeight = 2556,
+            stageMode = true,
+            stageState = wideStage,
+            viewportDensity = density,
+        )
+        assertEquals(vw, fittedInViewport.width, 0.5f)
+        val fit = DesktopFitRect(left = (vw - vw * 1.8f) / 2f, top = 0f, width = vw * 1.8f, height = vh)
+
+        // 2. Left-aligned home pan (`+maxOffsetX`) maps left edge (`normX = 0`) to `x = 0`,
+        //    and swiping left pans to right edge (`normX = 1000` -> `x = vw`), then hands remainder to inner horizontal scroll.
+        val maxOffsetX = (fit.width - vw) / 2f
+        val (homeLeftX, _) = mapNormalizedToViewportPoint(0f, 500f, vw, vh, fit, 1f, maxOffsetX, 0f)
+        assertEquals(0f, homeLeftX, 0.5f)
+
+        val panStep = stepStageHorizontalPanAndScroll(
+            deltaX = -(maxOffsetX * 2f + 120f),
+            panX = maxOffsetX,
+            panY = 0f,
+            viewportWidth = vw,
+            viewportHeight = vh,
+            fitRect = fit,
+            scale = 1f,
+        )
+        assertEquals(-maxOffsetX, panStep.nextPanX, 0.5f)
+        assertEquals(-120f, panStep.innerScrollDx, 0.5f)
+
+        val (rightEdgeX, _) = mapNormalizedToViewportPoint(1000f, 500f, vw, vh, fit, 1f, panStep.nextPanX, 0f)
+        assertEquals(vw, rightEdgeX, 0.5f)
+
+        // 3. Short fixed-size dialog (`360 x 180 dp`) does NOT blow up to full 2400px screen height.
+        val shortDialogStage = RemoteDesktopStageStateUi(
+            mode = RemoteDesktopStageMode.Stage,
+            backend = RemoteDesktopStageBackend.CgVirtualDisplay,
+            activeWindowId = "88",
+            activePid = 500,
+            activeAppName = "Finder",
+            activeBundleId = "com.apple.finder",
+            shownArea = RemoteDesktopStageRect(x = 0.0, y = 0.0, width = 360.0, height = 180.0),
+            dpiScalePercent = 200,
+        )
+        val dialogFit = computeFittedDesktopRect(
+            viewportWidth = vw,
+            viewportHeight = vh,
+            contentWidth = 720,
+            contentHeight = 360,
+            stageMode = true,
+            stageState = shortDialogStage,
+            viewportDensity = density,
+        )
+        assertEquals(vw, dialogFit.width, 0.5f)
+        assertTrue("Expected short dialog height < 700px, got ${dialogFit.height}", dialogFit.height < 700f)
+
+        // 4. Single-finger cross-axis lock strictly separates horizontal pan from vertical list scroll.
+        assertEquals(
+            StageSingleFingerAxis.Horizontal,
+            resolveStageSingleFingerAxis(StageSingleFingerAxis.Undecided, totalDxPx = -42f, totalDyPx = 12f, lockSlopPx = 18f),
+        )
+        assertEquals(
+            StageSingleFingerAxis.Vertical,
+            resolveStageSingleFingerAxis(StageSingleFingerAxis.Undecided, totalDxPx = 14f, totalDyPx = -48f, lockSlopPx = 18f),
+        )
+    }
+
+    @Test
+    fun stageBackgroundKeepaliveSuppressesPliStormAvoidsHiddenGhostAutostartAndPreservesPrivacyCover() = kotlinx.coroutines.runBlocking {
+        val sent = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-stage-bg",
+            sendControl = { msg -> sent.add(msg); true },
+            isReady = { true },
+            ioDispatcher = Dispatchers.Default,
+            callbackDispatcher = Dispatchers.Default,
+        )
+        try {
+            controller.setStageFeatureNegotiated(true)
+            controller.updateStageViewport(390f, 780f, 3f)
+            controller.onScreenStarted(allowAutoStart = true)
+            val firstSid = controller.uiState.value.sessionId
+            assertNotNull(firstSid)
+
+            val deadlineStart = System.nanoTime() + 2_000_000_000L
+            while (sent.none { it["type"]?.jsonPrimitive?.content == "host.desktop.start" } && System.nanoTime() < deadlineStart) {
+                kotlinx.coroutines.delay(20L)
+            }
+
+            // Authoritative Stage state confirms focused window + active privacy cover.
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.state")
+                    put("protocolVersion", PROTOCOL_VERSION)
+                    put("platform", "darwin")
+                    put("policy", buildJsonObject { put("enabled", true); put("allowInput", true) })
+                    put("permissions", buildJsonObject { put("screenRecording", "granted"); put("accessibility", "granted") })
+                    put("activeSessionId", firstSid!!)
+                    put(
+                        "displays",
+                        kotlinx.serialization.json.JsonArray(
+                            listOf(
+                                buildJsonObject {
+                                    put("id", "stage-vdisp")
+                                    put("name", "Orbis Stage")
+                                    put("width", 1170)
+                                    put("height", 2340)
+                                    put("isPrimary", false)
+                                },
+                            ),
+                        ),
+                    )
+                    put(
+                        "stage",
+                        buildJsonObject {
+                            put("mode", "stage")
+                            put("backend", "cg_virtual_display")
+                            put("activeWindowId", "win-88")
+                            put("privacyCoverActive", true)
+                        },
+                    )
+                },
+            )
+            assertEquals(true, controller.uiState.value.stagePrivacyCover)
+            assertEquals("win-88", controller.uiState.value.stageTargetWindowId)
+
+            // 1. Background grace must NOT spam `requestKeyframe: true` while suspended.
+            sent.clear()
+            controller.onScreenBackgrounded(graceMs = 10_000L)
+            assertTrue(controller.isBackgroundSuspended())
+            kotlinx.coroutines.delay(650L)
+            val bgPliCount = sent.count {
+                it["type"]?.jsonPrimitive?.content == "host.desktop.configure" &&
+                    it["requestKeyframe"]?.jsonPrimitive?.content == "true"
+            }
+            assertEquals(0, bgPliCount)
+
+            // 2. Resuming from background immediately dispatches a reliable `ctl` keyframe request.
+            controller.onScreenStarted(allowAutoStart = true)
+            val deadlineWake = System.nanoTime() + 1_500_000_000L
+            while (
+                sent.none {
+                    it["type"]?.jsonPrimitive?.content == "host.desktop.configure" &&
+                        it["requestKeyframe"]?.jsonPrimitive?.content == "true"
+                } && System.nanoTime() < deadlineWake
+            ) {
+                kotlinx.coroutines.delay(20L)
+            }
+            assertTrue(
+                sent.any {
+                    it["type"]?.jsonPrimitive?.content == "host.desktop.configure" &&
+                        it["requestKeyframe"]?.jsonPrimitive?.content == "true"
+                },
+            )
+
+            // 3. After background grace expires while suspended to Chat (`allowAutoStart = false`),
+            //    returning to app foreground must NOT ghost-autostart a new Stage session in the background!
+            controller.onScreenBackgrounded(graceMs = 70L)
+            val deadlineStop = System.nanoTime() + 2_000_000_000L
+            while (controller.uiState.value.sessionId != null && System.nanoTime() < deadlineStop) {
+                kotlinx.coroutines.delay(20L)
+            }
+            sent.clear()
+            controller.onScreenStarted(allowAutoStart = false)
+            kotlinx.coroutines.delay(220L)
+            assertNull(controller.uiState.value.sessionId)
+            assertEquals(0, sent.count { it["type"]?.jsonPrimitive?.content == "host.desktop.start" })
+
+            // 4. When user actually opens Stage (`allowAutoStart = true`), new `host.desktop.start`
+            //    preserves both `targetWindowId` and `privacyCover`, even across a non-authoritative `desktop` snapshot.
+            controller.onScreenStarted(allowAutoStart = true)
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.state")
+                    put("protocolVersion", PROTOCOL_VERSION)
+                    put("platform", "darwin")
+                    put("policy", buildJsonObject { put("enabled", true); put("allowInput", true) })
+                    put("permissions", buildJsonObject { put("screenRecording", "granted"); put("accessibility", "granted") })
+                    put(
+                        "stage",
+                        buildJsonObject {
+                            put("mode", "desktop")
+                            put("backend", "desktop")
+                            put("privacyCoverActive", false)
+                        },
+                    )
+                },
+            )
+            assertEquals(true, controller.uiState.value.stagePrivacyCover)
+            val deadlineRestart = System.nanoTime() + 2_000_000_000L
+            while (sent.none { it["type"]?.jsonPrimitive?.content == "host.desktop.start" } && System.nanoTime() < deadlineRestart) {
+                kotlinx.coroutines.delay(20L)
+            }
+            val restartPayload = sent.last { it["type"]?.jsonPrimitive?.content == "host.desktop.start" }
+            assertEquals("stage", restartPayload["stageMode"]?.jsonPrimitive?.content)
+            assertEquals("win-88", restartPayload["targetWindowId"]?.jsonPrimitive?.content)
+            assertEquals("true", restartPayload["privacyCover"]?.jsonPrimitive?.content)
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
     private fun assertThrowsIllegalArg(block: () -> Unit) {
         var threw = false
         try {

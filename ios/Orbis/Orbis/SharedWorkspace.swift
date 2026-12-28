@@ -1519,6 +1519,7 @@ private struct WorkspaceQuickPill: Identifiable, Equatable {
     let symbol: String
     let path: String
     var isFavorite: Bool = false
+    var isLocateTarget: Bool = false
 }
 
 /// Zero-config full-disk File Workspace (Phone half/full bottom sheet + iPad right split-pane + immersive preview & quick-chat).
@@ -1532,11 +1533,13 @@ struct SharedWorkspaceSheetView: View {
     let runtimeStatus: String
     let sessionCwd: String
     let sessionCwds: [String]
+    let activeStageDocumentPath: String?
+    let isStageContext: Bool
     let botRuntimeId: String?
     @Binding var fullScreen: Bool
     var isDockedSplit: Bool
     let onQuickAsk: ((String) -> Void)?
-    let onInsertReference: (String) -> Void
+    let onInsertReference: ((String) -> Void)?
     let onClose: () -> Void
 
     init(
@@ -1546,11 +1549,13 @@ struct SharedWorkspaceSheetView: View {
         runtimeStatus: String,
         sessionCwd: String = "",
         sessionCwds: [String] = [],
+        activeStageDocumentPath: String? = nil,
+        isStageContext: Bool = false,
         botRuntimeId: String? = nil,
         fullScreen: Binding<Bool>,
         isDockedSplit: Bool = false,
-        onQuickAsk: ((String) -> Void)?,
-        onInsertReference: @escaping (String) -> Void,
+        onQuickAsk: ((String) -> Void)? = nil,
+        onInsertReference: ((String) -> Void)? = nil,
         onClose: @escaping () -> Void
     ) {
         self.connection = connection
@@ -1560,6 +1565,8 @@ struct SharedWorkspaceSheetView: View {
         self.runtimeStatus = runtimeStatus
         self.sessionCwd = sessionCwd
         self.sessionCwds = sessionCwds
+        self.activeStageDocumentPath = activeStageDocumentPath
+        self.isStageContext = isStageContext
         self.botRuntimeId = botRuntimeId
         self._fullScreen = fullScreen
         self.isDockedSplit = isDockedSplit
@@ -1646,6 +1653,17 @@ struct SharedWorkspaceSheetView: View {
     private var quickPills: [WorkspaceQuickPill] {
         var list: [WorkspaceQuickPill] = []
         var seen = Set<String>()
+        if let rawStageDoc = activeStageDocumentPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawStageDoc.isEmpty {
+            seen.insert(rawStageDoc)
+            list.append(WorkspaceQuickPill(
+                id: "stage-active-doc",
+                title: L10n.tr("当前窗口: {0}", sharedWorkspaceFolderDisplayName(rawStageDoc)),
+                symbol: "macwindow",
+                path: rawStageDoc,
+                isLocateTarget: true
+            ))
+        }
         // This sheet observes the connection directly, including while its presenting chat is idle.
         let visibleDirs = botRuntimeId == nil ? sessionCwds : (connection.botSnapshot?.projectDirs ?? [])
         let cleanedCwds = visibleDirs
@@ -1774,8 +1792,14 @@ struct SharedWorkspaceSheetView: View {
             connection.refreshSharedWorkspaceRoots()
         }
         if connection.sharedWorkspaceCurrentPath.isEmpty && !connection.sharedWorkspaceLoading && connection.sharedWorkspacePreviewFile == nil {
-            let target = sessionCwd.trimmingCharacters(in: .whitespacesAndNewlines)
-            connection.listSharedWorkspace(path: target)
+            if isStageContext,
+               let stageDoc = activeStageDocumentPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !stageDoc.isEmpty {
+                _ = connection.locateInSharedWorkspace(path: stageDoc, cwd: nil, openPreviewIfFile: false)
+            } else {
+                let target = sessionCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+                connection.listSharedWorkspace(path: target)
+            }
         }
         if let notice = connection.sharedWorkspaceNotice {
             showTransientFeedback(notice)
@@ -2134,11 +2158,22 @@ struct SharedWorkspaceSheetView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(pills) { pill in
-                                let selected = !currentPath.isEmpty && currentPath == pill.path
+                                let selected = !currentPath.isEmpty && (
+                                    currentPath == pill.path ||
+                                        (pill.isLocateTarget && connection.sharedWorkspaceHighlightedPath == pill.path)
+                                )
                                 let isNewlyPinned = pill.isFavorite && recentlyFavoritedPath == pill.path
                                 Button {
                                     connection.clearSharedWorkspaceHighlight()
-                                    connection.listSharedWorkspace(path: pill.path)
+                                    if pill.isLocateTarget {
+                                        _ = connection.locateInSharedWorkspace(
+                                            path: pill.path,
+                                            cwd: nil,
+                                            openPreviewIfFile: true
+                                        )
+                                    } else {
+                                        connection.listSharedWorkspace(path: pill.path)
+                                    }
                                 } label: {
                                     HStack(spacing: 6) {
                                         Image(systemName: pill.symbol)
@@ -2435,16 +2470,18 @@ struct SharedWorkspaceSheetView: View {
                     .disabled(selectedPaths.isEmpty)
                     .accessibilityIdentifier("sw-batch-download")
 
-                    OrbisTextButton(
-                        title: L10n.tr("引用 ({0})", selectedPaths.count),
-                        symbol: "at",
-                        tint: accent,
-                        fill: true
-                    ) {
-                        performBatchReference()
+                    if onInsertReference != nil {
+                        OrbisTextButton(
+                            title: L10n.tr("引用 ({0})", selectedPaths.count),
+                            symbol: "at",
+                            tint: accent,
+                            fill: true
+                        ) {
+                            performBatchReference()
+                        }
+                        .disabled(selectedPaths.isEmpty)
+                        .accessibilityIdentifier("sw-batch-reference")
                     }
-                    .disabled(selectedPaths.isEmpty)
-                    .accessibilityIdentifier("sw-batch-reference")
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
@@ -2481,6 +2518,7 @@ struct SharedWorkspaceSheetView: View {
     }
 
     private func performBatchReference() {
+        guard let onInsertReference else { return }
         let selected = connection.sharedWorkspaceEntries.filter { !$0.isDirectory && selectedPaths.contains($0.path) }
         guard !selected.isEmpty else { return }
         for entry in selected {
@@ -2590,11 +2628,19 @@ struct SharedWorkspaceSheetView: View {
                 Label(pinned ? L10n.tr("取消常用目录") : L10n.tr("收藏当前目录"), systemImage: pinned ? "star.slash" : "star")
             }
         }
-        Button {
-            onInsertReference(entry.path)
-            showTransientFeedback(L10n.tr("已引用 {0}", entry.name))
-        } label: {
-            Label(L10n.tr("引用到输入框"), systemImage: "at")
+        if let onInsertReference {
+            Button {
+                onInsertReference(entry.path)
+                showTransientFeedback(L10n.tr("已引用 {0}", entry.name))
+            } label: {
+                Label(L10n.tr("引用到输入框"), systemImage: "at")
+            }
+        } else {
+            Button {
+                copyHostPathToPasteboard(entry.path)
+            } label: {
+                Label(L10n.tr("复制电脑路径"), systemImage: "doc.on.doc")
+            }
         }
         if currentPath != sharedWorkspaceDrivesPath {
             Button {
@@ -2782,10 +2828,14 @@ struct SharedWorkspaceSheetView: View {
 
             if !entry.isDirectory && !isMultiSelecting {
                 Button {
-                    onInsertReference(entry.path)
-                    showTransientFeedback(L10n.tr("已引用 {0}", entry.name))
+                    if let onInsertReference {
+                        onInsertReference(entry.path)
+                        showTransientFeedback(L10n.tr("已引用 {0}", entry.name))
+                    } else {
+                        downloadEntry(entry)
+                    }
                 } label: {
-                    Text(L10n.tr("引用"))
+                    Text(onInsertReference != nil ? L10n.tr("引用") : L10n.tr("下载"))
                         .font(.orbisCaption(.semibold))
                         .foregroundStyle(accent)
                         .padding(.horizontal, 12)
@@ -3454,6 +3504,53 @@ struct SharedWorkspaceSheetView: View {
                     }
                     .padding(14)
                     .neuSurface(radius: OrbisRadius.card, intensity: 0.65, concentric: false)
+                } else if isStageContext {
+                    let isDownloading = downloadTask?.status == "running" || downloadTask?.status == "queued"
+                    let isDownloaded = downloadTask?.status == "completed" && !(downloadTask?.localPath ?? "").isEmpty
+                    let downloadTitle: String = {
+                        if isDownloading { return L10n.tr("正在下载") }
+                        if isDownloaded { return L10n.tr("已下载") }
+                        return L10n.tr("下载到手机")
+                    }()
+                    HStack(spacing: 8) {
+                        OrbisTextButton(
+                            title: downloadTitle,
+                            symbol: "arrow.down.to.line",
+                            tint: accent
+                        ) {
+                            switch triggerSharedWorkspacePathDownload(
+                                path: fullHostPath,
+                                name: file.name,
+                                transfers: transfers
+                            ) {
+                            case .queued:
+                                showTransientFeedback(L10n.tr("已加入下载队列"))
+                            case .alreadyInProgress:
+                                showTransientFeedback(L10n.tr("正在下载"))
+                            case .unavailable(let message):
+                                showTransientFeedback(message)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .disabled(fullHostPath.isEmpty || isDownloading)
+                        .accessibilityIdentifier("sw-stage-preview-download")
+
+                        OrbisTextButton(title: L10n.tr("复制路径")) {
+                            copyHostPathToPasteboard(fullHostPath)
+                        }
+                        .disabled(fullHostPath.isEmpty)
+                        .accessibilityIdentifier("sw-stage-preview-copy-path")
+
+                        if !isDockedSplit {
+                            OrbisTextButton(
+                                title: L10n.tr("回窗口"),
+                                tint: accent,
+                                fill: true,
+                                action: onClose
+                            )
+                            .accessibilityIdentifier("sw-stage-preview-close")
+                        }
+                    }
                 } else {
                     HStack(spacing: 8) {
                         Button {
@@ -3478,9 +3575,11 @@ struct SharedWorkspaceSheetView: View {
                         .buttonStyle(NeuButtonStyle(selected: true, radius: OrbisRadius.control))
                         .disabled(onQuickAsk == nil)
 
-                        OrbisTextButton(title: L10n.tr("引用")) {
-                            onInsertReference(file.path)
-                            showTransientFeedback(L10n.tr("已引用 {0}", file.name))
+                        if let onInsertReference {
+                            OrbisTextButton(title: L10n.tr("引用")) {
+                                onInsertReference(file.path)
+                                showTransientFeedback(L10n.tr("已引用 {0}", file.name))
+                            }
                         }
 
                         if !isDockedSplit {
@@ -3492,6 +3591,13 @@ struct SharedWorkspaceSheetView: View {
             .padding(.horizontal, 16)
             .padding(.bottom, 16)
         }
+    }
+
+    private func copyHostPathToPasteboard(_ path: String) {
+        #if canImport(UIKit)
+        UIPasteboard.general.string = path
+        #endif
+        showTransientFeedback(L10n.tr("已复制路径"))
     }
 
     private func submitQuickAsk(file: SharedWorkspaceFileContentUi) {

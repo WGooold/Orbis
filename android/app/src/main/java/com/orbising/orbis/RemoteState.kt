@@ -53,6 +53,7 @@ internal val CONNECTION_OWNED_REPLIES = setOf(
     "agent.menu.options.page",
     "host.resources.snapshot", "host.resources.result",
     "host.desktop.state", "host.desktop.ended", "host.desktop.cursor", "host.desktop.clipboard.result",
+    "host.desktop.notification",
     "host.shared_workspace.roots.result", "host.shared_workspace.list.result", "host.shared_workspace.read_file.result",
     "host.bot.snapshot", "host.bot.result",
     "voice.workspace.result",
@@ -92,6 +93,7 @@ data class GeminiWebAttach(
     val valid: Boolean get() = state in setOf("disabled", "waitingExtension", "noGeminiTab", "attached", "blocked", "error") &&
         reason.isNotBlank() && reason.length <= 256 && (extensionPath?.length ?: 0) <= 1_024 &&
         (port == null || port in 1..65_535) && (activeTabs == null || activeTabs in 0..256)
+    val extensionOutdated: Boolean get() = reason.contains("可更新")
 }
 
 @Serializable
@@ -786,6 +788,7 @@ data class RemoteState(
     val botLastResultStatus: String? = null,
     val supportsHostResources: Boolean = false,
     val supportsRemoteDesktop: Boolean = false,
+    val supportsDesktopNotifications: Boolean = false,
     val desktopCapabilitiesConfirmed: Boolean = false,
     // Per pairing, for navigation/cold-start entry only. Never grant wire capabilities from this hint.
     val lastConfirmedRemoteDesktop: Boolean? = null,
@@ -2315,6 +2318,7 @@ internal fun RemoteState.markReconnecting(): RemoteState {
         lastConfirmedBotAvailability = confirmedBotAvailability(),
         lastConfirmedRemoteDesktop = confirmedRemoteDesktopAvailability(),
         supportsRemoteDesktop = false,
+        supportsDesktopNotifications = false,
         desktopCapabilitiesConfirmed = false,
         // Keep a visible Bot chat, but revisions are scoped to one connection.
         botSnapshotsById = emptyMap(),
@@ -2913,6 +2917,7 @@ class RelayReducer(
                     lastConfirmedBotAvailability = state.confirmedBotAvailability(),
                     lastConfirmedRemoteDesktop = state.confirmedRemoteDesktopAvailability(),
                     supportsRemoteDesktop = false,
+                    supportsDesktopNotifications = false,
                     desktopCapabilitiesConfirmed = false,
                     botSnapshotsById = emptyMap(),
                     botError = null,

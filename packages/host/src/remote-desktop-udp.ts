@@ -31,6 +31,7 @@ export const REMOTE_DESKTOP_UDP_KIND_NACK = 5 as const;
 export const REMOTE_DESKTOP_UDP_KIND_CONTROL = 6 as const;
 export const REMOTE_DESKTOP_UDP_KIND_CONTROL_ACK = 7 as const;
 export const REMOTE_DESKTOP_UDP_KIND_KCP = 8 as const;
+export const REMOTE_DESKTOP_UDP_KIND_MIC_AUDIO = 9 as const;
 export const REMOTE_DESKTOP_UDP_CONTROL_FLAG_REQUIRES_ACK = 0x01 as const;
 export const REMOTE_DESKTOP_UDP_NACK_FLAG_WIDE_INDEX = 0x01 as const;
 
@@ -465,6 +466,10 @@ export async function requestNatPmpUdpMapping(options: {
   });
 }
 
+const UPNP_ZERO_LEASE_GATEWAYS = new Set<string>();
+const UPNP_LAST_STALE_SWEEP_MS = new Map<string, number>();
+const UPNP_STALE_SWEEP_COOLDOWN_MS = 5 * 60_000;
+
 function isStrictLanIpv4(ip: string): boolean {
   const parts = ip.split(".");
   if (parts.length !== 4) return false;
@@ -682,37 +687,67 @@ export async function requestUpnpIgdUdpMapping(options: {
     });
   };
 
-  // 3. Reap stale OrbisRD mappings left by this `localAddress` after prior ungraceful exits
-  try {
-    const stalePorts: string[] = [];
-    for (let idx = 0; idx < 48; idx += 1) {
-      const entry = await soapCall("GetGenericPortMappingEntry", `<NewPortMappingIndex>${idx}</NewPortMappingIndex>`);
-      if (entry.status !== 200) break;
-      const extMatch = entry.text.match(/<NewExternalPort>\s*(\d+)\s*<\/NewExternalPort>/i);
-      const intMatch = entry.text.match(/<NewInternalPort>\s*(\d+)\s*<\/NewInternalPort>/i);
-      const cliMatch = entry.text.match(/<NewInternalClient>\s*([^<\s]+)\s*<\/NewInternalClient>/i);
-      const descMatch = entry.text.match(/<NewPortMappingDescription>\s*([^<]*)\s*<\/NewPortMappingDescription>/i);
-      const protoMatch = entry.text.match(/<NewProtocol>\s*([^<\s]+)\s*<\/NewProtocol>/i);
-      const mappedInternalPort = Number(intMatch?.[1] ?? 0);
-      if (
-        extMatch?.[1] &&
-        cliMatch?.[1] === localAddress &&
-        (protoMatch?.[1] ?? "").toUpperCase() === "UDP" &&
-        (descMatch?.[1] ?? "").trim().startsWith("OrbisRD") &&
-        mappedInternalPort !== internalPort &&
-        !ACTIVE_LOCAL_ORBIS_RD_UDP_PORTS.has(mappedInternalPort)
-      ) {
-        stalePorts.push(extMatch[1]);
+  // 3. Reap stale OrbisRD mappings left by this `localAddress` after prior ungraceful exits.
+  // Throttle the 48-slot SOAP scan to once per 5 minutes per (gateway, localAddress) in production
+  // so subsequent P2P opens map ports in ~60-90ms before initial STUN completes.
+  const igdKey = `${igdHost}:${igdPort}|${controlPath}`;
+  const sweepKey = `${igdKey}|${localAddress}`;
+  const nowSweep = Date.now();
+  const lastSweep = UPNP_LAST_STALE_SWEEP_MS.get(sweepKey) ?? 0;
+  const shouldSweepStale =
+    options.ssdpPort !== undefined || nowSweep - lastSweep >= UPNP_STALE_SWEEP_COOLDOWN_MS;
+  if (shouldSweepStale) {
+    try {
+      const stalePorts: string[] = [];
+      let sweepSucceeded = false;
+      for (let idx = 0; idx < 48; idx += 1) {
+        const entry = await soapCall(
+          "GetGenericPortMappingEntry",
+          `<NewPortMappingIndex>${idx}</NewPortMappingIndex>`,
+        );
+        if (entry.status === 200) {
+          sweepSucceeded = true;
+        } else {
+          if (/<errorCode>\s*713\s*<\/errorCode>|SpecifiedArrayIndexInvalid/i.test(entry.text)) {
+            sweepSucceeded = true;
+          }
+          break;
+        }
+        const extMatch = entry.text.match(/<NewExternalPort>\s*(\d+)\s*<\/NewExternalPort>/i);
+        const intMatch = entry.text.match(/<NewInternalPort>\s*(\d+)\s*<\/NewInternalPort>/i);
+        const cliMatch = entry.text.match(/<NewInternalClient>\s*([^<\s]+)\s*<\/NewInternalClient>/i);
+        const descMatch = entry.text.match(
+          /<NewPortMappingDescription>\s*([^<]*)\s*<\/NewPortMappingDescription>/i,
+        );
+        const protoMatch = entry.text.match(/<NewProtocol>\s*([^<\s]+)\s*<\/NewProtocol>/i);
+        const mappedInternalPort = Number(intMatch?.[1] ?? 0);
+        if (
+          extMatch?.[1] &&
+          cliMatch?.[1] === localAddress &&
+          (protoMatch?.[1] ?? "").toUpperCase() === "UDP" &&
+          (descMatch?.[1] ?? "").trim().startsWith("OrbisRD") &&
+          mappedInternalPort !== internalPort &&
+          !ACTIVE_LOCAL_ORBIS_RD_UDP_PORTS.has(mappedInternalPort)
+        ) {
+          stalePorts.push(extMatch[1]);
+        }
       }
+      for (const ext of stalePorts) {
+        await soapCall(
+          "DeletePortMapping",
+          `<NewRemoteHost></NewRemoteHost><NewExternalPort>${ext}</NewExternalPort><NewProtocol>UDP</NewProtocol>`,
+        ).catch(() => {});
+      }
+      if (sweepSucceeded && options.ssdpPort === undefined) {
+        if (UPNP_LAST_STALE_SWEEP_MS.size >= 32 && !UPNP_LAST_STALE_SWEEP_MS.has(sweepKey)) {
+          const oldestKey = UPNP_LAST_STALE_SWEEP_MS.keys().next().value;
+          if (oldestKey !== undefined) UPNP_LAST_STALE_SWEEP_MS.delete(oldestKey);
+        }
+        UPNP_LAST_STALE_SWEEP_MS.set(sweepKey, Date.now());
+      }
+    } catch {
+      // best-effort stale OrbisRD cleanup; leave sweep timestamp unset so next session retries
     }
-    for (const ext of stalePorts) {
-      await soapCall(
-        "DeletePortMapping",
-        `<NewRemoteHost></NewRemoteHost><NewExternalPort>${ext}</NewExternalPort><NewProtocol>UDP</NewProtocol>`,
-      ).catch(() => {});
-    }
-  } catch {
-    // best-effort stale OrbisRD cleanup
   }
 
   // 4. Query router WAN IP and register Full-Cone (`NewRemoteHost=""`) UDP port mapping
@@ -736,8 +771,10 @@ export async function requestUpnpIgdUdpMapping(options: {
     38000 + (internalPort % 10000),
   ];
 
+  const leaseOrder = UPNP_ZERO_LEASE_GATEWAYS.has(igdKey) ? [0, 3600] : [3600, 0];
   for (const extPort of candidateExternalPorts) {
-    for (const leaseSec of [3600, 0]) {
+    let permanentLeaseFault725 = false;
+    for (const leaseSec of leaseOrder) {
       try {
         const addResp = await soapCall(
           "AddPortMapping",
@@ -751,6 +788,15 @@ export async function requestUpnpIgdUdpMapping(options: {
             `<NewLeaseDuration>${leaseSec}</NewLeaseDuration>`,
         );
         if (addResp.status === 200) {
+          if (leaseSec === 0 && permanentLeaseFault725) {
+            if (UPNP_ZERO_LEASE_GATEWAYS.size >= 32 && !UPNP_ZERO_LEASE_GATEWAYS.has(igdKey)) {
+              const oldest = UPNP_ZERO_LEASE_GATEWAYS.values().next().value;
+              if (oldest !== undefined) UPNP_ZERO_LEASE_GATEWAYS.delete(oldest);
+            }
+            UPNP_ZERO_LEASE_GATEWAYS.add(igdKey);
+          } else if (leaseSec > 0) {
+            UPNP_ZERO_LEASE_GATEWAYS.delete(igdKey);
+          }
           let cleaned = false;
           const cleanup = async () => {
             if (cleaned) return;
@@ -762,8 +808,17 @@ export async function requestUpnpIgdUdpMapping(options: {
           };
           return { externalAddress, mappedPort: extPort, cleanup };
         }
+        if (/<errorCode>\s*718\s*<\/errorCode>|ConflictInMappingEntry/i.test(addResp.text)) {
+          break;
+        }
+        if (
+          leaseSec > 0 &&
+          /<errorCode>\s*725\s*<\/errorCode>|OnlyPermanentLeasesSupported/i.test(addResp.text)
+        ) {
+          permanentLeaseFault725 = true;
+        }
       } catch {
-        // try next lease duration / candidate external port
+        // transient SOAP transport failure; try next lease duration / candidate external port without caching
       }
     }
   }
@@ -1183,6 +1238,76 @@ export function encodeUdpControlPacket(
   const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   const tag = cipher.getAuthTag();
   return Buffer.concat([header, nonce, encrypted, tag]);
+}
+
+/**
+ * Builds a client -> Host `"ORBU"` `kind=9` direct encrypted microphone audio datagram carrying
+ * a raw 16-byte `"ORBA"` header + encoded audio payload (`<= 1120 B`) with 0-RTT atomic delivery.
+ * Header: `"ORBU"` (4B) + `kind=9` (1B) + `0x00,0x00,0x00` (3B)
+ * Body  : AES-256-GCM(key, aad=header, plaintext=tokenUtf8 + rawOrbaBytes) + 16B tag
+ */
+export function encodeUdpMicAudioPacket(
+  sessionKeyBase64Url: string | Uint8Array,
+  token: string,
+  rawOrbaPayload: Uint8Array,
+): Buffer {
+  const key = typeof sessionKeyBase64Url === "string"
+    ? Buffer.from(sessionKeyBase64Url, "base64url")
+    : Buffer.from(sessionKeyBase64Url);
+  if (key.length !== 32) {
+    throw new Error("UDP session key must be 32 bytes");
+  }
+  const tokenBytes = Buffer.from(token, "utf8");
+  if (
+    rawOrbaPayload.byteLength <= 16 ||
+    REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES +
+      REMOTE_DESKTOP_UDP_NONCE_BYTES +
+      tokenBytes.length +
+      rawOrbaPayload.byteLength +
+      REMOTE_DESKTOP_UDP_TAG_BYTES >
+      REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES
+  ) {
+    throw new Error("UDP mic audio payload exceeds MTU-safe datagram budget");
+  }
+  const header = Buffer.alloc(REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES);
+  header.set(REMOTE_DESKTOP_UDP_MAGIC, 0);
+  header[4] = REMOTE_DESKTOP_UDP_KIND_MIC_AUDIO;
+
+  const nonce = randomBytes(REMOTE_DESKTOP_UDP_NONCE_BYTES);
+  const plaintext = Buffer.allocUnsafe(tokenBytes.length + rawOrbaPayload.byteLength);
+  tokenBytes.copy(plaintext, 0);
+  Buffer.from(rawOrbaPayload.buffer, rawOrbaPayload.byteOffset, rawOrbaPayload.byteLength).copy(
+    plaintext,
+    tokenBytes.length,
+  );
+
+  const cipher = createCipheriv("aes-256-gcm", key, nonce);
+  cipher.setAAD(header);
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([header, nonce, encrypted, tag]);
+}
+
+function verifyMicAudioPlaintext(
+  plaintext: Buffer,
+  expectedToken: string,
+): Buffer | undefined {
+  const utf8Token = Buffer.from(expectedToken, "utf8");
+  if (
+    plaintext.length > utf8Token.length + 16 &&
+    timingSafeEqual(plaintext.subarray(0, utf8Token.length), utf8Token)
+  ) {
+    return plaintext.subarray(utf8Token.length);
+  }
+  const rawToken = Buffer.from(expectedToken, "base64url");
+  if (
+    rawToken.length >= 12 &&
+    plaintext.length > rawToken.length + 16 &&
+    timingSafeEqual(plaintext.subarray(0, rawToken.length), rawToken)
+  ) {
+    return plaintext.subarray(rawToken.length);
+  }
+  return undefined;
 }
 
 /**
@@ -1613,14 +1738,155 @@ export interface RemoteDesktopUdpTransportOptions {
   onControlMessage?: (payload: unknown, meta: { seq: number; requiresAck: boolean }) => void;
   /** Invoked when an authenticated `"ORBU"` `kind=8` KCP datagram arrives from the peer (ADR-0122). */
   onKcpPacket?: (compoundKcp: Buffer, peer: RemoteDesktopUdpPeerEndpoint) => void;
+  /** Invoked when an authenticated `"ORBU"` `kind=9` uplink microphone `"ORBA"` audio packet arrives from the peer. */
+  onMicAudioPacket?: (rawOrbaPacket: Buffer) => void;
   /** Invoked when UDP liveness expires (4s with no valid ping or UDP frame ACK) or socket errors. */
   onFallback?: (reason: "liveness_timeout" | "socket_error") => void;
   /** Optional low-level outbound datagram router hook used by the packet-level Campus/ISP NAT Matrix Lab. */
   sendHook?: (socket: DgramSocket, packet: Uint8Array, port: number, address: string) => void;
   /** Optional inbound virtual receiver registration invoked immediately upon socket bind (before initial STUN probe). */
   registerVirtualReceiver?: (deliver: (msg: Buffer, rinfo: RemoteInfo) => void) => void;
+  /** Optional bound global IPv6 outbound route check override for deterministic testing. */
+  probeIpv6OutboundRoute?: (localIpv6: string) => Promise<boolean> | boolean;
   /** Optional diagnostic logger. */
   log?: (line: string) => void;
+}
+
+function isUnroutableUdpSendErrno(code: string | undefined): boolean {
+  return (
+    code === "EHOSTUNREACH" ||
+    code === "ENETUNREACH" ||
+    code === "EADDRNOTAVAIL" ||
+    code === "ENETDOWN"
+  );
+}
+
+export interface RoutableIpv6TargetSelection {
+  primary?: string;
+  primaryIsOverlay?: boolean;
+  extras: Array<{ address: string; rank: number; isOverlay: boolean }>;
+  deadAddresses: string[];
+}
+
+/**
+ * Selects routable physical Global IPv6 (`2000::/3`) and overlay VPN (`Tailscale` `fd7a:115c:a1e0::/48`)
+ * socket bind targets, pruning routerless/deprecated zombie IPv6 addresses (`EHOSTUNREACH`/`ENETUNREACH`),
+ * preserving the OS kernel default IPv6 source address ahead of per-NIC SLAAC capping, and reserving an
+ * auxiliary slot for overlay IPv6 when a single NIC holds multiple global addresses.
+ */
+export async function selectRoutableIpv6Targets(options: {
+  ifaces: ReturnType<typeof networkInterfaces>;
+  probeGlobalRoute: (address: string) => Promise<boolean>;
+  probeKernelDefaultIp6: () => Promise<string | undefined>;
+}): Promise<RoutableIpv6TargetSelection> {
+  const byIface = new Map<string, Array<{ address: string; rank: number; isOverlay: boolean }>>();
+  const seen = new Set<string>();
+  const globalToProbe: string[] = [];
+  for (const [ifaceName, entries] of Object.entries(options.ifaces)) {
+    if (isProxyTunInterfaceEntries(ifaceName, entries)) continue;
+    const list: Array<{ address: string; rank: number; isOverlay: boolean }> = [];
+    for (const entry of entries ?? []) {
+      if (entry.family !== "IPv6" || entry.internal) continue;
+      const c = classifyUdpCandidateIpv6(entry.address, ifaceName, false);
+      if (!c.usable || seen.has(c.cleanAddress)) continue;
+      seen.add(c.cleanAddress);
+      const isOverlay =
+        c.cleanAddress.startsWith("fd7a:115c:a1e0:") || isOverlayVpnInterfaceName(ifaceName);
+      list.push({ address: c.cleanAddress, rank: c.rank, isOverlay });
+      if (!isOverlay) {
+        globalToProbe.push(c.cleanAddress);
+      }
+    }
+    if (list.length > 0) {
+      byIface.set(ifaceName, list);
+    }
+  }
+
+  const [probeResults, rawKernelIp6] = await Promise.all([
+    globalToProbe.length > 0
+      ? Promise.all(
+          globalToProbe.map(async (addr) => ({
+            addr,
+            ok: await options.probeGlobalRoute(addr),
+          })),
+        )
+      : Promise.resolve([]),
+    options.probeKernelDefaultIp6(),
+  ]);
+  const kernelIp6 = rawKernelIp6?.trim().toLowerCase();
+
+  const deadAddresses: string[] = [];
+  const deadSet = new Set<string>();
+  for (const res of probeResults) {
+    if (!res.ok) {
+      deadSet.add(res.addr);
+      deadAddresses.push(res.addr);
+    }
+  }
+
+  const candidates: Array<{ address: string; rank: number; isOverlay: boolean }> = [];
+  for (const rawList of byIface.values()) {
+    const list = rawList.filter((item) => item.isOverlay || !deadSet.has(item.address));
+    if (list.length === 0) continue;
+    if (list.length <= 2) {
+      candidates.push(...list);
+      continue;
+    }
+    const picked = new Set<string>();
+    const pushCapped = (item: { address: string; rank: number; isOverlay: boolean } | undefined) => {
+      if (item && !picked.has(item.address) && picked.size < 2) {
+        picked.add(item.address);
+        candidates.push(item);
+      }
+    };
+    if (kernelIp6) {
+      pushCapped(list.find((item) => !item.isOverlay && item.address === kernelIp6));
+    }
+    const bestRank = Math.min(...list.map((item) => item.rank));
+    for (const passRank of [bestRank, Number.POSITIVE_INFINITY]) {
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        if (list[i]!.rank <= passRank && list[i]!.address.includes("::")) {
+          pushCapped(list[i]);
+        }
+      }
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        if (list[i]!.rank <= passRank) {
+          pushCapped(list[i]);
+        }
+      }
+    }
+  }
+
+  if (candidates.length === 0) {
+    return { extras: [], deadAddresses };
+  }
+
+  const kernelPhysical6 = kernelIp6
+    ? candidates.find((c) => c.address === kernelIp6 && !c.isOverlay)
+    : undefined;
+  const physical6 = candidates.filter((c) => !c.isOverlay).sort((a, b) => a.rank - b.rank);
+  const primaryItem = kernelPhysical6 ?? physical6[0] ?? candidates[0];
+  if (!primaryItem) {
+    return { extras: [], deadAddresses };
+  }
+
+  const remaining = candidates
+    .filter((c) => c.address !== primaryItem.address)
+    .sort((a, b) => a.rank - b.rank);
+  let extras = remaining.slice(0, 2);
+  if (!primaryItem.isOverlay && extras.length === 2 && !extras.some((e) => e.isOverlay)) {
+    const topTailscale = remaining.find((c) => c.address.startsWith("fd7a:115c:a1e0:"));
+    const topOverlay = topTailscale ?? remaining.find((c) => c.isOverlay);
+    if (topOverlay) {
+      extras = [extras[0]!, topOverlay];
+    }
+  }
+  return {
+    primary: primaryItem.address,
+    primaryIsOverlay: primaryItem.isOverlay,
+    extras,
+    deadAddresses,
+  };
 }
 
 /**
@@ -1674,7 +1940,9 @@ export class RemoteDesktopUdpTransport {
   #activePeerSocket: DgramSocket | undefined;
   #socket6: DgramSocket | undefined;
   #primaryBindIpv6 = "::";
+  #primaryIsOverlay6 = false;
   readonly #extraSockets6: Array<{ address: string; port: number; rank: number; isOverlay: boolean; socket: DgramSocket }> = [];
+  readonly #deadIpv6Addresses = new Set<string>();
   #boundPort = 0;
   #boundPort6 = 0;
   #candidates: RemoteDesktopUdpCandidate[] = [];
@@ -1762,16 +2030,48 @@ export class RemoteDesktopUdpTransport {
     return this.#retransmittedChunks;
   }
 
+  #allIpv6SocketEntries(): Array<{ address: string; isOverlay: boolean; socket: DgramSocket }> {
+    const out: Array<{ address: string; isOverlay: boolean; socket: DgramSocket }> = [];
+    if (this.#socket6) {
+      out.push({
+        address: this.#primaryBindIpv6,
+        isOverlay:
+          this.#primaryIsOverlay6 ||
+          this.#primaryBindIpv6.toLowerCase().startsWith("fd7a:115c:a1e0:"),
+        socket: this.#socket6,
+      });
+    }
+    for (const extra6 of this.#extraSockets6) {
+      out.push({
+        address: extra6.address,
+        isOverlay: extra6.isOverlay || extra6.address.toLowerCase().startsWith("fd7a:115c:a1e0:"),
+        socket: extra6.socket,
+      });
+    }
+    return out;
+  }
+
   #socketForAddress(address: string): DgramSocket | undefined {
     if (this.#peer && this.#peer.address === address && this.#activePeerSocket) {
       return this.#activePeerSocket;
     }
     if (address.includes(":")) {
-      if (this.#extraSockets6.length > 0 && address.toLowerCase().startsWith("fd7a:115c:a1e0:")) {
-        const ts6 = this.#extraSockets6.find((e) => e.isOverlay);
-        if (ts6) return ts6.socket;
+      const entries6 = this.#allIpv6SocketEntries();
+      if (entries6.length === 0) return undefined;
+      const lower6 = address.toLowerCase();
+      if (lower6.startsWith("fd7a:115c:a1e0:")) {
+        const exactTs = entries6.find((e) => e.address.toLowerCase().startsWith("fd7a:115c:a1e0:"));
+        if (exactTs) return exactTs.socket;
+        return entries6.find((e) => e.address === "::")?.socket;
       }
-      return this.#socket6;
+      if (lower6 === "::1") {
+        return entries6.find((e) => e.address === "::1" || e.address === "::")?.socket;
+      }
+      const nonOverlay = entries6.find(
+        (e) => !e.isOverlay && !e.address.toLowerCase().startsWith("fd7a:115c:a1e0:"),
+      );
+      if (nonOverlay) return nonOverlay.socket;
+      return entries6.find((e) => !e.address.toLowerCase().startsWith("fd7a:115c:a1e0:"))?.socket;
     }
     if (this.#extraSockets4.length > 0) {
       const parts = address.split(".");
@@ -1797,18 +2097,31 @@ export class RemoteDesktopUdpTransport {
 
   #socketsForPunchTarget(address: string): DgramSocket[] {
     if (address.includes(":")) {
-      if (this.#extraSockets6.length === 0) {
-        return this.#socket6 ? [this.#socket6] : [];
+      const entries6 = this.#allIpv6SocketEntries();
+      if (entries6.length === 0) return [];
+      const lower6 = address.toLowerCase();
+      if (lower6.startsWith("fd7a:115c:a1e0:")) {
+        const tsSockets = entries6
+          .filter((e) => e.address.toLowerCase().startsWith("fd7a:115c:a1e0:") || e.address === "::")
+          .map((e) => e.socket);
+        return tsSockets;
       }
-      if (address.toLowerCase().startsWith("fd7a:115c:a1e0:")) {
-        const overlays6 = this.#extraSockets6.filter((e) => e.isOverlay).map((e) => e.socket);
-        if (overlays6.length > 0) return overlays6;
+      if (lower6 === "::1") {
+        return entries6
+          .filter((e) => e.address === "::1" || e.address === "::")
+          .map((e) => e.socket);
       }
       const out6: DgramSocket[] = [];
-      if (this.#socket6) out6.push(this.#socket6);
-      for (const extra6 of this.#extraSockets6) {
-        if (!extra6.isOverlay && !out6.includes(extra6.socket)) {
-          out6.push(extra6.socket);
+      for (const entry6 of entries6) {
+        const isTailscaleBind = entry6.address.toLowerCase().startsWith("fd7a:115c:a1e0:");
+        if (!entry6.isOverlay && !isTailscaleBind && !out6.includes(entry6.socket)) {
+          out6.push(entry6.socket);
+        }
+      }
+      for (const entry6 of entries6) {
+        const isTailscaleBind = entry6.address.toLowerCase().startsWith("fd7a:115c:a1e0:");
+        if (entry6.isOverlay && !isTailscaleBind && !out6.includes(entry6.socket)) {
+          out6.push(entry6.socket);
         }
       }
       return out6.slice(0, 3);
@@ -1869,7 +2182,97 @@ export class RemoteDesktopUdpTransport {
       this.#options.sendHook(socket, packet, port, address);
       return;
     }
-    socket.send(packet, port, address);
+    socket.send(packet, port, address, (err) => {
+      if (err) {
+        this.#handleDatagramSendError(socket, address, err);
+      }
+    });
+  }
+
+  #handleDatagramSendError(socket: DgramSocket, targetAddress: string, err: Error): void {
+    if (this.#closed) return;
+    const code = (err as NodeJS.ErrnoException).code;
+    const activeSessionSocket =
+      this.#active && this.#peer
+        ? (this.#activePeerSocket ?? this.#socketForAddress(this.#peer.address))
+        : undefined;
+    const isPrimary6 = socket === this.#socket6;
+    const extra6Entry = !isPrimary6
+      ? this.#extraSockets6.find((entry) => entry.socket === socket)
+      : undefined;
+    if (isPrimary6 || extra6Entry) {
+      const boundAddr6 = isPrimary6 ? this.#primaryBindIpv6 : extra6Entry!.address;
+      const isOverlay6 = isPrimary6
+        ? (this.#primaryIsOverlay6 || boundAddr6.toLowerCase().startsWith("fd7a:115c:a1e0:"))
+        : extra6Entry!.isOverlay;
+      const targetIsGlobal6 =
+        targetAddress.includes(":") && classifyUdpCandidateIpv6(targetAddress).rank === 2;
+      if (
+        socket !== activeSessionSocket &&
+        !isOverlay6 &&
+        boundAddr6 !== "::" &&
+        boundAddr6 !== "::1" &&
+        targetIsGlobal6 &&
+        isUnroutableUdpSendErrno(code)
+      ) {
+        this.#options.log?.(
+          `RemoteDesktop retiring unroutable UDPv6 socket (${boundAddr6}): ${code ?? err.message}`,
+        );
+        this.#retireIpv6Socket(socket, boundAddr6);
+        return;
+      }
+    }
+    if (
+      this.#active &&
+      this.#peer &&
+      this.#peer.address === targetAddress &&
+      socket === activeSessionSocket &&
+      (code === "EADDRNOTAVAIL" || code === "EBADF" || code === "ENETDOWN")
+    ) {
+      this.#triggerFallback("socket_error");
+    }
+  }
+
+  #retireIpv6Socket(deadSocket: DgramSocket, boundAddr6: string): void {
+    if (this.#closed) return;
+    const isPrimary6 = deadSocket === this.#socket6;
+    const extraIdx = isPrimary6
+      ? -1
+      : this.#extraSockets6.findIndex((entry) => entry.socket === deadSocket);
+    if (!isPrimary6 && extraIdx < 0) return;
+    if (boundAddr6 && boundAddr6 !== "::" && boundAddr6 !== "::1") {
+      this.#deadIpv6Addresses.add(boundAddr6.toLowerCase());
+    }
+    const prevSig = JSON.stringify(this.#candidates);
+    deadSocket.removeAllListeners();
+    try {
+      deadSocket.close();
+    } catch {
+      // ignore already closed socket
+    }
+    if (isPrimary6) {
+      const promoted = this.#extraSockets6.shift();
+      if (promoted) {
+        this.#socket6 = promoted.socket;
+        this.#primaryBindIpv6 = promoted.address;
+        this.#primaryIsOverlay6 = promoted.isOverlay;
+        this.#boundPort6 = promoted.port;
+      } else {
+        this.#socket6 = undefined;
+        this.#primaryBindIpv6 = "::";
+        this.#primaryIsOverlay6 = false;
+        this.#boundPort6 = 0;
+      }
+    } else if (extraIdx >= 0) {
+      this.#extraSockets6.splice(extraIdx, 1);
+    }
+    if (this.#activePeerSocket === deadSocket) {
+      this.#activePeerSocket = undefined;
+    }
+    this.#rebuildCandidatesList();
+    if (!this.#closed && JSON.stringify(this.#candidates) !== prevSig) {
+      this.#options.onCandidatesUpdated?.(this.offer);
+    }
   }
 
   #rebuildCandidatesList(): RemoteDesktopUdpCandidate[] {
@@ -1890,7 +2293,12 @@ export class RemoteDesktopUdpTransport {
           order: ord++,
         });
       }
-      if (this.#primaryBindIpv6 !== "::" && this.#primaryBindIpv6 !== "::1" && this.#boundPort6 > 0) {
+      if (
+        this.#primaryBindIpv6 !== "::" &&
+        this.#primaryBindIpv6 !== "::1" &&
+        this.#boundPort6 > 0 &&
+        !this.#deadIpv6Addresses.has(this.#primaryBindIpv6.toLowerCase())
+      ) {
         items.push({
           candidate: { address: this.#primaryBindIpv6, port: this.#boundPort6, family: "ipv6" },
           rank: classifyUdpCandidateIpv6(
@@ -1901,7 +2309,7 @@ export class RemoteDesktopUdpTransport {
           order: ord++,
         });
         for (const extra6 of this.#extraSockets6) {
-          if (extra6.port > 0) {
+          if (extra6.port > 0 && !this.#deadIpv6Addresses.has(extra6.address.toLowerCase())) {
             items.push({
               candidate: { address: extra6.address, port: extra6.port, family: "ipv6" },
               rank: extra6.rank,
@@ -1916,7 +2324,7 @@ export class RemoteDesktopUdpTransport {
             ? { includeLoopback: this.#options.includeLoopbackCandidates }
             : {}),
           ...(this.#boundPort6 > 0 ? { ipv6Port: this.#boundPort6 } : {}),
-        }).filter((c) => c.family === "ipv6");
+        }).filter((c) => c.family === "ipv6" && !this.#deadIpv6Addresses.has(c.address.toLowerCase()));
         for (const v6 of v6Only) {
           items.push({
             candidate: v6,
@@ -1943,7 +2351,7 @@ export class RemoteDesktopUdpTransport {
           ? { includeLoopback: this.#options.includeLoopbackCandidates }
           : {}),
         ...(this.#boundPort6 > 0 ? { ipv6Port: this.#boundPort6 } : {}),
-      });
+      }).filter((c) => c.family !== "ipv6" || !this.#deadIpv6Addresses.has(c.address.toLowerCase()));
     }
     const seen = new Set(local.map((c) => `${c.family}|${c.address}|${c.port}`));
     const merged = [...local];
@@ -2810,10 +3218,69 @@ export class RemoteDesktopUdpTransport {
     return undefined;
   }
 
-  async #selectExplicitIpv6Targets(): Promise<{
-    primary?: string;
-    extras: Array<{ address: string; rank: number; isOverlay: boolean }>;
-  }> {
+  async #probeGlobalIpv6OutboundRoute(localAddr6: string): Promise<boolean> {
+    if (this.#options.probeIpv6OutboundRoute) {
+      return Boolean(await this.#options.probeIpv6OutboundRoute(localAddr6));
+    }
+    const probePkt = encodeStunBindingRequest(randomBytes(12));
+    for (const probeTarget of ["2400:3200::1", "2606:4700:4700::1111"]) {
+      const probe = createSocket({ type: "udp6", ipv6Only: true });
+      probe.unref();
+      probe.on("error", () => {});
+      try {
+        const bindState = await new Promise<"ok" | "unusable" | "transient">((resolveBind) => {
+          const onErr = (bindErr: Error) => {
+            probe.removeListener("listening", onListen);
+            const code = (bindErr as NodeJS.ErrnoException).code;
+            resolveBind(code === "EADDRNOTAVAIL" || code === "EINVAL" ? "unusable" : "transient");
+          };
+          const onListen = () => {
+            probe.removeListener("error", onErr);
+            resolveBind("ok");
+          };
+          probe.once("error", onErr);
+          probe.once("listening", onListen);
+          probe.bind(0, localAddr6);
+        });
+        if (bindState === "unusable") return false;
+        if (bindState === "transient") return true;
+        const sendOk = await new Promise<boolean>((resolveSend) => {
+          let settled = false;
+          const finish = (ok: boolean) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolveSend(ok);
+          };
+          const timer = setTimeout(() => finish(true), 40);
+          timer.unref?.();
+          try {
+            probe.send(probePkt, 3478, probeTarget, (err) => {
+              if (!err) {
+                finish(true);
+                return;
+              }
+              const code = (err as NodeJS.ErrnoException).code;
+              finish(!isUnroutableUdpSendErrno(code));
+            });
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException | undefined)?.code;
+            finish(!isUnroutableUdpSendErrno(code));
+          }
+        });
+        if (sendOk) return true;
+      } finally {
+        try {
+          probe.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return false;
+  }
+
+  async #selectExplicitIpv6Targets(): Promise<RoutableIpv6TargetSelection> {
     if (
       this.#options.bindAddress6 !== undefined ||
       this.#options.bindAddress !== undefined ||
@@ -2821,60 +3288,13 @@ export class RemoteDesktopUdpTransport {
       this.#options.interfaces !== undefined ||
       this.#options.includeLoopbackCandidates
     ) {
-      return { extras: [] };
+      return { extras: [], deadAddresses: [] };
     }
-    const ifaces = networkInterfaces();
-    const byIface = new Map<string, Array<{ address: string; rank: number; isOverlay: boolean }>>();
-    const seen = new Set<string>();
-    for (const [ifaceName, entries] of Object.entries(ifaces)) {
-      if (isProxyTunInterfaceEntries(ifaceName, entries)) continue;
-      const list: Array<{ address: string; rank: number; isOverlay: boolean }> = [];
-      for (const entry of entries ?? []) {
-        if (entry.family !== "IPv6" || entry.internal) continue;
-        const c = classifyUdpCandidateIpv6(entry.address, ifaceName, false);
-        if (!c.usable || seen.has(c.cleanAddress)) continue;
-        seen.add(c.cleanAddress);
-        const isOverlay = c.cleanAddress.startsWith("fd7a:115c:a1e0:") || isOverlayVpnInterfaceName(ifaceName);
-        list.push({ address: c.cleanAddress, rank: c.rank, isOverlay });
-      }
-      if (list.length > 0) {
-        byIface.set(ifaceName, list);
-      }
-    }
-    const candidates: Array<{ address: string; rank: number; isOverlay: boolean }> = [];
-    for (const list of byIface.values()) {
-      if (list.length <= 2) {
-        candidates.push(...list);
-        continue;
-      }
-      const picked = new Set<string>();
-      const pushUnique = (item: { address: string; rank: number; isOverlay: boolean } | undefined) => {
-        if (item && !picked.has(item.address)) {
-          picked.add(item.address);
-          candidates.push(item);
-        }
-      };
-      pushUnique(list[list.length - 1]); // newest active temporary SLAAC
-      pushUnique(list[0]); // permanent secured SLAAC
-      for (const item of list) {
-        if (item.address.includes("::")) pushUnique(item);
-      }
-      for (const item of list) {
-        pushUnique(item);
-      }
-    }
-    const kernelIp6 = await this.#probeKernelDefaultRouteIpv6();
-    const kernelPhysical6 = kernelIp6
-      ? candidates.find((c) => c.address === kernelIp6 && !c.isOverlay)
-      : undefined;
-    const physical6 = candidates.filter((c) => !c.isOverlay).sort((a, b) => a.rank - b.rank);
-    const primary = kernelPhysical6?.address ?? physical6[0]?.address ?? candidates[0]?.address;
-    if (!primary) return { extras: [] };
-    const extras = candidates
-      .filter((c) => c.address !== primary)
-      .sort((a, b) => a.rank - b.rank)
-      .slice(0, 2);
-    return { primary, extras };
+    return selectRoutableIpv6Targets({
+      ifaces: networkInterfaces(),
+      probeGlobalRoute: (addr) => this.#probeGlobalIpv6OutboundRoute(addr),
+      probeKernelDefaultIp6: () => this.#probeKernelDefaultRouteIpv6(),
+    });
   }
 
   async #bindOneIpv6Socket(bindAddr6: string): Promise<{ socket: DgramSocket; port: number }> {
@@ -2979,57 +3399,72 @@ export class RemoteDesktopUdpTransport {
 
     if (wantIpv6) {
       const explicit6 = await this.#selectExplicitIpv6Targets();
-      let bindAddr6 =
-        typeof this.#options.bindAddress6 === "string"
-          ? this.#options.bindAddress6
-          : bindAddress === "127.0.0.1"
-            ? "::1"
-            : (explicit6.primary ?? "::");
-      try {
-        let bound6: { socket: DgramSocket; port: number };
+      for (const deadAddr6 of explicit6.deadAddresses) {
+        this.#deadIpv6Addresses.add(deadAddr6.toLowerCase());
+      }
+      const skipWildcardDeadIpv6 =
+        typeof this.#options.bindAddress6 !== "string" &&
+        bindAddress !== "127.0.0.1" &&
+        explicit6.primary === undefined &&
+        explicit6.deadAddresses.length > 0;
+      if (!skipWildcardDeadIpv6) {
+        let bindAddr6 =
+          typeof this.#options.bindAddress6 === "string"
+            ? this.#options.bindAddress6
+            : bindAddress === "127.0.0.1"
+              ? "::1"
+              : (explicit6.primary ?? "::");
         try {
-          bound6 = await this.#bindOneIpv6Socket(bindAddr6);
-        } catch (err6) {
-          if (bindAddr6 !== "::" && this.#options.bindAddress6 === undefined) {
-            bindAddr6 = "::";
-            bound6 = await this.#bindOneIpv6Socket("::");
-          } else {
-            throw err6;
-          }
-        }
-        this.#primaryBindIpv6 = bindAddr6;
-        this.#boundPort6 = bound6.port;
-        bound6.socket.on("message", (msg, rinfo) => {
-          this.#handleIncomingDatagram(msg, rinfo, bound6.socket);
-        });
-        bound6.socket.on("error", (err) => {
-          this.#options.log?.(`RemoteDesktop UDPv6 socket error: ${err.message}`);
-        });
-        this.#socket6 = bound6.socket;
-        if (bindAddr6 !== "::" && bindAddr6 !== "::1") {
-          for (const extra6 of explicit6.extras) {
-            try {
-              const bExtra6 = await this.#bindOneIpv6Socket(extra6.address);
-              bExtra6.socket.on("message", (msg, rinfo) => {
-                this.#handleIncomingDatagram(msg, rinfo, bExtra6.socket);
-              });
-              bExtra6.socket.on("error", (err) => {
-                this.#options.log?.(`RemoteDesktop extra UDPv6 (${extra6.address}) error: ${err.message}`);
-              });
-              this.#extraSockets6.push({
-                address: extra6.address,
-                port: bExtra6.port,
-                rank: extra6.rank,
-                isOverlay: extra6.isOverlay,
-                socket: bExtra6.socket,
-              });
-            } catch {
-              // ignore unavailable secondary IPv6 bind
+          let bound6: { socket: DgramSocket; port: number };
+          try {
+            bound6 = await this.#bindOneIpv6Socket(bindAddr6);
+          } catch (err6) {
+            if (bindAddr6 !== "::" && this.#options.bindAddress6 === undefined) {
+              bindAddr6 = "::";
+              bound6 = await this.#bindOneIpv6Socket("::");
+            } else {
+              throw err6;
             }
           }
+          this.#primaryBindIpv6 = bindAddr6;
+          this.#primaryIsOverlay6 =
+            bindAddr6 !== "::" && bindAddr6 !== "::1"
+              ? (Boolean(explicit6.primaryIsOverlay) ||
+                  bindAddr6.toLowerCase().startsWith("fd7a:115c:a1e0:"))
+              : false;
+          this.#boundPort6 = bound6.port;
+          bound6.socket.on("message", (msg, rinfo) => {
+            this.#handleIncomingDatagram(msg, rinfo, bound6.socket);
+          });
+          bound6.socket.on("error", (err) => {
+            this.#options.log?.(`RemoteDesktop UDPv6 socket error: ${err.message}`);
+          });
+          this.#socket6 = bound6.socket;
+          if (bindAddr6 !== "::" && bindAddr6 !== "::1") {
+            for (const extra6 of explicit6.extras) {
+              try {
+                const bExtra6 = await this.#bindOneIpv6Socket(extra6.address);
+                bExtra6.socket.on("message", (msg, rinfo) => {
+                  this.#handleIncomingDatagram(msg, rinfo, bExtra6.socket);
+                });
+                bExtra6.socket.on("error", (err) => {
+                  this.#options.log?.(`RemoteDesktop extra UDPv6 (${extra6.address}) error: ${err.message}`);
+                });
+                this.#extraSockets6.push({
+                  address: extra6.address,
+                  port: bExtra6.port,
+                  rank: extra6.rank,
+                  isOverlay: extra6.isOverlay,
+                  socket: bExtra6.socket,
+                });
+              } catch {
+                // ignore unavailable secondary IPv6 bind
+              }
+            }
+          }
+        } catch {
+          // Host OS has IPv6 disabled; continue cleanly on IPv4.
         }
-      } catch {
-        // Host OS has IPv6 disabled; continue cleanly on IPv4.
       }
     }
 
@@ -3349,14 +3784,16 @@ export class RemoteDesktopUdpTransport {
       kind !== REMOTE_DESKTOP_UDP_KIND_PONG &&
       kind !== REMOTE_DESKTOP_UDP_KIND_NACK &&
       kind !== REMOTE_DESKTOP_UDP_KIND_CONTROL &&
-      kind !== REMOTE_DESKTOP_UDP_KIND_KCP
+      kind !== REMOTE_DESKTOP_UDP_KIND_KCP &&
+      kind !== REMOTE_DESKTOP_UDP_KIND_MIC_AUDIO
     ) {
       return;
     }
     if (
       (kind === REMOTE_DESKTOP_UDP_KIND_PING ||
         kind === REMOTE_DESKTOP_UDP_KIND_PONG ||
-        kind === REMOTE_DESKTOP_UDP_KIND_KCP) &&
+        kind === REMOTE_DESKTOP_UDP_KIND_KCP ||
+        kind === REMOTE_DESKTOP_UDP_KIND_MIC_AUDIO) &&
       (msg[5] !== 0 || msg[6] !== 0 || msg[7] !== 0)
     ) {
       return;
@@ -3435,6 +3872,33 @@ export class RemoteDesktopUdpTransport {
         this.#lastVerifiedAt = now;
       }
       this.#options.onKcpPacket?.(plaintext, { address: cleanAddr, port: rinfo.port, family });
+      return;
+    }
+
+    if (kind === REMOTE_DESKTOP_UDP_KIND_MIC_AUDIO) {
+      const orbaPayload = verifyMicAudioPlaintext(plaintext, this.#token);
+      if (!orbaPayload) return;
+      const nowMic = this.#now();
+      const wasActive = this.#active;
+      const cleanAddr = rinfo.address.toLowerCase().startsWith("::ffff:")
+        ? rinfo.address.slice(7)
+        : rinfo.address;
+      const family: "ipv4" | "ipv6" = cleanAddr.includes(":") ? "ipv6" : "ipv4";
+      if (!this.#isPeerPenalized(cleanAddr, nowMic)) {
+        const peerChanged = !this.#peer || this.#peer.address !== cleanAddr || this.#peer.port !== rinfo.port;
+        this.#peer = { address: cleanAddr, port: rinfo.port, family };
+        if (rxSocket) this.#activePeerSocket = rxSocket;
+        this.#lastVerifiedAt = nowMic;
+        if (!wasActive || peerChanged) {
+          this.#lastMediaProgressAt = nowMic;
+        }
+        this.#active = true;
+        this.#clearPunchBurstTimers();
+        if (!wasActive || peerChanged) {
+          this.#options.onActivated?.({ address: cleanAddr, port: rinfo.port, family });
+        }
+      }
+      this.#options.onMicAudioPacket?.(orbaPayload);
       return;
     }
 

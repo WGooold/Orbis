@@ -181,7 +181,13 @@ internal class HostConnection(
     @Volatile private var lastRequestedFeatures: List<String> = emptyList()
 
     private fun requestDesktopFeatureRenegotiation() {
-        val features = lastRequestedFeatures.ifEmpty { listOf(HOST_FEATURE_REMOTE_DESKTOP, HOST_FEATURE_SESSION_P2P) }
+        val features = lastRequestedFeatures.ifEmpty {
+            listOf(
+                HOST_FEATURE_REMOTE_DESKTOP,
+                HOST_FEATURE_DESKTOP_NOTIFICATIONS,
+                HOST_FEATURE_SESSION_P2P,
+            )
+        }
         val payload = buildJsonObject {
             put("type", "device.features")
             put("protocolVersion", PROTOCOL_VERSION)
@@ -217,6 +223,13 @@ internal class HostConnection(
             runCatching { findBestPhysicalNetwork(application)?.getByName(host) }.getOrNull()
         },
         onRequestFeatureRenegotiation = ::requestDesktopFeatureRenegotiation,
+        onDesktopNotification = { event ->
+            notifier.showDesktopNotification(
+                hostId = hostId,
+                hostName = mutableState.value.hostName ?: pairing.hostName,
+                event = event,
+            )
+        },
     )
 
     fun openFilePreview(runtimeId: String, sessionId: String?, key: ChatFilePreview.Key, fullScreen: Boolean = false, thumbnail: ByteArray? = null) {
@@ -655,6 +668,10 @@ internal class HostConnection(
 
     private val device: DeviceCredential = initial.credential()
     private var reconnectJob: Job? = null
+    private val appForegroundLock = Any()
+    private var backgroundGraceGeneration = 0L
+    private var backgroundGraceJob: Job? = null
+    @Volatile private var wasAppBackgrounded = false
     /** ADR-0049：接受后 Runtime 一直空闲时没有新事件，到期后自己再核对一次。 */
     private var pendingSendCheckJob: Job? = null
     private var reconnectDelayMs = 500L
@@ -2848,6 +2865,11 @@ internal class HostConnection(
         pairingAwaitingAccept = false
         handshakeStalled = false
         generation += 1
+        synchronized(appForegroundLock) {
+            backgroundGraceGeneration += 1L
+            backgroundGraceJob?.cancel()
+            backgroundGraceJob = null
+        }
         reconnectJob?.cancel()
         relayEventJob?.cancel()
         relayEventJob = null
@@ -4573,19 +4595,78 @@ internal class HostConnection(
     }
 
     internal fun setTransferFeedbackScope(downloads: Boolean, uploadIds: Set<String>) { transferFeedbackScope = TransferFeedbackScope(downloads, uploadIds) }
-    fun setAppForeground(foreground: Boolean) {
-        relay.setForegroundActive(foreground)
+    fun setAppForeground(foreground: Boolean, backgroundGraceMs: Long = 0L) {
+        if (foreground) {
+            val returningFromBackground = synchronized(appForegroundLock) {
+                backgroundGraceGeneration += 1L
+                backgroundGraceJob?.cancel()
+                backgroundGraceJob = null
+                val wasBg = wasAppBackgrounded
+                wasAppBackgrounded = false
+                wasBg
+            }
+            relay.setForegroundActive(true)
+            wakeConnectionOnForeground(probeExistingSocket = returningFromBackground)
+        } else {
+            if (backgroundGraceMs > 0L) {
+                synchronized(appForegroundLock) {
+                    val gen = ++backgroundGraceGeneration
+                    wasAppBackgrounded = true
+                    backgroundGraceJob?.cancel()
+                    backgroundGraceJob = scope.launch {
+                        delay(backgroundGraceMs)
+                        val shouldDeactivate = synchronized(appForegroundLock) {
+                            if (backgroundGraceGeneration == gen && wasAppBackgrounded) {
+                                backgroundGraceJob = null
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        if (shouldDeactivate) {
+                            relay.setForegroundActive(false)
+                        }
+                    }
+                }
+            } else {
+                synchronized(appForegroundLock) {
+                    backgroundGraceGeneration += 1L
+                    wasAppBackgrounded = true
+                    backgroundGraceJob?.cancel()
+                    backgroundGraceJob = null
+                }
+                relay.setForegroundActive(false)
+            }
+        }
     }
-    fun setFeedbackVisible(visible: Boolean, appForeground: Boolean = visible) {
-        relay.setForegroundActive(appForeground)
+    fun setFeedbackVisible(visible: Boolean, appForeground: Boolean = visible, backgroundGraceMs: Long = 0L) {
+        setAppForeground(appForeground, backgroundGraceMs = if (!appForeground) backgroundGraceMs else 0L)
         if (!visible) {
             browserPreview.close()
             if (remoteDesktop.hasActiveOrPendingSession()) {
-                remoteDesktop.stopSession(sendStop = true, preservePreferences = true)
+                if (!appForeground && backgroundGraceMs > 0L) {
+                    remoteDesktop.onScreenBackgrounded(backgroundGraceMs)
+                } else {
+                    remoteDesktop.stopSession(sendStop = true, preservePreferences = true)
+                }
             }
+        } else if (remoteDesktop.isBackgroundSuspended()) {
+            remoteDesktop.onScreenStarted(allowAutoStart = false)
         }
         if (mutableState.value.feedback.foreground != visible) {
             updateState { it.copy(feedback = it.feedback.visible(visible)) }
+        }
+    }
+    private fun wakeConnectionOnForeground(probeExistingSocket: Boolean) {
+        reconnectDelayMs = 500L
+        if (!shouldConnect || pairingAwaitingAccept) return
+        val credential = device
+        if (reconnectJob?.isActive == true || (mutableState.value.connection != RelayConnection.ONLINE && !relay.hasActiveAttempt())) {
+            reconnectJob?.cancel()
+            reconnectJob = null
+            connect(credential)
+        } else {
+            relay.wakeOnForeground(probeExistingSocket = probeExistingSocket)
         }
     }
     fun clearFeedbackScope() {
@@ -4693,6 +4774,7 @@ internal class HostConnection(
         updateState { cur ->
             cur.copy(
                 supportsRemoteDesktop = false,
+                supportsDesktopNotifications = false,
                 desktopCapabilitiesConfirmed = false,
                 lastConfirmedRemoteDesktop = cur.confirmedRemoteDesktopAvailability()
                     ?: RemoteDesktopCapabilityStore.read(application, hostId),
@@ -4741,7 +4823,20 @@ internal class HostConnection(
                 if (interactiveChannel == "ctl" && currentGeneration == generation && incomingMessage != null && browserPreview.consume(incomingMessage)) continue
                 if (interactiveChannel != null && currentGeneration == generation && incomingMessage != null && imageThumbnails.consume(incomingMessage)) continue
                 if (interactiveChannel != null && currentGeneration == generation && incomingMessage != null &&
-                    !incomingMessage.hasUnsupportedProtocolVersion() && remoteDesktop.consumeControlMessage(incomingMessage)) continue
+                    !incomingMessage.hasUnsupportedProtocolVersion()) {
+                    val stageType = (incomingMessage["type"] as? JsonPrimitive)?.contentOrNull
+                    if (stageType == "host.desktop.stage.launcher.state" ||
+                        stageType == "host.desktop.stage.window.action.result" ||
+                        stageType == "host.desktop.stage.text.commit.result" ||
+                        stageType == "host.desktop.stage.menu.state" ||
+                        stageType == "host.desktop.stage.menu.invoke.result" ||
+                        stageType == "host.desktop.stage.event"
+                    ) {
+                        remoteDesktop.consumeStageMessage(stageType, incomingMessage)
+                        continue
+                    }
+                    if (remoteDesktop.consumeControlMessage(incomingMessage)) continue
+                }
                 if (interactiveChannel != null && incomingMessage != null && currentGeneration == generation &&
                     supportedProtocolVersion(incomingMessage["protocolVersion"]) != null) {
                     when ((incomingMessage["type"] as? JsonPrimitive)?.contentOrNull) {
@@ -5071,6 +5166,10 @@ internal class HostConnection(
                     val supportsWorkspace = readyAdmitsSharedWorkspace(incomingMessage)
                     val hostOffersDesktop = (incomingMessage["hostFeatures"] as? JsonArray)?.contains(JsonPrimitive(HOST_FEATURE_REMOTE_DESKTOP)) == true
                     val supportsDesktop = readyAdmitsRemoteDesktop(incomingMessage)
+                    val supportsDesktopStage = readyAdmitsRemoteDesktopStage(incomingMessage)
+                    val supportsDesktopNotifications = readyAdmitsDesktopNotifications(incomingMessage)
+                    remoteDesktop.setStageFeatureNegotiated(supportsDesktopStage)
+                    remoteDesktop.setNotificationsFeatureNegotiated(supportsDesktopNotifications)
                     val desktopConfirmed = supportsDesktop || !hostOffersDesktop
                     if (supportsDesktop) {
                         negotiatedDesktopGeneration.set(currentGeneration)
@@ -5086,6 +5185,7 @@ internal class HostConnection(
                             supportsHostResources = supportsResources,
                             supportsSharedWorkspace = supportsWorkspace,
                             supportsRemoteDesktop = supportsDesktop,
+                            supportsDesktopNotifications = supportsDesktopNotifications,
                             desktopCapabilitiesConfirmed = desktopConfirmed,
                             lastConfirmedRemoteDesktop = when {
                                 supportsDesktop -> true
@@ -5618,6 +5718,7 @@ internal class HostConnection(
                         imageThumbnails.resetConnection()
                         remoteDesktop.onConnectionReset()
                         resetSharedWorkspacePending(clearActiveThumbs = true)
+                        notifier.clearLiveActivity(mutableState.value.hostId ?: hostId)
                     }
                     updateState { current ->
                         if (!ready) botRequests.reset()
@@ -5630,6 +5731,7 @@ internal class HostConnection(
                             sharedWorkspaceLoadingMore = if (ready) current.sharedWorkspaceLoadingMore else false,
                             supportsHostResources = if (ready) current.supportsHostResources else false,
                             supportsRemoteDesktop = if (ready && negotiatedDesktopGeneration.get() == currentGeneration) current.supportsRemoteDesktop else false,
+                            supportsDesktopNotifications = if (ready && negotiatedDesktopGeneration.get() == currentGeneration) current.supportsDesktopNotifications else false,
                             desktopCapabilitiesConfirmed = if (ready && negotiatedDesktopGeneration.get() == currentGeneration) current.desktopCapabilitiesConfirmed else false,
                             supportsSharedWorkspace = if (ready) current.supportsSharedWorkspace else false,
                             supportsHostBotSchedules = if (ready) current.supportsHostBotSchedules else false,
@@ -5753,7 +5855,9 @@ internal class HostConnection(
                 // Transport loss is expected to recover; keep the alert channel for
                 // authentication, protocol, and other actionable failures.
                 updateState { it.markReconnecting() }
-                scheduleReconnect()
+                val immediateForegroundProbeDrop = !wasAppBackgrounded &&
+                    reason?.startsWith("foreground_") == true
+                scheduleReconnect(immediate = immediateForegroundProbeDrop)
             },
             // ★ 必须传：这是 E2E 材料（配对会话 / pskRoot 握手）进入连接的**唯一**入口。
             // 漏传的后果是静默且致命的——连接照常建立、device.authenticate 照常成功、中继照样回
@@ -5989,6 +6093,7 @@ internal class HostConnection(
     }
 
     private fun notifyNewInteractions(previous: RemoteState, next: RemoteState, allowReplyCompletion: Boolean = true) {
+        notifier.syncLiveActivity(next.hostId ?: hostId, next.hostName ?: pairing.hostName, next)
         val effectiveBotMode = next.prefersBotHome(OrbisAppModeState.current)
         val snap = next.botSnapshot
         for (reply in replyCompletionObserver.observe(previous, next, generation, allowReplyCompletion)) {
@@ -6884,13 +6989,21 @@ internal class HostConnection(
         return if (message?.any { it in '\u4e00'..'\u9fff' } == true) message else fallback
     }
 
-    private fun scheduleReconnect() {
+    private fun scheduleReconnect(immediate: Boolean = false) {
         if (pairingAwaitingAccept) return
-        if (reconnectJob?.isActive == true) return
+        if (reconnectJob?.isActive == true) {
+            if (!immediate) return
+            reconnectJob?.cancel()
+            reconnectJob = null
+        }
         val credential = device ?: return
         reconnectJob = scope.launch {
-            delay(reconnectDelayMs)
-            reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(30_000)
+            if (immediate) {
+                reconnectDelayMs = 500L
+            } else {
+                delay(reconnectDelayMs)
+                reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(30_000)
+            }
             connect(credential)
         }
     }

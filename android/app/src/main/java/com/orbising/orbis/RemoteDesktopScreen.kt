@@ -32,6 +32,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
 import androidx.core.view.inputmethod.EditorInfoCompat
 import androidx.core.view.inputmethod.InputConnectionCompat
 import androidx.compose.animation.AnimatedVisibility
@@ -88,6 +89,7 @@ import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.KeyboardHide
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
@@ -118,6 +120,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -138,6 +141,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -179,7 +183,7 @@ private object RemoteDesktopTokens {
  * Bespoke, optically balanced 24dp vector icons exclusively for Remote Desktop tools.
  * Every control has a distinct, unambiguous silhouette (zero duplicate icons).
  */
-private object RemoteDesktopSymbols {
+internal object RemoteDesktopSymbols {
     private val Ink = SolidColor(Color.Black)
 
     private inline fun icon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector =
@@ -190,6 +194,44 @@ private object RemoteDesktopSymbols {
             viewportWidth = 24f,
             viewportHeight = 24f,
         ).apply(block).build()
+
+    /** Headset with boom microphone for live PC Virtual Microphone passthrough (distinct from VoiceMic). */
+    val VirtualMic: ImageVector by lazy {
+        icon("VirtualMic") {
+            path(stroke = Ink, strokeLineWidth = 1.85f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(5.2f, 13.0f)
+                verticalLineTo(11.0f)
+                quadTo(5.2f, 4.2f, 12.0f, 4.2f)
+                quadTo(18.8f, 4.2f, 18.8f, 11.0f)
+                verticalLineTo(13.5f)
+                moveTo(5.2f, 11.4f)
+                horizontalLineTo(4.4f)
+                quadTo(3.0f, 11.4f, 3.0f, 13.2f)
+                verticalLineTo(14.8f)
+                quadTo(3.0f, 16.5f, 4.6f, 16.5f)
+                horizontalLineTo(5.6f)
+                verticalLineTo(11.4f)
+                moveTo(18.8f, 11.4f)
+                horizontalLineTo(19.6f)
+                quadTo(21.0f, 11.4f, 21.0f, 13.2f)
+                verticalLineTo(14.8f)
+                quadTo(21.0f, 16.5f, 19.4f, 16.5f)
+                horizontalLineTo(18.4f)
+                verticalLineTo(11.4f)
+                moveTo(18.8f, 16.2f)
+                quadTo(18.8f, 20.0f, 14.2f, 20.0f)
+                horizontalLineTo(11.5f)
+            }
+            path(fill = Ink) {
+                moveTo(11.5f, 18.7f)
+                quadTo(12.9f, 18.7f, 12.9f, 20.0f)
+                quadTo(12.9f, 21.3f, 11.5f, 21.3f)
+                quadTo(10.1f, 21.3f, 10.1f, 20.0f)
+                quadTo(10.1f, 18.7f, 11.5f, 18.7f)
+                close()
+            }
+        }
+    }
 
     /** Laptop trackpad surface with bottom split bar and cursor contact dot. */
     val VoiceMic: ImageVector by lazy {
@@ -617,14 +659,14 @@ private suspend fun stageUriForRemoteDesktopInput(
         val rawMime = resolver.getType(uri)
         val rawName = queryPickedDisplayName(context, uri, rawMime)
         val lowerExt = rawName.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        val needsPngTranscode = isWindowsHost && (
+        val needsJpegTranscode = isWindowsHost && (
             lowerExt == "heic" || lowerExt == "heif" ||
                 rawMime?.equals("image/heic", ignoreCase = true) == true ||
                 rawMime?.equals("image/heif", ignoreCase = true) == true
             )
 
         val stageDir = File(context.cacheDir, "rd-file-inputs").apply { mkdirs() }
-        if (needsPngTranscode) {
+        if (needsJpegTranscode) {
             val decoded: Bitmap? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 runCatching {
                     val src = ImageDecoder.createSource(resolver, uri)
@@ -637,17 +679,17 @@ private suspend fun stageUriForRemoteDesktopInput(
             }
             if (decoded != null) {
                 val stem = rawName.substringBeforeLast('.', rawName).ifBlank { "photo" }
-                val pngName = sanitizePickedFileName("$stem.png")
-                val outFile = File(stageDir, "${UUID.randomUUID()}-$pngName")
+                val jpegName = sanitizePickedFileName("$stem.jpg")
+                val outFile = File(stageDir, "${UUID.randomUUID()}-$jpegName")
                 outFile.outputStream().buffered().use { out ->
-                    decoded.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    decoded.compress(Bitmap.CompressFormat.JPEG, 90, out)
                 }
                 decoded.recycle()
                 if (outFile.length() > 0L) {
                     return@runCatching RemoteDesktopStagedInputFile(
                         file = outFile,
-                        displayName = pngName,
-                        mimeType = "image/png",
+                        displayName = jpegName,
+                        mimeType = "image/jpeg",
                         deleteAfterUpload = true,
                     )
                 }
@@ -961,6 +1003,17 @@ internal fun RemoteDesktopScreen(
     miniWindowOpen: Boolean = false,
     onMiniWindowOpenChange: ((Boolean) -> Unit)? = null,
     miniWindowContent: (@Composable () -> Unit)? = null,
+    stageActiveVisible: Boolean = true,
+    onSwitchToChat: (() -> Unit)? = null,
+    sharedWorkspaceSheetContent: (
+        @Composable (
+            activeStageDocumentPath: String?,
+            isStageContext: Boolean,
+            fullScreen: Boolean,
+            onToggleFullScreen: (Boolean) -> Unit,
+            onClose: () -> Unit,
+        ) -> Unit
+    )? = null,
 ) {
     val ui by (controller?.uiState?.collectAsState() ?: remember { mutableStateOf(RemoteDesktopUiState()) })
     val remoteCursor by (controller?.cursorState?.collectAsState() ?: remember { mutableStateOf(null) })
@@ -984,6 +1037,14 @@ internal fun RemoteDesktopScreen(
     var settingsSheetOpen by remember { mutableStateOf(false) }
     var clipboardSheetOpen by remember { mutableStateOf(false) }
     var fileInputSheetOpen by remember { mutableStateOf(false) }
+    var stageSharedWorkspaceOpen by rememberSaveable { mutableStateOf(false) }
+    var stageSharedWorkspaceFullScreen by rememberSaveable { mutableStateOf(false) }
+    val canUseSharedWorkspace = connected && state.supportsSharedWorkspace && sharedWorkspaceSheetContent != null
+    LaunchedEffect(canUseSharedWorkspace) {
+        if (!canUseSharedWorkspace && stageSharedWorkspaceOpen) {
+            stageSharedWorkspaceOpen = false
+        }
+    }
     var pendingFilePasteMode by remember { mutableStateOf("auto") }
     var gestureGuideOpen by remember { mutableStateOf(false) }
     val ioScope = rememberCoroutineScope()
@@ -1170,8 +1231,12 @@ internal fun RemoteDesktopScreen(
         }
     }
 
-    LaunchedEffect(hostActivity, isImmersive, isLargeScreenDevice, isSquareFoldable) {
-        if (isImmersive) {
+    val isStageActive = ui.isStageModeActive
+    val prefersStageOrientation = ui.prefersStageOrientation
+    LaunchedEffect(hostActivity, isImmersive, isLargeScreenDevice, isSquareFoldable, isStageActive, prefersStageOrientation, stageActiveVisible) {
+        if (!stageActiveVisible || isStageActive || prefersStageOrientation) {
+            hostActivity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        } else if (isImmersive) {
             // Unfolded ~1:1 square foldables enter edge-to-edge fullscreen in the user's current grip
             // without an awkward forced 90° spin; phones and 16:10 widescreen tablets rotate to landscape.
             hostActivity?.requestedOrientation = if (isSquareFoldable) {
@@ -1207,8 +1272,25 @@ internal fun RemoteDesktopScreen(
         }
     }
 
-    LaunchedEffect(isImmersive, hudVisible, panelOpen, settingsSheetOpen, clipboardSheetOpen, fileInputSheetOpen, gestureGuideOpen) {
-        if (isImmersive && hudVisible && !panelOpen && !settingsSheetOpen && !clipboardSheetOpen && !fileInputSheetOpen && !gestureGuideOpen) {
+    LaunchedEffect(
+        isImmersive,
+        hudVisible,
+        panelOpen,
+        settingsSheetOpen,
+        clipboardSheetOpen,
+        fileInputSheetOpen,
+        stageSharedWorkspaceOpen,
+        gestureGuideOpen,
+    ) {
+        if (isImmersive &&
+            hudVisible &&
+            !panelOpen &&
+            !settingsSheetOpen &&
+            !clipboardSheetOpen &&
+            !fileInputSheetOpen &&
+            !stageSharedWorkspaceOpen &&
+            !gestureGuideOpen
+        ) {
             delay(6000L)
             hudVisible = false
         }
@@ -1286,6 +1368,47 @@ internal fun RemoteDesktopScreen(
     ) { uris ->
         if (uris.isNotEmpty()) {
             dispatchUrisToRemoteInput(uris, pendingFilePasteMode)
+        }
+    }
+
+    var pendingCameraPhotoUri by remember { mutableStateOf<Uri?>(null) }
+    val cameraCaptureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture(),
+    ) { taken ->
+        val captured = pendingCameraPhotoUri
+        pendingCameraPhotoUri = null
+        if (taken && captured != null) {
+            dispatchUrisToRemoteInput(listOf(captured), "auto")
+        }
+    }
+    val launchCameraPhotoCapture: () -> Unit = {
+        runCatching {
+            val dir = File(context.cacheDir, "shared").apply { mkdirs() }
+            val file = File(dir, "camera_${System.currentTimeMillis()}.jpg")
+            FileProvider.getUriForFile(context, "${context.packageName}.downloaded-files", file)
+        }.onSuccess { uri ->
+            pendingCameraPhotoUri = uri
+            cameraCaptureLauncher.launch(uri)
+        }.onFailure { err ->
+            inlineBanner = err.message ?: L10n.tr("无法启动相机")
+        }
+    }
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            launchCameraPhotoCapture()
+        } else {
+            val msg = L10n.tr("请在系统设置中允许相机权限")
+            inlineBanner = msg
+            transientModeToast = msg
+        }
+    }
+    val triggerCameraPhotoUpload: () -> Unit = {
+        if (context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            launchCameraPhotoCapture()
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
     }
 
@@ -1389,12 +1512,20 @@ internal fun RemoteDesktopScreen(
             when (intent) {
                 RemoteDesktopVoiceCommitIntent.Inject -> {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    controller?.handleDirectKeyboardText(text)
+                    if (ui.isStageModeActive) {
+                        controller?.commitStageText(text)
+                    } else {
+                        controller?.handleDirectKeyboardText(text)
+                    }
                     voiceUndoReceipt = null
                 }
                 RemoteDesktopVoiceCommitIntent.InjectAndEnter -> {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    controller?.handleDirectKeyboardText(text)
+                    if (ui.isStageModeActive) {
+                        controller?.commitStageText(text)
+                    } else {
+                        controller?.handleDirectKeyboardText(text)
+                    }
                     controller?.sendKeyPress("Enter", emptyList(), consumeSticky = true)
                     voiceUndoReceipt = null
                 }
@@ -1435,7 +1566,7 @@ internal fun RemoteDesktopScreen(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
-            if (ui.controlEnabled && connected && supported) {
+            if (ui.controlEnabled && connected && supported && !isStageActive) {
                 voiceHoldBarOpen = true
             }
         } else {
@@ -1443,6 +1574,107 @@ internal fun RemoteDesktopScreen(
             inlineBanner = msg
             transientModeToast = msg
         }
+    }
+
+    val virtualMicPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            if (ui.controlEnabled && connected && supported) {
+                val ok = controller?.setMicEnabled(true) == true
+                if (ok) {
+                    val dev = ui.micDeviceName
+                    val msg = if (!dev.isNullOrBlank()) {
+                        L10n.tr("手机已作为电脑麦克风（{0}）", dev)
+                    } else {
+                        L10n.tr("手机已作为电脑麦克风")
+                    }
+                    transientModeToast = msg
+                    onFeedback?.invoke(msg)
+                } else {
+                    ui.clipboardNotice?.takeIf { it.isNotBlank() }?.let { err ->
+                        inlineBanner = err
+                        transientModeToast = err
+                    }
+                }
+            }
+        } else {
+            val msg = L10n.tr("请在系统设置中允许麦克风权限")
+            inlineBanner = msg
+            transientModeToast = msg
+        }
+    }
+
+    val toggleVirtualMic: () -> Unit = {
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        if (ui.micEnabled) {
+            controller?.setMicEnabled(false)
+            val msg = L10n.tr("已关闭电脑麦克风")
+            transientModeToast = msg
+        } else if (!connected || !supported) {
+            val msg = L10n.tr("电脑尚未连接")
+            transientModeToast = msg
+        } else if (!ui.controlEnabled) {
+            val msg = L10n.tr("仅查看模式下无法开启电脑麦克风")
+            inlineBanner = msg
+            transientModeToast = msg
+        } else if (ui.hostState?.micSupported == false) {
+            controller?.setMicEnabled(true)
+            ui.clipboardNotice?.takeIf { it.isNotBlank() }?.let { err ->
+                inlineBanner = err
+                transientModeToast = err
+            }
+        } else if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            virtualMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        } else {
+            val ok = controller?.setMicEnabled(true) == true
+            if (ok) {
+                val dev = ui.micDeviceName
+                val msg = if (!dev.isNullOrBlank()) {
+                    L10n.tr("手机已作为电脑麦克风（{0}）", dev)
+                } else {
+                    L10n.tr("手机已作为电脑麦克风")
+                }
+                transientModeToast = msg
+            } else {
+                ui.clipboardNotice?.takeIf { it.isNotBlank() }?.let { err ->
+                    inlineBanner = err
+                    transientModeToast = err
+                }
+            }
+        }
+    }
+
+    val buildStageVoiceGestureCallbacks: (RemoteDesktopVoiceAnchor) -> RemoteDesktopVoiceGestureCallbacks = { anchor ->
+        RemoteDesktopVoiceGestureCallbacks(
+            onPressStart = {
+                if (ui.controlEnabled && connected && supported && !voiceController.isActive) {
+                    voiceHoldFromThumbPad = false
+                    voicePressTappedHandsFree = false
+                    if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                        voicePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    } else {
+                        startVoiceSession(RemoteDesktopVoiceCaptureMode.Hold)
+                    }
+                }
+            },
+            onPressDrag = { dxDp, dyDp ->
+                if (voiceController.updateHoldDrag(dxDp, dyDp, anchor)) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                }
+            },
+            onPressRelease = { _, _, dxDp, dyDp ->
+                if (voiceController.isActive && voiceController.captureMode == RemoteDesktopVoiceCaptureMode.Hold) {
+                    val resolved = resolveRemoteDesktopVoiceHoldIntent(dxDp, dyDp, anchor)
+                    voiceController.finish(resolved)
+                }
+            },
+            onPressCancel = {
+                if (voiceController.isActive && voiceController.captureMode == RemoteDesktopVoiceCaptureMode.Hold) {
+                    voiceController.cancel()
+                }
+            },
+        )
     }
 
     val holdPedalCallbacks = OrbisVoiceGestureCallbacks(
@@ -1598,7 +1830,7 @@ internal fun RemoteDesktopScreen(
         onBack()
     }
 
-    BackHandler(enabled = !miniWindowOpen && (miniEditBarOpen || isImmersive || (inputPanel != RemoteDesktopInputPanel.None && !systemImeVisible))) {
+    BackHandler(enabled = stageActiveVisible && !isStageActive && !miniWindowOpen && (miniEditBarOpen || isImmersive || (inputPanel != RemoteDesktopInputPanel.None && !systemImeVisible))) {
         if (inputPanel != RemoteDesktopInputPanel.None && !systemImeVisible) {
             selectInputPanel(RemoteDesktopInputPanel.None)
         } else if (miniEditBarOpen) {
@@ -1719,7 +1951,10 @@ internal fun RemoteDesktopScreen(
         val defaultDecorFits = Build.VERSION.SDK_INT < 35
         if (window != null) {
             val insetsController = WindowCompat.getInsetsController(window, hostView)
-            if (isImmersive) {
+            val hideSystemBars = stageActiveVisible && (
+                (isStageActive && isLandscape) || (!isStageActive && isImmersive)
+                )
+            if (hideSystemBars) {
                 WindowCompat.setDecorFitsSystemWindows(window, false)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     val lp = window.attributes
@@ -1738,6 +1973,8 @@ internal fun RemoteDesktopScreen(
     }
     val currentApplyImmersiveWindowState by rememberUpdatedState(applyImmersiveWindowState)
     val currentIsImmersive by rememberUpdatedState(isImmersive)
+    val currentIsStageActive by rememberUpdatedState(isStageActive)
+    val currentStageActiveVisible by rememberUpdatedState(stageActiveVisible)
     val currentIsLargeScreenDevice by rememberUpdatedState(isLargeScreenDevice)
     val currentIsSquareFoldable by rememberUpdatedState(isSquareFoldable)
 
@@ -1749,10 +1986,14 @@ internal fun RemoteDesktopScreen(
             when (event) {
                 Lifecycle.Event.ON_START -> {
                     foregroundResumeEpoch += 1
-                    activeController?.onScreenStarted()
+                    if (currentStageActiveVisible || activeController?.isBackgroundSuspended() == true) {
+                        activeController?.onScreenStarted(allowAutoStart = currentStageActiveVisible)
+                    }
                 }
                 Lifecycle.Event.ON_RESUME -> {
-                    if (currentIsImmersive) {
+                    if (!currentStageActiveVisible || currentIsStageActive) {
+                        hostActivity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    } else if (currentIsImmersive) {
                         hostActivity?.requestedOrientation = if (currentIsSquareFoldable) {
                             ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                         } else {
@@ -1772,7 +2013,7 @@ internal fun RemoteDesktopScreen(
                         wheelModeLocked = false
                         voiceController.cancel()
                         activeController?.setVoiceCaptureDucking(false)
-                        activeController?.onScreenStopped()
+                        activeController?.onScreenBackgrounded(BACKGROUND_CONNECTION_GRACE_MS)
                     }
                 }
                 else -> Unit
@@ -1794,8 +2035,8 @@ internal fun RemoteDesktopScreen(
         onDispose { view.keepScreenOn = prevKeepScreenOn }
     }
 
-    LaunchedEffect(connected, supported, controller, foregroundResumeEpoch, ui.sessionId, ui.endedReason) {
-        if (connected && supported && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+    LaunchedEffect(connected, supported, controller, foregroundResumeEpoch, ui.sessionId, ui.endedReason, stageActiveVisible) {
+        if (stageActiveVisible && connected && supported && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
             if (ui.sessionId == null && ui.endedReason == null) {
                 controller?.onConnectionReady()
             }
@@ -1818,7 +2059,7 @@ internal fun RemoteDesktopScreen(
         pathLabel
     }
 
-    DisposableEffect(hostActivity, hostView, isImmersive) {
+    DisposableEffect(hostActivity, hostView, isImmersive, isStageActive, isLandscape, stageActiveVisible) {
         val window = hostActivity?.window
         val defaultDecorFits = Build.VERSION.SDK_INT < 35
         val prevCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && window != null) {
@@ -1847,7 +2088,7 @@ internal fun RemoteDesktopScreen(
     Box(Modifier.fillMaxSize()) {
     val currentControllerForIme by rememberUpdatedState(controller)
     val currentUiForIme by rememberUpdatedState(ui)
-    if (ui.controlEnabled && connected && supported) {
+    if (ui.controlEnabled && connected && supported && !isStageActive) {
         val handleImmediateImeDismiss: () -> Unit = {
             hadSystemImeVisible = false
             imeRequested = false
@@ -1892,7 +2133,46 @@ internal fun RemoteDesktopScreen(
         )
     }
 
-    if (isImmersive) {
+    if (isStageActive) {
+        StageWorkspace(
+            state = state,
+            ui = ui,
+            remoteCursor = remoteCursor,
+            jpegBitmap = jpegBitmap,
+            controller = controller,
+            connected = connected,
+            supported = supported,
+            negotiating = negotiating,
+            foregroundResumeEpoch = foregroundResumeEpoch,
+            stageActiveVisible = stageActiveVisible,
+            onSwitchToChat = onSwitchToChat,
+            onDisconnect = leaveRemoteDesktop,
+            onOpenClipboard = { clipboardSheetOpen = true },
+            onOpenFileInput = { fileInputSheetOpen = true },
+            supportsSharedWorkspace = canUseSharedWorkspace,
+            sharedWorkspaceOpen = stageSharedWorkspaceOpen,
+            onOpenSharedWorkspace = if (canUseSharedWorkspace) {
+                {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    stageSharedWorkspaceFullScreen = false
+                    stageSharedWorkspaceOpen = true
+                }
+            } else {
+                null
+            },
+            voiceActive = voiceController.isActive,
+            voiceLiveText = voiceController.liveDisplayText,
+            voiceHoldCancelArmed = voiceController.isActive && voiceController.holdIntent == RemoteDesktopVoiceCommitIntent.Cancel,
+            voiceFinalizing = voiceController.isActive && voiceController.phase == VoiceCapturePhase.Finishing,
+            onBuildVoiceCallbacks = buildStageVoiceGestureCallbacks,
+            onCancelVoice = {
+                voiceController.cancel()
+                controller?.setVoiceCaptureDucking(false)
+            },
+            onToggleVirtualMic = toggleVirtualMic,
+            onFeedback = onFeedback,
+        )
+    } else if (isImmersive) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -2120,9 +2400,27 @@ internal fun RemoteDesktopScreen(
                                     )
                                 }
 
+                                if (canUseSharedWorkspace) {
+                                    ImmersiveHudDivider()
+                                    ImmersiveHudIconButton(
+                                        icon = if (stageSharedWorkspaceOpen) {
+                                            OrbisSymbols.FolderFill
+                                        } else {
+                                            OrbisSymbols.Folder
+                                        },
+                                        contentDescription = L10n.tr("电脑工作区"),
+                                        active = stageSharedWorkspaceOpen,
+                                        onClick = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            stageSharedWorkspaceFullScreen = false
+                                            stageSharedWorkspaceOpen = true
+                                        },
+                                    )
+                                }
+
                                 ImmersiveHudDivider()
 
-                                // Zone 3: Audio, Help & Window Controls (Chat is 1st-level on side rail)
+                                // Zone 3: Audio, Virtual Mic, Help & Window Controls (Chat is 1st-level on side rail)
                                 ImmersiveHudIconButton(
                                     icon = if (ui.audioEnabled) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
                                     contentDescription = if (ui.audioEnabled) L10n.tr("静音电脑声音") else L10n.tr("开启电脑声音"),
@@ -2132,6 +2430,14 @@ internal fun RemoteDesktopScreen(
                                         controller?.toggleAudio()
                                     },
                                 )
+                                if (ui.controlEnabled && (ui.isMicSupported || ui.micEnabled)) {
+                                    ImmersiveHudIconButton(
+                                        icon = RemoteDesktopSymbols.VirtualMic,
+                                        contentDescription = if (ui.micEnabled) L10n.tr("关闭电脑麦克风") else L10n.tr("手机作为电脑麦克风"),
+                                        active = ui.micEnabled,
+                                        onClick = toggleVirtualMic,
+                                    )
+                                }
                                 if (ui.controlEnabled) {
                                     ImmersiveHudIconButton(
                                         icon = if (gestureGuideOpen) OrbisSymbols.Close else Icons.Rounded.HelpOutline,
@@ -2300,7 +2606,18 @@ internal fun RemoteDesktopScreen(
                         },
                         onTriggerShortcut = { shortcut ->
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            controller?.sendShortcut(shortcut)
+                            if (shortcut.id == "copy") {
+                                controller?.copyRemoteSelectionAndRead { res ->
+                                    val copied = res.getOrNull().orEmpty()
+                                    if (copied.isNotEmpty()) {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        cm?.setPrimaryClip(ClipData.newPlainText("Orbis", copied))
+                                        onFeedback?.invoke(L10n.tr("已复制并同步到手机"))
+                                    }
+                                }
+                            } else {
+                                controller?.sendShortcut(shortcut)
+                            }
                         },
                         voiceActive = voiceController.isActive,
                         voiceCallbacks = buildVoiceGestureCallbacks(RemoteDesktopVoiceAnchor.BottomDock),
@@ -2455,6 +2772,8 @@ internal fun RemoteDesktopScreen(
                     connected = connected && supported,
                     controlEnabled = ui.controlEnabled,
                     audioEnabled = ui.audioEnabled,
+                    micSupported = ui.isMicSupported,
+                    micEnabled = ui.micEnabled,
                     hasMiniWindow = false,
                     miniWindowOpen = false,
                     onBack = leaveRemoteDesktop,
@@ -2464,6 +2783,7 @@ internal fun RemoteDesktopScreen(
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         controller?.toggleAudio()
                     },
+                    onToggleMic = toggleVirtualMic,
                     onToggleMiniWindow = null,
                     onToggleFullscreen = toggleImmersive,
                 )
@@ -2735,7 +3055,18 @@ internal fun RemoteDesktopScreen(
                         },
                         onTriggerShortcut = { shortcut ->
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            controller?.sendShortcut(shortcut)
+                            if (shortcut.id == "copy") {
+                                controller?.copyRemoteSelectionAndRead { res ->
+                                    val copied = res.getOrNull().orEmpty()
+                                    if (copied.isNotEmpty()) {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        cm?.setPrimaryClip(ClipData.newPlainText("Orbis", copied))
+                                        onFeedback?.invoke(L10n.tr("已复制并同步到手机"))
+                                    }
+                                }
+                            } else {
+                                controller?.sendShortcut(shortcut)
+                            }
                         },
                         voiceActive = voiceController.isActive,
                         voiceCallbacks = buildVoiceGestureCallbacks(RemoteDesktopVoiceAnchor.BottomDock),
@@ -2806,6 +3137,52 @@ internal fun RemoteDesktopScreen(
             onDismiss = { settingsSheetOpen = false },
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (ui.isStageSupported) {
+                    Text(
+                        L10n.tr("显示模式"),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf(
+                            RemoteDesktopStageMode.Stage to L10n.tr("一窗一屏"),
+                            RemoteDesktopStageMode.Desktop to L10n.tr("完整桌面"),
+                        ).forEach { (mode, label) ->
+                            val selected = ui.stageMode == mode
+                            NeumorphSurface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 42.dp)
+                                    .semantics { this.selected = selected },
+                                shape = RoundedCornerShape(12.dp),
+                                style = if (selected) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                                shadowScale = 0.4f,
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    settingsSheetOpen = false
+                                    controller?.setStageMode(mode)
+                                },
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 10.dp, horizontal = 8.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        label,
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 if (displays.isNotEmpty()) {
                     Text(
                         L10n.tr("选择显示器"),
@@ -2990,6 +3367,62 @@ internal fun RemoteDesktopScreen(
                                 }
                             },
                             enabled = canToggleViewOnly,
+                        )
+                    }
+                }
+
+                val canToggleVirtualMic = connected && supported && ui.controlEnabled && !hostBlocksInput && ui.hostState?.micSupported != false
+                NeumorphSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("remote-desktop-settings-virtual-mic"),
+                    shape = RoundedCornerShape(14.dp),
+                    style = if (ui.micEnabled) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                    shadowScale = 0.4f,
+                    enabled = canToggleVirtualMic || ui.micEnabled,
+                    onClick = if (canToggleVirtualMic || ui.micEnabled) toggleVirtualMic else null,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Icon(
+                            RemoteDesktopSymbols.VirtualMic,
+                            contentDescription = null,
+                            tint = if (ui.micEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                L10n.tr("手机作为电脑麦克风"),
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                when {
+                                    ui.hostState?.micSupported == false ->
+                                        L10n.tr("电脑端内置虚拟麦克风未就绪，点击重新检测")
+                                    ui.micEnabled && !ui.micDeviceName.isNullOrBlank() ->
+                                        L10n.tr("正在实时传声至 {0}", ui.micDeviceName.orEmpty())
+                                    !ui.micDeviceName.isNullOrBlank() ->
+                                        L10n.tr("开启后电脑微信/会议/浏览器可直接听见手机麦克风（{0}）", ui.micDeviceName.orEmpty())
+                                    else ->
+                                        L10n.tr("开启后将手机麦克风实时作为电脑系统输入设备")
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        NeumorphSwitch(
+                            checked = ui.micEnabled,
+                            onCheckedChange = { toggleVirtualMic() },
+                            enabled = canToggleVirtualMic || ui.micEnabled,
                         )
                     }
                 }
@@ -3285,11 +3718,128 @@ internal fun RemoteDesktopScreen(
     if (fileInputSheetOpen) {
         val canInputFiles = ui.sessionId != null && ui.controlEnabled && !ui.fileInputBusy
         val hasClipImage = remember(fileInputSheetOpen) { hasRemoteDesktopClipboardImage(context) }
+        val activeDocName = if (isStageActive) {
+            stageActiveDocumentDisplayName(ui.activeStageDocumentPath)
+        } else {
+            null
+        }
         OrbisChoiceSheet(
-            title = L10n.tr("输入图片或文件"),
+            title = if (canUseSharedWorkspace) L10n.tr("文件与工作区") else L10n.tr("输入图片或文件"),
             onDismiss = { fileInputSheetOpen = false },
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (canUseSharedWorkspace) {
+                    NeumorphSurface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("remote-desktop-open-shared-workspace"),
+                        shape = RoundedCornerShape(14.dp),
+                        style = if (stageSharedWorkspaceOpen) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                        shadowScale = 0.42f,
+                        onClick = {
+                            fileInputSheetOpen = false
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            stageSharedWorkspaceFullScreen = false
+                            stageSharedWorkspaceOpen = true
+                        },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = if (stageSharedWorkspaceOpen) {
+                                        OrbisSymbols.FolderFill
+                                    } else {
+                                        OrbisSymbols.Folder
+                                    },
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    L10n.tr("电脑工作区"),
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    if (!activeDocName.isNullOrBlank()) {
+                                        L10n.tr("当前窗口: {0}", activeDocName)
+                                    } else {
+                                        L10n.tr("浏览电脑目录、在线预览与下载到手机")
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (!activeDocName.isNullOrBlank()) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                NeumorphSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("remote-desktop-file-input-camera"),
+                    shape = RoundedCornerShape(14.dp),
+                    style = NeumorphStyle.Raised,
+                    shadowScale = 0.4f,
+                    enabled = canInputFiles,
+                    onClick = {
+                        fileInputSheetOpen = false
+                        pendingFilePasteMode = "auto"
+                        triggerCameraPhotoUpload()
+                    },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = if (canInputFiles) 0.12f else 0.05f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Rounded.PhotoCamera,
+                                contentDescription = null,
+                                tint = if (canInputFiles) MaterialTheme.colorScheme.primary else palette.faint,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                        Text(
+                            L10n.tr("拍照上传"),
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (canInputFiles) MaterialTheme.colorScheme.onSurface else palette.faint,
+                        )
+                    }
+                }
+
                 NeumorphSurface(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -3481,6 +4031,25 @@ internal fun RemoteDesktopScreen(
             }
         }
     }
+
+    if (stageSharedWorkspaceOpen && canUseSharedWorkspace) {
+        OrbisBottomSheet(
+            onDismissRequest = { stageSharedWorkspaceOpen = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            maxHeightFraction = 0.94f,
+            collapsedHeightFraction = 0.58f,
+            expanded = stageSharedWorkspaceFullScreen,
+            onExpandedChange = { stageSharedWorkspaceFullScreen = it },
+        ) {
+            sharedWorkspaceSheetContent?.invoke(
+                if (isStageActive) ui.activeStageDocumentPath else null,
+                isStageActive,
+                stageSharedWorkspaceFullScreen,
+                { stageSharedWorkspaceFullScreen = it },
+                { stageSharedWorkspaceOpen = false },
+            )
+        }
+    }
     }
 }
 
@@ -3540,12 +4109,15 @@ private fun RemoteDesktopTopBar(
     connected: Boolean,
     controlEnabled: Boolean,
     audioEnabled: Boolean,
+    micSupported: Boolean = false,
+    micEnabled: Boolean = false,
     hasMiniWindow: Boolean = false,
     miniWindowOpen: Boolean = false,
     onBack: () -> Unit,
     onOpenSettings: () -> Unit,
     onToggleControl: () -> Unit,
     onToggleAudio: () -> Unit,
+    onToggleMic: (() -> Unit)? = null,
     onToggleMiniWindow: (() -> Unit)? = null,
     onToggleFullscreen: () -> Unit,
 ) {
@@ -3651,6 +4223,18 @@ private fun RemoteDesktopTopBar(
                 style = if (miniWindowOpen) NeumorphStyle.Pressed else NeumorphStyle.Raised,
                 compact = true,
                 modifier = Modifier.testTag("remote-desktop-mini-window-button"),
+            )
+        }
+
+        if (controlEnabled && (micSupported || micEnabled) && onToggleMic != null) {
+            NeumorphIconButton(
+                onClick = onToggleMic,
+                icon = RemoteDesktopSymbols.VirtualMic,
+                contentDescription = if (micEnabled) L10n.tr("关闭电脑麦克风") else L10n.tr("手机作为电脑麦克风"),
+                tint = if (micEnabled) MaterialTheme.colorScheme.primary else null,
+                style = if (micEnabled) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                compact = true,
+                modifier = Modifier.testTag("remote-desktop-mic-button"),
             )
         }
 
@@ -3798,7 +4382,7 @@ internal fun resolveRemoteDesktopBlocker(
 }
 
 @Composable
-private fun RemoteDesktopEmptyCard(
+internal fun RemoteDesktopEmptyCard(
     blocker: RemoteDesktopBlocker,
     onRetry: () -> Unit,
 ) {
@@ -3865,7 +4449,7 @@ private class RemoteDesktopTextureSurfaceSlot(
 )
 
 @Composable
-private fun RemoteDesktopViewport(
+internal fun RemoteDesktopViewport(
     ui: RemoteDesktopUiState,
     forceConnectingIndicator: Boolean = false,
     isDirectPath: Boolean = false,
@@ -3884,6 +4468,11 @@ private fun RemoteDesktopViewport(
     gestureGuideOpen: Boolean,
     onToggleGestureGuide: () -> Unit,
     gestureResetEpoch: Int = 0,
+    stageMode: Boolean = false,
+    extraPanY: Float = 0f,
+    onTapNormPosition: ((Float, Float) -> Unit)? = null,
+    armedMouseButton: String? = null,
+    onConsumeArmedMouseButton: (() -> Unit)? = null,
 ) {
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
@@ -3895,9 +4484,15 @@ private fun RemoteDesktopViewport(
     var panY by remember(ui.selectedDisplayId) { mutableFloatStateOf(0f) }
     var isGestureDragging by remember { mutableStateOf(false) }
     var scrollFlingJob by remember { mutableStateOf<Job?>(null) }
+    var cameraFlingJob by remember { mutableStateOf<Job?>(null) }
+    var lastFramedStageWindowId by remember { mutableStateOf<String?>(null) }
+    var wasBaseHorizontallyPannable by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
-        onDispose { scrollFlingJob?.cancel() }
+        onDispose {
+            scrollFlingJob?.cancel()
+            cameraFlingJob?.cancel()
+        }
     }
 
     var localNormX by remember(controller) { mutableFloatStateOf(controller?.localCursorNormX ?: 500f) }
@@ -3907,9 +4502,9 @@ private fun RemoteDesktopViewport(
     var lastLocalPointerMs by remember { mutableLongStateOf(0L) }
 
     // Sync local cursor with Host cursor updates only when user is not actively moving/clicking locally.
-    LaunchedEffect(remoteCursor, ui.activeDisplay?.id) {
+    LaunchedEffect(remoteCursor, ui.activeDisplay?.id, ui.hostState?.activeDisplayId, ui.isStageModeActive) {
         val c = remoteCursor ?: return@LaunchedEffect
-        if (!cursorMatchesActiveDisplay(c, ui.activeDisplay?.id)) return@LaunchedEffect
+        if (!cursorMatchesActiveDisplay(c, ui.activeDisplay?.id, ui.hostState?.activeDisplayId, ui.isStageModeActive)) return@LaunchedEffect
         cursorShape = c.shape
         cursorVisible = c.visible
         val allowPositionSync = lastLocalPointerMs == 0L ||
@@ -3921,13 +4516,45 @@ private fun RemoteDesktopViewport(
         }
     }
 
-    val fitRect = remember(viewportSize, ui.effectiveWidth, ui.effectiveHeight) {
+    val stageState = ui.hostState?.stage
+    val fitRect = remember(viewportSize, ui.effectiveWidth, ui.effectiveHeight, stageMode, stageState, density.density) {
         computeFittedDesktopRect(
             viewportWidth = viewportSize.width.toFloat().coerceAtLeast(1f),
             viewportHeight = viewportSize.height.toFloat().coerceAtLeast(1f),
             contentWidth = ui.effectiveWidth,
             contentHeight = ui.effectiveHeight,
+            stageMode = stageMode,
+            stageState = stageState,
+            viewportDensity = density.density,
         )
+    }
+
+    LaunchedEffect(stageMode, stageState?.activeWindowId, fitRect, viewportSize) {
+        if (viewportSize.width <= 0 || viewportSize.height <= 0) return@LaunchedEffect
+        val vw = viewportSize.width.toFloat()
+        val vh = viewportSize.height.toFloat()
+        val minZoom = computeMinDesktopZoom(vw, vh, fitRect)
+        zoomScale = clampDesktopZoom(zoomScale, minZoom)
+        val baseMaxPanX = ((fitRect.width - vw) / 2f).coerceAtLeast(0f)
+        val activeWinId = stageState?.activeWindowId
+        if (stageMode && baseMaxPanX > 4f) {
+            if (zoomScale in 0.96f..1.02f && (!wasBaseHorizontallyPannable || activeWinId != lastFramedStageWindowId)) {
+                panX = baseMaxPanX
+                panY = 0f
+            } else {
+                val clamped = clampDesktopPan(panX, panY, vw, vh, fitRect, zoomScale)
+                panX = clamped.first
+                panY = clamped.second
+            }
+            wasBaseHorizontallyPannable = true
+            lastFramedStageWindowId = activeWinId
+        } else {
+            wasBaseHorizontallyPannable = false
+            lastFramedStageWindowId = activeWinId
+            val clamped = clampDesktopPan(panX, panY, vw, vh, fitRect, zoomScale)
+            panX = clamped.first
+            panY = clamped.second
+        }
     }
 
     val currentUi by rememberUpdatedState(ui)
@@ -3936,11 +4563,19 @@ private fun RemoteDesktopViewport(
     val currentController by rememberUpdatedState(controller)
     val currentIsMacHost by rememberUpdatedState(isMacHost)
     val currentWheelModeLocked by rememberUpdatedState(wheelModeLocked)
+    val currentStageMode by rememberUpdatedState(stageMode)
     val currentOnReleaseWheelMode by rememberUpdatedState(onReleaseWheelMode)
+    val currentExtraPanY by rememberUpdatedState(if (extraPanY.isFinite()) extraPanY else 0f)
+    val currentOnTapNormPosition by rememberUpdatedState(onTapNormPosition)
+    val currentArmedMouseButton by rememberUpdatedState(armedMouseButton)
+    val currentOnConsumeArmedMouseButton by rememberUpdatedState(onConsumeArmedMouseButton)
     val doubleTapRadiusPx = with(density) { 36.dp.toPx() }
     val trackpadMoveSlopPx = with(density) { 4.5.dp.toPx() }
+    val directHoldSlopPx = with(density) { 14.dp.toPx() }
+    val longPressDragSlopPx = with(density) { 12.dp.toPx() }
     val pinchSlopPx = with(density) { 14.dp.toPx() }
     val scrollLatchPx = with(density) { 7.dp.toPx() }
+    val axisLockSlopPx = with(density) { 6.dp.toPx() }
     val oneWheelNotchPx = with(density) { 18.dp.toPx() }.coerceAtLeast(1f)
     val minFlingSpeedPxPerMs = with(density) { 0.38.dp.toPx() }
     val cursorFollowMarginPx = with(density) { 48.dp.toPx() }
@@ -3951,10 +4586,17 @@ private fun RemoteDesktopViewport(
     LaunchedEffect(ui.surfaceEpoch, gestureResetEpoch) {
         scrollFlingJob?.cancel()
         scrollFlingJob = null
+        cameraFlingJob?.cancel()
+        cameraFlingJob = null
         isGestureDragging = false
         directDragTouchPos = null
-        zoomScale = clampDesktopZoom(zoomScale)
         val sz = currentViewportSize
+        val minZoom = if (sz.width > 0 && sz.height > 0) {
+            computeMinDesktopZoom(sz.width.toFloat(), sz.height.toFloat(), currentFitRect)
+        } else {
+            1.0f
+        }
+        zoomScale = clampDesktopZoom(zoomScale, minZoom)
         if (sz.width > 0 && sz.height > 0) {
             val clamped = clampDesktopPan(
                 panX = panX,
@@ -3974,7 +4616,8 @@ private fun RemoteDesktopViewport(
 
     val followCursorIfZoomed: (Float, Float) -> Unit = { nx, ny ->
         val sz = currentViewportSize
-        if (zoomScale > 1.001f && sz.width > 0 && sz.height > 0) {
+        val rect = currentFitRect
+        if (sz.width > 0 && sz.height > 0 && (zoomScale > 1.001f || rect.width > sz.width + 1f || rect.height > sz.height + 1f)) {
             val nextPan = followDesktopPanToCursor(
                 normX = nx,
                 normY = ny,
@@ -3982,7 +4625,7 @@ private fun RemoteDesktopViewport(
                 panY = panY,
                 viewportWidth = sz.width.toFloat(),
                 viewportHeight = sz.height.toFloat(),
-                fitRect = currentFitRect,
+                fitRect = rect,
                 scale = zoomScale,
                 edgeMarginPx = cursorFollowMarginPx,
             )
@@ -3991,8 +4634,9 @@ private fun RemoteDesktopViewport(
         }
     }
 
-    LaunchedEffect(directDragTouchPos != null, zoomScale > 1.02f, ui.controlEnabled, ui.pointerMode) {
-        if (!ui.controlEnabled || ui.pointerMode != RemoteDesktopPointerMode.DirectTouch || zoomScale <= 1.02f) {
+    val canDirectEdgePan = zoomScale > 1.02f || (viewportSize.width > 0 && fitRect.width * zoomScale > viewportSize.width + 2f)
+    LaunchedEffect(directDragTouchPos != null, canDirectEdgePan, ui.controlEnabled, ui.pointerMode) {
+        if (!ui.controlEnabled || ui.pointerMode != RemoteDesktopPointerMode.DirectTouch || !canDirectEdgePan) {
             return@LaunchedEffect
         }
         while (isActive) {
@@ -4025,6 +4669,33 @@ private fun RemoteDesktopViewport(
                 }
             }
             delay(16L)
+        }
+    }
+
+    val startCameraHorizontalInertia: (Float) -> Unit = { velXPxPerMs ->
+        cameraFlingJob?.cancel()
+        if (velXPxPerMs.isFinite() && abs(velXPxPerMs) >= minFlingSpeedPxPerMs) {
+            cameraFlingJob = viewportScope.launch {
+                var vx = velXPxPerMs * 16f
+                while (isActive && abs(vx) >= minFlingSpeedPxPerMs * 2.4f) {
+                    delay(16L)
+                    val sz = currentViewportSize
+                    if (sz.width <= 0 || sz.height <= 0) break
+                    val step = stepStageHorizontalPanAndScroll(
+                        deltaX = vx,
+                        panX = panX,
+                        panY = panY,
+                        viewportWidth = sz.width.toFloat(),
+                        viewportHeight = sz.height.toFloat(),
+                        fitRect = currentFitRect,
+                        scale = zoomScale,
+                    )
+                    if (abs(step.cameraConsumedDx) <= 0.1f) break
+                    panX = step.nextPanX
+                    panY = step.nextPanY
+                    vx *= 0.90f
+                }
+            }
         }
     }
 
@@ -4062,12 +4733,28 @@ private fun RemoteDesktopViewport(
                                     normY = anchorNormY.toDouble(),
                                     scrollX = sendX.toDouble(),
                                     scrollY = sendY.toDouble(),
+                                    scrollPhase = if (currentUi.stageNegotiated) "momentum" else null,
                                 ),
                             ),
                         )
                     }
                     vx *= 0.88f
                     vy *= 0.88f
+                }
+                if (currentUi.stageNegotiated && currentUi.controlEnabled) {
+                    currentController?.sendInputEvents(
+                        listOf(
+                            RemoteDesktopInputEvent.Mouse(
+                                action = "scroll",
+                                displayId = displayId,
+                                normX = anchorNormX.toDouble(),
+                                normY = anchorNormY.toDouble(),
+                                scrollX = 0.0,
+                                scrollY = 0.0,
+                                scrollPhase = "ended",
+                            ),
+                        ),
+                    )
                 }
             }
         }
@@ -4091,7 +4778,7 @@ private fun RemoteDesktopViewport(
         modifier = Modifier
             .fillMaxSize()
             .clip(viewportShape)
-            .background(Color(0xFF101318))
+            .background(if (stageMode) Color.Transparent else Color(0xFF101318))
             .then(
                 if (isImmersive) Modifier
                 else Modifier.border(1.dp, LocalOrbisPalette.current.hairline.copy(alpha = 0.5f), viewportShape),
@@ -4101,10 +4788,13 @@ private fun RemoteDesktopViewport(
             .onSizeChanged { nextSize ->
                 viewportSize = nextSize
                 val nextFit = computeFittedDesktopRect(
-                    nextSize.width.toFloat().coerceAtLeast(1f),
-                    nextSize.height.toFloat().coerceAtLeast(1f),
-                    currentUi.effectiveWidth,
-                    currentUi.effectiveHeight,
+                    viewportWidth = nextSize.width.toFloat().coerceAtLeast(1f),
+                    viewportHeight = nextSize.height.toFloat().coerceAtLeast(1f),
+                    contentWidth = currentUi.effectiveWidth,
+                    contentHeight = currentUi.effectiveHeight,
+                    stageMode = currentStageMode,
+                    stageState = currentUi.hostState?.stage,
+                    viewportDensity = density.density,
                 )
                 val clamped = clampDesktopPan(
                     panX = panX,
@@ -4114,7 +4804,12 @@ private fun RemoteDesktopViewport(
                     fitRect = nextFit,
                     scale = zoomScale,
                 )
-                if (currentUi.controlEnabled && zoomScale > 1.001f && nextSize.width > 0 && nextSize.height > 0) {
+                if (currentUi.controlEnabled &&
+                    currentUi.pointerMode == RemoteDesktopPointerMode.Trackpad &&
+                    (zoomScale > 1.001f || nextFit.width > nextSize.width + 1f) &&
+                    nextSize.width > 0 &&
+                    nextSize.height > 0
+                ) {
                     val followed = followDesktopPanToCursor(
                         normX = localNormX,
                         normY = localNormY,
@@ -4141,6 +4836,8 @@ private fun RemoteDesktopViewport(
                     val down = awaitFirstDown(requireUnconsumed = false)
                     scrollFlingJob?.cancel()
                     scrollFlingJob = null
+                    cameraFlingJob?.cancel()
+                    cameraFlingJob = null
                     val downTimeMs = SystemClock.uptimeMillis()
                     val startPos = down.position
                     val initialUi = currentUi
@@ -4153,7 +4850,183 @@ private fun RemoteDesktopViewport(
                     val vw = currentViewportSize.width.toFloat().coerceAtLeast(1f)
                     val vh = currentViewportSize.height.toFloat().coerceAtLeast(1f)
                     val wheelGainY = (if (currentIsMacHost) 36.0 else 120.0) / oneWheelNotchPx
-                    val wheelGainX = (if (currentIsMacHost) 36.0 else -120.0) / oneWheelNotchPx
+                    val wheelGainX = ((if (currentIsMacHost) 36.0 else -120.0) * 2.5) / oneWheelNotchPx
+
+                    // Native stylus forwarding for Windows Super-Stage (`win_idd_virtual_display` PT_PEN);
+                    // finger touches run through the unified Stage gesture recognizer for reliable scroll, drag-select & right-click.
+                    val isStylusDown = down.type == androidx.compose.ui.input.pointer.PointerType.Stylus ||
+                        down.type == androidx.compose.ui.input.pointer.PointerType.Eraser
+                    if (isStylusDown &&
+                        currentStageMode &&
+                        initialUi.supportsNativeStageTouch &&
+                        initialUi.controlEnabled &&
+                        currentController != null &&
+                        initialUi.pointerMode == RemoteDesktopPointerMode.DirectTouch &&
+                        !currentWheelModeLocked &&
+                        !initialUi.dragLocked &&
+                        currentArmedMouseButton == null &&
+                        zoomScale <= 1.01f
+                    ) {
+                        val activeCtrl = currentController!!
+                        val displayId = initialUi.activeDisplay?.id
+                        val slotByPointerId = LinkedHashMap<Long, Int>()
+                        val ptDownPosById = HashMap<Long, Offset>()
+                        var ptExceededSlop = false
+                        var ptThreeFingerIntercepted = false
+                        var ptThreeFingerCentroid = startPos
+                        fun slotFor(rawId: Long): Int = slotByPointerId.getOrPut(rawId) {
+                            (0 until 10).firstOrNull { !slotByPointerId.containsValue(it) } ?: (slotByPointerId.size % 10)
+                        }
+                        fun toTouchPoint(change: androidx.compose.ui.input.pointer.PointerInputChange, slot: Int): RemoteDesktopTouchPoint {
+                            val (nx, ny) = mapViewportPointToNormalized(
+                                change.position.x,
+                                change.position.y,
+                                vw,
+                                vh,
+                                currentFitRect,
+                                zoomScale,
+                                panX,
+                                panY + currentExtraPanY,
+                            )
+                            val isPen = change.type == androidx.compose.ui.input.pointer.PointerType.Stylus ||
+                                change.type == androidx.compose.ui.input.pointer.PointerType.Eraser
+                            return RemoteDesktopTouchPoint(
+                                id = slot,
+                                normX = nx.toDouble(),
+                                normY = ny.toDouble(),
+                                pressure = change.pressure.toDouble().takeIf { it.isFinite() && it > 0.0 },
+                                pointerType = if (isPen) "pen" else "touch",
+                            )
+                        }
+
+                        ptDownPosById[down.id.value] = startPos
+                        val firstSlot = slotFor(down.id.value)
+                        val firstPt = toTouchPoint(down, firstSlot)
+                        updateLocalPointer(firstPt.normX.toFloat(), firstPt.normY.toFloat())
+                        currentOnTapNormPosition?.invoke(firstPt.normX.toFloat(), firstPt.normY.toFloat())
+                        down.consume()
+                        activeCtrl.sendTouchInput("down", listOf(firstPt), displayId)
+
+                        var completedCleanly = false
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val activePressed = event.changes.filter { it.pressed }
+                                for (ch in activePressed) {
+                                    val p0 = ptDownPosById.getOrPut(ch.id.value) { ch.position }
+                                    if (hypot(ch.position.x - p0.x, ch.position.y - p0.y) > touchSlop) {
+                                        ptExceededSlop = true
+                                    }
+                                }
+                                if (!ptThreeFingerIntercepted &&
+                                    !ptExceededSlop &&
+                                    activePressed.size >= 3 &&
+                                    SystemClock.uptimeMillis() - downTimeMs <= 180L
+                                ) {
+                                    ptThreeFingerIntercepted = true
+                                    val avgX = activePressed.map { it.position.x }.average().toFloat()
+                                    val avgY = activePressed.map { it.position.y }.average().toFloat()
+                                    ptThreeFingerCentroid = Offset(avgX, avgY)
+                                    if (slotByPointerId.isNotEmpty()) {
+                                        val cancelPts = slotByPointerId.values.map { slot ->
+                                            RemoteDesktopTouchPoint(
+                                                id = slot,
+                                                normX = localNormX.toDouble(),
+                                                normY = localNormY.toDouble(),
+                                            )
+                                        }
+                                        slotByPointerId.clear()
+                                        activeCtrl.sendTouchInput("cancel", cancelPts, displayId)
+                                    }
+                                }
+                                if (ptThreeFingerIntercepted) {
+                                    event.changes.forEach { it.consume() }
+                                    if (activePressed.isEmpty()) {
+                                        completedCleanly = true
+                                        if (!ptExceededSlop && SystemClock.uptimeMillis() - downTimeMs <= 320L) {
+                                            val (mx, my) = mapViewportPointToNormalized(
+                                                ptThreeFingerCentroid.x,
+                                                ptThreeFingerCentroid.y,
+                                                vw,
+                                                vh,
+                                                currentFitRect,
+                                                zoomScale,
+                                                panX,
+                                                panY + currentExtraPanY,
+                                            )
+                                            updateLocalPointer(mx, my)
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            val stickyMods = currentUi.stickyModifiers.sortedBy { it.ordinal }.map { it.wireName }
+                                            activeCtrl.sendInputEvents(
+                                                listOf(
+                                                    RemoteDesktopInputEvent.Mouse(
+                                                        action = "click",
+                                                        button = "middle",
+                                                        displayId = displayId,
+                                                        normX = mx.toDouble(),
+                                                        normY = my.toDouble(),
+                                                        modifiers = stickyMods.takeIf { it.isNotEmpty() },
+                                                    ),
+                                                ),
+                                                clearStickyAfter = true,
+                                            )
+                                        }
+                                        break
+                                    }
+                                    continue
+                                }
+
+                                val newlyDown = ArrayList<RemoteDesktopTouchPoint>()
+                                val movedOrHeld = ArrayList<RemoteDesktopTouchPoint>()
+                                val lifted = ArrayList<RemoteDesktopTouchPoint>()
+                                var anyMoved = false
+
+                                for (ch in event.changes) {
+                                    val rawId = ch.id.value
+                                    if (ch.pressed && !ch.previousPressed) {
+                                        val s = slotFor(rawId)
+                                        newlyDown.add(toTouchPoint(ch, s))
+                                    } else if (ch.pressed) {
+                                        val s = slotFor(rawId)
+                                        if (ch.positionChange() != Offset.Zero) anyMoved = true
+                                        movedOrHeld.add(toTouchPoint(ch, s))
+                                    } else if (!ch.pressed && ch.previousPressed) {
+                                        val s = slotByPointerId.remove(rawId)
+                                        if (s != null) {
+                                            lifted.add(toTouchPoint(ch, s))
+                                        }
+                                    }
+                                    ch.consume()
+                                }
+
+                                if (newlyDown.isNotEmpty()) {
+                                    newlyDown.firstOrNull()?.let { updateLocalPointer(it.normX.toFloat(), it.normY.toFloat()) }
+                                    activeCtrl.sendTouchInput("down", newlyDown, displayId)
+                                }
+                                if (anyMoved && movedOrHeld.isNotEmpty()) {
+                                    movedOrHeld.firstOrNull()?.let { updateLocalPointer(it.normX.toFloat(), it.normY.toFloat()) }
+                                    activeCtrl.sendTouchInput("move", movedOrHeld, displayId)
+                                }
+                                if (lifted.isNotEmpty()) {
+                                    lifted.firstOrNull()?.let { updateLocalPointer(it.normX.toFloat(), it.normY.toFloat()) }
+                                    activeCtrl.sendTouchInput("up", lifted, displayId)
+                                }
+                                if (slotByPointerId.isEmpty() || event.changes.none { it.pressed }) {
+                                    completedCleanly = true
+                                    break
+                                }
+                            }
+                        } finally {
+                            if (!completedCleanly && slotByPointerId.isNotEmpty()) {
+                                val cancelPts = slotByPointerId.values.map { slot ->
+                                    RemoteDesktopTouchPoint(id = slot, normX = localNormX.toDouble(), normY = localNormY.toDouble())
+                                }
+                                slotByPointerId.clear()
+                                activeCtrl.sendTouchInput("cancel", cancelPts, displayId)
+                            }
+                        }
+                        return@awaitEachGesture
+                    }
 
                     // Dedicated 1-finger Wheel Scroll mode ("滚轮" toggle) for effortless one-handed scrolling
                     if (currentWheelModeLocked && initialUi.controlEnabled && currentController != null) {
@@ -4161,7 +5034,7 @@ private fun RemoteDesktopViewport(
                         val activeCtrl = currentController!!
                         val displayId = initialUi.activeDisplay?.id
                         val (anchorX, anchorY) = if (initialUi.pointerMode == RemoteDesktopPointerMode.DirectTouch) {
-                            mapViewportPointToNormalized(startPos.x, startPos.y, vw, vh, currentFitRect, zoomScale, panX, panY)
+                            mapViewportPointToNormalized(startPos.x, startPos.y, vw, vh, currentFitRect, zoomScale, panX, panY + currentExtraPanY)
                         } else {
                             localNormX to localNormY
                         }
@@ -4172,6 +5045,8 @@ private fun RemoteDesktopViewport(
                         var velX = 0f
                         var velY = 0f
                         var moved = false
+                        var sentScrollBegan = false
+                        var wheelAxis = StageSingleFingerAxis.Undecided
 
                         while (true) {
                             val event = awaitPointerEvent()
@@ -4204,26 +5079,41 @@ private fun RemoteDesktopViewport(
                             val delta = change.positionChange()
                             change.consume()
                             if (delta == Offset.Zero) continue
-                            if (!moved && hypot(change.position.x - startPos.x, change.position.y - startPos.y) < trackpadMoveSlopPx) {
+                            val totalDx = change.position.x - startPos.x
+                            val totalDy = change.position.y - startPos.y
+                            if (!moved && hypot(totalDx, totalDy) < trackpadMoveSlopPx) {
                                 continue
                             }
                             moved = true
+                            wheelAxis = resolveStageSingleFingerAxis(wheelAxis, totalDx, totalDy, axisLockSlopPx)
+                            val lockedDx = if (wheelAxis == StageSingleFingerAxis.Vertical) 0f else delta.x
+                            val lockedDy = if (wheelAxis == StageSingleFingerAxis.Horizontal) 0f else delta.y
                             val now = SystemClock.uptimeMillis()
                             val dt = (now - lastSampleMs).coerceIn(1L, 80L).toFloat()
                             lastSampleMs = now
-                            val instVx = delta.x / dt
-                            val instVy = delta.y / dt
+                            val instVx = lockedDx / dt
+                            val instVy = lockedDy / dt
                             velX = if (velX == 0f) instVx else (velX * 0.45f + instVx * 0.55f)
                             velY = if (velY == 0f) instVy else (velY * 0.45f + instVy * 0.55f)
 
-                            pendingScrollX += delta.x * wheelGainX
-                            pendingScrollY += delta.y * wheelGainY
+                            pendingScrollX += lockedDx * wheelGainX
+                            pendingScrollY += lockedDy * wheelGainY
                             if (now - lastScrollSentMs >= 16L) {
                                 val sendX = pendingScrollX.roundToInt()
                                 val sendY = pendingScrollY.roundToInt()
                                 if (sendX != 0 || sendY != 0) {
                                     pendingScrollX -= sendX
                                     pendingScrollY -= sendY
+                                    val phase = if (initialUi.stageNegotiated) {
+                                        if (!sentScrollBegan) {
+                                            sentScrollBegan = true
+                                            "began"
+                                        } else {
+                                            "changed"
+                                        }
+                                    } else {
+                                        null
+                                    }
                                     activeCtrl.sendInputEvents(
                                         listOf(
                                             RemoteDesktopInputEvent.Mouse(
@@ -4233,6 +5123,7 @@ private fun RemoteDesktopViewport(
                                                 normY = anchorY.toDouble(),
                                                 scrollX = sendX.toDouble(),
                                                 scrollY = sendY.toDouble(),
+                                                scrollPhase = phase,
                                             ),
                                         ),
                                     )
@@ -4244,7 +5135,18 @@ private fun RemoteDesktopViewport(
                         if (moved) {
                             val tailX = pendingScrollX.roundToInt()
                             val tailY = pendingScrollY.roundToInt()
-                            if (tailX != 0 || tailY != 0) {
+                            val willStartInertia = SystemClock.uptimeMillis() - lastSampleMs <= 65L &&
+                                hypot(velX, velY) >= minFlingSpeedPxPerMs
+                            if (tailX != 0 || tailY != 0 || (initialUi.stageNegotiated && sentScrollBegan && !willStartInertia)) {
+                                val phase = if (initialUi.stageNegotiated) {
+                                    when {
+                                        !sentScrollBegan -> "began"
+                                        !willStartInertia -> "ended"
+                                        else -> "changed"
+                                    }
+                                } else {
+                                    null
+                                }
                                 activeCtrl.sendInputEvents(
                                     listOf(
                                         RemoteDesktopInputEvent.Mouse(
@@ -4254,6 +5156,7 @@ private fun RemoteDesktopViewport(
                                             normY = anchorY.toDouble(),
                                             scrollX = tailX.toDouble(),
                                             scrollY = tailY.toDouble(),
+                                            scrollPhase = phase,
                                         ),
                                     ),
                                 )
@@ -4265,14 +5168,15 @@ private fun RemoteDesktopViewport(
                         return@awaitEachGesture
                     }
 
-                    val preMoveSlop = if (
-                        initialUi.controlEnabled &&
-                        (initialUi.pointerMode == RemoteDesktopPointerMode.Trackpad || isSecondTapCandidate || initialUi.dragLocked)
-                    ) {
-                        minOf(touchSlop, trackpadMoveSlopPx)
-                    } else {
-                        touchSlop
+                    val preMoveSlop = when {
+                        initialUi.controlEnabled && (isSecondTapCandidate || initialUi.dragLocked) ->
+                            minOf(touchSlop, trackpadMoveSlopPx)
+                        initialUi.controlEnabled && initialUi.pointerMode == RemoteDesktopPointerMode.Trackpad ->
+                            maxOf(touchSlop, trackpadMoveSlopPx)
+                        else ->
+                            maxOf(touchSlop, directHoldSlopPx)
                     }
+                    val postHoldDragSlop = maxOf(touchSlop, longPressDragSlopPx)
                     var multiTouch = false
                     var movedPastSlop = false
                     var upBeforeMove = false
@@ -4281,8 +5185,10 @@ private fun RemoteDesktopViewport(
                     var initialMoveDelta = Offset.Zero
                     var initialMovePosition = startPos
 
-                    // Stage 1 (260ms): distinguish quick tap / immediate cursor glide / multi-touch vs press-hold-drag
-                    val stage1Done = withTimeoutOrNull(260L) {
+                    // Single-tier 300ms hold threshold:
+                    // - Move > preMoveSlop before 300ms -> immediate Stage scroll / Trackpad move / double-tap-drag
+                    // - Hold >= 300ms (1 crisp haptic): lift within 12dp -> Right-Click; slide > 12dp -> Left-Button Drag / Select
+                    val preHoldDone = withTimeoutOrNull(300L) {
                         while (true) {
                             val event = awaitPointerEvent()
                             val pressed = event.changes.filter { it.pressed }
@@ -4308,63 +5214,37 @@ private fun RemoteDesktopViewport(
                         Unit
                     }
 
-                    // Stage 2: finger held stationary >= 260ms -> arm Left-Button Drag on slide, or Right-Click on stationary lift >= 480ms
-                    if (stage1Done == null && !isSecondTapCandidate && !initialUi.dragLocked) {
+                    if (preHoldDone == null && !isSecondTapCandidate && !initialUi.dragLocked) {
                         if (currentUi.controlEnabled && currentController != null) {
-                            holdDragArmed = true
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         }
-                        val stage2Done = withTimeoutOrNull(220L) {
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val pressed = event.changes.filter { it.pressed }
-                                if (pressed.isEmpty()) {
-                                    upBeforeMove = true
-                                    break
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.isEmpty()) {
+                                upBeforeMove = true
+                                if (currentUi.controlEnabled && currentController != null) {
+                                    rightClickArmed = true
                                 }
-                                if (pressed.size >= 2) {
-                                    multiTouch = true
-                                    break
-                                }
-                                val p = pressed.first()
-                                val dx = p.position.x - startPos.x
-                                val dy = p.position.y - startPos.y
-                                if (hypot(dx, dy) > preMoveSlop) {
-                                    movedPastSlop = true
-                                    initialMoveDelta = Offset(dx, dy)
-                                    initialMovePosition = p.position
-                                    p.consume()
-                                    break
-                                }
+                                break
                             }
-                            Unit
-                        }
-                        if (stage2Done == null) {
-                            if (currentUi.controlEnabled && currentController != null) {
-                                rightClickArmed = true
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            if (pressed.size >= 2) {
+                                multiTouch = true
+                                break
                             }
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val pressed = event.changes.filter { it.pressed }
-                                if (pressed.isEmpty()) {
-                                    upBeforeMove = true
-                                    break
+                            val p = pressed.first()
+                            val dx = p.position.x - startPos.x
+                            val dy = p.position.y - startPos.y
+                            if (hypot(dx, dy) > postHoldDragSlop) {
+                                movedPastSlop = true
+                                if (currentUi.controlEnabled && currentController != null) {
+                                    holdDragArmed = true
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 }
-                                if (pressed.size >= 2) {
-                                    multiTouch = true
-                                    break
-                                }
-                                val p = pressed.first()
-                                val dx = p.position.x - startPos.x
-                                val dy = p.position.y - startPos.y
-                                if (hypot(dx, dy) > preMoveSlop) {
-                                    movedPastSlop = true
-                                    initialMoveDelta = Offset(dx, dy)
-                                    initialMovePosition = p.position
-                                    p.consume()
-                                    break
-                                }
+                                initialMoveDelta = Offset(dx, dy)
+                                initialMovePosition = p.position
+                                p.consume()
+                                break
                             }
                         }
                     }
@@ -4385,14 +5265,33 @@ private fun RemoteDesktopViewport(
                                 return@awaitEachGesture
                             }
                             val (tx, ty) = if (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch) {
-                                mapViewportPointToNormalized(startPos.x, startPos.y, vw, vh, rect, zoomScale, panX, panY).also {
+                                mapViewportPointToNormalized(startPos.x, startPos.y, vw, vh, rect, zoomScale, panX, panY + currentExtraPanY).also {
                                     updateLocalPointer(it.first, it.second)
                                 }
                             } else {
                                 updateLocalPointer(localNormX, localNormY)
                                 localNormX to localNormY
                             }
-                            if (rightClickArmed) {
+                            currentOnTapNormPosition?.invoke(tx, ty)
+                            val armedBtn = currentArmedMouseButton
+                            if (armedBtn != null) {
+                                currentOnConsumeArmedMouseButton?.invoke()
+                                lastSingleTapUpMs = 0L
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                activeCtrl.sendInputEvents(
+                                    listOf(
+                                        RemoteDesktopInputEvent.Mouse(
+                                            action = "click",
+                                            button = armedBtn,
+                                            displayId = displayId,
+                                            normX = tx.toDouble(),
+                                            normY = ty.toDouble(),
+                                            modifiers = stickyMods.takeIf { it.isNotEmpty() },
+                                        ),
+                                    ),
+                                    clearStickyAfter = true,
+                                )
+                            } else if (rightClickArmed) {
                                 lastSingleTapUpMs = 0L
                                 activeCtrl.sendInputEvents(
                                     listOf(
@@ -4445,11 +5344,15 @@ private fun RemoteDesktopViewport(
                         return@awaitEachGesture
                     }
 
-                    // Case 2: Multi-touch (2-finger tap = right click, pinch = zoom/pan, parallel 2-finger drag = inertial wheel scroll)
+                    // Case 2: Multi-touch (2-finger tap = right click, 3-finger tap = middle click, pinch = zoom/pan, parallel 2-finger drag = inertial wheel scroll)
                     if (multiTouch) {
                         lastSingleTapUpMs = 0L
                         val multiStartMs = SystemClock.uptimeMillis()
                         var multiMoved = false
+                        var maxPressedCount = 2
+                        var anchorCapturedCount = 0
+                        val downPosById = HashMap<Long, Offset>()
+                        downPosById[down.id.value] = startPos
                         var initialSpanPx = -1f
                         var cumulativePanDist = 0f
                         var pinchLatched = !snapshotUi.controlEnabled
@@ -4460,6 +5363,7 @@ private fun RemoteDesktopViewport(
                         var velY = 0f
                         var pendingScrollX = 0.0
                         var pendingScrollY = 0.0
+                        var sentScrollBegan = false
                         var anchorNormX = localNormX
                         var anchorNormY = localNormY
 
@@ -4467,103 +5371,148 @@ private fun RemoteDesktopViewport(
                             val event = awaitPointerEvent()
                             val pressed = event.changes.filter { it.pressed }
                             if (pressed.isEmpty()) break
-                            if (pressed.size >= 2) {
-                                val p0 = pressed[0].position
-                                val p1 = pressed[1].position
-                                val spanPx = hypot(p0.x - p1.x, p0.y - p1.y)
-                                if (initialSpanPx < 0f) {
-                                    initialSpanPx = spanPx
-                                    val c0 = event.calculateCentroid(useCurrent = true)
-                                    val c0x = if (c0.x.isFinite()) c0.x else (p0.x + p1.x) * 0.5f
-                                    val c0y = if (c0.y.isFinite()) c0.y else (p0.y + p1.y) * 0.5f
-                                    if (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch) {
-                                        val mapped = mapViewportPointToNormalized(c0x, c0y, vw, vh, currentFitRect, zoomScale, panX, panY)
-                                        anchorNormX = mapped.first
-                                        anchorNormY = mapped.second
-                                    } else {
-                                        anchorNormX = localNormX
-                                        anchorNormY = localNormY
-                                    }
-                                }
-                                val spanDeltaPx = abs(spanPx - initialSpanPx)
-                                val zoomChange = event.calculateZoom()
-                                val panChange = event.calculatePan()
-                                val centroid = event.calculateCentroid(useCurrent = true)
-                                val centroidX = if (centroid.x.isFinite()) centroid.x else (p0.x + p1.x) * 0.5f
-                                val centroidY = if (centroid.y.isFinite()) centroid.y else (p0.y + p1.y) * 0.5f
-                                val safePanDx = if (panChange.x.isFinite()) panChange.x else 0f
-                                val safePanDy = if (panChange.y.isFinite()) panChange.y else 0f
-                                cumulativePanDist += hypot(safePanDx, safePanDy)
-
-                                if (!pinchLatched && !scrollLatched) {
-                                    if (spanDeltaPx > pinchSlopPx && spanDeltaPx > cumulativePanDist * 0.85f) {
-                                        pinchLatched = true
-                                        multiMoved = true
-                                    } else if (cumulativePanDist > scrollLatchPx && cumulativePanDist >= spanDeltaPx * 1.1f) {
-                                        scrollLatched = true
-                                        multiMoved = true
-                                    }
-                                }
-                                if (cumulativePanDist > touchSlop || spanDeltaPx > pinchSlopPx) {
+                            if (pressed.size > maxPressedCount) {
+                                maxPressedCount = pressed.size
+                            }
+                            for (p in pressed) {
+                                val startP = downPosById.getOrPut(p.id.value) { p.position }
+                                if (hypot(p.position.x - startP.x, p.position.y - startP.y) > touchSlop) {
                                     multiMoved = true
                                 }
-
-                                if (pinchLatched) {
-                                    val stepped = stepDesktopPinchZoomPan(
-                                        prevScale = zoomScale,
-                                        prevPanX = panX,
-                                        prevPanY = panY,
-                                        zoomChange = zoomChange,
-                                        panChangeX = safePanDx,
-                                        panChangeY = safePanDy,
-                                        centroidX = centroidX,
-                                        centroidY = centroidY,
-                                        viewportWidth = vw,
-                                        viewportHeight = vh,
-                                        fitRect = currentFitRect,
-                                    )
-                                    zoomScale = stepped.first
-                                    panX = stepped.second
-                                    panY = stepped.third
-                                } else if (scrollLatched && snapshotUi.controlEnabled && activeCtrl != null) {
-                                    val now = SystemClock.uptimeMillis()
-                                    val dt = (now - lastSampleMs).coerceIn(1L, 80L).toFloat()
-                                    lastSampleMs = now
-                                    val instVx = safePanDx / dt
-                                    val instVy = safePanDy / dt
-                                    velX = if (velX == 0f) instVx else (velX * 0.45f + instVx * 0.55f)
-                                    velY = if (velY == 0f) instVy else (velY * 0.45f + instVy * 0.55f)
-
+                            }
+                            if (pressed.size >= 2) {
+                                if (pressed.size > anchorCapturedCount) {
+                                    anchorCapturedCount = pressed.size
+                                    val c0 = event.calculateCentroid(useCurrent = true)
+                                    val fallbackX = pressed.map { it.position.x }.average().toFloat()
+                                    val fallbackY = pressed.map { it.position.y }.average().toFloat()
+                                    val c0x = if (c0.x.isFinite()) c0.x else fallbackX
+                                    val c0y = if (c0.y.isFinite()) c0.y else fallbackY
                                     if (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch) {
-                                        val mapped = mapViewportPointToNormalized(centroidX, centroidY, vw, vh, currentFitRect, zoomScale, panX, panY)
+                                        val mapped = mapViewportPointToNormalized(
+                                            c0x,
+                                            c0y,
+                                            vw,
+                                            vh,
+                                            currentFitRect,
+                                            zoomScale,
+                                            panX,
+                                            panY + currentExtraPanY,
+                                        )
                                         anchorNormX = mapped.first
                                         anchorNormY = mapped.second
                                     } else {
                                         anchorNormX = localNormX
                                         anchorNormY = localNormY
                                     }
+                                }
+                                if (maxPressedCount == 2 && pressed.size == 2) {
+                                    val p0 = pressed[0].position
+                                    val p1 = pressed[1].position
+                                    val spanPx = hypot(p0.x - p1.x, p0.y - p1.y)
+                                    if (initialSpanPx < 0f) {
+                                        initialSpanPx = spanPx
+                                    }
+                                    val spanDeltaPx = abs(spanPx - initialSpanPx)
+                                    val zoomChange = event.calculateZoom()
+                                    val panChange = event.calculatePan()
+                                    val centroid = event.calculateCentroid(useCurrent = true)
+                                    val centroidX = if (centroid.x.isFinite()) centroid.x else (p0.x + p1.x) * 0.5f
+                                    val centroidY = if (centroid.y.isFinite()) centroid.y else (p0.y + p1.y) * 0.5f
+                                    val safePanDx = if (panChange.x.isFinite()) panChange.x else 0f
+                                    val safePanDy = if (panChange.y.isFinite()) panChange.y else 0f
+                                    cumulativePanDist += hypot(safePanDx, safePanDy)
 
-                                    pendingScrollX += safePanDx * wheelGainX
-                                    pendingScrollY += safePanDy * wheelGainY
-                                    if (now - lastScrollSentMs >= 16L) {
-                                        val sendX = pendingScrollX.roundToInt()
-                                        val sendY = pendingScrollY.roundToInt()
-                                        if (sendX != 0 || sendY != 0) {
-                                            pendingScrollX -= sendX
-                                            pendingScrollY -= sendY
-                                            activeCtrl.sendInputEvents(
-                                                listOf(
-                                                    RemoteDesktopInputEvent.Mouse(
-                                                        action = "scroll",
-                                                        displayId = displayId,
-                                                        normX = anchorNormX.toDouble(),
-                                                        normY = anchorNormY.toDouble(),
-                                                        scrollX = sendX.toDouble(),
-                                                        scrollY = sendY.toDouble(),
-                                                    ),
-                                                ),
+                                    if (!pinchLatched && !scrollLatched) {
+                                        if (spanDeltaPx > pinchSlopPx && spanDeltaPx > cumulativePanDist * 0.85f) {
+                                            pinchLatched = true
+                                            multiMoved = true
+                                        } else if (cumulativePanDist > scrollLatchPx && cumulativePanDist >= spanDeltaPx * 1.1f) {
+                                            scrollLatched = true
+                                            multiMoved = true
+                                        }
+                                    }
+                                    if (cumulativePanDist > touchSlop || spanDeltaPx > pinchSlopPx) {
+                                        multiMoved = true
+                                    }
+
+                                    if (pinchLatched) {
+                                        val stepped = stepDesktopPinchZoomPan(
+                                            prevScale = zoomScale,
+                                            prevPanX = panX,
+                                            prevPanY = panY,
+                                            zoomChange = zoomChange,
+                                            panChangeX = safePanDx,
+                                            panChangeY = safePanDy,
+                                            centroidX = centroidX,
+                                            centroidY = centroidY,
+                                            viewportWidth = vw,
+                                            viewportHeight = vh,
+                                            fitRect = currentFitRect,
+                                        )
+                                        zoomScale = stepped.first
+                                        panX = stepped.second
+                                        panY = stepped.third
+                                    } else if (scrollLatched && snapshotUi.controlEnabled && activeCtrl != null) {
+                                        val now = SystemClock.uptimeMillis()
+                                        val dt = (now - lastSampleMs).coerceIn(1L, 80L).toFloat()
+                                        lastSampleMs = now
+                                        val instVx = safePanDx / dt
+                                        val instVy = safePanDy / dt
+                                        velX = if (velX == 0f) instVx else (velX * 0.45f + instVx * 0.55f)
+                                        velY = if (velY == 0f) instVy else (velY * 0.45f + instVy * 0.55f)
+
+                                        if (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch) {
+                                            val mapped = mapViewportPointToNormalized(
+                                                centroidX,
+                                                centroidY,
+                                                vw,
+                                                vh,
+                                                currentFitRect,
+                                                zoomScale,
+                                                panX,
+                                                panY + currentExtraPanY,
                                             )
-                                            lastScrollSentMs = now
+                                            anchorNormX = mapped.first
+                                            anchorNormY = mapped.second
+                                        } else {
+                                            anchorNormX = localNormX
+                                            anchorNormY = localNormY
+                                        }
+
+                                        pendingScrollX += safePanDx * wheelGainX
+                                        pendingScrollY += safePanDy * wheelGainY
+                                        if (now - lastScrollSentMs >= 16L) {
+                                            val sendX = pendingScrollX.roundToInt()
+                                            val sendY = pendingScrollY.roundToInt()
+                                            if (sendX != 0 || sendY != 0) {
+                                                pendingScrollX -= sendX
+                                                pendingScrollY -= sendY
+                                                val phase = if (snapshotUi.stageNegotiated) {
+                                                    if (!sentScrollBegan) {
+                                                        sentScrollBegan = true
+                                                        "began"
+                                                    } else {
+                                                        "changed"
+                                                    }
+                                                } else {
+                                                    null
+                                                }
+                                                activeCtrl.sendInputEvents(
+                                                    listOf(
+                                                        RemoteDesktopInputEvent.Mouse(
+                                                            action = "scroll",
+                                                            displayId = displayId,
+                                                            normX = anchorNormX.toDouble(),
+                                                            normY = anchorNormY.toDouble(),
+                                                            scrollX = sendX.toDouble(),
+                                                            scrollY = sendY.toDouble(),
+                                                            scrollPhase = phase,
+                                                        ),
+                                                    ),
+                                                )
+                                                lastScrollSentMs = now
+                                            }
                                         }
                                     }
                                 }
@@ -4571,10 +5520,32 @@ private fun RemoteDesktopViewport(
                             }
                         }
 
+                        if (pinchLatched) {
+                            val minZoom = computeMinDesktopZoom(vw, vh, currentFitRect)
+                            val snapped = snapDesktopZoomAfterPinch(zoomScale, minZoom)
+                            if (abs(snapped - zoomScale) > 0.001f) {
+                                zoomScale = snapped
+                                val clamped = clampDesktopPan(panX, panY, vw, vh, currentFitRect, snapped)
+                                panX = clamped.first
+                                panY = clamped.second
+                            }
+                        }
+
                         if (scrollLatched && snapshotUi.controlEnabled && activeCtrl != null) {
                             val tailX = pendingScrollX.roundToInt()
                             val tailY = pendingScrollY.roundToInt()
-                            if (tailX != 0 || tailY != 0) {
+                            val willStartInertia = SystemClock.uptimeMillis() - lastSampleMs <= 65L &&
+                                hypot(velX, velY) >= minFlingSpeedPxPerMs
+                            if (tailX != 0 || tailY != 0 || (snapshotUi.stageNegotiated && sentScrollBegan && !willStartInertia)) {
+                                val phase = if (snapshotUi.stageNegotiated) {
+                                    when {
+                                        !sentScrollBegan -> "began"
+                                        !willStartInertia -> "ended"
+                                        else -> "changed"
+                                    }
+                                } else {
+                                    null
+                                }
                                 activeCtrl.sendInputEvents(
                                     listOf(
                                         RemoteDesktopInputEvent.Mouse(
@@ -4584,6 +5555,7 @@ private fun RemoteDesktopViewport(
                                             normY = anchorNormY.toDouble(),
                                             scrollX = tailX.toDouble(),
                                             scrollY = tailY.toDouble(),
+                                            scrollPhase = phase,
                                         ),
                                     ),
                                 )
@@ -4591,16 +5563,28 @@ private fun RemoteDesktopViewport(
                             if (SystemClock.uptimeMillis() - lastSampleMs <= 65L) {
                                 startScrollInertia(displayId, anchorNormX, anchorNormY, velX, velY, wheelGainX, wheelGainY)
                             }
-                        } else if (!multiMoved && SystemClock.uptimeMillis() - multiStartMs <= 300L && snapshotUi.controlEnabled && activeCtrl != null) {
+                        } else if (!pinchLatched &&
+                            !multiMoved &&
+                            SystemClock.uptimeMillis() - multiStartMs <= 320L &&
+                            snapshotUi.controlEnabled &&
+                            activeCtrl != null
+                        ) {
+                            val tapButton = if (maxPressedCount >= 3) "middle" else "right"
+                            val (tapNormX, tapNormY) = if (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch) {
+                                updateLocalPointer(anchorNormX, anchorNormY)
+                                anchorNormX to anchorNormY
+                            } else {
+                                localNormX to localNormY
+                            }
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             activeCtrl.sendInputEvents(
                                 listOf(
                                     RemoteDesktopInputEvent.Mouse(
                                         action = "click",
-                                        button = "right",
+                                        button = tapButton,
                                         displayId = displayId,
-                                        normX = localNormX.toDouble(),
-                                        normY = localNormY.toDouble(),
+                                        normX = tapNormX.toDouble(),
+                                        normY = tapNormY.toDouble(),
                                         modifiers = stickyMods.takeIf { it.isNotEmpty() },
                                     ),
                                 ),
@@ -4610,12 +5594,245 @@ private fun RemoteDesktopViewport(
                         return@awaitEachGesture
                     }
 
-                    // Case 3: Single-finger move or Left-Button Drag (press-hold-drag, double-tap-drag, Drag Lock, or DirectTouch drag)
+                    // Case 3: Single-finger move, Stage 1:1 DirectTouch natural scroll, or Left-Button Drag
                     lastSingleTapUpMs = 0L
+                    val isOneFingerStageScroll = currentStageMode &&
+                        snapshotUi.controlEnabled &&
+                        activeCtrl != null &&
+                        !snapshotUi.dragLocked &&
+                        !holdDragArmed &&
+                        !isSecondTapCandidate &&
+                        snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch &&
+                        zoomScale <= 1.02f
+
+                    if (isOneFingerStageScroll) {
+                        val (anchorX, anchorY) = mapViewportPointToNormalized(
+                            startPos.x,
+                            startPos.y,
+                            vw,
+                            vh,
+                            rect,
+                            zoomScale,
+                            panX,
+                            panY + currentExtraPanY,
+                        )
+                        updateLocalPointer(anchorX, anchorY)
+                        var stageAxis = resolveStageSingleFingerAxis(
+                            StageSingleFingerAxis.Undecided,
+                            initialMoveDelta.x,
+                            initialMoveDelta.y,
+                            axisLockSlopPx,
+                        )
+                        var cameraPanMovedInStroke = false
+                        var pendingScrollX = 0.0
+                        var pendingScrollY = 0.0
+                        if (stageAxis == StageSingleFingerAxis.Vertical ||
+                            (stageAxis == StageSingleFingerAxis.Undecided && abs(initialMoveDelta.y) > abs(initialMoveDelta.x))
+                        ) {
+                            pendingScrollY = initialMoveDelta.y * wheelGainY
+                        } else {
+                            val firstStep = stepStageHorizontalPanAndScroll(
+                                deltaX = initialMoveDelta.x,
+                                panX = panX,
+                                panY = panY,
+                                viewportWidth = vw,
+                                viewportHeight = vh,
+                                fitRect = currentFitRect,
+                                scale = zoomScale,
+                            )
+                            if (abs(firstStep.cameraConsumedDx) > 0.05f) {
+                                cameraPanMovedInStroke = true
+                                panX = firstStep.nextPanX
+                                panY = firstStep.nextPanY
+                            } else if (abs(firstStep.innerScrollDx) > 0.05f) {
+                                pendingScrollX = firstStep.innerScrollDx * wheelGainX
+                            }
+                        }
+                        var lastScrollSentMs = 0L
+                        var lastSampleMs = SystemClock.uptimeMillis()
+                        var velX = 0f
+                        var velY = 0f
+                        var sentScrollBegan = false
+                        val firstSendX = pendingScrollX.roundToInt()
+                        val firstSendY = pendingScrollY.roundToInt()
+                        if (firstSendX != 0 || firstSendY != 0) {
+                            pendingScrollX -= firstSendX
+                            pendingScrollY -= firstSendY
+                            val phase = if (snapshotUi.stageNegotiated) {
+                                sentScrollBegan = true
+                                "began"
+                            } else {
+                                null
+                            }
+                            activeCtrl!!.sendInputEvents(
+                                listOf(
+                                    RemoteDesktopInputEvent.Mouse(
+                                        action = "scroll",
+                                        displayId = displayId,
+                                        normX = anchorX.toDouble(),
+                                        normY = anchorY.toDouble(),
+                                        scrollX = firstSendX.toDouble(),
+                                        scrollY = firstSendY.toDouble(),
+                                        scrollPhase = phase,
+                                    ),
+                                ),
+                            )
+                            lastScrollSentMs = lastSampleMs
+                        }
+
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.isEmpty()) break
+                            if (pressed.size >= 2) {
+                                val zoomChange = event.calculateZoom()
+                                val panChange = event.calculatePan()
+                                val centroid = event.calculateCentroid(useCurrent = true)
+                                val stepped = stepDesktopPinchZoomPan(
+                                    prevScale = zoomScale,
+                                    prevPanX = panX,
+                                    prevPanY = panY,
+                                    zoomChange = zoomChange,
+                                    panChangeX = panChange.x,
+                                    panChangeY = panChange.y,
+                                    centroidX = centroid.x,
+                                    centroidY = centroid.y,
+                                    viewportWidth = vw,
+                                    viewportHeight = vh,
+                                    fitRect = currentFitRect,
+                                )
+                                zoomScale = stepped.first
+                                panX = stepped.second
+                                panY = stepped.third
+                                event.changes.forEach { it.consume() }
+                                continue
+                            }
+                            val change = pressed.first()
+                            val delta = change.positionChange()
+                            change.consume()
+                            if (delta == Offset.Zero) continue
+                            stageAxis = resolveStageSingleFingerAxis(
+                                stageAxis,
+                                change.position.x - startPos.x,
+                                change.position.y - startPos.y,
+                                axisLockSlopPx,
+                            )
+                            val now = SystemClock.uptimeMillis()
+                            val dt = (now - lastSampleMs).coerceIn(1L, 80L).toFloat()
+                            lastSampleMs = now
+                            val lockedDx = if (stageAxis == StageSingleFingerAxis.Vertical) 0f else delta.x
+                            val lockedDy = if (stageAxis == StageSingleFingerAxis.Horizontal) 0f else delta.y
+                            val instVx = lockedDx / dt
+                            val instVy = lockedDy / dt
+                            velX = if (velX == 0f) instVx else (velX * 0.45f + instVx * 0.55f)
+                            velY = if (velY == 0f) instVy else (velY * 0.45f + instVy * 0.55f)
+
+                            if (stageAxis == StageSingleFingerAxis.Vertical ||
+                                (stageAxis == StageSingleFingerAxis.Undecided && abs(lockedDy) > abs(lockedDx))
+                            ) {
+                                pendingScrollY += lockedDy * wheelGainY
+                            } else {
+                                val hStep = stepStageHorizontalPanAndScroll(
+                                    deltaX = lockedDx,
+                                    panX = panX,
+                                    panY = panY,
+                                    viewportWidth = vw,
+                                    viewportHeight = vh,
+                                    fitRect = currentFitRect,
+                                    scale = zoomScale,
+                                )
+                                if (abs(hStep.cameraConsumedDx) > 0.05f) {
+                                    cameraPanMovedInStroke = true
+                                    panX = hStep.nextPanX
+                                    panY = hStep.nextPanY
+                                }
+                                if (!cameraPanMovedInStroke && abs(hStep.innerScrollDx) > 0.05f) {
+                                    pendingScrollX += hStep.innerScrollDx * wheelGainX
+                                }
+                            }
+                            if (now - lastScrollSentMs >= 16L) {
+                                val sendX = pendingScrollX.roundToInt()
+                                val sendY = pendingScrollY.roundToInt()
+                                if (sendX != 0 || sendY != 0) {
+                                    pendingScrollX -= sendX
+                                    pendingScrollY -= sendY
+                                    val phase = if (snapshotUi.stageNegotiated) {
+                                        if (!sentScrollBegan) {
+                                            sentScrollBegan = true
+                                            "began"
+                                        } else {
+                                            "changed"
+                                        }
+                                    } else {
+                                        null
+                                    }
+                                    activeCtrl!!.sendInputEvents(
+                                        listOf(
+                                            RemoteDesktopInputEvent.Mouse(
+                                                action = "scroll",
+                                                displayId = displayId,
+                                                normX = anchorX.toDouble(),
+                                                normY = anchorY.toDouble(),
+                                                scrollX = sendX.toDouble(),
+                                                scrollY = sendY.toDouble(),
+                                                scrollPhase = phase,
+                                            ),
+                                        ),
+                                    )
+                                    lastScrollSentMs = now
+                                }
+                            }
+                        }
+
+                        val tailX = pendingScrollX.roundToInt()
+                        val tailY = pendingScrollY.roundToInt()
+                        val recentLift = SystemClock.uptimeMillis() - lastSampleMs <= 65L
+                        val willStartCameraInertia = recentLift &&
+                            stageAxis == StageSingleFingerAxis.Horizontal &&
+                            cameraPanMovedInStroke &&
+                            abs(velX) >= minFlingSpeedPxPerMs
+                        val willStartScrollInertia = recentLift &&
+                            !willStartCameraInertia &&
+                            !cameraPanMovedInStroke &&
+                            hypot(velX, velY) >= minFlingSpeedPxPerMs
+                        if (tailX != 0 || tailY != 0 || (snapshotUi.stageNegotiated && sentScrollBegan && !willStartScrollInertia)) {
+                            val phase = if (snapshotUi.stageNegotiated) {
+                                when {
+                                    !sentScrollBegan -> "began"
+                                    !willStartScrollInertia -> "ended"
+                                    else -> "changed"
+                                }
+                            } else {
+                                null
+                            }
+                            activeCtrl!!.sendInputEvents(
+                                listOf(
+                                    RemoteDesktopInputEvent.Mouse(
+                                        action = "scroll",
+                                        displayId = displayId,
+                                        normX = anchorX.toDouble(),
+                                        normY = anchorY.toDouble(),
+                                        scrollX = tailX.toDouble(),
+                                        scrollY = tailY.toDouble(),
+                                        scrollPhase = phase,
+                                    ),
+                                ),
+                            )
+                        }
+                        if (willStartCameraInertia) {
+                            startCameraHorizontalInertia(velX)
+                        } else if (recentLift && !cameraPanMovedInStroke) {
+                            val flingVx = if (stageAxis == StageSingleFingerAxis.Vertical) 0f else velX
+                            val flingVy = if (stageAxis == StageSingleFingerAxis.Horizontal) 0f else velY
+                            startScrollInertia(displayId, anchorX, anchorY, flingVx, flingVy, wheelGainX, wheelGainY)
+                        }
+                        return@awaitEachGesture
+                    }
+
                     val isTransientRemoteDrag = snapshotUi.controlEnabled && activeCtrl != null && !snapshotUi.dragLocked && (
                         holdDragArmed ||
                             isSecondTapCandidate ||
-                            (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch && zoomScale <= 1.02f)
+                            (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch && zoomScale <= 1.02f && !currentStageMode)
                         )
                     val isRemoteDragActive = isTransientRemoteDrag ||
                         (snapshotUi.controlEnabled && activeCtrl != null && snapshotUi.dragLocked)
@@ -4623,13 +5840,14 @@ private fun RemoteDesktopViewport(
                     if (isTransientRemoteDrag) {
                         isGestureDragging = true
                         val (downNormX, downNormY) = if (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch) {
-                            mapViewportPointToNormalized(startPos.x, startPos.y, vw, vh, rect, zoomScale, panX, panY).also {
+                            mapViewportPointToNormalized(startPos.x, startPos.y, vw, vh, rect, zoomScale, panX, panY + currentExtraPanY).also {
                                 updateLocalPointer(it.first, it.second)
                             }
                         } else {
                             updateLocalPointer(localNormX, localNormY)
                             localNormX to localNormY
                         }
+                        currentOnTapNormPosition?.invoke(downNormX, downNormY)
                         activeCtrl.sendInputEvents(
                             listOf(
                                 RemoteDesktopInputEvent.Mouse(
@@ -4646,7 +5864,8 @@ private fun RemoteDesktopViewport(
 
                     // Apply the initial pre-slop movement immediately so small strokes never lose their first delta.
                     if (initialMoveDelta != Offset.Zero) {
-                        if (!snapshotUi.controlEnabled || (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch && !isRemoteDragActive && zoomScale > 1.02f)) {
+                        val canPanCanvas = zoomScale > 1.02f || currentFitRect.width * zoomScale > vw + 1f
+                        if (!snapshotUi.controlEnabled || (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch && !isRemoteDragActive && canPanCanvas)) {
                             val clamped = clampDesktopPan(panX + initialMoveDelta.x, panY + initialMoveDelta.y, vw, vh, currentFitRect, zoomScale)
                             panX = clamped.first
                             panY = clamped.second
@@ -4682,7 +5901,7 @@ private fun RemoteDesktopViewport(
                                 currentFitRect,
                                 zoomScale,
                                 panX,
-                                panY,
+                                panY + currentExtraPanY,
                             )
                             updateLocalPointer(nx, ny)
                             activeCtrl?.queueMouseMove(
@@ -4733,8 +5952,9 @@ private fun RemoteDesktopViewport(
 
                             val liveUi = currentUi
                             val liveDragActive = isTransientRemoteDrag || (liveUi.controlEnabled && activeCtrl != null && liveUi.dragLocked)
-                            if (!liveUi.controlEnabled || (liveUi.pointerMode == RemoteDesktopPointerMode.DirectTouch && !liveDragActive && zoomScale > 1.02f)) {
-                                // Pan zoomed viewport
+                            val canPanCanvas = zoomScale > 1.02f || currentFitRect.width * zoomScale > vw + 1f
+                            if (!liveUi.controlEnabled || (liveUi.pointerMode == RemoteDesktopPointerMode.DirectTouch && !liveDragActive && canPanCanvas)) {
+                                // Pan zoomed or wide Fit-Height viewport
                                 val clamped = clampDesktopPan(panX + delta.x, panY + delta.y, vw, vh, currentFitRect, zoomScale)
                                 panX = clamped.first
                                 panY = clamped.second
@@ -4770,7 +5990,7 @@ private fun RemoteDesktopViewport(
                                     currentFitRect,
                                     zoomScale,
                                     panX,
-                                    panY,
+                                    panY + currentExtraPanY,
                                 )
                                 updateLocalPointer(nx, ny)
                                 activeCtrl?.queueMouseMove(
@@ -4810,23 +6030,29 @@ private fun RemoteDesktopViewport(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    val safeScale = clampDesktopZoom(zoomScale)
+                    val minZoom = if (viewportSize.width > 0 && viewportSize.height > 0) {
+                        computeMinDesktopZoom(viewportSize.width.toFloat(), viewportSize.height.toFloat(), fitRect)
+                    } else {
+                        1.0f
+                    }
+                    val safeScale = clampDesktopZoom(zoomScale, minZoom)
+                    val safeExtraY = if (extraPanY.isFinite()) extraPanY else 0f
                     scaleX = safeScale
                     scaleY = safeScale
                     translationX = if (panX.isFinite()) panX else 0f
-                    translationY = if (panY.isFinite()) panY else 0f
+                    translationY = (if (panY.isFinite()) panY else 0f) + safeExtraY
                 },
         ) {
             if (viewportSize.width > 0 && viewportSize.height > 0) {
-                val leftDp = with(density) { fitRect.left.toDp() }
-                val topDp = with(density) { fitRect.top.toDp() }
-                val widthDp = with(density) { fitRect.width.toDp() }
-                val heightDp = with(density) { fitRect.height.toDp() }
-
                 Box(
-                    modifier = Modifier
-                        .offset(x = leftDp, y = topDp)
-                        .size(width = widthDp, height = heightDp),
+                    modifier = Modifier.layout { measurable, _ ->
+                        val wPx = fitRect.width.roundToInt().coerceAtLeast(1)
+                        val hPx = fitRect.height.roundToInt().coerceAtLeast(1)
+                        val placeable = measurable.measure(Constraints.fixed(wPx, hPx))
+                        layout(viewportSize.width.coerceAtLeast(1), viewportSize.height.coerceAtLeast(1)) {
+                            placeable.place(fitRect.left.roundToInt(), fitRect.top.roundToInt())
+                        }
+                    },
                 ) {
                     key(controller, ui.surfaceEpoch) {
                         AndroidView(
@@ -4950,7 +6176,7 @@ private fun RemoteDesktopViewport(
                     fitRect = fitRect,
                     scale = zoomScale,
                     panX = panX,
-                    panY = panY,
+                    panY = panY + (if (extraPanY.isFinite()) extraPanY else 0f),
                 )
                 drawRemoteCursorGlyph(
                     x = cx,
@@ -4986,6 +6212,31 @@ private fun RemoteDesktopViewport(
                 modeDismissAction = null
             }
         }
+        val wideIndicator = if (viewportSize.width > 0 && viewportSize.height > 0 && ui.streaming) {
+            computeStageWideViewportIndicator(
+                stageMode = stageMode,
+                viewportWidth = viewportSize.width.toFloat(),
+                viewportHeight = viewportSize.height.toFloat(),
+                fitRect = fitRect,
+                scale = zoomScale,
+                panX = panX,
+            )
+        } else {
+            null
+        }
+        var widePillVisible by remember { mutableStateOf(false) }
+        val panBucket = (panX / 8f).roundToInt()
+        val zoomBucket = (zoomScale * 40f).roundToInt()
+        LaunchedEffect(wideIndicator != null, wideIndicator?.isOverview, panBucket, zoomBucket) {
+            if (wideIndicator == null) {
+                widePillVisible = false
+            } else {
+                widePillVisible = true
+                delay(1_200L)
+                widePillVisible = false
+            }
+        }
+
         if (modeHint != null) {
             Row(
                 modifier = Modifier
@@ -5021,6 +6272,68 @@ private fun RemoteDesktopViewport(
                     )
                 }
             }
+        } else if (wideIndicator != null) {
+            AnimatedVisibility(
+                visible = widePillVisible,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 6.dp),
+                enter = fadeIn(tween(durationMillis = 140)),
+                exit = fadeOut(tween(durationMillis = 220)),
+            ) {
+                val toggleActionLabel = if (wideIndicator.isOverview) L10n.tr("恢复 1:1 视图") else L10n.tr("切换整窗预览")
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = 24.dp)
+                        .clip(CircleShape)
+                        .background(RemoteDesktopTokens.HudGlassFill.copy(alpha = 0.68f))
+                        .border(0.75.dp, RemoteDesktopTokens.HudGlassBorder, CircleShape)
+                        .clickable(role = Role.Button) {
+                            if (wideIndicator.isOverview) {
+                                zoomScale = 1f
+                                panX = ((fitRect.width - viewportSize.width.toFloat()) / 2f).coerceAtLeast(0f)
+                                panY = 0f
+                            } else {
+                                zoomScale = wideIndicator.minZoom
+                                panX = 0f
+                                panY = 0f
+                            }
+                        }
+                        .semantics { contentDescription = toggleActionLabel }
+                        .padding(horizontal = 9.dp, vertical = 3.5.dp)
+                        .testTag("remote-desktop-wide-overview-pill"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val trackWidthDp = 28f
+                    val spanFrac = (wideIndicator.endFraction - wideIndicator.startFraction).coerceIn(0.16f, 1f)
+                    val thumbOffsetDp = (trackWidthDp * wideIndicator.startFraction).coerceIn(0f, trackWidthDp * (1f - spanFrac))
+                    val thumbWidthDp = (trackWidthDp * spanFrac).coerceIn(4.5f, trackWidthDp)
+                    Box(
+                        modifier = Modifier
+                            .size(width = trackWidthDp.dp, height = 4.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.24f)),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .offset(x = thumbOffsetDp.dp)
+                                .size(width = thumbWidthDp.dp, height = 4.dp)
+                                .clip(CircleShape)
+                                .background(RemoteDesktopTokens.HudOnDark.copy(alpha = 0.94f)),
+                        )
+                    }
+                    Text(
+                        text = if (wideIndicator.isOverview) "1:1" else L10n.tr("整窗"),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        color = RemoteDesktopTokens.HudOnDark,
+                        maxLines = 1,
+                    )
+                }
+            }
         }
 
         // Connecting indicator overlay before first frame arrives
@@ -5049,7 +6362,8 @@ private fun RemoteDesktopViewport(
         } else {
             null
         }
-        if (zoomScale > 1.02f || telemetryText != null) {
+        val showZoomResetBadge = zoomScale > 1.02f || (wideIndicator == null && abs(zoomScale - 1f) > 0.03f)
+        if (showZoomResetBadge || telemetryText != null) {
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -5058,7 +6372,7 @@ private fun RemoteDesktopViewport(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (zoomScale > 1.02f) {
+                if (showZoomResetBadge) {
                     val zoomLabel = String.format(Locale.US, "%.1f×", zoomScale)
                     Row(
                         modifier = Modifier
@@ -5068,7 +6382,11 @@ private fun RemoteDesktopViewport(
                             .border(0.85.dp, RemoteDesktopTokens.HudGlassBorder, CircleShape)
                             .clickable(role = Role.Button) {
                                 zoomScale = 1f
-                                panX = 0f
+                                panX = if (stageMode && viewportSize.width > 0) {
+                                    ((fitRect.width - viewportSize.width.toFloat()) / 2f).coerceAtLeast(0f)
+                                } else {
+                                    0f
+                                }
                                 panY = 0f
                             }
                             .semantics { contentDescription = "${L10n.tr("重置缩放")} $zoomLabel" }
@@ -8019,7 +9337,7 @@ private fun ImmersiveEdgeQuickRail(
 
 // ── RD-VOICE-01: 1st-Level Voice Input Gesture Surfaces & Non-Occluding Floating Capsule ──
 
-private data class RemoteDesktopVoiceGestureCallbacks(
+internal data class RemoteDesktopVoiceGestureCallbacks(
     val onPressStart: () -> Unit,
     val onPressDrag: (dxDp: Float, dyDp: Float) -> Unit,
     val onPressRelease: (elapsedMs: Long, maxDistDp: Float, dxDp: Float, dyDp: Float) -> Unit,
@@ -8027,7 +9345,7 @@ private data class RemoteDesktopVoiceGestureCallbacks(
 )
 
 @Composable
-private fun Modifier.remoteDesktopVoiceGesture(
+internal fun Modifier.remoteDesktopVoiceGesture(
     callbacks: RemoteDesktopVoiceGestureCallbacks,
 ): Modifier {
     val density = LocalDensity.current.density.coerceAtLeast(1f)

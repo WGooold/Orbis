@@ -1428,7 +1428,7 @@ internal fun rememberCloudPrints(
     return state
 }
 
-private fun DrawScope.drawPrint(stamp: CloudPrints.Print, t: Float, opacity: Float = 1f, moving: Boolean = true) {
+internal fun DrawScope.drawPrint(stamp: CloudPrints.Print, t: Float, opacity: Float = 1f, moving: Boolean = true) {
     fun wave(duration: Float, lead: Float = 0f) = (1f - cos(PI * (t + lead) / duration).toFloat()) / 2f
     val alpha = (opacity * if (stamp.effect == CloudCardEffect.Shine) {
         if (!moving) 0.72f
@@ -1486,7 +1486,7 @@ private fun DrawScope.drawCardLayer(layer: CloudCardLayer, dark: Boolean, palett
     }
 }
 
-private class CloudTrace(
+internal class CloudTrace(
     layer: CloudCardLayer,
     dark: Boolean,
     palette: CloudPalette,

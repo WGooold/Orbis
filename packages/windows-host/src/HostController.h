@@ -175,6 +175,7 @@ class HostController : public QObject {
     Q_PROPERTY(QVariantMap desktopControl READ desktopControl NOTIFY changed)
     Q_PROPERTY(bool remoteDesktopEnabled READ remoteDesktopEnabled NOTIFY changed)
     Q_PROPERTY(bool remoteDesktopAllowInput READ remoteDesktopAllowInput NOTIFY changed)
+    Q_PROPERTY(bool desktopNotificationsEnabled READ desktopNotificationsEnabled NOTIFY changed)
     Q_PROPERTY(QString mcpDesktopMode READ mcpDesktopMode NOTIFY changed)
     Q_PROPERTY(int remoteDesktopActiveCount READ remoteDesktopActiveCount NOTIFY changed)
     Q_PROPERTY(bool mcpDesktopActive READ mcpDesktopActive NOTIFY changed)
@@ -331,6 +332,7 @@ public:
     QVariantMap desktopControl() const { return m_desktopControl; }
     bool remoteDesktopEnabled() const { return m_desktopControl.value("policy").toMap().value("enabled", true).toBool(); }
     bool remoteDesktopAllowInput() const { return m_desktopControl.value("policy").toMap().value("allowInput", true).toBool(); }
+    bool desktopNotificationsEnabled() const { return m_desktopControl.value("policy").toMap().value("forwardNotifications", true).toBool(); }
     QString mcpDesktopMode() const { return m_desktopControl.value("policy").toMap().value("mcpMode", QStringLiteral("full_control")).toString(); }
     int remoteDesktopActiveCount() const { return m_desktopControl.value("activeSessionsCount", 0).toInt(); }
     bool mcpDesktopActive() const { return m_desktopControl.value("mcpActive", false).toBool(); }
@@ -456,6 +458,7 @@ public:
     Q_INVOKABLE void openGeminiWebExtensionFolder();
     Q_INVOKABLE void copyGeminiWebExtensionPath();
     Q_INVOKABLE void openGeminiWebExtensionSetup(const QString &browserKind = QString());
+    Q_INVOKABLE void updateGeminiWebExtension(const QString &browserKind = QString());
     Q_INVOKABLE void openAgentTui(const QString &kind);
     Q_INVOKABLE void setAutoStart(bool enabled);
     Q_INVOKABLE void saveSettings(const QString &relay, bool startup, bool codex, const QString &name, bool dsh, const QString &dshUrl, bool piIntegration = true, bool claudeIntegration = true, const QString &kimiSource = QString());
@@ -474,6 +477,7 @@ public:
     Q_INVOKABLE void refreshDesktopControl(bool probe = false);
     Q_INVOKABLE void setRemoteDesktopEnabled(bool enabled);
     Q_INVOKABLE void setRemoteDesktopAllowInput(bool allowInput);
+    Q_INVOKABLE void setDesktopNotificationsEnabled(bool enabled);
     Q_INVOKABLE void setMcpDesktopMode(const QString &mode);
     Q_INVOKABLE void disconnectAllDesktopSessions();
     Q_INVOKABLE void refreshMacDesktopPermissions();

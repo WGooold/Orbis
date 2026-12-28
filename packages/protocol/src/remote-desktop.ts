@@ -1,7 +1,16 @@
 import { z } from "zod";
+import {
+  RemoteDesktopStageModeSchema,
+  RemoteDesktopStageStateSchema,
+  RemoteDesktopStageViewportSchema,
+} from "./remote-desktop-stage.js";
+export * from "./remote-desktop-stage.js";
 
 /** ADR-0120 capability token advertising Remote Desktop viewing and input support. */
 export const HOST_FEATURE_REMOTE_DESKTOP = "host.desktop.v1";
+
+/** Capability token advertising OS desktop notification capture & E2EE mobile push support. */
+export const HOST_FEATURE_DESKTOP_NOTIFICATIONS = "host.desktop.notifications.v1";
 
 /** Runtime identifier embedded in ArtifactChunkFrame envelopes carrying desktop video frames. */
 export const REMOTE_DESKTOP_BINARY_RUNTIME_ID = "host:desktop";
@@ -53,6 +62,7 @@ export const RemoteDesktopPolicySchema = z.strictObject({
   enabled: z.boolean(),
   allowInput: z.boolean(),
   mcpMode: z.enum(["off", "view_only", "full_control"]).optional(),
+  forwardNotifications: z.boolean().optional(),
 });
 export type RemoteDesktopPolicy = z.infer<typeof RemoteDesktopPolicySchema>;
 
@@ -86,6 +96,17 @@ export const RemoteDesktopCursorStateSchema = z.strictObject({
 });
 export type RemoteDesktopCursorState = z.infer<typeof RemoteDesktopCursorStateSchema>;
 
+export const RemoteDesktopTouchPointSchema = z.strictObject({
+  id: z.number().int().min(0).max(31),
+  normX: z.number().min(0).max(1000),
+  normY: z.number().min(0).max(1000),
+  pressure: z.number().min(0).max(1).optional(),
+  tiltX: z.number().min(-90).max(90).optional(),
+  tiltY: z.number().min(-90).max(90).optional(),
+  pointerType: z.enum(["touch", "pen"]).optional(),
+});
+export type RemoteDesktopTouchPoint = z.infer<typeof RemoteDesktopTouchPointSchema>;
+
 export const RemoteDesktopInputEventSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     kind: z.literal("mouse"),
@@ -103,6 +124,18 @@ export const RemoteDesktopInputEventSchema = z.discriminatedUnion("kind", [
     scrollPhase: z.enum(["began", "changed", "ended", "momentum", "cancelled"]).optional(),
     modifiers: z.array(z.enum(["shift", "ctrl", "alt", "meta"])).max(4).optional(),
   }),
+  z
+    .strictObject({
+      kind: z.literal("touch"),
+      action: z.enum(["down", "move", "up", "cancel"]),
+      pointerType: z.enum(["touch", "pen"]).optional(),
+      displayId: z.string().min(1).max(128).optional(),
+      points: z.array(RemoteDesktopTouchPointSchema).min(1).max(10).optional(),
+      touches: z.array(RemoteDesktopTouchPointSchema).min(1).max(10).optional(),
+    })
+    .refine((v) => (v.points?.length ?? 0) > 0 || (v.touches?.length ?? 0) > 0, {
+      message: "touch event requires points or touches",
+    }),
   z.strictObject({
     kind: z.literal("key"),
     action: z.enum(["press", "down", "up"]),
@@ -124,6 +157,13 @@ export const HostDesktopStateReadRequestSchema = z.strictObject({
 });
 export type HostDesktopStateReadRequest = z.infer<typeof HostDesktopStateReadRequestSchema>;
 
+export const HostDesktopNotificationsSetRequestSchema = z.strictObject({
+  type: z.literal("host.desktop.notifications.set"),
+  requestId: z.string().min(1).max(128),
+  enabled: z.boolean(),
+});
+export type HostDesktopNotificationsSetRequest = z.infer<typeof HostDesktopNotificationsSetRequestSchema>;
+
 export const HostDesktopStartRequestSchema = z.strictObject({
   type: z.literal("host.desktop.start"),
   requestId: z.string().min(1).max(128),
@@ -139,9 +179,14 @@ export const HostDesktopStartRequestSchema = z.strictObject({
   preferredCodecs: z.array(RemoteDesktopCodecSchema).min(1).max(2).optional(),
   controlEnabled: z.boolean().default(true),
   audioEnabled: z.boolean().optional(),
+  micEnabled: z.boolean().optional(),
   udpCandidates: z.array(RemoteDesktopUdpCandidateSchema).max(16).optional(),
   udpNatKind: RemoteDesktopNatKindSchema.optional(),
   udpPortDelta: z.number().int().min(-64).max(64).optional(),
+  stageMode: RemoteDesktopStageModeSchema.optional(),
+  viewportPoints: RemoteDesktopStageViewportSchema.optional(),
+  targetWindowId: z.string().min(1).max(128).nullable().optional(),
+  privacyCover: z.boolean().optional(),
 });
 export type HostDesktopStartRequest = z.infer<typeof HostDesktopStartRequestSchema>;
 
@@ -156,10 +201,15 @@ export const HostDesktopConfigureRequestSchema = z.strictObject({
   clientMaxFps: z.number().int().min(30).max(120).optional(),
   controlEnabled: z.boolean().optional(),
   audioEnabled: z.boolean().optional(),
+  micEnabled: z.boolean().optional(),
   requestKeyframe: z.boolean().optional(),
   udpCandidates: z.array(RemoteDesktopUdpCandidateSchema).max(16).optional(),
   udpNatKind: RemoteDesktopNatKindSchema.optional(),
   udpPortDelta: z.number().int().min(-64).max(64).optional(),
+  stageMode: RemoteDesktopStageModeSchema.optional(),
+  viewportPoints: RemoteDesktopStageViewportSchema.optional(),
+  targetWindowId: z.string().min(1).max(128).nullable().optional(),
+  privacyCover: z.boolean().optional(),
 });
 export type HostDesktopConfigureRequest = z.infer<typeof HostDesktopConfigureRequestSchema>;
 
@@ -185,6 +235,14 @@ export const HostDesktopInputRequestSchema = z.strictObject({
   events: z.array(RemoteDesktopInputEventSchema).min(1).max(32),
 });
 export type HostDesktopInputRequest = z.infer<typeof HostDesktopInputRequestSchema>;
+
+export const HostDesktopMicFrameRequestSchema = z.strictObject({
+  type: z.literal("host.desktop.mic.frame"),
+  sessionId: z.string().min(16).max(128),
+  /** Base64-encoded 16-byte "ORBA" header + mono/stereo IMA ADPCM or PCM16LE audio payload. */
+  dataBase64: z.string().min(16).max(24_576),
+});
+export type HostDesktopMicFrameRequest = z.infer<typeof HostDesktopMicFrameRequestSchema>;
 
 export const RemoteDesktopClipboardPasteModeSchema = z.enum(["auto", "clipboard_only", "path_text"]);
 export type RemoteDesktopClipboardPasteMode = z.infer<typeof RemoteDesktopClipboardPasteModeSchema>;
@@ -216,11 +274,15 @@ export const HostDesktopStateMessageSchema = z.strictObject({
   activeCodec: RemoteDesktopCodecSchema.nullable().optional(),
   controlEnabled: z.boolean().optional(),
   audioEnabled: z.boolean().optional(),
+  micEnabled: z.boolean().optional(),
+  micSupported: z.boolean().optional(),
+  micDeviceName: z.string().min(1).max(256).optional(),
   transportMode: RemoteDesktopTransportModeSchema.optional(),
   targetBitrateKbps: z.number().int().positive().max(100_000).optional(),
   targetFps: z.number().int().positive().max(120).optional(),
   udpOffer: RemoteDesktopUdpOfferSchema.optional(),
   uploadDirectory: z.string().min(1).max(4096).optional(),
+  stage: RemoteDesktopStageStateSchema.optional(),
   error: z.string().max(512).optional(),
 });
 export type HostDesktopStateMessage = z.infer<typeof HostDesktopStateMessageSchema>;
@@ -251,6 +313,19 @@ export const HostDesktopClipboardResultMessageSchema = z.strictObject({
   error: z.string().max(512).optional(),
 });
 export type HostDesktopClipboardResultMessage = z.infer<typeof HostDesktopClipboardResultMessageSchema>;
+
+export const HostDesktopNotificationEventMessageSchema = z.strictObject({
+  type: z.literal("host.desktop.notification"),
+  notificationId: z.string().min(1).max(256),
+  appName: z.string().max(256).optional(),
+  bundleId: z.string().max(256).optional(),
+  appId: z.string().max(256).optional(),
+  title: z.string().min(1).max(512),
+  subtitle: z.string().max(512).optional(),
+  body: z.string().max(2048).optional(),
+  createdAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+});
+export type HostDesktopNotificationEventMessage = z.infer<typeof HostDesktopNotificationEventMessageSchema>;
 
 // ── Binary Media Frame Header ("ORBD", 20 bytes) ──
 // Byte 0..3 : "ORBD" (0x4f 0x52 0x42 0x44)
@@ -538,6 +613,29 @@ export function encodeImaAdpcmStereo(
     const l = encodeImaSample(interleavedPcm16[i * 2]!, leftState);
     const r = encodeImaSample(interleavedPcm16[i * 2 + 1]!, rightState);
     out[8 + i] = ((r & 0x0f) << 4) | (l & 0x0f);
+  }
+  return out;
+}
+
+export function encodeImaAdpcmMono(
+  monoPcm16: Int16Array,
+  state: ImaAdpcmChannelState = { predictor: 0, stepIndex: 0 },
+): Uint8Array {
+  if (monoPcm16.length < 1) {
+    throw new Error("invalid_mono_pcm_samples");
+  }
+  const sampleFrames = monoPcm16.length;
+  const out = new Uint8Array(4 + Math.ceil(sampleFrames / 2));
+  const view = new DataView(out.buffer);
+  state.predictor = Math.max(-32768, Math.min(32767, Math.trunc(state.predictor)));
+  state.stepIndex = Math.max(0, Math.min(88, Math.trunc(state.stepIndex)));
+  view.setInt16(0, state.predictor, true);
+  view.setUint8(2, state.stepIndex);
+  view.setUint8(3, 0);
+  for (let i = 0; i < sampleFrames; i += 2) {
+    const low = encodeImaSample(monoPcm16[i]!, state) & 0x0f;
+    const high = i + 1 < sampleFrames ? (encodeImaSample(monoPcm16[i + 1]!, state) & 0x0f) : 0;
+    out[4 + (i >> 1)] = (high << 4) | low;
   }
   return out;
 }

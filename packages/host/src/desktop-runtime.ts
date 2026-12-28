@@ -399,7 +399,19 @@ export class DesktopRuntime {
     const botStateDir = this.#qa ? join(this.#qa.home, ".orbis-bot") : this.#stateDir;
     this.#remoteDesktop = new RemoteDesktopManager({
       stateDir: this.#stateDir,
-      log: line => this.log(line),
+      log: line => {
+        this.log(line);
+        this.#service?.recordDiagnostic({
+          scope: "host",
+          agentKind: null,
+          sessionId: null,
+          category: "remote.desktop",
+          severity: /\b(error|failed|timed out|unexpected|exited|denied|rejected|crash)\b/i.test(line)
+            ? "warning"
+            : "info",
+          message: line,
+        });
+      },
       onStatusChange: status => {
         this.#emit({ event: "desktopControl", status });
       },
@@ -1578,7 +1590,12 @@ export class DesktopRuntime {
   }
 
   async setDesktopControlPolicy(input: Record<string, unknown>): Promise<RemoteDesktopControlStatus> {
-    const patch: { enabled?: boolean; allowInput?: boolean; mcpMode?: RemoteDesktopMcpMode } = {};
+    const patch: {
+      enabled?: boolean;
+      allowInput?: boolean;
+      mcpMode?: RemoteDesktopMcpMode;
+      forwardNotifications?: boolean;
+    } = {};
     if (input.enabled !== undefined) {
       if (typeof input.enabled !== "boolean") throw new Error("Invalid desktopControl.enabled");
       patch.enabled = input.enabled;
@@ -1592,6 +1609,12 @@ export class DesktopRuntime {
         throw new Error("Invalid desktopControl.mcpMode");
       }
       patch.mcpMode = input.mcpMode;
+    }
+    if (input.forwardNotifications !== undefined) {
+      if (typeof input.forwardNotifications !== "boolean") {
+        throw new Error("Invalid desktopControl.forwardNotifications");
+      }
+      patch.forwardNotifications = input.forwardNotifications;
     }
     return await this.#remoteDesktop.setPolicy(patch);
   }
@@ -3404,8 +3427,9 @@ export class DesktopRuntime {
   ): void {
     const connectedBrowser = rt.connectedBrowserKind?.();
     const pairedBrowser = rt.pairedBrowserKind?.();
+    const updateInfo = rt.extensionUpdateInfo?.();
     const detected = this.#geminiWebBrowsers;
-    const preferredBrowser = connectedBrowser ?? pairedBrowser ?? detected?.preferredBrowser;
+    const preferredBrowser = connectedBrowser ?? updateInfo?.browserKind ?? pairedBrowser ?? detected?.preferredBrowser;
     this.#emit({
       event: "geminiWeb",
       status: {
@@ -3413,6 +3437,11 @@ export class DesktopRuntime {
         ...(connectedBrowser ? { connectedBrowser } : {}),
         ...(preferredBrowser ? { preferredBrowser } : {}),
         ...(detected ? { browsers: detected.browsers } : {}),
+        ...(updateInfo ? {
+          extensionOutdated: updateInfo.outdated,
+          expectedExtensionVersion: updateInfo.expectedVersion,
+          ...(updateInfo.installedVersion ? { installedExtensionVersion: updateInfo.installedVersion } : {}),
+        } : {}),
       },
     });
     if (!detected && !this.#geminiWebBrowsersPending) {
@@ -3454,8 +3483,42 @@ export class DesktopRuntime {
     }
     const cleaned = typeof rawBrowser === "string" ? rawBrowser.trim().toLowerCase() : "";
     const requested = isGeminiWebBrowserKind(cleaned) ? cleaned : undefined;
-    const target = requested ?? runtime.connectedBrowserKind?.() ?? runtime.pairedBrowserKind?.() ?? detected.preferredBrowser;
+    const updateInfo = runtime.extensionUpdateInfo?.();
+    const target = requested ?? runtime.connectedBrowserKind?.() ?? updateInfo?.browserKind ?? runtime.pairedBrowserKind?.() ?? detected.preferredBrowser;
+    if (updateInfo?.outdated && runtime.updateExtension) {
+      const updated = await runtime.updateExtension(target);
+      return geminiWebBrowserDescriptor(updated ?? target);
+    }
     const launched = await runtime.openExtensionSetup(target);
+    return geminiWebBrowserDescriptor(launched ?? target);
+  }
+
+  async updateGeminiWebExtension(rawBrowser?: string): Promise<GeminiWebBrowserDescriptor> {
+    if (this.#qa) throw new Error("QA Host 不打开正式 Agent 会话");
+    await this.#requireAgentEnabled("geminiWeb");
+    const lease = this.#agentEnablement.lease("geminiWeb");
+    const settings = this.#desired;
+    const generation = this.#lifecycleGeneration;
+    const runtime = this.#geminiWebRuntime;
+    if (!settings || (!runtime?.updateExtension && !runtime?.openExtensionSetup)) {
+      throw new Error("请先启动 Host，再更新 Gemini Web 浏览器扩展");
+    }
+    const detected = await detectInstalledChromiumBrowsers();
+    if (!lease?.isCurrent()) throw new Error("Gemini Web 已停用");
+    if (this.#desired !== settings || this.#lifecycleGeneration !== generation || this.#geminiWebRuntime !== runtime) {
+      throw new Error("Host 已暂停，已取消更新浏览器扩展");
+    }
+    this.#geminiWebBrowsers = detected;
+    const cleaned = typeof rawBrowser === "string" ? rawBrowser.trim().toLowerCase() : "";
+    const requested = isGeminiWebBrowserKind(cleaned) ? cleaned : undefined;
+    const updateInfo = runtime.extensionUpdateInfo?.();
+    const target = requested ?? runtime.connectedBrowserKind?.() ?? updateInfo?.browserKind ?? runtime.pairedBrowserKind?.() ?? detected.preferredBrowser;
+    const launched = runtime.updateExtension
+      ? await runtime.updateExtension(target)
+      : await runtime.openExtensionSetup!(target, { update: true });
+    if (this.#agentEnablement.allows("geminiWeb")) {
+      this.#emitDesktopGeminiWebStatus(runtime, runtime.status());
+    }
     return geminiWebBrowserDescriptor(launched ?? target);
   }
 

@@ -3531,6 +3531,24 @@ void HostController::openGeminiWebExtensionSetup(const QString &browserKind) {
         setMessage(QString("已复制 %1 并打开 %2：在地址栏粘贴回车后，%3").arg(finalUrl, finalLabel, devModeHint));
     });
 }
+void HostController::updateGeminiWebExtension(const QString &browserKind) {
+    if (!m_bridgeReady || !m_desiredRunning || !agentEnabled("geminiWeb")) return;
+    const QString requested = browserKind.trimmed().toLower();
+    const QString connected = m_geminiWeb.value("connectedBrowser").toString().trimmed().toLower();
+    const QString preferred = m_geminiWeb.value("preferredBrowser").toString().trimmed().toLower();
+    const QString explicitTarget = !requested.isEmpty() ? requested
+        : !connected.isEmpty() ? connected
+        : preferred;
+    QJsonObject params;
+    if (!explicitTarget.isEmpty()) params.insert("browser", explicitTarget);
+    command("geminiWeb.updateExtension", params, [this](const QJsonValue &res) {
+        const auto obj = res.toObject();
+        const QString finalUrl = obj.value("extensionsUrl").toString("chrome://extensions");
+        const QString finalLabel = obj.value("label").toString("浏览器");
+        if (auto *clipboard = QApplication::clipboard()) clipboard->setText(finalUrl);
+        setMessage(QString("已触发 %1 扩展更新（若未自动刷新，请粘贴 %2 点击扩展右下角刷新 ⟳）").arg(finalLabel, finalUrl));
+    });
+}
 void HostController::openAgent(const QString &kind) {
     if (kind == "pi" || kind == "claude") { openAgentTui(kind); return; }
     if (kind == "kimiCode" || kind == "kimiCodeDesktop" || kind == "opencode" || kind == "hermes" || kind == "openclaw" || kind == "agy" || kind == "geminiWeb") {
@@ -3810,6 +3828,13 @@ void HostController::setRemoteDesktopAllowInput(bool allowInput) {
     command("desktopControl.setPolicy", {{"allowInput", allowInput}}, [this, allowInput](const QJsonValue &result) {
         if (result.isObject()) applyDesktopControlStatus(result.toObject());
         setMessage(allowInput ? "已允许远程键鼠与剪贴板操控" : "已切换为仅查看屏幕模式");
+    });
+}
+void HostController::setDesktopNotificationsEnabled(bool enabled) {
+    if (!m_bridgeReady) return;
+    command("desktopControl.setPolicy", {{"forwardNotifications", enabled}}, [this, enabled](const QJsonValue &result) {
+        if (result.isObject()) applyDesktopControlStatus(result.toObject());
+        setMessage(enabled ? "已开启电脑通知捕获并推送到手机" : "已关闭电脑通知推送");
     });
 }
 void HostController::setMcpDesktopMode(const QString &mode) {

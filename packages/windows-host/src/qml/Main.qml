@@ -384,7 +384,8 @@ ApplicationWindow {
     }
     function openOverviewAgent(kind) {
         if (kind === "geminiWeb") {
-            if (window.geminiWebState() === "waitingExtension") window.openGeminiWebSetupDialog()
+            if (window.geminiWebExtensionOutdated()) host.updateGeminiWebExtension()
+            else if (window.geminiWebState() === "waitingExtension") window.openGeminiWebSetupDialog()
             else host.openAgent("geminiWeb")
         } else if (kind === "opencode" || kind === "agy") {
             if (!window.canEditAgent || !window.agentEnabled(kind)) return
@@ -416,10 +417,24 @@ ApplicationWindow {
         var st = window.geminiWebState()
         return st === "attached" || st === "noGeminiTab" || st === "blocked"
     }
-    function geminiWebLabel() { return ({attached:"已连接", noGeminiTab:"桥已就绪", waitingExtension:"待连接扩展", blocked:"需网页登录/验证", error:"接入失败"})[window.geminiWebState()] || (!host.bridgeReady ? "未知" : window.hostOnline ? "正在检测" : "未连接") }
-    function geminiWebColor() { return ({attached:Theme.success, noGeminiTab:Theme.success, waitingExtension:Theme.warning, blocked:Theme.warning, error:Theme.danger})[window.geminiWebState()] || Theme.inkMuted }
+    function geminiWebExtensionOutdated() {
+        return !!(host.geminiWeb && host.geminiWeb.extensionOutdated === true)
+    }
+    function geminiWebLabel() {
+        var st = window.geminiWebState()
+        if (window.geminiWebExtensionOutdated() && (st === "attached" || st === "noGeminiTab" || st === "waitingExtension")) return "扩展可更新"
+        return ({attached:"已连接", noGeminiTab:"桥已就绪", waitingExtension:"待连接扩展", blocked:"需网页登录/验证", error:"接入失败"})[st] || (!host.bridgeReady ? "未知" : window.hostOnline ? "正在检测" : "未连接")
+    }
+    function geminiWebColor() {
+        var st = window.geminiWebState()
+        if (window.geminiWebExtensionOutdated() && (st === "attached" || st === "noGeminiTab" || st === "waitingExtension")) return Theme.warning
+        return ({attached:Theme.success, noGeminiTab:Theme.success, waitingExtension:Theme.warning, blocked:Theme.warning, error:Theme.danger})[st] || Theme.inkMuted
+    }
     function geminiWebReason() { return (host.geminiWeb && host.geminiWeb.reason) ? host.geminiWeb.reason : "" }
-    function geminiWebActionText() { return window.geminiWebState() === "waitingExtension" ? "连接浏览器" : window.geminiWebState() === "noGeminiTab" ? "打开 Gemini" : "打开网页" }
+    function geminiWebActionText() {
+        if (window.geminiWebExtensionOutdated()) return "更新扩展"
+        return window.geminiWebState() === "waitingExtension" ? "连接浏览器" : window.geminiWebState() === "noGeminiTab" ? "打开 Gemini" : "打开网页"
+    }
     function geminiWebBrowserOptions() {
         var list = (host.geminiWeb && host.geminiWeb.browsers && host.geminiWeb.browsers.length > 0) ? host.geminiWeb.browsers : null
         if (list) return list
@@ -4677,10 +4692,19 @@ ApplicationWindow {
                                                 visible: window.detailKind === "geminiWeb" && host.desiredRunning && !!(host.geminiWeb && host.geminiWeb.extensionPath)
                                                 Layout.fillWidth: true; spacing: 8
                                                 ActionButton {
+                                                    objectName: "geminiWebUpdateExtensionButton"
+                                                    visible: window.geminiWebExtensionOutdated()
+                                                    text: "更新扩展"
+                                                    symbol: "refresh"
+                                                    primary: true
+                                                    enabled: host.bridgeReady && host.desiredRunning && !!(host.geminiWeb && host.geminiWeb.extensionPath)
+                                                    onClicked: host.updateGeminiWebExtension(window.effectiveGeminiWebBrowserKind())
+                                                }
+                                                ActionButton {
                                                     objectName: "geminiWebOpenWizardButton"
                                                     visible: !window.geminiWebExtensionOnline()
                                                     text: "连接向导"
-                                                    primary: true
+                                                    primary: !window.geminiWebExtensionOutdated()
                                                     enabled: host.bridgeReady && host.desiredRunning && !!(host.geminiWeb && host.geminiWeb.extensionPath)
                                                     onClicked: window.openGeminiWebSetupDialog()
                                                 }
@@ -5325,6 +5349,22 @@ ApplicationWindow {
                                 checked: host.remoteDesktopAllowInput
                                 text: "允许手机远程键鼠与剪贴板操控"
                                 onToggled: host.setRemoteDesktopAllowInput(checked)
+                            }
+                            SoftSwitch {
+                                objectName: "desktopNotificationsSwitch"
+                                enabled: host.bridgeReady
+                                marksProviderDirty: false
+                                checked: host.desktopNotificationsEnabled
+                                text: "捕获电脑通知并推送到手机"
+                                onToggled: host.setDesktopNotificationsEnabled(checked)
+                            }
+                            Hint {
+                                text: Qt.platform.os === "osx" && host.desktopNotificationsEnabled && !host.macAccessibilityGranted
+                                    ? "需要在下方「macOS 系统权限」中授予「辅助功能」权限，方可捕获系统通知横幅。"
+                                    : "开启后，实时捕获本机系统通知横幅并通过端到端加密推送至已连接手机。"
+                                color: Qt.platform.os === "osx" && host.desktopNotificationsEnabled && !host.macAccessibilityGranted
+                                    ? Theme.warning
+                                    : Theme.inkMuted
                             }
                             RowLayout {
                                 spacing: 8

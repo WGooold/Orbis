@@ -495,8 +495,16 @@ final class HostConnection: ObservableObject {
     func dismissFeedbackToast() { toastTimeout?.cancel(); toastTimeout = nil; feedback.dismissToast() }
     func setFeedbackForeground(_ active: Bool, appForeground: Bool? = nil) {
         feedback.setForeground(active)
-        transport.setForegroundActive(appForeground ?? active)
+        if let appForeground {
+            transport.setForegroundActive(appForeground)
+        }
         if !active { transfers.browserPreview.close(); toastTimeout?.cancel(); toastTimeout = nil }
+    }
+    func setTransportForeground(_ active: Bool) {
+        transport.setForegroundActive(active)
+    }
+    func wakeTransportOnForeground(probeExistingSocket: Bool) {
+        transport.wakeOnForeground(probeExistingSocket: probeExistingSocket)
     }
     func clearFeedbackScope(preservingConnectionConditions: Bool = false) {
         toastTimeout?.cancel(); toastTimeout = nil
@@ -1089,6 +1097,12 @@ final class HostConnection: ObservableObject {
     @Published private(set) var supportsRemoteDesktop = false {
         didSet { if oldValue != supportsRemoteDesktop { homeViewRevision &+= 1 } }
     }
+    @Published private(set) var supportsDesktopStage = false {
+        didSet { if oldValue != supportsDesktopStage { homeViewRevision &+= 1 } }
+    }
+    @Published private(set) var supportsDesktopNotifications = false {
+        didSet { if oldValue != supportsDesktopNotifications { homeViewRevision &+= 1 } }
+    }
     @Published private(set) var desktopCapabilitiesConfirmed = false {
         didSet { if oldValue != desktopCapabilitiesConfirmed { homeViewRevision &+= 1 } }
     }
@@ -1120,7 +1134,7 @@ final class HostConnection: ObservableObject {
 
     private func renegotiateDeviceFeaturesIfNeeded() {
         let features = lastRequestedAgentFeatures.isEmpty
-            ? [hostRemoteDesktopFeature, hostSessionP2PFeature]
+            ? [hostRemoteDesktopFeature, hostDesktopStageFeature, hostDesktopNotificationsFeature, hostSessionP2PFeature]
             : lastRequestedAgentFeatures
         let payload: [String: Any] = [
             "type": "device.features",
@@ -1180,8 +1194,12 @@ final class HostConnection: ObservableObject {
     private func resetHostResources() {
         supportsHostResources = false
         supportsRemoteDesktop = false
+        supportsDesktopStage = false
+        supportsDesktopNotifications = false
         desktopCapabilitiesConfirmed = false
         pendingDeviceFeatures = nil
+        remoteDesktop.setSupportsDesktopStage(false)
+        remoteDesktop.setSupportsDesktopNotifications(false)
         remoteDesktop.handleDisconnect()
         resourceSnapshot = nil
         resourcesLoading = false
@@ -2565,7 +2583,14 @@ final class HostConnection: ObservableObject {
     }
 
     func resumeForeground() {
-        guard connection == .secured else { reconnectSelectedHost(); return }
+        transport.setForegroundActive(true)
+        transport.wakeOnForeground(probeExistingSocket: true)
+        guard connection == .secured else {
+            if connection == .offline || connection == .error {
+                reconnectSelectedHost()
+            }
+            return
+        }
         hostState.reconcile()
         for runtime in runtimes { agentState.subscribe(runtime: runtime) }
         if let selectedRuntime {
@@ -4975,13 +5000,20 @@ final class HostConnection: ObservableObject {
                features.contains(runtimeViewCloseFeature) && !admittedViewClose ||
                features.contains(hostResourcesFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostResourcesFeature) ||
                features.contains(hostRemoteDesktopFeature) && !readyAdmitsRemoteDesktop(message) ||
+               features.contains(hostDesktopStageFeature) && !readyAdmitsDesktopStage(message) ||
+               features.contains(hostDesktopNotificationsFeature) && !readyAdmitsDesktopNotifications(message) ||
                features.contains(hostSessionP2PFeature) && !readyAdmitsSessionP2P(message) ||
                features.contains(hostSharedWorkspaceFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostSharedWorkspaceFeature) ||
                features.contains(hostBotFeature) && !readyAdmitsHostBot(message) ||
                features.contains(hostBotDispatchPoolFeature) && !readyAdmitsHostBotDispatchPool(message) ||
                features.contains(hostBotConnectorsFeature) && !readyAdmitsHostBotConnectors(message) ||
                features.contains(hostBotSchedulesFeature) && !readyAdmitsHostBotSchedules(message))
-            let requested = deviceAgentFeatures(message)
+            var requested = deviceAgentFeatures(message)
+            if features.contains("device.features"),
+               features.contains(hostDesktopStageFeature),
+               !requested.contains(hostDesktopStageFeature) {
+                requested.append(hostDesktopStageFeature)
+            }
             if !requested.isEmpty {
                 lastRequestedAgentFeatures = requested
             }
@@ -5064,6 +5096,8 @@ final class HostConnection: ObservableObject {
             supportsHostResources = readyAdmitsHostResources(message)
             let hostOffersDesktop = (message["hostFeatures"] as? [String])?.contains(hostRemoteDesktopFeature) == true
             let remoteDesktopAdmitted = readyAdmitsRemoteDesktop(message)
+            let desktopStageAdmitted = remoteDesktopAdmitted && readyAdmitsDesktopStage(message)
+            let desktopNotificationsAdmitted = remoteDesktopAdmitted && readyAdmitsDesktopNotifications(message)
             if !remoteDesktopAdmitted {
                 remoteDesktop.handleDisconnect()
             }
@@ -5074,6 +5108,10 @@ final class HostConnection: ObservableObject {
                 recordConfirmedRemoteDesktop(false, for: selectedHostId)
             }
             supportsRemoteDesktop = remoteDesktopAdmitted
+            supportsDesktopStage = desktopStageAdmitted
+            supportsDesktopNotifications = desktopNotificationsAdmitted
+            remoteDesktop.setSupportsDesktopStage(desktopStageAdmitted)
+            remoteDesktop.setSupportsDesktopNotifications(desktopNotificationsAdmitted)
             if remoteDesktopAdmitted && connection == .secured {
                 remoteDesktop.handleConnectionNegotiated()
             }
@@ -5589,6 +5627,45 @@ final class HostConnection: ObservableObject {
         case "host.desktop.clipboard.result":
             guard channel != nil, supportsRemoteDesktop else { return }
             remoteDesktop.consumeClipboardResult(message)
+        case "host.desktop.notification":
+            guard channel != nil,
+                  supportsRemoteDesktop,
+                  supportsDesktopNotifications,
+                  let event = parseHostDesktopNotificationMessage(message) else {
+                return
+            }
+            remoteDesktop.consumeDesktopNotification(event)
+            #if canImport(UIKit) && canImport(UserNotifications)
+            if preferences != nil,
+               let hostId = selectedHostId {
+                let pairing = pairings.first(where: { $0.hostId == hostId })
+                let pairingKey = pairing.map { PushNotificationIdentity.pairingKey($0) } ?? ""
+                ReplyCompletionNotifications.shared.postDesktopNotification(
+                    hostId: hostId,
+                    hostName: pairing?.hostName,
+                    pairingKey: pairingKey,
+                    event: event
+                )
+            }
+            #endif
+        case "host.desktop.stage.launcher.state":
+            guard channel != nil, supportsRemoteDesktop, supportsDesktopStage else { return }
+            remoteDesktop.consumeStageLauncherState(message)
+        case "host.desktop.stage.window.action.result":
+            guard channel != nil, supportsRemoteDesktop, supportsDesktopStage else { return }
+            remoteDesktop.consumeStageWindowActionResult(message)
+        case "host.desktop.stage.text.commit.result":
+            guard channel != nil, supportsRemoteDesktop, supportsDesktopStage else { return }
+            remoteDesktop.consumeStageTextCommitResult(message)
+        case "host.desktop.stage.menu.state":
+            guard channel != nil, supportsRemoteDesktop, supportsDesktopStage else { return }
+            remoteDesktop.consumeStageMenuState(message)
+        case "host.desktop.stage.menu.invoke.result":
+            guard channel != nil, supportsRemoteDesktop, supportsDesktopStage else { return }
+            remoteDesktop.consumeStageMenuInvokeResult(message)
+        case "host.desktop.stage.event":
+            guard channel != nil, supportsRemoteDesktop, supportsDesktopStage else { return }
+            remoteDesktop.consumeStageEvent(message)
         case "host.shared_workspace.roots.result":
             guard channel != nil else { return }
             let requestId = message["requestId"] as? String ?? ""
@@ -5847,6 +5924,10 @@ final class HostConnection: ObservableObject {
                 "agent.state.snapshot", "agent.state.range.page", "provider.subscription.result", "provider.result", "provider.changed", "diagnostics.page",
                 "host.resources.snapshot", "host.resources.result",
                 "host.desktop.state", "host.desktop.ended", "host.desktop.cursor", "host.desktop.clipboard.result",
+                "host.desktop.notification",
+                "host.desktop.stage.launcher.state", "host.desktop.stage.window.action.result",
+                "host.desktop.stage.text.commit.result", "host.desktop.stage.menu.state",
+                "host.desktop.stage.menu.invoke.result", "host.desktop.stage.event",
                 "host.shared_workspace.roots.result", "host.shared_workspace.list.result", "host.shared_workspace.read_file.result",
                 "host.shared_workspace.write_file.result", "host.shared_workspace.rename.result",
                 "host.shared_workspace.locate.result", "host.shared_workspace.dependencies.result",

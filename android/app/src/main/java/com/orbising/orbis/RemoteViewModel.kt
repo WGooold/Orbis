@@ -814,15 +814,15 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
 
     fun clearError() = active()?.clearError()
     fun setTransferFeedbackScope(downloads: Boolean, uploadIds: Set<String> = emptySet()) = active()?.setTransferFeedbackScope(downloads, uploadIds)
-    fun setFeedbackVisible(visible: Boolean) {
+    fun setFeedbackVisible(visible: Boolean, backgroundGraceMs: Long = 0L) {
         feedbackForeground = visible
         val allConnections = synchronized(lock) { connections.values.toList() }
         val currentActive = active()
         for (conn in allConnections) {
             if (conn === currentActive) {
-                conn.setFeedbackVisible(visible, appForeground = visible)
+                conn.setFeedbackVisible(visible, appForeground = visible, backgroundGraceMs = backgroundGraceMs)
             } else {
-                conn.setAppForeground(visible)
+                conn.setAppForeground(visible, backgroundGraceMs = backgroundGraceMs)
             }
         }
         if (!visible) currentActive?.browserPreview?.close()

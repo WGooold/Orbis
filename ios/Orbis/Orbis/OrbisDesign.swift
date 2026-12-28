@@ -2488,6 +2488,7 @@ struct OrbisStatusWithInfo: View {
 struct OrbisNotice: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var visualStyle
+    @Environment(\.orbisCloudStyle) private var cloudStyle
     let text: String
     var error = false
     var trailing: AnyView? = nil
@@ -2500,6 +2501,16 @@ struct OrbisNotice: View {
             if let trailing { trailing.fixedSize(horizontal: true, vertical: false) }
         }.font(.orbisBody()).frame(minHeight: 16)
             .orbisFrostedFloater(radius: OrbisRadius.control, padding: trailing == nil ? 16 : 12)
+            .overlay(alignment: .bottomTrailing) {
+                if cloudStyle.showsCorners {
+                    OrbisCardEngraving(kind: error ? .waiting : .idle)
+                        .frame(maxWidth: 144, maxHeight: 62)
+                        .opacity(0.55)
+                        .clipShape(RoundedRectangle(cornerRadius: OrbisRadius.control, style: .continuous))
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
     }
 }
 

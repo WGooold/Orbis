@@ -4,11 +4,18 @@ import { dirname, posix, win32 } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import {
+  HostDesktopStageEventKindSchema,
   RemoteDesktopCursorStateSchema,
   RemoteDesktopDisplaySchema,
   RemoteDesktopPermissionsSchema,
+  RemoteDesktopStageNormRectSchema,
+  RemoteDesktopStageRectSchema,
+  StageLauncherAppSchema,
+  StageLauncherWindowSchema,
+  StageMenuItemSchema,
   decodeRemoteDesktopAudioPacket,
   decodeRemoteDesktopMediaFrame,
+  type HostDesktopStageEventKind,
   type RemoteDesktopAudioPacket,
   type RemoteDesktopClipboardPasteMode,
   type RemoteDesktopCodec,
@@ -17,6 +24,15 @@ import {
   type RemoteDesktopInputEvent,
   type RemoteDesktopMediaFrame,
   type RemoteDesktopPermissions,
+  type RemoteDesktopStageBackend,
+  type RemoteDesktopStageMode,
+  type RemoteDesktopStageNormRect,
+  type RemoteDesktopStageRect,
+  type RemoteDesktopStageViewport,
+  type StageLauncherApp,
+  type StageLauncherWindow,
+  type StageMenuItem,
+  type StageWindowActionKind,
 } from "@orbis/protocol";
 
 export const DESKTOP_HELPER_MAGIC = Uint8Array.from([0x4f, 0x52, 0x48]); // "ORH"
@@ -40,7 +56,15 @@ export type DesktopHelperCommandName =
   | "clipboard"
   | "windows"
   | "inspect"
-  | "annotate";
+  | "annotate"
+  | "stage.configure"
+  | "stage.launcher.list"
+  | "stage.window.action"
+  | "stage.text.commit"
+  | "stage.menu.list"
+  | "stage.menu.invoke"
+  | "mic.configure"
+  | "notifications.configure";
 
 export interface DesktopHelperWindowBounds {
   x: number;
@@ -80,6 +104,39 @@ export interface DesktopHelperProbeResult {
   lastPhysicalInputAgeMs?: number;
   frontmostWindow?: DesktopHelperWindowInfo;
   capabilities?: string[];
+  virtualMicDeviceName?: string;
+}
+
+export interface DesktopHelperMicConfigureParams {
+  enabled: boolean;
+}
+
+export interface DesktopHelperMicConfigureResult {
+  ok: boolean;
+  active: boolean;
+  deviceName?: string;
+  error?: string;
+}
+
+export interface DesktopHelperNotificationsConfigureParams {
+  enabled: boolean;
+}
+
+export interface DesktopHelperNotificationsConfigureResult {
+  ok: boolean;
+  active: boolean;
+  error?: string;
+}
+
+export interface DesktopHelperNotificationEvent {
+  notificationId: string;
+  appName?: string;
+  bundleId?: string;
+  appId?: string;
+  title: string;
+  subtitle?: string;
+  body?: string;
+  createdAt: number;
 }
 
 export interface DesktopHelperScreenshotRegion {
@@ -321,10 +378,162 @@ export interface DesktopHelperClipboardResult {
   pasted?: boolean;
 }
 
+export type DesktopHelperStageEventKind = HostDesktopStageEventKind | "recalled_to_desktop";
+
+export interface DesktopHelperStageEvent {
+  eventKind: DesktopHelperStageEventKind;
+  windowId?: string;
+  pid?: number;
+  appName?: string;
+  bundleId?: string;
+  activeDocumentPath?: string | null;
+  secondaryWindowId?: string | null;
+  secondaryPid?: number;
+  secondaryAppName?: string;
+  splitRatio?: number;
+  shownArea?: RemoteDesktopStageRect;
+  originalFrame?: RemoteDesktopStageRect;
+  wasMinimized?: boolean;
+  wasFullScreen?: boolean;
+  focused?: boolean;
+  caretNormRect?: RemoteDesktopStageNormRect;
+  privacyCoverActive?: boolean;
+  restoredWindowIds?: string[];
+}
+
+export interface DesktopHelperStageConfigureParams {
+  stageMode: RemoteDesktopStageMode;
+  viewportPoints?: RemoteDesktopStageViewport;
+  targetWindowId?: string | null;
+  targetPid?: number;
+  displayId?: string;
+  privacyCover?: boolean;
+  targetFps?: number;
+}
+
+export interface DesktopHelperStageConfigureResult {
+  ok: boolean;
+  mode: RemoteDesktopStageMode;
+  backend: RemoteDesktopStageBackend;
+  displayId?: string;
+  activeWindowId: string | null;
+  activePid?: number;
+  activeAppName?: string;
+  activeBundleId?: string;
+  activeDocumentPath?: string | null;
+  secondaryWindowId?: string | null;
+  secondaryPid?: number;
+  secondaryAppName?: string;
+  splitRatio?: number;
+  dpiScalePercent?: number;
+  refreshRate?: number;
+  nativeTouch?: boolean;
+  shownArea?: RemoteDesktopStageRect;
+  privacyCoverActive?: boolean;
+  originalFrame?: RemoteDesktopStageRect;
+  wasMinimized?: boolean;
+  wasFullScreen?: boolean;
+  restoredWindowIds?: string[];
+  error?: string;
+}
+
+export interface DesktopHelperStageLauncherListParams {
+  query?: string;
+  includeThumbnails?: boolean;
+  includeApps?: boolean;
+  knownIconAppIds?: string[];
+}
+
+export interface DesktopHelperStageLauncherListResult {
+  windows: StageLauncherWindow[];
+  apps: StageLauncherApp[];
+  error?: string;
+}
+
+export type DesktopHelperStageWindowActionKind = StageWindowActionKind | "restore";
+
+export interface DesktopHelperStageWindowActionParams {
+  action: DesktopHelperStageWindowActionKind;
+  windowId?: string;
+  pid?: number;
+  bundleId?: string;
+  appId?: string;
+  appName?: string;
+  splitRatio?: number;
+  viewportPoints?: RemoteDesktopStageViewport;
+  originalFrame?: RemoteDesktopStageRect;
+  wasMinimized?: boolean;
+  wasFullScreen?: boolean;
+}
+
+export interface DesktopHelperStageWindowActionResult {
+  ok: boolean;
+  action: DesktopHelperStageWindowActionKind;
+  windowId?: string;
+  pid?: number;
+  appName?: string;
+  bundleId?: string;
+  activeDocumentPath?: string | null;
+  backend?: RemoteDesktopStageBackend;
+  secondaryWindowId?: string | null;
+  secondaryPid?: number;
+  secondaryAppName?: string;
+  splitRatio?: number;
+  dpiScalePercent?: number;
+  refreshRate?: number;
+  nativeTouch?: boolean;
+  displayId?: string;
+  shownArea?: RemoteDesktopStageRect;
+  originalFrame?: RemoteDesktopStageRect;
+  wasMinimized?: boolean;
+  wasFullScreen?: boolean;
+  restoredWindowIds?: string[];
+  error?: string;
+}
+
+export interface DesktopHelperStageTextCommitParams {
+  text: string;
+  backspacesBefore?: number;
+}
+
+export interface DesktopHelperStageTextCommitResult {
+  ok: boolean;
+  insertedUtf16?: number;
+  backspaces?: number;
+  error?: string;
+}
+
+export interface DesktopHelperStageMenuListParams {
+  pid?: number;
+  parentPath?: number[];
+  query?: string;
+}
+
+export interface DesktopHelperStageMenuListResult {
+  pid?: number;
+  appName?: string;
+  parentPath?: number[];
+  items: StageMenuItem[];
+  error?: string;
+}
+
+export interface DesktopHelperStageMenuInvokeParams {
+  pid?: number;
+  menuPath: number[];
+}
+
+export interface DesktopHelperStageMenuInvokeResult {
+  ok: boolean;
+  triggeredTitle?: string;
+  error?: string;
+}
+
 export interface DesktopHelperCallbacks {
   onFrame?: (rawOrbdFrame: Uint8Array, decoded: RemoteDesktopMediaFrame) => void;
   onAudio?: (rawOrbaPacket: Uint8Array, decoded: RemoteDesktopAudioPacket) => void;
   onCursor?: (cursor: RemoteDesktopCursorState) => void;
+  onStageEvent?: (event: DesktopHelperStageEvent) => void;
+  onDesktopNotification?: (event: DesktopHelperNotificationEvent) => void;
   onUnexpectedExit?: (reason: string) => void;
 }
 
@@ -342,6 +551,17 @@ export interface DesktopHelperDriver {
   windows?(params: DesktopHelperWindowsParams): Promise<DesktopHelperWindowsResult>;
   inspect?(params: DesktopHelperInspectParams): Promise<DesktopHelperInspectResult>;
   annotate?(params: DesktopHelperAnnotateParams): Promise<DesktopHelperAnnotateResult>;
+  stageConfigure?(params: DesktopHelperStageConfigureParams): Promise<DesktopHelperStageConfigureResult>;
+  stageLauncherList?(params?: DesktopHelperStageLauncherListParams): Promise<DesktopHelperStageLauncherListResult>;
+  stageWindowAction?(params: DesktopHelperStageWindowActionParams): Promise<DesktopHelperStageWindowActionResult>;
+  stageTextCommit?(params: DesktopHelperStageTextCommitParams): Promise<DesktopHelperStageTextCommitResult>;
+  stageMenuList?(params?: DesktopHelperStageMenuListParams): Promise<DesktopHelperStageMenuListResult>;
+  stageMenuInvoke?(params: DesktopHelperStageMenuInvokeParams): Promise<DesktopHelperStageMenuInvokeResult>;
+  configureMic?(params: DesktopHelperMicConfigureParams): Promise<DesktopHelperMicConfigureResult>;
+  sendMicAudioFast?(rawOrbaPacket: Uint8Array): boolean;
+  configureNotifications?(
+    params: DesktopHelperNotificationsConfigureParams,
+  ): Promise<DesktopHelperNotificationsConfigureResult>;
   setCallbacks(callbacks: DesktopHelperCallbacks): void;
   stop(): Promise<void>;
 }
@@ -396,55 +616,105 @@ export interface ParsedDesktopHelperPacket {
  * Streaming parser for 8-byte `"ORH"` length-prefixed packets from `orbis-desktop-helper` stdout.
  */
 export class DesktopHelperPacketParser {
-  #buffer: Buffer = Buffer.alloc(0);
+  #chunks: Buffer[] = [];
+  #bufferedBytes = 0;
+
+  #peekHeader(outHeader: Buffer): void {
+    let copied = 0;
+    for (const chunk of this.#chunks) {
+      const take = Math.min(DESKTOP_HELPER_HEADER_BYTES - copied, chunk.length);
+      chunk.copy(outHeader, copied, 0, take);
+      copied += take;
+      if (copied >= DESKTOP_HELPER_HEADER_BYTES) break;
+    }
+  }
+
+  #validateHeader(buf: Buffer, offset: number): { kind: DesktopHelperPacketKind; payloadLength: number } {
+    if (
+      buf[offset] !== DESKTOP_HELPER_MAGIC[0] ||
+      buf[offset + 1] !== DESKTOP_HELPER_MAGIC[1] ||
+      buf[offset + 2] !== DESKTOP_HELPER_MAGIC[2]
+    ) {
+      this.reset();
+      throw new Error("Invalid ORH packet magic from orbis-desktop-helper");
+    }
+    const kind = buf[offset + 3];
+    if (
+      kind !== DESKTOP_HELPER_PACKET_JSON &&
+      kind !== DESKTOP_HELPER_PACKET_FRAME &&
+      kind !== DESKTOP_HELPER_PACKET_AUDIO
+    ) {
+      this.reset();
+      throw new Error(`Invalid ORH packet kind from orbis-desktop-helper: ${String(kind)}`);
+    }
+    const payloadLength = buf.readUInt32BE(offset + 4);
+    if (payloadLength > DESKTOP_HELPER_MAX_PACKET_BYTES) {
+      this.reset();
+      throw new Error(`Oversized ORH packet from orbis-desktop-helper: ${payloadLength} bytes`);
+    }
+    return { kind, payloadLength };
+  }
 
   push(chunk: Uint8Array): ParsedDesktopHelperPacket[] {
     if (chunk.byteLength === 0) return [];
     const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-    this.#buffer = this.#buffer.length === 0 ? incoming : Buffer.concat([this.#buffer, incoming]);
+    this.#chunks.push(incoming);
+    this.#bufferedBytes += incoming.length;
 
+    if (this.#bufferedBytes < DESKTOP_HELPER_HEADER_BYTES) {
+      return [];
+    }
+
+    // Fast wait: when a large multi-chunk video frame is still streaming in over the 64 KiB pipe,
+    // validate its 8-byte header once without O(N^2) Buffer.concat reallocations on every read chunk.
+    if (this.#chunks.length > 1) {
+      const first = this.#chunks[0]!;
+      let payloadLength: number;
+      if (first.length >= DESKTOP_HELPER_HEADER_BYTES) {
+        payloadLength = this.#validateHeader(first, 0).payloadLength;
+      } else {
+        const headerScratch = Buffer.allocUnsafe(DESKTOP_HELPER_HEADER_BYTES);
+        this.#peekHeader(headerScratch);
+        payloadLength = this.#validateHeader(headerScratch, 0).payloadLength;
+      }
+      if (this.#bufferedBytes < DESKTOP_HELPER_HEADER_BYTES + payloadLength) {
+        return [];
+      }
+      this.#chunks = [Buffer.concat(this.#chunks, this.#bufferedBytes)];
+    }
+
+    const work = this.#chunks[0]!;
     const packets: ParsedDesktopHelperPacket[] = [];
     let offset = 0;
-    while (this.#buffer.length - offset >= DESKTOP_HELPER_HEADER_BYTES) {
-      if (
-        this.#buffer[offset] !== DESKTOP_HELPER_MAGIC[0] ||
-        this.#buffer[offset + 1] !== DESKTOP_HELPER_MAGIC[1] ||
-        this.#buffer[offset + 2] !== DESKTOP_HELPER_MAGIC[2]
-      ) {
-        throw new Error("Invalid ORH packet magic from orbis-desktop-helper");
-      }
-      const kind = this.#buffer[offset + 3];
-      if (
-        kind !== DESKTOP_HELPER_PACKET_JSON &&
-        kind !== DESKTOP_HELPER_PACKET_FRAME &&
-        kind !== DESKTOP_HELPER_PACKET_AUDIO
-      ) {
-        throw new Error(`Invalid ORH packet kind from orbis-desktop-helper: ${String(kind)}`);
-      }
-      const payloadLength = this.#buffer.readUInt32BE(offset + 4);
-      if (payloadLength > DESKTOP_HELPER_MAX_PACKET_BYTES) {
-        throw new Error(`Oversized ORH packet from orbis-desktop-helper: ${payloadLength} bytes`);
-      }
+    while (work.length - offset >= DESKTOP_HELPER_HEADER_BYTES) {
+      const { kind, payloadLength } = this.#validateHeader(work, offset);
       const totalPacketLength = DESKTOP_HELPER_HEADER_BYTES + payloadLength;
-      if (this.#buffer.length - offset < totalPacketLength) {
+      if (work.length - offset < totalPacketLength) {
         break;
       }
       const payloadStart = offset + DESKTOP_HELPER_HEADER_BYTES;
-      const payload = Buffer.from(this.#buffer.subarray(payloadStart, payloadStart + payloadLength));
+      const payload = Buffer.from(work.subarray(payloadStart, payloadStart + payloadLength));
       packets.push({ kind, payload });
       offset += totalPacketLength;
     }
 
     if (offset > 0) {
-      this.#buffer = offset === this.#buffer.length
-        ? Buffer.alloc(0)
-        : Buffer.from(this.#buffer.subarray(offset));
+      if (offset === work.length) {
+        this.#chunks = [];
+        this.#bufferedBytes = 0;
+      } else {
+        // Copy trailing partial packet so a tiny header remainder never pins a large IDR ArrayBuffer while idle.
+        const remainder = Buffer.from(work.subarray(offset));
+        this.#chunks = [remainder];
+        this.#bufferedBytes = remainder.length;
+      }
     }
     return packets;
   }
 
   reset(): void {
-    this.#buffer = Buffer.alloc(0);
+    this.#chunks = [];
+    this.#bufferedBytes = 0;
   }
 }
 
@@ -643,6 +913,180 @@ function parseHelperInspectNode(raw: unknown): DesktopHelperInspectNode | undefi
   };
 }
 
+function parseStageWindowId(raw: unknown): string | undefined {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed.length > 0 && trimmed.length <= 128 ? trimmed : undefined;
+  }
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return String(Math.round(raw));
+  }
+  return undefined;
+}
+
+function parseStagePid(raw: unknown): number | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return Math.round(raw);
+  }
+  return undefined;
+}
+
+function parseStageRect(raw: unknown): RemoteDesktopStageRect | undefined {
+  if (!isRecord(raw)) return undefined;
+  const parsed = RemoteDesktopStageRectSchema.safeParse(raw);
+  if (parsed.success) return parsed.data;
+  const bounds = parseHelperBounds(raw);
+  if (!bounds) return undefined;
+  const fallback = RemoteDesktopStageRectSchema.safeParse(bounds);
+  return fallback.success ? fallback.data : undefined;
+}
+
+function parseStageNormRect(raw: unknown): RemoteDesktopStageNormRect | undefined {
+  if (!isRecord(raw)) return undefined;
+  const parsed = RemoteDesktopStageNormRectSchema.safeParse(raw);
+  return parsed.success ? parsed.data : undefined;
+}
+
+function parseStageRestoredWindowIds(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const ids = raw
+    .map(parseStageWindowId)
+    .filter((id): id is string => id !== undefined)
+    .slice(0, 64);
+  return ids.length > 0 ? ids : undefined;
+}
+
+function parseStageDocumentPath(raw: unknown): string | null | undefined {
+  if (raw === null) return null;
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, 4096) : null;
+}
+
+function parseStageEvent(raw: Record<string, unknown>): DesktopHelperStageEvent | undefined {
+  let eventKind: DesktopHelperStageEventKind;
+  if (raw.eventKind === "recalled_to_desktop") {
+    eventKind = "recalled_to_desktop";
+  } else {
+    const kindParsed = HostDesktopStageEventKindSchema.safeParse(raw.eventKind);
+    if (!kindParsed.success) return undefined;
+    eventKind = kindParsed.data;
+  }
+  const windowId = parseStageWindowId(raw.windowId);
+  const pid = parseStagePid(raw.pid);
+  const appName = typeof raw.appName === "string" ? raw.appName.slice(0, 256) : undefined;
+  const bundleId = typeof raw.bundleId === "string" && raw.bundleId.length > 0 ? raw.bundleId.slice(0, 256) : undefined;
+  const activeDocumentPath = parseStageDocumentPath(raw.activeDocumentPath);
+  const secondaryWindowId =
+    raw.secondaryWindowId === null
+      ? null
+      : parseStageWindowId(raw.secondaryWindowId);
+  const secondaryPid = parseStagePid(raw.secondaryPid);
+  const secondaryAppName = typeof raw.secondaryAppName === "string" && raw.secondaryAppName.length > 0
+    ? raw.secondaryAppName.slice(0, 256)
+    : undefined;
+  const splitRatio = typeof raw.splitRatio === "number" && Number.isFinite(raw.splitRatio)
+    ? Math.min(0.75, Math.max(0.25, raw.splitRatio))
+    : undefined;
+  const shownArea = parseStageRect(raw.shownArea);
+  const originalFrame = parseStageRect(raw.originalFrame);
+  const wasMinimized = typeof raw.wasMinimized === "boolean" ? raw.wasMinimized : undefined;
+  const wasFullScreen = typeof raw.wasFullScreen === "boolean" ? raw.wasFullScreen : undefined;
+  const focused = typeof raw.focused === "boolean" ? raw.focused : undefined;
+  const caretNormRect = parseStageNormRect(raw.caretNormRect);
+  const privacyCoverActive = typeof raw.privacyCoverActive === "boolean" ? raw.privacyCoverActive : undefined;
+  const restoredWindowIds = parseStageRestoredWindowIds(raw.restoredWindowIds);
+  return {
+    eventKind,
+    ...(windowId !== undefined ? { windowId } : {}),
+    ...(pid !== undefined ? { pid } : {}),
+    ...(appName !== undefined ? { appName } : {}),
+    ...(bundleId !== undefined ? { bundleId } : {}),
+    ...(activeDocumentPath !== undefined ? { activeDocumentPath } : {}),
+    ...(secondaryWindowId !== undefined ? { secondaryWindowId } : {}),
+    ...(secondaryPid !== undefined ? { secondaryPid } : {}),
+    ...(secondaryAppName !== undefined ? { secondaryAppName } : {}),
+    ...(splitRatio !== undefined ? { splitRatio } : {}),
+    ...(shownArea !== undefined ? { shownArea } : {}),
+    ...(originalFrame !== undefined ? { originalFrame } : {}),
+    ...(wasMinimized !== undefined ? { wasMinimized } : {}),
+    ...(wasFullScreen !== undefined ? { wasFullScreen } : {}),
+    ...(focused !== undefined ? { focused } : {}),
+    ...(caretNormRect !== undefined ? { caretNormRect } : {}),
+    ...(privacyCoverActive !== undefined ? { privacyCoverActive } : {}),
+    ...(restoredWindowIds !== undefined ? { restoredWindowIds } : {}),
+  };
+}
+
+function parseStageMenuItem(raw: unknown): StageMenuItem | undefined {
+  if (!isRecord(raw)) return undefined;
+  const parsed = StageMenuItemSchema.safeParse(raw);
+  return parsed.success ? parsed.data : undefined;
+}
+
+function parseStageLauncherWindow(raw: unknown): StageLauncherWindow | undefined {
+  if (!isRecord(raw)) return undefined;
+  const windowId = parseStageWindowId(raw.windowId);
+  const pid = parseStagePid(raw.pid);
+  const bounds = parseStageRect(raw.bounds);
+  if (!windowId || !pid || !bounds) return undefined;
+  const candidate = {
+    windowId,
+    pid,
+    appName: typeof raw.appName === "string" ? raw.appName.slice(0, 256) : "",
+    ...(typeof raw.bundleId === "string" && raw.bundleId.length > 0 ? { bundleId: raw.bundleId.slice(0, 256) } : {}),
+    title: typeof raw.title === "string" ? raw.title.slice(0, 512) : "",
+    ...(typeof raw.displayId === "string" && raw.displayId.length > 0 ? { displayId: raw.displayId.slice(0, 128) } : {}),
+    bounds,
+    isFocused: raw.isFocused === true,
+    isMinimized: raw.isMinimized === true,
+    ...(typeof raw.isHidden === "boolean" ? { isHidden: raw.isHidden } : {}),
+    ...(typeof raw.pinyinFull === "string" && raw.pinyinFull.length > 0 ? { pinyinFull: raw.pinyinFull.slice(0, 512) } : {}),
+    ...(typeof raw.pinyinInitials === "string" && raw.pinyinInitials.length > 0 ? { pinyinInitials: raw.pinyinInitials.slice(0, 256) } : {}),
+    ...(typeof raw.iconPngBase64 === "string" && raw.iconPngBase64.length > 0 && raw.iconPngBase64.length <= 262_144
+      ? { iconPngBase64: raw.iconPngBase64 }
+      : {}),
+    ...(typeof raw.thumbnailJpegBase64 === "string" && raw.thumbnailJpegBase64.length > 0 && raw.thumbnailJpegBase64.length <= 262_144
+      ? { thumbnailJpegBase64: raw.thumbnailJpegBase64 }
+      : {}),
+  };
+  const parsed = StageLauncherWindowSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : undefined;
+}
+
+function parseStageLauncherApp(raw: unknown): StageLauncherApp | undefined {
+  if (!isRecord(raw)) return undefined;
+  const appId = typeof raw.appId === "string" && raw.appId.trim().length > 0
+    ? raw.appId.trim().slice(0, 256)
+    : typeof raw.bundleId === "string" && raw.bundleId.trim().length > 0
+      ? raw.bundleId.trim().slice(0, 256)
+      : undefined;
+  if (!appId) return undefined;
+  const pid = parseStagePid(raw.pid);
+  const windowCount = typeof raw.windowCount === "number" && Number.isFinite(raw.windowCount)
+    ? Math.max(0, Math.min(128, Math.round(raw.windowCount)))
+    : 0;
+  const dockIndex = typeof raw.dockIndex === "number" && Number.isFinite(raw.dockIndex) && raw.dockIndex >= 0
+    ? Math.min(256, Math.round(raw.dockIndex))
+    : undefined;
+  const candidate = {
+    appId,
+    appName: typeof raw.appName === "string" ? raw.appName.slice(0, 256) : appId,
+    ...(typeof raw.bundleId === "string" && raw.bundleId.length > 0 ? { bundleId: raw.bundleId.slice(0, 256) } : {}),
+    ...(pid !== undefined ? { pid } : {}),
+    isRunning: raw.isRunning === true,
+    windowCount,
+    ...(dockIndex !== undefined ? { dockIndex } : {}),
+    ...(typeof raw.pinyinFull === "string" && raw.pinyinFull.length > 0 ? { pinyinFull: raw.pinyinFull.slice(0, 512) } : {}),
+    ...(typeof raw.pinyinInitials === "string" && raw.pinyinInitials.length > 0 ? { pinyinInitials: raw.pinyinInitials.slice(0, 256) } : {}),
+    ...(typeof raw.iconPngBase64 === "string" && raw.iconPngBase64.length > 0 && raw.iconPngBase64.length <= 262_144
+      ? { iconPngBase64: raw.iconPngBase64 }
+      : {}),
+  };
+  const parsed = StageLauncherAppSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : undefined;
+}
+
 /**
  * On-demand client for `orbis-desktop-helper`.
  * Spawns the native helper process only when needed and kills it after `idleTimeoutMs`
@@ -660,6 +1104,9 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
   #nextRpcId = 1;
   #inFlightRpcCount = 0;
   #streamActive = false;
+  #stageActive = false;
+  #stageConfigureSeq = 0;
+  #notificationsActive = false;
   #idleTimer: ReturnType<typeof setTimeout> | undefined;
   #stoppingPromise: Promise<void> | undefined;
   #stderrTail = "";
@@ -704,6 +1151,10 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
     const frontmostWindow = isRecord(obj.frontmostWindow)
       ? parseHelperWindowInfo(obj.frontmostWindow)
       : undefined;
+    const virtualMicDeviceName =
+      typeof obj.virtualMicDeviceName === "string" && obj.virtualMicDeviceName.trim().length > 0
+        ? obj.virtualMicDeviceName.trim().slice(0, 256)
+        : undefined;
     return {
       displays,
       permissions,
@@ -714,6 +1165,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
         : {}),
       ...(frontmostWindow ? { frontmostWindow } : {}),
       ...(capabilities && capabilities.length > 0 ? { capabilities } : {}),
+      ...(virtualMicDeviceName ? { virtualMicDeviceName } : {}),
     };
   }
 
@@ -899,6 +1351,101 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
     }
   }
 
+  async configureMic(params: DesktopHelperMicConfigureParams): Promise<DesktopHelperMicConfigureResult> {
+    const raw = await this.#call("mic.configure", {
+      enabled: Boolean(params.enabled),
+    });
+    const obj = isRecord(raw) ? raw : {};
+    const deviceName =
+      typeof obj.deviceName === "string" && obj.deviceName.trim().length > 0
+        ? obj.deviceName.trim().slice(0, 256)
+        : undefined;
+    const error =
+      typeof obj.error === "string" && obj.error.trim().length > 0
+        ? obj.error.trim().slice(0, 512)
+        : undefined;
+    return {
+      ok: obj.ok !== false,
+      active: obj.active === true,
+      ...(deviceName ? { deviceName } : {}),
+      ...(error ? { error } : {}),
+    };
+  }
+
+  sendMicAudioFast(rawOrbaPacket: Uint8Array): boolean {
+    if (
+      this.#stoppingPromise !== undefined ||
+      !this.#child?.stdin ||
+      this.#child.stdin.destroyed ||
+      this.#child.stdin.writableLength >= 256 * 1024
+    ) {
+      return false;
+    }
+    this.#clearIdleTimer();
+    const b64 = Buffer.from(
+      rawOrbaPacket.buffer,
+      rawOrbaPacket.byteOffset,
+      rawOrbaPacket.byteLength,
+    ).toString("base64");
+    try {
+      this.#child.stdin.write(`{"cmd":"mic.audio","params":{"dataBase64":"${b64}"}}\n`, "utf8");
+      this.#refreshIdleTimer();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async configureNotifications(
+    params: DesktopHelperNotificationsConfigureParams,
+  ): Promise<DesktopHelperNotificationsConfigureResult> {
+    const wantEnabled = Boolean(params.enabled);
+    if (!wantEnabled) {
+      this.#notificationsActive = false;
+      if (!this.#child || this.#stoppingPromise !== undefined) {
+        this.#refreshIdleTimer();
+        return { ok: true, active: false };
+      }
+      try {
+        await this.#call("notifications.configure", { enabled: false });
+      } catch {
+        // Ignore teardown RPC failure if helper already exited.
+      } finally {
+        this.#notificationsActive = false;
+        this.#refreshIdleTimer();
+      }
+      return { ok: true, active: false };
+    }
+
+    this.#notificationsActive = true;
+    this.#clearIdleTimer();
+    let raw: unknown;
+    try {
+      raw = await this.#call("notifications.configure", { enabled: true });
+    } catch (err) {
+      this.#notificationsActive = false;
+      this.#refreshIdleTimer();
+      throw err;
+    }
+    const obj = isRecord(raw) ? raw : {};
+    const active = obj.active === true && obj.ok !== false;
+    this.#notificationsActive = active;
+    if (active) {
+      this.#clearIdleTimer();
+    } else {
+      this.#refreshIdleTimer();
+    }
+    const error =
+      typeof obj.error === "string" && obj.error.trim().length > 0
+        ? obj.error.trim().slice(0, 512)
+        : undefined;
+    return {
+      ok: obj.ok !== false,
+      active,
+      ...(error ? { error } : {}),
+    };
+  }
+
   async clipboard(params: DesktopHelperClipboardParams): Promise<DesktopHelperClipboardResult> {
     const raw = await this.#call("clipboard", {
       action: params.action,
@@ -1011,9 +1558,285 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
     };
   }
 
+  async stageConfigure(params: DesktopHelperStageConfigureParams): Promise<DesktopHelperStageConfigureResult> {
+    const configureSeq = ++this.#stageConfigureSeq;
+    let raw: unknown;
+    try {
+      raw = await this.#call(
+        "stage.configure",
+        {
+          stageMode: params.stageMode,
+          ...(params.viewportPoints !== undefined ? { viewportPoints: params.viewportPoints } : {}),
+          ...(params.targetWindowId !== undefined ? { targetWindowId: params.targetWindowId } : {}),
+          ...(params.targetPid !== undefined ? { pid: params.targetPid, targetPid: params.targetPid } : {}),
+          ...(params.displayId !== undefined ? { displayId: params.displayId } : {}),
+          ...(params.privacyCover !== undefined ? { privacyCover: params.privacyCover } : {}),
+          ...(params.targetFps !== undefined ? { targetFps: params.targetFps } : {}),
+        },
+        Math.max(this.#rpcTimeoutMs, 25_000),
+      );
+    } catch (err) {
+      if (configureSeq === this.#stageConfigureSeq && params.stageMode === "desktop") {
+        this.#stageActive = false;
+        this.#refreshIdleTimer();
+      }
+      throw err;
+    }
+    const obj = isRecord(raw) ? raw : {};
+    const mode: RemoteDesktopStageMode =
+      obj.mode === "stage" || obj.stageMode === "stage"
+        ? "stage"
+        : obj.mode === "desktop" || obj.stageMode === "desktop"
+          ? "desktop"
+          : params.stageMode;
+    const backend: RemoteDesktopStageBackend =
+      obj.backend === "cg_virtual_display"
+        ? "cg_virtual_display"
+        : obj.backend === "win_idd_virtual_display"
+          ? "win_idd_virtual_display"
+          : "desktop";
+    const activeWindowId = parseStageWindowId(obj.activeWindowId) ?? null;
+    const activePid = parseStagePid(obj.activePid);
+    const activeAppName = typeof obj.activeAppName === "string" ? obj.activeAppName.slice(0, 256) : undefined;
+    const activeBundleId = typeof obj.activeBundleId === "string" && obj.activeBundleId.length > 0
+      ? obj.activeBundleId.slice(0, 256)
+      : undefined;
+    const activeDocumentPath = parseStageDocumentPath(obj.activeDocumentPath);
+    const secondaryWindowId =
+      obj.secondaryWindowId === null
+        ? null
+        : parseStageWindowId(obj.secondaryWindowId);
+    const secondaryPid = parseStagePid(obj.secondaryPid);
+    const secondaryAppName = typeof obj.secondaryAppName === "string" && obj.secondaryAppName.length > 0
+      ? obj.secondaryAppName.slice(0, 256)
+      : undefined;
+    const splitRatio = typeof obj.splitRatio === "number" && Number.isFinite(obj.splitRatio)
+      ? Math.min(0.75, Math.max(0.25, obj.splitRatio))
+      : undefined;
+    const dpiScalePercent = typeof obj.dpiScalePercent === "number" && Number.isFinite(obj.dpiScalePercent)
+      ? Math.min(500, Math.max(100, Math.round(obj.dpiScalePercent)))
+      : undefined;
+    const refreshRate = typeof obj.refreshRate === "number" && Number.isFinite(obj.refreshRate)
+      ? Math.min(500, Math.max(1, Math.round(obj.refreshRate)))
+      : undefined;
+    const nativeTouch = typeof obj.nativeTouch === "boolean" ? obj.nativeTouch : undefined;
+    const displayId = typeof obj.displayId === "string" && obj.displayId.length > 0 ? obj.displayId : undefined;
+    const shownArea = parseStageRect(obj.shownArea);
+    const originalFrame = parseStageRect(obj.originalFrame);
+    const restoredWindowIds = parseStageRestoredWindowIds(obj.restoredWindowIds);
+    const ok = obj.ok !== false;
+    if (configureSeq === this.#stageConfigureSeq) {
+      this.#stageActive = ok && mode === "stage";
+      if (this.#stageActive) {
+        this.#clearIdleTimer();
+      } else {
+        this.#refreshIdleTimer();
+      }
+    }
+    return {
+      ok,
+      mode,
+      backend,
+      ...(displayId !== undefined ? { displayId } : {}),
+      activeWindowId,
+      ...(activePid !== undefined ? { activePid } : {}),
+      ...(activeAppName !== undefined ? { activeAppName } : {}),
+      ...(activeBundleId !== undefined ? { activeBundleId } : {}),
+      ...(activeDocumentPath !== undefined ? { activeDocumentPath } : {}),
+      ...(secondaryWindowId !== undefined ? { secondaryWindowId } : {}),
+      ...(secondaryPid !== undefined ? { secondaryPid } : {}),
+      ...(secondaryAppName !== undefined ? { secondaryAppName } : {}),
+      ...(splitRatio !== undefined ? { splitRatio } : {}),
+      ...(dpiScalePercent !== undefined ? { dpiScalePercent } : {}),
+      ...(refreshRate !== undefined ? { refreshRate } : {}),
+      ...(nativeTouch !== undefined ? { nativeTouch } : {}),
+      ...(shownArea !== undefined ? { shownArea } : {}),
+      ...(typeof obj.privacyCoverActive === "boolean" ? { privacyCoverActive: obj.privacyCoverActive } : {}),
+      ...(originalFrame !== undefined ? { originalFrame } : {}),
+      ...(typeof obj.wasMinimized === "boolean" ? { wasMinimized: obj.wasMinimized } : {}),
+      ...(typeof obj.wasFullScreen === "boolean" ? { wasFullScreen: obj.wasFullScreen } : {}),
+      ...(restoredWindowIds !== undefined ? { restoredWindowIds } : {}),
+      ...(typeof obj.error === "string" && obj.error.length > 0 ? { error: obj.error.slice(0, 512) } : {}),
+    };
+  }
+
+  async stageLauncherList(params: DesktopHelperStageLauncherListParams = {}): Promise<DesktopHelperStageLauncherListResult> {
+    const raw = await this.#call("stage.launcher.list", {
+      ...(params.query !== undefined ? { query: params.query } : {}),
+      ...(params.includeThumbnails !== undefined ? { includeThumbnails: params.includeThumbnails } : {}),
+      ...(params.includeApps !== undefined ? { includeApps: params.includeApps } : {}),
+      ...(params.knownIconAppIds !== undefined ? { knownIconAppIds: params.knownIconAppIds } : {}),
+    });
+    const obj = isRecord(raw) ? raw : {};
+    const windows = Array.isArray(obj.windows)
+      ? obj.windows.map(parseStageLauncherWindow).filter((w): w is StageLauncherWindow => w !== undefined).slice(0, 128)
+      : [];
+    const apps = Array.isArray(obj.apps)
+      ? obj.apps.map(parseStageLauncherApp).filter((a): a is StageLauncherApp => a !== undefined).slice(0, 256)
+      : [];
+    return {
+      windows,
+      apps,
+      ...(typeof obj.error === "string" && obj.error.length > 0 ? { error: obj.error.slice(0, 512) } : {}),
+    };
+  }
+
+  async stageWindowAction(params: DesktopHelperStageWindowActionParams): Promise<DesktopHelperStageWindowActionResult> {
+    const timeoutMs = params.action === "open_app" ? Math.max(this.#rpcTimeoutMs, 25_000) : this.#rpcTimeoutMs;
+    const raw = await this.#call(
+      "stage.window.action",
+      {
+        action: params.action,
+        ...(params.windowId !== undefined ? { windowId: params.windowId } : {}),
+        ...(params.pid !== undefined ? { pid: params.pid } : {}),
+        ...(params.bundleId !== undefined ? { bundleId: params.bundleId } : {}),
+        ...(params.appId !== undefined ? { appId: params.appId } : {}),
+        ...(params.appName !== undefined ? { appName: params.appName } : {}),
+        ...(params.splitRatio !== undefined ? { splitRatio: params.splitRatio } : {}),
+        ...(params.viewportPoints !== undefined ? { viewportPoints: params.viewportPoints } : {}),
+        ...(params.originalFrame !== undefined ? { restoreFrame: params.originalFrame, originalFrame: params.originalFrame } : {}),
+        ...(params.wasMinimized !== undefined ? { wasMinimized: params.wasMinimized } : {}),
+        ...(params.wasFullScreen !== undefined ? { wasFullScreen: params.wasFullScreen } : {}),
+      },
+      timeoutMs,
+    );
+    const obj = isRecord(raw) ? raw : {};
+    const windowId = parseStageWindowId(obj.windowId ?? obj.activeWindowId);
+    const pid = parseStagePid(obj.pid ?? obj.activePid);
+    const rawAppName = typeof obj.appName === "string"
+      ? obj.appName
+      : typeof obj.activeAppName === "string"
+        ? obj.activeAppName
+        : undefined;
+    const appName = rawAppName !== undefined ? rawAppName.slice(0, 256) : undefined;
+    const rawBundleId = typeof obj.bundleId === "string" && obj.bundleId.length > 0
+      ? obj.bundleId
+      : typeof obj.activeBundleId === "string" && obj.activeBundleId.length > 0
+        ? obj.activeBundleId
+        : undefined;
+    const bundleId = rawBundleId !== undefined ? rawBundleId.slice(0, 256) : undefined;
+    const activeDocumentPath = parseStageDocumentPath(obj.activeDocumentPath);
+    const displayId = typeof obj.displayId === "string" && obj.displayId.length > 0 ? obj.displayId : undefined;
+    const backend: RemoteDesktopStageBackend | undefined =
+      obj.backend === "cg_virtual_display"
+        ? "cg_virtual_display"
+        : obj.backend === "win_idd_virtual_display"
+          ? "win_idd_virtual_display"
+          : obj.backend === "desktop"
+            ? "desktop"
+            : undefined;
+    const secondaryWindowId =
+      obj.secondaryWindowId === null
+        ? null
+        : parseStageWindowId(obj.secondaryWindowId);
+    const secondaryPid = parseStagePid(obj.secondaryPid);
+    const secondaryAppName = typeof obj.secondaryAppName === "string" && obj.secondaryAppName.length > 0
+      ? obj.secondaryAppName.slice(0, 256)
+      : undefined;
+    const splitRatio = typeof obj.splitRatio === "number" && Number.isFinite(obj.splitRatio)
+      ? Math.min(0.75, Math.max(0.25, obj.splitRatio))
+      : undefined;
+    const dpiScalePercent = typeof obj.dpiScalePercent === "number" && Number.isFinite(obj.dpiScalePercent)
+      ? Math.min(500, Math.max(100, Math.round(obj.dpiScalePercent)))
+      : undefined;
+    const refreshRate = typeof obj.refreshRate === "number" && Number.isFinite(obj.refreshRate)
+      ? Math.min(500, Math.max(1, Math.round(obj.refreshRate)))
+      : undefined;
+    const nativeTouch = typeof obj.nativeTouch === "boolean" ? obj.nativeTouch : undefined;
+    const shownArea = parseStageRect(obj.shownArea);
+    const originalFrame = parseStageRect(obj.originalFrame);
+    const restoredWindowIds = parseStageRestoredWindowIds(obj.restoredWindowIds);
+    return {
+      ok: obj.ok !== false,
+      action: params.action,
+      ...(windowId !== undefined ? { windowId } : {}),
+      ...(pid !== undefined ? { pid } : {}),
+      ...(appName !== undefined ? { appName } : {}),
+      ...(bundleId !== undefined ? { bundleId } : {}),
+      ...(activeDocumentPath !== undefined ? { activeDocumentPath } : {}),
+      ...(backend !== undefined ? { backend } : {}),
+      ...(secondaryWindowId !== undefined ? { secondaryWindowId } : {}),
+      ...(secondaryPid !== undefined ? { secondaryPid } : {}),
+      ...(secondaryAppName !== undefined ? { secondaryAppName } : {}),
+      ...(splitRatio !== undefined ? { splitRatio } : {}),
+      ...(dpiScalePercent !== undefined ? { dpiScalePercent } : {}),
+      ...(refreshRate !== undefined ? { refreshRate } : {}),
+      ...(nativeTouch !== undefined ? { nativeTouch } : {}),
+      ...(displayId !== undefined ? { displayId } : {}),
+      ...(shownArea !== undefined ? { shownArea } : {}),
+      ...(originalFrame !== undefined ? { originalFrame } : {}),
+      ...(typeof obj.wasMinimized === "boolean" ? { wasMinimized: obj.wasMinimized } : {}),
+      ...(typeof obj.wasFullScreen === "boolean" ? { wasFullScreen: obj.wasFullScreen } : {}),
+      ...(restoredWindowIds !== undefined ? { restoredWindowIds } : {}),
+      ...(typeof obj.error === "string" && obj.error.length > 0 ? { error: obj.error.slice(0, 512) } : {}),
+    };
+  }
+
+  async stageTextCommit(params: DesktopHelperStageTextCommitParams): Promise<DesktopHelperStageTextCommitResult> {
+    const raw = await this.#call("stage.text.commit", {
+      text: params.text,
+      ...(params.backspacesBefore !== undefined ? { backspacesBefore: params.backspacesBefore } : {}),
+    });
+    const obj = isRecord(raw) ? raw : {};
+    return {
+      ok: obj.ok !== false,
+      ...(typeof obj.insertedUtf16 === "number" && Number.isFinite(obj.insertedUtf16) && obj.insertedUtf16 >= 0
+        ? { insertedUtf16: Math.round(obj.insertedUtf16) }
+        : {}),
+      ...(typeof obj.backspaces === "number" && Number.isFinite(obj.backspaces) && obj.backspaces >= 0
+        ? { backspaces: Math.round(obj.backspaces) }
+        : {}),
+      ...(typeof obj.error === "string" && obj.error.length > 0 ? { error: obj.error.slice(0, 512) } : {}),
+    };
+  }
+
+  async stageMenuList(params: DesktopHelperStageMenuListParams = {}): Promise<DesktopHelperStageMenuListResult> {
+    const raw = await this.#call("stage.menu.list", {
+      ...(params.pid !== undefined ? { pid: params.pid } : {}),
+      ...(params.parentPath !== undefined ? { parentPath: params.parentPath } : {}),
+      ...(params.query !== undefined ? { query: params.query } : {}),
+    });
+    const obj = isRecord(raw) ? raw : {};
+    const pid = parseStagePid(obj.pid);
+    const appName = typeof obj.appName === "string" && obj.appName.length > 0 ? obj.appName.slice(0, 256) : undefined;
+    const parentPath = Array.isArray(obj.parentPath)
+      ? obj.parentPath
+          .filter((n): n is number => typeof n === "number" && Number.isInteger(n) && n >= 0 && n <= 255)
+          .slice(0, 5)
+      : undefined;
+    const items = Array.isArray(obj.items)
+      ? obj.items.map(parseStageMenuItem).filter((m): m is StageMenuItem => m !== undefined).slice(0, 256)
+      : [];
+    return {
+      ...(pid !== undefined ? { pid } : {}),
+      ...(appName !== undefined ? { appName } : {}),
+      ...(parentPath !== undefined && parentPath.length > 0 ? { parentPath } : {}),
+      items,
+      ...(typeof obj.error === "string" && obj.error.length > 0 ? { error: obj.error.slice(0, 512) } : {}),
+    };
+  }
+
+  async stageMenuInvoke(params: DesktopHelperStageMenuInvokeParams): Promise<DesktopHelperStageMenuInvokeResult> {
+    const raw = await this.#call("stage.menu.invoke", {
+      ...(params.pid !== undefined ? { pid: params.pid } : {}),
+      menuPath: params.menuPath,
+    });
+    const obj = isRecord(raw) ? raw : {};
+    return {
+      ok: obj.ok !== false,
+      ...(typeof obj.triggeredTitle === "string" && obj.triggeredTitle.length > 0
+        ? { triggeredTitle: obj.triggeredTitle.slice(0, 256) }
+        : {}),
+      ...(typeof obj.error === "string" && obj.error.length > 0 ? { error: obj.error.slice(0, 512) } : {}),
+    };
+  }
+
   async stop(): Promise<void> {
     this.#clearIdleTimer();
+    this.#stageConfigureSeq += 1;
     this.#streamActive = false;
+    this.#stageActive = false;
+    this.#notificationsActive = false;
     if (this.#stoppingPromise) return this.#stoppingPromise;
     const child = this.#child;
     if (!child) return;
@@ -1184,21 +2007,105 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       if (cursorParsed.success) {
         this.#callbacks.onCursor?.(cursorParsed.data);
       }
+      return;
+    }
+
+    if (parsed.event === "stage.event") {
+      const stageEvent = parseStageEvent(parsed);
+      if (stageEvent) {
+        if (stageEvent.eventKind === "recalled_to_desktop") {
+          this.#stageConfigureSeq += 1;
+          this.#stageActive = false;
+          this.#refreshIdleTimer();
+        }
+        this.#callbacks.onStageEvent?.(stageEvent);
+      }
+      return;
+    }
+
+    if (parsed.event === "desktop.notification") {
+      const notificationId =
+        typeof parsed.notificationId === "string" ? parsed.notificationId.trim().slice(0, 256) : "";
+      const title = typeof parsed.title === "string" ? parsed.title.trim().slice(0, 512) : "";
+      if (!notificationId || !title) return;
+      const appName =
+        typeof parsed.appName === "string" && parsed.appName.trim().length > 0
+          ? parsed.appName.trim().slice(0, 256)
+          : undefined;
+      const bundleId =
+        typeof parsed.bundleId === "string" && parsed.bundleId.trim().length > 0
+          ? parsed.bundleId.trim().slice(0, 256)
+          : undefined;
+      const appId =
+        typeof parsed.appId === "string" && parsed.appId.trim().length > 0
+          ? parsed.appId.trim().slice(0, 256)
+          : undefined;
+      const subtitle =
+        typeof parsed.subtitle === "string" && parsed.subtitle.trim().length > 0
+          ? parsed.subtitle.trim().slice(0, 512)
+          : undefined;
+      const body =
+        typeof parsed.body === "string" && parsed.body.trim().length > 0
+          ? parsed.body.trim().slice(0, 2048)
+          : undefined;
+      const createdAt =
+        typeof parsed.createdAt === "number" && Number.isFinite(parsed.createdAt) && parsed.createdAt >= 0
+          ? Math.round(parsed.createdAt)
+          : Date.now();
+      this.#callbacks.onDesktopNotification?.({
+        notificationId,
+        ...(appName ? { appName } : {}),
+        ...(bundleId ? { bundleId } : {}),
+        ...(appId ? { appId } : {}),
+        title,
+        ...(subtitle ? { subtitle } : {}),
+        ...(body ? { body } : {}),
+        createdAt,
+      });
     }
   }
 
-  #handleUnexpectedClose(child: SpawnedHelperProcess, reason: string): void {
+  #handleUnexpectedClose(child: SpawnedHelperProcess, reason: string, forceNotifyExit = false): void {
     if (this.#child !== child) return;
     this.#child = undefined;
     this.#clearIdleTimer();
     this.#parser.reset();
     const wasStreaming = this.#streamActive;
+    const wasStaged = this.#stageActive;
+    const wasWatchingNotifications = this.#notificationsActive;
     const hadPending = this.#pending.size > 0;
+    this.#stageConfigureSeq += 1;
     this.#streamActive = false;
+    this.#stageActive = false;
+    this.#notificationsActive = false;
     this.#rejectAllPending(new Error(reason));
-    if (wasStreaming || hadPending) {
+    if (wasStreaming || wasStaged || wasWatchingNotifications || hadPending || forceNotifyExit) {
       this.#callbacks.onUnexpectedExit?.(reason);
     }
+  }
+
+  #handleRpcTimeout(child: SpawnedHelperProcess, reason: string): void {
+    if (this.#child !== child) return;
+    this.#options.log?.(`${reason}; terminating unresponsive helper process`);
+    this.#handleUnexpectedClose(child, reason, true);
+    try {
+      child.stdin?.end();
+    } catch {
+      // ignore closed pipe
+    }
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      return;
+    }
+    const killTimer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }, 400);
+    killTimer.unref?.();
   }
 
   #rejectAllPending(error: Error): void {
@@ -1209,7 +2116,11 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
     }
   }
 
-  async #call(cmd: DesktopHelperCommandName, params: Record<string, unknown>): Promise<unknown> {
+  async #call(
+    cmd: DesktopHelperCommandName,
+    params: Record<string, unknown>,
+    timeoutMs = this.#rpcTimeoutMs,
+  ): Promise<unknown> {
     this.#inFlightRpcCount += 1;
     this.#clearIdleTimer();
     try {
@@ -1222,9 +2133,11 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
 
       return await new Promise<unknown>((resolveRpc, rejectRpc) => {
         const timer = setTimeout(() => {
+          const timeoutMessage = `orbis-desktop-helper command '${cmd}' timed out after ${timeoutMs}ms`;
           this.#pending.delete(id);
-          rejectRpc(new Error(`orbis-desktop-helper command '${cmd}' timed out after ${this.#rpcTimeoutMs}ms`));
-        }, this.#rpcTimeoutMs);
+          rejectRpc(new Error(timeoutMessage));
+          this.#handleRpcTimeout(child, timeoutMessage);
+        }, timeoutMs);
         timer.unref?.();
 
         this.#pending.set(id, { cmd, resolve: resolveRpc, reject: rejectRpc, timer });
@@ -1254,10 +2167,23 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
 
   #refreshIdleTimer(): void {
     this.#clearIdleTimer();
-    if (!this.#child || this.#streamActive || this.#inFlightRpcCount > 0) return;
+    if (
+      !this.#child ||
+      this.#streamActive ||
+      this.#stageActive ||
+      this.#notificationsActive ||
+      this.#inFlightRpcCount > 0
+    ) {
+      return;
+    }
     this.#idleTimer = setTimeout(() => {
       this.#idleTimer = undefined;
-      if (!this.#streamActive && this.#inFlightRpcCount === 0) {
+      if (
+        !this.#streamActive &&
+        !this.#stageActive &&
+        !this.#notificationsActive &&
+        this.#inFlightRpcCount === 0
+      ) {
         void this.stop();
       }
     }, this.#idleTimeoutMs);

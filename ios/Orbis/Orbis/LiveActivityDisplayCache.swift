@@ -23,7 +23,12 @@ struct LiveActivityDisplayCache: Codable, Equatable, Sendable {
 
     private static let maxBytes = 64 * 1024
     var language = "en"
+    var surfaceStyle: OrbisSystemSurfaceStyle? = nil
     private(set) var hosts: [String: Host] = [:]
+
+    mutating func setSurfaceStyle(_ style: OrbisSystemSurfaceStyle) {
+        surfaceStyle = style
+    }
 
     mutating func reconcile(_ inputs: [Input], language: String) {
         self.language = language
@@ -73,7 +78,8 @@ struct LiveActivityDisplayCache: Codable, Equatable, Sendable {
         return OrbisLiveActivityPresentation(state: state, isStale: isStale,
             language: host == nil ? attributes.language ?? fallbackLanguage : language,
             title: title, hostId: attributes.hostId,
-            source: host?.source ?? (candidate == nil ? attributes.source : nil), badge: host?.badge)
+            source: host?.source ?? (candidate == nil ? attributes.source : nil), badge: host?.badge,
+            surfaceStyle: surfaceStyle ?? attributes.surfaceStyle ?? .defaults)
     }
 
     private static func cleanTitle(_ value: String) -> String? {

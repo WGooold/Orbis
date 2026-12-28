@@ -37,14 +37,21 @@ struct PushNotificationOpenTarget: Equatable {
     let hostId: String
     let sessionId: String?
     let pairingKey: String?
+    let openRemoteDesktop: Bool
 
     init?(_ userInfo: [AnyHashable: Any]) {
         let payload: [AnyHashable: Any]
+        let category: String?
         if let envelope = userInfo["orbis"] {
-            guard let remote = envelope as? [String: Any], remote["v"] as? Int == 1,
-                  ["task-completed", "approval-requested"].contains(remote["category"] as? String ?? "") else { return nil }
+            guard let remote = envelope as? [String: Any], remote["v"] as? Int == 1 else { return nil }
+            let rawCategory = remote["category"] as? String ?? ""
+            guard ["task-completed", "approval-requested", "desktop-notification"].contains(rawCategory) else { return nil }
             payload = remote
-        } else { payload = userInfo }
+            category = rawCategory
+        } else {
+            payload = userInfo
+            category = userInfo["category"] as? String
+        }
         guard let host = payload["hostId"] as? String, !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               host.utf8.count <= 128 else { return nil }
         func identifier(_ key: String, limit: Int) -> String? {
@@ -53,7 +60,10 @@ struct PushNotificationOpenTarget: Equatable {
         }
         if payload["sessionId"] != nil && identifier("sessionId", limit: 4096) == nil { return nil }
         if payload["pairingKey"] != nil && identifier("pairingKey", limit: 128) == nil { return nil }
-        hostId = host; sessionId = identifier("sessionId", limit: 4096); pairingKey = identifier("pairingKey", limit: 128)
+        hostId = host
+        sessionId = identifier("sessionId", limit: 4096)
+        pairingKey = identifier("pairingKey", limit: 128)
+        openRemoteDesktop = (category == "desktop-notification")
     }
 
     enum Destination: Equatable { case home, runtime(String) }

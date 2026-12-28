@@ -8934,4 +8934,216 @@ final class OrbisUITests: XCTestCase {
         saveShot("06-ios-agy-after-remote-close", app: app)
     }
 
+
+    func testStageCoreLiveMacVisualAcceptance() throws {
+        guard ProcessInfo.processInfo.environment["ORBIS_RUN_LIVE_STAGE_QA"] == "1" else {
+            throw XCTSkip("Set TEST_RUNNER_ORBIS_RUN_LIVE_STAGE_QA=1 to run live Mac Stage Core visual QA.")
+        }
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+
+        let shotsPath = ProcessInfo.processInfo.environment["ORBIS_STAGE_LIVE_SHOTS_DIR"]
+            ?? (NSTemporaryDirectory() + "orbis-stage-ux-shots")
+        let outDir = URL(fileURLWithPath: shotsPath, isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        func saveShot(_ name: String) {
+            let png = XCUIScreen.main.screenshot().pngRepresentation
+            try? png.write(to: outDir.appendingPathComponent("\(name).png"), options: .atomic)
+        }
+
+        let app = XCUIApplication()
+        app.launchArguments = ["--preview-reset-design", "--preview-reduce-motion"]
+        if let qrB64 = ProcessInfo.processInfo.environment["ORBIS_LIVE_PAIRING_QR_B64"], !qrB64.isEmpty {
+            app.launchEnvironment["ORBIS_DEBUG_AUTOPAIR_QR_B64"] = qrB64
+        }
+        app.launch()
+        defer { app.terminate() }
+
+        // 1. Pair with live Mac Host & enter Stage Core (Safari benchmark webpage is frontmost on Mac)
+        let remotePred = NSPredicate(
+            format: "identifier CONTAINS %@ OR label IN %@",
+            "remote-desktop",
+            ["远程桌面", "Remote Desktop"]
+        )
+        let deadline = Date().addingTimeInterval(30)
+        var entered = false
+        while Date() < deadline {
+            let btn = app.buttons.matching(remotePred).firstMatch
+            if btn.exists && btn.isHittable && btn.isEnabled {
+                btn.tap()
+                entered = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.35)
+        }
+        XCTAssertTrue(entered, "配对后应找到并点击远程桌面入口")
+
+        let appPill = app.buttons["stage-app-pill"].firstMatch
+        XCTAssertTrue(appPill.waitForExistence(timeout: 18), "竖屏进入 Stage Core 后应展示底栏应用胶囊")
+        Thread.sleep(forTimeInterval: 3.4)
+        saveShot("01-safari-direct-entry")
+
+        // Ensure Safari benchmark page is active (if another window was frontmost, switch to Safari via Launcher)
+        if !(appPill.label.localizedCaseInsensitiveContains("Safari")) {
+            appPill.tap()
+            Thread.sleep(forTimeInterval: 1.0)
+            let safariCard = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "Safari")).firstMatch
+            if safariCard.waitForExistence(timeout: 3) && safariCard.isHittable {
+                safariCard.tap()
+                Thread.sleep(forTimeInterval: 1.4)
+                saveShot("01-safari-direct-entry")
+            } else {
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.91, dy: 0.11)).tap()
+                Thread.sleep(forTimeInterval: 0.6)
+            }
+        }
+
+        // 2. Direct-Touch 1st-Tap Accuracy: single-tap the green CTA button on the real Safari webpage
+        // Use dx=0.70, dy=0.38 so it hits the full-width CTA button whether Safari's left sidebar is open or collapsed.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.70, dy: 0.38)).tap()
+        Thread.sleep(forTimeInterval: 0.9)
+        saveShot("02-safari-1st-tap-detail-opened")
+
+        // 3. Direct-Touch 1-Finger Natural Scroll: single-finger upward swipe scrolls webpage without blue text selection
+        let swipeStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.70, dy: 0.74))
+        let swipeEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.70, dy: 0.22))
+        swipeStart.press(forDuration: 0.02, thenDragTo: swipeEnd, withVelocity: .fast, thenHoldForDuration: 0.0)
+        Thread.sleep(forTimeInterval: 1.1)
+        saveShot("03-safari-1finger-natural-scroll")
+
+        // 4. Switch to Finder (`tmp`) & invoke real App Menu "新建访达窗口" -> verify new window auto-adopts onto Stage!
+        appPill.tap()
+        Thread.sleep(forTimeInterval: 1.1)
+        let finderCard = app.buttons.matching(
+            NSPredicate(format: "label CONTAINS %@ OR label CONTAINS %@ OR label CONTAINS[c] %@", "tmp", "访达", "Finder")
+        ).firstMatch
+        if finderCard.waitForExistence(timeout: 3) && finderCard.isHittable {
+            finderCard.tap()
+            Thread.sleep(forTimeInterval: 1.2)
+        } else {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.91, dy: 0.11)).tap()
+            Thread.sleep(forTimeInterval: 0.6)
+        }
+
+        let menuBtn = app.buttons["应用菜单"].firstMatch
+        XCTAssertTrue(menuBtn.waitForExistence(timeout: 5), "底栏应出现原生应用菜单按钮")
+        menuBtn.tap()
+        let searchField = app.textFields["stage-menu-search"].firstMatch
+        XCTAssertTrue(searchField.waitForExistence(timeout: 6), "点击应用菜单后应弹出菜单面板")
+        searchField.tap()
+        searchField.typeText("xinjianfangda")
+        Thread.sleep(forTimeInterval: 0.9)
+        let newFinderWinRow = app.buttons.matching(
+            NSPredicate(format: "label CONTAINS %@ OR label CONTAINS[c] %@", "新建访达窗口", "New Finder Window")
+        ).firstMatch
+        if newFinderWinRow.waitForExistence(timeout: 3) && newFinderWinRow.isHittable {
+            newFinderWinRow.tap()
+            Thread.sleep(forTimeInterval: 1.6)
+            saveShot("04-finder-menu-new-window-opened")
+        } else {
+            app.swipeDown(velocity: .fast)
+            Thread.sleep(forTimeInterval: 0.6)
+        }
+
+        // 5. Stationary Long-Press Right-Click Context Menu on Finder
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.56, dy: 0.52)).press(forDuration: 0.62)
+        Thread.sleep(forTimeInterval: 0.9)
+        saveShot("05-finder-longpress-context-menu")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.14, dy: 0.14)).tap()
+        Thread.sleep(forTimeInterval: 0.4)
+
+        // 6. Switch to TextEdit -> open iOS soft keyboard -> verify imePanY local avoidance & CJK text commit
+        appPill.tap()
+        Thread.sleep(forTimeInterval: 1.1)
+        let tePred = NSPredicate(
+            format: "label CONTAINS[c] %@ OR label CONTAINS %@ OR label CONTAINS[c] %@",
+            "stage-feel-bench",
+            "文本编辑",
+            "TextEdit"
+        )
+        let teBtn = app.buttons.matching(tePred).firstMatch
+        if teBtn.waitForExistence(timeout: 3) && teBtn.isHittable {
+            teBtn.tap()
+            Thread.sleep(forTimeInterval: 1.2)
+        } else {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.91, dy: 0.11)).tap()
+            Thread.sleep(forTimeInterval: 0.6)
+        }
+        // Tap inside TextEdit document body and pop up soft keyboard
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.48, dy: 0.36)).tap()
+        Thread.sleep(forTimeInterval: 0.5)
+        let kbBtn = app.buttons["键盘"].firstMatch
+        if kbBtn.waitForExistence(timeout: 3) && kbBtn.isHittable {
+            kbBtn.tap()
+            Thread.sleep(forTimeInterval: 0.9)
+            app.typeText("Stage顺滑跟手OK!")
+            Thread.sleep(forTimeInterval: 0.9)
+            saveShot("06-textedit-keyboard-ime-cjk")
+            let hideKb = app.buttons["stage-keyboard-dismiss"].firstMatch
+            if hideKb.waitForExistence(timeout: 3) && hideKb.isHittable {
+                hideKb.tap()
+            }
+            Thread.sleep(forTimeInterval: 0.6)
+        }
+
+        // 7. Open More sheet -> verify Direct-Touch default, switch to Trackpad -> verify centered I-Beam cursor (NOT pinned to x=0!)
+        let moreBtn = app.buttons["更多操作"].firstMatch
+        if !moreBtn.isHittable {
+            // If keyboard is still open, tap top-right keyboard dismiss key on modifier row
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.57)).tap()
+            Thread.sleep(forTimeInterval: 0.7)
+        }
+        if moreBtn.waitForExistence(timeout: 4) && moreBtn.isHittable {
+            moreBtn.tap()
+            Thread.sleep(forTimeInterval: 0.8)
+            saveShot("07a-more-default-direct-touch")
+            let trackpadSeg = app.buttons["玻璃触控板"].firstMatch
+            if trackpadSeg.waitForExistence(timeout: 3) {
+                trackpadSeg.tap()
+                Thread.sleep(forTimeInterval: 0.4)
+            }
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.08)).tap()
+            Thread.sleep(forTimeInterval: 0.6)
+            if app.buttons["关闭会话"].exists {
+                app.swipeDown(velocity: .fast)
+                Thread.sleep(forTimeInterval: 0.6)
+            }
+        }
+        // Small trackpad glide near center of TextEdit text body to confirm centered cursor + I-Beam shape
+        let c1 = app.coordinate(withNormalizedOffset: CGVector(dx: 0.52, dy: 0.46))
+        let c2 = app.coordinate(withNormalizedOffset: CGVector(dx: 0.46, dy: 0.34))
+        c1.press(forDuration: 0.04, thenDragTo: c2, withVelocity: .slow, thenHoldForDuration: 0.08)
+        Thread.sleep(forTimeInterval: 0.7)
+        saveShot("07b-trackpad-centered-ibeam")
+
+        // 8. Stage <-> Chat (`切到对话` <-> `切回桌面`) instant round-trip & pill placement check
+        let toChatBtn = app.buttons["切到对话"].firstMatch
+        if toChatBtn.waitForExistence(timeout: 4) && toChatBtn.isHittable {
+            toChatBtn.tap()
+            Thread.sleep(forTimeInterval: 0.9)
+            saveShot("08a-chat-return-desktop-pill")
+            let returnPill = app.buttons["stage-return-desktop-pill"].firstMatch
+            XCTAssertTrue(returnPill.waitForExistence(timeout: 4), "切换到对话后应显示不遮挡输入框的切回桌面胶囊")
+            returnPill.tap()
+            Thread.sleep(forTimeInterval: 0.8)
+            saveShot("08b-instant-return-stage")
+        }
+
+        // 9. Rotate to Landscape -> verify 100% edge-to-edge full-bleed + right floating glass rail
+        XCUIDevice.shared.orientation = .landscapeLeft
+        Thread.sleep(forTimeInterval: 2.0)
+        saveShot("09-landscape-fullbleed")
+        XCUIDevice.shared.orientation = .portrait
+        Thread.sleep(forTimeInterval: 1.1)
+
+        // 10. Clean disconnect so StageLedger WAL restores all Mac windows
+        if moreBtn.waitForExistence(timeout: 4) && moreBtn.isHittable {
+            moreBtn.tap()
+            let disconnectBtn = app.buttons["关闭会话"].firstMatch
+            if disconnectBtn.waitForExistence(timeout: 3) {
+                disconnectBtn.tap()
+                Thread.sleep(forTimeInterval: 1.0)
+            }
+        }
+    }
 }

@@ -1578,12 +1578,12 @@ struct RemoteDesktopTests {
                         cont.resume(with: res)
                     }
                 }
-                #expect(winPaths.first?.hasSuffix("camera_shot.png") == true)
-                let uploadedPng = Data(sentChunks.flatMap(\.bytes))
-                let pngSrc = try #require(CGImageSourceCreateWithData(uploadedPng as CFData, nil))
-                let decodedPng = try #require(CGImageSourceCreateImageAtIndex(pngSrc, 0, nil))
-                #expect(decodedPng.width == 1280)
-                #expect(decodedPng.height == 960)
+                #expect(winPaths.first?.hasSuffix("camera_shot.jpg") == true)
+                let uploadedJpeg = Data(sentChunks.flatMap(\.bytes))
+                let jpegSrc = try #require(CGImageSourceCreateWithData(uploadedJpeg as CFData, nil))
+                let decodedJpeg = try #require(CGImageSourceCreateImageAtIndex(jpegSrc, 0, nil))
+                #expect(decodedJpeg.width == 1280)
+                #expect(decodedJpeg.height == 960)
             }
         }
         ctrl.stopSession()
@@ -1865,5 +1865,340 @@ struct RemoteDesktopTests {
             scale: CGFloat.nan
         )
         #expect(nanScale == .zero)
+    }
+
+    @Test("Stage wide Fit-Height window supports pinch-out overview scale, coordinate mapping, and minimap indicator")
+    func stageWideWindowOverviewScaleAndMinimapSlices() {
+        let container = CGSize(width: 393, height: 852)
+        let wideRect = CGRect(x: (container.width - 605.0) * 0.5, y: 0, width: 605.0, height: container.height)
+        #expect(wideRect.width > 600)
+        let minZoom = RemoteDesktopInputGeometry.minViewportScale(containerSize: container, videoRect: wideRect)
+        #expect(abs(minZoom - (container.width / wideRect.width)) < 0.002)
+
+        let normalRect = RemoteDesktopInputGeometry.fittedVideoRect(
+            containerSize: container,
+            videoSize: CGSize(width: 786, height: 1704)
+        )
+        #expect(RemoteDesktopInputGeometry.minViewportScale(containerSize: container, videoRect: normalRect) == 1.0)
+
+        let leftPt = RemoteDesktopInputGeometry.mapNormalizedToViewPoint(
+            normX: 0,
+            normY: 500,
+            containerSize: container,
+            videoRect: wideRect,
+            scale: minZoom,
+            translation: .zero
+        )
+        let rightPt = RemoteDesktopInputGeometry.mapNormalizedToViewPoint(
+            normX: 1000,
+            normY: 500,
+            containerSize: container,
+            videoRect: wideRect,
+            scale: minZoom,
+            translation: .zero
+        )
+        #expect(abs(leftPt.x - 0) < 0.5)
+        #expect(abs(rightPt.x - container.width) < 0.5)
+
+        let maxOffset = (wideRect.width - container.width) * 0.5
+        let leftSlice = RemoteDesktopInputGeometry.computeStageWideViewportIndicator(
+            isStageMode: true,
+            containerSize: container,
+            videoRect: wideRect,
+            scale: 1.0,
+            translationX: maxOffset
+        )
+        #expect(leftSlice?.isOverview == false)
+        #expect(abs((leftSlice?.startFraction ?? 1) - 0) < 0.005)
+
+        let overviewSlice = RemoteDesktopInputGeometry.computeStageWideViewportIndicator(
+            isStageMode: true,
+            containerSize: container,
+            videoRect: wideRect,
+            scale: minZoom,
+            translationX: 0
+        )
+        #expect(overviewSlice?.isOverview == true)
+        #expect(overviewSlice?.startFraction == 0)
+        #expect(overviewSlice?.endFraction == 1)
+    }
+
+    @Test("background grace preserves Remote Desktop and P2P across short switches and inactive transitions")
+    func backgroundGracePreservesSessionOnShortSwitchAndExpiresCleanly() async throws {
+        final class TrackingTransport: OrbisTransport {
+            var sent: [[String: Any]] = []
+            var foregroundStates: [Bool] = []
+            var wakeProbes: [Bool] = []
+            var state: ((ConnectionState, String?) -> Void)?
+            var receiveHandler: (([String: Any], String?) -> Void)?
+            var deviceId = "test-device"
+            func pair(qr: PairingQR, deviceName: String, identity: DeviceIdentity, completion: @escaping (Result<HostPairing, Error>) -> Void) {
+                completion(.failure(PairingError.invalidQR))
+            }
+            func connect(pairing: HostPairing, identity: DeviceIdentity, receive: @escaping ([String: Any], String?) -> Void, state: @escaping (ConnectionState, String?) -> Void) {
+                self.receiveHandler = receive
+                self.deviceId = pairing.relay.deviceId
+                self.state = state
+                state(.secured, nil)
+                receive([
+                    "type": "device.ready",
+                    "protocolVersion": orbisProtocolVersion,
+                    "deviceId": pairing.relay.deviceId,
+                    "modelEpoch": "epoch-bg-1",
+                    "runtimes": [],
+                    "hostFeatures": ["device.features", "host.desktop.v1", "host.desktop.stage.v1"],
+                    "deviceFeatures": ["host.desktop.v1", "host.desktop.stage.v1"],
+                    "dshDesktop": NSNull(),
+                ], "ctl")
+            }
+            func disconnect() {}
+            func send(_ object: [String: Any]) -> Bool {
+                sent.append(object)
+                if (object["type"] as? String) == "device.features",
+                   let features = object["features"] as? [String] {
+                    receiveHandler?([
+                        "type": "device.ready",
+                        "protocolVersion": orbisProtocolVersion,
+                        "deviceId": deviceId,
+                        "modelEpoch": "epoch-bg-1",
+                        "runtimes": [],
+                        "hostFeatures": ["device.features", "host.desktop.v1", "host.desktop.stage.v1"],
+                        "deviceFeatures": features,
+                        "dshDesktop": NSNull(),
+                    ], "ctl")
+                }
+                return true
+            }
+            func setForegroundActive(_ active: Bool) {
+                foregroundStates.append(active)
+            }
+            func wakeOnForeground(probeExistingSocket: Bool) {
+                wakeProbes.append(probeExistingSocket)
+            }
+        }
+
+        let transport = TrackingTransport()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("orbis-bg-grace-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = OrbisStore(
+            secure: Storage(),
+            transport: transport,
+            autoConnect: true,
+            preferences: nil,
+            transferRoot: folder
+        )
+        for _ in 0..<40 where !store.supportsRemoteDesktop {
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        #expect(store.remoteDesktop.startSession())
+        let initialSid = store.remoteDesktop.activeSessionId
+        #expect(initialSid != nil)
+
+        // Control Center / `.inactive` must NOT drop transport foreground or stop Remote Desktop.
+        store.setFeedbackForeground(false)
+        #expect(!transport.foregroundStates.contains(false))
+        #expect(store.remoteDesktop.activeSessionId == initialSid)
+
+        // Short `.background -> .inactive -> .active` (< graceSeconds) keeps session & P2P alive and probes socket on return.
+        store.enterBackgroundGrace(graceSeconds: 5.0)
+        #expect(store.remoteDesktop.isBackgroundSuspended)
+        #expect(!transport.foregroundStates.contains(false))
+        #expect(!transport.sent.contains { ($0["type"] as? String) == "host.desktop.stop" })
+
+        store.activateForeground()
+        #expect(!store.remoteDesktop.isBackgroundSuspended)
+        #expect(store.remoteDesktop.activeSessionId == initialSid)
+        #expect(transport.wakeProbes == [true])
+        #expect(!transport.sent.contains { ($0["type"] as? String) == "host.desktop.stop" })
+
+        // Expired background grace cleanly stops Remote Desktop and puts P2P to sleep.
+        store.enterBackgroundGrace(graceSeconds: 1.0)
+        for _ in 0..<60 where store.remoteDesktop.activeSessionId != nil {
+            try await Task.sleep(nanoseconds: 30_000_000)
+        }
+        #expect(store.remoteDesktop.activeSessionId == nil)
+        #expect(transport.foregroundStates.contains(false))
+        #expect(transport.sent.contains { ($0["type"] as? String) == "host.desktop.stop" })
+        store.activateForeground()
+    }
+
+    @Test func stageWideWindowFitHeightAndCrossAxisPanGeometry() {
+        let container = CGSize(width: 393, height: 800)
+        let wideStage = RemoteDesktopStageState(
+            mode: .stage,
+            backend: .winIddVirtualDisplay,
+            activeWindowId: "0x1042",
+            activePid: 4200,
+            activeAppName: "File Explorer",
+            activeBundleId: "C:\\Windows\\explorer.exe",
+            shownArea: RemoteDesktopStageRect(x: 0, y: 0, width: 2148, height: 2556),
+            dpiScalePercent: 250
+        )
+
+        // 1. Stage windows fit cleanly inside container width with zero default horizontal overflow.
+        let fittedInViewport = RemoteDesktopInputGeometry.fittedVideoRect(
+            containerSize: container,
+            videoSize: CGSize(width: 2148, height: 2556),
+            isStageMode: true,
+            stageState: wideStage
+        )
+        #expect(abs(fittedInViewport.width - container.width) < 0.01)
+        let fit = CGRect(x: (container.width - container.width * 1.8) * 0.5, y: 0, width: container.width * 1.8, height: container.height)
+
+        // 2. Left-aligned home translation (`+maxOffsetX`) maps left window edge (`normX = 0`) flush to `x = 0`,
+        //    and swiping left (`deltaX < 0`) pans camera to right window edge (`normX = 1000` flush to `x = 393`),
+        //    then hands excess horizontal pull cleanly to inner horizontal scroll.
+        let maxOffsetX = (fit.width - container.width) * 0.5
+        let homeLeftPt = RemoteDesktopInputGeometry.mapNormalizedToViewPoint(
+            normX: 0,
+            normY: 500,
+            containerSize: container,
+            videoRect: fit,
+            scale: 1.0,
+            translation: CGPoint(x: maxOffsetX, y: 0)
+        )
+        #expect(abs(homeLeftPt.x - 0.0) < 0.1)
+
+        let panStep = RemoteDesktopInputGeometry.stepStageHorizontalPanAndScroll(
+            deltaX: -(maxOffsetX * 2.0 + 48.0),
+            translation: CGPoint(x: maxOffsetX, y: 0),
+            containerSize: container,
+            videoRect: fit,
+            scale: 1.0
+        )
+        #expect(abs(panStep.nextTranslation.x - (-maxOffsetX)) < 0.1)
+        #expect(abs(panStep.innerScrollDx - (-48.0)) < 0.1)
+
+        let rightEdgePt = RemoteDesktopInputGeometry.mapNormalizedToViewPoint(
+            normX: 1000,
+            normY: 500,
+            containerSize: container,
+            videoRect: fit,
+            scale: 1.0,
+            translation: panStep.nextTranslation
+        )
+        #expect(abs(rightEdgePt.x - container.width) < 0.1)
+
+        // 3. Short fixed-size dialog (`400 x 180 epx`) does NOT blow up to full 800pt screen height.
+        let shortDialogStage = RemoteDesktopStageState(
+            mode: .stage,
+            backend: .cgVirtualDisplay,
+            activeWindowId: "88",
+            activePid: 500,
+            activeAppName: "Finder",
+            activeBundleId: "com.apple.finder",
+            shownArea: RemoteDesktopStageRect(x: 0, y: 0, width: 400, height: 180),
+            dpiScalePercent: 200
+        )
+        let dialogFit = RemoteDesktopInputGeometry.fittedVideoRect(
+            containerSize: container,
+            videoSize: CGSize(width: 800, height: 360),
+            isStageMode: true,
+            stageState: shortDialogStage
+        )
+        #expect(abs(dialogFit.width - container.width) < 0.5)
+        #expect(dialogFit.height < 220.0)
+
+        // 4. Single-finger cross-axis lock strictly separates horizontal pan from vertical list scroll.
+        let hLock = RemoteDesktopInputGeometry.resolveStageSingleFingerAxis(
+            current: .undecided,
+            totalDx: -14,
+            totalDy: 4
+        )
+        let vLock = RemoteDesktopInputGeometry.resolveStageSingleFingerAxis(
+            current: .undecided,
+            totalDx: 5,
+            totalDy: -16
+        )
+        #expect(hLock == .horizontal)
+        #expect(vLock == .vertical)
+    }
+
+    @Test("Stage background keepalive suppresses PLI storm and preserves targetWindowId + privacyCover across reconnects")
+    func stageBackgroundKeepaliveSuppressesPliStormAndPreservesStageContext() async throws {
+        var sent: [[String: Any]] = []
+        let desktop = RemoteDesktopController()
+        desktop.isReady = { true }
+        desktop.send = { msg in
+            sent.append(msg)
+            return true
+        }
+        desktop.setSupportsDesktopStage(true)
+        desktop.setScreenMounted(true)
+        desktop.updateStageViewport(width: 390, height: 780, scale: 3.0)
+        #expect(desktop.startSession())
+        let firstSid = try #require(desktop.activeSessionId)
+
+        // Authoritative Stage state confirms focused window + active privacy cover.
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "platform": "darwin",
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "stage-vdisp", "name": "Orbis Stage", "width": 1170, "height": 2340, "isPrimary": false]],
+            "activeSessionId": firstSid,
+            "activeDisplayId": "stage-vdisp",
+            "stage": [
+                "mode": "stage",
+                "backend": "cg_virtual_display",
+                "activeWindowId": "win-42",
+                "activePid": 777,
+                "activeAppName": "Finder",
+                "activeBundleId": "com.apple.finder",
+                "privacyCoverActive": true,
+            ],
+        ])
+        #expect(desktop.stagePrivacyCover == true)
+        #expect(desktop.stageState?.activeWindowId == "win-42")
+
+        // Enter background grace: `idrWatchdogTask` must NOT spam `requestKeyframe: true` while suspended!
+        sent.removeAll()
+        desktop.enterBackgroundGrace(graceSeconds: 10.0)
+        #expect(desktop.isBackgroundSuspended == true)
+        try await Task.sleep(nanoseconds: 650_000_000)
+        let bgPliCount = sent.filter {
+            ($0["type"] as? String) == "host.desktop.configure" && ($0["requestKeyframe"] as? Bool) == true
+        }.count
+        #expect(bgPliCount == 0)
+
+        // Returning to foreground immediately issues a reliable `ctl` recovery keyframe request.
+        desktop.resumeFromBackground()
+        #expect(desktop.isBackgroundSuspended == false)
+        let wakePliCount = sent.filter {
+            ($0["type"] as? String) == "host.desktop.configure" && ($0["requestKeyframe"] as? Bool) == true
+        }.count
+        #expect(wakePliCount >= 1)
+
+        // Simulate half-open liveness probe drop -> `resetHostResources()` (`setSupportsDesktopStage(false)` + `handleDisconnect()`),
+        // followed by a non-authoritative idle `desktop` state snapshot during reconnect.
+        sent.removeAll()
+        desktop.setSupportsDesktopStage(false)
+        desktop.handleDisconnect()
+        #expect(desktop.stagePrivacyCover == true)
+        desktop.setSupportsDesktopStage(true)
+        desktop.handleConnectionNegotiated()
+
+        let restartMsg = try #require(sent.last { ($0["type"] as? String) == "host.desktop.start" })
+        #expect((restartMsg["stageMode"] as? String) == "stage")
+        #expect((restartMsg["targetWindowId"] as? String) == "win-42")
+        #expect((restartMsg["privacyCover"] as? Bool) == true)
+
+        // Stale sessionless `desktop` snapshot arriving right before `host.desktop.start` completes must NOT clobber privacyCover!
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "platform": "darwin",
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "1", "name": "Main", "width": 1920, "height": 1080, "isPrimary": true]],
+            "stage": [
+                "mode": "desktop",
+                "backend": "desktop",
+                "privacyCoverActive": false,
+            ],
+        ])
+        #expect(desktop.stagePrivacyCover == true)
+        desktop.exitScreen()
     }
 }

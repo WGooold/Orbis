@@ -8,7 +8,7 @@ export type GeminiWebExtensionConfig = {
   readonly updatedAt?: number | undefined;
 };
 
-export const GEMINI_WEB_EXTENSION_VERSION = "1.6.4";
+export const GEMINI_WEB_EXTENSION_VERSION = "1.6.5";
 
 const MANIFEST = {
   manifest_version: 3,
@@ -87,39 +87,44 @@ async function readDiskManifestVersion() {
   }
 }
 
-async function maybeHotReloadExtension(expectedVersion) {
+async function maybeHotReloadExtension(expectedVersion, forceReload = false) {
   const wanted = typeof expectedVersion === "string" ? expectedVersion.trim() : "";
-  if (!wanted || activeTaskId || mcpProbeBusy || warmupBusy) return false;
+  if (activeTaskId || warmupBusy) return false;
   const currentVersion = chrome.runtime.getManifest().version;
-  if (!currentVersion || wanted === currentVersion) return false;
+  if (!forceReload && (!wanted || !currentVersion || wanted === currentVersion)) return false;
   if (!chrome.runtime || typeof chrome.runtime.reload !== "function") return false;
-  const cfg = await config();
-  if (cfg.override) return false;
-  const now = Date.now();
-  if (lastInMemoryReloadTarget === wanted && now - lastInMemoryReloadAt < AUTO_RELOAD_COOLDOWN_MS) return false;
-  try {
-    if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.get === "function") {
-      const stored = await chrome.storage.local.get(["lastAutoReloadTarget", "lastAutoReloadAt"]);
-      if (
-        stored &&
-        stored.lastAutoReloadTarget === wanted &&
-        typeof stored.lastAutoReloadAt === "number" &&
-        now - stored.lastAutoReloadAt < AUTO_RELOAD_COOLDOWN_MS
-      ) {
-        return false;
+  if (!forceReload) {
+    const cfg = await config();
+    if (cfg.override) return false;
+    const now = Date.now();
+    if (lastInMemoryReloadTarget === wanted && now - lastInMemoryReloadAt < AUTO_RELOAD_COOLDOWN_MS) return false;
+    try {
+      if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.get === "function") {
+        const stored = await chrome.storage.local.get(["lastAutoReloadTarget", "lastAutoReloadAt"]);
+        if (
+          stored &&
+          stored.lastAutoReloadTarget === wanted &&
+          typeof stored.lastAutoReloadAt === "number" &&
+          now - stored.lastAutoReloadAt < AUTO_RELOAD_COOLDOWN_MS
+        ) {
+          return false;
+        }
       }
-    }
-  } catch (_) {}
-  const diskVersion = await readDiskManifestVersion();
-  if (!diskVersion || diskVersion !== wanted) return false;
-  lastInMemoryReloadTarget = wanted;
-  lastInMemoryReloadAt = now;
-  try {
-    if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.set === "function") {
-      await Promise.resolve(chrome.storage.local.set({ lastAutoReloadTarget: wanted, lastAutoReloadAt: now }));
-    }
-  } catch (_) {}
-  if (activeTaskId || mcpProbeBusy || warmupBusy) return false;
+    } catch (_) {}
+    const diskVersion = await readDiskManifestVersion();
+    if (!diskVersion || diskVersion !== wanted) return false;
+  }
+  const now = Date.now();
+  if (wanted) {
+    lastInMemoryReloadTarget = wanted;
+    lastInMemoryReloadAt = now;
+    try {
+      if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.set === "function") {
+        await Promise.resolve(chrome.storage.local.set({ lastAutoReloadTarget: wanted, lastAutoReloadAt: now }));
+      }
+    } catch (_) {}
+  }
+  if (activeTaskId || warmupBusy) return false;
   try {
     chrome.runtime.reload();
     return true;
@@ -863,15 +868,17 @@ async function poll() {
         await saveSessionState();
         void dispatch(response.task);
       }
-    } else if (!activeTaskId && !mcpProbeBusy) {
-      if (await maybeHotReloadExtension(response.expectedExtensionVersion)) {
+    } else if (!activeTaskId) {
+      if (await maybeHotReloadExtension(response.expectedExtensionVersion, response.forceReload === true)) {
         return;
       }
-      if (!state.hasGeminiTab && typeof response.warmupUrl === "string" && response.warmupUrl) {
-        void warmupGeminiTab(response.warmupUrl);
-      } else if (state.hasGeminiTab) {
-        const stale = !connectorsAuthoritative || (Date.now() - lastMcpProbeAt > MCP_PROBE_TTL_MS);
-        if (stale) void probeInstalledConnectors(false);
+      if (!mcpProbeBusy) {
+        if (!state.hasGeminiTab && typeof response.warmupUrl === "string" && response.warmupUrl) {
+          void warmupGeminiTab(response.warmupUrl);
+        } else if (state.hasGeminiTab) {
+          const stale = !connectorsAuthoritative || (Date.now() - lastMcpProbeAt > MCP_PROBE_TTL_MS);
+          if (stale) void probeInstalledConnectors(false);
+        }
       }
     }
   } catch (_) {
@@ -1136,6 +1143,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return false;
     }
   }
+  if (message && message.type === "RELOAD_ORBIS_EXTENSION") {
+    sendResponse({ ok: true });
+    setTimeout(() => {
+      void maybeHotReloadExtension(undefined, true);
+    }, 40);
+    return false;
+  }
   if (message && message.type === "CONFIG_UPDATED") { schedulePoll(20); sendResponse({ ok: true }); }
   return false;
 });
@@ -1145,8 +1159,26 @@ schedulePoll(20);
 const CONTENT_JS = String.raw`
 (() => {
   const EXTENSION_VERSION = (() => {
-    try { return chrome.runtime.getManifest().version || "1.6.3"; } catch (_) { return "1.6.3"; }
+    try { return chrome.runtime.getManifest().version || "1.6.5"; } catch (_) { return "1.6.5"; }
   })();
+  function isExtensionVersionOlder(currentRaw, expectedRaw) {
+    const parse = v => {
+      const cleaned = String(v || "").trim().replace(/^v/i, "");
+      if (!/^\d+(?:\.\d+){0,3}$/.test(cleaned)) return null;
+      return cleaned.split(".").map(n => parseInt(n, 10));
+    };
+    const cur = parse(currentRaw);
+    const exp = parse(expectedRaw);
+    if (!cur || !exp) return false;
+    const len = Math.max(cur.length, exp.length);
+    for (let i = 0; i < len; i += 1) {
+      const l = cur[i] || 0;
+      const r = exp[i] || 0;
+      if (l < r) return true;
+      if (l > r) return false;
+    }
+    return false;
+  }
   const BRIDGE_EPOCH = String(Date.now()) + "-" + Math.random().toString(36).slice(2);
   const ORBIS_OWNED_SELECTOR = "#orbis-gemini-web-bar-host, #orbis-gemini-web-sidebar-host, #orbis-gemini-web-modal-host, #orbis-gemini-web-menu-host";
   const ORBIS_OWNED_IDS = new Set(["orbis-gemini-web-bar-host", "orbis-gemini-web-sidebar-host", "orbis-gemini-web-modal-host", "orbis-gemini-web-menu-host"]);
@@ -5140,6 +5172,8 @@ const CONTENT_JS = String.raw`
       ".action-btn:hover { background: " + (dark ? "rgba(196,199,197,0.09)" : "rgba(68,71,70,0.08)") + "; color: " + (dark ? "#e3e3e3" : "#1f1f1f") + "; }",
       ".action-btn.selected { background: " + (dark ? "rgba(0,74,119,0.46)" : "#e8f0fe") + "; color: " + (dark ? "#c2e7ff" : "#0b57d0") + "; }",
       ".action-btn.selected:hover { background: " + (dark ? "rgba(0,74,119,0.66)" : "#d3e3fd") + "; color: " + (dark ? "#d8f0ff" : "#041e49") + "; }",
+      ".action-btn.update { background: " + (dark ? "rgba(122,79,10,0.48)" : "#fef3c7") + "; color: " + (dark ? "#fcd34d" : "#92400e") + "; }",
+      ".action-btn.update:hover { background: " + (dark ? "rgba(146,96,14,0.68)" : "#fde68a") + "; color: " + (dark ? "#fef08a" : "#78350f") + "; }",
       ".action-btn.open { background: " + (dark ? "rgba(196,199,197,0.14)" : "rgba(68,71,70,0.12)") + "; }",
       ".lbl { max-width: clamp(56px, 12vw, 140px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }",
       ".caret { opacity: 0.72; display: inline-flex; margin-left: -2px; }",
@@ -5265,6 +5299,26 @@ const CONTENT_JS = String.raw`
     }
 
     barShadow.appendChild(toolbar);
+    const expectedExtVer = ctx && typeof ctx.expectedExtensionVersion === "string" ? ctx.expectedExtensionVersion.trim() : "";
+    if (expectedExtVer && isExtensionVersionOlder(EXTENSION_VERSION, expectedExtVer)) {
+      const updBtn = document.createElement("button");
+      updBtn.type = "button";
+      updBtn.setAttribute("data-orbis-action", "update-extension");
+      updBtn.className = "action-btn update";
+      updBtn.title = "检测到新版本扩展（当前 v" + EXTENSION_VERSION + " → 最新 v" + expectedExtVer + "），点击立即更新并刷新";
+      updBtn.setAttribute("aria-label", updBtn.title);
+      const uLbl = document.createElement("span");
+      uLbl.className = "lbl";
+      uLbl.textContent = "可更新 v" + expectedExtVer;
+      updBtn.append(createM3Icon("refresh", 16), uLbl);
+      updBtn.addEventListener("click", e => {
+        e.stopPropagation();
+        uLbl.textContent = "正在更新…";
+        void chrome.runtime.sendMessage({ type: "RELOAD_ORBIS_EXTENSION" }).catch(() => {});
+        setTimeout(() => { try { location.reload(); } catch (_) {} }, 450);
+      });
+      toolbar.appendChild(updBtn);
+    }
   }
 
   function extractChatIdFromHref(href) {

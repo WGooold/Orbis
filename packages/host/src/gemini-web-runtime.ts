@@ -32,11 +32,13 @@ import {
   defaultComputerMcpHandle,
   GEMINI_WEB_MCP_SETTING,
   GEMINI_WEB_MODE_SETTING,
+  isGeminiWebExtensionOutdated,
   normalizeGeminiAccount,
   normalizeGeminiWebModelId,
   normalizeGeminiWebThinkingLevel,
   type GeminiMcpToolCallEvent,
   type GeminiWebDirectoryBrowseResult,
+  type GeminiWebExtensionUpdateInfo,
   type GeminiWebMode,
   type GeminiWebModelChoice,
   type GeminiWebPageContextSnapshot,
@@ -46,7 +48,9 @@ import {
 } from "./gemini-web-types.js";
 import {
   geminiWebBrowserDescriptor,
+  inspectRegisteredGeminiWebExtension,
   type GeminiWebBrowserKind,
+  type RegisteredGeminiWebExtensionInfo,
 } from "./gemini-web-browser.js";
 import {
   GeminiWebBridge,
@@ -57,7 +61,7 @@ import {
   type GeminiWebPassiveTurn,
   type GeminiWebPassiveTurnControl,
 } from "./gemini-web-bridge.js";
-import { materializeGeminiWebExtension } from "./gemini-web-extension.js";
+import { GEMINI_WEB_EXTENSION_VERSION, materializeGeminiWebExtension } from "./gemini-web-extension.js";
 import {
   GEMINI_BOUND_URL_RE,
   geminiChatIdFromUrl,
@@ -424,6 +428,8 @@ export class GeminiWebRuntime implements AgentBackend {
   #activeAgentSessionId: string | undefined;
   #lastAgentPromptSessionId: string | undefined;
   #pendingWebNewSessionId: string | undefined;
+  #registeredExtension: RegisteredGeminiWebExtensionInfo | undefined;
+  #registeredExtensionProbing: Promise<void> | undefined;
 
   onStatusChange?: ((status: GeminiWebAttach) => void) | undefined;
   onCatalogChange?: (() => void) | undefined;
@@ -482,6 +488,7 @@ export class GeminiWebRuntime implements AgentBackend {
     this.#stopping = false;
     this.#refreshStatus();
     this.onReadyChange?.();
+    this.#probeRegisteredExtension();
   }
 
   async stop(options?: { disableExtension?: boolean }): Promise<void> {
@@ -517,6 +524,7 @@ export class GeminiWebRuntime implements AgentBackend {
     this.#recentCompletedPassiveKeys.clear();
     this.#started = false;
     this.#stopping = false;
+    this.#registeredExtension = undefined;
     this.#refreshStatus();
     this.onReadyChange?.();
   }
@@ -542,19 +550,88 @@ export class GeminiWebRuntime implements AgentBackend {
     return this.#bridge.lastPairedBrowserKind;
   }
 
+  extensionUpdateInfo(): GeminiWebExtensionUpdateInfo {
+    const heartbeat = this.#bridge.extensionHeartbeat;
+    if (heartbeat) {
+      const installedVersion = heartbeat.extensionVersion.trim() || undefined;
+      return {
+        outdated: isGeminiWebExtensionOutdated(installedVersion, GEMINI_WEB_EXTENSION_VERSION),
+        ...(installedVersion ? { installedVersion } : {}),
+        expectedVersion: GEMINI_WEB_EXTENSION_VERSION,
+        ...(heartbeat.browserKind ? { browserKind: heartbeat.browserKind } : {}),
+      };
+    }
+    const reg = this.#registeredExtension;
+    if (reg) {
+      return {
+        outdated: isGeminiWebExtensionOutdated(reg.registeredVersion, GEMINI_WEB_EXTENSION_VERSION),
+        installedVersion: reg.registeredVersion,
+        expectedVersion: GEMINI_WEB_EXTENSION_VERSION,
+        browserKind: reg.browserKind,
+      };
+    }
+    return {
+      outdated: false,
+      expectedVersion: GEMINI_WEB_EXTENSION_VERSION,
+    };
+  }
+
+  requestExtensionReload(): void {
+    if (!this.isReady()) return;
+    this.#bridge.requestExtensionReload();
+  }
+
+  #probeRegisteredExtension(): void {
+    if (!this.isReady() || this.#bridge.extensionHeartbeat || this.#registeredExtensionProbing) return;
+    const extDir = this.extensionDirectory();
+    if (!extDir) return;
+    const preferredBrowser = this.#bridge.lastPairedBrowserKind;
+    const task = inspectRegisteredGeminiWebExtension(extDir, {
+      ...(preferredBrowser ? { preferredBrowser } : {}),
+    })
+      .then(found => {
+        if (!this.isReady() || this.#bridge.extensionHeartbeat) return;
+        const changed = JSON.stringify(found ?? null) !== JSON.stringify(this.#registeredExtension ?? null);
+        this.#registeredExtension = found;
+        if (changed) this.#refreshStatus();
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.#registeredExtensionProbing === task) {
+          this.#registeredExtensionProbing = undefined;
+        }
+      });
+    this.#registeredExtensionProbing = task;
+  }
+
   status(): GeminiWebAttach {
     if (!this.isReady()) return { state: "disabled", reason: "Gemini Web 未启用" };
     const heartbeat = this.#bridge.extensionHeartbeat;
     const extensionPath = this.#extensionPath;
     const browserLabel = geminiWebBrowserDescriptor(heartbeat?.browserKind).shortLabel;
+    const liveOutdated = heartbeat
+      ? isGeminiWebExtensionOutdated(heartbeat.extensionVersion, GEMINI_WEB_EXTENSION_VERSION)
+      : false;
     if (heartbeat?.blockedReason) {
       return { state: "blocked", reason: heartbeat.blockedReason.slice(0, 256), extensionPath, port: this.#bridge.port, activeTabs: heartbeat.activeTabs };
     }
     if (heartbeat?.hasGeminiTab) {
-      return { state: "attached", reason: `已连接 ${browserLabel} Gemini 网页`, extensionPath, port: this.#bridge.port, activeTabs: heartbeat.activeTabs };
+      const reason = liveOutdated
+        ? `已连接 ${browserLabel} Gemini 网页（扩展 v${heartbeat.extensionVersion} 可更新至 v${GEMINI_WEB_EXTENSION_VERSION}，点击更新或在扩展页刷新）`
+        : `已连接 ${browserLabel} Gemini 网页`;
+      return { state: "attached", reason: reason.slice(0, 256), extensionPath, port: this.#bridge.port, activeTabs: heartbeat.activeTabs };
     }
     if (heartbeat) {
-      return { state: "noGeminiTab", reason: `${browserLabel} 桥已在线，发送消息时将自动打开 Gemini 标签页`, extensionPath, port: this.#bridge.port, activeTabs: 0 };
+      const reason = liveOutdated
+        ? `${browserLabel} 桥已在线（扩展 v${heartbeat.extensionVersion} 可更新至 v${GEMINI_WEB_EXTENSION_VERSION}，点击更新或在扩展页刷新）`
+        : `${browserLabel} 桥已在线，发送消息时将自动打开 Gemini 标签页`;
+      return { state: "noGeminiTab", reason: reason.slice(0, 256), extensionPath, port: this.#bridge.port, activeTabs: 0 };
+    }
+    const reg = this.#registeredExtension;
+    if (reg && isGeminiWebExtensionOutdated(reg.registeredVersion, GEMINI_WEB_EXTENSION_VERSION)) {
+      const regDesc = geminiWebBrowserDescriptor(reg.browserKind);
+      const reason = `检测到 ${regDesc.shortLabel} 扩展可更新（v${reg.registeredVersion} → v${GEMINI_WEB_EXTENSION_VERSION}）：打开浏览器或在 ${regDesc.extensionsUrl} 点击刷新（⟳）即可更新`;
+      return { state: "waitingExtension", reason: reason.slice(0, 256), extensionPath, port: this.#bridge.port, activeTabs: 0 };
     }
     return { state: "waitingExtension", reason: "待连接浏览器扩展（点击「连接浏览器」，开启扩展页右上角「开发者模式」后拖入文件夹）", extensionPath, port: this.#bridge.port, activeTabs: 0 };
   }
@@ -590,19 +667,55 @@ export class GeminiWebRuntime implements AgentBackend {
     await tracked;
   }
 
-  async openExtensionSetup(preferredBrowser?: GeminiWebBrowserKind): Promise<GeminiWebBrowserKind | undefined> {
+  async openExtensionSetup(
+    preferredBrowser?: GeminiWebBrowserKind,
+    options?: { readonly update?: boolean | undefined },
+  ): Promise<GeminiWebBrowserKind | undefined> {
     if (!this.isReady() || !this.#bridge.port) {
       throw new Error("Gemini Web 桥尚未启动");
     }
-    const browserKind = preferredBrowser ?? this.#bridge.lastPairedBrowserKind;
-    const query = browserKind ? `?browser=${encodeURIComponent(browserKind)}` : "";
-    const setupUrl = `http://127.0.0.1:${this.#bridge.port}/setup${query}`;
+    const browserKind = preferredBrowser ?? this.#registeredExtension?.browserKind ?? this.#bridge.lastPairedBrowserKind;
+    const params = new URLSearchParams();
+    if (browserKind) params.set("browser", browserKind);
+    if (options?.update) params.set("update", "1");
+    const qs = params.toString();
+    const setupUrl = `http://127.0.0.1:${this.#bridge.port}/setup${qs ? `?${qs}` : ""}`;
     const launch = this.#options.launchChromeTab ?? ((url, opts) => openChromeTab(url, opts));
     const launched = await launch(setupUrl, {
       ...(browserKind ? { browserKind } : {}),
       allowLocalSetupUrl: true,
     });
     return launched ?? browserKind;
+  }
+
+  async updateExtension(preferredBrowser?: GeminiWebBrowserKind): Promise<GeminiWebBrowserKind | undefined> {
+    if (!this.isReady() || !this.#bridge.port) {
+      throw new Error("Gemini Web 桥尚未启动");
+    }
+    this.#extensionPath = await materializeGeminiWebExtension(this.#options.stateDir, {
+      serverUrl: this.#bridge.baseUrl,
+      token: this.#bridge.token,
+      updatedAt: Date.now(),
+    });
+    this.#bridge.requestExtensionReload();
+    const heartbeat = this.#bridge.extensionHeartbeat;
+    const targetBrowser = preferredBrowser
+      ?? heartbeat?.browserKind
+      ?? this.#registeredExtension?.browserKind
+      ?? this.#bridge.lastPairedBrowserKind;
+    if (heartbeat) {
+      const deadline = Date.now() + 1_200;
+      while (Date.now() < deadline) {
+        const cur = this.#bridge.extensionHeartbeat;
+        if (cur && !isGeminiWebExtensionOutdated(cur.extensionVersion, GEMINI_WEB_EXTENSION_VERSION)) {
+          this.#registeredExtension = undefined;
+          this.#refreshStatus();
+          return cur.browserKind ?? targetBrowser;
+        }
+        await new Promise(resolveDelay => setTimeout(resolveDelay, 120));
+      }
+    }
+    return this.openExtensionSetup(targetBrowser, { update: true });
   }
 
   announce(runtimeId?: string): void {
@@ -1826,8 +1939,13 @@ export class GeminiWebRuntime implements AgentBackend {
   }
 
   #refreshStatus(): void {
-    const next = this.status();
     const heartbeat = this.#bridge.extensionHeartbeat;
+    if (heartbeat) {
+      this.#registeredExtension = undefined;
+    } else if (this.isReady()) {
+      this.#probeRegisteredExtension();
+    }
+    const next = this.status();
     for (const item of heartbeat?.availableModels ?? []) {
       const norm = normalizeGeminiWebModelId(item.value);
       if (norm && item.label) this.#liveModelLabels.set(norm, item.label);
@@ -3059,6 +3177,7 @@ export class GeminiWebRuntime implements AgentBackend {
       defaultCwd,
       sidebarSessions,
       knownChatIds,
+      expectedExtensionVersion: GEMINI_WEB_EXTENSION_VERSION,
       ...(currentAccount ? { currentAccount } : {}),
       ...(bound?.pendingHandoff ? { pendingHandoff: true } : {}),
       ...(includeTailHistory ? {

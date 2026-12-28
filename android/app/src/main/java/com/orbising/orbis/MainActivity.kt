@@ -150,6 +150,7 @@ import androidx.compose.material3.Text
 import com.orbising.orbis.RemoteTopAppBar as TopAppBar
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.CompositionLocalProvider
@@ -188,6 +189,7 @@ import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -243,6 +245,9 @@ class MainActivity : ComponentActivity() {
     private val externalImports: ExternalImportViewModel by viewModels()
     private var openBotRequestToken by mutableIntStateOf(0)
     private var openBotWorkbench by mutableStateOf(false)
+    private var openDesktopRequestToken by mutableIntStateOf(0)
+    private var openDesktopHostId by mutableStateOf<String?>(null)
+    private var openDesktopRemoteView by mutableStateOf(false)
 
     private fun consumeBotNotificationIntent(intent: Intent?) {
         if (intent?.getBooleanExtra(InteractionNotifier.EXTRA_OPEN_BOT, false) == true) {
@@ -250,6 +255,16 @@ class MainActivity : ComponentActivity() {
             intent.removeExtra(InteractionNotifier.EXTRA_OPEN_WORKBENCH)
             intent.removeExtra(InteractionNotifier.EXTRA_OPEN_BOT)
             openBotRequestToken++
+        }
+        val targetHostId = intent?.getStringExtra(InteractionNotifier.EXTRA_OPEN_HOST_ID)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        if (targetHostId != null) {
+            openDesktopHostId = targetHostId
+            openDesktopRemoteView = intent.getBooleanExtra(InteractionNotifier.EXTRA_OPEN_REMOTE_DESKTOP, false)
+            intent.removeExtra(InteractionNotifier.EXTRA_OPEN_HOST_ID)
+            intent.removeExtra(InteractionNotifier.EXTRA_OPEN_REMOTE_DESKTOP)
+            openDesktopRequestToken++
         }
     }
 
@@ -317,7 +332,10 @@ class MainActivity : ComponentActivity() {
                     Box(Modifier.fillMaxSize().orbisCeramicGrainOverlay(LocalOrbisDarkTheme.current)) {
                         RemoteApp(state, hosts, pairingError, pairingInProgress, model, homeUi,
                             importCount = imports.batches.size, onOpenImports = externalImports::show,
-                            openBotRequestToken = openBotRequestToken, openBotWorkbench = openBotWorkbench)
+                            openBotRequestToken = openBotRequestToken, openBotWorkbench = openBotWorkbench,
+                            openDesktopRequestToken = openDesktopRequestToken,
+                            openDesktopHostId = openDesktopHostId,
+                            openDesktopRemoteView = openDesktopRemoteView)
                         if (imports.open) ExternalImportSheet(imports, externalImports, model)
                         state.changeViewer?.let { viewer ->
                             state.turnChanges[viewer.runtimeId]?.manifests?.get(viewer.summary.versionKey)?.let { manifest ->
@@ -393,6 +411,9 @@ internal fun RemoteApp(
     onOpenImports: () -> Unit = {},
     openBotRequestToken: Int = 0,
     openBotWorkbench: Boolean = false,
+    openDesktopRequestToken: Int = 0,
+    openDesktopHostId: String? = null,
+    openDesktopRemoteView: Boolean = false,
 ) {
     val appContext = androidx.compose.ui.platform.LocalContext.current
     remember(appContext) { OrbisAppModeState.ensureLoaded(appContext) }
@@ -406,7 +427,7 @@ internal fun RemoteApp(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_START) model.setFeedbackVisible(true)
             if (event == Lifecycle.Event.ON_STOP && lifecycleHostActivity?.isChangingConfigurations != true) {
-                model.setFeedbackVisible(false)
+                model.setFeedbackVisible(false, backgroundGraceMs = BACKGROUND_CONNECTION_GRACE_MS)
             }
         }
         modelLifecycle.lifecycle.addObserver(observer)
@@ -435,6 +456,7 @@ internal fun RemoteApp(
     var allDownloadsOpen by rememberSaveable { mutableStateOf(false) }
     var resourcesOpen by rememberSaveable { mutableStateOf(false) }
     var remoteDesktopOpen by rememberSaveable { mutableStateOf(false) }
+    var remoteDesktopSuspendedToChat by rememberSaveable { mutableStateOf(false) }
     var remoteDesktopImmersive by rememberSaveable { mutableStateOf(true) }
     var remoteDesktopMiniWindowOpen by rememberSaveable { mutableStateOf(false) }
     var remoteDesktopMiniWindowSuspended by rememberSaveable { mutableStateOf(false) }
@@ -444,12 +466,13 @@ internal fun RemoteApp(
     var homeTab by rememberSaveable { mutableStateOf(if (effectiveBotMode) HomeTab.Bot else HomeTab.Chat) }
     LaunchedEffect(remoteDesktopOpen) {
         if (!remoteDesktopOpen) {
+            if (remoteDesktopSuspendedToChat) remoteDesktopSuspendedToChat = false
             if (remoteDesktopMiniWindowOpen) remoteDesktopMiniWindowOpen = false
             if (remoteDesktopMiniWindowSuspended) remoteDesktopMiniWindowSuspended = false
             if (!remoteDesktopImmersive) remoteDesktopImmersive = true
         }
     }
-    val activeRemoteDesktopMiniWindow = remoteDesktopOpen && remoteDesktopImmersive && remoteDesktopMiniWindowOpen
+    val activeRemoteDesktopMiniWindow = remoteDesktopOpen && !remoteDesktopSuspendedToChat && remoteDesktopImmersive && remoteDesktopMiniWindowOpen
     val permanentDirectory = !activeRemoteDesktopMiniWindow &&
         androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 600
     // The inline draft owns visibility separately from an optional directory shortcut preset.
@@ -554,7 +577,7 @@ internal fun RemoteApp(
             switchRootTab(HomeTab.Bot)
         }
     }
-    val remoteDesktopBlocksWorkspace = remoteDesktopOpen && !activeRemoteDesktopMiniWindow
+    val remoteDesktopBlocksWorkspace = remoteDesktopOpen && !remoteDesktopSuspendedToChat && !activeRemoteDesktopMiniWindow
     val hasPendingSessionActivation = state.sessionActivateRequests.isNotEmpty() || state.activatedSessionToOpen != null
     LaunchedEffect(homeTab, effectiveBotMode, activeBotRuntime?.runtimeId, state.selectedRuntimeId, state.selectedOfflineSessionId, viewingBotWorkerOverlay, hasPendingSessionActivation, addingHost, allDownloadsOpen, resourcesOpen, remoteDesktopBlocksWorkspace, sessionsOverlayOpen, providersOverlayOpen, settingsOverlayOpen) {
         if (viewingBotWorkerOverlay && !shouldRetainBotWorkerOverlay(
@@ -627,17 +650,25 @@ internal fun RemoteApp(
         if (compactDrawerState.isOpen) {
             rootScope.launch { compactDrawerState.close() }
         }
+        if (remoteDesktopOpen && remoteDesktopSuspendedToChat) {
+            remoteDesktopSuspendedToChat = false
+            return
+        }
+        val existingDesktopUi = model.remoteDesktopFor(state.hostId)?.uiState?.value
+        val stageWillBeActive = existingDesktopUi?.let { it.isStageModeActive || it.prefersStageOrientation } ?: true
         val inTinyMultiWindow = rootHostActivity?.isInMultiWindowMode == true &&
             rootConfig.screenWidthDp < 460 && rootConfig.screenHeightDp < 520
         remoteDesktopImmersive = true
         remoteDesktopMiniWindowSuspended = false
-        remoteDesktopMiniWindowOpen = fromChat && !inTinyMultiWindow
+        remoteDesktopSuspendedToChat = false
+        remoteDesktopMiniWindowOpen = fromChat && !inTinyMultiWindow && !stageWillBeActive
         remoteDesktopOpen = true
     }
     val runtimeListStateHolder = rememberSaveableStateHolder()
     // 会话列表既是默认页，也是聊天页右滑返回时露出的底层页面，因此抽成一处复用。
     val homeState = (homeUi?.state ?: state).copy(
         supportsRemoteDesktop = state.supportsRemoteDesktop,
+        supportsDesktopNotifications = state.supportsDesktopNotifications,
         desktopCapabilitiesConfirmed = state.desktopCapabilitiesConfirmed,
         lastConfirmedRemoteDesktop = state.lastConfirmedRemoteDesktop,
         supportsHostBot = state.supportsHostBot,
@@ -647,6 +678,30 @@ internal fun RemoteApp(
         botBusy = state.botBusy,
         botError = state.botError,
     )
+    var handledOpenDesktopHostToken by remember { mutableIntStateOf(0) }
+    var handledOpenDesktopViewToken by remember { mutableIntStateOf(0) }
+    LaunchedEffect(openDesktopRequestToken, openDesktopHostId, openDesktopRemoteView, state.hostId, state.canOpenRemoteDesktop) {
+        if (openDesktopRequestToken > handledOpenDesktopHostToken) {
+            handledOpenDesktopHostToken = openDesktopRequestToken
+            val targetHost = openDesktopHostId
+            if (!targetHost.isNullOrBlank() && state.hostId != targetHost) {
+                model.selectHost(targetHost)
+            }
+            if (!openDesktopRemoteView) {
+                handledOpenDesktopViewToken = openDesktopRequestToken
+            }
+        }
+        if (
+            openDesktopRemoteView &&
+            openDesktopRequestToken > handledOpenDesktopViewToken &&
+            (openDesktopHostId.isNullOrBlank() || state.hostId == openDesktopHostId) &&
+            state.canOpenRemoteDesktop
+        ) {
+            handledOpenDesktopViewToken = openDesktopRequestToken
+            settingsOverlayOpen = false
+            openRemoteDesktop(fromChat = false)
+        }
+    }
     val renderRuntimeList: @Composable ((() -> Unit)?) -> Unit = { onBack ->
         runtimeListStateHolder.SaveableStateProvider(if (onBack != null) "bot-standard-sessions" else "runtime-list") {
             BackHandler(enabled = LocalPageActive.current && newSessionOpen) {
@@ -853,15 +908,41 @@ internal fun RemoteApp(
         sessionsOverlayOpen = sessionsOverlayOpen,
         providersOverlayOpen = providersOverlayOpen,
         settingsOverlayOpen = settingsOverlayOpen,
-        remoteDesktopOpen = remoteDesktopOpen,
+        remoteDesktopOpen = remoteDesktopOpen && !remoteDesktopSuspendedToChat,
     )
     val basePage = overlayLayers.base
     val topPage = overlayLayers.top
     val overlayPage = overlayLayers.overlay
     val page = overlayLayers.active
-    val remoteDesktopDarkStage = page == HomeOverlay.RemoteDesktop && remoteDesktopImmersive
+    val activeDesktopController = model.remoteDesktopFor(state.hostId)
+    val activeDesktopUi by (activeDesktopController?.uiState?.collectAsState() ?: remember { mutableStateOf(RemoteDesktopUiState()) })
+    LaunchedEffect(
+        remoteDesktopOpen,
+        remoteDesktopSuspendedToChat,
+        activeDesktopUi.sessionId,
+        activeDesktopUi.connecting,
+        activeDesktopUi.streaming,
+    ) {
+        if (
+            remoteDesktopOpen &&
+            remoteDesktopSuspendedToChat &&
+            activeDesktopUi.sessionId == null &&
+            !activeDesktopUi.connecting &&
+            !activeDesktopUi.streaming &&
+            activeDesktopController?.isBackgroundSuspended() != true
+        ) {
+            remoteDesktopSuspendedToChat = false
+            remoteDesktopOpen = false
+        }
+    }
+    val remoteDesktopDarkStage = page == HomeOverlay.RemoteDesktop && (remoteDesktopImmersive || activeDesktopUi.isStageModeActive)
     OrbisSystemBars(
-        surface = if (remoteDesktopDarkStage) androidx.compose.ui.graphics.Color(0xFF0D1016) else MaterialTheme.colorScheme.surface,
+        surface = if (remoteDesktopDarkStage) {
+            if (activeDesktopUi.isStageModeActive) androidx.compose.ui.graphics.Color(0xFF050506)
+            else androidx.compose.ui.graphics.Color(0xFF0D1016)
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
         darkTheme = if (remoteDesktopDarkStage) true else LocalOrbisDarkTheme.current,
     )
     when {
@@ -1079,82 +1160,159 @@ internal fun RemoteApp(
                                 latestWorkspaceTree()
                             }
                         }
-                        // Three fixed page layers keep primary overlays (Sessions / Providers / Settings) and
-                        // detail pages (Chat / Downloads / Resources) mounted alive under RemoteDesktop, and
-                        // move the live full-featured Orbis workspace seamlessly into the floating mini-window
-                        // when `remoteDesktopMiniWindowOpen` is active without losing scroll or draft state.
-                        OrbisPageHost(
-                            onBack = {
-                                if (miniWindowHostedInRemoteDesktop) {
-                                    remoteDesktopMiniWindowSuspended = false
-                                    remoteDesktopMiniWindowOpen = false
-                                } else {
-                                    remoteDesktopMiniWindowSuspended = false
-                                    remoteDesktopMiniWindowOpen = false
-                                    remoteDesktopOpen = false
-                                }
-                            },
-                            open = overlayPage != null,
-                            contentKey = overlayPage,
-                            canNavigateBack = !miniWindowHostedInRemoteDesktop,
-                            animateEnter = true,
-                            underlay = {
+                        // Keep RemoteDesktop / Stage mounted in a fixed composition slot while `remoteDesktopOpen`
+                        // is true so switching between Stage and Chat (`remoteDesktopSuspendedToChat`) swaps pages
+                        // cleanly without tearing down the live desktop session, decoder, or video surface (ADR-0139 SC-08).
+                        val desktopVisible = overlayPage == HomeOverlay.RemoteDesktop
+                        BackHandler(enabled = desktopVisible && !miniWindowHostedInRemoteDesktop) {
+                            remoteDesktopMiniWindowSuspended = false
+                            remoteDesktopMiniWindowOpen = false
+                            remoteDesktopSuspendedToChat = false
+                            remoteDesktopOpen = false
+                        }
+                        Box(Modifier.fillMaxSize()) {
+                            Box(
+                                Modifier
+                                    .fillMaxSize()
+                                    .zIndex(if (desktopVisible) 0f else 1f),
+                            ) {
                                 if (!miniWindowHostedInRemoteDesktop) {
                                     movableWorkspaceTree()
-                                } else {
-                                    Box(Modifier.fillMaxSize())
                                 }
-                            },
-                        ) {
-                            when (overlayPage) {
-                                HomeOverlay.RemoteDesktop -> RemoteDesktopScreen(
-                                    state = state,
-                                    controller = model.remoteDesktopFor(state.hostId),
-                                    onBack = {
-                                        remoteDesktopMiniWindowSuspended = false
-                                        remoteDesktopMiniWindowOpen = false
-                                        remoteDesktopOpen = false
-                                    },
-                                    onFeedback = { msg -> model.showShortFeedback(msg, "remote-desktop:${java.util.UUID.randomUUID()}") },
-                                    immersiveOpen = remoteDesktopImmersive,
-                                    onImmersiveOpenChange = { wantImmersive ->
-                                        if (!wantImmersive) {
-                                            if (remoteDesktopMiniWindowOpen) {
-                                                remoteDesktopMiniWindowSuspended = true
+                            }
+                            if (remoteDesktopOpen) {
+                                Box(
+                                    Modifier
+                                        .fillMaxSize()
+                                        .zIndex(if (desktopVisible) 2f else 0f)
+                                        .graphicsLayer { alpha = if (desktopVisible) 1f else 0f },
+                                ) {
+                                    RemoteDesktopScreen(
+                                        state = state,
+                                        controller = activeDesktopController,
+                                        onBack = {
+                                            remoteDesktopMiniWindowSuspended = false
+                                            remoteDesktopMiniWindowOpen = false
+                                            remoteDesktopSuspendedToChat = false
+                                            remoteDesktopOpen = false
+                                        },
+                                        onFeedback = { msg -> model.showShortFeedback(msg, "remote-desktop:${java.util.UUID.randomUUID()}") },
+                                        immersiveOpen = remoteDesktopImmersive,
+                                        onImmersiveOpenChange = { wantImmersive ->
+                                            if (!wantImmersive) {
+                                                if (remoteDesktopMiniWindowOpen) {
+                                                    remoteDesktopMiniWindowSuspended = true
+                                                    remoteDesktopMiniWindowOpen = false
+                                                }
+                                                remoteDesktopImmersive = false
+                                            } else {
+                                                remoteDesktopImmersive = true
+                                                if (remoteDesktopMiniWindowSuspended) {
+                                                    remoteDesktopMiniWindowSuspended = false
+                                                    remoteDesktopMiniWindowOpen = true
+                                                }
+                                            }
+                                        },
+                                        miniWindowOpen = miniWindowHostedInRemoteDesktop,
+                                        onMiniWindowOpenChange = { wantOpen ->
+                                            remoteDesktopMiniWindowSuspended = false
+                                            if (wantOpen && remoteDesktopImmersive) {
+                                                if (settingsOverlayOpen) settingsOverlayOpen = false
+                                                if (state.selectedRuntimeId == null && !effectiveBotMode && homeTab == HomeTab.Settings) {
+                                                    homeTab = HomeTab.Chat
+                                                }
+                                                remoteDesktopMiniWindowOpen = true
+                                            } else {
                                                 remoteDesktopMiniWindowOpen = false
                                             }
-                                            remoteDesktopImmersive = false
-                                        } else {
-                                            remoteDesktopImmersive = true
-                                            if (remoteDesktopMiniWindowSuspended) {
-                                                remoteDesktopMiniWindowSuspended = false
-                                                remoteDesktopMiniWindowOpen = true
+                                        },
+                                        miniWindowContent = {
+                                            CompositionLocalProvider(
+                                                LocalPageActive provides true,
+                                                LocalPageBackGate provides null,
+                                            ) {
+                                                movableWorkspaceTree()
                                             }
-                                        }
-                                    },
-                                    miniWindowOpen = miniWindowHostedInRemoteDesktop,
-                                    onMiniWindowOpenChange = { wantOpen ->
-                                        remoteDesktopMiniWindowSuspended = false
-                                        if (wantOpen && remoteDesktopImmersive) {
+                                        },
+                                        stageActiveVisible = desktopVisible,
+                                        onSwitchToChat = {
+                                            remoteDesktopMiniWindowSuspended = false
+                                            remoteDesktopMiniWindowOpen = false
                                             if (settingsOverlayOpen) settingsOverlayOpen = false
+                                            if (sessionsOverlayOpen) sessionsOverlayOpen = false
+                                            if (providersOverlayOpen) providersOverlayOpen = false
+                                            allDownloadsOpen = false
+                                            resourcesOpen = false
                                             if (state.selectedRuntimeId == null && !effectiveBotMode && homeTab == HomeTab.Settings) {
                                                 homeTab = HomeTab.Chat
                                             }
-                                            remoteDesktopMiniWindowOpen = true
-                                        } else {
-                                            remoteDesktopMiniWindowOpen = false
-                                        }
-                                    },
-                                    miniWindowContent = {
-                                        CompositionLocalProvider(
-                                            LocalPageActive provides true,
-                                            LocalPageBackGate provides null,
+                                            remoteDesktopSuspendedToChat = true
+                                        },
+                                        sharedWorkspaceSheetContent = { activeStageDocPath, isStageCtx, fullScreen, onToggleFullScreen, onClose ->
+                                            StageSharedWorkspacePanel(
+                                                state = state,
+                                                model = model,
+                                                activeStageDocumentPath = activeStageDocPath,
+                                                isStageContext = isStageCtx,
+                                                fullScreen = fullScreen,
+                                                onToggleFullScreen = onToggleFullScreen,
+                                                onClose = onClose,
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                            if (
+                                remoteDesktopOpen &&
+                                remoteDesktopSuspendedToChat &&
+                                (activeDesktopUi.sessionId != null || activeDesktopUi.connecting || activeDesktopUi.streaming)
+                            ) {
+                                val pillDark = LocalOrbisDarkTheme.current
+                                val pillPalette = remember(pillDark) { orbisPalette(dark = pillDark, appearance = OrbisMaterial.Mist) }
+                                CompositionLocalProvider(
+                                    LocalOrbisPalette provides pillPalette,
+                                    LocalNeumorphColors provides pillPalette.material,
+                                    LocalOrbisSurface provides null,
+                                ) {
+                                    OrbisFrostedFloaterSurface(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .statusBarsPadding()
+                                            .padding(top = 56.dp, end = 12.dp)
+                                            .zIndex(3f),
+                                        shape = CircleShape,
+                                        shadowScale = 0.65f,
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .clickable(role = androidx.compose.ui.semantics.Role.Button) {
+                                                    remoteDesktopSuspendedToChat = false
+                                                }
+                                                .padding(start = 10.dp, end = 14.dp, top = 7.dp, bottom = 7.dp)
+                                                .testTag("stage-return-to-desktop-pill"),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(7.dp),
                                         ) {
-                                            movableWorkspaceTree()
+                                            NeumorphStatusDot(
+                                                tint = pillPalette.success,
+                                                pulsing = activeDesktopUi.connecting && !activeDesktopUi.streaming,
+                                                idle = !activeDesktopUi.streaming && !activeDesktopUi.connecting,
+                                            )
+                                            StageAppIcon(
+                                                appKey = activeDesktopUi.activeStageAppId,
+                                                appName = activeDesktopUi.activeStageAppName ?: L10n.tr("切回桌面"),
+                                                iconPngBase64 = activeDesktopUi.activeStageIconBase64,
+                                                size = 18.dp,
+                                            )
+                                            Text(
+                                                text = L10n.tr("切回桌面"),
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = pillPalette.ink,
+                                                maxLines = 1,
+                                            )
                                         }
-                                    },
-                                )
-                                else -> Unit
+                                    }
+                                }
                             }
                         }
                         FeedbackOverlay(
@@ -2733,7 +2891,11 @@ internal fun ChatScreen(
     // Capability-driven history mode (ADR-0115 Phase 5): a Bot main chat defaults to linear
     // transcript search when the backend profile omits /tree, and unlocks HistoryTreePage automatically
     // if /tree is advertised in runtime capabilities.
-    val useLinearHistory = usesLinearTranscriptHistory(isBotMainChat, state.capabilities[runtimeId]?.commands)
+    val useLinearHistory = usesLinearTranscriptHistory(
+        isBotMainChat = isBotMainChat,
+        commands = state.capabilities[runtimeId]?.commands,
+        agentKind = runtime?.agentKind ?: GEMINI_WEB_KIND.takeIf { runtimeId.startsWith("gemini-web:") },
+    )
     val optionCommand = when {
         historyOpen -> "tree".takeUnless { useLinearHistory }
         modelConfigurationOpen -> modelConfigurationSetting
@@ -5451,6 +5613,92 @@ private fun ChatSharedWorkspacePanel(
     )
 }
 
+@Composable
+private fun StageSharedWorkspacePanel(
+    state: RemoteState,
+    model: RemoteViewModel,
+    activeStageDocumentPath: String?,
+    isStageContext: Boolean,
+    fullScreen: Boolean,
+    onToggleFullScreen: (Boolean) -> Unit,
+    onClose: () -> Unit,
+) {
+    DisposableEffect(Unit) {
+        onDispose { model.clearSharedWorkspacePreview() }
+    }
+    val sessionDirs = state.botSnapshot?.projectDirs.orEmpty()
+    val defaultCwd = sessionDirs.firstOrNull().orEmpty()
+    SharedWorkspaceSheetContent(
+        roots = state.sharedWorkspaceRoots,
+        entries = state.sharedWorkspaceEntries,
+        truncated = state.sharedWorkspaceTruncated,
+        totalEntries = state.sharedWorkspaceTotalEntries,
+        currentPath = state.sharedWorkspaceCurrentPath,
+        parentPath = state.sharedWorkspaceParentPath,
+        sessionCwd = defaultCwd,
+        sessionCwds = sessionDirs,
+        activeStageDocumentPath = activeStageDocumentPath,
+        isStageContext = isStageContext,
+        loading = state.sharedWorkspaceLoading,
+        loadingMore = state.sharedWorkspaceLoadingMore,
+        appliedSearchQuery = state.sharedWorkspaceSearchQuery,
+        mutating = state.sharedWorkspaceMutating,
+        highlightedPath = state.sharedWorkspaceHighlightedPath,
+        thumbnails = state.sharedWorkspaceThumbnails,
+        error = state.sharedWorkspaceError,
+        previewFile = state.sharedWorkspacePreviewFile,
+        previewLoading = state.sharedWorkspacePreviewLoading,
+        hostId = state.hostId,
+        downloads = state.downloads,
+        agentDisplayTitle = state.hostName ?: L10n.tr("电脑"),
+        runtimeStatus = null,
+        messageCount = 0,
+        fullScreen = fullScreen,
+        isDockedSplit = false,
+        sort = state.sharedWorkspaceSort,
+        locateNotice = state.sharedWorkspaceLocateNotice,
+        dependencies = state.sharedWorkspaceDependencies,
+        dependenciesPath = state.sharedWorkspaceDependenciesPath,
+        dependenciesLoading = state.sharedWorkspaceDependenciesLoading,
+        dependenciesTotalBytes = state.sharedWorkspaceDependenciesTotalBytes,
+        cachedResourcePaths = state.sharedWorkspaceCachedPaths,
+        onToggleFullScreen = onToggleFullScreen,
+        onRefreshRoots = model::refreshSharedWorkspaceRoots,
+        onListDirectory = { path -> model.listSharedWorkspace(path) },
+        onSearchDirectory = { path, query -> model.listSharedWorkspace(path, query) },
+        onLoadMore = model::loadMoreSharedWorkspace,
+        onToggleSort = model::toggleSharedWorkspaceSort,
+        onClearLocateNotice = model::clearSharedWorkspaceLocateNotice,
+        onScanDependencies = model::scanSharedWorkspaceDependencies,
+        onFetchResource = { path, onResult -> model.fetchSharedWorkspaceResource(path, onResult = onResult) },
+        onLocatePath = { rawPath, openPreviewIfFile ->
+            val ok = model.locateSharedWorkspace(
+                path = rawPath,
+                cwd = state.sharedWorkspaceCurrentPath.ifBlank { defaultCwd.ifBlank { null } },
+                openPreviewIfFile = openPreviewIfFile,
+            )
+            if (ok && openPreviewIfFile) {
+                onToggleFullScreen(true)
+            }
+        },
+        onOpenFile = model::readSharedWorkspaceFile,
+        onDownloadFile = { path -> model.downloadFile(path, fromSharedWorkspace = true) },
+        onPrepareShareFile = { entry -> model.prepareWorkspaceShare(state.hostId, entry) },
+        onCancelDownload = model::cancelDownload,
+        onRequestThumbnail = model::requestSharedWorkspaceThumbnail,
+        onWriteFile = model::writeSharedWorkspaceFile,
+        onRenameEntry = model::renameSharedWorkspaceEntry,
+        onClearHighlight = model::clearSharedWorkspaceHighlight,
+        onClosePreview = model::clearSharedWorkspacePreview,
+        onQuickAsk = null,
+        onInsertReference = null,
+        onClose = {
+            model.clearSharedWorkspacePreview()
+            onClose()
+        },
+    )
+}
+
 /** 会话元信息行共用的左侧槽宽：顶部信息块的图标与状态点都从这里起笔，文字才会落在同一条左基准线上。 */
 private val MetaLineLeadingSlot = 20.dp
 
@@ -6513,7 +6761,8 @@ private fun ComposerContextNotice(status: ComposerStatus) {
 internal fun usesLinearTranscriptHistory(
     isBotMainChat: Boolean,
     commands: List<RuntimeSlashCommand>?,
-): Boolean = isBotMainChat && commands?.none { it.name == "tree" } != false
+    agentKind: String? = null,
+): Boolean = (isBotMainChat || agentKind == GEMINI_WEB_KIND) && commands?.none { it.name == "tree" } != false
 
 /**
  * 会话列表顶部状态行：展示读取进度与截断消息的「完整内容」入口。
@@ -8011,11 +8260,12 @@ private fun NoticeBanner(
     onClick: (() -> Unit)? = null,
     showRecheckHint: Boolean = true,
 ) {
+    val bannerEngraving = if (severity == "info") CardEngraving.Idle else CardEngraving.Waiting
     NeumorphSurface(
         modifier.fillMaxWidth(),
         shape = RemoteUi.ControlShape,
         shadowScale = 0.6f,
-        contentPadding = 12.dp,
+        contentInset = 12.dp,
         onClick = onClick,
     ) {
         val (symbol, tint) = when (severity) {
@@ -8023,7 +8273,11 @@ private fun NoticeBanner(
             "warning" -> OrbisSymbols.Warning to LocalOrbisPalette.current.warning
             else -> OrbisSymbols.Info to MaterialTheme.colorScheme.onSurfaceVariant
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.Top) {
+        Row(
+            modifier = Modifier.fillMaxWidth().cloudEngraving(bannerEngraving).padding(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
             Icon(symbol, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp).padding(top = 1.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(text, style = MaterialTheme.typography.bodyMedium,

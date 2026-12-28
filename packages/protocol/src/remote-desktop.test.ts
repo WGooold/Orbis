@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   DeviceE2ePayloadSchema,
+  HOST_FEATURE_DESKTOP_NOTIFICATIONS,
   HOST_FEATURE_REMOTE_DESKTOP,
   PROTOCOL_VERSION,
   REMOTE_DESKTOP_BINARY_RUNTIME_ID,
@@ -282,5 +283,294 @@ describe("remote-desktop protocol contract (ADR-0120)", () => {
       pasted: true,
     });
     expect(res.type === "host.desktop.clipboard.result" && res.pasted).toBe(true);
+  });
+
+  it("validates ADR-0139 Stage Core protocol messages and preserves legacy desktop compatibility", () => {
+    const startStage = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.start",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-stage-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      stageMode: "stage",
+      viewportPoints: { width: 390, height: 780, scale: 3 },
+      targetWindowId: "1024",
+    });
+    expect(startStage.type === "host.desktop.start" && startStage.stageMode).toBe("stage");
+
+    const launcherReq = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.stage.launcher.list",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-launch-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      includeThumbnails: true,
+      knownIconAppIds: ["com.apple.finder"],
+    });
+    expect(launcherReq.type === "host.desktop.stage.launcher.list" && launcherReq.knownIconAppIds).toEqual(["com.apple.finder"]);
+
+    const actionReq = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.stage.window.action",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-act-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      action: "open_app",
+      bundleId: "com.apple.Safari",
+      appName: "Safari",
+    });
+    expect(actionReq.type === "host.desktop.stage.window.action" && actionReq.action).toBe("open_app");
+
+    const textReq = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.stage.text.commit",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-txt-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      text: "你好",
+      backspacesBefore: 2,
+    });
+    expect(textReq.type === "host.desktop.stage.text.commit" && textReq.backspacesBefore).toBe(2);
+
+    const stateMsg = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.state",
+      protocolVersion: PROTOCOL_VERSION,
+      platform: "darwin",
+      policy: { enabled: true, allowInput: true },
+      permissions: { screenRecording: "granted", accessibility: "granted" },
+      displays: [],
+      supportedCodecs: ["h264"],
+      stage: {
+        mode: "stage",
+        backend: "cg_virtual_display",
+        activeWindowId: "1024",
+        activePid: 4201,
+        activeAppName: "Finder",
+        shownArea: { x: 0, y: 24, width: 780, height: 1560 },
+      },
+    });
+    expect(stateMsg.type === "host.desktop.state" && stateMsg.stage?.backend).toBe("cg_virtual_display");
+
+    const eventMsg = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.stage.event",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      eventKind: "text_focus",
+      focused: true,
+      caretNormRect: { x: 200, y: 820, width: 4, height: 32 },
+    });
+    expect(eventMsg.type === "host.desktop.stage.event" && eventMsg.eventKind).toBe("text_focus");
+
+    const scrollWithPhase = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.input",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      events: [{ kind: "mouse", action: "scroll", normX: 500, normY: 500, scrollY: -24, scrollPhase: "began" }],
+    });
+    expect(scrollWithPhase.type === "host.desktop.input" && scrollWithPhase.events[0]?.kind).toBe("mouse");
+
+    const menuListReq = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.stage.menu.list",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-menu-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      parentPath: [1],
+      query: "xinjian",
+    });
+    expect(menuListReq.type === "host.desktop.stage.menu.list" && menuListReq.parentPath).toEqual([1]);
+
+    const menuInvokeReq = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.stage.menu.invoke",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-menu-2",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      menuPath: [1, 0],
+    });
+    expect(menuInvokeReq.type === "host.desktop.stage.menu.invoke" && menuInvokeReq.menuPath).toEqual([1, 0]);
+
+    const menuStateMsg = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.stage.menu.state",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-menu-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      pid: 4201,
+      appName: "Finder",
+      parentPath: [1],
+      items: [
+        {
+          title: "新建访达窗口",
+          menuPath: [1, 0],
+          enabled: true,
+          hasSubmenu: false,
+          shortcut: "⌘N",
+          breadcrumb: "文件 › 新建访达窗口",
+        },
+      ],
+    });
+    expect(menuStateMsg.type === "host.desktop.stage.menu.state" && menuStateMsg.items[0]?.shortcut).toBe("⌘N");
+
+    const privacyEventMsg = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.stage.event",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      eventKind: "privacy_cover_changed",
+      privacyCoverActive: false,
+    });
+    expect(
+      privacyEventMsg.type === "host.desktop.stage.event" && privacyEventMsg.privacyCoverActive,
+    ).toBe(false);
+
+    // ADR-0141 Windows Super-Stage protocol extensions (win_idd_virtual_display, multi-touch, vertical snap split)
+    const winStageState = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.state",
+      protocolVersion: PROTOCOL_VERSION,
+      platform: "win32",
+      policy: { enabled: true, allowInput: true },
+      permissions: { screenRecording: "granted", accessibility: "granted" },
+      displays: [],
+      supportedCodecs: ["h264"],
+      targetFps: 120,
+      stage: {
+        mode: "stage",
+        backend: "win_idd_virtual_display",
+        activeWindowId: "0x001204A0",
+        activePid: 8120,
+        activeAppName: "Code",
+        secondaryWindowId: "0x002408B2",
+        secondaryPid: 9412,
+        secondaryAppName: "WindowsTerminal",
+        splitRatio: 0.5,
+        dpiScalePercent: 225,
+        refreshRate: 120,
+        nativeTouch: true,
+        shownArea: { x: 3840, y: 0, width: 1178, height: 2400 },
+      },
+    });
+    expect(
+      winStageState.type === "host.desktop.state" && winStageState.stage?.backend,
+    ).toBe("win_idd_virtual_display");
+    expect(
+      winStageState.type === "host.desktop.state" && winStageState.stage?.dpiScalePercent,
+    ).toBe(225);
+
+    const multiTouchReq = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.input",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      events: [
+        {
+          kind: "touch",
+          action: "move",
+          pointerType: "touch",
+          points: [
+            { id: 0, normX: 320, normY: 410, pressure: 0.72 },
+            { id: 1, normX: 680, normY: 590, pressure: 0.75 },
+          ],
+        },
+      ],
+    });
+    expect(
+      multiTouchReq.type === "host.desktop.input" &&
+        multiTouchReq.events[0]?.kind === "touch" &&
+        multiTouchReq.events[0].points?.length,
+    ).toBe(2);
+
+    // Backwards compatibility with mobile `touches` + per-point `pointerType` wire encoding (v5/v6 APKs & iOS)
+    const legacyMobileTouchReq = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.input",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      events: [
+        {
+          kind: "touch",
+          action: "down",
+          displayId: "DISPLAY315",
+          touches: [
+            { id: 0, normX: 500, normY: 500, pressure: 0.7, pointerType: "touch" },
+            { id: 1, normX: 600, normY: 620, pressure: 0.85, tiltX: 8, tiltY: -4, pointerType: "pen" },
+          ],
+        },
+      ],
+    });
+    expect(
+      legacyMobileTouchReq.type === "host.desktop.input" &&
+        legacyMobileTouchReq.events[0]?.kind === "touch" &&
+        legacyMobileTouchReq.events[0].touches?.length,
+    ).toBe(2);
+
+    // Rejects touch event missing both `points` and `touches`
+    expect(() =>
+      DeviceE2ePayloadSchema.parse({
+        type: "host.desktop.input",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+        events: [{ kind: "touch", action: "down" }],
+      }),
+    ).toThrow();
+
+    const snapSecondaryReq = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.stage.window.action",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-snap-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      action: "snap_secondary",
+      windowId: "0x002408B2",
+      pid: 9412,
+      appName: "WindowsTerminal",
+      splitRatio: 0.5,
+    });
+    expect(
+      snapSecondaryReq.type === "host.desktop.stage.window.action" && snapSecondaryReq.action,
+    ).toBe("snap_secondary");
+
+    const quitAppReq = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.stage.window.action",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-quit-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      action: "quit_app",
+      pid: 27728,
+      bundleId: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+      appId: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+      appName: "QQ",
+    });
+    expect(
+      quitAppReq.type === "host.desktop.stage.window.action" && quitAppReq.action,
+    ).toBe("quit_app");
+  });
+
+  it("validates desktop notification capture toggle and push event messages", () => {
+    expect(HOST_FEATURE_DESKTOP_NOTIFICATIONS).toBe("host.desktop.notifications.v1");
+
+    const toggleReq = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.notifications.set",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-notif-set-1",
+      enabled: true,
+    });
+    expect(toggleReq.type === "host.desktop.notifications.set" && toggleReq.enabled).toBe(true);
+
+    const stateWithForward = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.state",
+      protocolVersion: PROTOCOL_VERSION,
+      platform: "darwin",
+      policy: { enabled: true, allowInput: true, forwardNotifications: true },
+      permissions: { screenRecording: "granted", accessibility: "granted" },
+      displays: [],
+      supportedCodecs: ["h264"],
+    });
+    expect(
+      stateWithForward.type === "host.desktop.state" &&
+        stateWithForward.policy.forwardNotifications,
+    ).toBe(true);
+
+    const notifEvent = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.notification",
+      protocolVersion: PROTOCOL_VERSION,
+      notificationId: "mac-nc:548B659D-D0FB-46EC-BF71-8E78CDCE0F5C",
+      appName: "微信",
+      bundleId: "com.tencent.xinWeChat",
+      title: "产品群",
+      subtitle: "3 条新消息",
+      body: "今晚八点评审",
+      createdAt: 1_798_372_000_000,
+    });
+    expect(notifEvent.type === "host.desktop.notification" && notifEvent.appName).toBe("微信");
   });
 });

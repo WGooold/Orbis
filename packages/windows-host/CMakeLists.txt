@@ -98,7 +98,18 @@ if(APPLE)
     set(_orbis_helper_archs "${CMAKE_HOST_SYSTEM_PROCESSOR}")
   endif()
   find_program(ORBIS_SWIFTC_EXECUTABLE NAMES swiftc REQUIRED)
-  set(_orbis_helper_swift_src "${CMAKE_CURRENT_SOURCE_DIR}/macos/orbis-desktop-helper.swift")
+  set(_orbis_helper_swift_srcs
+    "${CMAKE_CURRENT_SOURCE_DIR}/macos/orbis-desktop-helper.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StageDisplay.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StageWindowManager.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StageObserver.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StageLauncher.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StageInput.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StageMenuBar.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StagePrivacyCover.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StageCursor.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StageVirtualMic.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StageNotifications.swift")
   set(_orbis_helper_stage_dir "${CMAKE_CURRENT_BINARY_DIR}/helper-bin")
   set(_orbis_helper_staged "${_orbis_helper_stage_dir}/orbis-desktop-helper")
   list(LENGTH _orbis_helper_archs _orbis_helper_arch_count)
@@ -112,8 +123,8 @@ if(APPLE)
         COMMAND ${CMAKE_COMMAND} -E make_directory "${_orbis_helper_stage_dir}"
         COMMAND "${ORBIS_SWIFTC_EXECUTABLE}" -O -swift-version 5
           -target "${_arch}-apple-macos${_orbis_macos_deployment_target}"
-          "${_orbis_helper_swift_src}" -o "${_slice}"
-        DEPENDS "${_orbis_helper_swift_src}"
+          ${_orbis_helper_swift_srcs} -o "${_slice}"
+        DEPENDS ${_orbis_helper_swift_srcs}
         COMMENT "Compiling orbis-desktop-helper (${_arch})"
         VERBATIM)
       list(APPEND _orbis_helper_slices "${_slice}")
@@ -131,23 +142,65 @@ if(APPLE)
       COMMAND ${CMAKE_COMMAND} -E make_directory "${_orbis_helper_stage_dir}"
       COMMAND "${ORBIS_SWIFTC_EXECUTABLE}" -O -swift-version 5
         -target "${_orbis_helper_arch}-apple-macos${_orbis_macos_deployment_target}"
-        "${_orbis_helper_swift_src}" -o "${_orbis_helper_staged}"
-      DEPENDS "${_orbis_helper_swift_src}"
+        ${_orbis_helper_swift_srcs} -o "${_orbis_helper_staged}"
+      DEPENDS ${_orbis_helper_swift_srcs}
       COMMENT "Compiling orbis-desktop-helper (${_orbis_helper_arch})"
       VERBATIM)
   endif()
   add_custom_target(orbis-desktop-helper ALL DEPENDS "${_orbis_helper_staged}")
   add_dependencies(OrbisHost orbis-desktop-helper)
+  set(_orbis_vmic_c "${CMAKE_CURRENT_SOURCE_DIR}/macos/virtual-mic/OrbisVirtualMic.c")
+  set(_orbis_vmic_plist "${CMAKE_CURRENT_SOURCE_DIR}/macos/virtual-mic/Info.plist")
+  set(_orbis_vmic_staged_dir "${_orbis_helper_stage_dir}/OrbisVirtualMic.driver/Contents")
+  set(_orbis_vmic_staged_bin "${_orbis_vmic_staged_dir}/MacOS/OrbisVirtualMic")
+  add_custom_command(
+    OUTPUT "${_orbis_vmic_staged_bin}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_orbis_vmic_staged_dir}/MacOS"
+    COMMAND /usr/bin/clang -O2 -bundle
+      -arch arm64 -arch x86_64
+      -mmacosx-version-min=${_orbis_macos_deployment_target}
+      -framework CoreFoundation -framework CoreAudio
+      "${_orbis_vmic_c}" -o "${_orbis_vmic_staged_bin}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_orbis_vmic_plist}" "${_orbis_vmic_staged_dir}/Info.plist"
+    DEPENDS "${_orbis_vmic_c}" "${_orbis_vmic_plist}"
+    COMMENT "Compiling universal OrbisVirtualMic.driver CoreAudio HAL plugin"
+    VERBATIM)
+  add_custom_target(orbis-virtual-mic-driver ALL DEPENDS "${_orbis_vmic_staged_bin}")
+  add_dependencies(OrbisHost orbis-virtual-mic-driver)
   add_custom_command(TARGET OrbisHost POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_CONTENT_DIR:OrbisHost>/MacOS"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_orbis_helper_staged}" "$<TARGET_BUNDLE_CONTENT_DIR:OrbisHost>/MacOS/orbis-desktop-helper"
     COMMAND /bin/chmod +x "$<TARGET_BUNDLE_CONTENT_DIR:OrbisHost>/MacOS/orbis-desktop-helper"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_CONTENT_DIR:OrbisHost>/Resources/drivers"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${_orbis_helper_stage_dir}/OrbisVirtualMic.driver" "$<TARGET_BUNDLE_CONTENT_DIR:OrbisHost>/Resources/drivers/OrbisVirtualMic.driver"
     COMMAND /bin/sh -c "plist=\"$1\"; set_key() { /usr/libexec/PlistBuddy -c \"Set :$1 '$2'\" \"$plist\" 2>/dev/null || /usr/libexec/PlistBuddy -c \"Add :$1 string '$2'\" \"$plist\"; }; set_key NSAppleEventsUsageDescription 'Orbis opens agents in Terminal.'; set_key NSDesktopFolderUsageDescription 'Orbis accesses files in your Desktop folder for workspaces and MCP tools.'; set_key NSDownloadsFolderUsageDescription 'Orbis accesses files in your Downloads folder for workspaces and MCP tools.'; set_key NSDocumentsFolderUsageDescription 'Orbis accesses files in your Documents folder for workspaces and MCP tools.'; set_key NSRemovableVolumesUsageDescription 'Orbis accesses files on external drives for workspaces and MCP tools.'; set_key NSScreenCaptureUsageDescription 'Orbis captures your screen only during an authorized Remote Desktop session or MCP desktop tool request.'" -- "$<TARGET_BUNDLE_CONTENT_DIR:OrbisHost>/Info.plist"
     VERBATIM)
 elseif(WIN32)
-  add_executable(orbis-desktop-helper src/helper/orbis_desktop_helper_win.cpp)
+  add_executable(orbis-desktop-helper
+    src/helper/orbis_desktop_helper_win.cpp
+    src/helper/stage/stage_pinyin_win.cpp
+    src/helper/stage/stage_driver_win.cpp
+    src/helper/stage/stage_display_win.cpp
+    src/helper/stage/stage_input_win.cpp
+    src/helper/stage/stage_observer_win.cpp
+    src/helper/stage/stage_audio_win.cpp
+    src/helper/stage/stage_privacy_cover_win.cpp
+    src/helper/stage/stage_mirror_hud_win.cpp
+    src/helper/stage/stage_notifications_win.cpp
+    src/helper/stage/stage_launcher_win.cpp
+    src/helper/stage/stage_menubar_win.cpp
+    src/helper/stage/stage_window_manager_win.cpp
+    src/helper/stage/stage_self_test_win.cpp)
+  target_include_directories(orbis-desktop-helper PRIVATE src/helper)
   target_link_libraries(orbis-desktop-helper PRIVATE
-    d3d11 dxgi mfplat mfuuid mf ole32 oleaut32 uuid gdiplus gdi32 user32 shcore wtsapi32 advapi32 winmm)
+    d3d11 dxgi mfplat mfuuid mf ole32 oleaut32 uuid gdiplus gdi32 user32 shcore wtsapi32 advapi32 winmm
+    crypt32 ncrypt setupapi cfgmgr32 newdev dwmapi shell32 imm32)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/drivers/vbcable/vbMmeCable64_win10.inf")
+    add_custom_command(TARGET orbis-desktop-helper POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:orbis-desktop-helper>/drivers/vbcable"
+      COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/drivers/vbcable" "$<TARGET_FILE_DIR:orbis-desktop-helper>/drivers/vbcable"
+      VERBATIM)
+  endif()
 endif()
 set_source_files_properties(src/qml/Main.qml PROPERTIES QT_RESOURCE_ALIAS Main.qml)
 set_source_files_properties(src/qml/Card.qml PROPERTIES QT_RESOURCE_ALIAS Card.qml)
@@ -380,6 +433,8 @@ if(BUILD_TESTING)
   if(APPLE)
     add_test(NAME desktop-helper-encode
       COMMAND "$<TARGET_BUNDLE_CONTENT_DIR:OrbisHost>/MacOS/orbis-desktop-helper" --self-test-encode)
+    add_test(NAME desktop-helper-stage
+      COMMAND "$<TARGET_BUNDLE_CONTENT_DIR:OrbisHost>/MacOS/orbis-desktop-helper" --self-test-stage)
   elseif(WIN32)
     add_test(NAME desktop-helper-encode
       COMMAND $<TARGET_FILE:orbis-desktop-helper> --self-test-encode)

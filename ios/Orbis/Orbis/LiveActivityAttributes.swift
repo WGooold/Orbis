@@ -68,6 +68,7 @@ struct OrbisLiveActivityAttributes: Codable, Hashable, Sendable {
     var initialFocusKey: String? = nil
     var initialTitle: String? = nil
     var source: NotificationSource? = nil
+    var surfaceStyle: OrbisSystemSurfaceStyle? = nil
 
     static func remotePairingRef(hostId: String, deviceId: String, credential: String) -> String {
         let data = (try? JSONSerialization.data(withJSONObject: ["orbis.live-activity-pairing-v1", hostId, deviceId,
@@ -106,10 +107,13 @@ struct OrbisLiveActivityPresentation {
     let source: NotificationSource
     let badge: String?
     let status: Status
+    let surfaceStyle: OrbisSystemSurfaceStyle
 
     init(state: OrbisLiveActivityState, isStale: Bool, language: String, title: String? = nil,
-         hostId: String = "", source: NotificationSource? = nil, badge: String? = nil) {
+         hostId: String = "", source: NotificationSource? = nil, badge: String? = nil,
+         surfaceStyle: OrbisSystemSurfaceStyle = .defaults) {
         self.state = state; self.language = language; self.badge = badge
+        self.surfaceStyle = surfaceStyle
         self.source = source ?? .fallback(hostId: hostId, language: language)
         self.title = state.isValid ? title : nil
         if !state.isValid || state.phase == "stale" || isStale && state.phase != "ended" { status = .stale }
@@ -178,4 +182,14 @@ struct OrbisLiveActivityPresentation {
     }
     var sourceAccessibilityLabel: String { [source.name, headline].joined(separator: ", ") }
     var compactStatusAccessibilityLabel: String { [headline, startedText].compactMap { $0 }.joined(separator: ", ") }
+
+    var plaqueKind: PorcelainPlaqueKind {
+        switch status {
+        case .running: return .running
+        case .attention: return .attention
+        case .completed: return .completed
+        case .failed: return .failed
+        case .stale, .cancelled, .ended: return .resting
+        }
+    }
 }

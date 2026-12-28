@@ -18,12 +18,15 @@ import {
 import { createRelayServer, type RelayServer } from "@orbis/relay";
 import {
   EnvelopeReassembler,
+  HOST_FEATURE_DESKTOP_NOTIFICATIONS,
   HOST_FEATURE_REMOTE_DESKTOP,
   PROTOCOL_VERSION,
   REMOTE_DESKTOP_BINARY_RUNTIME_ID,
   decodeArtifactChunkFrame,
+  decodeImaAdpcmPayload,
   decodeRemoteDesktopAudioPacket,
   decodeRemoteDesktopMediaFrame,
+  encodeImaAdpcmMono,
   encodeImaAdpcmStereo,
   encodeRemoteDesktopAudioPacket,
   encodeRemoteDesktopMediaFrame,
@@ -47,6 +50,11 @@ import {
   type DesktopHelperClipboardResult,
   type DesktopHelperDriver,
   type DesktopHelperInputParams,
+  type DesktopHelperMicConfigureParams,
+  type DesktopHelperMicConfigureResult,
+  type DesktopHelperNotificationEvent,
+  type DesktopHelperNotificationsConfigureParams,
+  type DesktopHelperNotificationsConfigureResult,
   type DesktopHelperProbeResult,
   type DesktopHelperScreenshotParams,
   type DesktopHelperScreenshotResult,
@@ -68,6 +76,7 @@ import {
   encodeUdpChunkNack,
   encodeUdpControlPacket,
   encodeUdpHandshakePing,
+  encodeUdpMicAudioPacket,
 } from "./remote-desktop-udp.js";
 import {
   REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT,
@@ -119,6 +128,11 @@ class MockDesktopHelperDriver implements DesktopHelperDriver {
   startedStreams: DesktopHelperStreamStartParams[] = [];
   configuredStreams: DesktopHelperStreamConfigureParams[] = [];
   receivedInputs: DesktopHelperInputParams[] = [];
+  micCapabilities: string[] = [];
+  virtualMicDeviceName: string | undefined = undefined;
+  micConfigurations: DesktopHelperMicConfigureParams[] = [];
+  receivedMicPackets: Uint8Array[] = [];
+  notificationConfigurations: DesktopHelperNotificationsConfigureParams[] = [];
   stopStreamCalls = 0;
   stopCalls = 0;
   #callbacks: DesktopHelperCallbacks = {};
@@ -133,7 +147,38 @@ class MockDesktopHelperDriver implements DesktopHelperDriver {
       displays: structuredClone(this.displays),
       permissions: { ...this.permissions },
       supportedCodecs: ["h264", "jpeg"],
+      ...(this.micCapabilities.length > 0 ? { capabilities: [...this.micCapabilities] } : {}),
+      ...(this.virtualMicDeviceName ? { virtualMicDeviceName: this.virtualMicDeviceName } : {}),
     };
+  }
+
+  async configureMic(params: DesktopHelperMicConfigureParams): Promise<DesktopHelperMicConfigureResult> {
+    this.micConfigurations.push(params);
+    return {
+      ok: true,
+      active: params.enabled,
+      ...(this.virtualMicDeviceName ? { deviceName: this.virtualMicDeviceName } : {}),
+    };
+  }
+
+  sendMicAudioFast(rawOrbaPacket: Uint8Array): boolean {
+    this.receivedMicPackets.push(Uint8Array.from(rawOrbaPacket));
+    return true;
+  }
+
+  async configureNotifications(
+    params: DesktopHelperNotificationsConfigureParams,
+  ): Promise<DesktopHelperNotificationsConfigureResult> {
+    this.isRunning = params.enabled || this.startedStreams.length > this.stopStreamCalls;
+    this.notificationConfigurations.push(params);
+    return {
+      ok: true,
+      active: params.enabled,
+    };
+  }
+
+  emitDesktopNotification(event: DesktopHelperNotificationEvent): void {
+    this.#callbacks.onDesktopNotification?.(event);
   }
 
   async screenshot(params: DesktopHelperScreenshotParams): Promise<DesktopHelperScreenshotResult> {
@@ -414,6 +459,7 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
     path?: "lan" | "relay";
     udpLivenessTimeoutMs?: number;
     enableUdp?: boolean;
+    supportsStage?: boolean;
   }) {
     const stateDir = await mkdtemp(join(tmpdir(), "orbis-rdp-mgr-"));
     tempDirs.push(stateDir);
@@ -451,6 +497,7 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       canSendBulk: () => bulkRoomAvailable,
       getDevicePath: () => currentPath,
       getDeviceLabel: (id) => `Phone-${id}`,
+      ...(opts?.supportsStage ? { hasDeviceFeature: () => true } : {}),
       onStatusChange: (status) => {
         statusEvents.push(status);
       },
@@ -481,7 +528,12 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
 
     // Default out-of-the-box policy
     const initial = await h.manager.readStatus(true);
-    expect(initial.policy).toEqual({ enabled: true, allowInput: true, mcpMode: "full_control" });
+    expect(initial.policy).toEqual({
+      enabled: true,
+      allowInput: true,
+      mcpMode: "full_control",
+      forwardNotifications: true,
+    });
 
     const sessionId = "orbis-desktop:session-policy-1";
     await h.manager.handleDeviceMessage("dev-1", {
@@ -577,7 +629,12 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
     // Host UI locks allowInput: false -> revokes active session controlEnabled immediately
     await h.manager.setPolicy({ allowInput: false, mcpMode: "view_only" });
     const savedJson = JSON.parse(await readFile(join(h.stateDir, REMOTE_DESKTOP_POLICY_FILE), "utf8"));
-    expect(savedJson).toEqual({ enabled: true, allowInput: false, mcpMode: "view_only" });
+    expect(savedJson).toEqual({
+      enabled: true,
+      allowInput: false,
+      mcpMode: "view_only",
+      forwardNotifications: true,
+    });
 
     await h.manager.handleDeviceMessage("dev-1", {
       type: "host.desktop.input",
@@ -1492,6 +1549,221 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       await h.manager.close();
     }
   });
+
+  it("normalizes both legacy `touches` and canonical `points` Stage Direct Touch events and drops out-of-order UDP touch moves after `up`", async () => {
+    const h = await createHarness({ path: "lan", enableUdp: true });
+    const sessionId = "orbis-desktop:win-stage-touch-1";
+
+    await h.manager.handleDeviceMessage("dev-1", {
+      type: "host.desktop.start",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-touch-start",
+      sessionId,
+      quality: "auto",
+      controlEnabled: true,
+    });
+    const startState = h.sentMessages.find(
+      (m) => m.message.type === "host.desktop.state" && m.message.requestId === "req-touch-start",
+    )?.message;
+    const offer = startState?.type === "host.desktop.state" ? startState.udpOffer! : undefined!;
+    const targetPort = offer.candidates.find((c) => c.address === "127.0.0.1")!.port;
+
+    const phoneUdp = createSocket("udp4");
+    await new Promise<void>((res) => phoneUdp.bind(0, "127.0.0.1", () => res()));
+
+    try {
+      phoneUdp.send(encodeUdpHandshakePing(offer.sessionKey, offer.token, 1), targetPort, "127.0.0.1");
+      await vi.waitFor(() => expect(h.manager.getStatus().activeDevices[0]?.transportMode).toBe("udp_p2p"));
+
+      // 1. Legacy mobile `touches` + per-point `pointerType` over UDP Direct Control (`seq = 10`, reliable)
+      phoneUdp.send(
+        encodeUdpControlPacket(
+          offer.sessionKey,
+          offer.token,
+          10,
+          {
+            type: "host.desktop.input",
+            protocolVersion: PROTOCOL_VERSION,
+            sessionId,
+            events: [
+              {
+                kind: "touch",
+                action: "down",
+                touches: [{ id: 0, normX: 400, normY: 600, pressure: 0.75, pointerType: "pen" }],
+              },
+            ],
+          },
+          true,
+        ),
+        targetPort,
+        "127.0.0.1",
+      );
+      await vi.waitFor(() => expect(h.helper.receivedInputs.length).toBe(1));
+      const downEv = h.helper.receivedInputs[0]!.events[0]!;
+      expect(downEv.kind).toBe("touch");
+      if (downEv.kind === "touch") {
+        expect(downEv.pointerType).toBe("pen");
+        expect(downEv.points?.length).toBe(1);
+        expect(downEv.touches?.length).toBe(1);
+      }
+
+      // 2. Discrete `up` (`seq = 12`, reliable) arrives BEFORE in-flight `move` (`seq = 11`, unreliable)
+      phoneUdp.send(
+        encodeUdpControlPacket(
+          offer.sessionKey,
+          offer.token,
+          12,
+          {
+            type: "host.desktop.input",
+            protocolVersion: PROTOCOL_VERSION,
+            sessionId,
+            events: [
+              {
+                kind: "touch",
+                action: "up",
+                pointerType: "pen",
+                points: [{ id: 0, normX: 410, normY: 610, pressure: 0.5 }],
+              },
+            ],
+          },
+          true,
+        ),
+        targetPort,
+        "127.0.0.1",
+      );
+      await vi.waitFor(() => expect(h.helper.receivedInputs.length).toBe(2));
+
+      // Late UDP `move` (`seq = 11 < 12`, `requiresAck = false`) MUST be dropped!
+      phoneUdp.send(
+        encodeUdpControlPacket(
+          offer.sessionKey,
+          offer.token,
+          11,
+          {
+            type: "host.desktop.input",
+            protocolVersion: PROTOCOL_VERSION,
+            sessionId,
+            events: [
+              {
+                kind: "touch",
+                action: "move",
+                pointerType: "pen",
+                points: [{ id: 0, normX: 405, normY: 605, pressure: 0.7 }],
+              },
+            ],
+          },
+          false,
+        ),
+        targetPort,
+        "127.0.0.1",
+      );
+      await new Promise((r) => setTimeout(r, 35));
+      expect(h.helper.receivedInputs.length).toBe(2);
+      expect(h.helper.receivedInputs.map((i) => i.events[0]?.kind === "touch" ? i.events[0].action : "")).toEqual([
+        "down",
+        "up",
+      ]);
+    } finally {
+      phoneUdp.close();
+      await h.manager.close();
+    }
+  });
+
+  it("streams 48kHz mono virtual microphone audio over ORBU kind=9 UDP and E2EE fallback and tears down on mute/disconnect", async () => {
+    const h = await createHarness({ path: "relay", enableUdp: true, supportsStage: true });
+    h.helper.micCapabilities = ["virtual_mic"];
+    h.helper.virtualMicDeviceName = "BlackHole 2ch";
+    const sessionId = "orbis-desktop:virtual-mic-e2e";
+
+    await h.manager.handleDeviceMessage("dev-1", {
+      type: "host.desktop.start",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-mic-start",
+      sessionId,
+      quality: "auto",
+      controlEnabled: true,
+    });
+
+    const startState = h.sentMessages.find(
+      (m) => m.message.type === "host.desktop.state" && m.message.requestId === "req-mic-start",
+    )?.message;
+    expect(startState?.type === "host.desktop.state" ? startState.micSupported : undefined).toBe(true);
+    expect(startState?.type === "host.desktop.state" ? startState.micDeviceName : undefined).toBe("BlackHole 2ch");
+    expect(startState?.type === "host.desktop.state" ? startState.micEnabled : undefined).toBe(false);
+
+    // Enable virtual microphone
+    await h.manager.handleDeviceMessage("dev-1", {
+      type: "host.desktop.configure",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-mic-on",
+      sessionId,
+      micEnabled: true,
+    });
+    expect(h.helper.micConfigurations.at(-1)).toEqual({ enabled: true });
+    const onState = h.sentMessages.find(
+      (m) => m.message.type === "host.desktop.state" && m.message.requestId === "req-mic-on",
+    )?.message;
+    expect(onState?.type === "host.desktop.state" ? onState.micEnabled : undefined).toBe(true);
+
+    // Build a 20ms @ 48kHz mono 440Hz sine wave ORBA packet (960 frames -> 500 bytes)
+    const monoPcm = new Int16Array(960);
+    for (let i = 0; i < 960; i += 1) {
+      monoPcm[i] = Math.round(Math.sin((2 * Math.PI * 440 * i) / 48_000) * 18_000);
+    }
+    const rawOrba = encodeRemoteDesktopAudioPacket({
+      codec: "adpcm_ima",
+      channels: 1,
+      sampleRate: 48_000,
+      sampleFrames: 960,
+      seq: 1,
+      timestampMs: 20,
+      data: encodeImaAdpcmMono(monoPcm),
+    });
+    expect(rawOrba.byteLength).toBe(500);
+
+    // 1. E2EE fallback path (`host.desktop.mic.frame`) before UDP handshake
+    await h.manager.handleDeviceMessage("dev-1", {
+      type: "host.desktop.mic.frame",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId,
+      dataBase64: Buffer.from(rawOrba).toString("base64"),
+    });
+    expect(h.helper.receivedMicPackets).toHaveLength(1);
+    const parsedE2ee = decodeRemoteDesktopAudioPacket(h.helper.receivedMicPackets[0]!);
+    expect(parsedE2ee.channels).toBe(1);
+    expect(parsedE2ee.sampleRate).toBe(48_000);
+    expect(decodeImaAdpcmPayload(parsedE2ee.data, 1, 960).length).toBe(960);
+
+    // 2. 0-RTT encrypted UDP P2P path (`ORBU kind=9`)
+    const offer = startState?.type === "host.desktop.state" ? startState.udpOffer! : undefined!;
+    const targetPort = offer.candidates.find((c) => c.address === "127.0.0.1")!.port;
+    const phoneUdp = createSocket("udp4");
+    await new Promise<void>((res) => phoneUdp.bind(0, "127.0.0.1", () => res()));
+    try {
+      phoneUdp.send(encodeUdpHandshakePing(offer.sessionKey, offer.token, 1), targetPort, "127.0.0.1");
+      await vi.waitFor(() => expect(h.manager.getStatus().activeDevices[0]?.transportMode).toBe("udp_p2p"));
+
+      const rawOrba2 = encodeRemoteDesktopAudioPacket({
+        codec: "adpcm_ima",
+        channels: 1,
+        sampleRate: 48_000,
+        sampleFrames: 960,
+        seq: 2,
+        timestampMs: 40,
+        data: encodeImaAdpcmMono(monoPcm),
+      });
+      phoneUdp.send(encodeUdpMicAudioPacket(offer.sessionKey, offer.token, rawOrba2), targetPort, "127.0.0.1");
+      await vi.waitFor(() => expect(h.helper.receivedMicPackets).toHaveLength(2));
+      expect(decodeRemoteDesktopAudioPacket(h.helper.receivedMicPackets[1]!).seq).toBe(2);
+
+      // 3. Disconnect automatically tears down virtual mic on helper (`enabled: false`)
+      h.manager.handleDeviceDisconnected("dev-1");
+      await vi.waitFor(() => expect(h.helper.micConfigurations.at(-1)).toEqual({ enabled: false }));
+    } finally {
+      phoneUdp.close();
+      await h.manager.close();
+    }
+  });
 });
 
 describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", () => {
@@ -1692,6 +1964,7 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
         enabled: true,
         allowInput: true,
         mcpMode: "full_control",
+        forwardNotifications: true,
       });
 
       const updated = await runtime.setDesktopControlPolicy({
@@ -1702,6 +1975,7 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
         enabled: true,
         allowInput: false,
         mcpMode: "view_only",
+        forwardNotifications: true,
       });
       expect(events.some((e) => (e as { event?: string }).event === "desktopControl")).toBe(true);
 
@@ -3121,6 +3395,143 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
     } finally {
       await manager.close();
       mobileSock.close();
+    }
+  });
+
+  it("captures and pushes desktop notifications only when toggled ON and negotiated, syncing toggle bidirectionally and stopping helper on disconnect", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "orbis-desktop-notif-"));
+    const helper = new MockDesktopHelperDriver();
+    const sent: Array<{ deviceId: string; message: RelayToDeviceMessage }> = [];
+    const negotiated = new Set<string>(["phone-modern"]);
+    const manager = new RemoteDesktopManager({
+      stateDir: tempDir,
+      platform: "darwin",
+      helper,
+      udpOptions: false,
+      sendMessage: (deviceId, message) => sent.push({ deviceId, message }),
+      publishBinary: () => true,
+      canSendBulk: () => true,
+      hasDeviceFeature: (deviceId, feature) =>
+        feature === HOST_FEATURE_DESKTOP_NOTIFICATIONS && negotiated.has(deviceId),
+    });
+
+    try {
+      // Zero-idle-tax when no modern phone is connected, and enabled by default once a capable phone connects
+      expect(manager.policy.forwardNotifications).toBe(true);
+      expect(helper.notificationConfigurations).toHaveLength(0);
+      manager.setDeviceNotificationsCapable("phone-modern", true);
+      await vi.waitFor(() =>
+        expect(helper.notificationConfigurations).toContainEqual({ enabled: true }),
+      );
+
+      // Legacy phone reading state never sees `forwardNotifications`
+      await manager.handleDeviceMessage("phone-legacy", {
+        type: "host.desktop.state.read",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "legacy-read-1",
+      });
+      const legacyState = sent.find(
+        (e) => e.deviceId === "phone-legacy" && e.message.type === "host.desktop.state",
+      )?.message;
+      expect(legacyState?.type === "host.desktop.state" && legacyState.policy).toEqual({
+        enabled: true,
+        allowInput: true,
+        mcpMode: "full_control",
+      });
+
+      // Modern phone can toggle OFF and back ON from mobile Settings (`host.desktop.notifications.set`)
+      await manager.handleDeviceMessage("phone-modern", {
+        type: "host.desktop.notifications.set",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "notif-off-1",
+        enabled: false,
+      });
+      expect(manager.policy.forwardNotifications).toBe(false);
+      await vi.waitFor(() =>
+        expect(helper.notificationConfigurations.at(-1)).toEqual({ enabled: false }),
+      );
+
+      await manager.handleDeviceMessage("phone-modern", {
+        type: "host.desktop.notifications.set",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "notif-on-1",
+        enabled: true,
+      });
+      expect(manager.policy.forwardNotifications).toBe(true);
+      await vi.waitFor(() =>
+        expect(helper.notificationConfigurations.at(-1)).toEqual({ enabled: true }),
+      );
+
+      const modernReply = sent.find(
+        (e) =>
+          e.deviceId === "phone-modern" &&
+          e.message.type === "host.desktop.state" &&
+          e.message.requestId === "notif-on-1",
+      )?.message;
+      expect(
+        modernReply?.type === "host.desktop.state" && modernReply.policy.forwardNotifications,
+      ).toBe(true);
+
+      // Emitted desktop notification pushes ONLY to negotiated modern phone and deduplicates identical notificationId
+      sent.length = 0;
+      helper.emitDesktopNotification({
+        notificationId: "mac-nc:uuid-001",
+        appName: "飞书",
+        bundleId: "com.electron.lark",
+        title: "研发同步",
+        subtitle: "Stage Core",
+        body: "电脑通知已端到端送达手机",
+        createdAt: 1_798_372_500_000,
+      });
+      helper.emitDesktopNotification({
+        notificationId: "mac-nc:uuid-001",
+        appName: "飞书",
+        bundleId: "com.electron.lark",
+        title: "研发同步",
+        subtitle: "Stage Core",
+        body: "电脑通知已端到端送达手机",
+        createdAt: 1_798_372_500_000,
+      });
+
+      const pushed = sent.filter((e) => e.message.type === "host.desktop.notification");
+      expect(pushed).toHaveLength(1);
+      expect(pushed[0]).toEqual({
+        deviceId: "phone-modern",
+        message: {
+          type: "host.desktop.notification",
+          protocolVersion: PROTOCOL_VERSION,
+          notificationId: "mac-nc:uuid-001",
+          appName: "飞书",
+          bundleId: "com.electron.lark",
+          title: "研发同步",
+          subtitle: "Stage Core",
+          body: "电脑通知已端到端送达手机",
+          createdAt: 1_798_372_500_000,
+        },
+      });
+
+      // Toggling OFF from Desktop Host Settings (`setPolicy`) immediately disables capture and pushes updated state to phone
+      sent.length = 0;
+      await manager.setPolicy({ forwardNotifications: false });
+      expect(helper.notificationConfigurations.at(-1)).toEqual({ enabled: false });
+      expect(
+        sent.some(
+          (e) =>
+            e.deviceId === "phone-modern" &&
+            e.message.type === "host.desktop.state" &&
+            e.message.policy.forwardNotifications === false,
+        ),
+      ).toBe(true);
+
+      // Re-enabling and then disconnecting the last capable phone automatically tears down helper notification watcher
+      await manager.setPolicy({ forwardNotifications: true });
+      expect(helper.notificationConfigurations.at(-1)).toEqual({ enabled: true });
+      manager.handleDeviceDisconnected("phone-modern");
+      await vi.waitFor(() =>
+        expect(helper.notificationConfigurations.at(-1)).toEqual({ enabled: false }),
+      );
+    } finally {
+      await manager.close();
     }
   });
 });

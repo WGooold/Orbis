@@ -28,12 +28,14 @@ enum RelayMessage: Sendable {
     func cancel()
     func cancelAndWait() async
     func setBusinessReady(_ ready: Bool)
+    func probeLiveness(timeoutSeconds: Double)
 }
 
 extension RelaySocketConnection {
     var supportsHistoryStreams: Bool { false }
     func cancelAndWait() async { cancel() }
     func setBusinessReady(_ ready: Bool) {}
+    func probeLiveness(timeoutSeconds: Double) {}
 }
 
 /// SDK-specific WS lifecycle stays inside the adapter, including close acknowledgement.
@@ -43,9 +45,13 @@ extension RelaySocketConnection {
     func receive(completionHandler: @escaping @Sendable (Result<RelayMessage, Error>) -> Void)
     func cancel()
     func cancelAndWait() async
+    func probeLiveness(timeoutSeconds: Double)
 }
 
-extension RelayWebSocket { func cancelAndWait() async { cancel() } }
+extension RelayWebSocket {
+    func cancelAndWait() async { cancel() }
+    func probeLiveness(timeoutSeconds: Double) {}
+}
 
 @MainActor private final class SystemRelayWebSocket: NSObject, RelayWebSocket, URLSessionWebSocketDelegate {
     private static let maxFrame = 2 * 1024 * 1024
@@ -54,6 +60,7 @@ extension RelayWebSocket { func cancelAndWait() async { cancel() } }
     private let onOpen: () -> Void
     private let onClose: (Error?) -> Void
     private var invalidated = false
+    private var inboundEventSeq: UInt64 = 0
     private var closeWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(url: URL, configuration: URLSessionConfiguration, onOpen: @escaping () -> Void, onClose: @escaping (Error?) -> Void) {
@@ -94,7 +101,10 @@ extension RelayWebSocket { func cancelAndWait() async { cancel() } }
 
     func receive(completionHandler: @escaping @Sendable (Result<RelayMessage, Error>) -> Void) {
         guard let task else { completionHandler(.failure(URLError(.notConnectedToInternet))); return }
-        task.receive { result in
+        task.receive { [weak self] result in
+            if case .success = result {
+                Task { @MainActor [weak self] in self?.inboundEventSeq &+= 1 }
+            }
             completionHandler(result.flatMap { message in
                 guard let value = RelayMessage(message) else { return .failure(URLError(.cannotParseResponse)) }
                 return .success(value)
@@ -102,8 +112,36 @@ extension RelayWebSocket { func cancelAndWait() async { cancel() } }
         }
     }
 
+    func probeLiveness(timeoutSeconds: Double) {
+        guard let probedTask = task, !invalidated else { return }
+        let seqBefore = inboundEventSeq
+        probedTask.sendPing { [weak self, weak probedTask] error in
+            Task { @MainActor in
+                guard let self, let probedTask, self.task === probedTask, !self.invalidated else { return }
+                if let error {
+                    self.onClose(error)
+                } else {
+                    self.inboundEventSeq &+= 1
+                }
+            }
+        }
+        Task { @MainActor [weak self, weak probedTask] in
+            let ns = UInt64(max(0.2, timeoutSeconds) * 1_000_000_000)
+            do { try await Task.sleep(nanoseconds: ns) } catch { return }
+            guard let self, let probedTask, self.task === probedTask, !self.invalidated else { return }
+            if self.inboundEventSeq == seqBefore {
+                self.onClose(URLError(.timedOut))
+            }
+        }
+    }
+
     nonisolated func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
-        Task { @MainActor in if self.task === webSocketTask { self.onOpen() } }
+        Task { @MainActor in
+            if self.task === webSocketTask {
+                self.inboundEventSeq &+= 1
+                self.onOpen()
+            }
+        }
     }
 
     nonisolated func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
@@ -183,5 +221,10 @@ final class RelaySocket: RelaySocketConnection {
         stopped = true
         let old = ws; ws = nil
         await old?.cancelAndWait()
+    }
+
+    func probeLiveness(timeoutSeconds: Double) {
+        guard !stopped else { return }
+        ws?.probeLiveness(timeoutSeconds: timeoutSeconds)
     }
 }

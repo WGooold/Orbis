@@ -1,0 +1,4064 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Darwin
+import Foundation
+
+// MARK: - Shared Stage Runtime & Capture Target
+
+struct StageModalParentEntry: Equatable {
+    let windowId: CGWindowID
+    let pid: pid_t
+    let appName: String
+    let bundleId: String
+}
+
+struct StageCaptureTarget: Equatable {
+    let mode: String // "stage" | "desktop"
+    let displayID: CGDirectDisplayID?
+    let displayBounds: CGRect
+    let windowID: CGWindowID?
+    let pid: pid_t?
+    let appName: String?
+    let bundleId: String?
+    var documentPath: String? = nil
+    var localShownArea: CGRect
+    let viewport: CGSize
+    var reflowCount: Int
+    var lastMeasuredFrame: CGRect
+    var lastVisibleFrame: CGRect = .zero
+    var hadAttachedPanel: Bool = false
+    var isModalDialog: Bool = false
+    var isResizable: Bool = true
+    var hadExpandedSplitColumns: Bool = false
+    var clampedPortraitMinWidth: CGFloat? = nil
+    var lastWidthExpandAtMs: UInt64 = 0
+    var escapeRecoveryCount: Int = 0
+    var lastReflowAtMs: UInt64 = 0
+
+    var globalShownArea: CGRect {
+        localShownArea.offsetBy(dx: displayBounds.minX, dy: displayBounds.minY)
+    }
+
+    func mapNormalizedPoint(normX: Double, normY: Double) -> CGPoint {
+        let area = globalShownArea
+        let cx = max(0.0, min(1000.0, normX))
+        let cy = max(0.0, min(1000.0, normY))
+        let gx = Double(area.minX) + (cx / 1000.0) * Double(max(1.0, area.width - 1.0))
+        let gy = Double(area.minY) + (cy / 1000.0) * Double(max(1.0, area.height - 1.0))
+        return CGPoint(x: gx, y: gy)
+    }
+
+    func normalizeGlobalRect(_ rect: CGRect) -> [String: Double]? {
+        let area = globalShownArea
+        guard area.width > 0, area.height > 0 else { return nil }
+        let clipped = rect.intersection(area)
+        guard !clipped.isNull, !clipped.isEmpty else { return nil }
+        let x = max(0.0, min(1000.0, ((Double(clipped.minX) - Double(area.minX)) / Double(area.width)) * 1000.0))
+        let y = max(0.0, min(1000.0, ((Double(clipped.minY) - Double(area.minY)) / Double(area.height)) * 1000.0))
+        let w = max(0.0, min(1000.0 - x, (Double(clipped.width) / Double(area.width)) * 1000.0))
+        let h = max(0.0, min(1000.0 - y, (Double(clipped.height) / Double(area.height)) * 1000.0))
+        return [
+            "x": (x * 10.0).rounded() / 10.0,
+            "y": (y * 10.0).rounded() / 10.0,
+            "width": (w * 10.0).rounded() / 10.0,
+            "height": (h * 10.0).rounded() / 10.0,
+        ]
+    }
+}
+
+final class StageRuntime: @unchecked Sendable {
+    static let shared = StageRuntime()
+    let lock = NSLock()
+
+    var display: StageDisplay? = nil
+    var activeTarget: StageCaptureTarget? = nil
+    var mode: String = "desktop"
+    var backend: String = "desktop"
+    var viewport: CGSize = CGSize(width: 390, height: 844)
+    var scale: Double = 2.0
+    var targetFps: Int = 120
+    var openAppGeneration: UInt64 = 0
+    var activeOpenAppGen: UInt64 = 0
+    var lastRemoteInteractionAtMs: UInt64 = 0
+    var lastSyntheticWarpAtMs: UInt64 = 0
+    var modalParentStack: [StageModalParentEntry] = []
+    var onRemoteInteraction: (() -> Void)? = nil
+    var physicalInputIdleProvider: (() -> UInt64)? = nil
+
+    func setPhysicalInputIdleProvider(_ provider: (() -> UInt64)?) {
+        lock.lock()
+        physicalInputIdleProvider = provider
+        lock.unlock()
+    }
+
+    func recordSyntheticCursorWarp() {
+        lock.lock()
+        lastSyntheticWarpAtMs = monotonicMillis()
+        lock.unlock()
+    }
+
+    func physicalInputIdleMs() -> UInt64 {
+        lock.lock()
+        let provider = physicalInputIdleProvider
+        let lastWarp = lastSyntheticWarpAtMs
+        lock.unlock()
+        let raw = provider?() ?? 999_999
+        if lastWarp > 0 {
+            let now = monotonicMillis()
+            let sinceWarp = now >= lastWarp ? (now - lastWarp) : 0
+            if sinceWarp <= 450 && abs(Int64(raw) - Int64(sinceWarp)) <= 220 {
+                return max(raw, 5_000)
+            }
+        }
+        return raw
+    }
+
+    /// Anchors the system cursor inside the Stage virtual display whenever a remote Stage action
+    /// activates or launches a macOS app while physical mouse/keyboard input is idle (>= 350ms).
+    /// Prevents apps that center their window onto `NSEvent.mouseLocation` inside
+    /// `applicationDidBecomeActive:` / `applicationShouldHandleReopen:` (e.g. `Gemini.app`)
+    /// from snapping off the Stage virtual display onto a physical monitor.
+    func anchorCursorOnVirtualDisplayIfIdle(in preferredGlobalRect: CGRect? = nil) {
+        lock.lock()
+        let vdisplay = display
+        let curTarget = activeTarget
+        let vp = viewport
+        lock.unlock()
+
+        guard let vdisplay, vdisplay.isReady, let area = StageDisplayArea(vdisplay) else { return }
+        let liveCursor = CGEvent(source: nil)?.location
+        if let liveCursor, area.bounds.insetBy(dx: 4.0, dy: 4.0).contains(liveCursor) {
+            return
+        }
+        let idleMs = physicalInputIdleMs()
+        guard idleMs >= 350 else { return }
+        // Never yank the physical cursor off a physical monitor's auto-hidden Dock / Menu Bar hover band
+        // while the Mac user recently hovered there (< 3.5s), preventing physical Mac Dock pop/collapse flicker.
+        if let liveCursor, idleMs < 3_500 {
+            var dispIds = [CGDirectDisplayID](repeating: 0, count: 16)
+            var dispCount: UInt32 = 0
+            if CGGetOnlineDisplayList(16, &dispIds, &dispCount) == .success {
+                for did in dispIds.prefix(Int(dispCount)) where CGDisplayVendorNumber(did) != StageDisplay.vendor {
+                    let b = CGDisplayBounds(did)
+                    if b.contains(liveCursor) && (liveCursor.y >= b.maxY - 92.0 || liveCursor.y <= b.minY + 32.0) {
+                        return
+                    }
+                }
+            }
+        }
+        let targetArea: CGRect = {
+            if let preferredGlobalRect, stageValidFrame(preferredGlobalRect), area.bounds.intersects(preferredGlobalRect) {
+                return preferredGlobalRect.intersection(area.bounds)
+            }
+            if let curTarget, curTarget.mode == "stage", curTarget.displayID == vdisplay.id,
+               stageValidFrame(curTarget.globalShownArea), area.bounds.intersects(curTarget.globalShownArea) {
+                return curTarget.globalShownArea.intersection(area.bounds)
+            }
+            return stageFitFrame(viewport: vp, in: area.usable)
+        }()
+        guard stageValidFrame(targetArea) else { return }
+        let rawPt = StageCursor.shared.globalPoint(in: targetArea)
+        let insetX = min(16.0, max(2.0, targetArea.width * 0.2))
+        let insetY = min(16.0, max(2.0, targetArea.height * 0.2))
+        let safeRect = targetArea.insetBy(dx: insetX, dy: insetY)
+        let pt = CGPoint(
+            x: max(safeRect.minX, min(safeRect.maxX, rawPt.x)),
+            y: max(safeRect.minY, min(safeRect.maxY, rawPt.y))
+        )
+        recordSyntheticCursorWarp()
+        CGWarpMouseCursorPosition(pt)
+        CGAssociateMouseAndMouseCursorPosition(1)
+        if let src = CGEventSource(stateID: .hidSystemState),
+           let mv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+            mv.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
+            mv.post(tap: .cghidEventTap)
+        }
+        StageCursor.shared.recordGlobalPoint(pt, in: targetArea)
+    }
+
+    func currentScale() -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return scale
+    }
+
+    func markRemoteInteraction() {
+        var hook: (() -> Void)? = nil
+        lock.lock()
+        lastRemoteInteractionAtMs = monotonicMillis()
+        if mode == "stage" {
+            hook = onRemoteInteraction
+        }
+        lock.unlock()
+        hook?()
+    }
+
+    func setRemoteInteractionHook(_ hook: (() -> Void)?) {
+        lock.lock()
+        onRemoteInteraction = hook
+        lock.unlock()
+    }
+
+    func updateActiveDocumentPath(windowId: CGWindowID, pid: pid_t, documentPath: String?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var cur = activeTarget,
+              cur.mode == "stage",
+              cur.windowID == windowId,
+              cur.pid == pid else {
+            return false
+        }
+        if cur.documentPath == documentPath {
+            return false
+        }
+        cur.documentPath = documentPath
+        activeTarget = cur
+        return true
+    }
+
+    func clearModalParentStack() {
+        lock.lock()
+        modalParentStack.removeAll()
+        lock.unlock()
+    }
+
+    func pushModalParent(_ entry: StageModalParentEntry) {
+        guard entry.windowId != kCGNullWindowID, entry.pid > 0 else { return }
+        lock.lock()
+        modalParentStack.removeAll { $0.windowId == entry.windowId }
+        if modalParentStack.count >= 8 {
+            modalParentStack.removeFirst()
+        }
+        modalParentStack.append(entry)
+        lock.unlock()
+    }
+
+    func containsModalParent(windowId: CGWindowID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return modalParentStack.contains { $0.windowId == windowId }
+    }
+
+    func consumeModalParentsUpTo(windowId: CGWindowID) {
+        lock.lock()
+        if let idx = modalParentStack.lastIndex(where: { $0.windowId == windowId }) {
+            modalParentStack.removeSubrange(idx..<modalParentStack.count)
+        }
+        lock.unlock()
+    }
+
+    func popLiveModalParent(excluding excludedWindowId: CGWindowID? = nil) -> StageModalParentEntry? {
+        while true {
+            lock.lock()
+            guard let candidate = modalParentStack.popLast() else {
+                lock.unlock()
+                return nil
+            }
+            lock.unlock()
+            if let excludedWindowId, candidate.windowId == excludedWindowId {
+                continue
+            }
+            let identity = StageWindowIdentity(id: candidate.windowId, pid: candidate.pid)
+            if identity.resolve() != nil {
+                return candidate
+            }
+            if let info = identity.info(),
+               (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true {
+                return candidate
+            }
+        }
+    }
+
+    func hasRecentRemoteInteraction(withinMs: UInt64 = 2_800) -> Bool {
+        lock.lock()
+        let last = lastRemoteInteractionAtMs
+        let active = mode == "stage"
+        lock.unlock()
+        guard active, last > 0 else { return false }
+        let now = monotonicMillis()
+        return now >= last ? (now - last <= withinMs) : true
+    }
+
+    func currentTarget() -> StageCaptureTarget? {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeTarget
+    }
+
+    func currentDisplay() -> StageDisplay? {
+        lock.lock()
+        defer { lock.unlock() }
+        return display
+    }
+
+    func updateTarget(_ target: StageCaptureTarget?) {
+        lock.lock()
+        activeTarget = target
+        lock.unlock()
+    }
+
+    func nextOpenAppGeneration() -> UInt64 {
+        lock.lock()
+        openAppGeneration &+= 1
+        activeOpenAppGen = 0
+        let gen = openAppGeneration
+        lock.unlock()
+        return gen
+    }
+
+    func beginOpenAppGeneration() -> UInt64 {
+        lock.lock()
+        openAppGeneration &+= 1
+        activeOpenAppGen = openAppGeneration
+        let gen = openAppGeneration
+        lock.unlock()
+        return gen
+    }
+
+    func finishOpenAppGeneration(_ gen: UInt64) {
+        lock.lock()
+        if activeOpenAppGen == gen {
+            activeOpenAppGen = 0
+        }
+        lock.unlock()
+    }
+
+    func hasInFlightOpenApp() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeOpenAppGen != 0 && activeOpenAppGen == openAppGeneration
+    }
+
+    func isOpenAppGenerationCurrent(_ gen: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return openAppGeneration == gen
+    }
+}
+
+// MARK: - AX Window Identity & Utilities
+
+func stageAXWindowID(_ window: AXUIElement) -> CGWindowID? {
+    enum Bridge {
+        typealias GetWindow = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+        static let getWindow = dlsym(dlopen(nil, RTLD_LAZY), "_AXUIElementGetWindow").map {
+            unsafeBitCast($0, to: GetWindow.self)
+        }
+    }
+    var id = kCGNullWindowID
+    guard Bridge.getWindow?(window, &id) == .success, id != kCGNullWindowID else {
+        return nil
+    }
+    return id
+}
+
+func stageAXApplication(_ pid: pid_t) -> AXUIElement {
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.08)
+    return app
+}
+
+func stageAXValue(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    return AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success ? value : nil
+}
+
+func stageAXElement(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+    guard let value = stageAXValue(element, attribute),
+          CFGetTypeID(value) == AXUIElementGetTypeID() else {
+        return nil
+    }
+    return (value as! AXUIElement)
+}
+
+func stageAXRole(_ element: AXUIElement) -> String {
+    axCopyString(element, kAXRoleAttribute as String) ?? ""
+}
+
+func stageIsDialogPanel(_ window: AXUIElement) -> Bool {
+    let identifier = axCopyString(window, kAXIdentifierAttribute as String) ?? ""
+    if identifier == "open-panel" || identifier == "save-panel" || identifier == "NSAlert" {
+        return true
+    }
+    if axCopyBool(window, kAXModalAttribute as String) == true {
+        return true
+    }
+    let subrole = axCopyString(window, kAXSubroleAttribute as String) ?? ""
+    if subrole == "AXDialog" || subrole == "AXSystemDialog" {
+        return true
+    }
+    let hasFullScreen = stageAXElement(window, kAXFullScreenButtonAttribute as String) != nil
+    if !hasFullScreen && stageAXElement(window, kAXCancelButtonAttribute as String) != nil {
+        return true
+    }
+    if subrole.isEmpty && !hasFullScreen && stageAXElement(window, kAXDefaultButtonAttribute as String) != nil {
+        return true
+    }
+    return false
+}
+
+func stageIsStandardWindow(_ window: AXUIElement) -> Bool {
+    guard stageAXRole(window) == "AXWindow" else { return false }
+    let subrole = axCopyString(window, kAXSubroleAttribute as String) ?? ""
+    guard subrole == (kAXStandardWindowSubrole as String) || subrole == "AXFullScreenWindow" else {
+        return false
+    }
+    return !stageIsDialogPanel(window)
+}
+
+func stageIsWindowSizeSettable(_ window: AXUIElement) -> Bool {
+    var settable = DarwinBoolean(false)
+    guard AXUIElementIsAttributeSettable(window, kAXSizeAttribute as CFString, &settable) == .success else {
+        return true
+    }
+    return settable.boolValue
+}
+
+func stageIsWindowOnVirtualDisplay(_ frame: CGRect, area: StageDisplayArea) -> Bool {
+    guard stageValidFrame(frame) else { return false }
+    if area.bounds.contains(CGPoint(x: frame.midX, y: frame.midY)) {
+        return true
+    }
+    let clipped = frame.intersection(area.bounds)
+    guard !clipped.isNull, stageValidFrame(clipped) else { return false }
+    let winArea = max(1.0, frame.width * frame.height)
+    return (clipped.width * clipped.height) >= (winArea * 0.5)
+}
+
+/// Primary stageable top-level window / modal dialog / file picker check.
+/// Accepts native AppKit AND Electron/Chromium/Qt file pickers (`id=open-panel` / `save-panel` where
+/// `AXSubrole` is often `""`), modal confirm/settings/login alerts (`AXDialog`, `AXSystemDialog`, `modal=true`),
+/// and frameless desktop windows while excluding borderless splash banners (`AXUnknown`) and tooltips/overlays.
+func stageIsStageablePrimaryWindow(_ window: AXUIElement) -> Bool {
+    guard stageAXRole(window) == "AXWindow" else { return false }
+    let subrole = axCopyString(window, kAXSubroleAttribute as String) ?? ""
+    let isDialog = stageIsDialogPanel(window)
+    if !isDialog {
+        if subrole == "AXFloatingWindow" ||
+            subrole == "AXSheet" ||
+            subrole == "AXUnknown" ||
+            subrole == "AXSystemFloatingWindow" {
+            return false
+        }
+        guard subrole == (kAXStandardWindowSubrole as String) ||
+              subrole == "AXFullScreenWindow" ||
+              subrole == "AXDialog" ||
+              subrole == "AXSystemDialog" ||
+              subrole.isEmpty else {
+            return false
+        }
+    } else if subrole == "AXSheet" {
+        return false
+    }
+    let minWidth: CGFloat = isDialog ? 160.0 : 160.0
+    let minHeight: CGFloat = isDialog ? 96.0 : 120.0
+    if let bounds = axCopyBounds(window), (bounds.width < minWidth || bounds.height < minHeight) {
+        return false
+    }
+    let hasControl = isDialog ||
+        stageAXElement(window, kAXCloseButtonAttribute as String) != nil ||
+        stageAXElement(window, kAXMinimizeButtonAttribute as String) != nil ||
+        stageAXElement(window, kAXFullScreenButtonAttribute as String) != nil ||
+        stageAXElement(window, kAXCancelButtonAttribute as String) != nil ||
+        stageAXElement(window, kAXDefaultButtonAttribute as String) != nil
+    if hasControl {
+        return true
+    }
+    if subrole.isEmpty {
+        guard let wid = stageAXWindowID(window),
+              let rows = CGWindowListCopyWindowInfo([.optionIncludingWindow], wid) as? [[String: Any]],
+              let row = rows.first else {
+            return false
+        }
+        let layer = (row[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+        let alpha = (row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 0.0
+        guard (layer == 0 || layer == 8), alpha > 0.05 else {
+            return false
+        }
+    }
+    // Frameless Electron / Tauri / Flutter windows (e.g. QQ login, Clash Verge) and Apple first-launch
+    // onboarding dialogs (e.g. Freeform "欢迎使用无边记" AXDialog at layer=8 with inner SwiftUI "继续" button)
+    // lack standard traffic-light attributes: accept when subrole is standard/dialog and sizable (>= 240 x 180).
+    // Borderless JVM/JetBrains startup splash screens have subrole == "AXUnknown" and were already rejected above.
+    if let bounds = axCopyBounds(window) {
+        return bounds.width >= 240 && bounds.height >= 180
+    }
+    return false
+}
+
+func stageIsPanel(_ element: AXUIElement) -> Bool {
+    let role = stageAXRole(element)
+    if role == "AXSheet" || role == "AXDrawer" { return true }
+    guard role == "AXWindow" else { return false }
+    let subrole = axCopyString(element, kAXSubroleAttribute as String) ?? ""
+    return ["AXSheet", "AXDialog", "AXSystemDialog", "AXFloatingWindow"].contains(subrole) || stageIsDialogPanel(element)
+}
+
+/// Reads raw AX position + size even for 0-width / 0.5pt-width `AXSplitter` dividers on macOS Tahoe.
+private func stageCopyRawAxRect(_ elem: AXUIElement) -> CGRect? {
+    var pRef: CFTypeRef?
+    var sRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(elem, kAXPositionAttribute as CFString, &pRef) == .success,
+          AXUIElementCopyAttributeValue(elem, kAXSizeAttribute as CFString, &sRef) == .success,
+          let pv = pRef,
+          let sv = sRef,
+          CFGetTypeID(pv) == AXValueGetTypeID(),
+          CFGetTypeID(sv) == AXValueGetTypeID() else {
+        return nil
+    }
+    var pt = CGPoint.zero
+    var sz = CGSize.zero
+    guard AXValueGetValue(pv as! AXValue, .cgPoint, &pt),
+          AXValueGetValue(sv as! AXValue, .cgSize, &sz),
+          pt.x.isFinite, pt.y.isFinite,
+          sz.width.isFinite, sz.height.isFinite,
+          sz.width >= 0.0, sz.height >= 0.0 else {
+        return nil
+    }
+    return CGRect(origin: pt, size: sz)
+}
+
+enum StageSplitColumnsState: Equatable {
+    case expanded
+    case collapsed
+    case indeterminate
+}
+
+/// Inspects up to depth 3 of `window`'s AX hierarchy (`<= 150ms` bounded budget) to classify whether a primary
+/// `AXSplitGroup` (`NSSplitView` / SwiftUI `NavigationSplitView`) currently has `>= 2` expanded columns open.
+/// Returns `.indeterminate` if the target app's main thread is busy animating and exceeds the AX budget, so Stage
+/// never mistakes an in-flight open animation for a collapsed single-column state.
+func stageWindowSplitColumnsState(_ window: AXUIElement, windowFrame: CGRect? = nil) -> StageSplitColumnsState {
+    guard AXIsProcessTrusted() else { return .indeterminate }
+    let refFrame = windowFrame ?? axCopyBounds(window) ?? .zero
+    guard stageValidFrame(refFrame), refFrame.width >= 320.0, refFrame.height >= 160.0 else {
+        return .collapsed
+    }
+    let deadline = monotonicMillis() + 150
+    var timedOut = false
+    let skipRoles: Set<String> = [
+        "AXToolbar",
+        "AXMenuBar",
+        "AXButton",
+        "AXStaticText",
+        "AXTextField",
+        "AXTextArea",
+        "AXImage",
+        "AXScrollBar",
+        "AXTitleUIElement",
+    ]
+
+    func walk(_ element: AXUIElement, depth: Int) -> Bool {
+        guard depth <= 3 else { return false }
+        if monotonicMillis() >= deadline {
+            timedOut = true
+            return false
+        }
+        for child in axCopyChildren(element).prefix(14) {
+            if monotonicMillis() >= deadline {
+                timedOut = true
+                return false
+            }
+            AXUIElementSetMessagingTimeout(child, 0.045)
+            let role = stageAXRole(child)
+            if role.isEmpty || skipRoles.contains(role) {
+                continue
+            }
+            if role == "AXSplitGroup" {
+                if let sb = axCopyBounds(child),
+                   stageValidFrame(sb),
+                   sb.width >= refFrame.width * 0.55,
+                   sb.height >= refFrame.height * 0.40 {
+                    var directChildren: [(role: String, bounds: CGRect)] = []
+                    let rawSub = axCopyChildren(child).prefix(10)
+                    for sub in rawSub {
+                        if monotonicMillis() >= deadline {
+                            timedOut = true
+                            return false
+                        }
+                        AXUIElementSetMessagingTimeout(sub, 0.035)
+                        let sRole = stageAXRole(sub)
+                        if let sRect = stageCopyRawAxRect(sub) {
+                            directChildren.append((role: sRole, bounds: sRect))
+                        }
+                    }
+                    if stageSplitGroupHasExpandedColumns(splitBounds: sb, children: directChildren) {
+                        return true
+                    }
+                }
+            }
+            if depth < 3 && walk(child, depth: depth + 1) {
+                return true
+            }
+            if timedOut {
+                return false
+            }
+        }
+        return false
+    }
+
+    if walk(window, depth: 0) {
+        return .expanded
+    }
+    return timedOut ? .indeterminate : .collapsed
+}
+
+/// Measures the true unclipped horizontal content envelope of `window` (`<= 110ms` bounded budget).
+/// Many modern declarative desktop UI frameworks (SwiftUI `NSHostingView` without `.contentMinSize`,
+/// Electron/Web `overflow: hidden` shells, Qt/QML) allow `AXWindow.size.width` to shrink to `390pt`
+/// while internal non-horizontally-scrollable subviews/toolbars/composers retain a larger intrinsic `minWidth`
+/// and clip off both left and right edges of the window buffer.
+/// Stops at horizontally scrollable containers (`AXHorizontalScrollBar != nil`) and virtualized document
+/// views (`AXWebArea`, `AXTable`, `AXOutline`, `AXList`, `AXGrid`) so legitimate scrollable content never
+/// inflates window width.
+func stageMeasureUnclippedContentMinWidth(_ window: AXUIElement, windowFrame: CGRect) -> CGFloat {
+    guard AXIsProcessTrusted(),
+          stageValidFrame(windowFrame),
+          windowFrame.width >= 160.0,
+          windowFrame.height >= 120.0 else {
+        return windowFrame.width
+    }
+    let deadline = monotonicMillis() + 110
+    var minX = windowFrame.minX
+    var maxX = windowFrame.maxX
+    let stopDocumentRoles: Set<String> = [
+        "AXWebArea",
+        "AXTable",
+        "AXOutline",
+        "AXList",
+        "AXGrid",
+        "AXMenuBar",
+    ]
+    let leafControlRoles: Set<String> = [
+        "AXButton",
+        "AXPopUpButton",
+        "AXMenuButton",
+        "AXSegmentedControl",
+        "AXTextField",
+        "AXSearchField",
+        "AXCheckBox",
+        "AXRadioButton",
+    ]
+
+    func walk(_ elem: AXUIElement, depth: Int) {
+        guard depth <= 6, monotonicMillis() < deadline else { return }
+        AXUIElementSetMessagingTimeout(elem, 0.035)
+        let role = stageAXRole(elem)
+        if role.isEmpty || stopDocumentRoles.contains(role) || role == "AXScrollBar" {
+            return
+        }
+        guard let r = axCopyBounds(elem),
+              stageValidFrame(r),
+              r.width >= 16.0,
+              r.width <= 1_600.0,
+              r.height >= 14.0 else {
+            return
+        }
+        guard r.maxY > windowFrame.minY + 6.0 && r.minY < windowFrame.maxY - 6.0 else {
+            return
+        }
+        if role == "AXToolbar" {
+            let toolbarOverflows = (r.minX < windowFrame.minX - 3.0) || (r.maxX > windowFrame.maxX + 3.0)
+            if toolbarOverflows {
+                minX = min(minX, r.minX)
+                maxX = max(maxX, r.maxX)
+            }
+            return
+        }
+        if role == "AXScrollArea" {
+            let hasHorizontalScrollBar = stageAXElement(elem, kAXHorizontalScrollBarAttribute as String) != nil
+            if hasHorizontalScrollBar {
+                return
+            }
+            for child in axCopyChildren(elem).prefix(16) {
+                if monotonicMillis() >= deadline { return }
+                walk(child, depth: depth + 1)
+            }
+            return
+        }
+        // Only measure interactive leaf controls (never passive AXScrollArea / AXGroup containers, which in
+        // SwiftUI can retain a historical high-water-mark frame width and cause a positive-feedback ratchet).
+        if leafControlRoles.contains(role) {
+            minX = min(minX, r.minX)
+            maxX = max(maxX, r.maxX)
+            return
+        }
+        guard depth < 6 else { return }
+        for child in axCopyChildren(elem).prefix(16) {
+            if monotonicMillis() >= deadline { return }
+            walk(child, depth: depth + 1)
+        }
+    }
+
+    for child in axCopyChildren(window).prefix(16) {
+        if monotonicMillis() >= deadline { break }
+        walk(child, depth: 1)
+    }
+    let span = maxX - minX
+    if span > windowFrame.width + 4.0 {
+        return min(2_400.0, (span + 18.0).rounded(.up))
+    }
+    return windowFrame.width
+}
+
+func stageEffectiveWindowGeometry(
+    window: AXUIElement,
+    frame: CGRect,
+    panel: CGRect?,
+    isResizable: Bool,
+    isModal: Bool
+) -> StageWindowGeometry {
+    guard isResizable && !isModal && stageValidFrame(frame) else {
+        return StageWindowGeometry(frame: frame, panel: panel)
+    }
+    let requiredW = stageMeasureUnclippedContentMinWidth(window, windowFrame: frame)
+    guard requiredW > frame.width + 4.0 else {
+        return StageWindowGeometry(frame: frame, panel: panel)
+    }
+    let expandedFrame = CGRect(x: frame.minX, y: frame.minY, width: requiredW, height: frame.height)
+    return StageWindowGeometry(frame: expandedFrame, panel: panel)
+}
+
+/// Finds an attached `AXSheet` / `AXDrawer` for `window`, checking BOTH `window`'s direct `AXChildren`
+/// (native AppKit sheets) AND `appAx`'s `AXWindows` list for `role == "AXSheet"` / `subrole == "AXSheet"`
+/// (Chromium / Electron sheets, which expose `AXSheet` at depth 0 of `appAx.AXWindows` rather than `win.AXChildren`).
+func stageFindAttachedSheet(window: AXUIElement, pid: pid_t, windowFrame: CGRect? = nil) -> AXUIElement? {
+    for child in axCopyChildren(window).prefix(24) {
+        AXUIElementSetMessagingTimeout(child, 0.03)
+        let role = stageAXRole(child)
+        let sub = axCopyString(child, kAXSubroleAttribute as String) ?? ""
+        if role == "AXSheet" || role == "AXDrawer" || sub == "AXSheet" {
+            return child
+        }
+    }
+    let envelope = (windowFrame ?? axCopyBounds(window)).map { $0.insetBy(dx: -800, dy: -600) }
+    let appAx = stageAXApplication(pid)
+    for item in axCopyChildren(appAx, kAXWindowsAttribute as String).prefix(12) {
+        if CFEqual(item, window) { continue }
+        AXUIElementSetMessagingTimeout(item, 0.03)
+        let role = stageAXRole(item)
+        let sub = axCopyString(item, kAXSubroleAttribute as String) ?? ""
+        guard role == "AXSheet" || sub == "AXSheet" else { continue }
+        if let env = envelope, let rect = axCopyBounds(item), stageValidFrame(rect) {
+            if !rect.intersects(env) { continue }
+        }
+        return item
+    }
+    return nil
+}
+
+func stageCGFrame(_ row: [String: Any]) -> CGRect? {
+    guard let dict = row[kCGWindowBounds as String] as? NSDictionary else { return nil }
+    var rect = CGRect.zero
+    guard CGRectMakeWithDictionaryRepresentation(dict as CFDictionary, &rect), stageValidFrame(rect) else {
+        return nil
+    }
+    return rect
+}
+
+func stageWait(until deadlineMs: UInt64, pollMs: UInt64 = 15, _ condition: () -> Bool) -> Bool {
+    if condition() { return true }
+    while monotonicMillis() < deadlineMs {
+        let remaining = deadlineMs - monotonicMillis()
+        let sleepMs = min(pollMs, remaining)
+        if sleepMs > 0 {
+            usleep(useconds_t(sleepMs * 1_000))
+        }
+        if condition() { return true }
+    }
+    return condition()
+}
+
+func stageIsPosixPidAlive(_ pid: pid_t) -> Bool {
+    guard pid > 1 else { return false }
+    if Darwin.kill(pid, 0) == 0 {
+        return true
+    }
+    return errno == EPERM
+}
+
+/// Terminates target POSIX process(es) with a bounded graceful phase followed by automatic
+/// `SIGKILL` escalation so background-resident or completely hung/beachballing apps never survive.
+@discardableResult
+func stageTerminatePosixPids(
+    _ pids: [pid_t],
+    gracefulTimeoutMs: UInt64 = 420,
+    forceTimeoutMs: UInt64 = 240,
+    requestGracefulQuit: (pid_t) -> Void,
+    requestForceQuit: ((pid_t) -> Void)? = nil,
+    reapChildren: Bool = false
+) -> Bool {
+    let uniquePids = Array(Set(pids.filter { $0 > 1 && $0 != getpid() && $0 != getppid() }))
+    guard !uniquePids.isEmpty else { return false }
+
+    func allExited() -> Bool {
+        for p in uniquePids {
+            if reapChildren {
+                var status: Int32 = 0
+                _ = Darwin.waitpid(p, &status, WNOHANG)
+            }
+            if stageIsPosixPidAlive(p) {
+                return false
+            }
+        }
+        return true
+    }
+
+    for p in uniquePids where stageIsPosixPidAlive(p) {
+        requestGracefulQuit(p)
+    }
+    if stageWait(until: monotonicMillis() + gracefulTimeoutMs, pollMs: 20, allExited) {
+        return true
+    }
+
+    for p in uniquePids where stageIsPosixPidAlive(p) {
+        requestForceQuit?(p)
+        _ = Darwin.kill(p, SIGKILL)
+    }
+    return stageWait(until: monotonicMillis() + forceTimeoutMs, pollMs: 15, allExited)
+}
+
+// MARK: - macOS System Window Overlays (Mission Control / App Exposé / Show Desktop) & Managed Spaces
+
+/// Pure classifier for `CGWindowListCopyWindowInfo([.optionOnScreenOnly])` entries belonging to
+/// macOS `WindowManager` / `Dock` overlays (`Ctrl+↑` / `F3` Mission Control, `Ctrl+↓` App Exposé,
+/// `F11` / `Fn+H` / click-wallpaper Show Desktop). Ignores normal Dock strips, Notification Center,
+/// Siri background layers, and Orbis's own privacy curtain windows.
+func stageClassifySystemWindowOverlayRow(_ row: [String: Any], ownPid: pid_t = getpid()) -> String? {
+    let ownerPid = pid_t((row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0)
+    if ownerPid == ownPid {
+        return nil
+    }
+    let alpha = (row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+    guard alpha > 0.01 else { return nil }
+    let layer = (row[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+    let owner = (row[kCGWindowOwnerName as String] as? String) ?? ""
+    let name = (row[kCGWindowName as String] as? String) ?? ""
+
+    if owner == "WindowManager" {
+        if name == "ExposeShieldWindow" { return "expose" }
+        if name == "ShowDesktopOverlay" { return "show_desktop" }
+        if name == "Spaces Bar" { return "mission_control" }
+    }
+    if (18...21).contains(layer),
+       (owner == "Dock" || owner == "程序坞" || name == "Dock"),
+       let rect = stageCGFrame(row),
+       rect.width >= 400,
+       rect.height >= 300 {
+        return "dock_expose"
+    }
+    return nil
+}
+
+func stageActiveSystemWindowOverlayKind() -> String? {
+    guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+        return nil
+    }
+    let ownPid = getpid()
+    for row in rows {
+        if let kind = stageClassifySystemWindowOverlayRow(row, ownPid: ownPid) {
+            return kind
+        }
+    }
+    return nil
+}
+
+func stageIsSystemWindowOverlayActive() -> Bool {
+    stageActiveSystemWindowOverlayKind() != nil
+}
+
+private func stagePostSyntheticEscapeKey() {
+    guard let src = CGEventSource(stateID: .hidSystemState),
+          let down = CGEvent(keyboardEventSource: src, virtualKey: 53, keyDown: true),
+          let up = CGEvent(keyboardEventSource: src, virtualKey: 53, keyDown: false) else {
+        return
+    }
+    // Tag with `kOrbisEventUserData` so `StagePrivacyCover` ignores synthetic Esc presses.
+    down.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
+    up.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
+    down.post(tap: .cghidEventTap)
+    up.post(tap: .cghidEventTap)
+}
+
+/// Exits active macOS Mission Control / App Exposé / Show Desktop overlays so `WindowManager`
+/// restores `kCGWindowIsOnscreen == true` and normal AppKit window bounds before Stage placement.
+@discardableResult
+func stageDismissSystemWindowOverlaysIfNeeded(timeoutMs: UInt64 = 850) -> Bool {
+    guard stageIsSystemWindowOverlayActive() else { return false }
+    let start = monotonicMillis()
+    stagePostSyntheticEscapeKey()
+
+    let firstWaitMs = min(timeoutMs, 720)
+    var cleared = stageWait(until: start + firstWaitMs, pollMs: 16) {
+        !stageIsSystemWindowOverlayActive()
+    }
+    if !cleared {
+        // Retry once in case a nested Quick Look preview or search field inside Exposé consumed the first Esc.
+        stagePostSyntheticEscapeKey()
+        let retryEnd = max(start + timeoutMs, monotonicMillis() + 520)
+        cleared = stageWait(until: retryEnd, pollMs: 16) {
+            !stageIsSystemWindowOverlayActive()
+        }
+    }
+    if cleared {
+        usleep(25_000)
+    }
+    return true
+}
+
+private enum StageSkyLightSpaces {
+    typealias MainConnFn = @convention(c) () -> Int32
+    typealias CopyDisplaySpacesFn = @convention(c) (Int32) -> CFArray?
+    typealias CopySpacesForWindowsFn = @convention(c) (Int32, Int32, CFArray) -> CFArray?
+    typealias MoveWindowsToSpaceFn = @convention(c) (Int32, CFArray, UInt64) -> Void
+
+    static let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+    static let mainConnection = dlsym(rtldDefault, "SLSMainConnectionID").map {
+        unsafeBitCast($0, to: MainConnFn.self)
+    }
+    static let copyDisplaySpaces = dlsym(rtldDefault, "SLSCopyManagedDisplaySpaces").map {
+        unsafeBitCast($0, to: CopyDisplaySpacesFn.self)
+    }
+    static let copySpacesForWindows = dlsym(rtldDefault, "SLSCopySpacesForWindows").map {
+        unsafeBitCast($0, to: CopySpacesForWindowsFn.self)
+    }
+    static let moveWindowsToSpace = dlsym(rtldDefault, "SLSMoveWindowsToManagedSpace").map {
+        unsafeBitCast($0, to: MoveWindowsToSpaceFn.self)
+    }
+}
+
+func stageActiveManagedSpaceIds() -> Set<UInt64> {
+    guard let mainConn = StageSkyLightSpaces.mainConnection,
+          let copyDisp = StageSkyLightSpaces.copyDisplaySpaces else {
+        return []
+    }
+    let cid = mainConn()
+    guard cid != 0,
+          let displays = copyDisp(cid) as? [[String: Any]] else {
+        return []
+    }
+    var out = Set<UInt64>()
+    for entry in displays {
+        if let cur = entry["Current Space"] as? [String: Any] {
+            if let id64 = (cur["id64"] as? NSNumber)?.uint64Value, id64 > 0 {
+                out.insert(id64)
+            } else if let msid = (cur["ManagedSpaceID"] as? NSNumber)?.uint64Value, msid > 0 {
+                out.insert(msid)
+            }
+        }
+    }
+    return out
+}
+
+func stageManagedSpaceId(forDisplay displayId: CGDirectDisplayID) -> UInt64? {
+    guard displayId != kCGNullDirectDisplay,
+          let mainConn = StageSkyLightSpaces.mainConnection,
+          let copyDisp = StageSkyLightSpaces.copyDisplaySpaces,
+          let uuidRef = CGDisplayCreateUUIDFromDisplayID(displayId)?.takeRetainedValue() else {
+        return nil
+    }
+    let targetUuid = (CFUUIDCreateString(nil, uuidRef) as String).uppercased()
+    let cid = mainConn()
+    guard cid != 0,
+          let displays = copyDisp(cid) as? [[String: Any]] else {
+        return nil
+    }
+    let isMain = (displayId == CGMainDisplayID())
+    for entry in displays {
+        let rawId = ((entry["Display Identifier"] as? String) ?? "").uppercased()
+        guard rawId == targetUuid || (isMain && rawId == "MAIN") else { continue }
+        if let cur = entry["Current Space"] as? [String: Any] {
+            if let id64 = (cur["id64"] as? NSNumber)?.uint64Value, id64 > 0 {
+                return id64
+            }
+            if let msid = (cur["ManagedSpaceID"] as? NSNumber)?.uint64Value, msid > 0 {
+                return msid
+            }
+        }
+    }
+    return nil
+}
+
+func stageWindowSpaceIds(_ windowId: CGWindowID) -> Set<UInt64> {
+    guard windowId != kCGNullWindowID,
+          let mainConn = StageSkyLightSpaces.mainConnection,
+          let copySpaces = StageSkyLightSpaces.copySpacesForWindows else {
+        return []
+    }
+    let cid = mainConn()
+    guard cid != 0,
+          let arr = copySpaces(cid, 0x7, [NSNumber(value: windowId)] as CFArray) as? [NSNumber] else {
+        return []
+    }
+    return Set(arr.map(\.uint64Value).filter { $0 > 0 })
+}
+
+func stageIsWindowOnInactiveManagedSpace(_ windowId: CGWindowID, activeSpaces: Set<UInt64>) -> Bool {
+    guard !activeSpaces.isEmpty else { return false }
+    let winSpaces = stageWindowSpaceIds(windowId)
+    return !winSpaces.isEmpty && winSpaces.isDisjoint(with: activeSpaces)
+}
+
+func stageTryMoveWindowToDisplaySpace(windowId: CGWindowID, displayId: CGDirectDisplayID?) {
+    guard windowId != kCGNullWindowID,
+          let displayId,
+          let spaceId = stageManagedSpaceId(forDisplay: displayId),
+          let mainConn = StageSkyLightSpaces.mainConnection,
+          let moveFn = StageSkyLightSpaces.moveWindowsToSpace else {
+        return
+    }
+    let cid = mainConn()
+    guard cid != 0 else { return }
+    moveFn(cid, [NSNumber(value: windowId)] as CFArray, spaceId)
+}
+
+struct StageWindowIdentity: Equatable {
+    let id: CGWindowID
+    let pid: pid_t
+
+    func info() -> [String: Any]? {
+        guard let rows = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]] else {
+            return nil
+        }
+        return rows.first { row in
+            (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id &&
+                (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid
+        }
+    }
+
+    func frame() -> CGRect? {
+        info().flatMap(stageCGFrame)
+    }
+
+    func owns(_ window: AXUIElement) -> Bool {
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(window, &owner) == .success, owner == pid else { return false }
+        return stageAXWindowID(window) == id
+    }
+
+    func resolve() -> AXUIElement? {
+        guard AXIsProcessTrusted() else { return nil }
+        let appAx = stageAXApplication(pid)
+        for win in axCopyChildren(appAx, kAXWindowsAttribute as String) {
+            AXUIElementSetMessagingTimeout(win, 0.05)
+            if owns(win) {
+                return win
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - Stage Window Manager (Optimistic Placement & Window Actions)
+
+final class StageWindowManager: @unchecked Sendable {
+    static let shared = StageWindowManager()
+
+    private struct OriginalWindowMeta {
+        let frame: CGRect
+        let wasMinimized: Bool
+        let wasFullScreen: Bool
+    }
+
+    private struct SettledViewportKey: Hashable {
+        let windowId: CGWindowID
+        let viewportWidth: Int
+        let viewportHeight: Int
+    }
+
+    private var settledSizes: [SettledViewportKey: CGSize] = [:]
+    private var savedPhysicalFrames: [CGWindowID: (pid: pid_t, meta: OriginalWindowMeta)] = [:]
+
+    private func physicalDisplayRects() -> [CGRect] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(32, &ids, &count) == .success else { return [] }
+        var out: [CGRect] = []
+        for id in ids.prefix(Int(count)) where CGDisplayVendorNumber(id) != StageDisplay.vendor {
+            let b = CGDisplayBounds(id)
+            if stageValidFrame(b) {
+                out.append(b)
+            }
+        }
+        return out
+    }
+
+    private func isFrameOnPhysicalDisplay(_ frame: CGRect) -> Bool {
+        guard stageValidFrame(frame) else { return false }
+        let rects = physicalDisplayRects()
+        guard !rects.isEmpty else { return true }
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        if rects.contains(where: { $0.contains(center) }) {
+            return true
+        }
+        let winArea = max(1.0, frame.width * frame.height)
+        for r in rects {
+            let inter = frame.intersection(r)
+            if !inter.isNull, stageValidFrame(inter), (inter.width * inter.height) >= (winArea * 0.45) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func clampFrameToPhysicalDisplay(_ frame: CGRect) -> CGRect {
+        let rects = physicalDisplayRects()
+        guard !rects.isEmpty else { return frame }
+        if isFrameOnPhysicalDisplay(frame) {
+            return frame
+        }
+        let primary = CGDisplayBounds(CGMainDisplayID())
+        let host = (stageValidFrame(primary) && CGDisplayVendorNumber(CGMainDisplayID()) != StageDisplay.vendor)
+            ? primary
+            : rects[0]
+        let topInset: CGFloat = 32.0
+        let bottomInset: CGFloat = 40.0
+        let availW = max(240.0, host.width - 32.0)
+        let availH = max(200.0, host.height - topInset - bottomInset)
+        let w = min(availW, max(320.0, frame.width))
+        let h = min(availH, max(240.0, frame.height))
+        let x = (host.minX + (host.width - w) * 0.5).rounded()
+        let y = (host.minY + topInset + (availH - h) * 0.4).rounded()
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
+    private func resolvePid(windowId: CGWindowID, explicitPid: pid_t?) -> pid_t? {
+        if let p = explicitPid, p > 0 { return p }
+        guard let rows = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowId) as? [[String: Any]],
+              let row = rows.first,
+              let p = (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+              p > 0 else {
+            return nil
+        }
+        return pid_t(p)
+    }
+
+    private func appHidden(_ app: NSRunningApplication) -> Bool {
+        axCopyBool(stageAXApplication(app.processIdentifier), kAXHiddenAttribute as String) ?? app.isHidden
+    }
+
+    private func setWindowFrame(_ element: AXUIElement, to rect: CGRect, moveFirst: Bool) {
+        var point = rect.origin
+        var size = rect.size
+        guard let pVal = AXValueCreate(.cgPoint, &point),
+              let sVal = AXValueCreate(.cgSize, &size) else {
+            return
+        }
+        if moveFirst {
+            _ = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, pVal)
+            // Yield one brief AppKit RunLoop turn (~18ms) after crossing onto the 2560pt virtual display
+            // so `NSWindow` updates its owning `NSScreen` max-height constraint (otherwise apps like Finder
+            // clamp `AXSize.height` to the previous 1080p physical monitor's ~1050pt work area).
+            usleep(18_000)
+            _ = AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, sVal)
+            _ = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, pVal)
+        } else {
+            _ = AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, sVal)
+            _ = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, pVal)
+        }
+    }
+
+    private func attachedPanelRect(for identity: StageWindowIdentity, window: AXUIElement, frame: CGRect, displayBounds: CGRect) -> CGRect? {
+        var panelUnion: CGRect? = nil
+        let nearbyWindowEnvelope = frame.insetBy(dx: -800, dy: -600)
+        for child in axCopyChildren(window).prefix(24) {
+            AXUIElementSetMessagingTimeout(child, 0.03)
+            guard stageIsPanel(child),
+                  let rect = axCopyBounds(child),
+                  stageValidFrame(rect),
+                  rect.width >= 100,
+                  rect.height >= 64,
+                  (rect.intersects(displayBounds) || rect.intersects(nearbyWindowEnvelope)) else {
+                continue
+            }
+            panelUnion = panelUnion?.union(rect) ?? rect
+        }
+        if let topSheet = stageFindAttachedSheet(window: window, pid: identity.pid, windowFrame: frame),
+           let rect = axCopyBounds(topSheet),
+           stageValidFrame(rect),
+           rect.width >= 100,
+           rect.height >= 64,
+           (rect.intersects(displayBounds) || rect.intersects(nearbyWindowEnvelope)) {
+            panelUnion = panelUnion?.union(rect) ?? rect
+        }
+        return panelUnion
+    }
+
+    private func prepareWindowOnce(
+        identity: StageWindowIdentity,
+        axWindow: inout AXUIElement?
+    ) -> (ready: Bool, meta: OriginalWindowMeta?) {
+        guard let app = NSRunningApplication(processIdentifier: identity.pid), !app.isTerminated else {
+            return (false, nil)
+        }
+        _ = stageDismissSystemWindowOverlaysIfNeeded()
+        StageRuntime.shared.anchorCursorOnVirtualDisplayIfIdle()
+        // Prefer AX logical bounds over `CGWindowBounds` so animating Mission Control / App Exposé
+        // thumbnail matrices or Show Desktop off-edge offsets never pollute `savedPhysicalFrames`.
+        var preFrame = axWindow.flatMap(axCopyBounds) ?? identity.frame() ?? .zero
+        var wasMinimized = false
+        var wasFullScreen = false
+
+        // Cross-space windows can be absent from AXWindows until app activates once.
+        if axWindow == nil, identity.info() != nil {
+            _ = runOnMainSync { app.activate(options: [.activateIgnoringOtherApps]) }
+            _ = AXUIElementSetAttributeValue(stageAXApplication(identity.pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            _ = stageWait(until: monotonicMillis() + 450) {
+                axWindow = identity.resolve()
+                return axWindow != nil
+            }
+            if let axBounds = axWindow.flatMap(axCopyBounds), stageValidFrame(axBounds) {
+                preFrame = axBounds
+            }
+        }
+
+        if appHidden(app) {
+            let appAx = stageAXApplication(identity.pid)
+            if AXUIElementSetAttributeValue(appAx, kAXHiddenAttribute as CFString, kCFBooleanFalse) != .success {
+                _ = runOnMainSync { app.unhide() }
+            }
+            _ = stageWait(until: monotonicMillis() + 400) {
+                !app.isTerminated && !self.appHidden(app)
+            }
+            if axWindow == nil {
+                axWindow = identity.resolve()
+            }
+        }
+
+        if let win = axWindow {
+            if axCopyBool(win, kAXMinimizedAttribute as String) == true {
+                wasMinimized = true
+                _ = AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                _ = stageWait(until: monotonicMillis() + 450) {
+                    axCopyBool(win, kAXMinimizedAttribute as String) != true
+                }
+            }
+            let isFsAttr = (axCopyBool(win, "AXFullScreen") == true) ||
+                (axCopyString(win, kAXSubroleAttribute as String) == "AXFullScreenWindow")
+            if isFsAttr {
+                wasFullScreen = true
+                let fsBefore = identity.frame() ?? axCopyBounds(win) ?? preFrame
+                _ = AXUIElementSetAttributeValue(win, "AXFullScreen" as CFString, kCFBooleanFalse)
+                _ = stageWait(until: monotonicMillis() + 900) {
+                    axCopyBool(win, "AXFullScreen") != true &&
+                        axCopyString(win, kAXSubroleAttribute as String) != "AXFullScreenWindow"
+                }
+                axWindow = identity.resolve() ?? win
+                // Wait briefly for WindowServer's fullscreen-exit Space animation to settle so our
+                // subsequent `setWindowFrame` is not overwritten mid-transition.
+                var lastFsPoll: CGRect? = nil
+                _ = stageWait(until: monotonicMillis() + 360, pollMs: 30) {
+                    guard let curWin = axWindow,
+                          let f = axCopyBounds(curWin) ?? identity.frame() else { return false }
+                    if stageValidFrame(fsBefore), stageSameFrame(f, fsBefore, tolerance: 2.0) {
+                        lastFsPoll = f
+                        return false
+                    }
+                    if let prev = lastFsPoll, stageSameFrame(f, prev, tolerance: 1.0) {
+                        return true
+                    }
+                    lastFsPoll = f
+                    return false
+                }
+            }
+        }
+
+        let capturedFrame = stageValidFrame(preFrame) ? preFrame : (axWindow.flatMap(axCopyBounds) ?? identity.frame() ?? .zero)
+        let meta: OriginalWindowMeta? = {
+            if let existing = savedPhysicalFrames[identity.id] {
+                return existing.meta
+            }
+            guard stageValidFrame(capturedFrame) else { return nil }
+            let safePhysicalFrame = isFrameOnPhysicalDisplay(capturedFrame)
+                ? capturedFrame
+                : clampFrameToPhysicalDisplay(capturedFrame)
+            let record = OriginalWindowMeta(
+                frame: safePhysicalFrame,
+                wasMinimized: wasMinimized,
+                wasFullScreen: wasFullScreen
+            )
+            savedPhysicalFrames[identity.id] = (identity.pid, record)
+            return record
+        }()
+        return (!app.isTerminated && (identity.info() != nil || axWindow != nil), meta)
+    }
+
+    private func placeWindowOptimistically(
+        identity: StageWindowIdentity,
+        viewport: CGSize,
+        area: StageDisplayArea,
+        previousTarget: StageCaptureTarget?
+    ) -> (
+        geometry: StageWindowGeometry,
+        localShownArea: CGRect,
+        meta: OriginalWindowMeta?,
+        isModalDialog: Bool,
+        isResizable: Bool,
+        hadExpandedSplitColumns: Bool,
+        clampedPortraitMinWidth: CGFloat?,
+        restoredWindowIds: [String]
+    )? {
+        _ = stageDismissSystemWindowOverlaysIfNeeded()
+        let wasInitiallyOnscreen = (identity.info()?[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
+        var axWin = identity.resolve()
+        let prep = prepareWindowOnce(identity: identity, axWindow: &axWin)
+        guard prep.ready else { return nil }
+
+        guard let win = axWin else {
+            // AX unavailable (e.g., permission or non-AX surface): read CG bounds if already on display.
+            guard let cgFrame = identity.frame(),
+                  let local = area.clampedLocalCrop(cgFrame) else {
+                return nil
+            }
+            return (StageWindowGeometry(frame: cgFrame), local, prep.meta, false, false, false, nil, [])
+        }
+
+        let isModal = stageIsDialogPanel(win) || !stageIsStandardWindow(win)
+        let isResizable = !isModal && stageIsWindowSizeSettable(win)
+        let initialFrame = axCopyBounds(win) ?? identity.frame() ?? .zero
+
+        // Park the outgoing staged window into the off-crop bottom-right corner of the virtual display
+        // so translucent vibrancy sidebars on the newly staged window never bleed the old window behind them,
+        // without flashing the outgoing window back onto the physical display. Roll back automatically if placement fails.
+        var parkedPrevWindow: (ax: AXUIElement, origin: CGPoint)? = nil
+        var placementSucceeded = false
+        defer {
+            if !placementSucceeded, let parked = parkedPrevWindow {
+                var restoreOrigin = parked.origin
+                if let pVal = AXValueCreate(.cgPoint, &restoreOrigin) {
+                    _ = AXUIElementSetAttributeValue(parked.ax, kAXPositionAttribute as CFString, pVal)
+                }
+            }
+        }
+        if let prev = previousTarget,
+           prev.mode == "stage",
+           let prevWid = prev.windowID,
+           let prevPid = prev.pid,
+           prevWid != identity.id {
+            if let prevAx = StageWindowIdentity(id: prevWid, pid: prevPid).resolve() {
+                let prevOrigin = axCopyBounds(prevAx)?.origin
+                    ?? (stageValidFrame(prev.lastMeasuredFrame) ? prev.lastMeasuredFrame.origin : nil)
+                var parkOrigin = CGPoint(
+                    x: max(area.bounds.minX + 16, area.bounds.maxX - 48),
+                    y: max(area.bounds.minY + 40, area.bounds.maxY - 48)
+                )
+                if let pVal = AXValueCreate(.cgPoint, &parkOrigin) {
+                    if let prevOrigin {
+                        parkedPrevWindow = (prevAx, prevOrigin)
+                    }
+                    _ = AXUIElementSetAttributeValue(prevAx, kAXPositionAttribute as CFString, pVal)
+                }
+            }
+        }
+
+        let cacheKey = SettledViewportKey(
+            windowId: identity.id,
+            viewportWidth: Int(viewport.width.rounded()),
+            viewportHeight: Int(viewport.height.rounded())
+        )
+
+        // STEP 1: Activate & make main/key FIRST, BEFORE committing `setWindowFrame`!
+        // Many macOS apps (e.g. `Gemini.app`) hook `applicationDidBecomeActive:` / `windowDidBecomeMain:`
+        // and center their window onto the active mouse screen; running activation first (with cursor
+        // anchored on the virtual display only when actually activating/promoting) and waiting for `isActive`
+        // ensures activation callbacks cannot overwrite our subsequent Stage placement.
+        let runningApp: NSRunningApplication? = runOnMainSync {
+            NSRunningApplication(processIdentifier: identity.pid)
+        }
+        let prefersWide = isResizable && stagePrefersWidePortraitCanvas(
+            bundleId: runningApp?.bundleIdentifier,
+            viewport: viewport,
+            isModal: isModal
+        )
+        let trialViewportRect = stageFitPortraitWideAwareFrame(
+            viewport: viewport,
+            in: area.usable,
+            prefersWideCanvas: prefersWide
+        )
+        let wasActive = runningApp?.isActive ?? false
+        let wasMain = axCopyBool(win, kAXMainAttribute as String) == true
+        if !wasActive || !wasMain {
+            StageRuntime.shared.anchorCursorOnVirtualDisplayIfIdle(in: trialViewportRect)
+        }
+        if !wasActive {
+            _ = runOnMainSync {
+                runningApp?.activate(options: [.activateIgnoringOtherApps])
+            }
+            _ = AXUIElementSetAttributeValue(stageAXApplication(identity.pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        }
+        if !wasMain {
+            _ = AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+        }
+        if let childSheet = stageFindAttachedSheet(window: win, pid: identity.pid, windowFrame: initialFrame) {
+            _ = AXUIElementSetAttributeValue(childSheet, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            _ = AXUIElementPerformAction(childSheet, kAXRaiseAction as CFString)
+        } else {
+            let appAx = stageAXApplication(identity.pid)
+            let existingFocus = stageAXElement(appAx, kAXFocusedUIElementAttribute as String)
+            let existingRole = existingFocus.map(stageAXRole) ?? ""
+            if existingFocus == nil || existingRole == "AXWindow" || existingRole == "AXApplication" {
+                _ = AXUIElementSetAttributeValue(win, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            }
+            _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+        }
+        if !wasActive, let runningApp {
+            _ = stageWait(until: monotonicMillis() + 120, pollMs: 10) {
+                runningApp.isTerminated || runningApp.isActive
+            }
+            // Allow one brief AppKit RunLoop turn for `applicationDidBecomeActive:` window-centering hooks to finish.
+            usleep(25_000)
+        }
+
+        let postActivateFrame = axCopyBounds(win) ?? identity.frame() ?? initialFrame
+        let alreadyOnVirtual = stageIsWindowOnVirtualDisplay(postActivateFrame, area: area)
+        let isPortrait = viewport.height > viewport.width * 1.15
+        let initialSplitState: StageSplitColumnsState = (isPortrait && isResizable && !prefersWide)
+            ? stageWindowSplitColumnsState(win, windowFrame: postActivateFrame)
+            : .collapsed
+        let hasInitialExpandedSplit = (initialSplitState == .expanded)
+
+        // STEP 2: Compute target geometry. Non-resizable fixed-size windows (e.g. Calculator, fixed login panels)
+        // move directly to `area.usable.origin` in a single pass with zero futile resize trials.
+        var desiredRect: CGRect
+        if !isResizable, stageValidFrame(postActivateFrame) {
+            let clampedW = min(area.usable.width, postActivateFrame.width)
+            let clampedH = min(area.usable.height, postActivateFrame.height)
+            desiredRect = CGRect(origin: area.usable.origin, size: CGSize(width: clampedW, height: clampedH))
+        } else if hasInitialExpandedSplit,
+                  stageValidFrame(postActivateFrame),
+                  postActivateFrame.width > trialViewportRect.width + 16.0 {
+            let splitTargetW = min(postActivateFrame.width, max(viewport.width * 1.54, 600.0))
+            let splitSeed = CGSize(width: splitTargetW, height: viewport.height)
+            desiredRect = stageFitPortraitWideAwareFrame(
+                viewport: viewport,
+                in: area.usable,
+                after: StageWindowGeometry(frame: CGRect(origin: area.usable.origin, size: splitSeed)),
+                prefersWideCanvas: false
+            )
+        } else if let cachedSize = settledSizes[cacheKey], cachedSize.width >= 100, cachedSize.height >= 100 {
+            desiredRect = stageFitPortraitWideAwareFrame(
+                viewport: viewport,
+                in: area.usable,
+                after: StageWindowGeometry(frame: CGRect(origin: area.usable.origin, size: cachedSize)),
+                prefersWideCanvas: prefersWide
+            )
+        } else if let prev = previousTarget,
+                  prev.windowID == identity.id,
+                  prev.pid == identity.pid,
+                  prev.viewport == viewport,
+                  alreadyOnVirtual,
+                  stageValidFrame(postActivateFrame),
+                  (prefersWide || !isPortrait || postActivateFrame.width <= trialViewportRect.width + 16.0 || prev.clampedPortraitMinWidth != nil) {
+            desiredRect = stageFitPortraitWideAwareFrame(
+                viewport: viewport,
+                in: area.usable,
+                after: StageWindowGeometry(frame: postActivateFrame),
+                prefersWideCanvas: prefersWide
+            )
+        } else {
+            desiredRect = trialViewportRect
+        }
+
+        if !wasInitiallyOnscreen {
+            stageTryMoveWindowToDisplaySpace(windowId: identity.id, displayId: area.displayID)
+        }
+        setWindowFrame(win, to: desiredRect, moveFirst: !alreadyOnVirtual)
+
+        // Fast settle check (<= 75ms, 10ms poll): query live `axCopyBounds(win)` first because
+        // `CGWindowListCopyWindowInfo` lags `AXSize` writes by 1-2 compositor VSync frames (~16-32ms).
+        var previousPolledFrame: CGRect? = nil
+        let landedOnFirstPass = stageWait(until: monotonicMillis() + 75, pollMs: 10) {
+            guard let f = axCopyBounds(win) ?? identity.frame() else { return false }
+            guard stageIsWindowOnVirtualDisplay(f, area: area) else {
+                previousPolledFrame = f
+                return false
+            }
+            if !isResizable || stageSameFrame(f, desiredRect, tolerance: 2.0) {
+                return true
+            }
+            if let last = previousPolledFrame, stageSameFrame(f, last, tolerance: 0.5) {
+                return true
+            }
+            previousPolledFrame = f
+            return false
+        }
+
+        var actualFrame = axCopyBounds(win) ?? identity.frame() ?? desiredRect
+
+        // STEP 3: Escape retry if an asynchronous app activation / state-restoration hook snapped the window
+        // back onto a physical display right after our first `setWindowFrame`.
+        if !landedOnFirstPass || !stageIsWindowOnVirtualDisplay(actualFrame, area: area) {
+            StageRuntime.shared.anchorCursorOnVirtualDisplayIfIdle(in: desiredRect)
+            setWindowFrame(win, to: desiredRect, moveFirst: true)
+            var retryPrev: CGRect? = nil
+            _ = stageWait(until: monotonicMillis() + 85, pollMs: 10) {
+                guard let f = axCopyBounds(win) ?? identity.frame(),
+                      stageIsWindowOnVirtualDisplay(f, area: area) else {
+                    return false
+                }
+                if !isResizable || stageSameFrame(f, desiredRect, tolerance: 2.0) {
+                    return true
+                }
+                if let last = retryPrev, stageSameFrame(f, last, tolerance: 0.5) {
+                    return true
+                }
+                retryPrev = f
+                return false
+            }
+            actualFrame = axCopyBounds(win) ?? identity.frame() ?? actualFrame
+        }
+
+        var panel = attachedPanelRect(for: identity, window: win, frame: actualFrame, displayBounds: area.bounds)
+        var geom = StageWindowGeometry(frame: actualFrame, panel: panel)
+
+        // STEP 4: If a resizable app enforced an outer or inner content-envelope minimum width/height larger than
+        // the trial viewport (or has an overhanging sheet), do ONE fast refit (proportional full-screen aspect fit
+        // up to 1.96x viewport width, or Fit-Height wide canvas beyond 1.96x / `prefersWideCanvas`).
+        if isResizable {
+            if stageValidFrame(postActivateFrame) && actualFrame.width < postActivateFrame.width - 16.0 {
+                usleep(25_000)
+            }
+            let effectiveGeom = stageEffectiveWindowGeometry(
+                window: win,
+                frame: actualFrame,
+                panel: panel,
+                isResizable: isResizable,
+                isModal: isModal
+            )
+            let refit = stageFitPortraitWideAwareFrame(
+                viewport: viewport,
+                in: area.usable,
+                after: effectiveGeom,
+                prefersWideCanvas: prefersWide
+            )
+            let onVirtualNow = stageIsWindowOnVirtualDisplay(actualFrame, area: area)
+            if !stageSameFrame(actualFrame, refit, tolerance: 2.0) &&
+                (!onVirtualNow ||
+                    effectiveGeom.visible.width > actualFrame.width + 2.0 ||
+                    actualFrame.width > desiredRect.width + 2.0 ||
+                    actualFrame.height > desiredRect.height + 2.0 ||
+                    panel != nil) {
+                setWindowFrame(win, to: refit, moveFirst: !onVirtualNow)
+                var prevRefitPoll: CGRect? = nil
+                _ = stageWait(until: monotonicMillis() + 55, pollMs: 10) {
+                    guard let f = axCopyBounds(win) ?? identity.frame(),
+                          stageIsWindowOnVirtualDisplay(f, area: area) else {
+                        return false
+                    }
+                    if stageSameFrame(f, refit, tolerance: 2.0) { return true }
+                    if let last = prevRefitPoll, stageSameFrame(f, last, tolerance: 0.5) { return true }
+                    prevRefitPoll = f
+                    return false
+                }
+                actualFrame = axCopyBounds(win) ?? identity.frame() ?? actualFrame
+                if stageIsWindowOnVirtualDisplay(actualFrame, area: area),
+                   actualFrame.height < refit.height - 16.0 {
+                    usleep(22_000)
+                    setWindowFrame(win, to: refit, moveFirst: false)
+                    _ = stageWait(until: monotonicMillis() + 45, pollMs: 10) {
+                        guard let f = axCopyBounds(win) ?? identity.frame() else { return false }
+                        return abs(f.height - refit.height) <= 4.0
+                    }
+                    actualFrame = axCopyBounds(win) ?? identity.frame() ?? actualFrame
+                }
+                panel = attachedPanelRect(for: identity, window: win, frame: actualFrame, displayBounds: area.bounds)
+                geom = StageWindowGeometry(frame: actualFrame, panel: panel)
+                if let childSheet = stageFindAttachedSheet(window: win, pid: identity.pid, windowFrame: actualFrame) {
+                    _ = AXUIElementSetAttributeValue(childSheet, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                }
+            }
+        }
+
+        // Final position-only safety net if an app rejected combined size+position but supports moving onto Stage.
+        if !stageIsWindowOnVirtualDisplay(geom.frame, area: area) {
+            var fallbackOrigin = area.usable.origin
+            if let pVal = AXValueCreate(.cgPoint, &fallbackOrigin) {
+                _ = AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, pVal)
+            }
+            _ = stageWait(until: monotonicMillis() + 60, pollMs: 10) {
+                guard let f = axCopyBounds(win) ?? identity.frame() else { return false }
+                return stageIsWindowOnVirtualDisplay(f, area: area)
+            }
+            if let f = axCopyBounds(win) ?? identity.frame() {
+                actualFrame = f
+                panel = attachedPanelRect(for: identity, window: win, frame: actualFrame, displayBounds: area.bounds)
+                geom = StageWindowGeometry(frame: actualFrame, panel: panel)
+            }
+        }
+
+        let finallyOnVirtual = stageIsWindowOnVirtualDisplay(geom.frame, area: area)
+        guard finallyOnVirtual else {
+            return nil
+        }
+        var isFinallyOnscreen = stageWait(until: monotonicMillis() + 120, pollMs: 15) {
+            (identity.info()?[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true
+        }
+        if !isFinallyOnscreen {
+            // Recover from a concurrent Exposé / Show Desktop animation or cross-Space transition where
+            // WindowServer lags `kCGWindowIsOnscreen` behind `AXPosition` on the virtual display.
+            _ = stageDismissSystemWindowOverlaysIfNeeded(timeoutMs: 750)
+            stageTryMoveWindowToDisplaySpace(windowId: identity.id, displayId: area.displayID)
+            _ = runOnMainSync {
+                runningApp?.activate(options: [.activateIgnoringOtherApps])
+            }
+            _ = AXUIElementSetAttributeValue(stageAXApplication(identity.pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            _ = AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+            _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+            setWindowFrame(win, to: geom.frame, moveFirst: true)
+            let extraWaitMs: UInt64 = wasInitiallyOnscreen ? 480 : 650
+            isFinallyOnscreen = stageWait(until: monotonicMillis() + extraWaitMs, pollMs: 20) {
+                (identity.info()?[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true
+            }
+        }
+        guard isFinallyOnscreen else {
+            return nil
+        }
+        placementSucceeded = true
+
+        let finalSplitState: StageSplitColumnsState = (isPortrait && isResizable && !prefersWide)
+            ? stageWindowSplitColumnsState(win, windowFrame: geom.frame)
+            : .collapsed
+        let finalExpandedSplit = (finalSplitState == .expanded)
+        let clampedPortraitMinW: CGFloat? = {
+            guard isPortrait && isResizable && !prefersWide && finalSplitState == .collapsed && panel == nil else {
+                return nil
+            }
+            return geom.visible.width > trialViewportRect.width + 16.0 ? geom.visible.width : nil
+        }()
+
+        // Only cache clean resizable document window sizes that genuinely settled on the virtual display
+        // without a transient AXSheet/panel or temporarily expanded multi-column split sidebar.
+        if isResizable, panel == nil, finalSplitState == .collapsed, stageValidFrame(geom.visible) {
+            settledSizes[cacheKey] = geom.visible.size
+        }
+
+        // Eagerly restore any non-modal outgoing staged window back to its physical display frame
+        // (without activating it), matching Windows Stage concurrent-PC behavior so non-staged apps
+        // remain usable on the physical monitor and never sit trapped on the virtual display.
+        var restoredWindowIds: [String] = []
+        if let prev = previousTarget,
+           prev.mode == "stage",
+           let prevWid = prev.windowID,
+           let prevPid = prev.pid,
+           prevWid != identity.id,
+           !StageRuntime.shared.containsModalParent(windowId: prevWid),
+           let prevAx = StageWindowIdentity(id: prevWid, pid: prevPid).resolve() {
+            if let saved = savedPhysicalFrames.removeValue(forKey: prevWid) {
+                setWindowFrame(prevAx, to: clampFrameToPhysicalDisplay(saved.meta.frame), moveFirst: true)
+                if saved.meta.wasMinimized {
+                    _ = AXUIElementSetAttributeValue(prevAx, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+                }
+                restoredWindowIds.append(String(prevWid))
+            } else if let curPrevFrame = axCopyBounds(prevAx) ?? StageWindowIdentity(id: prevWid, pid: prevPid).frame(),
+                      !isFrameOnPhysicalDisplay(curPrevFrame) {
+                setWindowFrame(prevAx, to: clampFrameToPhysicalDisplay(curPrevFrame), moveFirst: true)
+                restoredWindowIds.append(String(prevWid))
+            }
+        }
+
+        let localCrop = area.localCrop(geom.visible)
+            ?? area.clampedLocalCrop(geom.visible)
+            ?? CGRect(origin: area.usable.origin.applying(CGAffineTransform(translationX: -area.bounds.minX, y: -area.bounds.minY)),
+                      size: desiredRect.size)
+        return (
+            geom,
+            localCrop,
+            prep.meta,
+            isModal,
+            isResizable,
+            finalExpandedSplit,
+            clampedPortraitMinW,
+            restoredWindowIds
+        )
+    }
+
+    private func discoverFrontmostStandardWindow() -> StageWindowIdentity? {
+        let regularApps: [pid_t: String] = runOnMainSync {
+            var map: [pid_t: String] = [:]
+            for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && !app.isTerminated {
+                map[app.processIdentifier] = app.bundleIdentifier ?? ""
+            }
+            return map
+        }
+        guard !regularApps.isEmpty,
+              let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        let ownPid = getpid()
+        let axTrusted = AXIsProcessTrusted()
+        var axStandardCache: [pid_t: Set<CGWindowID>] = [:]
+        func isStandard(pid: pid_t, windowId: CGWindowID) -> Bool {
+            guard axTrusted else { return true }
+            if let cached = axStandardCache[pid] {
+                return cached.contains(windowId)
+            }
+            var set = Set<CGWindowID>()
+            let deadline = monotonicMillis() + 90
+            for win in axCopyChildren(stageAXApplication(pid), kAXWindowsAttribute as String) {
+                guard monotonicMillis() < deadline else { break }
+                AXUIElementSetMessagingTimeout(win, 0.035)
+                if stageIsStandardWindow(win), let wid = stageAXWindowID(win) {
+                    set.insert(wid)
+                }
+            }
+            axStandardCache[pid] = set
+            return set.isEmpty || set.contains(windowId)
+        }
+
+        var fallbackHostCandidate: StageWindowIdentity? = nil
+        for entry in rawList {
+            let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            guard layer == 0 else { continue }
+            let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            guard alpha > 0.01 else { continue }
+            let pid = pid_t((entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0)
+            guard pid > 0, pid != ownPid, let bundleId = regularApps[pid] else { continue }
+            let winNum = CGWindowID((entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0)
+            guard winNum != kCGNullWindowID,
+                  let rect = stageCGFrame(entry),
+                  rect.width >= 120,
+                  rect.height >= 120,
+                  isStandard(pid: pid, windowId: winNum) else {
+                continue
+            }
+            let candidate = StageWindowIdentity(id: winNum, pid: pid)
+            if bundleId == "com.orbis.host" {
+                if fallbackHostCandidate == nil {
+                    fallbackHostCandidate = candidate
+                }
+                continue
+            }
+            return candidate
+        }
+        return fallbackHostCandidate
+    }
+
+    // MARK: - `stage.configure`
+
+    func handleConfigure(
+        params: [String: Any],
+        stream: StreamController,
+        observer: StageObserver,
+        writer: PacketWriter? = nil,
+        bumpGeneration: Bool = true
+    ) -> Result<[String: Any], HelperError> {
+        let runtime = StageRuntime.shared
+        if bumpGeneration {
+            _ = runtime.nextOpenAppGeneration()
+        }
+
+        let requestedMode = ((params["stageMode"] as? String) ?? "desktop").lowercased()
+        if requestedMode != "stage" {
+            exitStage(stream: stream, observer: observer)
+            return .success([
+                "ok": true,
+                "stageMode": "desktop",
+                "backend": "desktop",
+                "activeWindowId": NSNull(),
+                "displayId": NSNull(),
+                "privacyCoverActive": false,
+            ])
+        }
+
+        runtime.lock.lock()
+        var viewport = runtime.viewport
+        var scale = runtime.scale
+        var targetFps = runtime.targetFps
+        runtime.lock.unlock()
+        if let vp = params["viewportPoints"] as? [String: Any] {
+            let w = (vp["width"] as? NSNumber)?.doubleValue ?? Double(viewport.width)
+            let h = (vp["height"] as? NSNumber)?.doubleValue ?? Double(viewport.height)
+            let s = (vp["scale"] as? NSNumber)?.doubleValue ?? scale
+            if w > 0, h > 0 {
+                viewport = CGSize(width: max(120, min(8192, w)), height: max(120, min(8192, h)))
+            }
+            scale = max(1.0, min(4.0, s))
+        }
+        if let reqFps = (params["targetFps"] as? NSNumber)?.intValue, reqFps > 0 {
+            targetFps = max(24, min(120, reqFps))
+        }
+        runtime.lock.lock()
+        runtime.viewport = viewport
+        runtime.scale = scale
+        runtime.targetFps = targetFps
+        let existingDisplay = runtime.display
+        let previousTarget = runtime.activeTarget
+        runtime.lock.unlock()
+
+        let allowVirtual = (params["allowVirtualDisplay"] as? Bool) ?? true
+        let preferredHz: Double = targetFps >= 90 ? 120.0 : 60.0
+        let activeDisplay: StageDisplay?
+        if let existing = existingDisplay, existing.isReady {
+            activeDisplay = existing
+        } else if allowVirtual {
+            activeDisplay = StageDisplay.create(scale: scale, preferredRefreshRate: preferredHz)
+        } else {
+            activeDisplay = nil
+        }
+
+        guard let vdisplay = activeDisplay,
+              let area = StageDisplayArea(vdisplay) else {
+            exitStage(stream: stream, observer: observer)
+            return .success([
+                "ok": true,
+                "stageMode": "desktop",
+                "backend": "desktop",
+                "activeWindowId": NSNull(),
+                "displayId": NSNull(),
+            ])
+        }
+
+        runtime.lock.lock()
+        runtime.display = vdisplay
+        runtime.mode = "stage"
+        runtime.backend = "cg_virtual_display"
+        runtime.lock.unlock()
+
+        let explicitTargetCleared = (params["targetWindowId"] is NSNull)
+        let rawTargetWinId: String? = {
+            if explicitTargetCleared { return nil }
+            if let s = params["targetWindowId"] as? String {
+                let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                return t.isEmpty ? nil : t
+            }
+            if let n = params["targetWindowId"] as? NSNumber {
+                return n.stringValue
+            }
+            if let prevId = previousTarget?.windowID, prevId != kCGNullWindowID {
+                return String(prevId)
+            }
+            return nil
+        }()
+        let explicitPid = (params["pid"] as? NSNumber).map { pid_t($0.int32Value) }
+        let wantPrivacyCover = (params["privacyCover"] as? Bool) ?? StagePrivacyCover.shared.isRequested
+
+        // Coexist cleanly with an in-flight `open_app` when a passive viewport/FPS/privacy update arrives:
+        // update runtime viewport/privacy without re-placing the outgoing window or aborting the launch.
+        if params["targetWindowId"] == nil && runtime.hasInFlightOpenApp() {
+            let coverActive = StagePrivacyCover.shared.setEnabled(
+                wantPrivacyCover,
+                virtualDisplayId: vdisplay.id,
+                writer: writer
+            )
+            let shown = previousTarget?.localShownArea ?? {
+                let d = stageFitFrame(viewport: viewport, in: area.usable)
+                return area.localCrop(d) ?? CGRect(origin: vdisplay.usableArea.origin, size: d.size)
+            }()
+            var pendingRes: [String: Any] = [
+                "ok": true,
+                "stageMode": "stage",
+                "backend": "cg_virtual_display",
+                "activeWindowId": previousTarget?.windowID.map(String.init) as Any? ?? NSNull(),
+                "displayId": String(vdisplay.id),
+                "privacyCoverActive": coverActive,
+                "dpiScalePercent": vdisplay.hiDPI ? 200 : 100,
+                "refreshRate": vdisplay.actualRefreshHz,
+                "shownArea": [
+                    "x": Int(shown.minX.rounded()),
+                    "y": Int(shown.minY.rounded()),
+                    "width": max(1, Int(shown.width.rounded())),
+                    "height": max(1, Int(shown.height.rounded())),
+                ],
+            ]
+            if let pid = previousTarget?.pid { pendingRes["activePid"] = Int(pid) }
+            if let name = previousTarget?.appName, !name.isEmpty { pendingRes["activeAppName"] = name }
+            if let bid = previousTarget?.bundleId, !bid.isEmpty { pendingRes["activeBundleId"] = bid }
+            if let doc = previousTarget?.documentPath, !doc.isEmpty { pendingRes["activeDocumentPath"] = doc }
+            return .success(pendingRes)
+        }
+
+        // Fast-path: if only privacyCover changed while active target & viewport match, avoid re-placing window.
+        if let prev = previousTarget,
+           prev.mode == "stage",
+           prev.displayID == vdisplay.id,
+           stageSameFrame(CGRect(origin: .zero, size: prev.viewport), CGRect(origin: .zero, size: viewport)),
+           let prevWin = prev.windowID,
+           rawTargetWinId == String(prevWin),
+           params["privacyCover"] != nil {
+            let coverActive = StagePrivacyCover.shared.setEnabled(
+                wantPrivacyCover,
+                virtualDisplayId: vdisplay.id,
+                writer: writer
+            )
+            var fastRes: [String: Any] = [
+                "ok": true,
+                "stageMode": "stage",
+                "backend": "cg_virtual_display",
+                "activeWindowId": String(prevWin),
+                "displayId": String(vdisplay.id),
+                "privacyCoverActive": coverActive,
+                "dpiScalePercent": vdisplay.hiDPI ? 200 : 100,
+                "refreshRate": vdisplay.actualRefreshHz,
+                "shownArea": [
+                    "x": Int(prev.localShownArea.minX.rounded()),
+                    "y": Int(prev.localShownArea.minY.rounded()),
+                    "width": max(1, Int(prev.localShownArea.width.rounded())),
+                    "height": max(1, Int(prev.localShownArea.height.rounded())),
+                ],
+            ]
+            if let pid = prev.pid { fastRes["activePid"] = Int(pid) }
+            if let name = prev.appName, !name.isEmpty { fastRes["activeAppName"] = name }
+            if let bid = prev.bundleId, !bid.isEmpty { fastRes["activeBundleId"] = bid }
+            if let doc = prev.documentPath, !doc.isEmpty { fastRes["activeDocumentPath"] = doc }
+            return .success(fastRes)
+        }
+
+        var activeWindowId: String? = nil
+        var activePid: pid_t? = nil
+        var activeAppName: String? = nil
+        var activeBundleId: String? = nil
+        var originalMeta: OriginalWindowMeta? = nil
+        var localShownArea: CGRect
+        var measuredFrame: CGRect = .zero
+        var visibleFrame: CGRect = .zero
+        var hadAttachedPanel = false
+        var isModalDialog = false
+        var isResizable = true
+        var hadExpandedSplitColumns = false
+        var clampedPortraitMinWidth: CGFloat? = nil
+        var restoredWindowIds: [String] = []
+
+        if !explicitTargetCleared {
+            _ = stageDismissSystemWindowOverlaysIfNeeded()
+        }
+
+        if let rawId = rawTargetWinId, let winNum = CGWindowID(rawId), winNum != kCGNullWindowID {
+            guard let pid = resolvePid(windowId: winNum, explicitPid: explicitPid) else {
+                return .failure(HelperError(code: "window_not_found"))
+            }
+            let identity = StageWindowIdentity(id: winNum, pid: pid)
+            guard let placed = placeWindowOptimistically(
+                identity: identity,
+                viewport: viewport,
+                area: area,
+                previousTarget: previousTarget
+            ) else {
+                return .failure(HelperError(code: "stage_place_window_failed"))
+            }
+            activeWindowId = String(winNum)
+            activePid = pid
+            localShownArea = placed.localShownArea
+            measuredFrame = placed.geometry.frame
+            visibleFrame = placed.geometry.visible
+            hadAttachedPanel = (placed.geometry.panel != nil)
+            isModalDialog = placed.isModalDialog
+            isResizable = placed.isResizable
+            hadExpandedSplitColumns = placed.hadExpandedSplitColumns
+            clampedPortraitMinWidth = placed.clampedPortraitMinWidth
+            originalMeta = placed.meta
+            restoredWindowIds = placed.restoredWindowIds
+
+            let appMeta: (name: String?, bundleId: String?) = runOnMainSync {
+                let app = NSRunningApplication(processIdentifier: pid)
+                return (app?.localizedName, app?.bundleIdentifier)
+            }
+            if Self.isSystemPromptAgent(bundleId: appMeta.bundleId) {
+                activeAppName = (params["expectedAppName"] as? String) ?? appMeta.name
+                activeBundleId = (params["expectedBundleId"] as? String) ?? appMeta.bundleId
+                isModalDialog = true
+            } else {
+                activeAppName = appMeta.name
+                activeBundleId = appMeta.bundleId
+            }
+        } else if !explicitTargetCleared,
+                  let autoCandidate = discoverFrontmostStandardWindow(),
+                  let placed = placeWindowOptimistically(
+                      identity: autoCandidate,
+                      viewport: viewport,
+                      area: area,
+                      previousTarget: previousTarget
+                  ) {
+            activeWindowId = String(autoCandidate.id)
+            activePid = autoCandidate.pid
+            localShownArea = placed.localShownArea
+            measuredFrame = placed.geometry.frame
+            visibleFrame = placed.geometry.visible
+            hadAttachedPanel = (placed.geometry.panel != nil)
+            isModalDialog = placed.isModalDialog
+            isResizable = placed.isResizable
+            hadExpandedSplitColumns = placed.hadExpandedSplitColumns
+            clampedPortraitMinWidth = placed.clampedPortraitMinWidth
+            originalMeta = placed.meta
+            restoredWindowIds = placed.restoredWindowIds
+
+            let appMeta: (name: String?, bundleId: String?) = runOnMainSync {
+                let app = NSRunningApplication(processIdentifier: autoCandidate.pid)
+                return (app?.localizedName, app?.bundleIdentifier)
+            }
+            activeAppName = appMeta.name
+            activeBundleId = appMeta.bundleId
+        } else {
+            let defaultRect = stageFitFrame(viewport: viewport, in: area.usable)
+            localShownArea = area.localCrop(defaultRect)
+                ?? CGRect(origin: vdisplay.usableArea.origin, size: defaultRect.size)
+        }
+
+        let resolvedWinId = activeWindowId.flatMap { CGWindowID($0) }
+        let activeDocumentPath: String? = {
+            guard let wid = resolvedWinId, let pid = activePid else { return nil }
+            return stageResolveWindowDocumentPath(windowId: wid, pid: pid, bundleId: activeBundleId)
+        }()
+
+        let target = StageCaptureTarget(
+            mode: "stage",
+            displayID: vdisplay.id,
+            displayBounds: area.bounds,
+            windowID: resolvedWinId,
+            pid: activePid,
+            appName: activeAppName,
+            bundleId: activeBundleId,
+            documentPath: activeDocumentPath,
+            localShownArea: localShownArea,
+            viewport: viewport,
+            reflowCount: 0,
+            lastMeasuredFrame: measuredFrame,
+            lastVisibleFrame: stageValidFrame(visibleFrame) ? visibleFrame : measuredFrame,
+            hadAttachedPanel: hadAttachedPanel,
+            isModalDialog: isModalDialog,
+            isResizable: isResizable,
+            hadExpandedSplitColumns: hadExpandedSplitColumns,
+            clampedPortraitMinWidth: clampedPortraitMinWidth
+        )
+        runtime.updateTarget(target)
+
+        StageInput.shared.setStageAsciiKeyboard(true)
+        if previousTarget?.mode == "stage" {
+            StageCursor.shared.resetShape()
+        } else {
+            StageCursor.shared.reset()
+        }
+        let privacyCoverActive = StagePrivacyCover.shared.setEnabled(
+            wantPrivacyCover,
+            virtualDisplayId: vdisplay.id,
+            writer: writer
+        )
+        _ = stream.applyStageCapture(target)
+        observer.observe(target: target)
+
+        var res: [String: Any] = [
+            "ok": true,
+            "stageMode": "stage",
+            "backend": "cg_virtual_display",
+            "activeWindowId": activeWindowId as Any? ?? NSNull(),
+            "displayId": String(vdisplay.id),
+            "privacyCoverActive": privacyCoverActive,
+            "dpiScalePercent": vdisplay.hiDPI ? 200 : 100,
+            "refreshRate": vdisplay.actualRefreshHz,
+            "shownArea": [
+                "x": Int(localShownArea.minX.rounded()),
+                "y": Int(localShownArea.minY.rounded()),
+                "width": max(1, Int(localShownArea.width.rounded())),
+                "height": max(1, Int(localShownArea.height.rounded())),
+            ],
+        ]
+        if let activePid { res["activePid"] = Int(activePid) }
+        if let activeAppName, !activeAppName.isEmpty { res["activeAppName"] = activeAppName }
+        if let activeBundleId, !activeBundleId.isEmpty { res["activeBundleId"] = activeBundleId }
+        if let activeDocumentPath, !activeDocumentPath.isEmpty { res["activeDocumentPath"] = activeDocumentPath }
+        if let orig = originalMeta {
+            res["originalFrame"] = [
+                "x": Int(orig.frame.minX.rounded()),
+                "y": Int(orig.frame.minY.rounded()),
+                "width": max(1, Int(orig.frame.width.rounded())),
+                "height": max(1, Int(orig.frame.height.rounded())),
+            ]
+            res["wasMinimized"] = orig.wasMinimized
+            res["wasFullScreen"] = orig.wasFullScreen
+        }
+        if !restoredWindowIds.isEmpty {
+            res["restoredWindowIds"] = restoredWindowIds
+        }
+        return .success(res)
+    }
+
+    func exitStage(stream: StreamController, observer: StageObserver) {
+        observer.stop()
+        StagePrivacyCover.shared.teardown()
+        StageCursor.shared.reset()
+        StageInput.shared.setStageAsciiKeyboard(false)
+        let runtime = StageRuntime.shared
+        runtime.lock.lock()
+        runtime.activeTarget = nil
+        runtime.mode = "desktop"
+        runtime.backend = "desktop"
+        runtime.lastRemoteInteractionAtMs = 0
+        runtime.modalParentStack.removeAll()
+        runtime.onRemoteInteraction = nil
+        let oldDisplay = runtime.display
+        runtime.display = nil
+        runtime.lock.unlock()
+
+        // Restore any windows still parked on the virtual display before tearing it down so WindowServer
+        // never stamps virtual-display corner coordinates (`(4432, 2512)`) onto user windows.
+        let toRestore = savedPhysicalFrames
+        savedPhysicalFrames.removeAll()
+        settledSizes.removeAll()
+        if let oldDisplay, let oldArea = StageDisplayArea(oldDisplay) {
+            for (wid, entry) in toRestore {
+                let identity = StageWindowIdentity(id: wid, pid: entry.pid)
+                guard let axWin = identity.resolve(),
+                      let curFrame = identity.frame() ?? axCopyBounds(axWin) else {
+                    continue
+                }
+                if oldArea.bounds.intersects(curFrame) || !isFrameOnPhysicalDisplay(curFrame) {
+                    let targetRect = clampFrameToPhysicalDisplay(entry.meta.frame)
+                    setWindowFrame(axWin, to: targetRect, moveFirst: true)
+                    if entry.meta.wasFullScreen {
+                        _ = AXUIElementSetAttributeValue(axWin, "AXFullScreen" as CFString, kCFBooleanTrue)
+                    } else if entry.meta.wasMinimized {
+                        _ = AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+                    }
+                }
+            }
+        }
+        _ = stream.applyStageCapture(nil)
+        _ = oldDisplay // Released after stream stops referencing virtual display.
+    }
+
+    /// Adopts a newly focused or newly spawned standard window (e.g., from App Menu `"新建窗口"`, `"设置…"`,
+    /// `⌘N`/`⌘,`, or clicking an external link on the phone) directly onto the Stage virtual display and
+    /// emits `focus_changed` with `originalFrame` + `shownArea` so Host `StageLedger` WAL-tracks it.
+    func adoptFocusedWindowOnStage(
+        windowId: CGWindowID,
+        pid: pid_t,
+        appName: String,
+        bundleId: String,
+        stream: StreamController,
+        observer: StageObserver,
+        writer: PacketWriter
+    ) {
+        let runtime = StageRuntime.shared
+        guard windowId != kCGNullWindowID,
+              let cur = runtime.currentTarget(),
+              cur.mode == "stage",
+              runtime.currentDisplay()?.isReady == true else {
+            return
+        }
+        if cur.windowID == windowId && cur.pid == pid {
+            return
+        }
+        if runtime.containsModalParent(windowId: windowId) {
+            runtime.consumeModalParentsUpTo(windowId: windowId)
+        } else if let curWid = cur.windowID,
+                  let curPid = cur.pid,
+                  curWid != kCGNullWindowID,
+                  curPid > 0 {
+            let incomingAx = StageWindowIdentity(id: windowId, pid: pid).resolve()
+            let incomingIsModal = Self.isSystemPromptAgent(bundleId: bundleId) ||
+                (incomingAx.map { stageIsDialogPanel($0) || !stageIsStandardWindow($0) } ?? false)
+            if incomingIsModal {
+                runtime.pushModalParent(
+                    StageModalParentEntry(
+                        windowId: curWid,
+                        pid: curPid,
+                        appName: cur.appName ?? "",
+                        bundleId: cur.bundleId ?? ""
+                    )
+                )
+            }
+        }
+        var cfgParams: [String: Any] = [
+            "stageMode": "stage",
+            "targetWindowId": String(windowId),
+            "pid": Int(pid),
+        ]
+        if Self.isSystemPromptAgent(bundleId: bundleId) {
+            if let curName = cur.appName, !curName.isEmpty { cfgParams["expectedAppName"] = curName }
+            if let curBid = cur.bundleId, !curBid.isEmpty { cfgParams["expectedBundleId"] = curBid }
+        }
+        guard case .success(let res) = handleConfigure(
+            params: cfgParams,
+            stream: stream,
+            observer: observer,
+            writer: writer,
+            bumpGeneration: false
+        ) else {
+            return
+        }
+        var event: [String: Any] = [
+            "event": "stage.event",
+            "eventKind": "focus_changed",
+            "windowId": String(windowId),
+            "pid": Int(pid),
+        ]
+        let resolvedName = (res["activeAppName"] as? String) ?? appName
+        let resolvedBundle = (res["activeBundleId"] as? String) ?? bundleId
+        if !resolvedName.isEmpty { event["appName"] = String(resolvedName.prefix(256)) }
+        if !resolvedBundle.isEmpty { event["bundleId"] = String(resolvedBundle.prefix(256)) }
+        if let doc = res["activeDocumentPath"] as? String, !doc.isEmpty {
+            event["activeDocumentPath"] = String(doc.prefix(4096))
+        } else {
+            event["activeDocumentPath"] = NSNull()
+        }
+        if let shown = res["shownArea"] as? [String: Any] {
+            event["shownArea"] = shown
+        }
+        if let orig = res["originalFrame"] as? [String: Any] {
+            event["originalFrame"] = orig
+            if let wasMin = res["wasMinimized"] as? Bool { event["wasMinimized"] = wasMin }
+            if let wasFs = res["wasFullScreen"] as? Bool { event["wasFullScreen"] = wasFs }
+        }
+        if let restored = res["restoredWindowIds"] as? [String], !restored.isEmpty {
+            event["restoredWindowIds"] = restored
+        }
+        writer.sendJsonObject(event)
+    }
+
+    // MARK: - `stage.window.action`
+
+    func handleWindowAction(
+        params: [String: Any],
+        stream: StreamController,
+        observer: StageObserver,
+        writer: PacketWriter? = nil
+    ) -> Result<[String: Any], HelperError> {
+        let action = ((params["action"] as? String) ?? "").lowercased()
+        switch action {
+        case "focus":
+            return handleActionFocus(params: params, stream: stream, observer: observer, writer: writer)
+        case "open_app":
+            return handleActionOpenApp(params: params, stream: stream, observer: observer, writer: writer)
+        case "new_window":
+            return handleActionNewWindow(params: params, stream: stream, observer: observer, writer: writer)
+        case "close":
+            return handleActionClose(params: params)
+        case "quit_app":
+            return handleActionQuitApp(params: params, stream: stream, observer: observer)
+        case "restore":
+            return handleActionRestore(params: params)
+        default:
+            return .failure(HelperError(code: "unsupported_stage_action"))
+        }
+    }
+
+    private func handleActionFocus(
+        params: [String: Any],
+        stream: StreamController,
+        observer: StageObserver,
+        writer: PacketWriter? = nil
+    ) -> Result<[String: Any], HelperError> {
+        let rawWid = (params["windowId"] as? String) ?? (params["windowId"] as? NSNumber)?.stringValue
+        guard let widStr = rawWid, let wid = CGWindowID(widStr), wid != kCGNullWindowID else {
+            return .failure(HelperError(code: "invalid_window_id"))
+        }
+        let explicitPid = (params["pid"] as? NSNumber).map { pid_t($0.int32Value) }
+        guard let pid = resolvePid(windowId: wid, explicitPid: explicitPid) else {
+            return .failure(HelperError(code: "window_not_found"))
+        }
+
+        let runtime = StageRuntime.shared
+        runtime.clearModalParentStack()
+        if runtime.currentDisplay()?.isReady == true {
+            var cfgParams: [String: Any] = [
+                "stageMode": "stage",
+                "targetWindowId": String(wid),
+                "pid": Int(pid),
+            ]
+            if let vp = params["viewportPoints"] {
+                cfgParams["viewportPoints"] = vp
+            }
+            switch handleConfigure(params: cfgParams, stream: stream, observer: observer, writer: writer) {
+            case .success(var res):
+                res["action"] = "focus"
+                res["windowId"] = String(wid)
+                res["pid"] = Int(pid)
+                return .success(res)
+            case .failure(let err):
+                return .failure(err)
+            }
+        }
+
+        // Desktop mode fallback: activate and raise window directly.
+        let identity = StageWindowIdentity(id: wid, pid: pid)
+        var axWin = identity.resolve()
+        let prep = prepareWindowOnce(identity: identity, axWindow: &axWin)
+        guard prep.ready else { return .failure(HelperError(code: "window_not_found")) }
+        if let win = axWin {
+            _ = AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+            _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+        }
+        _ = runOnMainSync {
+            NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateIgnoringOtherApps])
+        }
+        return .success([
+            "ok": true,
+            "action": "focus",
+            "windowId": String(wid),
+            "pid": Int(pid),
+        ])
+    }
+
+    private func findExistingStandardWindow(
+        bundleId: String?,
+        appName: String?,
+        pid: pid_t?,
+        allowPrimaryDialogFallback: Bool = true
+    ) -> (windowId: CGWindowID, pid: pid_t, appName: String, bundleId: String)? {
+        let runningApps: [(pid: pid_t, name: String, bundleId: String)] = runOnMainSync {
+            NSWorkspace.shared.runningApplications
+                .filter { app in
+                    guard !app.isTerminated else { return false }
+                    if app.activationPolicy == .regular { return true }
+                    if app.activationPolicy == .accessory {
+                        return StageLauncher.isTopLevelUserAppPath(app.bundleURL?.path)
+                    }
+                    return false
+                }
+                .map { ($0.processIdentifier, $0.localizedName ?? "", $0.bundleIdentifier ?? "") }
+        }
+        let lowerBundle = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let lowerName = appName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let matchedPids: [pid_t: (name: String, bundleId: String)] = Dictionary(
+            uniqueKeysWithValues: runningApps.compactMap { app in
+                if let targetPid = pid, targetPid > 0, app.pid == targetPid {
+                    return (app.pid, (app.name, app.bundleId))
+                }
+                if !lowerBundle.isEmpty, app.bundleId.lowercased() == lowerBundle {
+                    return (app.pid, (app.name, app.bundleId))
+                }
+                if !lowerName.isEmpty, app.name.lowercased() == lowerName {
+                    return (app.pid, (app.name, app.bundleId))
+                }
+                return nil
+            }
+        )
+        guard !matchedPids.isEmpty else { return nil }
+
+        let axTrusted = AXIsProcessTrusted()
+        guard let rows = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        let overlayActiveNow = stageIsSystemWindowOverlayActive()
+        let activeSpaces = stageActiveManagedSpaceIds()
+        var minimizedOrHiddenStandard: (CGWindowID, pid_t, String, String)? = nil
+        var primaryDialogOnscreen: (CGWindowID, pid_t, String, String)? = nil
+        var primaryDialogOffscreen: (CGWindowID, pid_t, String, String)? = nil
+        var untrustedOnscreenFallback: (CGWindowID, pid_t, String, String)? = nil
+
+        for row in rows {
+            let layer = (row[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            // Layer 0 = normal windows; Layer 8 = NSModalPanelWindowLevel (e.g. Freeform Welcome dialog, standalone Open panels).
+            guard layer == 0 || layer == 8 else { continue }
+            let alpha = (row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            guard alpha > 0.01 else { continue }
+            let ownerPid = pid_t((row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0)
+            guard let appMeta = matchedPids[ownerPid] else { continue }
+            let winNum = CGWindowID((row[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0)
+            guard winNum != kCGNullWindowID else { continue }
+            let isOnscreen = (row[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
+
+            let identity = StageWindowIdentity(id: winNum, pid: ownerPid)
+            let resolvedAx = identity.resolve()
+            let effectiveRect = resolvedAx.flatMap(axCopyBounds) ?? stageCGFrame(row)
+            guard let rect = effectiveRect, rect.width >= 120, rect.height >= 120 else { continue }
+
+            if let axWin = resolvedAx {
+                let isRecoverableOffscreen: Bool = {
+                    guard !isOnscreen else { return false }
+                    if overlayActiveNow { return true }
+                    if axCopyBool(axWin, kAXMinimizedAttribute as String) == true { return true }
+                    if axCopyBool(axWin, "AXFullScreen") == true { return true }
+                    if axCopyString(axWin, kAXSubroleAttribute as String) == "AXFullScreenWindow" { return true }
+                    if axCopyBool(stageAXApplication(ownerPid), kAXHiddenAttribute as String) == true { return true }
+                    if stageIsWindowOnInactiveManagedSpace(winNum, activeSpaces: activeSpaces) { return true }
+                    return false
+                }()
+                if stageIsStandardWindow(axWin) {
+                    if isOnscreen {
+                        return (winNum, ownerPid, appMeta.name, appMeta.bundleId)
+                    }
+                    if isRecoverableOffscreen && minimizedOrHiddenStandard == nil {
+                        minimizedOrHiddenStandard = (winNum, ownerPid, appMeta.name, appMeta.bundleId)
+                    }
+                } else if allowPrimaryDialogFallback && stageIsStageablePrimaryWindow(axWin) {
+                    if isOnscreen {
+                        if primaryDialogOnscreen == nil {
+                            primaryDialogOnscreen = (winNum, ownerPid, appMeta.name, appMeta.bundleId)
+                        }
+                    } else if isRecoverableOffscreen && primaryDialogOffscreen == nil {
+                        primaryDialogOffscreen = (winNum, ownerPid, appMeta.name, appMeta.bundleId)
+                    }
+                }
+            } else if !axTrusted && isOnscreen {
+                // Never treat unresolvable `isOnscreen == false` CGWindow buffers as live windows:
+                // AppKit retains closed (`orderOut:`) NSWindow buffers in CGWindowList (e.g. Mail, Activity Monitor).
+                let title = ((row[kCGWindowName as String] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !title.isEmpty && untrustedOnscreenFallback == nil {
+                    untrustedOnscreenFallback = (winNum, ownerPid, appMeta.name, appMeta.bundleId)
+                }
+            }
+        }
+        return minimizedOrHiddenStandard
+            ?? primaryDialogOnscreen
+            ?? primaryDialogOffscreen
+            ?? untrustedOnscreenFallback
+    }
+
+    private func resolveAppUrl(bundleId: String?, appName: String?, pid: pid_t? = nil) -> URL? {
+        if let pid, pid > 1,
+           let runningUrl = runOnMainSync({ NSRunningApplication(processIdentifier: pid)?.bundleURL }),
+           FileManager.default.fileExists(atPath: runningUrl.path) {
+            return runningUrl
+        }
+        if let bid = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines), !bid.isEmpty {
+            if bid.hasPrefix("/") && bid.hasSuffix(".app") && FileManager.default.fileExists(atPath: bid) {
+                return URL(fileURLWithPath: bid)
+            }
+            if let runningUrl = runOnMainSync({
+                NSWorkspace.shared.runningApplications.first(where: {
+                    !$0.isTerminated && ($0.bundleIdentifier?.caseInsensitiveCompare(bid) == .orderedSame)
+                })?.bundleURL
+            }), FileManager.default.fileExists(atPath: runningUrl.path) {
+                return runningUrl
+            }
+        }
+        if let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
+           let runningUrl = runOnMainSync({
+               NSWorkspace.shared.runningApplications.first(where: {
+                   !$0.isTerminated && ($0.localizedName?.caseInsensitiveCompare(name) == .orderedSame)
+               })?.bundleURL
+           }), FileManager.default.fileExists(atPath: runningUrl.path) {
+            return runningUrl
+        }
+        let roots = StageLauncher.applicationSearchDirectories()
+        if let bid = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines), !bid.isEmpty {
+            if let url = runOnMainSync({ NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) }),
+               FileManager.default.fileExists(atPath: url.path) {
+                return url
+            }
+            let lowerBid = bid.lowercased()
+            for root in roots {
+                guard let urls = try? FileManager.default.contentsOfDirectory(
+                    at: URL(fileURLWithPath: root),
+                    includingPropertiesForKeys: nil
+                ) else { continue }
+                for url in urls where url.pathExtension == "app" {
+                    if let b = Bundle(url: url)?.bundleIdentifier, b.lowercased() == lowerBid {
+                        return url
+                    }
+                }
+            }
+        }
+        if let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            for root in roots {
+                let direct = "\(root)/\(name).app"
+                if FileManager.default.fileExists(atPath: direct) {
+                    return URL(fileURLWithPath: direct)
+                }
+            }
+        }
+        return nil
+    }
+
+    func handleActionOpenAppAsync(
+        params: [String: Any],
+        gen: UInt64,
+        stageQueue: DispatchQueue,
+        stream: StreamController,
+        observer: StageObserver,
+        writer: PacketWriter? = nil
+    ) -> Result<[String: Any], HelperError> {
+        return performOpenApp(
+            params: params,
+            gen: gen,
+            stageQueue: stageQueue,
+            stream: stream,
+            observer: observer,
+            writer: writer
+        )
+    }
+
+    private static let systemPromptBundleIds: Set<String> = [
+        "com.apple.coreservices.uiagent",
+        "com.apple.UserNotificationCenter",
+        "com.apple.SecurityAgent",
+        "com.apple.appkit.xpc.openAndSavePanelService",
+    ]
+
+    static func isSystemPromptAgent(bundleId: String?) -> Bool {
+        guard let bundleId, !bundleId.isEmpty else { return false }
+        return systemPromptBundleIds.contains(bundleId)
+    }
+
+    private func collectAxStaticStrings(_ root: AXUIElement, maxDepth: Int = 4, budget: inout Int) -> [String] {
+        guard budget > 0 else { return [] }
+        budget -= 1
+        var out: [String] = []
+        let role = stageAXRole(root)
+        if role == "AXStaticText" || role == "AXWindow" || role == "AXSheet" {
+            if let v = axCopyString(root, kAXValueAttribute as String), !v.isEmpty { out.append(v) }
+            if let t = axCopyString(root, kAXTitleAttribute as String), !t.isEmpty { out.append(t) }
+            if let d = axCopyString(root, kAXDescriptionAttribute as String), !d.isEmpty { out.append(d) }
+        }
+        guard maxDepth > 0 else { return out }
+        for child in axCopyChildren(root).prefix(12) {
+            if budget <= 0 { break }
+            AXUIElementSetMessagingTimeout(child, 0.03)
+            out.append(contentsOf: collectAxStaticStrings(child, maxDepth: maxDepth - 1, budget: &budget))
+        }
+        return out
+    }
+
+    /// Detects macOS Gatekeeper (`CoreServicesUIAgent`), TCC privacy (`UserNotificationCenter`), or `SecurityAgent`
+    /// modal alerts blocking a cold-launched app so Stage can surface the system alert directly to the remote user
+    /// instead of timing out invisibly on the physical display.
+    private func findBlockingSystemPromptWindow(
+        matchingNames: [String],
+        fallbackBundleId: String,
+        allowAnyPromptIfProcessBlocked: Bool = false
+    ) -> (windowId: CGWindowID, pid: pid_t, appName: String, bundleId: String)? {
+        guard AXIsProcessTrusted() else { return nil }
+        let needles = Array(
+            Set(
+                matchingNames
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { $0.count >= 2 }
+            )
+        )
+        guard !needles.isEmpty || allowAnyPromptIfProcessBlocked else { return nil }
+
+        let promptAgents: [(pid: pid_t, bundleId: String)] = runOnMainSync {
+            Self.systemPromptBundleIds.flatMap { bid in
+                NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+                    .filter { !$0.isTerminated }
+                    .map { ($0.processIdentifier, bid) }
+            }
+        }
+        guard !promptAgents.isEmpty else { return nil }
+
+        var anyFallback: (windowId: CGWindowID, pid: pid_t, appName: String, bundleId: String)? = nil
+        for agent in promptAgents {
+            let appAx = stageAXApplication(agent.pid)
+            for win in axCopyChildren(appAx, kAXWindowsAttribute as String).prefix(6) {
+                AXUIElementSetMessagingTimeout(win, 0.04)
+                guard let wid = stageAXWindowID(win), wid != kCGNullWindowID,
+                      let frame = StageWindowIdentity(id: wid, pid: agent.pid).frame() ?? axCopyBounds(win),
+                      frame.width >= 160, frame.height >= 100 else {
+                    continue
+                }
+                var budget = 36
+                let texts = collectAxStaticStrings(win, maxDepth: 4, budget: &budget).joined(separator: " ")
+                let displayLabel = needles.first ?? "System Alert"
+                let resolvedBid = fallbackBundleId.isEmpty ? agent.bundleId : fallbackBundleId
+                if needles.contains(where: { texts.localizedCaseInsensitiveContains($0) }) {
+                    return (wid, agent.pid, displayLabel, resolvedBid)
+                }
+                if allowAnyPromptIfProcessBlocked && anyFallback == nil {
+                    anyFallback = (wid, agent.pid, displayLabel, resolvedBid)
+                }
+            }
+        }
+        return anyFallback
+    }
+
+    private func handleActionOpenApp(
+        params: [String: Any],
+        stream: StreamController,
+        observer: StageObserver,
+        writer: PacketWriter? = nil
+    ) -> Result<[String: Any], HelperError> {
+        let gen = StageRuntime.shared.beginOpenAppGeneration()
+        StageRuntime.shared.clearModalParentStack()
+        defer { StageRuntime.shared.finishOpenAppGeneration(gen) }
+        return performOpenApp(
+            params: params,
+            gen: gen,
+            stageQueue: nil,
+            stream: stream,
+            observer: observer,
+            writer: writer
+        )
+    }
+
+    private func stageFoundWindowLockedOrSync(
+        windowId: CGWindowID,
+        pid: pid_t,
+        appName: String,
+        bundleId: String,
+        launched: Bool,
+        params: [String: Any],
+        gen: UInt64,
+        stageQueue: DispatchQueue?,
+        stream: StreamController,
+        observer: StageObserver,
+        writer: PacketWriter?
+    ) -> Result<[String: Any], HelperError> {
+        let runPlacement = { () -> Result<[String: Any], HelperError> in
+            if !StageRuntime.shared.isOpenAppGenerationCurrent(gen) {
+                return .failure(HelperError(code: "stage_action_cancelled"))
+            }
+            var res: [String: Any] = [
+                "ok": true,
+                "action": "open_app",
+                "windowId": String(windowId),
+                "pid": Int(pid),
+                "appName": appName,
+                "bundleId": bundleId,
+                "launched": launched,
+            ]
+            if StageRuntime.shared.currentDisplay()?.isReady == true && (params["placeOnStage"] as? Bool ?? true) {
+                var cfgParams: [String: Any] = [
+                    "stageMode": "stage",
+                    "targetWindowId": String(windowId),
+                    "pid": Int(pid),
+                ]
+                if !appName.isEmpty { cfgParams["expectedAppName"] = appName }
+                if !bundleId.isEmpty { cfgParams["expectedBundleId"] = bundleId }
+                if let vp = params["viewportPoints"] {
+                    cfgParams["viewportPoints"] = vp
+                }
+                switch self.handleConfigure(
+                    params: cfgParams,
+                    stream: stream,
+                    observer: observer,
+                    writer: writer,
+                    bumpGeneration: false
+                ) {
+                case .success(let cfgRes):
+                    for (k, v) in cfgRes where res[k] == nil {
+                        res[k] = v
+                    }
+                case .failure(let err):
+                    return .failure(err)
+                }
+            }
+            return .success(res)
+        }
+        if let q = stageQueue {
+            return q.sync(execute: runPlacement)
+        }
+        return runPlacement()
+    }
+
+    private func performOpenApp(
+        params: [String: Any],
+        gen: UInt64,
+        stageQueue: DispatchQueue?,
+        stream: StreamController,
+        observer: StageObserver,
+        writer: PacketWriter?
+    ) -> Result<[String: Any], HelperError> {
+        let bundleId = (params["bundleId"] as? String) ?? (params["appId"] as? String)
+        let appName = params["appName"] as? String
+        let explicitPid = (params["pid"] as? NSNumber).map { pid_t($0.int32Value) }
+
+        if !StageRuntime.shared.isOpenAppGenerationCurrent(gen) {
+            return .failure(HelperError(code: "stage_action_cancelled"))
+        }
+
+        _ = stageDismissSystemWindowOverlaysIfNeeded()
+
+        if let existing = findExistingStandardWindow(bundleId: bundleId, appName: appName, pid: explicitPid) {
+            let placed = stageFoundWindowLockedOrSync(
+                windowId: existing.windowId,
+                pid: existing.pid,
+                appName: existing.appName,
+                bundleId: existing.bundleId,
+                launched: false,
+                params: params,
+                gen: gen,
+                stageQueue: stageQueue,
+                stream: stream,
+                observer: observer,
+                writer: writer
+            )
+            switch placed {
+            case .success:
+                return placed
+            case .failure(let err) where err.code == "stage_action_cancelled":
+                return placed
+            case .failure:
+                // Existing window disappeared or rejected placement; fall through to openApplication reopen.
+                break
+            }
+        }
+
+        guard let appUrl = resolveAppUrl(bundleId: bundleId, appName: appName, pid: explicitPid) else {
+            return .failure(HelperError(code: "app_not_found"))
+        }
+
+        let appBundle = Bundle(url: appUrl)
+        let resolvedBundleId = appBundle?.bundleIdentifier ?? bundleId ?? ""
+        var candidateNames: [String] = []
+        if let appName, !appName.isEmpty { candidateNames.append(appName) }
+        let fileStem = appUrl.deletingPathExtension().lastPathComponent
+        if !fileStem.isEmpty { candidateNames.append(fileStem) }
+        let dispName = FileManager.default.displayName(atPath: appUrl.path)
+            .replacingOccurrences(of: ".app", with: "")
+        if !dispName.isEmpty { candidateNames.append(dispName) }
+        if let cfDisp = appBundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String, !cfDisp.isEmpty {
+            candidateNames.append(cfDisp)
+        }
+        if let cfName = appBundle?.object(forInfoDictionaryKey: "CFBundleName") as? String, !cfName.isEmpty {
+            candidateNames.append(cfName)
+        }
+
+        let wasAlreadyRunning: Bool = runOnMainSync {
+            if let explicitPid, explicitPid > 0,
+               let app = NSRunningApplication(processIdentifier: explicitPid),
+               !app.isTerminated {
+                return true
+            }
+            if !resolvedBundleId.isEmpty {
+                return NSRunningApplication.runningApplications(withBundleIdentifier: resolvedBundleId)
+                    .contains(where: { !$0.isTerminated })
+            }
+            return false
+        }
+
+        final class LaunchBox: @unchecked Sendable {
+            let lock = NSLock()
+            var pid: pid_t = 0
+            var ok = false
+            var done = false
+
+            func finish(pid: pid_t, ok: Bool) {
+                lock.lock()
+                self.pid = pid
+                self.ok = ok
+                self.done = true
+                lock.unlock()
+            }
+
+            func snapshot() -> (done: Bool, ok: Bool, pid: pid_t) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (done, ok, pid)
+            }
+        }
+        let box = LaunchBox()
+        StageRuntime.shared.anchorCursorOnVirtualDisplayIfIdle()
+        runOnMainSync {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            NSWorkspace.shared.openApplication(at: appUrl, configuration: cfg) { app, err in
+                if err == nil, let app {
+                    box.finish(pid: app.processIdentifier, ok: true)
+                } else {
+                    box.finish(pid: 0, ok: false)
+                }
+            }
+        }
+
+        // Unified preemptible wait up to 20s on background queue (covers cold Gatekeeper/XProtect verification,
+        // heavy native/JVM IDEs, and macOS Gatekeeper / TCC system alert dialogs).
+        // Preempts within <=45ms whenever a newer switch or configure request arrives.
+        var foundWindow: (windowId: CGWindowID, pid: pid_t, appName: String, bundleId: String)? = nil
+        var stagedSystemPrompt = false
+        let startWait = monotonicMillis()
+        let deadline = startWait + 20_000
+        var sentNewWindowFallback = false
+        while monotonicMillis() < deadline {
+            if !StageRuntime.shared.isOpenAppGenerationCurrent(gen) {
+                return .failure(HelperError(code: "stage_action_cancelled"))
+            }
+            let snap = box.snapshot()
+            if let found = findExistingStandardWindow(
+                bundleId: resolvedBundleId.isEmpty ? bundleId : resolvedBundleId,
+                appName: appName ?? fileStem,
+                pid: snap.pid > 0 ? snap.pid : nil
+            ) {
+                foundWindow = found
+                break
+            }
+            let elapsed = monotonicMillis() - startWait
+            let isProcessBlockedInStartup: Bool = {
+                guard elapsed >= 4_500, snap.pid > 0 else { return false }
+                return stageAXElement(stageAXApplication(snap.pid), kAXMenuBarAttribute as String) == nil
+            }()
+            if elapsed >= 550,
+               let promptWin = findBlockingSystemPromptWindow(
+                   matchingNames: candidateNames,
+                   fallbackBundleId: resolvedBundleId,
+                   allowAnyPromptIfProcessBlocked: isProcessBlockedInStartup
+               ) {
+                foundWindow = promptWin
+                stagedSystemPrompt = true
+                break
+            }
+            if snap.done && !snap.ok && elapsed >= 250 {
+                return .failure(HelperError(code: "launch_app_failed"))
+            }
+            if wasAlreadyRunning,
+               !sentNewWindowFallback,
+               snap.pid > 0,
+               elapsed >= 950,
+               let running = NSRunningApplication(processIdentifier: snap.pid),
+               !running.isTerminated,
+               (running.activationPolicy == .regular ||
+                (running.activationPolicy == .accessory && StageLauncher.isTopLevelUserAppPath(running.bundleURL?.path))) {
+                // Only synthesize a reopen/new-window action if no off-Space / Fullscreen window is currently
+                // animating onto screen (Space transitions take ~700-900ms on macOS).
+                if !hasCrossSpaceIncomingWindow(pid: snap.pid) || elapsed >= 1_500 {
+                    sentNewWindowFallback = true
+                    StageRuntime.shared.anchorCursorOnVirtualDisplayIfIdle()
+                    _ = runOnMainSync { running.activate(options: [.activateIgnoringOtherApps]) }
+                    _ = AXUIElementSetAttributeValue(stageAXApplication(snap.pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                    usleep(35_000)
+                    reopenOrSpawnWindowForRunningApp(
+                        pid: snap.pid,
+                        bundleId: resolvedBundleId,
+                        candidateNames: candidateNames
+                    )
+                }
+            }
+            usleep(45_000)
+        }
+
+        guard let win = foundWindow else {
+            return .failure(HelperError(code: "app_window_timeout"))
+        }
+
+        if stagedSystemPrompt {
+            StageRuntime.shared.markRemoteInteraction()
+        }
+
+        return stageFoundWindowLockedOrSync(
+            windowId: win.windowId,
+            pid: win.pid,
+            appName: win.appName,
+            bundleId: win.bundleId,
+            launched: true,
+            params: params,
+            gen: gen,
+            stageQueue: stageQueue,
+            stream: stream,
+            observer: observer,
+            writer: writer
+        )
+    }
+
+    private func handleActionNewWindow(
+        params: [String: Any],
+        stream: StreamController,
+        observer: StageObserver,
+        writer: PacketWriter? = nil
+    ) -> Result<[String: Any], HelperError> {
+        let targetPid: pid_t? = (params["pid"] as? NSNumber).map { pid_t($0.int32Value) }
+            ?? StageRuntime.shared.currentTarget()?.pid
+        guard let pid = targetPid, pid > 0,
+              let app = NSRunningApplication(processIdentifier: pid),
+              !app.isTerminated else {
+            return .failure(HelperError(code: "app_not_found"))
+        }
+
+        _ = stageDismissSystemWindowOverlaysIfNeeded()
+        let beforeIds = Set(
+            axCopyChildren(stageAXApplication(pid), kAXWindowsAttribute as String)
+                .compactMap(stageAXWindowID)
+        )
+        StageRuntime.shared.markRemoteInteraction()
+        StageRuntime.shared.anchorCursorOnVirtualDisplayIfIdle()
+        _ = runOnMainSync { app.activate(options: [.activateIgnoringOtherApps]) }
+        _ = AXUIElementSetAttributeValue(stageAXApplication(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        usleep(40_000)
+        // Prefer invoking "新建窗口" / "New Window" via AX menu press; fall back to PID-targeted Cmd+N.
+        if !tryInvokeAxNewWindowMenuItem(pid: pid) {
+            postCmdNToPid(pid)
+        }
+
+        var createdWid: CGWindowID? = nil
+        let deadline = monotonicMillis() + 2_000
+        while monotonicMillis() < deadline {
+            let current = axCopyChildren(stageAXApplication(pid), kAXWindowsAttribute as String)
+            if let fresh = current.first(where: { win in
+                guard let id = stageAXWindowID(win) else { return false }
+                return !beforeIds.contains(id) && stageIsStandardWindow(win)
+            }), let wid = stageAXWindowID(fresh) {
+                createdWid = wid
+                break
+            }
+            usleep(40_000)
+        }
+
+        var res: [String: Any] = [
+            "ok": true,
+            "action": "new_window",
+            "pid": Int(pid),
+        ]
+        if let wid = createdWid {
+            res["windowId"] = String(wid)
+            if StageRuntime.shared.currentDisplay()?.isReady == true && (params["placeOnStage"] as? Bool ?? true) {
+                var cfgParams: [String: Any] = [
+                    "stageMode": "stage",
+                    "targetWindowId": String(wid),
+                    "pid": Int(pid),
+                ]
+                if let vp = params["viewportPoints"] {
+                    cfgParams["viewportPoints"] = vp
+                }
+                if case .success(let cfgRes) = handleConfigure(
+                    params: cfgParams,
+                    stream: stream,
+                    observer: observer,
+                    writer: writer
+                ) {
+                    for (k, v) in cfgRes where res[k] == nil {
+                        res[k] = v
+                    }
+                }
+            }
+        }
+        return .success(res)
+    }
+
+    private func handleActionClose(params: [String: Any]) -> Result<[String: Any], HelperError> {
+        let active = StageRuntime.shared.currentTarget()
+        let rawWid = (params["windowId"] as? String)
+            ?? (params["windowId"] as? NSNumber)?.stringValue
+            ?? active?.windowID.map(String.init)
+        guard let widStr = rawWid, let wid = CGWindowID(widStr), wid != kCGNullWindowID else {
+            return .failure(HelperError(code: "invalid_window_id"))
+        }
+        let explicitPid = (params["pid"] as? NSNumber).map { pid_t($0.int32Value) } ?? active?.pid
+        guard let pid = resolvePid(windowId: wid, explicitPid: explicitPid) else {
+            return .failure(HelperError(code: "window_not_found"))
+        }
+        let identity = StageWindowIdentity(id: wid, pid: pid)
+        guard let axWin = identity.resolve() else {
+            return .failure(HelperError(code: "accessibility_denied"))
+        }
+        guard let closeBtn = stageAXElement(axWin, kAXCloseButtonAttribute as String),
+              AXUIElementPerformAction(closeBtn, kAXPressAction as CFString) == .success else {
+            return .failure(HelperError(code: "close_button_unavailable"))
+        }
+        savedPhysicalFrames.removeValue(forKey: wid)
+        settledSizes = settledSizes.filter { $0.key.windowId != wid }
+        StageLauncher.shared.invalidateRunningCache()
+        return .success([
+            "ok": true,
+            "action": "close",
+            "windowId": String(wid),
+            "pid": Int(pid),
+        ])
+    }
+
+    private func handleActionQuitApp(
+        params: [String: Any],
+        stream: StreamController,
+        observer: StageObserver
+    ) -> Result<[String: Any], HelperError> {
+        let active = StageRuntime.shared.currentTarget()
+        let rawWid = (params["windowId"] as? String) ?? (params["windowId"] as? NSNumber)?.stringValue
+        let hasExplicitTarget =
+            rawWid != nil ||
+            params["pid"] != nil ||
+            params["bundleId"] != nil ||
+            params["appId"] != nil ||
+            params["appName"] != nil
+
+        let targetWid: CGWindowID? = {
+            if let s = rawWid, let wid = CGWindowID(s), wid != kCGNullWindowID {
+                return wid
+            }
+            if !hasExplicitTarget {
+                return active?.windowID
+            }
+            return nil
+        }()
+
+        let explicitPid = (params["pid"] as? NSNumber).map { pid_t($0.int32Value) }
+        var resolvedPid: pid_t? = {
+            if let p = explicitPid, p > 1 { return p }
+            if let wid = targetWid, let p = resolvePid(windowId: wid, explicitPid: nil) { return p }
+            if !hasExplicitTarget { return active?.pid }
+            return nil
+        }()
+        let rawBundleId = ((params["bundleId"] as? String) ?? (params["appId"] as? String) ?? (!hasExplicitTarget ? active?.bundleId : nil))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawAppName = ((params["appName"] as? String) ?? (!hasExplicitTarget ? active?.appName : nil))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if resolvedPid == nil && (rawBundleId?.isEmpty ?? true) && (rawAppName?.isEmpty ?? true) {
+            return .failure(HelperError(code: "quit_app_requires_target"))
+        }
+
+        let matchedApps: [(pid: pid_t, bundleId: String, name: String, path: String?)] = runOnMainSync {
+            let allRunning = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
+            var matched: [pid_t: NSRunningApplication] = [:]
+            var effectiveBundleLower = (rawBundleId ?? "").lowercased()
+
+            if let p = resolvedPid, p > 1,
+               let byPid = allRunning.first(where: { $0.processIdentifier == p }) ?? NSRunningApplication(processIdentifier: p),
+               !byPid.isTerminated {
+                matched[byPid.processIdentifier] = byPid
+                if effectiveBundleLower.isEmpty, let b = byPid.bundleIdentifier, !b.isEmpty {
+                    effectiveBundleLower = b.lowercased()
+                }
+            }
+            if !effectiveBundleLower.isEmpty {
+                for app in allRunning {
+                    let bid = (app.bundleIdentifier ?? "").lowercased()
+                    let bPath = (app.bundleURL?.path ?? "").lowercased()
+                    if bid == effectiveBundleLower || (!bPath.isEmpty && bPath == effectiveBundleLower) {
+                        matched[app.processIdentifier] = app
+                    }
+                }
+            }
+            if matched.isEmpty, let name = rawAppName, !name.isEmpty {
+                for app in allRunning {
+                    guard app.activationPolicy == .regular ||
+                          (app.activationPolicy == .accessory && StageLauncher.isTopLevelUserAppPath(app.bundleURL?.path)) else {
+                        continue
+                    }
+                    if let loc = app.localizedName, loc.caseInsensitiveCompare(name) == .orderedSame {
+                        matched[app.processIdentifier] = app
+                    }
+                }
+            }
+            return matched.values.map {
+                ($0.processIdentifier, $0.bundleIdentifier ?? "", $0.localizedName ?? "", $0.bundleURL?.path)
+            }
+        }
+
+        for item in matchedApps {
+            if StageLauncher.isProtectedFromStageQuit(bundleId: item.bundleId, path: item.path, pid: item.pid) {
+                return .failure(HelperError(code: "protected_system_app"))
+            }
+        }
+        if StageLauncher.isProtectedFromStageQuit(bundleId: rawBundleId, path: rawBundleId, pid: resolvedPid ?? 0) {
+            return .failure(HelperError(code: "protected_system_app"))
+        }
+
+        var targetPids = matchedApps.map(\.pid)
+        if targetPids.isEmpty, let p = resolvedPid, p > 1, stageIsPosixPidAlive(p) {
+            targetPids = [p]
+        }
+        guard !targetPids.isEmpty else {
+            StageLauncher.shared.invalidateRunningCache()
+            return .failure(HelperError(code: "app_not_running"))
+        }
+
+        resolvedPid = resolvedPid ?? targetPids.first
+        let targetPidSet = Set(targetPids)
+
+        // Purge saved physical window frames and size caches for all windows owned by the dying app
+        // so we never block on AX IPC to a hung process or restore ghost coordinates.
+        if let wid = targetWid {
+            savedPhysicalFrames.removeValue(forKey: wid)
+        }
+        savedPhysicalFrames = savedPhysicalFrames.filter { !targetPidSet.contains($0.value.pid) }
+        settledSizes = settledSizes.filter { entry in
+            if let wid = targetWid, entry.key.windowId == wid { return false }
+            return true
+        }
+        let runtime = StageRuntime.shared
+        runtime.lock.lock()
+        runtime.modalParentStack.removeAll { targetPidSet.contains($0.pid) }
+        let curTarget = runtime.activeTarget
+        let killedActiveStageApp: Bool = {
+            guard let curTarget, curTarget.mode == "stage" else { return false }
+            if let wid = targetWid, curTarget.windowID == wid { return true }
+            if let cp = curTarget.pid, targetPidSet.contains(cp) { return true }
+            return false
+        }()
+        if killedActiveStageApp, let curTarget {
+            let emptyTarget = StageCaptureTarget(
+                mode: "stage",
+                displayID: curTarget.displayID,
+                displayBounds: curTarget.displayBounds,
+                windowID: nil,
+                pid: nil,
+                appName: nil,
+                bundleId: nil,
+                localShownArea: curTarget.localShownArea,
+                viewport: curTarget.viewport,
+                reflowCount: 0,
+                lastMeasuredFrame: .zero
+            )
+            runtime.activeTarget = emptyTarget
+        }
+        runtime.lock.unlock()
+        if killedActiveStageApp {
+            observer.stop()
+            if let updated = runtime.currentTarget() {
+                _ = stream.applyStageCapture(updated)
+            }
+        }
+
+        _ = stageTerminatePosixPids(
+            targetPids,
+            gracefulTimeoutMs: 420,
+            forceTimeoutMs: 240,
+            requestGracefulQuit: { pid in
+                let accepted = runOnMainSync {
+                    guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
+                        return true
+                    }
+                    return app.terminate()
+                }
+                if !accepted {
+                    _ = Darwin.kill(pid, SIGTERM)
+                }
+            },
+            requestForceQuit: { pid in
+                _ = runOnMainSync {
+                    NSRunningApplication(processIdentifier: pid)?.forceTerminate()
+                }
+            }
+        )
+
+        StageLauncher.shared.invalidateRunningCache()
+
+        var out: [String: Any] = [
+            "ok": true,
+            "action": "quit_app",
+        ]
+        if let wid = targetWid { out["windowId"] = String(wid) }
+        if let p = resolvedPid { out["pid"] = Int(p) }
+        if let first = matchedApps.first {
+            if !first.name.isEmpty { out["appName"] = first.name }
+            if !first.bundleId.isEmpty { out["bundleId"] = first.bundleId }
+        } else {
+            if let name = rawAppName, !name.isEmpty { out["appName"] = name }
+            if let bid = rawBundleId, !bid.isEmpty { out["bundleId"] = bid }
+        }
+        return .success(out)
+    }
+
+    private func hasCrossSpaceIncomingWindow(pid: pid_t) -> Bool {
+        guard let rows = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        for row in rows {
+            let ownerPid = pid_t((row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0)
+            guard ownerPid == pid else { continue }
+            let layer = (row[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+            let alpha = (row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 0.0
+            guard layer == 0, alpha > 0.05,
+                  let rect = stageCGFrame(row),
+                  rect.width >= 240, rect.height >= 180 else {
+                continue
+            }
+            let title = ((row[kCGWindowName as String] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty || (rect.width >= 1024 && rect.height >= 640) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func postCmdNToPid(_ pid: pid_t) {
+        guard pid > 0,
+              let src = CGEventSource(stateID: .hidSystemState),
+              let down = CGEvent(keyboardEventSource: src, virtualKey: 45, keyDown: true),
+              let up = CGEvent(keyboardEventSource: src, virtualKey: 45, keyDown: false) else {
+            return
+        }
+        down.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
+        up.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        down.postToPid(pid)
+        up.postToPid(pid)
+    }
+
+    private func tryInvokeAxWindowReopenMenuItem(pid: pid_t, candidateNames: [String]) -> Bool {
+        guard AXIsProcessTrusted(),
+              let menuBar = stageAXElement(stageAXApplication(pid), kAXMenuBarAttribute as String) else {
+            return false
+        }
+        let loweredNames = Set(candidateNames.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+        for top in axCopyChildren(menuBar).prefix(14) {
+            AXUIElementSetMessagingTimeout(top, 0.04)
+            let topTitle = (axCopyString(top, kAXTitleAttribute as String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard topTitle == "window" || topTitle == "窗口" || topTitle == "視窗" else { continue }
+            guard let sub = axCopyChildren(top).first(where: { stageAXRole($0) == "AXMenu" }) else { continue }
+            for item in axCopyChildren(sub).prefix(32) {
+                AXUIElementSetMessagingTimeout(item, 0.04)
+                guard axCopyBool(item, kAXEnabledAttribute as String) != false,
+                      axCopyChildren(item).isEmpty else { continue }
+                let title = (axCopyString(item, kAXTitleAttribute as String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let lower = title.lowercased()
+                let cmdChar = (axCopyString(item, kAXMenuItemCmdCharAttribute as String) ?? "").lowercased()
+                let mods = (stageAXValue(item, kAXMenuItemCmdModifiersAttribute as String) as? NSNumber)?.intValue ?? 0
+                let isMainShortcut = (mods == 0 && (cmdChar == "0" || cmdChar == "1"))
+                let isNamedMain = loweredNames.contains(lower) ||
+                    lower == "main window" ||
+                    lower == "主窗口" ||
+                    lower == "主視窗" ||
+                    lower == "显示主窗口" ||
+                    lower == "显示主面板" ||
+                    lower == "打开主窗口" ||
+                    lower == "打开主界面"
+                if isMainShortcut || isNamedMain {
+                    if AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private func tryInvokeAxNewWindowMenuItem(pid: pid_t) -> Bool {
+        guard AXIsProcessTrusted(),
+              let menuBar = stageAXElement(stageAXApplication(pid), kAXMenuBarAttribute as String) else {
+            return false
+        }
+        let newWinKeywords = ["new window", "新建窗口", "新增視窗", "新建访达窗口", "new finder window", "新建标签页或窗口"]
+        let chatResetBlacklist = ["new chat", "new conversation", "新建对话", "新对话", "开启新对话"]
+        for top in axCopyChildren(menuBar).prefix(8) {
+            AXUIElementSetMessagingTimeout(top, 0.04)
+            let topTitle = (axCopyString(top, kAXTitleAttribute as String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard ["file", "文件", "檔案", "shell"].contains(topTitle) else { continue }
+            guard let sub = axCopyChildren(top).first(where: { stageAXRole($0) == "AXMenu" }) else { continue }
+            for item in axCopyChildren(sub).prefix(20) {
+                AXUIElementSetMessagingTimeout(item, 0.04)
+                guard axCopyBool(item, kAXEnabledAttribute as String) != false,
+                      axCopyChildren(item).isEmpty else { continue }
+                let title = (axCopyString(item, kAXTitleAttribute as String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let lower = title.lowercased()
+                if chatResetBlacklist.contains(where: { lower.contains($0) }) {
+                    continue
+                }
+                let cmdChar = (axCopyString(item, kAXMenuItemCmdCharAttribute as String) ?? "").lowercased()
+                let mods = (stageAXValue(item, kAXMenuItemCmdModifiersAttribute as String) as? NSNumber)?.intValue ?? 0
+                if newWinKeywords.contains(where: { lower.contains($0) }) || (cmdChar == "n" && mods == 0) {
+                    if AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private func tryInvokeAxStatusItemReopen(pid: pid_t, candidateNames: [String]) -> Bool {
+        guard AXIsProcessTrusted(),
+              let extrasBar = stageAXElement(stageAXApplication(pid), "AXExtrasMenuBar") else {
+            return false
+        }
+        let loweredNames = Set(
+            candidateNames
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        let openKeywords = [
+            "main window", "show ", "open ", "dashboard",
+            "主窗口", "主面板", "主界面", "显示", "打开", "顯示", "打開",
+        ]
+        let quitOrSettingsBlacklist = [
+            "quit", "exit", "log out", "logout", "sign out", "uninstall", "update", "check for", "preference", "setting",
+            "退出", "注销", "登出", "卸载", "检查更新", "偏好设置", "设置", "設定",
+        ]
+        for statusItem in axCopyChildren(extrasBar).prefix(4) {
+            AXUIElementSetMessagingTimeout(statusItem, 0.05)
+            guard AXUIElementPerformAction(statusItem, kAXPressAction as CFString) == .success else {
+                continue
+            }
+            usleep(45_000)
+            let popMenus = axCopyChildren(statusItem).filter { stageAXRole($0) == "AXMenu" }
+            if popMenus.isEmpty {
+                // Status item handled click directly (e.g. toggled/showed main window without a dropdown menu).
+                return true
+            }
+            for menu in popMenus {
+                AXUIElementSetMessagingTimeout(menu, 0.05)
+                for item in axCopyChildren(menu).prefix(20) {
+                    AXUIElementSetMessagingTimeout(item, 0.04)
+                    guard axCopyBool(item, kAXEnabledAttribute as String) != false,
+                          axCopyChildren(item).isEmpty else {
+                        continue
+                    }
+                    let title = (axCopyString(item, kAXTitleAttribute as String) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let lower = title.lowercased()
+                    guard !lower.isEmpty else { continue }
+                    if quitOrSettingsBlacklist.contains(where: { lower.contains($0) }) {
+                        continue
+                    }
+                    let matchesName = loweredNames.contains(lower) ||
+                        loweredNames.contains(where: { $0.count >= 2 && lower.contains($0) })
+                    let matchesOpen = openKeywords.contains(where: { lower.contains($0) })
+                    if matchesName || matchesOpen {
+                        if AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
+                            return true
+                        }
+                    }
+                }
+                _ = AXUIElementPerformAction(menu, "AXCancel" as CFString)
+            }
+        }
+        return false
+    }
+
+    private func reopenOrSpawnWindowForRunningApp(pid: pid_t, bundleId: String, candidateNames: [String]) {
+        runOnMainSync {
+            if let app = NSRunningApplication(processIdentifier: pid), app.isHidden {
+                app.unhide()
+            }
+        }
+        if tryInvokeAxWindowReopenMenuItem(pid: pid, candidateNames: candidateNames) {
+            return
+        }
+        if tryInvokeAxNewWindowMenuItem(pid: pid) {
+            return
+        }
+        if tryInvokeAxStatusItemReopen(pid: pid, candidateNames: candidateNames) {
+            return
+        }
+        let lowerBid = bundleId.lowercased()
+        // Never blindly send Cmd+N to single-window AI chat apps where Cmd+N wipes the current conversation.
+        let skipBlindCmdN: Set<String> = [
+            "com.google.geminimacos",
+            "com.openai.chat",
+            "com.openai.codex",
+            "com.anthropic.claudefordesktop",
+            "com.tencent.qq",
+            "com.tencent.xinwechat",
+        ]
+        if !skipBlindCmdN.contains(lowerBid) {
+            postCmdNToPid(pid)
+        }
+    }
+
+    private func handleActionRestore(params: [String: Any]) -> Result<[String: Any], HelperError> {
+        let rawWid = (params["windowId"] as? String) ?? (params["windowId"] as? NSNumber)?.stringValue
+        guard let widStr = rawWid, let wid = CGWindowID(widStr), wid != kCGNullWindowID else {
+            return .failure(HelperError(code: "invalid_window_id"))
+        }
+        let saved = savedPhysicalFrames.removeValue(forKey: wid)
+        let explicitPid = (params["pid"] as? NSNumber).map { pid_t($0.int32Value) } ?? saved?.pid
+        guard let pid = resolvePid(windowId: wid, explicitPid: explicitPid) else {
+            return .failure(HelperError(code: "window_not_found"))
+        }
+        let identity = StageWindowIdentity(id: wid, pid: pid)
+        guard let axWin = identity.resolve() else {
+            return .failure(HelperError(code: "window_not_found"))
+        }
+
+        if let rf = params["restoreFrame"] as? [String: Any],
+           let x = (rf["x"] as? NSNumber)?.doubleValue,
+           let y = (rf["y"] as? NSNumber)?.doubleValue,
+           let w = (rf["width"] as? NSNumber)?.doubleValue,
+           let h = (rf["height"] as? NSNumber)?.doubleValue,
+           w >= 32, h >= 32 {
+            let requestedRect = CGRect(x: x, y: y, width: w, height: h)
+            let baseRect = (!isFrameOnPhysicalDisplay(requestedRect) && saved != nil)
+                ? saved!.meta.frame
+                : requestedRect
+            let targetRect = clampFrameToPhysicalDisplay(baseRect)
+            setWindowFrame(axWin, to: targetRect, moveFirst: true)
+        } else if let saved {
+            setWindowFrame(axWin, to: clampFrameToPhysicalDisplay(saved.meta.frame), moveFirst: true)
+        }
+
+        let wasFullScreen = (params["wasFullScreen"] as? Bool) ?? saved?.meta.wasFullScreen ?? false
+        let wasMinimized = (params["wasMinimized"] as? Bool) ?? saved?.meta.wasMinimized ?? false
+        if wasFullScreen {
+            _ = AXUIElementSetAttributeValue(axWin, "AXFullScreen" as CFString, kCFBooleanTrue)
+        } else if wasMinimized {
+            _ = AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+        }
+
+        return .success([
+            "ok": true,
+            "action": "restore",
+            "windowId": String(wid),
+            "pid": Int(pid),
+        ])
+    }
+
+    // MARK: - Bounded Async Drift Reflow (Invoked by StageObserver)
+
+    func reconcileLayoutDrift(
+        stream: StreamController,
+        writer: PacketWriter,
+        probePortraitShrink: Bool = false
+    ) {
+        guard !stageIsSystemWindowOverlayActive() else {
+            return
+        }
+        let runtime = StageRuntime.shared
+        guard var target = runtime.currentTarget(),
+              target.mode == "stage",
+              let wid = target.windowID,
+              let pid = target.pid,
+              let vdisplay = runtime.currentDisplay(),
+              vdisplay.isReady,
+              let area = StageDisplayArea(vdisplay) else {
+            return
+        }
+
+        let identity = StageWindowIdentity(id: wid, pid: pid)
+        let axWin = identity.resolve()
+        guard let currentFrame = axWin.flatMap(axCopyBounds) ?? identity.frame() else {
+            writer.sendJsonObject([
+                "event": "stage.event",
+                "eventKind": "window_closed",
+                "windowId": String(wid),
+                "pid": Int(pid),
+            ])
+            return
+        }
+
+        var panel = axWin.flatMap { attachedPanelRect(for: identity, window: $0, frame: currentFrame, displayBounds: area.bounds) }
+        var geom = StageWindowGeometry(frame: currentFrame, panel: panel)
+        var effectiveGeom = geom
+        if let win = axWin, target.isResizable, !target.isModalDialog {
+            effectiveGeom = stageEffectiveWindowGeometry(
+                window: win,
+                frame: currentFrame,
+                panel: panel,
+                isResizable: target.isResizable,
+                isModal: target.isModalDialog
+            )
+        }
+        let contentOverflowsCurrentFrame = effectiveGeom.visible.width > geom.visible.width + 4.0
+        let hasPanelNow = (panel != nil)
+        let panelStateChanged = (hasPanelNow != target.hadAttachedPanel)
+        let nowMs = monotonicMillis()
+        let prevVisible = stageValidFrame(target.lastVisibleFrame) ? target.lastVisibleFrame : target.lastMeasuredFrame
+        if stageValidFrame(prevVisible) && effectiveGeom.visible.width > prevVisible.width + 8.0 {
+            target.lastWidthExpandAtMs = nowMs
+        }
+
+        let isPortrait = target.viewport.height > target.viewport.width * 1.15
+        let prefersWide = target.isResizable && stagePrefersWidePortraitCanvas(
+            bundleId: target.bundleId,
+            viewport: target.viewport,
+            isModal: target.isModalDialog
+        )
+        let portraitTrialFit = stageFitPortraitWideAwareFrame(
+            viewport: target.viewport,
+            in: area.usable,
+            prefersWideCanvas: prefersWide
+        )
+        var splitStateNow: StageSplitColumnsState = .collapsed
+        if let win = axWin,
+           isPortrait,
+           target.isResizable,
+           !prefersWide {
+            splitStateNow = stageWindowSplitColumnsState(win, windowFrame: geom.frame)
+        }
+        let splitConfirmedCollapsed = (splitStateNow == .collapsed)
+        let splitJustCollapsed = target.hadExpandedSplitColumns && splitConfirmedCollapsed
+        let expandSettled = target.lastWidthExpandAtMs == 0 ||
+            nowMs < target.lastWidthExpandAtMs ||
+            (nowMs - target.lastWidthExpandAtMs) >= 420
+        let shouldProbePortraitShrink = isPortrait &&
+            target.isResizable &&
+            !prefersWide &&
+            !hasPanelNow &&
+            !contentOverflowsCurrentFrame &&
+            splitConfirmedCollapsed &&
+            expandSettled &&
+            geom.frame.width > portraitTrialFit.width + 16.0 &&
+            (splitJustCollapsed || (probePortraitShrink && target.clampedPortraitMinWidth == nil))
+
+        if panelStateChanged ||
+            contentOverflowsCurrentFrame ||
+            shouldProbePortraitShrink ||
+            (target.lastReflowAtMs > 0 && nowMs >= target.lastReflowAtMs && (nowMs - target.lastReflowAtMs) > 1_200) {
+            target.reflowCount = 0
+            target.escapeRecoveryCount = 0
+        }
+
+        let escapedVirtualDisplay = !stageIsWindowOnVirtualDisplay(geom.frame, area: area)
+        let shouldRecoverEscape = escapedVirtualDisplay && target.escapeRecoveryCount < 4
+        let shouldReflowInDisplay = !escapedVirtualDisplay &&
+            (panelStateChanged ||
+                contentOverflowsCurrentFrame ||
+                shouldProbePortraitShrink ||
+                (target.isResizable && target.reflowCount < 2 && !stageSameFrame(geom.visible, prevVisible, tolerance: 2.0)))
+
+        if let win = axWin, (shouldRecoverEscape || shouldReflowInDisplay) {
+            let cacheKey = SettledViewportKey(
+                windowId: wid,
+                viewportWidth: Int(target.viewport.width.rounded()),
+                viewportHeight: Int(target.viewport.height.rounded())
+            )
+            let nextFit: CGRect
+            if !target.isResizable {
+                let clampedW = min(area.usable.width, geom.frame.width)
+                let clampedH = min(area.usable.height, geom.frame.height)
+                nextFit = CGRect(origin: area.usable.origin, size: CGSize(width: clampedW, height: clampedH))
+            } else if shouldProbePortraitShrink {
+                if let cached = settledSizes[cacheKey], cached.width > portraitTrialFit.width + 16.0 {
+                    settledSizes.removeValue(forKey: cacheKey)
+                }
+                nextFit = portraitTrialFit
+            } else if shouldRecoverEscape {
+                let baseSize = settledSizes[cacheKey] ?? geom.frame.size
+                nextFit = stageFitPortraitWideAwareFrame(
+                    viewport: target.viewport,
+                    in: area.usable,
+                    after: StageWindowGeometry(frame: CGRect(origin: area.usable.origin, size: baseSize), panel: panel),
+                    prefersWideCanvas: prefersWide
+                )
+            } else if panelStateChanged && !hasPanelNow {
+                if let cached = settledSizes[cacheKey], cached.width >= 100, cached.height >= 100 {
+                    nextFit = stageFitPortraitWideAwareFrame(
+                        viewport: target.viewport,
+                        in: area.usable,
+                        after: StageWindowGeometry(frame: CGRect(origin: area.usable.origin, size: cached)),
+                        prefersWideCanvas: prefersWide
+                    )
+                } else {
+                    nextFit = portraitTrialFit
+                }
+            } else {
+                nextFit = stageFitPortraitWideAwareFrame(
+                    viewport: target.viewport,
+                    in: area.usable,
+                    after: effectiveGeom,
+                    prefersWideCanvas: prefersWide
+                )
+            }
+            if shouldRecoverEscape || !stageSameFrame(currentFrame, nextFit, tolerance: 2.0) {
+                if shouldRecoverEscape {
+                    target.escapeRecoveryCount += 1
+                    StageRuntime.shared.anchorCursorOnVirtualDisplayIfIdle(in: nextFit)
+                } else {
+                    target.reflowCount += 1
+                }
+                target.lastReflowAtMs = nowMs
+                setWindowFrame(win, to: nextFit, moveFirst: shouldRecoverEscape || !area.bounds.contains(currentFrame.origin))
+                _ = stageWait(until: monotonicMillis() + 75, pollMs: 12) {
+                    guard let f = axCopyBounds(win) ?? identity.frame(),
+                          stageIsWindowOnVirtualDisplay(f, area: area) else {
+                        return false
+                    }
+                    return !target.isResizable || stageSameFrame(f, nextFit, tolerance: 2.0)
+                }
+                if var updatedFrame = axCopyBounds(win) ?? identity.frame() {
+                    panel = attachedPanelRect(for: identity, window: win, frame: updatedFrame, displayBounds: area.bounds)
+                    geom = StageWindowGeometry(frame: updatedFrame, panel: panel)
+                    if let childSheet = stageFindAttachedSheet(window: win, pid: pid, windowFrame: updatedFrame) {
+                        _ = AXUIElementSetAttributeValue(childSheet, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                    } else if panelStateChanged && !hasPanelNow {
+                        _ = AXUIElementSetAttributeValue(win, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                    }
+                    if target.isResizable && ((panelStateChanged && !hasPanelNow) || shouldProbePortraitShrink) {
+                        if shouldProbePortraitShrink {
+                            usleep(35_000)
+                        }
+                        let updatedEffectiveGeom = stageEffectiveWindowGeometry(
+                            window: win,
+                            frame: updatedFrame,
+                            panel: panel,
+                            isResizable: target.isResizable,
+                            isModal: target.isModalDialog
+                        )
+                        let refit = stageFitPortraitWideAwareFrame(
+                            viewport: target.viewport,
+                            in: area.usable,
+                            after: updatedEffectiveGeom,
+                            prefersWideCanvas: prefersWide
+                        )
+                        if !stageSameFrame(updatedFrame, refit, tolerance: 2.0) &&
+                            (updatedEffectiveGeom.visible.width > updatedFrame.width + 2.0 ||
+                                updatedFrame.width > nextFit.width + 2.0 ||
+                                updatedFrame.height > nextFit.height + 2.0) {
+                            setWindowFrame(win, to: refit, moveFirst: !stageIsWindowOnVirtualDisplay(updatedFrame, area: area))
+                            _ = stageWait(until: monotonicMillis() + 55, pollMs: 10) {
+                                guard let f = axCopyBounds(win) ?? identity.frame() else { return false }
+                                return stageSameFrame(f, refit, tolerance: 2.0)
+                            }
+                            updatedFrame = axCopyBounds(win) ?? identity.frame() ?? updatedFrame
+                            panel = attachedPanelRect(for: identity, window: win, frame: updatedFrame, displayBounds: area.bounds)
+                            geom = StageWindowGeometry(frame: updatedFrame, panel: panel)
+                        }
+                    }
+                }
+            }
+        }
+
+        let settledOnVirtual = stageIsWindowOnVirtualDisplay(geom.frame, area: area)
+        if settledOnVirtual {
+            target.lastMeasuredFrame = geom.frame
+            target.lastVisibleFrame = geom.visible
+            target.hadAttachedPanel = (panel != nil)
+            if let win = axWin,
+               isPortrait,
+               target.isResizable,
+               !prefersWide,
+               geom.frame.width > portraitTrialFit.width + 16.0 {
+                splitStateNow = stageWindowSplitColumnsState(win, windowFrame: geom.frame)
+            } else {
+                splitStateNow = .collapsed
+            }
+            if splitStateNow == .expanded {
+                target.hadExpandedSplitColumns = true
+            } else if splitStateNow == .collapsed {
+                target.hadExpandedSplitColumns = false
+            }
+            let hasExpandedSplitNow = target.hadExpandedSplitColumns
+            let shrankPartially = shouldProbePortraitShrink && (geom.visible.width < currentFrame.width - 8.0)
+            if hasExpandedSplitNow || splitStateNow == .indeterminate {
+                target.clampedPortraitMinWidth = nil
+            } else if shouldProbePortraitShrink {
+                if geom.visible.width <= portraitTrialFit.width + 16.0 {
+                    target.clampedPortraitMinWidth = nil
+                } else if !shrankPartially {
+                    // Window refused to shrink any further — record true static minimum width floor.
+                    target.clampedPortraitMinWidth = geom.visible.width
+                } else {
+                    // SwiftUI spring animation is still decaying (e.g. 605 -> 451); leave unlocked so the
+                    // follow-up settle pass finishes shrinking cleanly to portraitTrialFit.
+                    target.clampedPortraitMinWidth = nil
+                }
+            } else if geom.visible.width <= portraitTrialFit.width + 16.0 {
+                target.clampedPortraitMinWidth = nil
+            }
+            if target.isResizable && panel == nil && splitStateNow == .collapsed && !shrankPartially && stageValidFrame(geom.visible) {
+                let cacheKey = SettledViewportKey(
+                    windowId: wid,
+                    viewportWidth: Int(target.viewport.width.rounded()),
+                    viewportHeight: Int(target.viewport.height.rounded())
+                )
+                settledSizes[cacheKey] = geom.visible.size
+            }
+        }
+        let nextLocal = settledOnVirtual
+            ? (area.localCrop(geom.visible) ?? area.clampedLocalCrop(geom.visible) ?? target.localShownArea)
+            : target.localShownArea
+        let changed = !stageSameFrame(nextLocal, target.localShownArea, tolerance: 2.0)
+        target.localShownArea = nextLocal
+        runtime.updateTarget(target)
+
+        if changed {
+            _ = stream.applyStageCapture(target)
+            writer.sendJsonObject([
+                "event": "stage.event",
+                "eventKind": "layout_updated",
+                "windowId": String(wid),
+                "pid": Int(pid),
+                "shownArea": [
+                    "x": Int(nextLocal.minX.rounded()),
+                    "y": Int(nextLocal.minY.rounded()),
+                    "width": max(1, Int(nextLocal.width.rounded())),
+                    "height": max(1, Int(nextLocal.height.rounded())),
+                ],
+            ])
+        }
+    }
+}
+
+// MARK: - Active Window Document / Directory Path Resolution (AXDocument + AXProxy + Title)
+
+func stageNormalizeExistingFileUrlOrPath(_ raw: String) -> String? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    let resolvedPath: String
+    if trimmed.lowercased().hasPrefix("file://"), let url = URL(string: trimmed), url.isFileURL {
+        resolvedPath = url.path
+    } else if trimmed.hasPrefix("~/") || trimmed == "~" {
+        resolvedPath = NSString(string: trimmed).expandingTildeInPath
+    } else if trimmed.hasPrefix("/") {
+        resolvedPath = trimmed
+    } else {
+        return nil
+    }
+    guard resolvedPath.count <= 4096,
+          FileManager.default.fileExists(atPath: resolvedPath) else {
+        return nil
+    }
+    return resolvedPath
+}
+
+func stageExtractExistingPathFromTitle(_ title: String, bundleId: String? = nil) -> String? {
+    let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if let direct = stageNormalizeExistingFileUrlOrPath(trimmed) {
+        return direct
+    }
+    let separators = [" — ", " - ", " • ", " – ", " | ", ": "]
+    var candidates: [String] = []
+    for sep in separators where trimmed.contains(sep) {
+        for part in trimmed.components(separatedBy: sep) {
+            let clean = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                candidates.append(clean)
+            }
+        }
+    }
+    for cand in candidates {
+        if let hit = stageNormalizeExistingFileUrlOrPath(cand) {
+            return hit
+        }
+    }
+    // Extract embedded ~/... or /Users/... or /Volumes/... token (e.g. Terminal "user@mac: ~/Downloads — zsh")
+    for prefix in ["~/", "/Users/", "/Volumes/", "/tmp/", "/opt/", "/private/"] {
+        if let range = trimmed.range(of: prefix) {
+            let tail = String(trimmed[range.lowerBound...])
+            for sep in [" — ", " - ", " (", " [", "\t"] {
+                if let end = tail.range(of: sep) {
+                    let sub = String(tail[..<end.lowerBound])
+                    if let hit = stageNormalizeExistingFileUrlOrPath(sub) {
+                        return hit
+                    }
+                }
+            }
+            if let hit = stageNormalizeExistingFileUrlOrPath(tail) {
+                return hit
+            }
+        }
+    }
+    if bundleId?.lowercased() == "com.apple.finder" {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let homeName = URL(fileURLWithPath: home).lastPathComponent
+        let knownMap: [(names: [String], rel: String)] = [
+            (["Downloads", "下载"], "Downloads"),
+            (["Desktop", "桌面"], "Desktop"),
+            (["Documents", "文稿", "文档"], "Documents"),
+            (["Pictures", "图片"], "Pictures"),
+            (["Movies", "影片", "视频"], "Movies"),
+            (["Music", "音乐"], "Music"),
+        ]
+        for entry in knownMap where entry.names.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            let full = (home as NSString).appendingPathComponent(entry.rel)
+            if FileManager.default.fileExists(atPath: full) {
+                return full
+            }
+        }
+        if !homeName.isEmpty && trimmed.caseInsensitiveCompare(homeName) == .orderedSame && FileManager.default.fileExists(atPath: home) {
+            return home
+        }
+    }
+    return nil
+}
+
+private func stageCopyUrlOrStringAttribute(_ elem: AXUIElement, _ attr: String) -> String? {
+    guard let raw = stageAXValue(elem, attr) else { return nil }
+    if let str = raw as? String {
+        return stageNormalizeExistingFileUrlOrPath(str)
+    }
+    if CFGetTypeID(raw) == CFURLGetTypeID() {
+        let url = raw as! URL
+        if url.isFileURL {
+            return stageNormalizeExistingFileUrlOrPath(url.path)
+        }
+    }
+    return nil
+}
+
+func stageResolveWindowDocumentPath(windowId: CGWindowID, pid: pid_t, bundleId: String? = nil) -> String? {
+    guard AXIsProcessTrusted(), windowId != kCGNullWindowID, pid > 0 else { return nil }
+    let identity = StageWindowIdentity(id: windowId, pid: pid)
+    guard let axWin = identity.resolve() else { return nil }
+    AXUIElementSetMessagingTimeout(axWin, 0.04)
+
+    if let doc = stageCopyUrlOrStringAttribute(axWin, kAXDocumentAttribute as String) {
+        return doc
+    }
+    if let proxy = stageAXElement(axWin, "AXProxy") {
+        AXUIElementSetMessagingTimeout(proxy, 0.04)
+        if let proxyUrl = stageCopyUrlOrStringAttribute(proxy, kAXURLAttribute as String) {
+            return proxyUrl
+        }
+        if let proxyDoc = stageCopyUrlOrStringAttribute(proxy, kAXDocumentAttribute as String) {
+            return proxyDoc
+        }
+    }
+    if let title = axCopyString(axWin, kAXTitleAttribute as String),
+       let titleHit = stageExtractExistingPathFromTitle(title, bundleId: bundleId) {
+        return titleHit
+    }
+    return nil
+}
+
+// MARK: - Self-Test (--self-test-stage)
+
+func runSelfTestStage() -> Int32 {
+    // 1. StageDisplay.workArea AppKit bottom-left -> CG top-left + 32pt Dock floor
+    let frame = CGRect(x: -2560, y: 0, width: 2560, height: 2560)
+    let visible = CGRect(x: -2560, y: 0, width: 2560, height: 2536) // 24pt menu bar, 0pt Dock
+    let work = StageDisplay.workArea(frame: frame, visible: visible)
+    guard work == CGRect(x: 0, y: 24, width: 2560, height: 2504) else {
+        fputs("workArea failed: \(work)\n", stderr)
+        return 1
+    }
+
+    // 2. StageDisplayArea bounds, localCrop, clampedLocalCrop
+    let bounds = CGRect(x: -2560, y: -200, width: 2560, height: 2560)
+    guard let area = StageDisplayArea(bounds: bounds, local: work) else {
+        fputs("StageDisplayArea init failed\n", stderr)
+        return 2
+    }
+    let viewport = CGSize(width: 360, height: 800)
+    let trial = stageFitFrame(viewport: viewport, in: area.usable)
+    guard trial == CGRect(x: -2560, y: -176, width: 360, height: 800),
+          area.localCrop(trial) == CGRect(x: 0, y: 24, width: 360, height: 800),
+          area.localCrop(trial.offsetBy(dx: 0, dy: -1)) == nil,
+          stageIsWindowOnVirtualDisplay(trial, area: area) == true,
+          stageIsWindowOnVirtualDisplay(CGRect(x: 764, y: 132, width: 392, height: 847), area: area) == false,
+          stageIsWindowOnVirtualDisplay(CGRect(x: -48, y: 2312, width: 500, height: 1082), area: area) == false else {
+        fputs("trial fit / localCrop / virtualDisplay containment failed: \(trial)\n", stderr)
+        return 3
+    }
+
+    // 3. Proportional fit when min-width > viewport width (360x800 -> min 720 => 720x1600)
+    let wider = StageWindowGeometry(frame: CGRect(origin: trial.origin, size: CGSize(width: 720, height: 800)))
+    let refitPortrait = stageFitFrame(viewport: viewport, in: area.usable, after: wider)
+    guard refitPortrait.size == CGSize(width: 720, height: 1600) else {
+        fputs("portrait refit failed: \(refitPortrait)\n", stderr)
+        return 4
+    }
+
+    // 4. 2560 logical side allows 1000pt min-width on 20:9 phone (360x800 -> 1000x2222) without height cap
+    let wide1000 = StageWindowGeometry(frame: CGRect(origin: trial.origin, size: CGSize(width: 1000, height: 800)))
+    let refit1000 = stageFitFrame(viewport: viewport, in: area.usable, after: wide1000)
+    guard refit1000.size == CGSize(width: 1000, height: 2222) else {
+        fputs("1000pt refit failed: \(refit1000)\n", stderr)
+        return 5
+    }
+
+    // 5. kCap ceiling preserves aspect ratio
+    let capped = stageFitFrame(viewport: viewport, in: CGRect(x: 0, y: 0, width: 1200, height: 1000), after: wider)
+    guard capped.size == CGSize(width: 450, height: 1000) else {
+        fputs("kCap fit failed: \(capped)\n", stderr)
+        return 6
+    }
+
+    // 6. Landscape proportional fit
+    let landscape = stageFitFrame(
+        viewport: CGSize(width: 800, height: 360),
+        in: area.usable,
+        after: StageWindowGeometry(frame: CGRect(origin: trial.origin, size: CGSize(width: 800, height: 720)))
+    )
+    guard landscape.size == CGSize(width: 1600, height: 720) else {
+        fputs("landscape fit failed: \(landscape)\n", stderr)
+        return 7
+    }
+
+    // 7. Sheet overhang origin shift
+    let sheet = CGRect(x: trial.minX - 180, y: trial.minY + 32, width: 720, height: 400)
+    let withSheet = StageWindowGeometry(frame: trial, panel: sheet)
+    let sheetFit = stageFitFrame(viewport: viewport, in: area.usable, after: withSheet)
+    guard sheetFit.size == CGSize(width: 720, height: 1600),
+          sheetFit.minX == trial.minX + 180 else {
+        fputs("sheet overhang fit failed: \(sheetFit)\n", stderr)
+        return 8
+    }
+
+    // 8. Normalized coordinate mapping <-> global shownArea
+    let target = StageCaptureTarget(
+        mode: "stage",
+        displayID: 99,
+        displayBounds: bounds,
+        windowID: 42,
+        pid: 123,
+        appName: "TestApp",
+        bundleId: "com.test.app",
+        localShownArea: CGRect(x: 0, y: 24, width: 720, height: 1600),
+        viewport: viewport,
+        reflowCount: 0,
+        lastMeasuredFrame: CGRect(x: -2560, y: -176, width: 720, height: 1600)
+    )
+    let topLeft = target.mapNormalizedPoint(normX: 0, normY: 0)
+    let botRight = target.mapNormalizedPoint(normX: 1000, normY: 1000)
+    guard abs(topLeft.x - (-2560.0)) < 0.01,
+          abs(topLeft.y - (-176.0)) < 0.01,
+          abs(botRight.x - (-2560.0 + 719.0)) < 0.01,
+          abs(botRight.y - (-176.0 + 1599.0)) < 0.01 else {
+        fputs("coordinate mapping failed: tl=\(topLeft) br=\(botRight)\n", stderr)
+        return 9
+    }
+
+    let caretGlobal = CGRect(x: -2560 + 360, y: -176 + 800, width: 2, height: 20)
+    guard let caretNorm = target.normalizeGlobalRect(caretGlobal),
+          abs((caretNorm["x"] ?? -1) - 500.0) <= 0.2,
+          abs((caretNorm["y"] ?? -1) - 500.0) <= 0.2 else {
+        fputs("caret normalization failed\n", stderr)
+        return 10
+    }
+
+    // 9. Pinyin indexing check
+    let py = stagePinyin("备忘录")
+    guard py.full == "beiwanglu", py.initials == "bwl" else {
+        fputs("pinyin failed: \(py)\n", stderr)
+        return 11
+    }
+
+    // 10. Menu shortcut formatting, privacy physical-screen guard, and cursor geometry classification
+    guard stageFormatMenuShortcutFromRaw(cmdChar: "n", modifiersMask: 0, virtualKey: nil) == "⌘N",
+          stageFormatMenuShortcutFromRaw(cmdChar: "s", modifiersMask: 1, virtualKey: nil) == "⇧⌘S",
+          stageFormatMenuShortcutFromRaw(cmdChar: "i", modifiersMask: 2, virtualKey: nil) == "⌥⌘I",
+          stageFormatMenuShortcutFromRaw(cmdChar: nil, modifiersMask: 8, virtualKey: 53) == "⎋" else {
+        fputs("menu shortcut formatting failed\n", stderr)
+        return 12
+    }
+    guard stageShouldCoverPhysicalDisplay(displayId: 1, virtualDisplayId: 99, vendorNumber: 0x0610) == true,
+          stageShouldCoverPhysicalDisplay(displayId: 99, virtualDisplayId: 99, vendorNumber: 0x0610) == false,
+          stageShouldCoverPhysicalDisplay(displayId: 42, virtualDisplayId: 99, vendorNumber: 0x4F52) == false else {
+        fputs("privacy physical screen filter failed\n", stderr)
+        return 13
+    }
+    guard stageClassifyCursorGeometry(size: CGSize(width: 23, height: 22), hotSpot: CGPoint(x: 12, y: 11), tiffLength: 0, referenceFingerprints: []) == "ibeam",
+          stageClassifyCursorGeometry(size: CGSize(width: 32, height: 32), hotSpot: CGPoint(x: 12, y: 8), tiffLength: 0, referenceFingerprints: []) == "pointing",
+          stageClassifyCursorGeometry(size: CGSize(width: 30, height: 24), hotSpot: CGPoint(x: 15, y: 12), tiffLength: 0, referenceFingerprints: []) == "resize_ew" else {
+        fputs("cursor geometry classifier failed\n", stderr)
+        return 14
+    }
+
+    // 11. System window-overlay classifier (Mission Control / App Exposé / Show Desktop vs Notification Center / Siri / normal Dock)
+    let fullScreenBounds: [String: Any] = ["X": 0, "Y": 0, "Width": 1920, "Height": 1080]
+    let dockBarBounds: [String: Any] = ["X": 460, "Y": 1004, "Width": 1000, "Height": 76]
+    let exposeShieldRow: [String: Any] = [
+        kCGWindowOwnerPID as String: 965,
+        kCGWindowOwnerName as String: "WindowManager",
+        kCGWindowName as String: "ExposeShieldWindow",
+        kCGWindowLayer as String: 19,
+        kCGWindowBounds as String: fullScreenBounds,
+    ]
+    let showDesktopRow: [String: Any] = [
+        kCGWindowOwnerPID as String: 965,
+        kCGWindowOwnerName as String: "WindowManager",
+        kCGWindowName as String: "ShowDesktopOverlay",
+        kCGWindowLayer as String: 18,
+        kCGWindowBounds as String: fullScreenBounds,
+    ]
+    let dockExposeRow: [String: Any] = [
+        kCGWindowOwnerPID as String: 1300,
+        kCGWindowOwnerName as String: "程序坞",
+        kCGWindowName as String: "Dock",
+        kCGWindowLayer as String: 20,
+        kCGWindowBounds as String: fullScreenBounds,
+    ]
+    let normalDockBarRow: [String: Any] = [
+        kCGWindowOwnerPID as String: 1300,
+        kCGWindowOwnerName as String: "程序坞",
+        kCGWindowName as String: "Dock",
+        kCGWindowLayer as String: 20,
+        kCGWindowBounds as String: dockBarBounds,
+    ]
+    let notificationCenterRow: [String: Any] = [
+        kCGWindowOwnerPID as String: 1094,
+        kCGWindowOwnerName as String: "通知中心",
+        kCGWindowName as String: "Notification Center",
+        kCGWindowLayer as String: 23,
+        kCGWindowBounds as String: fullScreenBounds,
+    ]
+    let siriOverlayRow: [String: Any] = [
+        kCGWindowOwnerPID as String: 1102,
+        kCGWindowOwnerName as String: "Siri",
+        kCGWindowName as String: "",
+        kCGWindowLayer as String: 23,
+        kCGWindowBounds as String: fullScreenBounds,
+    ]
+    guard stageClassifySystemWindowOverlayRow(exposeShieldRow, ownPid: 99999) == "expose",
+          stageClassifySystemWindowOverlayRow(showDesktopRow, ownPid: 99999) == "show_desktop",
+          stageClassifySystemWindowOverlayRow(dockExposeRow, ownPid: 99999) == "dock_expose",
+          stageClassifySystemWindowOverlayRow(normalDockBarRow, ownPid: 99999) == nil,
+          stageClassifySystemWindowOverlayRow(notificationCenterRow, ownPid: 99999) == nil,
+          stageClassifySystemWindowOverlayRow(siriOverlayRow, ownPid: 99999) == nil,
+          stageClassifySystemWindowOverlayRow(exposeShieldRow, ownPid: 965) == nil else {
+        fputs("system window overlay classifier failed\n", stderr)
+        return 15
+    }
+
+    // 12. Protected system/infra app firewall + hung-process SIGKILL escalation (`quit_app`)
+    guard StageLauncher.isProtectedFromStageQuit(bundleId: "com.orbis.host", path: "/Applications/OrbisHost.app", pid: 9999) == true,
+          StageLauncher.isProtectedFromStageQuit(bundleId: "com.apple.finder", path: "/System/Library/CoreServices/Finder.app", pid: 9999) == true,
+          StageLauncher.isProtectedFromStageQuit(bundleId: "io.tailscale.ipn.macsys", path: "/Applications/Tailscale.app", pid: 9999) == true,
+          StageLauncher.isProtectedFromStageQuit(bundleId: "com.tencent.qq", path: "/Applications/QQ.app", pid: 9999) == false,
+          StageLauncher.isProtectedFromStageQuit(bundleId: "io.github.clash-verge-rev.clash-verge-rev", path: "/Applications/Clash Verge.app", pid: 9999) == false else {
+        fputs("protected quit_app firewall check failed\n", stderr)
+        return 16
+    }
+
+    let hungProc = Process()
+    hungProc.executableURL = URL(fileURLWithPath: "/bin/sh")
+    hungProc.arguments = ["-c", "trap '' TERM INT HUP; sleep 30"]
+    do {
+        try hungProc.run()
+    } catch {
+        fputs("failed to spawn hung child test process: \(error)\n", stderr)
+        return 17
+    }
+    usleep(45_000) // Allow /bin/sh to install SIGTERM ignore trap
+    let hungPid = hungProc.processIdentifier
+    let killedHung = stageTerminatePosixPids(
+        [hungPid],
+        gracefulTimeoutMs: 90,
+        forceTimeoutMs: 240,
+        requestGracefulQuit: { p in _ = Darwin.kill(p, SIGTERM) },
+        reapChildren: true
+    )
+    hungProc.waitUntilExit()
+    guard killedHung, !stageIsPosixPidAlive(hungPid) else {
+        fputs("hung process SIGKILL escalation failed for pid=\(hungPid)\n", stderr)
+        return 18
+    }
+
+    // 13. Pure proportional full-screen portrait placement across all app widths (Finder, 500pt, 680pt, 840pt, >1155pt ceiling)
+    let phonePort = CGSize(width: 393, height: 852)
+    guard stagePrefersWidePortraitCanvas(bundleId: "com.apple.finder", viewport: phonePort, isModal: false) == false,
+          stagePrefersWidePortraitCanvas(bundleId: "com.apple.Safari", viewport: phonePort, isModal: false) == false else {
+        fputs("pure proportional portrait classifier failed\n", stderr)
+        return 19
+    }
+    let finderTrialFit = stageFitPortraitWideAwareFrame(viewport: phonePort, in: area.usable, prefersWideCanvas: false)
+    let mediumDesktop680Fit = stageFitPortraitWideAwareFrame(
+        viewport: phonePort,
+        in: area.usable,
+        after: StageWindowGeometry(frame: CGRect(origin: area.usable.origin, size: CGSize(width: 680, height: 560))),
+        prefersWideCanvas: false
+    )
+    let dualColumn840Fit = stageFitPortraitWideAwareFrame(
+        viewport: phonePort,
+        in: area.usable,
+        after: StageWindowGeometry(frame: CGRect(origin: area.usable.origin, size: CGSize(width: 840, height: 560))),
+        prefersWideCanvas: false
+    )
+    let browser500Fit = stageFitPortraitWideAwareFrame(
+        viewport: phonePort,
+        in: area.usable,
+        after: StageWindowGeometry(frame: CGRect(origin: area.usable.origin, size: CGSize(width: 500, height: 600))),
+        prefersWideCanvas: false
+    )
+    let ceiling1300Fit = stageFitPortraitWideAwareFrame(
+        viewport: phonePort,
+        in: area.usable,
+        after: StageWindowGeometry(frame: CGRect(origin: area.usable.origin, size: CGSize(width: 1300, height: 800))),
+        prefersWideCanvas: false
+    )
+    guard finderTrialFit.size == CGSize(width: 393, height: 852),
+          mediumDesktop680Fit.size == CGSize(width: 680, height: 1474),
+          dualColumn840Fit.size == CGSize(width: 840, height: 1821),
+          browser500Fit.size == CGSize(width: 500, height: 1084),
+          ceiling1300Fit.size == CGSize(width: 1300, height: 2504) else {
+        fputs(
+            "pure proportional portrait placement failed: "
+                + "finder=\(finderTrialFit.size) med680=\(mediumDesktop680Fit.size) "
+                + "dual840=\(dualColumn840Fit.size) browser=\(browser500Fit.size) "
+                + "ceil1300=\(ceiling1300Fit.size)\n",
+            stderr
+        )
+        return 20
+    }
+
+    // 14. Multi-column AXSplitGroup classifier (macOS Tahoe Liquid Glass NavigationSplitView + AppKit NSSplitView)
+    let splitRect = CGRect(x: 3012, y: 944, width: 605, height: 703)
+    let tahoeOpenChildren: [(role: String, bounds: CGRect)] = [
+        (role: "AXGroup", bounds: CGRect(x: 3012, y: 944, width: 230, height: 703)),
+        (role: "AXSplitter", bounds: CGRect(x: 3241, y: 996, width: 1, height: 651)),
+        (role: "AXGroup", bounds: CGRect(x: 3012, y: 944, width: 605, height: 703)),
+    ]
+    let tahoeClosedChildren: [(role: String, bounds: CGRect)] = [
+        (role: "AXSplitter", bounds: CGRect(x: 3011, y: 996, width: 1, height: 651)),
+        (role: "AXGroup", bounds: CGRect(x: 3012, y: 944, width: 605, height: 703)),
+    ]
+    let appKitOpenChildren: [(role: String, bounds: CGRect)] = [
+        (role: "AXGroup", bounds: CGRect(x: 3012, y: 944, width: 210, height: 703)),
+        (role: "AXGroup", bounds: CGRect(x: 3223, y: 944, width: 382, height: 703)),
+    ]
+    let topBottomSplitChildren: [(role: String, bounds: CGRect)] = [
+        (role: "AXGroup", bounds: CGRect(x: 3012, y: 944, width: 605, height: 350)),
+        (role: "AXSplitter", bounds: CGRect(x: 3012, y: 1294, width: 605, height: 1)),
+        (role: "AXGroup", bounds: CGRect(x: 3012, y: 1295, width: 605, height: 352)),
+    ]
+    guard stageSplitGroupHasExpandedColumns(splitBounds: splitRect, children: tahoeOpenChildren) == true,
+          stageSplitGroupHasExpandedColumns(splitBounds: splitRect, children: tahoeClosedChildren) == false,
+          stageSplitGroupHasExpandedColumns(splitBounds: splitRect, children: appKitOpenChildren) == true,
+          stageSplitGroupHasExpandedColumns(splitBounds: splitRect, children: topBottomSplitChildren) == false else {
+        fputs("split column classifier failed\n", stderr)
+        return 21
+    }
+
+    print(#"{"ok":true,"platform":"darwin","test":"stage-core","portrait":[720,1600],"wide1000":[1000,2222],"landscape":[1600,720]}"#)
+    return 0
+}

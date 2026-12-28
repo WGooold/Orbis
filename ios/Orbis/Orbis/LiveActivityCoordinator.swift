@@ -2,6 +2,9 @@
 import ActivityKit
 import Combine
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// LIVE-ACTIVITY-02: the App owns creation, local presentation facts, and
 /// token handoff. A displayed activity's business state comes only from Host APNs.
@@ -47,6 +50,8 @@ final class LiveActivityCoordinator: ObservableObject {
     private var nextClaimAt: [String: TimeInterval] = [:]
     private var legacyRelays: Set<PushRegistrationTarget> = []
     private var deniedClaims: Set<PushRegistrationTarget> = []
+    private var styleDefaultsObserver: NSObjectProtocol?
+    private var lastSyncedSurfaceStyle: OrbisSystemSurfaceStyle?
     private let cache = DisplayWriter()
     private let environment = PushRegistrationEnvironment.load()
     private lazy var registration: LiveActivityRegistrationCoordinator = {
@@ -83,7 +88,49 @@ final class LiveActivityCoordinator: ObservableObject {
                 }
             }
         }
+        syncSurfaceStyleIfNeeded(force: true)
+        if styleDefaultsObserver == nil {
+            styleDefaultsObserver = NotificationCenter.default.addObserver(
+                forName: UserDefaults.didChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.syncSurfaceStyleIfNeeded(force: false) }
+            }
+        }
         refreshAuthorization()
+    }
+
+    private func currentSurfaceStyle() -> OrbisSystemSurfaceStyle {
+        #if canImport(UIKit)
+        let sceneStyle = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }?
+            .traitCollection.userInterfaceStyle
+        let resolvedStyle = sceneStyle ?? UIScreen.main.traitCollection.userInterfaceStyle
+        let systemDark = resolvedStyle == .dark
+        #else
+        let systemDark = false
+        #endif
+        return OrbisSystemSurfaceStyle.currentFromDefaults(systemDark: systemDark)
+    }
+
+    func syncSurfaceStyleIfNeeded(force: Bool = false) {
+        let style = currentSurfaceStyle()
+        guard force || lastSyncedSurfaceStyle != style else { return }
+        lastSyncedSurfaceStyle = style
+        let activeActivities = Array(activities.values).filter {
+            $0.activityState == .active || $0.activityState == .stale
+        }
+        let writeTask = cache.setSurfaceStyle(style)
+        if !activeActivities.isEmpty {
+            Task {
+                await writeTask.value
+                for activity in activeActivities {
+                    await activity.update(activity.content)
+                }
+            }
+        }
     }
 
     func registrationNetworkAvailable() {
@@ -348,7 +395,7 @@ final class LiveActivityCoordinator: ObservableObject {
             self.restoreActivities()
             if current() {
                 let attributes = OrbisLiveActivityAttributes(hostId: id, pairingRef: Self.pairingRef(pairing),
-                    launchId: claim?.launchId.uuidString.lowercased())
+                    launchId: claim?.launchId.uuidString.lowercased(), surfaceStyle: self.currentSurfaceStyle())
                 let expires = min(Date().addingTimeInterval(OrbisLiveActivityState.freshness),
                     Date(timeIntervalSince1970: Double(state.updatedAt) / 1000 + OrbisLiveActivityState.freshness))
                 if expires > Date(), let activity = try? SystemActivity.request(attributes: attributes,
@@ -507,6 +554,21 @@ final class LiveActivityCoordinator: ObservableObject {
             queue.async {
                 self.snapshot.merge(titles, hostId: hostId, pairingRef: pairingRef)
                 self.save(prioritizing: hostId)
+                done.continuation.finish()
+            }
+            return Task.detached { for await _ in done.stream {} }
+        }
+        func setSurfaceStyle(_ style: OrbisSystemSurfaceStyle) -> Task<Void, Never> {
+            let done = AsyncStream<Void>.makeStream()
+            queue.async {
+                if self.url == nil { self.url = LiveActivityDisplayCache.sharedURL() }
+                if self.snapshot.surfaceStyle != style {
+                    self.snapshot.setSurfaceStyle(style)
+                    self.save(prioritizing: nil)
+                }
+                if let notifURL = OrbisSystemSurfaceStyle.notificationStyleURL() {
+                    try? style.write(to: notifURL)
+                }
                 done.continuation.finish()
             }
             return Task.detached { for await _ in done.stream {} }
